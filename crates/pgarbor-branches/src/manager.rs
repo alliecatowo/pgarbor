@@ -10,21 +10,59 @@
 use crate::compare::{self, CompareReport, SinceForkReport};
 use crate::detach::{self, DetachReport};
 use crate::directory::{self, DirectoryStatus};
+use crate::error;
 use crate::export;
 use crate::handle::{self, HandleFile};
 use crate::history::{self, DiffBase, DiffRoots, ResetReport};
+use crate::keys;
+use crate::name;
 use crate::ops::{self, ForkRelease, OpCtx};
 use crate::options::*;
-use crate::record::{BranchRecord, NamedSnapshot};
+use crate::record::{
+    BranchRecord, DatabaseRoot, ForkBase, ForkPoint, NamedSnapshot, POSTGRES_DATABASE_OID,
+};
 use crate::resolver::BranchRootResolver;
 use crate::space::{self, BranchSpace};
-use pgarbor_common::{BranchId, CommitSeq, KvWrite, PageId, Result};
+use pgarbor_common::{BranchId, CommitSeq, KvRead, KvWrite, Oid, PageId, PgError, Result, SqlState};
 use pgarbor_storage::format::superblock::now_unix_ms;
 use pgarbor_storage::{CompactOptions, CompactReport, Container, DoctorReport, Snapshot, SpaceReport, VerifyLevel};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Name of the first branch of a new database.
 pub const DEFAULT_BRANCH_NAME: &str = "main";
+
+const META_DX_PREFIX: &str = "dx:";
+const META_BRANCH_PORTS: &str = "branch_ports";
+const META_HIST_PREFIX: &str = "hist:";
+
+/// One recorded point in a branch's history (`pgarbor history <branch>` and `--at`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryPoint {
+    pub commit_seq: CommitSeq,
+    /// `commit_seq * 4096` until the redo log replaces commit-based LSNs.
+    pub lsn: u64,
+    /// UTC Unix timestamp in microseconds.
+    pub time_unix_us: i64,
+    pub data_root: PageId,
+    /// Extra logical database roots as `(db_oid, root)`.
+    #[serde(default)]
+    pub extra_databases: Vec<(Oid, PageId)>,
+    /// `"commit"`, `"head"`, `"fork_point"`, or `"snapshot:<label>"`.
+    pub kind: String,
+}
+
+/// Summary of an expiry sweep (`BranchManager::sweep_expired`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SweepReport {
+    /// Active branches soft-deleted during this sweep.
+    pub deleted: Vec<String>,
+    /// Expired deleted tombstones purged during this sweep.
+    pub purged: Vec<String>,
+    /// Expired branches skipped with reason (default, protected, active sessions, or children).
+    pub skipped: Vec<(String, String)>,
+}
 
 // CONTRACT
 #[derive(Clone, Debug)]
@@ -192,6 +230,693 @@ impl BranchManager {
     /// The trees to compare to see what `branch` changed relative to `base`.
     pub fn diff_roots(&self, branch: &BranchRef, base: &DiffBase) -> Result<DiffRoots> {
         history::diff_roots(self.snapshot(), branch, base)
+    }
+
+    /// Multi-database version of [`Self::diff_roots`]: returns `(db_oid, DiffRoots)` for
+    /// `postgres` (oid 5) and every extra logical database present on either side, resolved from
+    /// one consistent snapshot.
+    pub fn diff_roots_all(&self, branch: &BranchRef, base: &DiffBase) -> Result<Vec<(Oid, DiffRoots)>> {
+        let snapshot = self.snapshot();
+        let dir = snapshot.directory();
+        let rec = directory::resolve(&dir, branch)?;
+        let mut db_oids = BTreeSet::new();
+        db_oids.insert(POSTGRES_DATABASE_OID);
+        for d in &rec.extra_databases {
+            db_oids.insert(d.db_oid);
+        }
+        let (base_seq, base_main_root, base_extras) = match base {
+            DiffBase::ForkPoint => {
+                let (fork, root, databases) = history::retained_fork(&rec)?;
+                (fork.seq, root, databases)
+            }
+            DiffBase::Branch(other) => {
+                let other_rec = directory::resolve(&dir, other)?;
+                (other_rec.head_seq, other_rec.data_root, other_rec.extra_databases)
+            }
+            DiffBase::Snapshot(label) => {
+                let snap = rec.snapshot(label).ok_or_else(|| error::snapshot_not_found(&rec.name, label))?;
+                (snap.created_seq, snap.root, Vec::new())
+            }
+        };
+        for d in &base_extras {
+            db_oids.insert(d.db_oid);
+        }
+        drop(dir);
+        let mut out = Vec::with_capacity(db_oids.len());
+        for db_oid in db_oids {
+            let head_root = rec.database_root(db_oid).unwrap_or(PageId::NONE);
+            let base_root = if db_oid == POSTGRES_DATABASE_OID {
+                base_main_root
+            } else {
+                base_extras
+                    .iter()
+                    .find(|d| d.db_oid == db_oid)
+                    .map(|d| d.root)
+                    .unwrap_or(PageId::NONE)
+            };
+            out.push((
+                db_oid,
+                DiffRoots {
+                    snapshot: snapshot.clone(),
+                    branch: rec.name.clone(),
+                    head_root,
+                    head_seq: rec.head_seq,
+                    base_root,
+                    base_seq,
+                },
+            ));
+        }
+        Ok(out)
+    }
+
+    // ---- B1-B5 DX metadata, protection, ports, auth, history, undo reset, expiry sweep ----
+
+    fn load_dx_meta_kv(dir: &dyn KvRead, id: &BranchId) -> Result<BranchDxMeta> {
+        let key = keys::meta_key(&format!("{META_DX_PREFIX}{}", id.to_hyphenated()));
+        match dir.get(&key)? {
+            Some(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| error::directory_corrupt(format!("bad branch DX metadata: {e}"))),
+            None => Ok(BranchDxMeta::default()),
+        }
+    }
+
+    fn store_dx_meta_kv(dir: &mut dyn KvWrite, id: &BranchId, meta: &BranchDxMeta) -> Result<()> {
+        let key = keys::meta_key(&format!("{META_DX_PREFIX}{}", id.to_hyphenated()));
+        let bytes = serde_json::to_vec(meta)
+            .map_err(|e| PgError::internal(format!("cannot encode branch DX metadata: {e}")))?;
+        dir.put(&key, &bytes)
+    }
+
+    fn load_ports_kv(dir: &dyn KvRead) -> Result<BTreeMap<String, u16>> {
+        match dir.get(&keys::meta_key(META_BRANCH_PORTS))? {
+            Some(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| error::directory_corrupt(format!("bad branch port map: {e}"))),
+            None => Ok(BTreeMap::new()),
+        }
+    }
+
+    fn store_ports_kv(dir: &mut dyn KvWrite, ports: &BTreeMap<String, u16>) -> Result<()> {
+        let bytes = serde_json::to_vec(ports)
+            .map_err(|e| PgError::internal(format!("cannot encode branch port map: {e}")))?;
+        dir.put(&keys::meta_key(META_BRANCH_PORTS), &bytes)
+    }
+
+    fn load_history_kv(dir: &dyn KvRead, id: &BranchId) -> Result<Vec<HistoryPoint>> {
+        let key = keys::meta_key(&format!("{META_HIST_PREFIX}{}", id.to_hyphenated()));
+        match dir.get(&key)? {
+            Some(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| error::directory_corrupt(format!("bad branch history index: {e}"))),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn store_history_kv(dir: &mut dyn KvWrite, id: &BranchId, points: &[HistoryPoint]) -> Result<()> {
+        let key = keys::meta_key(&format!("{META_HIST_PREFIX}{}", id.to_hyphenated()));
+        let bytes = serde_json::to_vec(points)
+            .map_err(|e| PgError::internal(format!("cannot encode branch history index: {e}")))?;
+        dir.put(&key, &bytes)
+    }
+
+    fn is_protected_kv(dir: &dyn KvRead, id: &BranchId) -> Result<bool> {
+        let meta = Self::load_dx_meta_kv(dir, id)?;
+        match meta.protected {
+            Some(flag) => Ok(flag),
+            None => Ok(directory::default_branch(dir)? == Some(*id)),
+        }
+    }
+
+    pub fn dx_meta(&self, id: &BranchId) -> Result<BranchDxMeta> {
+        Self::load_dx_meta_kv(&self.snapshot().directory(), id)
+    }
+
+    pub fn update_dx_meta(
+        &self,
+        id: &BranchId,
+        f: impl FnOnce(&mut BranchDxMeta),
+    ) -> Result<BranchDxMeta> {
+        self.write(|dir, _| {
+            let _ = directory::load_record(&*dir, id)?.ok_or_else(|| error::branch_id_not_found(id))?;
+            let mut meta = Self::load_dx_meta_kv(&*dir, id)?;
+            f(&mut meta);
+            Self::store_dx_meta_kv(dir, id, &meta)?;
+            Ok(meta)
+        })
+        .map(|(m, _)| m)
+    }
+
+    /// Record the timestamp of a connection on `id`.
+    pub fn record_connection(&self, id: &BranchId, connected_unix_ms: u64) -> Result<()> {
+        self.update_dx_meta(id, |m| m.last_connected_unix_ms = Some(connected_unix_ms)).map(|_| ())
+    }
+
+    /// True if `id` is protected (defaults to `true` for the default branch, `false` otherwise).
+    pub fn is_protected(&self, id: &BranchId) -> Result<bool> {
+        Self::is_protected_kv(&self.snapshot().directory(), id)
+    }
+
+    /// Explicitly protect or unprotect a branch (including the default branch).
+    pub fn set_protected(&self, branch: &BranchRef, protected: bool) -> Result<BranchDxMeta> {
+        self.write(|dir, _| {
+            let rec = directory::resolve(&*dir, branch)?;
+            let mut meta = Self::load_dx_meta_kv(&*dir, &rec.id)?;
+            meta.protected = Some(protected);
+            Self::store_dx_meta_kv(dir, &rec.id, &meta)?;
+            Ok(meta)
+        })
+        .map(|(m, _)| m)
+    }
+
+    /// Delete a branch while enforcing branch protection (default branch is protected until
+    /// explicitly unprotected or `opts.allow_default` is set).
+    pub fn delete_checked(&self, branch: &BranchRef, opts: &DeleteOptions) -> Result<BranchRecord> {
+        self.write(|dir, ctx| {
+            let rec = directory::resolve(&*dir, branch)?;
+            if !opts.allow_default && Self::is_protected_kv(&*dir, &rec.id)? {
+                return Err(PgError::new(
+                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("cannot delete protected branch \"{}\"", rec.name),
+                )
+                .with_hint(format!(
+                    "Unprotect it first with: pgarbor branch unprotect {}.",
+                    rec.name
+                )));
+            }
+            ops::delete(dir, ctx, branch, opts)
+        })
+        .map(|(r, _)| r)
+    }
+
+    /// Reset `branch` to `target` in one atomic commit while keeping the old head as a named
+    /// active undo branch (`undo_branch_name`). Refuses protected branches unless `allow_protected`.
+    pub fn reset_with_undo(
+        &self,
+        branch: &BranchRef,
+        target: &ResetTarget,
+        undo_branch_name: &str,
+        allow_protected: bool,
+    ) -> Result<(ResetReport, BranchRecord)> {
+        self.write(|dir, ctx| {
+            let rec = directory::resolve(&*dir, branch)?;
+            if !allow_protected && Self::is_protected_kv(&*dir, &rec.id)? {
+                return Err(PgError::new(
+                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("cannot reset protected branch \"{}\"", rec.name),
+                )
+                .with_hint(format!(
+                    "Unprotect it first with: pgarbor branch unprotect {}.",
+                    rec.name
+                )));
+            }
+            name::validate_branch_name(undo_branch_name)?;
+            if directory::lookup_name(&*dir, undo_branch_name)?.is_some() {
+                return Err(error::branch_exists(undo_branch_name));
+            }
+            let undo_id = ops::new_branch_id();
+            let mut undo_rec = BranchRecord::new_active(
+                undo_id,
+                undo_branch_name,
+                Some(rec.id),
+                rec.data_root,
+                ctx.commit_seq,
+                ctx.now_unix_ms,
+            );
+            undo_rec.extra_databases = rec.extra_databases.clone();
+            undo_rec.fork = Some(ForkPoint {
+                source: rec.id,
+                seq: ctx.commit_seq,
+                unix_ms: ctx.now_unix_ms,
+                base: ForkBase::Retained {
+                    root: rec.data_root,
+                    databases: rec.extra_databases.clone(),
+                },
+            });
+            let report = history::reset(dir, ctx, branch, target, &ResetOptions::default())?;
+            directory::store_record(dir, &undo_rec)?;
+            directory::store_name(dir, undo_branch_name, &undo_id)?;
+            Ok((report, undo_rec))
+        })
+        .map(|(v, _)| v)
+    }
+
+    /// Return the stable recorded listener port for `id`, if one was assigned.
+    pub fn branch_port(&self, id: &BranchId) -> Result<Option<u16>> {
+        let ports = Self::load_ports_kv(&self.snapshot().directory())?;
+        Ok(ports.get(&id.to_hyphenated()).copied())
+    }
+
+    /// Return all recorded branch-id -> port mappings.
+    pub fn all_branch_ports(&self) -> Result<BTreeMap<String, u16>> {
+        Self::load_ports_kv(&self.snapshot().directory())
+    }
+
+    /// Assign and persist a stable listener port for `id` within `range`. Reuses the recorded port
+    /// when present and in range; otherwise selects the lowest port not assigned to another branch
+    /// and for which `is_occupied(port)` is false.
+    pub fn assign_branch_port(
+        &self,
+        id: &BranchId,
+        range: BranchPortRange,
+        is_occupied: impl Fn(u16) -> bool,
+    ) -> Result<u16> {
+        self.write(|dir, _| {
+            let _ = directory::resolve(&*dir, &BranchRef::Id(*id))?;
+            let mut ports = Self::load_ports_kv(&*dir)?;
+            let key = id.to_hyphenated();
+            if let Some(&existing) = ports.get(&key) {
+                if range.contains(existing) {
+                    return Ok(existing);
+                }
+            }
+            let used: BTreeSet<u16> = ports
+                .iter()
+                .filter(|(k, _)| *k != &key)
+                .map(|(_, &p)| p)
+                .collect();
+            let chosen = range
+                .iter()
+                .find(|p| !used.contains(p) && !is_occupied(*p))
+                .ok_or_else(|| {
+                    PgError::new(
+                        SqlState(*b"53400"),
+                        format!("no available port in branch port range {range}"),
+                    )
+                })?;
+            ports.insert(key, chosen);
+            Self::store_ports_kv(dir, &ports)?;
+            let mut meta = Self::load_dx_meta_kv(&*dir, id)?;
+            meta.port = Some(chosen);
+            Self::store_dx_meta_kv(dir, id, &meta)?;
+            Ok(chosen)
+        })
+        .map(|(p, _)| p)
+    }
+
+    /// Remove any recorded listener port for `id`.
+    pub fn release_branch_port(&self, id: &BranchId) -> Result<Option<u16>> {
+        self.write(|dir, _| {
+            let mut ports = Self::load_ports_kv(&*dir)?;
+            let removed = ports.remove(&id.to_hyphenated());
+            if removed.is_some() {
+                Self::store_ports_kv(dir, &ports)?;
+            }
+            let mut meta = Self::load_dx_meta_kv(&*dir, id)?;
+            if meta.port.take().is_some() {
+                Self::store_dx_meta_kv(dir, id, &meta)?;
+            }
+            Ok(removed)
+        })
+        .map(|(p, _)| p)
+    }
+
+    /// Record the role OIDs inherited when a branch was forked so auth routes them to the default branch.
+    pub fn mark_inherited_roles(&self, branch: &BranchRef, role_oids: Vec<u32>) -> Result<BranchDxMeta> {
+        self.write(|dir, _| {
+            let rec = directory::resolve(&*dir, branch)?;
+            let mut meta = Self::load_dx_meta_kv(&*dir, &rec.id)?;
+            let mut set: BTreeSet<u32> = meta.inherited_role_oids.into_iter().collect();
+            set.extend(role_oids);
+            meta.inherited_role_oids = set.into_iter().collect();
+            Self::store_dx_meta_kv(dir, &rec.id, &meta)?;
+            Ok(meta)
+        })
+        .map(|(m, _)| m)
+    }
+
+    /// Mark whether a branch was created from a past point and whether non-superusers may connect.
+    pub fn set_past_branch_access(
+        &self,
+        branch: &BranchRef,
+        from_past: bool,
+        open_to_roles: bool,
+    ) -> Result<BranchDxMeta> {
+        self.write(|dir, _| {
+            let rec = directory::resolve(&*dir, branch)?;
+            let mut meta = Self::load_dx_meta_kv(&*dir, &rec.id)?;
+            meta.from_past = from_past;
+            meta.open_to_roles = open_to_roles;
+            Self::store_dx_meta_kv(dir, &rec.id, &meta)?;
+            Ok(meta)
+        })
+        .map(|(m, _)| m)
+    }
+
+    /// Enforce B2 branch authentication rules:
+    /// - Past-time branches admit only superusers of the default branch unless `open_to_roles`.
+    /// - Roles inherited from the fork (`inherited_role_oids`) authenticate against the default
+    ///   branch's current record; branch-local roles authenticate on the branch itself.
+    pub fn authorize_branch_role(
+        &self,
+        branch: &BranchId,
+        role_oid: Option<u32>,
+        is_default_superuser: bool,
+    ) -> Result<BranchRoleSource> {
+        let snap = self.snapshot();
+        let dir = snap.directory();
+        let rec = directory::resolve(&dir, &BranchRef::Id(*branch))?;
+        let meta = Self::load_dx_meta_kv(&dir, branch)?;
+        if meta.from_past && !meta.open_to_roles && !is_default_superuser {
+            return Err(PgError::new(
+                SqlState::INSUFFICIENT_PRIVILEGE,
+                format!(
+                    "past-time branch \"{}\" admits only superusers of the default branch",
+                    rec.name
+                ),
+            )
+            .with_hint("Recreate the branch with --open-to-roles to allow other roles."));
+        }
+        if directory::default_branch(&dir)? == Some(*branch) {
+            return Ok(BranchRoleSource::BranchLocal);
+        }
+        if let Some(oid) = role_oid {
+            if meta.inherited_role_oids.binary_search(&oid).is_ok() {
+                return Ok(BranchRoleSource::DefaultBranch);
+            }
+        }
+        Ok(BranchRoleSource::BranchLocal)
+    }
+
+    /// Set expiry (Unix ms) and ephemeral flag for `branch`.
+    pub fn set_expiry(
+        &self,
+        branch: &BranchRef,
+        expires_unix_ms: Option<u64>,
+        ephemeral: bool,
+    ) -> Result<BranchDxMeta> {
+        self.write(|dir, _| {
+            let rec = directory::resolve(&*dir, branch)?;
+            let mut meta = Self::load_dx_meta_kv(&*dir, &rec.id)?;
+            meta.expires_unix_ms = expires_unix_ms;
+            meta.ephemeral = ephemeral;
+            Self::store_dx_meta_kv(dir, &rec.id, &meta)?;
+            Ok(meta)
+        })
+        .map(|(m, _)| m)
+    }
+
+    /// Sweep expired branches using [`DEFAULT_HISTORY_WINDOW_MS`].
+    pub fn sweep_expired(
+        &self,
+        now_unix_ms: u64,
+        has_active_sessions: impl Fn(&BranchId) -> bool,
+    ) -> Result<SweepReport> {
+        self.sweep_expired_with_window(now_unix_ms, DEFAULT_HISTORY_WINDOW_MS, has_active_sessions)
+    }
+
+    /// Soft-delete expired active branches (never default, protected, with active sessions, or
+    /// with active children) and purge expired deleted tombstones once `history_window_ms` has
+    /// elapsed, releasing any recorded listener ports.
+    pub fn sweep_expired_with_window(
+        &self,
+        now_unix_ms: u64,
+        history_window_ms: u64,
+        has_active_sessions: impl Fn(&BranchId) -> bool,
+    ) -> Result<SweepReport> {
+        self.write(|dir, ctx| {
+            let default_id = directory::default_branch(&*dir)?;
+            let all = directory::list(&*dir, true)?;
+            let active_parents: BTreeSet<BranchId> = all
+                .iter()
+                .filter(|r| r.is_active())
+                .filter_map(|r| r.parent)
+                .collect();
+            let mut ports = Self::load_ports_kv(&*dir)?;
+            let mut ports_changed = false;
+            let mut report = SweepReport::default();
+
+            for rec in &all {
+                let mut meta = Self::load_dx_meta_kv(&*dir, &rec.id)?;
+                if rec.is_active() {
+                    let Some(expires) = meta.expires_unix_ms else { continue };
+                    if expires > now_unix_ms {
+                        continue;
+                    }
+                    if default_id == Some(rec.id) {
+                        report.skipped.push((rec.name.clone(), "default branch".to_string()));
+                        continue;
+                    }
+                    if meta.protected == Some(true) {
+                        report.skipped.push((rec.name.clone(), "protected branch".to_string()));
+                        continue;
+                    }
+                    if has_active_sessions(&rec.id) {
+                        report.skipped.push((rec.name.clone(), "active sessions".to_string()));
+                        continue;
+                    }
+                    if active_parents.contains(&rec.id) {
+                        report.skipped.push((rec.name.clone(), "has child branches".to_string()));
+                        continue;
+                    }
+                    let op_ctx = OpCtx { commit_seq: ctx.commit_seq, now_unix_ms };
+                    ops::delete(dir, &op_ctx, &BranchRef::Id(rec.id), &DeleteOptions { retain: true, allow_default: false })?;
+                    meta.purge_after_unix_ms = Some(now_unix_ms.saturating_add(history_window_ms));
+                    if meta.port.take().is_some() {
+                        ports.remove(&rec.id.to_hyphenated());
+                        ports_changed = true;
+                    }
+                    Self::store_dx_meta_kv(dir, &rec.id, &meta)?;
+                    report.deleted.push(rec.name.clone());
+                } else if let Some(purge_after) = meta.purge_after_unix_ms {
+                    if purge_after > now_unix_ms {
+                        continue;
+                    }
+                    if active_parents.contains(&rec.id) {
+                        report.skipped.push((rec.name.clone(), "has child branches".to_string()));
+                        continue;
+                    }
+                    ops::purge_deleted(dir, ctx, &PurgeFilter::Id(rec.id))?;
+                    let dx_key = keys::meta_key(&format!("{META_DX_PREFIX}{}", rec.id.to_hyphenated()));
+                    dir.delete(&dx_key)?;
+                    if ports.remove(&rec.id.to_hyphenated()).is_some() {
+                        ports_changed = true;
+                    }
+                    report.purged.push(rec.name.clone());
+                }
+            }
+            if ports_changed {
+                Self::store_ports_kv(dir, &ports)?;
+            }
+            Ok(report)
+        })
+        .map(|(r, _)| r)
+    }
+
+    /// Record an explicit history point for `branch` (kept in ascending `(commit_seq, time_unix_us)` order).
+    pub fn record_history_point(&self, branch: &BranchRef, point: HistoryPoint) -> Result<()> {
+        self.write(|dir, _| {
+            let rec = directory::resolve(&*dir, branch)?;
+            let mut points = Self::load_history_kv(&*dir, &rec.id)?;
+            points.push(point);
+            points.sort_by_key(|p| (p.commit_seq.0, p.time_unix_us));
+            points.dedup_by_key(|p| p.commit_seq.0);
+            Self::store_history_kv(dir, &rec.id, &points)
+        })
+        .map(|_| ())
+    }
+
+    /// List known history points for `branch`, oldest first. Combines any recorded `Mhist:`
+    /// entries with the branch's retained fork point, named snapshots, and current head.
+    pub fn history_points(&self, branch: &BranchRef) -> Result<Vec<HistoryPoint>> {
+        let snap = self.snapshot();
+        let dir = snap.directory();
+        let rec = directory::resolve(&dir, branch)?;
+        let mut points = Self::load_history_kv(&dir, &rec.id)?;
+        let mut seen: BTreeSet<u64> = points.iter().map(|p| p.commit_seq.0).collect();
+
+        if let Some(fork) = rec.known_fork() {
+            if let ForkBase::Retained { root, databases } = fork.base {
+                if seen.insert(fork.seq.0) {
+                    points.push(HistoryPoint {
+                        commit_seq: fork.seq,
+                        lsn: fork.seq.0.saturating_mul(4096),
+                        time_unix_us: i64::try_from(fork.unix_ms).unwrap_or(i64::MAX).saturating_mul(1000),
+                        data_root: root,
+                        extra_databases: databases.into_iter().map(|d| (d.db_oid, d.root)).collect(),
+                        kind: "fork_point".to_string(),
+                    });
+                }
+            }
+        }
+        for s in &rec.snapshots {
+            if seen.insert(s.created_seq.0) {
+                points.push(HistoryPoint {
+                    commit_seq: s.created_seq,
+                    lsn: s.created_seq.0.saturating_mul(4096),
+                    time_unix_us: i64::try_from(s.created_unix_ms).unwrap_or(i64::MAX).saturating_mul(1000),
+                    data_root: s.root,
+                    extra_databases: Vec::new(),
+                    kind: format!("snapshot:{}", s.label),
+                });
+            }
+        }
+        if seen.insert(rec.head_seq.0) {
+            points.push(HistoryPoint {
+                commit_seq: rec.head_seq,
+                lsn: rec.head_seq.0.saturating_mul(4096),
+                time_unix_us: i64::try_from(rec.updated_unix_ms).unwrap_or(i64::MAX).saturating_mul(1000),
+                data_root: rec.data_root,
+                extra_databases: rec.extra_databases.iter().map(|d| (d.db_oid, d.root)).collect(),
+                kind: "head".to_string(),
+            });
+        }
+        points.sort_by_key(|p| (p.commit_seq.0, p.time_unix_us));
+        Ok(points)
+    }
+
+    /// Resolve `--at <timestamp|LSN>` to the last recorded point at or before `target`.
+    /// Outside the recorded window is an error naming the oldest point (never a nearest match).
+    pub fn resolve_at(&self, branch: &BranchRef, target: &AtTarget) -> Result<HistoryPoint> {
+        let points = self.history_points(branch)?;
+        let Some(oldest) = points.first() else {
+            return Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("branch \"{branch}\" has no recorded history"),
+            ));
+        };
+        let chosen = match *target {
+            AtTarget::Lsn(lsn) => points.iter().rfind(|p| p.lsn <= lsn),
+            AtTarget::TimestampUnixMicros(us) => points.iter().rfind(|p| p.time_unix_us <= us),
+        };
+        match chosen {
+            Some(p) => Ok(p.clone()),
+            None => Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!(
+                    "requested point is outside the history window of branch \"{branch}\"; oldest recorded time is {} (LSN {})",
+                    AtTarget::format_timestamp_utc(oldest.time_unix_us),
+                    AtTarget::format_lsn(oldest.lsn)
+                ),
+            )),
+        }
+    }
+
+    /// Create a new branch from `from` at `target` (`--at <timestamp|LSN>`).
+    /// Marks the new branch `from_past = true` and `open_to_roles` so non-superusers are refused
+    /// unless `--open-to-roles` was requested.
+    pub fn create_at(
+        &self,
+        name: &str,
+        from: &BranchRef,
+        target: &AtTarget,
+        open_to_roles: bool,
+    ) -> Result<BranchRecord> {
+        let point = self.resolve_at(from, target)?;
+        self.write(|dir, ctx| {
+            name::validate_branch_name(name)?;
+            if directory::lookup_name(&*dir, name)?.is_some() {
+                return Err(error::branch_exists(name));
+            }
+            let src = directory::resolve(&*dir, from)?;
+            let id = ops::new_branch_id();
+            let mut rec = BranchRecord::new_active(
+                id,
+                name,
+                Some(src.id),
+                point.data_root,
+                ctx.commit_seq,
+                ctx.now_unix_ms,
+            );
+            let extra_dbs: Vec<DatabaseRoot> = point
+                .extra_databases
+                .iter()
+                .map(|&(db_oid, root)| DatabaseRoot { db_oid, root })
+                .collect();
+            rec.extra_databases = extra_dbs.clone();
+            rec.fork = Some(ForkPoint {
+                source: src.id,
+                seq: point.commit_seq,
+                unix_ms: u64::try_from(point.time_unix_us / 1000).unwrap_or(0),
+                base: ForkBase::Retained {
+                    root: point.data_root,
+                    databases: extra_dbs,
+                },
+            });
+            directory::store_record(dir, &rec)?;
+            directory::store_name(dir, name, &id)?;
+            let meta = BranchDxMeta {
+                from_past: true,
+                open_to_roles,
+                ..BranchDxMeta::default()
+            };
+            Self::store_dx_meta_kv(dir, &id, &meta)?;
+            Ok(rec)
+        })
+        .map(|(r, _)| r)
+    }
+
+    /// Reset `branch` to `target` (`--at <timestamp|LSN>`), preserving the old head as an active
+    /// undo branch named `undo_branch_name` in the same atomic commit.
+    pub fn reset_at(
+        &self,
+        branch: &BranchRef,
+        target: &AtTarget,
+        undo_branch_name: &str,
+        allow_protected: bool,
+    ) -> Result<(ResetReport, BranchRecord)> {
+        let point = self.resolve_at(branch, target)?;
+        self.write(|dir, ctx| {
+            let mut rec = directory::resolve(&*dir, branch)?;
+            if !allow_protected && Self::is_protected_kv(&*dir, &rec.id)? {
+                return Err(PgError::new(
+                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("cannot reset protected branch \"{}\"", rec.name),
+                )
+                .with_hint(format!(
+                    "Unprotect it first with: pgarbor branch unprotect {}.",
+                    rec.name
+                )));
+            }
+            directory::require_no_prepared(&*dir, &rec.id, &rec.name)?;
+            name::validate_branch_name(undo_branch_name)?;
+            if directory::lookup_name(&*dir, undo_branch_name)?.is_some() {
+                return Err(error::branch_exists(undo_branch_name));
+            }
+            let generation = rec
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| PgError::internal("branch generation overflow"))?;
+            let previous_root = rec.data_root;
+            let undo_id = ops::new_branch_id();
+            let mut undo_rec = BranchRecord::new_active(
+                undo_id,
+                undo_branch_name,
+                Some(rec.id),
+                previous_root,
+                ctx.commit_seq,
+                ctx.now_unix_ms,
+            );
+            undo_rec.extra_databases = rec.extra_databases.clone();
+            undo_rec.fork = Some(ForkPoint {
+                source: rec.id,
+                seq: ctx.commit_seq,
+                unix_ms: ctx.now_unix_ms,
+                base: ForkBase::Retained {
+                    root: previous_root,
+                    databases: rec.extra_databases.clone(),
+                },
+            });
+            rec.data_root = point.data_root;
+            rec.extra_databases = point
+                .extra_databases
+                .iter()
+                .map(|&(db_oid, root)| DatabaseRoot { db_oid, root })
+                .collect();
+            rec.head_seq = ctx.commit_seq;
+            rec.generation = generation;
+            rec.updated_unix_ms = ctx.now_unix_ms;
+            directory::store_record(dir, &rec)?;
+            directory::store_record(dir, &undo_rec)?;
+            directory::store_name(dir, undo_branch_name, &undo_id)?;
+            Ok((
+                ResetReport {
+                    branch: rec,
+                    previous_root,
+                    new_root: point.data_root,
+                    recovery_snapshot: None,
+                },
+                undo_rec,
+            ))
+        })
+        .map(|(v, _)| v)
     }
 
     pub fn space(&self) -> Result<(Vec<BranchSpace>, SpaceReport)> {

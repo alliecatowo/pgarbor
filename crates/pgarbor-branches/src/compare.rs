@@ -26,10 +26,10 @@
 //! A correct simpler fallback the implementer must keep as a test oracle: merge two full
 //! `RangeIter` scans. Unit tests must check `diff_trees` == fallback on randomized trees built with
 //! a `WriteTxn` (insert/delete random keys on a forked root, then compare).
-use crate::record::{BranchRecord, ForkStatus};
+use crate::record::{BranchRecord, ForkStatus, POSTGRES_DATABASE_OID};
 use crate::{directory, history};
 use crate::options::{BranchRef, CompareOptions};
-use pgarbor_common::{BranchId, CommitSeq, PageId, PgError, Result, RowHeader, SqlState};
+use pgarbor_common::{BranchId, CommitSeq, Oid, PageId, PgError, Result, RowHeader, SqlState};
 use pgarbor_storage::btree::node::{decode_node, InternalNode, LeafNode, LeafValue, LeafValueRef, Node};
 use pgarbor_storage::btree::read::materialize;
 use pgarbor_storage::gc::trace::trace;
@@ -103,6 +103,18 @@ pub struct CompareSide {
     pub head_seq: CommitSeq,
 }
 
+/// Per-database diff entry for extra logical databases (`db_oid != POSTGRES_DATABASE_OID`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct DatabaseCompareDiff {
+    pub db_oid: Oid,
+    pub root_a: PageId,
+    pub root_b: PageId,
+    pub same_root: bool,
+    pub identical: bool,
+    pub spaces: Vec<SpaceDiff>,
+    pub truncated: bool,
+}
+
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct CompareReport {
@@ -122,58 +134,128 @@ pub struct CompareReport {
     pub shared_pages: Option<u64>,
     pub exclusive_pages_a: Option<u64>,
     pub exclusive_pages_b: Option<u64>,
+    /// Diffs for extra logical databases (`db_oid != 5`), sorted by OID.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_databases: Vec<DatabaseCompareDiff>,
 }
 
-/// Compare two ACTIVE branches as of `snap` (resolve both via `directory::resolve` on
-/// `snap.directory()`), comparing their `data_root` trees ("postgres" database; extra databases
-/// are compared too once they exist — in v1 assert both have none, else 0A000 via
-/// `PgError::unimplemented("BR-06", "comparing branches with several databases")`).
-/// Page accounting: `pgarbor_storage::gc::trace(snap, snap.page_count(), &[a, b], true)` →
-/// `exclusive_pages` per root and shared = reachable - exclusive_a - exclusive_b.
+fn counted_diffs(spaces: &[SpaceDiff]) -> u64 {
+    spaces.iter().map(|s| s.only_in_a + s.only_in_b + s.changed).sum()
+}
+
+/// Compare two ACTIVE branches as of `snap` across every logical database (`data_root` plus
+/// `extra_databases`).
+/// Page accounting traces all database roots of each branch when `opts.include_pages` is set.
 pub fn compare(snap: &Snapshot, a: &BranchRef, b: &BranchRef, opts: &CompareOptions) -> Result<CompareReport> {
     let dir = snap.directory();
     let ra = directory::resolve(&dir, a)?;
     let rb = directory::resolve(&dir, b)?;
-    if !ra.extra_databases.is_empty() || !rb.extra_databases.is_empty() {
-        return Err(PgError::unimplemented("BR-06", "comparing branches with several databases"));
+
+    let mut db_oids = BTreeSet::new();
+    db_oids.insert(POSTGRES_DATABASE_OID);
+    for d in &ra.extra_databases {
+        db_oids.insert(d.db_oid);
+    }
+    for d in &rb.extra_databases {
+        db_oids.insert(d.db_oid);
     }
 
-    let same_root = ra.data_root == rb.data_root;
-    let (spaces, truncated) = if same_root {
-        (Vec::new(), false)
-    } else {
-        diff_trees(snap, ra.data_root, rb.data_root, opts)?
-    };
+    let mut remaining = opts.max_differences;
+    let mut same_root = true;
+    let mut any_truncated = false;
+    let mut main_spaces = Vec::new();
+    let mut main_identical = true;
+    let mut extra_databases = Vec::new();
+
+    for db_oid in db_oids {
+        let root_a = ra.database_root(db_oid).unwrap_or(PageId::NONE);
+        let root_b = rb.database_root(db_oid).unwrap_or(PageId::NONE);
+        let db_same_root = root_a == root_b;
+        same_root &= db_same_root;
+        let (spaces, truncated) = if db_same_root {
+            (Vec::new(), false)
+        } else {
+            let db_opts = CompareOptions {
+                max_differences: remaining,
+                samples_per_space: opts.samples_per_space,
+                include_pages: false,
+            };
+            diff_trees(snap, root_a, root_b, &db_opts)?
+        };
+        remaining = remaining.saturating_sub(counted_diffs(&spaces));
+        any_truncated |= truncated;
+        let db_identical = spaces.is_empty() && !truncated;
+        if db_oid == POSTGRES_DATABASE_OID {
+            main_spaces = spaces;
+            main_identical = db_identical;
+        } else {
+            extra_databases.push(DatabaseCompareDiff {
+                db_oid,
+                root_a,
+                root_b,
+                same_root: db_same_root,
+                identical: db_identical,
+                spaces,
+                truncated,
+            });
+        }
+    }
+
+    let identical = main_identical && extra_databases.iter().all(|d| d.identical) && !any_truncated;
 
     let (mut shared_pages, mut exclusive_pages_a, mut exclusive_pages_b) = (None, None, None);
     if opts.include_pages {
-        let roots = [
-            NamedRoot { label: format!("branch {}", ra.name), root: ra.data_root },
-            NamedRoot { label: format!("branch {}", rb.name), root: rb.data_root },
-        ];
-        let t = trace(snap, snap.page_count(), &roots, true)?;
-        if t.roots.len() != 2 {
-            return Err(PgError::internal("page trace returned an unexpected number of roots"));
+        if extra_databases.is_empty() {
+            let roots = [
+                NamedRoot { label: format!("branch {}", ra.name), root: ra.data_root },
+                NamedRoot { label: format!("branch {}", rb.name), root: rb.data_root },
+            ];
+            let t = trace(snap, snap.page_count(), &roots, true)?;
+            if t.roots.len() != 2 {
+                return Err(PgError::internal("page trace returned an unexpected number of roots"));
+            }
+            let ex_a = t.roots[0].exclusive_pages;
+            let ex_b = t.roots[1].exclusive_pages;
+            shared_pages = Some(t.reachable.len().saturating_sub(ex_a).saturating_sub(ex_b));
+            exclusive_pages_a = Some(ex_a);
+            exclusive_pages_b = Some(ex_b);
+        } else {
+            let branch_roots = |rec: &BranchRecord| {
+                let mut roots = vec![NamedRoot { label: format!("branch {}", rec.name), root: rec.data_root }];
+                for d in &rec.extra_databases {
+                    roots.push(NamedRoot { label: format!("branch {} db {}", rec.name, d.db_oid), root: d.root });
+                }
+                roots
+            };
+            let page_count = snap.page_count();
+            let reach_a = trace(snap, page_count, &branch_roots(&ra), false)?.reachable;
+            let reach_b = trace(snap, page_count, &branch_roots(&rb), false)?.reachable;
+            let mut shared = 0u64;
+            for pid in 1..=page_count {
+                let id = PageId(pid);
+                if reach_a.contains(id) && reach_b.contains(id) {
+                    shared += 1;
+                }
+            }
+            shared_pages = Some(shared);
+            exclusive_pages_a = Some(reach_a.len().saturating_sub(shared));
+            exclusive_pages_b = Some(reach_b.len().saturating_sub(shared));
         }
-        let ex_a = t.roots[0].exclusive_pages;
-        let ex_b = t.roots[1].exclusive_pages;
-        shared_pages = Some(t.reachable.len().saturating_sub(ex_a).saturating_sub(ex_b));
-        exclusive_pages_a = Some(ex_a);
-        exclusive_pages_b = Some(ex_b);
     }
 
     Ok(CompareReport {
         a: CompareSide { id: ra.id, name: ra.name.clone(), root: ra.data_root, head_seq: ra.head_seq },
         b: CompareSide { id: rb.id, name: rb.name.clone(), root: rb.data_root, head_seq: rb.head_seq },
         same_root,
-        identical: spaces.is_empty() && !truncated,
-        spaces,
-        truncated,
+        identical,
+        spaces: main_spaces,
+        truncated: any_truncated,
         a_is_parent_of_b: rb.parent == Some(ra.id),
         b_is_parent_of_a: ra.parent == Some(rb.id),
         shared_pages,
         exclusive_pages_a,
         exclusive_pages_b,
+        extra_databases,
     })
 }
 
@@ -197,6 +279,16 @@ pub struct SinceForkSide {
     pub spaces: Vec<SpaceChanges>,
 }
 
+/// Per-database changes since a fork point for extra logical databases (`db_oid != 5`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct DatabaseSinceForkDiff {
+    pub db_oid: Oid,
+    pub a_spaces: Vec<SpaceChanges>,
+    pub b_spaces: Vec<SpaceChanges>,
+    pub both: Vec<(SpaceKind, u64)>,
+    pub truncated: bool,
+}
+
 // CONTRACT
 /// What each of two branches changed since one was forked from the other. No merge claim: a key
 /// counted on both sides was touched by both, whether or not the results agree.
@@ -211,11 +303,14 @@ pub struct SinceForkReport {
     pub both: Vec<(SpaceKind, u64)>,
     /// `max_differences` was hit on some side: all counts are lower bounds.
     pub truncated: bool,
+    /// Per-database changes since the fork for extra logical databases (`db_oid != 5`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_databases: Vec<DatabaseSinceForkDiff>,
 }
 
-/// Compare branches `a` and `b` with the state one of them was forked from the other in. Errors:
-/// 55000 when neither was forked from the other, or the fork point is missing or released.
-/// `opts.include_pages` does not apply.
+/// Compare branches `a` and `b` with the state one of them was forked from the other in, across
+/// every logical database. Errors: 55000 when neither was forked from the other, or the fork point
+/// is missing or released. `opts.include_pages` does not apply.
 pub fn compare_since_fork(
     snap: &Snapshot,
     a: &BranchRef,
@@ -244,21 +339,69 @@ pub fn compare_since_fork(
             ));
         }
     };
-    let (fork, base, databases) = history::retained_fork(child)?;
-    if !databases.is_empty() || !ra.extra_databases.is_empty() || !rb.extra_databases.is_empty() {
-        return Err(PgError::unimplemented("BR-06", "comparing branches with several databases"));
+    let (fork, _base, databases) = history::retained_fork(child)?;
+
+    let mut db_oids = BTreeSet::new();
+    db_oids.insert(POSTGRES_DATABASE_OID);
+    for d in &databases {
+        db_oids.insert(d.db_oid);
+    }
+    for d in &ra.extra_databases {
+        db_oids.insert(d.db_oid);
+    }
+    for d in &rb.extra_databases {
+        db_oids.insert(d.db_oid);
     }
 
-    let mut a_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
-    let (a_spaces, a_truncated) = walk_diff(snap, base, ra.data_root, opts, &mut |key| {
-        a_keys.insert(key.to_vec());
-    })?;
-    let mut both: BTreeMap<SpaceKind, u64> = BTreeMap::new();
-    let (b_spaces, b_truncated) = walk_diff(snap, base, rb.data_root, opts, &mut |key| {
-        if a_keys.contains(key) {
-            *both.entry(SpaceKind::of_key(key)).or_default() += 1;
+    let mut main_a_spaces = Vec::new();
+    let mut main_b_spaces = Vec::new();
+    let mut main_both = Vec::new();
+    let mut extra_databases = Vec::new();
+    let mut any_truncated = false;
+    let mut remaining = opts.max_differences;
+
+    for db_oid in db_oids {
+        let base_root = fork.database_root(db_oid).unwrap_or(PageId::NONE);
+        let root_a = ra.database_root(db_oid).unwrap_or(PageId::NONE);
+        let root_b = rb.database_root(db_oid).unwrap_or(PageId::NONE);
+        let side_opts = CompareOptions {
+            max_differences: remaining,
+            samples_per_space: opts.samples_per_space,
+            include_pages: false,
+        };
+        let mut a_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
+        let (a_spaces, a_truncated) = walk_diff(snap, base_root, root_a, &side_opts, &mut |key| {
+            a_keys.insert(key.to_vec());
+        })?;
+        remaining = remaining.saturating_sub(counted_diffs(&a_spaces));
+        let b_opts = CompareOptions {
+            max_differences: remaining,
+            samples_per_space: opts.samples_per_space,
+            include_pages: false,
+        };
+        let mut both: BTreeMap<SpaceKind, u64> = BTreeMap::new();
+        let (b_spaces, b_truncated) = walk_diff(snap, base_root, root_b, &b_opts, &mut |key| {
+            if a_keys.contains(key) {
+                *both.entry(SpaceKind::of_key(key)).or_default() += 1;
+            }
+        })?;
+        remaining = remaining.saturating_sub(counted_diffs(&b_spaces));
+        let db_truncated = a_truncated || b_truncated;
+        any_truncated |= db_truncated;
+        if db_oid == POSTGRES_DATABASE_OID {
+            main_a_spaces = a_spaces;
+            main_b_spaces = b_spaces;
+            main_both = both.into_iter().collect();
+        } else {
+            extra_databases.push(DatabaseSinceForkDiff {
+                db_oid,
+                a_spaces: a_spaces.into_iter().map(changes_from_fork).collect(),
+                b_spaces: b_spaces.into_iter().map(changes_from_fork).collect(),
+                both: both.into_iter().collect(),
+                truncated: db_truncated,
+            });
         }
-    })?;
+    }
 
     let side = |rec: &BranchRecord, spaces: Vec<SpaceDiff>| SinceForkSide {
         branch: CompareSide { id: rec.id, name: rec.name.clone(), root: rec.data_root, head_seq: rec.head_seq },
@@ -267,10 +410,11 @@ pub fn compare_since_fork(
     Ok(SinceForkReport {
         forked: child.name.clone(),
         fork_seq: fork.seq,
-        a: side(&ra, a_spaces),
-        b: side(&rb, b_spaces),
-        both: both.into_iter().collect(),
-        truncated: a_truncated || b_truncated,
+        a: side(&ra, main_a_spaces),
+        b: side(&rb, main_b_spaces),
+        both: main_both,
+        truncated: any_truncated,
+        extra_databases,
     })
 }
 
