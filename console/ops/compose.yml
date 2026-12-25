@@ -1,0 +1,36 @@
+services:
+  collector:
+    image: otel/opentelemetry-collector-contrib@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./collector.yaml:/etc/otelcol/config.yaml:ro
+    environment:
+      - PGARBOR_METRICS_DSN=${PGARBOR_METRICS_DSN:?Set the aggregate reader DSN}
+    networks: [control, default]
+  prometheus:
+    image: prom/prometheus@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./alerts.yml:/etc/prometheus/alerts.yml:ro
+  grafana:
+    networks: [default, frontend]
+    image: grafana/grafana@sha256:5733544633c2af3000acf7cb689848aaa9a87f8562d15e3f27b3f0f1341263a7
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=${GF_SECURITY_ADMIN_PASSWORD:?Set a dedicated Grafana admin password}
+      - GF_ANALYTICS_REPORTING_ENABLED=false
+      - GF_ANALYTICS_CHECK_FOR_UPDATES=false
+      - GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES=false
+      - GF_PLUGINS_PREINSTALL_DISABLED=true
+    ports:
+      - "127.0.0.1:${PGARBOR_GRAFANA_PORT:-3001}:3000"
+    volumes:
+      - ./datasources.yaml:/etc/grafana/provisioning/datasources/pgarbor.yaml:ro
+      - ./dashboards.yaml:/etc/grafana/provisioning/dashboards/pgarbor.yaml:ro
+      - ./projects.json:/var/lib/pgarbor/projects.json:ro
+networks:
+  frontend: {}
+  control:
+    external: true
+    name: ${PGARBOR_CONTROL_NETWORK:-pgarbor-private}
+  default:
+    internal: true

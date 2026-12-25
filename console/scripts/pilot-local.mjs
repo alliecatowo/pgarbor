@@ -88,10 +88,25 @@ export async function check({
     await expect(
       page.getByText("Browser check", { exact: true }).first(),
     ).toBeVisible();
+    const health = page.getByLabel("Team project health");
+    await expect(health.locator("dd")).toHaveText(["0", "1", "0", "0 KiB"]);
+    await opts.database.query(
+      "UPDATE pga_projects SET created_at=now()-interval '3 minutes' WHERE team=$1 AND status='queued'",
+      [team.id],
+    );
+    await page.getByRole("button", { name: "Refresh projects" }).click();
+    await expect(page.getByText(/has waited over two minutes/)).toBeVisible();
     worker("once");
     await expect(page.getByText("ready", { exact: true }).first()).toBeVisible({
       timeout: 15000,
     });
+    await expect(health.locator("dd")).toHaveText([
+      "1",
+      "0",
+      "0",
+      /[1-9].* KiB/,
+    ]);
+    await expect(page.getByText(/has waited over two minutes/)).toHaveCount(0);
     const downloaded = page.waitForEvent("download");
     await page.getByText("Download", { exact: true }).first().click();
     const path = await (await downloaded).path();

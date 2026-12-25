@@ -20,6 +20,7 @@ type Project = {
   status: "queued" | "ready" | "failed";
   template: string;
   bytes: number | null;
+  seconds: number;
 };
 type Data = {
   projects: Project[];
@@ -94,6 +95,11 @@ export default function Projects({
   if (data === null) return <small>Project access is off for this team.</small>;
   if (!data) return <p>Loading team projects…</p>;
   const full = data.projects.length >= 5;
+  const queued = data.projects.filter((p) => p.status === "queued");
+  const failed = data.projects.filter((p) => p.status === "failed");
+  const ready = data.projects.filter((p) => p.status === "ready");
+  const storage = ready.reduce((sum, p) => sum + (p.bytes ?? 0), 0);
+  const delayed = queued.some((p) => p.seconds > 120);
   return (
     <div className="mt-5 border-t pt-4">
       <div className="flex flex-wrap items-center gap-2">
@@ -119,6 +125,40 @@ export default function Projects({
         Private pilot · Verified .pga snapshots for offline development. The
         browser sandbox runs separately.
       </p>
+      {data.projects.length > 0 && (
+        <dl
+          aria-label="Team project health"
+          className="mb-3 grid grid-cols-2 gap-2 text-xs sm:grid-cols-4"
+        >
+          {[
+            ["Ready", ready.length],
+            ["Queued", queued.length],
+            ["Failed", failed.length],
+            [
+              "Stored",
+              (storage / 1024).toLocaleString("en-US", {
+                maximumFractionDigits: 1,
+              }) + " KiB",
+            ],
+          ].map(([label, value]) => (
+            <div key={label} className="rounded-lg border bg-muted/30 p-3">
+              <dt className="text-muted-foreground">{label}</dt>
+              <dd className="mt-1 text-sm font-semibold tabular-nums">
+                {value}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      )}
+      {delayed && (
+        <p
+          role="status"
+          className="mb-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-900"
+        >
+          A project has waited over two minutes. Ask the operator to check the
+          worker before creating another copy.
+        </p>
+      )}
       {data.projects.map((p) => (
         <div
           key={p.id}
@@ -128,7 +168,8 @@ export default function Projects({
           <div className="min-w-0 break-all">
             <b>{p.name}</b>
             <small>
-              {p.template}
+              {p.template} · {p.status === "queued" ? "Waiting " : "Took "}
+              {p.seconds < 1 ? "under 1s" : p.seconds + "s"}
               {p.bytes ? " · " + (p.bytes / 1024).toFixed(0) + " KiB" : ""}
             </small>
           </div>
