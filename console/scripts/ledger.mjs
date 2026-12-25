@@ -55,7 +55,7 @@ if (
   try {
     const url = new URL(connectionString);
     if (
-      process.argv.length !== 4 ||
+      ![4, 5, 7].includes(process.argv.length) ||
       !["postgres:", "postgresql:"].includes(url.protocol) ||
       !url.hostname ||
       (!["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) &&
@@ -69,13 +69,28 @@ if (
       options: "-c default_transaction_read_only=on",
     });
     try {
-      console.log(
-        JSON.stringify(
-          await ledger(db, process.argv[2], process.argv[3]),
-          null,
-          2,
-        ),
-      );
+      const report = await ledger(db, process.argv[2], process.argv[3]);
+      if (process.argv.length === 4)
+        console.log(JSON.stringify(report, null, 2));
+      else {
+        const { reconcile } = await import("./shadow.mjs");
+        try {
+          console.log(
+            JSON.stringify(
+              await reconcile(report, process.argv.slice(4)),
+              null,
+              2,
+            ),
+          );
+        } catch (error) {
+          console.error(
+            error.code === "EEXIST"
+              ? "Baseline already exists. Use verify."
+              : "Shadow comparison failed. Check evidence, baseline and blockers. Run with only the evidence file to inspect.",
+          );
+          process.exitCode = 1;
+        }
+      }
     } finally {
       await db.end();
     }
