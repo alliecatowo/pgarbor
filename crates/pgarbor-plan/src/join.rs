@@ -1182,6 +1182,235 @@ pub(crate) fn rewrite_lateral_tree(
     Ok(())
 }
 
+/// Rewrite outer column references and matching compound outer expressions (e.g. EC expressions
+/// projected from a `HashAggregate` whose base columns are not individually exported) in a
+/// nested-loop inner subtree into `OuterRef`, returning the deduplicated parameter list.
+pub(crate) fn rewrite_nestloop_params(
+    st: &PlannerState,
+    node: &mut PlanNode,
+    loops: u32,
+    owner: u32,
+    rels: &[u32],
+    outer_exprs: &[BoundExpr],
+    params: &mut Vec<(BoundExpr, TypeId)>,
+) -> Result<()> {
+    let level = node.level;
+    {
+        let mut rewrite = |x: BoundExpr| -> Result<(BoundExpr, bool)> {
+            if !outer_exprs.is_empty()
+                && level == owner
+                && outer_exprs.iter().any(|cand| cand == &x)
+            {
+                let ty = x.ty;
+                let index = match params.iter().position(|(p, _)| *p == x) {
+                    Some(i) => i,
+                    None => {
+                        params.push((x, ty));
+                        params.len() - 1
+                    }
+                };
+                return Ok((BoundExpr::new(ExprKind::OuterRef(OuterRef { levels_up: loops, index: index as u32 }), ty), false));
+            }
+            match &x.kind {
+                ExprKind::Column(c)
+                    if (c.levels_up >= MARK_LEVEL || st.level_above(level, c.levels_up) == Some(owner))
+                        && rels.contains(&c.rt_index) =>
+                {
+                    let ty = x.ty;
+                    let local = BoundExpr::new(ExprKind::Column(ColumnRef { levels_up: 0, ..*c }), ty);
+                    let index = match params.iter().position(|(p, _)| *p == local) {
+                        Some(i) => i,
+                        None => {
+                            params.push((local, ty));
+                            params.len() - 1
+                        }
+                    };
+                    Ok((BoundExpr::new(ExprKind::OuterRef(OuterRef { levels_up: loops, index: index as u32 }), ty), false))
+                }
+                _ => Ok((x, true)),
+            }
+        };
+        for v in &mut node.vars {
+            let old = std::mem::replace(v, BoundExpr::bool_const(false));
+            *v = old.transform_down(&mut rewrite)?;
+        }
+        map_kind_exprs_down(&mut node.kind, &mut rewrite)?;
+    }
+    for (c, loops) in node.children_mut_in_loops(loops) {
+        rewrite_nestloop_params(st, c, loops, owner, rels, outer_exprs, params)?;
+    }
+    Ok(())
+}
+
+/// Top-down mirror of [`map_kind_exprs`] so compound outer expressions match before descending into their columns.
+fn map_kind_exprs_down(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<(BoundExpr, bool)>) -> Result<()> {
+    let apply = |e: &mut BoundExpr, f: &mut dyn FnMut(BoundExpr) -> Result<(BoundExpr, bool)>| -> Result<()> {
+        let old = std::mem::replace(e, BoundExpr::bool_const(false));
+        *e = old.transform_down(&mut *f)?;
+        Ok(())
+    };
+    let apply_opt = |e: &mut Option<BoundExpr>, f: &mut dyn FnMut(BoundExpr) -> Result<(BoundExpr, bool)>| -> Result<()> {
+        if let Some(x) = e.as_mut() {
+            apply(x, f)?;
+        }
+        Ok(())
+    };
+    let apply_list = |v: &mut [BoundExpr], f: &mut dyn FnMut(BoundExpr) -> Result<(BoundExpr, bool)>| -> Result<()> {
+        for x in v.iter_mut() {
+            apply(x, f)?;
+        }
+        Ok(())
+    };
+    let apply_sort_keys = |v: &mut [SortKeySpec], f: &mut dyn FnMut(BoundExpr) -> Result<(BoundExpr, bool)>| -> Result<()> {
+        for k in v.iter_mut() {
+            apply(&mut k.expr, f)?;
+        }
+        Ok(())
+    };
+    let apply_range = |r: &mut Option<RangeEnd>, f: &mut dyn FnMut(BoundExpr) -> Result<(BoundExpr, bool)>| -> Result<()> {
+        if let Some(r) = r.as_mut() {
+            apply(&mut r.value, f)?;
+        }
+        Ok(())
+    };
+    match kind {
+        NodeKind::Gather(_) => {}
+        NodeKind::Result(n) => {
+            apply_list(&mut n.exprs, f)?;
+            apply_opt(&mut n.one_time_filter, f)?;
+        }
+        NodeKind::SeqScan(n) => {
+            for e in n.sample.iter_mut().flat_map(|s| s.exprs_mut()) {
+                apply(e, f)?;
+            }
+            if let Some(tid) = &mut n.tid {
+                for v in tid.values_mut() {
+                    apply(v, f)?;
+                }
+                apply_list(&mut tid.conds, f)?;
+            }
+            apply_opt(&mut n.filter, f)?;
+        }
+        NodeKind::IndexScan(n) => {
+            for k in n.bounds.eq.iter_mut() {
+                match k {
+                    KeyEq::Value(e) | KeyEq::AnyOf(e) => apply(e, f)?,
+                    KeyEq::IsNull => {}
+                }
+            }
+            apply_range(&mut n.bounds.lower, f)?;
+            apply_range(&mut n.bounds.upper, f)?;
+            if let Some(m) = &mut n.method {
+                for value in m.values_mut() {
+                    apply(value, f)?;
+                }
+                apply_list(&mut m.order_by, f)?;
+            }
+            apply_list(&mut n.index_cond, f)?;
+            apply_opt(&mut n.filter, f)?;
+        }
+        NodeKind::BitmapHeapScan(n) => {
+            apply_list(&mut n.recheck, f)?;
+            apply_opt(&mut n.filter, f)?;
+        }
+        NodeKind::BitmapIndexScan(n) => {
+            let bounds = n.bounds.iter_mut().flat_map(|b| b.values_mut());
+            for value in n.probes.iter_mut().filter_map(|p| p.test.value_mut()).chain(bounds) {
+                apply(value, f)?;
+            }
+            apply_list(&mut n.index_cond, f)?;
+        }
+        NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
+        NodeKind::ForeignScan(n) => apply_opt(&mut n.filter, f)?,
+        NodeKind::VirtualScan(n) => {
+            for (_, e) in n.eq_filters.iter_mut() {
+                apply(e, f)?;
+            }
+            apply_opt(&mut n.filter, f)?;
+        }
+        NodeKind::ValuesScan(n) => {
+            for row in n.rows.iter_mut() {
+                apply_list(row, f)?;
+            }
+            apply_opt(&mut n.filter, f)?;
+        }
+        NodeKind::FunctionScan(n) => {
+            for fi in n.funcs.iter_mut() {
+                apply(&mut fi.expr, f)?;
+            }
+            apply_opt(&mut n.filter, f)?;
+        }
+        NodeKind::CteScan(n) => apply_opt(&mut n.filter, f)?,
+        NodeKind::WorkTableScan(n) => apply_opt(&mut n.filter, f)?,
+        NodeKind::TransitionScan(n) => apply_opt(&mut n.filter, f)?,
+        NodeKind::Filter(n) => apply(&mut n.predicate, f)?,
+        NodeKind::Project(n) => apply_list(&mut n.exprs, f)?,
+        NodeKind::ProjectSet(n) => apply_list(&mut n.exprs, f)?,
+        NodeKind::BindCtes(n) => {
+            for bind in &mut n.binds {
+                apply_list(&mut bind.params, f)?;
+            }
+        }
+        NodeKind::NestedLoop(n) => {
+            apply_opt(&mut n.qual, f)?;
+            apply_list(&mut n.inner_params, f)?;
+        }
+        NodeKind::HashJoin(n) => {
+            apply_list(&mut n.outer_keys, f)?;
+            apply_list(&mut n.inner_keys, f)?;
+            apply_opt(&mut n.qual, f)?;
+        }
+        NodeKind::MergeJoin(n) => {
+            for k in n.left_keys.iter_mut() {
+                apply(&mut k.expr, f)?;
+            }
+            for k in n.right_keys.iter_mut() {
+                apply(&mut k.expr, f)?;
+            }
+            apply_opt(&mut n.qual, f)?;
+        }
+        NodeKind::Aggregate(n) => {
+            apply_list(&mut n.group_keys, f)?;
+            for a in n.aggs.iter_mut() {
+                apply_list(&mut a.args, f)?;
+                apply_list(&mut a.direct_args, f)?;
+                apply_opt(&mut a.filter, f)?;
+                apply_sort_keys(&mut a.order_by, f)?;
+            }
+            apply_opt(&mut n.having, f)?;
+        }
+        NodeKind::WindowAgg(n) => {
+            apply_list(&mut n.partition_by, f)?;
+            apply_sort_keys(&mut n.order_by, f)?;
+            for w in n.funcs.iter_mut() {
+                apply_list(&mut w.args, f)?;
+                apply_opt(&mut w.filter, f)?;
+            }
+            apply_opt(&mut n.run_condition, f)?;
+            apply_opt(&mut n.filter, f)?;
+        }
+        NodeKind::Sort(n) => apply_sort_keys(&mut n.keys, f)?,
+        NodeKind::Limit(n) => {
+            apply_opt(&mut n.count, f)?;
+            apply_opt(&mut n.offset, f)?;
+            apply_sort_keys(&mut n.ties_keys, f)?;
+        }
+        NodeKind::Memoize(n) => apply_list(&mut n.keys, f)?,
+        NodeKind::Distinct(_)
+        | NodeKind::SetOp(_)
+        | NodeKind::Materialize(_)
+        | NodeKind::LockRows(_)
+        | NodeKind::ModifyTable(_) => {}
+        NodeKind::Append(n) => {
+            apply_sort_keys(&mut n.merge, f)?;
+            if let Some(prune) = &mut n.prune {
+                prune.each_expr_mut(&mut |e| apply(e, f))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Rewrite one outer column reference of a LATERAL right side into `OuterRef`, registering it as a
 /// parameter (deduplicated by column).
 fn lateral_rewrite(x: BoundExpr, loops: u32, left_rels: &[u32], params: &mut Vec<(ColumnRef, TypeId)>) -> BoundExpr {
@@ -1696,6 +1925,56 @@ mod tests {
         assert_eq!(b.kind, ExprKind::OuterRef(OuterRef { levels_up: 0, index: 0 }));
         // Columns of the right side are left alone.
         assert_eq!(c, col(2, 1));
+    }
+
+    #[test]
+    fn rewrite_nestloop_params_keeps_compound_outer_expr_intact() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let compound = binop("+", 551, col(2, 1), col(2, 2));
+        let mut node = PlanNode::new(
+            NodeKind::SeqScan(crate::plan::SeqScan {
+                table: TableRef {
+                    oid: 1,
+                    schema: "public".to_string(),
+                    name: "p1".to_string(),
+                    alias: "p1".to_string(),
+                    ncols: 1,
+                    col_types: vec![TypeId::INT4],
+                    check_as: None,
+                    select_cols: Vec::new(),
+                    select_acl: None,
+                },
+                filter: Some(binop("=", INT4_EQ, col(3, 1), compound.clone())),
+                with_rowid: false,
+                system: Vec::new(),
+                needed: vec![true],
+                sample: None,
+                tid: None,
+            }),
+            vec![crate::plan::OutCol { name: "a".to_string(), ty: TypeId::INT4 }],
+        );
+        let mut params = Vec::new();
+        rewrite_nestloop_params(&st, &mut node, 0, 0, &[1, 2], std::slice::from_ref(&compound), &mut params)?;
+        assert_eq!(params.len(), 1);
+        assert_eq!(params[0].0, compound);
+        let NodeKind::SeqScan(scan) = node.kind else {
+            return Err(PgError::internal("expected SeqScan"));
+        };
+        let Some(ExprKind::Op(eq)) = scan.filter.map(|e| e.kind) else {
+            return Err(PgError::internal("expected Op filter"));
+        };
+        assert_eq!(eq.args[1].kind, ExprKind::OuterRef(OuterRef { levels_up: 0, index: 0 }));
+        Ok(())
     }
 
     #[test]
