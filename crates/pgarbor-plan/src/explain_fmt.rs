@@ -1116,7 +1116,13 @@ impl<'a> Builder<'a> {
                 .target
                 .members
                 .iter()
-                .filter(|mem| !removed || scanned.contains(&(m.input.level, mem.rt)))
+                .filter(|mem| {
+                    !removed
+                        || scanned.iter().any(|&(lvl, rt, oid)| match rt {
+                            Some(rt) => (lvl, rt) == (m.input.level, mem.rt),
+                            None => !matches!(m.op, ModifyOp::Merge) && oid == mem.table.oid,
+                        })
+                })
                 .map(|mem| &mem.table);
             for table in shown {
                 members.push(format!("{verb} on {}", crate::explain::rel_display(table, self.opts.verbose)?));
@@ -1393,6 +1399,7 @@ fn parallel_aware(node: &PlanNode, found: &mut Vec<*const PlanNode>) {
         }
         NodeKind::NestedLoop(n) => parallel_aware(&n.outer, found),
         NodeKind::MergeJoin(n) => parallel_aware(&n.left, found),
+        NodeKind::Aggregate(a) if a.split != AggSplit::Partial => {}
         _ => node.children().into_iter().for_each(|c| parallel_aware(c, found)),
     }
 }
@@ -2086,11 +2093,19 @@ fn yaml_scalar(v: &Val) -> String {
 // ---------------------------------------------------------------------------------------------
 
 /// The tables that the scans under `node` read, and whether an `Append` there lost children when the plan started.
-fn scans_below(node: &PlanNode, scans: &mut Vec<(u32, u32)>, removed: &mut bool) {
-    // Match `(level, rt)` rather than table OID so a MERGE source scan of the same partition
-    // leaf does not falsely keep a pruned target partition in `Merge on <part>`.
-    if let Some((_, rt)) = crate::explain_names::scanned_table(node) {
-        scans.push((node.level, rt));
+fn scans_below(node: &PlanNode, scans: &mut Vec<(u32, Option<u32>, pgarbor_common::Oid)>, removed: &mut bool) {
+    // Match `(level, rt)` when the scan exposes a range entry so a MERGE source scan of the same
+    // partition leaf does not keep a pruned target partition in `Merge on <part>`. Fall back to
+    // table OID when the scan returns no column vars (e.g. a DELETE target scan).
+    let table_oid = match &node.kind {
+        NodeKind::SeqScan(scan) => Some(scan.table.oid),
+        NodeKind::IndexScan(scan) => Some(scan.table.oid),
+        NodeKind::BitmapHeapScan(scan) => Some(scan.table.oid),
+        _ => None,
+    };
+    if let Some(oid) = table_oid {
+        let rt = crate::explain_names::scanned_table(node).map(|(_, rt)| rt);
+        scans.push((node.level, rt, oid));
     }
     *removed |= matches!(&node.kind, NodeKind::Append(a) if a.removed > 0);
     for child in node.children() {

@@ -42,6 +42,10 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: Goal) -> Resu
                 && p.exprs.iter().all(|e| crate::parallel::is_parallel_safe(st, e));
             let partial = if target_safe && input.consider_parallel { input.partial.clone() } else { Vec::new() };
             let mut out = planner::project_paths(st, lp, p, input)?;
+            let sort_key_count = match &p.input.node {
+                LogicalNode::Sort(s) => Some(s.keys.len()),
+                _ => None,
+            };
             if !partial.is_empty() {
                 let mut partial_rel = Rel::new(first_rows, Rc::clone(&out.equal));
                 partial_rel.consider_parallel = true;
@@ -49,11 +53,18 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: Goal) -> Resu
                     partial_rel.add(Path::clone(&path));
                 }
                 let projected = planner::project_paths(st, lp, p, partial_rel)?;
+                let mut kept_any = false;
                 for path in projected.paths {
+                    if sort_key_count.is_some_and(|need| path.order.len() < need) {
+                        continue;
+                    }
                     out.add_partial(Path::clone(&path));
+                    kept_any = true;
                 }
-                out.consider_parallel = true;
-                crate::optimizer::planner::generate_gather_paths_for_rel(st, &mut out, false);
+                if kept_any {
+                    out.consider_parallel = true;
+                    crate::optimizer::planner::generate_gather_paths_for_rel(st, &mut out, false);
+                }
             }
             Ok(out)
         }

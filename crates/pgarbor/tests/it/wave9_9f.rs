@@ -71,9 +71,9 @@ fn with_ordered_materialized_cte_propagates_ordering_to_merge_semi_join() {
          INSERT INTO tenk1
            SELECT i, repeat('a', 40), repeat('b', 40), repeat('c', 40), repeat('d', 40)
            FROM generate_series(0, 9999) i;
-         CREATE UNIQUE INDEX tenk1_unique1 ON tenk1 (unique1);
-         ANALYZE tenk1;",
+         CREATE UNIQUE INDEX tenk1_unique1 ON tenk1 (unique1);",
     );
+    execute(&mut s, "VACUUM ANALYZE tenk1;");
 
     let ordered_plan = plan_text(
         &mut s,
@@ -109,6 +109,7 @@ fn partition_prune_merges_nested_one_time_filters() {
          CREATE TABLE q1 (a int, b int, c int) PARTITION BY LIST (a);
          CREATE TABLE q11 PARTITION OF q1 FOR VALUES IN (1) PARTITION BY LIST (b);
          CREATE TABLE q111 PARTITION OF q11 FOR VALUES IN (1);
+         SET plan_cache_mode = force_generic_plan;
          PREPARE q (int, int) AS
            SELECT * FROM (
              SELECT * FROM p

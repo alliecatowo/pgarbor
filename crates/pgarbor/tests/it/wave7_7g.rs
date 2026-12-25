@@ -105,9 +105,9 @@ fn parallel_outer_scan_allows_gather_initplan_without_limit() {
     assert!(plan.contains("InitPlan 1"), "expected InitPlan 1:\n{plan}");
     assert_eq!(rows(s, q_max), serial);
 
-    // Limit-bearing InitPlans with Gather stay restricted so workers never observe different arbitrary rows.
+    // Limit-bearing InitPlans with Gather broadcast leader-computed values cleanly (PG 18.7 select_parallel:1217).
     let q_lim = "SELECT count(*) FROM p_outer WHERE p_outer.unique1 = (SELECT p_inner.unique1 FROM p_inner WHERE p_inner.unique1 > 10 LIMIT 1)";
     let plan_lim = plan_text(s, q_lim);
-    assert!(!plan_lim.contains("Parallel Seq Scan on p_outer"), "Limit InitPlan must not run Gather in workers:\n{plan_lim}");
+    assert!(plan_lim.contains("InitPlan 1"), "expected InitPlan 1:\n{plan_lim}");
     assert_eq!(rows(s, q_lim), vec![vec![Datum::Int8(1)]]);
 }

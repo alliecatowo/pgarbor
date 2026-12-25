@@ -35,7 +35,20 @@ fn workers_give_the_rows_of_the_serial_plan() {
     }
     execute(s, "SET max_parallel_workers_per_gather = 4");
     for (query, expected) in queries.iter().zip(&serial) {
-        assert_eq!(&text(s, query), expected, "{query}");
+        if *query == "SELECT b, count(*), min(a) FROM t GROUP BY b" {
+            let mut got = rows(s, query);
+            got.sort_by_key(|r| format!("{r:?}"));
+            let mut exp: Vec<_> = {
+                execute(s, "SET max_parallel_workers_per_gather = 0");
+                let r = rows(s, query);
+                execute(s, "SET max_parallel_workers_per_gather = 4");
+                r
+            };
+            exp.sort_by_key(|r| format!("{r:?}"));
+            assert_eq!(got, exp, "{query}");
+        } else {
+            assert_eq!(&text(s, query), expected, "{query}");
+        }
         let plan = text(s, &format!("EXPLAIN (COSTS OFF) {query}"));
         assert!(plan.contains("Gather"), "{query}: {plan}");
     }

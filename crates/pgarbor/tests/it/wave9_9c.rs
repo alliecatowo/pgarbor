@@ -94,7 +94,7 @@ fn partition_prune_4878_and_4918_merge_source_prunes_one_row_and_target_members(
     let mut s = session(&db, "main");
     execute(
         &mut s,
-        "CREATE FUNCTION stable_one() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql STABLE;
+        "CREATE FUNCTION stable_one() RETURNS int AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql STABLE;
          CREATE TABLE part_abc (a int, b text, c bool) PARTITION BY LIST (a);
          CREATE TABLE part_abc_1 PARTITION OF part_abc FOR VALUES IN (1);
          CREATE TABLE part_abc_2 PARTITION OF part_abc FOR VALUES IN (2);

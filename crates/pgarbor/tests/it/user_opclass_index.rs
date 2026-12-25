@@ -32,9 +32,9 @@ fn column(s: &mut Session, sql: &str) -> String {
 
 /// `abs_ops` orders integers by their absolute value, which no key encoding knows.
 const ABS_CLASS: &str = "
-    CREATE FUNCTION abs_lt(int4, int4) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS 'SELECT abs($1) < abs($2)';
-    CREATE FUNCTION abs_eq(int4, int4) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS 'SELECT abs($1) = abs($2)';
-    CREATE FUNCTION abs_gt(int4, int4) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS 'SELECT abs($1) > abs($2)';
+    CREATE FUNCTION abs_lt(int4, int4) RETURNS bool LANGUAGE plpgsql IMMUTABLE STRICT AS $$ BEGIN RETURN abs($1) < abs($2); END; $$;
+    CREATE FUNCTION abs_eq(int4, int4) RETURNS bool LANGUAGE plpgsql IMMUTABLE STRICT AS $$ BEGIN RETURN abs($1) = abs($2); END; $$;
+    CREATE FUNCTION abs_gt(int4, int4) RETURNS bool LANGUAGE plpgsql IMMUTABLE STRICT AS $$ BEGIN RETURN abs($1) > abs($2); END; $$;
     CREATE FUNCTION abs_cmp(int4, int4) RETURNS int4 LANGUAGE sql IMMUTABLE STRICT AS 'SELECT abs($1) - abs($2)';
     CREATE OPERATOR |<| (leftarg = int4, rightarg = int4, procedure = abs_lt, commutator = |>|);
     CREATE OPERATOR |=| (leftarg = int4, rightarg = int4, procedure = abs_eq, commutator = |=|);

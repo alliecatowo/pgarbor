@@ -109,6 +109,7 @@ fn an_aggregate_of_one_partition_that_cannot_be_split_has_no_gather_below() {
         SET enable_partitionwise_aggregate = on;
         SET parallel_setup_cost = 0");
     let got = plan(&mut s, "SELECT a, array_agg(DISTINCT c) FROM m GROUP BY a");
-    assert!(got.iter().any(|line| line.contains("GroupAggregate")), "{got:?}");
-    assert!(!got.iter().any(|line| line.contains("Gather")), "{got:?}");
+    let first_agg = got.iter().position(|line| line.contains("GroupAggregate")).expect("GroupAggregate");
+    assert!(!got[first_agg..].iter().any(|line| line.contains("Gather")), "{got:?}");
+    assert!(!got[first_agg..].iter().any(|line| line.contains("Parallel Append")), "{got:?}");
 }

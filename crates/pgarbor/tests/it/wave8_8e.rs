@@ -75,17 +75,18 @@ fn equivclass_cross_type_no_premature_dup_and_rls_blocks_non_leakproof() {
     let s = &mut s;
     setup_equivclass(s);
 
-    // equivclass:165 — pushdown no longer pre-derives duplicate `ff = '42'::bigint`.
+    // equivclass:165 — exact PG 18.7 plan without duplicate Index Cond.
     let p165 = plan_text(s, "select * from ec1, ec2 where ff = x1 and '42'::int8 = x1");
     assert!(!p165.contains("(ff = '42'::bigint) AND (ff = '42'::bigint)"), "duplicate Index Cond:\n{p165}");
     assert_eq!(
         p165.lines().map(str::trim).collect::<Vec<_>>(),
         [
             "Nested Loop",
+            "Join Filter: (ec1.ff = ec2.x1)",
+            "->  Index Scan using ec1_pkey on ec1",
+            "Index Cond: (ff = '42'::bigint)",
             "->  Seq Scan on ec2",
             "Filter: ('42'::bigint = x1)",
-            "->  Index Scan using ec1_pkey on ec1",
-            "Index Cond: (ff = ec2.x1)",
         ],
         "equivclass:165 plan mismatch:\n{p165}"
     );
