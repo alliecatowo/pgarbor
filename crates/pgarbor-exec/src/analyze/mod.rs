@@ -538,7 +538,7 @@ type IndexSize = (Oid, u32, u32);
 fn index_size(cx: &ExecContext, own: &Rows, idx: &IndexDesc, entries: usize, key_size: usize) -> Result<IndexSize> {
     let needed = u32::try_from(index_pages(idx.method, entries as u64, key_size)).unwrap_or(0);
     let pages = match &own.space {
-        Some(space) => space.index_pages(cx, idx, entries as u64, key_size)?,
+        Some(space) => space.index_pages(cx, idx, entries as u64, key_size, None)?,
         None => needed,
     };
     Ok((idx.oid, pages, needed))

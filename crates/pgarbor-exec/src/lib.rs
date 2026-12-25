@@ -53,6 +53,7 @@ mod catalog_index;
 mod execute_prepared;
 mod catalog_update;
 pub mod constraints;
+mod contrib_triggers;
 pub mod context;
 pub mod copy;
 pub mod cursors;

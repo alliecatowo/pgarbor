@@ -130,6 +130,12 @@ pub(super) const DICT_XSYN: &[&str] = &[
     "COMMENT ON TEXT SEARCH DICTIONARY xsyn IS 'eXtended synonym dictionary'",
 ];
 
+pub(super) const LO: &[&str] = &[
+    "CREATE DOMAIN lo AS pg_catalog.oid",
+    "CREATE FUNCTION lo_oid(lo) RETURNS pg_catalog.oid LANGUAGE SQL STRICT IMMUTABLE PARALLEL SAFE \
+     RETURN (SELECT $1::pg_catalog.oid)",
+];
+
 pub(super) static DBLINK: &[&str] = &[
     "ALTER FUNCTION dblink_connect_u(text) SECURITY DEFINER",
     "ALTER FUNCTION dblink_connect_u(text, text) SECURITY DEFINER",

@@ -955,7 +955,7 @@ mod tests {
 
 pub(crate) fn validate_trigger_function(f: &pgarbor_catalog::model::Function) -> Result<()> {
     if f.kind != FuncKind::Function || f.ret != pgarbor_types::oids::TRIGGER
-        || !(f.language == crate::plfunc::LANG_PLPGSQL || f.probin.is_some()) || f.retset || !f.args.is_empty()
+        || !(f.language == crate::plfunc::LANG_PLPGSQL || f.probin.is_some() || crate::contrib_triggers::is_contrib(f)) || f.retset || !f.args.is_empty()
     {
         return Err(PgError::unimplemented("EXE-35", "trigger function variant"));
     }

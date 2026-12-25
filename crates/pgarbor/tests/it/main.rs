@@ -459,3 +459,5 @@ mod encoding_conversions;
 mod typed_null_in_record;
 mod function_row_results;
 mod catalog_small_rules;
+||||||| 35cacc7eb
+mod quick_regress_near;
