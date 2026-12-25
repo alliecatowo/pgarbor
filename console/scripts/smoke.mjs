@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+// Run the built public sandbox on a fresh loopback port. Never reuse a dev server.
+import { execFile } from "node:child_process";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { promisify } from "node:util";
+import next from "next";
+
+const server = createServer();
+server.listen(0, "127.0.0.1");
+await once(server, "listening");
+const port = server.address().port;
+const app = next({ dev: false, hostname: "127.0.0.1", port });
+try {
+  const handle = app.getRequestHandler();
+  await app.prepare();
+  server.on("request", (req, res) => handle(req, res));
+  for (const script of ["migration", "browser", "files"]) {
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      ["scripts/" + script + ".mjs", "http://127.0.0.1:" + port],
+      { timeout: 180000 },
+    );
+    console.log(stdout.trim());
+  }
+} catch (error) {
+  console.error(error);
+  process.exitCode = 1;
+} finally {
+  server.close();
+  server.closeAllConnections();
+  await app.close();
+}

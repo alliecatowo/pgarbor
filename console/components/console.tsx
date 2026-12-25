@@ -44,6 +44,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Toaster, toast } from "sonner";
 import Ridge from "./ridge";
+import Migration, { type Preview } from "./migration";
 import Files, { type Opened } from "./files";
 const Editor = dynamic(() => import("./editor"), {
   ssr: false,
@@ -76,6 +77,7 @@ type Response = {
 };
 type Job = {
   save?: boolean;
+  preview?: boolean;
   sql?: string;
   start?: boolean;
   branch?: string;
@@ -114,6 +116,7 @@ function Workspace({
 }) {
   const worker = useRef<Worker | null>(null);
   const [page, go] = useState<Page>("SQL editor");
+  const [preview, stage] = useState<ArrayBuffer | null>(null);
   const [filename, setFilename] = useState("");
   const [revision, setRevision] = useState(0);
   const [active, activate] = useState("main");
@@ -152,6 +155,12 @@ function Workspace({
       inFlight.current = false;
       setBusy(false);
       if (task.save) {
+        if (d.image && task.preview) {
+          if (d.image.byteLength > 16 * 1024 * 1024)
+            toast.error("Preview supports databases up to 16 MiB.");
+          else stage(d.image);
+          return;
+        }
         if (d.image) {
           const a = document.createElement("a");
           a.href = URL.createObjectURL(
@@ -199,6 +208,7 @@ function Workspace({
     name: string,
     data: Opened,
     branch?: string,
+    migration?: string,
   ) {
     const previous = worker.current;
     if (!previous || inFlight.current) {
@@ -222,10 +232,38 @@ function Workspace({
     log([]);
     setError("");
     edit(
-      "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name;",
+      migration ??
+        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name;",
     );
     go("SQL editor");
+    if (migration)
+      toast.info("Attached SQL loaded. Inspect it before running.");
     toast.success(branch ? "Opened " + branch : "Opened a local copy");
+  }
+  function keep(candidate: Worker, data: Preview, sql: string) {
+    const previous = worker.current;
+    if (!previous || inFlight.current) {
+      candidate.terminate();
+      stage(null);
+      return;
+    }
+    candidate.onmessage = previous.onmessage;
+    candidate.onerror = previous.onerror;
+    worker.current = candidate;
+    previous.terminate();
+    setBranches((b) => [...b, { name: data.active, from: active }]);
+    activate(data.active);
+    setSchema(data.schema);
+    edit(sql);
+    show(data.results);
+    log((h) =>
+      [{ job: { sql }, branch: data.active, ms: data.ms }, ...h].slice(0, 50),
+    );
+    select(Math.max(0, data.results.length - 1));
+    setError("");
+    expand("");
+    stage(null);
+    toast.success("Switched to " + data.active);
   }
   function run(task: Job) {
     if (inFlight.current || fatal || !worker.current) return;
@@ -358,7 +396,7 @@ function Workspace({
             <h2>{page}</h2>
             <div className="grow" />
             <Files
-              pilot={identity && pilot}
+              pilot={identity && pilot && !preview}
               disabled={branchLocked}
               save={() => run({ save: true })}
               replace={replace}
@@ -497,6 +535,13 @@ function Workspace({
                     </span>
                   )}
                   <div className="grow" />
+                  <Button
+                    disabled={branchLocked}
+                    variant="outline"
+                    onClick={() => run({ save: true, preview: true })}
+                  >
+                    Preview SQL
+                  </Button>
                   {branches.length > 1 && (
                     <Button
                       variant="ghost"
@@ -675,6 +720,16 @@ function Workspace({
             ))}
         </div>
       </main>
+      {preview && (
+        <Migration
+          image={preview}
+          base={active}
+          initial={text}
+          branches={branches.map((b) => b.name)}
+          cancel={() => stage(null)}
+          keep={keep}
+        />
+      )}
       <Dialog
         open={!!dialog}
         onOpenChange={(v) => {

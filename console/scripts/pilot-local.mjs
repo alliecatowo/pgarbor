@@ -180,6 +180,14 @@ export async function check({
     await page
       .getByLabel("Pull requests", { exact: true })
       .fill("studio/api#42 studio/ui#88");
+    const migration =
+      "CREATE TABLE seasonal (name text); SELECT 321 AS result;";
+    await page.getByText("Attach migration SQL").click();
+    await page.getByLabel("Attach SQL file").setInputFiles({
+      name: "season.sql",
+      mimeType: "text/plain",
+      buffer: Buffer.from(migration),
+    });
     await page.getByRole("button", { name: "Create review link" }).click();
     await expect(page.getByText("studio/ui#88", { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Copy link", exact: true }).click();
@@ -201,6 +209,18 @@ export async function check({
         })
         .first(),
     ).toBeVisible();
+    await expect(review.locator(".cm-content")).toHaveText(migration);
+    await expect(review.locator(".results td")).toHaveCount(0);
+    await review.getByRole("button", { name: "Examples" }).click();
+    await expect(review.getByText("Browse varieties")).toBeVisible();
+    await expect(review.getByText("Browse seasonal")).toHaveCount(0);
+    await review.keyboard.press("Escape");
+    await review.getByRole("button", { name: "Preview SQL" }).click();
+    await expect(review.getByLabel("Migration SQL")).toHaveValue(migration);
+    await review.getByRole("button", { name: "Test on copy" }).click();
+    await expect(review.getByText("seasonal.name")).toBeVisible();
+    await review.getByRole("button", { name: "Keep branch" }).click();
+    await expect(review.locator("td").first()).toHaveText("321");
     await review.getByRole("button", { name: "Examples" }).click();
     await review.getByText("Browse varieties").click();
     await review.getByRole("button", { name: "Run SQL" }).click();
@@ -250,7 +270,7 @@ export async function check({
     console.log("Next GitHub App review and signed closure passed");
     await onboarding({ browser, page, test, origin, team, errors });
     await page.getByRole("button", { name: "Files" }).click();
-    await page.locator('input[type="file"]').setInputFiles({
+    await page.getByLabel("Open a trusted .pga file").setInputFiles({
       name: "orchard.pga",
       mimeType: "application/octet-stream",
       buffer: await readFile(path),

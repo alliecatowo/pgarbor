@@ -30,6 +30,7 @@ export default function Files({
     name: string,
     data: Opened,
     branch?: string,
+    migration?: string,
   ) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -60,7 +61,7 @@ export default function Files({
     );
     window.dispatchEvent(new HashChangeEvent("hashchange"));
   }
-  async function load(file: File, branch?: string) {
+  async function load(file: File, branch?: string, migration?: string) {
     if (disabled || pending.current) return;
     if (!file.size || file.size > limit) {
       setError("Choose a nonempty file up to 16 MiB.");
@@ -96,7 +97,7 @@ export default function Files({
       pending.current = null;
       if (branch) dismiss();
       else close();
-      replace(candidate, file.name, opened!, branch);
+      replace(candidate, file.name, opened!, branch, migration);
     };
     timer.current = window.setTimeout(reject, 30000);
     try {

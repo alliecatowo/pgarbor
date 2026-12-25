@@ -71,7 +71,12 @@ case "${1:-dev}" in
   check)
     pnpm lint
     node scripts/directory.mjs
-    if [[ "${GITHUB_ACTIONS:-}" == true ]]; then recovery_tools node scripts/projects.mjs recovery; fi
-    pnpm build ;;
+    if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+      recovery_tools node scripts/projects.mjs recovery
+      node scripts/projects.mjs browser
+    fi
+    # Restore public settings after the signed-in fixture build.
+    pnpm build
+    if [[ "${GITHUB_ACTIONS:-}" == true ]]; then node scripts/smoke.mjs; fi ;;
   build) exec pnpm build ;;
 esac

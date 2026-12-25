@@ -67,7 +67,7 @@ export async function reviews(
   const rules = policy(team, actor.organizationId);
   if (!rules.size || !(await permitted(pool, team, actor))) return missing();
   const select =
-    "SELECT r.*,p.name FROM pga_reviews r JOIN pga_projects p ON p.team=r.team AND p.id=r.project WHERE r.team=$1 AND r.expires>clock_timestamp()";
+    "SELECT r.id,r.project,r.creator,r.pins,r.expires,p.name,octet_length(r.migration_sql) AS script_bytes FROM pga_reviews r JOIN pga_projects p ON p.team=r.team AND p.id=r.project WHERE r.team=$1 AND r.expires>clock_timestamp()";
   function allowed(pin: Pin) {
     const rule = rules.get(pin.repository);
     return (
@@ -88,7 +88,8 @@ export async function reviews(
           .map((rule) => rule.repository),
         reviews: rows
           .filter((r) => r.pins.every(allowed))
-          .map(({ id, name, pins, expires }) => ({
+          .map(({ id, name, pins, expires, script_bytes }) => ({
+            scriptBytes: script_bytes,
             id,
             name,
             pins: pins.map(({ repository, number, sha }: Pin) => ({
@@ -116,7 +117,7 @@ export async function reviews(
       const { value, done } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > 2048) {
+      if (size > 70 * 1024) {
         await reader.cancel();
         return fail("Request too large.", 413);
       }
@@ -124,7 +125,9 @@ export async function reviews(
     }
   let body;
   try {
-    body = JSON.parse(Buffer.concat(chunks).toString());
+    body = JSON.parse(
+      new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)),
+    );
   } catch {
     return fail("Invalid review request.", 400);
   }
@@ -136,6 +139,17 @@ export async function reviews(
   )
     return fail("Invalid review request.", 400);
   const create = action === "create";
+  const script = body.migration;
+  if (
+    script !== undefined &&
+    (!create ||
+      typeof script !== "string" ||
+      !script.trim() ||
+      script.includes("\0") ||
+      !script.isWellFormed() ||
+      Buffer.byteLength(script) > 32768)
+  )
+    return fail("Provide a UTF-8 migration up to 32 KiB.", 400);
   const id = create ? randomUUID() : body.id;
   let project = body.id;
   let pins: Pin[] = [];
@@ -217,8 +231,8 @@ export async function reviews(
       )
         return fail("Retire an existing review first.", 409);
       await db.query(
-        "INSERT INTO pga_reviews(id,team,project,creator,pins) VALUES($1,$2,$3,$4,$5)",
-        [id, team, project, actor.userId, JSON.stringify(pins)],
+        "INSERT INTO pga_reviews(id,team,project,creator,pins,migration_sql) VALUES($1,$2,$3,$4,$5,$6)",
+        [id, team, project, actor.userId, JSON.stringify(pins), script ?? null],
       );
       await audit("review-created");
       response = Response.json({ id }, { status: 201, headers });
@@ -254,9 +268,25 @@ export async function reviews(
         ).rows[0] || {};
       if (!image) return missing();
       await audit("export");
-      response = new Response(image, {
-        headers: { ...headers, "Content-Type": "application/octet-stream" },
-      });
+      if (body.includeMigration === true && row.script_bytes) {
+        const { migration_sql } = (
+          await db.query(
+            "SELECT migration_sql FROM pga_reviews WHERE team=$1 AND id=$2",
+            [team, id],
+          )
+        ).rows[0];
+        const bundle = new FormData();
+        bundle.set("snapshot", new Blob([image]), "snapshot.pga");
+        bundle.set(
+          "migration",
+          new Blob([migration_sql], { type: "text/plain;charset=utf-8" }),
+          "migration.sql",
+        );
+        response = new Response(bundle, { headers });
+      } else
+        response = new Response(image, {
+          headers: { ...headers, "Content-Type": "application/octet-stream" },
+        });
     }
     await db.query("COMMIT");
     committed = true;

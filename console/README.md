@@ -8,6 +8,23 @@ The Next.js app uses shadcn/ui, CodeMirror and PGArbor compiled to WebAssembly. 
 
 Run the opening query, switch to **Chart** and choose **tickets** as the value to compare attendance with revenue. Filter by artist or genre to narrow the bars. The same filter follows you back to **Table**. Charts use numeric values in query order, with negative values to the left of zero. NULL has no bar. Filters and charts use only loaded rows. Downloading JSON includes all loaded rows for the selected statement, including any hidden by the filter.
 
+## Preview a migration
+
+In the [SQL editor](https://pgarbor-console.vercel.app/), select **Preview SQL**. The preview starts with your current editor text. Paste a script or select **Open .sql** to read a UTF-8 file up to 256 KiB. Use the download icon to save the script for source control. Here is a change to try on the festival data.
+
+```sql
+CREATE TABLE price_changes (show_id int, new_price int);
+INSERT INTO price_changes VALUES (1, 25);
+UPDATE shows SET price = 25 WHERE id = 1;
+SELECT id, price FROM shows WHERE id = 1;
+```
+
+**Test on copy** forks the active branch in a separate browser worker. Inspect returned rows, statement tags and changes to public column names and types. The comparison omits indexes, defaults, constraints and other schemas. A rename appears as removal and addition. **Edit SQL** starts again from the original snapshot. A failed statement, open transaction or 30-second timeout discards that attempt.
+
+**Keep branch** adopts the tested copy without rerunning the script. Use **Compare** on shows to inspect the price change. **Discard preview** leaves the current workspace intact. A preview uses a fresh session with committed data. Finish any transaction first. Session settings and temporary objects are outside the preview. Database snapshots are limited to 16 MiB. The branch stays in memory until you save a .pga copy.
+
+This workflow runs locally. Sharing SQL requires explicitly attaching a file in [PR reviews](#multi-repository-review-links). Verify the public flow with `mise exec -- node console/scripts/migration.mjs http://127.0.0.1:3000` against a running console.
+
 ## Take a database offline
 
 Open **Files** to save a complete `.pga` copy, or select a trusted local file up to 16 MiB and confirm replacement. The original stays on disk. Opening requires a main branch and postgres login and database. Finish open transactions first. Successful replacement discards the old tab state, including editor text and activity. Invalid files leave the old database running.
@@ -19,6 +36,8 @@ Build the CLI with `mise exec -- cargo build --locked -p pgarbor-cli`. Run `mise
 ## Develop
 
 From the repository root, run `mise install`, then `mise run platform`. Open [localhost](http://127.0.0.1:3000). Run `mise run test platform` to check the engine, browser bundle, Go binding, MCP, identity fixtures and operator tests. Use `mise run platform build` for a production build. To exercise a running console in Chrome, run `mise exec -- node console/scripts/browser.mjs http://127.0.0.1:3000`.
+
+The platform CI job runs the signed-in browser drill against disposable PostgreSQL, rebuilds with public settings and exercises migrations, charts, branch isolation and CLI file exchange. To run the public suite locally after building the CLI and console, run `cd console && mise exec -- node scripts/smoke.mjs`. It starts and closes its own loopback server.
 
 ## Identity setup for a private deployment
 
@@ -57,7 +76,7 @@ mise run platform database verify
 
 The plan prints the [Better Auth schema diff](https://better-auth.com/docs/concepts/database) and the repeatable application SQL. The pinned Graphile Worker migrator manages its own queue between those steps. The plan marks where it runs. Apply uses a session advisory lock and independent migration stages. If a stage fails, inspect the failure and rerun the plan before retrying. Do not assume earlier stages rolled back.
 
-[Migration 006](migrations/006-runtime-roles.sql) is required **before upgrading either runtime**. It restricts public schema creation and Graphile schema access in this dedicated database. The web role uses a fixed [provisioning job](https://worker.graphile.org/docs/sql-add-job) function. The worker checks and locks team grants without permission to edit directory members. Both functions use [restricted search paths](https://www.postgresql.org/docs/18/sql-createfunction.html). Application checks still enforce tenant access. Both services are trusted across the teams they serve.
+[Migration 006](migrations/006-runtime-roles.sql) is required **before upgrading either runtime**. Apply [007](migrations/007-review-migration.sql) before deploying the review attachment UI and API. It restricts public schema creation and Graphile schema access in this dedicated database. The web role uses a fixed [provisioning job](https://worker.graphile.org/docs/sql-add-job) function. The worker checks and locks team grants without permission to edit directory members. Both functions use [restricted search paths](https://www.postgresql.org/docs/18/sql-createfunction.html). Application checks still enforce tenant access. Both services are trusted across the teams they serve.
 
 Verification checks the directory diff, queue revision and selected effective permissions, including the worker's lack of account and session reads. Run a separate privilege audit before admitting customers. Run `mise run platform projects` to test a clean installation, repeat application, permission drift and actual job execution on a disposable database. The browser drill exercises both identities and service roles. The encrypted restore drill restores project data into quarantine and does not recreate live logins.
 
@@ -81,7 +100,7 @@ Project features also require an operator-enabled team. The organization directo
 
 ## Team project pilot
 
-Use disposable data. This path provisions downloadable, immutable PGArbor files. It has no public SQL listener. No customer SQL or file uploads are accepted. The web app submits work to [Graphile Worker](https://worker.graphile.org/docs/sql-add-job) in the same PostgreSQL transaction as the project and its activity event. The worker runs the native PGArbor CLI in a fresh directory, verifies the output, then checks membership again before recording the file. It exports the original main branch to make independent copies.
+Use disposable data. This path provisions downloadable, immutable PGArbor files. It has no public SQL listener. The service never runs customer SQL or accepts database uploads. An optional review attachment stores SQL text for browser inspection. The web app submits work to [Graphile Worker](https://worker.graphile.org/docs/sql-add-job) in the same PostgreSQL transaction as the project and its activity event. The worker runs the native PGArbor CLI in a fresh directory, verifies the output, then checks membership again before recording the file. It exports the original main branch to make independent copies.
 
 Run `mise run platform projects` with Docker running to exercise the flow without cloud credentials. The test starts a disposable PostgreSQL 18 container on loopback, installs the real identity and queue schemas, restarts the worker, verifies a downloaded file with PGArbor, and checks sibling team access, permissions, revocation and quota races. GitHub Actions runs it with platform checks.
 
@@ -189,6 +208,10 @@ This stack evaluates [alert rules](ops/alerts.yml) locally. Before relying on it
 ### Multi-repository review links
 
 For a coordinated API and UI change, open **Teams → PR reviews**. Choose a ready blank or orchard snapshot and enter `studio/api#42 studio/ui#88`. Create a link, then send it to another team member with export access. Both of you must belong to the team and be an owner or admin of its active organization. Open the link in a fresh tab to see the exact commits and expiry. **Open private branch** replaces that tab's workspace with a local fork. Run SQL there, compare with main and save your work before closing. Repository code and migrations never run automatically.
+
+To propose a change, expand **Attach migration SQL** before creating the link. Select a UTF-8 .sql file up to 32 KiB. The script is supplied by the review creator and may differ from the pinned commits. Exclude credentials and customer data. Only the byte count appears in the list. Authorized reviewers receive the script when they open the snapshot after revision checks. Inspect the text before selecting **Preview SQL**. Opening the link runs no attached SQL.
+
+The control database stores the text in the temporary review row. Retiring the link removes the row. Expiry blocks access until cleanup removes it. The project recovery archive excludes review rows. Infrastructure backups may retain earlier copies. The provisioning worker has no read grant on the SQL column.
 
 After [database setup](#prepare-the-control-database), enable the team in PGARBOR_PROJECT_TEAMS and supply PGARBOR_REVIEW_REPOS on the server. Replace the example IDs with your organization, team and GitHub numeric identities. Use lowercase public repository names, one rule per team and repository.
 
