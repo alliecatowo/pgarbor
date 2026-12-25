@@ -19,7 +19,7 @@
 use std::cmp::Ordering;
 
 use pgarbor_common::{Oid, PgError, Result};
-use pgarbor_plan::explain_fmt::{ScanCounters, SortReport};
+use pgarbor_plan::explain_fmt::{ScanCounters, SortMethod, SortReport, Space};
 use pgarbor_plan::plan::{LimitNode, PlanNode, SortNode};
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::{Datum, TypeId};
@@ -27,11 +27,125 @@ use pgarbor_types::{Datum, TypeId};
 use crate::build::BuildCtx;
 use crate::error;
 use crate::eval::eval;
+use crate::memory_model::work_mem;
 use crate::node_window::same_keys;
 use pgarbor_types::context::TypeEnv;
 use crate::runtime::{Executor, Row, RowPosition, RowSource, Walk};
 use crate::sort_space::SortSpace;
 use crate::sortutil::{compare_keys, eval_keys, sort_rows, SortKeyRt, TopN};
+use crate::spill::{estimate_row_bytes, tuplesort_merge_order, SpillDiskUsage, SpillRunReader, SpillRunWriter};
+
+/// One active run head in a k-way external merge min-heap.
+struct MergeEntry {
+    keys: Vec<Datum>,
+    row: Row,
+    run_idx: usize,
+}
+
+/// Spilled sort output backed by temporary run files.
+enum SpilledSort {
+    /// Materialized single sorted run on disk (PG `TSS_SORTEDONTAPE`), supporting rewind and backward scroll.
+    SingleRun { reader: SpillRunReader, at_end: bool },
+    /// Live k-way merge over the final pass runs (PG `TSS_FINALMERGE`).
+    FinalMerge { readers: Vec<SpillRunReader>, heap: Vec<MergeEntry>, finished: bool },
+}
+
+/// PG `tuplesort_heap_insert`: push `entry` into the min-heap keyed by `sort`.
+fn merge_heap_insert(ex: &mut Executor, sort: &[SortKeyRt], heap: &mut Vec<MergeEntry>, entry: MergeEntry) -> Result<()> {
+    heap.push(entry);
+    let mut at = heap.len() - 1;
+    while at > 0 {
+        let parent = (at - 1) / 2;
+        if compare_keys(ex, sort, &heap[at].keys, &heap[parent].keys)? != Ordering::Less {
+            break;
+        }
+        heap.swap(at, parent);
+        at = parent;
+    }
+    Ok(())
+}
+
+/// Restore min-heap order starting at index 0 (PG `tuplesort_heap_compact` / sift-down).
+fn merge_heap_sift_down(ex: &mut Executor, sort: &[SortKeyRt], heap: &mut [MergeEntry]) -> Result<()> {
+    let mut at = 0;
+    loop {
+        let mut child = 2 * at + 1;
+        if child >= heap.len() {
+            break;
+        }
+        if child + 1 < heap.len()
+            && compare_keys(ex, sort, &heap[child + 1].keys, &heap[child].keys)? == Ordering::Less
+        {
+            child += 1;
+        }
+        if compare_keys(ex, sort, &heap[child].keys, &heap[at].keys)? != Ordering::Less {
+            break;
+        }
+        heap.swap(at, child);
+        at = child;
+    }
+    Ok(())
+}
+
+/// PG `tuplesort_heap_replace_top`: replace the root and sift down, returning the old root.
+fn merge_heap_replace_top(
+    ex: &mut Executor,
+    sort: &[SortKeyRt],
+    heap: &mut [MergeEntry],
+    entry: MergeEntry,
+) -> Result<MergeEntry> {
+    let old = std::mem::replace(&mut heap[0], entry);
+    merge_heap_sift_down(ex, sort, heap)?;
+    Ok(old)
+}
+
+/// PG `tuplesort_heap_delete_top`: remove and return the root, restoring min-heap order.
+fn merge_heap_delete_top(ex: &mut Executor, sort: &[SortKeyRt], heap: &mut Vec<MergeEntry>) -> Result<Option<MergeEntry>> {
+    if heap.is_empty() {
+        return Ok(None);
+    }
+    let old = heap.swap_remove(0);
+    if !heap.is_empty() {
+        merge_heap_sift_down(ex, sort, heap)?;
+    }
+    Ok(Some(old))
+}
+
+/// PG `beginmerge`: seed the merge heap with the first row of each active run reader.
+fn begin_merge(ex: &mut Executor, sort: &[SortKeyRt], readers: &mut [SpillRunReader]) -> Result<Vec<MergeEntry>> {
+    let mut heap = Vec::with_capacity(readers.len());
+    for (run_idx, reader) in readers.iter_mut().enumerate() {
+        if let Some(row) = reader.next()? {
+            let keys = eval_keys(ex, sort, &row)?;
+            merge_heap_insert(ex, sort, &mut heap, MergeEntry { keys, row, run_idx })?;
+        }
+    }
+    Ok(heap)
+}
+
+/// Pull the next row from a live k-way merge heap, refilling from that run's reader.
+fn merge_next(
+    ex: &mut Executor,
+    sort: &[SortKeyRt],
+    readers: &mut [SpillRunReader],
+    heap: &mut Vec<MergeEntry>,
+) -> Result<Option<Row>> {
+    let Some(top_idx) = heap.first().map(|e| e.run_idx) else {
+        return Ok(None);
+    };
+    let next_row = readers[top_idx].next()?;
+    let popped = match next_row {
+        Some(row) => {
+            let keys = eval_keys(ex, sort, &row)?;
+            merge_heap_replace_top(ex, sort, heap, MergeEntry { keys, row, run_idx: top_idx })?
+        }
+        None => match merge_heap_delete_top(ex, sort, heap)? {
+            Some(entry) => entry,
+            None => return Ok(None),
+        },
+    };
+    Ok(Some(popped.row))
+}
 
 /// Sort operator state (module docs).
 struct SortOp {
@@ -44,9 +158,17 @@ struct SortOp {
     keys: Vec<SortKeyRt>,
     /// Top-N bound (`SortNode::limit`), converted to `usize`.
     limit: Option<usize>,
-    /// Sorted output of the current pass; valid when `filled`.
+    /// Sorted output of the current pass when kept in memory; valid when `filled` and `spilled.is_none()`.
     rows: Vec<Row>,
-    /// Which of them was returned last.
+    /// Sorted output when the sort spilled to temporary disk runs.
+    spilled: Option<SpilledSort>,
+    /// Peak/current disk bytes used by temporary runs of the current pass.
+    spill_disk: SpillDiskUsage,
+    /// Whether the parent may read the sorted output more than once.
+    rewinds: bool,
+    /// Whether backward reading (`prev`) was requested via `read_both_ways`.
+    scrollable: bool,
+    /// Which of `rows` was returned last.
     walk: Walk,
     filled: bool,
     /// Epoch observed when `rows` was built.
@@ -87,26 +209,121 @@ impl SortOp {
         Ok(())
     }
 
-    /// Drain the input and sort it into `rows`.
+    /// PG `dumptuples`: sort the accumulated in-memory buffer and write it as a new run on disk.
+    fn spill_run(
+        &mut self,
+        ex: &mut Executor,
+        buf: &mut Vec<Row>,
+        buf_bytes: &mut usize,
+        runs: &mut Vec<SpillRunReader>,
+    ) -> Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        sort_rows(ex, &self.keys, buf)?;
+        let mut writer = SpillRunWriter::create(self.spill_disk.clone(), false)?;
+        for row in buf.drain(..) {
+            ex.tick(&mut self.ticks)?;
+            writer.push(&row)?;
+        }
+        runs.push(writer.finish()?);
+        *buf_bytes = 0;
+        Ok(())
+    }
+
+    /// PG `mergeonerun`: merge a slice of input runs into one new run file.
+    fn merge_runs_to_file(
+        &mut self,
+        ex: &mut Executor,
+        mut inputs: Vec<SpillRunReader>,
+        random_access: bool,
+    ) -> Result<SpillRunReader> {
+        let mut heap = begin_merge(ex, &self.keys, &mut inputs)?;
+        let mut writer = SpillRunWriter::create(self.spill_disk.clone(), random_access)?;
+        while let Some(row) = merge_next(ex, &self.keys, &mut inputs, &mut heap)? {
+            ex.tick(&mut self.ticks)?;
+            writer.push(&row)?;
+        }
+        // `inputs` are dropped on return, immediately reclaiming their temp files.
+        writer.finish()
+    }
+
+    /// PG `mergeruns`: reduce `runs` via balanced k-way merge passes into either a single
+    /// materialized run (`ExternalSort`) or a live final merge (`ExternalMerge`).
+    fn merge_all_runs(&mut self, ex: &mut Executor, mut runs: Vec<SpillRunReader>, allowed_mem: usize) -> Result<SpilledSort> {
+        let max_tapes = tuplesort_merge_order(allowed_mem);
+        while runs.len() > max_tapes {
+            let take = max_tapes.min(runs.len());
+            let batch: Vec<SpillRunReader> = runs.drain(..take).collect();
+            let merged = self.merge_runs_to_file(ex, batch, false)?;
+            runs.push(merged);
+        }
+        if self.rewinds || self.scrollable || runs.len() <= 1 {
+            let reader = if runs.len() == 1 && !self.scrollable {
+                match runs.pop() {
+                    Some(r) => r,
+                    None => SpillRunWriter::create(self.spill_disk.clone(), false)?.finish()?,
+                }
+            } else {
+                self.merge_runs_to_file(ex, runs, self.scrollable)?
+            };
+            Ok(SpilledSort::SingleRun { reader, at_end: false })
+        } else {
+            let heap = begin_merge(ex, &self.keys, &mut runs)?;
+            Ok(SpilledSort::FinalMerge { readers: runs, heap, finished: false })
+        }
+    }
+
+    /// Pop lock position marker from a returned row when the input locks rows.
+    fn finish_row_locks(&mut self, row: &mut Row) -> Result<()> {
+        if !self.locks.is_empty() {
+            let noted = match row.pop() {
+                Some(Datum::Int8(i)) => self.locks.get(i as usize).cloned(),
+                _ => None,
+            };
+            self.current = Some(noted.ok_or_else(|| PgError::internal("sorted row lost its row locks"))?);
+        }
+        Ok(())
+    }
+
+    /// Drain the input and sort it into `rows` (or `spilled` when exceeding `work_mem`).
     fn fill(&mut self, ex: &mut Executor) -> Result<()> {
         let limit = self.limit;
         let locking = !self.input_locks().is_empty();
         self.locks.clear();
+        self.spilled = None;
+        self.spill_disk = SpillDiskUsage::new();
+        let allowed_mem = work_mem(ex.cx).max(64 << 10);
         let mut space = self
             .measured
             .as_ref()
             .map(|(types, rewinds)| SortSpace::new(ex.cx, types.clone(), limit.map(|n| n as u64), *rewinds));
-        let rows: Vec<Row> = match limit {
+        let mut rows: Vec<Row> = Vec::new();
+        match limit {
             None => {
                 let mut all: Vec<Row> = Vec::new();
+                let mut buf_bytes: usize = 0;
+                let mut runs: Vec<SpillRunReader> = Vec::new();
                 while let Some(mut row) = self.input.next(ex)? {
                     ex.tick(&mut self.ticks)?;
                     self.measure(ex, &mut space, &[], &row)?;
+                    buf_bytes = buf_bytes.saturating_add(estimate_row_bytes(&row));
                     self.note_locks(locking, &mut row);
                     all.push(row);
+                    if cfg!(not(target_arch = "wasm32")) && buf_bytes > allowed_mem && all.len() > 1 {
+                        self.spill_run(ex, &mut all, &mut buf_bytes, &mut runs)?;
+                    }
                 }
-                sort_rows(ex, &self.keys, &mut all)?;
-                all
+                if runs.is_empty() {
+                    sort_rows(ex, &self.keys, &mut all)?;
+                    rows = all;
+                } else {
+                    if !all.is_empty() {
+                        self.spill_run(ex, &mut all, &mut buf_bytes, &mut runs)?;
+                    }
+                    let spilled = self.merge_all_runs(ex, runs, allowed_mem)?;
+                    self.spilled = Some(spilled);
+                }
             }
             Some(n) => {
                 let mut top = TopN::new(n);
@@ -117,16 +334,44 @@ impl SortOp {
                     self.note_locks(locking, &mut row);
                     top.push(ex, &self.keys, kv, row)?;
                 }
-                top.into_sorted(ex, &self.keys)?
+                rows = top.into_sorted(ex, &self.keys)?;
             }
+        }
+        let simulated = space.map(SortSpace::finish);
+        self.report = if self.measured.is_some() && self.spill_disk.used_disk() {
+            match simulated {
+                Some(r) if r.space.disk => Some(r),
+                _ => {
+                    let method = match &self.spilled {
+                        Some(SpilledSort::SingleRun { .. }) => SortMethod::ExternalSort,
+                        _ => SortMethod::ExternalMerge,
+                    };
+                    Some(SortReport {
+                        method,
+                        space: Space { disk: true, kilobytes: self.spill_disk.peak_block_kilobytes() },
+                    })
+                }
+            }
+        } else {
+            simulated
         };
-        self.report = space.map(SortSpace::finish);
         self.rows = rows;
         self.walk = Walk::default();
         self.filled = true;
         self.filled_epoch = ex.epoch();
         self.filled_no_params = self.cur_no_params;
         Ok(())
+    }
+
+    /// True if the last pass produced spilled disk storage.
+    #[cfg(test)]
+    pub(crate) fn did_spill(&self) -> bool {
+        self.spill_disk.peak_bytes() > 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spill_peak_kilobytes(&self) -> u64 {
+        self.spill_disk.peak_block_kilobytes()
     }
 }
 
@@ -143,6 +388,44 @@ impl RowSource for SortOp {
         if !self.filled {
             self.fill(ex)?;
         }
+        if let Some(spilled) = &mut self.spilled {
+            let next_row = match spilled {
+                SpilledSort::SingleRun { reader, at_end } => {
+                    if *at_end {
+                        None
+                    } else {
+                        match reader.next()? {
+                            Some(row) => Some(row),
+                            None => {
+                                *at_end = true;
+                                None
+                            }
+                        }
+                    }
+                }
+                SpilledSort::FinalMerge { readers, heap, finished } => {
+                    if *finished {
+                        None
+                    } else {
+                        match merge_next(ex, &self.keys, readers, heap)? {
+                            Some(row) => Some(row),
+                            None => {
+                                *finished = true;
+                                // Reclaim temporary run files as soon as the merge finishes.
+                                readers.clear();
+                                None
+                            }
+                        }
+                    }
+                }
+            };
+            let Some(mut row) = next_row else {
+                self.current = None;
+                return Ok(None);
+            };
+            self.finish_row_locks(&mut row)?;
+            return Ok(Some(row));
+        }
         let Some(at) = self.walk.next(self.rows.len()) else {
             self.walk.end(self.rows.len());
             self.current = None;
@@ -150,36 +433,56 @@ impl RowSource for SortOp {
         };
         // Clone instead of taking: a rescan may re-emit the buffered rows.
         let mut row = self.rows[at].clone();
-        if !self.locks.is_empty() {
-            let noted = match row.pop() {
-                Some(Datum::Int8(i)) => self.locks.get(i as usize).cloned(),
-                _ => None,
-            };
-            self.current = Some(noted.ok_or_else(|| PgError::internal("sorted row lost its row locks"))?);
-        }
+        self.finish_row_locks(&mut row)?;
         Ok(Some(row))
     }
 
     /// But for row locks, which no cursor takes that goes back.
     fn read_both_ways(&mut self) -> bool {
-        self.input_locks().is_empty()
+        let ok = self.input_locks().is_empty();
+        if ok {
+            self.scrollable = true;
+        }
+        ok
     }
 
     fn prev(&mut self, _ex: &mut Executor) -> Result<Option<Row>> {
+        if let Some(SpilledSort::SingleRun { reader, at_end }) = &mut self.spilled {
+            if *at_end {
+                *at_end = false;
+                let end = reader.pos();
+                let row = reader.prev()?;
+                reader.seek_pos(end)?;
+                return Ok(row);
+            }
+            if reader.prev()?.is_none() {
+                return Ok(None);
+            }
+            let end = reader.pos();
+            let row = reader.prev()?;
+            reader.seek_pos(end)?;
+            return Ok(row);
+        }
         Ok(self.walk.prev().map(|at| self.rows[at].clone()))
     }
 
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
         let no_params = params.is_empty();
-        let reuse = self.filled && self.filled_no_params && no_params && self.filled_epoch == ex.epoch();
+        let can_reuse_storage = !matches!(self.spilled, Some(SpilledSort::FinalMerge { .. }));
+        let reuse = self.filled && self.filled_no_params && no_params && self.filled_epoch == ex.epoch() && can_reuse_storage;
         self.cur_no_params = no_params;
         self.walk = Walk::default();
         self.current = None;
         if reuse {
+            if let Some(SpilledSort::SingleRun { reader, at_end }) = &mut self.spilled {
+                reader.rewind()?;
+                *at_end = false;
+            }
             return Ok(());
         }
         self.input.rescan(ex, params)?;
         self.rows.clear();
+        self.spilled = None;
         self.filled = false;
         Ok(())
     }
@@ -195,6 +498,7 @@ impl RowSource for SortOp {
         if self.filled && too_few {
             self.input.rescan(ex, &[])?;
             self.rows.clear();
+            self.spilled = None;
             self.walk = Walk::default();
             self.filled = false;
         }
@@ -208,7 +512,8 @@ impl RowSource for SortOp {
 }
 
 pub fn build_sort(node: &PlanNode, n: &SortNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
-    let measured = b.stats.is_some().then(|| (node.out_types(), b.take_rewinds()));
+    let rewinds = b.take_rewinds();
+    let measured = b.stats.is_some().then(|| (node.out_types(), rewinds));
     let input = b.child(&n.input)?;
     let limit = match n.limit {
         Some(l) => Some(usize::try_from(l).unwrap_or(usize::MAX)),
@@ -222,6 +527,10 @@ pub fn build_sort(node: &PlanNode, n: &SortNode, b: &mut BuildCtx) -> Result<Box
         keys,
         limit,
         rows: Vec::new(),
+        spilled: None,
+        spill_disk: SpillDiskUsage::new(),
+        rewinds,
+        scrollable: false,
         walk: Walk::default(),
         filled: false,
         filled_epoch: 0,
@@ -592,5 +901,158 @@ mod tests {
             drain(&mut op, ex)
         });
         assert_eq!(out.ok().expect("offset"), vec![row(2), row(3)]);
+    }
+
+    struct WorkMemGuc(&'static str);
+
+    impl crate::context::GucAccess for WorkMemGuc {
+        fn get(&self, name: &str) -> Option<String> {
+            if name.eq_ignore_ascii_case("work_mem") { Some(self.0.to_string()) } else { None }
+        }
+        fn set(&self, name: &str, value: &str, is_local: bool) -> Result<String> {
+            NoGuc.set(name, value, is_local)
+        }
+        fn check_setting(&self, name: &str, value: &str) -> Result<()> {
+            NoGuc.check_setting(name, value)
+        }
+        fn check_reset(&self, name: &str) -> Result<()> {
+            NoGuc.check_reset(name)
+        }
+        fn check_parameter_name(&self, name: &str) -> Result<()> {
+            NoGuc.check_parameter_name(name)
+        }
+        fn settings(&self) -> Result<Vec<pgarbor_catalog::session::SettingRow>> {
+            NoGuc.settings()
+        }
+    }
+
+    struct ReplaySource {
+        original: Vec<Row>,
+        at: usize,
+    }
+
+    impl RowSource for ReplaySource {
+        fn next(&mut self, _ex: &mut Executor) -> Result<Option<Row>> {
+            let r = self.original.get(self.at).cloned();
+            if r.is_some() {
+                self.at += 1;
+            }
+            Ok(r)
+        }
+        fn rescan(&mut self, _ex: &mut Executor, _params: &[Datum]) -> Result<()> {
+            self.at = 0;
+            Ok(())
+        }
+    }
+
+    fn with_work_mem<T>(work_mem: &'static str, f: impl FnOnce(&mut Executor) -> Result<T>) -> Result<T> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let guc = WorkMemGuc(work_mem);
+        let services = NoServices;
+        let rng = Cell::new(1u128);
+        let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
+        let mut txn = MemTxn::new();
+        let mut cx = ExecContext::new(&mut txn, se);
+        let mut rt = Runtime::default();
+        let mut ex = Executor::new(&mut rt, &mut cx);
+        f(&mut ex)
+    }
+
+    fn make_sort_op(rows: Vec<Row>, rewinds: bool, measured: bool) -> SortOp {
+        let key_spec = pgarbor_plan::plan::SortKeySpec {
+            expr: BoundExpr::input_ref(0, TypeId::INT8),
+            descending: false,
+            nulls_first: false,
+            collation: 0,
+            using_op: None,
+        };
+        SortOp {
+            locks: Vec::new(),
+            current: None,
+            input: Box::new(ReplaySource { original: rows, at: 0 }),
+            keys: vec![SortKeyRt::from_spec(&key_spec)],
+            limit: None,
+            rows: Vec::new(),
+            spilled: None,
+            spill_disk: SpillDiskUsage::new(),
+            rewinds,
+            scrollable: false,
+            walk: Walk::default(),
+            filled: false,
+            filled_epoch: 0,
+            filled_no_params: true,
+            cur_no_params: true,
+            ticks: 0,
+            measured: measured.then(|| (vec![TypeId::INT8, TypeId::TEXT], rewinds)),
+            report: None,
+        }
+    }
+
+    #[test]
+    fn external_merge_sort_spills_and_matches_in_memory() {
+        let count = 2500i64;
+        let input: Vec<Row> = (1..=count)
+            .map(|i| vec![Datum::Int8((i * 7919) % count), Datum::Text("xxxxxxxxxxxxxxxxxxxx".to_string())])
+            .collect();
+        let mut expected = input.clone();
+        expected.sort_by_key(|r| match &r[0] {
+            Datum::Int8(v) => *v,
+            _ => -1,
+        });
+
+        let (got, spilled, disk_kb, report) = with_work_mem("64kB", |ex| {
+            let mut op = make_sort_op(input.clone(), false, true);
+            let out = drain(&mut op, ex)?;
+            assert_eq!(op.spill_disk.current_bytes(), 0);
+            Ok((out, op.did_spill(), op.spill_peak_kilobytes(), op.report))
+        })
+        .expect("external merge sort");
+
+        assert!(spilled);
+        assert!(disk_kb > 0);
+        assert_eq!(got, expected);
+        let report = report.expect("sort report");
+        assert_eq!(report.method, SortMethod::ExternalMerge);
+        assert!(report.space.disk);
+        assert!(report.space.kilobytes > 0);
+    }
+
+    #[test]
+    fn external_sort_supports_rescan_and_backward_scroll() {
+        let count = 2500i64;
+        let input: Vec<Row> = (1..=count)
+            .map(|i| vec![Datum::Int8((i * 7919) % count), Datum::Text("yyyyyyyyyyyyyyyyyyyy".to_string())])
+            .collect();
+        let mut expected = input.clone();
+        expected.sort_by_key(|r| match &r[0] {
+            Datum::Int8(v) => *v,
+            _ => -1,
+        });
+
+        with_work_mem("64kB", |ex| {
+            let mut op = make_sort_op(input, true, true);
+            assert!(op.read_both_ways());
+            let forward = drain(&mut op, ex)?;
+            assert!(op.did_spill());
+            assert_eq!(forward, expected);
+            let report = op.report.expect("report");
+            assert_eq!(report.method, SortMethod::ExternalSort);
+            assert!(report.space.disk);
+
+            // Backward scan from EOF returns all rows in exact reverse order.
+            let mut backward = Vec::new();
+            while let Some(r) = op.prev(ex)? {
+                backward.push(r);
+            }
+            backward.reverse();
+            assert_eq!(backward, expected);
+
+            // Rescan reuses the materialized single run.
+            op.rescan(ex, &[])?;
+            let second = drain(&mut op, ex)?;
+            assert_eq!(second, expected);
+            Ok(())
+        })
+        .expect("scrollable external sort");
     }
 }
