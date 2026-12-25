@@ -910,13 +910,25 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             Ok(())
         }
         ExprKind::SqlValue(SqlValueOp::LostColumn { rt_index, levels_up, attnum, has, .. }) => match has {
-            None => {
+            // PG `ruleutils.c` `get_variable`: view/rule deparsing emits "?dropped?column?" for a lost column,
+            // while EXPLAIN uses the plan range table's column name (falling back only if no name exists).
+            None if !ctx.opts.explain => {
                 out.push_str("\"?dropped?column?\"");
                 Ok(())
             }
-            Some(_) => {
+            _ => {
                 let column = ColumnRef { rt_index: *rt_index, levels_up: *levels_up, attnum: *attnum, pos: 0 };
-                push_named(out, ctx.namer.column(&column))
+                match ctx.namer.column(&column) {
+                    Some(name) => {
+                        out.push_str(&name);
+                        Ok(())
+                    }
+                    None if has.is_none() => {
+                        out.push_str("\"?dropped?column?\"");
+                        Ok(())
+                    }
+                    None => push_named(out, None),
+                }
             }
         },
         ExprKind::SqlValue(op) => {
