@@ -1,0 +1,24 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "pgarbor",
+  "version": "0.1.0",
+  "author": {
+    "name": "PGArbor"
+  },
+  "description": "Inspect local database branches, query disposable data and rehearse migrations.",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "PGArbor",
+        "developerName": "PGArbor",
+        "shortDescription": "Explore database branches",
+        "longDescription": "Inspect local database branches, query disposable data and rehearse migrations.",
+        "category": "Developer Tools",
+        "capabilities": [
+          "Interactive"
+        ],
+        "defaultPrompt": "List my PGArbor branches and show public tables on main."
+      }
+    }
+  }
+}
