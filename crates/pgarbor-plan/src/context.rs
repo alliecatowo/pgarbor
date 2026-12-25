@@ -275,6 +275,9 @@ pub struct PlannerState<'a> {
     bounds: HashMap<Oid, std::rc::Rc<crate::partprune::PartitionBounds>>,
     /// For EXPLAIN: see `explain_names::stand_ins`, for the node that is shown next.
     pub(crate) stand_ins: HashMap<(u32, u32), u32>,
+    /// For EXPLAIN: the range entries, by query level, that no scan of the plan reads because a dummy relation took their
+    /// place. Their columns have no table name (PG `select_rtable_names_for_explain` with `ExplainPreScanNode`).
+    pub(crate) unshown: std::collections::HashSet<(u32, u32)>,
     /// By query level and range entry: the columns the query names, in that order. Only for EXPLAIN VERBOSE.
     pub named_columns: std::collections::HashMap<(u32, u32), Vec<i16>>,
     /// Some table of the statement has row security conditions (PG `qual_security_level > 0`): the
@@ -355,6 +358,7 @@ impl<'a> PlannerState<'a> {
             partitioned_scans: Default::default(),
             bounds: HashMap::new(),
             stand_ins: HashMap::new(),
+            unshown: Default::default(),
             named_columns: Default::default(),
             row_secured: false,
             merged_levels: Default::default(),

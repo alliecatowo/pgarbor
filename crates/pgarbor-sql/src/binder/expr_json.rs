@@ -442,17 +442,24 @@ fn bind_json_aggregate(
     args: Vec<FunctionArg>,
     rest: Vec<FunctionArgumentClause>,
     json: JsonAgg,
+    untyped_key: bool,
     ec: ExprCtx,
 ) -> Result<BoundExpr> {
     let Some(list) = argument_list(f) else { return Err(PgError::internal("an aggregate without arguments")) };
     let g = rewritten(f, function, args, list, rest);
     let mut bound = bind_function_call(b, &g, ec)?;
-    match &mut bound.kind {
-        ExprKind::Aggref(a) => a.json = Some(json),
-        ExprKind::WindowFunc(w) => w.json = Some(json),
+    let key = match &mut bound.kind {
+        ExprKind::Aggref(a) => a.args.first_mut(),
+        ExprKind::WindowFunc(w) => w.args.first_mut(),
         _ => return Err(PgError::internal("an SQL/JSON aggregate that is not one")),
+    };
+    // PG leaves an untyped literal as the key as it is, as in `JSON_OBJECT`.
+    if let Some(key) = key.filter(|key| untyped_key && key.ty.oid == oids::TEXT) {
+        key.ty = TypeId::of(oids::UNKNOWN);
     }
-    Ok(bound)
+    let ty = bound.ty;
+    let ctor = JsonCtorExpr { kind: JsonCtorKind::Agg(json), args: vec![bound], absent_on_null: json.absent_on_null, unique_keys: json.unique_keys };
+    Ok(BoundExpr::new(ExprKind::JsonCtor(Box::new(ctor)), ty))
 }
 
 /// The result type of an SQL/JSON aggregate, from its bound arguments.
@@ -489,7 +496,7 @@ fn bind_arrayagg(b: &mut Binder, f: &Function, output: Option<FormatNote>, pos: 
     let jsonb = ty.oid == oids::JSONB;
     let name = format!("{}_agg{}", if jsonb { "jsonb" } else { "json" }, if strict { "_strict" } else { "" });
     let json = JsonAgg { object: false, absent_on_null: strict, unique_keys: false, returning: ty };
-    let bound = bind_json_aggregate(b, f, &name, vec![unnamed(e)], rest, json, ec)?;
+    let bound = bind_json_aggregate(b, f, &name, vec![unnamed(e)], rest, json, false, ec)?;
     super::expr_sqljson::cast_ctor_result(b, bound, ty)
 }
 
@@ -522,18 +529,8 @@ fn bind_objectagg(
         if strict { "_strict" } else { "" }
     );
     let json = JsonAgg { object: true, absent_on_null: strict, unique_keys: unique, returning: ty };
-    let mut bound = bind_json_aggregate(b, f, &name, vec![unnamed(k), unnamed(v)], rest, json, ec)?;
-    // PG leaves an untyped literal as the key as it is, as in `JSON_OBJECT`.
-    if matches!(k, sqlparser::ast::Expr::Value(literal) if matches!(literal.value, sqlparser::ast::Value::SingleQuotedString(_))) {
-        let key = match &mut bound.kind {
-            ExprKind::Aggref(a) => a.args.first_mut(),
-            ExprKind::WindowFunc(w) => w.args.first_mut(),
-            _ => None,
-        };
-        if let Some(key) = key.filter(|key| key.ty.oid == oids::TEXT) {
-            key.ty = TypeId::of(oids::UNKNOWN);
-        }
-    }
+    let untyped_key = matches!(k, sqlparser::ast::Expr::Value(literal) if matches!(literal.value, sqlparser::ast::Value::SingleQuotedString(_)));
+    let bound = bind_json_aggregate(b, f, &name, vec![unnamed(k), unnamed(v)], rest, json, untyped_key, ec)?;
     super::expr_sqljson::cast_ctor_result(b, bound, ty)
 }
 

@@ -740,7 +740,6 @@ mod tests {
             distinct: false,
             filter: None,
             ignore_nulls: false,
-            json: None,
             window,
         };
         BoundExpr::new(ExprKind::WindowFunc(Box::new(wf)), TypeId::INT8)

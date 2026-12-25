@@ -149,12 +149,17 @@ pub(super) fn aggregate_clauses(ctx: &DeparseCtx, json: JsonAgg, out: &mut Strin
 }
 
 pub(super) fn constructor(ctx: &DeparseCtx, e: &JsonCtorExpr, ty: TypeId, out: &mut String) -> Result<()> {
+    if let JsonCtorKind::Agg(json) = e.kind {
+        let Some(call) = e.args.first() else { return Err(PgError::internal("an SQL/JSON aggregate without its call")) };
+        return super::expr::json_aggregate(ctx, json, call, out);
+    }
     let head = match e.kind {
         JsonCtorKind::Object => "JSON_OBJECT(",
         JsonCtorKind::Array => "JSON_ARRAY(",
         JsonCtorKind::Parse => "JSON(",
         JsonCtorKind::Scalar => "JSON_SCALAR(",
         JsonCtorKind::Serialize => "JSON_SERIALIZE(",
+        JsonCtorKind::Agg(_) => return Err(PgError::internal("an SQL/JSON aggregate is written by its own rule")),
         JsonCtorKind::Format { explicit, encoding } => {
             if let Some(a) = e.args.first() {
                 expr(ctx, a, out)?;
@@ -171,8 +176,6 @@ pub(super) fn constructor(ctx: &DeparseCtx, e: &JsonCtorExpr, ty: TypeId, out: &
             a.walk(&mut |x| {
                 let is_constructor = match &x.kind {
                     ExprKind::JsonCtor(j) => !matches!(j.kind, JsonCtorKind::Encode | JsonCtorKind::Output),
-                    ExprKind::Aggref(a) => a.json.is_some(),
-                    ExprKind::WindowFunc(w) => w.json.is_some(),
                     _ => false,
                 };
                 if is_constructor && found.is_none() {
@@ -182,7 +185,7 @@ pub(super) fn constructor(ctx: &DeparseCtx, e: &JsonCtorExpr, ty: TypeId, out: &
             });
             return match found {
                 // An aggregate carries its `RETURNING` type itself.
-                Some(x) if !matches!(x.kind, ExprKind::JsonCtor(_)) => expr(ctx, x, out),
+                Some(x) if matches!(&x.kind, ExprKind::JsonCtor(j) if matches!(j.kind, JsonCtorKind::Agg(_))) => expr(ctx, x, out),
                 Some(x) => {
                     let mut x = x.clone();
                     x.ty = ty;

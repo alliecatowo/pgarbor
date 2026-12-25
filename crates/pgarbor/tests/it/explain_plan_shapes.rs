@@ -258,3 +258,37 @@ fn a_sub_query_of_using_becomes_part_of_the_delete() {
         ],
     );
 }
+
+#[test]
+fn a_json_aggregate_constructor_is_computed_above_its_aggregate() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    assert_lines(
+        &mut s,
+        "EXPLAIN (VERBOSE, COSTS OFF) SELECT JSON_ARRAYAGG(i NULL ON NULL RETURNING jsonb) OVER (ORDER BY i DESC), \
+         row_number() OVER (ORDER BY i) FROM generate_series(1, 3) i",
+        &[
+            "WindowAgg",
+            "  Output: JSON_ARRAYAGG(i NULL ON NULL RETURNING jsonb) OVER w1, row_number() OVER w2, i",
+            "  ->  Sort",
+            "        Output: i, (jsonb_agg(i) OVER w1)",
+            "        ->  WindowAgg",
+            "              Output: i, jsonb_agg(i) OVER w1",
+        ],
+    );
+}
+
+#[test]
+fn grouping_sets_over_a_few_rows_are_hashed_and_a_dummy_relation_has_no_name() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    s.simple_query("CREATE TABLE gs (a int PRIMARY KEY, e int)").unwrap();
+    s.simple_query("INSERT INTO gs VALUES (1, 1), (2, 2)").unwrap();
+    s.simple_query("ANALYZE gs").unwrap();
+    assert_lines(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM gs GROUP BY GROUPING SETS (a, e)", &["HashAggregate"]);
+    assert_lines(
+        &mut s,
+        "EXPLAIN (VERBOSE, COSTS OFF) SELECT t2.* FROM gs t1 LEFT JOIN gs t2 ON false",
+        &["Nested Loop Left Join", "  Output: a, e", "  Join Filter: false"],
+    );
+}
