@@ -1,4 +1,5 @@
 "use client";
+import { ReviewLink } from "./reviews";
 import { useEffect, useRef, useState } from "react";
 import { Download, FolderOpen } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -16,13 +17,20 @@ export type Opened = { branches: string[]; schema: string[][] };
 const limit = 16 * 1024 * 1024;
 
 export default function Files({
+  pilot,
   disabled,
   save,
   replace,
 }: {
+  pilot: boolean;
   disabled: boolean;
   save: () => void;
-  replace: (candidate: Worker, name: string, data: Opened) => void;
+  replace: (
+    candidate: Worker,
+    name: string,
+    data: Opened,
+    branch?: string,
+  ) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -43,7 +51,16 @@ export default function Files({
     setError("");
     setFile(null);
   }
-  async function load(file: File) {
+  function dismiss() {
+    close();
+    history.replaceState(
+      history.state,
+      "",
+      location.pathname + location.search,
+    );
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+  }
+  async function load(file: File, branch?: string) {
     if (disabled || pending.current) return;
     if (!file.size || file.size > limit) {
       setError("Choose a nonempty file up to 16 MiB.");
@@ -62,12 +79,24 @@ export default function Files({
       );
     }
     candidate.onerror = reject;
+    const originalHash = location.hash;
+    let opened: Opened | undefined;
     candidate.onmessage = ({ data }) => {
       if (pending.current !== candidate) return;
-      if (!data.branches || !data.schema || data.txn !== "I") return reject();
+      if (data.error || !data.schema || data.txn !== "I") return reject();
+      if (!opened) {
+        if (!data.branches) return reject();
+        opened = data;
+        if (branch) {
+          candidate.postMessage({ fork: branch, branch: "main" });
+          return;
+        }
+      } else if (data.active !== branch) return reject();
+      if (branch && location.hash !== originalHash) return close();
       pending.current = null;
-      close();
-      replace(candidate, file.name, data);
+      if (branch) dismiss();
+      else close();
+      replace(candidate, file.name, opened!, branch);
     };
     timer.current = window.setTimeout(reject, 30000);
     try {
@@ -79,66 +108,79 @@ export default function Files({
     }
   }
   return (
-    <Dialog open={open} onOpenChange={(v) => (v ? setOpen(true) : close())}>
-      <DialogTrigger render={<Button variant="outline" disabled={disabled} />}>
-        <FolderOpen />
-        Files
-      </DialogTrigger>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>Database files</DialogTitle>
-          <DialogDescription>
-            Work with a local copy in this tab. Your file stays on this device.
-          </DialogDescription>
-        </DialogHeader>
-        <div className="grid gap-3">
-          <p className="text-sm">
-            A copy includes every branch, snapshot, role and historical page.
-            Keep it private. Editor text and query history are excluded.
-          </p>
-          <Button
-            disabled={disabled || loading}
-            onClick={() => {
-              close();
-              save();
-            }}
-          >
-            <Download />
-            Save .pga copy
-          </Button>
-        </div>
-        <div className="grid gap-3 border-t pt-4">
-          <label htmlFor="file" className="font-medium">
-            Open a trusted .pga file
-          </label>
-          <Input
-            id="file"
-            type="file"
-            accept=".pga"
-            disabled={loading}
-            onChange={(e) => {
-              setError("");
-              setFile(e.target.files?.[0] ?? null);
-            }}
-          />
-          <p className="text-sm text-muted-foreground">
-            Up to 16 MiB. Opens on main and replaces this tab’s database, editor
-            and history. Save a copy first to keep your changes.
-          </p>
-          {error && (
-            <p role="alert" className="text-sm text-red-700">
-              {error}
+    <>
+      {pilot && !open && (
+        <ReviewLink
+          disabled={disabled || loading}
+          load={load}
+          error={error}
+          cancel={dismiss}
+        />
+      )}
+      <Dialog open={open} onOpenChange={(v) => (v ? setOpen(true) : close())}>
+        <DialogTrigger
+          render={<Button variant="outline" disabled={disabled} />}
+        >
+          <FolderOpen />
+          Files
+        </DialogTrigger>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Database files</DialogTitle>
+            <DialogDescription>
+              Work with a local copy in this tab. Your file stays on this
+              device.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-3">
+            <p className="text-sm">
+              A copy includes every branch, snapshot, role and historical page.
+              Keep it private. Editor text and query history are excluded.
             </p>
-          )}
-          <Button
-            variant="outline"
-            disabled={disabled || loading || !file}
-            onClick={() => file && load(file)}
-          >
-            {loading ? "Checking database…" : "Replace workspace"}
-          </Button>
-        </div>
-      </DialogContent>
-    </Dialog>
+            <Button
+              disabled={disabled || loading}
+              onClick={() => {
+                close();
+                save();
+              }}
+            >
+              <Download />
+              Save .pga copy
+            </Button>
+          </div>
+          <div className="grid gap-3 border-t pt-4">
+            <label htmlFor="file" className="font-medium">
+              Open a trusted .pga file
+            </label>
+            <Input
+              id="file"
+              type="file"
+              accept=".pga"
+              disabled={loading}
+              onChange={(e) => {
+                setError("");
+                setFile(e.target.files?.[0] ?? null);
+              }}
+            />
+            <p className="text-sm text-muted-foreground">
+              Up to 16 MiB. Opens on main and replaces this tab’s database,
+              editor and history. Save a copy first to keep your changes.
+            </p>
+            {error && (
+              <p role="alert" className="text-sm text-red-700">
+                {error}
+              </p>
+            )}
+            <Button
+              variant="outline"
+              disabled={disabled || loading || !file}
+              onClick={() => file && load(file)}
+            >
+              {loading ? "Checking database…" : "Replace workspace"}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+    </>
   );
 }

@@ -1,4 +1,5 @@
 "use client";
+import { Reviews } from "./reviews";
 import useSWR from "swr";
 import { useState } from "react";
 import { Database, Download, Plus, Copy, RefreshCw } from "lucide-react";
@@ -243,6 +244,14 @@ export default function Projects({
             </div>
           ))}
         </details>
+      )}
+      {data.manage && (
+        <Reviews
+          team={team}
+          user={user}
+          org={org}
+          projects={ready.filter((p) => p.template !== "copy")}
+        />
       )}
       <Dialog
         open={!!create}

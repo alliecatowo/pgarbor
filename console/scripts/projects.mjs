@@ -12,6 +12,7 @@ import { getMigrations } from "better-auth/db/migration";
 import { directory } from "../lib/directory.mjs";
 import { projects } from "../lib/projects.ts";
 import { checkFixture } from "./fixtures.mjs";
+import { checkReviews } from "./reviews.mjs";
 import { checkUsage } from "./usage.mjs";
 import { usage } from "../lib/usage.ts";
 import { tasks } from "../worker/provision.mjs";
@@ -117,6 +118,7 @@ try {
   worker("migrate");
   await pool.query(await readFile("migrations/001-projects.sql", "utf8"));
   await pool.query(await readFile("migrations/003-usage.sql", "utf8"));
+  await pool.query(await readFile("migrations/004-reviews.sql", "utf8"));
   const { api } = betterAuth(opts);
   const name = "Maple";
   const res = await api.signUpEmail({
@@ -267,6 +269,7 @@ try {
   const { events } = await (await call()).json();
   assert.equal(events.filter((e) => e.github_run).length, 2);
   assert.ok(events.every((e) => !("actor" in e)));
+  await checkReviews({ pool, team, actor, sam, id, clone });
   const pendingResults = await Promise.all(
     [1, 2, 3, 4].map((n) => call({ name: "Test " + n, template: "blank" })),
   );
