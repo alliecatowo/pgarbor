@@ -15,11 +15,10 @@ use super::pathnodes::{JoinPathExtraData, JoinType, Path, PathKey, PlannerInfo, 
 use super::relids::Relids;
 use crate::context::PlannerState;
 use crate::logical::{LogicalNode, LogicalPlan};
-use crate::pushdown::is_volatile;
 use crate::scan_cost::Cost;
 
-/// Whether `e` is volatile for Memoize purposes: unlike [`is_volatile`], an InitPlan or
-/// uncorrelated SubPlan is only volatile if its own subplan is volatile (PG
+/// Whether `e` is volatile for Memoize purposes: unlike [`crate::pushdown::is_volatile`], an
+/// InitPlan or uncorrelated SubPlan is only volatile if its own subplan is volatile (PG
 /// `contain_volatile_functions`).
 fn memoize_is_volatile(st: &PlannerState, e: &BoundExpr) -> bool {
     if e.is_volatile_around_sublinks() {
@@ -41,6 +40,15 @@ fn memoize_is_volatile(st: &PlannerState, e: &BoundExpr) -> bool {
         !bad
     });
     bad
+}
+
+/// Whether `node` evaluates any volatile expression for Memoize purposes, allowing uncorrelated
+/// non-volatile InitPlans (PG `contain_volatile_functions`).
+fn node_is_volatile_for_memoize(st: &PlannerState, node: &crate::plan::PlanNode) -> bool {
+    let mut exprs = Vec::new();
+    crate::setrefs::collect_exprs(&node.kind, &mut exprs);
+    exprs.into_iter().any(|e| memoize_is_volatile(st, e))
+        || node.children().into_iter().any(|c| node_is_volatile_for_memoize(st, c))
 }
 
 /// Which executor nodes can share the rows of the inner side in one hash table: the others keep a table of their own in each
@@ -120,7 +128,14 @@ impl PlannerInfo {
             binary_mode |= !c.hashes;
         }
         for expr in lateral_vars {
-            if is_volatile(&expr) || !super::createplan::can_hash(st, &expr) {
+            // Do not turn constant lateral placeholders (e.g. `generate_series((1), 1)`) into
+            // Memoize cache keys (PG `join.out` 4768).
+            if self.p.relids(&expr).is_empty()
+                && !expr.any(&mut |e| matches!(e.kind, ExprKind::Param(_) | ExprKind::SubPlan(_)))
+            {
+                continue;
+            }
+            if memoize_is_volatile(st, &expr) || !super::createplan::can_hash(st, &expr) {
                 return None;
             }
             if !param_exprs.contains(&expr) {
@@ -183,7 +198,11 @@ impl PlannerInfo {
                 return Ok(None);
             }
         }
-        if self.p.returns_volatile(inner) {
+        if inner
+            .iter()
+            .filter_map(|id| self.p.entry(id))
+            .any(|e| e.node.as_ref().is_some_and(|n| node_is_volatile_for_memoize(st, n)))
+        {
             return Ok(None);
         }
         let own = entry.map(|e| e.quals.as_slice()).unwrap_or_default();
@@ -855,6 +874,73 @@ mod tests {
         let (keys, binary) = root.paraminfo_get_equal_hashops(&st, &inner_path, Relids::one(2), Relids::one(1), Vec::new()).unwrap();
         assert_eq!(keys, vec![sum_expr, t0_ten]);
         assert!(binary);
+        // Constant lateral placeholder expressions must not become Memoize cache keys.
+        let const_phv = BoundExpr::constant(pgarbor_types::Datum::Int4(1), TypeId::INT4);
+        let mut empty_path = root.blank_path(inner_rel, super::super::pathnodes::PathNode::Dummy);
+        empty_path.ppi_clauses = Vec::new();
+        let (const_keys, _) = root
+            .paraminfo_get_equal_hashops(&st, &empty_path, Relids::one(2), Relids::one(1), vec![const_phv])
+            .unwrap();
+        assert!(const_keys.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn memoize_volatility_allows_immutable_initplan_and_rejects_volatile_or_correlated() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        let dummy = crate::plan::PlanNode::new(
+            crate::plan::NodeKind::Result(crate::plan::ResultNode {
+                exprs: Vec::new(),
+                one_time_filter: None,
+                unscanned: Vec::new(),
+            }),
+            Vec::new(),
+        );
+        st.subplans.push(crate::plan::SubPlanDef {
+            id: 0,
+            plan_num: 0,
+            kind: pgarbor_sql::ir::SubLinkKind::Scalar,
+            plan: dummy.clone(),
+            n_params: 0,
+            is_initplan: true,
+            volatility: pgarbor_types::catalog_data::Volatility::Immutable,
+        });
+        st.subplans.push(crate::plan::SubPlanDef {
+            id: 1,
+            plan_num: 1,
+            kind: pgarbor_sql::ir::SubLinkKind::Scalar,
+            plan: dummy,
+            n_params: 0,
+            is_initplan: true,
+            volatility: pgarbor_types::catalog_data::Volatility::Volatile,
+        });
+        let mk = |plan_id: u32, args: Vec<BoundExpr>| {
+            BoundExpr::new(
+                ExprKind::SubPlan(Box::new(pgarbor_sql::ir::SubPlanRef {
+                    plan_id,
+                    kind: pgarbor_sql::ir::SubLinkKind::Scalar,
+                    test: None,
+                    ops: Vec::new(),
+                    eq_ops: Vec::new(),
+                    args,
+                    use_hash: false,
+                })),
+                TypeId::INT4,
+            )
+        };
+        assert!(!memoize_is_volatile(&st, &mk(0, Vec::new())));
+        assert!(memoize_is_volatile(&st, &mk(1, Vec::new())));
+        assert!(memoize_is_volatile(&st, &mk(0, vec![BoundExpr::constant(pgarbor_types::Datum::Int4(1), TypeId::INT4)])));
         Ok(())
     }
 }

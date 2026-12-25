@@ -711,7 +711,8 @@ impl<'a> RelEstimate<'a> {
         }
         let rest = (1.0 - f64::from(stats.null_frac) - common).max(0.0);
         let known = stats.slot(KIND_MCV).map_or(0, |m| m.values.len()) as f64;
-        let one = 1.0 / (self.distinct(t.attnum) - known).max(1.0);
+        let other = self.distinct(t.attnum) - known;
+        let one = if other > 1.0 { 1.0 / other } else { 0.0 };
         let share = match stats.slot(KIND_HISTOGRAM) {
             // In another order than the operator's, the values of the histogram that pass are counted.
             Some(h) if h.values.len() > 1 && !t.sorted => {
@@ -723,9 +724,10 @@ impl<'a> RelEstimate<'a> {
                 (passing as f64 / h.values.len() as f64).clamp(cutoff, 1.0 - cutoff)
             }
             Some(h) if h.values.len() > 1 => {
-                let below = share_up_to(&h.values, value, one)?;
+                let (below, inside) = share_up_to(&h.values, value, one)?;
                 // `below` counts the rows equal to the value, which `<` and `>=` treat the other way.
-                let below = if greater == or_equal { (below - one).max(0.0) } else { below };
+                // Values strictly outside the histogram bounds do not adjust by `one` (PG `selfuncs.c`).
+                let below = if inside && greater == or_equal { (below - one).max(0.0) } else { below };
                 let share = if greater { 1.0 - below } else { below };
                 let cutoff = 0.01 / (h.values.len() - 1) as f64;
                 share.clamp(cutoff, 1.0 - cutoff)
@@ -842,8 +844,9 @@ pub(crate) fn order(a: &Datum, b: &Datum) -> Option<Ordering> {
     }
 }
 
-/// Share of the histogram's rows with a value up to and including `value`; `one` is the share of one value.
-fn share_up_to(bounds: &[Datum], value: &Datum, one: f64) -> Option<f64> {
+/// Share of the histogram's rows with a value up to and including `value`, and whether `value`
+/// lies within `[bounds[0], bounds[last]]`; `one` is the share of one value.
+fn share_up_to(bounds: &[Datum], value: &Datum, one: f64) -> Option<(f64, bool)> {
     let bins = (bounds.len() - 1) as f64;
     let mut below = 0;
     for b in bounds {
@@ -853,16 +856,111 @@ fn share_up_to(bounds: &[Datum], value: &Datum, one: f64) -> Option<f64> {
         below += 1;
     }
     if below == 0 {
-        return Some(0.0);
+        return Some((0.0, false));
     }
     if below == bounds.len() {
-        return Some(1.0);
+        let at_upper = order(&bounds[bounds.len() - 1], value)? == Ordering::Equal;
+        return Some((1.0, at_upper));
     }
-    let within = match (scalar(&bounds[below - 1]), scalar(&bounds[below]), scalar(value)) {
-        (Some(lo), Some(hi), Some(v)) if hi > lo => ((v - lo) / (hi - lo)).clamp(0.0, 1.0),
-        _ => 0.5,
+    let within = if order(&bounds[below - 1], value)? == Ordering::Equal {
+        0.0
+    } else {
+        match (scalar(&bounds[below - 1]), scalar(&bounds[below]), scalar(value)) {
+            (Some(lo), Some(hi), Some(v)) if hi > lo => ((v - lo) / (hi - lo)).clamp(0.0, 1.0),
+            _ => 0.5,
+        }
     };
     let share = ((below - 1) as f64 + within) / bins;
     // The lowest bound itself is a row of the first bin.
-    Some(if below == 1 { share + one * (1.0 - within) } else { share })
+    Some((if below == 1 { share + one * (1.0 - within) } else { share }, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pgarbor_catalog::model::stats::{ColumnStats, RelationStats, StatSlot};
+    use pgarbor_types::TypeId;
+
+    fn hist_estimate<'a>(
+        env: &'a CatalogEnv,
+        table: Oid,
+        stats: &'a RelationStats,
+    ) -> RelEstimate<'a> {
+        RelEstimate {
+            loops: 1.0,
+            env,
+            params: None,
+            inherited: false,
+            table,
+            pages: 1.0,
+            tuples: 100.0,
+            visible: 0.0,
+            entries: None,
+            stats: Some(stats),
+            extended: extended::Extended::load(&crate::context::PlanContext {
+                env,
+                param_types: Vec::new(),
+                param_values: None,
+                options: crate::context::PlanOptions::default(),
+                rows_written: None,
+                notices: Default::default(),
+                functions: Default::default(),
+            }, table, Some(stats), false),
+            readers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn inequality_histogram_out_of_range_and_single_distinct_match_pg() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let oid = 50001;
+        let mut stats = RelationStats::new(oid);
+        stats.pages = 1;
+        stats.tuples = 100.0;
+        stats.columns = vec![ColumnStats {
+            attnum: 1,
+            inherited: false,
+            null_frac: 0.0,
+            width: 4,
+            distinct: 2.0,
+            slots: vec![StatSlot {
+                kind: KIND_HISTOGRAM,
+                op: 0,
+                collation: 0,
+                numbers: Vec::new(),
+                value_type: 0,
+                values: vec![Datum::Int4(10), Datum::Int4(20)],
+            }],
+        }];
+        let est = hist_estimate(&env, oid, &stats);
+        let v100 = BoundExpr::constant(Datum::Int4(100), TypeId::INT4);
+        let v20 = BoundExpr::constant(Datum::Int4(20), TypeId::INT4);
+        let v10 = BoundExpr::constant(Datum::Int4(10), TypeId::INT4);
+        let v1 = BoundExpr::constant(Datum::Int4(1), TypeId::INT4);
+        // Strictly above upper bound: must clamp to cutoff (0.01) / 1-cutoff (0.99), never subtract `one` (0.5).
+        assert!((est.compared(1, ">=", &v100).unwrap() - 0.01).abs() < 1e-12);
+        assert!((est.compared(1, ">", &v100).unwrap() - 0.01).abs() < 1e-12);
+        assert!((est.compared(1, "<", &v100).unwrap() - 0.99).abs() < 1e-12);
+        assert!((est.compared(1, "<=", &v100).unwrap() - 0.99).abs() < 1e-12);
+        // Strictly below lower bound.
+        assert!((est.compared(1, "<", &v1).unwrap() - 0.01).abs() < 1e-12);
+        assert!((est.compared(1, "<=", &v1).unwrap() - 0.01).abs() < 1e-12);
+        assert!((est.compared(1, ">", &v1).unwrap() - 0.99).abs() < 1e-12);
+        assert!((est.compared(1, ">=", &v1).unwrap() - 0.99).abs() < 1e-12);
+        // Exactly at bounds adjusts by `one = 0.5`.
+        assert!((est.compared(1, ">=", &v20).unwrap() - 0.5).abs() < 1e-12);
+        assert!((est.compared(1, "<", &v20).unwrap() - 0.5).abs() < 1e-12);
+        assert!((est.compared(1, "<=", &v10).unwrap() - 0.5).abs() < 1e-12);
+        assert!((est.compared(1, ">", &v10).unwrap() - 0.5).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn share_up_to_non_scalar_exact_lower_bound() {
+        let bounds = [Datum::text("alpha"), Datum::text("zeta")];
+        assert_eq!(share_up_to(&bounds, &Datum::text("alpha"), 0.25), Some((0.25, true)));
+        assert_eq!(share_up_to(&bounds, &Datum::text("zeta"), 0.25), Some((1.0, true)));
+        assert_eq!(share_up_to(&bounds, &Datum::text("zzz"), 0.25), Some((1.0, false)));
+        assert_eq!(share_up_to(&bounds, &Datum::text("aaa"), 0.25), Some((0.0, false)));
+    }
 }
