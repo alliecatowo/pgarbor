@@ -28,14 +28,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
-import {
-  Table,
-  TableBody,
-  TableHead,
-  TableHeader,
-  TableRow,
-  TableCell,
-} from "@/components/ui/table";
+import ResultView, { type Result } from "./result-view";
 import {
   Dialog,
   DialogHeader,
@@ -70,12 +63,6 @@ const nav = [
   ["Teams", Users],
 ] as const;
 type Page = (typeof nav)[number][0];
-type Result = {
-  columns: { name: string }[];
-  rows: (string | null)[][];
-  tag: string;
-  total: number;
-};
 type Response = {
   active: string;
   ms: string;
@@ -188,6 +175,7 @@ function Workspace({
     job.current = task;
     inFlight.current = true;
     setBusy(true);
+    show([]);
     open("");
     go("SQL editor");
     worker.current.postMessage(task);
@@ -478,7 +466,7 @@ function Workspace({
                       <Button
                         size="icon-sm"
                         variant="ghost"
-                        aria-label="Download results JSON"
+                        aria-label="Download all loaded rows as JSON"
                         onClick={() => {
                           const a = document.createElement("a");
                           a.href = URL.createObjectURL(
@@ -503,24 +491,7 @@ function Workspace({
                     {err}
                   </div>
                 ) : result?.columns?.length ? (
-                  <Table>
-                    <TableHeader>
-                      <TableRow>
-                        {result.columns.map((c, i) => (
-                          <TableHead key={i}>{c.name}</TableHead>
-                        ))}
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {result.rows.map((r, i) => (
-                        <TableRow key={i}>
-                          {r.map((cell, j) => (
-                            <TableCell key={j}>{cell ?? <i>NULL</i>}</TableCell>
-                          ))}
-                        </TableRow>
-                      ))}
-                    </TableBody>
-                  </Table>
+                  <ResultView key={index} result={result} />
                 ) : (
                   <div className="empty">
                     {result?.tag || "Run SQL to see results on " + active + "."}
