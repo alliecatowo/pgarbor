@@ -344,7 +344,11 @@ pub(crate) struct ExtendedCacheEntry {
     pub(crate) param_types: Vec<TypeId>,
     pub(crate) columns: Option<Vec<ColumnInfo>>,
     pub(crate) views: Vec<Oid>,
+    pub(crate) query_id: Option<i64>,
     pub(crate) generic_plan: Option<GenericPlan>,
+    pub(crate) generic_cost: Option<f64>,
+    pub(crate) custom_plans: i64,
+    pub(crate) total_custom_cost: f64,
     pub(crate) meta: CachedPlanMeta,
     pub(crate) catalog_version: CatalogVersion,
     pub(crate) stats_stamp: (u64, u64),
@@ -357,10 +361,14 @@ pub(crate) struct ExtendedCacheEntry {
     pub(crate) last_used: u64,
 }
 
-/// Snapshot of tracked GUC values checked by slot index (zero linear scans or allocations on hit).
+/// Snapshot of tracked GUC values checked by generation counter first (zero watched-slot scans
+/// when GUCs are unchanged), falling back to indexed slot comparisons on mutation.
 #[derive(Debug)]
 struct TrackedGucState {
     epoch: u64,
+    last_generation: u64,
+    last_has_placeholders: bool,
+    last_snapshot: PlanCacheGucSnapshot,
     search_path_idx: Option<usize>,
     search_path_val: Rc<str>,
     discard_caches_idx: Option<usize>,
@@ -488,8 +496,24 @@ impl TrackedGucState {
         let statement_timeout_ms = crate::guc_derive::int_setting(guc, "statement_timeout").unwrap_or(0).max(0) as u64;
         let identifies_queries =
             matches!(compute_qid_val.as_str(), "on" | "regress") && track_act_val != "off";
+        let last_generation = guc.generation();
+        let last_has_placeholders = guc.has_placeholders();
+        let last_snapshot = PlanCacheGucSnapshot {
+            planner_guc_epoch: 1,
+            search_path_raw: Rc::clone(&search_path_val),
+            discard_caches: discard_caches_val,
+            force_custom_plan: plan_cache_mode_val == "force_custom_plan",
+            force_generic_plan: plan_cache_mode_val == "force_generic_plan",
+            identifies_queries,
+            lock_timeout_ms,
+            deadlock_timeout_ms,
+            statement_timeout_ms,
+        };
         Self {
             epoch: 1,
+            last_generation,
+            last_has_placeholders,
+            last_snapshot,
             search_path_idx,
             search_path_val,
             discard_caches_idx,
@@ -513,6 +537,11 @@ impl TrackedGucState {
     }
 
     fn refresh(&mut self, guc: &GucTable) -> PlanCacheGucSnapshot {
+        let generation = guc.generation();
+        let has_placeholders = guc.has_placeholders();
+        if generation == self.last_generation && has_placeholders == self.last_has_placeholders {
+            return self.last_snapshot.clone();
+        }
         let mut timeout_changed = false;
         let (qid_on, act_on) = {
             let inner = guc.inner.borrow();
@@ -583,16 +612,20 @@ impl TrackedGucState {
             self.statement_timeout_ms = crate::guc_derive::int_setting(guc, "statement_timeout").unwrap_or(0).max(0) as u64;
         }
         self.identifies_queries = qid_on && act_on;
-        PlanCacheGucSnapshot {
+        self.last_generation = generation;
+        self.last_has_placeholders = has_placeholders;
+        self.last_snapshot = PlanCacheGucSnapshot {
             planner_guc_epoch: self.epoch,
             search_path_raw: Rc::clone(&self.search_path_val),
             discard_caches: self.discard_caches_val,
             force_custom_plan: self.plan_cache_mode_val == "force_custom_plan",
+            force_generic_plan: self.plan_cache_mode_val == "force_generic_plan",
             identifies_queries: self.identifies_queries,
             lock_timeout_ms: self.lock_timeout_ms,
             deadlock_timeout_ms: self.deadlock_timeout_ms,
             statement_timeout_ms: self.statement_timeout_ms,
-        }
+        };
+        self.last_snapshot.clone()
     }
 }
 
@@ -602,6 +635,7 @@ pub(crate) struct PlanCacheGucSnapshot {
     pub(crate) search_path_raw: Rc<str>,
     pub(crate) discard_caches: i64,
     pub(crate) force_custom_plan: bool,
+    pub(crate) force_generic_plan: bool,
     pub(crate) identifies_queries: bool,
     pub(crate) lock_timeout_ms: u64,
     pub(crate) deadlock_timeout_ms: u64,
@@ -609,6 +643,16 @@ pub(crate) struct PlanCacheGucSnapshot {
 }
 
 impl PlanCacheGucSnapshot {
+    pub(crate) fn plan_cache_mode(&self) -> &'static str {
+        if self.force_generic_plan {
+            "force_generic_plan"
+        } else if self.force_custom_plan {
+            "force_custom_plan"
+        } else {
+            "auto"
+        }
+    }
+
     pub(crate) fn wait_limits(&self) -> pgarbor_core::WaitLimits {
         let statement_deadline = if self.statement_timeout_ms == 0 {
             None
@@ -983,6 +1027,7 @@ impl Session {
         sql: &str,
         declared: &[TypeId],
         generic: GenericPlan,
+        generic_cost: f64,
         meta: CachedPlanMeta,
     ) {
         let key = self.plan_cache_key();
@@ -992,10 +1037,84 @@ impl Session {
                     if let Some((_, _, entry)) = entries.iter_mut().find(|(_, _, e)| e.declared == declared) {
                         let updated = Rc::make_mut(entry);
                         updated.generic_plan = Some(generic);
+                        updated.generic_cost = Some(generic_cost);
                         updated.meta = meta;
                     }
                 }
             }
         });
+    }
+
+    pub(crate) fn set_extended_generic_cost(&self, sql: &str, declared: &[TypeId], generic_cost: f64) {
+        let key = self.plan_cache_key();
+        SESSION_PLAN_CACHES.with(|caches| {
+            if let Some(cache) = caches.borrow_mut().get_mut(&key) {
+                if let Some(entries) = cache.extended.get_mut(sql) {
+                    if let Some((_, _, entry)) = entries.iter_mut().find(|(_, _, e)| e.declared == declared) {
+                        let updated = Rc::make_mut(entry);
+                        updated.generic_plan = None;
+                        updated.generic_cost = Some(generic_cost);
+                    }
+                }
+            }
+        });
+    }
+
+    pub(crate) fn record_extended_custom_plan(&self, sql: &str, declared: &[TypeId], cost: f64) {
+        let key = self.plan_cache_key();
+        SESSION_PLAN_CACHES.with(|caches| {
+            if let Some(cache) = caches.borrow_mut().get_mut(&key) {
+                if let Some(entries) = cache.extended.get_mut(sql) {
+                    if let Some((_, _, entry)) = entries.iter_mut().find(|(_, _, e)| e.declared == declared) {
+                        let updated = Rc::make_mut(entry);
+                        updated.custom_plans = updated.custom_plans.saturating_add(1);
+                        updated.total_custom_cost += cost;
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracked_guc_state_tracks_generation_and_placeholders() {
+        let guc = GucTable::new(true);
+        let mut tracked = TrackedGucState::init(&guc);
+        let s0 = tracked.refresh(&guc);
+        assert_eq!(s0.planner_guc_epoch, 1);
+        assert_eq!(s0.plan_cache_mode(), "auto");
+        assert!(!tracked.last_has_placeholders);
+
+        // Unchanged generation reuses snapshot directly without bumping epoch.
+        let s1 = tracked.refresh(&guc);
+        assert_eq!(s1.planner_guc_epoch, 1);
+        assert!(Rc::ptr_eq(&s0.search_path_raw, &s1.search_path_raw));
+
+        // Mutating plan_cache_mode bumps generation and epoch immediately.
+        guc.set("plan_cache_mode", &["force_generic_plan".to_string()], crate::guc::GucScope::Session)
+            .expect("set mode");
+        let s2 = tracked.refresh(&guc);
+        assert_eq!(s2.planner_guc_epoch, 2);
+        assert_eq!(s2.plan_cache_mode(), "force_generic_plan");
+
+        // Mutating track_activities updates identifies_queries even though it is not a watched planner GUC.
+        guc.set("compute_query_id", &["on".to_string()], crate::guc::GucScope::Session)
+            .expect("set qid");
+        assert!(tracked.refresh(&guc).identifies_queries);
+        guc.set("track_activities", &["off".to_string()], crate::guc::GucScope::Session)
+            .expect("set track off");
+        assert!(!tracked.refresh(&guc).identifies_queries);
+
+        // Defining a custom placeholder updates last_has_placeholders without bumping planner epoch.
+        let epoch_before = tracked.refresh(&guc).planner_guc_epoch;
+        guc.set("custom.flag", &["on".to_string()], crate::guc::GucScope::Session)
+            .expect("set placeholder");
+        let s3 = tracked.refresh(&guc);
+        assert!(tracked.last_has_placeholders);
+        assert_eq!(s3.planner_guc_epoch, epoch_before);
     }
 }

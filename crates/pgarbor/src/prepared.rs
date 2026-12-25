@@ -59,9 +59,6 @@ use crate::session::Session;
 use crate::txn_block::{allowed_in_failed_block, BlockState};
 use crate::types::{ColumnInfo, StatementDescription, StatementResult};
 
-/// PG `plancache.c` `choose_custom_plan`: auto mode builds custom plans for the first 5 executions.
-const CUSTOM_PLAN_LIMIT: i64 = 5;
-
 /// A role and its `row_security` setting: what row-level security adds to a statement depends on both.
 pub(crate) type PlanRole = (Oid, bool);
 
@@ -101,11 +98,17 @@ pub struct PreparedStatement {
     pub(crate) views: Vec<pgarbor_common::Oid>,
     pub catalog_version: CatalogVersion,
     pub generic_plan: Option<GenericPlan>,
+    /// Cached cost of the generic plan (`cached_plan_cost(plan, false)`), or `None` if unknown.
+    pub(crate) generic_cost: Option<f64>,
     pub from_sql: bool,
     /// timestamptz us when prepared.
     pub prepare_time: i64,
     pub generic_plans: i64,
     pub custom_plans: i64,
+    /// Cumulative cost of custom plans built so far (including planner overhead).
+    pub(crate) total_custom_cost: f64,
+    /// Precomputed `pgarbor_sql::jumble::query_id` for plannable statements.
+    pub(crate) query_id: Option<i64>,
     /// Search path the statement was last bound with (PG `CachedPlanSource.search_path`).
     pub(crate) bound_path: ResolvedSearchPath,
     /// Whether `session_replication_role` was `replica` when the statement was last bound: rule firing
@@ -197,9 +200,11 @@ impl PreparedStore {
         self.plsql_plans.get_mut().clear();
         for ps in self.named.values_mut() {
             ps.generic_plan = None;
+            ps.generic_cost = None;
         }
         if let Some(u) = self.unnamed.as_mut() {
             u.generic_plan = None;
+            u.generic_cost = None;
         }
     }
 }
@@ -275,15 +280,36 @@ fn starts_cursor_command(text: &str) -> bool {
     ["DECLARE", "FETCH", "MOVE", "CLOSE"].iter().any(|k| word.eq_ignore_ascii_case(k))
 }
 
-/// Plan choice (module docs): `plan_cache_mode` `force_*` override; in auto mode a statement without
-/// parameters always gets the generic plan (PG `choose_custom_plan`), otherwise custom plans are built
-/// until `CUSTOM_PLAN_LIMIT` of them exist.
+/// Plan choice (module docs): delegates to [`crate::plancache::choose_custom_plan`].
 pub(crate) fn wants_generic(mode: &str, custom_plans: i64, param_count: usize) -> bool {
-    match mode {
-        "force_generic_plan" => true,
-        "force_custom_plan" => false,
-        _ => param_count == 0 || custom_plans >= CUSTOM_PLAN_LIMIT,
+    !crate::plancache::choose_custom_plan(mode, param_count, custom_plans, 0.0, None)
+}
+
+impl PreparedStatement {
+    /// Whether `choose_custom_plan` selects a generic plan under `mode`.
+    pub(crate) fn uses_generic(&self, mode: &str) -> bool {
+        !crate::plancache::choose_custom_plan(
+            mode,
+            self.param_types.len(),
+            self.custom_plans,
+            self.total_custom_cost,
+            self.generic_cost,
+        )
     }
+}
+
+/// Precomputed query ID for plannable statements (`pg_stat_activity.query_id`).
+pub(crate) fn statement_query_id(stmt: Option<&BoundStatement>) -> Option<i64> {
+    let stmt = stmt?;
+    matches!(
+        stmt,
+        BoundStatement::Query(_)
+            | BoundStatement::Insert(_)
+            | BoundStatement::Update(_)
+            | BoundStatement::Delete(_)
+            | BoundStatement::Merge(_)
+    )
+    .then(|| pgarbor_sql::jumble::query_id(stmt))
 }
 
 /// True when a client that already received a RowDescription would see a different row shape
@@ -381,6 +407,7 @@ impl Session {
         let bound_path = env.path().clone();
         let bound_replica = env.replica_role();
         let prepare_time = self.statement_timestamp()?;
+        let query_id = statement_query_id(bound.as_ref());
         self.prepared.put(PreparedStatement {
             views,
             name: name.to_string(),
@@ -393,10 +420,13 @@ impl Session {
             bound,
             catalog_version,
             generic_plan: None,
+            generic_cost: None,
             from_sql,
             prepare_time,
             generic_plans: 0,
             custom_plans: 0,
+            total_custom_cost: 0.0,
+            query_id,
             bound_path,
             bound_replica,
             bound_role,
@@ -446,10 +476,13 @@ impl Session {
             bound: None,
             catalog_version: env.snapshot().version(),
             generic_plan: None,
+            generic_cost: None,
             from_sql,
             prepare_time,
             generic_plans: 0,
             custom_plans: 0,
+            total_custom_cost: 0.0,
+            query_id: None,
             bound_path: env.path().clone(),
             bound_replica: env.replica_role(),
             bound_role: None,
@@ -476,12 +509,7 @@ impl Session {
         let env = self.refresh_env()?;
         let snap = env.snapshot();
         let new_version = snap.version();
-        let discard_caches = self
-            .guc
-            .show("debug_discard_caches")
-            .ok()
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(0);
+        let discard_caches = self.plan_cache_guc_snapshot().discard_caches;
         let mut drop_generic_only = false;
         let rebound: Option<Rebound> = {
             let ps = self.prepared.get(name).ok_or_else(|| missing_statement(name))?;
@@ -541,17 +569,23 @@ impl Session {
         ps.bound_path = env.path().clone();
         ps.bound_replica = env.replica_role();
         if let Some(r) = rebound {
+            ps.query_id = statement_query_id(Some(&r.bound));
             ps.bound = Some(r.bound);
             ps.views = r.views;
             ps.param_types = r.param_types;
             ps.columns = r.columns;
             ps.bound_role = r.role;
             ps.generic_plan = None;
+            ps.generic_cost = None;
         } else if drop_generic_only {
             ps.generic_plan = None;
+            ps.generic_cost = None;
         }
         let user = env.current_user();
-        ps.generic_plan = ps.generic_plan.take().filter(|kept| kept.role.is_none_or(|role| role == user));
+        if ps.generic_plan.as_ref().is_some_and(|kept| kept.role.is_some_and(|role| role != user)) {
+            ps.generic_plan = None;
+            ps.generic_cost = None;
+        }
         let current = ps.clone();
         self.prepared.invalidated = false;
         Ok(current)
@@ -585,20 +619,13 @@ impl Session {
         Ok((out, now))
     }
 
-    /// The plan to run `ps` with `values` (custom vs generic, module docs); `None` for statements that
-    /// are not plannable. Counts the plan kind used and caches the generic plan in the store.
+    /// The plan to run `ps` with `values` (PG 18.7 `plancache.c::GetCachedPlan` cost-based
+    /// custom vs generic selection); `None` for statements that are not plannable. Counts the plan
+    /// kind used and caches the generic plan in the store.
     pub(crate) fn plan_for(&mut self, ps: &PreparedStatement, values: &[Datum]) -> Result<Option<Rc<Plan>>> {
-        let stmt = match ps.bound.as_ref() {
-            Some(s) if s.starts_query() => s,
-            _ => return Ok(None),
+        let Some((plan, _)) = self.select_plan(ps, values, false)? else {
+            return Ok(None);
         };
-        let plan = if self.uses_generic(ps)? {
-            self.generic_plan(ps, stmt)?.plan
-        } else {
-            let param_values = if values.is_empty() { None } else { Some(values.to_vec()) };
-            self.build_plan(stmt, ps.param_types.clone(), param_values)?.plan
-        };
-        self.count_plan(ps)?;
         Ok(Some(plan))
     }
 
@@ -606,43 +633,74 @@ impl Session {
     /// generic plan `ps` runs with, or `None` if it runs with a custom plan. As in PostgreSQL the plan shown is
     /// counted, and kept if it is a generic one.
     pub(crate) fn plan_to_explain(&mut self, ps: &PreparedStatement) -> Result<Option<Rc<PlannedSizes>>> {
-        let Some(stmt) = ps.bound.as_ref().filter(|s| s.starts_query()) else { return Ok(None) };
-        let sizes = if self.uses_generic(ps)? {
-            // EXPLAIN reports the notices of its own planning.
-            let reported = self.pending_notices.len();
-            let kept = self.generic_plan(ps, stmt)?;
-            self.pending_notices.truncate(reported);
-            Some(kept.sizes)
-        } else {
-            None
+        let Some((_, sizes)) = self.select_plan(ps, &[], true)? else {
+            return Ok(None);
         };
-        self.count_plan(ps)?;
         Ok(sizes)
     }
 
-    fn uses_generic(&self, ps: &PreparedStatement) -> Result<bool> {
-        Ok(wants_generic(&self.guc.show("plan_cache_mode")?, ps.custom_plans, ps.param_types.len()))
-    }
+    /// Shared PG `GetCachedPlan` selection for `plan_for` and `plan_to_explain`.
+    /// Returns `(plan, Some(generic_sizes))` when generic was chosen, or `(plan, None)` for custom.
+    fn select_plan(
+        &mut self,
+        ps: &PreparedStatement,
+        values: &[Datum],
+        explain_only: bool,
+    ) -> Result<Option<(Rc<Plan>, Option<Rc<PlannedSizes>>)>> {
+        let Some(stmt) = ps.bound.as_ref().filter(|s| s.starts_query()) else {
+            return Ok(None);
+        };
+        let mode = self.plan_cache_guc_snapshot().plan_cache_mode();
+        let mut use_generic = ps.uses_generic(mode);
+        let mut built_generic: Option<GenericPlan> = None;
 
-    /// The generic plan of `ps`, made and kept if there is none.
-    fn generic_plan(&mut self, ps: &PreparedStatement, stmt: &BoundStatement) -> Result<GenericPlan> {
-        if let Some(kept) = &ps.generic_plan {
-            return Ok(kept.clone());
+        if use_generic {
+            let kept = if let Some(kept) = &ps.generic_plan {
+                kept.clone()
+            } else {
+                // EXPLAIN reports the notices of its own planning.
+                let reported = self.pending_notices.len();
+                let built = self.build_plan(stmt, ps.param_types.clone(), None)?;
+                if explain_only {
+                    self.pending_notices.truncate(reported);
+                }
+                let g_cost = crate::plancache::cached_plan_cost(&built.plan, false);
+                let now_custom = crate::plancache::choose_custom_plan(
+                    mode,
+                    ps.param_types.len(),
+                    ps.custom_plans,
+                    ps.total_custom_cost,
+                    Some(g_cost),
+                );
+                if let Some(slot) = self.prepared.get_mut(&ps.name) {
+                    slot.generic_cost = Some(g_cost);
+                    slot.generic_plan = if now_custom { None } else { Some(built.clone()) };
+                }
+                if now_custom {
+                    use_generic = false;
+                }
+                built
+            };
+            if use_generic {
+                built_generic = Some(kept);
+            }
         }
-        let built = self.build_plan(stmt, ps.param_types.clone(), None)?;
-        if let Some(slot) = self.prepared.get_mut(&ps.name) {
-            slot.generic_plan = Some(built.clone());
-        }
-        Ok(built)
-    }
 
-    fn count_plan(&mut self, ps: &PreparedStatement) -> Result<()> {
-        let generic = self.uses_generic(ps)?;
-        if let Some(slot) = self.prepared.get_mut(&ps.name) {
-            let count = if generic { &mut slot.generic_plans } else { &mut slot.custom_plans };
-            *count += 1;
+        if let Some(kept) = built_generic {
+            if let Some(slot) = self.prepared.get_mut(&ps.name) {
+                slot.generic_plans += 1;
+            }
+            return Ok(Some((kept.plan, Some(kept.sizes))));
         }
-        Ok(())
+
+        let param_values = if values.is_empty() { None } else { Some(values.to_vec()) };
+        let custom = self.build_plan(stmt, ps.param_types.clone(), param_values)?;
+        let c_cost = crate::plancache::cached_plan_cost(&custom.plan, true);
+        if let Some(slot) = self.prepared.get_mut(&ps.name) {
+            slot.custom_plans += 1;
+            slot.total_custom_cost += c_cost;
+        }
+        Ok(Some((custom.plan, None)))
     }
 
     /// Plan one bound statement against the current env (`None` values = generic plan).
@@ -737,6 +795,7 @@ impl Session {
         let bound_path = env.path().clone();
         let bound_replica = env.replica_role();
         let prepare_time = self.statement_timestamp()?;
+        let query_id = statement_query_id(Some(&p.statement));
         self.prepared.put(PreparedStatement {
             views,
             name: p.name.clone(),
@@ -749,10 +808,13 @@ impl Session {
             bound: Some((*p.statement).clone()),
             catalog_version,
             generic_plan: None,
+            generic_cost: None,
             from_sql: true,
             prepare_time,
             generic_plans: 0,
             custom_plans: 0,
+            total_custom_cost: 0.0,
+            query_id,
             bound_path,
             bound_replica,
             bound_role: plan_role(&env, p.depends_on_role),
@@ -957,10 +1019,13 @@ mod tests {
             bound: None,
             catalog_version: CatalogVersion::default(),
             generic_plan: None,
+            generic_cost: None,
             from_sql: false,
             prepare_time: 0,
             generic_plans: 0,
             custom_plans: 0,
+            total_custom_cost: 0.0,
+            query_id: None,
             bound_path: ResolvedSearchPath::default(),
             bound_replica: false,
             bound_role: None,

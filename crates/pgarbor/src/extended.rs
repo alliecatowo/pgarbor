@@ -52,7 +52,7 @@ use crate::portal::PortalState;
 use crate::prepared::PreparedStatement;
 use crate::prepared::missing_statement;
 use crate::run_stmt::ParamValues;
-use crate::session::{cacheable_command_name, ExtendedCacheEntry, Session};
+use crate::session::{cacheable_command_name, ExtendedCacheEntry, PlanCacheGucSnapshot, Session};
 use crate::txn_block::{allowed_in_failed_block, BlockState};
 use crate::types::{ColumnInfo, Datum, FormatCode, PortalOutput, StatementDescription, TxnStatus, TypeId};
 
@@ -163,15 +163,16 @@ impl Session {
         }
 
         // Revalidate after catalog changes (PG plans the bound statement here), then decode the values.
-        let fast_current = self.prepared_is_current(statement);
+        let guc_snap = self.plan_cache_guc_snapshot();
+        let fast_current = self.prepared_is_current_with_guc(statement, &guc_snap);
         let (param_types, col_len, cached_sql) = if fast_current {
             let ps = self.statement_ref(statement)?;
-            let cached_sql = (statement.is_empty() && ps.generic_plan.is_none())
+            let cached_sql = (statement.is_empty() && ps.generic_plan.is_none() && ps.generic_cost.is_none())
                 .then(|| (ps.text.clone(), ps.declared.clone()));
             (ps.param_types.clone(), ps.columns.as_ref().map(Vec::len), cached_sql)
         } else {
             let ps = self.ensure_current(statement)?;
-            let cached_sql = (statement.is_empty() && ps.generic_plan.is_none())
+            let cached_sql = (statement.is_empty() && ps.generic_plan.is_none() && ps.generic_cost.is_none())
                 .then(|| (ps.text.clone(), ps.declared.clone()));
             (ps.param_types, ps.columns.as_ref().map(Vec::len), cached_sql)
         };
@@ -193,15 +194,31 @@ impl Session {
         if let Some(ncols) = col_len {
             check_result_formats(result_formats.len(), ncols)?;
         }
-        let res = self.open_portal(
+        let custom_cost_before = cached_sql
+            .as_ref()
+            .and_then(|_| self.prepared.get(statement))
+            .map(|ps| (ps.custom_plans, ps.total_custom_cost));
+        let res = self.open_portal_with_guc(
             portal,
             statement,
             ParamValues { types: param_types, values },
             result_formats.to_vec(),
+            Some(&guc_snap),
         );
         if res.is_ok() {
             if let Some((sql, declared)) = cached_sql {
-                self.maybe_populate_extended_generic_plan(&sql, &declared);
+                if let Some((prev_n, prev_cost)) = custom_cost_before {
+                    if let Some(ps) = self.prepared.get(statement) {
+                        if ps.custom_plans > prev_n {
+                            self.record_extended_custom_plan(
+                                &sql,
+                                &declared,
+                                ps.total_custom_cost - prev_cost,
+                            );
+                        }
+                    }
+                }
+                self.maybe_populate_extended_generic_plan(&sql, &declared, &guc_snap);
             }
         }
         res
@@ -209,8 +226,8 @@ impl Session {
 
     /// True when the stored prepared statement matches the session's current catalog snapshot and
     /// tracked GUC epoch with no pending invalidation or role mismatch, allowing `bind_message` to
-    /// skip a redundant `ensure_current` clone before `open_portal` validates once.
-    fn prepared_is_current(&self, name: &str) -> bool {
+    /// skip a redundant `ensure_current` clone before `open_portal_with_guc` validates once.
+    fn prepared_is_current_with_guc(&self, name: &str, guc_snap: &PlanCacheGucSnapshot) -> bool {
         if self.prepared.is_invalidated() {
             return false;
         }
@@ -223,7 +240,6 @@ impl Session {
         if ps.raw.is_none() {
             return true;
         }
-        let guc_snap = self.plan_cache_guc_snapshot();
         if guc_snap.discard_caches > 0 || self.env_guc_epoch() != Some(guc_snap.planner_guc_epoch) {
             return false;
         }
@@ -238,15 +254,19 @@ impl Session {
             && ps.generic_plan.as_ref().is_none_or(|g| g.role.is_none_or(|r| r == env.current_user()))
     }
 
-    fn maybe_populate_extended_generic_plan(&mut self, sql: &str, declared: &[TypeId]) {
-        let guc_snap = self.plan_cache_guc_snapshot();
+    fn maybe_populate_extended_generic_plan(
+        &mut self,
+        sql: &str,
+        declared: &[TypeId],
+        guc_snap: &PlanCacheGucSnapshot,
+    ) {
         if guc_snap.discard_caches > 0 || guc_snap.force_custom_plan {
             return;
         }
         let Some((hits, entry)) = self.lookup_extended_plan(sql, declared) else {
             return;
         };
-        if entry.generic_plan.is_some() {
+        if entry.generic_plan.is_some() || entry.generic_cost.is_some() {
             return;
         }
         // For 0-param queries, `open_portal` already built and stored the generic plan on `""`;
@@ -259,6 +279,20 @@ impl Session {
             },
             None => return,
         };
+        let g_cost = plancache::cached_plan_cost(&built.plan, false);
+        if !entry.param_types.is_empty() && entry.custom_plans > 0 && !guc_snap.force_generic_plan {
+            let avg_custom = entry.total_custom_cost / entry.custom_plans as f64;
+            if g_cost > avg_custom {
+                // Record the higher generic cost so subsequent unnamed executes stay on custom
+                // plans without repeatedly rebuilding and discarding the losing generic plan.
+                self.set_extended_generic_cost(sql, declared, g_cost);
+                if let Some(ps) = self.prepared.get_mut("") {
+                    ps.generic_cost = Some(g_cost);
+                    ps.generic_plan = None;
+                }
+                return;
+            }
+        }
         if let Some(env) = self.env.as_ref() {
             if cacheable_command_name(
                 &entry.statement,
@@ -273,7 +307,7 @@ impl Session {
                 meta.query_deps = plan_deps.clone();
                 meta.plan_deps = Some(plan_deps);
                 meta.plan_role = built.role;
-                self.set_extended_generic_plan(sql, declared, built, meta);
+                self.set_extended_generic_plan(sql, declared, built, g_cost, meta);
             }
         }
     }
@@ -342,10 +376,13 @@ impl Session {
             bound: Some(entry.statement.clone()),
             catalog_version: snap.version(),
             generic_plan: entry.generic_plan.clone(),
+            generic_cost: entry.generic_cost,
             from_sql: false,
             prepare_time,
             generic_plans: 0,
-            custom_plans: if has_generic { 5 } else { 0 },
+            custom_plans: if has_generic { plancache::CUSTOM_PLAN_LIMIT } else { entry.custom_plans },
+            total_custom_cost: entry.total_custom_cost,
+            query_id: entry.query_id,
             bound_path: env.path().clone(),
             bound_replica: env.replica_role(),
             bound_role: None,
@@ -407,7 +444,11 @@ impl Session {
                 param_types: ps.param_types.clone(),
                 columns: ps.columns.clone(),
                 views: ps.views.clone(),
+                query_id: ps.query_id,
                 generic_plan: ps.generic_plan.clone(),
+                generic_cost: ps.generic_cost,
+                custom_plans: ps.custom_plans,
+                total_custom_cost: ps.total_custom_cost,
                 meta,
                 catalog_version: snap.version(),
                 stats_stamp: snap.data().stats_stamp,
