@@ -200,6 +200,8 @@ pub struct PlannerState<'a> {
     pub(crate) from_lists: u32,
     /// Sub-plans created so far (index = `plan_id`).
     pub subplans: Vec<SubPlanDef>,
+    /// Next 0-based PG `glob->subplans` sequence number (shared between sub-plans and materialized CTEs).
+    pub next_plan_num: u32,
     /// CTEs planned so far (index = `cte_id`).
     pub ctes: Vec<CteDef>,
     /// What the initplans of the query level being planned cost (`initplans::charged`).
@@ -269,6 +271,9 @@ pub struct PlannerState<'a> {
     pub(crate) fixed_values: Vec<(pgarbor_sql::ir::BoundExpr, pgarbor_sql::ir::BoundExpr)>,
     /// The grouping keys of each query level, which EXPLAIN shows as the arguments of `GROUPING`.
     pub group_keys: std::collections::HashMap<u32, Vec<pgarbor_sql::ir::BoundExpr>>,
+    /// Functionally dependent output columns appended to `group_exprs` for grouping sets
+    /// (PG carries them outside `groupingSets`; EXPLAIN omits them from `Hash Key` / `Group Key`).
+    pub dependent_group_keys: std::collections::HashMap<u32, Vec<usize>>,
     /// Level ids of the query blocks currently being built (innermost last).
     pub level_stack: Vec<u32>,
     /// Level id stamped on nodes created by [`PlannerState::new_node`]; `planner::plan_logical` sets it to
@@ -332,6 +337,7 @@ impl<'a> PlannerState<'a> {
             below: Below::default(),
             ctx,
             subplans: Vec::new(),
+            next_plan_num: 0,
             initplan_cost: 0.0,
             recursion_seeds: Default::default(),
             ctes: Vec::new(),
@@ -367,6 +373,7 @@ impl<'a> PlannerState<'a> {
             fixed_keys: Vec::new(),
             fixed_values: Vec::new(),
             group_keys: Default::default(),
+            dependent_group_keys: Default::default(),
             level_stack: Vec::new(),
             cur_level: 0,
             scratch: HashMap::new(),

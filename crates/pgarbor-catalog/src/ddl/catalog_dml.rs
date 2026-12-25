@@ -295,6 +295,7 @@ impl<'a> CatalogTxn<'a> {
                     s.pages = pages.unwrap_or(s.pages);
                     s.tuples = tuples.unwrap_or(s.tuples);
                     s.all_visible = visible.unwrap_or(s.all_visible);
+                    s.counted_at = None;
                 })?;
                 return Ok(true);
             }

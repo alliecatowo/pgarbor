@@ -878,7 +878,24 @@ fn dml_input(
     let (rowid_var, rowid_col) = planner::rowid_slot(target_rt);
     let rowid = if no_rowid { BoundExpr::null(TypeId::TID) } else { rowid_var };
     let quals = match where_ {
-        Some(w) => simplify::simplify_quals(st, simplify::split_conjuncts(w.clone()))?,
+        Some(w) => {
+            // A DML target table is never null-extended in its own WHERE clause, so
+            // `tableoid IS NULL` (emitted by `virtual_whole_row`) is always false.
+            let w = if is_triggered_view(entries, target_rt) {
+                w.clone()
+            } else {
+                w.clone().transform(&mut |e: BoundExpr| {
+                    if let ExprKind::NullTest(nt) = &e.kind
+                        && !nt.row_semantics
+                        && matches!(&nt.arg.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == target_rt && c.attnum == TABLEOID_ATTNUM)
+                    {
+                        return Ok(BoundExpr::constant(Datum::Bool(!nt.is_null), TypeId::BOOL));
+                    }
+                    Ok(e)
+                })?
+            };
+            simplify::simplify_quals(st, simplify::split_conjuncts(w))?
+        }
         None => Vec::new(),
     };
     if from.is_empty() {

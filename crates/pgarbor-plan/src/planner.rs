@@ -235,7 +235,7 @@ pub(crate) fn project_paths(st: &mut PlannerState, lp: &LogicalPlan, p: &Logical
     let fresh = sorted && !p.has_srf && p.exprs.iter().any(|e| !p.input.vars.contains(e));
     let target = Rc::new(Target { fresh, costed, exprs: p.exprs.clone(), has_srf: p.has_srf, vars: lp.vars.clone(), out: lp.out.clone() });
     let width = f64::from(cost::output_width(&lp.out));
-    input.map(|path| {
+    input.map_preserve(|path| {
         let mut parts = Vec::with_capacity(path.parts.len());
         for part in &path.parts {
             parts.push(Rc::new(project(st, part, &target)));
@@ -516,6 +516,10 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
                 st.note_relation(table.oid)?;
             }
             let (policies, quals) = scan_conditions(st, lp.level, scan)?;
+            let (gate_quals, quals): (Vec<_>, Vec<_>) = quals.into_iter().partition(|q| {
+                !policies.iter().any(|p| p.qual == *q)
+                    && crate::gating::is_initplan_gate(&st.subplans, q)
+            });
             let scan_with_quals = LogicalScan {
                 rt_index: scan.rt_index,
                 source: source.clone(),
@@ -548,6 +552,16 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             // nodes above locate the table through it.
             if never && (!scan.with_rowid || st.changed_scan == Some((lp.level, scan.rt_index))) {
                 node = dummy_result(st, node);
+            } else if !gate_quals.is_empty()
+                && let Some(predicate) = simplify::make_and(gate_quals)
+            {
+                let (vars, ordering, out) = (node.vars.clone(), node.ordering.clone(), node.out.clone());
+                let est = node.est;
+                let mut gated = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: node, predicate, gate: true })), out);
+                gated.vars = vars;
+                gated.ordering = ordering;
+                gated.est = est;
+                node = gated;
             }
             if identity {
                 let mut exprs = lp.vars[..shown].to_vec();
@@ -686,6 +700,18 @@ pub(crate) fn subquery_paths(st: &mut PlannerState, lp: &LogicalPlan, scan: &Log
         let prune = path.prune.clone().filter(|_| !parts.is_empty());
         rel.add(Path { order, width, rows: path.rows * share, parts, prune, ..scan_of_subquery(st, path, cost, &shown) });
     }
+    // PG `flatten_simple_union_all`: propagate partial paths of a simple UNION ALL subquery
+    // when no filter stays on the subquery scan so callers above can place Partial Aggregate.
+    if crate::append::is_union_all(child_lp) && shown.quals.is_empty() && child.consider_parallel {
+        rel.consider_parallel = true;
+        for path in &child.partial {
+            let order = map_ordering(&path.order, &child_lp.vars, &shown.outs);
+            let order = if goal.every_order { order } else { rel.equal.useful(&order, goal) };
+            let parts: Vec<Rc<Path>> = path.parts.iter().map(|part| Rc::new(scan_of_subquery(st, part, part.cost, &shown))).collect();
+            let prune = path.prune.clone().filter(|_| !parts.is_empty());
+            rel.add_partial(Path { order, width, rows: path.rows * share, parts, prune, ..scan_of_subquery(st, path, path.cost, &shown) });
+        }
+    }
     Ok(rel)
 }
 
@@ -755,7 +781,8 @@ fn subquery_node(st: &mut PlannerState, mut child: PlanNode, shown: &SubquerySho
             }
             inner = &p.input;
         }
-        if matches!(&inner.kind, NodeKind::CteScan(_)) {
+        let project_set = matches!(&node.kind, NodeKind::Project(p) if matches!(&p.input.kind, NodeKind::ProjectSet(_)));
+        if matches!(&inner.kind, NodeKind::CteScan(_)) || project_set {
             return Ok(dummy_result(st, node));
         }
     }
@@ -1101,14 +1128,21 @@ fn tells_groups_apart(st: &PlannerState, q: &BoundExpr, keys: &[BoundExpr]) -> R
 
 /// Each path of the input with the conditions of `f` on its rows.
 pub(crate) fn filter_paths(st: &mut PlannerState, f: &LogicalFilter, input: Rel) -> Result<Rel> {
-    let per_row = f.quals.iter().map(|q| qual_order::per_row(st.ctx.env, &st.subplans, q)).sum::<f64>() * cost::CPU_OPERATOR_COST;
-    let mut share = 1.0;
-    for q in &f.quals {
-        share *= cost::selectivity(q)?;
-    }
-    let shown: Rc<Vec<BoundExpr>> = Rc::new(f.quals.clone());
     // The conditions belong to the block of their input, which is not the current one here.
     let level = f.input.level;
+    let is_gate = |q: &BoundExpr| {
+        let lateral = st.setop_inputs.get(&level) == Some(&true)
+            && q.any(&mut |e: &BoundExpr| matches!(&e.kind, ExprKind::Column(c) if c.levels_up > 0));
+        !lateral && crate::gating::is_gate(q)
+    };
+    let per_row = f.quals.iter().filter(|q| !is_gate(q)).map(|q| qual_order::per_row(st.ctx.env, &st.subplans, q)).sum::<f64>() * cost::CPU_OPERATOR_COST;
+    let mut share = 1.0;
+    for q in &f.quals {
+        if !is_gate(q) {
+            share *= cost::selectivity(q)?;
+        }
+    }
+    let shown: Rc<Vec<BoundExpr>> = Rc::new(f.quals.clone());
     input.map(|path| {
         let cost = Cost { total: path.cost.total + per_row * path.rows, ..path.cost };
         let quals = Rc::clone(&shown);
@@ -1146,6 +1180,9 @@ fn filter_node(st: &mut PlannerState, child: PlanNode, f_quals: &[BoundExpr], le
             | NodeKind::MergeJoin(_)
             | NodeKind::Append(_)
             | NodeKind::CteScan(_)
+    ) || matches!(
+        &inner.kind,
+        NodeKind::Project(p) if p.scan.is_some() && matches!(&p.input.kind, NodeKind::ProjectSet(_))
     );
     if is_relation && is_const_false(std::slice::from_ref(&predicate)) {
         return Ok(dummy_result(st, child));
@@ -1154,11 +1191,11 @@ fn filter_node(st: &mut PlannerState, child: PlanNode, f_quals: &[BoundExpr], le
     let lateral = st.setop_inputs.get(&level) == Some(&true)
         && predicate.any(&mut |e: &BoundExpr| matches!(&e.kind, ExprKind::Column(c) if c.levels_up > 0));
     let gate = !lateral && crate::gating::is_gate(&predicate);
-    let rows = child.est.rows * cost::selectivity(&predicate)?;
-    // PG `create_gating_plan`: a condition asked once costs no more than the plan below it.
+    // PG `create_gating_plan` / `clausesel.c`: a pseudoconstant condition passes all rows or none,
+    // so it keeps the input's row estimate and costs no more than the plan below it.
     let est = match gate {
-        true => Estimate { rows: rows.round_ties_even().max(1.0), ..child.est },
-        false => cost::cost_node("filter", rows, child.est.width, &[child.est])?,
+        true => child.est,
+        false => cost::cost_node("filter", child.est.rows * cost::selectivity(&predicate)?, child.est.width, &[child.est])?,
     };
     // PG `create_gating_plan` puts no `Result` above a trivial one: the gate becomes its own.
     let mut child = child;
@@ -1202,10 +1239,18 @@ pub(crate) fn scan_conditions(st: &mut PlannerState, level: u32, scan: &LogicalS
             quals = quals.into_iter().map(|q| qual_order::without_own_collations(rel, scan.rt_index, q)).collect::<Result<_>>()?;
         }
     }
-    let quals = subplan::process_sublinks_in(st, quals)?;
-    let quals = qual_order::equalities_last(st.ctx.env, !policies.is_empty(), quals);
+    let mut quals = subplan::process_sublinks_in(st, quals)?;
+    let mut quals = qual_order::equalities_last(st.ctx.env, !policies.is_empty(), quals);
+    for p in &mut policies {
+        if p.merged {
+            if let Some(pos) = quals.iter().position(|q| *q == p.qual) {
+                quals.remove(pos);
+            }
+        }
+        p.merged = true;
+    }
     let mut all: Vec<BoundExpr> = policies.iter().map(|p| p.qual.clone()).collect();
-    all.extend(quals.into_iter().filter(|q| !policies.iter().any(|p| p.qual == *q)));
+    all.extend(quals);
     if let Some(never) = all.iter().find(|q| is_const_false(std::slice::from_ref(q))) {
         return Ok((Vec::new(), vec![never.clone()]));
     }
@@ -1325,8 +1370,9 @@ pub(crate) fn dummy_result(st: &mut PlannerState, node: PlanNode) -> PlanNode {
     let mut unscanned = Vec::new();
     unscanned_relations(&node, &mut unscanned);
     let kind = NodeKind::Result(ResultNode { exprs, one_time_filter: Some(BoundExpr::bool_const(false)), unscanned });
+    let level = node.vars_level();
     let mut dummy = st.new_node(kind, node.out);
-    dummy.level = node.level;
+    dummy.level = level;
     dummy.vars = node.vars;
     dummy.est.rows = 0.0;
     dummy.est.width = node.est.width;

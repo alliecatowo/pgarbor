@@ -635,11 +635,10 @@ pub(crate) fn can_partial_agg(st: &PlannerState, a: &LogicalAggregate) -> bool {
     }
     for call in &a.aggrefs {
         let ExprKind::Aggref(ag) = &call.kind else { return false };
-        if ag.agg >= 16384
-            || ag.distinct
+        if ag.distinct
             || !ag.order_by.is_empty()
             || !ag.direct_args.is_empty()
-            || !pgarbor_types::agg::combinable(&ag.name)
+            || !parallel::agg_combinable(st, ag.agg, &ag.name)
             || parallel::parallel_class(st, ag.agg) != b's'
         {
             return false;
@@ -917,38 +916,51 @@ pub(crate) fn add_partial_grouping_paths(
             startup: choice.gather_est.startup_cost,
             total: choice.gather_est.total_cost,
         };
-        let final_strategy = if keys.is_empty() { AggStrategy::Plain } else { AggStrategy::Hashed };
-        let final_est = cost_agg(
-            st,
-            final_strategy,
-            false,
-            Some(&final_costs),
-            keys.len(),
-            groups,
-            a.aggrefs.len(),
-            &a.having,
-            choice.disabled,
-            gather_cost,
-            choice.gather_est.rows.max(1.0),
-            width,
-        )?;
-        let est = Estimate {
-            startup_cost: final_est.cost.startup,
-            total_cost: final_est.cost.total,
-            rows: final_est.rows,
-            width: width as u32,
-        };
-        let plan = PartialAggPlan {
-            partial_strategy: choice.partial_strategy,
-            final_strategy,
-            partial_est: choice.partial_est,
-            gather_est: choice.gather_est,
-            final_est: est,
-            workers: choice.workers,
-            merge_order: if choice.is_merge { choice.merge_order.clone() } else { Vec::new() },
-        };
-        let order = plan.merge_order.clone();
-        out.add(make_native(&choice.input, final_est.cost, final_est.rows, final_est.disabled_nodes, order, plan));
+        let mut strategies = Vec::with_capacity(2);
+        if keys.is_empty() {
+            strategies.push(AggStrategy::Plain);
+        } else {
+            if can_hash {
+                strategies.push(AggStrategy::Hashed);
+            }
+            if can_sort && choice.is_merge {
+                strategies.push(AggStrategy::Sorted);
+            }
+        }
+        for final_strategy in strategies {
+            let final_est = cost_agg(
+                st,
+                final_strategy,
+                false,
+                Some(&final_costs),
+                keys.len(),
+                groups,
+                a.aggrefs.len(),
+                &a.having,
+                choice.disabled,
+                gather_cost,
+                choice.gather_est.rows.max(1.0),
+                width,
+            )?;
+            let est = Estimate {
+                startup_cost: final_est.cost.startup,
+                total_cost: final_est.cost.total,
+                rows: final_est.rows,
+                width: width as u32,
+            };
+            let merge_order = if choice.is_merge { choice.merge_order.clone() } else { Vec::new() };
+            let order = if final_strategy == AggStrategy::Sorted { merge_order.clone() } else { Vec::new() };
+            let plan = PartialAggPlan {
+                partial_strategy: choice.partial_strategy,
+                final_strategy,
+                partial_est: choice.partial_est,
+                gather_est: choice.gather_est,
+                final_est: est,
+                workers: choice.workers,
+                merge_order,
+            };
+            out.add(make_native(&choice.input, final_est.cost, final_est.rows, final_est.disabled_nodes, order, plan));
+        }
     }
     Ok(())
 }
@@ -1009,6 +1021,23 @@ pub(crate) fn create_partial_distinct_paths(
     None
 }
 
+fn logical_contains_join(lp: &LogicalPlan) -> bool {
+    match &lp.node {
+        LogicalNode::Join(_) => true,
+        LogicalNode::Scan(s) => matches!(&s.source, crate::logical::ScanSource::Subquery(sub) if logical_contains_join(sub)),
+        LogicalNode::Filter(f) => logical_contains_join(&f.input),
+        LogicalNode::Project(p) => logical_contains_join(&p.input),
+        LogicalNode::Aggregate(a) => logical_contains_join(&a.input),
+        LogicalNode::Window(w) => logical_contains_join(&w.input),
+        LogicalNode::Sort(s) => logical_contains_join(&s.input),
+        LogicalNode::Limit(l) => logical_contains_join(&l.input),
+        LogicalNode::Distinct(d) => logical_contains_join(&d.input),
+        LogicalNode::SetOp(s) => logical_contains_join(&s.left) || logical_contains_join(&s.right),
+        LogicalNode::LockRows(l) => logical_contains_join(&l.input),
+        LogicalNode::BindCtes(b) => logical_contains_join(&b.input),
+    }
+}
+
 /// PG `create_distinct_paths` (src/backend/optimizer/plan/planner.c:5016).
 pub(crate) fn create_distinct_paths(
     st: &mut PlannerState,
@@ -1017,13 +1046,20 @@ pub(crate) fn create_distinct_paths(
 ) -> Result<Rel> {
     // Delegate final distinct path generation to `sort_limit::distinct_paths`, keeping
     // `create_partial_distinct_paths` gated off until `driving_scans` descends into `Distinct`.
+    // Preserve `parallel_mode_ok` when a join sits beneath `DISTINCT` so parallel paths remain
+    // available below joins (PG `incremental_sort`: `Unique -> Nested Loop -> Gather Merge -> Sort`),
+    // while disabling it for single-relation `DISTINCT` so `parallel::distinct::split_distinct` runs.
     let input_check = create_partial_distinct_paths(st, &Rel::new(goal.first_rows(), Rc::default()), d.on);
     debug_assert!(input_check.is_none());
-    let saved = st.parallel_mode_ok;
-    st.parallel_mode_ok = false;
-    let res = crate::sort_limit::distinct_paths(st, d, goal);
-    st.parallel_mode_ok = saved;
-    res
+    if logical_contains_join(&d.input) {
+        crate::sort_limit::distinct_paths(st, d, goal)
+    } else {
+        let saved = st.parallel_mode_ok;
+        st.parallel_mode_ok = false;
+        let res = crate::sort_limit::distinct_paths(st, d, goal);
+        st.parallel_mode_ok = saved;
+        res
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

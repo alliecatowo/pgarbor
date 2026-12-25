@@ -94,10 +94,25 @@ pub(crate) struct Member {
     pub domain: usize,
 }
 
+fn match_collation(o: &OpExpr) -> Oid {
+    if o.op.collation != 0 {
+        return o.op.collation;
+    }
+    o.args
+        .iter()
+        .find_map(|a| match &a.kind {
+            ExprKind::Collate(c) if c.collation != 0 => Some(c.collation),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Class {
     pub families: Rc<Vec<Oid>>,
     pub collation: Oid,
+    /// Distinguishes non-ICU explicit collations (e.g. `C` 950 vs `POSIX` 951) whose `OpRef::collation` is normalized to 0.
+    pub match_collation: Oid,
     pub members: Vec<Member>,
     /// The conditions it was made from.
     pub sources: Vec<usize>,
@@ -167,6 +182,7 @@ impl Problem {
         }
         let ExprKind::Op(o) = &clause.expr.kind else { return Ok(Some(clause)) };
         let (op, collation) = (o.op.op, o.op.collation);
+        let key_coll = match_collation(o);
         let Some((a, b)) = clause.operands().map(|(a, b)| (a.clone(), b.clone())) else { return Ok(Some(clause)) };
         if same(&a, &b) {
             if may_test_null(st.ctx.env, o) {
@@ -182,7 +198,7 @@ impl Problem {
         let (left, right, security) = (clause.left, clause.right, clause.security);
         let find = |classes: &Classes, e: &BoundExpr, ty: Oid| {
             classes.each().find_map(|(id, c)| {
-                let known = c.families == clause.families && c.collation == collation;
+                let known = c.families == clause.families && c.match_collation == key_coll;
                 let at = c.members.iter().position(|m| m.ty == ty && (!m.constant || m.domain == domain) && same(&m.expr, e));
                 at.filter(|_| known).map(|_| id)
             })
@@ -215,6 +231,7 @@ impl Problem {
             (None, None) => self.classes.add(Class {
                 families: clause.families.clone(),
                 collation,
+                match_collation: key_coll,
                 members: vec![new(a, left, facts.left), new(b, right, facts.right)],
                 security: (security, security),
                 ..Class::default()
@@ -236,22 +253,27 @@ impl Problem {
         let Some((a, b)) = clause.operands().map(|(a, b)| (a.clone(), b.clone())) else { return };
         let ExprKind::Op(o) = &clause.expr.kind else { return };
         let (op, collation) = (o.op.op, o.op.collation);
+        let key_coll = match_collation(o);
         let Some(facts) = self.ops.facts(st, op) else { return };
-        clause.left_class = Some(self.class_of(&a, facts.left, &clause.families, collation));
-        clause.right_class = Some(self.class_of(&b, facts.right, &clause.families, collation));
+        clause.left_class = Some(self.class_of_with(&a, facts.left, &clause.families, collation, key_coll));
+        clause.right_class = Some(self.class_of_with(&b, facts.right, &clause.families, collation, key_coll));
     }
 
     /// The class of an expression that rows are sorted by, if there is one.
     pub fn find_class(&self, e: &BoundExpr, ty: Oid, families: &Rc<Vec<Oid>>, collation: Oid) -> Option<usize> {
         self.classes.each().find_map(|(id, c)| {
-            let known = c.families == *families && c.collation == collation;
+            let known = c.families == *families && c.match_collation == collation;
             (known && c.members.iter().any(|m| m.ty == ty && (!m.constant || m.domain == 0) && same(&m.expr, e))).then_some(id)
         })
     }
 
     /// The same; a new one if there is none (PG `get_eclass_for_sort_expr`).
     pub fn class_of(&mut self, e: &BoundExpr, ty: Oid, families: &Rc<Vec<Oid>>, collation: Oid) -> usize {
-        if let Some(known) = self.find_class(e, ty, families, collation) {
+        self.class_of_with(e, ty, families, collation, collation)
+    }
+
+    fn class_of_with(&mut self, e: &BoundExpr, ty: Oid, families: &Rc<Vec<Oid>>, collation: Oid, match_coll: Oid) -> usize {
+        if let Some(known) = self.find_class(e, ty, families, match_coll) {
             return known;
         }
         let relids = self.relids(e);
@@ -260,6 +282,7 @@ impl Problem {
         self.classes.add(Class {
             families: families.clone(),
             collation,
+            match_collation: match_coll,
             members: vec![Member { expr: e.clone(), relids, constant, ty, domain: 0 }],
             relids,
             has_const: constant,
@@ -619,8 +642,9 @@ impl Problem {
 
     fn matching_class(&self, clause: &Clause, holds: &dyn Fn(&Member) -> bool) -> Option<(usize, usize)> {
         let ExprKind::Op(o) = &clause.expr.kind else { return None };
+        let key_coll = match_collation(o);
         self.classes.each().find_map(|(id, c)| {
-            let fits = c.has_const && c.collation == o.op.collation && c.families == clause.families;
+            let fits = c.has_const && c.match_collation == key_coll && c.families == clause.families;
             let at = c.members.iter().position(holds);
             at.filter(|_| fits).map(|at| (id, at))
         })
@@ -645,7 +669,7 @@ impl Problem {
         let clause = self.clauses[id].clone();
         let (Some(facts), Some((a, b))) = (self.operand_types(st, &clause), clause.operands()) else { return Ok(false) };
         let ExprKind::Op(o) = &clause.expr.kind else { return Ok(false) };
-        let collation = o.op.collation;
+        let key_coll = match_collation(o);
         let own = Relids::one(special.id);
         let mut merged = Vec::new();
         for (class, c) in self.classes.each() {
@@ -664,7 +688,7 @@ impl Problem {
             }
             let c = self.classes.get(class);
             // The constant of another equality would not drop the same rows.
-            if !c.has_const || c.collation != collation || c.families != clause.families {
+            if !c.has_const || c.match_collation != key_coll || c.families != clause.families {
                 continue;
             }
             let left = self.equate_with_constants(st, class, a, facts.left, special.left)?;

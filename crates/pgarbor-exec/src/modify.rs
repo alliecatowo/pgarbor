@@ -72,6 +72,8 @@ struct ModifyTableOp {
     part: usize,
     /// The target is a temporary relation, writable in a read-only transaction.
     temp_target: bool,
+    /// Input is a bare unfiltered `SeqScan` on the target table (eligible for bulk `RangeDelete`).
+    is_full_table_seq_scan: bool,
     op: ModifyOp,
     target: ModifyTarget,
     input: Box<dyn RowSource>,
@@ -337,11 +339,21 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
     if n.input.width() != b.table_desc(oid)?.ncols() + 1 + policy.system.len() {
         policy.members.clear();
     }
+    let is_full_table_seq_scan = matches!(
+        &n.input.kind,
+        NodeKind::SeqScan(s)
+            if s.table.oid == oid
+                && s.with_rowid
+                && s.filter.is_none()
+                && s.tid.is_none()
+                && s.sample.is_none()
+    );
     Ok(Box::new(ModifyTableOp {
         part,
         op: n.op,
         target: n.target.clone(),
         temp_target,
+        is_full_table_seq_scan,
         input,
         rowid_slot: n.rowid_slot,
         insert: n.insert.clone(),
@@ -418,6 +430,89 @@ impl ModifyTableOp {
         })
     }
 
+    /// Attempt an O(log N) table-wide bulk DELETE via `RangeDelete` without decoding tuples or
+    /// materializing `Vec<Row>`. Returns `Ok(None)` when any precondition fails.
+    fn try_bulk_delete(&self, ex: &mut Executor, td: &TableDesc) -> Result<Option<u64>> {
+        if self.op != ModifyOp::Delete
+            || !self.is_full_table_seq_scan
+            || td.kind != RelKind::Table
+            || !self.returning.is_empty()
+            || !self.target.wco.is_empty()
+            || !td.fks_in.is_empty()
+            || !td.unfinished.is_empty()
+            || ex.cx.stmt.view.is_some()
+            || !ex.txn().can_bulk_write()
+            || td.oid == u32::MAX
+            || td.indexes.iter().any(|i| i.oid == u32::MAX)
+        {
+            return Ok(None);
+        }
+        {
+            let snap = ex.se().env.snapshot();
+            let Some(rel) = snap.relation(td.oid) else { return Ok(None) };
+            if rel.row_security
+                || rel.force_row_security
+                || snap.is_partitioned(td.oid)
+                || !snap.inheritance_children(td.oid).is_empty()
+                || !snap.partition_children(td.oid).is_empty()
+            {
+                return Ok(None);
+            }
+            if snap.triggers_of(td.oid).any(|t| {
+                t.events.contains(&TriggerEvent::Delete)
+                    && (t.row || t.old_table.is_some() || t.new_table.is_some())
+            }) {
+                return Ok(None);
+            }
+        }
+        let mut prefix_bufs: Vec<[u8; 4]> = Vec::with_capacity(1 + td.indexes.len());
+        prefix_bufs.push(td.oid.to_be_bytes());
+        for idx in &td.indexes {
+            prefix_bufs.push(idx.oid.to_be_bytes());
+        }
+        let prefix_refs: Vec<&[u8]> = prefix_bufs.iter().map(|b| &b[..]).collect();
+        if ex.txn().has_other_key_locks_with_prefixes(&prefix_refs) {
+            return Ok(None);
+        }
+        // Upgrade table lock to Exclusive (NoWait) so no concurrent writer can slip in between
+        // count_prefix_range and delete_range or modify rows covered by RangeDelete without seeing
+        // per-row locks; concurrent SELECT (AccessShare) readers remain unblocked.
+        if !ex.txn().lock_relation(td.oid, LockMode::Exclusive, WaitPolicy::NoWait)? {
+            return Ok(None);
+        }
+
+        let heap_start = td.oid.to_be_bytes();
+        let heap_end = (td.oid + 1).to_be_bytes();
+        let count = ex.txn().count_prefix_range(&heap_start, &heap_end)?;
+        if count == 0 {
+            ex.txn().unlock_relation(td.oid, LockMode::Exclusive)?;
+        } else if count < 10_000 {
+            ex.txn().unlock_relation(td.oid, LockMode::Exclusive)?;
+            return Ok(None);
+        } else {
+            ex.txn().write_xid();
+            ex.txn().delete_range(&heap_start, &heap_end)?;
+            for idx in &td.indexes {
+                let s = idx.oid.to_be_bytes();
+                let e = (idx.oid + 1).to_be_bytes();
+                ex.txn().delete_range(&s, &e)?;
+            }
+            let pos_lo = pgarbor_common::rowver::positions_key(td.oid);
+            let pos_hi = pgarbor_common::rowver::positions_key(td.oid + 1);
+            ex.txn().delete_range(&pos_lo, &pos_hi)?;
+            let gap_lo = pgarbor_common::rowver::vacated_key(td.oid, 0);
+            let gap_hi = pgarbor_common::rowver::vacated_key(td.oid + 1, 0);
+            ex.txn().delete_range(&gap_lo[..12], &gap_hi[..12])?;
+            let (spc_lo, spc_hi) = crate::heap_space::record_range(td.oid);
+            if let std::ops::Bound::Excluded(hi) = spc_hi {
+                ex.txn().delete_range(&spc_lo, &hi)?;
+            }
+            crate::stat_counts::changed(ex, td, [0, 0, count as i64]);
+            ex.cx.stmt.rows_modified += count;
+        }
+        Ok(Some(count))
+    }
+
     /// Lock the target, drain the input, apply every row and evaluate RETURNING into `queue` (module docs, steps 1-4).
     /// Lock, fire the BEFORE STATEMENT triggers and read the input. MERGE also runs here.
     fn start(&mut self, ex: &mut Executor) -> Result<()> {
@@ -434,6 +529,23 @@ impl ModifyTableOp {
         let events = self.statement_events()?;
         for (event, updated) in &events {
             crate::triggers::before_statement_once(ex.cx, oid, *event, updated)?;
+        }
+
+        if let Some(count) = self.try_bulk_delete(ex, &td)? {
+            let p = Progress {
+                td,
+                events,
+                input_rows: Vec::new().into_iter(),
+                count,
+                seen: HashSet::new(),
+                conflict: ConflictState::default(),
+                delete_cache: None,
+                ticks: 0,
+                order: None,
+                pull: false,
+            };
+            self.finish(ex, &p)?;
+            return Ok(());
         }
 
         // Halloween protection: nothing is written before the whole input has been read.
@@ -456,6 +568,35 @@ impl ModifyTableOp {
             }
         }
         let order = (ex.cx.stmt.after.len() > queued).then(|| EventOrder { marks: marks.into_iter(), moved: 0 });
+
+        if self.op == ModifyOp::Insert
+            && order.is_none()
+            && let Some(spec) = &self.insert
+            && dml_insert::can_bulk_insert(
+                ex,
+                &td,
+                spec,
+                self.returning.is_empty(),
+                self.carried.is_empty(),
+                self.target.wco.is_empty(),
+            )?
+            && let Some(count) = dml_insert::insert_rows_bulk(ex, &td, spec, &mut input_rows)?
+        {
+            let p = Progress {
+                td,
+                events,
+                input_rows: Vec::new().into_iter(),
+                count,
+                seen: HashSet::new(),
+                conflict: ConflictState::default(),
+                delete_cache: None,
+                ticks,
+                order: None,
+                pull: false,
+            };
+            self.finish(ex, &p)?;
+            return Ok(());
+        }
 
         let delete_cache = if self.op == ModifyOp::Delete && td.kind == pgarbor_catalog::model::RelKind::Table {
             Some(dml_delete::DeleteCache::new(ex, &td)?)

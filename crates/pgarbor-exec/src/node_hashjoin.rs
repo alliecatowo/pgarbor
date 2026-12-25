@@ -39,7 +39,7 @@ use pgarbor_types::{Datum, TypeId};
 use crate::build::BuildCtx;
 use crate::eval::{eval, eval_exprs, eval_opt_qual};
 use crate::hash_join_space::{self, Size};
-use crate::memory_model::minimal_tuple;
+use crate::memory_model::raw_minimal_tuple;
 use crate::runtime::{Executor, Row, RowSource};
 
 /// One inner (build side) row.
@@ -91,6 +91,10 @@ impl SharedHashTable {
             }),
             cond: Condvar::new(),
         }
+    }
+
+    fn participants(&self) -> usize {
+        self.participants
     }
 
     /// Wake any participant waiting at the build or probe barrier so errors never deadlock.
@@ -651,7 +655,7 @@ fn measure_rows(
     let Some((types, size)) = measured else { return Ok(None) };
     let sizes: Option<Vec<usize>> = rows
         .iter()
-        .map(|row| minimal_tuple(ex.cx, types, row).map(|tuple| tuple + hash_join_space::TUPLE_OVERHEAD))
+        .map(|row| raw_minimal_tuple(ex.cx, types, row).map(|tuple| tuple + hash_join_space::TUPLE_OVERHEAD))
         .collect();
     let Some(sizes) = sizes else {
         return Ok(None);
@@ -709,7 +713,6 @@ pub fn build_hash_join(node: &PlanNode, n: &HashJoinNode, b: &mut BuildCtx) -> R
         n.inner.width(),
     )?;
     op.outer_first = n.outer.est.startup_cost < n.inner.est.total_cost;
-    op.measured = b.stats.is_some().then(|| (n.inner.out_types(), Size::new(b.cx, n)));
     if n.parallel {
         op.shared = b.participant.as_ref().and_then(|p| p.hash_table(node)).map(|table| SharedHandle {
             table,
@@ -717,6 +720,8 @@ pub fn build_hash_join(node: &PlanNode, n: &HashJoinNode, b: &mut BuildCtx) -> R
             probe_done: false,
         });
     }
+    let participants = op.shared.as_ref().map(|h| h.table.participants());
+    op.measured = b.stats.is_some().then(|| (n.inner.out_types(), Size::new(b.cx, n, participants)));
     // Keys are equal under the collation of their operator, whatever that of the operands.
     for (key, eq) in op.key_cols.iter_mut().zip(&n.eq_ops) {
         key.collation = eq.collation;

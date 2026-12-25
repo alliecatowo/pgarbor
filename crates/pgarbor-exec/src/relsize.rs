@@ -289,7 +289,7 @@ fn table_pages(ex: &mut Executor, oid: Oid, indexes: Indexes) -> Result<Pages> {
 /// Whether building `idx` merges equal keys into posting lists (PG `_bt_load`, `_bt_allequalimage`): a btree that
 /// is not unique, has no INCLUDE columns, keeps `deduplicate_items` on, and whose key types are equal only when
 /// their bytes are.
-fn deduplicates(env: &CatalogEnv, idx: &IndexDesc) -> bool {
+pub(crate) fn deduplicates(env: &CatalogEnv, idx: &IndexDesc) -> bool {
     let off = idx.options.iter().any(|o| o == "deduplicate_items=false" || o == "deduplicate_items=off");
     let image = |col: &KeyColumn| {
         let mut oid = col.ty.oid;
@@ -326,7 +326,7 @@ pub(crate) fn dedup_build_pages(ex: &mut Executor, idx: &IndexDesc, key_size: us
 }
 
 /// A hash of the key that `row` has in `idx`: of its stored entry where there is one, without the row id.
-fn key_hash(env: &CatalogEnv, idx: &IndexDesc, row: &[Datum], entries: Option<&[Vec<u8>]>) -> Result<u64> {
+pub(crate) fn key_hash(env: &CatalogEnv, idx: &IndexDesc, row: &[Datum], entries: Option<&[Vec<u8>]>) -> Result<u64> {
     let mut hasher = std::hash::DefaultHasher::new();
     if let Some(entry) = entries.and_then(<[_]>::first) {
         // The types of a deduplicating index say where each value ends; what follows the last is the row id.

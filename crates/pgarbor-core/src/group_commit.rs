@@ -201,7 +201,182 @@ fn execute_batch(
     let mut only_pending_indices: BTreeMap<(BranchId, Oid), Vec<usize>> = BTreeMap::new();
     let mut wrote_any = false;
 
+    // Group fast-path members (non-empty plain overlays with no guarded writes, DB ops, or
+    // prepared GIDs) by `(branch, database)` so concurrent commits in a batch share ONE CoW
+    // B-tree traversal instead of duplicating root-to-leaf pages per member.
+    let mut coalesced_groups: BTreeMap<(BranchId, Oid), Vec<usize>> = BTreeMap::new();
+    let mut handled = vec![false; len];
+    if len >= 2 {
+        for (i, item) in batch.iter().enumerate() {
+            if item.only_pending {
+                only_pending_indices
+                    .entry((item.txn.branch, item.txn.database))
+                    .or_default()
+                    .push(i);
+                handled[i] = true;
+                continue;
+            }
+            if item.txn.guarded.is_empty()
+                && item.txn.database_ops.is_empty()
+                && item.txn.prepared_gid.is_none()
+                && !item.txn.overlay.is_empty()
+            {
+                coalesced_groups
+                    .entry((item.txn.branch, item.txn.database))
+                    .or_default()
+                    .push(i);
+            }
+        }
+        // Only coalesce groups with 2+ members; singletons use the regular path below.
+        coalesced_groups.retain(|_, indices| indices.len() >= 2);
+        for ((branch, db), indices) in coalesced_groups {
+            for &idx in &indices {
+                handled[idx] = true;
+            }
+            let cp = w.checkpoint();
+            let dir = w.directory_root();
+            let rec = match directory::load_record(&w.tree(dir), &branch) {
+                Ok(Some(rec)) => rec,
+                Ok(None) => {
+                    let err = pgarbor_branches::error::branch_id_not_found(&branch);
+                    for idx in indices {
+                        outcomes[idx] = Some(Err(err.clone()));
+                        counters.record_isolated_error();
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    for idx in indices {
+                        outcomes[idx] = Some(Err(e.clone()));
+                        counters.record_isolated_error();
+                    }
+                    continue;
+                }
+            };
+            let mut merged_local: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+            let mut merged_shared: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+            let mut merged_features = 0u64;
+            let mut valid_indices: Vec<usize> = Vec::with_capacity(indices.len());
+            let mut saved_local: Vec<(usize, Vec<(RelId, u64)>)> = Vec::with_capacity(indices.len());
+            let mut ok_gen = rec.generation;
+            let old_root = rec.database_root(db);
+
+            for &idx in &indices {
+                let item = &mut batch[idx];
+                if !rec.is_active() || rec.generation != item.txn.generation {
+                    outcomes[idx] = Some(Err(error::branch_changed_under_transaction(&item.txn.branch_name)));
+                    counters.record_isolated_error();
+                    continue;
+                }
+                if old_root.is_none() {
+                    outcomes[idx] = Some(Err(error::database_not_in_branch(db, &item.txn.branch_name)));
+                    counters.record_isolated_error();
+                    continue;
+                }
+                let saved = match item.txn.save_slot_counters() {
+                    Ok(saved) => saved,
+                    Err(e) => {
+                        outcomes[idx] = Some(Err(e));
+                        counters.record_isolated_error();
+                        continue;
+                    }
+                };
+                for (k, v) in item.txn.overlay.committed_entries() {
+                    if db != crate::shared_keys::SHARED_DATABASE_OID
+                        && crate::shared_keys::is_shared_key(&k)
+                    {
+                        merged_shared.insert(k, v);
+                    } else {
+                        merged_local.insert(k, v);
+                    }
+                }
+                merged_features |= item.txn.features;
+                ok_gen = item.txn.generation;
+                saved_local.push((idx, saved));
+                valid_indices.push(idx);
+            }
+            if valid_indices.is_empty() {
+                continue;
+            }
+            let old_root = match old_root {
+                Some(r) => r,
+                None => continue,
+            };
+            let shared_root = if !merged_shared.is_empty() {
+                match rec.database_root(crate::shared_keys::SHARED_DATABASE_OID) {
+                    Some(r) => Some(r),
+                    None => {
+                        let err = error::database_not_in_branch(
+                            crate::shared_keys::SHARED_DATABASE_OID,
+                            &rec.name,
+                        );
+                        for idx in valid_indices {
+                            outcomes[idx] = Some(Err(err.clone()));
+                            counters.record_isolated_error();
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            let apply_res = (|| -> Result<()> {
+                merged_local.remove(&pgarbor_common::stats_keys::own_stats_stamp_key());
+                if merged_local.keys().any(|k| pgarbor_common::stats_keys::is_stats_row_key(k)) {
+                    let stamp = commit_seq.0.to_be_bytes().to_vec();
+                    merged_local.insert(pgarbor_common::stats_keys::stats_stamp_key(), Some(stamp));
+                }
+                w.require_feature(merged_features);
+                let new_root = w.apply(old_root, &WriteBatch::from_map(merged_local))?;
+                let mut changed = Vec::with_capacity(2);
+                if new_root != old_root || shared_root.is_none() {
+                    changed.push((db, new_root));
+                }
+                if let Some(old_shared) = shared_root {
+                    let new_shared = w.apply(old_shared, &WriteBatch::from_map(merged_shared))?;
+                    changed.push((crate::shared_keys::SHARED_DATABASE_OID, new_shared));
+                }
+                let ctx = OpCtx { commit_seq, now_unix_ms: commit::now_unix_ms() };
+                let new_dir = {
+                    let mut t = w.tree(dir);
+                    for (database, root) in changed {
+                        ops::advance_head(&mut t, &ctx, &branch, ok_gen, database, root)?;
+                    }
+                    directory::store_next_xid(&mut t, batch[valid_indices[0]].txn.engine.peek_next_txn_id())?;
+                    batch[valid_indices[0]].txn.engine.store_attribute_version(&mut t)?;
+                    t.root()
+                };
+                w.set_directory_root(new_dir);
+                Ok(())
+            })();
+            match apply_res {
+                Ok(()) => {
+                    w.freeze_private();
+                    for (idx, saved) in saved_local {
+                        batch[idx].txn.session.update_activity(|a| a.xid_commit_seq = Some(commit_seq));
+                        saved_slots[idx] = saved;
+                        for &relid in &batch[idx].seq_relids {
+                            written_seq_keys.insert((branch, db, relid));
+                        }
+                    }
+                    touched_scopes.insert((branch, db), ok_gen);
+                    wrote_any = true;
+                }
+                Err(_) => {
+                    // Fall back to individual per-member checkpoints for exact error isolation.
+                    w.rollback_to(cp);
+                    for idx in valid_indices {
+                        handled[idx] = false;
+                    }
+                }
+            }
+        }
+    }
+
     for (i, item) in batch.iter_mut().enumerate() {
+        if handled[i] {
+            continue;
+        }
         if item.only_pending {
             only_pending_indices.entry((item.txn.branch, item.txn.database)).or_default().push(i);
             continue;
@@ -601,12 +776,36 @@ mod native {
 
         /// Submit a prepared commit request. Either leads a batch immediately or waits on its
         /// per-request condvar until a leader promotes it or completes its commit.
+        ///
+        /// Fast path for `synchronous_commit = off`: drains any already-queued writers under the
+        /// initial lock acquisition and returns immediately with zero delay and zero extra lock
+        /// round-trips or `batch_sessions` allocation.
         pub(crate) fn commit(&self, txn: Txn, seq_relids: Vec<RelId>, only_pending: bool) -> Result<CommitOutcome> {
+            let defer = !txn.synchronous_commit().requires_sync_on_commit();
             let req = CommitRequest { txn, seq_relids, only_pending };
+            let mut batch: Vec<CommitRequest>;
+            let mut followers: Vec<Arc<CommitSlot>>;
+            let drained_deferred: bool;
             {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if !state.leader_active {
                     state.leader_active = true;
+                    if defer || !req.txn.engine.container().is_syncing() {
+                        let qlen = state.queue.len().min(MAX_BATCH_SIZE - 1);
+                        batch = Vec::with_capacity(1 + qlen);
+                        followers = Vec::with_capacity(qlen);
+                        batch.push(req);
+                        if qlen > 0 {
+                            Self::drain_queue_requests(&mut state, &mut followers, &mut batch);
+                        }
+                        state.last_batch_size = batch.len();
+                        drained_deferred = true;
+                    } else {
+                        batch = Vec::with_capacity(1);
+                        followers = Vec::new();
+                        batch.push(req);
+                        drained_deferred = false;
+                    }
                 } else {
                     let slot = CommitSlot::new(req);
                     state.queue.push_back(Arc::clone(&slot));
@@ -615,7 +814,7 @@ mod native {
                     return self.wait_as_follower(slot);
                 }
             }
-            self.run_as_leader(req)
+            self.run_as_leader_batch(batch, followers, drained_deferred)
         }
 
         // PG 18.7 `procarray.c`: `ProcArrayGroupClearXid` follower wait loop.
@@ -651,14 +850,46 @@ mod native {
         // PG 18.7 `xlog.c`: `XLogFlush` leader collection + `CommitDelay` / `CommitSiblings`
         // heuristic, followed by one durable `WriteTxn` and follower wakeups outside locks.
         fn run_as_leader(&self, first: CommitRequest) -> Result<CommitOutcome> {
+            let defer = !first.txn.synchronous_commit().requires_sync_on_commit();
             let engine = Arc::clone(&first.txn.engine);
-            let mut guard = LeaderGuard { gc: self, active: true, followers: Vec::new() };
-            let mut batch: Vec<CommitRequest> = Vec::with_capacity(MAX_BATCH_SIZE.min(16));
-            let mut batch_sessions: Vec<SessionId> = Vec::with_capacity(MAX_BATCH_SIZE.min(16));
-            batch_sessions.push(first.txn.session.id);
-            batch.push(first);
+            let mut batch: Vec<CommitRequest>;
+            let mut followers: Vec<Arc<CommitSlot>>;
+            let already_drained = if defer || !engine.container().is_syncing() {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let qlen = state.queue.len().min(MAX_BATCH_SIZE - 1);
+                batch = Vec::with_capacity(1 + qlen);
+                followers = Vec::with_capacity(qlen);
+                batch.push(first);
+                if qlen > 0 {
+                    Self::drain_queue_requests(&mut state, &mut followers, &mut batch);
+                }
+                state.last_batch_size = batch.len();
+                true
+            } else {
+                batch = Vec::with_capacity(1);
+                followers = Vec::new();
+                batch.push(first);
+                false
+            };
+            self.run_as_leader_batch(batch, followers, already_drained)
+        }
 
-            self.collect_batch(&engine, &mut guard.followers, &mut batch, &mut batch_sessions);
+        fn run_as_leader_batch(
+            &self,
+            mut batch: Vec<CommitRequest>,
+            followers: Vec<Arc<CommitSlot>>,
+            already_drained: bool,
+        ) -> Result<CommitOutcome> {
+            let engine = Arc::clone(&batch[0].txn.engine);
+            let mut guard = LeaderGuard { gc: self, active: true, followers };
+
+            if !already_drained {
+                let mut batch_sessions: Vec<SessionId> = Vec::with_capacity(MAX_BATCH_SIZE.min(16));
+                for req in &batch {
+                    batch_sessions.push(req.txn.session.id);
+                }
+                self.collect_batch(&engine, &mut guard.followers, &mut batch, &mut batch_sessions);
+            }
             let followers = std::mem::take(&mut guard.followers);
             let mut results = execute_batch(&engine, &self.counters, batch);
 
@@ -733,6 +964,22 @@ mod native {
                 };
                 if let Some(req) = slot.take_request() {
                     batch_sessions.push(req.txn.session.id);
+                    batch.push(req);
+                    followers.push(slot);
+                }
+            }
+        }
+
+        fn drain_queue_requests(
+            state: &mut QueueState,
+            followers: &mut Vec<Arc<CommitSlot>>,
+            batch: &mut Vec<CommitRequest>,
+        ) {
+            while batch.len() < MAX_BATCH_SIZE {
+                let Some(slot) = state.queue.pop_front() else {
+                    break;
+                };
+                if let Some(req) = slot.take_request() {
                     batch.push(req);
                     followers.push(slot);
                 }

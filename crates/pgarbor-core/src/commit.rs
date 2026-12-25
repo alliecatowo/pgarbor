@@ -327,8 +327,9 @@ pub(crate) fn apply_commit_with_pending(
     let old_root = root_of(db)?;
     // Shared rows go to their own tree; both roots move in this one storage transaction.
     // A session of the shared database keeps every key in that one tree.
+    let (map, range_deletes, sorted_runs) = txn.overlay.committed_parts();
     let (shared, mut local): (BTreeMap<_, _>, BTreeMap<_, _>) =
-        txn.overlay.committed_entries().into_iter().partition(|(k, _)| db != SHARED_DATABASE_OID && is_shared_key(k));
+        map.into_iter().partition(|(k, _)| db != SHARED_DATABASE_OID && is_shared_key(k));
     let mut shared = shared;
     for write in &txn.guarded {
         // As for the other writes: each key is read and written in the tree that has it.
@@ -365,7 +366,7 @@ pub(crate) fn apply_commit_with_pending(
             local.insert(key.to_vec(), Some(st.encode()?));
         }
     }
-    let local = WriteBatch::from_map(local);
+    let local = WriteBatch::from_parts(local, range_deletes, sorted_runs);
     w.require_feature(txn.features);
     let new_root = w.apply(old_root, &local)?;
     let mut changed = Vec::with_capacity(2);

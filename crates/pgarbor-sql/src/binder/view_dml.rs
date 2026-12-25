@@ -1081,7 +1081,7 @@ pub fn rewrite_update(b: &mut Binder, upd: &mut BoundUpdate) -> Result<()> {
     let base_targets: Vec<i16> = upd.assignments.iter().flat_map(|a| a.targets.iter().map(|t| t.attnum)).collect();
     check_distinct_base_columns(b, &info, &base_targets)?;
     let quals = view_quals(&info, upd.target_rt)?;
-    upd.where_ = and_all(upd.where_.take().into_iter().chain(quals.plain).collect());
+    upd.where_ = and_all(quals.plain.into_iter().chain(upd.where_.take()).collect());
     upd.policies = quals.barrier;
     upd.target = tt;
     Ok(())
@@ -1097,7 +1097,7 @@ pub fn rewrite_delete(b: &mut Binder, del: &mut BoundDelete) -> Result<()> {
     let entry = range_entry(&mut del.range_table, del.target_rt);
     require_levels(&info, &mut tt, entry, vec![(acl_mode::DELETE, Vec::new())])?;
     let quals = view_quals(&info, del.target_rt)?;
-    del.where_ = and_all(del.where_.take().into_iter().chain(quals.plain).collect());
+    del.where_ = and_all(quals.plain.into_iter().chain(del.where_.take()).collect());
     del.policies = quals.barrier;
     del.target = tt;
     Ok(())

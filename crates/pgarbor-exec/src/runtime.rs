@@ -348,6 +348,8 @@ pub struct Runtime {
     pub(crate) stores: crate::store_space::NodeStores,
     /// Bound domain constraints by domain OID (filled lazily by `eval_cast`).
     pub domains: HashMap<Oid, Rc<DomainRt>>,
+    /// Composite type layout first seen at each `json[b]_populate_record` call site (PG `fn_extra`).
+    pub(crate) populate_layouts: HashMap<usize, crate::record_check::RowLayout>,
     /// Values of the enclosing simple-form `CASE x WHEN ...` operands (innermost last), read by
     /// `ExprKind::CaseTestValue`.
     pub case_stack: Vec<Datum>,

@@ -68,6 +68,117 @@ use std::sync::Arc;
 /// (amendment pgarbor-common-row-versions).
 pub const FIRST_TXN_ID: u64 = 3;
 
+/// Background checkpointer wakeup interval for flushing deferred commits.
+#[cfg(not(target_arch = "wasm32"))]
+const CHECKPOINTER_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Reserved backend PID for the real background checkpointer thread (distinct from
+/// autovacuum launcher at `FIRST_PID - 1` and client backends starting at `FIRST_PID`).
+#[cfg(not(target_arch = "wasm32"))]
+const CHECKPOINTER_PID: i32 = crate::session::FIRST_PID - 2;
+
+/// Real background checkpointer thread state owned by [`Engine`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct Checkpointer {
+    running: AtomicBool,
+    start_ms: AtomicU64,
+    stop: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Checkpointer {
+    fn new() -> Self {
+        Self {
+            running: AtomicBool::new(false),
+            start_ms: AtomicU64::new(0),
+            stop: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+            thread: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn start(&self, container: Container) {
+        if container.is_read_only() || container.host_path().is_none() {
+            return;
+        }
+        let mut handle = self.thread.lock().unwrap_or_else(|e| e.into_inner());
+        if handle.is_some() {
+            return;
+        }
+        let stop = Arc::clone(&self.stop);
+        let started_ms = now_unix_ms();
+        let spawned = std::thread::Builder::new()
+            .name("pgarbor-checkpointer".into())
+            .spawn(move || {
+                loop {
+                    let (lock, cv) = &*stop;
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if *guard {
+                        break;
+                    }
+                    let (guard, _) = cv
+                        .wait_timeout(guard, CHECKPOINTER_INTERVAL)
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *guard {
+                        break;
+                    }
+                    drop(guard);
+                    if container.is_poisoned() {
+                        break;
+                    }
+                    if container.has_pending_durable() {
+                        let _ = container.flush_durable();
+                    }
+                }
+            });
+        if let Ok(t) = spawned {
+            self.start_ms.store(started_ms, Ordering::Release);
+            self.running.store(true, Ordering::Release);
+            *handle = Some(t);
+        }
+    }
+
+    fn stop(&self) {
+        let (lock, cv) = &*self.stop;
+        {
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if *stopped {
+                return;
+            }
+            *stopped = true;
+        }
+        cv.notify_all();
+        self.running.store(false, Ordering::Release);
+        let handle = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(t) = handle.filter(|t| t.thread().id() != std::thread::current().id()) {
+            let _ = t.join();
+        }
+    }
+
+    fn info(&self) -> Option<(i32, u64)> {
+        self.running
+            .load(Ordering::Acquire)
+            .then(|| (CHECKPOINTER_PID, self.start_ms.load(Ordering::Acquire)))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug)]
+struct Checkpointer;
+
+#[cfg(target_arch = "wasm32")]
+impl Checkpointer {
+    fn new() -> Self {
+        Self
+    }
+    fn start(&self, _container: Container) {}
+    fn stop(&self) {}
+    fn info(&self) -> Option<(i32, u64)> {
+        None
+    }
+}
+
 // CONTRACT
 /// A matched (storage snapshot, branch record, database tree) triple — see module docs.
 #[derive(Clone, Debug)]
@@ -141,7 +252,14 @@ pub struct Engine {
     session_sync_commit: std::sync::Mutex<std::collections::HashMap<SessionId, crate::durability::SynchronousCommit>>,
     /// Last `Server::checkpoints` value that triggered `container.flush_durable()`.
     last_flushed_checkpoint: AtomicU64,
+    checkpointer: Checkpointer,
     pub(crate) closed: AtomicBool,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.checkpointer.stop();
+    }
 }
 
 // CONTRACT: compile-time proof of the sharing model.
@@ -183,6 +301,7 @@ impl Engine {
             reclaim: pgarbor_storage::gc::ReclaimCoordinator::new(),
             session_sync_commit: std::sync::Mutex::new(std::collections::HashMap::new()),
             last_flushed_checkpoint: AtomicU64::new(0),
+            checkpointer: Checkpointer::new(),
             closed: AtomicBool::new(false),
         }
     }
@@ -210,7 +329,9 @@ impl Engine {
         let mut engine = Engine::from_parts(container, branches, options.clone());
         engine.next_txn = AtomicU64::new(FRESH_NEXT_XID);
         engine.oldest_xid = FRESH_OLDEST_XID;
-        Ok(Arc::new(engine))
+        let engine = Arc::new(engine);
+        engine.checkpointer.start(engine.container.clone());
+        Ok(engine)
     }
 
     fn vfs_of(options: &EngineOptions) -> Arc<dyn Vfs> {
@@ -264,17 +385,20 @@ impl Engine {
         engine.next_txn = AtomicU64::new(next_xid.unwrap_or(FIRST_TXN_ID).max(FIRST_TXN_ID));
         engine.oldest_xid = directory::oldest_xid(&engine.container.snapshot().directory())?.unwrap_or(FIRST_TXN_ID);
         engine.restore_prepared()?;
-        Ok(Arc::new(engine))
+        let engine = Arc::new(engine);
+        engine.checkpointer.start(engine.container.clone());
+        Ok(engine)
     }
 
-    /// Clean shutdown: refuse new sessions (`closed = true`), `sequences.flush_all(self)` (skipped
-    /// for read-only engines), and flush any deferred superblock commits. Does not wait for
-    /// sessions; dropping the last `Arc` releases the file.
+    /// Clean shutdown: refuse new sessions (`closed = true`), stop the background checkpointer,
+    /// `sequences.flush_all(self)` (skipped for read-only engines), and flush any deferred
+    /// superblock commits. Does not wait for sessions; dropping the last `Arc` releases the file.
     pub fn close(&self) -> Result<()> {
         // Idempotent: only the first call flushes.
         if self.closed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        self.checkpointer.stop();
         if self.is_read_only() {
             return Ok(());
         }
@@ -282,6 +406,12 @@ impl Engine {
         let dur_res = self.container.flush_durable();
         seq_res?;
         dur_res
+    }
+
+    /// Real background checkpointer `(pid, start_unix_ms)` while running (file-backed writable
+    /// containers on non-wasm32 targets only).
+    pub fn checkpointer_info(&self) -> Option<(i32, u64)> {
+        self.checkpointer.info()
     }
 
     /// Current session-level `synchronous_commit` setting (defaults to `On`).
@@ -931,6 +1061,7 @@ mod tests {
             cancel_key_len: 4,
             internal: false,
             autovacuum: false,
+            ssl: None,
         };
         let session = e.attach_session(&req).unwrap();
         let params = SequenceParams {

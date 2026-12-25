@@ -147,6 +147,7 @@ fn constraints_of_no_domain_are_found_by_every_scan() {
 fn a_distinct_key_is_shown_as_the_input_computes_it() {
     let db = Database::in_memory().expect("create");
     let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("SET enable_sort = off").expect("set");
     let plan = lines(&mut s, "EXPLAIN (COSTS OFF) SELECT DISTINCT (i || '/' || j)::pg_lsn FROM generate_series(1, 3) i, generate_series(1, 3) j");
     assert_eq!(plan[1], "  Group Key: ((((i.i)::text || '/'::text) || (j.j)::text))::pg_lsn");
 }

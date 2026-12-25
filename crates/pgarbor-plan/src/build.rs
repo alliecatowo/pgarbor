@@ -500,7 +500,7 @@ pub(crate) fn add_table_identity(plan: &mut LogicalPlan, refs: &[(u32, i16)], nu
                 }
                 return;
             }
-            if refs.iter().any(|&(r, _)| r == rt) {
+            if refs.iter().any(|&(r, att)| r == rt && (nullable || att == -6)) {
                 plan.vars.push(BoundExpr::column(0, rt, -6, TypeId::OID));
                 plan.out.push(OutCol { name: "tableoid".into(), ty: TypeId::OID });
             }
@@ -733,6 +733,13 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
         RangeKind::Subquery { query } => {
             if let Some(view) = entry.access.view {
                 let (select_cols, check_as) = (entry.access.select_cols.clone(), entry.access.check_as);
+                // PG checks the view before the underlying relations it expands to.
+                st.unscanned.push(pgarbor_sql::ir::RulePrivilege {
+                    table: view,
+                    mode: pgarbor_catalog::model::acl_mode::SELECT,
+                    columns: select_cols.clone(),
+                    check_as,
+                });
                 st.view_access.push(crate::plan::ViewAccess { view, select_cols, check_as });
             }
             if !entry.access.rls_wrapper && row_marks::is_barrier(st, entry.access.view) {
@@ -767,8 +774,24 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                         st.dep_functions.push(oid);
                     }
                 }
+                let expr = crate::simplify::simplify_node(st.ctx, f.expr.clone())?;
+                // PG simplifies `t.col` inside an inlined scalar function in FROM (e.g. `extractq2(int8_tbl)`)
+                // directly to `int8_tbl.q2` instead of `(int8_tbl.*).q2`.
+                let expr = match &expr.kind {
+                    ExprKind::FieldSelect(fs)
+                        if fs.field > 0
+                            && matches!(&fs.arg.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum == 0)
+                            && pgarbor_types::TypeEnv::composite_fields(st.ctx.env, fs.arg.ty.oid).is_some_and(|fields| {
+                                usize::try_from(fs.field - 1).ok().is_some_and(|idx| idx < fields.len() && !fields[idx].dropped)
+                            }) =>
+                    {
+                        let ExprKind::Column(c) = &fs.arg.kind else { unreachable!() };
+                        BoundExpr::column(c.levels_up, c.rt_index, fs.field, expr.ty).collated(expr.collation)
+                    }
+                    _ => expr,
+                };
                 items.push(FunctionItem {
-                    expr: f.expr.clone(),
+                    expr,
                     columns: f.columns.iter().map(|c| c.ty).collect(),
                     names: f.columns.iter().map(|c| c.name.clone()).collect(),
                 });

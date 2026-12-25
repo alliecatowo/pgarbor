@@ -1005,8 +1005,11 @@ fn in_array_test(
         ExprKind::Array(Box::new(ArrayExpr { elements: coerced, elem_type: common, multidims: false })),
         TypeId::of(common_array),
     );
-    // The array of the common type is then converted to what the operator takes, as a whole.
-    if common_array != array_type {
+    // PG `coerce_to_target_type`: coercing a specific composite array type to record[] is a no-op
+    // (returns the original node unchanged, without wrapping in a cast or relabel).
+    let complex_to_record_array = array_type == oids::RECORD_ARRAY
+        && b.env.type_info(common).is_some_and(|t| t.is_composite());
+    if common_array != array_type && !complex_to_record_array {
         array = coerce_operand(b, BoundArg::new(array, pos), array_type)?;
     }
     let test = ScalarArrayOp { op, use_or: !negated, left: left_expr, right: array };
@@ -1129,7 +1132,9 @@ pub fn bind_any_all_array(
     let lt = resolved.left.unwrap_or(l.ty().oid);
     let op = op_ref(b, resolved.oid)?;
     let left_expr = coerce_operand(b, l, lt)?;
-    let right_expr = if elem == resolved.right {
+    let right_expr = if elem == resolved.right
+        || (resolved.right == oids::RECORD && env.type_info(elem).is_some_and(|t| t.typtype == b'c'))
+    {
         r.expr
     } else {
         let env: &dyn TypeEnv = b.env;

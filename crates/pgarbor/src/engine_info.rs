@@ -29,7 +29,7 @@ use pgarbor_catalog::session::{ActivityRow, BranchOp, CopyProgressRow, BranchRow
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_branches::{BranchRef, ResetTarget};
 use pgarbor_core::{diag, Engine, SessionId, SessionShared};
-use pgarbor_exec::context::{PlAnalysis, PlSearchPath, PlStatementKey, SessionPrepared};
+use pgarbor_exec::context::{PlAnalysis, PlSearchPath, PlSqlCachedPlan, PlStatementKey, SessionPrepared};
 use pgarbor_exec::EngineServices;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -292,6 +292,14 @@ fn activity_from_diag(r: pgarbor_core::diag::ActivityRow) -> ActivityRow {
         query_id: r.query_id,
         query: r.query,
         backend_type: r.backend_type,
+        ssl: r.ssl.map(|s| pgarbor_catalog::session::SslInfo {
+            version: s.version,
+            cipher: s.cipher,
+            bits: s.bits,
+            client_dn: s.client_dn,
+            client_serial: s.client_serial,
+            issuer_dn: s.issuer_dn,
+        }),
     }
 }
 
@@ -384,8 +392,25 @@ impl EngineServices for SessionServices<'_> {
     fn plpgsql_analyzed(&self, key: PlStatementKey, analysis: PlAnalysis) {
         self.prepared.plpgsql.borrow_mut().insert(key, analysis);
     }
+    fn plsql_plan(&self, key: &PlStatementKey, search_path: &PlSearchPath, snapshot: &CatalogSnapshot) -> Option<(bool, pgarbor_plan::Plan)> {
+        let mut seen = self.prepared.plsql_plans.borrow_mut();
+        let entry = seen.get_mut(key)?;
+        let inv = invalidation::diff(&entry.snapshot, snapshot);
+        if entry.search_path != *search_path
+            || invalidation::plan_is_stale(&entry.deps, &inv, &entry.snapshot, snapshot)
+        {
+            seen.remove(key);
+            return None;
+        }
+        entry.snapshot = snapshot.clone();
+        Some((entry.transform_null_equals, entry.plan.clone()))
+    }
+    fn plsql_planned(&self, key: PlStatementKey, entry: PlSqlCachedPlan) {
+        self.prepared.plsql_plans.borrow_mut().insert(key, entry);
+    }
     fn forget_plpgsql_analyses(&self, function: Oid) {
         self.prepared.plpgsql.borrow_mut().retain(|key, _| key.function != function);
+        self.prepared.plsql_plans.borrow_mut().retain(|key, _| key.function != function);
     }
     fn prepared_statement(&self, name: &str) -> Option<SessionPrepared> {
         if let Some(ps) = self.prepared.get(name).filter(|_| !self.prepared.dropped.borrow().contains(name)) {
@@ -434,6 +459,16 @@ impl EngineServices for SessionServices<'_> {
         let engine: &Engine = self.db.engine();
         let rows = diag::activity_rows(engine, Some(self.shared.branch))?;
         let mut rows: Vec<ActivityRow> = rows.into_iter().map(activity_from_diag).collect();
+        if let Some((pid, start_ms)) = engine.checkpointer_info() {
+            rows.push(ActivityRow {
+                pid,
+                backend_start: Some(unix_ms_to_timestamptz(start_ms)),
+                wait_event_type: Some("Activity".into()),
+                wait_event: Some("CheckpointerMain".into()),
+                backend_type: "checkpointer".into(),
+                ..ActivityRow::default()
+            });
+        }
         rows.extend(crate::autovacuum::launcher_row(self.db)?);
         Ok(rows)
     }

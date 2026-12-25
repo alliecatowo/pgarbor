@@ -312,8 +312,16 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
             // The empty set takes no hash table.
             AggStrategy::Hashed if a.rollups.iter().any(|r| !r.hashed) => "MixedAggregate".to_string(),
             AggStrategy::Hashed => "HashAggregate".to_string(),
-            // Grouping without aggregates is a node of its own (PG `Group`).
-            AggStrategy::Sorted if a.aggs.is_empty() && !a.group_keys.is_empty() && a.grouping_sets.is_none() => "Group".to_string(),
+            // Grouping without aggregates is a node of its own (PG `Group`), except when `GROUPING(...)`
+            // is present (PG `parse_agg.c:265` sets `p_hasAggs = true`, producing `GroupAggregate`).
+            AggStrategy::Sorted
+                if a.aggs.is_empty()
+                    && !a.group_keys.is_empty()
+                    && a.grouping_sets.is_none()
+                    && !node.props.iter().any(|p| p.key == HAS_GROUPING_PROP) =>
+            {
+                "Group".to_string()
+            }
             AggStrategy::Sorted => "GroupAggregate".to_string(),
         },
         NodeKind::WindowAgg(_) => "WindowAgg".to_string(),
@@ -561,6 +569,16 @@ impl ColumnNamer for PropNamer<'_, '_> {
     fn subplan(&self, plan_id: u32) -> Option<String> {
         self.base.subplan(plan_id)
     }
+    fn subplan_number(&self, plan_id: u32) -> u32 {
+        self.st.subplans.get(plan_id as usize).map_or(plan_id + 1, |s| s.plan_num + 1)
+    }
+    fn subplan_is_initplan(&self, plan_id: u32) -> Option<bool> {
+        let def = self.st.subplans.get(plan_id as usize)?;
+        Some(def.is_initplan && !matches!(def.kind, SubLinkKind::Any | SubLinkKind::All))
+    }
+    fn dummy_record_fields(&self) -> bool {
+        self.sc.level == 0 && self.st.scratch.contains_key(DUMMY_SINGLE_REL)
+    }
 }
 
 /// The text of a window call, with bare and with qualified column names: each node above writes the one its own
@@ -683,12 +701,29 @@ fn render_all(st: &PlannerState<'_>, exprs: &[BoundExpr], sc: Scope<'_>) -> Resu
     Ok(out)
 }
 
+/// Whether `node`'s rows come up through a set-operation `Append` (`rels.is_empty()`), walking through
+/// transparent wrapper nodes (`Project` without `shown`, `Distinct`, `Sort`, `Filter`, `BindCtes`).
+fn under_setop_append(node: &PlanNode) -> bool {
+    let mut cur = node;
+    loop {
+        match &cur.kind {
+            NodeKind::Append(a) => return a.rels.is_empty(),
+            NodeKind::Project(p) if p.shown.is_none() => cur = &p.input,
+            NodeKind::BindCtes(b) => cur = &b.input,
+            NodeKind::Distinct(d) => cur = &d.input,
+            NodeKind::Sort(s) => cur = &s.input,
+            NodeKind::Filter(f) => cur = &f.input,
+            _ => return false,
+        }
+    }
+}
+
 /// A sort key (PG `show_sort_group_keys`): a plain column stays bare; any other expression is parenthesized, because PG
 /// reaches it through a child output that is not a `Var`.
 fn key_text(st: &PlannerState<'_>, e: &BoundExpr, sc: Scope<'_>) -> Result<String> {
     let text = render_one(st, e, sc)?;
     let known = sc.below.iter().any(|k| k.level == sc.level && k.expr == *e);
-    Ok(match &key_expr(st, e).kind {
+    Ok(match &pgarbor_sql::predicate::strip_relabel(key_expr(st, e)).kind {
         ExprKind::Column(_) | ExprKind::InputRef(_) => text,
         // PG prints bare constant sort keys (e.g., `Sort Key: 42, 42` in Merge Append over UNION ALL).
         ExprKind::Const(_) if !text.contains(' ') && !text.contains("::") => text,
@@ -751,8 +786,72 @@ fn strip_redundant_collate(st: &PlannerState<'_>, level: u32, e: &BoundExpr) -> 
     (arg_coll != 0 && arg_coll == c.collation).then(|| inner.clone())
 }
 
+/// Derive an expression's implicit/explicit collation for EXPLAIN `COLLATE` display, preserving
+/// non-ICU code-point collations such as `"C"` (e.g. from `name` columns like `tenk1.stringu1`)
+/// that binder `collation.rs` normalizes to 0 in IR.
+fn explain_expr_collation(st: &PlannerState<'_>, level: u32, e: &BoundExpr) -> u32 {
+    use pgarbor_types::oids;
+    let type_coll = |oid| st.ctx.env.type_info(oid).map_or(0, |t| t.collation);
+    let merge = |a: (u32, bool), b: (u32, bool)| -> (u32, bool) {
+        match (a, b) {
+            ((0, _), x) | (x, (0, _)) => x,
+            ((x, true), _) => (x, true),
+            (_, (y, true)) => (y, true),
+            ((x, false), (y, false)) if x == y || y == oids::DEFAULT_COLLATION => (x, false),
+            ((oids::DEFAULT_COLLATION, false), (y, false)) => (y, false),
+            ((x, false), _) => (x, false),
+        }
+    };
+    fn walk(st: &PlannerState<'_>, level: u32, e: &BoundExpr, type_coll: &dyn Fn(u32) -> u32, merge: &dyn Fn((u32, bool), (u32, bool)) -> (u32, bool)) -> (u32, bool) {
+        let tc = type_coll(e.ty.oid);
+        if tc == 0 {
+            return (0, false);
+        }
+        match &e.kind {
+            ExprKind::Collate(c) => (c.collation, true),
+            ExprKind::Column(c) if c.levels_up == 0 => {
+                let col = column_collation(st, level, c.rt_index, c.attnum);
+                (if col != 0 { col } else { tc }, false)
+            }
+            ExprKind::Cast(c) => {
+                if e.collation != 0 {
+                    (e.collation, false)
+                } else {
+                    let inner = walk(st, level, &c.arg, type_coll, merge);
+                    if inner.0 != 0 { inner } else { (tc, false) }
+                }
+            }
+            ExprKind::FuncCall(f) => {
+                let acc = f.args.iter().fold((0, false), |a, x| merge(a, walk(st, level, x, type_coll, merge)));
+                if acc.0 != 0 { acc } else { (if e.collation != 0 { e.collation } else { tc }, false) }
+            }
+            ExprKind::Op(o) => {
+                let acc = o.args.iter().fold((0, false), |a, x| merge(a, walk(st, level, x, type_coll, merge)));
+                if acc.0 != 0 { acc } else { (if e.collation != 0 { e.collation } else { tc }, false) }
+            }
+            ExprKind::Case(c) => {
+                let mut acc = c.arms.iter().fold((0, false), |a, w| merge(a, walk(st, level, &w.result, type_coll, merge)));
+                if let Some(el) = &c.default {
+                    acc = merge(acc, walk(st, level, el, type_coll, merge));
+                }
+                if acc.0 != 0 { acc } else { (tc, false) }
+            }
+            ExprKind::Coalesce(c) => {
+                let acc = c.iter().fold((0, false), |a, x| merge(a, walk(st, level, x, type_coll, merge)));
+                if acc.0 != 0 { acc } else { (tc, false) }
+            }
+            ExprKind::NullIf(n) => {
+                let inner = walk(st, level, &n.left, type_coll, merge);
+                if inner.0 != 0 { inner } else { (tc, false) }
+            }
+            _ => (if e.collation != 0 { e.collation } else { tc }, false),
+        }
+    }
+    walk(st, level, e, &type_coll, &merge).0
+}
+
 /// `expr [DESC] [USING op] [NULLS FIRST|LAST]`, non-default parts only (PG `show_sortorder_options`).
-fn sort_key_text(st: &PlannerState<'_>, k: &SortKeySpec, sc: Scope<'_>) -> Result<String> {
+fn sort_key_text(st: &PlannerState<'_>, k: &SortKeySpec, sc: Scope<'_>, wrap_const: bool) -> Result<String> {
     // A `COLLATE` written on the key is its sort collation: PG keeps the collation beside the expression.
     // A collation that orders as the default is named by the clause alone: the expression does not carry it.
     let (base, written) = match &k.expr.kind {
@@ -762,6 +861,7 @@ fn sort_key_text(st: &PlannerState<'_>, k: &SortKeySpec, sc: Scope<'_>) -> Resul
     // A column expression does not carry the collation of its column.
     let written = match &base.kind {
         ExprKind::Column(c) if written == 0 && c.levels_up == 0 => column_collation(st, sc.level, c.rt_index, c.attnum),
+        _ if written == 0 => explain_expr_collation(st, sc.level, base),
         _ => written,
     };
     let collation = if k.collation != 0 { k.collation } else { written };
@@ -772,6 +872,9 @@ fn sort_key_text(st: &PlannerState<'_>, k: &SortKeySpec, sc: Scope<'_>) -> Resul
         && (in_group_keys || !matches!(key_expr(st, base).kind, ExprKind::Column(_) | ExprKind::InputRef(_)))
         && sc.below.iter().any(|known| known.level == sc.level && known.expr == k.expr);
     let mut text = key_text(st, if has_computed { &k.expr } else { base }, sc)?;
+    if wrap_const && matches!(key_expr(st, base).kind, ExprKind::Const(_)) && !encloses_whole(&text) {
+        text = format!("({text})");
+    }
     // PG `show_sortorder_options`: COLLATE unless the collation is the default of the key's type.
     let type_collation = st.ctx.env.type_info(k.expr.ty.oid).map_or(0, |t| t.collation);
     if collation != 0 && collation != type_collation {
@@ -909,7 +1012,7 @@ fn agg_key_props(st: &PlannerState<'_>, props: &mut Vec<Prop>, a: &AggregateNode
     if let Some(sets) = &a.grouping_sets {
         let render = |st: &PlannerState<'_>, set: &[usize]| -> Result<Vec<String>> {
             let mut items = Vec::with_capacity(set.len());
-            for idx in set {
+            for idx in set.iter().filter(|i| !a.dependent.contains(i)) {
                 let e = a.group_keys.get(*idx).ok_or_else(|| PgError::internal("grouping set refers to a missing key"))?;
                 items.push(key_text(st, e)?);
             }
@@ -926,7 +1029,7 @@ fn agg_key_props(st: &PlannerState<'_>, props: &mut Vec<Prop>, a: &AggregateNode
                 // The node's keys are the ones that can be printed: they read its input.
                 for (k, m) in rollup.keys.iter().zip(here.first().into_iter().flatten()) {
                     let expr = a.group_keys.get(*m).ok_or_else(|| PgError::internal("grouping set refers to a missing key"))?;
-                    let text = sort_key_text(st, &SortKeySpec { expr: expr.clone(), ..k.clone() }, sc)?;
+                    let text = sort_key_text(st, &SortKeySpec { expr: expr.clone(), ..k.clone() }, sc, false)?;
                     items.push(text.replacen(&render_one(st, expr, sc)?, &key_text(st, expr)?, 1));
                 }
                 props.push(prop_list("Sort Key", items));
@@ -971,6 +1074,50 @@ fn prop_text(key: &str, text: String) -> Prop {
 
 /// What [`hash_output`] leaves with the join for the node that only the printed plan has.
 pub(crate) const HASH_OUTPUT: &str = "Hash Output";
+
+/// Internal marker set on a sorted `Aggregate` node without aggrefs when `GROUPING(...)` appears
+/// in its output or a subplan referencing it, so `node_label` prints `GroupAggregate` instead of `Group`.
+pub(crate) const HAS_GROUPING_PROP: &str = "Has Grouping";
+
+fn exprs_contain_grouping(st: &PlannerState<'_>, exprs: &[BoundExpr], visited: &mut Vec<u32>) -> bool {
+    let mut found = false;
+    let mut sub_ids = Vec::new();
+    for e in exprs {
+        e.walk(&mut |x: &BoundExpr| {
+            match &x.kind {
+                ExprKind::Grouping(_) => found = true,
+                ExprKind::SubPlan(sp) => sub_ids.push(sp.plan_id),
+                _ => {}
+            }
+            !found
+        });
+        if found {
+            return true;
+        }
+    }
+    for id in sub_ids {
+        if visited.contains(&id) {
+            continue;
+        }
+        visited.push(id);
+        if let Some(def) = st.subplans.iter().find(|d| d.id == id) {
+            if node_contains_grouping(st, &def.plan, visited) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn node_contains_grouping(st: &PlannerState<'_>, node: &PlanNode, visited: &mut Vec<u32>) -> bool {
+    let mut exprs = Vec::new();
+    crate::setrefs::collect_exprs(&node.kind, &mut exprs);
+    let owned: Vec<BoundExpr> = exprs.into_iter().cloned().chain(node.vars.iter().cloned()).collect();
+    if exprs_contain_grouping(st, &owned, visited) {
+        return true;
+    }
+    node.children().into_iter().any(|c| node_contains_grouping(st, c, visited))
+}
 
 fn prop_list(key: &str, items: Vec<String>) -> Prop {
     Prop { key: key.to_string(), value: PropValue::List(items) }
@@ -1067,15 +1214,24 @@ fn multi_relation(st: &PlannerState<'_>) -> bool {
         || !st.inherit_scans.is_empty()
         || st.scratch.contains_key(INSERTS_ROWS)
         || st.scratch.contains_key(SET_OPERATION)
+        || st.scratch.contains_key(WRITES_THROUGH_VIEW)
 }
 
 /// Set in `PlannerState::scratch` for a set operation: PostgreSQL's range table has an entry for each of its members,
 /// also for one that reads no table.
 pub(crate) const SET_OPERATION: &str = "explain.set_operation";
 
+/// Set in `PlannerState::scratch` for a DML statement writing through a view: PostgreSQL keeps the view's RTE
+/// beside the base table's RTE, so `rtable_size > 1` in EXPLAIN (VERBOSE).
+const WRITES_THROUGH_VIEW: &str = "explain.writes_through_view";
+
 /// Set in `PlannerState::scratch` for an INSERT of a list of rows: PostgreSQL's range table has the list beside the
 /// table written, and `range_names` has neither.
 const INSERTS_ROWS: &str = "explain.inserts_rows";
+
+/// Set in `PlannerState::scratch` when the whole plan is a dummy `Result` replacing a single
+/// eliminated subquery with no `FROM` clause (PG `ruleutils.c` uses unqualified name and `fN` fields).
+const DUMMY_SINGLE_REL: &str = "explain.dummy_single_rel";
 
 /// Every expression a node owns (not its children's), used to find the sub-plans it references.
 fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
@@ -1196,6 +1352,9 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
                     exprs.push(e);
                 }
             }
+            for mg in &m.merge {
+                exprs.extend(mg.on_condition.iter());
+            }
             for action in m.merge.iter().flat_map(|mg| &mg.actions) {
                 exprs.extend(action.condition.iter());
                 match &action.kind {
@@ -1243,8 +1402,8 @@ struct Pending {
     merged: bool,
     /// `output` is the target list of the input of an UPDATE or DELETE.
     row_change: bool,
-    /// For `ModifyOp::Merge`: `(join_output, join_cond_columns)` propagated down to base scans.
-    merge_cols: Option<(Vec<BoundExpr>, Vec<BoundExpr>)>,
+    /// For `ModifyOp::Merge`: `(join_output, join_cond_columns, partitioned)` propagated down to base scans.
+    merge_cols: Option<(Vec<BoundExpr>, Vec<BoundExpr>, bool)>,
 }
 
 /// A sub-select's scan that is not shown: its columns `vars` have the values `exprs`, terms of the level `within`.
@@ -1264,9 +1423,25 @@ fn annotate_all(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<()> {
     // PG `set_rtable_names` takes an empty `rels_used` for no restriction: a plan that reads nothing names all.
     if !reads_a_relation(root) && !st.subplans.iter().any(|s| reads_a_relation(&s.plan)) {
         st.unshown.clear();
+        let mut cur = &*root;
+        while let NodeKind::Project(p) = &cur.kind {
+            cur = &p.input;
+        }
+        if matches!(&cur.kind, NodeKind::Result(r) if r.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const))
+            && st.range_names.len() == 2
+            && st.range_names[0].len() == 1
+            && st.range_names[1].is_empty()
+        {
+            st.scratch.insert(DUMMY_SINGLE_REL, 1);
+        }
     }
     if matches!(&root.kind, NodeKind::ModifyTable(m) if m.op == ModifyOp::Insert && matches!(m.input.kind, NodeKind::ValuesScan(_))) {
         st.scratch.insert(INSERTS_ROWS, 1);
+    }
+    if let NodeKind::ModifyTable(m) = &root.kind
+        && m.target.meta.requires.iter().any(|r| r.table != m.target.meta.oid)
+    {
+        st.scratch.insert(WRITES_THROUGH_VIEW, 1);
     }
     let n = st.subplans.len();
     let mut visited = vec![false; n];
@@ -1283,7 +1458,12 @@ fn annotate_all(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<()> {
         ann_cte_body(st, i, &mut outer, &mut visited)?;
     }
     for i in 0..n {
-        if !visited.get(i).copied().unwrap_or(true) {
+        // Dead correlated subplans pushed by discarded candidate paths (e.g. a rejected minmax
+        // InitPlan or replanned subquery) are unreachable from the final plan and have no outer
+        // parameter frame to render their OuterRefs against.
+        if !visited.get(i).copied().unwrap_or(true)
+            && st.subplans.get(i).is_some_and(|sp| sp.n_params == 0)
+        {
             ann_subplan_body(st, i, None, &mut outer, &mut visited)?;
         }
     }
@@ -1460,7 +1640,21 @@ fn ann(
             } else {
                 let named = computed_columns(st, within, &node.vars, &exprs);
                 if !drops_junk && pend.output.is_none() {
-                    pend.output = Some((exprs, within));
+                    let output = if is_plain_scan(input) {
+                        exprs
+                            .iter()
+                            .enumerate()
+                            .map(|(i, e)| match (node.vars.get(i).map(|v| &v.kind), &e.kind) {
+                                (Some(ExprKind::Column(c)), ExprKind::Const(pgarbor_types::Datum::Oid(_))) if c.levels_up == 0 && c.attnum == -6 => {
+                                    node.vars[i].clone()
+                                }
+                                _ => e.clone(),
+                            })
+                            .collect()
+                    } else {
+                        exprs
+                    };
+                    pend.output = Some((output, within));
                 }
                 let merged = std::mem::take(&mut pend.merged);
                 let mut given = ann(st, input, pend, outer, visited)?;
@@ -1764,9 +1958,10 @@ fn is_plain_scan(node: &PlanNode) -> bool {
     }
 }
 
-/// Columns PostgreSQL outputs from a `MERGE` input join: target rowid, action/condition columns
-/// in order of appearance, and source rowid (plus `on_condition` columns needed by the scans).
-fn dml_merge_output(m: &crate::plan::ModifyTableNode) -> Option<(Vec<BoundExpr>, Vec<BoundExpr>)> {
+/// Columns PostgreSQL outputs from a `MERGE` input join: for non-partitioned targets, target rowid,
+/// action/condition columns, and source rowid (`merge.out:1829`, `merge-join.out:46`); for partitioned
+/// targets, action/condition columns, source rowid, target `tableoid`, and target rowid (`merge.out:2390`).
+fn dml_merge_output(m: &crate::plan::ModifyTableNode) -> Option<(Vec<BoundExpr>, Vec<BoundExpr>, bool)> {
     let spec = m.merge.as_ref()?;
     if !m.returning.is_empty() {
         return None;
@@ -1776,13 +1971,15 @@ fn dml_merge_output(m: &crate::plan::ModifyTableNode) -> Option<(Vec<BoundExpr>,
     if !matches!(&marker_expr.kind, ExprKind::Column(c) if c.attnum == crate::planner::ROWID_ATTNUM) {
         return None;
     }
+    let partitioned = !m.target.members.is_empty();
     let mut output: Vec<BoundExpr> = Vec::new();
     let push_unique = |list: &mut Vec<BoundExpr>, e: &BoundExpr| {
         if !list.contains(e) {
             list.push(e.clone());
         }
     };
-    if let Some(slot) = m.rowid_slot
+    if !partitioned
+        && let Some(slot) = m.rowid_slot
         && let Some(rowid) = vars.get(slot as usize)
     {
         push_unique(&mut output, rowid);
@@ -1816,18 +2013,40 @@ fn dml_merge_output(m: &crate::plan::ModifyTableNode) -> Option<(Vec<BoundExpr>,
         }
     }
     push_unique(&mut output, marker_expr);
+    if partitioned
+        && let Some(slot) = m.rowid_slot
+        && let Some(rowid) = vars.get(slot as usize)
+    {
+        // PG `add_row_identity_columns`: partitioned MERGE targets also carry `tableoid`.
+        if let ExprKind::Column(c) = &rowid.kind {
+            push_unique(&mut output, &BoundExpr::column(0, c.rt_index, crate::build_dml::TABLEOID_ATTNUM, TypeId::OID));
+        }
+        push_unique(&mut output, rowid);
+    }
     let mut join_cols: Vec<BoundExpr> = Vec::new();
     if let Some(on) = &spec.on_condition {
         collect_expr(on, &mut join_cols);
     }
-    Some((output, join_cols))
+    Some((output, join_cols, partitioned))
 }
 
-/// Filter `merge_out` / `join_cols` to columns exposed by `child.vars`, preserving `merge_out`'s order.
-fn merge_child_output(child: &PlanNode, merge_out: &[BoundExpr], join_cols: &[BoundExpr]) -> Vec<BoundExpr> {
+/// Filter `merge_out` / `join_cols` to columns exposed by `child.vars`. Partitioned targets place
+/// join key columns before row-identity columns (`tableoid`, `ctid`); non-partitioned targets keep
+/// `merge_out` order (target `ctid` first).
+fn merge_child_output(child: &PlanNode, merge_out: &[BoundExpr], join_cols: &[BoundExpr], partitioned: bool) -> Vec<BoundExpr> {
     let mut out = Vec::new();
-    for e in merge_out.iter().chain(join_cols) {
-        if child.vars.contains(e) && !out.contains(e) {
+    let child_has = |e: &BoundExpr| {
+        child.vars.contains(e)
+            || matches!(&e.kind, ExprKind::Column(c) if c.attnum == crate::build_dml::TABLEOID_ATTNUM
+                && child.vars.iter().any(|v| matches!(&v.kind, ExprKind::Column(vc) if vc.levels_up == 0 && vc.rt_index == c.rt_index && vc.attnum == crate::planner::ROWID_ATTNUM)))
+    };
+    let ordered: Vec<&BoundExpr> = if partitioned {
+        join_cols.iter().chain(merge_out).collect()
+    } else {
+        merge_out.iter().chain(join_cols).collect()
+    };
+    for e in ordered {
+        if child_has(e) && !out.contains(e) {
             out.push(e.clone());
         }
     }
@@ -1853,7 +2072,9 @@ fn ann_shown(
         NodeKind::ModifyTable(m) => {
             let assigns = m.update.as_ref().map(|u| u.assignments.clone()).unwrap_or_default();
             let merge_out = (m.op == ModifyOp::Merge).then(|| dml_merge_output(m)).flatten();
-            Some((m.op, m.rowid_slot, assigns, m.insert.clone(), !m.target.members.is_empty(), merge_out))
+            let has_children = !m.target.members.is_empty()
+                || !st.ctx.env.snapshot().inheritance_children(m.target.table.oid).is_empty();
+            Some((m.op, m.rowid_slot, assigns, m.insert.clone(), has_children, merge_out))
         }
         _ => None,
     };
@@ -1891,6 +2112,7 @@ fn ann_shown(
         _ => None,
     };
     let is_join = matches!(&node.kind, NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_));
+    let propagates_merge = is_join || matches!(&node.kind, NodeKind::Sort(_));
     let mut under: Vec<Known> = Vec::new();
     let mut input = Given::default();
     for (i, child) in node.children_mut().into_iter().enumerate() {
@@ -1902,9 +2124,9 @@ fn ann_shown(
         }
         let mut child_pend = Pending::default();
         if i == 0 {
-            if let Some((_, _, _, _, _, Some((merge_out, join_cols)))) = &dml {
+            if let Some((_, _, _, _, _, Some((merge_out, join_cols, partitioned)))) = &dml {
                 child_pend.output = Some((merge_out.clone(), terms_level(child)));
-                child_pend.merge_cols = Some((merge_out.clone(), join_cols.clone()));
+                child_pend.merge_cols = Some((merge_out.clone(), join_cols.clone(), *partitioned));
             } else {
                 child_pend.output = dml.as_ref().and_then(|(op, slot, assigns, insert, inherited, _)| dml_scan_output(*op, *slot, assigns, insert.as_ref(), child, *inherited));
                 child_pend.row_change = matches!(dml, Some((ModifyOp::Update | ModifyOp::Delete, ..))) && child_pend.output.is_some();
@@ -1923,14 +2145,14 @@ fn ann_shown(
                 });
             }
         }
-        if is_join
-            && let Some((merge_out, join_cols)) = &pend.merge_cols
+        if propagates_merge
+            && let Some((merge_out, join_cols, partitioned)) = &pend.merge_cols
         {
-            let cols = merge_child_output(child, merge_out, join_cols);
+            let cols = merge_child_output(child, merge_out, join_cols, *partitioned);
             if !cols.is_empty() {
                 child_pend.output = Some((cols, terms_level(child)));
             }
-            child_pend.merge_cols = Some((merge_out.clone(), join_cols.clone()));
+            child_pend.merge_cols = Some((merge_out.clone(), join_cols.clone(), *partitioned));
         }
         let given = ann(st, child, child_pend, outer, visited);
         if params.is_some() {
@@ -1955,8 +2177,9 @@ fn ann_shown(
         if let Some(first) = a.children.first() {
             let scope = Scope { level: terms_level(first), qualify, outer: outer.as_slice(), below: &input.under, reads: input.reads };
             let mut named: Vec<Known> = Vec::new();
+            let setop = a.rels.is_empty();
             for (v, e) in node.vars.iter().zip(&first.vars) {
-                if e == v || matches!(v.kind, ExprKind::Column(_) | ExprKind::Const(_)) {
+                if (!setop && e == v) || matches!(v.kind, ExprKind::Column(_)) || (!setop && matches!(v.kind, ExprKind::Const(_))) {
                     continue;
                 }
                 let (bare, qualified) = match under.iter().find(|k| k.expr == *e) {
@@ -2019,8 +2242,21 @@ fn ann_shown(
         NodeKind::Materialize(_) | NodeKind::Memoize(_) => false,
         _ => true,
     };
+    if matches!(&node.kind, NodeKind::Aggregate(a) if a.split == AggSplit::Final) {
+        under.retain(|k| !matches!(k.expr.kind, ExprKind::Aggref(_)) && !k.bare.starts_with("(PARTIAL "));
+    }
     let scope = Scope { level, qualify, outer: outer.as_slice(), below: &under, reads: false };
     let mut out = values_of(st, &node.vars, &under, scope, &windows, &computed)?;
+    if matches!(&node.kind, NodeKind::Aggregate(a) if a.split == AggSplit::Partial) {
+        for known in &mut out {
+            if matches!(known.expr.kind, ExprKind::Aggref(_)) {
+                let inner_b = known.bare.strip_prefix('(').and_then(|s| s.strip_suffix(')')).unwrap_or(&known.bare);
+                let inner_q = known.qualified.strip_prefix('(').and_then(|s| s.strip_suffix(')')).unwrap_or(&known.qualified);
+                known.bare = format!("(PARTIAL {inner_b})");
+                known.qualified = format!("(PARTIAL {inner_q})");
+            }
+        }
+    }
     // MIN and MAX answered by InitPlans: the nodes above name the outputs, as PostgreSQL does, not the aggregates.
     let mut answered: Vec<Known> = Vec::new();
     if let NodeKind::Result(r) = &node.kind {
@@ -2155,15 +2391,54 @@ fn node_props(
             },
         };
         if let Some((exprs, lvl)) = src {
+            let is_partial_agg = matches!(&node.kind, NodeKind::Aggregate(a) if a.split == AggSplit::Partial);
+            let is_final_agg = matches!(&node.kind, NodeKind::Aggregate(a) if a.split == AggSplit::Final);
+            let final_below: Vec<Known>;
+            let scope_below = if is_final_agg {
+                final_below = sc_up.below.iter().filter(|k| !matches!(k.expr.kind, ExprKind::Aggref(_))).cloned().collect();
+                final_below.as_slice()
+            } else {
+                sc_up.below
+            };
             // PG `show_plan_tlist`: Vars are prefixed only when the range table has several entries.
-            let scope = Scope { level: lvl, qualify: multi_relation(st), ..sc_up };
+            let scope = Scope {
+                level: lvl,
+                qualify: multi_relation(st) && !st.scratch.contains_key(DUMMY_SINGLE_REL),
+                below: scope_below,
+                ..sc_up
+            };
             let mut items = Vec::with_capacity(exprs.len());
             // The mask column of grouping sets is no expression of the query.
             let mask = crate::agg::grouping_mask();
             for e in exprs.iter().filter(|e| !crate::index::is_unread(e) && **e != mask) {
-                items.push(render_with_windows(st, e, scope, windows.to_vec())?);
+                let mut text = render_with_windows(st, e, scope, windows.to_vec())?;
+                if is_partial_agg && matches!(e.kind, ExprKind::Aggref(_)) {
+                    text = format!("PARTIAL {text}");
+                }
+                items.push(text);
             }
             if !items.is_empty() {
+                let from_setop_result = matches!(&node.kind, NodeKind::Project(p) if p.shown == Some(ShownProject::Result) && under_setop_append(&p.input));
+                for (item, expr) in items.iter_mut().zip(exprs.iter().filter(|e| !crate::index::is_unread(e) && **e != mask)) {
+                    let target = pgarbor_sql::predicate::strip_relabel(key_expr(st, expr));
+                    let inner = match &target.kind {
+                        ExprKind::Cast(c) => pgarbor_sql::predicate::strip_relabel(&c.arg),
+                        _ => target,
+                    };
+                    let from_term = matches!(&inner.kind, ExprKind::Column(c) if scan_term(st, scope.level, c).is_some_and(|t| !t.simple));
+                    let from_const_or_cast = matches!(target.kind, ExprKind::Const(_) | ExprKind::Cast(_));
+                    if !encloses_whole(item)
+                        && ((from_setop_result && (from_const_or_cast || from_term))
+                            || (from_term && matches!(&node.kind, NodeKind::Project(p) if p.shown == Some(ShownProject::Result)))
+                            || (matches!(target.kind, ExprKind::Const(_))
+                                && sc_keys.below.iter().any(|k| {
+                                    k.level == sc_keys.level
+                                        && pgarbor_sql::predicate::strip_relabel(key_expr(st, &k.expr)) == target
+                                })))
+                    {
+                        *item = format!("({item})");
+                    }
+                }
                 props.push(prop_list("Output", items));
             }
         }
@@ -2294,7 +2569,22 @@ fn node_props(
             push_filter(st, &mut props, "Filter", None, pend_all, sc_up)?;
         }
         NodeKind::Aggregate(a) => {
-            agg_key_props(st, &mut props, a, sc_keys)?;
+            // When a single partitioned table is pruned to a dummy Result (`One-Time Filter: false`),
+            // PG has no expanded child RTEs, so unqualified `Group Key: c` is printed.
+            let dummy_single = matches!(
+                &a.input.kind,
+                NodeKind::Result(r) if r.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const)
+            ) && !st.ctx.options.verbose
+                && st.range_names.iter().map(|l| l.len()).sum::<usize>() <= 1;
+            let sc_agg_keys = if dummy_single { Scope { qualify: false, ..sc_keys } } else { sc_keys };
+            agg_key_props(st, &mut props, a, sc_agg_keys)?;
+            if a.aggs.is_empty() && !a.group_keys.is_empty() && a.grouping_sets.is_none() {
+                let mut visited = Vec::new();
+                let out_has = pend.output.as_ref().is_some_and(|(exprs, _)| exprs_contain_grouping(st, exprs, &mut visited));
+                if out_has || exprs_contain_grouping(st, &node.vars, &mut visited) {
+                    props.push(Prop { key: HAS_GROUPING_PROP.to_string(), value: PropValue::Bool(true) });
+                }
+            }
             // The parts below a final step hand on states, so its aggregates are not columns of its input.
             let sc_having = if a.split == AggSplit::Final { Scope { below: &[], ..sc_up } } else { sc_up };
             push_filter(st, &mut props, "Filter", a.having.as_ref(), pend_all, sc_having)?;
@@ -2327,8 +2617,9 @@ fn node_props(
                 let mut items: Vec<String> = Vec::with_capacity(s.keys.len());
                 // The keys that the input is sorted by are shown without their direction.
                 let mut presorted: Vec<String> = Vec::with_capacity(s.presorted);
+                let wrap_const = under_setop_append(&s.input);
                 for (i, k) in s.keys.iter().enumerate() {
-                    items.push(sort_key_text(st, k, sc_up)?);
+                    items.push(sort_key_text(st, k, sc_up, wrap_const)?);
                     if i < s.presorted {
                         let bare = if let ExprKind::Collate(c) = &k.expr.kind { &c.arg } else { &k.expr };
                         presorted.push(key_text(st, bare, sc_up)?);
@@ -2342,13 +2633,13 @@ fn node_props(
             push_filter(st, &mut props, "Filter", None, pend_all, sc_up)?;
         }
         NodeKind::Append(a) if !a.merge.is_empty() => {
-            let items = a.merge.iter().map(|k| sort_key_text(st, k, sc_up)).collect::<Result<Vec<_>>>()?;
+            let items = a.merge.iter().map(|k| sort_key_text(st, k, sc_up, false)).collect::<Result<Vec<_>>>()?;
             props.push(prop_list("Sort Key", items));
             push_filter(st, &mut props, "Filter", None, pend_all, sc_up)?;
         }
         NodeKind::Distinct(d) => {
-            // Hashed: the keys are the grouping keys. Sorted (`Unique`): the keys appear only in VERBOSE.
-            if matches!(d.strategy, DistinctStrategy::Hashed) || verbose {
+            // Hashed: the keys are the grouping keys. Sorted (`Unique`): PG never prints `Group Key`.
+            if matches!(d.strategy, DistinctStrategy::Hashed) {
                 let mut items: Vec<String> = Vec::with_capacity(d.key_slots.len());
                 for slot in &d.key_slots {
                     let e = match d.input.vars.get(*slot as usize) {
@@ -2374,7 +2665,11 @@ fn node_props(
                     };
                     let mut text = render_one(st, e, sc_keys)?;
                     let column = matches!(key_expr(st, e).kind, ExprKind::Column(_) | ExprKind::InputRef(_));
-                    if passed_up && !column && !sc_keys.below.iter().any(|k| k.level == sc_keys.level && k.expr == *e) {
+                    if passed_up
+                        && !column
+                        && !encloses_whole(&text)
+                        && (constant || !sc_keys.below.iter().any(|k| k.level == sc_keys.level && k.expr == *e))
+                    {
                         text = format!("({text})");
                     }
                     items.push(text);
@@ -2562,12 +2857,9 @@ pub(crate) fn each_node(st: &mut PlannerState<'_>, root: &mut PlanNode, f: &mut 
     each_tree(st, root, &mut |tree| walk(tree, f));
 }
 
-/// The root of the plan, then those of its sub-plans and WITH queries.
+/// The root of the plan, then its WITH queries and sub-plans (matching PG `ExplainPrintPlan` order).
 fn each_tree(st: &mut PlannerState<'_>, root: &mut PlanNode, walk: &mut dyn FnMut(&mut PlanNode)) {
     walk(root);
-    for sub in &mut st.subplans {
-        walk(&mut sub.plan);
-    }
     for cte in &mut st.ctes {
         match &mut cte.body {
             CteBodyPlan::Query(n) | CteBodyPlan::Modify(n) => walk(n),
@@ -2576,6 +2868,9 @@ fn each_tree(st: &mut PlannerState<'_>, root: &mut PlanNode, walk: &mut dyn FnMu
                 walk(recursive);
             }
         }
+    }
+    for sub in &mut st.subplans {
+        walk(&mut sub.plan);
     }
 }
 

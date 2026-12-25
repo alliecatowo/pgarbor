@@ -1550,6 +1550,7 @@ fn row_version_of(action: &mut BoundStatement, mut expr: BoundExpr, which: Pseud
         }
         Ok(false)
     })?;
-    let plain = matches!(&expr.kind, ExprKind::Column(c) if c.rt_index == version_rt && c.levels_up == 0);
+    let is_update = matches!(action, BoundStatement::Update(_));
+    let plain = matches!(&expr.kind, ExprKind::Column(c) if c.levels_up == 0 && (c.rt_index == version_rt || is_update));
     Ok(if plain { expr } else { null_unless_row(expr, version_rt) })
 }

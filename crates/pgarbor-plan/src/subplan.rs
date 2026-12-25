@@ -312,10 +312,10 @@ fn plan_one_sublink(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<Bo
             .ok_or_else(|| PgError::internal("aggregate of an enclosing query was not collected"))?;
     }
     let n_params = corr.args.len() as u32;
-    let is_initplan = n_params == 0;
-    // PG `build_subplan` hashes when no parameter comes from the level that owns the sub-plan; one from further out
-    // has the table built again when it changes.
+    // PG `build_subplan`: `splan->parParam` contains only parameters from the level that owns the sub-plan.
+    // A sub-plan whose parameters all come from enclosing levels is still an InitPlan (indirectly correlated).
     let unrelated = corr.args.iter().all(|a| matches!(&a.kind, ExprKind::Column(c) if c.levels_up > 0));
+    let is_initplan = unrelated;
     let use_hash = kind == SubLinkKind::Any && unrelated && hash_ok(st, test.as_deref(), &ops, &root)?;
     // PG `build_subplan`: rows read again for every outer row are kept, unless the plan's top keeps them itself.
     // A scan computes its target list itself in PostgreSQL: a projection over one computes anew over the kept rows.
@@ -327,7 +327,7 @@ fn plan_one_sublink(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<Bo
         top,
         NodeKind::Materialize(_) | NodeKind::FunctionScan(_) | NodeKind::CteScan(_) | NodeKind::WorkTableScan(_) | NodeKind::Sort(_)
     );
-    if is_initplan && !use_hash && !kept && matches!(kind, SubLinkKind::Any | SubLinkKind::All) {
+    if n_params == 0 && !use_hash && !kept && matches!(kind, SubLinkKind::Any | SubLinkKind::All) {
         // EXPLAIN prints above a Result what it computes, not the sub-query as it was written.
         let computed = match &root.kind {
             NodeKind::Result(r) => Some(r.exprs.clone()),
@@ -339,12 +339,15 @@ fn plan_one_sublink(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<Bo
         }
     }
     // Reserve the id after the body is planned: sub-plans created while planning the body come first.
-    if is_initplan {
+    if n_params == 0 {
         crate::initplans::note_subplan(st, kind, use_hash, &root.est);
     }
     let id = st.subplans.len() as u32;
+    let plan_num = st.next_plan_num;
+    st.next_plan_num += 1;
     st.subplans.push(SubPlanDef {
         id,
+        plan_num,
         kind,
         plan: root,
         n_params,

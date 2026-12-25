@@ -167,10 +167,10 @@ pub fn bind_join(b: &mut Binder, left: FromItem, join: &Join) -> Result<FromItem
     }
     // A USING alias names just the merged columns, which lead the output. Its item goes before the
     // join's own, which callers expect to be last.
-    if let Some((alias, pos)) = using_alias {
+    if let Some((alias, _pos)) = using_alias {
         let mut inputs = left_set.iter().chain(right_set.iter()).filter_map(|i| b.scope().ok()?.namespace.get(*i));
         if inputs.any(|item| item.rel_visible && item.alias.as_deref() == Some(alias.as_str())) {
-            return Err(diag::duplicate_alias(&alias, pos));
+            return Err(diag::duplicate_alias(&alias, None));
         }
         let columns = output.iter().take(using_names.len()).cloned().collect();
         b.scope_mut()?.namespace.push(NsItem {

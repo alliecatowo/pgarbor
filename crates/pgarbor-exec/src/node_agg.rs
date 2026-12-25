@@ -246,9 +246,11 @@ pub(crate) struct CatalogCall {
     ordered_set: bool,
     initial: Datum,
     transition: SupportFunction,
+    combine_fn: Option<SupportFunction>,
     final_fn: Option<SupportFunction>,
     state_type: TypeId,
     transition_types: Vec<TypeId>,
+    combine_types: Vec<TypeId>,
     final_types: Vec<TypeId>,
     /// Input collation, which every support function is called with.
     collation: Oid,
@@ -349,10 +351,16 @@ impl CatalogCall {
             None => Datum::Null,
         };
         let transition = SupportFunction::resolve(cx, transfn, function.owner)?;
+        let combine_fn = if !moving && def.combinefn != 0 {
+            Some(SupportFunction::resolve(cx, def.combinefn, function.owner)?)
+        } else {
+            None
+        };
         let final_fn = if finalfn == 0 { None } else { Some(SupportFunction::resolve(cx, finalfn, function.owner)?) };
         let inverse = if moving { Some(SupportFunction::resolve(cx, def.minvtransfn, function.owner)?) } else { None };
         let mut transition_types = vec![state_type];
         transition_types.extend_from_slice(arg_types);
+        let combine_types = vec![state_type, state_type];
         // The final function receives the state, the direct arguments of an ordered-set
         // aggregate and, with FINALFUNC_EXTRA, a NULL placeholder per aggregated argument.
         let mut final_types = vec![state_type];
@@ -360,7 +368,7 @@ impl CatalogCall {
         if finalextra {
             final_types.extend_from_slice(arg_types);
         }
-        Ok(Self { ordered_set: def.kind != b'n', inverse, result_type, initial, transition, final_fn, state_type, transition_types, final_types, collation })
+        Ok(Self { ordered_set: def.kind != b'n', inverse, result_type, initial, transition, combine_fn, final_fn, state_type, transition_types, combine_types, final_types, collation })
     }
 }
 
@@ -1217,9 +1225,34 @@ impl AggregateOp {
                 }
                 Some(at) => {
                     for ((c, into), from) in self.calls.iter().zip(&mut table.groups[at].insts).zip(group.insts) {
-                        if let (GroupState::Builtin(a), GroupState::Builtin(b)) = (&mut into.state, &from.state) {
-                            let partial = b.partial().ok_or_else(|| PgError::internal("this aggregate state cannot be combined"))?;
-                            with_collated_ctx(&*ex.cx, c.collation, &c.call.arg_types, c.call.result_type, |fc| a.combine(partial, fc))?;
+                        match (&mut into.state, &from.state) {
+                            (GroupState::Builtin(a), GroupState::Builtin(b)) => {
+                                let partial = b.partial().ok_or_else(|| PgError::internal("this aggregate state cannot be combined"))?;
+                                with_collated_ctx(&*ex.cx, c.collation, &c.call.arg_types, c.call.result_type, |fc| a.combine(partial, fc))?;
+                            }
+                            (
+                                GroupState::Catalog { value: dst, no_transition_value: dst_empty },
+                                GroupState::Catalog { value: src, no_transition_value: src_empty },
+                            ) => {
+                                let catalog = c.catalog.as_ref().ok_or_else(|| PgError::internal("missing aggregate definition"))?;
+                                let combine = catalog.combine_fn.as_ref().ok_or_else(|| PgError::internal("this aggregate state cannot be combined"))?;
+                                if combine.strict {
+                                    if src.is_null() {
+                                        continue;
+                                    }
+                                    if *dst_empty {
+                                        *dst = src.clone();
+                                        *dst_empty = *src_empty;
+                                        continue;
+                                    }
+                                    if dst.is_null() {
+                                        continue;
+                                    }
+                                }
+                                *dst = combine.call(ex, vec![dst.clone(), src.clone()], &catalog.combine_types, catalog.state_type, catalog.collation)?;
+                                *dst_empty = false;
+                            }
+                            _ => return Err(PgError::internal("combining unlike aggregate states")),
                         }
                     }
                 }

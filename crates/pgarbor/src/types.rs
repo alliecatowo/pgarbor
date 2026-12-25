@@ -294,6 +294,8 @@ pub struct SessionOptions {
     /// `client_encoding` starts as the database's encoding. Otherwise the session takes SQL text and names
     /// as Unicode.
     pub converts_text: bool,
+    /// Negotiated TLS details for `pg_stat_ssl` (`None` when plaintext/Unix/embedded).
+    pub ssl: Option<pgarbor_core::SslSessionInfo>,
 }
 
 impl Default for SessionOptions {
@@ -310,6 +312,7 @@ impl Default for SessionOptions {
             startup_gucs: Vec::new(),
             command_line_gucs: Vec::new(),
             converts_text: false,
+            ssl: None,
         }
     }
 }

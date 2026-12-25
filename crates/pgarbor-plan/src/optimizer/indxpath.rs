@@ -97,7 +97,14 @@ impl PlannerInfo {
         let r = &self.rels[rel];
         let above = r.target_cost * r.rows;
         let cost = Cost { startup: node.est.startup_cost, total: node.est.total_cost + above };
-        let path = Path { cost, rescan: cost, disabled_nodes: crate::join::disabled(st, &node), parallel_safe: false, ..self.blank_path(rel, PathNode::Planned(Box::new(node))) };
+        let path = Path {
+            cost,
+            rescan: cost,
+            required_outer: r.lateral_relids,
+            disabled_nodes: crate::join::disabled(st, &node),
+            parallel_safe: false,
+            ..self.blank_path(rel, PathNode::Planned(Box::new(node)))
+        };
         add_path(&mut self.rels[rel], path);
         Ok(())
     }
@@ -147,7 +154,7 @@ impl PlannerInfo {
         let joins = self.p.entry(id).map(|e| e.joins.clone()).unwrap_or_default();
         let mut pclauses: Vec<usize> = joins.into_iter().filter(|c| self.join_clause_is_movable_into(*c, own, known)).collect();
         pclauses.extend(self.p.join_equalities(st, known, required_outer, own, false));
-        pclauses.retain(|c| !self.p.has_plan(*c));
+        pclauses.retain(|c| !self.p.unmovable_plan(*c, own));
         pclauses
     }
 
@@ -249,7 +256,7 @@ impl PlannerInfo {
                         return false;
                     }
                     let e = own(e);
-                    let e = strip_relabel(&e);
+                    let e = index::strip_collate(&e);
                     match (&e.kind, key.column) {
                         (ExprKind::Column(c), Some(attnum)) => c.attnum == attnum,
                         (ExprKind::Column(_), None) | (_, Some(_)) => false,

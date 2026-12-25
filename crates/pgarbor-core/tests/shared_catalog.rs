@@ -45,6 +45,7 @@ fn session(engine: &Arc<Engine>, database: Oid) -> SessionHandle {
             cancel_key_len: 4,
             internal: false,
             autovacuum: false,
+            ssl: None,
         })
         .unwrap()
 }

@@ -617,8 +617,8 @@ impl PlannerInfo {
             let known = inner.relids.or(inner.required_outer);
             restrict_clauses.retain(|c| {
                 let serial = self.p.clauses[*c].serial;
-                // An input does not check a condition with a sub-select ([`PlannerInfo::ppi_clauses_of`]): it stays on the join.
-                let checked = (self.join_clause_is_movable_into(*c, inner.relids, known) && !self.p.has_plan(*c)) || inner.ppi_clauses.iter().any(|k| self.p.clauses[*k].serial == serial);
+                // An input does not check a condition with a sub-select referencing it ([`PlannerInfo::ppi_clauses_of`]): it stays on the join.
+                let checked = (self.join_clause_is_movable_into(*c, inner.relids, known) && !self.p.unmovable_plan(*c, inner.relids)) || inner.ppi_clauses.iter().any(|k| self.p.clauses[*k].serial == serial);
                 !checked
             });
         }

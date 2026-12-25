@@ -252,7 +252,7 @@ fn run_plan(leader: &Leader, stopped: &Cell<bool>, worker: bool) -> Result<Outpu
         // A participant computes for itself the sub-plans its expressions call.
         for def in &leader.plan.subplans {
             rt.subplan_actuals.push(b.counter);
-            b.keeps_rows = def.is_initplan && matches!(def.plan.kind, pgarbor_plan::plan::NodeKind::Materialize(_));
+            b.keeps_rows = def.is_initplan && def.n_params == 0 && matches!(def.plan.kind, pgarbor_plan::plan::NodeKind::Materialize(_));
             let op = b.repeated(!def.is_initplan, |b| b.child(&def.plan))?;
             rt.subplans.push(SubPlanRt {
                 id: def.id,
@@ -437,7 +437,14 @@ impl GatherOp {
             .unwrap_or(0);
         // PG runs no cursor in parallel.
         let shareable = cfg!(not(target_family = "wasm")) && !ex.cx.stmt.for_cursor && ex.cx.txn.parallel_reader().is_some();
-        let workers = Workers::reserve(if shareable { self.workers as usize } else { 0 }, limit);
+        let planned = if shareable { self.workers as usize } else { 0 };
+        let workers = Workers::reserve(planned, limit);
+        if planned > 0 {
+            iocounts::note(|c| {
+                c.parallel_workers_to_launch += planned as u64;
+                c.parallel_workers_launched += workers.0 as u64;
+            });
+        }
         self.launched = Some(workers.0 as u64);
         if workers.0 == 0 {
             return Ok(None);
@@ -469,6 +476,7 @@ impl GatherOp {
                 let table = match &node.kind {
                     NodeKind::SeqScan(s) => s.table.oid,
                     NodeKind::IndexScan(s) => s.table.oid,
+                    NodeKind::BitmapHeapScan(s) => s.table.oid,
                     _ => continue,
                 };
                 let scan = SharedScan { state: Mutex::new((HeapCursor::for_query(table), 0)), claims: AtomicU64::new(0), ordinal: ordinal as u64 };

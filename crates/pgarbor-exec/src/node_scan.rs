@@ -214,6 +214,12 @@ pub(crate) fn assign_cast(ex: &mut Executor, v: Datum, from: TypeId, to: TypeId)
     if from == to {
         return Ok(v);
     }
+    // `record_ops` compares any two composite types using each datum's own descriptor.
+    if ex.cx.se.env.type_info(from.oid).is_some_and(|t| t.is_composite())
+        && ex.cx.se.env.type_info(to.oid).is_some_and(|t| t.is_composite())
+    {
+        return crate::record_check::readable(ex.cx, from.oid, v);
+    }
     crate::eval_cast::cast_value(ex.cx, v, from, to, CastContext::Assignment)
 }
 
@@ -793,6 +799,30 @@ impl IndexScanSource {
                         None => possible = false,
                     }
                 }
+            }
+        }
+        // Re-validate stamped composite bounds after all bounds have been evaluated, because a
+        // later bound's volatile check (e.g. a domain CHECK) may have altered an earlier bound's type.
+        if possible {
+            let io = ex.cx.se.io_ctx();
+            let check = |d: &Datum| -> Result<()> {
+                if let Datum::Record(r) = d
+                    && let Some(stamp) = r.stamp()
+                {
+                    pgarbor_types::record_version::readable(io.env, io.config.composite_mismatch, stamp.type_oid(), r)?;
+                }
+                Ok(())
+            };
+            for list in &lists {
+                for v in list {
+                    check(v)?;
+                }
+            }
+            if let Some((v, _)) = &lo {
+                check(v)?;
+            }
+            if let Some((v, _)) = &hi {
+                check(v)?;
             }
         }
         if let Some(idx) = compared {

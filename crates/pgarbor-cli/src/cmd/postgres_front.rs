@@ -588,6 +588,38 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     cfg.max_connections = max_connections;
     cfg.allow_nonloopback = allow_nonloopback;
     cfg.command_line_gucs = cli_overrides.clone();
+    if let Some(ssl_raw) = loaded.get("ssl") {
+        match parse_pg_bool(ssl_raw) {
+            Some(true) => {
+                let resolve_ssl_path = |raw: &str| {
+                    let p = Path::new(raw);
+                    if p.is_absolute() { p.to_path_buf() } else { data_dir.join(p) }
+                };
+                let cert_path = loaded
+                    .get("ssl_cert_file")
+                    .filter(|s| !s.is_empty())
+                    .map(resolve_ssl_path)
+                    .unwrap_or_else(|| data_dir.join("server.crt"));
+                let key_path = loaded
+                    .get("ssl_key_file")
+                    .filter(|s| !s.is_empty())
+                    .map(resolve_ssl_path)
+                    .unwrap_or_else(|| data_dir.join("server.key"));
+                let ca_path = loaded
+                    .get("ssl_ca_file")
+                    .filter(|s| !s.is_empty())
+                    .map(resolve_ssl_path);
+                let tls_cfg = pgarbor_wire::tls::TlsConfig::from_files(cert_path, key_path, ca_path, false)?;
+                cfg = cfg.with_tls(tls_cfg, false);
+            }
+            Some(false) => {}
+            None => {
+                return Err(CliError::usage(format!(
+                    "invalid value for parameter \"ssl\": \"{ssl_raw}\""
+                )));
+            }
+        }
+    }
     if let Some(hba_cfg) = hba {
         cfg = cfg.with_hba(hba_cfg);
     } else if allow_nonloopback {
@@ -634,6 +666,15 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     db.close()?;
     eprintln!("LOG:  database system is shut down");
     Ok(Exit::OK)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_pg_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Some(true),
+        "off" | "false" | "no" | "0" => Some(false),
+        _ => None,
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

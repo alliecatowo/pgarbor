@@ -182,7 +182,7 @@ pub fn build_node(b: &mut BuildCtx, node: &PlanNode) -> Result<Box<dyn RowSource
         NodeKind::SeqScan(n) => node_scan::build_seq_scan(node, n, b),
         NodeKind::IndexScan(n) => node_scan::build_index_scan(node, n, b),
         NodeKind::BitmapHeapScan(n) if pgarbor_plan::system_index::is_indexed_catalog(n.table.oid) => node_scan::build_catalog_bitmap_scan(node, n, b),
-        NodeKind::BitmapHeapScan(n) => node_bitmap::build_bitmap_heap_scan(n, b),
+        NodeKind::BitmapHeapScan(n) => node_bitmap::build_bitmap_heap_scan(node, n, b),
         NodeKind::BitmapIndexScan(n) => node_bitmap::build_bitmap_index_scan(n, b),
         NodeKind::BitmapAnd(inputs) => node_bitmap::build_bitmap_and(inputs, b),
         NodeKind::BitmapOr(inputs) => node_bitmap::build_bitmap_or(inputs, b),
@@ -279,11 +279,11 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
     if let NodeKind::ModifyTable(n) = &plan.root.kind {
         modify::require_target(&cx.se, n)?;
     }
-    for need in &plan.unscanned {
-        crate::perm::require(&cx.se, need)?;
-    }
     for v in &plan.view_access {
         crate::perm::require_select(&cx.se, v.view, &v.select_cols, v.check_as)?;
+    }
+    for need in &plan.unscanned {
+        crate::perm::require(&cx.se, need)?;
     }
     lock_partitioned(plan, cx)?;
     let pruned = match crate::part_prune::at_start(cx, plan) {
@@ -298,7 +298,7 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
         let mut rt = Runtime::default();
         for def in &plan.subplans {
             rt.subplan_actuals.push(b.counter);
-            b.keeps_rows = def.is_initplan && matches!(def.plan.kind, NodeKind::Materialize(_));
+            b.keeps_rows = def.is_initplan && def.n_params == 0 && matches!(def.plan.kind, NodeKind::Materialize(_));
             let op = b.repeated(!def.is_initplan, |b| b.child(&def.plan))?;
             rt.subplans.push(SubPlanRt {
                 id: def.id,

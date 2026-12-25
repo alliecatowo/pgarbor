@@ -310,7 +310,7 @@ fn finalize_merge_keys(node: &PlanNode, parent_agg_keys: Option<&[BoundExpr]>) -
 /// Apply a planner-chosen partial/final aggregate split on `node`.
 fn apply_deferred_agg_split(cx: Cx<'_, '_>, node: &mut PlanNode, spec: &DeferredGatherSpec, split: &DeferredAggSplit) -> bool {
     let NodeKind::Aggregate(a) = &node.kind else { return false };
-    if a.split != AggSplit::Simple || a.grouping_sets.is_some() || !splittable(a) {
+    if a.split != AggSplit::Simple || a.grouping_sets.is_some() || !splittable(cx.st, a) {
         return false;
     }
     let sorted_partial = matches!(split.partial_strategy, AggStrategy::Sorted) && !a.group_keys.is_empty();
@@ -530,14 +530,17 @@ pub(crate) fn parallelize(st: &PlannerState<'_>, plan: &mut Plan) -> Result<()> 
     let subplans = plan.subplans.clone();
     let cx = Cx { st, subplans: &subplans };
     if contains_distinct(&plan.root) {
-        // Fallback for shapes not yet handled by `optimizer/planner.rs` partial paths (`DISTINCT`).
-        strip_markers(&mut plan.root, true);
-        if !contains_gather(&plan.root) {
-            gathered |= descend(cx, &mut plan.root, st.orders_rows)?;
-        } else {
+        // Keep deferred gathers placed below `DISTINCT` (e.g. `Unique -> Nested Loop -> Gather Merge -> Sort`);
+        // only fall back to post-hoc `descend` when no gather was materialized below.
+        let (mat, handled) = materialize_deferred(cx, &mut plan.root, None);
+        let has_native = contains_gather(&plan.root);
+        if mat || handled || has_native {
             clear_dangling_parallel_hash(&mut plan.root, false);
             ensure_gather_props(&mut plan.root);
-            gathered = true;
+            gathered |= mat || has_native;
+        } else {
+            strip_markers(&mut plan.root, true);
+            gathered |= descend(cx, &mut plan.root, st.orders_rows)?;
         }
     } else {
         let (mat, handled) = materialize_deferred(cx, &mut plan.root, None);
@@ -706,6 +709,7 @@ fn runs_in_worker(cx: Cx<'_, '_>, node: &PlanNode) -> bool {
         | NodeKind::BitmapOr(_)
         | NodeKind::BitmapAnd(_)
         | NodeKind::ValuesScan(_)
+        | NodeKind::FunctionScan(_)
         | NodeKind::Filter(_)
         | NodeKind::Project(_)
         | NodeKind::ProjectSet(_)
@@ -732,6 +736,7 @@ fn splits(node: &PlanNode) -> bool {
     match &node.kind {
         NodeKind::SeqScan(s) => s.tid.is_none() && s.sample.is_none(),
         NodeKind::IndexScan(s) => s.method.is_none(),
+        NodeKind::BitmapHeapScan(_) => true,
         NodeKind::Filter(n) => splits(&n.input),
         NodeKind::Project(n) => splits(&n.input),
         NodeKind::HashJoin(n) => {
@@ -775,6 +780,7 @@ fn partial(cx: Cx<'_, '_>, node: &PlanNode) -> Result<Option<Partial>> {
         let (table, index_oid) = match &scan.kind {
             NodeKind::SeqScan(s) => (&s.table, None),
             NodeKind::IndexScan(s) => (&s.table, Some(s.index.oid)),
+            NodeKind::BitmapHeapScan(s) => (&s.table, None),
             _ => continue,
         };
         let Some(rel) = RelEstimate::of(cx.st, table.oid)? else { return Ok(None) };
@@ -1058,7 +1064,7 @@ fn descend(cx: Cx<'_, '_>, node: &mut PlanNode, ordered: bool) -> Result<bool> {
             let members = matches!(&node.kind, NodeKind::Append(n) if n.partitionwise);
             let mut any = false;
             for child in node.children_mut() {
-                if members && whole_aggregate(child) {
+                if members && whole_aggregate(cx.st, child) {
                     continue;
                 }
                 any |= descend(cx, child, ordered)?;
@@ -1080,18 +1086,29 @@ fn per_worker(node: &mut PlanNode, divisor: f64) {
 }
 
 /// Whether `node` computes, perhaps under a projection, an aggregate that cannot be split.
-fn whole_aggregate(node: &PlanNode) -> bool {
+fn whole_aggregate(st: &PlannerState<'_>, node: &PlanNode) -> bool {
     match &node.kind {
-        NodeKind::Aggregate(a) => !splittable(a),
-        NodeKind::Project(p) => whole_aggregate(&p.input),
+        NodeKind::Aggregate(a) => !splittable(st, a),
+        NodeKind::Project(p) => whole_aggregate(st, &p.input),
         _ => false,
     }
 }
 
+/// Whether `agg` supports two-phase partial/final aggregation via its built-in combine method
+/// or a user-defined `COMBINEFUNC` (PG `finalize_aggregate` / `can_partial_agg`).
+pub(crate) fn agg_combinable(st: &PlannerState<'_>, agg: Oid, name: &str) -> bool {
+    if agg < 16384 {
+        return pgarbor_types::agg::combinable(name);
+    }
+    st.ctx.env.snapshot().aggregate_def(agg).is_some_and(|d| {
+        d.kind == b'n' && d.combinefn != 0 && d.serialfn == 0 && d.deserialfn == 0
+    })
+}
+
 /// Whether each call of `a` can be computed in partial and final steps.
-fn splittable(a: &AggregateNode) -> bool {
+fn splittable(st: &PlannerState<'_>, a: &AggregateNode) -> bool {
     a.aggs.iter().all(|c| {
-        c.agg < 16384 && !c.distinct && c.order_by.is_empty() && c.direct_args.is_empty() && pgarbor_types::agg::combinable(&c.name)
+        !c.distinct && c.order_by.is_empty() && c.direct_args.is_empty() && agg_combinable(st, c.agg, &c.name) && parallel_class(st, c.agg) == b's'
     })
 }
 
@@ -1100,7 +1117,7 @@ fn split_aggregate(cx: Cx<'_, '_>, node: &mut PlanNode) -> Result<bool> {
     let NodeKind::Aggregate(a) = &node.kind else { return Ok(false) };
     // PG computes a correlated sub-select of an aggregate or a group key above the Gather.
     let correlated = a.group_keys.iter().chain(a.aggs.iter().flat_map(|c| c.args.iter().chain(c.filter.iter()))).any(correlated);
-    if correlated || a.split != AggSplit::Simple || a.grouping_sets.is_some() || !splittable(a) || !runs_in_worker(cx, node) {
+    if correlated || a.split != AggSplit::Simple || a.grouping_sets.is_some() || !splittable(cx.st, a) || !runs_in_worker(cx, node) {
         return Ok(false);
     }
     // A sorted aggregate reads a sort, which each participant does for its own rows.

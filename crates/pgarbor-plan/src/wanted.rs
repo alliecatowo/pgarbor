@@ -94,6 +94,9 @@ pub struct Wanted {
     pub loops: Option<f64>,
     /// Only the first row in the order `keys` is read, and nothing but an index can put it first.
     pub first: bool,
+    /// When set (and `first` is false), rank scans by startup + fraction * run (e.g. `LIMIT 1`
+    /// over a constant `MIN`/`MAX` in `minmax.rs`).
+    pub fraction: Option<f64>,
     /// The way to read the table is chosen already.
     pub(crate) pick: Option<crate::index::Pick>,
 }
@@ -199,8 +202,19 @@ impl Equal {
                 class.members.push(e.clone());
             }
         }
-        // A column is the same under a type that stores it the same way.
-        class.members.iter_mut().for_each(|e| *e = strip_relabel(e).clone());
+        // A column is the same only under a relabel that preserves ordering (e.g. varchar/text),
+        // not signed/unsigned bit-reinterpreting relabels like int4 <-> oid.
+        class.members.iter_mut().for_each(|e| {
+            let stripped = strip_relabel(e);
+            let same_domain = stripped.ty.oid == e.ty.oid
+                || matches!(
+                    (stripped.ty.oid, e.ty.oid),
+                    (oids::TEXT, oids::VARCHAR) | (oids::VARCHAR, oids::TEXT)
+                );
+            if same_domain {
+                *e = stripped.clone();
+            }
+        });
         if class.members.is_empty() {
             return;
         }

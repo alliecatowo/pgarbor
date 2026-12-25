@@ -63,7 +63,7 @@
 //!     Filter: "(a = 5)"
 //! ```
 //! (note the trailing space after `Plan:`).
-use crate::explain::HASH_OUTPUT;
+use crate::explain::{HASH_OUTPUT, HAS_GROUPING_PROP};
 use pgarbor_common::iocounts::IoCounts;
 use pgarbor_common::memcount::MemoryUse;
 use pgarbor_sql::ir::SubLinkKind;
@@ -787,6 +787,9 @@ impl<'a> Builder<'a> {
         let mut fb_inits = Vec::new();
         let mut fb_subs = Vec::new();
         for id in 0..plan.subplans.len() {
+            if plan.subplans[id].n_params > 0 {
+                continue;
+            }
             if let Some(block) = self.subplan_block(id)? {
                 if block.rel == "InitPlan" {
                     fb_inits.push(block);
@@ -827,9 +830,9 @@ impl<'a> Builder<'a> {
         let first = self.first_node(id);
         let next = std::mem::replace(&mut self.next_index, first);
         let block = if shown_as_init_plan(body) {
-            self.build_node(&body.plan, "InitPlan", Some(format!("InitPlan {}", id + 1)))
+            self.build_node(&body.plan, "InitPlan", Some(format!("InitPlan {}", body.plan_num + 1)))
         } else {
-            self.build_node(&body.plan, "SubPlan", Some(format!("SubPlan {}", id + 1)))
+            self.build_node(&body.plan, "SubPlan", Some(format!("SubPlan {}", body.plan_num + 1)))
         };
         self.next_index = next;
         block.map(Some)
@@ -866,14 +869,45 @@ impl<'a> Builder<'a> {
         ids
     }
 
+    /// Sub-plan IDs referenced only by a `HashJoin`'s `inner_keys` (evaluated inside its `Hash` child).
+    fn hash_subplans(&self, node: &PlanNode) -> Vec<u32> {
+        let NodeKind::HashJoin(h) = &node.kind else { return Vec::new() };
+        let collect = |exprs: &[BoundExpr], out: &mut Vec<u32>| {
+            for e in exprs {
+                e.walk(&mut |x: &BoundExpr| {
+                    if let ExprKind::SubPlan(sp) = &x.kind {
+                        out.push(sp.plan_id);
+                    }
+                    true
+                });
+            }
+        };
+        let mut inner_ids = Vec::new();
+        collect(&h.inner_keys, &mut inner_ids);
+        let mut outer_ids = Vec::new();
+        collect(&h.outer_keys, &mut outer_ids);
+        if let Some(q) = &h.qual {
+            collect(std::slice::from_ref(q), &mut outer_ids);
+        }
+        inner_ids.retain(|id| {
+            !outer_ids.contains(id)
+                && self.plan.subplans.get(*id as usize).is_some_and(|d| !d.is_initplan)
+        });
+        inner_ids.sort_unstable();
+        inner_ids.dedup();
+        inner_ids
+    }
+
     /// Sub-plan blocks owned by `node` (referenced by its own expressions): initplans, correlated subplans.
     fn owned_blocks(&mut self, node: &PlanNode) -> Result<(Vec<TNode>, Vec<TNode>)> {
         let mut inits = Vec::new();
         let mut subs = Vec::new();
         let mut ids = owned_subplan_ids(node);
-        // The sub-plans of the new values belong to the input of the UPDATE (see `input_subplans`).
+        // The sub-plans of the new values belong to the input of the UPDATE (see `input_subplans`),
+        // and those of a HashJoin's inner_keys belong to its synthetic `Hash` child.
         let moved = self.input_subplans(node);
-        ids.retain(|id| !moved.contains(id));
+        let hash_moved = self.hash_subplans(node);
+        ids.retain(|id| !moved.contains(id) && !hash_moved.contains(id));
         ids.extend(std::mem::take(&mut self.inherited));
         // PG `SS_attach_initplans`: the top node of a query level has the init plans of the whole level.
         if !self.below_top.contains(&std::ptr::from_ref(node)) {
@@ -984,6 +1018,12 @@ impl<'a> Builder<'a> {
                 });
                 let text = self.opts.format == ExplainFormat::Text;
                 let hash_parallel = aware && matches!(&node.kind, NodeKind::HashJoin(h) if h.parallel);
+                let mut hash_children = vec![inner];
+                for id in self.hash_subplans(node) {
+                    if let Some(block) = self.subplan_block(id as usize)? {
+                        hash_children.push(block);
+                    }
+                }
                 children.push(TNode {
                     label: if hash_parallel { "Parallel Hash" } else { "Hash" }.to_string(),
                     node_type: "Hash".to_string(),
@@ -997,7 +1037,7 @@ impl<'a> Builder<'a> {
                     members: Vec::new(),
                     // It returns the rows of its input as they are, named as the values that this one computed.
                     props: node.props.iter().filter(|p| p.key == HASH_OUTPUT).map(|p| Prop { key: "Output".into(), ..p.clone() }).chain(table.map(|t| t.props(text)).unwrap_or_default()).collect(),
-                    children: vec![inner],
+                    children: hash_children,
                 });
             } else {
                 let child_rel: &'static str = if is_append {
@@ -1048,7 +1088,7 @@ impl<'a> Builder<'a> {
     fn runtime_props(&self, node: &PlanNode, actual: Option<NodeActual>) -> Vec<Prop> {
         let text = self.opts.format == ExplainFormat::Text;
         let mut props = with_removed_by_filter(&node.props, actual, text);
-        props.retain(|p| p.key != HASH_OUTPUT);
+        props.retain(|p| p.key != HASH_OUTPUT && p.key != HAS_GROUPING_PROP);
         props.retain(|p| self.opts.costs || p.key != "Foreign File Size");
         if let NodeKind::Append(a) = &node.kind {
             if a.removed > 0 {
@@ -1285,7 +1325,7 @@ fn table_extra(table: &TableRef, verbose: bool) -> Vec<(&'static str, Val)> {
 /// The scans and Appends that the participants above `node` share out.
 fn parallel_aware(node: &PlanNode, found: &mut Vec<*const PlanNode>) {
     match &node.kind {
-        NodeKind::SeqScan(_) | NodeKind::IndexScan(_) => found.push(node),
+        NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_) => found.push(node),
         NodeKind::Append(_) => {
             found.push(node);
             node.children().into_iter().for_each(|c| parallel_aware(c, found));
@@ -1453,6 +1493,14 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
                 for (_, e) in ins.defaults.iter().chain(ins.generated.iter()) {
                     v.push(e);
                 }
+                if let Some(cs) = &ins.on_conflict {
+                    if let crate::plan::ConflictPlanAction::DoUpdate { assignments, where_ } = &cs.action {
+                        for (_, e) in assignments {
+                            v.push(e);
+                        }
+                        v.extend(where_.iter());
+                    }
+                }
             }
             if let Some(upd) = &n.update {
                 for (_, e) in upd.assignments.iter().chain(upd.generated.iter()) {
@@ -1460,12 +1508,33 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
                 }
             }
             v.extend(n.returning.iter());
+            for mg in &n.merge {
+                v.extend(mg.on_condition.iter());
+                for action in &mg.actions {
+                    v.extend(action.condition.iter());
+                    match &action.kind {
+                        crate::plan::MergePlanActionKind::Update(u) => {
+                            for (_, e) in u.assignments.iter().chain(&u.generated) {
+                                v.push(e);
+                            }
+                        }
+                        crate::plan::MergePlanActionKind::Insert { values, spec } => {
+                            v.extend(values.iter());
+                            for (_, e) in spec.defaults.iter().chain(&spec.generated) {
+                                v.push(e);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             for (_, _, e) in &n.target.checks {
                 v.push(e);
             }
+            v.extend(n.target.wco.iter().map(|w| &w.expr));
         }
-        NodeKind::Memoize(n) => v.extend(n.keys.iter()),
-        NodeKind::Distinct(_)
+        NodeKind::Memoize(_)
+        | NodeKind::Distinct(_)
         | NodeKind::SetOp(_)
         | NodeKind::Materialize(_)
         | NodeKind::LockRows(_) => {}

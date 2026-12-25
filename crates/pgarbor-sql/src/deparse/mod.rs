@@ -81,6 +81,19 @@ pub trait ColumnNamer {
         let _ = plan_id;
         None
     }
+    /// PG EXPLAIN display number (1-based, sharing the sequence with materialized CTEs) for `plan_id`.
+    fn subplan_number(&self, plan_id: u32) -> u32 {
+        plan_id + 1
+    }
+    /// Whether `plan_id` is an InitPlan (PG `splan->parParam == NIL`), including indirect correlations.
+    fn subplan_is_initplan(&self, _plan_id: u32) -> Option<bool> {
+        None
+    }
+    /// Whether a `RECORD`-typed field select sits on a dummy `Result` whose subquery was eliminated
+    /// (PG `ruleutils.c` prints `fN` because the subquery plan is gone).
+    fn dummy_record_fields(&self) -> bool {
+        false
+    }
     /// Text for parameter `n` of the routine whose body is printed; `qualified` when PostgreSQL would
     /// prefix the parameter with the routine's name. `None` prints `$n` (amendment
     /// pgarbor-sql-routine-statements).

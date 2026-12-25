@@ -106,24 +106,73 @@ pub fn negotiate(io: &mut ConnIo, shared: &Shared, deadline: Instant) -> WireRes
 
         match packet {
             StartupPacket::SslRequest => {
-                if saw_ssl {
+                if saw_ssl || io.reader.stream().is_tls() {
                     return send_fatal(io, layout_error());
                 }
                 saw_ssl = true;
-                io.write_ssl_answer(tls::encryption_answer(shared.config.tls))?;
+                let answer = tls::encryption_answer_for(&shared.config, io.peer().is_unix);
+                io.write_ssl_answer(answer)?;
+                if answer == b'S' {
+                    if io.has_buffered_input() {
+                        return send_fatal(
+                            io,
+                            PgError::new(
+                                SqlState::PROTOCOL_VIOLATION,
+                                "received unencrypted data after SSL request",
+                            ),
+                        );
+                    }
+                    let Some(tls_cfg) = shared.config.tls_config.as_ref() else {
+                        return send_fatal(
+                            io,
+                            PgError::new(SqlState::INTERNAL_ERROR, "TLS config missing after SSL accept"),
+                        );
+                    };
+                    let raw = io.reader.stream().try_clone()?;
+                    let tcp = match raw {
+                        crate::transport::Stream::Tcp(tcp) => tcp,
+                        _ => {
+                            return send_fatal(
+                                io,
+                                PgError::new(SqlState::PROTOCOL_VIOLATION, "TLS requires a TCP connection"),
+                            );
+                        }
+                    };
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return send_fatal(io, authentication_timeout());
+                    }
+                    let tls_stream = tls_cfg.accept(tcp, Some(remaining))?;
+                    let shared_reader = crate::transport::Stream::shared_tls(tls_stream)?;
+                    let shared_writer = shared_reader.try_clone()?;
+                    io.reader = crate::framing::FrameReader::new(shared_reader, shared.config.max_frame_bytes);
+                    io.writer = crate::framing::FrameWriter::new(shared_writer);
+                }
             }
             StartupPacket::GssEncRequest => {
                 if saw_gss {
                     return send_fatal(io, layout_error());
                 }
                 saw_gss = true;
-                io.write_ssl_answer(tls::encryption_answer(shared.config.tls))?;
+                io.write_ssl_answer(b'N')?;
             }
             StartupPacket::Cancel { pid, secret } => {
                 cancel::handle(&shared.db, pid, &secret);
                 return Ok(Outcome::CancelHandled);
             }
             StartupPacket::Startup { major, minor, params } => {
+                if shared.config.tls == crate::config::TlsPolicy::Required
+                    && !io.peer().is_unix
+                    && !io.reader.stream().is_tls()
+                {
+                    return send_fatal(
+                        io,
+                        PgError::new(
+                            SqlState::INVALID_AUTHORIZATION_SPECIFICATION,
+                            "SSL connection is required",
+                        ),
+                    );
+                }
                 if major != 3 {
                     return send_fatal(io, PgError::new(
                         SqlState::FEATURE_NOT_SUPPORTED,

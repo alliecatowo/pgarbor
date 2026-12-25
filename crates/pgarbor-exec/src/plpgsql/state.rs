@@ -352,13 +352,40 @@ impl Interp {
             value if from.oid == oids::UNKNOWN && matches!(value, Datum::Text(_)) => (value, TypeId::TEXT),
             value => (value, from),
         };
-        let mut value = crate::record_check::readable(cx, from.oid, value)?;
         let in_stamp = match &value {
             Datum::Record(r) => r.stamp().map(|s| (s.type_oid(), r.len(), s.version)),
             _ => None,
         };
+        let var_base = pgarbor_types::registry::base_type(&cx.se.env, var.ty.oid);
+        let from_base = pgarbor_types::registry::base_type(&cx.se.env, from.oid);
         // PG 18.7 `exec_move_row_from_datum`: assigning a newer-versioned datum into a row/record
         // variable that retained an older descriptor for an altered attribute raises 22P07.
+        let newer_for_retained = matches!(
+            (var.retained, in_stamp),
+            (Some((old_oid, old_natts, old_ver)), Some((in_oid, _, in_ver)))
+                if old_oid == in_oid
+                    && in_ver > old_ver
+                    && cx.se.env.row_version(old_oid, old_natts).is_some_and(|now| now.version > old_ver)
+        );
+        // Defer deforming an outdated same-type datum until the variable is read (e.g. at RAISE),
+        // matching PG 18.7 where `v := r.c` copies the datum before deforming it.
+        if of_row && var_base == from_base && !newer_for_retained {
+            if let Datum::Record(r) = &value {
+                let io = cx.se.io_ctx();
+                if matches!(
+                    pgarbor_types::record_version::readable(io.env, io.config.composite_mismatch, from.oid, r),
+                    Err(e) if e.sqlstate == SqlState(*b"22P07")
+                ) {
+                    let mut vars = self.vars.borrow_mut();
+                    let v = &mut vars[idx];
+                    v.value = value;
+                    v.layout = None;
+                    v.retained = in_stamp;
+                    return Ok(());
+                }
+            }
+        }
+        let mut value = crate::record_check::readable(cx, from.oid, value)?;
         if let (Some((old_oid, old_natts, old_ver)), Some((in_oid, _, in_ver))) = (var.retained, in_stamp) {
             if old_oid == in_oid
                 && in_ver > old_ver
@@ -425,7 +452,12 @@ impl Interp {
             let new = match value {
                 Datum::Null => Datum::Null,
                 Datum::Record(vals) => {
-                    let src_fields = plfunc::composite_fields(cx, from.oid).or_else(|| record_fields_of(&vals, from));
+                    let src_fields = plfunc::composite_fields(cx, from.oid)
+                        .or_else(|| {
+                            let types = anon_record::field_types(&cx.se.env, from)?;
+                            Some(types.iter().enumerate().map(|(i, t)| (format!("f{}", i + 1), *t)).collect())
+                        })
+                        .or_else(|| record_fields_of(&vals, from));
                     let mut out = Vec::with_capacity(fields.len());
                     for (i, (_, ft)) in fields.iter().enumerate() {
                         let v = vals.get(i).cloned().unwrap_or(Datum::Null);
@@ -439,6 +471,7 @@ impl Interp {
             let mut vars = self.vars.borrow_mut();
             let v = &mut vars[idx];
             v.value = new;
+            v.layout = layout.or_else(|| RowLayout::of_type(cx, v.ty.oid));
             v.retained = in_stamp;
             return Ok(());
         }
@@ -471,7 +504,8 @@ impl Interp {
             return Ok(false);
         };
         let type_oid = layout.type_oid();
-        if held.not_null || !(held.is_record() || (held.rec_fields.is_some() && held.ty.oid == type_oid)) {
+        let held_base = pgarbor_types::registry::base_type(&cx.se.env, held.ty.oid);
+        if held.not_null || !(held.is_record() || (held.rec_fields.is_some() && held_base == type_oid)) {
             return Ok(false);
         }
         // A variable that was assigned keeps the definition its type had then.
@@ -486,9 +520,13 @@ impl Interp {
             return Ok(false);
         };
         let same_type = |(a, b): (&TypeId, &TypeId)| a.oid == b.oid && (b.typmod < 0 || a.typmod == b.typmod);
-        if !layout.same_places(&known) || !fields.iter().map(|f| &f.1).zip(known_fields.iter().map(|f| &f.1)).all(same_type) {
-            // A variable that holds no row has no definition to keep: the row is assigned as any value is.
-            if !retained {
+        let type_changed = layout.same_places(&known)
+            && !fields.iter().map(|f| &f.1).zip(known_fields.iter().map(|f| &f.1)).all(same_type);
+        if !layout.same_places(&known) || type_changed {
+            // An unassigned `record` variable has no definition to keep, and an unassigned row variable
+            // only rejects an in-place attribute type change (`ALTER ATTRIBUTE TYPE`); ADD/DROP goes
+            // through normal row coercion.
+            if !retained && (held.is_record() || !type_changed) {
                 return Ok(false);
             }
             return Err(PgError::new(

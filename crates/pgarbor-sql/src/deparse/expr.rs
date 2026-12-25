@@ -380,6 +380,12 @@ pub(super) fn own_paren(ctx: &DeparseCtx, paren: char, out: &mut String) {
 /// A sort, group or partition key that is not a plain column (PG `get_rule_sortgroupclause`): whatever
 /// does not bring its own parentheses gets them.
 pub(super) fn sort_key(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<()> {
+    if !matches!(e.kind, ExprKind::Column(_) | ExprKind::Const(_)) {
+        if let Some(name) = ctx.namer.merged_column(e) {
+            out.push_str(&name);
+            return Ok(());
+        }
+    }
     let parens = match &e.kind {
         ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::OuterRef(_) | ExprKind::Const(_) => false,
         ExprKind::Cast(c) if !ctx.opts.pretty_paren => matches!(c.plan.steps.first(), Some(CastStep::Func { .. })),
@@ -721,7 +727,17 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
         ExprKind::Cast(c) => match c.form {
             CoercionForm::Implicit => operand(ctx, &c.arg, Parent::Other, false, out),
             CoercionForm::Explicit | CoercionForm::ExplicitCall => {
-                coercion(ctx, &c.arg, e.ty, is_two_step(c, e.ty), out)
+                // PG folds `textout(const)` to `cstring` before `record_in` in `CoerceViaIO`.
+                if ctx.opts.explain
+                    && matches!(c.arg.kind, ExprKind::Const(Datum::Text(_)))
+                    && matches!(c.plan.steps.as_slice(), [CastStep::ViaIo { from, to }] if from.oid == oids::TEXT && ctx.env.type_info(to.oid).is_some_and(|t| t.is_composite()))
+                {
+                    let mut arg = c.arg.clone();
+                    arg.ty = TypeId::of(oids::CSTRING);
+                    coercion(ctx, &arg, e.ty, false, out)
+                } else {
+                    coercion(ctx, &c.arg, e.ty, is_two_step(c, e.ty), out)
+                }
             }
         },
         ExprKind::CoerceToDomain(c) => match c.form {
@@ -795,8 +811,10 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
                 if p.kind == SubLinkKind::Row {
                     require_explain(ctx)?;
                     ctx.namer.subplan(p.plan_id).ok_or_else(|| PgError::internal("could not deparse subplan"))?;
-                    let what = if p.args.is_empty() { "InitPlan" } else { "SubPlan" };
-                    out.push_str(&format!("({what} {}).col{}", p.plan_id + 1, f.field));
+                    let num = ctx.namer.subplan_number(p.plan_id);
+                    let initplan = ctx.namer.subplan_is_initplan(p.plan_id).unwrap_or(p.args.is_empty());
+                    let what = if initplan { "InitPlan" } else { "SubPlan" };
+                    out.push_str(&format!("({what} {num}).col{}", f.field));
                     return Ok(());
                 }
             }
@@ -810,6 +828,10 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             }
             out.push('.');
             // The composite type can be a table's, whose column may have been renamed since binding.
+            if ctx.opts.explain && ctx.namer.dummy_record_fields() && f.arg.ty.oid == oids::RECORD {
+                out.push_str(&format!("f{}", f.field));
+                return Ok(());
+            }
             let table = ctx.env.type_info(registry::base_type(ctx.env, f.arg.ty.oid)).map(|t| t.relid);
             let column = table
                 .and_then(|oid| ctx.catalog.snapshot().relation(oid))
@@ -1279,10 +1301,10 @@ fn row_comparison_sublink(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Re
 fn subplan_expr(ctx: &DeparseCtx, p: &SubPlanRef, out: &mut String) -> Result<()> {
     require_explain(ctx)?;
     ctx.namer.subplan(p.plan_id).ok_or_else(|| PgError::internal("could not deparse subplan"))?;
-    let number = p.plan_id + 1;
+    let number = ctx.namer.subplan_number(p.plan_id);
     let tested = matches!(p.kind, SubLinkKind::Any | SubLinkKind::All);
-    // A sub-query with one result that reads nothing of the query around it runs once, as an init plan.
-    let initplan = !tested && p.args.is_empty();
+    // A sub-query with one result that takes no parameter from its immediate owner level runs as an init plan.
+    let initplan = !tested && ctx.namer.subplan_is_initplan(p.plan_id).unwrap_or_else(|| p.args.is_empty());
     let plan = format!("{}SubPlan {number}", if p.use_hash { "hashed " } else { "" });
     // A row comparison shows what it compares (PG `ROWCOMPARE_SUBLINK`).
     if let (SubLinkKind::Row, Some(compared)) = (p.kind, &p.test) {

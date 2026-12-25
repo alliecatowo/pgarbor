@@ -350,8 +350,9 @@ pub fn bind_composite_row_literal(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -
         };
         args.push(arg);
     }
+    let ty = record_type(b.env, args.iter().map(|a| a.ty))?;
     let names: Vec<String> = (1..=args.len()).map(|i| format!("f{i}")).collect();
-    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None, version: None })), TypeId::of(oids::RECORD)))
+    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None, version: None })), ty))
 }
 
 /// [`bind_composite_row_literal`] under a cast to the composite type `target`. An unknown literal is
@@ -383,7 +384,10 @@ pub fn bind_row_literal_as(b: &mut Binder, elems: &[Expr], target: TypeId, ec: E
         };
         args.push(arg);
     }
-    Ok(row_keep_unknown(args))
+    let ty = record_type(b.env, args.iter().map(|a| a.ty))?;
+    let mut row = row_keep_unknown(args);
+    row.ty = ty;
+    Ok(row)
 }
 
 /// A `ROW` constructor over already bound arguments. As in PostgreSQL an unknown literal stays

@@ -65,6 +65,42 @@ fn values_of(st: &PlannerState, level: u32, rt: u32) -> Vec<u32> {
     st.computed.iter().filter(|((l, _), c)| *l == level && c.members == [rt]).map(|((_, s), _)| *s).collect()
 }
 
+/// Whether `e` refers to any of `values`, following nested computed values at `level`.
+fn refers_to_values(st: &PlannerState, level: u32, e: &BoundExpr, values: &[u32], seen: &mut Vec<u32>) -> bool {
+    for r in expr_relids(e) {
+        if values.contains(&r) {
+            return true;
+        }
+        if !seen.contains(&r)
+            && let Some(c) = st.computed.get(&(level, r))
+        {
+            seen.push(r);
+            if c.exprs.iter().any(|(_, ce)| refers_to_values(st, level, ce, values, seen)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// PG `find_nested_dependent_phvs_walker`: whether any computed value evaluated at some (but not all)
+/// of `siblings` (and not at `rt`) depends on one of `values`.
+fn has_nested_dependent(st: &PlannerState, level: u32, rt: u32, siblings: &[u32], values: &[u32]) -> bool {
+    if values.is_empty() || siblings.is_empty() {
+        return false;
+    }
+    st.computed.iter().any(|((l, _), c)| {
+            if *l != level || c.members.contains(&rt) {
+                return false;
+            }
+            let overlaps = c.members.iter().any(|m| siblings.contains(m));
+            let covers_all = siblings.iter().all(|s| c.members.contains(s));
+            overlaps
+                && !covers_all
+                && c.exprs.iter().any(|(_, ce)| refers_to_values(st, level, ce, values, &mut Vec::new()))
+        })
+}
+
 /// Whether `plan` reads one of `values` (PG `find_dependent_phvs_in_jointree`).
 fn reads(st: &PlannerState, plan: &LogicalPlan, values: &[u32]) -> bool {
     let any = |quals: &[BoundExpr]| quals.iter().any(|q| expr_relids(q).iter().any(|r| values.contains(r)));
@@ -102,7 +138,11 @@ fn reduce(st: &mut PlannerState, plan: LogicalPlan, gone: &mut Vec<u32>) -> Resu
             j.right = reduce(st, j.right, gone)?;
             let (left, right) = (one_row(&j.left), one_row(&j.right));
             let goes = match (j.join_type, left, right) {
-                (JoinType::Inner, Some(rt), _) if !reads(st, &j.right, &values_of(st, level, rt)) => Some((rt, true, true)),
+                (JoinType::Inner, Some(rt), _) => {
+                    let values = values_of(st, level, rt);
+                    let siblings: Vec<u32> = j.right.rels.iter().copied().filter(|r| !gone.contains(r) && !st.computed.contains_key(&(level, *r))).collect();
+                    (!reads(st, &j.right, &values) && !has_nested_dependent(st, level, rt, &siblings, &values)).then_some((rt, true, true))
+                }
                 (JoinType::Inner, _, Some(rt)) => Some((rt, false, true)),
                 // A row of the other side has this one as its partner or none: either way it is there once.
                 (JoinType::Left, _, Some(rt)) if j.quals.is_empty() || values_of(st, level, rt).is_empty() => Some((rt, false, false)),

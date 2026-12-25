@@ -311,6 +311,8 @@ pub(crate) fn accept_with_cleanup(
             #[cfg(test)]
             crate::transport::Stream::Memory { .. } => Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "scripted streams cannot be accepted by a listener")),
             crate::transport::Stream::Tcp(s) => s.set_nonblocking(false),
+            crate::transport::Stream::Tls(s) => s.sock.set_nonblocking(false),
+            crate::transport::Stream::TlsShared(_) => Ok(()),
             #[cfg(unix)]
             crate::transport::Stream::Unix(s) => s.set_nonblocking(false),
         };

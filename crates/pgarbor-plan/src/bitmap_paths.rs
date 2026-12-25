@@ -107,6 +107,10 @@ impl<'c> Path<'c> {
         }
     }
 
+    pub(crate) fn selectivity(&self) -> f64 {
+        self.selectivity
+    }
+
     /// Cost of reading the rows found, which then pass `quals`.
     pub fn heap_cost(&self, rel: &RelEstimate, quals: &[BoundExpr]) -> Cost {
         scan_cost::bitmap_scan(rel, self.cost(rel), self.selectivity, quals)

@@ -303,7 +303,10 @@ fn union_all_paths(st: &mut PlannerState, s: &LogicalSetOp, leaves: &[&LogicalPl
     }
     let mut rel = crate::append::paths(st, &inputs, goal, shape)?;
     // PG `generate_union_paths` for UNION ALL: also offer Gather over the partial/parallel Append path.
-    if st.parallel_mode_ok && rel.consider_parallel {
+    // Only safe when every child carries a driving scan, because `Gather`'s `serial` list indexes
+    // `driving_scans()` and would otherwise execute scanless children (e.g. `Result`) in every worker.
+    let all_have_driving = inputs.iter().all(|i| !i.rel.partial.is_empty());
+    if st.parallel_mode_ok && rel.consider_parallel && all_have_driving {
         if let Some(papath) = rel.partial.first().cloned() {
             if let Some(gpath) = crate::append::gather_path(st, &papath) {
                 rel.add(gpath);

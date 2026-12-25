@@ -230,6 +230,17 @@ impl Rel {
         Ok(out)
     }
 
+    /// Transform every path in place without re-running fuzzy `add_path` pruning (PG
+    /// `apply_projection_to_path`), keeping paths sorted by `(disabled, cost.total)`.
+    pub fn map_preserve(&self, mut step: impl FnMut(&Path) -> Result<Path>) -> Result<Rel> {
+        let mut out = self.next();
+        for path in &self.paths {
+            out.paths.push(Rc::new(step(path)?));
+        }
+        out.paths.sort_by(|a, b| a.disabled.cmp(&b.disabled).then_with(|| a.cost.total.total_cmp(&b.cost.total)));
+        Ok(out)
+    }
+
     /// Keep `new` unless another path is as good in every respect, and drop those it beats (PG `add_path`).
     pub fn add(&mut self, new: Path) {
         let (mut at, mut i) = (0, 0);
@@ -241,18 +252,21 @@ impl Rel {
             if let (Some(order), Some(costs)) = (order, new.fuzzily(&old, FUZZ, self.first_rows)) {
                 match costs {
                     Ordering::Equal => match order {
-                        Ordering::Greater => drop_old = new.rows <= old.rows,
-                        Ordering::Less => drop_new = new.rows >= old.rows,
+                        Ordering::Greater => drop_old = new.rows <= old.rows && new.safe >= old.safe,
+                        Ordering::Less => drop_new = new.rows >= old.rows && new.safe <= old.safe,
                         Ordering::Equal => {
-                            drop_old = match new.rows.total_cmp(&old.rows) {
-                                Ordering::Equal => new.fuzzily(&old, EXACT, self.first_rows) == Some(Ordering::Less),
-                                rows => rows.is_lt(),
+                            drop_old = match new.safe.cmp(&old.safe) {
+                                Ordering::Equal => match new.rows.total_cmp(&old.rows) {
+                                    Ordering::Equal => new.fuzzily(&old, EXACT, self.first_rows) == Some(Ordering::Less),
+                                    rows => rows.is_lt(),
+                                },
+                                safe => safe.is_gt(),
                             };
                             drop_new = !drop_old;
                         }
                     },
-                    Ordering::Less => drop_old = order != Ordering::Less && new.rows <= old.rows,
-                    Ordering::Greater => drop_new = order != Ordering::Greater && new.rows >= old.rows,
+                    Ordering::Less => drop_old = order != Ordering::Less && new.rows <= old.rows && new.safe >= old.safe,
+                    Ordering::Greater => drop_new = order != Ordering::Greater && new.rows >= old.rows && new.safe <= old.safe,
                 }
             }
             if drop_old {

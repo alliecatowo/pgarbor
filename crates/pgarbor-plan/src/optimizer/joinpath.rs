@@ -18,10 +18,35 @@ use crate::logical::{LogicalNode, LogicalPlan};
 use crate::pushdown::is_volatile;
 use crate::scan_cost::Cost;
 
+/// Whether `e` is volatile for Memoize purposes: unlike [`is_volatile`], an InitPlan or
+/// uncorrelated SubPlan is only volatile if its own subplan is volatile (PG
+/// `contain_volatile_functions`).
+fn memoize_is_volatile(st: &PlannerState, e: &BoundExpr) -> bool {
+    if e.is_volatile_around_sublinks() {
+        return true;
+    }
+    let mut bad = false;
+    e.walk(&mut |x| {
+        match &x.kind {
+            ExprKind::SubLink(_) => bad = true,
+            ExprKind::SubPlan(sp) => {
+                bad |= !sp.args.is_empty()
+                    || st
+                        .subplans
+                        .get(sp.plan_id as usize)
+                        .is_none_or(|d| d.volatility == pgarbor_types::catalog_data::Volatility::Volatile);
+            }
+            _ => {}
+        }
+        !bad
+    });
+    bad
+}
+
 /// Which executor nodes can share the rows of the inner side in one hash table: the others keep a table of their own in each
 /// participant.
 fn shares_hash_table(jointype: JoinType) -> bool {
-    matches!(jointype, JoinType::Inner | JoinType::Left | JoinType::Semi | JoinType::Anti)
+    matches!(jointype, JoinType::Inner | JoinType::Left | JoinType::Full | JoinType::Semi | JoinType::Anti)
 }
 
 impl PlannerInfo {
@@ -123,7 +148,9 @@ impl PlannerInfo {
         for expr in outer_params {
             if param_exprs.contains(&expr) {
                 binary_mode = true;
-            } else if super::createplan::can_hash(st, &expr) {
+            } else if pgarbor_types::compare::is_hashable(st.ctx.env, expr.ty).unwrap_or(false)
+                && pgarbor_types::compare::has_equality(st.ctx.env, expr.ty.oid)
+            {
                 param_exprs.push(expr);
                 binary_mode = true;
             }
@@ -160,7 +187,7 @@ impl PlannerInfo {
             return Ok(None);
         }
         let own = entry.map(|e| e.quals.as_slice()).unwrap_or_default();
-        if own.iter().chain(&inner_path.ppi_clauses).any(|c| is_volatile(&self.p.clauses[*c].expr)) {
+        if own.iter().chain(&inner_path.ppi_clauses).any(|c| memoize_is_volatile(st, &self.p.clauses[*c].expr)) {
             return Ok(None);
         }
         let Some((param_exprs, binary_mode)) = self.paraminfo_get_equal_hashops(st, inner_path, outer, inner, lateral_vars) else { return Ok(None) };
@@ -554,11 +581,25 @@ impl PlannerInfo {
     fn hash_inner_and_outer(&mut self, st: &PlannerState, joinrel: RelId, outerrel: RelId, innerrel: RelId, save_jointype: JoinType, extra: &JoinPathExtraData) -> Result<()> {
         let relids = self.rels[joinrel].relids;
         let (outer, inner) = (self.rels[outerrel].relids, self.rels[innerrel].relids);
-        let usable = |c: &usize| {
-            let c = &self.p.clauses[*c];
-            !(save_jointype.is_outer_join() && c.filters_in(relids)) && c.hashes && c.sides(outer, inner).is_some() && super::createplan::can_compare(st, c)
+        let usable = |p: &mut PlannerInfo, c: &usize| {
+            let c = &p.p.clauses[*c];
+            if (save_jointype.is_outer_join() && c.filters_in(relids)) || !c.hashes || !super::createplan::can_compare(st, c) {
+                return false;
+            }
+            let Some(outer_is_left) = c.sides(outer, inner) else { return false };
+            // PG joinpath.c:2371-2373: a clause whose outer side is on the right needs a commutator.
+            if !outer_is_left {
+                let op = match &c.expr.kind {
+                    ExprKind::Op(o) => o.op.op,
+                    _ => return false,
+                };
+                if !p.p.ops.facts(st, op).is_some_and(|f| f.commutator != 0) {
+                    return false;
+                }
+            }
+            true
         };
-        let hashclauses: Vec<usize> = extra.restrictlist.iter().copied().filter(usable).collect();
+        let hashclauses: Vec<usize> = extra.restrictlist.iter().copied().filter(|c| usable(self, c)).collect();
         if hashclauses.is_empty() {
             return Ok(());
         }
@@ -626,7 +667,7 @@ impl PlannerInfo {
     }
 
     /// PG `select_mergejoin_clauses`: the conditions a merge join can go by, and whether there can be one.
-    fn select_mergejoin_clauses(&self, st: &PlannerState, joinrel: Relids, (outer, inner): (Relids, Relids), restrictlist: &[usize], jointype: JoinType) -> (Vec<usize>, bool) {
+    fn select_mergejoin_clauses(&mut self, st: &PlannerState, joinrel: Relids, (outer, inner): (Relids, Relids), restrictlist: &[usize], jointype: JoinType) -> (Vec<usize>, bool) {
         let mut result_list = Vec::new();
         // An equality of two types is no key here, and still lets a RIGHT or FULL join run (`join::two_types`).
         let (mut have_nonmergeable_joinclause, mut hashed) = (false, false);
@@ -644,7 +685,19 @@ impl PlannerInfo {
             }
             // `EC_MUST_BE_REDUNDANT`.
             let must_be_redundant = |class: Option<usize>| class.is_none_or(|id| self.p.classes.get(id).has_const);
-            if c.sides(outer, inner).is_none() || must_be_redundant(c.left_class) || must_be_redundant(c.right_class) {
+            let Some(outer_is_left) = c.sides(outer, inner) else {
+                have_nonmergeable_joinclause = true;
+                continue;
+            };
+            // PG joinpath.c:2671-2676: if clause has form "inner op outer", require valid commutator.
+            if !outer_is_left {
+                let commutable = matches!(&c.expr.kind, ExprKind::Op(o) if self.p.ops.facts(st, o.op.op).is_some_and(|f| f.commutator != 0));
+                if !commutable {
+                    have_nonmergeable_joinclause = true;
+                    continue;
+                }
+            }
+            if must_be_redundant(c.left_class) || must_be_redundant(c.right_class) {
                 have_nonmergeable_joinclause = true;
                 continue;
             }
