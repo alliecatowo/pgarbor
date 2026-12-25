@@ -16,7 +16,7 @@ pg_regress_main.c psql_start_test; reference reading):
   * environment (config.REGRESS_ENV plus): ``PGAPPNAME=pg_regress/<testname>``,
     ``PG_ABS_SRCDIR=<regress_dir>``, ``PG_ABS_BUILDDIR=<out_dir>``, ``PG_LIBDIR=<regress_dir>``
     (no regress.so exists there; tests needing it fail identically on every target),
-    ``PG_DLSUFFIX=.so``, ``PGHOST``, ``PGPORT``, ``PGUSER=postgres``, ``PGOPTIONS`` unset;
+    ``PG_DLSUFFIX=.so``, ``PGHOST``, ``PGPORT``, ``PGUSER=postgres``;
     LC_ALL/LANGUAGE unset.
   * mounts: identical-path mounts of regress_dir (ro) and out_dir (rw) — see
     oracle.container.regress_mounts — so ``\\getenv abs_srcdir`` paths are valid for psql's
@@ -46,6 +46,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -69,14 +70,11 @@ class PsqlRun:
     stderr: str = ""     #: container runtime's own stderr (not psql's; psql's goes to out_file)
 
 
-def psql_argv(test: str, host: str, port: int, db: str, regress_dir: Path, out_dir: Path,
-              image: str = config.PG_IMAGE) -> list[str]:
-    """Build the exact podman/docker argv from the module docstring."""
+def psql_env_vars(test: str, host: str, port: int, regress_dir: Path, out_dir: Path) -> dict[str, str]:
+    """Sorted environment variables for one pg_regress psql invocation."""
     src = str(regress_dir.resolve())
     out = str(out_dir.resolve())
     result_file = f"{out}/results/{test}.out"
-    safe = _UNSAFE_NAME_CHARS.sub("_", test)
-    name = f"pgarbor-psql-{safe}-{os.getpid()}"
     env = dict(config.REGRESS_ENV)
     env.update({
         "PGAPPNAME": f"pg_regress/{test}",
@@ -89,6 +87,16 @@ def psql_argv(test: str, host: str, port: int, db: str, regress_dir: Path, out_d
         "PGPORT": str(port),
         "PGUSER": config.PG_SUPERUSER,
     })
+    return env
+
+
+def psql_argv(test: str, host: str, port: int, db: str, regress_dir: Path, out_dir: Path,
+              image: str = config.PG_IMAGE) -> list[str]:
+    """Build the exact podman/docker argv from the module docstring."""
+    out = str(out_dir.resolve())
+    safe = _UNSAFE_NAME_CHARS.sub("_", test)
+    name = f"pgarbor-psql-{safe}-{os.getpid()}"
+    env = psql_env_vars(test, host, port, regress_dir, out_dir)
     argv: list[str] = [runtime(), "run", "--rm", "-i", "--name", name, "--network", "host"]
     for key in sorted(env):
         argv += ["-e", f"{key}={env[key]}"]
@@ -100,6 +108,147 @@ def psql_argv(test: str, host: str, port: int, db: str, regress_dir: Path, out_d
     argv += ["-d", db]
     argv += list(config.REGRESS_PSQL_FLAGS[3:])  # -v HIDE_TABLEAM=on -v HIDE_TOAST_COMPRESSION=on
     return argv
+
+
+class PsqlContainerPool:
+    """Persistent container running the pinned PG_IMAGE for fast ``<runtime> exec`` psql runs.
+
+    Activated opt-in via ``PGARBOR_FAST_PSQL=1``. Uses the exact same mounts, working directory,
+    environment variables, psql flags, and stdin/stdout+stderr redirection as ``run_psql``.
+    """
+
+    def __init__(self, regress_dir: Path, out_dir: Path, image: str = config.PG_IMAGE) -> None:
+        self.regress_dir = regress_dir.resolve()
+        self.out_dir = out_dir.resolve()
+        self.image = image
+        self.name = f"pgarbor-psql-pool-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        self._started = False
+
+    def __enter__(self) -> "PsqlContainerPool":
+        self.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.stop()
+
+    def start(self) -> None:
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        argv: list[str] = [runtime(), "run", "-d", "--rm", "--name", self.name, "--network", "host"]
+        for host_path, cont_path, opts in regress_mounts(self.regress_dir, self.out_dir):
+            argv += ["-v", f"{host_path}:{cont_path}:{opts}"]
+        argv += ["-w", str(self.out_dir), "--entrypoint", "sh", self.image,
+                 "-c", "trap 'exit 0' TERM INT; while :; do sleep 60 & wait $!; done"]
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
+        if proc.returncode != 0:
+            raise OracleError(f"failed to start PsqlContainerPool {self.name}: {proc.stderr.strip()}")
+        self._started = True
+
+    def stop(self) -> None:
+        if not self._started:
+            return
+        self._started = False
+        subprocess.run([runtime(), "rm", "-f", self.name], capture_output=True, timeout=30, check=False)
+
+    def _exec_argv(self, env: dict[str, str], cmd_script: str, psql_args: Sequence[str]) -> list[str]:
+        argv: list[str] = [runtime(), "exec", "-i", "-w", str(self.out_dir)]
+        for key in sorted(env):
+            argv += ["-e", f"{key}={env[key]}"]
+        argv += [self.name, "sh", "-c", cmd_script, "sh", *psql_args]
+        return argv
+
+    def run_psql(self, test: str, sql_file: Path, host: str, port: int, db: str,
+                 regress_dir: Path, out_dir: Path,
+                 timeout_s: float = config.REGRESS_TEST_TIMEOUT_S) -> PsqlRun:
+        results_dir = out_dir.resolve() / "results"
+        results_dir.mkdir(parents=True, exist_ok=True)
+        out_file = results_dir / f"{test}.out"
+        out_file.unlink(missing_ok=True)
+        env = psql_env_vars(test, host, port, regress_dir, out_dir)
+        pid_file = f"{out_dir.resolve()}/results/.{test}.{uuid.uuid4().hex[:8]}.pid"
+        env["PGARBOR_PID_FILE"] = pid_file
+        psql_args = [*config.REGRESS_PSQL_FLAGS[:3], "-d", db, *config.REGRESS_PSQL_FLAGS[3:]]
+        script = 'echo $$ > "$PGARBOR_PID_FILE"; exec psql "$@" > "$PGARBOR_OUT" 2>&1'
+        argv = self._exec_argv(env, script, psql_args)
+        stdin = sql_file.read_bytes()
+        start = time.monotonic()
+        code: Optional[int]
+        err = ""
+        timed_out = False
+        try:
+            proc = subprocess.run(argv, input=stdin, capture_output=True, timeout=timeout_s, check=False)
+            code = proc.returncode
+            err = proc.stderr.decode("utf-8", errors="replace")
+        except subprocess.TimeoutExpired:
+            code, timed_out = None, True
+            err = f"timed out after {timeout_s:g}s; kill issued"
+            try:
+                pid_txt = Path(pid_file).read_text(encoding="utf-8").strip()
+                if pid_txt.isdigit():
+                    subprocess.run([runtime(), "exec", self.name, "kill", "-TERM", pid_txt],
+                                   capture_output=True, timeout=10, check=False)
+                    subprocess.run([runtime(), "exec", self.name, "kill", "-KILL", pid_txt],
+                                   capture_output=True, timeout=10, check=False)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        finally:
+            try:
+                Path(pid_file).unlink(missing_ok=True)
+            except OSError:
+                pass
+        elapsed_ms = int((time.monotonic() - start) * 1000)
+        return PsqlRun(test=test, out_file=out_file, exit_code=code, timed_out=timed_out,
+                       elapsed_ms=elapsed_ms, stderr=err)
+
+    def run_admin_sql(self, sql: str, host: str, port: int, db: str = "postgres") -> tuple[int, str]:
+        env = {
+            "PGHOST": host,
+            "PGPORT": str(port),
+            "PGUSER": config.PG_SUPERUSER,
+        }
+        argv = self._exec_argv(
+            env,
+            'exec psql "$@" 2>&1',
+            ["-X", "-q", "-v", "ON_ERROR_STOP=1", "-d", db, "-c", sql],
+        )
+        try:
+            proc = subprocess.run(argv, input=b"", capture_output=True,
+                                  timeout=config.REGRESS_TEST_TIMEOUT_S, check=False)
+        except subprocess.TimeoutExpired:
+            return 124, f"admin sql timed out after {config.REGRESS_TEST_TIMEOUT_S:g}s"
+        out = proc.stdout.decode("utf-8", errors="replace")
+        err = proc.stderr.decode("utf-8", errors="replace")
+        if err.strip():
+            out += err
+        return proc.returncode, out
+
+
+_ACTIVE_POOL: threading.local = threading.local()
+
+
+def set_active_pool(pool: Optional[PsqlContainerPool]) -> None:
+    _ACTIVE_POOL.pool = pool
+
+
+def get_active_pool() -> Optional[PsqlContainerPool]:
+    return getattr(_ACTIVE_POOL, "pool", None)
+
+
+_SHARED_POOL: Optional[PsqlContainerPool] = None
+_SHARED_POOL_LOCK = threading.Lock()
+
+
+def set_shared_pool(pool: Optional[PsqlContainerPool]) -> None:
+    global _SHARED_POOL
+    with _SHARED_POOL_LOCK:
+        _SHARED_POOL = pool
+
+
+def _get_pool() -> Optional[PsqlContainerPool]:
+    local = get_active_pool()
+    if local is not None:
+        return local
+    with _SHARED_POOL_LOCK:
+        return _SHARED_POOL
 
 
 def _container_run(argv: Sequence[str], stdin: bytes, timeout: float) -> "subprocess.CompletedProcess[bytes]":
@@ -128,6 +277,10 @@ def run_psql(test: str, sql_file: Path, host: str, port: int, db: str, regress_d
     """Run one test file. ``runner(argv, stdin_bytes, timeout) -> (exit_code, stderr)`` is
     injectable for tests; default uses subprocess.run(input=..., timeout=...). Creates
     ``out_dir/results`` first."""
+    if runner is None:
+        pool = _get_pool()
+        if pool is not None:
+            return pool.run_psql(test, sql_file, host, port, db, regress_dir, out_dir, timeout_s)
     results_dir = out_dir.resolve() / "results"
     results_dir.mkdir(parents=True, exist_ok=True)
     out_file = results_dir / f"{test}.out"
@@ -152,6 +305,9 @@ def run_psql(test: str, sql_file: Path, host: str, port: int, db: str, regress_d
 def run_admin_sql(sql: str, host: str, port: int, db: str = "postgres") -> tuple[int, str]:
     """Run admin SQL (e.g. CREATE DATABASE "regression") through the same image's psql with
     ``-X -q -v ON_ERROR_STOP=1 -c <sql>``; return (exit_code, combined output)."""
+    pool = _get_pool()
+    if pool is not None:
+        return pool.run_admin_sql(sql, host, port, db)
     name = f"pgarbor-psql-admin-{uuid.uuid4().hex[:12]}"
     argv = [runtime(), "run", "--rm", "-i", "--name", name, "--network", "host",
             "-e", f"PGHOST={host}", "-e", f"PGPORT={port}",

@@ -14,8 +14,10 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import subprocess
 import sys
+import threading
 import time
 from ..cases.loader import load_corpus
 from ..compare.classify import classify
@@ -213,7 +215,128 @@ def _wire_requirement(case):
     return None
 
 
-def run_case(case, binary: Path, root: Path, out: Path, timeout: float, server=None, server_error=None):
+class _BatchPool:
+    """Thread-local persistent ``embedded_case --batch`` NDJSON workers.
+
+    On timeout, EOF, exit, or malformed JSON, the worker is killed and the caller
+    falls back to single-process execution so CRASH/HANG/stderr semantics stay identical.
+    """
+
+    def __init__(self, binary: Path, root: Path) -> None:
+        self.binary = binary
+        self.root = root
+        self._local = threading.local()
+        self._lock = threading.Lock()
+        self._all: list[subprocess.Popen[bytes]] = []
+
+    def _spawn(self) -> subprocess.Popen[bytes]:
+        proc = subprocess.Popen(
+            [str(self.binary), "--batch"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=self.root,
+        )
+        with self._lock:
+            self._all.append(proc)
+        self._local.proc = proc
+        return proc
+
+    def _kill_local(self) -> None:
+        proc: subprocess.Popen[bytes] | None = getattr(self._local, "proc", None)
+        self._local.proc = None
+        if proc is None:
+            return
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    def run_request(self, payload: bytes, timeout: float) -> tuple[bytes | None, float]:
+        """Return (stdout_line_bytes, elapsed_s) or (None, elapsed_s) if fallback needed."""
+        proc: subprocess.Popen[bytes] | None = getattr(self._local, "proc", None)
+        if proc is None or proc.poll() is not None:
+            self._kill_local()
+            proc = self._spawn()
+        start = time.monotonic()
+        assert proc.stdin is not None and proc.stdout is not None
+        try:
+            proc.stdin.write(payload + b"\n")
+            proc.stdin.flush()
+            deadline = start + timeout
+            fd = proc.stdout.fileno()
+            buf = getattr(self._local, "buf", b"")
+            while True:
+                nl = buf.find(b"\n")
+                if nl != -1:
+                    line = buf[:nl]
+                    self._local.buf = buf[nl + 1:]
+                    return line, time.monotonic() - start
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    self._local.buf = b""
+                    self._kill_local()
+                    return None, time.monotonic() - start
+                ready, _, _ = select.select([fd], [], [], min(rem, 0.25))
+                if not ready:
+                    if proc.poll() is not None:
+                        self._local.buf = b""
+                        self._kill_local()
+                        return None, time.monotonic() - start
+                    continue
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    self._local.buf = b""
+                    self._kill_local()
+                    return None, time.monotonic() - start
+                buf += chunk
+                if len(buf) > 64 * 1024 * 1024:
+                    self._local.buf = b""
+                    self._kill_local()
+                    return None, time.monotonic() - start
+        except (OSError, ValueError):
+            self._local.buf = b""
+            self._kill_local()
+            return None, time.monotonic() - start
+
+    def close(self) -> None:
+        with self._lock:
+            procs = list(self._all)
+            self._all.clear()
+        for proc in procs:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except OSError:
+                pass
+        for proc in procs:
+            try:
+                proc.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+
+
+def run_case(case, binary: Path, root: Path, out: Path, timeout: float, server=None, server_error=None, batch_pool=None):
     record = {"case_id": case.id, "family": case.family, "selected": 1,
               "reference_valid": False, "executed": False, "transport": "embedded"}
     def verdict(outcome, reason):
@@ -243,22 +366,37 @@ def run_case(case, binary: Path, root: Path, out: Path, timeout: float, server=N
                     diffs=result["diffs"][:10], duration_ms=result["duration_ms"])
     request = {"id": case.id, "setup": case.setup, "gucs": DIFFERENTIAL_SESSION_GUCS,
                "steps": [dict(s.payload, kind=s.kind, session=s.session) for s in case.steps]}
+    payload = json.dumps(request).encode("utf-8")
     start = time.monotonic()
     record["executed"] = True
     record["timeout_seconds"] = timeout
-    try:
-        proc = subprocess.run([str(binary)], input=json.dumps(request).encode("utf-8"),
-                              capture_output=True, timeout=timeout, cwd=root)
-    except subprocess.TimeoutExpired:
-        # Keep the elapsed time so a slow-but-finite case can be told apart on retry (#43).
+    stdout_raw: bytes | str | None = None
+    if batch_pool is not None:
+        raw_line, _ = batch_pool.run_request(payload, timeout)
+        if raw_line is not None:
+            try:
+                candidate = raw_line.decode("utf-8")
+                parsed = json.loads(candidate, parse_constant=_reject_json_constant)
+                if isinstance(parsed, dict) and ("transcript" in parsed or "bridge_error" in parsed):
+                    stdout_raw = candidate
+                    record["duration_ms"] = int((time.monotonic() - start) * 1000)
+            except (ValueError, RecursionError):
+                stdout_raw = None
+    if stdout_raw is None:
+        try:
+            proc = subprocess.run([str(binary)], input=payload,
+                                  capture_output=True, timeout=timeout, cwd=root)
+        except subprocess.TimeoutExpired:
+            # Keep the elapsed time so a slow-but-finite case can be told apart on retry (#43).
+            record["duration_ms"] = int((time.monotonic() - start) * 1000)
+            return verdict("HANG", "embedded_process_timeout")
         record["duration_ms"] = int((time.monotonic() - start) * 1000)
-        return verdict("HANG", "embedded_process_timeout")
-    record["duration_ms"] = int((time.monotonic() - start) * 1000)
-    stderr_text = (proc.stderr.decode("utf-8", errors="replace")
-                   if isinstance(proc.stderr, bytes) else proc.stderr or "")
-    if proc.returncode:
-        (out / "errors" / (case.id + ".stderr")).write_text(stderr_text)
-        return verdict("CRASH", f"embedded_exit:{proc.returncode}")
+        stderr_text = (proc.stderr.decode("utf-8", errors="replace")
+                       if isinstance(proc.stderr, bytes) else proc.stderr or "")
+        if proc.returncode:
+            (out / "errors" / (case.id + ".stderr")).write_text(stderr_text)
+            return verdict("CRASH", f"embedded_exit:{proc.returncode}")
+        stdout_raw = proc.stdout
 
     def protocol_error(message):
         record["executed"] = False  # no trustworthy transcript, not SQL compatibility evidence
@@ -266,7 +404,7 @@ def run_case(case, binary: Path, root: Path, out: Path, timeout: float, server=N
         return verdict("HARNESS_ERROR", "embedded_protocol_error")
 
     try:
-        stdout_text = proc.stdout.decode("utf-8") if isinstance(proc.stdout, bytes) else proc.stdout
+        stdout_text = stdout_raw.decode("utf-8") if isinstance(stdout_raw, bytes) else stdout_raw
         response = json.loads(stdout_text, parse_constant=_reject_json_constant)
     except (ValueError, RecursionError) as e:  # includes JSON and Unicode decode errors
         return protocol_error(f"invalid bridge JSON: {e}")
@@ -496,6 +634,9 @@ def main(argv=None):
             server = None
         else:
             over_wire = {"server": server}
+    batch_pool = _BatchPool(binary, root) if os.environ.get("PGARBOR_EMBEDDED_BATCH") == "1" else None
+    if batch_pool is not None:
+        over_wire["batch_pool"] = batch_pool
     # PgarborTarget provisions a distinct database file, listener and process per
     # case. Workers may share the target while independently restarting their env.
     try:
@@ -516,6 +657,8 @@ def main(argv=None):
                 elif i % 250 == 0:
                     print(f"{i}/{len(cases)} cases accounted", file=sys.stderr, flush=True)
     finally:
+        if batch_pool is not None:
+            batch_pool.close()
         if server:
             server.stop()
     summary = dict(transport="embedded API; protocol and multi-session cases over the wire" if server

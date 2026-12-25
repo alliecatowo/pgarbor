@@ -61,7 +61,7 @@ from .. import config
 from ..model import Outcome, write_canonical_json
 from .manifest import RegressSchedule, RegressTest
 from .outdiff import compare_output
-from .psql import PsqlRun, run_admin_sql, run_psql
+from .psql import PsqlContainerPool, PsqlRun, run_admin_sql, run_psql, set_shared_pool
 
 REGRESS_DB = "regression"
 SETUP_TEST = "test_setup"
@@ -350,31 +350,41 @@ def run_schedule(schedule: RegressSchedule, regress_dir: Path, host: str, port: 
     by_name: dict[str, RegressResult] = {}
     texts: dict[str, str] = {}
 
-    error = prepare_database(host, port, use_existing)
-    if error is not None:
-        for gi, group in selected:
-            for n in group:
-                by_name[n] = _uniform(n, gi, Outcome.BLOCKED, "create_database",
-                                      {"error": error})
-    else:
-        oracle_status = _load_status(baseline_dir)
-        down_detail: Optional[str] = None
-        for pos, (gi, group) in enumerate(selected):
-            if down_detail is not None:
+    pool: Optional[PsqlContainerPool] = None
+    if os.environ.get("PGARBOR_FAST_PSQL") == "1":
+        pool = PsqlContainerPool(regress_dir, out_dir)
+        pool.start()
+        set_shared_pool(pool)
+    try:
+        error = prepare_database(host, port, use_existing)
+        if error is not None:
+            for gi, group in selected:
                 for n in group:
-                    by_name[n] = _uniform(n, gi, Outcome.BLOCKED, "target_down",
-                                          {"detail": down_detail})
-                continue
-            outcomes = _run_group(group, gi, schedule, regress_dir, host, port, out_dir,
-                                  baseline_dir, oracle_status, target_alive, max_parallel)
-            crashed = False
-            for n in group:
-                result, text = outcomes[n]
-                by_name[n] = result
-                texts[n] = text
-                crashed = crashed or result.official is Outcome.CRASH
-            if crashed and pos + 1 < len(selected):
-                down_detail = _recover(restart_target, target_alive)
+                    by_name[n] = _uniform(n, gi, Outcome.BLOCKED, "create_database",
+                                          {"error": error})
+        else:
+            oracle_status = _load_status(baseline_dir)
+            down_detail: Optional[str] = None
+            for pos, (gi, group) in enumerate(selected):
+                if down_detail is not None:
+                    for n in group:
+                        by_name[n] = _uniform(n, gi, Outcome.BLOCKED, "target_down",
+                                              {"detail": down_detail})
+                    continue
+                outcomes = _run_group(group, gi, schedule, regress_dir, host, port, out_dir,
+                                      baseline_dir, oracle_status, target_alive, max_parallel)
+                crashed = False
+                for n in group:
+                    result, text = outcomes[n]
+                    by_name[n] = result
+                    texts[n] = text
+                    crashed = crashed or result.official is Outcome.CRASH
+                if crashed and pos + 1 < len(selected):
+                    down_detail = _recover(restart_target, target_alive)
+    finally:
+        if pool is not None:
+            set_shared_pool(None)
+            pool.stop()
 
     ordered = [by_name[n] for n in names_in_order]
     _write_outputs(out_dir, ordered, texts)
