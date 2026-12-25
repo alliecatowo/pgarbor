@@ -46,16 +46,28 @@ of the worst gaps (missing `pgcrypto`, very slow serial columns) are visible in 
 
 ## 2. Where it stands
 
-### Numbers
+### Numbers (updated 2026-12-25, Wave 5 `2f1a54e47`)
 
 | Measure | Result | Revision |
 |---|---|---|
-| PostgreSQL's regression files | **199 of 235** (PostgreSQL itself: 203 in the same setup) | `2d17f9a0b`, with the test library, see below |
-| PostgreSQL's isolation files | **125 of 130** (PostgreSQL itself: 128) | `2d17f9a0b` |
+| PostgreSQL's regression files | **208 of 235** (PostgreSQL itself: 203 in the same setup) | `2f1a54e47` (Wave 5), with `regress-library` |
+| PostgreSQL's isolation files | **130 of 130** (`0` diff lines; PostgreSQL itself: 128) | `2f1a54e47` (Wave 5) |
 | The same for `main` | 176 of 235, 123 of 130 | `90511f270`, without the test library |
-| Differing lines in the regression files | 8,923 (before: 11,206) | |
-| Our recorded cases | 5,828 of 5,837 on Linux, 5,826 on a Mac | every landing |
-| Random queries compared with 18.7 | 3,000 queries, no wrong rows | `c802e68a9` |
+| Differing lines in the regression files | **6,110** (down from 11,206 -> 8,923 -> 6,243 -> 6,240 -> 6,110) | `2f1a54e47` |
+| Workspace Rust tests (`nextest`) | **6,754 / 6,754 passed** (0 failed, 6 skipped) | `2f1a54e47` |
+| Our recorded cases | 5,828 of 5,837 on Linux, 5,826 on a Mac (0 lost) | `2f1a54e47` |
+| Random queries compared with 18.7 | 3,000 queries (9,000 runs), 0 new wrong rows, 0 crashes | `2f1a54e47` |
+| 180s `kill -9` stress test | 24,549 txns, `errors {}`, `BAD 0 []`, 0 differing tables | `2f1a54e47` |
+| 8-client TPS (`synchronous_commit = on` / `off`) | **562.4 TPS** (real fsync) / **14,589.3 TPS** (deferred; PG `fsync=off`: 20,461.1) | `2f1a54e47` |
+
+- **Waves 0.5–5 delivered on `parity/integration` / PR `#233` (`release/2026-12-24-d`)**:
+  - **Harness & CI**: default-on `PsqlContainerPool`, batched NDJSON corpus (~25s), warm `shared_server` isolation, `ci-affected.py`, build-once 4-shard SHA-pinned CI.
+  - **Parity**: `pg_node_tree`, stored-expression token rewriter, custom partition opclass comparators, `plancache.rs`, `pg_stat_statements`, `DELETE FROM pg_class`, `VACUUM FULL pg_class`, `#151` `sql_drop`, PG 18.7 planner port core + `RightSemi`/`RightAnti` + `SharedHashTable` parallel hash join, `pull_up_merge`, `prepunion`, `alter_table`, `create_view`, `opr_sanity`, `rowsecurity`, `sqljson`, `sysviews`, and **130/130 isolation**.
+  - **Extensions**: `seg` 1.1–1.4, pure-Rust `pgcrypto` extra digests + constant-time modexp, `isn`, `tsm_system_*`, `postgres_fdw`, `bloom`, `intagg`, `pg_stat_statements`.
+  - **Speed**: group commit, crash-safe deferred `synchronous_commit = off`, deferred sequence ceilings, `O(log N)` `scan_rev`, `work_mem` disk spill, GiST/SP-GiST trees, sorted bulk B-tree index builds, lazy streaming `VirtualScanSource`.
+  - **Next-gen & drop-in**: history retention & hole-punch reclaim, persistent branch ports, `--at` branch create/reset, `history`/`run`/`branch protect|unprotect|sweep|url`, backup/restore/PITR/`.pgarc` archive, primary/standby/promote, `pgoutput` logical replication, `argv[0]` `initdb`/`postgres`/`postmaster` dispatch, `postgresql.conf`/`auto.conf`/`pg_hba.conf`/`ALTER SYSTEM` sync.
+  - **Synced `origin/main` Codex PRs**: through `#276` (`3177f643c`).
+  - **Owner-approval-gated items**: external TLS crate (`#235`), external Docker images / ORM matrix (`#189`), compiled C extensions (`#136` RFC 003), human approval to merge PR `#233` into protected `main`.
 
 - **Newer than the full run.** Since then `conversion`, `create_type`, `foreign_key`, `copy2`, `alter_generic`, `select_views`,
   `vacuum_parallel` and `regex` match in single runs on the merged code (`8f2f42d4f`). The full run of `ecd4b23df` gave 196. The one of `2d17f9a0b`

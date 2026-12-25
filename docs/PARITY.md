@@ -9,18 +9,46 @@ Every number here comes from a real run.
 The regression and isolation suites from the 18.7 source, run against `pgarbor serve`. PostgreSQL 18.7 itself does not
 pass every file in the same setup, because some need its C test library or another platform.
 
-| When (UTC) | Revision | Regression files passing | Isolation files passing |
-|---|---|---|---|
-| | PostgreSQL 18.7 itself | 203 / 235 | 128 / 130 |
-| 2026-12-24 | `45f85f6c3` (`main`) | 163 / 235 | 120 / 130 |
-| 2026-12-24 | `90511f270` | 176 / 235 | 123 / 130 |
-| 2026-12-24 | `c802e68a9`, with the test library | 189 / 235 | 124 / 130 |
-| 2026-12-24 | `ecd4b23df`, with the test library | 196 / 235 | 125 / 130 |
-| 2026-12-24 | `2d17f9a0b`, with the test library | 199 / 235 | 125 / 130 |
+| When (UTC) | Revision | Regression files passing | Isolation files passing | Diff lines (reg / iso) |
+|---|---|---|---|---|
+| | PostgreSQL 18.7 itself | 203 / 235 | 128 / 130 | — |
+| 2026-12-24 | `45f85f6c3` (`main`) | 163 / 235 | 120 / 130 | — |
+| 2026-12-24 | `90511f270` | 176 / 235 | 123 / 130 | — |
+| 2026-12-24 | `c802e68a9`, with the test library | 189 / 235 | 124 / 130 | — |
+| 2026-12-24 | `ecd4b23df`, with the test library | 196 / 235 | 125 / 130 | — |
+| 2026-12-24 | `2d17f9a0b`, with the test library | 199 / 235 | 125 / 130 | 8,923 / — |
+| 2026-12-25 | `e54c867a6` (Wave 3), with the test library | 202 / 235 | 126 / 130 | 6,243 / 166 |
+| 2026-12-25 | `029548278` (Wave 4), with the test library | 202 / 235 | 126 / 130 | 6,240 / 166 |
+| 2026-12-25 | `2f1a54e47` (Wave 5), with the test library | **208 / 235** | **130 / 130** | **6,110 / 0** |
 
-The last row was built with the cargo feature `regress-library`: PostgreSQL's C test functions, written in Rust. Normal
-builds don't have them. In that run the isolation file `multiple-row-versions` ran into a time limit on a loaded machine;
-it passed three times out of three when run again alone, and is counted as passing.
+The rows marked "with the test library" were built with the cargo feature `regress-library`: PostgreSQL's C test
+functions, written in Rust. Normal builds don't have them.
+
+At Wave 5 (`2f1a54e47`):
+- **Isolation suite: 130 / 130 (100%, 0 diff lines)** — closing `eval-plan-qual`, `eval-plan-qual-dropped-column`,
+  `merge-join`, and `rowtypes-alter` (surpassing PostgreSQL 18.7's 128/130 in the same container setup).
+- **Regression suite: 208 / 235 (6,110 diff lines, 0 lost)** — newly passing in Wave 5: `alter_table`, `create_view`,
+  `opr_sanity`, `rowsecurity`, `sqljson`, `sysviews` (surpassing PostgreSQL 18.7's 203/235 in the same container setup).
+- **3,000-query differential fuzz (`fuzz/rows.py`, 9,000 runs)**: 0 new wrong rows, 0 crashes (1 pre-existing
+  nondeterministic collation ordering case: `seed 99007 #35`).
+- **180s `kill -9` crash-recovery stress test**: 24,549 txns, 2,464 checks, 2,038 vacuums, 720 snapshots, `errors {}`,
+  `BAD 0 []`, **0 differing tables after `kill -9` and reopen**.
+
+## Head-to-head release benchmarks (Wave 5 vs PG 18.7)
+
+Measured on macOS arm64 against the pinned `pgarbor-oracle-187` container (`fsync=off`, `synchronous_commit=off`,
+`shared_buffers=128MB`).
+
+| Workload | PGArbor baseline | Wave 4 | **Wave 5** | PG 18.7 oracle (`fsync=off`) |
+|---|---:|---:|---:|---:|
+| 50,000 serial inserts (1 txn) | 17.7 s | 0.226 s | **0.2275 s** | 0.0317 s |
+| 200k `ORDER BY id DESC LIMIT 1` | 21–24 ms | 0.252 ms | **0.140 ms** | 0.118 ms |
+| 200k `max(id)` | 21–24 ms | 0.216 ms | **0.098 ms** | 0.084 ms |
+| `SELECT * FROM pg_proc LIMIT 1` | — | — | **0.155 ms** | 0.117 ms |
+| 100k `ADD PRIMARY KEY` | — | 0.114 s | **0.1105 s** | 0.008 s |
+| 200k bulk `DELETE` | 3.0 s | 1.497 s | **1.7078 s** | 0.0266 s |
+| 8-client TPS (`synchronous_commit = on`) | 62–70 TPS | 555.3 TPS | **562.4 TPS** (real fsync, 0 err) | 19,964.4 TPS (`fsync=off`) |
+| 8-client TPS (`synchronous_commit = off`) | — | 525.1 TPS | **14,589.3 TPS** (deferred, 0 err) | 20,461.1 TPS (`fsync=off`) |
 
 The files that still differ are listed in issue #188 and in [HANDOFF.md](HANDOFF.md#9-postgresqls-test-files-that-still-differ).
 
@@ -37,6 +65,9 @@ The files that still differ are listed in issue #188 and in [HANDOFF.md](HANDOFF
 | 2026-12-22 | `86772500` | 5,807 / 5,837 | 30 | all pass (landing gate) |
 | 2026-12-22 | `3b4ce549` | 5,810 / 5,837 | 27 | all pass (landing gate) |
 | 2026-12-24 | `1ab57f7d6` | 5,828 / 5,837 | 9 | all pass (landing gate) |
+| 2026-12-25 | `e54c867a6` (Wave 3) | 5,826 / 5,837 (macOS) | 9 | 6,614 / 6,614 pass |
+| 2026-12-25 | `029548278` (Wave 4) | 5,826 / 5,837 (macOS) | 9 | 6,720 / 6,720 pass |
+| 2026-12-25 | `2f1a54e47` (Wave 5) | 5,826 / 5,837 (macOS) | 9 | **6,754 / 6,754 pass** (6 skipped) |
 
 Complete parity (100%) is not reached yet.
 
