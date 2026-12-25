@@ -669,7 +669,7 @@ pub(crate) fn subquery_paths(st: &mut PlannerState, lp: &LogicalPlan, scan: &Log
         share *= cost::selectivity(q)?;
     }
     let width = f64::from(width_of(lp));
-    let shown = Rc::new(SubqueryShown { rt_index: scan.rt_index, out: lp.out.clone(), outs, merged, quals });
+    let shown = Rc::new(SubqueryShown { rt_index: scan.rt_index, out: lp.out.clone(), outs, merged, copied: st.copied_scans.contains(&(lp.level, scan.rt_index)), quals });
     let mut rel = Rel::new(goal.first_rows(), equal);
     for path in &child.paths {
         let mut cost = path.cost;
@@ -698,6 +698,7 @@ struct SubqueryShown {
     out: Vec<OutCol>,
     outs: Vec<BoundExpr>,
     merged: bool,
+    copied: bool,
     quals: Vec<BoundExpr>,
 }
 
@@ -726,7 +727,7 @@ fn subquery_node(st: &mut PlannerState, mut child: PlanNode, shown: &SubquerySho
         NodeKind::Project(p) if explain::drops_junk(&child) => p.input.width(),
         _ => child.width() + usize::from(explain_scan::keys_left_out(&child)),
     };
-    let boundary = SubqueryScan { level, rt_index: shown.rt_index, width, merged: shown.merged, whole: false };
+    let boundary = SubqueryScan { level, rt_index: shown.rt_index, width, merged: shown.merged, whole: false, copied: shown.copied };
     let mut projection = ProjectNode::new(child, passed);
     projection.scan = Some(Box::new(boundary));
     let kind = NodeKind::Project(Box::new(projection));
@@ -817,15 +818,18 @@ fn push_into_subquery(
 ) -> Result<Option<LogicalPlan>> {
     let env = st.ctx.env;
     let barrier = st.barrier_scans.contains(&scan);
+    // PostgreSQL asks nothing of the columns: a condition without one, such as a volatile call on constants, goes
+    // down too. A volatile condition is kept above a sub-select that would call it another number of times.
     let movable = |q: &BoundExpr| {
-        q.any(&mut |e| matches!(e.kind, ExprKind::Column(_)))
+        let volatile = crate::cte::expr_volatile(q);
+        (volatile || q.any(&mut |e| matches!(e.kind, ExprKind::Column(_))))
             && (!barrier || qual_order::leakproof(env, q))
             && !q.any(&mut |e| match &e.kind {
                 ExprKind::SubLink(_) => true,
                 ExprKind::SubPlan(s) => !st.subplans.get(s.plan_id as usize).is_some_and(|p| p.is_initplan),
                 _ => false,
             })
-            && !crate::cte::expr_volatile(q)
+            && (!volatile || takes_volatile(child))
             && goes_into(st, q, scan.1, child, None)
     };
     let (down, rest): (Vec<_>, Vec<_>) = std::mem::take(quals).into_iter().partition(movable);
@@ -843,7 +847,7 @@ fn push_into_subquery(
                 })
             });
             let safe = !distinct_on && (!barrier || qual_order::leakproof(env, q)) && !crate::cte::expr_volatile(q);
-            match safe.then(|| window::run_condition(env, &project.input, &project.exprs, scan.1, q)).flatten() {
+            match safe.then(|| window::run_condition(env, &st.pulled_sublinks, &project.input, &project.exprs, scan.1, q)).flatten() {
                 Some((condition, keep)) => {
                     run.push(condition);
                     keep
@@ -909,6 +913,24 @@ fn windowed(node: &LogicalPlan) -> Option<(&LogicalProject, Option<&[u32]>)> {
     }
     let sets = matches!(&below.node, LogicalNode::Aggregate(aggregate) if aggregate.grouping_sets.is_some());
     (!sets).then_some((project, keys))
+}
+
+/// Whether a volatile condition may go into the sub-select: no `DISTINCT`, window function or set-returning
+/// target in it (PG `subquery_is_pushdown_safe`, `unsafeVolatile`). A grouping takes it into its `HAVING`.
+fn takes_volatile(node: &LogicalPlan) -> bool {
+    match &node.node {
+        LogicalNode::Sort(sort) => takes_volatile(&sort.input),
+        LogicalNode::SetOp(s) => takes_volatile(&s.left) && takes_volatile(&s.right),
+        LogicalNode::Project(project) => {
+            let mut below = &project.input;
+            while let LogicalNode::Sort(sort) = &below.node {
+                below = &sort.input;
+            }
+            !project.has_srf
+                && !matches!(&below.node, LogicalNode::Window(_) | LogicalNode::Distinct(_))
+        }
+        _ => false,
+    }
 }
 
 /// Whether the condition `q` on the sub-select `rt_index` can be checked in `node`, a part of it that gives its columns.
@@ -1026,6 +1048,8 @@ fn restrict(st: &mut PlannerState, plan: &mut LogicalPlan, quals: Vec<BoundExpr>
                 // GROUPING() is evaluated by the aggregate too: its arguments are indexes, so it is not a column.
                 let keys_only = !aggregate.group_exprs.is_empty()
                     && !rest.any(&mut |e| matches!(e.kind, ExprKind::Column(_) | ExprKind::Aggref(_) | ExprKind::Grouping(_)))
+                    // PG `subquery_planner` leaves a volatile condition in `HAVING`.
+                    && !crate::cte::expr_volatile(&q)
                     && !tells_groups_apart(st, &q, &aggregate.group_exprs)?;
                 if keys_only { down.push(q) } else { having.push(q) }
             }
@@ -1290,6 +1314,7 @@ pub(crate) fn unscanned_relations(node: &PlanNode, out: &mut Vec<UnscannedRelati
         NodeKind::IndexScan(n) => out.push(scan(&n.table, false)),
         NodeKind::BitmapHeapScan(n) => out.push(scan(&n.table, false)),
         NodeKind::VirtualScan(n) => out.push(scan(&n.table, true)),
+        NodeKind::ForeignScan(n) => out.push(scan(&n.table, false)),
         NodeKind::Result(n) => out.extend(n.unscanned.iter().cloned()),
         _ => {}
     }
@@ -1301,6 +1326,10 @@ pub(crate) fn unscanned_relations(node: &PlanNode, out: &mut Vec<UnscannedRelati
 pub(crate) fn lock_rows_node(st: &mut PlannerState, tables: &[LockedTable], child: PlanNode) -> Result<PlanNode> {
     let mut targets = Vec::with_capacity(tables.len());
     for LockedTable { table, rt_index, strength, wait, check_as } in tables {
+        // A foreign row has no identity, and its wrapper takes no lock (PG `ROW_MARK_COPY`).
+        if st.ctx.env.snapshot().relation(*table).is_some_and(|r| r.kind == pgarbor_catalog::RelKind::ForeignTable) {
+            continue;
+        }
         // A row of `pg_class` is known by its `oid`, its first column.
         let found = if *table == crate::build::PG_CLASS {
             let oid = |v: &BoundExpr| matches!(&v.kind, ExprKind::Column(c) if c.rt_index == *rt_index && c.attnum == 1);
@@ -1479,6 +1508,7 @@ fn map_ordering(keys: &[SortKeySpec], exprs: &[BoundExpr], outs: &[BoundExpr]) -
 fn find_rowid_slot(node: &PlanNode, rt: u32) -> Option<u32> {
     let rowid_scan = match &node.kind {
         NodeKind::SeqScan(s) => s.with_rowid.then_some(s.system.len()),
+        NodeKind::ForeignScan(s) => s.with_rowid.then_some(s.system.len()),
         NodeKind::IndexScan(s) => s.with_rowid.then_some(s.system.len()),
         NodeKind::BitmapHeapScan(s) => s.with_rowid.then_some(s.system.len()),
         _ => None,

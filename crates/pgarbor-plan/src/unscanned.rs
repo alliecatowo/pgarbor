@@ -52,6 +52,7 @@ pub(crate) fn require_scans(st: &mut PlannerState, node: &PlanNode) {
         NodeKind::IndexScan(s) => require_scan(st, &s.table),
         NodeKind::BitmapHeapScan(s) => require_scan(st, &s.table),
         NodeKind::VirtualScan(s) => require_scan(st, &s.table),
+        NodeKind::ForeignScan(s) => require_scan(st, &s.table),
         _ => {}
     }
     for child in node.children() {

@@ -574,6 +574,7 @@ fn visit_kind_exprs_mut(kind: &mut NodeKind, f: &mut dyn FnMut(&mut BoundExpr) -
             visit_vec(&mut n.index_cond, f)?;
         }
         NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
+        NodeKind::ForeignScan(n) => visit_opt(&mut n.filter, f)?,
         NodeKind::VirtualScan(n) => {
             for (_, e) in n.eq_filters.iter_mut() {
                 f(e)?;

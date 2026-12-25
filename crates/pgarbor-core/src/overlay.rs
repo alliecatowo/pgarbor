@@ -376,6 +376,33 @@ pub fn merge_scan<'a>(
     Ok(it)
 }
 
+/// Merge a descending snapshot iterator with the overlay entries in the same bounds (reverse of
+/// [`merge_scan`]):
+/// - key only in base → yield base pair;
+/// - key in overlay with `Some(v)` → yield `(key, v)` (overrides base);
+/// - key in overlay with `None` → skip (deleted), whether or not base has it;
+/// - output strictly descending, no duplicates; the first base `Err` is yielded and then the
+///   iterator is fused.
+///   `lower`/`upper` are the SAME bounds the base iterator was opened with (copied into owned
+///   `Bound<Vec<u8>>` before returning — implementations must not borrow the caller's bounds, see
+///   `KvRead::scan_prefix_rev`).
+pub fn merge_scan_rev<'a>(
+    base: KvIter<'a>,
+    overlay: &'a Overlay,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+) -> Result<KvIter<'a>> {
+    let it: KvIter<'a> = match owned_bounds(lower, upper) {
+        None => Box::new(std::iter::empty::<Result<(Vec<u8>, Vec<u8>)>>()),
+        Some((lo, hi)) => Box::new(MergeRevIter {
+            base: base.peekable(),
+            over: overlay.map.range::<Vec<u8>, _>((lo, hi)).rev().peekable(),
+            failed: false,
+        }),
+    };
+    Ok(it)
+}
+
 /// Owned copy of the bounds, or `None` when the range is empty (inverted, or both ends excluded
 /// at the same key). Mirrors `WriteBatch::range`, so `BTreeMap::range` is never asked to panic.
 fn owned_bounds(lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Option<(Bound<Vec<u8>>, Bound<Vec<u8>>)> {
@@ -427,6 +454,59 @@ impl<'a> Iterator for MergeIter<'a> {
                 (Some(Ok((bk, _))), Some((ok, _))) => match bk.as_slice().cmp(ok.as_slice()) {
                     Ordering::Less => MergeStep::Base,
                     Ordering::Greater => MergeStep::Over,
+                    Ordering::Equal => MergeStep::Both,
+                },
+            };
+            match step {
+                MergeStep::Done => return None,
+                MergeStep::BaseErr => {
+                    self.failed = true;
+                    return self.base.next();
+                }
+                MergeStep::Base => return self.base.next(),
+                MergeStep::Over => {
+                    if let Some((k, Some(v))) = self.over.next() {
+                        return Some(Ok((k.clone(), v.clone())));
+                    }
+                    // tombstone with no base counterpart: nothing to emit
+                }
+                MergeStep::Both => {
+                    // overlay wins over the base entry with the same key
+                    let _ = self.base.next();
+                    if let Some((k, Some(v))) = self.over.next() {
+                        return Some(Ok((k.clone(), v.clone())));
+                    }
+                    // tombstone: the key is deleted, skip both
+                }
+            }
+        }
+    }
+}
+
+/// Two-way descending ordered merge of a reverse base scan and the reverse overlay range (see
+/// `merge_scan_rev`).
+struct MergeRevIter<'a> {
+    base: Peekable<KvIter<'a>>,
+    over: Peekable<std::iter::Rev<btree_map::Range<'a, Vec<u8>, Option<Vec<u8>>>>>,
+    failed: bool,
+}
+
+impl<'a> Iterator for MergeRevIter<'a> {
+    type Item = Result<(Vec<u8>, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        loop {
+            let step = match (self.base.peek(), self.over.peek()) {
+                (None, None) => MergeStep::Done,
+                (Some(Err(_)), _) => MergeStep::BaseErr,
+                (Some(Ok(_)), None) => MergeStep::Base,
+                (None, Some(_)) => MergeStep::Over,
+                (Some(Ok((bk, _))), Some((ok, _))) => match bk.as_slice().cmp(ok.as_slice()) {
+                    Ordering::Greater => MergeStep::Base,
+                    Ordering::Less => MergeStep::Over,
                     Ordering::Equal => MergeStep::Both,
                 },
             };
@@ -729,5 +809,68 @@ mod tests {
         assert_eq!(o.view_get(&view, b"new"), Some(Some(b"3".to_vec())));
         o.clear();
         assert_eq!(o.view_get(&view, b"kept"), Some(Some(b"2".to_vec())));
+    }
+
+    #[test]
+    fn merge_rev_matches_reversed_forward_merge_across_bounds_and_overlays() {
+        let base_pairs = [("a", "1"), ("b", "2"), ("c", "3"), ("e", "5"), ("g", "7")];
+        let mut o = Overlay::new();
+        o.put(b"bb", b"x").unwrap();
+        o.delete(b"b").unwrap();
+        o.put(b"c", b"new").unwrap();
+        o.delete(b"d").unwrap(); // tombstone for key absent in base
+        o.put(b"g", b"latest").unwrap();
+        o.put(b"h", b"8").unwrap();
+        o.delete(b"a").unwrap();
+
+        let probes: [&[u8]; 10] = [b"", b"a", b"b", b"bb", b"c", b"d", b"e", b"g", b"h", b"z"];
+        let mut bounds: Vec<Bound<&[u8]>> = vec![Bound::Unbounded];
+        for p in probes {
+            bounds.push(Bound::Included(p));
+            bounds.push(Bound::Excluded(p));
+        }
+        let in_bounds = |k: &[u8], lo: Bound<&[u8]>, hi: Bound<&[u8]>| {
+            let ok_lo = match lo {
+                Bound::Unbounded => true,
+                Bound::Included(l) => k >= l,
+                Bound::Excluded(l) => k > l,
+            };
+            let ok_hi = match hi {
+                Bound::Unbounded => true,
+                Bound::Included(h) => k <= h,
+                Bound::Excluded(h) => k < h,
+            };
+            ok_lo && ok_hi
+        };
+        for lo in &bounds {
+            for hi in &bounds {
+                let fwd_base: Vec<Result<(Vec<u8>, Vec<u8>)>> = base_pairs
+                    .iter()
+                    .filter(|(k, _)| in_bounds(k.as_bytes(), *lo, *hi))
+                    .map(|(k, v)| Ok(kv(k.as_bytes(), v.as_bytes())))
+                    .collect();
+                let mut rev_base = fwd_base.clone();
+                rev_base.reverse();
+                let mut expected = collect_ok(merge_scan(Box::new(fwd_base.into_iter()), &o, *lo, *hi).unwrap());
+                expected.reverse();
+                let got = collect_ok(merge_scan_rev(Box::new(rev_base.into_iter()), &o, *lo, *hi).unwrap());
+                assert_eq!(got, expected, "lo={lo:?} hi={hi:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn merge_rev_base_error_propagates_once_then_fuses() {
+        let mut o = Overlay::new();
+        o.put(b"b", b"x").unwrap();
+        let base: KvIter<'static> = Box::new(
+            vec![Ok(kv(b"c", b"3")), Err(PgError::internal("boom")), Ok(kv(b"a", b"1"))].into_iter(),
+        );
+        let mut it = merge_scan_rev(base, &o, Bound::Unbounded, Bound::Unbounded).unwrap();
+        assert_eq!(it.next().unwrap().unwrap(), kv(b"c", b"3"));
+        let err = it.next().unwrap().unwrap_err();
+        assert_eq!(err.message, "boom");
+        assert!(it.next().is_none());
+        assert!(it.next().is_none());
     }
 }

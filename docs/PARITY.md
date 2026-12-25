@@ -14,8 +14,15 @@ pass every file in the same setup, because some need its C test library or anoth
 | | PostgreSQL 18.7 itself | 203 / 235 | 128 / 130 |
 | 2026-12-24 | `45f85f6c3` (`main`) | 163 / 235 | 120 / 130 |
 | 2026-12-24 | `90511f270` | 176 / 235 | 123 / 130 |
+| 2026-12-24 | `c802e68a9`, with the test library | 189 / 235 | 124 / 130 |
+| 2026-12-24 | `ecd4b23df`, with the test library | 196 / 235 | 125 / 130 |
+| 2026-12-24 | `2d17f9a0b`, with the test library | 199 / 235 | 125 / 130 |
 
-The files that still differ are listed in issue #188.
+The last row was built with the cargo feature `regress-library`: PostgreSQL's C test functions, written in Rust. Normal
+builds don't have them. In that run the isolation file `multiple-row-versions` ran into a time limit on a loaded machine;
+it passed three times out of three when run again alone, and is counted as passing.
+
+The files that still differ are listed in issue #188 and in [HANDOFF.md](HANDOFF.md#9-postgresqls-test-files-that-still-differ).
 
 ## Recorded cases
 
@@ -41,8 +48,8 @@ what. They count as open.
 ## How work lands
 
 1. Each lane works in its own worktree on `lane/<name>`.
-2. `land.sh` queues the lane. GitHub Actions merges it with `parity/integration` and runs all recorded cases and
-   all Rust tests.
+2. `land.sh` queues the lane. It is merged with `parity/integration` and tested with all recorded cases and all Rust
+   tests, on the developer's machine since 2026-12-24. GitHub Actions checks the combined branch afterwards.
 3. It is refused if any case that passed before stops passing, if a case newly crashes or hangs, if a Rust test
    fails, or if recorded cases, expected output or the harness were edited.
 4. `parity/integration` goes to `main` in pull requests, after a run of PostgreSQL's own suites in which no file that

@@ -58,11 +58,7 @@ use pgarbor_catalog::model::{GeneratedKind, IdentityKind};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::stored::spell_out_row;
 use pgarbor_sql::ir::{
-    CaseArm, CaseExpr, NullTest, RowExpr,
-    AssignTarget, Assignment, BoundCreateTableAs, BoundCte, BoundDelete, BoundExpr, BoundInsert, BoundQuery, BoundStatement, BoundUpdate,
-    ColumnRef, ConflictAction, ExprKind, FieldSelect, FromItem, InsertSource, Overriding, RangeEntry, RangeKind, SubLink, SubLinkKind, TargetColumn,
-    TargetEntry, TargetTable,
-    WcoKind, WCO_SYSTEM_COLUMNS,
+    CaseArm, CaseExpr, NullTest, RowExpr, AssignTarget, Assignment, BoundCreateTableAs, BoundCte, BoundDelete, BoundExpr, BoundInsert, BoundQuery, BoundStatement, BoundUpdate, ColumnRef, ConflictAction, ExprKind, FieldSelect, FromItem, InsertSource, Overriding, RangeEntry, RangeKind, SubLink, SubLinkKind, TargetColumn, TargetEntry, TargetTable, WcoKind, WCO_SYSTEM_COLUMNS, BoundSelect,
 };
 use pgarbor_types::{Datum, TypeId};
 
@@ -108,12 +104,77 @@ pub fn plan_insert(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNode>
 
 /// UPDATE.
 pub fn plan_update(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNode> {
-    with_ctes(st, &upd.ctes, |st| in_level(st, &upd.range_table, |st| plan_update_inner(st, upd)))
+    with_ctes(st, &upd.ctes, |st| {
+        let pulled = pull_up_update(st, upd)?;
+        let upd = pulled.as_ref().unwrap_or(upd);
+        in_level(st, &upd.range_table, |st| {
+            crate::placeholder::register(st, &upd.range_table)?;
+            plan_update_inner(st, upd)
+        })
+    })
 }
 
 /// DELETE.
 pub fn plan_delete(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNode> {
-    with_ctes(st, &del.ctes, |st| in_level(st, &del.range_table, |st| plan_delete_inner(st, del)))
+    with_ctes(st, &del.ctes, |st| {
+        let pulled = pull_up_delete(st, del)?;
+        let del = pulled.as_ref().unwrap_or(del);
+        in_level(st, &del.range_table, |st| {
+            crate::placeholder::register(st, &del.range_table)?;
+            plan_delete_inner(st, del)
+        })
+    })
+}
+
+/// The simple sub-queries of `FROM` / `USING` become part of the statement (PG `pull_up_subqueries`, which treats them as
+/// those of a `SELECT`; the result relation is not in the join tree it walks). `exprs` are the other expressions of the
+/// statement, which `perform_pullup_replace_vars` rewrites with the conditions.
+fn pull_up_sources(
+    st: &mut PlannerState,
+    entries: &mut Vec<RangeEntry>,
+    from: &mut Vec<FromItem>,
+    where_: &mut Option<BoundExpr>,
+    exprs: Vec<&mut BoundExpr>,
+) -> Result<bool> {
+    if from.is_empty() {
+        return Ok(false);
+    }
+    let mut sel = BoundSelect::empty();
+    sel.range_table = entries.clone();
+    sel.from = from.clone();
+    sel.where_ = where_.clone();
+    sel.target_list =
+        exprs.iter().map(|e| TargetEntry { expr: (**e).clone(), name: String::new(), junk: false, origin: None }).collect();
+    let Some(out) = crate::pull_up::pull_up_subqueries(st, &sel)? else { return Ok(false) };
+    // The input of UPDATE and DELETE computes no value below an outer join (PG `PlaceHolderVar`): such a sub-query stays.
+    if out.range_table.iter().any(|e| matches!(&e.kind, RangeKind::Computed { exprs, .. } if !exprs.is_empty())) {
+        return Ok(false);
+    }
+    for (e, t) in exprs.into_iter().zip(out.target_list) {
+        *e = t.expr;
+    }
+    (*entries, *from, *where_) = (out.range_table, out.from, out.where_);
+    Ok(true)
+}
+
+fn pull_up_update(st: &mut PlannerState, upd: &BoundUpdate) -> Result<Option<BoundUpdate>> {
+    if upd.from.is_empty() {
+        return Ok(None);
+    }
+    let mut out = upd.clone();
+    let exprs = out.assignments.iter_mut().map(|a| &mut a.value).chain(out.returning.iter_mut().map(|t| &mut t.expr)).collect();
+    let pulled = pull_up_sources(st, &mut out.range_table, &mut out.from, &mut out.where_, exprs)?;
+    Ok(pulled.then_some(out))
+}
+
+fn pull_up_delete(st: &mut PlannerState, del: &BoundDelete) -> Result<Option<BoundDelete>> {
+    if del.using.is_empty() {
+        return Ok(None);
+    }
+    let mut out = del.clone();
+    let exprs = out.returning.iter_mut().map(|t| &mut t.expr).collect();
+    let pulled = pull_up_sources(st, &mut out.range_table, &mut out.using, &mut out.where_, exprs)?;
+    Ok(pulled.then_some(out))
 }
 
 /// CREATE TABLE AS source query.
@@ -916,6 +977,17 @@ fn project_input(st: &mut PlannerState, input: PlanNode, exprs: Vec<BoundExpr>, 
 // INSERT
 // ---------------------------------------------------------------------------------------------
 
+/// PG `CheckValidResultRel` for the members of the target that the plan reads: a foreign one is a result
+/// relation whose handler cannot write. Pruned members are not opened.
+fn refuse_foreign_members(st: &PlannerState, target: Oid, node: &PlanNode, verb: &str) -> Result<()> {
+    if let NodeKind::ForeignScan(scan) = &node.kind {
+        if st.ctx.env.inheritance_members(target).contains(&scan.table.oid) {
+            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot {verb} foreign table \"{}\"", scan.table.name)));
+        }
+    }
+    node.children().into_iter().try_for_each(|child| refuse_foreign_members(st, target, child, verb))
+}
+
 fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNode> {
     let target = &ins.target;
     let ncols = target.columns.len() as u32;
@@ -1157,6 +1229,10 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
     let extras = input_extras(&upd.range_table, upd.target_rt, &upd.from, &read, &upd.returning)?;
     st.changed_scan = Some((st.current_level(), upd.target_rt));
     let (mut input, from_vars) = dml_input(st, &upd.range_table, upd.target_rt, &upd.from, &upd.policies, upd.where_.as_ref(), &extras)?;
+    // A constant false WHERE excludes every member, and none is opened.
+    if !upd.where_.as_ref().is_some_and(BoundExpr::is_false_const) {
+        refuse_foreign_members(st, target.oid, &input, "update")?;
+    }
 
     let mut assignments = Vec::new();
     for a in &upd.assignments {
@@ -1230,6 +1306,10 @@ fn plan_delete_inner(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNod
     let extras = input_extras(&del.range_table, del.target_rt, &del.using, &read, &del.returning)?;
     st.changed_scan = Some((st.current_level(), del.target_rt));
     let (mut input, from_vars) = dml_input(st, &del.range_table, del.target_rt, &del.using, &del.policies, del.where_.as_ref(), &extras)?;
+    // A constant false WHERE excludes every member, and none is opened.
+    if !del.where_.as_ref().is_some_and(BoundExpr::is_false_const) {
+        refuse_foreign_members(st, target.oid, &input, "delete from")?;
+    }
 
     let system = returning_system(&del.returning, &[del.target_rt, del.old_rt, del.new_rt])?;
     let level = st.current_level();

@@ -71,6 +71,7 @@ fn multirange_type_name(range: &str) -> String {
 /// A `LANGUAGE internal` constructor `name(args) RETURNS ret`.
 fn constructor(name: &str, ns: Oid, ret: Oid, symbol: &str, args: Vec<(ArgMode, Oid)>, strict: bool) -> Function {
     Function {
+        probin: None,
         oid: 0,
         name: name.to_string(),
         namespace: ns,

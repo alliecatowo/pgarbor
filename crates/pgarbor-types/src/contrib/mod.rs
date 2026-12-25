@@ -7,11 +7,19 @@
 pub mod btree_gist;
 pub mod citext;
 pub mod cube;
+mod daitch_mokotoff_table;
+mod dmetaphone;
 pub mod earthdistance;
+pub mod fuzzystrmatch;
 pub mod hstore;
 pub mod intarray;
+pub mod isn;
+mod isn_tables;
 pub mod ltree;
+pub mod pgcrypto;
 pub mod pg_trgm;
+pub mod seg;
+pub mod uuid_ossp;
 pub mod xml2;
 
 use crate::text::locale::Ctype;
@@ -38,6 +46,8 @@ pub struct Session<'a> {
     /// Changes a setting for the session.
     pub set_setting: &'a dyn Fn(&str, &str) -> Result<()>,
     pub notice: &'a dyn Fn(PgError),
+    /// Fails when the statement is to stop: for functions that loop as often as their argument says.
+    pub check_interrupts: &'a dyn Fn() -> Result<()>,
 }
 
 /// The I/O functions of the extension types whose values are canonical text.
@@ -45,14 +55,18 @@ const IO_SYMBOLS: &[&str] = &[
     "_intbig_in", "_intbig_out",
     "bqarr_in", "bqarr_out",
     "cube_in", "cube_out", "cube_recv", "cube_send",
+    "ean13_in", "ean13_out",
     "gbtreekey_in", "gbtreekey_out",
     "ghstore_in", "ghstore_out",
     "gtrgm_in", "gtrgm_out",
     "hstore_in", "hstore_out", "hstore_recv", "hstore_send",
+    "isbn13_in", "isbn_in", "ismn13_in", "ismn_in", "isn_out", "issn13_in", "issn_in",
     "lquery_in", "lquery_out", "lquery_recv", "lquery_send",
     "ltree_gist_in", "ltree_gist_out",
     "ltree_in", "ltree_out", "ltree_recv", "ltree_send",
     "ltxtq_in", "ltxtq_out", "ltxtq_recv", "ltxtq_send",
+    "seg_in", "seg_out",
+    "upc_in",
 ];
 
 /// The `TypeInfo` I/O name of an extension type's I/O symbol.
@@ -69,6 +83,10 @@ pub fn input(symbol: &str, type_name: &str, s: &str) -> Result<Datum> {
         "ltree_in" => ltree::parse_ltree(s)?,
         "lquery_in" => ltree::Lquery::parse(s)?.to_text(),
         "ltxtq_in" => ltree::Ltxtquery::parse(s)?.to_text(),
+        "seg_in" => seg::Seg::parse(s)?.encode(),
+        "ean13_in" | "isbn13_in" | "ismn13_in" | "issn13_in" | "isbn_in" | "ismn_in" | "issn_in" | "upc_in" => {
+            isn::encode(isn::parse(symbol, s, false)?)
+        }
         // Index key types: no values outside an index.
         _ => {
             return Err(PgError::new(
@@ -83,6 +101,12 @@ pub fn input(symbol: &str, type_name: &str, s: &str) -> Result<Datum> {
 pub fn output(symbol: &str, value: &str, io: &IoConfig) -> Result<String> {
     if symbol == "cube_in" && io.extra_float_digits < 1 {
         return cube::Cube::parse(value)?.to_text(io.extra_float_digits);
+    }
+    if symbol == "seg_in" {
+        return Ok(seg::Seg::decode(value)?.show());
+    }
+    if matches!(symbol, "ean13_in" | "isbn13_in" | "ismn13_in" | "issn13_in" | "isbn_in" | "ismn_in" | "issn_in" | "upc_in") {
+        return isn::format_for_input(symbol, value);
     }
     Ok(value.to_string())
 }
@@ -127,7 +151,9 @@ pub enum Order {
     Citext,
     Cube,
     Hstore,
+    Isn,
     Ltree,
+    Seg,
 }
 
 impl Order {
@@ -137,7 +163,9 @@ impl Order {
             "citext_cmp" => Order::Citext,
             "cube_cmp" => Order::Cube,
             "hstore_cmp" => Order::Hstore,
+            "isn_cmp" => Order::Isn,
             "ltree_cmp" => Order::Ltree,
+            "seg_cmp" => Order::Seg,
             _ => return None,
         })
     }
@@ -151,7 +179,9 @@ impl Order {
             }
             Order::Cube => cube::Cube::parse(a)?.compare(&cube::Cube::parse(b)?),
             Order::Hstore => hstore::Hstore::parse(a)?.sort_key().cmp(&hstore::Hstore::parse(b)?.sort_key()),
+            Order::Isn => isn::decode(a)?.cmp(&isn::decode(b)?),
             Order::Ltree => ltree::compare(a, b),
+            Order::Seg => seg::Seg::decode(a)?.compare(&seg::Seg::decode(b)?),
         })
     }
 
@@ -170,7 +200,7 @@ impl Order {
     /// Whether [`Self::key`] sorts as [`Self::compare`] does. The order of cubes with different numbers of
     /// dimensions is not transitive, so no key can express it.
     pub fn has_sort_key(self) -> bool {
-        !matches!(self, Order::Cube)
+        !matches!(self, Order::Cube | Order::Seg)
     }
 
     /// Bytes that are equal exactly for equal values (see [`Self::has_sort_key`]). For citext they do
@@ -180,7 +210,10 @@ impl Order {
             Order::Citext => citext::fold(ctype, value).into_bytes(),
             Order::Cube => cube::Cube::parse(value)?.equality_key(),
             Order::Hstore => hstore::Hstore::parse(value)?.sort_key(),
+            Order::Isn => isn::decode(value)?.to_be_bytes().to_vec(),
             Order::Ltree => ltree::sort_key(value),
+            // Equal segments differ at most in the sign of a zero.
+            Order::Seg => value.replace("80000000", "00000000").into_bytes(),
         })
     }
 }
@@ -202,11 +235,22 @@ pub fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Output> {
     if let Some(out) = call_io(session, symbol, args)? {
         return Ok(out);
     }
+    if let Some(out) = seg::call(symbol, args)? {
+        return Ok(out);
+    }
+    if let Some(out) = isn::call(session, symbol, args)? {
+        return Ok(out);
+    }
+    if let Some(out) = fuzzystrmatch::call(symbol, args)? {
+        return Ok(out);
+    }
     let found = match symbol.split_once('_') {
         Some(("hstore", _)) => hstore::call(session.env.database_text().encoding, symbol, args)?,
         Some(("citext", _)) => citext::call(session.env, symbol, args)?,
         Some(("cube", _)) | Some(("distance", _)) => cube::call(symbol, args)?,
         _ if symbol == "geo_distance" => earthdistance::call(args)?,
+        Some(("pg" | "pgp", _)) => pgcrypto::call(session, symbol, args)?,
+        Some(("uuid", _)) => uuid_ossp::call(session.env.database_text().encoding, symbol, args)?,
         _ => None,
     };
     let found = match found {
@@ -226,6 +270,11 @@ pub fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Output> {
         },
     };
     found.ok_or_else(|| PgError::unimplemented(LEASE, format!("extension function \"{symbol}\"")))
+}
+
+/// Fill `buf` with random bytes from the operating system.
+fn random(buf: &mut [u8]) -> Result<()> {
+    getrandom::fill(buf).map_err(|_| PgError::new(SqlState(*b"39000"), "could not generate a random number"))
 }
 
 fn arg(args: &[Datum], i: usize) -> Result<&Datum> {

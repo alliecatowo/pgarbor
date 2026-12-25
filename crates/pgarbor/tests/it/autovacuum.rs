@@ -118,6 +118,56 @@ fn a_worker_stops_for_drop_database() {
 }
 
 #[test]
+fn a_worker_stops_for_a_rename_and_a_copy_of_its_database() {
+    let db = open();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE DATABASE other");
+    let options = SessionOptions { database: "other".into(), ..SessionOptions::default() };
+    let mut there = db.session("main", options).unwrap();
+    slow_table(&mut there);
+    wait_for(&mut there, WORKERS);
+    drop(there);
+    let start = Instant::now();
+    execute(&mut s, "ALTER DATABASE other RENAME TO renamed");
+    execute(&mut s, "CREATE DATABASE copy TEMPLATE renamed");
+    execute(&mut s, "DROP DATABASE renamed WITH (FORCE)");
+    assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+}
+
+/// PG `CountOtherDBBackends`: a session that is on its way out is waited for, one that stays is not.
+#[test]
+fn a_command_that_needs_a_database_waits_for_its_users_to_leave() {
+    let db = open();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE DATABASE other");
+    let options = SessionOptions { database: "other".into(), ..SessionOptions::default() };
+    for sql in ["CREATE DATABASE copy TEMPLATE other", "ALTER DATABASE other RENAME TO other2", "DROP DATABASE other2"] {
+        let name = if sql.starts_with("DROP") { "other2" } else { "other" };
+        std::thread::scope(|scope| {
+            let (connected, wait) = std::sync::mpsc::channel();
+            let (db, options) = (&db, options.clone());
+            scope.spawn(move || {
+                let there = db.session("main", SessionOptions { database: name.into(), ..options }).unwrap();
+                connected.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+                drop(there);
+            });
+            wait.recv().unwrap();
+            execute(&mut s, sql);
+        });
+    }
+    execute(&mut s, "CREATE DATABASE held");
+    let _there = db.session("main", SessionOptions { database: "held".into(), ..options }).unwrap();
+    for sql in ["ALTER DATABASE held RENAME TO free", "DROP DATABASE held"] {
+        let start = Instant::now();
+        let error = s.simple_query(sql).expect_err(sql);
+        assert!(start.elapsed() >= Duration::from_secs(5), "{:?}", start.elapsed());
+        assert_eq!(error.message, "database \"held\" is being accessed by other users");
+        assert_eq!(error.detail.as_deref(), Some("There is 1 other session using the database."));
+    }
+}
+
+#[test]
 fn a_worker_does_not_queue_behind_an_open_schema_change() {
     let db = open();
     let mut s = session(&db, "main");

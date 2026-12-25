@@ -270,7 +270,16 @@ impl Session {
         if self.block == BlockState::Failed || !self.txn.as_ref().is_some_and(|t| t.has_written()) {
             return Ok(());
         }
-        self.run_temp_action("COMMIT", pgarbor_exec::temp::on_commit)
+        let mut attempt = 0;
+        let queued = self.pending_notices.len();
+        loop {
+            attempt += 1;
+            self.pending_notices.truncate(queued);
+            match self.run_temp_action("COMMIT", pgarbor_exec::temp::on_commit) {
+                Err(e) if attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) => continue,
+                other => return other,
+            }
+        }
     }
 
     /// Run `action` on this session's temporary objects inside the open transaction. Nothing to do
@@ -354,6 +363,7 @@ impl Session {
 
     fn end_core_transaction(&mut self, commit: bool, merges: &[pgarbor_core::sequence::SequenceMerge]) -> Result<(CommitOutcome, u64)> {
         self.block = BlockState::Idle;
+        self.mid_statement_commit = true;
         self.deferred = Default::default();
         let wrote = self.txn.as_ref().is_some_and(|t| t.has_written());
         let result = match self.txn.take() {
@@ -382,6 +392,7 @@ impl Session {
         let pid = self.pid();
         large_object::end_transaction(pid);
         cursors::end_transaction(self.session_key());
+        self.db.end_replayed_transaction(pid, committed);
         {
             let mut listen = self.listen.borrow_mut();
             if committed {
@@ -1055,5 +1066,33 @@ mod tests {
         let back = s.simple_query_raw("ROLLBACK TO a");
         assert!(back.error.is_none());
         assert_eq!(back.status, TxnStatus::InTransaction);
+    }
+
+    #[test]
+    fn on_commit_drop_retries_after_concurrent_ddl() {
+        let db = Database::in_memory().expect("in-memory database");
+        let mut s1 = db.session("main", SessionOptions::default()).expect("s1");
+        let mut s2 = db.session("main", SessionOptions::default()).expect("s2");
+
+        let start = s1.simple_query_raw("BEGIN; CREATE TEMP TABLE temptest(col int) ON COMMIT DROP; INSERT INTO temptest VALUES (1)");
+        assert!(start.error.is_none());
+        assert_eq!(start.status, TxnStatus::InTransaction);
+
+        // Concurrent DDL on another session changes the branch catalog before s1 commits.
+        let ddl = s2.simple_query_raw("CREATE TABLE other_ddl(id int)");
+        assert!(ddl.error.is_none());
+
+        let commit = s1.simple_query_raw("COMMIT");
+        assert!(commit.error.is_none(), "unexpected error: {:?}", commit.error);
+        assert_eq!(commit.statements[0].result.tag(), "COMMIT");
+        assert!(
+            !commit.statements[0].notices.iter().any(|n| n.message == "there is no transaction in progress"),
+            "spurious warning on COMMIT: {:?}",
+            commit.statements[0].notices
+        );
+        assert_eq!(commit.status, TxnStatus::Idle);
+
+        let after = s1.simple_query_raw("SELECT * FROM temptest");
+        assert_eq!(after.error.as_ref().map(|e| e.sqlstate.code()), Some("42P01"));
     }
 }

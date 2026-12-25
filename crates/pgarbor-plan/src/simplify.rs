@@ -478,7 +478,7 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
             Ok(Some(Datum::Array(Box::new(arr))))
         }
         ExprKind::Row(r) => {
-            let stamped = |values| Datum::Record(pgarbor_types::record_version::planned(ctx.env, e.ty.oid, r.version, values));
+            let stamped = |values| Datum::Record(pgarbor_types::record_version::planned(ctx.env, e.ty, r.version, values));
             Ok(const_values(&r.args).map(stamped))
         }
         ExprKind::FieldSelect(f) => match f.arg.as_const() {
@@ -809,6 +809,7 @@ fn rewrite(e: BoundExpr) -> BoundExpr {
             }
         }
         ExprKind::Cast(c) => rewrite_cast(*c, ty),
+        ExprKind::NullTest(test) => split_row_test(*test, ty),
         ExprKind::Op(o) => truth_comparison(*o).unwrap_or_else(|o| BoundExpr { kind: ExprKind::Op(Box::new(o)), ty, collation }),
         kind => BoundExpr { kind, ty, collation },
     }
@@ -842,6 +843,32 @@ const BOOL_EQUAL: Oid = 91;
 const BOOL_NOT_EQUAL: Oid = 85;
 
 /// AND (`is_and`) or OR of `args`: flatten same-operator children, absorb constants.
+/// A test of a `ROW(..)` for NULL is one test of each field (PG `eval_const_expressions_mutator`, `T_NullTest`): a
+/// constant field answers at once or drops out, and the others are tested as values, not as rows.
+fn split_row_test(test: NullTest, ty: TypeId) -> BoundExpr {
+    let NullTest { arg, is_null, row_semantics } = test;
+    match arg.kind {
+        ExprKind::Row(row) if row_semantics => {
+            let mut tests = Vec::with_capacity(row.args.len());
+            for field in row.args {
+                match field.as_const() {
+                    Some(d) if d.is_null() != is_null => return BoundExpr::constant(Datum::Bool(false), ty),
+                    Some(_) => {}
+                    None => {
+                        let test = NullTest { arg: field, is_null, row_semantics: false };
+                        tests.push(BoundExpr { kind: ExprKind::NullTest(Box::new(test)), ty, collation: 0 });
+                    }
+                }
+            }
+            simplify_bool(tests, ty, true)
+        }
+        kind => {
+            let arg = BoundExpr { kind, ty: arg.ty, collation: arg.collation };
+            BoundExpr { kind: ExprKind::NullTest(Box::new(NullTest { arg, is_null, row_semantics })), ty, collation: 0 }
+        }
+    }
+}
+
 fn simplify_bool(args: Vec<BoundExpr>, ty: TypeId, is_and: bool) -> BoundExpr {
     let mut out: Vec<BoundExpr> = Vec::with_capacity(args.len());
     let mut have_null = false;

@@ -230,6 +230,35 @@ pub type BranchRows = Box<dyn Iterator<Item = Result<Datum>>>;
 
 /// Session/engine services for virtual relations and catalog functions.
 // CONTRACT
+/// What the database file says about itself, for the `pg_control_*` functions.
+#[derive(Clone, Debug)]
+pub struct ControlData {
+    /// The container's format version.
+    pub format_version: u32,
+    /// From the database's UUID.
+    pub system_identifier: i64,
+    pub page_size: u32,
+    /// The end of the last commit; every commit is a checkpoint.
+    pub commit_position: u64,
+    /// When the file was last written (timestamptz µs); its creation time without a host file.
+    pub modified: i64,
+    pub next_oid: u32,
+    pub next_xid: u64,
+    pub oldest_xid: u64,
+    pub oldest_active_xid: u64,
+}
+
+/// Memory a session holds, one kind of thing to a context. The first is the root; the others are its children.
+#[derive(Clone, Debug)]
+pub struct MemoryContext {
+    pub name: &'static str,
+    pub ident: Option<String>,
+    /// Bytes allocated for what the context counts.
+    pub bytes: u64,
+    /// Number of separate allocations.
+    pub blocks: u64,
+}
+
 pub trait SessionInfo {
     /// The oldest transaction id of the database file (`Engine::oldest_xid`).
     fn oldest_xid(&self) -> u64 {
@@ -323,6 +352,22 @@ pub trait SessionInfo {
     /// `pg_conf_load_time()` (timestamptz µs).
     fn config_load_time(&self) -> i64 {
         0
+    }
+    /// Host path of the database file, whose directory is the data directory; `None` without a host file.
+    fn database_file(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+    /// `None` for a view that is not backed by a database file.
+    fn control_data(&self) -> Result<Option<ControlData>> {
+        Ok(None)
+    }
+    /// `(roident, remote_lsn, local_lsn)` of the replication origins that have progress.
+    fn replication_progress(&self) -> Result<Vec<(Oid, u64, u64)>> {
+        Ok(Vec::new())
+    }
+    /// `pg_backend_memory_contexts`.
+    fn memory_contexts(&self) -> Result<Vec<MemoryContext>> {
+        Ok(Vec::new())
     }
     /// `current_query()` (text of the statement being executed).
     fn current_query(&self) -> Option<String> {

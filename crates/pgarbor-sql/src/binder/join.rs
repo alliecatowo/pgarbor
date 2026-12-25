@@ -118,7 +118,13 @@ pub fn bind_join(b: &mut Binder, left: FromItem, join: &Join) -> Result<FromItem
             let mut inputs = left_set.clone();
             inputs.extend(right_set.iter().copied());
             let qual = bind_join_on(b, cond, &inputs)?;
-            (Some(qual), plain_output(&left_cols, &right_cols))
+            // The printer writes `ON TRUE` for an outer join without a condition (a NATURAL one without common
+            // columns); a condition that was written is printed `ON true`.
+            let none = kind != JoinKind::Inner && b.stored_src.as_ref().is_some_and(|src| {
+                let start = sqlparser::ast::Spanned::span(cond).start;
+                src.byte_offset(start).is_some_and(|at| src.slice(at, at + 4) == "TRUE")
+            });
+            ((!none).then_some(qual), plain_output(&left_cols, &right_cols))
         }
         JoinConstraint::Using(_) => {
             merged_count = using_names.len();

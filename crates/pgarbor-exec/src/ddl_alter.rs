@@ -285,7 +285,12 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             })?;
         }
         AlterAction::RenameDatabase { name, new_name } => {
+            let database = cx.se.env.snapshot().database_by_name(name).map(|d| d.oid);
             run_plain(cx, |d| d.rename_database(name, new_name))?;
+            // PG `RenameDatabase`: last, when the command is known to be allowed.
+            if let Some(database) = database {
+                cx.txn.require_unused_database(database, name)?;
+            }
         }
         AlterAction::DatabaseOwner { name, new_owner } => {
             let new_owner = *new_owner;

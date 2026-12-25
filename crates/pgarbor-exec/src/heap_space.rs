@@ -37,7 +37,7 @@ use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_sql::ir::{BoundExpr, ExprKind, IndexCleanup};
 use pgarbor_types::physical::{
-    btree_pages, chunk_tuples, max_align, stored_row, stored_values, typical_width, HeapLayout, StoredColumn, FULL_CHUNK_TUPLE, LINE_POINTER,
+    btree_dedup_pages, btree_pages, chunk_tuples, max_align, stored_row, stored_values, typical_width, HeapLayout, StoredColumn, FULL_CHUNK_TUPLE, LINE_POINTER,
     PAGE_HEADER, PAGE_SIZE,
 };
 use pgarbor_types::Datum;
@@ -809,6 +809,12 @@ pub(crate) fn removable_before(cx: &ExecContext, table: Oid) -> u64 {
     cx.txn.removable_before(temporary)
 }
 
+/// [`removable_before`] for the VACUUM of `table`.
+pub(crate) fn vacuum_removable_before(cx: &ExecContext, table: Oid) -> u64 {
+    let temporary = cx.se.env.snapshot().relation(table).is_some_and(|r| r.persistence == Persistence::Temp);
+    cx.txn.vacuum_removable_before(temporary)
+}
+
 /// Survey the rows of `td`, handing each with its version to `each`. Dead rows of transactions from
 /// `recent_from` on are counted apart.
 pub(crate) fn survey(
@@ -968,7 +974,7 @@ impl HeapSpace {
     }
 
     /// Pages of index `idx`, which has `entries` entries of `key_size` bytes for the live rows.
-    pub(crate) fn index_pages(&self, cx: &ExecContext, idx: &IndexDesc, entries: u64, key_size: usize) -> Result<u32> {
+    pub(crate) fn index_pages(&self, cx: &ExecContext, idx: &IndexDesc, entries: u64, key_size: usize, groups: Option<&[u64]>) -> Result<u32> {
         let space = IndexSpace::read(cx, idx.oid)?;
         // Whether a dead row was in a partial index is not recorded.
         let dead = match (&idx.predicate, idx.method) {
@@ -980,7 +986,11 @@ impl HeapSpace {
         } else {
             key_size
         };
-        let pages = index_pages(idx.method, entries.saturating_add(dead), key_size);
+        // The keys of dead rows are not known, so an index with dead entries counts them one by one.
+        let pages = match groups.filter(|_| dead == 0) {
+            Some(groups) => i32::try_from(btree_dedup_pages(groups.iter().copied(), key_size)).unwrap_or(i32::MAX),
+            None => index_pages(idx.method, entries.saturating_add(dead), key_size),
+        };
         Ok(space.pages.max(u32::try_from(pages).unwrap_or(0)))
     }
 }
@@ -1028,9 +1038,8 @@ pub(crate) struct Vacuumed {
     toast: bool,
     /// Dead line pointers and index entries stay.
     keep_entries: bool,
-    /// Dead rows from this transaction on stay, and whether there are any.
+    /// Dead rows from this transaction on stay.
     recent_from: u64,
-    keeps_recent: bool,
     moved: Vec<(u64, u32)>,
     records: bool,
     map: Option<SpaceMap>,
@@ -1113,7 +1122,6 @@ impl HeapSpace {
             toast: what.toast,
             keep_entries,
             recent_from: self.recent_from,
-            keeps_recent: self.found.recent_rows > 0,
             moved: self.moved.clone(),
             records: self.found.records > 0,
             map: (map != SpaceMap::default()).then_some(map),
@@ -1124,7 +1132,12 @@ impl HeapSpace {
 impl Vacuumed {
     /// Line pointers of dead rows stay.
     pub(crate) fn keeps_dead(&self) -> bool {
-        self.keep_entries || self.keeps_recent
+        self.keep_entries
+    }
+
+    /// Dead rows of transactions from this one on stay: some snapshot may still see them.
+    pub(crate) fn recent_from(&self) -> u64 {
+        self.recent_from
     }
 
     /// Write the outcome. `indexes`: the OID of each index, its pages, and those its live entries need.

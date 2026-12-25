@@ -294,6 +294,9 @@ impl<'a> RelEstimate<'a> {
     }
 
     fn clause(&self, e: &BoundExpr) -> f64 {
+        if let Some(operator) = crate::planner_support::as_operator(self.env, e) {
+            return self.clause(&operator);
+        }
         let sel = match &e.kind {
             ExprKind::Bool(b) => match (b.op, b.args.as_slice()) {
                 (BoolOp::And, args) => self.conjunction(args),

@@ -411,12 +411,12 @@ impl<'a> CatalogTxn<'a> {
                 col.generated = Some(g.kind);
                 col.default = Some(ColumnDefault {
                     oid: self.new_oid()?,
-                    expr: CatalogTxn::bind_self_deps(&g.expr, table_oid),
+                    expr: crate::pending::name_row_type(CatalogTxn::bind_self_deps(&g.expr, table_oid), rowtype),
                 });
             } else if let Some(d) = c.default.as_ref().filter(|d| !d.null_const) {
                 col.default = Some(ColumnDefault {
                     oid: self.new_oid()?,
-                    expr: CatalogTxn::bind_self_deps(d, table_oid),
+                    expr: crate::pending::name_row_type(CatalogTxn::bind_self_deps(d, table_oid), rowtype),
                 });
             }
             if needs_nn {

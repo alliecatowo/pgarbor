@@ -51,6 +51,12 @@ pub trait GucAccess {
         Ok(Vec::new())
     }
     /// The seed of a `SET seed` not yet applied to the session PRNG.
+    /// What the parameters' values take, as (bytes, allocations).
+    fn held_memory(&self) -> (u64, u64) {
+        (0, 0)
+    }
+    /// A temporary table is being accessed: `temp_buffers` cannot change from here on.
+    fn temp_buffers_used(&self) {}
     fn take_seed(&self) -> Option<f64> {
         None
     }
@@ -66,6 +72,10 @@ pub trait GucAccess {
     /// setting stack say no.
     fn set_outlives_local(&self, _name: &str) -> bool {
         false
+    }
+    /// `RESET name`, or `SET [LOCAL] name TO DEFAULT`.
+    fn reset_to_default(&self, _name: &str, _is_local: bool) -> Result<()> {
+        Err(PgError::internal("settings can only be reset in a session"))
     }
     /// The value `RESET name` brings back, when the adapter keeps one.
     fn reset_value(&self, _name: &str) -> Option<String> {
@@ -347,6 +357,18 @@ pub trait EngineServices {
     fn safe_snapshot_blocking_pids(&self, _pid: i32) -> Vec<i32> {
         Vec::new()
     }
+    fn replication_origins(&self) -> Option<&dyn crate::replication_origin::ReplicationOrigins> {
+        None
+    }
+    /// The memory the session holds for prepared statements and cursors.
+    fn held_memory(&self) -> Vec<pgarbor_catalog::session::MemoryContext> {
+        Vec::new()
+    }
+    fn server_log(&self, _message: &str) {}
+    /// Ask the backend `pid` to log its memory contexts; false when there is none.
+    fn request_memory_log(&self, _pid: i32) -> bool {
+        false
+    }
     /// Host path of the database file, whose directory is the data directory of server-side file names;
     /// `None` without a host file (amendment exec-large-object-files).
     fn database_file(&self) -> Option<std::path::PathBuf> {
@@ -508,6 +530,11 @@ impl<'a> SessionEnv<'a> {
     /// Queue a NOTICE/WARNING for the client.
     pub fn notice(&self, n: PgError) {
         self.collect_type_warnings();
+        // PG `errstart` decides by the setting in force where the message is raised: a function's own
+        // `SET client_min_messages` hides it, whatever the statement's setting is when it is sent.
+        if !reaches_client(n.severity, self.guc.get("client_min_messages").as_deref().unwrap_or("notice")) {
+            return;
+        }
         self.notices.borrow_mut().push(n);
     }
 

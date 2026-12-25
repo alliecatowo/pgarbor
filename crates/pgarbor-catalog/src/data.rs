@@ -37,6 +37,7 @@ pub struct CatalogData {
     pub tablespaces: BTreeMap<Oid, Tablespace>,
     /// Privileges on configuration parameters (amendment pgarbor-catalog-parameter-acl).
     pub parameter_acls: BTreeMap<Oid, ParameterAcl>,
+    pub replication_origins: BTreeMap<Oid, ReplicationOrigin>,
     /// Who wrote the rows of the objects and comments.
     pub versions: crate::row_versions::CatalogVersions,
 }
@@ -74,6 +75,9 @@ impl CatalogData {
             }
             CatalogObject::ParameterAcl(o) => {
                 self.parameter_acls.insert(o.oid, o);
+            }
+            CatalogObject::ReplicationOrigin(o) => {
+                self.replication_origins.insert(o.oid, o);
             }
             CatalogObject::RoleMembership(o) => {
                 self.memberships.insert(o.oid, o);
@@ -113,6 +117,7 @@ impl CatalogData {
             ObjKind::Stats => self.stats.remove(&oid).is_some(),
             ObjKind::Tablespace => self.tablespaces.remove(&oid).is_some(),
             ObjKind::ParameterAcl => self.parameter_acls.remove(&oid).is_some(),
+            ObjKind::ReplicationOrigin => self.replication_origins.remove(&oid).is_some(),
             ObjKind::Description | ObjKind::SecLabel => false,
         }
     }
@@ -135,6 +140,7 @@ impl CatalogData {
             ObjKind::Stats => CatalogObject::Stats(self.stats.get(&oid)?.clone()),
             ObjKind::Tablespace => CatalogObject::Tablespace(self.tablespaces.get(&oid)?.clone()),
             ObjKind::ParameterAcl => CatalogObject::ParameterAcl(self.parameter_acls.get(&oid)?.clone()),
+            ObjKind::ReplicationOrigin => CatalogObject::ReplicationOrigin(self.replication_origins.get(&oid)?.clone()),
             ObjKind::Description | ObjKind::SecLabel => return None,
         })
     }

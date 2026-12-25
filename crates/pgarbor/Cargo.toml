@@ -16,6 +16,11 @@ pgarbor-core = { workspace = true }
 pgarbor-sql = { workspace = true }
 pgarbor-plan = { workspace = true }
 pgarbor-exec = { workspace = true }
+pgarbor-regress = { workspace = true, optional = true }
+
+[features]
+# PostgreSQL's C test library (regress.c) in Rust, for its regression suite. Off in every normal build.
+regress-library = ["dep:pgarbor-regress"]
 
 [dev-dependencies]
 tempfile = { workspace = true }

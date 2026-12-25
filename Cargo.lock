@@ -3,6 +3,23 @@
 version = 4
 
 [[package]]
+name = "adler2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
+name = "aes"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b169f7a6d4742236a0a00c541b845991d0ac43e546831af1249753ab4c3aa3a0"
+dependencies = [
+ "cfg-if",
+ "cipher",
+ "cpufeatures 0.2.17",
+]
+
+[[package]]
 name = "anstream"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -190,6 +207,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cipher"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
+dependencies = [
+ "crypto-common",
+ "inout",
+]
+
+[[package]]
 name = "clap"
 version = "4.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -336,9 +363,9 @@ dependencies = [
 
 [[package]]
 name = "error-code"
-version = "3.4.0"
+version = "3.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
+checksum = "dea2df4cf52843e0452895c455a1a2cfbb842a1e7329671acf418fdc53ed4c59"
 
 [[package]]
 name = "fastrand"
@@ -606,6 +633,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "inout"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
+dependencies = [
+ "generic-array",
+]
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -673,6 +709,15 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "miniz_oxide"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
+dependencies = [
+ "adler2",
+]
 
 [[package]]
 name = "nix"
@@ -756,6 +801,7 @@ dependencies = [
  "pgarbor-exec",
  "pgarbor-fault",
  "pgarbor-plan",
+ "pgarbor-regress",
  "pgarbor-sql",
  "pgarbor-storage",
  "pgarbor-types",
@@ -822,6 +868,7 @@ dependencies = [
 name = "pgarbor-core"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.3.4",
  "pgarbor-branches",
  "pgarbor-common",
  "pgarbor-storage",
@@ -881,6 +928,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pgarbor-regress"
+version = "0.1.0"
+dependencies = [
+ "pgarbor-catalog",
+ "pgarbor-common",
+ "pgarbor-exec",
+ "pgarbor-types",
+]
+
+[[package]]
 name = "pgarbor-sql"
 version = "0.1.0"
 dependencies = [
@@ -910,18 +967,24 @@ dependencies = [
 name = "pgarbor-types"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "bigdecimal",
  "frostem",
+ "getrandom 0.3.4",
  "icu_collator",
  "icu_locale_core",
  "icu_properties",
  "libm",
+ "md-5",
+ "miniz_oxide",
  "num-bigint",
  "pgarbor-common",
  "proptest",
  "rust-stemmers",
  "serde",
  "serde_json",
+ "sha1",
+ "sha2",
  "unicode-normalization",
  "unicode-segmentation",
 ]
@@ -1229,6 +1292,17 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "sha1"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest",
 ]
 
 [[package]]

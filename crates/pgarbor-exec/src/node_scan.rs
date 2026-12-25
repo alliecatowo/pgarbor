@@ -27,9 +27,11 @@
 //!   batches (re-seek from `Excluded(last_key)`; no iterator is kept between calls) and for every
 //!   entry fetch the heap row by the rowid in the entry VALUE (`rowid_of_entry_value`); a missing
 //!   heap row (stale entry) is skipped.
-//! * `Backward`: ascending keys cannot be walked in reverse through `KvRead`; collect the keys of one
-//!   interval (entries only, not rows) into a `Vec` and iterate it from the end. Interval order is
-//!   reversed too.
+//! * `Backward`: interval order is reversed and entries are fetched in descending batches via
+//!   `KvRead::scan_rev` (re-seeking with `upper = Excluded(last_key)`). Contiguous runs belonging to
+//!   one built posting list are kept intact across batch boundaries and reversed back to ascending
+//!   rowid order to match PostgreSQL 18.7 (`nbtsearch.c`). Statement read-view scans (`view.is_some()`)
+//!   fall back to forward collection until `ExecTxn` exposes `view_scan_rev_vec`.
 //! * Entries that fail a condition of `tested` are passed over, by the columns of the entry where it has them.
 //! * If `recheck_index_cond` evaluate every expression of `index_cond` over the produced row (all
 //!   must be TRUE), then `filter`. Output row as SeqScan (`with_rowid` appends the rowid).
@@ -44,6 +46,8 @@
 //! ## ValuesScan
 //! For each row of `rows` evaluate the cell expressions over the empty row and apply `filter` over
 //! the produced row. Cells with sub-plans/volatile functions are evaluated per row, lazily.
+use crate::local_buffers::TempPin;
+use pgarbor_catalog::model::Persistence;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
@@ -387,6 +391,8 @@ struct SeqScanSource {
     system: Vec<i16>,
     needed: Option<Vec<bool>>,
     sample: Option<Sampler>,
+    /// Of a temporary table: the page the scan is on.
+    pin: Option<TempPin>,
     cursor: HeapCursor,
     locked: bool,
     done: bool,
@@ -402,6 +408,9 @@ struct SeqScanSource {
 impl SeqScanSource {
     /// The row the scan makes of a stored one, unless its filter rejects that.
     fn output(&mut self, ex: &mut Executor, rowid: u64, version: &RowHeader, mut row: Row) -> Result<Option<Row>> {
+        if let Some(pin) = &mut self.pin {
+            pin.move_to(rowid)?;
+        }
         if self.with_rowid {
             row.push(tid::from_rowid(rowid)?);
         }
@@ -464,6 +473,8 @@ impl RowSource for SeqScanSource {
             self.locked = true;
             self.reads = crate::stat_counts::reads(ex, self.td.oid);
             crate::stat_counts::add(&self.reads, |c| &c.scans);
+            let temporary = ex.se().env.snapshot().relation(self.relid).is_some_and(|r| r.persistence == Persistence::Temp);
+            self.pin = temporary.then(|| TempPin::new(ex.cx, self.relid));
         }
         if let Some(sample) = &mut self.sample {
             sample.start(ex)?;
@@ -504,6 +515,7 @@ impl RowSource for SeqScanSource {
             let (rowid, version, row) = match item {
                 Some(item) => item,
                 None => {
+                    self.pin.iter_mut().for_each(TempPin::release);
                     self.done = true;
                     self.trail.iter_mut().for_each(Trail::end);
                     return Ok(None);
@@ -534,6 +546,7 @@ impl RowSource for SeqScanSource {
             sample.reset();
         }
         self.locked = false;
+        self.pin = None;
         self.done = false;
         self.last = None;
         self.started = false;
@@ -643,6 +656,7 @@ pub fn build_seq_scan(node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result<
         system: n.system.clone(),
         needed,
         sample,
+        pin: None,
         cursor: {
             let mut cursor = HeapCursor::for_query(n.table.oid);
             if let Some(share) = b.participant.as_ref().and_then(|p| p.share(node)) {
@@ -725,11 +739,11 @@ struct IndexScanSource {
     pos: usize,
     /// Byte interval being scanned.
     cur: Option<KeyInterval>,
-    /// Every entry of `cur` has been read into `buf` (backward) or the last batch was short.
+    /// Last batch was short, or the whole interval has been collected (backward read-view fallback).
     cur_done: bool,
-    /// Last key read from `cur` (forward re-seek point).
+    /// Last key read from `cur` (forward `lower` or backward `upper` exclusive re-seek point).
     after: Option<Vec<u8>>,
-    /// Entries read but not yet consumed (front for forward, back for backward).
+    /// Entries read but not yet consumed, always in emission order (front).
     buf: VecDeque<Entry>,
 }
 
@@ -778,7 +792,11 @@ impl IndexScanSource {
             if possible {
                 let bounds = compared::Bounds { eq: &lists, lower: lo.as_ref(), upper: hi.as_ref(), not_null: self.not_null };
                 let found = compared::search(ex, idx, &bounds)?;
-                self.buf.extend(found.iter().map(|e| (Vec::new(), entry_value(e.rowid).to_vec())));
+                if self.backward {
+                    self.buf.extend(found.iter().rev().map(|e| (Vec::new(), entry_value(e.rowid).to_vec())));
+                } else {
+                    self.buf.extend(found.iter().map(|e| (Vec::new(), entry_value(e.rowid).to_vec())));
+                }
                 self.searches += 1;
             }
             lists = Vec::new();
@@ -829,10 +847,59 @@ impl IndexScanSource {
         kv_scan_vec(kv, lower, upper, SCAN_BATCH)
     }
 
+    /// Next descending batch of entries of `cur`, stopping before `after` (exclusive). Extends past
+    /// `SCAN_BATCH` only to finish a trailing built posting-list run so it can be emitted in
+    /// ascending row order without splitting across batches. Returns `(entries, short)`.
+    fn fetch_batch_rev(&self, ex: &mut Executor) -> Result<(Vec<Entry>, bool)> {
+        ex.check_interrupts()?;
+        let iv = match &self.cur {
+            Some(iv) => iv,
+            None => return Ok((Vec::new(), true)),
+        };
+        let lower = bound_ref(&iv.start);
+        let upper: Bound<&[u8]> = match &self.after {
+            Some(k) => Bound::Excluded(k.as_slice()),
+            None => bound_ref(&iv.end),
+        };
+        let txn = &*ex.txn();
+        let mut out = Vec::new();
+        let mut tail_posting: Option<Vec<u8>> = None;
+        let mut checked = 0u32;
+        let mut short = true;
+        for item in txn.scan_rev(lower, upper)? {
+            let entry = item?;
+            if out.len() >= SCAN_BATCH {
+                match &tail_posting {
+                    Some(prefix) if index_key::posting(&entry.0, &entry.1) == Some(prefix.as_slice()) => {
+                        checked = checked.wrapping_add(1);
+                        if checked & 1023 == 0 {
+                            txn.check_interrupts()?;
+                        }
+                    }
+                    _ => {
+                        short = false;
+                        break;
+                    }
+                }
+            }
+            out.push(entry);
+            if out.len() == SCAN_BATCH {
+                tail_posting = out
+                    .last()
+                    .and_then(|e| index_key::posting(&e.0, &e.1).map(<[u8]>::to_vec));
+                if tail_posting.is_none() {
+                    short = false;
+                    break;
+                }
+            }
+        }
+        Ok((out, short))
+    }
+
     /// Next index entry in scan order, or `None` when every combination is exhausted.
     fn next_entry(&mut self, ex: &mut Executor) -> Result<Option<Entry>> {
         loop {
-            let popped = if self.backward { self.buf.pop_back() } else { self.buf.pop_front() };
+            let popped = self.buf.pop_front();
             if popped.is_some() {
                 crate::stat_counts::add(&self.reads, |c| &c.returned);
                 return Ok(popped);
@@ -853,8 +920,9 @@ impl IndexScanSource {
                 self.cur_done = false;
                 continue;
             }
-            if self.backward {
-                // Collect the whole interval (entries only), then consume it from the end.
+            if self.backward && ex.cx.stmt.view.is_some() {
+                // Read-view scans lack `ExecTxn::view_scan_rev_vec`: collect forward, keep posting
+                // runs in ascending row order, then reverse into emission order.
                 loop {
                     let pages = crate::stat_counts::mark_pages();
                     let batch = self.fetch_batch(ex)?;
@@ -869,11 +937,23 @@ impl IndexScanSource {
                     }
                 }
                 self.cur_done = true;
-                ascending_postings(self.buf.make_contiguous());
+                let entries = self.buf.make_contiguous();
+                ascending_postings(entries);
+                entries.reverse();
+            } else if self.backward {
+                let pages = crate::stat_counts::mark_pages();
+                let (mut batch, short) = self.fetch_batch_rev(ex)?;
+                pages.count(&self.reads, Some(&self.td));
+                self.cur_done = short;
+                if let Some(last) = batch.last() {
+                    self.after = Some(last.0.clone());
+                }
+                ascending_postings(&mut batch);
+                self.buf.extend(batch);
             } else {
                 let pages = crate::stat_counts::mark_pages();
-                    let batch = self.fetch_batch(ex)?;
-                    pages.count(&self.reads, Some(&self.td));
+                let batch = self.fetch_batch(ex)?;
+                pages.count(&self.reads, Some(&self.td));
                 self.cur_done = batch.len() < SCAN_BATCH;
                 if let Some(last) = batch.last() {
                     self.after = Some(last.0.clone());
@@ -884,7 +964,8 @@ impl IndexScanSource {
     }
 }
 
-/// The entries of an interval are read from the end. Those of one posting list still come in row order.
+/// A descending run of entries sharing one built posting list is reversed back to ascending row
+/// order (matching PostgreSQL 18.7 `_bt_readpage` for backward scans).
 fn ascending_postings(entries: &mut [Entry]) {
     let same = |a: &Entry, b: &Entry| {
         let list = index_key::posting(&a.0, &a.1);

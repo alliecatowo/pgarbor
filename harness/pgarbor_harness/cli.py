@@ -189,9 +189,24 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("isolation", parents=[common], help="isolation spec suite")
     _add_target_args(p, default="pgarbor")
     p.add_argument("--only", default=None, metavar="t1,t2", help="comma-separated tests")
-    _add_jobs_arg(p)
+    _add_jobs_arg(p, default=8)
     _add_out_arg(p)
     p.set_defaults(func=cmd_isolation)
+
+    # verify ------------------------------------------------------------------------------
+    p = sub.add_parser("verify", parents=[common],
+                       help="unified fast verification (regress, isolation, corpus) with diff summary")
+    _add_target_args(p, default="pgarbor")
+    p.add_argument("--suite", choices=("regress", "isolation", "corpus", "all"), default="all",
+                   help="suite(s) to run (default: all)")
+    p.add_argument("--only", default=None, metavar="t1,t2", help="comma-separated tests for regress/isolation")
+    p.add_argument("--compare", metavar="PREV_DIR", default=None,
+                   help="previous verify/suites output dir to diff against (new passes, lost, lines)")
+    p.add_argument("--diff", metavar="TEST", default=None,
+                   help="print unified diff for one failing test after running")
+    _add_jobs_arg(p, default=8)
+    _add_out_arg(p)
+    p.set_defaults(func=cmd_verify)
 
     # slt ---------------------------------------------------------------------------------
     p_slt = sub.add_parser("slt", parents=[common], help="sqllogictest files")
@@ -308,14 +323,25 @@ def _dsn_endpoint(args: argparse.Namespace) -> Endpoint:
     return _parse_dsn(args.dsn)
 
 
-def _pgarbor_target(args: argparse.Namespace, work_dir: Path) -> Any:
+def _pgarbor_target(args: argparse.Namespace, work_dir: Path, *, shared_server: bool = False,
+                    pg_defaults: bool = False) -> Any:
     from .runner.targets import PgarborCommand, PgarborTarget
 
     binary = args.binary or str(paths().root / "target" / "release" / "pgarbor")
-    return PgarborTarget(work_dir, command=PgarborCommand(binary=binary))
+    if pg_defaults:
+        # Official pg_regress/isolation suites expect PostgreSQL's default server settings
+        # (autovacuum=on), unlike the differential corpus which pins autovacuum=off.
+        cmd = PgarborCommand(
+            binary=binary,
+            serve=("{binary}", "serve", "{file}", "--host", "{host}", "--port", "{port}", "--branch", "{branch}"),
+        )
+    else:
+        cmd = PgarborCommand(binary=binary)
+    return PgarborTarget(work_dir, command=cmd, shared_server=shared_server)
 
 
-def _make_target(args: argparse.Namespace, work_dir: Path) -> Any:
+def _make_target(args: argparse.Namespace, work_dir: Path, *, shared_server: bool = False,
+                 pg_defaults: bool = False) -> Any:
     """Target object for run_cases / run_suite / minimize (see module docstring)."""
     kind = args.target
     if kind == "pg":
@@ -327,7 +353,7 @@ def _make_target(args: argparse.Namespace, work_dir: Path) -> Any:
         from .runner.targets import DsnTarget
 
         return DsnTarget(_dsn_endpoint(args), name="dsn")
-    return _pgarbor_target(args, work_dir)
+    return _pgarbor_target(args, work_dir, shared_server=shared_server, pg_defaults=pg_defaults)
 
 
 def _reference_target() -> Any:
@@ -338,7 +364,7 @@ def _reference_target() -> Any:
 
 
 @contextlib.contextmanager
-def _live(args: argparse.Namespace, work_dir: Path, label: str) -> Iterator[_Live]:
+def _live(args: argparse.Namespace, work_dir: Path, label: str, *, pg_defaults: bool = False) -> Iterator[_Live]:
     """Provide one live endpoint for ``args.target``; a pgarbor process is released on exit."""
     kind = args.target or "pgarbor"
     if kind == "pg":
@@ -349,7 +375,7 @@ def _live(args: argparse.Namespace, work_dir: Path, label: str) -> Iterator[_Liv
     if kind == "dsn":
         yield _Live(_dsn_endpoint(args))
         return
-    target = _pgarbor_target(args, work_dir)
+    target = _pgarbor_target(args, work_dir, pg_defaults=pg_defaults)
     target.start()
     env = target.provision(label, 1)
     try:
@@ -611,7 +637,7 @@ def cmd_regress(args: argparse.Namespace) -> int:
         return 0
     baseline_dir = cfg.expected / "regress"
     kind = args.target or "pgarbor"
-    with _live(args, out / "work", "regress") as live:
+    with _live(args, out / "work", "regress", pg_defaults=True) as live:
         results = regress_runner.run_schedule(
             schedule, cfg.pg_regress_dir, live.endpoint.host, live.endpoint.port, out,
             baseline_dir if baseline_dir.is_dir() else None,
@@ -631,7 +657,8 @@ def cmd_isolation(args: argparse.Namespace) -> int:
 
     cfg = paths()
     out = _out_dir(args)
-    target = _make_target(args, out / "work")
+    use_shared = os.environ.get("PGARBOR_ISOLATION_SHARED", "1") != "0" and args.target == "pgarbor"
+    target = _make_target(args, out / "work", shared_server=use_shared, pg_defaults=True)
     target.start()
     try:
         results = run_suite(cfg.pg_isolation_dir, target, out,
@@ -648,6 +675,122 @@ def cmd_isolation(args: argparse.Namespace) -> int:
     lines += _counts_text(counts)
     _emit(args, payload, "\n".join(lines))
     return 0
+
+
+def _load_prev_suite(prev_dir: Path, suite: str) -> dict[str, tuple[str, int]]:
+    import json
+
+    for cand in (prev_dir / f"{suite}.json", prev_dir / suite / "summary.json"):
+        if not cand.is_file():
+            continue
+        try:
+            raw = json.loads(cand.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        items = raw.get("results") if isinstance(raw, dict) else raw
+        if not isinstance(items, list):
+            continue
+        out: dict[str, tuple[str, int]] = {}
+        for item in items:
+            if not isinstance(item, dict) or "test" not in item:
+                continue
+            status = str(item.get("official") or item.get("outcome") or "")
+            out[str(item["test"])] = (status, int(item.get("diff_lines") or 0))
+        return out
+    return {}
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    import json
+
+    from .isolation.tester import run_suite as run_isolation_suite
+    from .regress import manifest as regress_manifest
+    from .regress import runner as regress_runner
+    from .runner import embedded as embedded_runner
+
+    cfg = paths()
+    out = _out_dir(args)
+    suites = ("regress", "isolation", "corpus") if args.suite == "all" else (args.suite,)
+    compare_dir = Path(args.compare).resolve() if args.compare else None
+    summary: dict[str, Any] = {"out_dir": _rel(out), "suites": {}}
+    lines: list[str] = []
+    rc = 0
+
+    for suite in suites:
+        if suite == "regress":
+            schedule = regress_manifest.load(cfg.pg_regress_dir)
+            r_out = out / "regress"
+            baseline_dir = cfg.expected / "regress"
+            with _live(args, r_out / "work", "regress", pg_defaults=True) as live:
+                results = regress_runner.run_schedule(
+                    schedule, cfg.pg_regress_dir, live.endpoint.host, live.endpoint.port, r_out,
+                    baseline_dir if baseline_dir.is_dir() else None,
+                    target_alive=live.alive, use_existing=False, max_parallel=20,
+                    only=_split_list(args.only), restart_target=live.restart)
+            rows = [r.to_json() for r in results]
+            (out / "regress.json").write_text(json.dumps({"results": rows}, indent=2) + "\n", encoding="utf-8")
+            passed = sum(1 for r in results if r.official == Outcome.PASS)
+            diff_total = sum(max(0, r.diff_lines) for r in results if r.official != Outcome.PASS)
+            fails = sorted((r for r in results if r.official != Outcome.PASS), key=lambda r: (r.diff_lines, r.test))
+            lines.append(f"== regress: {passed}/{len(results)} PASS | {diff_total} diff lines")
+            if compare_dir:
+                prev = _load_prev_suite(compare_dir, "regress")
+                new_p = sorted(r.test for r in results if r.official == Outcome.PASS and prev.get(r.test, ("", 0))[0] not in ("", "PASS"))
+                lost = sorted(r.test for r in results if r.official != Outcome.PASS and prev.get(r.test, ("", 0))[0] == "PASS")
+                if new_p: lines.append("  new:  " + " ".join(new_p))
+                if lost: lines.append("  LOST: " + " ".join(lost)); rc = 1
+            for f in fails[:25]:
+                lines.append(f"  {f.test:<32} {f.official.value:<12} diff={f.diff_lines}")
+            if len(fails) > 25:
+                lines.append(f"  ... ({len(fails) - 25} more)")
+            summary["suites"]["regress"] = {"passed": passed, "total": len(results), "diff_lines": diff_total}
+            if args.diff:
+                dtext = (r_out / "regression.diffs").read_text(encoding="utf-8", errors="replace") if (r_out / "regression.diffs").is_file() else ""
+                marker = f"# {args.diff}: "
+                if marker in dtext:
+                    seg = dtext.split(marker, 1)[1].split("\n# ", 1)[0]
+                    lines.append(f"--- diff {args.diff} ---\n" + "\n".join(seg.splitlines()[:120]))
+
+        elif suite == "isolation":
+            i_out = out / "isolation"
+            use_shared = os.environ.get("PGARBOR_ISOLATION_SHARED", "1") != "0" and args.target == "pgarbor"
+            target = _make_target(args, i_out / "work", shared_server=use_shared, pg_defaults=True)
+            target.start()
+            try:
+                results = run_isolation_suite(cfg.pg_isolation_dir, target, i_out,
+                                              only=_split_list(args.only), jobs=max(1, args.jobs))
+            finally:
+                target.stop()
+            rows = [{"test": r.test, "outcome": r.outcome.value, "reason": r.reason,
+                     "output_path": r.output_path, "diff_lines": r.diff_lines,
+                     "wait_detection": r.wait_detection, "elapsed_ms": r.elapsed_ms} for r in results]
+            (out / "isolation.json").write_text(json.dumps({"results": rows}, indent=2) + "\n", encoding="utf-8")
+            passed = sum(1 for r in results if r.outcome == Outcome.PASS)
+            diff_total = sum(max(0, r.diff_lines) for r in results if r.outcome != Outcome.PASS)
+            fails = sorted((r for r in results if r.outcome != Outcome.PASS), key=lambda r: (r.diff_lines, r.test))
+            lines.append(f"== isolation: {passed}/{len(results)} PASS | {diff_total} diff lines")
+            if compare_dir:
+                prev = _load_prev_suite(compare_dir, "isolation")
+                new_p = sorted(r.test for r in results if r.outcome == Outcome.PASS and prev.get(r.test, ("", 0))[0] not in ("", "PASS"))
+                lost = sorted(r.test for r in results if r.outcome != Outcome.PASS and prev.get(r.test, ("", 0))[0] == "PASS")
+                if new_p: lines.append("  new:  " + " ".join(new_p))
+                if lost: lines.append("  LOST: " + " ".join(lost)); rc = 1
+            for f in fails:
+                lines.append(f"  {f.test:<32} {f.outcome.value:<12} diff={f.diff_lines}")
+            summary["suites"]["isolation"] = {"passed": passed, "total": len(results), "diff_lines": diff_total}
+
+        elif suite == "corpus":
+            c_out = out / "corpus"
+            binary = Path(args.binary) if args.binary else (cfg.root / "target" / "debug" / "examples" / "embedded_case")
+            if not binary.is_file():
+                raise _UsageError(f"corpus binary not found: {binary}")
+            crc = embedded_runner.main(["--summary", "--binary", str(binary), "--out", str(c_out),
+                                        "--timeout", "60", "--jobs", str(max(1, args.jobs))])
+            lines.append(f"== corpus: exit={crc} out={_rel(c_out)}")
+            summary["suites"]["corpus"] = {"exit": crc, "out": _rel(c_out)}
+
+    _emit(args, summary, "\n".join(lines))
+    return rc
 
 
 # ---------------------------------------------------------------------------------------------

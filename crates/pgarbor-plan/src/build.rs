@@ -95,6 +95,11 @@ pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan>
         q
     } else {
         locked = row_marks::spread(st, q)?;
+        if let QueryBody::Select(sel) = &locked.body {
+            let level = st.current_level();
+            let marked = |rt: &u32| locked.locking.iter().any(|clause| clause.of.contains(rt));
+            st.copied_scans.extend(row_marks::ranges(&sel.from).into_iter().filter(|rt| !marked(rt)).map(|rt| (level, rt)));
+        }
         &locked
     };
     let pulled;
@@ -218,7 +223,7 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         let mut simplified = simplify_select_exprs(st, sel)?;
         let lifted = if sel.has_aggs { agg::lift_outer_aggregates(st, &mut simplified)? } else { Vec::new() };
         if grouped {
-            plan = compute_group_keys(plan, &simplified);
+            plan = compute_group_keys(st, plan, &simplified);
             agg::name_fixed_keys(st, &mut simplified)?;
         }
         let sel = &simplified;
@@ -635,7 +640,9 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 let only = matches!(&entry.kind, RangeKind::Relation { only: true, .. });
                 // A partitioned table stores nothing itself, so without a partition nothing is scanned.
                 let partitioned = rel.kind == RelKind::PartitionedTable;
-                if !only && (partitioned || env.inheritance_members(*oid).len() > 1) {
+                // PG `has_subclass`: `rte->inh` follows `relhassubclass`, which outlives the last child until
+                // ANALYZE; `expand_inherited_rtentry` then makes the table a child of itself.
+                if !only && (partitioned || rel.had_subclass || env.inheritance_members(*oid).len() > 1) {
                     let key = (st.current_level(), rt_index);
                     if !st.inherit_scans.contains(&key) {
                         st.inherit_scans.push(key);
@@ -1104,13 +1111,39 @@ fn merged_lists(st: &mut PlannerState, entries: &[RangeEntry], mut items: Vec<Lo
     Ok(items)
 }
 
-/// A set-returning function in a grouping key (`SELECT unnest(tags), count(*) .. GROUP BY 1`) runs
-/// below the aggregate, and a sub-select in one is evaluated there once per row: a projection appends the
-/// keys to the input row, and the aggregate then finds each key there by structural equality.
-fn compute_group_keys(input: LogicalPlan, sel: &BoundSelect) -> LogicalPlan {
-    let entries = sel.group_by.exprs.iter().filter_map(|&idx| sel.target_list.get(idx));
-    let keys = entries.map(|entry| &entry.expr).filter(|e| e.contains_srf() || e.contains_sublink());
-    append_columns(input, keys.cloned().collect())
+/// The rows the aggregate takes (PG `make_group_input_target`): where a grouping key has to be computed, a projection below
+/// it returns the keys first, in the order of the target list, and then the columns the other expressions read. The
+/// aggregate finds each key there by structural equality. A set-returning function or a sub-select in a key runs there,
+/// once per row.
+fn compute_group_keys(st: &PlannerState, input: LogicalPlan, sel: &BoundSelect) -> LogicalPlan {
+    let mut order = sel.group_by.exprs.clone();
+    order.sort_unstable();
+    let keys: Vec<BoundExpr> = order.iter().filter_map(|&idx| sel.target_list.get(idx)).map(|entry| entry.expr.clone()).collect();
+    let level = st.current_level();
+    let computed = |e: &BoundExpr| match &e.kind {
+        ExprKind::Column(c) => c.levels_up == 0 && st.computed.contains_key(&(level, c.rt_index)),
+        ExprKind::Const(_) => false,
+        _ => true,
+    };
+    // An expression over values of merged sub-queries is computed where those are ([`crate::placeholder`]).
+    let over_values = |e: &BoundExpr| {
+        !matches!(e.kind, ExprKind::Column(_))
+            && e.any(&mut |x| matches!(&x.kind, ExprKind::Column(c) if c.levels_up == 0 && st.computed.contains_key(&(level, c.rt_index))))
+    };
+    if keys.iter().any(over_values) {
+        let added = keys.into_iter().filter(|e| e.contains_srf() || e.contains_sublink());
+        return append_columns(input, added.collect());
+    }
+    if !keys.iter().any(computed) {
+        return input;
+    }
+    let mut exprs: Vec<BoundExpr> = Vec::with_capacity(keys.len() + input.vars.len());
+    for e in keys.into_iter().chain(input.vars.iter().cloned()) {
+        if !matches!(e.kind, ExprKind::Const(_)) && !exprs.contains(&e) {
+            exprs.push(e);
+        }
+    }
+    projection(input, exprs)
 }
 
 /// `input` with the expressions `added` that it does not compute already as further columns.
@@ -1124,10 +1157,19 @@ pub(crate) fn append_columns(input: LogicalPlan, added: Vec<BoundExpr>) -> Logic
     if exprs.len() == input.vars.len() {
         return input;
     }
-    let added = exprs.iter().skip(input.vars.len());
-    let has_srf = added.clone().any(|e| crate::srf_cost::makes_set(e, &input.vars));
-    let mut out = input.out.clone();
-    out.extend(added.map(|e| OutCol { name: "?column?".into(), ty: e.ty }));
+    projection(input, exprs)
+}
+
+/// `input` returning `exprs`.
+fn projection(input: LogicalPlan, exprs: Vec<BoundExpr>) -> LogicalPlan {
+    let has_srf = exprs.iter().any(|e| crate::srf_cost::makes_set(e, &input.vars));
+    let out = exprs
+        .iter()
+        .map(|e| match input.vars.iter().position(|v| v == e).and_then(|i| input.out.get(i)) {
+            Some(col) => col.clone(),
+            None => OutCol { name: "?column?".into(), ty: e.ty },
+        })
+        .collect();
     let (rels, level, n_visible) = (input.rels.clone(), input.level, exprs.len());
     LogicalPlan {
         node: LogicalNode::Project(Box::new(LogicalProject { input, exprs: exprs.clone(), n_visible, has_srf })),

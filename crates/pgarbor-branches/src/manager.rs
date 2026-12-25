@@ -121,6 +121,24 @@ impl BranchManager {
         .map(|_| ())
     }
 
+    /// How far the replication origins have come.
+    pub fn replication_progress(&self) -> Result<Vec<(u32, u64, u64)>> {
+        let snap = self.snapshot();
+        directory::replication_progress(&snap.directory())
+    }
+
+    /// Set or forget the progress of one origin, in one commit.
+    pub fn set_replication_progress(&self, origin: u32, progress: Option<(u64, u64)>) -> Result<()> {
+        self.write(|dir, _| {
+            let mut all = directory::replication_progress(dir)?;
+            all.retain(|p| p.0 != origin);
+            all.extend(progress.map(|(remote, local)| (origin, remote, local)));
+            all.sort_unstable();
+            directory::store_replication_progress(dir, &all)
+        })
+        .map(|_| ())
+    }
+
     pub fn create(&self, name: &str, source: &CreateSource, opts: &CreateOptions) -> Result<BranchRecord> {
         self.write(|dir, ctx| ops::create(dir, ctx, name, source, opts)).map(|(r, _)| r)
     }

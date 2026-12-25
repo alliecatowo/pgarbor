@@ -291,6 +291,12 @@ impl<B: std::ops::Deref<Target = Txn>> KvRead for TxnKv<'_, B> {
         let base = snap.base_scan(lower, upper)?;
         crate::overlay::merge_scan(base, &self.txn.overlay, lower, upper)
     }
+    fn scan_rev<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
+        let snap = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?;
+        ssi_read(&*self.txn, lower, upper)?;
+        let base = snap.scan_rev(lower, upper)?;
+        crate::overlay::merge_scan_rev(base, &self.txn.overlay, lower, upper)
+    }
 }
 
 impl KvWrite for TxnKv<'_> {

@@ -88,6 +88,10 @@ fn check_returned_row(ex: &mut Executor, fields: &[Datum], columns: &[pgarbor_ty
             _ => continue,
         };
         let expected = pgarbor_types::registry::base_type(env, column.oid);
+        // A pg_lsn is held as the 64-bit number it is.
+        if expected == oids::PG_LSN && returned == oids::INT8 {
+            continue;
+        }
         if expected != returned {
             return Err(mismatch(format!(
                 "Returned type {} at ordinal position {}, but query expects {}.",

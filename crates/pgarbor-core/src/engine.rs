@@ -88,6 +88,10 @@ impl pgarbor_common::KvRead for BranchHead {
     fn scan<'a>(&'a self, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>) -> Result<pgarbor_common::KvIter<'a>> {
         crate::txn::base_scan(&self.tree, self.shared.as_ref(), lower, upper)
     }
+
+    fn scan_rev<'a>(&'a self, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>) -> Result<pgarbor_common::KvIter<'a>> {
+        crate::txn::base_scan_rev(&self.tree, self.shared.as_ref(), lower, upper)
+    }
 }
 
 // CONTRACT
@@ -584,6 +588,16 @@ impl Engine {
             }
             None => Ok(false),
         }
+    }
+
+    /// Whether a session with this id is open.
+    pub fn has_session(&self, pid: SessionId) -> bool {
+        self.sessions.get(pid).is_some()
+    }
+
+    /// `pg_log_backend_memory_contexts(pid)`; false when no such session.
+    pub fn request_memory_log(&self, pid: SessionId) -> bool {
+        self.sessions.get(pid).inspect(|s| s.interrupts.request_memory_log()).is_some()
     }
 
     /// `pg_terminate_backend(pid)`: request terminate + wake; false when no such session.

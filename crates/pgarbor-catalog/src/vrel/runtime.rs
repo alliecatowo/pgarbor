@@ -310,6 +310,90 @@ impl VirtualRelation for PgCursors {
     }
 }
 
+/// Producer for `pg_backend_memory_contexts`. The contexts are all in the process heap (`type`), and the
+/// heap's free space is not any one context's.
+#[derive(Clone, Copy, Debug)]
+pub struct PgBackendMemoryContexts;
+
+impl VirtualRelation for PgBackendMemoryContexts {
+    fn oid(&self) -> Oid {
+        relid::PG_BACKEND_MEMORY_CONTEXTS
+    }
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let _ = req;
+        let schema = self.schema()?;
+        let contexts = ctx.session.memory_contexts()?;
+        let mut rows = Vec::with_capacity(contexts.len());
+        for (i, c) in contexts.iter().enumerate() {
+            let mut path = vec![1];
+            if i > 0 {
+                path.push(i32::try_from(i + 1).unwrap_or(i32::MAX));
+            }
+            let size = |v: u64| d::int8(i64::try_from(v).unwrap_or(i64::MAX));
+            let mut b = RowBuilder::new(schema);
+            b.set("name", d::text(c.name))
+                .set("ident", c.ident.as_deref().map_or(Datum::Null, d::text))
+                .set("type", d::text("Heap"))
+                .set("level", d::int4(path.len() as i32))
+                .set("path", Datum::array(pgarbor_types::Array::from_vec(pgarbor_types::oids::INT4, path.into_iter().map(Datum::Int4).collect())))
+                .set("total_bytes", size(c.bytes))
+                .set("total_nblocks", size(c.blocks))
+                .set("free_bytes", size(0))
+                .set("free_chunks", size(0))
+                .set("used_bytes", size(c.bytes));
+            rows.push(b.finish()?);
+        }
+        Ok(rows)
+    }
+}
+
+/// Producer for `pg_replication_origin`.
+#[derive(Clone, Copy, Debug)]
+pub struct PgReplicationOrigin;
+
+impl VirtualRelation for PgReplicationOrigin {
+    fn oid(&self) -> Oid {
+        relid::PG_REPLICATION_ORIGIN
+    }
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let _ = req;
+        let schema = self.schema()?;
+        let mut rows = Vec::new();
+        for origin in ctx.env.snapshot().data().replication_origins.values() {
+            let mut b = RowBuilder::new(schema);
+            b.set("roident", Datum::Oid(origin.oid)).set("roname", d::text(&origin.name));
+            rows.push(b.finish()?);
+        }
+        Ok(rows)
+    }
+}
+
+/// Producer for `pg_replication_origin_status`: the origins that have progress.
+#[derive(Clone, Copy, Debug)]
+pub struct PgReplicationOriginStatus;
+
+impl VirtualRelation for PgReplicationOriginStatus {
+    fn oid(&self) -> Oid {
+        relid::PG_REPLICATION_ORIGIN_STATUS
+    }
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let _ = req;
+        let schema = self.schema()?;
+        let origins = &ctx.env.snapshot().data().replication_origins;
+        let mut rows = Vec::new();
+        for (id, remote, local) in ctx.session.replication_progress()? {
+            let Some(origin) = origins.get(&id) else { continue };
+            let mut b = RowBuilder::new(schema);
+            b.set("local_id", Datum::Oid(id))
+                .set("external_id", d::text(&origin.name))
+                .set("remote_lsn", Datum::Int8(remote as i64))
+                .set("local_lsn", Datum::Int8(local as i64));
+            rows.push(b.finish()?);
+        }
+        Ok(rows)
+    }
+}
+
 /// Producer for `pg_timezone_names`.
 #[derive(Clone, Copy, Debug)]
 pub struct PgTimezoneNames;
@@ -423,6 +507,9 @@ pub static RELATIONS: &[&dyn VirtualRelation] = &[
     &PgPreparedStatements,
     &PgPreparedXacts,
     &PgCursors,
+    &PgBackendMemoryContexts,
+    &PgReplicationOrigin,
+    &PgReplicationOriginStatus,
     &PgStatSsl,
     &PgStatGssapi,
     &PgTimezoneNames,

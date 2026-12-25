@@ -175,7 +175,15 @@ fn run_followups_on_rows(
     let foreign = |f: &&FollowUp| {
         scanned_table(f).is_some_and(|t| cx.se.env.snapshot().relation(t).is_some_and(|r| r.kind == pgarbor_catalog::RelKind::ForeignTable))
     };
-    let todo: Vec<&FollowUp> = follow_ups.iter().filter(|f| !creates(f) && !foreign(f)).collect();
+    let mut todo: Vec<&FollowUp> = follow_ups.iter().filter(|f| !creates(f) && !foreign(f)).collect();
+    // PG builds the indexes of ALTER TABLE in phase 2 and reads a table it does not rewrite in phase 3, so a
+    // duplicate is reported before a NULL or a failing CHECK; foreign keys come last.
+    let rewrites_table = |table: &Oid| follow_ups.iter().any(|f| matches!(f, FollowUp::RewriteTable { table: t } if t == table));
+    todo.sort_by_key(|f| match f {
+        FollowUp::ValidateNotNull { table, .. } | FollowUp::ValidateCheck { table, .. } if !rewrites_table(table) => 1,
+        FollowUp::ValidateForeignKey { .. } => 2,
+        _ => 0,
+    });
     for fu in todo {
         match fu {
             // These two take the `ExecContext` itself, so they run outside an `Executor`.

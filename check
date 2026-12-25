@@ -27,10 +27,13 @@ else
   export CARGO_TARGET_DIR="$dest"
 fi
 bash scripts/clean-builds.sh 2>/dev/null || true
+export CARGO_PROFILE_DEV_INCREMENTAL=${CARGO_PROFILE_DEV_INCREMENTAL:-true}
 "${build[@]}" build --quiet --locked --offline -p pgarbor-cli --example embedded_case --bin pgarbor
 mkdir -p target/checks
+# Keep only the 5 most recent check output directories to prevent disk bloat.
+/bin/ls -1dt target/checks/run.* 2>/dev/null | tail -n +6 | xargs rm -rf 2>/dev/null || true
 out=$(mktemp -d "$PWD/target/checks/run.XXXXXXXX")
 echo "Results in $out"
 cd harness
 exec "${runner[@]}" -m pgarbor_harness.runner.embedded --binary "$dest/debug/examples/embedded_case" \
-  --out "$out" --timeout 60 --jobs "${PGARBOR_CHECK_JOBS:-8}" ${args[@]+"${args[@]}"}
+  --out "$out" --timeout 60 --jobs "${PGARBOR_CHECK_JOBS:-12}" ${args[@]+"${args[@]}"}

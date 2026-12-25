@@ -57,6 +57,10 @@ pub enum LatestRead {
     NotAvailable,
 }
 
+/// The first slot no version has had, the slots known to be empty, and those of versions of running
+/// transactions with their bytes (core `Txn::begin_free_slots`).
+pub type FreeSlots = (u64, Vec<Range<u64>>, Vec<(Range<u64>, u32)>);
+
 /// The transaction as the executor sees it (module docs). Object-safe; `KvWrite` is a supertrait so
 /// `&mut dyn ExecTxn` can be passed wherever `&mut dyn KvWrite` is expected (catalog code).
 // CONTRACT
@@ -114,6 +118,10 @@ pub trait ExecTxn: KvWrite {
     fn note_builtin_family_members(&mut self) {}
     /// Composite values with a version were written: builds that do not know them must refuse the file.
     fn note_composite_versions(&mut self) {}
+    /// What the database file says about itself. `None` for a view that is not backed by one.
+    fn control_data(&self) -> Result<Option<pgarbor_catalog::session::ControlData>> {
+        Ok(None)
+    }
     /// Isolation level of the transaction.
     fn isolation(&self) -> IsolationLevel;
     fn is_read_only(&self) -> bool;
@@ -185,11 +193,15 @@ pub trait ExecTxn: KvWrite {
     }
     fn unpin_pages(&mut self, _mark: usize) {}
     /// VACUUM is going to look for slots without a version (core `Txn::begin_free_slots`).
-    fn begin_free_slots(&mut self, _relid: RelId) -> Result<Option<(u64, Vec<Range<u64>>)>> {
+    fn begin_free_slots(&mut self, _relid: RelId) -> Result<Option<FreeSlots>> {
         Ok(None)
     }
+    /// See `Txn::has_restored_prepared`.
+    fn has_restored_prepared(&self) -> bool {
+        false
+    }
     /// It found these, given as ranges (core `Txn::free_slots`).
-    fn free_slots(&mut self, _relid: RelId, _runs: &[Range<u64>], _rooms: &[PageRoom]) {}
+    fn free_slots(&mut self, _relid: RelId, _end: u64, _runs: &[Range<u64>], _rooms: &[PageRoom]) {}
     /// The table is about to be written again from empty: its slots start at 1.
     fn new_storage(&mut self, _relid: RelId) {}
     /// Id of the current (sub)transaction, which stamps the rows it writes.
@@ -284,6 +296,18 @@ pub trait ExecTxn: KvWrite {
         let it: KvIter<'_> = self.scan(lower, upper)?;
         it.take(limit).collect()
     }
+    /// Descending [`ExecTxn::view_scan_vec`]: up to `limit` pairs under `view` in reverse bytewise
+    /// order.
+    fn view_scan_rev_vec(
+        &self,
+        _view: &ReadView,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let it: KvIter<'_> = self.scan_rev(lower, upper)?;
+        it.take(limit).collect()
+    }
     /// A snapshot that outlives the statement (amendment exec-statement-snapshot), or `None` when
     /// the adapter has none (its `scan_frozen` then sees the latest writes).
     fn freeze(&mut self) -> Result<Option<FrozenView>> {
@@ -361,6 +385,10 @@ pub trait ExecTxn: KvWrite {
     /// See `Txn::removable_before`.
     fn removable_before(&self, _temporary: bool) -> u64 {
         u64::MAX
+    }
+    /// See `Txn::vacuum_removable_before`.
+    fn vacuum_removable_before(&self, temporary: bool) -> u64 {
+        self.removable_before(temporary)
     }
     /// See `Txn::dead_entries_marked_before`.
     fn dead_entries_marked_before(&self, _index: Oid) -> u64 {
@@ -472,6 +500,10 @@ pub trait ExecTxn: KvWrite {
     }
     /// Table-level lock (DML: `RowExclusive`/`AccessShare`; DDL: `AccessExclusive`; LOCK TABLE: any).
     /// Returns false only for `NoWait`/`SkipLocked` when the lock is not available.
+    /// How many table locks the transaction has newly taken (core `Txn::relation_locks_taken`).
+    fn relation_locks_taken(&self) -> u64 {
+        0
+    }
     fn lock_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool>;
     /// [`ExecTxn::lock_relation`] for a statement that finds out itself, with [`ExecTxn::catalog_moved_on`], whether
     /// it still means this relation: a stale snapshot is no error here.
@@ -614,6 +646,11 @@ pub trait ExecTxn: KvWrite {
     /// Keep or abandon what was done since the mark.
     fn end_attempt(&mut self, _mark: Option<AttemptMark>, _abandoned: bool) -> Result<()> {
         Ok(())
+    }
+
+    /// Whether `relid` was truncated, rewritten or dropped after the snapshot of this statement.
+    fn storage_replaced(&self, _relid: RelId) -> bool {
+        false
     }
 
     /// Whether catalog changes committed since the statement was bound matter to writing `relid`.
@@ -804,6 +841,35 @@ macro_rules! read_methods {
     fn commit_position(&self) -> Option<u64> {
         Some(self.txn().engine().container().commit_position())
     }
+    fn control_data(&self) -> Result<Option<pgarbor_catalog::session::ControlData>> {
+        /// Microseconds from the Unix epoch to PostgreSQL's.
+        const PG_EPOCH_US: i64 = 946_684_800_000_000;
+        let txn = self.txn();
+        let engine = txn.engine();
+        let container = engine.container();
+        let header = container.superblock();
+        let written = container
+            .host_path()
+            .and_then(|p| std::fs::metadata(p).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_micros() as u64)
+            .unwrap_or_else(|| header.created_unix_ms.saturating_mul(1000));
+        let running = txn.xid_snapshot();
+        let mut id = [0u8; 8];
+        for (to, from) in id.iter_mut().zip(header.db_uuid.to_hyphenated().bytes().filter(u8::is_ascii_hexdigit).collect::<Vec<_>>().chunks(2)) {
+            *to = std::str::from_utf8(from).ok().and_then(|h| u8::from_str_radix(h, 16).ok()).unwrap_or(0);
+        }
+        Ok(Some(pgarbor_catalog::session::ControlData {
+            format_version: header.format_version,
+            system_identifier: i64::from_be_bytes(id),
+            page_size: header.page_size,
+            commit_position: container.commit_position(),
+            modified: i64::try_from(written).unwrap_or(i64::MAX).saturating_sub(PG_EPOCH_US),
+            next_oid: pgarbor_core::alloc::peek_next_oid(txn, &|kv| pgarbor_catalog::persist::oid_seed(kv))?,
+            next_xid: engine.peek_next_txn_id(),
+            oldest_xid: engine.oldest_xid(),
+            oldest_active_xid: running.xmin,
+        }))
+    }
     fn isolation(&self) -> IsolationLevel {
         self.txn().isolation()
     }
@@ -854,6 +920,20 @@ macro_rules! read_methods {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         self.inner().scan_in(view, lower, upper, limit)
+    }
+    fn view_scan_rev_vec(
+        &self,
+        view: &ReadView,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        // `Overlay::view_scan_rev` / `TxnKv::scan_in_rev` are not yet available, so preserve exact
+        // read-view semantics (including pinned snapshots and rolled-back writes) by reversing.
+        let mut items = self.inner().scan_in(view, lower, upper, usize::MAX)?;
+        items.reverse();
+        items.truncate(limit);
+        Ok(items)
     }
     fn scan_frozen(
         &self,
@@ -907,6 +987,10 @@ macro_rules! read_methods {
 
     fn removable_before(&self, temporary: bool) -> u64 {
         self.txn().removable_before(temporary)
+    }
+
+    fn vacuum_removable_before(&self, temporary: bool) -> u64 {
+        self.txn().vacuum_removable_before(temporary)
     }
 
     fn dead_entries_marked_before(&self, index: Oid) -> u64 {
@@ -1082,11 +1166,15 @@ impl ExecTxn for TxnKv<'_> {
     fn unpin_pages(&mut self, mark: usize) {
         self.txn_mut().unpin_pages(mark);
     }
-    fn begin_free_slots(&mut self, relid: RelId) -> Result<Option<(u64, Vec<Range<u64>>)>> {
-        self.txn_mut().begin_free_slots(relid)
+    fn begin_free_slots(&mut self, relid: RelId) -> Result<Option<FreeSlots>> {
+        self.txn_mut().begin_free_slots(relid).map(Some)
     }
-    fn free_slots(&mut self, relid: RelId, runs: &[Range<u64>], rooms: &[PageRoom]) {
-        self.txn_mut().free_slots(relid, runs, rooms);
+
+    fn has_restored_prepared(&self) -> bool {
+        self.txn().has_restored_prepared()
+    }
+    fn free_slots(&mut self, relid: RelId, end: u64, runs: &[Range<u64>], rooms: &[PageRoom]) {
+        self.txn_mut().free_slots(relid, end, runs, rooms);
     }
     fn alloc_slots(&mut self, relid: RelId, n: u64) -> Result<Range<u64>> {
         self.txn_mut().alloc_slots(relid, n)
@@ -1209,6 +1297,10 @@ impl ExecTxn for TxnKv<'_> {
         self.txn_mut().unlock_relation(relid, mode)
     }
 
+    fn relation_locks_taken(&self) -> u64 {
+        self.txn().relation_locks_taken()
+    }
+
     fn note_schema_lock(&mut self, relid: RelId, mode: LockMode) {
         self.txn_mut().note_schema_lock(relid, mode)
     }
@@ -1281,6 +1373,10 @@ impl ExecTxn for TxnKv<'_> {
         Ok(true)
     }
 
+
+    fn storage_replaced(&self, relid: RelId) -> bool {
+        !self.txn().storage_matches_head(relid)
+    }
 
     fn catalog_change_concerns(&self, relid: RelId) -> Result<bool> {
         catalog_change_concerns(self, relid)
@@ -1557,6 +1653,9 @@ impl KvRead for Reader<'_> {
     fn scan<'a>(&'a self, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>) -> Result<KvIter<'a>> {
         self.kv.scan(lower, upper)
     }
+    fn scan_rev<'a>(&'a self, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>) -> Result<KvIter<'a>> {
+        self.kv.scan_rev(lower, upper)
+    }
 }
 
 impl ExecTxn for Reader<'_> {
@@ -1771,6 +1870,9 @@ impl KvRead for ExecCatalogStore<'_> {
     }
     fn scan<'b>(&'b self, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>) -> Result<KvIter<'b>> {
         self.txn.scan(lower, upper)
+    }
+    fn scan_rev<'b>(&'b self, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>) -> Result<KvIter<'b>> {
+        self.txn.scan_rev(lower, upper)
     }
 }
 

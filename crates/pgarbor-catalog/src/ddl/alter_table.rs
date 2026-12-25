@@ -1002,7 +1002,7 @@ impl<'a> CatalogTxn<'a> {
         // Views / matviews reading the column.
         for r in snap.user_relations() {
             if let Some(v) = &r.view {
-                if v.query.depends_on.contains(&addr) {
+                if v.query.depends_on.contains(&addr) && !snap.dependency_removed(ObjectAddress::relation(r.oid), addr) {
                     let vname = env.qualified_class_name(r.oid)?;
                     return Err(errors::cannot_alter_type_used_by_view(&vname, column));
                 }
@@ -1024,6 +1024,9 @@ impl<'a> CatalogTxn<'a> {
 
 
         self.refuse_column_relation_dependents(&addr)?;
+        if old_col.type_id.oid != new_type.oid {
+            self.record_lost_column(table, attnum)?;
+        }
 
         // New type metadata.
         let info = env

@@ -655,6 +655,45 @@ pub fn btree_pages(entries: u64, key_size: usize) -> u32 {
     u32::try_from(pages).unwrap_or(u32::MAX)
 }
 
+/// Estimated pages of a btree built with deduplication (PG `_bt_load`, `_bt_dedup_save_htid`): the row ids of
+/// equal keys, `groups` of them per key, share posting list tuples of at most a tenth of a page.
+pub fn btree_dedup_pages(groups: impl Iterator<Item = u64>, key_size: usize) -> u32 {
+    let base = max_align(8 + key_size);
+    let usable = PAGE_SIZE - PAGE_HEADER - 16;
+    let leaf = (usable * 9 / 10) as u64;
+    let max_posting = (PAGE_SIZE / 10) / 8 * 8 - LINE_POINTER;
+    let max_ids = (max_posting / 8 * 8).saturating_sub(base) / 6;
+    let max_ids = max_ids.max(1) as u64;
+    let posting = |ids: u64| {
+        let ids = usize::try_from(ids).unwrap_or(1);
+        (if ids > 1 { max_align(base + 6 * ids) } else { base } + LINE_POINTER) as u64
+    };
+    // How many tuples of each length there are: a page takes a whole number of them.
+    let mut tuples = std::collections::BTreeMap::<u64, u64>::new();
+    for group in groups {
+        if group >= max_ids {
+            *tuples.entry(posting(max_ids)).or_default() += group / max_ids;
+        }
+        if group % max_ids > 0 {
+            *tuples.entry(posting(group % max_ids)).or_default() += 1;
+        }
+    }
+    let filled: f64 = tuples.iter().map(|(size, n)| *n as f64 / (leaf / size).max(1) as f64).sum();
+    let leaves = (filled - 1e-9).ceil().max(0.0) as u64;
+    if leaves == 0 {
+        return 1;
+    }
+    let item = base + LINE_POINTER;
+    let per_inner = (usable * 7 / 10 / item).max(2) as u64;
+    let mut level = leaves;
+    let mut pages = 1 + level;
+    while level > 1 {
+        level = level.div_ceil(per_inner);
+        pages += level;
+    }
+    u32::try_from(pages).unwrap_or(u32::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

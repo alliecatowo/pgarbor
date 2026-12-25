@@ -1869,7 +1869,8 @@ fn alter_column_type_collation(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     };
     // Raw token ranges to drop and raw positions to insert tokens before.
     let mut drop: Vec<(usize, usize)> = Vec::new();
-    let mut insert: Vec<(usize, Vec<Token>)> = Vec::new();
+    // A token that keeps a span of its own says where it was written; the others take that of their place.
+    let mut insert: Vec<(usize, Vec<(Token, Option<Span>)>)> = Vec::new();
     let mut k = 2;
     while k < sig.len() {
         if word(k).as_deref() != Some("ALTER") {
@@ -1900,7 +1901,8 @@ fn alter_column_type_collation(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         });
         let end = action_end(t + 1, None);
         if let Some(c) = collate.filter(|&c| c + 1 < head_end) {
-            let name: Vec<Token> = (c + 1..head_end).filter_map(|n| kind(n).cloned()).collect();
+            let name: Vec<(Token, Option<Span>)> =
+                (c + 1..head_end).filter_map(|n| sig.get(n).map(|&i| (toks[i].token.clone(), Some(toks[i].span)))).collect();
             drop.push((sig[c], sig[head_end - 1]));
             let space = Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
             let marker = Token::Word(Word {
@@ -1908,18 +1910,18 @@ fn alter_column_type_collation(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
                 quote_style: Some('"'),
                 keyword: Keyword::NoKeyword,
             });
-            let mut open = vec![marker, Token::LParen];
+            let mut open = vec![(marker, None), (Token::LParen, None)];
             open.extend(name);
             let has_using = word(head_end).as_deref() == Some("USING") && head_end + 1 < end;
             let at = sig.get(end).copied().unwrap_or_else(|| sig[end - 1] + 1);
             if has_using {
-                open.push(Token::Comma);
-                open.insert(0, space);
+                open.push((Token::Comma, None));
+                open.insert(0, (space, None));
                 insert.push((sig[head_end] + 1, open));
-                insert.push((at, vec![Token::RParen]));
+                insert.push((at, vec![(Token::RParen, None)]));
             } else {
-                open.splice(0..0, [space.clone(), Token::make_keyword("USING"), space]);
-                open.push(Token::RParen);
+                open.splice(0..0, [(space.clone(), None), (Token::make_keyword("USING"), None), (space, None)]);
+                open.push((Token::RParen, None));
                 insert.push((at, open));
             }
         }
@@ -1932,7 +1934,7 @@ fn alter_column_type_collation(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     for i in 0..=toks.len() {
         let span = toks.get(i).or_else(|| toks.last()).map(|t| t.span).unwrap_or_else(Span::empty);
         for (_, new) in insert.iter().filter(|(at, _)| *at == i) {
-            out.extend(new.iter().map(|t| TokenWithSpan::new(t.clone(), span)));
+            out.extend(new.iter().map(|(t, own)| TokenWithSpan::new(t.clone(), own.unwrap_or(span))));
         }
         if let Some(t) = toks.get(i) {
             if !drop.iter().any(|(a, b)| i >= *a && i <= *b) {
@@ -5432,6 +5434,60 @@ fn is_conflict_clause(toks: &[TokenWithSpan], conflict: usize) -> bool {
         }
         _ => false,
     }
+}
+
+/// sqlparser reads the `ON` of `ON CONFLICT` as a column label where it follows the select list of
+/// the inserted query (`ON` is no label in PostgreSQL). `LIMIT ALL`, which leaves no trace in the
+/// tree, closes such a list; after any other clause the word is not at risk.
+fn end_select_list_before_on_conflict(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    if !has_insert(&toks) {
+        return toks;
+    }
+    let found: Vec<usize> = (0..toks.len())
+        .filter(|&on| {
+            bare_word(&toks[on].token).as_deref() == Some("ON")
+                && next_significant(&toks, on + 1).is_some_and(|c| is_conflict_clause(&toks, c))
+                && follows_select_list(&toks[..on])
+        })
+        .collect();
+    if found.is_empty() {
+        return toks;
+    }
+    let mut out = Vec::with_capacity(toks.len() + 4 * found.len());
+    let mut at = 0;
+    for on in found {
+        out.extend_from_slice(&toks[at..on]);
+        let span = toks[on].span;
+        for word in ["LIMIT", "ALL"] {
+            out.push(TokenWithSpan::new(Token::make_keyword(word), span));
+            out.push(TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span));
+        }
+        at = on;
+    }
+    out.extend_from_slice(&toks[at..]);
+    out
+}
+
+/// Whether the last clause of the query that `toks` ends in is its select list.
+fn follows_select_list(toks: &[TokenWithSpan]) -> bool {
+    let mut depth = 0usize;
+    let mut words = toks.iter().rev().filter(|t| !matches!(t.token, Token::Whitespace(_))).peekable();
+    while let Some(t) = words.next() {
+        match t.token {
+            Token::RParen => depth += 1,
+            Token::LParen if depth == 0 => return false,
+            Token::LParen => depth -= 1,
+            _ if depth > 0 => {}
+            _ => match bare_word(&t.token).as_deref() {
+                Some("SELECT") => return true,
+                // Not the `FROM` of `IS DISTINCT FROM`.
+                Some("FROM") if words.peek().is_some_and(|p| bare_word(&p.token).as_deref() == Some("DISTINCT")) => {}
+                Some("FROM" | "WHERE" | "GROUP" | "HAVING" | "WINDOW" | "ORDER" | "LIMIT" | "OFFSET" | "FETCH" | "VALUES") => return false,
+                _ => {}
+            },
+        }
+    }
+    false
 }
 
 /// Name of the marker identifier that stands for one expression element of an `INSERT .. ON CONFLICT
@@ -9388,6 +9444,51 @@ fn cast_collate_as_nested(toks: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> 
     Some(out)
 }
 
+/// Expression-level token rewrites shared by statement parsing ([`parse_ast_tokens`]) and
+/// stand-alone stored expression parsing ([`parse_expr_on_stack`]).
+///
+/// The rewrite order preserves the invariants relied upon by `parse_ast_tokens` and `stage_tokens`:
+/// - `typed_literal_as_cast` rewrites alias-prone PG typed literals (`inet '...'`) into `CAST(...)`.
+/// - `at_local`, `parenthesize_operator_subscripts`, `legacy_named_arguments`,
+///   `join_composite_compare_ops`, `not_before_exists`, and `interval_precision_literals` are also
+///   run in `stage_tokens` for `parser_extra` and are idempotent here.
+/// - `substring_similar_args` runs before `qualified_function_names` so schema-qualified names are
+///   demoted to ordinary calls only after unqualified `SUBSTRING(... SIMILAR ... ESCAPE ...)` is
+///   rewritten.
+/// - `parser_from_expr::mark` runs before `collation_for_as_function` so it still recognizes
+///   `COLLATION FOR (...)` as a special FROM-item expression.
+/// - `parser_xml::rewrite` runs before `mark_variadic_args`, `mark_between_symmetric`, and
+///   `trim_list_forms`.
+/// - `mark_json_unique_keys` runs before `parser_sqljson::rewrite`.
+/// - `mark_paren_star` runs before `parenthesize_operand_star`.
+/// - `values_quantified_operand` and `mark_parenthesized_set_operand` run before
+///   `mark_quantified_operator`.
+fn rewrite_expr_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+    let toks = typed_literal_as_cast(toks, is_alias_prone_type).unwrap_or_else(|| toks.to_vec());
+    let toks = at_local(toks);
+    let toks = parenthesize_operator_subscripts(toks);
+    let toks = legacy_named_arguments(toks);
+    let toks = join_composite_compare_ops(toks);
+    let toks = not_before_exists(toks);
+    let toks = interval_precision_literals(toks);
+    let toks = qualified_function_names(&substring_similar_args(&toks));
+    let toks = crate::parser_from_expr::mark(&toks);
+    let toks = crate::parser_xml::rewrite(&toks, src)?.unwrap_or(toks);
+    let toks = mark_variadic_args(&toks, src)?;
+    let toks = mark_between_symmetric(&toks);
+    let toks = trim_list_forms(&toks);
+    let toks = collation_for_as_function(&toks);
+    let toks = mark_negative_bit_length(&toks);
+    let toks = mark_json_unique_keys(&toks);
+    let toks = crate::parser_sqljson::rewrite(&toks, src)?.unwrap_or(toks);
+    let toks = mark_paren_star(&toks);
+    let toks = parenthesize_operand_star(toks);
+    let toks = values_quantified_operand(&toks);
+    let toks = mark_parenthesized_set_operand(&toks);
+    let toks = mark_quantified_operator(&toks, src);
+    Ok(toks)
+}
+
 /// The sqlparser parse of one chunk (see [`parse_ast_chunk`]).
 pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement> {
     if let Some(at) = ctas_as_after_element_list(toks) {
@@ -9408,7 +9509,6 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
         }
         None => (toks.to_vec(), None),
     };
-    let toks = typed_literal_as_cast(&toks, is_alias_prone_type).unwrap_or(toks);
     let toks = reset_time_zone(&toks);
     let toks = signed_connection_limit(&toks);
     let toks = mark_subscript_targets(&toks, src)?;
@@ -9416,13 +9516,11 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = mark_conflict_target_positions(&toks);
     let toks = mark_conflict_without_target(&toks);
     let toks = mark_conflict_where(&toks, src)?;
-    let toks = qualified_function_names(&substring_similar_args(&toks));
-    let toks = crate::parser_from_expr::mark(&toks);
-    let toks = crate::parser_xml::rewrite(&toks, src)?.unwrap_or(toks);
+    let toks = end_select_list_before_on_conflict(toks);
+    // Run before `rewrite_expr_tokens` so `mark_variadic_args` does not rewrite `VARIADIC` inside
+    // a GRANT/REVOKE function signature.
     let toks = grant_signature_types(&toks, src)?;
-    let toks = mark_variadic_args(&toks, src)?;
-    let toks = mark_between_symmetric(&toks);
-    let toks = trim_list_forms(&toks);
+    let toks = rewrite_expr_tokens(&toks, src)?;
     let toks = param_name_before_mode(&toks);
     let toks = unnamed_procedure_params(&toks);
     let toks = bare_view_options(&toks);
@@ -9439,7 +9537,6 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = notify_dollar_payload(&toks);
     let toks = index_tablespace_clause(table_storage_clauses(&toks, src)?, src)?;
     let toks = alter_column_type_collation(toks);
-    let toks = collation_for_as_function(&toks);
     let toks = drop_domain_list_as_type(&toks);
     let toks = domain_optional_as(&toks);
     let toks = domain_null_constraints(&toks);
@@ -9490,12 +9587,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
         Some((at, _)) => keyword_as_schema(toks, at),
         None => toks,
     };
-    let toks = mark_negative_bit_length(&toks);
-    let toks = mark_json_unique_keys(&toks);
-    let toks = crate::parser_sqljson::rewrite(&toks, src)?.unwrap_or(toks);
     let toks = mark_rows_from(&toks);
-    let toks = mark_paren_star(&toks);
-    let toks = parenthesize_operand_star(toks);
     let toks = drop_external_security(&toks);
     let toks = strip_order_by_whole_row_star(&toks);
     let toks = strip_merge_target_star(toks);
@@ -9511,10 +9603,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = mark_table_not_null(toks);
     let toks = mark_set_access_method(toks, src)?;
     reject_array_constructor_subscript(&toks, src)?;
-    let toks = values_quantified_operand(&toks);
-    let toks = mark_parenthesized_set_operand(&toks);
     let toks = mark_empty_select_list(toks);
-    let toks = mark_quantified_operator(&toks, src);
     let (toks, unique_nulls) = mark_column_unique_nulls(&toks);
     reject_generated_by_default(&toks, src)?;
     let (toks, virtual_flags) = mark_virtual_generated(&toks);
@@ -9648,13 +9737,7 @@ fn parse_expr_on_stack(sql: &str) -> Result<Expr> {
     let src = SourceMap::new(sql);
     let tokens = tokenize_batch(sql, &src).map_err(|e| if e.sqlstate == pgarbor_common::SqlState::STATEMENT_TOO_COMPLEX { e } else { fail() })?;
     let tokens = prefix_qualified_operators(spell_operator_runs(tokens, &src)?, &src);
-    let tokens = mark_variadic_args(&tokens, &src)?;
-    let tokens = values_quantified_operand(&tokens);
-    let tokens = mark_parenthesized_set_operand(&tokens);
-    let tokens = mark_quantified_operator(&tokens, &src);
-    let tokens = mark_json_unique_keys(&tokens);
-    let tokens = crate::parser_sqljson::rewrite(&tokens, &SourceMap::new(sql))?.unwrap_or(tokens);
-    let tokens = crate::parser_xml::rewrite(&tokens, &SourceMap::new(sql))?.unwrap_or(tokens);
+    let tokens = rewrite_expr_tokens(&tokens, &src)?;
     let tokens = cast_collate_as_nested(&tokens).unwrap_or(tokens);
     let mut parser = nesting::parser(&dialect, tokens)?;
     let mut expr = parser.parse_expr().map_err(|e| match e {
@@ -9978,6 +10061,52 @@ mod tests {
         assert!(parse("select trim(both from 'ab', 'a'), trim(leading from 'ab'), trim(trailing 'ab', 'b')").is_ok());
         assert!(parse("select trim('a' from 'ab'), trim(both 'a' from 'ab'), trim('ab')").is_ok());
         assert!(parse("select substring('Thomas' for 2)").is_ok());
+    }
+
+    #[test]
+    fn stored_expr_text_applies_expression_rewrites() {
+        for expr in [
+            "TRIM(BOTH FROM x)",
+            "TRIM(LEADING FROM x)",
+            "TRIM(TRAILING FROM x)",
+            "TRIM(BOTH FROM x, 'a')",
+            "TRIM(LEADING x, 'a')",
+            "TRIM(TRAILING x, 'a')",
+            "TRIM(BOTH ' ' FROM TRIM(LEADING FROM x))",
+            "(x AT LOCAL)",
+            "now() AT LOCAL",
+            "COLLATION FOR (x)",
+            "COLLATION FOR (a || b)",
+            "SUBSTRING(x SIMILAR '%#\"o_b#\"%' ESCAPE '#')",
+            "SUBSTRING(TRIM(BOTH FROM x) SIMILAR 'a%' ESCAPE '#')",
+            "x BETWEEN SYMMETRIC 3 AND 1",
+            "x NOT BETWEEN SYMMETRIC (1 + 2) AND 1",
+            "x BETWEEN SYMMETRIC TRIM(BOTH FROM a) AND TRIM(BOTH FROM b)",
+            "EXISTS (SELECT 1 FROM CAST(x AS text))",
+            "EXISTS (SELECT 1 FROM SUBSTRING(x FROM 1 FOR 2))",
+            "EXISTS (SELECT 1 FROM COLLATION FOR (x))",
+            "EXISTS (SELECT 1 FROM TRIM(BOTH FROM x))",
+            "pg_catalog.substring(x, 1, 2)",
+            "pg_catalog.trim(x)",
+            "inet '10.0.0.1' = x",
+            "oid '42' = y",
+            "xid8 '7616' = z",
+            "INTERVAL (3) '1 second'",
+            "x[1 | 0]",
+            "NOT EXISTS (SELECT 1) IS NULL",
+            "f(a := 1)",
+            "f(VARIADIC ARRAY[1, 2])",
+            "(r).*",
+            "t.* IS DISTINCT FROM u.*",
+            "x = ANY (VALUES (1), (2))",
+            "x = ANY ((SELECT 1 UNION SELECT 2))",
+            "(x = ('z'::text COLLATE \"C\"))",
+            "JSON_OBJECT('a': 1 WITH UNIQUE KEYS)",
+            "XMLELEMENT(NAME foo, x)",
+            "x *= y",
+        ] {
+            assert!(parse_expr_text(expr).is_ok(), "parse_expr_text failed for: {expr}");
+        }
     }
 
     #[test]

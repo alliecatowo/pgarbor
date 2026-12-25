@@ -345,15 +345,22 @@ class PgarborTarget:
 
     def __init__(self, work_dir: Path, command: Optional[PgarborCommand] = None,
                  name: str = "pgarbor", missing_capabilities: frozenset[str] = frozenset(),
-                 keep_files: bool = False):
+                 keep_files: bool = False, shared_server: bool = False):
         self.work_dir = work_dir
         self.command = command or PgarborCommand()
         self.name = name
         self.missing_capabilities = missing_capabilities
         self.keep_files = keep_files
+        self.shared_server = shared_server
         self._binary: Optional[str] = None
         self._started = False
         self._live: dict[str, CaseEnv] = {}   #: unreleased cases, keyed by case db name
+        self._shared_lock = threading.Lock()
+        self._shared_proc: Optional[subprocess.Popen] = None
+        self._shared_port: Optional[int] = None
+        self._shared_file: Optional[Path] = None
+        self._shared_log: Optional[Path] = None
+        self._shared_admin: Any = None
 
     def capabilities(self) -> frozenset[str]:
         """``{"*"}`` when nothing is missing, else ``{"*"}`` with ``"-<name>"`` exclusions
@@ -395,6 +402,8 @@ class PgarborTarget:
         exits with "address in use" in its stderr."""
         if not self._started:
             self.start()
+        if self.shared_server:
+            return self._provision_shared(case_id, attempt)
         name = _new_case_db_name()
         file_path = self.work_dir / f"{name}.pga"
         log_path = self.work_dir / f"{name}.stderr.log"
@@ -418,6 +427,18 @@ class PgarborTarget:
         """Stop the process (SIGTERM, 5 s, SIGKILL), delete .pga unless keep/keep_files."""
         handle = _pgarbor_handle(env)
         if handle.released:
+            return
+        if self.shared_server and handle.proc is self._shared_proc:
+            handle.released = True
+            self._live.pop(handle.name, None)
+            if not keep:
+                with contextlib.suppress(Exception):
+                    self._shared_admin_ddl("DROP DATABASE IF EXISTS {} WITH (FORCE)", handle.name)
+            return
+        if self.shared_server:
+            # Shared server restarted meanwhile; database from the old generation is gone or superseded.
+            handle.released = True
+            self._live.pop(handle.name, None)
             return
         _stop_group(handle.proc, _TERM_GRACE_S)
         handle.released = True
@@ -468,8 +489,90 @@ class PgarborTarget:
             except Exception as exc:  # keep releasing the rest; re-raise the first failure
                 if first is None:
                     first = exc
+        if self.shared_server:
+            with self._shared_lock:
+                self._close_shared_admin()
+                proc, self._shared_proc = self._shared_proc, None
+                if proc is not None:
+                    _stop_group(proc, _TERM_GRACE_S)
+                if not self.keep_files:
+                    if self._shared_file is not None:
+                        _unlink_quiet(self._shared_file)
+                    if self._shared_log is not None:
+                        _unlink_quiet(self._shared_log)
+                self._shared_file = None
+                self._shared_log = None
+                self._shared_port = None
         if first is not None:
             raise first
+
+    def _close_shared_admin(self) -> None:
+        conn, self._shared_admin = self._shared_admin, None
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+    def _ensure_shared_locked(self) -> tuple[subprocess.Popen, int, Path, Path]:
+        if self._shared_proc is not None and self._shared_proc.poll() is None and self._shared_port is not None:
+            assert self._shared_file is not None and self._shared_log is not None
+            return self._shared_proc, self._shared_port, self._shared_file, self._shared_log
+        self._close_shared_admin()
+        if self._shared_proc is not None:
+            _stop_group(self._shared_proc, _TERM_GRACE_S)
+            self._shared_proc = None
+        if self._shared_file is None:
+            name = f"pgarbor_shared_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+            self._shared_file = self.work_dir / f"{name}.pga"
+            self._shared_log = self.work_dir / f"{name}.stderr.log"
+            self._create_file(self._shared_file)
+        assert self._shared_log is not None
+        proc, port = self._start_ready(self._shared_file, self._shared_log,
+                                       what="pgarbor shared server")
+        self._shared_proc = proc
+        self._shared_port = port
+        return proc, port, self._shared_file, self._shared_log
+
+    def _shared_admin_ddl(self, template: str, db_name: str) -> None:
+        import psycopg
+        from psycopg import sql
+
+        query = sql.SQL(template).format(sql.Identifier(db_name))
+        with self._shared_lock:
+            for attempt in (1, 2):
+                _, port, _, _ = self._ensure_shared_locked()
+                try:
+                    if self._shared_admin is None:
+                        ep = self._endpoint(port)
+                        self._shared_admin = psycopg.connect(
+                            ep.conninfo(), autocommit=True,
+                            connect_timeout=config.CONNECT_TIMEOUT_S)
+                    self._shared_admin.execute(query)
+                    return
+                except psycopg.OperationalError:
+                    self._close_shared_admin()
+                    if attempt == 2:
+                        raise
+
+    def _provision_shared(self, case_id: str, attempt: int) -> CaseEnv:
+        db_name = _new_case_db_name()
+        with self._shared_lock:
+            proc, port, file_path, log_path = self._ensure_shared_locked()
+        try:
+            self._shared_admin_ddl("CREATE DATABASE {}", db_name)
+        except Exception as exc:
+            raise TargetStartError(f"{self.name}: CREATE DATABASE {db_name} failed: {exc}") from exc
+        with self._shared_lock:
+            proc, port, file_path, log_path = self._ensure_shared_locked()
+        handle = _PgarborHandle(proc=proc, name=db_name, file_path=file_path, log_path=log_path, port=port)
+        env = CaseEnv(
+            case_id=case_id,
+            attempt=attempt,
+            endpoint=replace(self._endpoint(port), dbname=db_name),
+            handle=handle,
+            work_files=[str(file_path), str(log_path)],
+        )
+        self._live[db_name] = env
+        return env
 
     # -- private ------------------------------------------------------------------------------
 

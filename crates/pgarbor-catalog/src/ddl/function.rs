@@ -308,10 +308,13 @@ impl<'a> CatalogTxn<'a> {
                 if !self.is_superuser(cur_user)? {
                     return Err(errors::permission_denied_for("language", "c"));
                 }
-                return Err(PgError::new(
-                    SqlState::FEATURE_NOT_SUPPORTED,
-                    "language \"c\" functions cannot be loaded: PGArbor has no loadable code",
-                ));
+                // The executor looks `probin` up in the native libraries once the function is in the catalog.
+                if f.probin.is_none() {
+                    return Err(PgError::new(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        "language \"c\" functions cannot be loaded: PGArbor has no loadable code",
+                    ));
+                }
             }
             // Trusted languages need USAGE, untrusted ones superuser.
             other => {
@@ -837,6 +840,7 @@ mod tests {
 
     fn sql_fn(name: &str, args: Vec<FuncArg>, ret: Oid) -> Function {
         Function {
+            probin: None,
             oid: 0,
             name: name.to_string(),
             namespace: PUBLIC_NAMESPACE,

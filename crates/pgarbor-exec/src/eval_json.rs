@@ -662,7 +662,7 @@ pub fn eval_json_ctor(ex: &mut Executor, e: &JsonCtorExpr, ty: TypeId, row: &[Da
     }
     match e.kind {
         JsonCtorKind::Object | JsonCtorKind::Array => {}
-        JsonCtorKind::Output => return Ok(args.pop().unwrap_or(Datum::Null)),
+        JsonCtorKind::Output | JsonCtorKind::Agg(_) => return Ok(args.pop().unwrap_or(Datum::Null)),
         JsonCtorKind::Format { .. } => {
             let text = match args.pop() {
                 Some(Datum::Bytea(bytes)) => utf8(ex, &bytes)?,

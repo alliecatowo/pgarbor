@@ -2,14 +2,14 @@
 
 /// Correctly-empty system relations.
 pub static EMPTY_RELATIONS: &[EmptyRelation] = &[
+    EmptyRelation(relid::PG_SHMEM_ALLOCATIONS),
+    EmptyRelation(relid::PG_AIOS),
     EmptyRelation(relid::IS_TRANSFORMS),
     EmptyRelation(relid::PG_FILE_SETTINGS),
     EmptyRelation(relid::PG_HBA_FILE_RULES),
     EmptyRelation(relid::PG_IDENT_FILE_MAPPINGS),
     EmptyRelation(relid::PG_LARGEOBJECT),
     EmptyRelation(relid::PG_LARGEOBJECT_METADATA),
-    EmptyRelation(relid::PG_REPLICATION_ORIGIN),
-    EmptyRelation(relid::PG_REPLICATION_ORIGIN_STATUS),
     EmptyRelation(relid::PG_REPLICATION_SLOTS),
     EmptyRelation(relid::PG_STAT_PROGRESS_ANALYZE),
     EmptyRelation(relid::PG_STAT_PROGRESS_BASEBACKUP),
@@ -25,14 +25,14 @@ pub static EMPTY_RELATIONS: &[EmptyRelation] = &[
 
 /// (oid, qualified name, reason) for every entry of [`EMPTY_RELATIONS`].
 pub static EMPTY_REASONS: &[(Oid, &str, &str)] = &[
+    (relid::PG_SHMEM_ALLOCATIONS, "pg_catalog.pg_shmem_allocations", "there is no shared memory segment"),
+    (relid::PG_AIOS, "pg_catalog.pg_aios", "every I/O is synchronous, so none is ever in flight"),
     (relid::IS_TRANSFORMS, "information_schema.transforms", "transforms are unsupported"),
     (relid::PG_FILE_SETTINGS, "pg_catalog.pg_file_settings", "there is no configuration file"),
     (relid::PG_HBA_FILE_RULES, "pg_catalog.pg_hba_file_rules", "there is no pg_hba.conf"),
     (relid::PG_IDENT_FILE_MAPPINGS, "pg_catalog.pg_ident_file_mappings", "there is no pg_ident.conf"),
     (relid::PG_LARGEOBJECT, "pg_catalog.pg_largeobject", "large objects are unsupported"),
     (relid::PG_LARGEOBJECT_METADATA, "pg_catalog.pg_largeobject_metadata", "large objects are unsupported"),
-    (relid::PG_REPLICATION_ORIGIN, "pg_catalog.pg_replication_origin", "replication is unsupported"),
-    (relid::PG_REPLICATION_ORIGIN_STATUS, "pg_catalog.pg_replication_origin_status", "replication is unsupported"),
     (relid::PG_REPLICATION_SLOTS, "pg_catalog.pg_replication_slots", "replication is unsupported"),
     (relid::PG_STAT_PROGRESS_ANALYZE, "pg_catalog.pg_stat_progress_analyze", "no long-running maintenance command reports progress"),
     (relid::PG_STAT_PROGRESS_BASEBACKUP, "pg_catalog.pg_stat_progress_basebackup", "no base backups"),

@@ -439,7 +439,7 @@ fn shortest_f32(v: f32) -> String {
 }
 
 /// Emulate C `%.{p}g` for a finite double.
-fn format_g(v: f64, p: usize) -> String {
+pub fn format_g(v: f64, p: usize) -> String {
     let p = p.max(1);
     let sci = format!("{:.*e}", p - 1, v);
     let (neg, digits, x) = split_sci(&sci);

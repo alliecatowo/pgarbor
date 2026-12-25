@@ -495,6 +495,19 @@ pub fn exec_create_function(cx: &mut ExecContext, f: &BoundCreateFunction) -> Re
     if f.or_replace {
         cx.se.services.forget_plpgsql_analyses(made);
     }
+    // PG `fmgr_c_validator`: the file and the symbol must be there, whatever check_function_bodies says.
+    if let Some(file) = &function.probin {
+        match pgarbor_catalog::native::bundled(file) {
+            Some(symbols) if !symbols.contains(&function.body.as_str()) => {
+                let message = format!("could not find function \"{}\" in file \"{file}\"", function.body);
+                return Err(PgError::new(SqlState::UNDEFINED_FUNCTION, message));
+            }
+            Some(_) => {}
+            None => {
+                crate::native::function(file, &function.body)?;
+            }
+        }
+    }
     if let Some(validator) = f.validator {
         crate::plfunc::validate_function(cx, validator, made)?;
     } else if function.language == pgarbor_catalog::builtin::LANG_PLPGSQL && cx.se.env.check_function_bodies() {
@@ -942,7 +955,7 @@ mod tests {
 
 pub(crate) fn validate_trigger_function(f: &pgarbor_catalog::model::Function) -> Result<()> {
     if f.kind != FuncKind::Function || f.ret != pgarbor_types::oids::TRIGGER
-        || f.language != crate::plfunc::LANG_PLPGSQL || f.retset || !f.args.is_empty()
+        || !(f.language == crate::plfunc::LANG_PLPGSQL || f.probin.is_some() || crate::contrib_triggers::is_contrib(f)) || f.retset || !f.args.is_empty()
     {
         return Err(PgError::unimplemented("EXE-35", "trigger function variant"));
     }

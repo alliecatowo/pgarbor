@@ -175,6 +175,12 @@ pub(crate) fn note_compiled_name(cx: &ExecContext, func: Oid) -> Result<()> {
 /// Call the user function that validates the options of a foreign object. No options are an empty array;
 /// the result is ignored.
 pub(crate) fn validate_options(cx: &mut ExecContext, check: &pgarbor_catalog::ddl::foreign::OptionCheck) -> Result<()> {
+    let symbol = pgarbor_catalog::ddl::foreign::c_symbol(cx.se.env.snapshot(), check.validator).map(str::to_string);
+    if let Some(symbol) = symbol {
+        if crate::fdw::validate_options(cx, &symbol, check)? {
+            return Ok(());
+        }
+    }
     let f = lookup(cx, check.validator)?;
     let null_is_void = f.ret == pgarbor_types::oids::VOID && f.language != pgarbor_catalog::builtin::LANG_SQL;
     let ret = TypeId::of(f.ret);
@@ -224,7 +230,12 @@ pub(crate) fn call_checked_function(
             Some(LanguageEngine::Internal) => {
                 crate::internal_fn::call(cx, &f, &args, &arg_types, result_type, want_set, collation)
             }
-            Some(LanguageEngine::C) => crate::internal_fn::call_extension(cx, &f, &args, want_set, collation),
+            Some(LanguageEngine::C) => match &f.probin {
+                Some(file) if pgarbor_catalog::native::bundled(file).is_none() => {
+                    crate::native::call(cx, file, &f.body, &args, &arg_types, result_type, want_set, collation)
+                }
+                _ => crate::internal_fn::call_extension(cx, &f, &args, want_set, collation),
+            },
             Some(LanguageEngine::Unknown) | None => {
                 Err(PgError::unimplemented("EXE-06", format!("functions in language with OID {}", f.language)))
             }
@@ -758,7 +769,8 @@ fn shape_result_row(
             // A single column that is, or converts by assignment to, the declared type is the result itself.
             let t = col_types.first().copied().unwrap_or(TypeId::UNKNOWN);
             if row.len() == 1 && result_type.oid != oids::RECORD {
-                if t.oid == result_type.oid || t.oid == oids::RECORD {
+                // A ROW(..) for a type of several columns is converted field by field below.
+                if t.oid == result_type.oid || (t.oid == oids::RECORD && fields.len() == 1) {
                     return Ok(row.pop().unwrap_or(Datum::Null));
                 }
                 if cx.se.env.user_cast(t.oid, result_type.oid).is_some_and(|c| c.context <= CastContext::Assignment) {
@@ -768,8 +780,8 @@ fn shape_result_row(
             }
             // A ROW(...) final column keeps its field types in its typmod: each field converts to the
             // declared field by assignment, as PG coerces a ROW to the composite it is returned as. A `record`
-            // result (OUT parameters) read in FROM is returned as it is: the scan checks its fields' types.
-            if row.len() == 1 && fields.len() != 1 && t.oid == oids::RECORD && !(as_returned && result_type.oid == oids::RECORD) {
+            // result (OUT parameters) is returned as it is: whoever reads a field checks its type.
+            if row.len() == 1 && fields.len() != 1 && t.oid == oids::RECORD && result_type.oid != oids::RECORD {
                 let shape = pgarbor_types::anon_record::field_types(&cx.se.env, t);
                 if let (Datum::Record(inner), Some(src)) = (&row[0], shape) {
                     if inner.len() == fields.len() && src.len() == fields.len() {

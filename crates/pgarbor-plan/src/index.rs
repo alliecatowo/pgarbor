@@ -347,13 +347,26 @@ struct PrefixBounds {
     exact: bool,
 }
 
+/// PG `collate_is_c`: the C and POSIX collations, and every collation of the builtin provider (which
+/// compares code points), as the database's own may be.
+fn collates_as_c(env: &CatalogEnv, collation: Oid) -> bool {
+    if C_COLLATIONS.contains(&collation) {
+        return true;
+    }
+    if collation == pgarbor_types::oids::DEFAULT_COLLATION {
+        let database = env.snapshot().database(env.database());
+        return database.is_some_and(|d| d.locale_provider == b'b' || (d.locale_provider == b'c' && matches!(d.collate.as_str(), "C" | "POSIX")));
+    }
+    env.collation_info(collation).is_some_and(|c| c.provider == b'b')
+}
+
 /// Only a pattern operator class or the C collation orders strings by their prefixes.
 fn prefix_bounds(env: &CatalogEnv, quals: &[BoundExpr], key: &IndexKey, key_of: &KeyOf<'_>) -> Vec<PrefixBounds> {
     let deterministic = |c: Oid| env.collation_info(c).is_some_and(|c| c.deterministic);
     // Under a nondeterministic key collation only a pattern without wildcards says anything: what it matches
     // is equal to it.
     let merging = key.entry_collation != 0 && !deterministic(key.entry_collation);
-    if !merging && !PATTERN_OPCLASSES.contains(&key.opclass) && !C_COLLATIONS.contains(&key.collation) {
+    if !merging && !PATTERN_OPCLASSES.contains(&key.opclass) && !collates_as_c(env, key.collation) {
         return Vec::new();
     }
     // A `bpchar` class is another family than text's: it answers only patterns of a `bpchar` operand.
@@ -1335,7 +1348,7 @@ fn virtual_names(oid: Oid, ncols: usize) -> Result<Vec<String>> {
     Ok(names)
 }
 
-fn estimate(rows: f64, total_cost: f64, width: u32) -> Estimate {
+pub(crate) fn estimate(rows: f64, total_cost: f64, width: u32) -> Estimate {
     Estimate { startup_cost: 0.0, total_cost, rows: rows.max(1.0), width }
 }
 
@@ -1814,6 +1827,8 @@ pub(crate) struct Choice {
     pub by: Vec<BoundExpr>,
     /// It reads less than the table: there are conditions, a partial index, or everything is in the index.
     pub narrows: bool,
+    /// Set if workers can share it.
+    pub shared: Option<scan_cost::Shared>,
 }
 
 /// Every way to read the table of `scan`; a scan with one of them as `Wanted::pick` takes it. `names` are sort keys that an index may have as expressions. With `loops`, the
@@ -1844,7 +1859,7 @@ fn choices_of<'c>(
     }
     let zero = Cost::default();
     let mut out = Vec::new();
-    let plain = |pick, on: bool, cost| Choice { pick, disabled: u32::from(!on), cost, order: Vec::new(), by: Vec::new(), narrows: false };
+    let plain = |pick, on: bool, cost| Choice { pick, disabled: u32::from(!on), cost, order: Vec::new(), by: Vec::new(), narrows: false, shared: None };
     let (seq, by_index, by_bitmap, by_tid) = {
         let o = &st.ctx.options;
         (o.enable_seqscan, o.enable_indexscan, o.enable_bitmapscan, o.enable_tidscan)
@@ -1856,7 +1871,8 @@ fn choices_of<'c>(
     if out.iter().any(|c| c.by.iter().any(|q| q.any(&mut |e| matches!(e.kind, ExprKind::CurrentOf(_))))) {
         return Ok(out);
     }
-    out.push(plain(Pick::Seq, seq, rel.as_ref().map_or(zero, |r| scan_cost::sequential(r, quals))));
+    let shared = rel.as_ref().map(|r| scan_cost::shared_sequential(r, quals));
+    out.push(Choice { shared, ..plain(Pick::Seq, seq, rel.as_ref().map_or(zero, |r| scan_cost::sequential(r, quals))) });
     let Some(rel) = rel else { return Ok(out) };
     let all = candidates(st, scan, table, &wanted)?;
     for c in &all {
@@ -1864,7 +1880,8 @@ fn choices_of<'c>(
         let cost = scan_cost::index_scan(&rel, &search, c.left(st.ctx.env, quals), c.only.is_some());
         let by = c.m.iter().flat_map(|m| m.matched.iter().map(|q| q.qual.clone())).collect();
         let narrows = c.m.is_some() || c.only.is_some() || !c.predicate.is_empty();
-        out.push(Choice { order: c.ordering.clone(), by, narrows, ..plain(Pick::Index(c.idx.oid, c.dir), by_index, cost) });
+        let shared = loops.is_none().then(|| scan_cost::shared_index_scan(&rel, &search, c.left(st.ctx.env, quals), c.only.is_some()));
+        out.push(Choice { order: c.ordering.clone(), by, narrows, shared, ..plain(Pick::Index(c.idx.oid, c.dir), by_index, cost) });
     }
     // Hash, GiST and SP-GiST indexes, read one row at a time.
     for (i, d) in direct_scans(st, scan, table, &wanted)?.iter().enumerate() {
@@ -1929,6 +1946,9 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<
     }
     if matches!(scan.source, ScanSource::Sample { .. }) {
         return seq_scan_node(st, scan, table, out, vars, base).map(Some);
+    }
+    if let Some(n) = crate::foreign::scan_node(st, scan, table, &out, &vars, base) {
+        return Ok(Some(n));
     }
 
     if is_virtual {

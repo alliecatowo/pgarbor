@@ -63,7 +63,7 @@ impl Drop for StoredScope {
 }
 
 /// The recorded casts and XML name lists of one stored expression.
-type CastFrame = (Vec<StoredCast>, Vec<Vec<String>>, Vec<RelShape>);
+type CastFrame = (Vec<StoredCast>, Vec<Vec<String>>, Vec<RelShape>, Vec<String>);
 
 /// Conversions and XML names of the stored expressions being re-bound. A clone starts from a copy, so an env never
 /// sees the frames of another one.
@@ -347,8 +347,20 @@ impl CatalogEnv {
     /// Until the result is dropped, the conversions a stored expression recorded (`StoredExpr::casts`)
     /// take the place of the `pg_cast` rows for the same types, and its `xml_names` are in force.
     pub fn enter_stored_casts(&self, stored: &StoredExpr) -> StoredCastScope<'_> {
-        self.stored_casts.lock().push((stored.casts.clone(), stored.xml_names.clone(), stored.shapes.clone()));
+        self.stored_casts.lock().push((stored.casts.clone(), stored.xml_names.clone(), stored.shapes.clone(), stored.generated_aliases.clone()));
         StoredCastScope(&self.stored_casts)
+    }
+
+    /// Whether the printer made up `alias` in the innermost stored text being re-bound.
+    pub fn stored_alias_is_generated(&self, alias: &str) -> bool {
+        self.stored_casts.lock().last().is_some_and(|f| f.3.iter().any(|a| a == alias))
+    }
+
+    /// The alias that was written where the printer had to print `shown` in the innermost stored text.
+    pub fn stored_written_alias(&self, shown: &str) -> Option<String> {
+        let frames = self.stored_casts.lock();
+        let written = frames.last()?.3.iter().find_map(|a| a.strip_prefix(shown)?.strip_prefix('\u{1}'));
+        written.map(str::to_string)
     }
 
     /// The columns `rel` had when the innermost stored text being re-bound was written.
@@ -389,8 +401,11 @@ impl CatalogEnv {
             .map(|old| {
                 let composite = self.snapshot().relation(old.rel).is_some_and(|r| r.kind == RelKind::CompositeType);
                 match self.shape_now(old.rel) {
-                    Some(now) if composite => RelShape { natts: old.natts, ..now },
-                    Some(now) => RelShape { function_natts: Some(old.function_natts.unwrap_or(old.natts)), ..now },
+                    Some(now) if composite => RelShape { natts: old.natts, lost: old.lost.clone(), ..now },
+                    Some(now) => {
+                        let function_natts = Some(old.function_natts.unwrap_or(old.natts));
+                        RelShape { function_natts, lost: old.lost.clone(), ..now }
+                    }
                     None => old.clone(),
                 }
             })
@@ -404,6 +419,7 @@ impl CatalogEnv {
             natts: rel.columns.iter().map(|c| c.attnum).max().unwrap_or(0),
             dropped: rel.columns.iter().filter(|c| c.dropped).map(|c| c.attnum).collect(),
             function_natts: None,
+            lost: Vec::new(),
         })
     }
 

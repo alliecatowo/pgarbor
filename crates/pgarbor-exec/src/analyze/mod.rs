@@ -279,7 +279,10 @@ fn read_rows(
     mut used: Option<&mut UsedSlots>,
 ) -> Result<HeapSpace> {
     sampler.tables += 1;
-    let removable_before = heap_space::removable_before(ex.cx, td.oid);
+    let removable_before = match used {
+        Some(_) => heap_space::vacuum_removable_before(ex.cx, td.oid),
+        None => heap_space::removable_before(ex.cx, td.oid),
+    };
     heap_space::survey(ex, td, removable_before, |version, row, size| {
         if let Some(used) = &mut used {
             used.add(version, size);
@@ -535,7 +538,7 @@ type IndexSize = (Oid, u32, u32);
 fn index_size(cx: &ExecContext, own: &Rows, idx: &IndexDesc, entries: usize, key_size: usize) -> Result<IndexSize> {
     let needed = u32::try_from(index_pages(idx.method, entries as u64, key_size)).unwrap_or(0);
     let pages = match &own.space {
-        Some(space) => space.index_pages(cx, idx, entries as u64, key_size)?,
+        Some(space) => space.index_pages(cx, idx, entries as u64, key_size, None)?,
         None => needed,
     };
     Ok((idx.oid, pages, needed))
@@ -724,6 +727,9 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
         return Ok(());
     }
     if kind == RelKind::ForeignTable && !v.vacuum {
+        if pgarbor_catalog::ddl::foreign::table_handler(&snap, oid).is_some() {
+            return Err(PgError::unimplemented("FDW-1", "ANALYZE of a foreign table"));
+        }
         return Err(pgarbor_catalog::ddl::foreign::no_access(&snap, oid));
     }
     let table = snap.relation(oid).filter(|r| matches!(r.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable));
@@ -1058,7 +1064,7 @@ fn collect(
                     stats.all_visible = i32::try_from(outcome.all_visible).unwrap_or(i32::MAX);
                     stats.visible_below = space.visible_after_vacuum();
                 }
-                let free = used.take().map(|used| used.free(outcome.keeps_dead()));
+                let free = used.take().map(|used| used.free(outcome.keeps_dead(), outcome.recent_from()));
                 change = SpaceChange::Vacuumed(outcome, index_sizes, free);
             }
         }

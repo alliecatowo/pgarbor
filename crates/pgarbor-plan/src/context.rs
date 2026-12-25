@@ -179,9 +179,21 @@ pub struct CteScope {
     pub parent_level: Option<u32>,
 }
 
+/// What a `Gather` has to know of the plan below it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Below {
+    /// Places among the driving scans of the node built last of those that one participant reads as a whole.
+    pub serial: Vec<usize>,
+    pub append_aware: bool,
+}
+
 /// Mutable state threaded through the planner modules for one statement.
 pub struct PlannerState<'a> {
     pub ctx: &'a PlanContext<'a>,
+    /// The statement may use workers (PG `parallelModeOK`).
+    pub(crate) parallel_mode_ok: bool,
+    /// Of the node that a path built last.
+    pub(crate) below: Below,
     /// FROM lists met so far (`LogicalJoin::from_list`).
     pub(crate) from_lists: u32,
     /// Sub-plans created so far (index = `plan_id`).
@@ -219,6 +231,9 @@ pub struct PlannerState<'a> {
     pub grouped_values: Vec<BoundExpr>,
     /// Grouping expressions that read columns until a sub-query pulled up made them constant.
     pub pulled_grouping_keys: Vec<BoundExpr>,
+    /// Sub-selects that a column of a pulled-up sub-query stood for. PG looks for a window's run condition before
+    /// that pull-up, where it still reads the column.
+    pub pulled_sublinks: Vec<BoundExpr>,
     /// Who scans each table, for who may see its statistics.
     pub stat_readers: Vec<crate::relstats::StatReader>,
     /// See `Plan::depends_on_role`.
@@ -272,6 +287,9 @@ pub struct PlannerState<'a> {
     bounds: HashMap<Oid, std::rc::Rc<crate::partprune::PartitionBounds>>,
     /// For EXPLAIN: see `explain_names::stand_ins`, for the node that is shown next.
     pub(crate) stand_ins: HashMap<(u32, u32), u32>,
+    /// For EXPLAIN: the range entries, by query level, that no scan of the plan reads because a dummy relation took their
+    /// place. Their columns have no table name (PG `select_rtable_names_for_explain` with `ExplainPreScanNode`).
+    pub(crate) unshown: std::collections::HashSet<(u32, u32)>,
     /// By query level and range entry: the columns the query names, in that order. Only for EXPLAIN VERBOSE.
     pub named_columns: std::collections::HashMap<(u32, u32), Vec<i16>>,
     /// Some table of the statement has row security conditions (PG `qual_security_level > 0`): the
@@ -284,6 +302,8 @@ pub struct PlannerState<'a> {
     pub(crate) setop_inputs: std::collections::HashMap<u32, bool>,
     /// `(level, rt_index)` of the views whose conditions must not mix with those of the query around them.
     pub barrier_scans: std::collections::HashSet<(u32, u32)>,
+    /// Range entries of locking queries whose rows are copied (see `SubqueryScan::copied`).
+    pub copied_scans: std::collections::HashSet<(u32, u32)>,
     /// What the columns of the sub-selects in FROM are called that EXPLAIN shows no node for.
     pub(crate) scan_terms: crate::explain_scan::ScanTerms,
     /// By query level of a data-modifying statement: how its rows of more than one version are laid out. Only for EXPLAIN.
@@ -305,6 +325,8 @@ impl<'a> PlannerState<'a> {
     pub fn new(ctx: &'a PlanContext<'a>) -> PlannerState<'a> {
         PlannerState {
             from_lists: 0,
+            parallel_mode_ok: false,
+            below: Below::default(),
             ctx,
             subplans: Vec::new(),
             initplan_cost: 0.0,
@@ -324,6 +346,7 @@ impl<'a> PlannerState<'a> {
             view_access: Vec::new(),
             grouped_values: Vec::new(),
             pulled_grouping_keys: Vec::new(),
+            pulled_sublinks: Vec::new(),
             stat_readers: Vec::new(),
             unscanned: Vec::new(),
             depends_on_role: false,
@@ -349,11 +372,13 @@ impl<'a> PlannerState<'a> {
             partitioned_scans: Default::default(),
             bounds: HashMap::new(),
             stand_ins: HashMap::new(),
+            unshown: Default::default(),
             named_columns: Default::default(),
             row_secured: false,
             merged_levels: Default::default(),
             setop_inputs: Default::default(),
             barrier_scans: Default::default(),
+            copied_scans: Default::default(),
             scan_terms: Default::default(),
             dml_rows: Default::default(),
             changed_scan: None,
@@ -441,6 +466,11 @@ impl<'a> PlannerState<'a> {
     pub fn note_relation(&mut self, oid: Oid) -> pgarbor_common::Result<()> {
         let snap = self.ctx.env.snapshot();
         if snap.relation(oid).is_some_and(|r| r.kind == pgarbor_catalog::model::RelKind::ForeignTable) {
+            self.ctx.env.check_foreign_table_access(oid)?;
+            if pgarbor_catalog::ddl::foreign::table_handler(snap, oid).is_some() {
+                self.note_dependency(oid);
+                return Ok(());
+            }
             return Err(pgarbor_catalog::ddl::foreign::no_access(snap, oid));
         }
         self.note_dependency(oid);

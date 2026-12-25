@@ -112,3 +112,42 @@ pub(super) static INTARRAY: &[&str] = &[
     "COMMENT ON FUNCTION _int_same(int4[], int4[]) IS 'same as'",
     "COMMENT ON FUNCTION _int_different(int4[], int4[]) IS 'different'",
 ];
+
+pub(super) const UNACCENT: &[&str] = &[
+    "CREATE TEXT SEARCH TEMPLATE unaccent (INIT = unaccent_init, LEXIZE = unaccent_lexize)",
+    "CREATE TEXT SEARCH DICTIONARY unaccent (TEMPLATE = unaccent, RULES = 'unaccent')",
+];
+
+pub(super) const DICT_INT: &[&str] = &[
+    "CREATE TEXT SEARCH TEMPLATE intdict_template (LEXIZE = dintdict_lexize, INIT = dintdict_init)",
+    "CREATE TEXT SEARCH DICTIONARY intdict (TEMPLATE = intdict_template)",
+    "COMMENT ON TEXT SEARCH DICTIONARY intdict IS 'dictionary for integers'",
+];
+
+pub(super) const DICT_XSYN: &[&str] = &[
+    "CREATE TEXT SEARCH TEMPLATE xsyn_template (LEXIZE = dxsyn_lexize, INIT = dxsyn_init)",
+    "CREATE TEXT SEARCH DICTIONARY xsyn (TEMPLATE = xsyn_template)",
+    "COMMENT ON TEXT SEARCH DICTIONARY xsyn IS 'eXtended synonym dictionary'",
+];
+
+pub(super) const LO: &[&str] = &[
+    "CREATE DOMAIN lo AS pg_catalog.oid",
+    "CREATE FUNCTION lo_oid(lo) RETURNS pg_catalog.oid LANGUAGE SQL STRICT IMMUTABLE PARALLEL SAFE \
+     RETURN (SELECT $1::pg_catalog.oid)",
+];
+
+pub(super) static DBLINK: &[&str] = &[
+    "ALTER FUNCTION dblink_connect_u(text) SECURITY DEFINER",
+    "ALTER FUNCTION dblink_connect_u(text, text) SECURITY DEFINER",
+    "REVOKE ALL ON FUNCTION dblink_connect_u(text) FROM public",
+    "REVOKE ALL ON FUNCTION dblink_connect_u(text, text) FROM public",
+    "CREATE FOREIGN DATA WRAPPER dblink_fdw VALIDATOR dblink_fdw_validator",
+];
+
+pub(super) static PG_STAT_STATEMENTS: &[&str] = &[
+    "CREATE VIEW pg_stat_statements AS SELECT * FROM pg_stat_statements(true)",
+    "GRANT SELECT ON pg_stat_statements TO PUBLIC",
+    "CREATE VIEW pg_stat_statements_info AS SELECT * FROM pg_stat_statements_info()",
+    "GRANT SELECT ON pg_stat_statements_info TO PUBLIC",
+    "REVOKE ALL ON FUNCTION pg_stat_statements_reset(oid, oid, bigint, boolean) FROM PUBLIC",
+];

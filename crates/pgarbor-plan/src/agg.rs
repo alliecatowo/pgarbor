@@ -231,7 +231,6 @@ pub(crate) fn read_fixed_keys(st: &mut PlannerState, sel: &BoundSelect) -> Resul
                 star: false,
                 variadic: false,
                 levels_up: 0,
-                json: None,
             };
             let value = BoundExpr { kind: ExprKind::Aggref(Box::new(aggref)), ty: e.ty, collation: e.collation };
             found = true;
@@ -501,7 +500,9 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
     let distinct = equal.distinct(&deciding);
     let keys = group_sort_keys(&distinct, &goal.order_by);
     // PostgreSQL drops the keys that are always equal to others from the grouping itself.
-    let dependent: Vec<usize> = if distinct.is_empty() {
+    // A key equal to a constant is in no group clause (`make_pathkeys_for_sortclauses_extended`, `remove_redundant`);
+    // it can be all of them, which leaves groups that are told apart by nothing.
+    let dependent: Vec<usize> = if distinct.is_empty() && only_hashed {
         dependent
     } else {
         (0..a.group_exprs.len())
@@ -564,7 +565,7 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
             }
         }
     }
-    if hashable && !ordered_aggregates || only_hashed {
+    if hashable && !ordered_aggregates && !keys.is_empty() || only_hashed {
         let path = input.cheapest()?;
         let cost = path.cost.hashed(input_rows, groups, keys.len(), work).spilled(input_rows, path.width, groups, a.aggrefs.len(), st.ctx.options.hash_mem);
         let mut hashed = grouped(st, path, AggStrategy::Hashed, cost, Vec::new());
@@ -933,7 +934,6 @@ mod tests {
                 star,
                 variadic: false,
                 levels_up: 0,
-                json: None,
             })),
             TypeId::INT8,
         )

@@ -40,6 +40,7 @@ def _expected_argv(name: str) -> list[str]:
         "PGARBOR_OUT": "/srv/out/results/boolean.out",
         "PGDATESTYLE": "Postgres, MDY",
         "PGHOST": "127.0.0.1",
+        "PGOPTIONS": "-c intervalstyle=postgres_verbose",
         "PGPORT": "54319",
         "PGTZ": "America/Los_Angeles",
         "PGUSER": "postgres",
@@ -84,7 +85,7 @@ def test_psql_env_contains_regress_profile():
     envs = dict(p.split("=", 1) for p in pairs)
     assert envs["PGTZ"] == "America/Los_Angeles"
     assert envs["PGDATESTYLE"] == "Postgres, MDY"
-    assert "PGOPTIONS" not in envs
+    assert envs["PGOPTIONS"] == "-c intervalstyle=postgres_verbose"
     keys = [p.split("=", 1)[0] for p in pairs]
     assert keys == sorted(keys)
 

@@ -1178,6 +1178,51 @@ struct Program {
 }
 
 const MAX_INSTS: usize = 400_000;
+/// About the arcs that fit in PG's `REG_MAX_COMPILE_SPACE`, 500000 states with four arcs each.
+const MAX_ARCS: usize = 2_440_000;
+
+/// PG's NFA loses its empty arcs (`fixempties`): then each character has an arc to each character that can follow
+/// it, which grows with the square of the pattern where much of it may be empty. Count them up to the limit. A class
+/// counts as one arc and a counted repetition as one state, so this never counts more than PG does.
+fn check_arcs(insts: &[Inst]) -> PResult<()> {
+    let mut seen = vec![usize::MAX; insts.len()];
+    let (mut arcs, mut steps) = (0usize, 0usize);
+    let mut todo = Vec::new();
+    for (from, inst) in insts.iter().enumerate() {
+        match inst {
+            Inst::One(_) => todo.push(from + 1),
+            Inst::Rep { max, .. } => todo.extend([from + 1].into_iter().chain((*max > 1).then_some(from))),
+            _ => continue,
+        }
+        while let Some(pc) = todo.pop() {
+            let Some(mark) = seen.get_mut(pc) else { continue };
+            if std::mem::replace(mark, from) == from {
+                continue;
+            }
+            steps += 1;
+            match &insts[pc] {
+                Inst::One(_) => arcs += 1,
+                Inst::Rep { min, .. } => {
+                    arcs += 1;
+                    if *min == 0 {
+                        todo.push(pc + 1);
+                    }
+                }
+                Inst::Split(a, b) => todo.extend([*a, *b]),
+                Inst::Jmp(to) => todo.push(*to),
+                Inst::Look { end, .. } => todo.push(*end),
+                Inst::EmptyCheck { exit, .. } => todo.extend([pc + 1, *exit]),
+                Inst::Match | Inst::LookEnd => {}
+                _ => todo.push(pc + 1),
+            }
+            // Empty steps are bounded too: each is work of the same kind.
+            if arcs > MAX_ARCS || steps > 4 * MAX_ARCS {
+                return Err(E_TOOBIG);
+            }
+        }
+    }
+    Ok(())
+}
 const INF: usize = usize::MAX;
 
 fn width(n: &Node) -> (usize, usize) {
@@ -1495,6 +1540,7 @@ fn build(pattern: &str, flags: RegexFlags) -> PResult<Program> {
     let mut em = Emitter { insts: Vec::new(), ngroups, nregs: 0 };
     em.emit(&node, None)?;
     em.insts.push(Inst::Match);
+    check_arcs(&em.insts)?;
     let (fc, anch) = first_info(&node);
     let first_char = if icase { None } else { fc };
     let anchored = anch && !nlanch;

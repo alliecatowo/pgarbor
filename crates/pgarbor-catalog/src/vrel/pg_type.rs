@@ -42,7 +42,7 @@ use crate::printer::TextOwner;
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::{self, relid, SystemRel};
-use crate::model::{EnumLabelDef, TypeDef, TypeObj};
+use crate::model::{BaseTypeDef, EnumLabelDef, TypeDef, TypeObj};
 use crate::snapshot::{CatalogSnapshot, UserTypeRef};
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::catalog_data::{BuiltinType, TYPES};
@@ -351,7 +351,11 @@ fn user_row(
         if let TypeDef::Domain { not_null, default: def, .. } = &obj.def {
             notnull = *not_null;
             default = def.as_ref().map(|e| e.sql.as_str());
-            default_expr = def.as_ref().map(|e| env.list_stored(TextOwner::Constant, e));
+            let base = match &obj.def {
+                TypeDef::Domain { base, .. } => Some(base.clone()),
+                _ => None,
+            };
+            default_expr = def.as_ref().map(|e| Cow::Owned(env.tree_stored(TextOwner::Constant, e, base)));
             // Domains never get typsubscript; typanalyze is inherited from the base type.
             analyze = analyze_of(snapshot, info.basetype, 0);
         }
@@ -362,9 +366,23 @@ fn user_row(
         };
     }
     let mut io = [info.input, info.output, info.receive, info.send].map(regproc_oid);
+    let mut modifiers = (0, 0);
     if let Some(TypeDef::Base(b)) = own.map(|obj| &obj.def) {
         io = [b.input, b.output, b.receive, b.send];
+        modifiers = (b.typmod_in, b.typmod_out);
+        (analyze, subscript) = (b.analyze, b.subscript);
         default = b.default.as_deref();
+    }
+    // An array takes the modifiers of its element, and a domain writes and sends as its base type does.
+    if let UserTypeRef::TypeArray(element) = uref {
+        if let Some(TypeDef::Base(b)) = snapshot.type_obj(element).map(|obj| &obj.def) {
+            modifiers = (b.typmod_in, b.typmod_out);
+        }
+    }
+    if info.typtype == b'd' {
+        if let Some(b) = base_of_domain(snapshot, info.basetype) {
+            (io[1], io[3]) = (b.output, b.send);
+        }
     }
     let [input, output, receive, send] = io;
     let name: &str = &info.name;
@@ -388,8 +406,8 @@ fn user_row(
         receive,
         send,
         analyze,
-        modin: 0,
-        modout: 0,
+        modin: modifiers.0,
+        modout: modifiers.1,
         align: info.align,
         storage: info.storage,
         notnull,
@@ -449,7 +467,7 @@ fn builtin_subscript(t: &BuiltinType) -> Oid {
 
 /// `typanalyze` of a builtin type (module docs).
 /// `typmodin` and `typmodout` of a built-in type: the procedures named in PostgreSQL's catalog data (0 = none).
-fn builtin_typmod(oid: Oid) -> (Oid, Oid) {
+pub(crate) fn builtin_typmod(oid: Oid) -> (Oid, Oid) {
     let names = pgarbor_types::catalog_data::BUILTIN_TYPMOD.iter().find(|(o, _, _)| *o == oid);
     let proc_of = |name: &str| if name == "-" { 0 } else { regproc_oid(name) };
     names.map_or((0, 0), |(_, modin, modout)| (proc_of(modin), proc_of(modout)))
@@ -467,6 +485,18 @@ fn builtin_typanalyze(t: &BuiltinType) -> Oid {
     }
 }
 
+/// The user base type under the domain `oid`, following domains over domains.
+pub(crate) fn base_of_domain(snapshot: &CatalogSnapshot, mut oid: Oid) -> Option<&BaseTypeDef> {
+    for _ in 0..=MAX_DOMAIN_DEPTH {
+        match &snapshot.type_obj(oid)?.def {
+            TypeDef::Domain { base, .. } => oid = base.oid,
+            TypeDef::Base(b) => return Some(b),
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// `typanalyze` a domain inherits from `oid` (the base type), following user domains.
 fn analyze_of(snapshot: &CatalogSnapshot, oid: Oid, depth: u32) -> Oid {
     if let Some(t) = builtin_type(oid) {
@@ -479,6 +509,7 @@ fn analyze_of(snapshot: &CatalogSnapshot, oid: Oid, depth: u32) -> Oid {
         Some(UserTypeRef::TypeArray(_)) | Some(UserTypeRef::RowTypeArray(_)) => regproc_oid("array_typanalyze"),
         Some(UserTypeRef::Type(_)) => match snapshot.type_obj(oid) {
             Some(TypeObj { def: TypeDef::Domain { base, .. }, .. }) => analyze_of(snapshot, base.oid, depth + 1),
+            Some(TypeObj { def: TypeDef::Base(b), .. }) => b.analyze,
             _ => 0,
         },
         _ => 0,

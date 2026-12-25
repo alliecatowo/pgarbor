@@ -81,6 +81,16 @@ impl DepGraph {
     /// (dependent, referenced, deptype) so `pg_depend` output is stable.
     // CONTRACT
     pub fn build(snapshot: &CatalogSnapshot) -> Result<DepGraph> {
+        let mut entries = DepGraph::derived(snapshot)?.entries;
+        if let Some(edits) = snapshot.depend_edits() {
+            entries.retain(|e| !edits.removed.contains(&shown_row(snapshot, e)));
+            entries.extend(edits.added.iter().filter_map(|row| entry_of(snapshot, row)));
+        }
+        Ok(DepGraph::from_entries(entries))
+    }
+
+    /// The edges that the objects make, without what writes to `pg_depend` changed.
+    pub(crate) fn derived(snapshot: &CatalogSnapshot) -> Result<DepGraph> {
         let mut out: Vec<DepEntry> = Vec::new();
         let data = snapshot.data();
         for r in data.relations.values() {
@@ -159,6 +169,66 @@ impl DepGraph {
         }
         out
     }
+}
+
+impl CatalogSnapshot {
+    /// What writes to `pg_depend` and `pg_shdepend` changed, if there were any.
+    pub fn depend_edits(&self) -> Option<&DependEdits> {
+        self.data().ext.values().find_map(|o| match o {
+            ExtObject::DependEdits(e) => Some(e),
+            _ => None,
+        })
+    }
+
+    /// Whether the `pg_depend` row by which `dependent` needs `referenced` was deleted.
+    pub(crate) fn dependency_removed(&self, dependent: ObjectAddress, referenced: ObjectAddress) -> bool {
+        self.depend_edits().is_some_and(|edits| {
+            let entry = DepEntry { dependent, referenced, deptype: DepType::Normal };
+            edits.removed.contains(&shown_row(self, &entry))
+        })
+    }
+}
+
+/// The `pg_depend` row of an edge. PG records what the query of a view reads on its `_RETURN` rule, whose OID
+/// is the view's OID here; the namespace and access method of the view stay on the relation.
+pub(crate) fn shown_row(snapshot: &CatalogSnapshot, e: &DepEntry) -> DependRow {
+    let rule_of_view = e.dependent.class == ObjClass::Relation
+        && e.dependent.sub_id == 0
+        && e.deptype == DepType::Normal
+        && !matches!(e.referenced.class, ObjClass::Namespace | ObjClass::AccessMethod)
+        && snapshot.relation(e.dependent.oid).is_some_and(|r| r.view.is_some());
+    let (classid, objsubid) = match rule_of_view {
+        true => (class_oid::PG_REWRITE, 0),
+        false => (e.dependent.class.classid(), e.dependent.sub_id),
+    };
+    DependRow {
+        classid,
+        objid: e.dependent.oid,
+        objsubid,
+        refclassid: e.referenced.class.classid(),
+        refobjid: e.referenced.oid,
+        refobjsubid: e.referenced.sub_id,
+        deptype: e.deptype.as_char(),
+    }
+}
+
+/// The edge of a `pg_depend` row that was inserted, unless it names no kind of object known here.
+fn entry_of(snapshot: &CatalogSnapshot, row: &DependRow) -> Option<DepEntry> {
+    let view = |oid| snapshot.relation(oid).is_some_and(|r| r.view.is_some());
+    let class = match row.classid {
+        class_oid::PG_REWRITE if view(row.objid) => ObjClass::Relation,
+        other => ObjClass::from_classid(other)?,
+    };
+    let dependent = ObjectAddress { class, oid: row.objid, sub_id: row.objsubid };
+    let referenced = ObjectAddress { class: ObjClass::from_classid(row.refclassid)?, oid: row.refobjid, sub_id: row.refobjsubid };
+    let deptype = dep_type(row.deptype)?;
+    (dependent != referenced).then_some(DepEntry { dependent, referenced, deptype })
+}
+
+/// The `DepType` of a `deptype` character.
+pub(crate) fn dep_type(c: u8) -> Option<DepType> {
+    use DepType::*;
+    [Normal, Auto, Internal, PartitionPri, PartitionSec, Extension, AutoExtension].into_iter().find(|t| t.as_char() == c)
 }
 
 /// What kind of shared (role) dependency.
@@ -282,7 +352,7 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
             // The mapping of PUBLIC (user 0) belongs to no role.
             ExtObject::UserMapping(m) if m.user == 0 => continue,
             ExtObject::UserMapping(m) => (ObjClass::UserMapping, m.oid, m.user, None),
-            ExtObject::DroppedBuiltin(_) => continue,
+            ExtObject::DroppedBuiltin(_) | ExtObject::DependEdits(_) => continue,
             // Still the bootstrap superuser's unless ALTER OWNER changed it.
             ExtObject::BuiltinNamed(b) if b.owner == crate::builtin::BOOTSTRAP_SUPERUSER => continue,
             ExtObject::BuiltinNamed(b) => {
@@ -309,6 +379,25 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
         note(ObjectAddress::new(ObjClass::ParameterAcl, p.oid), None, Some(&p.acl));
     }
 
+    if let Some(edits) = snapshot.depend_edits() {
+        let kind = |c| match c {
+            b'o' => Some(SharedDepKind::Owner),
+            b'a' => Some(SharedDepKind::Acl),
+            _ => None,
+        };
+        out.retain(|d| {
+            !edits.shared_removed.iter().any(|r| {
+                (r.refclassid, r.refobjid, r.classid, r.objid) == (class_oid::PG_AUTHID, role, d.object.class.classid(), d.object.oid)
+                    && kind(r.deptype) == Some(d.kind)
+                    && (d.kind == SharedDepKind::Owner || r.objsubid == d.object.sub_id)
+            })
+        });
+        for r in edits.shared_added.iter().filter(|r| (r.refclassid, r.refobjid) == (class_oid::PG_AUTHID, role)) {
+            if let (Some(class), Some(kind)) = (ObjClass::from_classid(r.classid), kind(r.deptype)) {
+                out.push(SharedDep { object: ObjectAddress { class, oid: r.objid, sub_id: r.objsubid }, kind });
+            }
+        }
+    }
     out.sort_by_key(|d| (d.kind != SharedDepKind::Owner, d.object));
     out.dedup();
     Ok(out)
@@ -665,6 +754,14 @@ fn derive_type(snapshot: &CatalogSnapshot, t: &TypeObj, out: &mut Vec<DepEntry>)
         if let Some(d) = default {
             push_expr_normal(out, me, d);
         }
+        // A domain writes, sends and analyzes with its base type's functions.
+        if let Some(b) = crate::vrel::pg_type::base_of_domain(snapshot, base.oid) {
+            for f in [b.output, b.send, b.analyze] {
+                if f != 0 {
+                    push(out, me, ObjectAddress::proc(f), DepType::Normal);
+                }
+            }
+        }
     }
     match &t.def {
         TypeDef::Range(r) => {
@@ -685,10 +782,13 @@ fn derive_type(snapshot: &CatalogSnapshot, t: &TypeObj, out: &mut Vec<DepEntry>)
             push_constructors(out, me, constructors);
         }
         TypeDef::Base(b) => {
-            for f in [b.input, b.output, b.receive, b.send] {
+            for f in [b.input, b.output, b.receive, b.send, b.typmod_in, b.typmod_out, b.analyze, b.subscript] {
                 if f != 0 {
                     push(out, me, ObjectAddress::proc(f), DepType::Normal);
                 }
+            }
+            if b.elem != 0 {
+                push(out, me, ObjectAddress::type_(b.elem), DepType::Normal);
             }
         }
         TypeDef::Enum { .. } | TypeDef::Domain { .. } | TypeDef::Shell => {}
@@ -759,7 +859,7 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
     let opr = |o: Oid| ObjectAddress::new(ObjClass::Operator, o);
     match e {
         // Entries of a dropped schema are removed when the statement finishes.
-        ExtObject::DefaultAcl(_) => {}
+        ExtObject::DefaultAcl(_) | ExtObject::DependEdits(_) => {}
         ExtObject::Publication(_) | ExtObject::Subscription(_) => {}
         // PG `publication_add_relation`: the row goes with its publication or its table; the columns
         // of the column list and what the row filter names block a DROP, or take the row under CASCADE.

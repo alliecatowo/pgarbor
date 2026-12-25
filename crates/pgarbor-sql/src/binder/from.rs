@@ -287,12 +287,7 @@ pub fn relation_range_entry(b: &Binder, rel: &Relation, alias: Option<&str>, onl
     let columns = rel
         .columns
         .iter()
-        .map(|c| RangeColumn {
-            name: c.name.clone(),
-            ty: c.type_id.clone(),
-            dropped: c.dropped,
-            mark: column_mark(shape.as_ref(), c.attnum, c.dropped),
-        })
+        .map(|c| stored_column(shape.as_ref(), c.attnum, &c.name, c.type_id.clone(), c.dropped))
         .collect();
     Ok(RangeEntry {
         kind: RangeKind::Relation {
@@ -323,13 +318,20 @@ fn composite_columns(b: &Binder, rowtype: Oid, fields: &[CompositeField]) -> Vec
     let shape = shape.map(|s| RelShape { natts: s.function_natts.unwrap_or(s.natts), ..s });
     (1i16..)
         .zip(fields)
-        .map(|(attnum, f)| RangeColumn {
-            name: f.name.clone(),
-            ty: f.type_id,
-            dropped: f.dropped,
-            mark: column_mark(shape.as_ref(), attnum, f.dropped),
-        })
+        .map(|(attnum, f)| stored_column(shape.as_ref(), attnum, &f.name, f.type_id, f.dropped))
         .collect()
+}
+
+/// The range column of attribute `attnum`, as the stored text being bound sees it.
+fn stored_column(shape: Option<&RelShape>, attnum: i16, name: &str, ty: TypeId, dropped: bool) -> RangeColumn {
+    let lost = shape.and_then(|s| s.lost.iter().find(|l| l.attnum == attnum));
+    match lost {
+        Some(l) if dropped => RangeColumn { name: l.name.clone(), ty: TypeId::of(l.type_id), dropped: false, mark: ColumnMark::Gone },
+        Some(l) if l.type_id != ty.oid => {
+            RangeColumn { name: name.to_string(), ty: TypeId::of(l.type_id), dropped: false, mark: ColumnMark::Retyped(ty.oid) }
+        }
+        _ => RangeColumn { name: name.to_string(), ty, dropped, mark: column_mark(shape, attnum, dropped) },
+    }
 }
 
 /// What column `attnum` of a relation with the recorded columns `shape` is to the stored text.
@@ -354,7 +356,7 @@ pub fn apply_column_aliases(b: &mut Binder, entry: &mut RangeEntry, alias: &Tabl
     }
     let takes_alias = |c: &RangeColumn| match c.mark {
         ColumnMark::DroppedSince => true,
-        ColumnMark::Newer => false,
+        ColumnMark::Newer | ColumnMark::Gone => false,
         _ => !c.dropped,
     };
     let available = entry.columns.iter().filter(|c| takes_alias(c)).count();
@@ -526,7 +528,7 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
                 columns,
                 lateral: false,
                 visible: true,
-                written_alias: false,
+                written_alias: alias.is_some(),
                 access: AccessNeeded { check_as: b.check_as, ..select_access() },
             };
             if let Some(a) = alias {
@@ -577,7 +579,7 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
         b.inherited.push(rel.oid);
     }
     let mut entry = relation_range_entry(b, rel, alias_name.as_deref(), only)?;
-    entry.written_alias = alias.is_some();
+    entry.written_alias = alias.is_some() && !alias_name.as_deref().is_some_and(|a| b.env.stored_alias_is_generated(a));
     if let Some(a) = alias {
         apply_column_aliases(b, &mut entry, a)?;
     }
@@ -654,6 +656,10 @@ pub(super) fn bind_view_query(b: &mut Binder, rel: &Relation, pos: Option<u32>) 
         if !b.deps.contains(&dep) {
             b.deps.push(dep);
         }
+    }
+    // Only a statement that would run the view is refused, not one that stores a reference to it.
+    if !b.storing_definition {
+        b.env.check_view_access(rel.oid, &rel.name)?;
     }
     if !b.views.contains(&rel.oid) {
         b.views.push(rel.oid);
@@ -1451,9 +1457,21 @@ fn bind_rows_from(
 /// types are resolved from the call's actual argument types; unnamed outputs are `columnN`.
 pub(super) fn function_out_columns(b: &Binder, func_oid: Option<Oid>, call: &BoundExpr) -> Vec<(String, Oid)> {
     let Some(oid) = func_oid else { return Vec::new() };
+    let actual: Vec<Oid> = match &call.kind {
+        ExprKind::FuncCall(fc) => fc.args.iter().map(|a| a.ty.oid).collect(),
+        _ => Vec::new(),
+    };
+    let resolved = |ty: Oid, declared_in: &[Oid]| {
+        if pgarbor_types::registry::is_polymorphic(ty) && actual.len() == declared_in.len() {
+            if let Ok(t) = pgarbor_types::resolve::polymorphic::enforce_generic_type_consistency(b.env, &actual, declared_in, ty) {
+                return t.1;
+            }
+        }
+        ty
+    };
     if oid < 16384 {
         return builtin_proc(oid)
-            .map(|p| p.out_columns().into_iter().map(|(n, t)| (n.to_string(), t)).collect())
+            .map(|p| p.out_columns().into_iter().map(|(n, t)| (n.to_string(), resolved(t, p.arg_types))).collect())
             .unwrap_or_default();
     }
     let Some(f) = b.env.snapshot().function(oid) else { return Vec::new() };
@@ -1468,19 +1486,10 @@ pub(super) fn function_out_columns(b: &Binder, func_oid: Option<Oid>, call: &Bou
         return Vec::new();
     }
     let declared_in: Vec<Oid> = f.in_arg_types();
-    let actual: Vec<Oid> = match &call.kind {
-        ExprKind::FuncCall(fc) => fc.args.iter().map(|a| a.ty.oid).collect(),
-        _ => Vec::new(),
-    };
     outs.iter()
         .enumerate()
         .map(|(i, (_, a))| {
-            let mut ty = a.type_oid;
-            if pgarbor_types::registry::is_polymorphic(ty) && actual.len() == declared_in.len() {
-                if let Ok(t) = pgarbor_types::resolve::polymorphic::enforce_generic_type_consistency(b.env, &actual, &declared_in, ty) {
-                    ty = t.1;
-                }
-            }
+            let ty = resolved(a.type_oid, &declared_in);
             let name = if a.name.is_empty() { format!("column{}", i + 1) } else { a.name.clone() };
             (name, ty)
         })

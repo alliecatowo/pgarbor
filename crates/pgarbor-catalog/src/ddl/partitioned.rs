@@ -72,7 +72,9 @@ impl<'a> CatalogTxn<'a> {
             };
             let (am, am_name) =
                 if key.strategy == b'h' { (IndexMethod::Hash, "hash") } else { (IndexMethod::Btree, "btree") };
-            if item.opclass.is_none() && crate::index_am::default_opclass(&env, ty.oid, am).is_none() {
+            // The row type the statement is about to make sorts and hashes as any composite does.
+            let sorted_as = if ty.oid == crate::pending::PENDING_ROWTYPE { pgarbor_types::oids::RECORD } else { ty.oid };
+            if item.opclass.is_none() && crate::index_am::default_opclass(&env, sorted_as, am).is_none() {
                 let t = pgarbor_types::names::display_name(&env, ty.oid);
                 return Err(PgError::new(
                     SqlState::UNDEFINED_OBJECT,
@@ -103,9 +105,10 @@ impl<'a> CatalogTxn<'a> {
                     }
                     (None, Some(e)) => {
                         columns.push(0);
-                        exprs.push(Self::bind_self_deps(e, table));
+                        exprs.push(crate::pending::name_row_type(Self::bind_self_deps(e, table), rel.rowtype));
                         let ty = match item.expr_type {
                             Some(_) if item.self_row => pgarbor_types::TypeId::of(rel.rowtype),
+                            Some(t) if t.oid == crate::pending::PENDING_ROWTYPE => pgarbor_types::TypeId::of(rel.rowtype),
                             ty => ty.unwrap_or(pgarbor_types::TypeId::TEXT),
                         };
                         expr_types.push(ty);

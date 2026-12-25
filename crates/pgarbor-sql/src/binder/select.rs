@@ -342,6 +342,8 @@ fn bind_plain_body(b: &mut Binder, q: &Query, qctx: &QueryCtx, order_items: &[Or
             let locking = bind_locking(b, &q.locks, LockSite::Select(&block.select, &block.join_aliases))?;
             let mut block = block;
             lock_entries(b, &mut block.select, &locking)?;
+            // Only now: a locking clause names the alias as the text has it.
+            drop_made_up_aliases(b, &mut block.select.range_table);
             Ok(BoundQuery {
                 ctes: Vec::new(),
                 body: QueryBody::Select(Box::new(block.select)),
@@ -908,6 +910,22 @@ fn bind_locking(b: &mut Binder, locks: &[LockClause], site: LockSite<'_>) -> Res
         out.push(LockingClause { strength, wait, of });
     }
     Ok(out)
+}
+
+/// A level of a stored text is bound: an alias the printer had made up there goes back to the relation's
+/// name, for the next print to choose again (`StoredExpr::generated_aliases`).
+fn drop_made_up_aliases(b: &Binder, range_table: &mut [RangeEntry]) {
+    for entry in range_table {
+        if let RangeKind::Relation { name, pseudo: None, .. } = &entry.kind {
+            if !entry.written_alias && entry.alias != *name && b.env.stored_alias_is_generated(&entry.alias) {
+                entry.alias.clone_from(name);
+            } else if entry.written_alias {
+                if let Some(written) = b.env.stored_written_alias(&entry.alias) {
+                    entry.alias = written;
+                }
+            }
+        }
+    }
 }
 
 /// PG `CheckValidRowMarkRel`: a relation that is row-locked must not be a materialized view, a

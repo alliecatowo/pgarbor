@@ -87,7 +87,11 @@ impl VirtualRelation for PgPolicies {
                 continue;
             }
             let schemaname = schema_name(snap, rel.namespace)?;
-            let shown = |e: &Option<StoredExpr>| opt_expr(ctx.env, TextOwner::Relation(rel.oid), e.as_ref());
+            // The view shows `pg_get_expr` of the columns, which is text.
+            let shown = |e: &Option<StoredExpr>| {
+                let text = e.as_ref().map(|e| ctx.env.list_stored(TextOwner::Relation(rel.oid), e));
+                text.map_or(Datum::Null, |t| Datum::Text(t.into_owned()))
+            };
             for p in &rel.policies {
                 let mut b = RowBuilder::new(schema);
                 b.set("schemaname", d::name(&schemaname))

@@ -155,7 +155,7 @@ impl ColumnNamer for PlanColumnNamer {
             return Some("MERGE_ACTION()".to_string());
         }
         let name = pgarbor_types::text::format::quote_identifier(cols.get(col.attnum as usize - 1)?).ok()?;
-        if self.qualify {
+        if self.qualify && !alias.is_empty() {
             Some(format!("{}.{}", pgarbor_types::text::format::quote_identifier(alias).ok()?, name))
         } else {
             Some(name)
@@ -209,6 +209,8 @@ fn join_word(join_type: JoinType) -> Option<&'static str> {
         JoinType::Full => Some("Full"),
         JoinType::Semi => Some("Semi"),
         JoinType::Anti => Some("Anti"),
+        JoinType::RightSemi => Some("Right Semi"),
+        JoinType::RightAnti => Some("Right Anti"),
     }
 }
 
@@ -247,6 +249,7 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
         NodeKind::BitmapIndexScan(s) => format!("Bitmap Index Scan on {}", s.index.name),
         NodeKind::BitmapOr(_) => "BitmapOr".to_string(),
         NodeKind::BitmapAnd(_) => "BitmapAnd".to_string(),
+        NodeKind::ForeignScan(s) => format!("Foreign Scan on {}", rel_display(&s.table, verbose)?),
         NodeKind::VirtualScan(v) => format!("Seq Scan on {}", rel_display(&v.table, verbose)?),
         NodeKind::ValuesScan(v) => format!("Values Scan on {}", quote_identifier(&v.alias)?),
         NodeKind::FunctionScan(f) => {
@@ -352,6 +355,33 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
 /// Runs BEFORE `setrefs::finalize` (expressions are still bind-time).
 pub fn annotate_node(st: &mut PlannerState<'_>, node: &mut PlanNode) -> Result<()> {
     annotate_all(st, node)
+}
+
+fn note_unshown(st: &mut PlannerState<'_>, node: &PlanNode) -> Result<()> {
+    pgarbor_common::stack::check()?;
+    if let NodeKind::Result(r) = &node.kind
+        && r.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const)
+    {
+        let columns = node.vars.iter().filter_map(|v| match &v.kind {
+            ExprKind::Column(c) if c.levels_up == 0 => Some((node.level, c.rt_index)),
+            _ => None,
+        });
+        st.unshown.extend(columns);
+    }
+    node.children().into_iter().try_for_each(|child| note_unshown(st, child))?;
+    // The relation written to has its name whether or not a scan reads it (`nominalRelation`).
+    if let NodeKind::ModifyTable(m) = &node.kind {
+        st.unshown.remove(&(node.level, m.target.rt));
+    }
+    Ok(())
+}
+
+/// Whether a node of the plan counts into PG `ExplainPreScanNode`'s `rels_used`: a scan or a `ModifyTable`.
+fn reads_a_relation(node: &PlanNode) -> bool {
+    let children = node.children();
+    matches!(node.kind, NodeKind::ModifyTable(_))
+        || children.is_empty() && !matches!(node.kind, NodeKind::Result(_))
+        || children.into_iter().any(reads_a_relation)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -514,7 +544,8 @@ impl ColumnNamer for PropNamer<'_, '_> {
             crate::planner::ROWID_ATTNUM => "ctid",
             _ => return None,
         };
-        Some(if self.base.qualify { format!("{alias}.{system}") } else { system.to_string() })
+        let named = self.base.qualify && alias != "\"\"";
+        Some(if named { format!("{alias}.{system}") } else { system.to_string() })
     }
     fn input_ref(&self, index: u32) -> Option<String> {
         self.base.input_ref(index)
@@ -554,29 +585,6 @@ fn window_calls(st: &PlannerState<'_>, node: &PlanNode, sc: Scope<'_>) -> Result
             text.push_str(&format!(" FILTER (WHERE {})", render_one(st, filter, sc)?));
         }
         text.push_str(&format!(" OVER {}", quote_identifier(&w.window_name)?));
-        // `JSON_ARRAYAGG` and `JSON_OBJECTAGG` are written as the aggregate would be, and keep their
-        // clauses.
-        if let ExprKind::WindowFunc(wf) = &expr.kind {
-            if wf.json.is_some() {
-                let mut planned = expr.clone();
-                planned.kind = ExprKind::Aggref(Box::new(Aggref {
-                    agg: wf.func,
-                    name: call.name.clone(),
-                    args: call.args.clone(),
-                    direct_args: Vec::new(),
-                    kind: AggKind::Normal,
-                    distinct: false,
-                    filter: call.filter.clone().map(Box::new),
-                    order_by: Vec::new(),
-                    star: false,
-                    variadic: false,
-                    levels_up: 0,
-                    json: wf.json,
-                }));
-                text = render_one(st, &planned, sc)?;
-                text.push_str(&format!(" OVER {}", quote_identifier(&w.window_name)?));
-            }
-        }
         out.push((expr.clone(), text));
     }
     Ok(out)
@@ -641,6 +649,9 @@ fn ranges_of(st: &PlannerState<'_>, e: &BoundExpr, level: u32) -> Vec<(String, V
             // A member of an inheritance tree stands for all of it.
             if let Some(member) = st.stand_ins.get(&(level, c.rt_index)).and_then(|rt| place(*rt)) {
                 out[at].0.clone_from(&names[member].0);
+            }
+            if st.unshown.contains(&(level, c.rt_index)) {
+                out[at].0.clear();
             }
         }
         true
@@ -896,7 +907,9 @@ fn agg_key_props(st: &PlannerState<'_>, props: &mut Vec<Prop>, a: &AggregateNode
             let e = a.group_keys.get(*i).ok_or_else(|| PgError::internal("group key order names a missing key"))?;
             items.push(key_text(st, e)?);
         }
-        props.push(prop_list("Group Key", items));
+        if !items.is_empty() {
+            props.push(prop_list("Group Key", items));
+        }
     }
     Ok(())
 }
@@ -975,7 +988,15 @@ fn all_of(st: &PlannerState<'_>, conds: &[(BoundExpr, u32)], sc: Scope<'_>) -> R
 /// True when PostgreSQL's flat range table holds more than one entry: the members of an inheritance tree have one each.
 fn multi_relation(st: &PlannerState<'_>) -> bool {
     // PostgreSQL reads a VALUES list in FROM as a sub-query, so its range table has an entry for each of the two.
-    st.range_names.iter().flatten().map(|(alias, _)| 1 + usize::from(alias == "*VALUES*")).sum::<usize>() > 1
+    let entries = st.range_names.iter().flatten().map(|(alias, _)| 1 + usize::from(alias == "*VALUES*")).sum::<usize>();
+    // A table read through the sub-select that computes its virtual columns for grouping sets is one entry to PostgreSQL,
+    // which puts no sub-select there (`expand_virtual_generated_columns`): the two entries have one name.
+    let wrappers = st.computed.iter().filter(|((level, rt), computed)| {
+        let names = st.range_names.get(*level as usize);
+        let name = |rt: u32| names.and_then(|n| n.get((rt as usize).checked_sub(1)?)).map(|(alias, _)| alias);
+        matches!(computed.members.as_slice(), [only] if name(*only).is_some() && name(*only) == name(*rt))
+    });
+    entries.saturating_sub(wrappers.count()) > 1
         || !st.inherit_scans.is_empty()
         || st.scratch.contains_key(INSERTS_ROWS)
         || st.scratch.contains_key(SET_OPERATION)
@@ -1017,6 +1038,7 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
         }
         NodeKind::BitmapIndexScan(s) => exprs.extend(s.index_cond.iter()),
         NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
+        NodeKind::ForeignScan(s) => exprs.extend(s.filter.iter()),
         NodeKind::VirtualScan(v) => {
             exprs.extend(v.eq_filters.iter().map(|(_, e)| e));
             exprs.extend(v.filter.iter());
@@ -1169,6 +1191,11 @@ struct HiddenScan {
 /// Annotate the whole plan: the root, the sub-plans it references, every CTE body, and any sub-plan no
 /// node references. Each sub-plan is annotated once, with the parameter values of its first reference.
 fn annotate_all(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<()> {
+    note_unshown(st, root)?;
+    // PG `set_rtable_names` takes an empty `rels_used` for no restriction: a plan that reads nothing names all.
+    if !reads_a_relation(root) && !st.subplans.iter().any(|s| reads_a_relation(&s.plan)) {
+        st.unshown.clear();
+    }
     if matches!(&root.kind, NodeKind::ModifyTable(m) if m.op == ModifyOp::Insert && matches!(m.input.kind, NodeKind::ValuesScan(_))) {
         st.scratch.insert(INSERTS_ROWS, 1);
     }
@@ -1493,6 +1520,11 @@ fn dml_scan_output(
     }
     // The dummy relation in place of the scan has PostgreSQL's target list too.
     let dummy = matches!(&child.kind, NodeKind::Result(r) if r.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const));
+    // The `Result` that `show_inherited_projection` puts above the scan has the target list the scan would have.
+    let child = match &child.kind {
+        NodeKind::Project(p) if matches!(p.shown, Some(ShownProject::Result)) => &p.input,
+        _ => child,
+    };
     if !is_plain_scan(child) && !dummy {
         return None;
     }
@@ -1514,6 +1546,12 @@ fn dml_scan_output(
         exprs.push(BoundExpr::null(TypeId::OID));
         exprs.push(BoundExpr::null(rowid.ty));
     } else {
+        // PG `add_row_identity_columns`: `tableoid` tells which table of an inheritance tree a row is in.
+        if let ExprKind::Column(c) = &rowid.kind
+            && inherited
+        {
+            exprs.push(BoundExpr::column(0, c.rt_index, -6, TypeId::OID));
+        }
         exprs.push(rowid);
     }
     Some((exprs, terms_level(child)))
@@ -1579,11 +1617,48 @@ fn insert_output(ins: &InsertSpec, child: &PlanNode) -> Option<(Vec<BoundExpr>, 
     Some((exprs, terms_level(child)))
 }
 
+/// The columns `exprs` read, system columns too, in the order they are first read (PG `pull_var_clause`).
+fn columns_of(exprs: &[BoundExpr]) -> Vec<BoundExpr> {
+    let mut out: Vec<BoundExpr> = Vec::new();
+    for e in exprs {
+        e.walk(&mut |x: &BoundExpr| {
+            if matches!(x.kind, ExprKind::Column(_)) && !out.contains(x) {
+                out.push(x.clone());
+            }
+            true
+        });
+    }
+    out
+}
+
 /// The columns of `scan` that `exprs` read, in the order of the table. The executor reads the whole row and decides
 /// what it needs from it later, so this only shows in EXPLAIN.
 fn read_by(exprs: &[BoundExpr], scan: &PlanNode) -> Vec<BoundExpr> {
     let read = |var: &&BoundExpr| exprs.iter().any(|e| e.any(&mut |x| x == *var));
     scan.vars.iter().filter(read).cloned().collect()
+}
+
+/// What a scan under `ProjectSet` lists. PG gives it the whole table row (`use_physical_tlist`), whatever is read of
+/// it above, unless the table has a dropped column (`build_physical_tlist`) or a system column is read: then only
+/// the columns read.
+fn under_project_set(exprs: &[BoundExpr], child: &PlanNode) -> Option<(Vec<BoundExpr>, u32)> {
+    let mut node = child;
+    loop {
+        match &node.kind {
+            NodeKind::Filter(f) => node = &f.input,
+            NodeKind::Project(p) if p.scan.is_none() => node = &p.input,
+            _ => break,
+        }
+    }
+    let table = match &node.kind {
+        NodeKind::SeqScan(s) => &s.table,
+        NodeKind::IndexScan(s) if s.index_only.is_none() => &s.table,
+        NodeKind::BitmapHeapScan(s) => &s.table,
+        _ => return None,
+    };
+    let narrow = table.col_types.contains(&TypeId::of(0)) || node.vars.len() > table.col_types.len();
+    let vars = if narrow { read_by(exprs, node) } else { node.vars.clone() };
+    Some((vars, terms_level(node)))
 }
 
 /// A table scan, possibly under filters: its output is the table row.
@@ -1620,6 +1695,11 @@ fn ann_shown(
         _ => None,
     };
     let gate = matches!(&node.kind, NodeKind::Filter(f) if f.gate);
+    let computes_row = matches!(&node.kind, NodeKind::Project(p) if matches!(p.shown, Some(ShownProject::Result)));
+    let set_exprs: Option<Vec<BoundExpr>> = match &node.kind {
+        NodeKind::ProjectSet(p) => Some(p.exprs.iter().map(|e| over_input(e, &p.input)).collect()),
+        _ => None,
+    };
     let mut under: Vec<Known> = Vec::new();
     let mut input = Given::default();
     for (i, child) in node.children_mut().into_iter().enumerate() {
@@ -1633,9 +1713,15 @@ fn ann_shown(
         if i == 0 {
             child_pend.output = dml.as_ref().and_then(|(op, slot, assigns, insert, inherited)| dml_scan_output(*op, *slot, assigns, insert.as_ref(), child, *inherited));
             child_pend.row_change = matches!(dml, Some((ModifyOp::Update | ModifyOp::Delete, ..))) && child_pend.output.is_some();
+            if let Some(exprs) = &set_exprs {
+                child_pend.output = under_project_set(exprs, child);
+            }
             // PG's gating `Result` computes that target list, and the scan below it returns the columns it reads.
-            if gate && pend.row_change && is_plain_scan(child) {
-                child_pend.output = pend.output.as_ref().map(|(exprs, _)| (read_by(exprs, child), terms_level(child)));
+            if (gate || computes_row) && pend.row_change && is_plain_scan(child) {
+                child_pend.output = pend.output.as_ref().map(|(exprs, _)| {
+                    let read = if gate { read_by(exprs, child) } else { columns_of(exprs) };
+                    (read, terms_level(child))
+                });
             }
         }
         let given = ann(st, child, child_pend, outer, visited);
@@ -1817,7 +1903,8 @@ fn node_props(
                 // PG's target list of ModifyTable is its RETURNING list, read from the statement's rows.
                 NodeKind::ModifyTable(m) if !m.returning.is_empty() => {
                     let row = st.dml_rows.get(&level).map(|r| r.returning_row(&m.target)).unwrap_or_default();
-                    projected = m.returning.iter().map(|e| over_row(e, &row)).collect();
+                    let columns = m.target.meta.columns.len();
+                    projected = m.returning.iter().map(|e| crate::explain_rows::name_whole_rows(over_row(e, &row), columns)).collect();
                     Some((projected.as_slice(), level))
                 }
                 NodeKind::IndexScan(IndexScan { index_only: Some(only), .. }) => {
@@ -1926,6 +2013,15 @@ fn node_props(
                 props.push(prop_text("Index Cond", text));
             }
         }
+        NodeKind::ForeignScan(s) => {
+            push_filter(st, &mut props, "Filter", s.filter.as_ref(), pend_all, sc_scan)?;
+            for (label, value) in &s.explain {
+                props.push(prop_text(label, value.clone()));
+            }
+            if let Some(size) = s.file_size {
+                props.push(prop_text("Foreign File Size", format!("{size} b")));
+            }
+        }
         NodeKind::VirtualScan(v) => push_filter(st, &mut props, "Filter", v.filter.as_ref(), pend_all, sc_scan)?,
         NodeKind::ValuesScan(v) => push_filter(st, &mut props, "Filter", v.filter.as_ref(), pend_all, sc_scan)?,
         NodeKind::FunctionScan(f) => {
@@ -1974,7 +2070,7 @@ fn node_props(
             // parentheses, one it only passes on from further down has two.
             let computes = node.children().first().is_some_and(|c| {
                 use NodeKind as K;
-                matches!(c.kind, K::SeqScan(_) | K::IndexScan(_) | K::BitmapHeapScan(_) | K::VirtualScan(_) | K::ValuesScan(_) | K::FunctionScan(_) | K::CteScan(_) | K::Result(_) | K::Project(_) | K::Aggregate(_))
+                matches!(c.kind, K::SeqScan(_) | K::IndexScan(_) | K::BitmapHeapScan(_) | K::ForeignScan(_) | K::VirtualScan(_) | K::ValuesScan(_) | K::FunctionScan(_) | K::CteScan(_) | K::Result(_) | K::Project(_) | K::Aggregate(_))
             });
             let sc_window = if computes { Scope { below: &input.under, ..sc_up } } else { sc_up };
             props.push(prop_text("Window", window_text(st, w, sc_window)?));
@@ -2337,6 +2433,7 @@ mod tests {
             inner_keys: Vec::new(),
             eq_ops: Vec::new(),
             qual: None,
+            parallel: false,
         };
         PlanNode::new(NodeKind::HashJoin(Box::new(join)), Vec::new())
     }
@@ -2398,6 +2495,8 @@ mod tests {
         assert_eq!(node_label(&hash_join(JoinType::Inner), false).unwrap(), "Hash Join");
         assert_eq!(node_label(&hash_join(JoinType::Left), false).unwrap(), "Hash Left Join");
         assert_eq!(node_label(&hash_join(JoinType::Full), false).unwrap(), "Hash Full Join");
+        assert_eq!(node_label(&hash_join(JoinType::RightSemi), false).unwrap(), "Hash Right Semi Join");
+        assert_eq!(node_label(&hash_join(JoinType::RightAnti), false).unwrap(), "Hash Right Anti Join");
         assert_eq!(node_label(&nested_loop(JoinType::Inner), false).unwrap(), "Nested Loop");
         assert_eq!(node_label(&nested_loop(JoinType::Left), false).unwrap(), "Nested Loop Left Join");
         assert_eq!(node_label(&nested_loop(JoinType::Anti), false).unwrap(), "Nested Loop Anti Join");
@@ -2461,6 +2560,46 @@ mod tests {
         assert_eq!(node.props.len(), 1);
         assert_eq!(node.props[0].key, "Filter");
         assert_eq!(node.props[0].value, PropValue::Text("false".to_string()));
+    }
+
+    #[test]
+    fn explain_parallel_hash_and_workers_planned_text() {
+        let mut join = hash_join(JoinType::RightSemi);
+        if let NodeKind::HashJoin(h) = &mut join.kind {
+            h.parallel = true;
+        }
+        let mut gather = PlanNode::new(
+            NodeKind::Gather(Box::new(crate::plan::GatherNode {
+                input: join,
+                workers: 2,
+                single_copy: false,
+                merge: Vec::new(),
+                hidden: false,
+                serial: Vec::new(),
+                append_aware: false,
+            })),
+            Vec::new(),
+        );
+        gather.props.push(Prop { key: "Workers Planned".to_string(), value: PropValue::Int(2) });
+        let plan = crate::plan::Plan {
+            kind: crate::plan::PlanKind::Select,
+            root: gather,
+            subplans: Vec::new(),
+            ctes: Vec::new(),
+            output: Vec::new(),
+            param_types: Vec::new(),
+            view_access: Vec::new(),
+            depends_on_role: false,
+            deps: Default::default(),
+            unscanned: Vec::new(),
+            partitioned: Vec::new(),
+            catalog_version: pgarbor_catalog::CatalogVersion::default(),
+        };
+        let opts = pgarbor_sql::ir::ExplainOptions { costs: false, ..Default::default() };
+        let lines = crate::explain_fmt::render(&plan, &opts, &crate::explain_fmt::ExplainSession::default()).expect("render");
+        assert!(lines.iter().any(|l| l == "  Workers Planned: 2"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Parallel Hash Right Semi Join")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("->  Parallel Hash")), "{lines:?}");
     }
 }
 
