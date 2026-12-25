@@ -13,6 +13,7 @@ from contextlib import closing
 from functools import wraps
 from pathlib import Path
 
+from authlib.integrations.base_client.errors import OAuthError
 from authlib.integrations.flask_client import OAuth
 from flask import Flask, abort, g, redirect, render_template, request, session, url_for
 from flask_wtf.csrf import CSRFProtect
@@ -95,7 +96,7 @@ def app_for(root, *, local=False):
                 "Cache-Control": "no-store",
                 "X-Content-Type-Options": "nosniff",
                 "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-                "Referrer-Policy": "no-referrer",
+                "Referrer-Policy": "same-origin",
             }
         )
         return response
@@ -120,7 +121,10 @@ def app_for(root, *, local=False):
     def callback():
         if local:
             abort(404)
-        claims = identity.authorize_access_token()["userinfo"]
+        try:
+            claims = identity.authorize_access_token()["userinfo"]
+        except OAuthError:
+            return 'Sign-in was canceled or failed. <a href="/login">Try again</a>', 401
         if claims["iss"] != issuer or not claims["sub"]:
             abort(403)
         session.clear()

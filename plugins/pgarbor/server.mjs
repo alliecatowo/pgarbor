@@ -17,8 +17,14 @@ const tools = [
 }));
 
 const config = join(homedir(), '.pgarbor', 'agent-db');
-const db = process.env.PGARBOR_AGENT_DB ||
+const override = process.env.PGARBOR_AGENT_DB;
+function selectedFile() {
+  try {
+    return override ||
     (lstatSync(config,{throwIfNoEntry:false})?.isFile() && readFileSync(config,'utf8').trimEnd());
+  } catch { return undefined; }
+}
+const db = selectedFile();
 
 function invoke({name,arguments:args={}}) {
   const schema = tools.find(t => t.name===name)?.inputSchema;
@@ -29,12 +35,12 @@ function invoke({name,arguments:args={}}) {
       ('sql' in args && (!args.sql.trim() || args.sql.length>16384 || args.sql.includes('\0'))))
     throw new Error('Invalid tool or arguments. Check tools/list.');
   if (!db || !isAbsolute(db) || !db.endsWith('.pga') || !lstatSync(db,{throwIfNoEntry:false})?.isFile())
-    throw new Error('Set ~/.pgarbor/agent-db to the absolute path of one regular .pga file and restart the host.');
+    throw new Error('Set ' + (override ? 'PGARBOR_AGENT_DB' : '~/.pgarbor/agent-db') + ' to the absolute path of one regular .pga file and restart the host.');
   const command = name==='branches' ? ['branch','list'] :
     name==='schema_diff' ? ['branch','diff',args.branch] :
     ['exec','--read-only','--branch',args.branch,'--command-stdin'];
   const input = name==='tables' ?
-    "SELECT table_name FROM information_schema.tables WHERE table_schema='public' ORDER BY table_name" : args.sql;
+    "SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE' ORDER BY table_name" : args.sql;
   const result = spawnSync(process.env.PGARBOR_BIN || 'pgarbor',['--json',...command,'--db',db],
     {input,encoding:'utf8',timeout:10000,killSignal:'SIGKILL',maxBuffer:262144});
   if (result.error) throw new Error(result.error.code==='ENOENT' ? 'Install pgarbor on PATH.' :
@@ -44,28 +50,38 @@ function invoke({name,arguments:args={}}) {
 }
 
 const versions=['2025-11-25','2025-06-18','2025-03-26','2024-11-05'];
-const send = value => process.stdout.write(JSON.stringify({jsonrpc:'2.0',...value})+'\n');
+const send = value => process.stdout.write(JSON.stringify(value)+'\n');
+const response = value => ({jsonrpc:'2.0',...value});
 for await (const line of createInterface({input:process.stdin})) {
   let req;
   try { req=JSON.parse(line); }
-  catch { send({id:null,error:{code:-32700,message:'Parse error'}}); continue; }
+  catch { send(response({id:null,error:{code:-32700,message:'Parse error'}})); continue; }
+  if (Array.isArray(req) && req.length) {
+    const results=req.map(dispatch).filter(Boolean);
+    if (results.length) send(results);
+  } else {
+    const result=dispatch(req);
+    if (result) send(result);
+  }
+}
+
+function dispatch(req) {
   if (req?.jsonrpc!=='2.0'||typeof req.method!=='string') {
-    send({id:null,error:{code:-32600,message:'Invalid request'}}); continue;
+    return response({id:null,error:{code:-32600,message:'Invalid request'}});
   }
   const {method,id,params}=req;
-  if (id===undefined) continue;
+  if (id===undefined) return;
   switch (method) {
     case 'initialize':
-      send({id,result:{protocolVersion:versions.includes(params?.protocolVersion)?params.protocolVersion:versions[0],
-        serverInfo:{name:'pgarbor',version:'0.1.1'},capabilities:{tools:{}}}}); break;
-    case 'ping': send({id,result:{}}); break;
-    case 'resources/list': send({id,result:{resources:[]}}); break;
-    case 'resources/templates/list': send({id,result:{resourceTemplates:[]}}); break;
-    case 'tools/list': send({id,result:{tools}}); break;
+      return response({id,result:{protocolVersion:versions.includes(params?.protocolVersion)?params.protocolVersion:versions[0],
+        serverInfo:{name:'pgarbor',version:'0.1.2'},capabilities:{tools:{}}}});
+    case 'ping': return response({id,result:{}});
+    case 'resources/list': return response({id,result:{resources:[]}});
+    case 'resources/templates/list': return response({id,result:{resourceTemplates:[]}});
+    case 'tools/list': return response({id,result:{tools}});
     case 'tools/call':
-      try { send({id,result:{content:[{type:'text',text:invoke(params)}]}}); }
-      catch(e) { send({id,result:{isError:true,content:[{type:'text',text:e.message}]}}); }
-      break;
-    default: send({id,error:{code:-32601,message:'Unknown method'}});
+      try { return response({id,result:{content:[{type:'text',text:invoke(params)}]}}); }
+      catch(e) { return response({id,result:{isError:true,content:[{type:'text',text:e.message}]}}); }
+    default: return response({id,error:{code:-32601,message:'Unknown method'}});
   }
 }

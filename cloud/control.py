@@ -134,13 +134,12 @@ class Workspace:
                 raise ValueError("Project quota reached")
             self.db.execute("INSERT INTO projects VALUES(?)", (project,))
             dest = self.path(project)
-            with dest.open("xb") as output:
-                try:
-                    with snapshot.open("rb") as source:
-                        shutil.copyfileobj(source, output)
-                    output.flush()
-                    self.run(project, "verify", dest)
-                except Exception:
-                    dest.unlink(missing_ok=True)
-                    raise
+            output = dest.open("xb")
+            try:
+                with output, snapshot.open("rb") as source:
+                    shutil.copyfileobj(source, output)
+                self.run(project, "verify", dest)
+            except Exception:
+                dest.unlink(missing_ok=True)
+                raise
         return project
