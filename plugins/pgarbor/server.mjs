@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import {spawnSync} from 'node:child_process';
-import {lstatSync} from 'node:fs';
-import {isAbsolute} from 'node:path';
+import {homedir} from 'node:os';
+import {lstatSync, readFileSync} from 'node:fs';
+import {isAbsolute, join} from 'node:path';
 import {createInterface} from 'node:readline';
 
 const branch = {type:'string', pattern:'^[A-Za-z0-9_][A-Za-z0-9_./-]{0,127}$'};
@@ -15,6 +16,10 @@ const tools = [
   inputSchema:{type:'object',properties,required:Object.keys(properties),additionalProperties:false}
 }));
 
+const config = join(homedir(), '.pgarbor', 'agent-db');
+const db = process.env.PGARBOR_AGENT_DB ||
+    (lstatSync(config,{throwIfNoEntry:false})?.isFile() && readFileSync(config,'utf8').trimEnd());
+
 function invoke({name,arguments:args={}}) {
   const schema = tools.find(t => t.name===name)?.inputSchema;
   if (!schema || !args || typeof args!=='object' || Array.isArray(args) ||
@@ -23,9 +28,8 @@ function invoke({name,arguments:args={}}) {
       ('branch' in args && !new RegExp(branch.pattern).test(args.branch)) ||
       ('sql' in args && (!args.sql.trim() || args.sql.length>16384 || args.sql.includes('\0'))))
     throw new Error('Invalid tool or arguments. Check tools/list.');
-  const db = process.env.PGARBOR_AGENT_DB;
   if (!db || !isAbsolute(db) || !db.endsWith('.pga') || !lstatSync(db,{throwIfNoEntry:false})?.isFile())
-    throw new Error('Set PGARBOR_AGENT_DB to one absolute, regular .pga file and restart the host.');
+    throw new Error('Set ~/.pgarbor/agent-db to the absolute path of one regular .pga file and restart the host.');
   const command = name==='branches' ? ['branch','list'] :
     name==='schema_diff' ? ['branch','diff',args.branch] :
     ['exec','--read-only','--branch',args.branch,'--command-stdin'];
@@ -53,8 +57,10 @@ for await (const line of createInterface({input:process.stdin})) {
   switch (method) {
     case 'initialize':
       send({id,result:{protocolVersion:versions.includes(params?.protocolVersion)?params.protocolVersion:versions[0],
-        serverInfo:{name:'pgarbor',version:'0.1.0'},capabilities:{tools:{}}}}); break;
+        serverInfo:{name:'pgarbor',version:'0.1.1'},capabilities:{tools:{}}}}); break;
     case 'ping': send({id,result:{}}); break;
+    case 'resources/list': send({id,result:{resources:[]}}); break;
+    case 'resources/templates/list': send({id,result:{resourceTemplates:[]}}); break;
     case 'tools/list': send({id,result:{tools}}); break;
     case 'tools/call':
       try { send({id,result:{content:[{type:'text',text:invoke(params)}]}}); }

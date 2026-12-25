@@ -5,10 +5,11 @@ Install Node 22.12+ and a current PGArbor CLI on PATH. From a trusted checkout u
 ```sh
 pgarbor init sample.pga
 pgarbor exec sample.pga -c 'CREATE TABLE trees(id int PRIMARY KEY, stock int); INSERT INTO trees VALUES (1,8)'
-export PGARBOR_AGENT_DB="$PWD/sample.pga"
+mkdir -p "$HOME/.pgarbor"
+(umask 077 && set -C && printf '%s\n' "$PWD/sample.pga" > "$HOME/.pgarbor/agent-db")
 ```
 
-Choose a host and launch it from this shell. GUI clients may need the same absolute path configured in their MCP server environment. Restart after changing files.
+Choose a host and launch it from this shell. The file selector is shared by local plugin sessions for your user. If it already exists, review it before changing it. Restart after changes. Hosts forwarding PGARBOR_AGENT_DB override the selector. Keep the CLI on PATH for Codex.
 
 ```sh
 codex plugin marketplace add "$PWD"
