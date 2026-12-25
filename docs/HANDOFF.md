@@ -1,6 +1,6 @@
 # PGArbor master handoff
 
-Written 2026-12-24 for the next engineer or agent (Codex), last updated that day at 17:08, with the weekly usage at 99%. It says what PGArbor is meant to become, how it is built and
+Written 2026-12-24 for the next engineer or agent (Codex), last updated that day at 17:30, with the weekly usage at 99%. It says what PGArbor is meant to become, how it is built and
 why, where it stands, what was being worked on, what is open and how to work faster than we did.
 Numbers come from real runs and name their revision. Where something was not checked, it says so.
 
@@ -50,21 +50,21 @@ of the worst gaps (missing `pgcrypto`, very slow serial columns) are visible in 
 
 | Measure | Result | Revision |
 |---|---|---|
-| PostgreSQL's regression files | **189 of 235** (PostgreSQL itself: 203 in the same setup) | `c802e68a9`, with the test library, see below |
-| PostgreSQL's isolation files | **124 of 130** (PostgreSQL itself: 128) | `c802e68a9` |
+| PostgreSQL's regression files | **196 of 235** (PostgreSQL itself: 203 in the same setup) | `ecd4b23df`, with the test library, see below |
+| PostgreSQL's isolation files | **125 of 130** (PostgreSQL itself: 128) | `ecd4b23df` |
 | The same for `main` | 176 of 235, 123 of 130 | `90511f270`, without the test library |
 | Differing lines in the regression files | 8,923 (before: 11,206) | |
 | Our recorded cases | 5,828 of 5,837 on Linux, 5,826 on a Mac | every landing |
 | Random queries compared with 18.7 | 3,000 queries, no wrong rows | `c802e68a9` |
 
 - **Newer than the full run.** Since then `conversion`, `create_type`, `foreign_key`, `copy2`, `alter_generic`, `select_views`,
-  `vacuum_parallel` and `regex` match in single runs on the merged code (`8f2f42d4f`). That should make 197. A full run of `ecd4b23df`
-  was started at 16:56. Its result goes into `docs/PARITY.md` and into #188. Quote 189 until then.
+  `vacuum_parallel` and `regex` match in single runs on the merged code (`8f2f42d4f`). The full run of `ecd4b23df` gave 196: these eight
+  passed, and `tsrf` broke (6 lines of plan text, being repaired). `attribute_version` and `generated_virtual` reached 0 lines after that run.
 - **The test library.** Many regression files need functions from PostgreSQL's `regress.c`. We have them in Rust in
-  `crates/pgarbor-regress`, behind the cargo feature `regress-library`, off by default. The 189 were measured with it.
+  `crates/pgarbor-regress`, behind the cargo feature `regress-library`, off by default. All numbers since `c802e68a9` were measured with it.
   Always say so next to the number.
 - **One isolation file, `multiple-row-versions`, ran into a time limit** in the full run on an overloaded machine. It
-  passed three times out of three alone, on this build and on the one before. It is counted as passing in the 124.
+  passed three times out of three alone, on this build and on the one before. It is counted as passing.
 - PostgreSQL itself fails 32 regression files in our setup (platform, collation, libraries). So 29 regression files and
   5 isolation files are really ours.
 - 2 recorded cases differ on a Mac only, in the last digit of a floating point function. 9 cases can't be recorded by
@@ -138,18 +138,17 @@ wrong rows in them. What was missing is not more or fewer checks but **the right
 
 ### Builds: what makes them slow and big
 
-Found on December 24. Only the first repair has begun (`wip/fast-1`).
+Found on December 24. Items 1 and 4 are done. Item 2 is done in the swarm scripts only.
 
 1. **`crates/pgarbor/tests` built 105 separate test programs.** Each links a whole copy of the engine, about 160 MB. That is nearly all of the 16 to
    19 GB in each work folder, and of the 52 GB in the folder the landing tests use. `wip/fast-1` moves 104 of them into the one program `it`;
-   `replace_memory.rs` stays alone, because it replaces the memory allocator. *Left:* compile, check that no test got lost (`cargo nextest list` before and
-   after), land. New tests always go into `it`.
-2. **Incremental builds are off** (`incremental = false` under `[profile.dev]` in `Cargo.toml`). Try `CARGO_INCREMENTAL=1` in the engineers' folders: it
-   should help most after a small change in a large crate, and it costs space. Not measured yet.
+   `replace_memory.rs` stays alone, because it replaces the memory allocator. Landed: all 2,767 tests still run, and the test build of this crate takes 1.1 GB. New tests always go into `it`.
+2. **Incremental builds are off** (`incremental = false` under `[profile.dev]` in `Cargo.toml`). Measured with a one-line change in
+   `pgarbor-catalog`: about 70 s without, 8 to 21 s with it, for 4.4 GB instead of 1.1 GB. Set `CARGO_PROFILE_DEV_INCREMENTAL=true` (the swarm scripts do).
 3. **Every new work folder builds everything from zero.** Idea, not tried: copy a finished `target` folder with `cp -cR` (takes no space on APFS) and give
    the unchanged source files an older time than the build. Check that tests using `CARGO_MANIFEST_DIR` then read the right folder.
-4. **The full suites use the release profile** with `lto = "thin"` and `codegen-units = 1`: 4 min 43 s for one build. A profile of its own without both is enough
-   for test runs.
+4. **The full suites use the release profile** with `lto = "thin"` and `codegen-units = 1`: 4 min 43 s for one build. The suite script now
+   turns both off through environment variables.
 5. **Five crates are very large:** types, sql and catalog with about 104,000 lines each, exec 71,000, plan 48,000. Any change compiles the whole crate again.
    Moving generated tables into crates of their own would help.
 6. Three hung commands cost up to 28 minutes each: `ls` is an alias for `eza` on the owner's Mac and can hang without a terminal. Use `/bin/ls`.
@@ -457,7 +456,9 @@ unfinished work**: merge `parity/integration` into it, read its last commits, fi
 | `wip/fast-1` | faster and smaller builds, see section 4 | 104 test files moved | `crates/pgarbor/tests/` | compile, compare the number of tests, land |
 | `wip/ext-5` | extension `seg`: its own test passes, version 1.2 is missing | | | nobody works on it |
 
-A full run of both suites on `ecd4b23df` was at 94 of 235 regression files at 17:07.
+Landed after this table was written: `horizon-1`, `prep-3`, `catdml-1`, `fast-1`, `rowtype-2`, `text-6` and the first part of `server-1`. The engineers
+went on in `wip/catdml-2` (rest of `create_view` and `merge`, `COPY` into catalogs), `wip/rowtype-3` (`eval-plan-qual*`, `rowtypes_alter`), `wip/views-3`
+(`updatable_views`, `rowsecurity`), `wip/coll-1` (`collate.icu.utf8`, `stats`) and a new `text` branch (`tsrf` first).
 
 **The planner port, if it was cut off.** It lives in `crates/pgarbor-plan/src/optimizer/` and follows PostgreSQL function by function with the same
 names: `pathnodes.rs`, `pathnode.rs`, `costsize.rs`, `allpaths.rs`, `joinpath.rs`, `joinrels.rs`, `relnode.rs`, `pathkeys.rs`, `equivclass.rs`, the
