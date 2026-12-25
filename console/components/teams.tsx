@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import Projects from "./projects";
+import Sessions from "./sessions";
 import Usage from "./usage";
 import useSWR, { useSWRConfig } from "swr";
 export default function Teams({
@@ -231,17 +232,23 @@ export default function Teams({
     );
   return (
     <div className="space-y-5">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0 break-all">
           <p className="text-xs text-muted-foreground">
             {window.location.host}
           </p>
           <span>{session.data.user.email}</span>
         </div>
-        <Button variant="outline" onClick={() => client.signOut()}>
-          <LogOut />
-          Sign out
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          <Sessions
+            key={session.data.session.id}
+            sessionId={session.data.session.id}
+          />
+          <Button variant="outline" onClick={() => client.signOut()}>
+            <LogOut />
+            Sign out
+          </Button>
+        </div>
       </div>
       {user && (
         <Inbox

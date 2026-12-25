@@ -141,6 +141,48 @@ export async function onboarding({
     try {
       const again = await login(await returning.newPage(), "lee");
       expect(again?.user.id).toBe(person.id);
+      const summary = origin + "/api/directory/sessions";
+      const response = await guest.request.get(summary);
+      expect(response.status()).toBe(200);
+      expect(response.headers()["cache-control"]).toContain("no-store");
+      const { sessions } = await response.json();
+      expect(sessions.map((item) => item.current)).toEqual([true, false]);
+      for (const item of sessions) {
+        expect(Object.keys(item).sort()).toEqual([
+          "browser",
+          "current",
+          "expires",
+          "started",
+        ]);
+        expect(item.browser).toBe("Chrome");
+        expect(Date.parse(item.started)).toBeLessThan(Date.parse(item.expires));
+      }
+      await view.getByRole("button", { name: "Sessions", exact: true }).click();
+      const panel = view.getByRole("dialog", { name: "Active sessions" });
+      await expect(panel.getByText("This session")).toBeVisible();
+      await expect(panel.getByText("2 active sessions")).toBeVisible();
+      expect(
+        await panel.evaluate((el) => el.scrollWidth <= el.clientWidth),
+      ).toBe(true);
+      const end = panel.getByRole("button", {
+        name: "Sign out other sessions",
+      });
+      await end.click();
+      await panel.getByRole("button", { name: "Cancel" }).click();
+      expect((await returning.request.get(summary)).status()).toBe(200);
+      await end.click();
+      await panel.getByRole("button", { name: "Confirm sign-out" }).click();
+      await expect(panel.getByText("Other sessions signed out.")).toBeVisible();
+      await expect(panel.getByRole("listitem")).toHaveCount(1);
+      await expect(end).toHaveCount(0);
+      expect((await returning.request.get(summary)).status()).toBe(401);
+      expect((await guest.request.get(summary)).status()).toBe(200);
+      expect((await page.request.get(endpoint)).status()).toBe(200);
+      await panel.getByRole("button", { name: "Refresh" }).click();
+      await expect(panel.getByText("Only this session")).toBeVisible();
+      console.log(
+        "Private session summary, cancellation, other sign-out and account isolation passed",
+      );
     } finally {
       await returning.close();
     }

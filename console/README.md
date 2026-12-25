@@ -174,6 +174,14 @@ The plan prints the [Better Auth schema diff](https://better-auth.com/docs/conce
 
 Verification checks the directory diff, queue revision and selected effective permissions, including the worker's lack of account and session reads. Run a separate privilege audit before admitting customers. Run `mise run platform projects` to test a clean installation, repeat application, permission drift and actual job execution on a disposable database. The browser drill exercises both identities and service roles. The encrypted restore drill restores project data into quarantine and does not recreate live logins.
 
+### Review account sessions
+
+Open **Teams → Sessions** from a recent sign-in. The [session summary](app/api/directory/sessions/route.ts) uses the host's Better Auth instance and checks session freshness. Its private, uncached response contains only a browser family estimate, sign-in and expiration times, and a current-session flag. An account can have multiple sessions from the same browser family.
+
+**Sign out other sessions** requires confirmation. It uses [Better Auth session management](https://better-auth.com/docs/concepts/session-management) to keep the current session and revoke the account's other sessions on this host across all organizations. Identity provider sessions, other customer hosts, downloaded files and browser copies remain separate. Follow your provider's lost-device procedure as well. **Sign out** ends the current session instead.
+
+Run `mise run platform projects browser` to test two Keycloak sign-ins, cancellation, revocation and an unrelated account with a disposable database.
+
 ### Invite and manage teammates
 
 Sign in with the configured provider and open **Teams**. Create or select an organization. The active organization appears above its people. Each organization supports five people in the pilot.
