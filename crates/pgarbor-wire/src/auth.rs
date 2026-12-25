@@ -50,7 +50,7 @@
 use pgarbor::RoleAuth;
 use pgarbor_common::{PgError, Result, Severity, SqlState};
 
-use crate::config::AuthPolicy;
+use crate::config::{AuthPolicy, HbaAuthMethod, HbaConfig, HbaMatchOutcome};
 use crate::backend::Backend;
 use crate::conn_io::ConnIo;
 use crate::error::{WireError, WireResult};
@@ -139,6 +139,38 @@ pub fn verify_plain_password(stored_verifier: &str, user: &str, password: &str) 
     Ok(false)
 }
 
+/// Pick the authentication method by evaluating a `pg_hba.conf` rule set (first match wins).
+pub fn choose_method_with_hba(
+    hba: &HbaConfig,
+    role: Option<&RoleAuth>,
+    peer: &PeerInfo,
+    user: &str,
+    database: &str,
+    is_ssl: bool,
+    is_gss: bool,
+    server_ip: Option<std::net::IpAddr>,
+    is_replication: bool,
+) -> Result<AuthMethod> {
+    let outcome = hba.match_connection(peer, user, database, is_ssl, is_gss, server_ip, is_replication, None)?;
+    let rule = match outcome {
+        HbaMatchOutcome::Matched(r) => r,
+        HbaMatchOutcome::NoMatch => return Err(pg_hba_error_with_enc(peer, user, database, is_ssl)),
+    };
+    let verifier = role.and_then(|r| r.password_verifier.as_deref());
+    let scram = verifier.is_some_and(|v| v.starts_with("SCRAM-SHA-256$"));
+    match &rule.auth_method {
+        HbaAuthMethod::Trust => Ok(AuthMethod::Trust),
+        HbaAuthMethod::Reject => Err(pg_hba_reject_error(peer, user, database, is_ssl)),
+        HbaAuthMethod::Password => Ok(AuthMethod::Cleartext),
+        HbaAuthMethod::Md5 => Ok(if scram { AuthMethod::Scram } else { AuthMethod::Md5 }),
+        HbaAuthMethod::ScramSha256 => Ok(AuthMethod::Scram),
+        HbaAuthMethod::Unsupported(method) => Err(PgError::unimplemented(
+            "HBA-METHOD",
+            format!("authentication method \"{method}\" in pg_hba.conf"),
+        )),
+    }
+}
+
 /// Run the exchange (module docs). `deadline` bounds every password read.
 pub fn authenticate(
     io: &mut ConnIo,
@@ -150,7 +182,25 @@ pub fn authenticate(
         Ok(r) => r,
         Err(e) => return send_fatal(io, e),
     };
-    let method = match choose_method(shared.config.auth, role.as_ref(), io.peer(), &startup.user, &startup.database) {
+    let method_result = match &shared.config.hba {
+        Some(hba_lock) => {
+            let hba = hba_lock.read().unwrap_or_else(|e| e.into_inner());
+            let server_ip = io.local_addr().map(|a| a.ip());
+            choose_method_with_hba(
+                &hba,
+                role.as_ref(),
+                io.peer(),
+                &startup.user,
+                &startup.database,
+                false,
+                false,
+                server_ip,
+                false,
+            )
+        }
+        None => choose_method(shared.config.auth, role.as_ref(), io.peer(), &startup.user, &startup.database),
+    };
+    let method = match method_result {
         Ok(m) => m,
         Err(e) => return send_fatal(io, e),
     };
@@ -246,10 +296,29 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn pg_hba_error(peer: &PeerInfo, user: &str, database: &str) -> PgError {
-    let host = peer.addr.map(|a| a.ip().to_string()).unwrap_or_else(|| "local".to_string());
-    PgError::new(SqlState::INVALID_AUTHORIZATION_SPECIFICATION,
-        format!("no pg_hba.conf entry for host \"{host}\", user \"{user}\", database \"{database}\", no encryption"))
-        .with_severity(Severity::Fatal)
+    pg_hba_error_with_enc(peer, user, database, false)
+}
+
+fn pg_hba_error_with_enc(peer: &PeerInfo, user: &str, database: &str, is_ssl: bool) -> PgError {
+    let enc = if is_ssl { "SSL encryption" } else { "no encryption" };
+    let msg = if peer.is_unix && peer.addr.is_none() {
+        format!("no pg_hba.conf entry for local user \"{user}\", database \"{database}\"")
+    } else {
+        let host = peer.addr.map(|a| a.ip().to_string()).unwrap_or_else(|| "local".to_string());
+        format!("no pg_hba.conf entry for host \"{host}\", user \"{user}\", database \"{database}\", {enc}")
+    };
+    PgError::new(SqlState::INVALID_AUTHORIZATION_SPECIFICATION, msg).with_severity(Severity::Fatal)
+}
+
+fn pg_hba_reject_error(peer: &PeerInfo, user: &str, database: &str, is_ssl: bool) -> PgError {
+    let enc = if is_ssl { "SSL encryption" } else { "no encryption" };
+    let msg = if peer.is_unix && peer.addr.is_none() {
+        format!("pg_hba.conf rejects connection for local user \"{user}\", database \"{database}\"")
+    } else {
+        let host = peer.addr.map(|a| a.ip().to_string()).unwrap_or_else(|| "local".to_string());
+        format!("pg_hba.conf rejects connection for host \"{host}\", user \"{user}\", database \"{database}\", {enc}")
+    };
+    PgError::new(SqlState::INVALID_AUTHORIZATION_SPECIFICATION, msg).with_severity(Severity::Fatal)
 }
 
 fn password_failure(user: &str) -> PgError {
@@ -303,5 +372,98 @@ mod tests {
         let e = choose_method(AuthPolicy::Auto, None, &remote, "u", "d").unwrap_err();
         assert_eq!(e.sqlstate, SqlState::INVALID_AUTHORIZATION_SPECIFICATION);
         assert!(e.message.contains("no pg_hba.conf entry"));
+    }
+
+    #[test]
+    fn hba_enforces_order_methods_and_reject() {
+        use crate::config::{HbaAddrPattern, HbaConnType, HbaDbPattern, HbaRule, HbaUserPattern};
+        let rules = vec![
+            HbaRule {
+                rule_number: 1,
+                file_name: "pg_hba.conf".into(),
+                line_number: 1,
+                conn_type: HbaConnType::Local,
+                databases: vec![HbaDbPattern::All],
+                users: vec![HbaUserPattern::Exact("postgres".into())],
+                address: None,
+                raw_address: None,
+                raw_netmask: None,
+                auth_method: HbaAuthMethod::Trust,
+                options: Vec::new(),
+                error: None,
+            },
+            HbaRule {
+                rule_number: 2,
+                file_name: "pg_hba.conf".into(),
+                line_number: 2,
+                conn_type: HbaConnType::Host,
+                databases: vec![HbaDbPattern::Exact("blocked".into())],
+                users: vec![HbaUserPattern::All],
+                address: Some(HbaAddrPattern::All),
+                raw_address: Some("0.0.0.0/0".into()),
+                raw_netmask: None,
+                auth_method: HbaAuthMethod::Reject,
+                options: Vec::new(),
+                error: None,
+            },
+            HbaRule {
+                rule_number: 3,
+                file_name: "pg_hba.conf".into(),
+                line_number: 3,
+                conn_type: HbaConnType::Host,
+                databases: vec![HbaDbPattern::All],
+                users: vec![HbaUserPattern::All],
+                address: Some(HbaAddrPattern::Cidr { ip: "127.0.0.1".parse().unwrap(), prefix_len: 32 }),
+                raw_address: Some("127.0.0.1/32".into()),
+                raw_netmask: None,
+                auth_method: HbaAuthMethod::ScramSha256,
+                options: Vec::new(),
+                error: None,
+            },
+            HbaRule {
+                rule_number: 4,
+                file_name: "pg_hba.conf".into(),
+                line_number: 4,
+                conn_type: HbaConnType::Host,
+                databases: vec![HbaDbPattern::All],
+                users: vec![HbaUserPattern::All],
+                address: Some(HbaAddrPattern::Cidr { ip: "10.0.0.0".parse().unwrap(), prefix_len: 8 }),
+                raw_address: Some("10.0.0.0/8".into()),
+                raw_netmask: None,
+                auth_method: HbaAuthMethod::Md5,
+                options: Vec::new(),
+                error: None,
+            },
+        ];
+        let hba = HbaConfig::new(rules);
+        let unix = PeerInfo { addr: None, is_unix: true };
+        assert_eq!(choose_method_with_hba(&hba, None, &unix, "postgres", "app", false, false, None, false).unwrap(), AuthMethod::Trust);
+        let err = choose_method_with_hba(&hba, None, &unix, "other", "app", false, false, None, false).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::INVALID_AUTHORIZATION_SPECIFICATION);
+        assert!(err.message.contains("local user \"other\""));
+
+        let loopback = PeerInfo { addr: Some("127.0.0.1:54321".parse().unwrap()), is_unix: false };
+        assert_eq!(choose_method_with_hba(&hba, None, &loopback, "app", "app", false, false, None, false).unwrap(), AuthMethod::Scram);
+        let rej = choose_method_with_hba(&hba, None, &loopback, "app", "blocked", false, false, None, false).unwrap_err();
+        assert_eq!(rej.sqlstate, SqlState::INVALID_AUTHORIZATION_SPECIFICATION);
+        assert!(rej.message.contains("rejects connection"));
+
+        let lan = PeerInfo { addr: Some("10.1.2.3:54321".parse().unwrap()), is_unix: false };
+        assert_eq!(choose_method_with_hba(&hba, None, &lan, "app", "app", false, false, None, false).unwrap(), AuthMethod::Md5);
+        let scram_role = RoleAuth {
+            name: "app".into(),
+            oid: 100,
+            can_login: true,
+            superuser: false,
+            password_verifier: Some("SCRAM-SHA-256$4096:salt$a:b".into()),
+            valid_until: None,
+            conn_limit: -1,
+        };
+        assert_eq!(choose_method_with_hba(&hba, Some(&scram_role), &lan, "app", "app", false, false, None, false).unwrap(), AuthMethod::Scram);
+
+        let wan = PeerInfo { addr: Some("203.0.113.9:54321".parse().unwrap()), is_unix: false };
+        let nomatch = choose_method_with_hba(&hba, None, &wan, "app", "app", false, false, None, false).unwrap_err();
+        assert_eq!(nomatch.sqlstate, SqlState::INVALID_AUTHORIZATION_SPECIFICATION);
+        assert!(nomatch.message.contains("no pg_hba.conf entry"));
     }
 }
