@@ -195,11 +195,13 @@ pub(super) struct Planning<'a> {
     pub ordered_aggregates: bool,
 }
 
-/// The keys of a rollup as the sort below computes them: those that vary, each by what it computes from an input row.
+/// The keys of a rollup as the sort below computes them: those that vary, plus literal constants (PG 18.7 keeps
+/// constant grouping-set keys in `group_pathkeys`, so `GROUPING SETS (1, 2)` sorts by `(1)` and `ROLLUP(1)`
+/// prefers `MixedAggregate`), each by what it computes from an input row.
 fn sorted_keys(st: &PlannerState, keys: &[SortKeySpec]) -> Vec<SortKeySpec> {
     let computed = keys.iter().map(|k| SortKeySpec { expr: key_expr(st, &k.expr).clone(), ..k.clone() });
     let mut out: Vec<SortKeySpec> = Vec::new();
-    for key in computed.filter(|k| varies(&k.expr)) {
+    for key in computed.filter(|k| varies(&k.expr) || matches!(k.expr.kind, ExprKind::Const(_))) {
         // Rows sorted by an expression are sorted by it (PG `pathkey_is_redundant`).
         if !out.iter().any(|k| k.expr == key.expr && k.using_op == key.using_op) {
             out.push(key);
@@ -340,7 +342,17 @@ impl Planning<'_> {
         let input = crate::upper::paths(st, &self.a.input, goal.ordered(first_keys.clone(), true))?;
         self.input_rows = input.cheapest()?.rows.max(1.0);
         // A key the input's conditions make constant, or equal to one before it, needs no sorting.
-        let first_keys = input.equal.needed(&first_keys);
+        // Literal constant grouping-set keys keep their pathkey in PG 18.7 (`group_pathkeys`).
+        let mut kept: Vec<SortKeySpec> = Vec::with_capacity(first_keys.len());
+        for k in &first_keys {
+            if matches!(k.expr.kind, ExprKind::Const(_))
+                || k.using_op.is_some()
+                || !input.equal.redundant(&k.expr, &kept)
+            {
+                kept.push(k.clone());
+            }
+        }
+        let first_keys = kept;
         for set in self.a.grouping_sets.iter().flatten() {
             let exprs: Vec<BoundExpr> = set.iter().filter_map(|&i| self.a.group_exprs.get(i).cloned()).collect();
             let groups =
@@ -450,5 +462,33 @@ mod tests {
         let sets = vec![vec![], vec![0], vec![1], vec![0, 1]];
         let chains: Vec<_> = chains_of(&sets).into_iter().map(|c| reorder(c, &[])).collect();
         assert_eq!(chains, vec![vec![vec![0, 1], vec![0], vec![]], vec![vec![1]]]);
+    }
+
+    #[test]
+    fn sorted_keys_keeps_literal_constants() -> Result<()> {
+        use crate::context::{PlanContext, PlanOptions};
+        use pgarbor_catalog::testing;
+        use pgarbor_types::{Datum, TypeId};
+
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        let key = |expr: BoundExpr| SortKeySpec { expr, descending: false, nulls_first: false, collation: 0, using_op: None };
+        let one = BoundExpr::constant(Datum::Int4(1), TypeId::INT4);
+        let col = BoundExpr::column(0, 1, 1, TypeId::INT4);
+        let keys = vec![key(one.clone()), key(one.clone()), key(col.clone())];
+        let got = sorted_keys(&st, &keys);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].expr, one);
+        assert_eq!(got[1].expr, col);
+        Ok(())
     }
 }

@@ -37,7 +37,7 @@ use crate::logical::{LogicalDistinct, LogicalNode, LogicalPlan, LogicalSetKind, 
 use crate::append::{Input, Shape};
 use crate::cost::CPU_OPERATOR_COST;
 use crate::paths::{Goal, Path, Rel};
-use crate::plan::{AppendNode, NodeKind, OutCol, PlanNode, SetOpCmd, SetOpNode, SortKeySpec};
+use crate::plan::{AppendNode, NodeKind, OutCol, PlanNode, ProjectNode, SetOpCmd, SetOpNode, SortKeySpec, SubqueryScan};
 use crate::scan_cost::Cost;
 use crate::sort_limit::{has_groups, sortable};
 use crate::wanted::Equal;
@@ -276,6 +276,16 @@ fn child(st: &mut PlannerState, lp: &LogicalPlan, collations: &[Oid], sorts: boo
 /// The columns of a node.
 type Layout = Rc<(Vec<BoundExpr>, Vec<OutCol>)>;
 
+fn is_distinct_arm(lp: &LogicalPlan) -> bool {
+    match &lp.node {
+        LogicalNode::Distinct(d) => !d.on,
+        LogicalNode::Project(p) => is_distinct_arm(&p.input),
+        LogicalNode::Filter(f) => is_distinct_arm(&f.input),
+        LogicalNode::BindCtes(b) => is_distinct_arm(&b.input),
+        _ => false,
+    }
+}
+
 /// `UNION ALL`, whose inputs PostgreSQL treats like the members of an inheritance tree (`flatten_simple_union_all`).
 fn union_all_paths(st: &mut PlannerState, s: &LogicalSetOp, leaves: &[&LogicalPlan], goal: &Goal) -> Result<Rel> {
     let first = *leaves.first().ok_or_else(|| PgError::internal("UNION ALL without children (planner)"))?;
@@ -287,8 +297,13 @@ fn union_all_paths(st: &mut PlannerState, s: &LogicalSetOp, leaves: &[&LogicalPl
     if read.is_empty() {
         read.push(first);
     }
+    // PG `prepunion.c` (`build_setop_child_paths`): keep a `Subquery Scan on "*SELECT* N"` boundary above
+    // non-flattened `UNION ALL` arms (such as `SELECT DISTINCT`); `explain_scan` / `trivial_subqueryscan`
+    // elides it again whenever the outer query reads all columns unchanged.
+    let single_rt_vars = shape.vars.iter().all(|v| matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1));
+    let wrap_distinct = single_rt_vars && read.len() >= 2 && read.iter().any(|lp| is_distinct_arm(lp));
     let mut inputs = Vec::with_capacity(read.len());
-    for lp in read {
+    for (idx, lp) in read.into_iter().enumerate() {
         let own = collated(lp.vars.clone(), &s.collations);
         let key = |(slot, k): (&usize, &SortKeySpec)| own.get(*slot).map(|expr| SortKeySpec { expr: expr.clone(), ..k.clone() });
         let keys: Vec<SortKeySpec> = slots.iter().zip(&goal.order).filter_map(key).collect();
@@ -298,6 +313,46 @@ fn union_all_paths(st: &mut PlannerState, s: &LogicalSetOp, leaves: &[&LogicalPl
             for path in &mut rel.paths {
                 *path = Rc::new(Path { parts: Vec::new(), prune: None, ..Path::clone(path) });
             }
+        }
+        if wrap_distinct && lp.width() > 0 && is_distinct_arm(lp) {
+            let col_names: Vec<String> = lp.out.iter().map(|c| c.name.clone()).collect();
+            let sub_level = st.enter_level(vec![(format!("*SELECT* {}", idx + 1), col_names)]);
+            st.leave_level();
+            let sub_vars: Vec<BoundExpr> = lp
+                .out
+                .iter()
+                .enumerate()
+                .map(|(i, c)| BoundExpr::column(0, 1, (i + 1) as i16, c.ty).collated(s.collations.get(i).copied().unwrap_or(0)))
+                .collect();
+            let wrapped = rel
+                .paths
+                .iter()
+                .map(|path| {
+                    let sub_vars = sub_vars.clone();
+                    let out_cols = lp.out.clone();
+                    let made = path.above(st, path.cost, move |st, child| {
+                        let width = child.width();
+                        let passed: Vec<BoundExpr> = child
+                            .vars
+                            .iter()
+                            .enumerate()
+                            .map(|(i, e)| BoundExpr::input_ref(i as u32, e.ty))
+                            .collect();
+                        let child_level = child.level;
+                        let est = child.est;
+                        let boundary = SubqueryScan { level: sub_level, rt_index: 1, width, merged: false, whole: false, copied: false };
+                        let mut projection = ProjectNode::new(child, passed);
+                        projection.scan = Some(Box::new(boundary));
+                        let mut node = st.new_node(NodeKind::Project(Box::new(projection)), out_cols.clone());
+                        node.level = child_level;
+                        node.vars = sub_vars.clone();
+                        node.est = est;
+                        Ok(node)
+                    });
+                    Rc::new(made)
+                })
+                .collect();
+            rel.paths = wrapped;
         }
         inputs.push(Input { rel, keys });
     }
@@ -738,5 +793,52 @@ mod tests {
             scan.quals.push(BoundExpr::column(1, 1, 1, TypeId::INT4));
         }
         assert!(has_outer_refs(&lp));
+    }
+
+    #[test]
+    fn union_all_wraps_distinct_arms_with_select_subquery_scan() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        let mk_distinct = |rt: u32| {
+            let mut lp = leaf_plan(&["q1", "q2"], &[TypeId::INT8, TypeId::INT8]);
+            lp.vars = vec![
+                BoundExpr::column(0, rt, 1, TypeId::INT8),
+                BoundExpr::column(0, rt, 2, TypeId::INT8),
+            ];
+            let vars = lp.vars.clone();
+            let out = lp.out.clone();
+            LogicalPlan {
+                node: LogicalNode::Distinct(Box::new(LogicalDistinct { input: lp, key_slots: vec![0, 1], on: false })),
+                vars,
+                out,
+                rels: Vec::new(),
+                level: 0,
+            }
+        };
+        let left = mk_distinct(1);
+        let right = mk_distinct(1);
+        assert!(is_distinct_arm(&left));
+        let union = wrap_setop(SetOpKind::Union, true, &[TypeId::INT8, TypeId::INT8], &[0, 0], left, right)?;
+        let node = crate::planner::plan_logical(&mut st, &union)?;
+        let NodeKind::Append(app) = &node.kind else { panic!("expected Append") };
+        assert_eq!(app.children.len(), 2);
+        for (idx, child) in app.children.iter().enumerate() {
+            let NodeKind::Project(p) = &child.kind else { panic!("expected SubqueryScan Project wrapper") };
+            let scan = p.scan.as_ref().expect("missing SubqueryScan metadata");
+            assert!(!scan.merged);
+            assert_eq!(scan.width, 2);
+            let alias = &st.range_names[scan.level as usize][(scan.rt_index - 1) as usize].0;
+            assert_eq!(alias, &format!("*SELECT* {}", idx + 1));
+        }
+        Ok(())
     }
 }
