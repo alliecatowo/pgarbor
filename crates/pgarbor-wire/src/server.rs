@@ -26,7 +26,7 @@
 //!
 //! ## Addresses and URLs
 //! `url(user, database)`: first TCP listener: `postgres://{user}@{host}:{port}/{database}?sslmode=disable`
-//! (IPv6 hosts bracketed; `0.0.0.0` is printed as `127.0.0.1`); Unix-only servers:
+//! (TLS listeners use `sslmode=verify-full`; IPv6 hosts bracketed; `0.0.0.0` is printed as `127.0.0.1`); Unix-only servers:
 //! `postgres://{user}@/{database}?host={dir}&port={port}&sslmode=disable`. User and database are
 //! percent-encoded (everything outside `A-Za-z0-9-._~`).
 use std::net::SocketAddr;
@@ -149,7 +149,8 @@ impl Server {
             Some(a) => {
                 let host = if a.ip().is_unspecified() { "127.0.0.1".to_string() } else { a.ip().to_string() };
                 let host = if host.contains(':') { format!("[{host}]") } else { host };
-                format!("postgres://{user}@{host}:{}/{database}?sslmode=disable", a.port())
+                let mode = if self.shared.config.tls == crate::TlsPolicy::Required { "verify-full" } else { "disable" };
+                format!("postgres://{user}@{host}:{}/{database}?sslmode={mode}", a.port())
             }
             None => {
                 let path = match self.unix_paths.first() { Some(p) => p, None => return format!("postgres://{user}@/{database}?sslmode=disable") };

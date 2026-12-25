@@ -11,8 +11,8 @@
 //!    `canceling authentication due to timeout`; `Eof` -> `Ok(Outcome::Dropped)` (port scanners,
 //!    health checks; silent).
 //! 2. `parse_startup_packet`. Errors are FATAL `08P01` and are sent before closing.
-//! 3. `SslRequest` / `GssEncRequest`: `io.write_ssl_answer(tls::encryption_answer(policy))` (always
-//!    `N`), then loop for the next packet. At most one SSLRequest and one GSSENCRequest are accepted;
+//! 3. `SslRequest` / `GssEncRequest`: when encryption is disabled, decline with
+//!    `N`, then loop for the next packet. At most one SSLRequest and one GSSENCRequest are accepted;
 //!    a repeat of either -> FATAL `08P01` `invalid startup packet layout`.
 //! 4. `Cancel{pid, secret}`: `cancel::handle(&shared.db, pid, &secret)`, return
 //!    `Outcome::CancelHandled` (caller closes, sends nothing).
@@ -51,7 +51,7 @@ use crate::framing::Polled;
 use crate::options_parse;
 use crate::shared::Shared;
 use crate::startup_packet::{parse_startup_packet, StartupPacket};
-use crate::tls;
+use crate::config::TlsPolicy;
 
 /// Everything learned from the startup packet.
 // CONTRACT
@@ -84,8 +84,11 @@ pub enum Outcome {
 
 /// Run the startup phase (module docs).
 pub fn negotiate(io: &mut ConnIo, shared: &Shared, deadline: Instant) -> WireResult<Outcome> {
-    let mut saw_ssl = false;
-    let mut saw_gss = false;
+    let mut saw_ssl = matches!(io.reader.stream(), crate::transport::Stream::Tls { .. });
+    if saw_ssl != (shared.config.tls == TlsPolicy::Required) {
+        return Err(WireError::Closed);
+    }
+    let mut saw_gss = saw_ssl;
 
     for _ in 0..3 {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -110,14 +113,14 @@ pub fn negotiate(io: &mut ConnIo, shared: &Shared, deadline: Instant) -> WireRes
                     return send_fatal(io, layout_error());
                 }
                 saw_ssl = true;
-                io.write_ssl_answer(tls::encryption_answer(shared.config.tls))?;
+                io.write_ssl_answer(b'N')?;
             }
             StartupPacket::GssEncRequest => {
                 if saw_gss {
                     return send_fatal(io, layout_error());
                 }
                 saw_gss = true;
-                io.write_ssl_answer(tls::encryption_answer(shared.config.tls))?;
+                io.write_ssl_answer(b'N')?;
             }
             StartupPacket::Cancel { pid, secret } => {
                 cancel::handle(&shared.db, pid, &secret);
@@ -166,7 +169,13 @@ pub fn negotiate(io: &mut ConnIo, shared: &Shared, deadline: Instant) -> WireRes
                     application_name: last("application_name").unwrap_or("").to_owned(),
                     minor: effective_minor,
                     startup_gucs,
-                    command_line_gucs: shared.config.command_line_gucs.clone(),
+                    command_line_gucs: {
+                        let mut settings = shared.config.command_line_gucs.clone();
+                        if let Some(identity) = &shared.config.tls_identity {
+                            settings.extend(identity.settings());
+                        }
+                        settings
+                    },
                     cancel_key_len: if effective_minor == 0 { CANCEL_KEY_LEN_3_0 } else { CANCEL_KEY_LEN_3_2 },
                 }));
             }

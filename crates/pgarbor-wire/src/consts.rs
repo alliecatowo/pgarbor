@@ -90,7 +90,7 @@ pub const AUTH_SASL: i32 = 10;
 pub const AUTH_SASL_CONTINUE: i32 = 11;
 pub const AUTH_SASL_FINAL: i32 = 12;
 
-/// The only SASL mechanism offered (no channel binding: there is no TLS).
+/// The only SASL mechanism offered (SCRAM channel binding is still unsupported).
 pub const SASL_SCRAM_SHA_256: &str = "SCRAM-SHA-256";
 /// `server_version` reported in ParameterStatus (PG 18.7 reference).
 pub const SERVER_VERSION: &str = pgarbor_common::PG_VERSION;

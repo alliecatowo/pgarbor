@@ -182,6 +182,12 @@ impl ConnIo {
     /// Best-effort flush, then close both directions.
     pub fn shutdown(&mut self) {
         let _ = self.writer.flush();
+        if let Stream::Tls { state, .. } = self.writer.stream() {
+            if let Ok(mut session) = state.lock() {
+                session.send_close_notify();
+            }
+            let _ = self.writer.flush();
+        }
         let _ = self.writer.stream().shutdown_both();
     }
 

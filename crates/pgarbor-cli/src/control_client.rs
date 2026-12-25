@@ -22,6 +22,7 @@ use pgarbor_common::BranchId;
 pub struct ListenLease {
     pub host: String,
     pub port: u16,
+    pub tls_required: bool,
     pub branch: String,
     /// The server had to start a new listener for this branch (false = reused the primary).
     pub on_demand: bool,
@@ -67,8 +68,8 @@ pub fn request_listener(info: &ServeInfo, branch: Option<&str>, handle: Option<&
             reader.read_line(&mut response_line)
         };
         read_result.map_err(|_| invalid_response())?;
-        let (host, port, on_demand, branch) = parse_listener_response(&response_line, branch, handle.map(|h| h.branch_id))?;
-        Ok(ListenLease { host, port, branch, on_demand, _conn: Box::new(stream) })
+        let (host, port, on_demand, branch, tls_required) = parse_listener_response(&response_line, branch, handle.map(|h| h.branch_id))?;
+        Ok(ListenLease { host, port, branch, on_demand, tls_required, _conn: Box::new(stream) })
     }
     #[cfg(not(unix))]
     {
@@ -128,7 +129,7 @@ fn invalid_response() -> CliError {
 
 fn parse_listener_response(
     line: &str, requested: Option<&str>, branch_id: Option<BranchId>,
-) -> Result<(String, u16, bool, String), CliError> {
+) -> Result<(String, u16, bool, String, bool), CliError> {
     let value: serde_json::Value = serde_json::from_str(line).map_err(|_| invalid_response())?;
     if value.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
         let message = value
@@ -173,7 +174,11 @@ fn parse_listener_response(
         None if branch_id.is_none() => requested.filter(|b| !b.is_empty()),
         None => None,
     }.ok_or_else(invalid_response)?.to_owned();
-    Ok((host, port, on_demand, branch))
+    let tls_required = match value.get("tls_required") {
+        None => false,
+        Some(flag) => flag.as_bool().ok_or_else(invalid_response)?,
+    };
+    Ok((host, port, on_demand, branch, tls_required))
 }
 
 #[cfg(test)]
@@ -198,14 +203,14 @@ mod tests {
         let parsed = parse_listener_response(
             r#"{"ok":true,"host":"127.0.0.1","port":41873,"on_demand":true,"branch":"feature"}"#, None, None,
         );
-        assert!(matches!(parsed, Ok((host, 41873, true, branch)) if host == "127.0.0.1" && branch == "feature"));
+        assert!(matches!(parsed, Ok((host, 41873, true, branch, false)) if host == "127.0.0.1" && branch == "feature"));
     }
 
     #[test]
     fn older_server_response_requires_name_only_selection() {
         let reply = r#"{"ok":true,"host":"127.0.0.1","port":41873,"on_demand":true}"#;
         assert!(matches!(parse_listener_response(reply, Some("feature"), None),
-            Ok((_, _, _, branch)) if branch == "feature"));
+            Ok((_, _, _, branch, false)) if branch == "feature"));
         assert!(parse_listener_response(reply, None, None).is_err());
         assert!(parse_listener_response(reply, Some("feature"), Some(BranchId::parse(
             "00000000-0000-0000-0000-000000000001").expect("id"))).is_err());

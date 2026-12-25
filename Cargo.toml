@@ -55,6 +55,7 @@ rustyline = { version = "=19.0.0", default-features = false, features = ["with-f
 proptest = "=1.12.0"
 rand = "0.9"
 sha2 = "0.10"
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
 hmac = "0.12"
 base64 = "0.22"
 md-5 = "0.10"
