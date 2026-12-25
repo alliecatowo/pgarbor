@@ -223,6 +223,9 @@ impl pgarbor_catalog::SessionInfo for ExecSessionInfo<'_, '_> {
     fn safe_snapshot_blocking_pids(&self, pid: i32) -> Vec<i32> {
         self.se.services.safe_snapshot_blocking_pids(pid)
     }
+    fn database_file(&self) -> Option<std::path::PathBuf> {
+        self.se.services.database_file()
+    }
     fn server_start_time(&self) -> i64 {
         self.se.services.server_start_time()
     }

@@ -324,6 +324,10 @@ pub trait SessionInfo {
     fn config_load_time(&self) -> i64 {
         0
     }
+    /// Host path of the database file, whose directory is the data directory; `None` without a host file.
+    fn database_file(&self) -> Option<std::path::PathBuf> {
+        None
+    }
     /// `current_query()` (text of the statement being executed).
     fn current_query(&self) -> Option<String> {
         None
