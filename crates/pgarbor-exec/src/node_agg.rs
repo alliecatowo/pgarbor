@@ -63,7 +63,7 @@ use pgarbor_types::context::IoCtx;
 use pgarbor_types::{io, registry};
 use crate::window_funcs::WinFrame;
 use pgarbor_types::compare;
-use pgarbor_types::keycodec::{encode_key_vec, KeyColumn};
+use pgarbor_types::keycodec::{has_record_key, try_encode_hash_key_vec, KeyColumn};
 use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::build::BuildCtx;
@@ -198,6 +198,8 @@ struct AggCallRt {
     /// Input collation.
     collation: Oid,
     distinct_cols: Vec<KeyColumn>,
+    /// Whether `distinct_cols` contains a record (or record array) whose shape may vary across rows.
+    has_record_distinct: bool,
     /// Earlier call of the same node whose transition state this call shares (PG `find_compatible_aggref`):
     /// this call is not fed, and at finalization it takes that call's transition value.
     share_from: Option<usize>,
@@ -217,6 +219,11 @@ struct AggInstance {
     state: GroupState,
     /// DISTINCT: encoded argument tuples already fed to `state`.
     seen: HashSet<Vec<u8>>,
+    /// DISTINCT: seen argument tuples when `has_record_distinct` is true, so anonymous records
+    /// with differing shapes can be compared pairwise via `compare::not_distinct` (`rowtypes.c:1036`).
+    seen_rows: Option<Vec<Vec<Datum>>>,
+    /// DISTINCT: true once an argument tuple fell back to pairwise comparison (`seen_rows`).
+    has_unkeyed_seen: bool,
     /// ORDER BY inside the aggregate: rows waiting to be sorted and fed at finalization.
     buf: Vec<SortItem>,
     /// The group's first input row, kept for direct arguments; empty without them.
@@ -540,6 +547,9 @@ struct Group {
 #[derive(Default)]
 struct SetTable {
     index: HashMap<Vec<u8>, usize>,
+    /// Group indices whose key contained an anonymous `record` that could not be encoded by its
+    /// declared descriptor (`keycodec::try_encode_hash_key_vec` returned `None`).
+    unkeyed: Vec<usize>,
     groups: Vec<Group>,
 }
 
@@ -614,6 +624,7 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
     let mut calls = Vec::with_capacity(n.aggs.len());
     for call in &n.aggs {
         let mut rt = build_call(call);
+        rt.has_record_distinct = has_record_key(&b.cx.se.env, &rt.distinct_cols);
         if let Some(builtin) = builtin_equivalent(b.cx, call.agg)? {
             rt.call.agg = builtin;
         } else if builtin_aggregate(call.agg).is_none() {
@@ -739,7 +750,13 @@ fn drop_repeats(ex: &mut Executor, c: &AggCallRt, sorted: Vec<(Vec<Datum>, Vec<D
         let repeat = match kept.last() {
             Some(prev) => {
                 crate::sortutil::compare_keys(ex, &c.sort_keys, &prev.0, &item.0)? == std::cmp::Ordering::Equal
-                    && encode_key_vec(&ex.se().env, &c.distinct_cols, &prev.1)? == encode_key_vec(&ex.se().env, &c.distinct_cols, &item.1)?
+                    && match (
+                        try_encode_hash_key_vec(&ex.se().env, &c.distinct_cols, &prev.1)?,
+                        try_encode_hash_key_vec(&ex.se().env, &c.distinct_cols, &item.1)?,
+                    ) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => record_keys_match(&ex.se().env, &c.distinct_cols, &prev.1, &item.1)?,
+                    }
             }
             None => false,
         };
@@ -787,6 +804,7 @@ fn build_call(c: &AggCall) -> AggCallRt {
             _ => c.args.iter().chain(c.order_by.iter().map(|o| &o.expr)).map(|e| e.collation).find(|c| *c != 0).unwrap_or(0),
         },
         distinct_cols: c.args.iter().map(|a| KeyColumn::asc(a.ty).collated(a.collation)).collect(),
+        has_record_distinct: false,
         share_from: None,
     }
 }
@@ -866,7 +884,8 @@ fn new_instances(ex: &mut Executor, calls: &[AggCallRt], row: &[Datum]) -> Resul
             GroupState::Deferred
         };
         let direct_row = if c.call.direct_args.is_empty() { Vec::new() } else { row.to_vec() };
-        out.push(AggInstance { state, seen: HashSet::new(), buf: Vec::new(), direct_row });
+        let seen_rows = c.has_record_distinct.then(Vec::new);
+        out.push(AggInstance { state, seen: HashSet::new(), seen_rows, has_unkeyed_seen: false, buf: Vec::new(), direct_row });
     }
     Ok(out)
 }
@@ -947,8 +966,7 @@ fn feed_row(
         // A sort key with its own operator can tell apart values that `=` does not (`USING *<` against `<`), so
         // the repeats of such a call are found after the sort (`drop_repeats`), not as the rows come.
         if c.call.distinct && !c.sorts_by_operator() {
-            let key = encode_key_vec(&ex.se().env, &c.distinct_cols, &args)?;
-            if !inst.seen.insert(key) {
+            if !insert_distinct(&ex.se().env, c, inst, &args)? {
                 continue;
             }
         }
@@ -1042,6 +1060,80 @@ fn emit_group(
     }
 }
 
+/// Record `args` in `inst`'s DISTINCT set. Returns `true` if `args` was not seen before.
+/// When a `record` column carries differing anonymous shapes, compares pairwise via
+/// `compare::not_distinct` so PG 18.7 `42804` fires iff shared columns agree (`rowtypes.c:1036`).
+fn insert_distinct(
+    env: &dyn pgarbor_types::TypeEnv,
+    c: &AggCallRt,
+    inst: &mut AggInstance,
+    args: &[Datum],
+) -> Result<bool> {
+    let key = try_encode_hash_key_vec(env, &c.distinct_cols, args)?;
+    match key {
+        Some(bytes) => {
+            if inst.has_unkeyed_seen {
+                if let Some(rows) = &inst.seen_rows {
+                    for prev in rows {
+                        if record_keys_match(env, &c.distinct_cols, prev, args)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            if !inst.seen.insert(bytes) {
+                return Ok(false);
+            }
+            if let Some(rows) = &mut inst.seen_rows {
+                rows.push(args.to_vec());
+            }
+            Ok(true)
+        }
+        None => {
+            let rows = inst.seen_rows.get_or_insert_with(Vec::new);
+            for prev in rows.iter() {
+                if record_keys_match(env, &c.distinct_cols, prev, args)? {
+                    return Ok(false);
+                }
+            }
+            inst.has_unkeyed_seen = true;
+            rows.push(args.to_vec());
+            Ok(true)
+        }
+    }
+}
+
+/// Look up `member_vals` in `table`, falling back to pairwise `compare::not_distinct` when
+/// anonymous `record` shapes differ (`rowtypes.c:1036`).
+fn lookup_group(
+    env: &dyn pgarbor_types::TypeEnv,
+    set: &SetDef,
+    table: &SetTable,
+    member_vals: &[Datum],
+) -> Result<(Option<usize>, Option<Vec<u8>>)> {
+    let key = try_encode_hash_key_vec(env, &set.key_cols, member_vals)?;
+    match key {
+        Some(bytes) => {
+            for &gi in &table.unkeyed {
+                let existing: Vec<Datum> = set.members.iter().map(|&k| table.groups[gi].keys[k].clone()).collect();
+                if record_keys_match(env, &set.key_cols, &existing, member_vals)? {
+                    return Ok((Some(gi), Some(bytes)));
+                }
+            }
+            Ok((table.index.get(&bytes).copied(), Some(bytes)))
+        }
+        None => {
+            for (gi, group) in table.groups.iter().enumerate() {
+                let existing: Vec<Datum> = set.members.iter().map(|&k| group.keys[k].clone()).collect();
+                if record_keys_match(env, &set.key_cols, &existing, member_vals)? {
+                    return Ok((Some(gi), None));
+                }
+            }
+            Ok((None, None))
+        }
+    }
+}
+
 /// Find the group of `kv`'s member keys in `table`, creating it (from `row`) when absent.
 fn find_or_create(
     ex: &mut Executor,
@@ -1052,8 +1144,8 @@ fn find_or_create(
     row: &[Datum],
 ) -> Result<usize> {
     let member_vals: Vec<Datum> = set.members.iter().map(|&k| kv[k].clone()).collect();
-    let bytes = encode_key_vec(&ex.se().env, &set.key_cols, &member_vals)?;
-    if let Some(&gi) = table.index.get(&bytes) {
+    let (found, bytes) = lookup_group(&ex.se().env, set, table, &member_vals)?;
+    if let Some(gi) = found {
         return Ok(gi);
     }
     let mut keys = vec![Datum::Null; kv.len()];
@@ -1063,8 +1155,31 @@ fn find_or_create(
     let insts = new_instances(ex, calls, row)?;
     table.groups.push(Group { place: 0, keys, insts });
     let gi = table.groups.len() - 1;
-    table.index.insert(bytes, gi);
+    match bytes {
+        Some(bytes) => {
+            table.index.insert(bytes, gi);
+        }
+        None => table.unkeyed.push(gi),
+    }
     Ok(gi)
+}
+
+/// `IS NOT DISTINCT FROM` over key columns when comparing anonymous records with differing shapes:
+/// uses `TypeId::RECORD` for `record` columns so `compare::record_cmp` compares shared columns by
+/// runtime type and raises PG 18.7 `42804` iff shared columns agree (`rowtypes.c:1036`).
+fn record_keys_match(env: &dyn pgarbor_types::TypeEnv, cols: &[KeyColumn], a: &[Datum], b: &[Datum]) -> Result<bool> {
+    for ((col, x), y) in cols.iter().zip(a.iter()).zip(b.iter()) {
+        let base = pgarbor_types::registry::base_type(env, col.ty.oid);
+        let ty = match base {
+            oids::RECORD => TypeId::RECORD,
+            oids::RECORD_ARRAY => TypeId::of(oids::RECORD_ARRAY),
+            _ => col.ty,
+        };
+        if !with_collation(env, col.collation, |env| compare::not_distinct(env, ty, x, y))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// `IS NOT DISTINCT FROM` over all group keys (streaming mode group boundaries).
@@ -1088,13 +1203,19 @@ impl AggregateOp {
         for group in groups {
             ex.tick(&mut self.ticks)?;
             let member_vals: Vec<Datum> = set.members.iter().map(|&k| group.keys[k].clone()).collect();
-            let bytes = encode_key_vec(&ex.se().env, &set.key_cols, &member_vals)?;
-            match table.index.get(&bytes) {
+            let (found, bytes) = lookup_group(&ex.se().env, set, table, &member_vals)?;
+            match found {
                 None => {
-                    table.index.insert(bytes, table.groups.len());
+                    let gi = table.groups.len();
+                    match bytes {
+                        Some(bytes) => {
+                            table.index.insert(bytes, gi);
+                        }
+                        None => table.unkeyed.push(gi),
+                    }
                     table.groups.push(group);
                 }
-                Some(&at) => {
+                Some(at) => {
                     for ((c, into), from) in self.calls.iter().zip(&mut table.groups[at].insts).zip(group.insts) {
                         if let (GroupState::Builtin(a), GroupState::Builtin(b)) = (&mut into.state, &from.state) {
                             let partial = b.partial().ok_or_else(|| PgError::internal("this aggregate state cannot be combined"))?;
@@ -1150,7 +1271,9 @@ impl AggregateOp {
         if self.split == AggSplit::Final {
             self.combine(ex)?;
         }
-        let allow_spill = self.split == AggSplit::Simple && cfg!(not(target_arch = "wasm32"));
+        let allow_spill = self.split == AggSplit::Simple
+            && cfg!(not(target_arch = "wasm32"))
+            && self.sets.iter().all(|s| !has_record_key(&ex.se().env, &s.key_cols));
         let hash_mem_limit = hash_mem(ex.cx).max(64 << 10);
         let init_parts = hash_choose_num_partitions(1000.0, DEFAULT_HASH_ENTRY_SIZE, 0, hash_mem_limit).0;
         let mut mem_limit = hash_agg_mem_limit(hash_mem_limit, init_parts);
@@ -1172,8 +1295,8 @@ impl AggregateOp {
                     continue;
                 }
                 let member_vals: Vec<Datum> = self.sets[si].members.iter().map(|&k| kv[k].clone()).collect();
-                let bytes = encode_key_vec(&ex.se().env, &self.sets[si].key_cols, &member_vals)?;
-                if let Some(&gi) = self.tables[si].index.get(&bytes) {
+                let (found, key_bytes) = lookup_group(&ex.se().env, &self.sets[si], &self.tables[si], &member_vals)?;
+                if let Some(gi) = found {
                     let memory = self.memory.as_mut().map(|m| (m, hashed, gi));
                     feed_row(ex, &self.calls, &mut self.tables[si].groups[gi].insts, &row, memory)?;
                     hashed += 1;
@@ -1200,8 +1323,8 @@ impl AggregateOp {
                     mem_limit = new_limit;
                 }
                 if spill_mode {
-                    if let Some(spill) = spills[si].as_mut() {
-                        let hash = hash_bytes_u32(&bytes);
+                    if let (Some(spill), Some(bytes)) = (spills[si].as_mut(), key_bytes.as_deref()) {
+                        let hash = hash_bytes_u32(bytes);
                         spill.spill_tuple(&self.spill_disk, hash, &row)?;
                     }
                     hashed += 1;
@@ -1216,7 +1339,12 @@ impl AggregateOp {
                 let place = self.place.as_ref().map_or(0, |p| p.load(std::sync::atomic::Ordering::Relaxed));
                 let gi = self.tables[si].groups.len();
                 self.tables[si].groups.push(Group { place, keys, insts });
-                self.tables[si].index.insert(bytes, gi);
+                match key_bytes {
+                    Some(bytes) => {
+                        self.tables[si].index.insert(bytes, gi);
+                    }
+                    None => self.tables[si].unkeyed.push(gi),
+                }
                 est_bytes = est_bytes.saturating_add(estimate_group_bytes(&member_vals, self.calls.len()));
                 peak_mem = peak_mem.max(est_bytes);
                 let group_keys = self.tables[si].groups[gi].keys.clone();
@@ -1256,6 +1384,7 @@ impl AggregateOp {
         };
         for table in &mut self.tables {
             table.index.clear();
+            table.unkeyed.clear();
             table.groups.clear();
         }
         if let Some(m) = self.memory.as_mut() {
@@ -1276,8 +1405,8 @@ impl AggregateOp {
             ex.tick(&mut self.ticks)?;
             let kv = eval_exprs(ex, &self.keys, &row)?;
             let member_vals: Vec<Datum> = self.sets[si].members.iter().map(|&k| kv[k].clone()).collect();
-            let bytes = encode_key_vec(&ex.se().env, &self.sets[si].key_cols, &member_vals)?;
-            if let Some(&gi) = self.tables[si].index.get(&bytes) {
+            let (found, key_bytes) = lookup_group(&ex.se().env, &self.sets[si], &self.tables[si], &member_vals)?;
+            if let Some(gi) = found {
                 let memory = self.memory.as_mut().map(|m| (m, hashed_idx, gi));
                 feed_row(ex, &self.calls, &mut self.tables[si].groups[gi].insts, &row, memory)?;
                 continue;
@@ -1307,7 +1436,12 @@ impl AggregateOp {
             let insts = new_instances(ex, &self.calls, &row)?;
             let gi = self.tables[si].groups.len();
             self.tables[si].groups.push(Group { place: 0, keys, insts });
-            self.tables[si].index.insert(bytes, gi);
+            match key_bytes {
+                Some(bytes) => {
+                    self.tables[si].index.insert(bytes, gi);
+                }
+                None => self.tables[si].unkeyed.push(gi),
+            }
             est_bytes = est_bytes.saturating_add(estimate_group_bytes(&member_vals, self.calls.len()));
             peak_mem = peak_mem.max(est_bytes);
             let group_keys = self.tables[si].groups[gi].keys.clone();
@@ -1426,6 +1560,7 @@ impl RowSource for AggregateOp {
         self.consumed = false;
         for table in self.tables.iter_mut() {
             table.index.clear();
+            table.unkeyed.clear();
             table.groups.clear();
         }
         self.queue.clear();
