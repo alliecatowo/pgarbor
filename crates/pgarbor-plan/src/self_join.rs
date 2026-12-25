@@ -7,7 +7,7 @@ use pgarbor_catalog::index_am::opclass_family;
 use pgarbor_catalog::model::{IndexKey, RelKind};
 use pgarbor_common::{Oid, Result};
 use pgarbor_sql::binder::rule_walk::{walk_expr, walk_from, walk_range, walk_select};
-use pgarbor_sql::ir::{BoolOp, BoundExpr, BoundSelect, ExprKind, FromItem, JoinKind, NullTest, RangeKind};
+use pgarbor_sql::ir::{BoolOp, BoundExpr, BoundSelect, ExprKind, FromItem, JoinKind, NullTest, QueryBody, RangeEntry, RangeKind};
 
 use crate::context::PlannerState;
 use crate::join::{collations_agree, equality_families};
@@ -149,16 +149,66 @@ fn same_side(item: &FromItem, a: u32, b: u32) -> bool {
     (j.kind == JoinKind::Inner || together(&j.left) && together(&j.right)) && same_side(&j.left, a, b) && same_side(&j.right, a, b)
 }
 
+/// Unwrap a plain table range entry or a simple `rls_wrapper` subquery wrapping a single table,
+/// returning `(oid, only, check_as, rls_where)`.
+fn relation_or_rls_wrapper(e: &RangeEntry) -> Option<(Oid, bool, Option<Oid>, Option<&BoundExpr>)> {
+    if e.lateral {
+        return None;
+    }
+    if !e.access.rls_wrapper {
+        return match &e.kind {
+            RangeKind::Relation { oid, only, pseudo: None, sample: None, .. } if !e.access.lock => {
+                Some((*oid, *only, e.access.check_as, None))
+            }
+            _ => None,
+        };
+    }
+    let RangeKind::Subquery { query } = &e.kind else { return None };
+    if !query.ctes.is_empty()
+        || !query.locking.is_empty()
+        || !query.order_by.is_empty()
+        || query.limit.is_some()
+        || query.offset.is_some()
+    {
+        return None;
+    }
+    let QueryBody::Select(inner) = &query.body else { return None };
+    if !matches!(inner.distinct, pgarbor_sql::ir::DistinctSpec::None)
+        || inner.has_aggs
+        || inner.has_windows
+        || inner.has_target_srfs
+        || inner.having.is_some()
+        || !inner.group_by.exprs.is_empty()
+        || inner.group_by.sets.is_some()
+        || !inner.windows.is_empty()
+        || !matches!(inner.from.as_slice(), [FromItem::Range(1)])
+    {
+        return None;
+    }
+    let [table] = inner.range_table.as_slice() else { return None };
+    if table.lateral || table.access.lock || table.access.rls_wrapper {
+        return None;
+    }
+    let RangeKind::Relation { oid, only, pseudo: None, sample: None, .. } = &table.kind else { return None };
+    let plain_cols = inner.target_list.iter().filter(|t| !t.junk).enumerate().all(|(i, t)| {
+        matches!(&t.expr.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1 && usize::try_from(c.attnum) == Ok(i + 1))
+    });
+    if !plain_cols {
+        return None;
+    }
+    Some((*oid, *only, table.access.check_as, inner.where_.as_ref()))
+}
+
 /// Whether at most one row of `b` goes with a row of `a`, that row itself.
 fn is_same_row(st: &PlannerState, sel: &BoundSelect, a: u32, b: u32, quals: &[BoundExpr]) -> Result<bool> {
     let entry = |rt: u32| (rt as usize).checked_sub(1).and_then(|i| sel.range_table.get(i));
     let (Some(x), Some(y)) = (entry(a), entry(b)) else { return Ok(false) };
-    let table = |e: &pgarbor_sql::ir::RangeEntry| match &e.kind {
-        RangeKind::Relation { oid, only, pseudo: None, sample: None, .. } if !e.access.rls_wrapper && !e.lateral => Some((*oid, *only)),
-        _ => None,
+    let (Some((oid, only, check_as_x, rls_x)), Some((oid_y, only_y, check_as_y, rls_y))) =
+        (relation_or_rls_wrapper(x), relation_or_rls_wrapper(y))
+    else {
+        return Ok(false);
     };
-    let (Some((oid, only)), Some(other)) = (table(x), table(y)) else { return Ok(false) };
-    if other != (oid, only) || x.access.check_as != y.access.check_as || x.access.lock || y.access.lock {
+    if (oid, only) != (oid_y, only_y) || check_as_x != check_as_y || rls_x != rls_y || x.access.lock || y.access.lock {
         return Ok(false);
     }
     let snapshot = st.ctx.env.snapshot();
@@ -306,7 +356,16 @@ fn tidy_item(st: &PlannerState, item: &mut FromItem, seen: &mut Vec<ExprKind>) {
 }
 
 /// Leave `a` out of `sel`, whose readers read `b` instead.
-fn replace(st: &PlannerState, sel: &mut BoundSelect, pulled: &mut [PulledUp], a: u32, b: u32) -> Result<()> {
+fn replace(st: &mut PlannerState, sel: &mut BoundSelect, pulled: &mut [PulledUp], a: u32, b: u32) -> Result<()> {
+    // PG leaves any uncorrelated InitPlan from the removed relation's RLS quals in the plan.
+    let removed_rls = sel
+        .range_table
+        .get(a as usize - 1)
+        .and_then(relation_or_rls_wrapper)
+        .and_then(|(_, _, _, w)| w.cloned());
+    if let Some(w) = removed_rls {
+        crate::join_removal::preserve_uncorrelated_sublinks(st, &w)?;
+    }
     let mut rename = |e: &mut BoundExpr, depth: u32| {
         if let ExprKind::Column(c) = &mut e.kind
             && c.levels_up == depth
@@ -461,7 +520,7 @@ fn pair_of(st: &PlannerState, sel: &BoundSelect, from: &[FromItem], groups: Vec<
 }
 
 /// `sel` without the tables it joins to themselves, `None` if there are none. `pulled` follows.
-pub(crate) fn remove_self_joins(st: &PlannerState, sel: &BoundSelect, pulled: &mut Vec<PulledUp>) -> Result<Option<BoundSelect>> {
+pub(crate) fn remove_self_joins(st: &mut PlannerState, sel: &BoundSelect, pulled: &mut Vec<PulledUp>) -> Result<Option<BoundSelect>> {
     let mut ranges = Vec::new();
     sel.from.iter().for_each(|item| ranges_of(item, &mut ranges));
     if !st.ctx.options.enable_self_join_elimination || ranges.len() + pulled.len() < 2 {

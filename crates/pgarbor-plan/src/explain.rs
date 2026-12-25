@@ -1672,12 +1672,27 @@ fn insert_output(ins: &InsertSpec, child: &PlanNode) -> Option<(Vec<BoundExpr>, 
         return None;
     }
     let last = ins.columns.iter().chain(ins.defaults.iter().map(|(attnum, _)| attnum)).copied().max()?;
+    let mut node = child;
+    loop {
+        let identity = |p: &ProjectNode| {
+            p.shown.is_none()
+                && p.scan.is_none()
+                && p.exprs.iter().enumerate().all(|(i, e)| matches!(&e.kind, ExprKind::InputRef(slot) if *slot as usize == i))
+        };
+        match &node.kind {
+            NodeKind::Project(p) if identity(p) => node = &p.input,
+            NodeKind::BindCtes(b) => node = &b.input,
+            NodeKind::Filter(f) if !f.gate => node = &f.input,
+            _ => break,
+        }
+    }
     // The values the input gives: a single row is a `Result` with them as expressions, a list of rows is a VALUES scan
-    // whose columns are `"*VALUES*".columnN`.
+    // whose columns are `"*VALUES*".columnN`, and a subquery scan supplies its `vars`.
     let value = |pos: usize| -> Option<BoundExpr> {
-        match &child.kind {
+        match &node.kind {
             NodeKind::Result(single) => single.exprs.get(pos).cloned(),
-            NodeKind::ValuesScan(_) => Some(BoundExpr::column(0, 0, i16::try_from(pos + 1).ok()?, child.out.get(pos)?.ty)),
+            NodeKind::ValuesScan(_) => Some(BoundExpr::column(0, 0, i16::try_from(pos + 1).ok()?, node.out.get(pos)?.ty)),
+            NodeKind::Project(p) if matches!(p.shown, Some(ShownProject::Subquery { .. })) => node.vars.get(pos).cloned(),
             _ => None,
         }
     };
@@ -1689,7 +1704,7 @@ fn insert_output(ins: &InsertSpec, child: &PlanNode) -> Option<(Vec<BoundExpr>, 
             exprs.push(value(pos)?);
         }
     }
-    Some((exprs, terms_level(child)))
+    Some((exprs, terms_level(node)))
 }
 
 /// The columns `exprs` read, system columns too, in the order they are first read (PG `pull_var_clause`).

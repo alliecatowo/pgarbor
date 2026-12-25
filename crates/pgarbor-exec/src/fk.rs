@@ -248,7 +248,12 @@ fn check_row(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, row: &[Datum], p
         return Err(mixed_nulls_error(fk));
     }
     let before = ex.cx.se.env.snapshot().clone();
-    lock_checked_table(ex, fk.ref_table, LockMode::RowShare)?;
+    // PG `RI_Initial_Check` (`!per_row`) only takes AccessShareLock on the referenced table's indexes.
+    if per_row {
+        lock_checked_table(ex, fk.ref_table, LockMode::RowShare)?;
+    } else {
+        lock_checked_table_with_indexes(ex, fk.ref_table, LockMode::RowShare, LockMode::AccessShare)?;
+    }
     if before.ptr_eq(ex.cx.se.env.snapshot()) {
         return check_child_key(ex, fk_td, fk, &key, per_row);
     }
@@ -516,7 +521,7 @@ fn holds_key(ex: &mut Executor, holders: &[Oid], fk_td: &TableDesc, fk: &FkDesc,
             })
             .map(|i| i.oid)
             .ok_or_else(|| PgError::internal(format!("relation {holder} lacks the referenced unique index")))?;
-        if referenced_row_exists(ex, &td, &there, &ref_types, &probe, false)? {
+        if referenced_row_exists(ex, &td, &there, &ref_types, &probe, false, true)? {
             return Ok(true);
         }
     }
@@ -930,7 +935,7 @@ fn check_child_key(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, key: &[Dat
         let period = probe_ref.last().ok_or_else(|| PgError::internal("foreign key without columns"))?;
         period::is_covered(&ex.cx.se.env, period, None, &cover)?
     } else {
-        match find_referenced(ex, fk, &ref_td, &ref_types, &probe_ref) {
+        match find_referenced(ex, fk, &ref_td, &ref_types, &probe_ref, per_row) {
             Ok(present) => present,
             Err(e) => return Err(e.with_context_line(check_query_sql(ex, &ref_td, fk, &ref_types, &fk_types)?)),
         }
@@ -1033,18 +1038,25 @@ fn check_period_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key:
 }
 
 /// Find and lock the referenced row, in a partitioned table's partitions too.
-fn find_referenced(ex: &mut Executor, fk: &FkDesc, ref_td: &TableDesc, ref_types: &[TypeId], probe_ref: &[Datum]) -> Result<bool> {
+fn find_referenced(
+    ex: &mut Executor,
+    fk: &FkDesc,
+    ref_td: &TableDesc,
+    ref_types: &[TypeId],
+    probe_ref: &[Datum],
+    per_row: bool,
+) -> Result<bool> {
     Ok(if ref_td.kind == RelKind::PartitionedTable {
         let mut found = false;
         for (leaf_td, on_leaf) in referenced_partitions(ex, fk, probe_ref)? {
-            if referenced_row_exists(ex, &leaf_td, &on_leaf, ref_types, probe_ref, true)? {
+            if referenced_row_exists(ex, &leaf_td, &on_leaf, ref_types, probe_ref, true, per_row)? {
                 found = true;
                 break;
             }
         }
         found
     } else {
-        referenced_row_exists(ex, ref_td, fk, ref_types, probe_ref, false)?
+        referenced_row_exists(ex, ref_td, fk, ref_types, probe_ref, false, per_row)?
     })
 }
 
@@ -1089,17 +1101,28 @@ fn check_query_sql(ex: &Executor, ref_td: &TableDesc, fk: &FkDesc, ref_types: &[
 /// EXCLUSIVE for an action that writes. What holders of conflicting locks committed counts from here on, so a
 /// caller describes the table only after this.
 pub(crate) fn lock_checked_table(ex: &mut Executor, relid: Oid, mode: LockMode) -> Result<()> {
-    if ex.rt.checked_tables.contains(&(relid, mode)) {
+    lock_checked_table_with_indexes(ex, relid, mode, mode)
+}
+
+fn lock_checked_table_with_indexes(
+    ex: &mut Executor,
+    relid: Oid,
+    table_mode: LockMode,
+    index_mode: LockMode,
+) -> Result<()> {
+    if ex.rt.checked_tables.contains(&(relid, table_mode)) && table_mode == index_mode {
         return Ok(());
     }
     // The check reads the latest rows, so waiting makes nothing stale.
-    ex.txn().lock_more(relid, mode)?;
+    ex.txn().lock_more(relid, table_mode)?;
     let env = ex.cx.se.env.clone();
     for index in env.snapshot().indexes_of(relid) {
-        ex.txn().lock_more(index.oid, mode)?;
+        ex.txn().lock_more(index.oid, index_mode)?;
     }
     crate::utility::follow_definitions(ex.cx)?;
-    ex.rt.checked_tables.push((relid, mode));
+    if table_mode == index_mode {
+        ex.rt.checked_tables.push((relid, table_mode));
+    }
     Ok(())
 }
 
@@ -1127,11 +1150,16 @@ fn referenced_row_exists(
     ref_types: &[TypeId],
     probe_ref: &[Datum],
     partitioned: bool,
+    per_row: bool,
 ) -> Result<bool> {
     let idx = ref_td.index(fk.ref_index).ok_or_else(|| {
         PgError::internal(format!("unique index {} of relation {} does not exist", fk.ref_index, ref_td.oid))
     })?;
-    lock_checked_table(ex, ref_td.oid, LockMode::RowShare)?;
+    if per_row {
+        lock_checked_table(ex, ref_td.oid, LockMode::RowShare)?;
+    } else {
+        lock_checked_table_with_indexes(ex, ref_td.oid, LockMode::RowShare, LockMode::AccessShare)?;
+    }
     let pos = index_order(idx, &fk.ref_cols)?;
     let probe = reorder(probe_ref, &pos)?;
     // Under READ COMMITTED PG's check takes a new snapshot, so a parent committed during the

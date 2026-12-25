@@ -532,7 +532,7 @@ fn aggregate_row(schema: &'static SystemRel, a: &BuiltinAggregate) -> Result<Row
         .set("aggmtransfn", d::oid(0))
         .set("aggminvtransfn", d::oid(0))
         .set("aggmfinalfn", d::oid(0))
-        .set("aggfinalextra", d::bool_(false))
+        .set("aggfinalextra", d::bool_(aggregate_final_extra(a.oid)))
         .set("aggmfinalextra", d::bool_(false))
         .set("aggfinalmodify", d::char_(b'r'))
         .set("aggmfinalmodify", d::char_(b'r'))
@@ -544,6 +544,25 @@ fn aggregate_row(schema: &'static SystemRel, a: &BuiltinAggregate) -> Result<Row
         .set("agginitval", d::opt_text(a.initval))
         .set("aggminitval", Datum::Null);
     b.finish()
+}
+
+/// Whether a builtin aggregate passes all input arguments to its finalfn (`pg_aggregate.aggfinalextra`).
+/// Matches PG 18.7 `src/include/catalog/pg_aggregate.dat`.
+fn aggregate_final_extra(oid: Oid) -> bool {
+    matches!(
+        oid,
+        2335 // array_agg(anynonarray)
+            | 3972 // percentile_disc(float8, anyelement)
+            | 3978 // percentile_disc(_float8, anyelement)
+            | 3984 // mode()
+            | 3986 // rank(any)
+            | 3988 // percent_rank(any)
+            | 3990 // cume_dist(any)
+            | 3992 // dense_rank(any)
+            | 4053 // array_agg(anyarray)
+            | 4301 // range_agg(anyrange)
+            | 6227 // range_agg(anymultirange)
+    )
 }
 
 /// One `pg_operator` row (module docs, `pg_operator`).

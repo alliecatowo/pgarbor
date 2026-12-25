@@ -266,9 +266,6 @@ fn vector_elem_size(oid: Oid) -> usize {
 }
 
 fn vector_datum(elem: Oid, items: Vec<Datum>) -> Datum {
-    if items.is_empty() {
-        return Datum::array(Array::empty(elem));
-    }
     let n = items.len() as i32;
     Datum::array(Array { elem, dims: vec![(n, 0)], items })
 }
