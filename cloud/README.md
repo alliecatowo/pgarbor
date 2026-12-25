@@ -53,3 +53,31 @@ Review [the platform inventory and trust gates](../docs/PLATFORM.md) before plan
 In local operator mode only, set `PGARBOR_GITHUB_REPOS` to a space-separated list of trusted repositories such as `org/web org/api` before launch. Authenticate the GitHub CLI for read access to those repositories. **Sync GitHub heads** accepts a set like `org/web#42 org/api#8`. It reads GitHub metadata, rejects open fork PRs, records exact commit IDs, and creates one database preview. It never fetches or executes application code.
 
 Sync the same set again to check for changes. An unchanged active set reuses its branch. New commits get a new branch from main. Previous revisions retain their 24-hour lifetime. If any PR closes, syncing soft-deletes the current tracked preview, so export wanted data first. Reopening creates a fresh branch. This is a manual reconciliation against sequential API reads. Revisions can change during the request. There is no webhook or background watcher. The OIDC app cannot use the operator's GitHub credentials.
+
+## Organizations and teams
+
+Organization owners manage the directory and create teams. Select the organization to view the directory, or a team to manage its projects. Existing installations assign each legacy team to its own organization at startup. Team IDs and files remain in place. Use separate roots for local and OIDC modes.
+
+Joining an organization confers no project access. An owner can add a person to a team and the directory together. Revoking a team role leaves other teams alone. Removing an organization member deletes all of their team grants in that organization in the same transaction. It takes effect on subsequent requests. There is no ownership transfer yet. Each team has an independent plan and limits. Organizations have no shared invoice or pooled allowances.
+
+## GitHub workload identity
+
+In OIDC mode only, an operator can set PGARBOR_WORKLOADS to a JSON object keyed by the team ID. Replace every example value. The organization and team IDs are visible in the owner console.
+
+```json
+{
+  "11111111111111111111111111111111": {
+    "org": "22222222222222222222222222222222",
+    "repository": "example/maple",
+    "repository_id": "123",
+    "repository_owner_id": "456",
+    "workflow": "usage.yml",
+    "environment": "ops",
+    "sub": "repo:example@456/maple@123:environment:ops"
+  }
+}
+```
+
+Use the exact [GitHub subject format](https://docs.github.com/en/actions/reference/security/oidc) for the repository. Protect the environment and main branch. Grant only the approved manual job `id-token: write`. Request the exact audience `PUBLIC_ORIGIN/api/teams/TEAM_ID/usage` and send the short-lived token in the Authorization bearer header to GET that URL over private HTTPS. Never log it. The verifier uses GitHub's published keys, checks issuer, audience, time window, IDs, subject, workflow, main ref, manual event and environment. The endpoint returns only the aggregate usage simulation. It cannot issue sessions, read SQL, download files or change resources. Remove the policy and restart to revoke access. Tokens remain reusable until expiry within the allowed scope. This is a read-only development integration.
+
+Run **Verify GitHub workload identity** manually on main to test the repository's own GitHub-issued identity. The job creates a throwaway app inside the runner. It deploys nothing and needs no stored application secret. Add gateway rate limits, isolated workers, identity audit retention and revocation tests before remote use.
