@@ -258,6 +258,7 @@ async function main() {
     {
       ...base,
       PGARBOR_TENANTS: tenants,
+      PGARBOR_COVERAGE: file("coverage.json"),
       NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS,
     },
     process.env.PGARBOR_STACK_BUILD,

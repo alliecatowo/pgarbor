@@ -1,4 +1,6 @@
 "use client";
+import { BackupCoverage } from "./backup-coverage";
+import type { Coverage } from "@/lib/coverage";
 import ActivityLog from "./activity";
 import { Reviews } from "./reviews";
 import useSWR, { useSWRConfig } from "swr";
@@ -36,6 +38,7 @@ export type Project = {
 export type ProjectList = {
   projects: Project[];
   manage: boolean;
+  coverage?: Coverage;
   activation?: { enabled: boolean; slots: number; used: number };
 };
 export default function Projects({
@@ -282,6 +285,9 @@ export default function Projects({
             </div>
           ))}
         </dl>
+      )}
+      {data.manage && data.coverage && (
+        <BackupCoverage report={data.coverage} ready={ready} />
       )}
       {delayed && (
         <p

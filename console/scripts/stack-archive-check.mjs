@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { coverage } from "../lib/coverage.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFile, writeFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 
-export async function checkArchive({ env, file, download }) {
+export async function checkArchive({ env, file, download, inspect }) {
   const run = (cmd, args, extra = {}) =>
     execFileSync(cmd, args, {
       env: { ...env, HOME: env.PGARBOR_STACK_HOME, ...extra },
@@ -30,6 +31,35 @@ export async function checkArchive({ env, file, download }) {
     JSON.parse(await readFile(file(receipt.object + ".json"))),
     receipt,
   );
+  const reportPath = file("coverage.json");
+  process.env.PGARBOR_COVERAGE = reportPath;
+  const report = JSON.parse(await readFile(reportPath));
+  assert.equal(report.included.length, 1);
+  const [project] = report.included;
+  const read = (team, issuer, change = {}) =>
+    coverage(receipt.origin, issuer, team, [
+      { ...project, status: "ready", ...change },
+    ]);
+  assert.deepEqual((await read("other", receipt.issuer)).included, []);
+  assert.deepEqual(
+    (
+      await read(project.team, receipt.issuer, {
+        generation: project.generation + 1,
+      })
+    ).included,
+    [],
+  );
+  assert.deepEqual(await read(project.team, "https://other.example.org"), {
+    state: "unknown",
+  });
+  await writeFile(
+    reportPath,
+    JSON.stringify({ ...report, started: Date.now() - 2 * 86400000 }),
+  );
+  assert.equal((await read(project.team, receipt.issuer)).state, "overdue");
+  await writeFile(reportPath, JSON.stringify(report));
+  delete process.env.PGARBOR_COVERAGE;
+  await inspect("Backup verified");
   const latest = file("latest-backup.json");
   await writeFile(
     latest,
@@ -42,6 +72,7 @@ export async function checkArchive({ env, file, download }) {
   );
   assert.throws(() => op("backup-status"));
   await writeFile(latest, JSON.stringify(receipt));
+  assert.deepEqual(JSON.parse(op("backup-status")), receipt);
   // Local Unix socket only. Restore into a second cluster with no runtime processes.
   const data = file("drill");
   run("initdb", [
@@ -96,6 +127,7 @@ export async function checkArchive({ env, file, download }) {
   }
   await writeFile(join(archive, receipt.object), "damaged");
   assert.throws(() => op("backup-status"));
+  await inspect("Backup check failed");
   const config = file("archive.json");
   await writeFile(
     config,
