@@ -323,14 +323,25 @@ def _dsn_endpoint(args: argparse.Namespace) -> Endpoint:
     return _parse_dsn(args.dsn)
 
 
-def _pgarbor_target(args: argparse.Namespace, work_dir: Path, *, shared_server: bool = False) -> Any:
+def _pgarbor_target(args: argparse.Namespace, work_dir: Path, *, shared_server: bool = False,
+                    pg_defaults: bool = False) -> Any:
     from .runner.targets import PgarborCommand, PgarborTarget
 
     binary = args.binary or str(paths().root / "target" / "release" / "pgarbor")
-    return PgarborTarget(work_dir, command=PgarborCommand(binary=binary), shared_server=shared_server)
+    if pg_defaults:
+        # Official pg_regress/isolation suites expect PostgreSQL's default server settings
+        # (autovacuum=on), unlike the differential corpus which pins autovacuum=off.
+        cmd = PgarborCommand(
+            binary=binary,
+            serve=("{binary}", "serve", "{file}", "--host", "{host}", "--port", "{port}", "--branch", "{branch}"),
+        )
+    else:
+        cmd = PgarborCommand(binary=binary)
+    return PgarborTarget(work_dir, command=cmd, shared_server=shared_server)
 
 
-def _make_target(args: argparse.Namespace, work_dir: Path, *, shared_server: bool = False) -> Any:
+def _make_target(args: argparse.Namespace, work_dir: Path, *, shared_server: bool = False,
+                 pg_defaults: bool = False) -> Any:
     """Target object for run_cases / run_suite / minimize (see module docstring)."""
     kind = args.target
     if kind == "pg":
@@ -342,7 +353,7 @@ def _make_target(args: argparse.Namespace, work_dir: Path, *, shared_server: boo
         from .runner.targets import DsnTarget
 
         return DsnTarget(_dsn_endpoint(args), name="dsn")
-    return _pgarbor_target(args, work_dir, shared_server=shared_server)
+    return _pgarbor_target(args, work_dir, shared_server=shared_server, pg_defaults=pg_defaults)
 
 
 def _reference_target() -> Any:
@@ -353,7 +364,7 @@ def _reference_target() -> Any:
 
 
 @contextlib.contextmanager
-def _live(args: argparse.Namespace, work_dir: Path, label: str) -> Iterator[_Live]:
+def _live(args: argparse.Namespace, work_dir: Path, label: str, *, pg_defaults: bool = False) -> Iterator[_Live]:
     """Provide one live endpoint for ``args.target``; a pgarbor process is released on exit."""
     kind = args.target or "pgarbor"
     if kind == "pg":
@@ -364,7 +375,7 @@ def _live(args: argparse.Namespace, work_dir: Path, label: str) -> Iterator[_Liv
     if kind == "dsn":
         yield _Live(_dsn_endpoint(args))
         return
-    target = _pgarbor_target(args, work_dir)
+    target = _pgarbor_target(args, work_dir, pg_defaults=pg_defaults)
     target.start()
     env = target.provision(label, 1)
     try:
@@ -626,7 +637,7 @@ def cmd_regress(args: argparse.Namespace) -> int:
         return 0
     baseline_dir = cfg.expected / "regress"
     kind = args.target or "pgarbor"
-    with _live(args, out / "work", "regress") as live:
+    with _live(args, out / "work", "regress", pg_defaults=True) as live:
         results = regress_runner.run_schedule(
             schedule, cfg.pg_regress_dir, live.endpoint.host, live.endpoint.port, out,
             baseline_dir if baseline_dir.is_dir() else None,
@@ -647,7 +658,7 @@ def cmd_isolation(args: argparse.Namespace) -> int:
     cfg = paths()
     out = _out_dir(args)
     use_shared = os.environ.get("PGARBOR_ISOLATION_SHARED", "1") != "0" and args.target == "pgarbor"
-    target = _make_target(args, out / "work", shared_server=use_shared)
+    target = _make_target(args, out / "work", shared_server=use_shared, pg_defaults=True)
     target.start()
     try:
         results = run_suite(cfg.pg_isolation_dir, target, out,
@@ -710,7 +721,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
             schedule = regress_manifest.load(cfg.pg_regress_dir)
             r_out = out / "regress"
             baseline_dir = cfg.expected / "regress"
-            with _live(args, r_out / "work", "regress") as live:
+            with _live(args, r_out / "work", "regress", pg_defaults=True) as live:
                 results = regress_runner.run_schedule(
                     schedule, cfg.pg_regress_dir, live.endpoint.host, live.endpoint.port, r_out,
                     baseline_dir if baseline_dir.is_dir() else None,
@@ -743,7 +754,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         elif suite == "isolation":
             i_out = out / "isolation"
             use_shared = os.environ.get("PGARBOR_ISOLATION_SHARED", "1") != "0" and args.target == "pgarbor"
-            target = _make_target(args, i_out / "work", shared_server=use_shared)
+            target = _make_target(args, i_out / "work", shared_server=use_shared, pg_defaults=True)
             target.start()
             try:
                 results = run_isolation_suite(cfg.pg_isolation_dir, target, i_out,
