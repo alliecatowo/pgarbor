@@ -12,7 +12,7 @@ One file · Copy-on-write branches · Written in Rust · PostgreSQL 18.7 compati
 
 [![Tests](https://github.com/alliecatowo/pgarbor/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/alliecatowo/pgarbor/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/alliecatowo/pgarbor?include_prereleases&sort=semver&color=197346)](https://github.com/alliecatowo/pgarbor/releases)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-197346)](#license)
+[![License: PolyForm Small Business](https://img.shields.io/badge/license-PolyForm%20Small%20Business-197346)](#license)
 [![Pre-alpha](https://img.shields.io/badge/status-pre--alpha-d89d3d)](docs/PARITY.md)
 
 </div>
@@ -20,7 +20,7 @@ One file · Copy-on-write branches · Written in Rust · PostgreSQL 18.7 compati
 PGArbor is an embedded relational database. Put your app's data in a `.pga` file, fork a branch for a migration or a coding agent, then inspect exactly what changed. Branches share unchanged storage pages. You can run the whole workflow offline.
 
 > [!IMPORTANT]
-> **Pre-alpha.** Use disposable data. SQL behavior can differ from PostgreSQL and the wire server has no TLS. Keep it on loopback. Build from source while packages are unpublished.
+> **Pre-alpha.** Use disposable data. SQL behavior can differ from PostgreSQL and the wire server has no TLS. Keep it on loopback. Check [release assets](https://github.com/alliecatowo/pgarbor/releases) or build from source.
 
 ## Try it in one minute
 
@@ -47,10 +47,16 @@ Ready to bring the row change back? Run `pgarbor branch apply preview --dry-run 
 
 Run `pgarbor dashboard start` in a trusted directory of disposable databases. [See the dashboard and setup guide](https://pgarbor.vercel.app/docs/dashboard/) for Node.js requirements, screenshots and branch workflows.
 
+<a href="https://pgarbor.vercel.app/docs/dashboard/"><img src="dashboard/console.png" alt="PGArbor local dashboard with branch navigation and SQL results" width="100%"></a>
+
 ## Pick your workflow
 
 | I want to… | Start here |
 |---|---|
+| Install a CLI, Python wheel, Node tarball or Docker image | [GitHub package guide](packaging/) |
+| Give my agent a disposable database | [Codex and Claude Code](plugins/pgarbor/) · [MCP walkthrough](https://pgarbor.vercel.app/docs/agents/) |
+| Share a database with a reviewer | [Cloud plans · coming soon](https://pgarbor.vercel.app/pricing/) · [Launch roadmap](docs/COMMERCIAL.md) |
+| Use PGArbor from Go | [Go adapter](bindings/go/) |
 | Embed SQL in an application | [Rust, Python, Node and C](#language-bindings-and-webassembly) |
 | Connect a local PostgreSQL client | [Serve a branch](https://pgarbor.vercel.app/docs/cli/#serving) |
 | Give each worktree its own data | [Branch handles](https://pgarbor.vercel.app/docs/branching/#handles) |
@@ -179,4 +185,4 @@ with or endorsed by the PostgreSQL project.
 
 ## License
 
-Dual-licensed under either [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
+New first-party work is source-available under [PolyForm Small Business 1.0.0](LICENSE). Review [eligibility and earlier MIT and Apache grants](LICENSING.md) before use.

@@ -10,10 +10,10 @@ it in a program, run SQL from its CLI, or serve a branch over the PostgreSQL wir
 written in Rust and aims for behavioral compatibility with PostgreSQL 18.
 
 **It is pre-alpha.** Compatibility is incomplete, nothing is published to crates.io, npm or PyPI, and
-releases are source snapshots. Use disposable data, keep the server off untrusted networks and avoid
+previews can change between builds. Use disposable data, keep the server off untrusted networks and avoid
 production workloads.
 
-[Try SQL in the browser](@/demo.md) · [Install the CLI](@/docs/quickstart.md) · [Start the local dashboard](@/docs/dashboard.md)
+[Try SQL in the browser](@/demo.md) · [Install the CLI](@/docs/quickstart.md) · [Start the local dashboard](@/docs/dashboard.md) · [Connect an agent](@/docs/agents.md)
 
 ## What it has today
 
