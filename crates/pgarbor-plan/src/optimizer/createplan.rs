@@ -87,13 +87,74 @@ fn estimate(path: &Path) -> Estimate {
 }
 
 impl Problem {
-    /// The sort key for `key` over the rows of `relids`, by the first column named that has these values.
+    /// The sort key for `key` over the rows of `relids`, preferring items present in the plan targetlist
+    /// (PG `prepare_sort_from_pathkeys`: `find_ec_member_matching_expr` then `find_computable_ec_member`).
     pub fn sort_key(&mut self, st: &PlannerState, key: &PathKey, relids: Relids) -> Result<SortKeySpec> {
         let class = self.classes.get(key.class).clone();
         let named: Vec<(u32, i16)> = self.columns_of(relids).collect();
-        let place = |e: &BoundExpr| match &pgarbor_sql::predicate::strip_relabel(e).kind {
-            ExprKind::Column(c) => named.iter().position(|n| *n == (super::relids::NullSets::entry(c.rt_index), c.attnum)).unwrap_or(named.len()),
-            _ => named.len(),
+        let tlist_cols: Vec<(u32, i16)> = named
+            .iter()
+            .copied()
+            .filter(|col| self.needed.get(col).is_some_and(|at| !at.within(relids)))
+            .collect();
+        let tlist_computed: Vec<(u32, i16, BoundExpr)> = self
+            .computed
+            .iter()
+            .filter(|c| c.at.within(relids) && !c.needed.within(relids))
+            .filter_map(|c| self.plain(&c.expr).ok().map(|e| (c.entry, c.attnum, e)))
+            .collect();
+        let in_tlist_col = |entry: u32, attnum: i16| -> Option<usize> {
+            if let Some(pos) = tlist_cols.iter().position(|n| *n == (entry, attnum)) {
+                return Some(pos);
+            }
+            tlist_computed
+                .iter()
+                .position(|(e, a, _)| (*e, *a) == (entry, attnum))
+                .map(|pos| tlist_cols.len() + pos)
+        };
+        let is_computable = |expr: &BoundExpr| -> bool {
+            let Ok(plain) = self.plain(expr) else { return false };
+            fn covered(e: &BoundExpr, tlist_cols: &[(u32, i16)], tlist_computed: &[(u32, i16, BoundExpr)]) -> bool {
+                let bare = strip_relabel(e);
+                if tlist_computed.iter().any(|(_, _, ce)| strip_relabel(ce) == bare) {
+                    return true;
+                }
+                match &bare.kind {
+                    ExprKind::Column(c) if c.levels_up == 0 => {
+                        let key = (super::relids::NullSets::entry(c.rt_index), c.attnum);
+                        tlist_cols.contains(&key) || tlist_computed.iter().any(|(ce, ca, _)| (*ce, *ca) == key)
+                    }
+                    ExprKind::Column(_) => true,
+                    ExprKind::Const(_) | ExprKind::Param(_) | ExprKind::OuterRef(_) | ExprKind::SqlValue(_) => true,
+                    _ => {
+                        let mut saw_child = false;
+                        let mut ok = true;
+                        bare.for_each_child(&mut |ch| {
+                            saw_child = true;
+                            if ok && !covered(ch, tlist_cols, tlist_computed) {
+                                ok = false;
+                            }
+                        });
+                        saw_child && ok
+                    }
+                }
+            }
+            covered(&plain, &tlist_cols, &tlist_computed)
+        };
+        let place = |e: &BoundExpr| -> (u8, usize) {
+            let bare = strip_relabel(e);
+            if let ExprKind::Column(c) = &bare.kind {
+                let key = (super::relids::NullSets::entry(c.rt_index), c.attnum);
+                if let Some(pos) = in_tlist_col(key.0, key.1) {
+                    return (0, pos);
+                }
+                let fallback = named.iter().position(|n| *n == key).unwrap_or(named.len());
+                return (2, fallback);
+            }
+            if is_computable(bare) {
+                return (1, 0);
+            }
+            (2, named.len())
         };
         let gone = self.not_passed_on(relids);
         let fitting = class.members.iter().filter(|m| m.relids.within(relids) && !m.relids.meets(gone) && !m.relids.is_empty());
@@ -1316,6 +1377,98 @@ mod tests {
             panic!("expected HashAggregate under Project");
         };
         assert_eq!(agg.group_keys, vec![t1_b]);
+        Ok(())
+    }
+
+    #[test]
+    fn sort_key_prefers_targetlist_and_computable_ec_member() -> pgarbor_common::Result<()> {
+        let (_kv, env) = bootstrapped().expect("bootstrap");
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: crate::context::PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mk_problem = || Problem {
+            level: 0,
+            entries: vec![None, None, None],
+            nulls: NullSets::new(),
+            base: Relids::one(1).with(2),
+            outer: Relids::EMPTY,
+            specials: Vec::new(),
+            fixed: Relids::EMPTY,
+            clauses: Vec::new(),
+            domains: Vec::new(),
+            classes: Default::default(),
+            ops: Default::default(),
+            computed: Vec::new(),
+            join_scopes: Vec::new(),
+            seen: Default::default(),
+            needed: Default::default(),
+            needed_order: Vec::new(),
+            security: 0,
+            last_serial: 0,
+            waiting: Default::default(),
+            shares: None,
+            view: None,
+            limits: (8, 8),
+        };
+        let t1_a = col(1, 1);
+        let t1_b = col(1, 2);
+        let t2_a = col(2, 1);
+        let t2_b = col(2, 2);
+        let coalesce = BoundExpr::new(ExprKind::Coalesce(vec![t2_a.clone(), t1_b.clone()]), TypeId::INT4);
+        let coalesce_plus_zero = int4_op("+", 551, coalesce.clone(), BoundExpr::constant(Datum::Int4(0), TypeId::INT4));
+        let relids = Relids::one(1).with(2);
+        let above = Relids::one(3);
+
+        // Case 1: `t1.a` and `t2.b` are only needed within `{1, 2}`, while `COALESCE(t2.a, t1.b)` is passed above `{1, 2}`.
+        // `sort_key` must pick `(COALESCE(t2.a, t1.b) + 0)` (computable from targetlist), not `t1.a`.
+        let mut st = PlannerState::new(&ctx);
+        st.computed.insert(
+            (0, 3),
+            Rc::new(crate::placeholder::Computed {
+                members: vec![1, 2],
+                exprs: vec![(1, coalesce.clone())],
+            }),
+        );
+        let lp_pair = LogicalPlan {
+            node: LogicalNode::Scan(Box::new(LogicalScan {
+                rt_index: 1,
+                source: ScanSource::OneRow,
+                quals: Vec::new(),
+                with_rowid: false,
+                system: Vec::new(),
+                policies: Vec::new(),
+                reads: None,
+            })),
+            vars: Vec::new(),
+            out: Vec::new(),
+            rels: vec![1, 2, 3],
+            level: 0,
+        };
+        let mut p = mk_problem();
+        let mut visible = Default::default();
+        p.meet_computed(&st, &lp_pair, &Default::default(), &mut visible);
+        p.note_needed(&BoundExpr::column(0, 3, 1, TypeId::INT4), above);
+        p.note_needed(&t1_a, relids);
+        p.note_needed(&t2_b, relids);
+        let c1 = p.condition(&st, int4_eq(t1_a.clone(), t2_b.clone()), Relids::EMPTY);
+        assert!(p.equate(&st, c1, 0)?.is_none());
+        let c2 = p.condition(&st, int4_eq(t1_a.clone(), coalesce_plus_zero.clone()), Relids::EMPTY);
+        assert!(p.equate(&st, c2, 0)?.is_none());
+        let class = p.find_class(&t1_a, oids::INT4, &Rc::new(vec![1976]), 0).expect("equivalence class");
+        let pk = super::PathKey { class, family: 1976, descending: false, nulls_first: false };
+        let spec = p.sort_key(&st, &pk, relids)?;
+        assert_eq!(spec.expr, coalesce_plus_zero);
+
+        // Case 2: once `t1.a` itself is needed above `{1, 2}`, `t1.a` is in the targetlist and wins.
+        p.note_needed(&t1_a, above);
+        let spec = p.sort_key(&st, &pk, relids)?;
+        assert_eq!(spec.expr, t1_a);
         Ok(())
     }
 }
