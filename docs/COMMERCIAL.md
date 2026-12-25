@@ -43,7 +43,7 @@ At 70% Builder and 30% Team, all monthly, weighted contribution is $13.16. At $5
 
 ### Archive costs and credits
 
-For [R2 recovery checks](../console/STACK.md#use-cloudflare-r2-for-the-archive), record retained ciphertext bytes over time, uploads, read-backs, restore reads and failed retries. Allocate the full [provider cost](https://developers.cloudflare.com/r2/pricing/) to the plan and include recovery-host compute and operator time. Track promotional credits separately in cash forecasts after checking program eligibility, balance and expiration. Record applied Cloudflare credits in the [monthly operator report](../console/README.md#compare-a-month-against-provider-costs). Reconcile the sum across customers to the statement. Both margin tests use the full cost so they still apply after credits expire.
+For [R2 recovery checks](../console/STACK.md#use-cloudflare-r2-for-the-archive), record retained ciphertext bytes over time, uploads, read-backs, restore reads and failed retries. Allocate the full [provider cost](https://developers.cloudflare.com/r2/pricing/) to the plan and include recovery-host compute and operator time. Track promotional credits separately in cash forecasts after checking program eligibility, balance and expiration. Record applied Cloudflare credits in the [monthly operator report](../console/README.md#compare-a-month-against-provider-costs). [Reconcile the cohort](../console/README.md#reconcile-a-cloudflare-statement) to the statement by resource category and applied credit before accepting a monthly margin report. Both margin tests use the full cost so they still apply after credits expire.
 
 ## License boundary
 

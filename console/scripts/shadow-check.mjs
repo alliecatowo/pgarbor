@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtemp, writeFile, stat, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -36,6 +36,38 @@ export async function checkOpen(reader, report) {
     writeFile(input, JSON.stringify(evidence), { mode: 0o600 });
   try {
     await save();
+    // Exercise the CLI import path too. An open period cannot be settled.
+    const manifest = join(dir, "portfolio.json");
+    await writeFile(
+      manifest,
+      JSON.stringify({
+        month,
+        reference: "open",
+        accounts: [{ organization, evidence: input, baseline: output }],
+        cloudflare: {
+          cost_cents: {
+            compute: "0",
+            storage: "0",
+            transfer: "0",
+            shared: "0",
+          },
+          applied_credit_cents: "0",
+        },
+      }),
+      { mode: 0o600 },
+    );
+    const check = spawnSync(
+      process.execPath,
+      ["scripts/ledger.mjs", "--portfolio", manifest],
+      {
+        env: { PATH: process.env.PATH, PGARBOR_LEDGER_URL: reader },
+        encoding: "utf8",
+        timeout: 15000,
+      },
+    );
+    assert.equal(check.status, 1);
+    assert.equal(check.stdout, "");
+    assert.match(check.stderr, /Portfolio verification failed/);
     const result = JSON.parse(
       execFileSync(
         process.execPath,
@@ -169,13 +201,26 @@ export async function checkShadow(db, evidence, historical) {
     await save();
     await reconcile(closed, [input, "close", creditPath]);
     await reconcile(closed, [input, "verify", creditPath]);
+    const { checkPortfolio } = await import("./portfolio-check.mjs");
+    await checkPortfolio(
+      db,
+      dir,
+      { organization, evidence: input, baseline: creditPath },
+      { ...team, cloudflare },
+      historical.month,
+    );
     const { checkWarehouse } = await import("./warehouse-check.mjs");
     await checkWarehouse(db, dir, closed, input, creditPath);
     evidence.cloudflare.applied_credit_cents = "40";
     await save();
-    await assert.rejects(reconcile(closed, [input, "verify", creditPath]), /differs/);
+    await assert.rejects(
+      reconcile(closed, [input, "verify", creditPath]),
+      /differs/,
+    );
     delete evidence.cloudflare;
-    console.log("Cloudflare credits, gross margins and settlement drift passed");
+    console.log(
+      "Cloudflare credits, gross margins and settlement drift passed",
+    );
     await save();
     const run = (mode) => reconcile(closed, [input, mode, output]);
     const race = await Promise.allSettled([run("close"), run("close")]);
