@@ -55,7 +55,7 @@ jobs:
           }
           # contracts/reference: pgarbor-catalog include_str!s from there.
           common='^(dashboard|crates|include|\.cargo|contracts/reference)/|^(Cargo\.(toml|lock)|rust-toolchain\.toml|mise\.toml|\.github/workflows/ci\.yml)$'
-          select_jobs platform "$common|^(console|demo|cloud|plugins/pgarbor|bindings/go)/|^site/static/engine\.js$|^\.mise/tasks/(test|platform)$"
+          select_jobs platform "$common|^(console|demo|cloud|plugins/pgarbor|bindings/go)/|^site/static/(engine|festival)\.js$|^\.mise/tasks/(test|platform)$"
           select_jobs engine "$common|^\.mise/tasks/test$"
           select_jobs corpus "$common|^(bindings|demo|harness|tests|contracts)/"
 

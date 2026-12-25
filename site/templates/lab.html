@@ -11,6 +11,7 @@
       <strong>festival</strong>
       <select id="branch" aria-label="Active branch"></select>
       <button id="fork">+ Fork</button>
+      <button id="save" disabled>↓ Save .pga</button>
       <button id="reset">↺ Reset</button>
     </div>
     <div class="panels">
@@ -21,8 +22,7 @@
       <div class="work">
         <div class="controls">
           <select id="sample" aria-label="Example SQL">
-            <option disabled selected>Examples</option><option>Explore lineup</option><option>Raise ticket prices</option><option>Sales by stage</option>
-            <option>Rank the headliners</option><option>Test rollback</option><option>Blank query</option>
+            <option disabled selected>Examples</option>
           </select>
           <select id="history" aria-label="Query history"><option>History</option></select>
           <button id="run" disabled>▶ Run SQL</button>
@@ -46,6 +46,7 @@
     <label>Branch name<input id="name" required maxlength="64" pattern="[a-zA-Z0-9_][a-zA-Z0-9_.\/\-]*" placeholder="weekend" autofocus></label>
     <button type="button" id="cancel">Cancel</button><button class="primary">Create branch</button>
   </form></dialog>
+  <p class="fine"><strong>Keep your branches.</strong> Save a .pga copy, then choose Files in the <a href="{{ config.extra.playground }}" target="_blank" rel="noopener noreferrer">full SQL workspace ↗</a> to open it. The file includes every branch. Keep it private.</p>
   <p class="fine">⌘ / Ctrl + Enter runs your selection or the whole editor. Reset or reload to discard changes. <a href="{{ get_url(path="@/docs/playground.md") }}">Playground guide →</a></p>
 </section>
 <script type="module" src="{{ get_url(path="lab.js", cachebust=true) }}"></script>

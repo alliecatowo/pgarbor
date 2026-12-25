@@ -6,6 +6,10 @@ The Next.js app uses shadcn/ui, CodeMirror and PGArbor compiled to WebAssembly. 
 
 ### Explore the festival
 
+The [playground link](https://pgarbor-console.vercel.app/?playground=festival) starts on a private `preview` branch and runs **Sales by stage**. Select **Examples → Raise ticket prices** and run it to compare changes against `main`. Cmd/Ctrl + Enter runs the selection or the entire query when no text is selected. The normal console URL starts on `main` with revenue by artist. The launcher accepts only the named festival preset. The examples come from [the shared catalog](../site/static/festival.js), copied alongside the engine by `mise run platform`.
+
+To verify the handoff from a running site, run `cd console && mise exec -- node scripts/playground.mjs http://127.0.0.1:3000 http://127.0.0.1:8149` with both apps running and the CLI built. The test downloads a file, checks both branches in the CLI and compares them in the console.
+
 Run the opening query, switch to **Chart** and choose **tickets** as the value to compare attendance with revenue. Filter by artist or genre to narrow the bars. The same filter follows you back to **Table**. Charts use numeric values in query order, with negative values to the left of zero. NULL has no bar. Filters and charts use only loaded rows. Downloading JSON includes all loaded rows for the selected statement, including any hidden by the filter.
 
 ## Preview a migration
