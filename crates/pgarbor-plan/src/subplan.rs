@@ -45,7 +45,11 @@ use pgarbor_catalog::model::IndexMethod;
 use pgarbor_common::{PgError, Result};
 use crate::semijoin::keeps_a_row;
 use pgarbor_types::keycodec::common_hash_type;
-use pgarbor_sql::ir::{BoundExpr, BoundQuery, DistinctSpec, QueryBody, ExprKind, FrameBound, OpRef, OuterRef, SubLink, SubLinkKind, SubPlanRef};
+use pgarbor_sql::binder::rule_walk::{walk_expr, walk_from, walk_range};
+use pgarbor_sql::ir::{
+    BoolOp, BoundExpr, BoundQuery, DistinctSpec, ExprKind, FrameBound, OpExpr, OpRef, OuterRef, OutputColumn, QueryBody, RowExpr, SubLink, SubLinkKind,
+    SubPlanRef, TargetEntry,
+};
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::compare::{is_hashable, is_orderable};
 use pgarbor_types::{oids, TypeId};
@@ -60,16 +64,26 @@ use crate::planner;
 /// The inside of an aggregate or window function call is left alone: the call is a result of its own
 /// plan node, which finds it by equality and plans the sub-links of its arguments itself.
 pub fn process_sublinks(st: &mut PlannerState, e: BoundExpr) -> Result<BoundExpr> {
+    process_sublinks_with_top(st, e, false, &[])
+}
+
+fn process_sublinks_with_top(
+    st: &mut PlannerState,
+    e: BoundExpr,
+    top_qual: bool,
+    sibling_quals: &[BoundExpr],
+) -> Result<BoundExpr> {
     if matches!(e.kind, ExprKind::Aggref(_) | ExprKind::WindowFunc(_)) {
         return Ok(e);
     }
+    let child_top = top_qual && matches!(&e.kind, ExprKind::Bool(b) if matches!(b.op, BoolOp::And | BoolOp::Or));
     // Bottom-up: the `test` expression of a sub-link is already processed when the sub-link itself
     // is turned into a sub-plan (`map_children` visits `SubLink::test`).
     let collation = e.collation;
     sharing_row(st, row_comparison(&e), |st| {
-        let BoundExpr { kind, ty, collation: own } = e.map_children(&mut |c| process_sublinks(&mut *st, c))?;
+        let BoundExpr { kind, ty, collation: own } = e.map_children(&mut |c| process_sublinks_with_top(&mut *st, c, child_top, sibling_quals))?;
         let done = match kind {
-            ExprKind::SubLink(sl) => make_subplan(st, *sl, ty)?,
+            ExprKind::SubLink(sl) => make_subplan_with_top(st, *sl, ty, top_qual, sibling_quals)?,
             other => BoundExpr { kind: other, ty, collation: own },
         };
         Ok(done.keep_collation(collation))
@@ -132,8 +146,14 @@ pub fn compute_keys<'k>(st: &mut PlannerState, child: PlanNode, keys: impl Itera
 /// Process all sub-links of a list of expressions (target list, quals, join conditions...).
 pub fn process_sublinks_in(st: &mut PlannerState, exprs: Vec<BoundExpr>) -> Result<Vec<BoundExpr>> {
     let mut out = Vec::with_capacity(exprs.len());
-    for e in exprs {
-        out.push(process_sublinks(&mut *st, e)?);
+    for i in 0..exprs.len() {
+        let mut siblings = Vec::with_capacity(exprs.len().saturating_sub(1));
+        for (j, other) in exprs.iter().enumerate() {
+            if j != i {
+                siblings.push(other.clone());
+            }
+        }
+        out.push(process_sublinks_with_top(&mut *st, exprs[i].clone(), true, &siblings)?);
     }
     Ok(out)
 }
@@ -156,9 +176,19 @@ pub fn pull_up_sublinks(st: &mut PlannerState, plan: LogicalPlan, quals: Vec<Bou
 
 /// Plan one sub-link (`sl`, already processed for its `test`) into a `SubPlan` expression of type `ty`.
 fn make_subplan(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundExpr> {
+    make_subplan_with_top(st, sl, ty, false, &[])
+}
+
+fn make_subplan_with_top(
+    st: &mut PlannerState,
+    sl: SubLink,
+    ty: TypeId,
+    top_qual: bool,
+    sibling_quals: &[BoundExpr],
+) -> Result<BoundExpr> {
     let ahead = std::mem::take(&mut st.planning_ahead);
     if !ahead && st.preplanned.is_empty() && !st.ctx.options.for_explain {
-        return plan_sublink(st, sl, ty);
+        return plan_sublink_with_top(st, sl, ty, top_qual, sibling_quals);
     }
     let written = BoundExpr::new(ExprKind::SubLink(Box::new(sl.clone())), ty);
     if !ahead {
@@ -167,7 +197,7 @@ fn make_subplan(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundE
             return Ok(st.preplanned.remove(found).2);
         }
     }
-    let planned = plan_sublink(st, sl, ty);
+    let planned = plan_sublink_with_top(st, sl, ty, top_qual, sibling_quals);
     st.planning_ahead = ahead;
     let planned = planned?;
     if st.ctx.options.for_explain {
@@ -227,9 +257,15 @@ fn sharing_row<T>(st: &mut PlannerState, comparison: bool, plan: impl FnOnce(&mu
 
 /// Plan a sub-link. A `SubLink{Row}` with a `test` is a row comparison: the sub-plan runs there for each input
 /// row, and the fields in the test read its row.
-fn plan_sublink(st: &mut PlannerState, mut sl: SubLink, ty: TypeId) -> Result<BoundExpr> {
+fn plan_sublink_with_top(
+    st: &mut PlannerState,
+    mut sl: SubLink,
+    ty: TypeId,
+    top_qual: bool,
+    sibling_quals: &[BoundExpr],
+) -> Result<BoundExpr> {
     if sl.kind != SubLinkKind::Row {
-        return plan_one_sublink(st, sl, ty);
+        return plan_one_sublink_with_top(st, sl, ty, top_qual, sibling_quals);
     }
     let compared = sl.test.take();
     let query = std::sync::Arc::clone(&sl.subquery);
@@ -237,7 +273,7 @@ fn plan_sublink(st: &mut PlannerState, mut sl: SubLink, ty: TypeId) -> Result<Bo
     let mut sub = match &shared {
         Some(Some((planned, sub))) if *planned == query => sub.clone(),
         _ => {
-            let BoundExpr { kind, .. } = plan_one_sublink(st, sl, TypeId::of(oids::RECORD))?;
+            let BoundExpr { kind, .. } = plan_one_sublink_with_top(st, sl, TypeId::of(oids::RECORD), false, &[])?;
             let ExprKind::SubPlan(sub) = kind else {
                 return Err(PgError::internal("row sub-link without a sub-plan"));
             };
@@ -280,7 +316,13 @@ fn without_output(query: &BoundQuery) -> Option<BoundQuery> {
     Some(query)
 }
 
-fn plan_one_sublink(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundExpr> {
+fn plan_one_sublink_with_top(
+    st: &mut PlannerState,
+    sl: SubLink,
+    ty: TypeId,
+    top_qual: bool,
+    sibling_quals: &[BoundExpr],
+) -> Result<BoundExpr> {
     let SubLink { kind, test, ops, eq_ops, subquery } = sl;
     // Nested planning: registers the sub-query's own level and plans its body (no setrefs).
     // One row answers EXISTS; ANY and ALL are expected to read half of them.
@@ -316,6 +358,16 @@ fn plan_one_sublink(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<Bo
     // A sub-plan whose parameters all come from enclosing levels is still an InitPlan (indirectly correlated).
     let unrelated = corr.args.iter().all(|a| matches!(&a.kind, ExprKind::Column(c) if c.levels_up > 0));
     let is_initplan = unrelated;
+    // PG `make_subplan` + `convert_EXISTS_to_ANY`: for a simple correlated EXISTS in a top-level qual
+    // context where NULL and FALSE are interchangeable, also evaluate converting it to an uncorrelated
+    // hashed ANY subplan and pick the cheaper one (preserving PG's SubPlan numbering when ANY wins).
+    if kind == SubLinkKind::Exists && top_qual && !is_initplan {
+        if let Some(simple_exists) = &tested {
+            if let Some(hashed_any) = try_exists_to_any(st, simple_exists, &root, ty, sibling_quals)? {
+                return Ok(hashed_any);
+            }
+        }
+    }
     let use_hash = kind == SubLinkKind::Any && unrelated && hash_ok(st, test.as_deref(), &ops, &root)?;
     // PG `build_subplan`: rows read again for every outer row are kept, unless the plan's top keeps them itself.
     // A scan computes its target list itself in PostgreSQL: a projection over one computes anew over the kept rows.
@@ -387,6 +439,348 @@ fn hash_ok(st: &PlannerState, test: Option<&BoundExpr>, ops: &[OpRef], root: &Pl
         }
     }
     Ok(true)
+}
+
+/// Port of PG `convert_EXISTS_to_ANY` (`subselect.c:1789`): rewrite a simple correlated `EXISTS`
+/// into an uncorrelated hashed `ANY` sub-query when every reference to the immediate outer query
+/// level sits inside hashable equality conjuncts of `WHERE`.
+fn convert_exists_to_any(st: &PlannerState, subselect: &BoundQuery) -> Result<Option<(BoundExpr, Vec<OpRef>, BoundQuery)>> {
+    let QueryBody::Select(sel) = &subselect.body else { return Ok(None) };
+    if !subselect.ctes.is_empty() || sel.from.is_empty() {
+        return Ok(None);
+    }
+    let Some(where_expr) = sel.where_.clone() else { return Ok(None) };
+    // Avoid side effects from nested sublinks and refuse volatile WHERE clauses (PG `contain_volatile_functions`).
+    if where_expr.is_volatile_around_sublinks()
+        || where_expr.any(&mut |x| matches!(x.kind, ExprKind::SubLink(_) | ExprKind::SubPlan(_)))
+    {
+        return Ok(None);
+    }
+    let mut rest_sel = sel.clone();
+    rest_sel.where_ = None;
+    let mut outer_in_rest = false;
+    walk_range(&mut rest_sel.range_table, 0, &mut |e, depth| {
+        if matches!(&e.kind, ExprKind::Column(c) if c.levels_up == depth + 1) {
+            outer_in_rest = true;
+        }
+        Ok(false)
+    })?;
+    for item in &mut rest_sel.from {
+        walk_from(item, 0, &mut |e, depth| {
+            if matches!(&e.kind, ExprKind::Column(c) if c.levels_up == depth + 1) {
+                outer_in_rest = true;
+            }
+            Ok(false)
+        })?;
+    }
+    if outer_in_rest {
+        return Ok(None);
+    }
+
+    let hash_eq = |op: &OpRef| {
+        let env = st.ctx.env;
+        op.name == "="
+            && env.operator_info(op.op).is_some_and(|info| info.can_hash)
+            && (!env.families_of(op.op, IndexMethod::Btree.am_oid(), 3).is_empty()
+                || !env.families_of(op.op, IndexMethod::Hash.am_oid(), 1).is_empty())
+    };
+    let has_level = |e: &BoundExpr, target: u32| -> Result<bool> {
+        let mut found = false;
+        walk_expr(&mut e.clone(), 0, &mut |n, depth| {
+            if matches!(&n.kind, ExprKind::Column(c) if c.levels_up == depth + target) {
+                found = true;
+            }
+            Ok(false)
+        })?;
+        Ok(found)
+    };
+    let has_outer_agg_or_grouping = |e: &BoundExpr| -> Result<bool> {
+        let mut found = false;
+        walk_expr(&mut e.clone(), 0, &mut |n, depth| {
+            match &n.kind {
+                ExprKind::Aggref(a) if a.levels_up > depth => found = true,
+                ExprKind::Grouping(_) => found = true,
+                _ => {}
+            }
+            Ok(false)
+        })?;
+        Ok(found)
+    };
+
+    let mut leftargs: Vec<BoundExpr> = Vec::new();
+    let mut rightargs: Vec<BoundExpr> = Vec::new();
+    let mut ops: Vec<OpRef> = Vec::new();
+    let mut new_where: Vec<BoundExpr> = Vec::new();
+
+    for q in crate::simplify::split_conjuncts(where_expr) {
+        if let ExprKind::Op(o) = &q.kind
+            && o.args.len() == 2
+            && hash_eq(&o.op)
+        {
+            let lhs = &o.args[0];
+            let rhs = &o.args[1];
+            if has_level(lhs, 1)? {
+                leftargs.push(lhs.clone());
+                rightargs.push(rhs.clone());
+                ops.push(o.op.clone());
+                continue;
+            }
+            if has_level(rhs, 1)? {
+                let Some(comm_oid) = st.ctx.env.operator_info(o.op.op).map(|i| i.commutator).filter(|&c| c != 0) else {
+                    return Ok(None);
+                };
+                let Some(comm_op) = crate::index::op_ref(st.ctx.env, comm_oid, o.op.collation) else {
+                    return Ok(None);
+                };
+                if !hash_eq(&comm_op) {
+                    return Ok(None);
+                }
+                leftargs.push(rhs.clone());
+                rightargs.push(lhs.clone());
+                ops.push(comm_op);
+                continue;
+            }
+        }
+        new_where.push(q);
+    }
+
+    if leftargs.is_empty() {
+        return Ok(None);
+    }
+    for e in new_where.iter().chain(rightargs.iter()) {
+        if has_level(e, 1)? || has_outer_agg_or_grouping(e)? {
+            return Ok(None);
+        }
+    }
+    // Every pulled-up outer expression must refer strictly to the enclosing level (never the inner
+    // subquery) and only to range entries registered as tables at `st.cur_level`. This also
+    // ensures `VALUES (EXISTS(...))` cell expressions in `planner.rs` are never converted where
+    // NULL and FALSE are distinguishable.
+    let mut lowered_lefts = Vec::with_capacity(leftargs.len());
+    for mut l in leftargs {
+        if has_level(&l, 0)? {
+            return Ok(None);
+        }
+        let mut ok = true;
+        let mut seen_cur_table = false;
+        l = l.transform(&mut |mut n: BoundExpr| -> Result<BoundExpr> {
+            match &mut n.kind {
+                ExprKind::Column(c) => {
+                    if c.levels_up == 0 {
+                        ok = false;
+                    } else {
+                        c.levels_up -= 1;
+                        if c.levels_up == 0 {
+                            if st.range_tables.contains_key(&(st.cur_level, c.rt_index)) {
+                                seen_cur_table = true;
+                            } else {
+                                ok = false;
+                            }
+                        }
+                    }
+                }
+                ExprKind::Aggref(a) => {
+                    if a.levels_up == 0 {
+                        ok = false;
+                    } else {
+                        a.levels_up -= 1;
+                    }
+                }
+                ExprKind::WindowFunc(_) | ExprKind::Grouping(_) => ok = false,
+                _ => {}
+            }
+            Ok(n)
+        })?;
+        if !ok || !seen_cur_table {
+            return Ok(None);
+        }
+        lowered_lefts.push(l);
+    }
+
+    let mut any_query = subselect.clone();
+    let output: Vec<OutputColumn> = rightargs
+        .iter()
+        .enumerate()
+        .map(|(i, e)| OutputColumn { name: format!("col{}", i + 1), ty: e.ty, origin: None })
+        .collect();
+    let target_list: Vec<TargetEntry> = rightargs
+        .into_iter()
+        .enumerate()
+        .map(|(i, expr)| TargetEntry { expr, name: format!("col{}", i + 1), junk: false, origin: None })
+        .collect();
+    any_query.output = output;
+    if let QueryBody::Select(sel) = &mut any_query.body {
+        sel.target_list = target_list;
+        sel.where_ = crate::semijoin::conjunction(new_where);
+    }
+
+    let test = if lowered_lefts.len() == 1 {
+        lowered_lefts.pop().ok_or_else(|| PgError::internal("missing EXISTS-to-ANY leftarg"))?
+    } else {
+        BoundExpr::new(
+            ExprKind::Row(Box::new(RowExpr {
+                args: lowered_lefts,
+                names: Vec::new(),
+                explicit_cast: false,
+                join_alias: None,
+                version: None,
+            })),
+            TypeId::of(oids::RECORD),
+        )
+    };
+    Ok(Some((test, ops, any_query)))
+}
+
+/// Estimate outer probe count for comparing correlated `EXISTS` against a hashed `ANY` subplan.
+fn estimate_exists_probes(st: &PlannerState, test: &BoundExpr, sibling_quals: &[BoundExpr]) -> Result<f64> {
+    let mut rts: Vec<u32> = Vec::new();
+    test.walk(&mut |n| {
+        if let ExprKind::Column(c) = &n.kind
+            && c.levels_up == 0
+            && !rts.contains(&c.rt_index)
+        {
+            rts.push(c.rt_index);
+        }
+        true
+    });
+    if let [rt] = rts.as_slice()
+        && let Some(&oid) = st.range_tables.get(&(st.cur_level, *rt))
+        && let Some(rel) = st.ctx.env.snapshot().relation(oid)
+    {
+        let quals: Vec<BoundExpr> = sibling_quals
+            .iter()
+            .filter(|q| {
+                !q.any(&mut |x| matches!(x.kind, ExprKind::SubLink(_) | ExprKind::SubPlan(_)))
+                    && crate::pushdown::expr_relids(q) == [*rt]
+            })
+            .cloned()
+            .collect();
+        let table = crate::plan::TableRef {
+            oid,
+            schema: String::new(),
+            name: rel.name.clone(),
+            alias: rel.name.clone(),
+            ncols: rel.columns.len() as u32,
+            col_types: rel.columns.iter().map(|c| if c.dropped { TypeId::of(0) } else { c.type_id }).collect(),
+            check_as: None,
+            select_cols: Vec::new(),
+            select_acl: None,
+        };
+        let scan = crate::logical::LogicalScan {
+            rt_index: *rt,
+            source: crate::logical::ScanSource::Table { table, is_virtual: oid < 16384 },
+            quals,
+            policies: Vec::new(),
+            with_rowid: false,
+            system: Vec::new(),
+            reads: None,
+        };
+        return Ok(crate::cost::estimate_scan_rows(st, &scan)?.max(1.0));
+    }
+    let mut rows = 0.0_f64;
+    for &rt in &rts {
+        if let Some(&oid) = st.range_tables.get(&(st.cur_level, rt)) {
+            if let Some(rel) = crate::relstats::RelEstimate::of(st, oid)? {
+                rows = rows.max(rel.tuples);
+            }
+        }
+    }
+    if rows <= 0.0 {
+        rows = st.ctx.options.default_table_rows;
+    }
+    for q in sibling_quals {
+        if q.any(&mut |x| matches!(x.kind, ExprKind::SubLink(_) | ExprKind::SubPlan(_))) {
+            continue;
+        }
+        let relids = crate::pushdown::expr_relids(q);
+        if !relids.is_empty() && relids.iter().all(|rt| rts.contains(rt)) {
+            rows *= crate::cost::selectivity(q)?;
+        }
+    }
+    Ok(rows.max(1.0))
+}
+
+/// Try converting a simple correlated `EXISTS` into an uncorrelated hashed `ANY` `SubPlan`.
+/// Returns `Ok(Some(expr))` only when conversion succeeds, is hash-safe, fits `hash_mem`, and is
+/// strictly cheaper than per-row `EXISTS` probing.
+fn try_exists_to_any(
+    st: &mut PlannerState,
+    simple_exists: &BoundQuery,
+    exists_root: &PlanNode,
+    ty: TypeId,
+    sibling_quals: &[BoundExpr],
+) -> Result<Option<BoundExpr>> {
+    let Some((any_test, any_ops, any_query)) = convert_exists_to_any(st, simple_exists)? else {
+        return Ok(None);
+    };
+    let saved_subplans_len = st.subplans.len();
+    let saved_plan_num = st.next_plan_num;
+    let saved_initplan_cost = st.initplan_cost;
+    let saved_converted_len = st.converted.len();
+    let around = st.level_stack.clone();
+    if around.last() != Some(&st.cur_level) {
+        st.level_stack.push(st.cur_level);
+    }
+    let planned = planner::plan_query_share(&mut *st, &any_query, 0.0);
+    st.level_stack = around;
+    st.initplan_cost = saved_initplan_cost;
+    st.converted.truncate(saved_converted_len);
+    let any_root_res = planned;
+    let Ok(mut any_root) = any_root_res else {
+        st.subplans.truncate(saved_subplans_len);
+        st.next_plan_num = saved_plan_num;
+        return Ok(None);
+    };
+    if st.subplans.len() != saved_subplans_len {
+        st.subplans.truncate(saved_subplans_len);
+        st.next_plan_num = saved_plan_num;
+        return Ok(None);
+    }
+    let mut any_corr = Correlation::default();
+    correlate_body(st, &mut any_root, &mut any_corr)?;
+    if !any_corr.args.is_empty()
+        || !hash_ok(st, Some(&any_test), &any_ops, &any_root)?
+    {
+        return Ok(None);
+    }
+    let mem_bytes = any_root.est.rows.max(1.0) * f64::from(any_root.est.width.max(8));
+    if mem_bytes > st.ctx.options.hash_mem {
+        return Ok(None);
+    }
+    let outer_rows = estimate_exists_probes(st, &any_test, sibling_quals)?;
+    let exists_per_probe = exists_root.est.startup_cost
+        + (exists_root.est.total_cost - exists_root.est.startup_cost) / exists_root.est.rows.max(1.0);
+    let exists_total = outer_rows * exists_per_probe;
+    let hash_build = any_root.est.total_cost + crate::cost::CPU_OPERATOR_COST * any_root.est.rows;
+    let hash_total = hash_build + outer_rows * crate::cost::CPU_OPERATOR_COST * any_ops.len() as f64;
+    if hash_total >= exists_total {
+        return Ok(None);
+    }
+    // Mirror PG 18.7 `AlternativeSubPlan` numbering: EXISTS claimed `saved_plan_num`, hashed ANY gets the next slot.
+    st.next_plan_num = saved_plan_num + 1;
+    let plan_num = st.next_plan_num;
+    st.next_plan_num += 1;
+    crate::initplans::note_subplan(st, SubLinkKind::Any, true, &any_root.est);
+    let id = st.subplans.len() as u32;
+    st.subplans.push(SubPlanDef {
+        id,
+        plan_num,
+        kind: SubLinkKind::Any,
+        plan: any_root,
+        n_params: 0,
+        is_initplan: true,
+        volatility: any_corr.volatility,
+    });
+    let sub = SubPlanRef {
+        plan_id: id,
+        kind: SubLinkKind::Any,
+        test: Some(Box::new(any_test)),
+        ops: any_ops,
+        eq_ops: Vec::new(),
+        args: Vec::new(),
+        use_hash: true,
+    };
+    Ok(Some(BoundExpr::new(ExprKind::SubPlan(Box::new(sub)), ty)))
 }
 
 /// Whether a hash table of values of type `column` answers for a test value of type `test`.
@@ -1028,6 +1422,93 @@ mod tests {
         };
         assert_eq!(sp.plan_id, 1);
         assert!(matches!(&sp.args[0].kind, ExprKind::Column(c) if c.levels_up == 0));
+        Ok(())
+    }
+
+    #[test]
+    fn exists_in_or_converts_to_hashed_any_when_cheaper() -> PgResult<()> {
+        let env = two_tables()?;
+        let q = bind_query(&env, "select a from t where (exists(select 1 from u where u.a = t.d) or d < 0)")?;
+        let w = match q.as_select().and_then(|s| s.where_.clone()) {
+            Some(e) => e,
+            None => return Err(PgError::internal("test query has no WHERE")),
+        };
+        let mut ctx = plan_ctx(&env);
+        ctx.options.default_table_rows = 10_000.0;
+        let mut st = PlannerState::new(&ctx);
+        st.range_tables.insert((0, 1), 16384);
+        let out = process_sublinks_in(&mut st, vec![w])?;
+        let sp = match find_subplan(&out[0]) {
+            Some(sp) => sp,
+            None => return Err(PgError::internal("no SubPlan produced")),
+        };
+        assert_eq!(sp.kind, SubLinkKind::Any);
+        assert!(sp.use_hash);
+        assert!(sp.args.is_empty());
+        assert_eq!(st.subplans.len(), 1);
+        assert_eq!(st.subplans[0].plan_num, 1);
+        assert!(st.subplans[0].is_initplan);
+        Ok(())
+    }
+
+    #[test]
+    fn not_exists_is_never_converted_to_hashed_any() -> PgResult<()> {
+        let env = two_tables()?;
+        let q = bind_query(&env, "select a from t where not exists(select 1 from u where u.a = t.d)")?;
+        let w = match q.as_select().and_then(|s| s.where_.clone()) {
+            Some(e) => e,
+            None => return Err(PgError::internal("test query has no WHERE")),
+        };
+        let mut ctx = plan_ctx(&env);
+        ctx.options.default_table_rows = 10_000.0;
+        let mut st = PlannerState::new(&ctx);
+        st.range_tables.insert((0, 1), 16384);
+        let out = process_sublinks_in(&mut st, vec![w])?;
+        let sp = match find_subplan(&out[0]) {
+            Some(sp) => sp,
+            None => return Err(PgError::internal("no SubPlan produced")),
+        };
+        assert_eq!(sp.kind, SubLinkKind::Exists);
+        assert!(!sp.use_hash);
+        assert_eq!(st.subplans[0].plan_num, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn exists_with_selective_sibling_keeps_exists() -> PgResult<()> {
+        // With an index on `u(a)`, probing EXISTS ~50 times (10_000 * DEFAULT_EQ_SEL) is cheaper
+        // than scanning all 10_000 rows of `u` to build a hash table.
+        let (mut kv, env) = testing::bootstrapped()?;
+        let pk_spec = |name: &str| {
+            let mut spec = table_spec(name);
+            spec.columns[0].not_null = Some(None);
+            spec.constraints.push(pgarbor_catalog::ddl::spec::ConstraintSpec::new(
+                pgarbor_catalog::ddl::spec::ConstraintSpecKind::PrimaryKey {
+                    columns: vec!["a".to_string()],
+                    include: Vec::new(),
+                },
+            ));
+            spec
+        };
+        let (_, env) = testing::run(&mut kv, &env, |t| t.create_table(&pk_spec("t")).map(|_| ()))?;
+        let (_, env) = testing::run(&mut kv, &env, |t| t.create_table(&pk_spec("u")).map(|_| ()))?;
+        let q = bind_query(&env, "select a from t where (exists(select 1 from u where u.a = t.d) or d < 0) and a = 1")?;
+        let w = match q.as_select().and_then(|s| s.where_.clone()) {
+            Some(e) => e,
+            None => return Err(PgError::internal("test query has no WHERE")),
+        };
+        let quals = crate::simplify::split_conjuncts(w);
+        let mut ctx = plan_ctx(&env);
+        ctx.options.default_table_rows = 10_000.0;
+        let mut st = PlannerState::new(&ctx);
+        st.range_tables.insert((0, 1), 16384);
+        let out = process_sublinks_in(&mut st, quals)?;
+        let sp = match out.iter().find_map(find_subplan) {
+            Some(sp) => sp,
+            None => return Err(PgError::internal("no SubPlan produced")),
+        };
+        assert_eq!(sp.kind, SubLinkKind::Exists);
+        assert!(!sp.use_hash);
         Ok(())
     }
 }

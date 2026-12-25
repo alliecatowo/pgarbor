@@ -142,7 +142,7 @@ fn collate_icu_hash_cond_semijoin_having_partitionwise_and_virtual_col() {
         "EXPLAIN (COSTS OFF) SELECT count(*) FROM test1ci WHERE x COLLATE case_insensitive IN (SELECT x FROM test3cs)",
     );
     assert!(semi_plan.contains("->  Unique\n"), "expected Unique:\n{semi_plan}");
-    assert!(semi_plan.contains("Index Cond: (x = test3cs.x)"), "expected parameterized index cond:\n{semi_plan}");
+    assert!(semi_plan.contains("Index Cond: (x = (test3cs.x)::text)"), "expected parameterized index cond:\n{semi_plan}");
     assert_eq!(seen(s, "SELECT count(*) FROM test1ci WHERE x COLLATE case_insensitive IN (SELECT x FROM test3cs)"), "3");
     execute(s, "ROLLBACK");
 

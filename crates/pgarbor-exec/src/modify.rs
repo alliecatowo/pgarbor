@@ -557,7 +557,7 @@ impl ModifyTableOp {
         // row comes between the changes of its neighbors. A read view (there is one when functions
         // or subqueries could tell) keeps the scan from seeing those changes; without one the input
         // is read first.
-        let pull = matches!(self.op, ModifyOp::Update | ModifyOp::Delete)
+        let pull = matches!(self.op, ModifyOp::Update | ModifyOp::Delete | ModifyOp::Merge)
             && ex.cx.stmt.view.is_some()
             && td.kind == pgarbor_catalog::model::RelKind::Table;
         if !pull {
@@ -619,10 +619,11 @@ impl ModifyTableOp {
             let spec = self.merge.as_ref().ok_or_else(|| PgError::internal("MERGE ModifyTable without a merge spec"))?;
             let want_returning = !self.returning.is_empty();
             let mut kept: Vec<Row> = Vec::new();
-            let (done, split) = run_merge(ex, &p.td, &self.target, spec, self.rowid_slot, (&self.policy.system, &self.returning_system, self.returning_routed_system, self.returning_routed_old_system), &input_rows, want_returning, &mut kept, &mut p.ticks)?;
+            let pull_from = pull.then_some(&mut self.input);
+            let (done, split, input_count) = run_merge(ex, &p.td, &self.target, spec, self.rowid_slot, (&self.policy.system, &self.returning_system, self.returning_routed_system, self.returning_routed_old_system), input_rows, pull_from, want_returning, &mut kept, &mut p.ticks)?;
             p.count = done.iter().sum();
             let [inserted, updated, deleted] = done;
-            let skipped = (input_rows.len() as u64 + split).saturating_sub(p.count);
+            let skipped = (input_count + split).saturating_sub(p.count);
             self.merge_tuples = Some(MergeTuples { inserted, updated, deleted, skipped, split });
             self.finish(ex, &p)?;
             for row in &kept {
@@ -940,17 +941,19 @@ fn run_merge(
     spec: &MergeSpec,
     rowid_slot: Option<u32>,
     (target_system, returning_system, returning_routed_system, returning_routed_old_system): (&[(u32, i16)], &[i16], bool, bool),
-    input_rows: &[Row],
+    input_rows: Vec<Row>,
+    mut pull_from: Option<&mut Box<dyn RowSource>>,
     want_returning: bool,
     kept: &mut Vec<Row>,
     ticks: &mut u32,
-) -> Result<([u64; 3], u64)> {
+) -> Result<([u64; 3], u64, u64)> {
     let ncols = td.ncols();
     let marker = spec.source_marker_slot as usize;
     let mut touched: HashSet<(pgarbor_common::Oid, u64)> = HashSet::new();
     let mut conflict = ConflictState::default();
     let mut count = [0u64; 3];
     let mut split = 0u64;
+    let mut input_count = 0u64;
     let both = [MergeMatchKind::NotMatchedBySource, MergeMatchKind::NotMatchedByTarget]
         .iter()
         .all(|kind| spec.actions.iter().any(|a| a.match_kind == *kind));
@@ -984,7 +987,19 @@ fn run_merge(
         }
         Ok(r)
     };
-    for source_row in input_rows {
+    let mut input_iter = input_rows.into_iter();
+    loop {
+        let source_row = match pull_from.as_deref_mut() {
+            Some(src) => match src.next(ex)? {
+                Some(row) => row,
+                None => break,
+            },
+            None => match input_iter.next() {
+                Some(row) => row,
+                None => break,
+            },
+        };
+        input_count += 1;
         ex.tick(ticks)?;
         ex.rt.versions.next_change();
         // Set when EvalPlanQual restarts this input row with the latest target image.
@@ -995,7 +1010,7 @@ fn run_merge(
         // Set once a concurrent update made the target row stop joining this source row.
         let mut unjoined = false;
         'row: loop {
-            let input_row: &[Datum] = restarted.as_deref().unwrap_or(source_row);
+            let input_row: &[Datum] = restarted.as_deref().unwrap_or(&source_row);
             // A row of an inheritance child is identified by its relation as well as its rowid.
             let identity = match rowid_slot.and_then(|s| input_row.get(s as usize)) {
                 Some(marker) if view => (!marker.is_null()).then_some((td.oid, 0)),
@@ -1182,7 +1197,7 @@ kept.push(with_system(ex, ret_row(&inserted.row, &nulls, &inserted.row, input_ro
         // NOT MATCHED BY TARGET.
         if unjoined {
             split += u64::from(both);
-            let input_row = null_target(spec, rowid_slot, target_system, restarted.as_deref().unwrap_or(source_row))?;
+            let input_row = null_target(spec, rowid_slot, target_system, restarted.as_deref().unwrap_or(&source_row))?;
             for a in spec.actions.iter().filter(|a| a.match_kind == MergeMatchKind::NotMatchedByTarget) {
                 if let Some(c) = &a.condition {
                     if !eval::eval_qual(ex, c, &input_row)? {
@@ -1206,7 +1221,7 @@ kept.push(with_system(ex, ret_row(&inserted.row, &nulls, &inserted.row, &input_r
             }
         }
     }
-    Ok((count, split))
+    Ok((count, split, input_count))
 }
 
 /// What a MERGE action does with its target row after locking it (EvalPlanQual).

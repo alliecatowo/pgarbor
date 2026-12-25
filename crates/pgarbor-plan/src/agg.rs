@@ -603,7 +603,7 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
         hashed.disabled = est.disabled_nodes;
         out.add(hashed);
     }
-    if !only_hashed && !ordered_aggregates && st.parallel_mode_ok && !input.partial.is_empty() {
+    if !only_hashed && !ordered_aggregates && supports_partial_agg(a) && st.parallel_mode_ok && !input.partial.is_empty() {
         crate::optimizer::planner::add_partial_grouping_paths(
             st,
             a,
@@ -875,7 +875,7 @@ fn plan_one_group(st: &mut PlannerState, a: &LogicalAggregate, goal: Goal) -> Re
     let width = cost::output_width(&node.out);
     node.est = Estimate { startup_cost: cost.startup, total_cost: cost.total, rows, width };
     // Consider partial aggregation via PG 18.7 `create_partial_grouping_paths` when parallel mode is active.
-    if extra.is_empty() && st.parallel_mode_ok {
+    if extra.is_empty() && supports_partial_agg(a) && st.parallel_mode_ok {
         if let Some(rel) = input_rel.filter(|r| r.consider_parallel && !r.partial.is_empty()) {
             let mut candidates = Rel::new(false, Rc::clone(&rel.equal));
             let serial_node = node.clone();
@@ -921,6 +921,19 @@ fn sorted_input(st: &mut PlannerState, a: &LogicalAggregate, goal: Goal, keys: &
 // ---------------------------------------------------------------------------------------------
 // Private helpers
 // ---------------------------------------------------------------------------------------------
+
+/// PG 18.7 `prepagg.c` + `parse_agg.c` (`agg_args_support_sendreceive`): `array_agg_serialize` and
+/// `array_agg_deserialize` rely on the input type's send/receive functions, and anonymous `RECORD`
+/// (`record_recv`) requires a typmod that `array_agg_deserialize` does not carry. Disable partial/parallel
+/// aggregation whenever built-in `array_agg` has an argument of type `RECORD` (including whole-row subquery Vars).
+fn supports_partial_agg(a: &LogicalAggregate) -> bool {
+    !a.aggrefs.iter().any(|e| match &e.kind {
+        ExprKind::Aggref(ag) if ag.agg < pgarbor_common::FIRST_NORMAL_OID && ag.name == "array_agg" => {
+            ag.args.iter().any(|arg| arg.ty.oid == oids::RECORD)
+        }
+        _ => false,
+    })
+}
 
 /// Operators the aggregates evaluate per row.
 fn transitions(st: &PlannerState, a: &LogicalAggregate) -> f64 {
@@ -1346,5 +1359,36 @@ mod tests {
             other => panic!("expected Aggregate node, got {other:?}"),
         }
         Ok(())
+    }
+
+    #[test]
+    fn supports_partial_agg_disables_array_agg_of_record() {
+        let record_col = BoundExpr::column(0, 1, 0, TypeId::of(oids::RECORD));
+        let int_col = BoundExpr::column(0, 1, 1, TypeId::INT4);
+        let make_agg = |agg_oid: u32, name: &str, arg: BoundExpr| LogicalAggregate {
+            input: input_plan(),
+            group_exprs: Vec::new(),
+            grouping_sets: None,
+            aggrefs: vec![BoundExpr::new(
+                ExprKind::Aggref(Box::new(Aggref {
+                    agg: agg_oid,
+                    name: name.to_string(),
+                    args: vec![arg],
+                    direct_args: Vec::new(),
+                    kind: AggKind::Normal,
+                    distinct: false,
+                    filter: None,
+                    order_by: Vec::new(),
+                    star: false,
+                    variadic: false,
+                    levels_up: 0,
+                })),
+                TypeId::of(oids::RECORD_ARRAY),
+            )],
+            having: Vec::new(),
+        };
+        assert!(!supports_partial_agg(&make_agg(2335, "array_agg", record_col.clone())));
+        assert!(supports_partial_agg(&make_agg(2335, "array_agg", int_col)));
+        assert!(supports_partial_agg(&make_agg(2147, "count", record_col)));
     }
 }

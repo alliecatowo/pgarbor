@@ -625,18 +625,20 @@ fn encode_fixed_leaf(
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(&nkeys.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
-    let slots_at = out.len();
-    out.resize(slots_at + SLOT_LEN * count, 0);
-    let klen_bytes = klen_u16.to_le_bytes();
-    let vlen_bytes = vlen_u32.to_le_bytes();
-    for (idx, pos) in range.enumerate() {
-        let cell_at = out.len();
+    let cell_stride = LEAF_CELL_OVERHEAD + stride;
+    let mut cell_at = LEAF_HEADER_LEN + SLOT_LEN * count;
+    for _ in 0..count {
         let off = u16::try_from(cell_at)
             .map_err(|_| PgError::internal(format!("leaf cell offset {cell_at} exceeds u16")))?;
-        let slot = slots_at + SLOT_LEN * idx;
-        out[slot..slot + SLOT_LEN].copy_from_slice(&off.to_le_bytes());
-        let src_start = pos * stride;
+        out.extend_from_slice(&off.to_le_bytes());
+        cell_at += cell_stride;
+    }
+    let klen_bytes = klen_u16.to_le_bytes();
+    let vlen_bytes = vlen_u32.to_le_bytes();
+    let mut src_start = range.start * stride;
+    for _ in 0..count {
         let kv = &bytes[src_start..src_start + stride];
+        src_start += stride;
         out.extend_from_slice(&klen_bytes);
         out.push(VTAG_INLINE);
         out.extend_from_slice(&vlen_bytes);
@@ -720,27 +722,24 @@ pub fn build_from_sorted_run(sink: &mut dyn PageSink, run: &SortedRun) -> Result
         let fill_limit = cap * BULK_FILL_PERCENT / 100;
         let min_fill = cap / 2;
         let mut all_inline = true;
+        let mut leaves: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
+        let mut start = 0usize;
+        let mut cur_bytes = LEAF_HEADER_LEN;
         for i in 0..n {
             let (k, v) = run.entry_at(i);
             if k.len() > max_key || v.len() > max_inline || k.len() > u16::MAX as usize || v.len() > u32::MAX as usize {
                 all_inline = false;
                 break;
             }
+            let cost = SLOT_LEN + LEAF_CELL_OVERHEAD + k.len() + v.len();
+            if i > start && cur_bytes + cost > fill_limit {
+                leaves.push((start..i, cur_bytes));
+                start = i;
+                cur_bytes = LEAF_HEADER_LEN;
+            }
+            cur_bytes += cost;
         }
         if all_inline {
-            let mut leaves: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
-            let mut start = 0usize;
-            let mut cur_bytes = LEAF_HEADER_LEN;
-            for i in 0..n {
-                let (k, v) = run.entry_at(i);
-                let cost = SLOT_LEN + LEAF_CELL_OVERHEAD + k.len() + v.len();
-                if i > start && cur_bytes + cost > fill_limit {
-                    leaves.push((start..i, cur_bytes));
-                    start = i;
-                    cur_bytes = LEAF_HEADER_LEN;
-                }
-                cur_bytes += cost;
-            }
             if start < n {
                 leaves.push((start..n, cur_bytes));
             }

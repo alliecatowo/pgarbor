@@ -163,10 +163,21 @@ impl Session {
         }
 
         // Revalidate after catalog changes (PG plans the bound statement here), then decode the values.
-        let ps = self.ensure_current(statement)?;
-        check_param_count(params.len(), ps.param_types.len(), statement)?;
+        let fast_current = self.prepared_is_current(statement);
+        let (param_types, col_len, cached_sql) = if fast_current {
+            let ps = self.statement_ref(statement)?;
+            let cached_sql = (statement.is_empty() && ps.generic_plan.is_none())
+                .then(|| (ps.text.clone(), ps.declared.clone()));
+            (ps.param_types.clone(), ps.columns.as_ref().map(Vec::len), cached_sql)
+        } else {
+            let ps = self.ensure_current(statement)?;
+            let cached_sql = (statement.is_empty() && ps.generic_plan.is_none())
+                .then(|| (ps.text.clone(), ps.declared.clone()));
+            (ps.param_types, ps.columns.as_ref().map(Vec::len), cached_sql)
+        };
+        check_param_count(params.len(), param_types.len(), statement)?;
         let mut values: Vec<Datum> = Vec::with_capacity(params.len());
-        for (index, (ty, bytes)) in ps.param_types.iter().zip(params.iter()).enumerate() {
+        for (index, (ty, bytes)) in param_types.iter().zip(params.iter()).enumerate() {
             let format = param_format(param_formats, index);
             let decoded = self.decode_param(*ty, bytes.as_deref(), format);
             let checked = decoded.and_then(|value| self.check_param_domains(*ty, &value).map(|()| value));
@@ -179,11 +190,9 @@ impl Session {
             })?;
             values.push(value);
         }
-        if let Some(columns) = ps.columns.as_ref() {
-            check_result_formats(result_formats.len(), columns.len())?;
+        if let Some(ncols) = col_len {
+            check_result_formats(result_formats.len(), ncols)?;
         }
-        let param_types: Vec<TypeId> = ps.param_types;
-        let cached_sql = (statement.is_empty() && ps.generic_plan.is_none()).then(|| (ps.text.clone(), ps.declared.clone()));
         let res = self.open_portal(
             portal,
             statement,
@@ -198,6 +207,37 @@ impl Session {
         res
     }
 
+    /// True when the stored prepared statement matches the session's current catalog snapshot and
+    /// tracked GUC epoch with no pending invalidation or role mismatch, allowing `bind_message` to
+    /// skip a redundant `ensure_current` clone before `open_portal` validates once.
+    fn prepared_is_current(&self, name: &str) -> bool {
+        if self.prepared.is_invalidated() {
+            return false;
+        }
+        let (Some(ps), Some(env)) = (self.prepared.get(name), self.env.as_ref()) else {
+            return false;
+        };
+        let Some(old_snap) = ps.bound_snapshot.as_ref() else {
+            return false;
+        };
+        if ps.raw.is_none() {
+            return true;
+        }
+        let guc_snap = self.plan_cache_guc_snapshot();
+        if guc_snap.discard_caches > 0 || self.env_guc_epoch() != Some(guc_snap.planner_guc_epoch) {
+            return false;
+        }
+        let snap = env.snapshot();
+        old_snap.ptr_eq(snap)
+            && ps.catalog_version == snap.version()
+            && ps.bound_role.is_none()
+            && ps.bound_replica == env.replica_role()
+            && env.current_user() == self.user_oid
+            && env.session_user() == self.session_user_oid
+            && env.database() == self.database_oid
+            && ps.generic_plan.as_ref().is_none_or(|g| g.role.is_none_or(|r| r == env.current_user()))
+    }
+
     fn maybe_populate_extended_generic_plan(&mut self, sql: &str, declared: &[TypeId]) {
         let guc_snap = self.plan_cache_guc_snapshot();
         if guc_snap.discard_caches > 0 || guc_snap.force_custom_plan {
@@ -206,26 +246,34 @@ impl Session {
         let Some((hits, entry)) = self.lookup_extended_plan(sql, declared) else {
             return;
         };
-        if entry.generic_plan.is_some() || hits == 0 {
+        if entry.generic_plan.is_some() {
             return;
         }
-        if let Ok(built) = self.build_plan(&entry.statement, entry.param_types.clone(), None) {
-            if let Some(env) = self.env.as_ref() {
-                if cacheable_command_name(
-                    &entry.statement,
-                    env,
-                    &built.plan.deps,
-                    built.plan.depends_on_role,
-                )
-                .is_some()
-                {
-                    let plan_deps = plancache::merge_view_deps(built.plan.deps.clone(), &entry.views);
-                    let mut meta = entry.meta.clone();
-                    meta.query_deps = plan_deps.clone();
-                    meta.plan_deps = Some(plan_deps);
-                    meta.plan_role = built.role;
-                    self.set_extended_generic_plan(sql, declared, built, meta);
-                }
+        // For 0-param queries, `open_portal` already built and stored the generic plan on `""`;
+        // reuse it directly on the very first execute instead of re-planning a second time.
+        let built = match self.prepared.get("").and_then(|p| p.generic_plan.clone()) {
+            Some(existing) => existing,
+            None if hits > 0 => match self.build_plan(&entry.statement, entry.param_types.clone(), None) {
+                Ok(b) => b,
+                Err(_) => return,
+            },
+            None => return,
+        };
+        if let Some(env) = self.env.as_ref() {
+            if cacheable_command_name(
+                &entry.statement,
+                env,
+                &built.plan.deps,
+                built.plan.depends_on_role,
+            )
+            .is_some()
+            {
+                let plan_deps = plancache::merge_view_deps(built.plan.deps.clone(), &entry.views);
+                let mut meta = entry.meta.clone();
+                meta.query_deps = plan_deps.clone();
+                meta.plan_deps = Some(plan_deps);
+                meta.plan_role = built.role;
+                self.set_extended_generic_plan(sql, declared, built, meta);
             }
         }
     }
@@ -238,13 +286,12 @@ impl Session {
         {
             return Ok(false);
         }
-        let guc_snap = self.plan_cache_guc_snapshot();
+        let Some((_, entry, guc_snap)) = self.lookup_extended_plan_with_guc(sql, declared) else {
+            return Ok(false);
+        };
         if guc_snap.discard_caches > 0 || guc_snap.force_custom_plan {
             return Ok(false);
         }
-        let Some((_, entry)) = self.lookup_extended_plan(sql, declared) else {
-            return Ok(false);
-        };
         if entry.planner_guc_epoch != guc_snap.planner_guc_epoch
             || entry.search_path_raw != guc_snap.search_path_raw
             || entry.current_user != self.user_oid
@@ -256,14 +303,20 @@ impl Session {
         if let Some(txn) = self.txn.as_mut() {
             txn.begin_statement()?;
         }
-        let env = self.refresh_env()?;
+        let env = self.fast_refresh_env(guc_snap.planner_guc_epoch)?;
         let snap = env.snapshot();
         let temp_present = snap.namespace(self.temp_namespace_oid()).is_some();
+        let ptr_valid = snap.ptr_eq(&entry.meta.query_snapshot)
+            && entry.meta.plan_snapshot.as_ref().is_none_or(|ps| snap.ptr_eq(ps))
+            && entry.meta.rewrite_role.is_none()
+            && entry.meta.plan_role.is_none()
+            && entry.meta.replica_role == env.replica_role();
         if entry.catalog_version != snap.version()
             || entry.stats_stamp != snap.data().stats_stamp
             || entry.temp_schema_present != temp_present
-            || plancache::check_validity(&entry.meta, &env, guc_snap.discard_caches)
-                != PlanInvalidation::Valid
+            || (!ptr_valid
+                && plancache::check_validity(&entry.meta, &env, guc_snap.discard_caches)
+                    != PlanInvalidation::Valid)
         {
             self.remove_extended_plan(sql, declared);
             return Ok(false);
@@ -467,6 +520,8 @@ impl Session {
 
     fn execute_deep(&mut self, portal: &str, max_rows: u32) -> Result<PortalOutput> {
         self.message(|s: &mut Session| {
+            let pgss = crate::pg_stat_statements::global();
+            let pgss_enabled = pgss.is_enabled();
             let query_text = match s.portals.get(portal) {
                 Some(bound) => {
                     // PG `exec_execute_message`: a failed block runs only the statements that leave it.
@@ -476,19 +531,18 @@ impl Session {
                         // No cursor command leaves the block, even one whose portal has already run.
                         return Err(pgarbor_core::error::in_failed_transaction());
                     }
-                    bound.text.clone()
+                    if pgss_enabled { bound.text.clone() } else { String::new() }
                 }
                 None if s.has_declared_cursor(portal) => {
                     // A portal created by SQL DECLARE never exits a failed transaction block.
                     if s.block == BlockState::Failed {
                         return Err(pgarbor_core::error::in_failed_transaction());
                     }
-                    s.declared_cursor_text(portal).unwrap_or_default()
+                    if pgss_enabled { s.declared_cursor_text(portal).unwrap_or_default() } else { String::new() }
                 }
                 None => return Err(no_portal(portal)),
             };
-            let pgss = crate::pg_stat_statements::global();
-            let track = pgss.is_enabled() && !query_text.is_empty();
+            let track = pgss_enabled && !query_text.is_empty();
             let started = track.then(pgarbor_common::time::Instant::now);
             let mut output = s.run_portal(portal, max_rows)?;
             if let Some(t0) = started {
@@ -826,5 +880,37 @@ mod tests {
         s.bind("", "", &[], &[], &[]).unwrap();
         s.execute("", 0).unwrap();
         assert_eq!(s.sync().unwrap(), TxnStatus::Idle);
+    }
+
+    #[test]
+    fn extended_caches_zero_param_generic_plan_on_first_execute_and_invalidates() {
+        let db = Database::in_memory().unwrap();
+        let mut s = db.session("main", SessionOptions::default()).unwrap();
+        s.simple_query("CREATE TABLE ext_fast (id int PRIMARY KEY); INSERT INTO ext_fast VALUES (1), (2), (3);").unwrap();
+
+        let sql = "SELECT max(id) FROM ext_fast";
+        let (h0, m0) = s.plan_cache_stats();
+        s.parse("", sql, &[]).unwrap();
+        s.bind("", "", &[], &[], &[]).unwrap();
+        let out = s.execute("", 0).unwrap();
+        assert_eq!(out.rows, vec![vec![Some(b"3".to_vec())]]);
+        s.sync().unwrap();
+        assert!(
+            s.lookup_extended_plan(sql, &[]).is_some_and(|(_, e)| e.generic_plan.is_some()),
+            "0-param generic plan should be cached on first execute"
+        );
+
+        s.parse("", sql, &[]).unwrap();
+        s.bind("", "", &[], &[], &[]).unwrap();
+        let out = s.execute("", 0).unwrap();
+        assert_eq!(out.rows, vec![vec![Some(b"3".to_vec())]]);
+        s.sync().unwrap();
+        let (h1, m1) = s.plan_cache_stats();
+        assert_eq!(m1 - m0, 1);
+        assert_eq!(h1 - h0, 1);
+
+        // Dropping the table invalidates the cached statement cleanly.
+        s.simple_query("DROP TABLE ext_fast;").unwrap();
+        assert_eq!(s.parse("", sql, &[]).unwrap_err().sqlstate.code(), "42P01");
     }
 }

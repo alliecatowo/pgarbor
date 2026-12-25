@@ -204,11 +204,14 @@ impl Session {
                     Ok(output) => {
                         if let Err(error) = emit(self, output) {
                             self.fail_query(&mut out, StepFailure { error, notices: Vec::new() });
+                            self.set_activity(self.idle_activity(), None);
                         }
                     }
-                    Err(failure) => self.fail_query(&mut out, failure),
+                    Err(failure) => {
+                        self.fail_query(&mut out, failure);
+                        self.set_activity(self.idle_activity(), None);
+                    }
                 }
-                self.set_activity(self.idle_activity(), None);
                 out.status = self.txn_status();
                 return out;
             }
@@ -317,8 +320,7 @@ impl Session {
         started: u64,
         check_output: &mut impl FnMut(&Session, &StatementOutput) -> Result<()>,
     ) -> Option<std::result::Result<StatementOutput, StepFailure>> {
-        let entry = self.lookup_simple_plan(sql)?;
-        let guc_snap = self.plan_cache_guc_snapshot();
+        let (entry, guc_snap) = self.lookup_simple_plan_with_guc(sql)?;
         if guc_snap.discard_caches > 0
             || guc_snap.force_custom_plan
             || entry.planner_guc_epoch != guc_snap.planner_guc_epoch
@@ -335,23 +337,26 @@ impl Session {
         if let Err(error) = self.ensure_txn() {
             return Some(Err(StepFailure { error, notices: Vec::new() }));
         }
-        if begins {
-            self.handle.shared().update_activity(|a| a.xact_start_us = Some(started));
-        }
         if let Err(error) = self.live_txn().and_then(pgarbor_core::Txn::begin_statement) {
             return Some(Err(StepFailure { error, notices: Vec::new() }));
         }
-        let env = match self.refresh_env() {
+        let env = match self.fast_refresh_env(guc_snap.planner_guc_epoch) {
             Ok(env) => env,
             Err(error) => return Some(Err(StepFailure { error, notices: Vec::new() })),
         };
         let snap = env.snapshot();
         let temp_present = snap.namespace(self.temp_namespace_oid()).is_some();
+        let ptr_valid = snap.ptr_eq(&entry.meta.query_snapshot)
+            && entry.meta.plan_snapshot.as_ref().is_none_or(|ps| snap.ptr_eq(ps))
+            && entry.meta.rewrite_role.is_none()
+            && entry.meta.plan_role.is_none()
+            && entry.meta.replica_role == env.replica_role();
         if entry.catalog_version != snap.version()
             || entry.stats_stamp != snap.data().stats_stamp
             || entry.temp_schema_present != temp_present
-            || plancache::check_validity(&entry.meta, &env, guc_snap.discard_caches)
-                != PlanInvalidation::Valid
+            || (!ptr_valid
+                && plancache::check_validity(&entry.meta, &env, guc_snap.discard_caches)
+                    != PlanInvalidation::Valid)
         {
             self.remove_simple_plan(sql);
             return None;
@@ -364,9 +369,15 @@ impl Session {
         }
         let query_id = guc_snap.identifies_queries.then_some(entry.query_id).flatten();
         shared.update_activity(|a| {
+            if begins {
+                a.xact_start_us = Some(started);
+            }
             a.query_id = query_id;
             a.state = BackendState::Active;
-            a.query = sql.to_string();
+            if a.query != sql {
+                a.query.clear();
+                a.query.push_str(sql);
+            }
             a.query_start_us = Some(started);
             a.state_change_ms = started / 1000;
         });
@@ -375,7 +386,7 @@ impl Session {
         let pgss_t0 = (pgss.is_enabled() && !sql.is_empty()).then(pgarbor_common::time::Instant::now);
         let outcome = (|| -> Result<StatementOutput> {
             self.follow_server_settings()?;
-            let limits = guc_derive::wait_limits(&self.guc, pgarbor_common::time::Instant::now())?;
+            let limits = guc_snap.wait_limits();
             shared.interrupts.begin_statement(limits.statement_deadline);
             if let Some(txn) = self.txn.as_mut() {
                 txn.set_limits(limits);
@@ -487,6 +498,12 @@ impl Session {
         if let Err(error) = committed {
             let notices = std::mem::take(&mut output.notices);
             return Some(Err(StepFailure { error, notices }));
+        }
+        if self.block == BlockState::Idle {
+            shared.update_activity(|a| {
+                a.state = BackendState::Idle;
+                a.state_change_ms = finished;
+            });
         }
         Some(Ok(output))
     }
@@ -770,6 +787,12 @@ impl Session {
         if let Err(error) = committed {
             let notices = std::mem::take(&mut output.notices);
             return Some(Err(StepFailure { error, notices }));
+        }
+        if self.block == BlockState::Idle {
+            shared.update_activity(|a| {
+                a.state = BackendState::Idle;
+                a.state_change_ms = finished;
+            });
         }
         Some(Ok(output))
     }

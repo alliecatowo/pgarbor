@@ -174,6 +174,10 @@ impl PartitionBounds {
 
     /// The least bound or value of a part; `None` for one with no keys but NULL and those of a default partition.
     fn comes_first(&self, env: &CatalogEnv, a: &Keys, b: &Keys) -> Result<bool> {
+        // Default partitions trail non-default ones even after absorbing matched ranges from the other side.
+        if a.default != b.default {
+            return Ok(!a.default);
+        }
         let mut low_a: Option<&Vec<RangeDatum>> = None;
         for (from, _) in &a.ranges {
             if match low_a {
@@ -239,10 +243,13 @@ impl PartitionBounds {
             }
             matched.push(found);
         }
-        let null = b.parts.iter().enumerate().find(|(j, y)| y.keys.null && partner.get(*j) == Some(&None)).map(|(j, _)| j);
-        if let Some((i, j)) = a.parts.iter().position(|x| x.keys.null).zip(null) {
-            if let (Some(found @ None), Some(taken)) = (matched.get_mut(i), partner.get_mut(j)) {
-                (*found, *taken) = (Some(j), Some(i));
+        // PG `merge_null_partitions`: NULL never equals NULL, so only pair NULL partitions when an outer join keeps them.
+        if keep_a || keep_b {
+            let null = b.parts.iter().enumerate().find(|(j, y)| y.keys.null && partner.get(*j) == Some(&None)).map(|(j, _)| j);
+            if let Some((i, j)) = a.parts.iter().position(|x| x.keys.null).zip(null) {
+                if let (Some(found @ None), Some(taken)) = (matched.get_mut(i), partner.get_mut(j)) {
+                    (*found, *taken) = (Some(j), Some(i));
+                }
             }
         }
         let mut joined = Vec::with_capacity(a.parts.len());
@@ -264,5 +271,82 @@ impl PartitionBounds {
         let mut named = a.named;
         named.add(&b.named);
         Ok(Some(Side { parts: joined, named }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pgarbor_types::TypeId;
+
+    fn int_key() -> partition::KeyOrder {
+        partition::KeyOrder { ty: TypeId::INT4, by: TypeId::INT4, collation: 0, cmp_proc: 0 }
+    }
+
+    fn range_bounds(parts: Vec<pgarbor_common::Oid>, ranges: Vec<(i32, i32)>, default: Option<usize>) -> PartitionBounds {
+        let mut bounds = Vec::new();
+        let mut owners = vec![None];
+        for (idx, (lo, hi)) in ranges.into_iter().enumerate() {
+            bounds.push(vec![RangeDatum::Value(Datum::Int4(lo))]);
+            bounds.push(vec![RangeDatum::Value(Datum::Int4(hi))]);
+            owners.push(Some(idx));
+            owners.push(None);
+        }
+        PartitionBounds { parts, default, null: None, keys: vec![int_key()], bounds: Bounds::Range { bounds, owners } }
+    }
+
+    #[test]
+    fn inner_and_semi_do_not_pair_null_partitions() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let like = PartitionBounds {
+            parts: vec![1, 2],
+            default: None,
+            null: Some(1),
+            keys: vec![int_key()],
+            bounds: Bounds::List(vec![(Datum::Int4(1), 0)]),
+        };
+        let side_a = like.side(0, 2, &[0, 1]);
+        let side_b = like.side(1, 2, &[0, 1]);
+
+        let inner = like.merge_sides(&env, side_a.clone(), side_b.clone(), false, false)?.expect("inner merges");
+        assert_eq!(inner.parts.len(), 1, "INNER/SEMI must not pair NULL partitions");
+
+        let left = like.merge_sides(&env, side_a.clone(), side_b.clone(), true, false)?.expect("left merges");
+        assert_eq!(left.parts.len(), 2, "LEFT must pair NULL partitions");
+
+        let right = like.merge_sides(&env, side_a.clone(), side_b.clone(), false, true)?.expect("right merges");
+        assert_eq!(right.parts.len(), 2, "RIGHT must pair NULL partitions");
+
+        let full = like.merge_sides(&env, side_a, side_b, true, true)?.expect("full merges");
+        assert_eq!(full.parts.len(), 2, "FULL must pair NULL partitions");
+        Ok(())
+    }
+
+    #[test]
+    fn default_partition_trails_non_default_even_with_merged_ranges() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let like = range_bounds(vec![10, 11], vec![(200, 300)], Some(0));
+        let default_with_low_range = Part {
+            keys: Keys {
+                values: Vec::new(),
+                ranges: vec![(vec![RangeDatum::Value(Datum::Int4(100))], vec![RangeDatum::Value(Datum::Int4(150))])],
+                null: false,
+                default: true,
+            },
+            places: vec![Some(0)],
+        };
+        let non_default_high = Part {
+            keys: Keys {
+                values: Vec::new(),
+                ranges: vec![(vec![RangeDatum::Value(Datum::Int4(200))], vec![RangeDatum::Value(Datum::Int4(300))])],
+                null: false,
+                default: false,
+            },
+            places: vec![Some(1)],
+        };
+        let side = Side { parts: vec![default_with_low_range, non_default_high], named: Keys::default() };
+        let ordered = side.groups(&env, &like)?;
+        assert_eq!(ordered, vec![vec![Some(1)], vec![Some(0)]]);
+        Ok(())
     }
 }

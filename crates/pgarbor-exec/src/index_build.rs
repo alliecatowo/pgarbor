@@ -11,8 +11,10 @@
 
 use std::ops::Bound;
 
-use pgarbor_common::{Result, RowHeader};
+use pgarbor_common::page::ROWS_PER_BLOCK;
+use pgarbor_common::{Oid, Result, RowHeader};
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
+use pgarbor_types::physical::{max_align, LINE_POINTER, PAGE_HEADER, PAGE_SIZE, TUPLE_HEADER};
 use pgarbor_types::{oids, Datum};
 
 use crate::analyze::sizes;
@@ -25,6 +27,12 @@ use crate::tabledesc::{IndexDesc, TableDesc};
 
 const TUPLE_V1: u8 = 0x01;
 const TUPLE_V2: u8 = 0x02;
+const HEAP_CAPACITY: usize = PAGE_SIZE - PAGE_HEADER;
+const MAX_HEAP_TUPLE: usize = PAGE_SIZE - 32;
+const NEARLY_EMPTY: usize = MAX_HEAP_TUPLE - (291 / 8) * 4;
+const TOAST_THRESHOLD: usize = 2032;
+const ROWVER_MARKER_VALUES: u8 = 0x88;
+const ROWVER_FLAGS_MASK: u8 = 0x57;
 const T_NULL: u8 = 0x00;
 const T_FALSE: u8 = 0x01;
 const T_TRUE: u8 = 0x02;
@@ -124,34 +132,376 @@ fn seek_raw_column<'a>(stored: &'a [u8], rowid: u64, col_idx: usize) -> Option<&
     Some(rest)
 }
 
-fn extract_raw_int4(stored: &[u8], rowid: u64, col_idx: usize) -> Option<Option<i32>> {
-    let mut rest = seek_raw_column(stored, rowid, col_idx)?;
+fn extract_raw_int4_from_tuple(tuple: &[u8], col_idx: usize) -> Option<Option<i32>> {
+    let (&ver, mut rest) = tuple.split_first()?;
+    if ver != TUPLE_V1 && ver != TUPLE_V2 {
+        return None;
+    }
+    let ncols = usize::try_from(take_varint(&mut rest)?).ok()?;
+    if col_idx >= ncols {
+        return None;
+    }
+    for _ in 0..col_idx {
+        skip_value(&mut rest)?;
+    }
     let (&tag, after) = rest.split_first()?;
-    rest = after;
     match tag {
         T_NULL => Some(None),
         T_INT4 => {
-            let bytes = rest.get(..4)?;
+            let bytes = after.get(..4)?;
             Some(Some(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])))
         }
         _ => None,
     }
 }
 
-fn extract_raw_int8(stored: &[u8], rowid: u64, col_idx: usize) -> Option<Option<i64>> {
-    let mut rest = seek_raw_column(stored, rowid, col_idx)?;
+fn extract_raw_int8_from_tuple(tuple: &[u8], col_idx: usize) -> Option<Option<i64>> {
+    let (&ver, mut rest) = tuple.split_first()?;
+    if ver != TUPLE_V1 && ver != TUPLE_V2 {
+        return None;
+    }
+    let ncols = usize::try_from(take_varint(&mut rest)?).ok()?;
+    if col_idx >= ncols {
+        return None;
+    }
+    for _ in 0..col_idx {
+        skip_value(&mut rest)?;
+    }
     let (&tag, after) = rest.split_first()?;
-    rest = after;
     match tag {
         T_NULL => Some(None),
         T_INT8 => {
-            let bytes = rest.get(..8)?;
+            let bytes = after.get(..8)?;
             Some(Some(i64::from_le_bytes([
                 bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
             ])))
         }
         _ => None,
     }
+}
+
+fn extract_raw_oid_from_tuple(tuple: &[u8], col_idx: usize) -> Option<Option<u32>> {
+    let (&ver, mut rest) = tuple.split_first()?;
+    if ver != TUPLE_V1 && ver != TUPLE_V2 {
+        return None;
+    }
+    let ncols = usize::try_from(take_varint(&mut rest)?).ok()?;
+    if col_idx >= ncols {
+        return None;
+    }
+    for _ in 0..col_idx {
+        skip_value(&mut rest)?;
+    }
+    let (&tag, after) = rest.split_first()?;
+    match tag {
+        T_NULL => Some(None),
+        T_OID => {
+            let bytes = after.get(..4)?;
+            Some(Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+fn extract_raw_int4(stored: &[u8], rowid: u64, col_idx: usize) -> Option<Option<i32>> {
+    let (_, _, tuple) = split_raw_row(stored, rowid)?;
+    extract_raw_int4_from_tuple(tuple, col_idx)
+}
+
+#[cfg(test)]
+fn extract_raw_int8(stored: &[u8], rowid: u64, col_idx: usize) -> Option<Option<i64>> {
+    let (_, _, tuple) = split_raw_row(stored, rowid)?;
+    extract_raw_int8_from_tuple(tuple, col_idx)
+}
+
+#[cfg(test)]
+fn extract_raw_oid(stored: &[u8], rowid: u64, col_idx: usize) -> Option<Option<u32>> {
+    let (_, _, tuple) = split_raw_row(stored, rowid)?;
+    extract_raw_oid_from_tuple(tuple, col_idx)
+}
+
+/// Split a raw stored row into `(slot, has_long_values, tuple_bytes)`.
+fn split_raw_row(stored: &[u8], rowid: u64) -> Option<(u64, bool, &[u8])> {
+    let has_long = stored.first().is_some_and(|&b| b & !ROWVER_FLAGS_MASK == ROWVER_MARKER_VALUES);
+    let (header, tuple) = RowHeader::split(rowid, stored).ok()?;
+    Some((header.slot, has_long, tuple))
+}
+
+/// Whether `oid` has a known fixed/varlena size rule in [`raw_tuple_phys_size`].
+pub(crate) fn supports_raw_heap_count(oid: Oid) -> bool {
+    matches!(
+        oid,
+        oids::BOOL
+            | oids::CHAR
+            | oids::INT2
+            | oids::INT4
+            | oids::OID
+            | oids::FLOAT4
+            | oids::DATE
+            | oids::INT8
+            | oids::FLOAT8
+            | oids::TIME
+            | oids::TIMETZ
+            | oids::TIMESTAMP
+            | oids::TIMESTAMPTZ
+            | oids::UUID
+            | oids::TEXT
+            | oids::VARCHAR
+            | oids::BPCHAR
+            | oids::BYTEA
+    )
+}
+
+/// Compute PostgreSQL's physical heap tuple size directly from raw v1 tuple bytes (matching
+/// `pgarbor_types::physical::stored_row` byte-for-byte for tuples <= `TOAST_THRESHOLD`).
+/// Returns `None` if the tuple uses v2 encoding, an unexpected column count/type, or exceeds
+/// `TOAST_THRESHOLD`.
+fn raw_tuple_phys_size(tuple: &[u8], col_types: &[Oid], col_storage: &[u8]) -> Option<usize> {
+    let (&ver, mut rest) = tuple.split_first()?;
+    if ver != TUPLE_V1 {
+        return None;
+    }
+    let ncols = usize::try_from(take_varint(&mut rest)?).ok()?;
+    if ncols != col_types.len() {
+        return None;
+    }
+    let mut has_null = false;
+    let mut data = 0usize;
+    for (&ty, &storage) in col_types.iter().zip(col_storage.iter()) {
+        let (&tag, after) = rest.split_first()?;
+        rest = after;
+        match tag {
+            T_NULL => has_null = true,
+            T_FALSE | T_TRUE if ty == oids::BOOL => data += 1,
+            T_CHAR if ty == oids::CHAR => {
+                skip_bytes(&mut rest, 1)?;
+                data += 1;
+            }
+            T_INT2 if ty == oids::INT2 => {
+                skip_bytes(&mut rest, 2)?;
+                data = data.next_multiple_of(2) + 2;
+            }
+            T_INT4 if ty == oids::INT4 => {
+                skip_bytes(&mut rest, 4)?;
+                data = data.next_multiple_of(4) + 4;
+            }
+            T_OID if ty == oids::OID => {
+                skip_bytes(&mut rest, 4)?;
+                data = data.next_multiple_of(4) + 4;
+            }
+            T_FLOAT4 if ty == oids::FLOAT4 => {
+                skip_bytes(&mut rest, 4)?;
+                data = data.next_multiple_of(4) + 4;
+            }
+            T_DATE if ty == oids::DATE => {
+                skip_bytes(&mut rest, 4)?;
+                data = data.next_multiple_of(4) + 4;
+            }
+            T_INT8 if ty == oids::INT8 => {
+                skip_bytes(&mut rest, 8)?;
+                data = data.next_multiple_of(8) + 8;
+            }
+            T_FLOAT8 if ty == oids::FLOAT8 => {
+                skip_bytes(&mut rest, 8)?;
+                data = data.next_multiple_of(8) + 8;
+            }
+            T_TIME if ty == oids::TIME => {
+                skip_bytes(&mut rest, 8)?;
+                data = data.next_multiple_of(8) + 8;
+            }
+            T_TIMETZ if ty == oids::TIMETZ => {
+                skip_bytes(&mut rest, 12)?;
+                data = data.next_multiple_of(8) + 12;
+            }
+            T_TIMESTAMP if ty == oids::TIMESTAMP => {
+                skip_bytes(&mut rest, 8)?;
+                data = data.next_multiple_of(8) + 8;
+            }
+            T_TIMESTAMPTZ if ty == oids::TIMESTAMPTZ => {
+                skip_bytes(&mut rest, 8)?;
+                data = data.next_multiple_of(8) + 8;
+            }
+            T_UUID if ty == oids::UUID => {
+                skip_bytes(&mut rest, 16)?;
+                data += 16;
+            }
+            T_TEXT if matches!(ty, oids::TEXT | oids::VARCHAR | oids::BPCHAR) => {
+                let len = usize::try_from(take_varint(&mut rest)?).ok()?;
+                skip_bytes(&mut rest, len)?;
+                if len <= 126 && storage != b'p' {
+                    data += 1 + len;
+                } else {
+                    data = data.next_multiple_of(4) + 4 + len;
+                }
+            }
+            T_BYTEA if ty == oids::BYTEA => {
+                let len = usize::try_from(take_varint(&mut rest)?).ok()?;
+                skip_bytes(&mut rest, len)?;
+                if len <= 126 && storage != b'p' {
+                    data += 1 + len;
+                } else {
+                    data = data.next_multiple_of(4) + 4 + len;
+                }
+            }
+            _ => return None,
+        }
+        if data > TOAST_THRESHOLD {
+            return None;
+        }
+    }
+    if !rest.is_empty() {
+        return None;
+    }
+    let bitmap = if has_null { ncols.div_ceil(8) } else { 0 };
+    let size = max_align(TUPLE_HEADER + bitmap) + data;
+    (size <= TOAST_THRESHOLD).then_some(size)
+}
+
+/// Parameters for zero-allocation raw `(pages, tuples)` heap counting matching
+/// `heap_space::Survey` when the table has no `SpaceMap`, no `DeadRows`, and `visible_below == 0`.
+#[derive(Clone, Debug)]
+pub(crate) struct RawHeapSpec {
+    pub reserve: usize,
+    pub high_water: u32,
+    pub col_types: Vec<Oid>,
+    pub col_storage: Vec<u8>,
+}
+
+struct RawHeapAccum {
+    spec: RawHeapSpec,
+    blocks: u32,
+    cur_used: usize,
+    live_end: u32,
+    tuples: u64,
+    ok: bool,
+}
+
+impl RawHeapAccum {
+    fn new(spec: RawHeapSpec) -> Self {
+        Self { spec, blocks: 0, cur_used: 0, live_end: 0, tuples: 0, ok: true }
+    }
+
+    fn reset(&mut self) {
+        self.blocks = 0;
+        self.cur_used = 0;
+        self.live_end = 0;
+        self.tuples = 0;
+        self.ok = true;
+    }
+
+    fn observe_tuple(&mut self, slot: u64, has_long: bool, tuple: &[u8]) {
+        if !self.ok {
+            return;
+        }
+        if has_long {
+            self.ok = false;
+            return;
+        }
+        let Some(size) = raw_tuple_phys_size(tuple, &self.spec.col_types, &self.spec.col_storage) else {
+            self.ok = false;
+            return;
+        };
+        let slot_pages = slot
+            .checked_sub(1)
+            .map_or(0, |index| u32::try_from(index / ROWS_PER_BLOCK + 1).unwrap_or(u32::MAX));
+        self.live_end = self.live_end.max(slot_pages);
+        let need = max_align(size) + LINE_POINTER;
+        let wanted = if need + self.spec.reserve > NEARLY_EMPTY {
+            need.max(NEARLY_EMPTY)
+        } else {
+            need + self.spec.reserve
+        };
+        if self.blocks > 0 && (self.cur_used == 0 || self.cur_used + wanted <= HEAP_CAPACITY) {
+            self.cur_used += need;
+        } else {
+            self.blocks = self.blocks.saturating_add(1);
+            self.cur_used = need;
+        }
+        self.tuples += 1;
+    }
+
+    fn observe(&mut self, stored: &[u8], rowid: u64) {
+        if !self.ok {
+            return;
+        }
+        let Some((slot, has_long, tuple)) = split_raw_row(stored, rowid) else {
+            self.ok = false;
+            return;
+        };
+        self.observe_tuple(slot, has_long, tuple);
+    }
+
+    fn finish(&self) -> Option<(u32, u64)> {
+        self.ok.then_some((self.blocks.max(self.spec.high_water).max(self.live_end), self.tuples))
+    }
+}
+
+/// Fast zero-allocation raw `(pages, tuples)` heap count using `visit_prefix_raw`.
+/// Returns `Ok(None)` when the overlay, row format, or column types require falling back to
+/// `heap_space::survey`.
+pub(crate) fn count_heap_raw(ex: &mut Executor, td: &TableDesc, spec: RawHeapSpec) -> Result<Option<(u32, u64)>> {
+    let prefix = td.oid.to_be_bytes();
+    let Some(end) = td.oid.checked_add(1).map(u32::to_be_bytes) else {
+        return Ok(None);
+    };
+    let mut accum = RawHeapAccum::new(spec);
+    let visited = ex.cx.txn.visit_prefix_raw(&prefix[..], &end[..], &mut |k, v| {
+        let rowid = rowstore::rowid_of_key(k)?;
+        accum.observe(v, rowid);
+        Ok(accum.ok)
+    })?;
+    if !visited {
+        return Ok(None);
+    }
+    Ok(accum.finish())
+}
+
+/// Scan column `attnum` directly from raw heap bytes to check for NULLs without decoding full rows.
+/// Returns `Ok(Some(saw_null))`, or `Ok(None)` if the caller should fall back to `HeapCursor`.
+pub(crate) fn validate_not_null_raw(ex: &mut Executor, td: &TableDesc, attnum: i16) -> Result<Option<bool>> {
+    let Ok(col_idx) = usize::try_from(attnum - 1) else {
+        return Ok(None);
+    };
+    let Some(col) = td.cols.get(col_idx) else {
+        return Ok(None);
+    };
+    if col.dropped || col.missing.is_some() || col.generated == Some(pgarbor_catalog::model::GeneratedKind::Virtual) {
+        return Ok(None);
+    }
+    let prefix = td.oid.to_be_bytes();
+    let Some(end) = td.oid.checked_add(1).map(u32::to_be_bytes) else {
+        return Ok(None);
+    };
+    let mut saw_null = false;
+    let mut failed = false;
+    let visited = ex.cx.txn.visit_prefix_raw(&prefix[..], &end[..], &mut |k, v| {
+        let rowid = rowstore::rowid_of_key(k)?;
+        let Some(mut rest) = seek_raw_column(v, rowid, col_idx) else {
+            failed = true;
+            return Ok(false);
+        };
+        let Some((&tag, _)) = rest.split_first() else {
+            failed = true;
+            return Ok(false);
+        };
+        if tag == T_NULL {
+            saw_null = true;
+            return Ok(false);
+        }
+        let _ = &mut rest;
+        Ok(true)
+    })?;
+    if failed {
+        return Ok(None);
+    }
+    if saw_null {
+        return Ok(Some(true));
+    }
+    if visited {
+        return Ok(Some(false));
+    }
+    Ok(None)
 }
 
 fn mark_expr_cols(expr: &BoundExpr, needed: &mut [bool]) {
@@ -233,35 +583,16 @@ fn check_sorted_scalar_dups<K: Copy + Ord>(
     }
 }
 
-fn encode_int4_body(v: i32, desc: bool) -> [u8; 4] {
-    let mut b = ((v as u32) ^ 0x8000_0000).to_be_bytes();
-    if desc {
-        for byte in &mut b {
-            *byte = !*byte;
-        }
-    }
-    b
-}
-
-fn encode_int8_body(v: i64, desc: bool) -> [u8; 8] {
-    let mut b = ((v as u64) ^ 0x8000_0000_0000_0000).to_be_bytes();
-    if desc {
-        for byte in &mut b {
-            *byte = !*byte;
-        }
-    }
-    b
-}
-
 fn emit_scalar_entries<K: Copy + Ord>(
     ex: &mut Executor,
     td: &TableDesc,
     idx: &IndexDesc,
     entries: Vec<(K, u64)>,
     nulls: Vec<u64>,
+    already_sorted_strict: bool,
     check: bool,
     key_body_len: usize,
-    encode_body: impl Fn(K, bool, &mut Vec<u8>),
+    encode_body: impl Fn(K, bool, &mut [u8]),
     to_datum: impl Fn(K) -> Datum,
 ) -> Result<Option<BulkBuildStats>> {
     let kc = idx.key_cols[0];
@@ -279,7 +610,7 @@ fn emit_scalar_entries<K: Copy + Ord>(
         width.add(ex, idx, std::iter::once(&d))?;
     }
     let avg_key_width = width.average();
-    if idx.unique {
+    if idx.unique && (!already_sorted_strict || (idx.nulls_not_distinct && nulls.len() >= 2)) {
         match check_sorted_scalar_dups(&entries, &nulls, idx.nulls_not_distinct) {
             Ok(()) => {}
             Err((dup_key, _)) => {
@@ -296,19 +627,32 @@ fn emit_scalar_entries<K: Copy + Ord>(
         let key_len = 4 + 1 + key_body_len + if idx.unique { 0 } else { 8 };
         let stride = key_len + 8;
         let mut buf = Vec::with_capacity(entries.len() * stride);
-        for (k, rowid) in entries {
-            buf.extend_from_slice(&oid_bytes);
-            buf.push(0x80);
-            encode_body(k, desc, &mut buf);
-            let rbytes = rowid.to_be_bytes();
-            if !idx.unique {
-                buf.extend_from_slice(&rbytes);
+        let mut scratch = [0u8; 29];
+        scratch[..4].copy_from_slice(&oid_bytes);
+        scratch[4] = 0x80;
+        let body_end = 5 + key_body_len;
+        if idx.unique {
+            for (k, rowid) in entries {
+                encode_body(k, desc, &mut scratch[5..body_end]);
+                let mut val = rowid.to_be_bytes();
+                if deduplicates {
+                    index_key::mark_built(&mut val);
+                }
+                scratch[body_end..body_end + 8].copy_from_slice(&val);
+                buf.extend_from_slice(&scratch[..stride]);
             }
-            let mut val = rbytes;
-            if deduplicates {
-                index_key::mark_built(&mut val);
+        } else {
+            for (k, rowid) in entries {
+                encode_body(k, desc, &mut scratch[5..body_end]);
+                let rbytes = rowid.to_be_bytes();
+                scratch[body_end..body_end + 8].copy_from_slice(&rbytes);
+                let mut val = rbytes;
+                if deduplicates {
+                    index_key::mark_built(&mut val);
+                }
+                scratch[body_end + 8..body_end + 16].copy_from_slice(&val);
+                buf.extend_from_slice(&scratch[..stride]);
             }
-            buf.extend_from_slice(&val);
         }
         ex.txn().put_sorted_fixed(key_len, 8, buf)?;
         return Ok(Some(BulkBuildStats { entries: written, avg_key_width }));
@@ -334,12 +678,15 @@ fn emit_scalar_entries<K: Copy + Ord>(
     if kc.nulls_first {
         push_nulls(&mut pairs);
     }
+    let body_end = 5 + key_body_len;
+    let mut scratch = [0u8; 13];
+    scratch[..4].copy_from_slice(&oid_bytes);
+    scratch[4] = 0x80;
     for (k, rowid) in entries {
         let key_len = 4 + 1 + key_body_len + if idx.unique { 0 } else { 8 };
         let mut key = Vec::with_capacity(key_len);
-        key.extend_from_slice(&oid_bytes);
-        key.push(0x80);
-        encode_body(k, desc, &mut key);
+        encode_body(k, desc, &mut scratch[5..body_end]);
+        key.extend_from_slice(&scratch[..body_end]);
         let rbytes = rowid.to_be_bytes();
         if !idx.unique {
             key.extend_from_slice(&rbytes);
@@ -405,12 +752,68 @@ fn radix_sort_u32_pairs(entries: &mut Vec<(u32, u64)>) {
     }
 }
 
+/// Stable LSD radix sort over `(order_key, rowid)` pairs for 64-bit order-preserving keys.
+/// Skips any 11-bit pass where all keys share the same bucket.
+fn radix_sort_u64_pairs(entries: &mut Vec<(u64, u64)>) {
+    if entries.len() < 128 {
+        entries.sort_unstable();
+        return;
+    }
+    let mut scratch = vec![(0u64, 0u64); entries.len()];
+    let mut src_is_entries = true;
+    for (shift, mask, buckets) in [
+        (0u32, 0x7FFu64, 2048usize),
+        (11, 0x7FF, 2048),
+        (22, 0x7FF, 2048),
+        (33, 0x7FF, 2048),
+        (44, 0x7FF, 2048),
+        (55, 0x1FF, 512),
+    ] {
+        let src: &[(u64, u64)] = if src_is_entries { entries.as_slice() } else { scratch.as_slice() };
+        let first_b = ((src[0].0 >> shift) & mask) as usize;
+        let mut counts = [0u32; 2048];
+        let mut all_same = true;
+        for &(k, _) in src {
+            let b = ((k >> shift) & mask) as usize;
+            counts[b] += 1;
+            if b != first_b {
+                all_same = false;
+            }
+        }
+        if all_same {
+            continue;
+        }
+        let mut sum = 0u32;
+        for c in &mut counts[..buckets] {
+            let n = *c;
+            *c = sum;
+            sum += n;
+        }
+        let (src, dst) = if src_is_entries {
+            (entries.as_slice(), scratch.as_mut_slice())
+        } else {
+            (scratch.as_slice(), entries.as_mut_slice())
+        };
+        for &pair in src {
+            let b = ((pair.0 >> shift) & mask) as usize;
+            let pos = counts[b] as usize;
+            counts[b] = (pos + 1) as u32;
+            dst[pos] = pair;
+        }
+        src_is_entries = !src_is_entries;
+    }
+    if !src_is_entries {
+        entries.copy_from_slice(&scratch);
+    }
+}
+
 fn try_build_scalar_int_index(
     ex: &mut Executor,
     td: &TableDesc,
     idx: &IndexDesc,
     check: bool,
-) -> Result<Option<BulkBuildStats>> {
+    heap_spec: Option<&RawHeapSpec>,
+) -> Result<Option<(BulkBuildStats, bool, Option<(u32, u64)>)>> {
     if idx.keys.len() != 1
         || !idx.include.is_empty()
         || idx.predicate.is_some()
@@ -435,8 +838,9 @@ fn try_build_scalar_int_index(
         return Ok(None);
     }
     let is_int4 = col.ty.oid == oids::INT4;
+    let is_oid = col.ty.oid == oids::OID;
     let is_int8 = col.ty.oid == oids::INT8;
-    if !is_int4 && !is_int8 {
+    if !is_int4 && !is_oid && !is_int8 {
         return Ok(None);
     }
     if row_order::has_moved_rows(ex, td.oid)? {
@@ -444,15 +848,18 @@ fn try_build_scalar_int_index(
     }
     idx.check_usable()?;
     let desc = idx.key_cols[0].desc;
-    let flip = if desc { u32::MAX } else { 0 };
+    let flip32 = if desc { u32::MAX } else { 0 };
+    let sign32 = if is_oid { 0u32 } else { 0x8000_0000u32 };
+    let flip64 = if desc { u64::MAX } else { 0 };
     let prefix = td.oid.to_be_bytes();
     let next = td.oid.checked_add(1).map(u32::to_be_bytes);
     let upper = match &next {
         Some(b) => Bound::Excluded(&b[..]),
         None => Bound::Unbounded,
     };
+    let mut hc = heap_spec.cloned().map(RawHeapAccum::new);
     let mut ticks = 0u32;
-    if is_int4 {
+    if is_int4 || is_oid {
         let mut entries: Vec<(u32, u64)> = Vec::new();
         let mut nulls: Vec<u64> = Vec::new();
         let mut already_sorted = true;
@@ -461,14 +868,26 @@ fn try_build_scalar_int_index(
         let raw_done = if let Some(end) = &next {
             let visited = ex.cx.txn.visit_prefix_raw(&prefix[..], &end[..], &mut |k, v| {
                 let rowid = rowstore::rowid_of_key(k)?;
-                let Some(extracted) = extract_raw_int4(v, rowid, col_idx) else {
+                let Some((slot, has_long, tuple)) = split_raw_row(v, rowid) else {
                     raw_extract_failed = true;
                     return Ok(false);
                 };
+                let extracted = if is_oid {
+                    extract_raw_oid_from_tuple(tuple, col_idx)
+                } else {
+                    extract_raw_int4_from_tuple(tuple, col_idx).map(|opt| opt.map(|x| x as u32))
+                };
+                let Some(extracted) = extracted else {
+                    raw_extract_failed = true;
+                    return Ok(false);
+                };
+                if let Some(accum) = hc.as_mut() {
+                    accum.observe_tuple(slot, has_long, tuple);
+                }
                 match extracted {
                     None => nulls.push(rowid),
                     Some(val) => {
-                        let okey = ((val as u32) ^ 0x8000_0000) ^ flip;
+                        let okey = (val ^ sign32) ^ flip32;
                         if let Some(p) = prev_k
                             && p >= okey
                         {
@@ -492,18 +911,32 @@ fn try_build_scalar_int_index(
             nulls.clear();
             already_sorted = true;
             prev_k = None;
+            if let Some(accum) = hc.as_mut() {
+                accum.reset();
+            }
             let it = ex.cx.txn.scan(Bound::Included(&prefix[..]), upper)?;
             for item in it {
                 ex.tick(&mut ticks)?;
                 let (k, v) = item?;
                 let rowid = rowstore::rowid_of_key(&k)?;
-                let Some(extracted) = extract_raw_int4(&v, rowid, col_idx) else {
+                let Some((slot, has_long, tuple)) = split_raw_row(&v, rowid) else {
                     return Ok(None);
                 };
+                let extracted = if is_oid {
+                    extract_raw_oid_from_tuple(tuple, col_idx)
+                } else {
+                    extract_raw_int4_from_tuple(tuple, col_idx).map(|opt| opt.map(|x| x as u32))
+                };
+                let Some(extracted) = extracted else {
+                    return Ok(None);
+                };
+                if let Some(accum) = hc.as_mut() {
+                    accum.observe_tuple(slot, has_long, tuple);
+                }
                 match extracted {
                     None => nulls.push(rowid),
                     Some(val) => {
-                        let okey = ((val as u32) ^ 0x8000_0000) ^ flip;
+                        let okey = (val ^ sign32) ^ flip32;
                         if let Some(p) = prev_k
                             && p >= okey
                         {
@@ -518,41 +951,55 @@ fn try_build_scalar_int_index(
         if !already_sorted {
             radix_sort_u32_pairs(&mut entries);
         }
-        return emit_scalar_entries(
+        let saw_null = !nulls.is_empty();
+        let heap_count = hc.as_ref().and_then(RawHeapAccum::finish);
+        let stats = emit_scalar_entries(
             ex,
             td,
             idx,
             entries,
             nulls,
+            already_sorted,
             check,
             4,
-            |v, _d, out| out.extend_from_slice(&v.to_be_bytes()),
-            |k| Datum::Int4(((k ^ flip) ^ 0x8000_0000) as i32),
-        );
+            |v, _d, out| out.copy_from_slice(&v.to_be_bytes()),
+            |k| {
+                let raw = (k ^ flip32) ^ sign32;
+                if is_oid { Datum::Oid(raw) } else { Datum::Int4(raw as i32) }
+            },
+        )?;
+        return Ok(stats.map(|s| (s, saw_null, heap_count)));
     }
-    let mut entries: Vec<(i64, u64)> = Vec::new();
+    let mut entries: Vec<(u64, u64)> = Vec::new();
     let mut nulls: Vec<u64> = Vec::new();
     let mut already_sorted = true;
-    let mut prev_k: Option<i64> = None;
+    let mut prev_k: Option<u64> = None;
     let mut raw_extract_failed = false;
     let raw_done = if let Some(end) = &next {
         let visited = ex.cx.txn.visit_prefix_raw(&prefix[..], &end[..], &mut |k, v| {
             let rowid = rowstore::rowid_of_key(k)?;
-            let Some(extracted) = extract_raw_int8(v, rowid, col_idx) else {
+            let Some((slot, has_long, tuple)) = split_raw_row(v, rowid) else {
                 raw_extract_failed = true;
                 return Ok(false);
             };
+            let Some(extracted) = extract_raw_int8_from_tuple(tuple, col_idx) else {
+                raw_extract_failed = true;
+                return Ok(false);
+            };
+            if let Some(accum) = hc.as_mut() {
+                accum.observe_tuple(slot, has_long, tuple);
+            }
             match extracted {
                 None => nulls.push(rowid),
                 Some(val) => {
-                    if let Some(p) = prev_k {
-                        let ordered = if desc { p > val } else { p < val };
-                        if !ordered {
-                            already_sorted = false;
-                        }
+                    let okey = ((val as u64) ^ 0x8000_0000_0000_0000) ^ flip64;
+                    if let Some(p) = prev_k
+                        && p >= okey
+                    {
+                        already_sorted = false;
                     }
-                    prev_k = Some(val);
-                    entries.push((val, rowid));
+                    prev_k = Some(okey);
+                    entries.push((okey, rowid));
                 }
             }
             Ok(true)
@@ -569,47 +1016,56 @@ fn try_build_scalar_int_index(
         nulls.clear();
         already_sorted = true;
         prev_k = None;
+        if let Some(accum) = hc.as_mut() {
+            accum.reset();
+        }
         let it = ex.cx.txn.scan(Bound::Included(&prefix[..]), upper)?;
         for item in it {
             ex.tick(&mut ticks)?;
             let (k, v) = item?;
             let rowid = rowstore::rowid_of_key(&k)?;
-            let Some(extracted) = extract_raw_int8(&v, rowid, col_idx) else {
+            let Some((slot, has_long, tuple)) = split_raw_row(&v, rowid) else {
                 return Ok(None);
             };
+            let Some(extracted) = extract_raw_int8_from_tuple(tuple, col_idx) else {
+                return Ok(None);
+            };
+            if let Some(accum) = hc.as_mut() {
+                accum.observe_tuple(slot, has_long, tuple);
+            }
             match extracted {
                 None => nulls.push(rowid),
                 Some(val) => {
-                    if let Some(p) = prev_k {
-                        let ordered = if desc { p > val } else { p < val };
-                        if !ordered {
-                            already_sorted = false;
-                        }
+                    let okey = ((val as u64) ^ 0x8000_0000_0000_0000) ^ flip64;
+                    if let Some(p) = prev_k
+                        && p >= okey
+                    {
+                        already_sorted = false;
                     }
-                    prev_k = Some(val);
-                    entries.push((val, rowid));
+                    prev_k = Some(okey);
+                    entries.push((okey, rowid));
                 }
             }
         }
     }
     if !already_sorted {
-        if desc {
-            entries.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        } else {
-            entries.sort_unstable();
-        }
+        radix_sort_u64_pairs(&mut entries);
     }
-    emit_scalar_entries(
+    let saw_null = !nulls.is_empty();
+    let heap_count = hc.as_ref().and_then(RawHeapAccum::finish);
+    let stats = emit_scalar_entries(
         ex,
         td,
         idx,
         entries,
         nulls,
+        already_sorted,
         check,
         8,
-        |v, d, out| out.extend_from_slice(&encode_int8_body(v, d)),
-        Datum::Int8,
-    )
+        |v, _d, out| out.copy_from_slice(&v.to_be_bytes()),
+        |k| Datum::Int8(((k ^ flip64) ^ 0x8000_0000_0000_0000) as i64),
+    )?;
+    Ok(stats.map(|s| (s, saw_null, heap_count)))
 }
 
 /// One prepared index entry awaiting sorting and duplicate detection.
@@ -724,6 +1180,14 @@ pub fn disambiguate_unchecked_duplicates(entries: &mut [PendingEntry]) {
     entries.sort_unstable_by(|a, b| a.key.cmp(&b.key).then_with(|| a.rowid.cmp(&b.rowid)));
 }
 
+/// Detailed outcome of a sorted bulk B+tree index build, carrying optional fused NULL-check
+/// flags (indexed by `track_null_attnums`) and optional raw heap `(pages, tuples)` count.
+pub(crate) struct DetailedBuildResult {
+    pub stats: BulkBuildStats,
+    pub fused_nulls: Vec<(i16, bool)>,
+    pub heap_count: Option<(u32, u64)>,
+}
+
 /// Collect, sort, validate uniqueness, and write all entries of B+tree index `idx` on `td`
 /// in ascending key order.
 pub fn build_sorted_btree_index(
@@ -733,11 +1197,56 @@ pub fn build_sorted_btree_index(
     fresh: bool,
     check: bool,
 ) -> Result<BulkBuildStats> {
-    if fresh && let Some(stats) = try_build_scalar_int_index(ex, td, idx, check)? {
-        return Ok(stats);
+    Ok(build_sorted_btree_index_detailed(ex, td, idx, fresh, check, None, &[])?.stats)
+}
+
+/// [`build_sorted_btree_index`] with optional fused `(pages, tuples)` heap counting and
+/// `ValidateNotNull` tracking for plain non-partial key columns listed in `track_null_attnums`.
+pub(crate) fn build_sorted_btree_index_detailed(
+    ex: &mut Executor,
+    td: &TableDesc,
+    idx: &IndexDesc,
+    fresh: bool,
+    check: bool,
+    heap_spec: Option<RawHeapSpec>,
+    track_null_attnums: &[i16],
+) -> Result<DetailedBuildResult> {
+    if fresh
+        && let Some((stats, saw_null, heap_count)) =
+            try_build_scalar_int_index(ex, td, idx, check, heap_spec.as_ref())?
+    {
+        let fused_nulls = match idx.keys.first().and_then(|k| k.column) {
+            Some(attnum) if idx.predicate.is_none() && track_null_attnums.contains(&attnum) => {
+                vec![(attnum, saw_null)]
+            }
+            _ => Vec::new(),
+        };
+        return Ok(DetailedBuildResult { stats, fused_nulls, heap_count });
     }
 
-    let needed = needed_columns(td, idx);
+    let mut needed = needed_columns(td, idx);
+    let fuse_targets: Vec<(i16, usize)> = if idx.predicate.is_none() {
+        track_null_attnums
+            .iter()
+            .copied()
+            .filter_map(|attnum| {
+                let is_plain_key = idx.keys.iter().any(|k| k.expr.is_none() && k.column == Some(attnum));
+                if !is_plain_key {
+                    return None;
+                }
+                let slot = usize::try_from(attnum - 1).ok()?;
+                let col = td.cols.get(slot)?;
+                if col.generated == Some(pgarbor_catalog::model::GeneratedKind::Virtual) {
+                    return None;
+                }
+                needed[slot] = true;
+                Some((attnum, slot))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut saw_null_flags = vec![false; fuse_targets.len()];
     let mut cursor = HeapCursor::new(td.oid);
     let mut entries: Vec<PendingEntry> = Vec::new();
     let mut ticks: u32 = 0;
@@ -746,6 +1255,11 @@ pub fn build_sorted_btree_index(
 
     while let Some((rowid, row)) = cursor.next(ex, td, Some(&needed))? {
         ex.tick(&mut ticks)?;
+        for (flag, &(_, slot)) in saw_null_flags.iter_mut().zip(&fuse_targets) {
+            if !*flag && row.get(slot).is_none_or(Datum::is_null) {
+                *flag = true;
+            }
+        }
         let mut e = match index_key::make_entry(ex, idx, rowid, &row)? {
             Some(e) => e,
             None => continue,
@@ -794,9 +1308,18 @@ pub fn build_sorted_btree_index(
             ex.txn().put(&entry.key, &entry.value)?;
         }
     }
-    Ok(BulkBuildStats {
-        entries: written,
-        avg_key_width: width.average(),
+    let fused_nulls = fuse_targets
+        .into_iter()
+        .zip(saw_null_flags)
+        .map(|((attnum, _), saw_null)| (attnum, saw_null))
+        .collect();
+    Ok(DetailedBuildResult {
+        stats: BulkBuildStats {
+            entries: written,
+            avg_key_width: width.average(),
+        },
+        fused_nulls,
+        heap_count: None,
     })
 }
 
@@ -866,5 +1389,66 @@ mod tests {
         assert_eq!(check_sorted_scalar_dups(&pairs, &[], false), Err((Some(2), 7)));
         assert_eq!(check_sorted_scalar_dups(&pairs, &[1, 5], true), Err((None, 5)));
         assert_eq!(check_sorted_scalar_dups(&[(1, 1), (2, 2)], &[3, 4], false), Ok(()));
+    }
+
+    #[test]
+    fn raw_oid_extraction_and_phys_size_matches_physical_module() {
+        let env = pgarbor_types::registry::builtin_env();
+        let rows: Vec<Vec<Datum>> = vec![
+            vec![Datum::Int4(1), Datum::Oid(42), Datum::Text("hello".into()), Datum::Bool(true)],
+            vec![Datum::Int4(2), Datum::Null, Datum::Text("a".repeat(130)), Datum::Bool(false)],
+            vec![Datum::Int4(3), Datum::Oid(u32::MAX), Datum::Text(String::new()), Datum::Null],
+        ];
+        let col_types = [oids::INT4, oids::OID, oids::TEXT, oids::BOOL];
+        let col_storage = [b'p', b'p', b'x', b'p'];
+        let stored_cols: Vec<pgarbor_types::physical::StoredColumn> = col_types
+            .iter()
+            .zip(col_storage.iter())
+            .map(|(&ty, &storage)| pgarbor_types::physical::StoredColumn {
+                ty: pgarbor_types::TypeId::of(ty),
+                storage: Some(storage),
+                compression: pgarbor_types::varlena::Compression::Pglz,
+                compressed: false,
+                pinned: false,
+                toast_target: None,
+            })
+            .collect();
+        for (i, row) in rows.iter().enumerate() {
+            let tuple = pgarbor_types::tuple::encode_row(row).unwrap();
+            let (expected, _) = pgarbor_types::physical::stored_row(env, &stored_cols, row).unwrap();
+            assert_eq!(raw_tuple_phys_size(&tuple, &col_types, &col_storage), Some(expected), "row {i}");
+            let mut stored = Vec::new();
+            RowHeader::new(7, 0, i as u64 + 1).encode(i as u64 + 1, &mut stored);
+            stored.extend_from_slice(&tuple);
+            let expected_oid = match row[1] {
+                Datum::Oid(v) => Some(v),
+                Datum::Null => None,
+                _ => unreachable!(),
+            };
+            assert_eq!(extract_raw_oid(&stored, i as u64 + 1, 1), Some(expected_oid));
+        }
+    }
+
+    #[test]
+    fn radix_sort_u64_pairs_sorts_mixed_values() {
+        let mut entries = vec![
+            (u64::MAX, 1),
+            (0, 2),
+            (0x8000_0000_0000_0000, 3),
+            (42, 9),
+            (42, 4),
+            (1 << 45, 5),
+        ];
+        let mut expected = entries.clone();
+        // Pad to trigger radix sort path (>= 128 items).
+        for i in 0..200u64 {
+            let pair = ((i.wrapping_mul(6364136223846793005)).rotate_left(17), i + 10);
+            entries.push(pair);
+            expected.push(pair);
+        }
+        // radix_sort_u64_pairs is a stable sort by the 64-bit key, preserving input order on ties.
+        expected.sort_by_key(|&(k, _)| k);
+        radix_sort_u64_pairs(&mut entries);
+        assert_eq!(entries, expected);
     }
 }

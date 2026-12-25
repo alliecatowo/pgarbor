@@ -58,47 +58,52 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
             let pf = match formats(&param_formats) { Ok(v) => v, Err(e) => return report_error(ctx, session, e) };
             let rf = match formats(&result_formats) { Ok(v) => v, Err(e) => return report_error(ctx, session, e) };
             if let Err(e) = session.bind(&portal, &statement, &pf, &params, &rf) { return report_error(ctx, session, e); }
-            ctx.portal_formats.insert(portal, rf);
+            if rf.is_empty() {
+                ctx.portal_formats.remove(&portal);
+            } else {
+                ctx.portal_formats.insert(portal, rf);
+            }
             send(ctx, Backend::BindComplete)
         }
         Frontend::Describe { kind: TargetKind::Statement, name } => {
             let desc = match session.describe_statement(&name) { Ok(v) => v, Err(e) => return report_error(ctx, session, e) };
-            send(ctx, Backend::ParameterDescription(desc.param_oids))?;
+            let mut io = ctx.io.borrow_mut();
+            io.send(&Backend::ParameterDescription(desc.param_oids))?;
             match desc.columns {
-                Some(cols) => send(ctx, Backend::RowDescription(result_encode::row_fields(&cols, &[]))),
-                None => send(ctx, Backend::NoData),
+                Some(cols) => io.send_row_description(&cols, &[]),
+                None => io.send(&Backend::NoData),
             }
         }
         Frontend::Describe { kind: TargetKind::Portal, name } => {
             let cols = match session.describe_portal(&name) { Ok(v) => v, Err(e) => return report_error(ctx, session, e) };
+            let mut io = ctx.io.borrow_mut();
             match cols {
                 Some(cols) => {
                     let fmts = ctx.portal_formats.get(&name).map(Vec::as_slice).unwrap_or(&[]);
-                    send(ctx, Backend::RowDescription(result_encode::row_fields(&cols, fmts)))
+                    io.send_row_description(&cols, fmts)
                 }
-                None => send(ctx, Backend::NoData),
+                None => io.send(&Backend::NoData),
             }
         }
         Frontend::Execute { portal, max_rows } => {
             let output = match session.execute(&portal, if max_rows <= 0 { 0 } else { max_rows as u32 }) {
                 Ok(v) => v, Err(e) => return report_error(ctx, session, e),
             };
-            ctx.io.borrow_mut().codec = session.text_codec()?;
+            let codec = session.text_codec()?;
             ctx.reporter.note_all(&output.param_status);
             // Notices raised while a COPY ran went out with its data; the rest follow CopyDone.
             if let Some(copy) = &ctx.copy {
                 copy.finish_statement(true, &ctx.io)?;
             }
             let mut io = ctx.io.borrow_mut();
+            io.codec = codec;
             result_encode::send_notices(&mut io, &output.notices)?;
             for row in output.rows { io.send(&Backend::DataRow(row))?; }
-            drop(io);
-            let complete = match output.status {
-                PortalStatus::Suspended => Backend::PortalSuspended,
-                PortalStatus::Complete { tag } => Backend::CommandComplete { tag },
-                PortalStatus::Empty => Backend::EmptyQueryResponse,
-            };
-            send(ctx, complete)
+            match output.status {
+                PortalStatus::Suspended => io.send(&Backend::PortalSuspended),
+                PortalStatus::Complete { tag } => io.send_command_complete(&tag),
+                PortalStatus::Empty => io.send(&Backend::EmptyQueryResponse),
+            }
         }
         Frontend::Close { kind, name } => {
             let result = match kind {
@@ -111,9 +116,12 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
         }
         Frontend::Sync => {
             let result = session.sync();
-            ctx.io.borrow_mut().codec = session.text_codec()?;
+            let codec = session.text_codec()?;
+            let notices = session.take_client_notices();
+            let mut io = ctx.io.borrow_mut();
+            io.codec = codec;
             // What the commit raised (deferred triggers).
-            result_encode::send_notices(&mut ctx.io.borrow_mut(), &session.take_client_notices())?;
+            result_encode::send_notices(&mut io, &notices)?;
             let status = match result {
                 Ok(status) => status,
                 Err(e) => {
@@ -121,15 +129,11 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
                         ctx.skipping_until_sync = false;
                         return Err(WireError::Pg(e));
                     }
-                    {
-                        let mut io = ctx.io.borrow_mut();
-                        result_encode::send_error_cycle(&mut io, &mut ctx.reporter, &[], &e, &[])?;
-                    }
+                    result_encode::send_error_cycle(&mut io, &mut ctx.reporter, &[], &e, &[])?;
                     session.txn_status()
                 }
             };
             ctx.skipping_until_sync = false;
-            let mut io = ctx.io.borrow_mut();
             crate::notify_out::queue(&mut io, session)?;
             result_encode::finish_cycle(&mut io, &mut ctx.reporter, status)
         }

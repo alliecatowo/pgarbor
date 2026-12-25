@@ -219,6 +219,8 @@ fn execute_batch(
             if item.txn.guarded.is_empty()
                 && item.txn.database_ops.is_empty()
                 && item.txn.prepared_gid.is_none()
+                && item.txn.overlay.range_deletes().is_empty()
+                && item.txn.overlay.sorted_runs().is_empty()
                 && !item.txn.overlay.is_empty()
             {
                 coalesced_groups
@@ -654,6 +656,11 @@ fn minimum_active_backends(engine: &Engine, batch_sessions: &[SessionId], min: u
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use super::*;
+    use std::cell::RefCell;
+
+    /// Maximum consecutive deferred batches drained by one leader before handing leadership to a
+    /// waiting follower (eliminates condvar handoff bubbles while preventing starvation).
+    const MAX_DEFERRED_LEADER_DRAINS: usize = 4;
 
     #[derive(Debug)]
     enum SlotState {
@@ -671,6 +678,11 @@ mod native {
     impl CommitSlot {
         fn new(req: CommitRequest) -> Arc<CommitSlot> {
             Arc::new(CommitSlot { state: Mutex::new(SlotState::Queued(Some(req))), cv: Condvar::new() })
+        }
+
+        fn reset(&self, req: CommitRequest) {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = SlotState::Queued(Some(req));
         }
 
         fn take_request(&self) -> Option<CommitRequest> {
@@ -694,11 +706,30 @@ mod native {
         }
     }
 
+    thread_local! {
+        static THREAD_COMMIT_SLOT: RefCell<Option<Arc<CommitSlot>>> = const { RefCell::new(None) };
+    }
+
+    fn acquire_thread_slot(req: CommitRequest) -> Arc<CommitSlot> {
+        THREAD_COMMIT_SLOT.with(|cell| {
+            let mut opt = cell.borrow_mut();
+            if let Some(slot) = opt.as_ref() {
+                slot.reset(req);
+                Arc::clone(slot)
+            } else {
+                let slot = CommitSlot::new(req);
+                *opt = Some(Arc::clone(&slot));
+                slot
+            }
+        })
+    }
+
     #[derive(Debug, Default)]
     struct QueueState {
         leader_active: bool,
+        leader_waiting: bool,
         last_batch_size: usize,
-        queue: VecDeque<Arc<CommitSlot>>,
+        queue: VecDeque<(Arc<CommitSlot>, bool)>,
     }
 
     struct LeaderGuard<'a> {
@@ -715,7 +746,7 @@ mod native {
             self.active = false;
             let next = {
                 let mut state = self.gc.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(slot) = state.queue.pop_front() {
+                if let Some((slot, _)) = state.queue.pop_front() {
                     // Keep `leader_active = true` across the handoff so no third thread races in
                     // as a second leader.
                     Some(slot)
@@ -775,11 +806,11 @@ mod native {
         }
 
         /// Submit a prepared commit request. Either leads a batch immediately or waits on its
-        /// per-request condvar until a leader promotes it or completes its commit.
+        /// reusable per-thread condvar slot until a leader promotes it or completes its commit.
         ///
         /// Fast path for `synchronous_commit = off`: drains any already-queued writers under the
-        /// initial lock acquisition and returns immediately with zero delay and zero extra lock
-        /// round-trips or `batch_sessions` allocation.
+        /// initial lock acquisition, avoids waking `self.cv` when no leader is waiting, and can
+        /// drain consecutive deferred batches directly to eliminate condvar handoff bubbles.
         pub(crate) fn commit(&self, txn: Txn, seq_relids: Vec<RelId>, only_pending: bool) -> Result<CommitOutcome> {
             let defer = !txn.synchronous_commit().requires_sync_on_commit();
             let req = CommitRequest { txn, seq_relids, only_pending };
@@ -807,9 +838,11 @@ mod native {
                         drained_deferred = false;
                     }
                 } else {
-                    let slot = CommitSlot::new(req);
-                    state.queue.push_back(Arc::clone(&slot));
-                    self.cv.notify_one();
+                    let slot = acquire_thread_slot(req);
+                    state.queue.push_back((Arc::clone(&slot), defer));
+                    if state.leader_waiting {
+                        self.cv.notify_one();
+                    }
                     drop(state);
                     return self.wait_as_follower(slot);
                 }
@@ -878,7 +911,7 @@ mod native {
             &self,
             mut batch: Vec<CommitRequest>,
             followers: Vec<Arc<CommitSlot>>,
-            already_drained: bool,
+            mut already_drained: bool,
         ) -> Result<CommitOutcome> {
             let engine = Arc::clone(&batch[0].txn.engine);
             let mut guard = LeaderGuard { gc: self, active: true, followers };
@@ -890,19 +923,64 @@ mod native {
                 }
                 self.collect_batch(&engine, &mut guard.followers, &mut batch, &mut batch_sessions);
             }
-            let followers = std::mem::take(&mut guard.followers);
+            let first_followers = std::mem::take(&mut guard.followers);
             let mut results = execute_batch(&engine, &self.counters, batch);
 
-            // Hand off leadership before waking followers so the next batch can begin draining in
-            // parallel with this batch's lock release. `SequenceStore.entries` is already updated
-            // and released before this point.
-            guard.handoff();
-
+            // On the deferred / non-syncing fast path, drain up to MAX_DEFERRED_LEADER_DRAINS
+            // consecutive deferred batches directly without waking a new leader via condvar,
+            // waking the completed batch's followers while executing the next batch.
+            let mut drains = 0usize;
+            let mut prev_followers = first_followers;
             let mut results_iter = results.drain(..);
             let leader_res = results_iter
                 .next()
                 .ok_or_else(|| PgError::internal("group commit batch missing leader result"))?;
-            for (slot, res) in followers.into_iter().zip(results_iter) {
+            let mut prev_results: Vec<CommitResult> = results_iter.collect();
+
+            while already_drained && drains < MAX_DEFERRED_LEADER_DRAINS {
+                let next_batch = {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.queue.is_empty() {
+                        state.leader_active = false;
+                        guard.active = false;
+                        None
+                    } else if !engine.container().is_syncing()
+                        || state.queue.iter().take(MAX_BATCH_SIZE).all(|(_, is_defer)| *is_defer)
+                    {
+                        let qlen = state.queue.len().min(MAX_BATCH_SIZE);
+                        let mut nb = Vec::with_capacity(qlen);
+                        let mut nf = Vec::with_capacity(qlen);
+                        Self::drain_queue_requests(&mut state, &mut nf, &mut nb);
+                        state.last_batch_size = nb.len();
+                        Some((nb, nf))
+                    } else {
+                        // A syncing committer is waiting: hand leadership off to preserve FIFO order.
+                        None
+                    }
+                };
+                for (slot, res) in prev_followers.drain(..).zip(prev_results.drain(..)) {
+                    slot.finish(res);
+                }
+                let Some((nb, nf)) = next_batch else {
+                    break;
+                };
+                if nb.is_empty() {
+                    continue;
+                }
+                drains += 1;
+                guard.followers = nf;
+                let mut next_results = execute_batch(&engine, &self.counters, nb);
+                prev_followers = std::mem::take(&mut guard.followers);
+                prev_results = next_results.drain(..).collect();
+                already_drained = true;
+            }
+
+            // Hand off leadership before waking any remaining followers so the next batch can begin
+            // draining in parallel with this batch's lock release. `SequenceStore.entries` is already
+            // updated and released before this point.
+            guard.handoff();
+
+            for (slot, res) in prev_followers.into_iter().zip(prev_results) {
                 slot.finish(res);
             }
             finalize_member(leader_res)
@@ -947,8 +1025,10 @@ mod native {
                     return;
                 }
                 let remaining = deadline.saturating_duration_since(now);
+                state.leader_waiting = true;
                 let (next_state, _) = self.cv.wait_timeout(state, remaining).unwrap_or_else(|e| e.into_inner());
                 state = next_state;
+                state.leader_waiting = false;
             }
         }
 
@@ -959,7 +1039,7 @@ mod native {
             batch_sessions: &mut Vec<SessionId>,
         ) {
             while batch.len() < MAX_BATCH_SIZE {
-                let Some(slot) = state.queue.pop_front() else {
+                let Some((slot, _)) = state.queue.pop_front() else {
                     break;
                 };
                 if let Some(req) = slot.take_request() {
@@ -976,7 +1056,7 @@ mod native {
             batch: &mut Vec<CommitRequest>,
         ) {
             while batch.len() < MAX_BATCH_SIZE {
-                let Some(slot) = state.queue.pop_front() else {
+                let Some((slot, _)) = state.queue.pop_front() else {
                     break;
                 };
                 if let Some(req) = slot.take_request() {
@@ -1358,5 +1438,88 @@ mod tests {
         rt.begin_statement().unwrap();
         assert!(!minimum_active_backends(&engine, &[writer.id()], COMMIT_SIBLINGS));
         rt.rollback().unwrap();
+    }
+
+    #[test]
+    fn sync_off_and_mixed_range_delete_batch_preserve_all_mutations() {
+        let (engine, vfs, ctl) = setup_engine(Duration::ZERO);
+        let s1 = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let s2 = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let s3 = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+
+        let mut init = engine.begin(&s1, &TxnOptions::default()).unwrap();
+        init.begin_statement().unwrap();
+        for i in 0..10u32 {
+            init.kv("INSERT").put(&row_key(9, i), b"old").unwrap();
+        }
+        init.commit().unwrap();
+        let syncs_after_init = ctl.syncs.load(Ordering::SeqCst);
+
+        // Concurrent deferred writes via reusable thread-local slots do zero fsyncs.
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for tid in 0..4u32 {
+            let e = Arc::clone(&engine);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let s = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+                b.wait();
+                for i in 0..16u32 {
+                    let mut txn = e.begin(&s, &TxnOptions::default()).unwrap();
+                    txn.set_synchronous_commit(crate::durability::SynchronousCommit::Off);
+                    txn.begin_statement().unwrap();
+                    txn.kv("INSERT").put(&row_key(tid, i), b"def").unwrap();
+                    assert!(matches!(txn.commit().unwrap(), CommitOutcome::Committed { seq: Some(_) }));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(ctl.syncs.load(Ordering::SeqCst), syncs_after_init, "sync=off should perform zero fsyncs");
+
+        // Coalesced batch containing a range_delete must not drop the range_delete.
+        let mut t_del = engine.begin(&s2, &TxnOptions::default()).unwrap();
+        t_del.begin_statement().unwrap();
+        t_del.overlay.delete_range(&row_key(9, 0), &row_key(9, 10)).unwrap();
+        t_del.wrote = true;
+        t_del.request_xid();
+
+        let mut t_ins = engine.begin(&s3, &TxnOptions::default()).unwrap();
+        t_ins.begin_statement().unwrap();
+        t_ins.kv("INSERT").put(&row_key(8, 1), b"keep").unwrap();
+
+        let results = execute_batch(
+            &engine,
+            engine.group_commit.counters(),
+            vec![
+                CommitRequest { txn: t_del, seq_relids: Vec::new(), only_pending: false },
+                CommitRequest { txn: t_ins, seq_relids: Vec::new(), only_pending: false },
+            ],
+        );
+        for res in results {
+            assert!(matches!(finalize_member(res), Ok(CommitOutcome::Committed { seq: Some(_) })));
+        }
+        drop(s1);
+        drop(s2);
+        drop(s3);
+        drop(engine);
+
+        let reopened = Engine::open(
+            Path::new("/t/gc.pga"),
+            &EngineOptions { vfs: Some(vfs as Arc<dyn Vfs>), verify: VerifyLevel::Full, ..Default::default() },
+        )
+        .unwrap();
+        let main_id = reopened.branches().get(&pgarbor_branches::BranchRef::name("main")).unwrap().id;
+        let head = reopened.branch_head(&main_id, pgarbor_branches::POSTGRES_DATABASE_OID).unwrap();
+        for i in 0..10u32 {
+            assert_eq!(head.tree.get(&row_key(9, i)).unwrap(), None, "range_delete lost row {i}");
+        }
+        assert_eq!(head.tree.get(&row_key(8, 1)).unwrap(), Some(b"keep".to_vec()));
+        for tid in 0..4u32 {
+            for i in 0..16u32 {
+                assert_eq!(head.tree.get(&row_key(tid, i)).unwrap(), Some(b"def".to_vec()));
+            }
+        }
     }
 }

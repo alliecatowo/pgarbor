@@ -213,8 +213,11 @@ impl Problem {
                 self.classes.all[two].merged = Some(one);
                 self.classes.live.retain(|id| *id != two);
                 let into = &mut self.classes.all[one];
+                let offset = into.members.len();
                 into.members.extend(gone.members);
                 into.sources.extend(gone.sources);
+                // PG `ec_add_derived_clauses(ec1, ec2->ec_derives_list)`: keep derived clauses, shifting member indices.
+                into.derived.extend(gone.derived.into_iter().map(|((l, r, all), c)| ((l + offset, r + offset, all), c)));
                 into.relids = into.relids.or(gone.relids);
                 into.has_const |= gone.has_const;
                 into.security = (into.security.0.min(gone.security.0), into.security.1.max(gone.security.1));
@@ -700,5 +703,69 @@ impl Problem {
             return Ok(false);
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{PlanContext, PlanOptions};
+    use pgarbor_catalog::testing;
+
+    #[test]
+    fn merging_classes_preserves_derived_clauses_with_shifted_indices() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let mut p = Problem {
+            level: 0,
+            entries: Vec::new(),
+            nulls: super::super::relids::NullSets::new(),
+            base: Relids::EMPTY,
+            outer: Relids::EMPTY,
+            specials: Vec::new(),
+            fixed: Relids::EMPTY,
+            clauses: Vec::new(),
+            domains: Vec::new(),
+            classes: Default::default(),
+            ops: Default::default(),
+            computed: Vec::new(),
+            join_scopes: Vec::new(),
+            seen: Default::default(),
+            needed: Default::default(),
+            needed_order: Vec::new(),
+            security: 0,
+            last_serial: 0,
+            waiting: [Vec::new(), Vec::new(), Vec::new()],
+            limits: (0, 0),
+            shares: None,
+            view: None,
+        };
+        let col = |rt: u32, att: i16| BoundExpr::column(0, rt, att, TypeId::INT4);
+        let eq = |l: BoundExpr, r: BoundExpr| -> Result<BoundExpr> {
+            operation(&env, 96, 0, l, r).ok_or_else(|| pgarbor_common::PgError::internal("missing int4 ="))
+        };
+        let c1 = p.condition(&st, eq(col(1, 1), col(2, 1))?, Relids::one(1).or(Relids::one(2)));
+        let c2 = p.condition(&st, eq(col(3, 1), col(4, 1))?, Relids::one(3).or(Relids::one(4)));
+        assert!(p.equate(&st, c1, 0)?.is_none());
+        assert!(p.equate(&st, c2, 0)?.is_none());
+        // Seed a derived clause on class 1 referencing members (0, 1) of class 1.
+        let seeded = p.compare(&st, 1, 96, (0, 1), true);
+        assert!(seeded.is_some());
+        let bridge = p.condition(&st, eq(col(2, 1), col(3, 1))?, Relids::one(2).or(Relids::one(3)));
+        assert!(p.equate(&st, bridge, 0)?.is_none());
+        let merged = p.classes.get(0);
+        assert_eq!(merged.members.len(), 4);
+        assert!(merged.derived.iter().any(|((l, r, all), c)| (*l, *r, *all) == (2, 3, true) && Some(*c) == seeded));
+        assert_eq!(p.compare(&st, 0, 96, (2, 3), true), seeded);
+        Ok(())
     }
 }
