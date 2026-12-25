@@ -26,15 +26,25 @@ try {
     await click("Preview SQL");
     const dialog = page.getByRole("dialog");
     const sql = page.getByLabel("Migration SQL");
+    async function testCopy({ shortcut = false } = {}) {
+      if (shortcut) await sql.press("Control+Enter");
+      else await click("Test on copy");
+      // Allow the worker's 30s deadline plus rendering time. A rejected
+      // migration must still satisfy the specific error assertions below.
+      const ready = dialog.getByRole("button", { name: "Keep branch" });
+      await expect(ready.or(dialog.getByRole("alert"))).toBeVisible({
+        timeout: 32000,
+      });
+    }
     await sql.fill("BEGIN;");
-    await click("Test on copy");
+    await testCopy();
     await expect(dialog.getByRole("alert")).toContainText(
       "End the transaction",
     );
     await sql.fill(
       "CREATE TABLE schedule (day int); SELECT * FROM missing_table;",
     );
-    await click("Test on copy");
+    await testCopy();
     await expect(dialog.getByRole("alert")).toContainText("unchanged");
     const migration = `ALTER TABLE shows ALTER COLUMN price SET DEFAULT 17;
 ALTER TABLE shows ALTER COLUMN price SET NOT NULL;
@@ -56,7 +66,7 @@ SELECT price FROM shows WHERE id=1;`;
     );
     await sql.press("Control+Home");
     await sql.press("Shift+End");
-    await sql.press("Control+Enter");
+    await testCopy({ shortcut: true });
     await expect(dialog.getByText("schedule.day")).toBeVisible();
     await expect(dialog.locator("td").last()).toHaveText("25");
     expect(
@@ -115,7 +125,7 @@ UPDATE shows SET price = 55 WHERE id = 1;
 ALTER TABLE stages ADD COLUMN roof int;
 CREATE TABLE "quoted""table" (id int);
 INSERT INTO "quoted""table" VALUES (1),(1),(NULL);`);
-    await click("Test on copy");
+    await testCopy();
     await expect(impact.getByText("Fewer rows or dropped table")).toBeVisible();
     await expect(impact.getByText("10 → 9")).toBeVisible();
     await expect(
@@ -157,12 +167,12 @@ INSERT INTO "quoted""table" VALUES (1),(1),(NULL);`);
         (_, i) => "CREATE TABLE extra_" + i + "(id int);",
       ).join("\n"),
     );
-    await click("Test on copy");
+    await testCopy();
     await expect(dialog.getByText(/more than 32 public tables/)).toBeVisible();
     await click("Edit SQL");
     await page.getByLabel("Compare rows in public tables").uncheck();
     await sql.fill("SELECT 1");
-    await click("Test on copy");
+    await testCopy();
     await expect(review.getByText("Row comparison off.")).toBeVisible();
     await expect(review.getByText(/No column/)).toBeVisible();
     await click("Discard preview");
@@ -173,7 +183,7 @@ CREATE TABLE copies (value int);
 INSERT INTO copies VALUES (NULL),(7),(7);
 CREATE TABLE bulk (id int);
 INSERT INTO bulk SELECT generate_series(1,501); SELECT price FROM shows WHERE id=1;`);
-    await click("Test on copy");
+    await testCopy();
     await click("Keep branch");
     await expect(
       page.getByText("migration-1", { exact: true }).first(),
@@ -187,7 +197,7 @@ INSERT INTO bulk SELECT generate_series(1,501); SELECT price FROM shows WHERE id
     await sql.fill(
       "DELETE FROM copies; INSERT INTO copies VALUES (7),(NULL); UPDATE bulk SET id=0 WHERE id=1;",
     );
-    await click("Test on copy");
+    await testCopy();
     await expect(impact.getByText("501 → 501")).toBeVisible();
     await expect(
       impact.getByText("Counts only", { exact: true }),
@@ -198,7 +208,7 @@ INSERT INTO bulk SELECT generate_series(1,501); SELECT price FROM shows WHERE id
     await sql.fill(
       "DROP INDEX shows_price; ALTER TABLE shows DROP CONSTRAINT positive_price; DROP TABLE schedule;",
     );
-    await click("Test on copy");
+    await testCopy();
     await expect(impact.getByText("1 → Dropped")).toBeVisible();
     await expect(review.getByText("Removed", { exact: true })).toHaveCount(3);
     await click("Discard preview");
