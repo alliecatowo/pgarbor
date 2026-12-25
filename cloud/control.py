@@ -1,4 +1,5 @@
 """Single-operator local rehearsal of a managed preview. No network or customer input."""
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ class Workspace:
     """One trusted workspace directory and one plan per instance."""
 
     def __init__(self, root, plan="builder", clock=time.time):
+        self.plan_name = plan
         self.plan = PLANS[plan]
         self.clock = clock
         self.root = Path(root).resolve()
@@ -48,12 +50,43 @@ class Workspace:
                          self.path(project).stat().st_size))
         return report
 
+    def usage_report(self):
+        """Current file allocation and successful CLI time this calendar month."""
+        now = datetime.fromtimestamp(self.clock(), timezone.utc)
+        start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        end = start.replace(year=start.year + (start.month == 12), month=start.month % 12 + 1)
+        elapsed, operations = self.db.execute(
+            "SELECT coalesce(sum(elapsed_ms),0), count(*) FROM usage WHERE at>=? AND at<?",
+            (start.timestamp(), end.timestamp()),
+        ).fetchone()
+        # Count project files once, even when they contain many branches.
+        allocated = sum((self.root / (pid + ".pga")).stat().st_blocks * 512
+                        for pid, in self.db.execute("SELECT id FROM projects"))
+        def meter(value, limit):
+            state = "full" if value >= limit else "warning" if value * 5 >= limit * 4 else "ok"
+            return {"used": value, "limit": limit, "state": state}
+
+        return {
+            "plan": self.plan_name, "month_utc": start.strftime("%Y-%m"),
+            "operations": operations, "as_of": now.isoformat(),
+            "cli_ms": meter(elapsed, self.plan["compute_hours"] * 3600000),
+            "allocated_bytes": meter(allocated, self.plan["storage_gb"] * 1000000000),
+            "egress_bytes": None, "simulation": True,
+            "monthly_price_usd_cents": self.plan["month"], "due_usd_cents": 0,
+        }
+
+    def _admit(self):
+        report = self.usage_report()
+        if any(report[key]["state"] == "full" for key in ("cli_ms", "allocated_bytes")):
+            raise ValueError("Workspace at capacity")
+
     def create(self):
         project = uuid.uuid4().hex
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             if self.db.execute("SELECT count(*) FROM projects").fetchone()[0] >= self.plan["projects"]:
                 raise ValueError("Project quota reached")
+            self._admit()
             self.db.execute("INSERT INTO projects VALUES(?)", (project,))
             self.run(project, "init", self.path(project))
         return project
@@ -72,6 +105,7 @@ class Workspace:
                 return prior[0]
             if self.db.execute("SELECT count(*) FROM previews WHERE closed=0").fetchone()[0] >= self.plan["previews"]:
                 raise ValueError("Preview quota reached")
+            self._admit()
             branch = "preview-" + uuid.uuid4().hex
             info = self.run(project, "branch", "create", branch, "--from", "main", "--db", path)
             self.db.execute("INSERT INTO previews VALUES(?,?,?,?,?,0)",
@@ -104,8 +138,12 @@ class Workspace:
             self.db.execute("BEGIN IMMEDIATE")
             path = self._check(project, branch)
             dest = self.root / ("export-" + uuid.uuid4().hex + ".pga")
-            self.run(project, "branch", "export", branch, "--db", path, "--out", dest)
-            self.run(project, "verify", dest)
+            try:
+                self.run(project, "branch", "export", branch, "--db", path, "--out", dest)
+                self.run(project, "verify", dest)
+            except Exception:
+                dest.unlink(missing_ok=True)
+                raise
             return dest
 
     def expire(self):
@@ -132,6 +170,7 @@ class Workspace:
             self.db.execute("BEGIN IMMEDIATE")
             if self.db.execute("SELECT count(*) FROM projects").fetchone()[0] >= self.plan["projects"]:
                 raise ValueError("Project quota reached")
+            self._admit()
             self.db.execute("INSERT INTO projects VALUES(?)", (project,))
             dest = self.path(project)
             output = dest.open("xb")

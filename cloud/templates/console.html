@@ -5,6 +5,13 @@
 <title>PGArbor · {{ g.name or 'Teams' }}</title>
 <link rel="stylesheet" href="{{ url_for('static',filename='console.css') }}">
 {% macro csrf() %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">{% endmacro %}
+{% macro download(project, branch) %}
+{% if g.role == 'owner' %}
+<form action="{{ url_for('download',team=g.team) }}" method="post">{{ csrf() }}
+<input type="hidden" name="project" value="{{ project }}"><input type="hidden" name="branch" value="{{ branch }}">
+<button>Download {{ 'main' if branch=='main' else 'preview' }} .pga</button></form>
+{% endif %}
+{% endmacro %}
 <header><a href="{{ url_for('home') }}">⑂ &nbsp; PGArbor</a><span>{{ 'Local operator' if local else 'OIDC session' }} · Private preview</span>
 {% if not local %}<form action="{{ url_for('logout') }}" method="post">{{ csrf() }}<button>Log out</button></form>{% endif %}</header>
 <main>
@@ -16,20 +23,35 @@
 {% if not g.team %}
 <h1>Review a database change.</h1><p>Create a team or select one to manage its projects and previews. Only use disposable data.</p>
 {% else %}
-<h1>{{ g.name }}</h1><p>Team plan rehearsal · 24-hour previews · Disposable data only</p>
+<h1>{{ g.name }}</h1><p>Team plan · Local simulation · 24-hour previews · Disposable data only</p>
 <div class="tiles">
-<section><h3>Projects</h3><strong>{{ projects|length }}</strong> / 5</section>
-<section><h3>Preview slots</h3><strong>{{ previews|length }}</strong> / 15</section>
-<section><h3>Members</h3><strong>{{ members|length }}</strong></section>
+<section><h3>Projects</h3><strong>{{ projects|length }}</strong> / {{ g.ws.plan.projects }}</section>
+<section><h3>Preview slots</h3><strong>{{ previews|length }}</strong> / {{ g.ws.plan.previews }}</section>
+<section><h3>Members</h3><strong>{{ members|length }}</strong> / {{ g.ws.plan.members }}</section>
 </div>
+<section class="usage">
+<div class="row"><h2>Usage · {{ usage.month_utc }} UTC</h2>
+{% if g.role=='owner' %}<a href="{{ url_for('report',team=g.team) }}">Download usage ↓</a>{% endif %}</div>
+<p>{{ usage.operations }} successful CLI calls · Outbound traffic unmetered</p>
+{% for label,metric,unit,scale in [('CLI time',usage.cli_ms,'h',3600000), ('Allocated project storage',usage.allocated_bytes,'GB',1000000000)] %}
+<label class="{{ metric.state }}">{{ label }} · {{ '%.4f'|format(metric.used/scale) }} / {{ metric.limit//scale }} {{ unit }}
+<progress value="{{ metric.used }}" max="{{ metric.limit }}"></progress>
+{% if metric.state=='full' %}New projects, restores and previews paused. Owners can still export available branches.
+{% elif metric.state=='warning' %}At least 80% used. Provisioning pauses at 100%.{% endif %}</label>
+{% endfor %}
+<small>CLI time resets monthly. Storage reflects current disk use. These are local estimates.</small>
+{% if g.role=='owner' %}<div class="row estimate">Proposed Team subscription · ${{ usage.monthly_price_usd_cents//100 }}/month <b>$0 due · Billing off</b></div>{% endif %}
+</section>
 <section>
 <div class="row"><h2>Environments</h2>
 {% if g.role!='viewer' %}<form action="{{ url_for('project',team=g.team) }}" method="post">{{ csrf() }}<button>＋ New project</button></form>{% endif %}</div>
 {% for project in projects %}
 <details open><summary>⑂ &nbsp; Project {{ project[:10] }} · main</summary>
+{{ download(project, "main") }}
 {% for pid,branch,expiry in previews if pid==project %}
 <div class="row branch"><div><b>{{ refs.get(branch,'Unlinked') }}</b><code>{{ branch }}</code><small>{{ (((expiry-now)/3600)|round(1)|string + ' h left') if expiry>now else 'Expired' }}</small></div>
 {% if g.role=='owner' and expiry>now %}
+{{ download(pid,branch) }}
 <form action="{{ url_for('recover',team=g.team) }}" method="post">{{ csrf() }}<input type="hidden" name="project" value="{{ pid }}"><input type="hidden" name="branch" value="{{ branch }}"><button>Restore to new project</button></form>
 {% endif %}</div>
 {% endfor %}
