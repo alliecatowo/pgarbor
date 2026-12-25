@@ -26,7 +26,12 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
       - run: |
+          go version
           pipx install uv==0.13.7
           cargo build --release --locked -p pgarbor-cli -p pgarbor-ffi
           python3 packaging/native.py target/release target/assets
