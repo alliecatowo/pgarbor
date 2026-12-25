@@ -935,6 +935,47 @@ impl LockManager {
         Ok(t.entries.get(tag).is_some_and(|e| e.granted.iter().any(|g| g.session == session && g.mode == mode)))
     }
 
+    /// Whether any session other than `session` currently holds or waits on a key lock in
+    /// `(branch, database)` whose key starts with any prefix in `prefixes`.
+    pub fn has_other_key_locks_with_prefixes(
+        &self,
+        session: SessionId,
+        branch: pgarbor_common::BranchId,
+        database: pgarbor_common::Oid,
+        prefixes: &[&[u8]],
+    ) -> bool {
+        if prefixes.is_empty() {
+            return false;
+        }
+        let t = self.lock();
+        for (tag, entry) in &t.entries {
+            let LockTag::Key { branch: b, database: d, key } = tag else { continue };
+            if *b != branch || *d != database {
+                continue;
+            }
+            if !prefixes.iter().any(|p| key.starts_with(p)) {
+                continue;
+            }
+            if entry.granted.iter().any(|g| g.session != session)
+                || entry.waiters.iter().any(|w| w.session != session)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Convenience wrapper around [`Self::has_other_key_locks_with_prefixes`] for a single prefix.
+    pub fn has_other_key_locks_with_prefix(
+        &self,
+        session: SessionId,
+        branch: pgarbor_common::BranchId,
+        database: pgarbor_common::Oid,
+        prefix: &[u8],
+    ) -> bool {
+        self.has_other_key_locks_with_prefixes(session, branch, database, &[prefix])
+    }
+
     /// Every grant and every waiter as `LockInfo` (pg_locks), ordered by (session, granted desc,
     /// locktype, tag). One consistent copy under the table mutex.
     pub fn snapshot(&self) -> Result<Vec<LockInfo>> {
@@ -1124,5 +1165,25 @@ mod tests {
         assert_eq!(*lock_slot(&slot), WaitStatus::Granted);
         assert!(t.waiting_on.is_empty());
         assert_eq!(t.entries[&tg].granted.len(), 1);
+    }
+
+    #[test]
+    fn has_other_key_locks_with_prefixes_checks_owner_scope_and_prefix() {
+        let mgr = LockManager::default();
+        let br = BranchId([1; 16]);
+        let pfx = 16384u32.to_be_bytes();
+        let other_pfx = 16385u32.to_be_bytes();
+        let mut key = pfx.to_vec();
+        key.extend_from_slice(&42u64.to_be_bytes());
+        let tag = LockTag::Key { branch: br, database: 5, key };
+        let mut t = mgr.lock();
+        add_grant(&mut t, &tag, SessionId(1), txn_scope(10, 0), LockMode::ForUpdate);
+        drop(t);
+
+        assert!(!mgr.has_other_key_locks_with_prefixes(SessionId(1), br, 5, &[&pfx]));
+        assert!(mgr.has_other_key_locks_with_prefixes(SessionId(2), br, 5, &[&pfx]));
+        assert!(!mgr.has_other_key_locks_with_prefixes(SessionId(2), br, 5, &[&other_pfx]));
+        assert!(!mgr.has_other_key_locks_with_prefixes(SessionId(2), br, 6, &[&pfx]));
+        assert!(!mgr.has_other_key_locks_with_prefixes(SessionId(2), BranchId([2; 16]), 5, &[&pfx]));
     }
 }

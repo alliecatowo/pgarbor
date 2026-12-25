@@ -242,12 +242,37 @@ impl<'c> WriteTxn<'c> {
         Ok(r)
     }
     /// Apply an overlay/batch to a tree (pgarbor-core commit path).
+    /// Order: `range_deletes`, then `sorted_runs`, then point `ops`.
     pub fn apply(&mut self, root: PageId, batch: &WriteBatch) -> Result<PageId> {
+        let mut root = root;
+        for (start, end) in batch.range_deletes() {
+            root = self
+                .delete_range(root, Bound::Included(start.as_slice()), Bound::Excluded(end.as_slice()))?
+                .root;
+        }
         let mut long = false;
-        let r = long_key::apply_batch(self, root, batch, &mut long)?;
+        let ps = self.pager.page_size();
+        for run in batch.sorted_runs() {
+            if run.is_empty() {
+                continue;
+            }
+            if (0..run.len()).any(|i| long_key::is_long(ps, run.key_at(i))) {
+                let mut tmp = WriteBatch::new();
+                for i in 0..run.len() {
+                    let (k, v) = run.entry_at(i);
+                    tmp.put(k, v);
+                }
+                root = long_key::apply_batch(self, root, &tmp, &mut long)?;
+            } else {
+                root = btree::bulk::apply_sorted_run(self, root, run)?;
+            }
+        }
+        if !batch.as_map().is_empty() {
+            root = long_key::apply_batch(self, root, batch, &mut long)?;
+        }
         self.note_long_key(long);
         self.maybe_spill()?;
-        Ok(r)
+        Ok(root)
     }
     /// Bulk-build a new tree from strictly ascending pairs (e.g. CREATE INDEX).
     pub fn build_tree(&mut self, items: &mut dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>)>>) -> Result<PageId> {

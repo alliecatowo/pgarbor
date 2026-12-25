@@ -260,6 +260,95 @@ pub trait ExecTxn: KvWrite {
         self.delete(key).map(|_| ())
     }
 
+    /// Whether bulk overlay operations (`delete_range`, `put_sorted_fresh`) are currently safe
+    /// (no undo logging / savepoints, no open read views, no speculative token, not SERIALIZABLE).
+    fn can_bulk_write(&mut self) -> bool {
+        false
+    }
+
+    /// Whether any other session currently holds or waits on a key lock under any of `prefixes`.
+    fn has_other_key_locks_with_prefixes(&self, _prefixes: &[&[u8]]) -> bool {
+        true
+    }
+
+    /// Record a half-open `[start, end)` range deletion on the overlay.
+    fn delete_range(&mut self, _start: &[u8], _end: &[u8]) -> Result<()> {
+        Err(PgError::internal("delete_range unsupported in this transaction view"))
+    }
+
+    /// Store a strictly ascending run of fresh `(key, value)` entries on the overlay.
+    fn put_sorted_fresh(&mut self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<()> {
+        for (k, v) in entries {
+            self.put_fresh(&k, &v)?;
+        }
+        Ok(())
+    }
+
+    /// Store a packed fixed-width strictly ascending run of fresh entries on the overlay.
+    fn put_sorted_fixed(&mut self, key_len: usize, val_len: usize, bytes: Vec<u8>) -> Result<()> {
+        let Some(stride) = key_len.checked_add(val_len) else {
+            return Err(PgError::internal("fixed sorted run stride overflow"));
+        };
+        if stride == 0 || !bytes.len().is_multiple_of(stride) {
+            return Err(PgError::internal("invalid fixed sorted run buffer"));
+        }
+        for chunk in bytes.chunks_exact(stride) {
+            self.put_fresh(&chunk[..key_len], &chunk[key_len..])?;
+        }
+        Ok(())
+    }
+
+    /// Store a packed variable-width strictly ascending run of fresh entries on the overlay.
+    fn put_sorted_packed(
+        &mut self,
+        key_offsets: Vec<u32>,
+        val_offsets: Vec<u32>,
+        keys: Vec<u8>,
+        vals: Vec<u8>,
+    ) -> Result<()> {
+        if key_offsets.len() != val_offsets.len() {
+            return Err(PgError::internal("invalid packed sorted run offsets"));
+        }
+        for i in 0..key_offsets.len().saturating_sub(1) {
+            let k = &keys[key_offsets[i] as usize..key_offsets[i + 1] as usize];
+            let v = &vals[val_offsets[i] as usize..val_offsets[i + 1] as usize];
+            self.put_fresh(k, v)?;
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation raw leaf scan over half-open `[start, end)`. Returns `Ok(false)` when the
+    /// adapter cannot serve the range directly (caller falls back to `scan`).
+    fn visit_prefix_raw(
+        &self,
+        _start: &[u8],
+        _end: &[u8],
+        _f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Count live keys in half-open `[start, end)` without decoding tuples.
+    fn count_prefix_range(&self, start: &[u8], end: &[u8]) -> Result<u64> {
+        let mut count = 0u64;
+        for item in self.scan(std::ops::Bound::Included(start), std::ops::Bound::Excluded(end))? {
+            let _ = item?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Reserve a batch of `count` values from a non-cycling, positive-increment `CACHE 1` sequence
+    /// in a single mutex lock acquisition. `Ok(None)` = fall back to per-row `seq_nextval`.
+    fn reserve_sequence_batch(
+        &mut self,
+        _relid: RelId,
+        _params: &SequenceParams,
+        _count: usize,
+    ) -> Result<Option<Vec<i64>>> {
+        Ok(None)
+    }
+
     // ---- statement read view (amendment exec-statement-snapshot) ------------------------------
     /// View of the transaction's writes as of now, or `None` when the adapter has none (its
     /// `view_*` reads then see the latest writes).
@@ -1209,6 +1298,49 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn delete_without_existence_read(&mut self, key: &[u8]) -> Result<()> {
         TxnKv::delete_without_existence_read(self, key)
+    }
+    fn can_bulk_write(&mut self) -> bool {
+        TxnKv::can_bulk_write(self)
+    }
+    fn has_other_key_locks_with_prefixes(&self, prefixes: &[&[u8]]) -> bool {
+        TxnKv::has_other_key_locks_with_prefixes(self, prefixes)
+    }
+    fn delete_range(&mut self, start: &[u8], end: &[u8]) -> Result<()> {
+        TxnKv::delete_range(self, start, end)
+    }
+    fn put_sorted_fresh(&mut self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<()> {
+        TxnKv::put_sorted_fresh(self, entries)
+    }
+    fn put_sorted_fixed(&mut self, key_len: usize, val_len: usize, bytes: Vec<u8>) -> Result<()> {
+        TxnKv::put_sorted_fixed(self, key_len, val_len, bytes)
+    }
+    fn put_sorted_packed(
+        &mut self,
+        key_offsets: Vec<u32>,
+        val_offsets: Vec<u32>,
+        keys: Vec<u8>,
+        vals: Vec<u8>,
+    ) -> Result<()> {
+        TxnKv::put_sorted_packed(self, key_offsets, val_offsets, keys, vals)
+    }
+    fn visit_prefix_raw(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<bool> {
+        TxnKv::visit_prefix_raw(self, start, end, f)
+    }
+    fn count_prefix_range(&self, start: &[u8], end: &[u8]) -> Result<u64> {
+        TxnKv::count_prefix_range(self, start, end)
+    }
+    fn reserve_sequence_batch(
+        &mut self,
+        relid: RelId,
+        params: &SequenceParams,
+        count: usize,
+    ) -> Result<Option<Vec<i64>>> {
+        TxnKv::reserve_sequence_batch(self, relid, params, count)
     }
 
     fn open_read_view(&mut self) -> Option<ReadView> {
