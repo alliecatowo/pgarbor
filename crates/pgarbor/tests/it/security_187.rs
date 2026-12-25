@@ -670,7 +670,7 @@ fn a_row_argument_default_follows_the_attributes_of_its_type() {
             ("SELECT g()", "(5,)"),
             ("SELECT pg_get_function_arguments('f'::regproc)", "x t DEFAULT ROW(4, 5, NULL)"),
             ("SELECT pg_get_function_arguments('g'::regproc)", "x du DEFAULT ROW(5, NULL)"),
-            ("SELECT proargdefaults FROM pg_proc WHERE proname = 'f'", "ROW(4, 5, NULL)"),
+            ("SELECT pg_get_expr(proargdefaults, 0) FROM pg_proc WHERE proname = 'f'", "ROW(4, 5, NULL)"),
             ("SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'tu'::regclass", "ROW(5, NULL)"),
         ],
     );

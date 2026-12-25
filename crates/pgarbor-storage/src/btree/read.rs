@@ -333,6 +333,195 @@ impl Iterator for RangeIter<'_> {
     }
 }
 
+/// One level of [`RevIter`]'s root-to-leaf stack.
+#[derive(Debug)]
+enum RevFrame {
+    /// Internal node: children not yet visited are `0..next_child` (walked right-to-left).
+    Internal { level: u16, first_child: PageId, spans: Arc<Vec<InternalSpan>>, next_child: usize },
+    /// Leaf: entries not yet yielded are `0..next` (walked right-to-left).
+    Leaf { page: PageRef, spans: Arc<Vec<LeafSpan>>, next: usize },
+}
+
+/// Descend from `start` (expected level `expected`) to a leaf, pushing a frame per level. At each
+/// internal node `choose` picks the child; the pushed frame keeps `next_child = chosen` so children
+/// strictly to the left (`0..chosen`) remain to be visited. The leaf frame starts at `spans.len()`.
+fn descend_rev(
+    src: &dyn PageSource,
+    stack: &mut Vec<RevFrame>,
+    start: PageId,
+    mut expected: Option<u16>,
+    choose: &dyn Fn(&PageRef, &[InternalSpan]) -> usize,
+) -> Result<()> {
+    let mut id = start;
+    loop {
+        if stack.len() >= MAX_DEPTH {
+            return Err(too_deep(id));
+        }
+        match load_node(src, id, expected)? {
+            Loaded::Leaf { page, spans } => {
+                let next = spans.len();
+                stack.push(RevFrame::Leaf { page, spans, next });
+                return Ok(());
+            }
+            Loaded::Internal { page, level, first_child, spans } => {
+                let idx = choose(&page, &spans);
+                id = child_of(first_child, &spans, idx);
+                expected = Some(level - 1);
+                stack.push(RevFrame::Internal { level, first_child, spans, next_child: idx });
+            }
+        }
+    }
+}
+
+fn below_lower(lower: &Bound<Vec<u8>>, key: &[u8]) -> bool {
+    match lower {
+        Bound::Unbounded => false,
+        Bound::Included(l) => key < l.as_slice(),
+        Bound::Excluded(l) => key <= l.as_slice(),
+    }
+}
+
+/// Index of the rightmost child that can hold a key strictly less than `key`: number of
+/// separators `< key`.
+fn child_index_lt(page: &PageRef, spans: &[InternalSpan], key: &[u8]) -> usize {
+    spans.partition_point(|s| internal_span_key(&page.payload, s) < key)
+}
+
+// CONTRACT
+/// Descending iterator over `[lower, upper]` bounds. Lazy: holds one page per level (Arc'd), so
+/// memory is O(height) and positioning is O(height) regardless of range size. Yields owned
+/// `(key, value)`; overflow values are read only as they are reached. After the first `Err` the
+/// iterator is fused (returns `None`).
+///
+/// Semantics: `Included(u)` upper = last key <= u; `Excluded(u)` = last key < u; lower analogous;
+/// `Unbounded` = open. An empty range (lower above upper) yields nothing and never panics.
+pub struct RevIter<'a> {
+    pub(crate) src: &'a dyn PageSource,
+    stack: Vec<RevFrame>,
+    lower: Bound<Vec<u8>>,
+    pub(crate) done: bool,
+}
+
+impl<'a> RevIter<'a> {
+    /// Position at the last key satisfying `upper`: descend from `root` choosing at each internal
+    /// node child `child_index(upper_key)` (`Included`), `child_index_lt(upper_key)` (`Excluded`),
+    /// or `spans.len()` (`Unbounded`); in the leaf set `next` to the count of entries satisfying
+    /// `upper`. `root == NONE` returns an iterator that is already done. Structural checks as in
+    /// [`get`].
+    pub fn new(src: &'a dyn PageSource, root: PageId, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<RevIter<'a>> {
+        let lower = match lower {
+            Bound::Unbounded => Bound::Unbounded,
+            Bound::Included(l) => Bound::Included(l.to_vec()),
+            Bound::Excluded(l) => Bound::Excluded(l.to_vec()),
+        };
+        let mut it = RevIter { src, stack: Vec::new(), lower, done: false };
+        if root.is_none() {
+            it.done = true;
+            return Ok(it);
+        }
+        let upper_key: Option<&[u8]> = match upper {
+            Bound::Unbounded => None,
+            Bound::Included(k) | Bound::Excluded(k) => Some(k),
+        };
+        let upper_excluded = matches!(upper, Bound::Excluded(_));
+        let choose = |page: &PageRef, spans: &[InternalSpan]| match upper_key {
+            None => spans.len(),
+            Some(k) if upper_excluded => child_index_lt(page, spans, k),
+            Some(k) => child_index(page, spans, k),
+        };
+        descend_rev(src, &mut it.stack, root, None, &choose)?;
+        if let (Some(k), Some(RevFrame::Leaf { page, spans, next })) = (upper_key, it.stack.last_mut()) {
+            let pos = spans.binary_search_by(|s| span_key(&page.payload, s).cmp(k));
+            let included = !upper_excluded;
+            *next = match pos {
+                Ok(i) if included => i + 1,
+                Ok(i) | Err(i) => i,
+            };
+        }
+        Ok(it)
+    }
+
+    /// Produce the previous pair (in descending key order) or `Ok(None)` at the start of
+    /// range/tree.
+    pub fn advance(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        self.advance_loading(&|_| true)
+    }
+
+    /// [`RevIter::advance`] that reads the value only of a key `load` wants; the others come with
+    /// an empty value, and their overflow pages are not read.
+    pub(crate) fn advance_loading(&mut self, load: &dyn Fn(&[u8]) -> bool) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        if self.done {
+            return Ok(None);
+        }
+        let src = self.src;
+        loop {
+            let (child, child_level) = match self.stack.last_mut() {
+                None => {
+                    self.done = true;
+                    return Ok(None);
+                }
+                Some(RevFrame::Leaf { page, spans, next }) => {
+                    if *next > 0 {
+                        let idx = *next - 1;
+                        let span = &spans[idx];
+                        let key = span_key(&page.payload, span);
+                        if below_lower(&self.lower, key) {
+                            self.done = true;
+                            return Ok(None);
+                        }
+                        let val = if load(key) { materialize(src, span_value(&page.payload, span)) } else { Ok(Vec::new()) };
+                        let key = key.to_vec();
+                        *next = idx;
+                        return match val {
+                            Ok(v) => Ok(Some((key, v))),
+                            Err(e) => {
+                                self.done = true;
+                                Err(e)
+                            }
+                        };
+                    }
+                    self.stack.pop();
+                    continue;
+                }
+                Some(RevFrame::Internal { level, first_child, spans, next_child }) => {
+                    if *next_child > 0 {
+                        *next_child -= 1;
+                        let c = child_of(*first_child, spans, *next_child);
+                        (c, *level - 1)
+                    } else {
+                        self.stack.pop();
+                        continue;
+                    }
+                }
+            };
+            if let Err(e) = descend_rev(src, &mut self.stack, child, Some(child_level), &|_, spans| spans.len()) {
+                self.done = true;
+                return Err(e);
+            }
+        }
+    }
+}
+
+impl Iterator for RevIter<'_> {
+    type Item = Result<(Vec<u8>, Vec<u8>)>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        match self.advance() {
+            Ok(Some(kv)) => Some(Ok(kv)),
+            Ok(None) => {
+                self.done = true;
+                None
+            }
+            Err(e) => {
+                self.done = true;
+                Some(Err(e))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,6 +680,7 @@ mod tests {
         let root = put_internal(&mut st, 2, l1, vec![("m", l2)]);
         assert!(get(&st, root, b"a").is_err());
         assert!(RangeIter::new(&st, root, Bound::Unbounded, Bound::Unbounded).is_err());
+        assert!(RevIter::new(&st, root, Bound::Unbounded, Bound::Unbounded).is_err());
     }
 
     #[test]
@@ -498,5 +688,154 @@ mod tests {
         let mut st = Store::default();
         let first = write_overflow(&mut st, &vec![7u8; 10_000]).unwrap();
         assert!(get(&st, first, b"x").is_err());
+        assert!(RevIter::new(&st, first, Bound::Unbounded, Bound::Unbounded).is_err());
+    }
+
+    #[test]
+    fn rev_all_bound_combinations_match_model() {
+        let (st, root, m, big) = build();
+        let probes: [&[u8]; 14] = [b"", b"a", b"b", b"c", b"d", b"e", b"f", b"g", b"h", b"i", b"j", b"k", b"l", b"m"];
+        let mut lows: Vec<Bound<&[u8]>> = vec![Bound::Unbounded];
+        let mut highs: Vec<Bound<&[u8]>> = vec![Bound::Unbounded];
+        for p in probes {
+            lows.push(Bound::Included(p));
+            lows.push(Bound::Excluded(p));
+            highs.push(Bound::Included(p));
+            highs.push(Bound::Excluded(p));
+        }
+        for lo in &lows {
+            for hi in &highs {
+                let mut expected = model(&m, *lo, *hi);
+                expected.reverse();
+                let got: Vec<_> = RevIter::new(&st, root, *lo, *hi).unwrap().map(|r| r.unwrap()).collect();
+                assert_eq!(got, expected, "lo={lo:?} hi={hi:?}");
+            }
+        }
+        let first = RevIter::new(&st, root, Bound::Unbounded, Bound::Unbounded).unwrap().next().unwrap().unwrap();
+        assert_eq!(first, (b"l".to_vec(), big));
+    }
+
+    #[test]
+    fn rev_empty_tree_single_leaf_and_empty_leaf() {
+        let st = Store::default();
+        assert!(RevIter::new(&st, PageId::NONE, Bound::Unbounded, Bound::Unbounded).unwrap().next().is_none());
+
+        let mut st = Store::default();
+        let root = put_leaf(&mut st, vec![inline("a", "1"), inline("b", "2")]);
+        let got: Vec<_> = RevIter::new(&st, root, Bound::Unbounded, Bound::Excluded(&b"b"[..]))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(got, vec![(b"a".to_vec(), b"1".to_vec())]);
+
+        // Internal tree with an empty leaf and a separator whose key was deleted.
+        let l1 = put_leaf(&mut st, vec![inline("a", "1"), inline("c", "2")]);
+        let l2 = put_leaf(&mut st, vec![]);
+        let l3 = put_leaf(&mut st, vec![inline("k", "3")]);
+        let root = put_internal(&mut st, 1, l1, vec![("f", l2), ("j", l3)]);
+        let got: Vec<_> = RevIter::new(&st, root, Bound::Unbounded, Bound::Included(&b"j"[..]))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(got, vec![(b"c".to_vec(), b"2".to_vec()), (b"a".to_vec(), b"1".to_vec())]);
+        let got: Vec<_> = RevIter::new(&st, root, Bound::Unbounded, Bound::Unbounded)
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (b"k".to_vec(), b"3".to_vec()),
+                (b"c".to_vec(), b"2".to_vec()),
+                (b"a".to_vec(), b"1".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn rev_matches_fwd_across_splits_deletes_and_laziness() {
+        use crate::btree::{delete, insert};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Counted<'a>(&'a Store, AtomicUsize);
+        impl PageSource for Counted<'_> {
+            fn page_size(&self) -> u32 {
+                self.0.page_size()
+            }
+            fn read_page(&self, id: PageId) -> Result<PageRef> {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                self.0.read_page(id)
+            }
+        }
+
+        let mut st = Store::default();
+        let mut root = PageId::NONE;
+        let mut m = BTreeMap::new();
+        for i in 0u32..1500 {
+            let k = format!("k{i:05}").into_bytes();
+            let v = format!("v{i:05}-{}", "x".repeat(20)).into_bytes();
+            root = insert::put(&mut st, root, &k, &v).unwrap().root;
+            m.insert(k, v);
+        }
+        // Delete a third of the keys across leaves and internal boundaries.
+        for i in (0u32..1500).step_by(3) {
+            let k = format!("k{i:05}").into_bytes();
+            root = delete::delete(&mut st, root, &k).unwrap().root;
+            m.remove(&k);
+        }
+
+        // Lazy: reading the single highest key visits only one root-to-leaf path (far fewer than all pages).
+        let counted = Counted(&st, AtomicUsize::new(0));
+        let top = RevIter::new(&counted, root, Bound::Unbounded, Bound::Unbounded).unwrap().next().unwrap().unwrap();
+        assert_eq!(top, m.iter().next_back().map(|(k, v)| (k.clone(), v.clone())).unwrap());
+        let reads = counted.1.into_inner();
+        assert!(reads <= 8, "expected O(height) page reads for top entry, got {reads}");
+
+        // Full equality and bounded slices across splits.
+        let mut expected: Vec<_> = m.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        expected.reverse();
+        let got: Vec<_> = RevIter::new(&st, root, Bound::Unbounded, Bound::Unbounded).unwrap().map(|r| r.unwrap()).collect();
+        assert_eq!(got, expected);
+
+        let probes: Vec<Vec<u8>> = [0u32, 1, 150, 500, 999, 1499, 2000]
+            .into_iter()
+            .map(|i| format!("k{i:05}").into_bytes())
+            .collect();
+        for lo in &probes {
+            for hi in &probes {
+                for l in [Bound::Included(lo.as_slice()), Bound::Excluded(lo.as_slice())] {
+                    for h in [Bound::Included(hi.as_slice()), Bound::Excluded(hi.as_slice())] {
+                        let mut fwd: Vec<_> = RangeIter::new(&st, root, l, h).unwrap().map(|r| r.unwrap()).collect();
+                        fwd.reverse();
+                        let rev: Vec<_> = RevIter::new(&st, root, l, h).unwrap().map(|r| r.unwrap()).collect();
+                        assert_eq!(rev, fwd, "lo={l:?} hi={h:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rev_advance_loading_skips_overflow_reads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Counted<'a>(&'a Store, AtomicUsize);
+        impl PageSource for Counted<'_> {
+            fn page_size(&self) -> u32 {
+                self.0.page_size()
+            }
+            fn read_page(&self, id: PageId) -> Result<PageRef> {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                self.0.read_page(id)
+            }
+        }
+
+        let (st, root, _m, _big) = build();
+        let counted = Counted(&st, AtomicUsize::new(0));
+        let mut it = RevIter::new(&counted, root, Bound::Unbounded, Bound::Unbounded).unwrap();
+        let (k, v) = it.advance_loading(&|key| key != b"l").unwrap().unwrap();
+        assert_eq!((k, v), (b"l".to_vec(), Vec::new()));
+        // Only root + rightmost leaf (2 pages), zero overflow pages.
+        assert_eq!(counted.1.into_inner(), 2);
     }
 }

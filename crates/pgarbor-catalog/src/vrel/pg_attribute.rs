@@ -519,7 +519,7 @@ fn push_attrdef_rows(env: &CatalogEnv, schema: &'static SystemRel, rel: &Relatio
             b.set("oid", d::oid(def.oid))
                 .set("adrelid", d::oid(rel.oid))
                 .set("adnum", d::int2(col.attnum))
-                .set("adbin", d::text(&env.list_stored(TextOwner::Relation(rel.oid), &def.expr)));
+                .set("adbin", d::text(&env.tree_stored(TextOwner::Relation(rel.oid), &def.expr, Some(col.type_id))));
             out.push(b.finish()?);
         }
     }

@@ -1,4 +1,6 @@
-//! Which expressions are equal in every row (PG `equivclass.c`).
+//! Ported from PostgreSQL's `src/backend/optimizer/path/equivclass.c` under the PostgreSQL License (THIRD_PARTY_NOTICES.md).
+//!
+//! Which expressions are equal in every row.
 //!
 //! Each `a = b` that filters rows puts its operands in one class. The conditions are then made again from the classes:
 //! every member is compared with the constant of its class, or with one member of each input of a join.
@@ -12,7 +14,7 @@ use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_types::compare::has_default_comparison;
 use pgarbor_types::TypeId;
 
-use super::problem::{is_column, Clause, Problem, Special};
+use super::initsplan::{is_column, Clause, Problem, Special};
 use super::relids::Relids;
 use crate::context::PlannerState;
 use crate::pushdown::is_volatile;
@@ -71,6 +73,12 @@ impl Operators {
             let of = |f| env.family_operators(f).into_iter().find(|e| e.purpose == b's' && e.strategy == EQUAL && (e.lefttype, e.righttype) == (left, right));
             of(family).map(|e| e.operator)
         })
+    }
+
+    /// The equality of hash family `family` for two values of type `ty`.
+    pub fn hash_equality(&self, env: &CatalogEnv, family: Oid, ty: Oid) -> Option<Oid> {
+        let found = env.family_operators(family).into_iter().find(|e| e.purpose == b's' && e.strategy == 1 && (e.lefttype, e.righttype) == (ty, ty));
+        found.map(|e| e.operator)
     }
 }
 
@@ -371,7 +379,7 @@ impl Problem {
         if domain == self.base.or(self.outer) {
             return domain;
         }
-        let movable = self.specials.iter().filter(|s| s.kind == super::problem::Kind::Left && s.id != 0);
+        let movable = self.specials.iter().filter(|s| s.kind == super::initsplan::Kind::Left && s.id != 0);
         movable.fold(domain, |d, s| if d.has(s.id) { d.without(s.id).minus(s.right) } else { d })
     }
 
@@ -482,7 +490,7 @@ impl Problem {
     /// no condition above can read them: the semijoin's own condition made them equal to ones that are.
     pub(super) fn not_passed_on(&self, rel: Relids) -> Relids {
         let done = self.specials.iter().filter(|s| {
-            s.kind == super::problem::Kind::Semi && s.min_left.within(rel) && s.min_right.within(rel) && !rel.within(s.right)
+            s.kind == super::initsplan::Kind::Semi && s.min_left.within(rel) && s.min_right.within(rel) && !rel.within(s.right)
         });
         done.fold(Relids::EMPTY, |all, s| all.or(s.right))
     }
@@ -492,7 +500,7 @@ impl Problem {
     pub fn column_equalities(&mut self, st: &PlannerState, entry: u32, banned: Relids, wanted: &dyn Fn(&BoundExpr, Oid, &Class) -> bool) -> Vec<usize> {
         let own = Relids::one(entry);
         // A column of a semijoin's right side that is inside the right side of another is in no row `entry` can join.
-        let semi = || self.specials.iter().filter(|s| s.kind == super::problem::Kind::Semi && !s.right.has(entry));
+        let semi = || self.specials.iter().filter(|s| s.kind == super::initsplan::Kind::Semi && !s.right.has(entry));
         let nested = semi().filter(|inner| semi().any(|outer| inner.right != outer.right && inner.right.within(outer.right)));
         let banned = nested.fold(banned, |all, s| all.or(s.right));
         let mut out = Vec::new();
@@ -514,6 +522,14 @@ impl Problem {
             }
         }
         out
+    }
+
+    /// PG `exprs_known_equal`: two values that no outer join has made NULL are equal in every row, by `opfamily`.
+    pub fn exprs_known_equal(&self, item1: &BoundExpr, item2: &BoundExpr, opfamily: Oid) -> bool {
+        self.classes.each().filter(|(_, c)| c.families.contains(&opfamily)).any(|(_, c)| {
+            let has = |item: &BoundExpr| c.members.iter().any(|m| super::relnode::equal(&m.expr, item));
+            has(item1) && has(item2)
+        })
     }
 
     /// Whether some class compares `a` with `b` (PG `have_relevant_eclass_joinclause`).

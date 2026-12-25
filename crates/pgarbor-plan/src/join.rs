@@ -122,7 +122,7 @@ pub fn order_join_tree(st: &mut PlannerState, items: Vec<LogicalPlan>, quals: Ve
 
     // The join search orders the items itself and, like PostgreSQL, takes them as written.
     let mut seen = Vec::new();
-    if all.iter().all(|p| crate::joins::is_known(p, p.level, &mut seen)) {
+    if all.iter().all(|p| crate::optimizer::is_known(p, p.level, &mut seen)) {
         let mut parts = all.into_iter();
         let mut cur = take_first(&mut parts)?;
         for p in parts {
@@ -783,13 +783,14 @@ fn join_estimate(shape: &str, outer: &PlanNode, inner: &PlanNode, jt: JoinType, 
 }
 
 /// Output layout of a physical join: `outer ++ inner` (Semi/Anti: outer only).
-pub(crate) fn join_layout(outer: &PlanNode, inner: &PlanNode, semi: bool) -> (Vec<BoundExpr>, Vec<OutCol>) {
-    let mut vars = outer.vars.clone();
-    let mut out = outer.out.clone();
-    if !semi {
-        vars.extend(inner.vars.iter().cloned());
-        out.extend(inner.out.iter().cloned());
-    }
+pub(crate) fn join_layout(outer: &PlanNode, inner: &PlanNode, how: JoinType) -> (Vec<BoundExpr>, Vec<OutCol>) {
+    let kept: &[&PlanNode] = match how {
+        JoinType::Semi | JoinType::Anti => &[outer],
+        JoinType::RightSemi | JoinType::RightAnti => &[inner],
+        JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => &[outer, inner],
+    };
+    let vars = kept.iter().flat_map(|side| side.vars.iter().cloned()).collect();
+    let out = kept.iter().flat_map(|side| side.out.iter().cloned()).collect();
     (vars, out)
 }
 
@@ -885,7 +886,7 @@ fn build_nested_loop(
     nother: usize,
 ) -> Result<PlanNode> {
     let est = join_estimate("nestloop", &outer, &inner, jt, nkeys, nother)?;
-    let (vars, out) = join_layout(&outer, &inner, is_semi(jt));
+    let (vars, out) = join_layout(&outer, &inner, jt);
     let ordering = outer.ordering.clone();
     let kind = NodeKind::NestedLoop(Box::new(NestedLoopNode { join_type: jt, inner_unique: false, outer, inner, qual, inner_params }));
     let mut node = st.new_node(kind, out);
@@ -914,7 +915,7 @@ fn plan_merge_join(
     let left_keys: Vec<MergeKey> = lkeys.iter().map(merge_key).collect();
     let right_keys: Vec<MergeKey> = rkeys.iter().map(merge_key).collect();
     let est = join_estimate("mergejoin", &left, &right, join_type, lkeys.len(), nother)?;
-    let (vars, out) = join_layout(&left, &right, is_semi(join_type));
+    let (vars, out) = join_layout(&left, &right, join_type);
     let ordering: Vec<SortKeySpec> = if matches!(join_type, JoinType::Right | JoinType::Full) {
         Vec::new()
     } else {
@@ -940,8 +941,8 @@ fn plan_hash_join(
     let nother = residual.len();
     let qual = crate::qual_order::filter(st, residual);
     let est = join_estimate("hashjoin", &outer, &inner, join_type, keys.len(), nother)?;
-    let (vars, out) = join_layout(&outer, &inner, is_semi(join_type));
-    let kind = NodeKind::HashJoin(Box::new(HashJoinNode { join_type, inner_unique: false, outer, inner, outer_keys, inner_keys, eq_ops, qual }));
+    let (vars, out) = join_layout(&outer, &inner, join_type);
+    let kind = NodeKind::HashJoin(Box::new(HashJoinNode { join_type, inner_unique: false, outer, inner, outer_keys, inner_keys, eq_ops, qual, parallel: false }));
     let mut node = st.new_node(kind, out);
     node.vars = vars;
     // PostgreSQL gives the rows of a hash join no order: with several batches they have none.

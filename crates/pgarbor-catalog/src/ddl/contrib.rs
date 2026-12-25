@@ -407,6 +407,43 @@ pub(crate) static CONTROLS: &[Control] = &[
         ..NOTHING
     },
     Control {
+        name: "isn",
+        versions: &["1.1", "1.2", "1.3"],
+        comment: "data types for international product numbering standards",
+        scripts: scripts::isn::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
+        name: "seg",
+        versions: &["1.1", "1.2", "1.3", "1.4"],
+        comment: "data type for representing line segments or floating-point intervals",
+        scripts: scripts::seg::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
+        name: "tsm_system_rows",
+        versions: &["1.0"],
+        comment: "TABLESAMPLE method which accepts number of rows as a limit",
+        scripts: scripts::tsm_system_rows::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
+        name: "tsm_system_time",
+        versions: &["1.0"],
+        comment: "TABLESAMPLE method which accepts time in milliseconds as a limit",
+        scripts: scripts::tsm_system_time::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
+        name: "pg_stat_statements",
+        versions: &["1.12"],
+        comment: "track planning and execution statistics of all SQL statements executed",
+        trusted: false,
+        scripts: scripts::pg_stat_statements::SCRIPTS,
+        sql: super::contrib_sql::PG_STAT_STATEMENTS,
+        ..NOTHING
+    },
+    Control {
         name: "uuid-ossp",
         versions: &["1.1"],
         comment: "generate universally unique identifiers (UUIDs)",

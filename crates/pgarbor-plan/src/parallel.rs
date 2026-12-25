@@ -33,6 +33,11 @@ pub struct ParallelOptions {
     pub tuple_cost: f64,
     /// `min_parallel_table_scan_size`, in pages.
     pub min_table_scan_pages: f64,
+    /// `min_parallel_index_scan_size`, in pages.
+    pub min_index_scan_pages: f64,
+    /// `enable_parallel_hash` and `enable_gathermerge`.
+    pub hash: bool,
+    pub gathermerge: bool,
     pub leader_participation: bool,
     /// `enable_parallel_append`.
     pub append: bool,
@@ -44,7 +49,7 @@ impl ParallelOptions {
     pub fn from_settings(get: impl Fn(&str) -> Option<String>) -> ParallelOptions {
         let standard = ParallelOptions::default();
         let number = |name: &str| get(name).and_then(|v| v.parse::<f64>().ok());
-        let pages = get("min_parallel_table_scan_size").and_then(|v| {
+        let pages = |name: &str| get(name).and_then(|v| {
             let digits = v.find(|c: char| !c.is_ascii_digit()).unwrap_or(v.len());
             let n = v[..digits].parse::<f64>().ok()?;
             Some(match &v[digits..] {
@@ -64,7 +69,10 @@ impl ParallelOptions {
             workers_per_gather: number("max_parallel_workers_per_gather").map_or(2, |n| n as u32),
             setup_cost: number("parallel_setup_cost").unwrap_or(standard.setup_cost),
             tuple_cost: number("parallel_tuple_cost").unwrap_or(standard.tuple_cost),
-            min_table_scan_pages: pages.unwrap_or(standard.min_table_scan_pages),
+            min_table_scan_pages: pages("min_parallel_table_scan_size").unwrap_or(standard.min_table_scan_pages),
+            min_index_scan_pages: pages("min_parallel_index_scan_size").unwrap_or(standard.min_index_scan_pages),
+            hash: get("enable_parallel_hash").is_none_or(|v| v == "on"),
+            gathermerge: get("enable_gathermerge").is_none_or(|v| v == "on"),
             leader_participation: get("parallel_leader_participation").is_none_or(|v| v == "on"),
             append: get("enable_parallel_append").is_none_or(|v| v == "on"),
             debug,
@@ -90,6 +98,9 @@ impl Default for ParallelOptions {
             setup_cost: 1000.0,
             tuple_cost: 0.1,
             min_table_scan_pages: 1024.0,
+            min_index_scan_pages: 64.0,
+            hash: true,
+            gathermerge: true,
             leader_participation: true,
             append: true,
             debug: DebugParallel::Off,
@@ -211,6 +222,27 @@ fn unsafe_anywhere(st: &PlannerState<'_>, plan: &Plan) -> bool {
         nodes.extend(node.children());
     }
     found
+}
+
+/// PG `is_parallel_safe`: `e` can be computed in a worker. A value of a row of another query level is only in the leader.
+pub(crate) fn is_parallel_safe(st: &PlannerState<'_>, e: &BoundExpr) -> bool {
+    let outer = |x: &BoundExpr| match &x.kind {
+        ExprKind::Column(c) => c.levels_up > 0,
+        ExprKind::OuterRef(_) => true,
+        _ => false,
+    };
+    !e.any(&mut |x| outer(x)) && safe_expr(Cx { st, subplans: &st.subplans }, e)
+}
+
+/// Whether a worker can run `node` as a whole.
+pub(crate) fn is_node_safe(st: &PlannerState<'_>, node: &PlanNode) -> bool {
+    runs_in_worker(Cx { st, subplans: &st.subplans }, node)
+}
+
+/// Whether a worker can read `table`, and the storage parameter `parallel_workers` of it.
+pub(crate) fn table_in_worker(st: &PlannerState<'_>, table: Oid) -> (bool, Option<u32>) {
+    let stored = st.ctx.env.snapshot().relation(table).is_some_and(|r| r.kind.has_storage() && r.persistence != Persistence::Temp);
+    (stored, workers_option(Cx { st, subplans: &[] }, table))
 }
 
 /// Whether `e` can be computed by any participant: no sub-plan, and only parallel safe functions.

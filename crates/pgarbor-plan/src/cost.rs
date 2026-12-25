@@ -346,6 +346,15 @@ pub fn join_rows(left_rows: f64, right_rows: f64, join_type: JoinType, equi_keys
             };
             kept.max(1.0)
         }
+        JoinType::RightSemi | JoinType::RightAnti => {
+            // Probability that an inner row finds at least one outer match.
+            let p = (l * sel).min(1.0);
+            let kept = match join_type {
+                JoinType::RightSemi => r * p,
+                _ => r * (1.0 - p),
+            };
+            kept.max(1.0)
+        }
     };
     Ok(rows)
 }

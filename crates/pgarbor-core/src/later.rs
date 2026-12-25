@@ -253,4 +253,64 @@ impl LaterCatalog {
             _ => Box::new(out.into_iter().flatten()),
         })
     }
+
+    /// Descending scan of `own`, except for the ranges that are read elsewhere.
+    pub(crate) fn scan_rev<'a>(
+        &'a self,
+        own: (&'a TreeSnapshot, Option<&'a TreeSnapshot>),
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+    ) -> Result<KvIter<'a>> {
+        fn clip_tail<'k>(
+            lower: Bound<&'k [u8]>,
+            upper: Bound<&'k [u8]>,
+            low: &'k [u8],
+            high: Option<&'k [u8]>,
+        ) -> Option<(Bound<&'k [u8]>, Bound<&'k [u8]>)> {
+            match high {
+                Some(high) => shared_keys::clip(lower, upper, low, high),
+                None => {
+                    let past = match upper {
+                        Bound::Included(k) => k >= low,
+                        Bound::Excluded(k) => k > low,
+                        Bound::Unbounded => true,
+                    };
+                    past.then(|| {
+                        let lo = match lower {
+                            Bound::Included(k) | Bound::Excluded(k) if k >= low => lower,
+                            _ => Bound::Included(low),
+                        };
+                        (lo, upper)
+                    })
+                }
+            }
+        }
+
+        let mut out: Vec<KvIter<'a>> = Vec::new();
+        let mut to: Option<&[u8]> = None;
+        for (low, high, source) in self.ranges.iter().rev() {
+            if let Some((lo, hi)) = clip_tail(lower, upper, high, to) {
+                out.push(crate::txn::base_scan_rev(own.0, own.1, lo, hi)?);
+            }
+            if let Some((lo, hi)) = shared_keys::clip(lower, upper, low, high) {
+                match source {
+                    Source::Later => out.push(crate::txn::base_scan_rev(&self.tree, self.shared.as_ref(), lo, hi)?),
+                    Source::Nowhere => {}
+                    Source::Kept(entries) => {
+                        let found = entries.range::<[u8], _>((lo, hi)).rev();
+                        out.push(Box::new(found.map(|(key, value)| Ok((key.clone(), value.clone())))));
+                    }
+                    Source::At(tree, shared) => out.push(crate::txn::base_scan_rev(tree, shared.as_ref(), lo, hi)?),
+                }
+            }
+            to = Some(low);
+        }
+        if let Some((lo, hi)) = clip_tail(lower, upper, &[], to) {
+            out.push(crate::txn::base_scan_rev(own.0, own.1, lo, hi)?);
+        }
+        Ok(match out.len() {
+            1 => out.swap_remove(0),
+            _ => Box::new(out.into_iter().flatten()),
+        })
+    }
 }

@@ -457,6 +457,15 @@ class Session:
                     self._done = True
                     return True
                 self._handle(res)
+                error = acc.results[-1].error if acc.results else None
+                if error is not None and error.severity == "FATAL":
+                    # The server hangs up next. PQgetResult reads that itself and reports it, as
+                    # it does for psql and isolationtester; consume_input would raise instead.
+                    while (res := conn.get_result()) is not None:
+                        self._handle(res)
+                    acc.connection_lost = True
+                    self._done = True
+                    return True
         except HarnessSessionError:
             raise
         except Exception:
@@ -497,6 +506,23 @@ class Session:
         if self._notice_buffer:
             self._acc.notices.extend(self._notice_buffer)
             self._notice_buffer.clear()
+
+    def take_notices(self) -> list[Notice]:
+        """The notices libpq has handed over since the last call: isolationtester prints each as
+        soon as it reads it, not when the statement completes."""
+        self._drain_notices()
+        taken, self._acc.notices = self._acc.notices, []
+        return taken
+
+    def take_notifies(self) -> list[tuple[int, str, str]]:
+        """PQnotifies() until empty: (backend pid, channel, payload)."""
+        out: list[tuple[int, str, str]] = []
+        if self._conn is None or self._conn_bad():
+            return out
+        self._conn.consume_input()
+        while (n := self._conn.notifies()) is not None:
+            out.append((n.be_pid, _dec(n.relname) or "", _dec(n.extra) or ""))
+        return out
 
     def _begin(self, mode: str) -> None:
         if self.pending:

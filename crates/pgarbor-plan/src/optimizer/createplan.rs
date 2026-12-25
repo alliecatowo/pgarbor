@@ -1,0 +1,741 @@
+//! Ported from PostgreSQL's `src/backend/optimizer/plan/createplan.c` under the PostgreSQL License (THIRD_PARTY_NOTICES.md).
+//!
+//! From the chosen path to plan nodes. Every node has the columns of its own rel: those of members are the columns of the
+//! member's table, and an append brings them into the terms of the rel that the members belong to.
+use std::rc::Rc;
+
+use pgarbor_catalog::index_am::default_opclass;
+use pgarbor_catalog::model::IndexMethod;
+use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_sql::ir::{BoundExpr, ExprKind, OpRef};
+use pgarbor_sql::predicate::strip_relabel;
+use pgarbor_types::compare::{has_equality_key, is_orderable};
+use pgarbor_types::join_key::join_key_type;
+use pgarbor_types::TypeId;
+
+use super::initsplan::{Clause, Problem, UniqueBy};
+use super::pathnodes::{AppendInfo, HashPath, JoinPath, JoinType, MergePath, Path, PathKey, PathNode, PlannerInfo, RelId, ScanPath, Scanned, UniqueMethod};
+use super::pathkeys::pathkeys_contained_in;
+use super::relids::Relids;
+use crate::context::{Below, PlannerState};
+use crate::partprune::PruneTree;
+use crate::plan::{
+    AggStrategy, AggregateNode, AppendNode, DistinctNode, DistinctStrategy, Estimate, FilterNode, GatherNode, HashJoinNode, MaterializeNode, MemoizeNode,
+    MergeJoinNode, MergeKey, NestedLoopNode, NodeKind, OutCol, PlanNode, ProjectNode, Prop, PropValue, ResultNode, SortKeySpec, SortNode,
+};
+use crate::pushdown::is_volatile;
+use crate::wanted::Wanted;
+
+pub(crate) fn collation_of(e: &BoundExpr) -> Oid {
+    e.collation
+}
+
+/// Whether the executor can hash the values of `e`.
+pub(crate) fn can_hash(st: &PlannerState, e: &BoundExpr) -> bool {
+    has_equality_key(st.ctx.env, e.ty).unwrap_or(false)
+}
+
+/// Whether the executor can hash or merge by this condition: it compares the keys of values of one type, so the operator
+/// has to be the usual one of the type, or of two types one of which widens to the other.
+pub(crate) fn can_compare(st: &PlannerState, c: &Clause) -> bool {
+    let ExprKind::Op(o) = &c.expr.kind else { return false };
+    let Some((a, b)) = c.operands() else { return false };
+    let usual = o.op.name == "=" && join_key_type(a.ty, b.ty).is_some() && a.ty.oid != pgarbor_types::oids::RECORD;
+    usual && is_orderable(st.ctx.env, a.ty).unwrap_or(false) && can_hash(st, a)
+}
+
+fn estimate(path: &Path) -> Estimate {
+    Estimate { startup_cost: path.cost.startup, total_cost: path.cost.total, rows: path.rows, width: path.width as u32 }
+}
+
+impl Problem {
+    /// The sort key for `key` over the rows of `relids`, by the first column named that has these values.
+    pub fn sort_key(&mut self, st: &PlannerState, key: &PathKey, relids: Relids) -> Result<SortKeySpec> {
+        let class = self.classes.get(key.class).clone();
+        let named: Vec<(u32, i16)> = self.columns_of(relids).collect();
+        let place = |e: &BoundExpr| match &pgarbor_sql::predicate::strip_relabel(e).kind {
+            ExprKind::Column(c) => named.iter().position(|n| *n == (super::relids::NullSets::entry(c.rt_index), c.attnum)).unwrap_or(named.len()),
+            _ => named.len(),
+        };
+        let gone = self.not_passed_on(relids);
+        let fitting = class.members.iter().filter(|m| m.relids.within(relids) && !m.relids.meets(gone) && !m.relids.is_empty());
+        let member = fitting.min_by_key(|m| place(&m.expr)).ok_or_else(|| PgError::internal("could not find pathkey item to sort"))?;
+        let expr = crate::join::sort_key(&self.plain(&member.expr)?, class.collation);
+        self.spec(st, key, expr, member.ty, class.collation)
+    }
+
+    fn spec(&mut self, st: &PlannerState, key: &PathKey, expr: BoundExpr, ty: Oid, collation: Oid) -> Result<SortKeySpec> {
+        let plain = SortKeySpec { expr, descending: key.descending, nulls_first: key.nulls_first, collation, using_op: None };
+        if self.key(st, &SortKeySpec { expr: plain.expr.clone(), ..plain.clone() }, false)?.is_some_and(|k| k.family == key.family) {
+            return Ok(plain);
+        }
+        let strategy = if key.descending { 5 } else { 1 };
+        let operators = st.ctx.env.family_operators(key.family);
+        let op = operators.iter().find(|o| o.strategy == strategy && o.purpose == b's' && (o.lefttype, o.righttype) == (ty, ty));
+        let using_op: Option<OpRef> = op.and_then(|o| crate::index::op_ref(st.ctx.env, o.operator, collation));
+        Ok(SortKeySpec { using_op, ..plain })
+    }
+}
+
+impl PlannerInfo {
+    /// PG `create_plan`.
+    pub(crate) fn create_plan(&mut self, st: &mut PlannerState, best_path: &Path) -> Result<PlanNode> {
+        st.below = Below::default();
+        let level = self.p.level;
+        crate::planner::at_level(st, level, |st| self.create_plan_recurse(st, best_path))
+    }
+
+    /// PG `create_plan_recurse`.
+    fn create_plan_recurse(&mut self, st: &mut PlannerState, best_path: &Path) -> Result<PlanNode> {
+        pgarbor_common::stack::check()?;
+        let before = self.enter(best_path.parent);
+        let made = self.create_plan_node(st, best_path);
+        let made = match &best_path.node {
+            PathNode::Unique(_) => made,
+            _ => made.and_then(|node| self.with_computed(st, node, best_path.relids)),
+        };
+        self.leave(before);
+        made
+    }
+
+    fn create_plan_node(&mut self, st: &mut PlannerState, best_path: &Path) -> Result<PlanNode> {
+        match &best_path.node {
+            PathNode::Scan(scan) => {
+                st.below = Below::default();
+                self.create_scan_plan(st, best_path, scan)
+            }
+            PathNode::Planned(node) => {
+                st.below = Below::default();
+                Ok(node.as_ref().clone())
+            }
+            PathNode::Subquery(path) => {
+                st.below = Below::default();
+                path.build(st)
+            }
+            PathNode::Dummy => {
+                st.below = Below::default();
+                self.no_rows(st, best_path)
+            }
+            PathNode::Append(append) => self.create_append_plan(st, best_path, &append.subpaths, append.first_partial_path),
+            PathNode::MergeAppend(append) => self.create_merge_append_plan(st, best_path, &append.subpaths, append.limit_tuples),
+            PathNode::Material(subpath) => {
+                let input = self.create_plan_recurse(st, subpath)?;
+                Ok(over(st, input, estimate(best_path), |input| NodeKind::Materialize(Box::new(MaterializeNode { input }))))
+            }
+            PathNode::Memoize(memoize) => {
+                let input = self.create_plan_recurse(st, &memoize.subpath)?;
+                // Its keys are columns of the level of the join, of the tables that the query names until the join puts the
+                // values of its outer rows there.
+                let keys = memoize.param_exprs.iter().map(|e| self.p.plain(e)).collect::<Result<_>>()?;
+                let binary = memoize.binary_mode;
+                let mut node = over(st, input, estimate(best_path), |input| NodeKind::Memoize(Box::new(MemoizeNode { input, keys, binary })));
+                node.level = self.p.level;
+                Ok(node)
+            }
+            PathNode::Unique(unique) => {
+                let input = self.create_plan_recurse(st, &unique.subpath)?;
+                self.create_unique_plan(st, input, &unique.by, unique.umethod, best_path)
+            }
+            PathNode::Gather(gather) => {
+                let input = self.create_plan_recurse(st, &gather.subpath)?;
+                Ok(self.gather(st, input, best_path, gather.num_workers, gather.single_copy, Vec::new()))
+            }
+            PathNode::GatherMerge(gather) => {
+                let input = self.create_plan_recurse(st, &gather.subpath)?;
+                let merge = self.sort_specs(st, &best_path.pathkeys, best_path.relids)?;
+                Ok(self.gather(st, input, best_path, gather.num_workers, false, merge))
+            }
+            PathNode::Sort(sort) | PathNode::IncrementalSort(sort) => {
+                let input = self.create_plan_recurse(st, &sort.subpath)?;
+                let keys = self.sort_specs(st, &best_path.pathkeys, best_path.relids)?;
+                Ok(sorted(st, input, keys, sort.presorted, estimate(best_path)))
+            }
+            PathNode::NestLoop(join) => self.create_nestloop_plan(st, join, best_path),
+            PathNode::MergeJoin(merge) => self.create_mergejoin_plan(st, merge, best_path),
+            PathNode::HashJoin(hash) => self.create_hashjoin_plan(st, hash, best_path),
+        }
+    }
+
+    /// PG `create_seqscan_plan`, `create_indexscan_plan`, `create_bitmap_scan_plan`, `create_tidscan_plan`: the table read
+    /// as [`crate::index::choices`] says.
+    fn create_scan_plan(&mut self, st: &mut PlannerState, best_path: &Path, scan: &ScanPath) -> Result<PlanNode> {
+        let wanted = Wanted { keys: scan.names.as_ref().clone(), loops: scan.loops, pick: Some(scan.pick.clone()), ..Wanted::default() };
+        let mut node = match &scan.of {
+            Scanned::Table(plan) => {
+                st.wanted = Some(wanted);
+                crate::planner::plan_logical(st, plan)?
+            }
+            Scanned::Member(member) => {
+                let root = match &self.rels[best_path.parent].member {
+                    Some(of) => Rc::clone(&of.root),
+                    None => return Err(PgError::internal("a member of no table")),
+                };
+                crate::inherit::member_node(st, &root.whole, member, wanted)?
+            }
+        };
+        node.est = estimate(best_path);
+        Ok(node)
+    }
+
+    /// No rows, with the layout they would have.
+    fn no_rows(&mut self, st: &mut PlannerState, best_path: &Path) -> Result<PlanNode> {
+        let (mut vars, mut out): (Vec<BoundExpr>, Vec<OutCol>) = (Vec::new(), Vec::new());
+        let mut unscanned = Vec::new();
+        for id in best_path.relids.and(self.p.base).iter() {
+            let Some(entry) = self.p.entry(id) else { continue };
+            let plan = entry.plan.clone();
+            let node = match &entry.node {
+                Some(node) => node.clone(),
+                None => crate::planner::plan_logical(st, &plan)?,
+            };
+            crate::unscanned::require_scans(st, &node);
+            // Catalogs are checked by name, which only the node can ask of the executor.
+            let mut relations = Vec::new();
+            crate::planner::unscanned_relations(&node, &mut relations);
+            unscanned.extend(relations.into_iter().filter(|r| r.is_virtual || entry_is_partitioned(st, r)));
+            for (var, col) in node.vars.into_iter().zip(node.out) {
+                vars.push(self.p.in_view(&var)?);
+                out.push(col);
+            }
+        }
+        let exprs = out.iter().map(|c| BoundExpr::null(c.ty)).collect();
+        let mut node = st.new_node(NodeKind::Result(ResultNode { exprs, one_time_filter: Some(BoundExpr::bool_const(false)), unscanned }), out);
+        node.vars = vars;
+        node.est.width = best_path.width as u32;
+        Ok(node)
+    }
+
+    /// PG `prepare_sort_from_pathkeys`: the keys over the rows of `relids`, in the terms of the rel that is looked at.
+    fn sort_specs(&mut self, st: &PlannerState, pathkeys: &[PathKey], relids: Relids) -> Result<Vec<SortKeySpec>> {
+        let mut specs = Vec::with_capacity(pathkeys.len());
+        for key in pathkeys {
+            let spec = self.p.sort_key(st, key, relids)?;
+            let expr = match &self.p.view {
+                Some((_, child)) => child.adjust(spec.expr)?,
+                None => spec.expr,
+            };
+            specs.push(SortKeySpec { expr, ..spec });
+        }
+        Ok(specs)
+    }
+
+    /// PG `make_sort_from_pathkeys` with `label_sort_with_costsize`.
+    fn make_sort_from_pathkeys(&mut self, st: &PlannerState, input: PlanNode, path: &Path, pathkeys: &[PathKey], limit_tuples: f64) -> Result<PlanNode> {
+        let keys = self.sort_specs(st, pathkeys, path.relids)?;
+        let (_, cost) = self.cost_sort(st, 0, path.cost.total, path.rows, path.width, limit_tuples);
+        let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, ..estimate(path) };
+        let mut node = sorted(st, input, keys, 0, est);
+        if let NodeKind::Sort(sort) = &mut node.kind {
+            sort.limit = (limit_tuples > 0.0).then_some(limit_tuples as u64);
+        }
+        Ok(node)
+    }
+
+    /// PG `create_gather_plan`, `create_gather_merge_plan`.
+    fn gather(&mut self, st: &mut PlannerState, input: PlanNode, best_path: &Path, workers: u32, single_copy: bool, merge: Vec<SortKeySpec>) -> PlanNode {
+        let below = std::mem::take(&mut st.below);
+        let ordering = merge.clone();
+        let mut node = over(st, input, estimate(best_path), |input| {
+            NodeKind::Gather(Box::new(GatherNode { input, workers, single_copy, merge, hidden: false, serial: below.serial, append_aware: below.append_aware }))
+        });
+        node.props.push(Prop { key: "Workers Planned".to_string(), value: PropValue::Int(i64::from(workers)) });
+        if single_copy {
+            node.props.push(Prop { key: "Single Copy".to_string(), value: PropValue::Bool(true) });
+        }
+        node.ordering = ordering;
+        node
+    }
+
+    /// The child plan of an `Append` or `Merge Append` at `parent`, sorted by its merge keys if needed and converted to
+    /// `parent`'s column layout.
+    pub(crate) fn create_append_child(&mut self, st: &mut PlannerState, parent: &Path, subpath: &Path, limit_tuples: f64, sort: bool) -> Result<PlanNode> {
+        st.below = Below::default();
+        let level = self.p.level;
+        crate::planner::at_level(st, level, |st| {
+            let mut subplan = self.create_plan_recurse(st, subpath)?;
+            if sort && !parent.pathkeys.is_empty() && !pathkeys_contained_in(&parent.pathkeys, &subpath.pathkeys) {
+                let view = self.enter(subpath.parent);
+                let sorted = self.make_sort_from_pathkeys(st, subplan, subpath, &parent.pathkeys, limit_tuples);
+                self.leave(view);
+                subplan = sorted?;
+            }
+            let mut laid = self.in_layout_of(st, vec![(subplan, subpath.parent)], parent.parent)?;
+            laid.pop().ok_or_else(|| PgError::internal("an append without inputs"))
+        })
+    }
+
+    /// Run-time partition pruning info for an `Append` or `Merge Append` exposed to upper append flattening.
+    pub(crate) fn append_prune(&mut self, st: &mut PlannerState, best_path: &Path, subpaths: &[Rc<Path>]) -> Result<Option<Box<PruneTree>>> {
+        let level = self.p.level;
+        crate::planner::at_level(st, level, |st| self.make_partition_pruneinfo(st, best_path, subpaths))
+    }
+
+    /// PG `create_append_plan`.
+    fn create_append_plan(&mut self, st: &mut PlannerState, best_path: &Path, subpaths: &[Rc<Path>], first_partial_path: usize) -> Result<PlanNode> {
+        let mut children = Vec::with_capacity(subpaths.len());
+        let mut below = Below { serial: Vec::new(), append_aware: best_path.parallel_aware };
+        let mut before = 0;
+        for (i, subpath) in subpaths.iter().enumerate() {
+            let mut subplan = self.create_plan_recurse(st, subpath)?;
+            let own = std::mem::take(&mut st.below);
+            if !best_path.pathkeys.is_empty() && !pathkeys_contained_in(&best_path.pathkeys, &subpath.pathkeys) {
+                let view = self.enter(subpath.parent);
+                let sort = self.make_sort_from_pathkeys(st, subplan, subpath, &best_path.pathkeys, -1.0);
+                self.leave(view);
+                subplan = sort?;
+            }
+            let mut scans = Vec::new();
+            subplan.driving_scans(&mut scans);
+            let count = scans.len();
+            if best_path.parallel_aware && i < first_partial_path {
+                below.serial.extend(before..before + count);
+            } else {
+                below.serial.extend(own.serial.iter().map(|at| at + before));
+            }
+            below.append_aware |= own.append_aware;
+            before += count;
+            children.push((subplan, subpath.parent));
+        }
+        st.below = below;
+        let same_way = subpaths.first().is_some_and(|only| only.parallel_aware == best_path.parallel_aware);
+        self.append(st, best_path, subpaths, children, Vec::new(), same_way)
+    }
+
+    /// PG `create_merge_append_plan`.
+    fn create_merge_append_plan(&mut self, st: &mut PlannerState, best_path: &Path, subpaths: &[Rc<Path>], limit_tuples: f64) -> Result<PlanNode> {
+        let mut children = Vec::with_capacity(subpaths.len());
+        for subpath in subpaths {
+            let mut subplan = self.create_plan_recurse(st, subpath)?;
+            if !pathkeys_contained_in(&best_path.pathkeys, &subpath.pathkeys) {
+                let view = self.enter(subpath.parent);
+                let sort = self.make_sort_from_pathkeys(st, subplan, subpath, &best_path.pathkeys, limit_tuples);
+                self.leave(view);
+                subplan = sort?;
+            }
+            children.push((subplan, subpath.parent));
+        }
+        st.below = Below::default();
+        let merge = self.sort_specs(st, &best_path.pathkeys, best_path.relids)?;
+        let same_way = subpaths.first().is_some_and(|only| only.parallel_aware == best_path.parallel_aware);
+        self.append(st, best_path, subpaths, children, merge, same_way)
+    }
+
+    /// The `Append` or `Merge Append` over the plans of members. One over a single plan is left out (`set_append_references`).
+    fn append(&mut self, st: &mut PlannerState, best_path: &Path, subpaths: &[Rc<Path>], children: Vec<(PlanNode, RelId)>, merge: Vec<SortKeySpec>, same_way: bool) -> Result<PlanNode> {
+        let mut children = self.in_layout_of(st, children, best_path.parent)?;
+        if children.len() == 1 && same_way {
+            return children.pop().ok_or_else(|| PgError::internal("an append without inputs"));
+        }
+        let prune = self.make_partition_pruneinfo(st, best_path, subpaths)?;
+        let rel = &self.rels[best_path.parent];
+        let rels = match (&rel.child, rel.is_simple()) {
+            (_, true) => vec![rel.relid],
+            (Some(child), _) => child.members.values().map(|(scan, _)| scan.rt_index).collect(),
+            _ => best_path.relids.and(self.p.base).iter().collect(),
+        };
+        let first = children.first().ok_or_else(|| PgError::internal("an append without inputs"))?;
+        let (vars, out) = (first.vars.clone(), first.out.clone());
+        let mut node = st.new_node(NodeKind::Append(AppendNode { children, merge: merge.clone(), rels, prune, ..AppendNode::default() }), out);
+        (node.vars, node.est, node.ordering) = (vars, estimate(best_path), merge);
+        Ok(node)
+    }
+
+    /// The plans of members of `parent` with the columns that it has.
+    fn in_layout_of(&mut self, st: &mut PlannerState, children: Vec<(PlanNode, RelId)>, parent: RelId) -> Result<Vec<PlanNode>> {
+        if children.iter().all(|(_, rel)| *rel == parent) {
+            return Ok(children.into_iter().map(|(node, _)| node).collect());
+        }
+        if self.rels[parent].is_simple() {
+            let Some(info) = self.rels[parent].append.clone() else { return Err(PgError::internal("members of no table")) };
+            let mut out = Vec::with_capacity(children.len());
+            for (node, rel) in children {
+                let Some(member) = self.rels[rel].member.clone() else { return Err(PgError::internal("a member of no table")) };
+                let columns = match member.parents.iter().find(|(above, _)| *above == parent) {
+                    Some((_, columns)) => Rc::clone(columns),
+                    None => return Err(PgError::internal("a member of another table")),
+                };
+                let computed = self.p.computed_columns(self.rels[parent].relids);
+                let more: Vec<(BoundExpr, OutCol)> = node.vars.iter().cloned().zip(node.out.iter().cloned()).filter(|(v, _)| computed.iter().any(|c| super::relnode::equal(c, v))).collect();
+                out.push(crate::inherit::in_parent_layout(st, node, &info.whole, &columns, member.member.table, &more)?);
+            }
+            return Ok(out);
+        }
+        // Joins of members have their columns in the order that each of them pleases: that of the first one is taken, as far
+        // as all have these columns.
+        let Some((first, rel)) = children.first() else { return Ok(Vec::new()) };
+        let mut named: Vec<(BoundExpr, OutCol)> = Vec::with_capacity(first.vars.len());
+        'columns: for (var, col) in first.vars.iter().zip(&first.out) {
+            let mut e = Some(var.clone());
+            if let Some(child) = &self.rels[*rel].child {
+                for t in child.translations.iter().rev() {
+                    e = match e {
+                        Some(e) => t.back(e)?,
+                        None => None,
+                    };
+                }
+            }
+            let Some(e) = e else { continue };
+            for (node, rel) in &children {
+                let own = match &self.rels[*rel].child {
+                    Some(child) => child.adjust(e.clone())?,
+                    None => e.clone(),
+                };
+                if !node.vars.iter().any(|v| super::relnode::equal(v, &own)) {
+                    continue 'columns;
+                }
+            }
+            named.push((e, col.clone()));
+        }
+        let mut vars = Vec::with_capacity(named.len());
+        for (e, _) in &named {
+            vars.push(match &self.rels[parent].child {
+                Some(child) => child.adjust(e.clone())?,
+                None => e.clone(),
+            });
+        }
+        let out: Vec<OutCol> = named.iter().map(|(_, col)| col.clone()).collect();
+        let mut done = Vec::with_capacity(children.len());
+        for (mut node, rel) in children {
+            let mut exprs = Vec::with_capacity(named.len());
+            for (e, _) in &named {
+                exprs.push(match &self.rels[rel].child {
+                    Some(child) => child.adjust(e.clone())?,
+                    None => e.clone(),
+                });
+            }
+            let as_it_is = exprs.len() == node.vars.len() && exprs.iter().zip(&node.vars).all(|(a, b)| super::relnode::equal(a, b));
+            if !as_it_is {
+                let est = node.est;
+                node = st.new_node(NodeKind::Project(Box::new(ProjectNode::new(node, exprs))), out.clone());
+                node.est = est;
+            }
+            node.vars.clone_from(&vars);
+            node.out.clone_from(&out);
+            done.push(node);
+        }
+        Ok(done)
+    }
+
+    /// PG `make_partition_pruneinfo`: which of the plans can be left out when the statement runs.
+    fn make_partition_pruneinfo(&mut self, st: &mut PlannerState, best_path: &Path, subpaths: &[Rc<Path>]) -> Result<Option<Box<PruneTree>>> {
+        let Some(info) = self.rels[best_path.parent].append.clone() else { return Ok(None) };
+        let AppendInfo { whole: (_, scan, table), tree, quals } = info.as_ref();
+        let mut prunequal = quals.clone();
+        let id = best_path.relids.iter().next().unwrap_or(scan.rt_index);
+        let mut prmquals = Vec::with_capacity(best_path.ppi_clauses.len());
+        for c in &best_path.ppi_clauses {
+            prmquals.push(self.marked(*c, id, scan.rt_index, best_path.required_outer)?);
+        }
+        if prunequal.is_empty() && prmquals.is_empty() {
+            return Ok(None);
+        }
+        let with_params = if prmquals.is_empty() { None } else { Some(crate::inherit::with_conditions(st, tree, &prmquals)?) };
+        prunequal.extend(prmquals);
+        let tree = with_params.as_deref().unwrap_or(tree);
+        let Some(steps) = crate::inherit::prune_tree_of(st, scan.rt_index, table, &prunequal, tree)? else { return Ok(None) };
+        let snap = st.ctx.env.snapshot().clone();
+        let mut leaves = Vec::new();
+        crate::inherit::Member::leaves(tree, &mut leaves, &snap);
+        // Which plan reads each partition, and whether it reads others too.
+        let mut place = vec![None; leaves.len()];
+        for (at, subpath) in subpaths.iter().enumerate() {
+            let mut read = Vec::new();
+            self.leaves_of(subpath.parent, &mut read);
+            let several = self.rels[subpath.parent].append.is_some();
+            for (leaf, slot) in leaves.iter().zip(&mut place) {
+                if read.contains(&leaf.rt) {
+                    *slot = Some((at, several));
+                }
+            }
+        }
+        let steps = steps.placed(&|leaf| place.get(leaf).copied().flatten());
+        Ok((steps.any_steps(true) || steps.any_steps(false)).then(|| Box::new(steps)))
+    }
+
+    /// The range entries of the members with rows of their own below `rel`.
+    fn leaves_of(&self, rel: RelId, out: &mut Vec<u32>) {
+        let r = &self.rels[rel];
+        if r.append.is_none() {
+            out.push(r.relid);
+        }
+        for child in &r.live_children {
+            self.leaves_of(*child, out);
+        }
+    }
+
+    /// PG `create_unique_plan`.
+    fn create_unique_plan(&mut self, st: &mut PlannerState, mut input: PlanNode, by: &UniqueBy, how: UniqueMethod, best_path: &Path) -> Result<PlanNode> {
+        let mut exprs = Vec::with_capacity(by.exprs.len());
+        for e in &by.exprs {
+            exprs.push(self.p.in_view(e)?);
+        }
+        match how {
+            UniqueMethod::Noop => Ok(input),
+            // The columns a key only renames the type of are returned as they are (PG's plan does), as what is above
+            // can read them. Columns inside another expression are kept by the other way of doing this.
+            UniqueMethod::Hash if exprs.iter().all(|e| matches!(renamed_column(st, e.clone()).kind, ExprKind::Column(_))) => {
+                let mut group_keys: Vec<BoundExpr> = Vec::new();
+                for e in &by.same {
+                    exprs.push(self.p.in_view(e)?);
+                }
+                for e in exprs.into_iter().map(|e| renamed_column(st, e)) {
+                    if !group_keys.contains(&e) {
+                        group_keys.push(e);
+                    }
+                }
+                let out: Vec<OutCol> = group_keys.iter().map(|e| name_of(&input, e)).collect();
+                let vars = group_keys.clone();
+                let kind = AggregateNode {
+                    split: Default::default(),
+                    strategy: AggStrategy::Hashed,
+                    input,
+                    group_keys,
+                    aggs: Vec::new(),
+                    grouping_sets: None,
+                    rollups: Vec::new(),
+                    dependent: Vec::new(),
+                    key_order: Vec::new(),
+                    expected_groups: vec![best_path.rows],
+                    having: None,
+                };
+                let mut node = st.new_node(NodeKind::Aggregate(Box::new(kind)), out);
+                (node.vars, node.est) = (vars, estimate(best_path));
+                Ok(node)
+            }
+            // The columns below an expression are those of some row with that value, as conditions above may read them.
+            UniqueMethod::Hash | UniqueMethod::Sort => {
+                let missing: Vec<BoundExpr> = exprs.iter().filter(|e| !input.vars.contains(e)).cloned().collect();
+                if !missing.is_empty() {
+                    let (mut vars, mut out) = (input.vars.clone(), input.out.clone());
+                    out.extend(missing.iter().map(|e| name_of(&input, e)));
+                    vars.extend(missing);
+                    let est = input.est;
+                    input = st.new_node(NodeKind::Project(Box::new(ProjectNode::new(input, vars.clone()))), out);
+                    (input.vars, input.est) = (vars, est);
+                }
+                let mut key_slots = Vec::with_capacity(exprs.len());
+                for e in &exprs {
+                    let slot = input.vars.iter().position(|v| v == e).ok_or_else(|| PgError::internal("a column to make unique is missing"))?;
+                    key_slots.push(slot as u32);
+                }
+                let spec = |e: &BoundExpr| SortKeySpec { expr: e.clone(), descending: false, nulls_first: false, collation: e.collation, using_op: None };
+                let collations = exprs.iter().map(|e| e.collation).collect();
+                let strategy = if how == UniqueMethod::Hash { DistinctStrategy::Hashed } else { DistinctStrategy::Sorted };
+                if strategy == DistinctStrategy::Sorted {
+                    let est = input.est;
+                    let (_, cost) = self.cost_sort(st, 0, est.total_cost, est.rows, f64::from(est.width), -1.0);
+                    input = sorted(st, input, exprs.iter().map(spec).collect(), 0, Estimate { startup_cost: cost.startup, total_cost: cost.total, ..est });
+                }
+                Ok(over(st, input, estimate(best_path), |input| NodeKind::Distinct(Box::new(DistinctNode { strategy, input, key_slots, collations }))))
+            }
+        }
+    }
+
+    /// `extract_actual_join_clauses`: the conditions that decide about partners, and those on the joined rows, but for the
+    /// `keys` of the join.
+    fn split(&self, join: &JoinPath, joinrel: Relids, keys: &[usize]) -> Result<(Vec<BoundExpr>, Vec<BoundExpr>)> {
+        let (mut joinclauses, mut otherclauses) = (Vec::new(), Vec::new());
+        // One with only a part of its members here has the others as outer rows.
+        let there = |c: &super::placeholder::Computed| !c.at.meets(joinrel) || c.at.within(join.outer.relids) || c.at.within(join.inner.relids);
+        for id in join.joinrestrictinfo.iter().filter(|id| !keys.contains(id)) {
+            let c = &self.p.clauses[*id];
+            let e = self.p.spread(&c.expr, &there)?;
+            let e = if self.p.view.is_some() { self.p.in_view(&e)? } else { e };
+            if matches!(&e.kind, ExprKind::Const(pgarbor_types::Datum::Bool(true))) {
+                continue;
+            }
+            let to = if join.jointype.is_outer_join() && c.filters_in(joinrel) { &mut otherclauses } else { &mut joinclauses };
+            if is_volatile(&e) || !to.contains(&e) {
+                to.push(e);
+            }
+        }
+        Ok((joinclauses, otherclauses))
+    }
+
+    /// The columns an antijoin made of a left join gives as NULL above it: those of the side that has no partner. An
+    /// antijoin written as `NOT EXISTS` has none that are read.
+    fn padding(&self, join: &JoinPath, joinrel: Relids, outer: &PlanNode, inner: &PlanNode) -> Option<(Vec<BoundExpr>, Vec<OutCol>)> {
+        let (kept, gone, node) = match join.jointype {
+            JoinType::Anti => (&join.outer, &join.inner, inner),
+            JoinType::RightAnti => (&join.inner, &join.outer, outer),
+            _ => return None,
+        };
+        self.p.from_left_join(joinrel, kept.relids, gone.relids).then(|| (node.vars.clone(), node.out.clone()))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn finish(&self, st: &PlannerState, kind: NodeKind, layout: (Vec<BoundExpr>, Vec<OutCol>), padding: Option<(Vec<BoundExpr>, Vec<OutCol>)>, above: Vec<BoundExpr>, best_path: &Path) -> PlanNode {
+        let mut node = st.new_node(kind, layout.1);
+        (node.vars, node.est) = (layout.0, estimate(best_path));
+        if let Some((vars, out)) = padding {
+            let mut exprs: Vec<BoundExpr> = node.out.iter().enumerate().map(|(i, c)| BoundExpr::input_ref(i as u32, c.ty)).collect();
+            exprs.extend(out.iter().map(|c| BoundExpr::null(c.ty)));
+            let (mut all_vars, mut all_out, est) = (node.vars.clone(), node.out.clone(), node.est);
+            all_vars.extend(vars);
+            all_out.extend(out);
+            node = st.new_node(NodeKind::Project(Box::new(ProjectNode::new(node, exprs))), all_out);
+            (node.vars, node.est) = (all_vars, est);
+        }
+        let Some(predicate) = crate::qual_order::filter(st, above) else { return node };
+        let est = node.est;
+        over(st, node, est, |input| NodeKind::Filter(Box::new(FilterNode { input, predicate, gate: false })))
+    }
+
+    /// The plans of both sides. What a `Gather` has to know of a join is what it has to know of the outer side, and of the
+    /// inner side too if that is shared.
+    fn sides(&mut self, st: &mut PlannerState, join: &JoinPath, shared: bool) -> Result<(PlanNode, PlanNode)> {
+        let outer = self.create_plan_recurse(st, &join.outer)?;
+        let mut below = std::mem::take(&mut st.below);
+        let inner = self.create_plan_recurse(st, &join.inner)?;
+        if shared {
+            let mut scans = Vec::new();
+            outer.driving_scans(&mut scans);
+            below.serial.extend(st.below.serial.iter().map(|at| at + scans.len()));
+            below.append_aware |= st.below.append_aware;
+        }
+        st.below = below;
+        Ok((outer, inner))
+    }
+
+    /// PG `create_nestloop_plan`.
+    fn create_nestloop_plan(&mut self, st: &mut PlannerState, join: &JoinPath, best_path: &Path) -> Result<PlanNode> {
+        let (outer, mut inner) = self.sides(st, join, false)?;
+        let (own, above) = self.split(join, best_path.relids, &[])?;
+        // PG `replace_nestloop_params`, `identify_current_nestloop_params`.
+        let (mut params, mut parts) = (Vec::new(), Vec::new());
+        if join.inner.required_outer.meets(join.outer.relids) {
+            let mut rels = self.p.rts_of(join.outer.relids);
+            // The rest of what a value is computed from can be the outer rows of a loop around this one.
+            parts = self.p.computed_between(join.outer.relids, best_path.required_outer);
+            rels.extend(parts.iter().map(|c| c.entry));
+            crate::join::rewrite_lateral_tree(st, &mut inner, 0, self.p.level, &rels, &mut params)?;
+        }
+        let there = |c: &super::placeholder::Computed| !parts.iter().any(|p| (p.entry, p.attnum) == (c.entry, c.attnum));
+        let mut inner_params = Vec::with_capacity(params.len());
+        for (c, ty) in params {
+            let e = match parts.iter().find(|p| (p.entry, p.attnum) == (c.rt_index, c.attnum)) {
+                Some(p) => self.p.spread(&p.expr, &there)?,
+                None => BoundExpr::new(ExprKind::Column(c), ty),
+            };
+            inner_params.push(match &self.p.view {
+                Some((_, child)) => child.adjust(e)?,
+                None => e,
+            });
+        }
+        let join_type = join.jointype.executed();
+        let layout = crate::join::join_layout(&outer, &inner, join_type);
+        let qual = crate::qual_order::filter(st, own);
+        let padding = self.padding(join, best_path.relids, &outer, &inner);
+        let kind = NestedLoopNode { join_type, inner_unique: join.inner_unique, outer, inner, qual, inner_params };
+        Ok(self.finish(st, NodeKind::NestedLoop(Box::new(kind)), layout, padding, above, best_path))
+    }
+
+    /// PG `get_switched_clauses`: the operands of the keys, those of the outer side first, with the operator for this order.
+    #[allow(clippy::type_complexity)]
+    fn get_switched_clauses(&mut self, st: &PlannerState, join: &JoinPath, keys: &[usize]) -> Result<(Vec<BoundExpr>, Vec<BoundExpr>, Vec<OpRef>)> {
+        let (mut outer, mut inner, mut ops) = (Vec::new(), Vec::new(), Vec::new());
+        for c in keys {
+            let clause = self.p.clauses[*c].clone();
+            let ExprKind::Op(o) = &clause.expr.kind else { continue };
+            let Some((a, b)) = clause.operands() else { continue };
+            let swapped = clause.sides(join.outer.relids, join.inner.relids) == Some(false);
+            let (a, b) = if swapped { (b, a) } else { (a, b) };
+            // The operator's collation wraps the operand: an operand that has a collation of its own keeps it.
+            outer.push(crate::join::sort_key(&self.p.in_view(a)?, o.op.collation));
+            inner.push(crate::join::sort_key(&self.p.in_view(b)?, o.op.collation));
+            let commuted = if swapped { self.p.ops.facts(st, o.op.op).map(|f| f.commutator).filter(|c| *c != o.op.op) } else { None };
+            ops.push(commuted.and_then(|c| crate::index::op_ref(st.ctx.env, c, o.op.collation)).unwrap_or_else(|| o.op.clone()));
+        }
+        Ok((outer, inner, ops))
+    }
+
+    /// PG `create_hashjoin_plan`.
+    fn create_hashjoin_plan(&mut self, st: &mut PlannerState, hash: &HashPath, best_path: &Path) -> Result<PlanNode> {
+        let join = &hash.join;
+        let (outer, inner) = self.sides(st, join, best_path.parallel_aware)?;
+        let (own, above) = self.split(join, best_path.relids, &hash.hashclauses)?;
+        let (outer_keys, inner_keys, eq_ops) = self.get_switched_clauses(st, join, &hash.hashclauses)?;
+        let join_type = join.jointype.executed();
+        let layout = crate::join::join_layout(&outer, &inner, join_type);
+        let qual = crate::qual_order::filter(st, own);
+        let padding = self.padding(join, best_path.relids, &outer, &inner);
+        let kind = HashJoinNode { join_type, inner_unique: join.inner_unique, outer, inner, outer_keys, inner_keys, eq_ops, qual, parallel: best_path.parallel_aware };
+        Ok(self.finish(st, NodeKind::HashJoin(Box::new(kind)), layout, padding, above, best_path))
+    }
+
+    /// PG `create_mergejoin_plan`.
+    fn create_mergejoin_plan(&mut self, st: &mut PlannerState, merge: &MergePath, best_path: &Path) -> Result<PlanNode> {
+        let join = &merge.join;
+        let (mut outer, mut inner) = self.sides(st, join, false)?;
+        let (own, above) = self.split(join, best_path.relids, &merge.mergeclauses)?;
+        let (outer_keys, inner_keys, _) = self.get_switched_clauses(st, join, &merge.mergeclauses)?;
+        if !merge.outersortkeys.is_empty() {
+            outer = if st.ctx.options.enable_incremental_sort && merge.outer_presorted_keys > 0 {
+                let sort = self.create_incremental_sort_path(st, &join.outer, merge.outersortkeys.clone(), merge.outer_presorted_keys, -1.0)?;
+                let keys = self.sort_specs(st, &merge.outersortkeys, join.outer.relids)?;
+                sorted(st, outer, keys, merge.outer_presorted_keys, estimate(&sort))
+            } else {
+                self.make_sort_from_pathkeys(st, outer, &join.outer, &merge.outersortkeys, -1.0)?
+            };
+        }
+        if !merge.innersortkeys.is_empty() {
+            inner = self.make_sort_from_pathkeys(st, inner, &join.inner, &merge.innersortkeys, -1.0)?;
+        }
+        if merge.materialize_inner {
+            let est = Estimate { total_cost: inner.est.total_cost + crate::cost::CPU_OPERATOR_COST * inner.est.rows, ..inner.est };
+            let ordering = inner.ordering.clone();
+            inner = over(st, inner, est, |input| NodeKind::Materialize(Box::new(MaterializeNode { input })));
+            inner.ordering = ordering;
+        }
+        let outerpathkeys = if merge.outersortkeys.is_empty() { &join.outer.pathkeys } else { &merge.outersortkeys };
+        let (mut left_keys, mut right_keys) = (Vec::new(), Vec::new());
+        for ((left, right), c) in outer_keys.into_iter().zip(inner_keys).zip(&merge.mergeclauses) {
+            let (oeclass, _) = self.mergeclause_classes(*c, join.outer.relids, join.inner.relids);
+            let key = outerpathkeys.iter().find(|k| self.p.classes.known(k.class) == oeclass);
+            let (descending, nulls_first) = key.map_or((false, false), |k| (k.descending, k.nulls_first));
+            left_keys.push(MergeKey { expr: left, descending, nulls_first });
+            right_keys.push(MergeKey { expr: right, descending, nulls_first });
+        }
+        let join_type = join.jointype.executed();
+        let layout = crate::join::join_layout(&outer, &inner, join_type);
+        let qual = crate::qual_order::filter(st, own);
+        let padding = self.padding(join, best_path.relids, &outer, &inner);
+        let kind = MergeJoinNode { join_type, inner_unique: join.inner_unique, left: outer, right: inner, left_keys, right_keys, qual };
+        Ok(self.finish(st, NodeKind::MergeJoin(Box::new(kind)), layout, padding, above, best_path))
+    }
+}
+
+/// A partitioned table without partitions has no scan, but is still read.
+fn entry_is_partitioned(st: &PlannerState, r: &crate::plan::UnscannedRelation) -> bool {
+    st.ctx.env.snapshot().is_partitioned(r.table.oid)
+}
+
+/// A node over `input` that gives its rows as they are.
+fn over(st: &PlannerState, input: PlanNode, est: Estimate, kind: impl FnOnce(PlanNode) -> NodeKind) -> PlanNode {
+    let (out, vars) = (input.out.clone(), input.vars.clone());
+    let mut node = st.new_node(kind(input), out);
+    (node.vars, node.est) = (vars, est);
+    node
+}
+
+/// `input`, sorted by `presorted` of the `keys` already, with a sort on top.
+fn sorted(st: &PlannerState, input: PlanNode, keys: Vec<SortKeySpec>, presorted: usize, est: Estimate) -> PlanNode {
+    let mut node = over(st, input, est, |input| NodeKind::Sort(Box::new(SortNode { input, keys: keys.clone(), limit: None, presorted })));
+    node.ordering = keys;
+    node
+}
+
+/// The column that `e` only gives another type, where rows are grouped alike by either: `regclass` as `oid`.
+fn renamed_column(st: &PlannerState, e: BoundExpr) -> BoundExpr {
+    let column = strip_relabel(&e);
+    let class = |ty: TypeId| default_opclass(st.ctx.env, ty.oid, IndexMethod::Hash);
+    if matches!(column.kind, ExprKind::Column(_)) && column.ty != e.ty && class(column.ty).is_some() && class(column.ty) == class(e.ty) {
+        return column.clone();
+    }
+    e
+}
+
+fn name_of(input: &PlanNode, e: &BoundExpr) -> OutCol {
+    let known = input.vars.iter().position(|v| v == e).and_then(|i| input.out.get(i));
+    known.cloned().unwrap_or_else(|| OutCol { name: "?column?".to_string(), ty: e.ty })
+}

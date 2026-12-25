@@ -1,11 +1,14 @@
-//! How many rows conditions leave (PG `clausesel.c` and the join part of `costsize.c`).
+//! Ported from PostgreSQL's `src/backend/optimizer/path/clausesel.c` and the size estimates of joins in `costsize.c` under
+//! the PostgreSQL License (THIRD_PARTY_NOTICES.md).
+//!
+//! How many rows conditions leave.
 use crate::pushdown::is_volatile;
 use pgarbor_common::Result;
 use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind};
 use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_types::Datum;
 
-use super::problem::{Kind, Problem, Special};
+use super::initsplan::{Kind, Problem, Special};
 use super::relids::{NullSets, Relids};
 use crate::context::PlannerState;
 use crate::cost;
@@ -24,9 +27,15 @@ impl Problem {
     /// What is known of the values of `e`, which the rows of `rows` joined rows have.
     pub fn values<'a>(&self, st: &PlannerState<'a>, e: &BoundExpr, rows: f64) -> Result<Values<'a>> {
         if let ExprKind::Column(c) = &strip_relabel(e).kind {
-            let scan = self.entry(NullSets::entry(c.rt_index)).filter(|_| c.levels_up == 0).and_then(|e| e.scan());
-            if let Some(scan) = scan {
-                return values_of_scan(st, self.level, scan, c.attnum);
+            let entry = NullSets::entry(c.rt_index);
+            if let Some(scan) = self.scan_of(entry).filter(|_| c.levels_up == 0) {
+                if self.view.is_none() || scan.rt_index == entry {
+                    return values_of_scan(st, self.level, scan, c.attnum);
+                }
+                // The column of the member.
+                if let ExprKind::Column(own) = &strip_relabel(&self.in_view(strip_relabel(e))?).kind {
+                    return values_of_scan(st, self.level, scan, own.attnum);
+                }
             }
         }
         Ok(Values { column: None, tuples: rows, rows, unique: false })
@@ -53,7 +62,7 @@ impl Problem {
                     None => single.push((entry, vec![self.plain(&clause.expr)?])),
                 },
                 None => {
-                    let key = (*id, partners.map(|p| (p.right, p.right_rows.to_bits())));
+                    let key = (*id, partners.map(|p| (p.right, p.right_rows.to_bits())), self.view.as_ref().map(|(id, _)| *id));
                     let known = self.shares.as_ref().and_then(|s| s.borrow().get(&key).copied());
                     all *= match known {
                         Some(known) => known,
@@ -75,9 +84,15 @@ impl Problem {
     }
 
     pub(super) fn share_of_entry(&self, st: &PlannerState, entry: u32, quals: &[BoundExpr]) -> Result<f64> {
-        if let Some(ScanSource::Table { table, is_virtual: false }) = self.entry(entry).and_then(|e| e.scan()).map(|s| &s.source) {
-            if let Some(rel) = RelEstimate::of(st, table.oid)? {
-                return Ok(rel.conjunction(quals));
+        if let Some(scan) = self.scan_of(entry) {
+            if let ScanSource::Table { table, is_virtual: false } = &scan.source {
+                if let Some(rel) = RelEstimate::of(st, table.oid)? {
+                    if scan.rt_index == entry {
+                        return Ok(rel.conjunction(quals));
+                    }
+                    let own: Vec<BoundExpr> = quals.iter().map(|q| self.in_view(q)).collect::<Result<_>>()?;
+                    return Ok(rel.conjunction(&own));
+                }
             }
         }
         quals.iter().try_fold(1.0, |all, q| Ok(all * cost::selectivity(q)?))
@@ -116,7 +131,7 @@ impl Problem {
         // The left operand is that of the rows that look for partners.
         let reversed = partners.is_some_and(|p| self.relids(a).meets(p.right));
         let (a, b) = if reversed { (b, a) } else { (a, b) };
-        let rows = |e: &BoundExpr| self.relids(e).iter().filter_map(|id| self.entry(id)).map(|e| e.rows).fold(1.0, f64::max);
+        let rows = |e: &BoundExpr| self.relids(e).iter().filter_map(|id| self.rows_of(id)).fold(1.0, f64::max);
         let (left, right) = (self.values(st, a, rows(a))?, self.values(st, b, rows(b))?);
         let same = equal(&left, &right, partners.map(|p| p.right_rows)).clamp(0.0, 1.0);
         if name == "=" {

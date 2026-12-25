@@ -178,7 +178,12 @@ impl PlanNode {
     pub fn driving_scans<'a>(&'a self, found: &mut Vec<&'a PlanNode>) {
         match &self.kind {
             NodeKind::SeqScan(_) | NodeKind::IndexScan(_) => found.push(self),
-            NodeKind::HashJoin(n) => n.outer.driving_scans(found),
+            NodeKind::HashJoin(n) => {
+                n.outer.driving_scans(found);
+                if n.parallel {
+                    n.inner.driving_scans(found);
+                }
+            }
             NodeKind::NestedLoop(n) => n.outer.driving_scans(found),
             NodeKind::MergeJoin(n) => n.left.driving_scans(found),
             NodeKind::Append(_) => self.children().into_iter().for_each(|c| c.driving_scans(found)),
@@ -1014,6 +1019,10 @@ pub enum JoinType {
     Semi,
     /// Emit each outer row for which NO inner row satisfies `qual`.
     Anti,
+    /// Emit each inner row once if some outer row satisfies `qual`: a semijoin that hashes the side it returns.
+    RightSemi,
+    /// Emit each inner row for which no outer row satisfies `qual`.
+    RightAnti,
 }
 
 /// Nested loop join. For each outer row: evaluate `inner_params` over it (-> `OuterRef{0,i}` values),
@@ -1050,6 +1059,9 @@ pub struct HashJoinNode {
     pub inner_keys: Vec<BoundExpr>,
     pub eq_ops: Vec<OpRef>,
     pub qual: Option<BoundExpr>,
+    /// The participants of the `Gather` above fill one hash table together, each with its share of the inner rows (PG
+    /// `Parallel Hash`).
+    pub parallel: bool,
 }
 
 /// One merge key.

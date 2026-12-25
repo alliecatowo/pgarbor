@@ -224,7 +224,9 @@ impl VirtualRelation for PgPublicationTables {
                     .set("schemaname", d::name(&schemaname))
                     .set("tablename", d::name(&table.relation.name))
                     .set("attnames", if names.is_empty() { Datum::Null } else { d::name_array(&names) })
-                    .set("rowfilter", filter_text(ctx.env, table.member));
+                    .set("rowfilter", table.member.and_then(|m| m.qual.as_ref().map(|q| (m.relid, q))).map_or(Datum::Null, |(rel, q)| {
+                        Datum::Text(ctx.env.list_stored(TextOwner::Relation(rel), q).into_owned())
+                    }));
                 out.push(b.finish()?);
             }
         }
