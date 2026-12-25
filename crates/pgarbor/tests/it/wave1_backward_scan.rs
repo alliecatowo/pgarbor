@@ -14,7 +14,7 @@ fn order_by_desc_limit_and_max_across_mutations() {
     assert_eq!(seen(&mut s, "SELECT max(id) FROM t"), "10");
     assert_eq!(seen(&mut s, "SELECT id FROM t ORDER BY id DESC LIMIT 1"), "10");
 
-    execute(&mut s, "INSERT INTO t SELECT g, 'x' || g FROM generate_series(1, 500) g");
+    execute(&mut s, "INSERT INTO t SELECT g, 'x' || g FROM generate_series(1, 500) g WHERE g <> 10");
     execute(&mut s, "DELETE FROM t WHERE id >= 498");
     assert_eq!(seen(&mut s, "SELECT max(id) FROM t"), "497");
     assert_eq!(seen(&mut s, "SELECT id FROM t ORDER BY id DESC LIMIT 1"), "497");
