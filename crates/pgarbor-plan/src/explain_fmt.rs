@@ -206,9 +206,12 @@ pub struct ScanCounters {
     /// Entries of an index-only scan whose heap page PostgreSQL would have to visit, because VACUUM has not
     /// marked it all-visible or it changed since (`Heap Fetches`).
     pub heap_fetches: Option<u64>,
-    /// Kilobytes PostgreSQL's hash table takes for the groups of hashed grouping (`Memory Usage`). There is always one
-    /// batch: nothing is written to disk.
+    /// Kilobytes PostgreSQL's hash table takes for the groups of hashed grouping (`Memory Usage`).
     pub hash_kilobytes: Option<u64>,
+    /// Batches executed by hashed grouping (`Batches` / `HashAgg Batches`). Defaults to 1 when `None`.
+    pub hash_batches: Option<u64>,
+    /// Peak temporary disk space used by spilled hashed grouping, in KiB (`Disk Usage`). Defaults to 0 when `None`.
+    pub hash_disk_kilobytes: Option<u64>,
     /// How a sort was done (`Sort Method`).
     pub sort: Option<SortReport>,
     /// How the batches of an incremental sort were done.
@@ -1060,11 +1063,19 @@ impl<'a> Builder<'a> {
         if hashed && !text && self.opts.costs {
             hash.push(int("Planned Partitions", 0));
         }
+        let batches = actual.and_then(|a| a.scan.hash_batches).unwrap_or(1);
+        let disk_kb = actual.and_then(|a| a.scan.hash_disk_kilobytes).unwrap_or(0);
         match actual.and_then(|a| a.scan.hash_kilobytes) {
             Some(n) if text => {
-                hash.push(Prop { key: "Batches".to_string(), value: PropValue::Text(format!("1  Memory Usage: {n}kB")) })
+                let mut line = format!("{batches}  Memory Usage: {n}kB");
+                if batches > 1 {
+                    line.push_str(&format!("  Disk Usage: {disk_kb}kB"));
+                }
+                hash.push(Prop { key: "Batches".to_string(), value: PropValue::Text(line) })
             }
-            Some(n) => hash.extend([int("HashAgg Batches", 1), int("Peak Memory Usage", n), int("Disk Usage", 0)]),
+            Some(n) => {
+                hash.extend([int("HashAgg Batches", batches), int("Peak Memory Usage", n), int("Disk Usage", disk_kb)])
+            }
             None => {}
         }
         let at = props.iter().position(|p| p.key == "Filter").map_or(props.len(), |i| i + 1);
@@ -2220,6 +2231,70 @@ mod tests {
         assert_eq!(keys(false), ["Filter", "Exact Heap Blocks", "Lossy Heap Blocks", "Index Searches"]);
         // A count without a Filter property has nowhere to go: no line.
         assert_eq!(with_removed_by_filter(&[], Some(actual), true).len(), 0);
+    }
+
+    #[test]
+    fn hashagg_spill_stats_surface_batches_and_disk_usage() {
+        let mut plan = seq_scan_plan();
+        let child = plan.root.clone();
+        plan.root = PlanNode::new(
+            NodeKind::Aggregate(Box::new(crate::plan::AggregateNode {
+                strategy: AggStrategy::Hashed,
+                input: child,
+                group_keys: Vec::new(),
+                aggs: Vec::new(),
+                grouping_sets: None,
+                expected_groups: Vec::new(),
+                having: None,
+                split: AggSplit::Simple,
+                rollups: Vec::new(),
+                dependent: Vec::new(),
+                key_order: Vec::new(),
+            })),
+            Vec::new(),
+        );
+        let run = |format: ExplainFormat, batches: Option<u64>, disk_kb: Option<u64>| {
+            let agg_actual = NodeActual {
+                rows: 1.0,
+                loops: 1,
+                startup_ms: 0.0,
+                total_ms: 0.0,
+                removed_by_filter: None,
+                scan: ScanCounters {
+                    hash_kilobytes: Some(64),
+                    hash_batches: batches,
+                    hash_disk_kilobytes: disk_kb,
+                    ..ScanCounters::default()
+                },
+                buffers: Default::default(),
+            };
+            let child_actual = NodeActual {
+                rows: 1.0,
+                loops: 1,
+                startup_ms: 0.0,
+                total_ms: 0.0,
+                removed_by_filter: None,
+                scan: ScanCounters::default(),
+                buffers: Default::default(),
+            };
+            let actual = ActualStats {
+                serialization: None,
+                triggers: TriggerReport::default(),
+                nodes: vec![agg_actual, child_actual],
+                execution_ms: 0.1,
+            };
+            let o = ExplainOptions { format, analyze: true, summary: false, timing: false, ..opts(false) };
+            render_analyze(&plan, &o, &ExplainSession::default(), &actual).expect("render").join("\n")
+        };
+        let one = run(ExplainFormat::Text, Some(1), Some(0));
+        assert!(one.contains("Batches: 1  Memory Usage: 64kB\n"), "got:\n{one}");
+        assert!(!one.contains("Disk Usage:"), "got:\n{one}");
+        let spilled = run(ExplainFormat::Text, Some(4), Some(128));
+        assert!(spilled.contains("Batches: 4  Memory Usage: 64kB  Disk Usage: 128kB\n"), "got:\n{spilled}");
+        let json_spilled = run(ExplainFormat::Json, Some(4), Some(128));
+        assert!(json_spilled.contains("\"HashAgg Batches\": 4"), "got:\n{json_spilled}");
+        assert!(json_spilled.contains("\"Peak Memory Usage\": 64"), "got:\n{json_spilled}");
+        assert!(json_spilled.contains("\"Disk Usage\": 128"), "got:\n{json_spilled}");
     }
 }
 
