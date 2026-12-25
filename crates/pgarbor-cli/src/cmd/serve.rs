@@ -93,13 +93,28 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     let mut cfg = pgarbor_wire::ServerConfig::loopback(&branch).with_branch_id(branch_id);
     let setting = |name: &str| settings.iter().rev()
         .find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
+    use crate::cli::{AuthArg, ClientCertArg};
+    use pgarbor_wire::tls::ClientCert;
+    use std::path::Path;
+    let policy = match (opts.auth, opts.clientcert) {
+        (AuthArg::Cert, Some(_)) => return Err(CliError::refused("--auth cert already requires verify-full; omit --clientcert")),
+        (AuthArg::Cert, None) => Some(ClientCert::VerifyFull),
+        (_, Some(ClientCertArg::VerifyFull)) => Some(ClientCert::VerifyFull),
+        (_, Some(ClientCertArg::VerifyCa)) => Some(ClientCert::VerifyCa),
+        (_, None) => None,
+    };
     if setting("ssl") == Some("on") {
-        cfg.require_tls(
-            std::path::Path::new(setting("ssl_cert_file").unwrap_or("server.crt")),
-            std::path::Path::new(setting("ssl_key_file").unwrap_or("server.key")),
-            setting("ssl_min_protocol_version").unwrap_or("TLSv1.2"),
-        ).map_err(|e| CliError::refused(e.message))?;
-    } else if ["ssl_cert_file", "ssl_key_file", "ssl_min_protocol_version"].iter().any(|n| setting(n).is_some()) {
+        let cert = Path::new(setting("ssl_cert_file").unwrap_or("server.crt"));
+        let key = Path::new(setting("ssl_key_file").unwrap_or("server.key"));
+        let minimum = setting("ssl_min_protocol_version").unwrap_or("TLSv1.2");
+        match (policy, setting("ssl_ca_file")) {
+            (Some(mode), Some(ca)) => cfg.require_mutual_tls(cert, key, minimum, Path::new(ca), mode),
+            (Some(_), None) => return Err(CliError::refused("client certificates require -c ssl_ca_file=FILE")),
+            (None, Some(_)) => return Err(CliError::refused("ssl_ca_file requires --clientcert or --auth cert")),
+            (None, None) => cfg.require_tls(cert, key, minimum),
+        }.map_err(|e| CliError::refused(e.message))?;
+    } else if policy.is_some() || ["ssl_cert_file", "ssl_key_file", "ssl_min_protocol_version", "ssl_ca_file"]
+        .iter().any(|n| setting(n).is_some()) {
         return Err(CliError::refused("TLS settings require -c ssl=on"));
     }
     cfg.command_line_gucs = settings;
@@ -109,6 +124,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     }
     cfg.auth = match opts.auth {
         crate::cli::AuthArg::Auto => pgarbor_wire::AuthPolicy::Auto,
+        crate::cli::AuthArg::Cert => pgarbor_wire::AuthPolicy::Cert,
         crate::cli::AuthArg::Trust => pgarbor_wire::AuthPolicy::Trust,
         crate::cli::AuthArg::Password => pgarbor_wire::AuthPolicy::Password,
         crate::cli::AuthArg::Md5 => pgarbor_wire::AuthPolicy::Md5,
@@ -211,7 +227,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
 /// Server-level settings that serve applies itself (`command_line_settings`, `run_serve`).
 const SERVED_SERVER_SETTINGS: &[&str] = &[
     "max_connections", "max_prepared_transactions", "listen_addresses",
-    "ssl", "ssl_cert_file", "ssl_key_file", "ssl_min_protocol_version",
+    "ssl", "ssl_cert_file", "ssl_key_file", "ssl_min_protocol_version", "ssl_ca_file",
 ];
 
 /// Validate `-c name=value` settings the way the server applies them at start, and return them in

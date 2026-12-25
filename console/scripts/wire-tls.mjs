@@ -2,7 +2,13 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  chmodSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -30,22 +36,20 @@ const opts = {
 };
 const cli = (...args) => execFileSync(bin, args, opts);
 const db = "fixture.pga";
-const base = ["--json", "serve", db, "--port", "0", "--auth", "scram-sha-256"];
+const serve = ["--json", "serve", db, "--port", "0"];
+const scram = ["--auth", "scram-sha-256"];
+const ca = ["-c", "ssl_ca_file=clients.crt"];
 const tls = ["-c", "ssl=on"];
 function rejected(args, pattern) {
-  const run = spawnSync(bin, [...base, ...args], opts);
+  const run = spawnSync(bin, [...serve, ...args], opts);
   assert.ok(run.status > 0);
   assert.match(run.stderr + run.stdout, pattern);
 }
-async function exercise(minimum) {
-  const child = spawn(
-    bin,
-    [...base, ...tls, "-c", "ssl_min_protocol_version=" + minimum],
-    {
-      ...opts,
-      timeout: 45000,
-    },
-  );
+async function withServer(args, test) {
+  const child = spawn(bin, [...serve, ...tls, ...args], {
+    ...opts,
+    timeout: 45000,
+  });
   const exit = once(child, "exit");
   try {
     const lines = createInterface({ input: child.stdout });
@@ -60,74 +64,223 @@ async function exercise(minimum) {
       url,
       "postgres://postgres@127.0.0.1:" + port + "/postgres?sslmode=verify-full",
     );
-    const sql = (dsn, statement = "SELECT 42") =>
-      execFileSync(
-        "psql",
-        ["-XAtw", "-v", "ON_ERROR_STOP=1", dsn, "-c", statement],
-        opts,
-      ).trim();
-    assert.equal(
-      sql(url, "SHOW ssl; SHOW ssl_library; SHOW ssl_min_protocol_version"),
-      "on\nrustls\n" + minimum,
-    );
-    assert.equal(sql(url + "&sslnegotiation=direct"), "42");
-    assert.equal(sql(url.replace("verify-full", "require")), "42");
-    assert.throws(() => sql(url.replace("verify-full", "disable")));
-    assert.throws(() => sql(url + "&sslrootcert=" + join(dir, "other.crt")));
-    assert.throws(() =>
-      sql(url.replace("127.0.0.1", "wrong.example") + "&hostaddr=127.0.0.1"),
-    );
-    if (minimum === "TLSv1.3")
-      assert.throws(() => sql(url + "&ssl_max_protocol_version=TLSv1.2"));
-    else assert.equal(sql(url + "&ssl_max_protocol_version=TLSv1.2"), "42");
-    for (const branch of ["main", "preview"]) {
-      const out = cli(
-        "branch",
-        "exec",
-        branch,
-        "--db",
-        db,
-        "--",
-        "sh",
-        "-ec",
-        'case "$DATABASE_URL" in *sslmode=verify-full) ;; *) exit 9 ;; esac; psql -XAtw "$DATABASE_URL" -c "SELECT 42"',
-      );
-      assert.equal(out.trim(), "42");
-    }
-    const client = new pg.Client({
-      host: "127.0.0.1",
-      port,
-      database: "postgres",
-      user: "postgres",
-      password,
-      ssl: { ca: readFileSync(cert) },
-      connectionTimeoutMillis: 5000,
-      query_timeout: 8000,
-    });
-    try {
-      await client.connect();
-      assert.equal(client.connection.stream.authorized, true);
-      await delay(250);
-      const value = "x".repeat(180000);
-      const { rows } = await client.query("SELECT $1::text AS payload", [
-        value,
-      ]);
-      assert.equal(rows[0].payload === value, true);
-    } finally {
-      await client.end();
-    }
-    console.log(
-      minimum,
-      "verified psql upgrade and direct, SCRAM, branch leases, idle and large pg frames passed",
-    );
+    await test(url, port);
   } finally {
     child.kill("SIGTERM");
     const [status] = await exit;
     assert.equal(status, 0);
   }
 }
+
+async function exercise(minimum) {
+  await withServer(
+    [...scram, "-c", "ssl_min_protocol_version=" + minimum],
+    async (url, port) => {
+      const sql = (dsn, statement = "SELECT 42") =>
+        execFileSync(
+          "psql",
+          ["-XAtw", "-v", "ON_ERROR_STOP=1", dsn, "-c", statement],
+          opts,
+        ).trim();
+      assert.equal(
+        sql(url, "SHOW ssl; SHOW ssl_library; SHOW ssl_min_protocol_version"),
+        "on\nrustls\n" + minimum,
+      );
+      assert.equal(sql(url + "&sslnegotiation=direct"), "42");
+      assert.equal(sql(url.replace("verify-full", "require")), "42");
+      assert.throws(() => sql(url.replace("verify-full", "disable")));
+      assert.throws(() => sql(url + "&sslrootcert=" + join(dir, "other.crt")));
+      assert.throws(() =>
+        sql(url.replace("127.0.0.1", "wrong.example") + "&hostaddr=127.0.0.1"),
+      );
+      if (minimum === "TLSv1.3")
+        assert.throws(() => sql(url + "&ssl_max_protocol_version=TLSv1.2"));
+      else assert.equal(sql(url + "&ssl_max_protocol_version=TLSv1.2"), "42");
+      for (const branch of ["main", "preview"]) {
+        const out = cli(
+          "branch",
+          "exec",
+          branch,
+          "--db",
+          db,
+          "--",
+          "sh",
+          "-ec",
+          'case "$DATABASE_URL" in *sslmode=verify-full) ;; *) exit 9 ;; esac; psql -XAtw "$DATABASE_URL" -c "SELECT 42"',
+        );
+        assert.equal(out.trim(), "42");
+      }
+      const client = new pg.Client({
+        host: "127.0.0.1",
+        port,
+        database: "postgres",
+        user: "postgres",
+        password,
+        ssl: { ca: readFileSync(cert) },
+        connectionTimeoutMillis: 5000,
+        query_timeout: 8000,
+      });
+      try {
+        await client.connect();
+        assert.equal(client.connection.stream.authorized, true);
+        await delay(250);
+        const value = "x".repeat(180000);
+        const { rows } = await client.query("SELECT $1::text AS payload", [
+          value,
+        ]);
+        assert.equal(rows[0].payload === value, true);
+      } finally {
+        await client.end();
+      }
+      console.log(
+        minimum,
+        "verified psql upgrade and direct, SCRAM, branch leases, idle and large pg frames passed",
+      );
+    },
+  );
+}
+
+function issueClient(name, subject, issuer = "clients", usage = "clientAuth") {
+  const run = (...args) => execFileSync("openssl", args, opts);
+  run(
+    "req",
+    "-new",
+    "-newkey",
+    "rsa:2048",
+    "-nodes",
+    "-subj",
+    subject,
+    "-keyout",
+    name + ".key",
+    "-out",
+    name + ".csr",
+  );
+  chmodSync(join(dir, name + ".key"), 0o600);
+  writeFileSync(
+    join(dir, "leaf.ext"),
+    "basicConstraints=critical,CA:FALSE\nextendedKeyUsage=" + usage + "\n",
+  );
+  run(
+    "x509",
+    "-req",
+    "-in",
+    name + ".csr",
+    "-CA",
+    issuer + ".crt",
+    "-CAkey",
+    issuer + ".key",
+    "-CAcreateserial",
+    "-days",
+    "1",
+    "-extfile",
+    "leaf.ext",
+    "-out",
+    name + ".crt",
+  );
+}
+
+async function checkClients(mode) {
+  const certOnly = mode === "cert";
+  const policy = certOnly
+    ? ["--auth", "cert"]
+    : [...scram, "--clientcert", mode];
+  await withServer([...ca, ...policy], async (url, port) => {
+    const withClient = (name, hasPassword = !certOnly) => ({
+      ...opts,
+      env: {
+        ...opts.env,
+        PGPASSWORD: hasPassword ? password : undefined,
+        PGSSLCERT: name && join(dir, name + ".crt"),
+        PGSSLKEY: name && join(dir, name + ".key"),
+      },
+    });
+    const query = (name, dsn = url, hasPassword) =>
+      execFileSync(
+        "psql",
+        [
+          "-XAtw",
+          "-v",
+          "ON_ERROR_STOP=1",
+          dsn,
+          "-c",
+          "SHOW ssl_ca_file; SELECT current_user",
+        ],
+        withClient(name, hasPassword),
+      ).trim();
+    const ok = "clients.crt\npostgres";
+    assert.equal(query("member"), ok);
+    assert.equal(query("member", url + "&sslnegotiation=direct"), ok);
+    assert.equal(
+      query("member", url + "&ssl_max_protocol_version=TLSv1.2"),
+      ok,
+    );
+    for (const invalid of [undefined, "foreign", "server-only"])
+      assert.throws(() => query(invalid));
+    if (certOnly) {
+      for (const [role, expected] of [
+        ["absent", /does not exist/],
+        ["disabled", /not permitted to log in/],
+      ]) {
+        assert.throws(() => query(role, url.replace("postgres@", role + "@")), expected);
+      }
+    }
+    if (!certOnly) assert.throws(() => query("member", url, false));
+    if (mode === "verify-ca") assert.equal(query("different"), ok);
+    else {
+      for (const invalid of ["different", "duplicate", "no-cn"]) {
+        assert.throws(
+          () => query(invalid),
+          /certificate authentication failed/,
+        );
+      }
+    }
+    const branchArgs = [
+      "branch",
+      "exec",
+      "preview",
+      "--db",
+      db,
+      "--",
+      "sh",
+      "-ec",
+      'psql -XAtw "$DATABASE_URL" -c "SELECT current_user"',
+    ];
+    assert.equal(
+      execFileSync(bin, branchArgs, withClient("member")).trim(),
+      "postgres",
+    );
+    assert.throws(() => execFileSync(bin, branchArgs, withClient(undefined)));
+    const client = new pg.Client({
+      host: "127.0.0.1",
+      port,
+      database: "postgres",
+      user: "postgres",
+      password: certOnly ? undefined : password,
+      ssl: {
+        ca: readFileSync(cert),
+        cert: readFileSync(join(dir, "member.crt")),
+        key: readFileSync(join(dir, "member.key")),
+      },
+      connectionTimeoutMillis: 5000,
+      query_timeout: 8000,
+    });
+    try {
+      await client.connect();
+      assert.equal(
+        (await client.query("SELECT current_user AS name")).rows[0].name,
+        "postgres",
+      );
+    } finally {
+      await client.end();
+    }
+    console.log(
+      mode,
+      "client certificate, chain, purpose, role policy, branch, direct and Node pg checks passed",
+    );
+  });
+}
 try {
-  for (const name of ["server", "other"]) {
+  for (const name of ["server", "other", "clients"]) {
     execFileSync(
       "openssl",
       [
@@ -142,6 +295,8 @@ try {
         "/CN=localhost",
         "-addext",
         "subjectAltName=IP:127.0.0.1",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
         "-out",
         name + ".crt",
         "-keyout",
@@ -154,7 +309,7 @@ try {
   cli("init", db);
   execFileSync(bin, ["exec", db], {
     ...opts,
-    input: "ALTER ROLE postgres PASSWORD '" + password + "';\n",
+    input: "CREATE ROLE disabled NOLOGIN;\nALTER ROLE postgres PASSWORD '" + password + "';\n",
   });
   cli("branch", "create", "preview", "--from", "main", "--db", db);
   rejected(["-c", "ssl_key_file=server.key"], /require -c ssl=on/);
@@ -167,6 +322,31 @@ try {
   chmodSync(join(dir, "server.key"), 0o600);
   await exercise("TLSv1.2");
   await exercise("TLSv1.3");
+  issueClient("disabled", "/CN=disabled");
+  issueClient("absent", "/CN=absent");
+  issueClient("member", "/CN=postgres");
+  issueClient("different", "/CN=Postgres");
+  issueClient("duplicate", "/CN=postgres/CN=postgres");
+  issueClient("no-cn", "/O=PGArbor");
+  issueClient("foreign", "/CN=postgres", "other");
+  issueClient("server-only", "/CN=postgres", "clients", "serverAuth");
+  rejected(["--auth", "cert"], /require -c ssl=on/);
+  rejected([...tls, "--auth", "cert"], /ssl_ca_file/);
+  rejected([...tls, ...ca], /--clientcert/);
+  rejected(
+    [...tls, ...ca, "--clientcert", "verify-ca"],
+    /explicit password method/,
+  );
+  rejected(
+    [...tls, ...ca, "--auth", "cert", "--clientcert", "verify-ca"],
+    /already requires/,
+  );
+  rejected(
+    [...tls, "--auth", "cert", "-c", "ssl_ca_file=member.key"],
+    /ssl_ca_file/,
+  );
+  for (const mode of ["cert", "verify-ca", "verify-full"])
+    await checkClients(mode);
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

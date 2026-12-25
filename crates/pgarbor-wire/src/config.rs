@@ -4,6 +4,7 @@
 //! | policy | behavior |
 //! |---|---|
 //! | `Auto` (default) | per connection: Unix-socket and loopback peers whose role has NO password verifier are trusted; a role WITH a verifier is challenged using the verifier's type (`SCRAM-SHA-256$..` -> SCRAM, `md5..` -> MD5); a non-loopback peer without a verifier is refused (`28000`, no trust over the network) |
+//! | `Cert` | mandatory client certificate with exact role CN, no password challenge |
 //! | `Trust` | no password check for anyone who can reach the listener; `validate` refuses non-loopback listeners unless `allow_nonloopback` |
 //! | `Password` | AuthenticationCleartextPassword for every role (verifier may be plain `md5..` or SCRAM; the password is checked against whatever is stored) |
 //! | `Md5` | md5 challenge; roles with a SCRAM verifier are challenged with SCRAM instead (PG behavior) |
@@ -11,7 +12,7 @@
 //!
 //! ## TLS
 //! Plain TCP is the default. ServerConfig::require_tls loads a mandatory TLS identity.
-//! Non-loopback binds still require explicit permission and password authentication.
+//! Non-loopback binds still require explicit permission and password or certificate authentication.
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -41,13 +42,15 @@ pub enum AuthPolicy {
     Password,
     Md5,
     ScramSha256,
+    Cert,
 }
 
 impl AuthPolicy {
-    /// Parse the CLI spelling: `auto`, `trust`, `password`, `md5`, `scram-sha-256` (also `scram`).
+    /// Parse the CLI spelling: `auto`, `cert`, `trust`, `password`, `md5`, `scram-sha-256` (also `scram`).
     pub fn parse(s: &str) -> Option<AuthPolicy> {
         match s.to_ascii_lowercase().as_str() {
             "auto" => Some(AuthPolicy::Auto),
+            "cert" => Some(AuthPolicy::Cert),
             "trust" => Some(AuthPolicy::Trust),
             "password" | "cleartext" => Some(AuthPolicy::Password),
             "md5" => Some(AuthPolicy::Md5),
@@ -58,6 +61,7 @@ impl AuthPolicy {
     pub fn as_str(self) -> &'static str {
         match self {
             AuthPolicy::Auto => "auto",
+            AuthPolicy::Cert => "cert",
             AuthPolicy::Trust => "trust",
             AuthPolicy::Password => "password",
             AuthPolicy::Md5 => "md5",
@@ -171,7 +175,7 @@ impl ServerConfig {
     /// * `max_connections == 0`: `22023 max_connections must be positive`;
     /// * TLS requires an identity, TCP-only listeners and no transcript sink.
     /// * non-loopback TCP host without `allow_nonloopback`: `42501 refusing to listen on non-loopback
-    ///   address "H"` (HINT: pass allow_nonloopback with a password auth policy);
+    ///   address "H"` (HINT: pass allow_nonloopback with a password or cert auth policy);
     /// * non-loopback TCP host with `allow_nonloopback` and `AuthPolicy::Trust`: `42501 refusing
     ///   trust authentication on a non-loopback address`.
     pub fn validate(&self) -> Result<()> {
@@ -183,6 +187,13 @@ impl ServerConfig {
         }
         if (self.tls == TlsPolicy::Required) != self.tls_identity.is_some() {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "configure TLS with require_tls"));
+        }
+        let client = self.tls_identity.as_ref().and_then(|identity| identity.client_policy());
+        if self.auth == AuthPolicy::Cert && client != Some(crate::tls::ClientCert::VerifyFull) {
+            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "cert authentication requires verify-full client TLS"));
+        }
+        if client.is_some() && matches!(self.auth, AuthPolicy::Trust | AuthPolicy::Auto) {
+            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "client TLS requires cert or an explicit password method"));
         }
         if self.tls == TlsPolicy::Required && (self.transcript.is_some()
             || self.listen.iter().any(|l| matches!(l, ListenAddr::Unix { .. }))) {
@@ -196,7 +207,7 @@ impl ServerConfig {
                             SqlState::INSUFFICIENT_PRIVILEGE,
                             format!("refusing to listen on non-loopback address \"{host}\""),
                         )
-                        .with_hint("pass allow_nonloopback together with a password authentication policy"));
+                        .with_hint("pass allow_nonloopback together with a password or certificate authentication policy"));
                     }
                     if self.auth == AuthPolicy::Trust {
                         return Err(PgError::new(

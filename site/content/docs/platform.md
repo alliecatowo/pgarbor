@@ -83,7 +83,7 @@ The test checks that two people with the same email at different organizations o
 
 - **Compatibility.** Run your application's SQL and drivers against PostgreSQL and PGArbor. [Review known differences](/docs/compatibility/).
 - **Recovery.** Store independent backups outside the failure domain. Restore into a fresh project, check the application and measure both downtime and data loss. A snapshot on the same disk cannot cover a lost volume.
-- **Isolation.** Require encrypted connections, scoped identities, tenant isolation, resource budgets and audited access. The [wire listener supports required TLS](/docs/cli#require-tls). Client certificates and per-branch network policies remain open.
+- **Isolation.** Require encrypted connections, scoped identities, tenant isolation, resource budgets and audited access. The [wire listener supports required TLS](/docs/cli#require-tls). You can [require client certificates](/docs/cli#require-client-certificates) across a listener. Per-branch network policies remain open.
 - **Operations.** Monitor errors, latency, disk growth, backup age and restore success. Page the team on sustained failures. Publish incident history and measured recovery targets before promising service levels.
 
 ## Bring your tools
