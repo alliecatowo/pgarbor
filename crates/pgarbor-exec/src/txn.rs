@@ -296,6 +296,18 @@ pub trait ExecTxn: KvWrite {
         let it: KvIter<'_> = self.scan(lower, upper)?;
         it.take(limit).collect()
     }
+    /// Descending [`ExecTxn::view_scan_vec`]: up to `limit` pairs under `view` in reverse bytewise
+    /// order.
+    fn view_scan_rev_vec(
+        &self,
+        _view: &ReadView,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let it: KvIter<'_> = self.scan_rev(lower, upper)?;
+        it.take(limit).collect()
+    }
     /// A snapshot that outlives the statement (amendment exec-statement-snapshot), or `None` when
     /// the adapter has none (its `scan_frozen` then sees the latest writes).
     fn freeze(&mut self) -> Result<Option<FrozenView>> {
@@ -908,6 +920,20 @@ macro_rules! read_methods {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         self.inner().scan_in(view, lower, upper, limit)
+    }
+    fn view_scan_rev_vec(
+        &self,
+        view: &ReadView,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        // `Overlay::view_scan_rev` / `TxnKv::scan_in_rev` are not yet available, so preserve exact
+        // read-view semantics (including pinned snapshots and rolled-back writes) by reversing.
+        let mut items = self.inner().scan_in(view, lower, upper, usize::MAX)?;
+        items.reverse();
+        items.truncate(limit);
+        Ok(items)
     }
     fn scan_frozen(
         &self,
@@ -1627,6 +1653,9 @@ impl KvRead for Reader<'_> {
     fn scan<'a>(&'a self, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>) -> Result<KvIter<'a>> {
         self.kv.scan(lower, upper)
     }
+    fn scan_rev<'a>(&'a self, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>) -> Result<KvIter<'a>> {
+        self.kv.scan_rev(lower, upper)
+    }
 }
 
 impl ExecTxn for Reader<'_> {
@@ -1841,6 +1870,9 @@ impl KvRead for ExecCatalogStore<'_> {
     }
     fn scan<'b>(&'b self, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>) -> Result<KvIter<'b>> {
         self.txn.scan(lower, upper)
+    }
+    fn scan_rev<'b>(&'b self, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>) -> Result<KvIter<'b>> {
+        self.txn.scan_rev(lower, upper)
     }
 }
 
