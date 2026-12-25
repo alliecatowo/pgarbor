@@ -160,7 +160,7 @@ python3 -m http.server -d demo/web 8000            # then open http://localhost:
 
 ## How compatibility is verified
 
-The [December 24 run](docs/PARITY.md) at `1ab57f7d6` passed **5,828 of 5,837** recorded cases. Nine quarantined cases remain open. PostgreSQL’s own regression and isolation suites measure additional behavior. See the tracker for those results.
+[Explore 5,837 recorded cases](https://pgarbor.vercel.app/compatibility). The December 25 runs passed **5,827 on Linux** and **5,826 on macOS arm64**. Nine cases were quarantined. The other differences involve floating-point math. The [parity tracker](docs/PARITY.md) lists revisions and PostgreSQL’s own regression and isolation results.
 
 Container commands used by the parity harness and `scripts/cloud-setup.sh` select the same
 provider policy: `PGARBOR_CONTAINER_RUNTIME` explicitly selects `docker`, `podman`, or a

@@ -39,6 +39,26 @@ try {
       await layout();
     }
     expect((await page.goto("/docs/missing-guide")).status()).toBe(404);
+    await page.goto("/compatibility");
+    await expect(
+      page.getByRole("heading", { name: "Compatibility report" }),
+    ).toBeVisible();
+    await layout();
+    const filters = page.getByRole("navigation", { name: "Filter cases" });
+    expect(
+      await filters.evaluate((el) => el.scrollWidth <= el.clientWidth),
+    ).toBe(true);
+    await page.getByRole("link", { name: "Next →", exact: true }).click();
+    await expect(page).toHaveURL(/page=2/);
+    await page.getByLabel("Search cases").fill("jsonb");
+    await page.getByRole("button", { name: "Search", exact: true }).click();
+    await expect(page).toHaveURL(/q=jsonb/);
+    await expect(page.locator("#results li").first()).toContainText(/jsonb/i);
+    await page.getByRole("link", { name: "Clear filters" }).click();
+    await page.getByRole("link", { name: /^Open\s*\d/ }).click();
+    await expect(page).toHaveURL(/mode=open/);
+    await expect(page.locator("#results li").first()).toContainText("Open");
+    await layout();
     await page.goto("/pricing");
     await expect(page.getByText(/PGArbor Cloud · Coming soon/)).toBeVisible();
     await layout();
