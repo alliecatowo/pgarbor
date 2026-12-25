@@ -16,11 +16,14 @@
 //! measured from `ConnIo::new`.
 use std::time::{Duration, Instant};
 
+use pgarbor::{ColumnInfo, FormatCode};
+use pgarbor_common::{PgError, SqlState};
 use pgarbor_types::text::encoding::TextCodec;
 
-use crate::backend::{encode_backend, Backend};
+use crate::backend::{encode_backend, format_for_column, Backend};
+use crate::buf::MsgWriter;
 use crate::config::ServerConfig;
-use crate::consts::{CANCEL_REQUEST_CODE, GSSENC_REQUEST_CODE, MAX_STARTUP_PACKET_LEN, SSL_REQUEST_CODE};
+use crate::consts::{B_COMMAND_COMPLETE, B_READY_FOR_QUERY, B_ROW_DESCRIPTION, CANCEL_REQUEST_CODE, GSSENC_REQUEST_CODE, MAX_STARTUP_PACKET_LEN, SSL_REQUEST_CODE};
 use crate::error::{WireError, WireResult};
 use crate::framing::{Frame, FrameReader, FrameWriter, Polled};
 use crate::frontend::Frontend;
@@ -86,19 +89,62 @@ impl ConnIo {
     pub fn send(&mut self, msg: &Backend) -> WireResult<()> {
         self.scratch.clear();
         encode_backend(msg, self.codec, &mut self.scratch)?;
-        if self.transcript.is_some() {
+        self.push_scratch(msg.tag(), msg.name())
+    }
+
+    /// Encode and queue a `RowDescription` directly into the reusable scratch buffer without
+    /// allocating `Vec<RowField>` or cloning column names.
+    pub fn send_row_description(&mut self, columns: &[ColumnInfo], formats: &[FormatCode]) -> WireResult<()> {
+        if columns.len() > i16::MAX as usize {
+            return Err(WireError::Pg(PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "too many columns")));
+        }
+        self.scratch.clear();
+        let mut w = MsgWriter::begin(&mut self.scratch, B_ROW_DESCRIPTION);
+        w.put_i16(columns.len() as i16);
+        for (i, c) in columns.iter().enumerate() {
+            w.put_text(self.codec, &c.name)?;
+            w.put_u32(c.table_oid);
+            w.put_i16(c.column_attnum);
+            w.put_u32(c.type_oid);
+            w.put_i16(c.type_len);
+            w.put_i32(c.type_mod);
+            w.put_i16(format_for_column(formats, i).as_i16());
+        }
+        w.finish();
+        self.push_scratch(B_ROW_DESCRIPTION, "RowDescription")
+    }
+
+    /// Encode and queue a `CommandComplete` directly into the reusable scratch buffer without
+    /// cloning `tag`.
+    pub fn send_command_complete(&mut self, tag: &str) -> WireResult<()> {
+        self.scratch.clear();
+        let mut w = MsgWriter::begin(&mut self.scratch, B_COMMAND_COMPLETE);
+        w.put_text(self.codec, tag)?;
+        w.finish();
+        self.push_scratch(B_COMMAND_COMPLETE, "CommandComplete")
+    }
+
+    /// Encode and queue a `ReadyForQuery` directly into the reusable scratch buffer.
+    pub fn send_ready(&mut self, status: pgarbor::TxnStatus) -> WireResult<()> {
+        self.scratch.clear();
+        let mut w = MsgWriter::begin(&mut self.scratch, B_READY_FOR_QUERY);
+        w.put_u8(status.byte());
+        w.finish();
+        self.push_scratch(B_READY_FOR_QUERY, "ReadyForQuery")
+    }
+
+    fn push_scratch(&mut self, tag: u8, name: &str) -> WireResult<()> {
+        if let Some(t) = &self.transcript {
             let entry = TranscriptEntry {
                 conn_id: self.conn_id,
                 seq: self.seq,
                 direction: TranscriptDirection::ServerToClient,
-                tag: Some(msg.tag()),
-                name: msg.name().to_string(),
+                tag: Some(tag),
+                name: name.to_string(),
                 body: self.scratch.get(5..).unwrap_or_default().to_vec(),
                 elapsed_us: self.started.elapsed().as_micros() as u64,
             };
-            if let Some(t) = &self.transcript {
-                t.0.record(entry);
-            }
+            t.0.record(entry);
         }
         self.seq += 1;
         self.writer.push_raw(&self.scratch);
@@ -252,5 +298,47 @@ mod tests {
         assert_eq!(startup_name(&CANCEL_REQUEST_CODE.to_be_bytes()), "CancelRequest");
         assert_eq!(startup_name(&[0, 3, 0, 0]), "StartupMessage");
         assert_eq!(startup_name(&[1, 2]), "StartupMessage");
+    }
+
+    #[test]
+    fn direct_encoders_match_encode_backend_bytes() {
+        use std::io::Read;
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client.set_read_timeout(Some(Duration::from_secs(1))).expect("timeout");
+        let (server, _) = listener.accept().expect("accept");
+        let cfg = ServerConfig::loopback("main");
+        let mut io = ConnIo::new(Stream::Tcp(server), 1, &cfg).expect("conn_io");
+        let cols = vec![ColumnInfo {
+            name: "id\0col".to_string(),
+            type_oid: 23,
+            type_mod: -1,
+            type_len: 4,
+            table_oid: 16384,
+            column_attnum: 1,
+            record_shape: -1,
+        }];
+        let mut expected = Vec::new();
+        encode_backend(
+            &Backend::RowDescription(crate::result_encode::row_fields(&cols, &[FormatCode::Binary])),
+            io.codec,
+            &mut expected,
+        )
+        .expect("enc rowdesc");
+        encode_backend(&Backend::CommandComplete { tag: "SELECT 1".to_string() }, io.codec, &mut expected)
+            .expect("enc cc");
+        encode_backend(&Backend::ready(pgarbor::TxnStatus::Idle), io.codec, &mut expected).expect("enc ready");
+
+        io.send_row_description(&cols, &[FormatCode::Binary]).expect("send rowdesc");
+        io.send_command_complete("SELECT 1").expect("send cc");
+        io.send_ready(pgarbor::TxnStatus::Idle).expect("send ready");
+        io.flush().expect("flush");
+        drop(io);
+
+        let mut actual = Vec::new();
+        client.read_to_end(&mut actual).expect("read");
+        assert_eq!(actual, expected);
     }
 }

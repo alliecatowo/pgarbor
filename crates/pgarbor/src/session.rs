@@ -328,7 +328,7 @@ pub(crate) struct SimpleCacheEntry {
     pub(crate) meta: CachedPlanMeta,
     pub(crate) catalog_version: CatalogVersion,
     pub(crate) stats_stamp: (u64, u64),
-    pub(crate) search_path_raw: String,
+    pub(crate) search_path_raw: Rc<str>,
     pub(crate) planner_guc_epoch: u64,
     pub(crate) current_user: Oid,
     pub(crate) session_user: Oid,
@@ -348,7 +348,7 @@ pub(crate) struct ExtendedCacheEntry {
     pub(crate) meta: CachedPlanMeta,
     pub(crate) catalog_version: CatalogVersion,
     pub(crate) stats_stamp: (u64, u64),
-    pub(crate) search_path_raw: String,
+    pub(crate) search_path_raw: Rc<str>,
     pub(crate) planner_guc_epoch: u64,
     pub(crate) current_user: Oid,
     pub(crate) session_user: Oid,
@@ -362,7 +362,7 @@ pub(crate) struct ExtendedCacheEntry {
 struct TrackedGucState {
     epoch: u64,
     search_path_idx: Option<usize>,
-    search_path_val: String,
+    search_path_val: Rc<str>,
     discard_caches_idx: Option<usize>,
     discard_caches_val: i64,
     plan_cache_mode_idx: Option<usize>,
@@ -370,6 +370,15 @@ struct TrackedGucState {
     compute_query_id_idx: Option<usize>,
     track_activities_idx: Option<usize>,
     identifies_queries: bool,
+    lock_timeout_idx: Option<usize>,
+    deadlock_timeout_idx: Option<usize>,
+    statement_timeout_idx: Option<usize>,
+    lock_timeout_raw: String,
+    deadlock_timeout_raw: String,
+    statement_timeout_raw: String,
+    lock_timeout_ms: u64,
+    deadlock_timeout_ms: u64,
+    statement_timeout_ms: u64,
     /// `(slot_index, last_seen_value)` for every planner, binder, lexing, and I/O GUC that can
     /// change parsing, binding, or planning decisions.
     watched: Vec<(usize, String)>,
@@ -405,6 +414,8 @@ impl TrackedGucState {
                     | "restrict_nonsystem_relation_kind"
                     | "check_function_bodies"
                     | "icu_validation_level"
+                    | "plpgsql.extra_errors"
+                    | "plpgsql.extra_warnings"
                     | "DateStyle"
                     | "IntervalStyle"
                     | "extra_float_digits"
@@ -424,7 +435,7 @@ impl TrackedGucState {
     fn init(guc: &GucTable) -> Self {
         let inner = guc.inner.borrow();
         let mut search_path_idx = None;
-        let mut search_path_val = String::new();
+        let mut search_path_val: Rc<str> = Rc::from("");
         let mut discard_caches_idx = None;
         let mut discard_caches_val = 0i64;
         let mut plan_cache_mode_idx = None;
@@ -433,12 +444,18 @@ impl TrackedGucState {
         let mut track_activities_idx = None;
         let mut compute_qid_val = String::new();
         let mut track_act_val = String::new();
+        let mut lock_timeout_idx = None;
+        let mut deadlock_timeout_idx = None;
+        let mut statement_timeout_idx = None;
+        let mut lock_timeout_raw = String::new();
+        let mut deadlock_timeout_raw = String::new();
+        let mut statement_timeout_raw = String::new();
         let mut watched = Vec::new();
         for (idx, slot) in inner.slots.iter().enumerate() {
             let name = slot.def.name;
             if name == "search_path" {
                 search_path_idx = Some(idx);
-                search_path_val = slot.value.clone();
+                search_path_val = Rc::from(slot.value.as_str());
             } else if name == "debug_discard_caches" {
                 discard_caches_idx = Some(idx);
                 discard_caches_val = slot.value.parse::<i64>().unwrap_or(0);
@@ -451,11 +468,24 @@ impl TrackedGucState {
             } else if name == "track_activities" {
                 track_activities_idx = Some(idx);
                 track_act_val = slot.value.clone();
+            } else if name == "lock_timeout" {
+                lock_timeout_idx = Some(idx);
+                lock_timeout_raw = slot.value.clone();
+            } else if name == "deadlock_timeout" {
+                deadlock_timeout_idx = Some(idx);
+                deadlock_timeout_raw = slot.value.clone();
+            } else if name == "statement_timeout" {
+                statement_timeout_idx = Some(idx);
+                statement_timeout_raw = slot.value.clone();
             }
             if Self::is_watched_guc(name) {
                 watched.push((idx, slot.value.clone()));
             }
         }
+        drop(inner);
+        let lock_timeout_ms = crate::guc_derive::int_setting(guc, "lock_timeout").unwrap_or(0).max(0) as u64;
+        let deadlock_timeout_ms = crate::guc_derive::int_setting(guc, "deadlock_timeout").unwrap_or(0).max(0) as u64;
+        let statement_timeout_ms = crate::guc_derive::int_setting(guc, "statement_timeout").unwrap_or(0).max(0) as u64;
         let identifies_queries =
             matches!(compute_qid_val.as_str(), "on" | "regress") && track_act_val != "off";
         Self {
@@ -469,54 +499,99 @@ impl TrackedGucState {
             compute_query_id_idx,
             track_activities_idx,
             identifies_queries,
+            lock_timeout_idx,
+            deadlock_timeout_idx,
+            statement_timeout_idx,
+            lock_timeout_raw,
+            deadlock_timeout_raw,
+            statement_timeout_raw,
+            lock_timeout_ms,
+            deadlock_timeout_ms,
+            statement_timeout_ms,
             watched,
         }
     }
 
     fn refresh(&mut self, guc: &GucTable) -> PlanCacheGucSnapshot {
-        let inner = guc.inner.borrow();
-        let mut changed = false;
-        for (idx, cached) in &mut self.watched {
-            if let Some(slot) = inner.slots.get(*idx) {
-                if slot.value != *cached {
-                    cached.clone_from(&slot.value);
-                    changed = true;
+        let mut timeout_changed = false;
+        let (qid_on, act_on) = {
+            let inner = guc.inner.borrow();
+            let mut changed = false;
+            for (idx, cached) in &mut self.watched {
+                if let Some(slot) = inner.slots.get(*idx) {
+                    if slot.value != *cached {
+                        cached.clone_from(&slot.value);
+                        changed = true;
+                    }
                 }
             }
+            if changed {
+                self.epoch = self.epoch.wrapping_add(1);
+                if let Some(idx) = self.search_path_idx {
+                    if let Some(slot) = inner.slots.get(idx) {
+                        self.search_path_val = Rc::from(slot.value.as_str());
+                    }
+                }
+                if let Some(idx) = self.discard_caches_idx {
+                    if let Some(slot) = inner.slots.get(idx) {
+                        self.discard_caches_val = slot.value.parse::<i64>().unwrap_or(0);
+                    }
+                }
+                if let Some(idx) = self.plan_cache_mode_idx {
+                    if let Some(slot) = inner.slots.get(idx) {
+                        self.plan_cache_mode_val.clone_from(&slot.value);
+                    }
+                }
+            }
+            if let Some(idx) = self.lock_timeout_idx {
+                if let Some(slot) = inner.slots.get(idx) {
+                    if slot.value != self.lock_timeout_raw {
+                        self.lock_timeout_raw.clone_from(&slot.value);
+                        timeout_changed = true;
+                    }
+                }
+            }
+            if let Some(idx) = self.deadlock_timeout_idx {
+                if let Some(slot) = inner.slots.get(idx) {
+                    if slot.value != self.deadlock_timeout_raw {
+                        self.deadlock_timeout_raw.clone_from(&slot.value);
+                        timeout_changed = true;
+                    }
+                }
+            }
+            if let Some(idx) = self.statement_timeout_idx {
+                if let Some(slot) = inner.slots.get(idx) {
+                    if slot.value != self.statement_timeout_raw {
+                        self.statement_timeout_raw.clone_from(&slot.value);
+                        timeout_changed = true;
+                    }
+                }
+            }
+            let qid_on = self
+                .compute_query_id_idx
+                .and_then(|i| inner.slots.get(i))
+                .is_some_and(|s| matches!(s.value.as_str(), "on" | "regress"));
+            let act_on = self
+                .track_activities_idx
+                .and_then(|i| inner.slots.get(i))
+                .is_none_or(|s| s.value != "off");
+            (qid_on, act_on)
+        };
+        if timeout_changed {
+            self.lock_timeout_ms = crate::guc_derive::int_setting(guc, "lock_timeout").unwrap_or(0).max(0) as u64;
+            self.deadlock_timeout_ms = crate::guc_derive::int_setting(guc, "deadlock_timeout").unwrap_or(0).max(0) as u64;
+            self.statement_timeout_ms = crate::guc_derive::int_setting(guc, "statement_timeout").unwrap_or(0).max(0) as u64;
         }
-        if changed {
-            self.epoch = self.epoch.wrapping_add(1);
-            if let Some(idx) = self.search_path_idx {
-                if let Some(slot) = inner.slots.get(idx) {
-                    self.search_path_val.clone_from(&slot.value);
-                }
-            }
-            if let Some(idx) = self.discard_caches_idx {
-                if let Some(slot) = inner.slots.get(idx) {
-                    self.discard_caches_val = slot.value.parse::<i64>().unwrap_or(0);
-                }
-            }
-            if let Some(idx) = self.plan_cache_mode_idx {
-                if let Some(slot) = inner.slots.get(idx) {
-                    self.plan_cache_mode_val.clone_from(&slot.value);
-                }
-            }
-        }
-        let qid_on = self
-            .compute_query_id_idx
-            .and_then(|i| inner.slots.get(i))
-            .is_some_and(|s| matches!(s.value.as_str(), "on" | "regress"));
-        let act_on = self
-            .track_activities_idx
-            .and_then(|i| inner.slots.get(i))
-            .is_none_or(|s| s.value != "off");
         self.identifies_queries = qid_on && act_on;
         PlanCacheGucSnapshot {
             planner_guc_epoch: self.epoch,
-            search_path_raw: self.search_path_val.clone(),
+            search_path_raw: Rc::clone(&self.search_path_val),
             discard_caches: self.discard_caches_val,
             force_custom_plan: self.plan_cache_mode_val == "force_custom_plan",
             identifies_queries: self.identifies_queries,
+            lock_timeout_ms: self.lock_timeout_ms,
+            deadlock_timeout_ms: self.deadlock_timeout_ms,
+            statement_timeout_ms: self.statement_timeout_ms,
         }
     }
 }
@@ -524,10 +599,29 @@ impl TrackedGucState {
 #[derive(Clone, Debug)]
 pub(crate) struct PlanCacheGucSnapshot {
     pub(crate) planner_guc_epoch: u64,
-    pub(crate) search_path_raw: String,
+    pub(crate) search_path_raw: Rc<str>,
     pub(crate) discard_caches: i64,
     pub(crate) force_custom_plan: bool,
     pub(crate) identifies_queries: bool,
+    pub(crate) lock_timeout_ms: u64,
+    pub(crate) deadlock_timeout_ms: u64,
+    pub(crate) statement_timeout_ms: u64,
+}
+
+impl PlanCacheGucSnapshot {
+    pub(crate) fn wait_limits(&self) -> pgarbor_core::WaitLimits {
+        let statement_deadline = if self.statement_timeout_ms == 0 {
+            None
+        } else {
+            pgarbor_common::time::Instant::now()
+                .checked_add(std::time::Duration::from_millis(self.statement_timeout_ms))
+        };
+        pgarbor_core::WaitLimits {
+            lock_timeout_ms: self.lock_timeout_ms,
+            deadlock_timeout_ms: self.deadlock_timeout_ms,
+            statement_deadline,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -535,6 +629,7 @@ pub(crate) struct SessionPlanCache {
     simple: HashMap<String, (u64, Rc<SimpleCacheEntry>)>,
     extended: HashMap<String, Vec<(u64, u64, Rc<ExtendedCacheEntry>)>>,
     guc: Option<TrackedGucState>,
+    env_guc_epoch: Option<u64>,
     tick: u64,
     hits: u64,
     misses: u64,
@@ -658,6 +753,108 @@ impl Session {
             let mut map = caches.borrow_mut();
             let cache = map.entry(key).or_default();
             cache.guc_snapshot(&self.guc)
+        })
+    }
+
+    pub(crate) fn env_guc_epoch(&self) -> Option<u64> {
+        let key = self.plan_cache_key();
+        SESSION_PLAN_CACHES.with(|caches| caches.borrow().get(&key).and_then(|c| c.env_guc_epoch))
+    }
+
+    pub(crate) fn set_env_guc_epoch(&self, epoch: Option<u64>) {
+        let key = self.plan_cache_key();
+        SESSION_PLAN_CACHES.with(|caches| {
+            let mut map = caches.borrow_mut();
+            map.entry(key).or_default().env_guc_epoch = epoch;
+        });
+    }
+
+    /// Reuse `self.env` without re-reading/re-parsing ~20 GUCs when the catalog snapshot pointer,
+    /// tracked GUC epoch, user/session/database OIDs, and read-only catalog state are all unchanged.
+    /// Falls back to full `refresh_env()` on any mismatch.
+    pub(crate) fn fast_refresh_env(&mut self, guc_epoch: u64) -> Result<CatalogEnv> {
+        let can_fast = self.kept_members.is_empty()
+            && self.env.as_ref().is_some_and(|env| {
+                env.current_user() == self.user_oid
+                    && env.session_user() == self.session_user_oid
+                    && env.database() == self.database_oid
+                    && matches!(env.as_of_snapshot(), Cow::Borrowed(_))
+            })
+            && self.txn.as_ref().is_some_and(|t| {
+                t.has_snapshot()
+                    && !t.has_written()
+                    && t.snapshot_with_catalog().is_none()
+                    && t.indexed_later().next().is_none()
+            })
+            && self.env_guc_epoch() == Some(guc_epoch);
+        if can_fast {
+            let snap = {
+                let txn = self
+                    .txn
+                    .as_mut()
+                    .ok_or_else(|| PgError::internal("catalog environment requested without a transaction"))?;
+                let kv = txn.kv("SELECT");
+                self.db.inner.catalog_cache.snapshot(&kv)?
+            };
+            if let Some(old) = self.env.as_ref() {
+                if old.snapshot().ptr_eq(&snap)
+                    && old.snapshot().version() == snap.version()
+                    && old.snapshot().reads_same_partitions(&snap)
+                    && old.committed().is_none_or(|c| c.ptr_eq(&snap))
+                {
+                    return Ok(old.clone());
+                }
+            }
+        }
+        let env = self.refresh_env()?;
+        let record_epoch = self.kept_members.is_empty()
+            && self.txn.as_ref().is_some_and(|t| {
+                t.has_snapshot()
+                    && !t.has_written()
+                    && t.snapshot_with_catalog().is_none()
+                    && t.indexed_later().next().is_none()
+            })
+            && matches!(env.as_of_snapshot(), Cow::Borrowed(_));
+        self.set_env_guc_epoch(record_epoch.then_some(guc_epoch));
+        Ok(env)
+    }
+
+    /// Look up a cached simple plan and refresh the tracked GUC snapshot in one TLS borrow.
+    pub(crate) fn lookup_simple_plan_with_guc(
+        &self,
+        sql: &str,
+    ) -> Option<(Rc<SimpleCacheEntry>, PlanCacheGucSnapshot)> {
+        let key = self.plan_cache_key();
+        SESSION_PLAN_CACHES.with(|caches| {
+            let mut map = caches.borrow_mut();
+            let cache = map.get_mut(&key)?;
+            let tick = cache.next_tick();
+            let (last_used, entry) = cache.simple.get_mut(sql)?;
+            *last_used = tick;
+            let entry = Rc::clone(entry);
+            let guc_snap = cache.guc_snapshot(&self.guc);
+            Some((entry, guc_snap))
+        })
+    }
+
+    /// Look up a cached unnamed extended plan and refresh the tracked GUC snapshot in one TLS borrow.
+    pub(crate) fn lookup_extended_plan_with_guc(
+        &self,
+        sql: &str,
+        declared: &[TypeId],
+    ) -> Option<(u64, Rc<ExtendedCacheEntry>, PlanCacheGucSnapshot)> {
+        let key = self.plan_cache_key();
+        SESSION_PLAN_CACHES.with(|caches| {
+            let mut map = caches.borrow_mut();
+            let cache = map.get_mut(&key)?;
+            let tick = cache.next_tick();
+            let entries = cache.extended.get_mut(sql)?;
+            let (last_used, hits, entry) = entries.iter_mut().find(|(_, _, e)| e.declared == declared)?;
+            *last_used = tick;
+            let hits = *hits;
+            let entry = Rc::clone(entry);
+            let guc_snap = cache.guc_snapshot(&self.guc);
+            Some((hits, entry, guc_snap))
         })
     }
 
