@@ -1,4 +1,6 @@
-# PGArbor Cloud internal rehearsal
+# PGArbor private operator tooling
+
+The [customer console](../console/) uses Next.js. This Python service remains separate for local worker and policy exercises.
 
 Source-available under [PolyForm Small Business](LICENSE). No public listener, live checkout, customer credentials or shared tenant storage. Use a trusted operator, an empty directory and disposable fixtures. Build the CLI from a checkout with `exec --command-stdin`.
 
@@ -23,7 +25,7 @@ From the repository root on macOS or Linux, run the console through mise.
 
 ```sh
 mise run test platform
-mise run platform
+mise run platform operator
 ```
 
 Visit [the loopback console](http://127.0.0.1:8732). Local mode trusts all processes on the machine as one operator. Never expose it through a tunnel or proxy. Select a new team, add a project, enter space-separated references such as `org/web#2 org/api#7` and supply a revision. Repeating the same set and revision reuses the branch. Each new preview lasts 24 hours. Retire expired branches to reclaim slots. These references are labels. No GitHub credentials, checkout or app deployment are involved.

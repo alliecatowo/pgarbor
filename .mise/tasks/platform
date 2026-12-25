@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+#MISE description="Run, check, or build the Next.js console"
+set -euo pipefail
+if [[ "${1:-}" == operator ]]; then
+  cargo build --locked -p pgarbor-cli
+  export PGARBOR_BIN="$PWD/target/debug/pgarbor"
+  cd cloud
+  exec uv run --locked python web.py "$HOME/.pgarbor/rehearsal" --local
+fi
+case "${1:-dev}" in dev|build|check) ;; *) echo "Usage: mise run platform [dev|build|check|operator]" >&2; exit 2;; esac
+mise run wasm
+cd console
+pnpm install --frozen-lockfile
+node scripts/runtime.mjs
+case "${1:-dev}" in
+  dev) exec pnpm dev --hostname 127.0.0.1 ;;
+  check) pnpm lint; node scripts/directory.mjs; pnpm build ;;
+  build) exec pnpm build ;;
+esac

@@ -19,6 +19,7 @@ if [[ "$suite" != rust ]]; then
   if [[ "$PGARBOR_BIN" != /* ]]; then export PGARBOR_BIN="$PWD/$PGARBOR_BIN"; fi
   node plugins/pgarbor/test.mjs
   (cd bindings/go && go test ./...)
+  mise run platform check
   cd cloud
   uv run --locked python -m unittest discover -v
 fi

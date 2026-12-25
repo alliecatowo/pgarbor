@@ -1,0 +1,691 @@
+"use client";
+import { useState, useRef, useEffect, useMemo } from "react";
+import dynamic from "next/dynamic";
+import Image from "next/image";
+import {
+  GitBranch,
+  TerminalSquare,
+  Table2,
+  BookOpen,
+  Users,
+  Activity,
+  ExternalLink,
+  ArrowUpRight,
+  Plus,
+  Play,
+  Copy,
+  ArrowRightLeft,
+  Database,
+  Check,
+  ChevronsUpDown,
+  Clock3,
+  Download,
+  RotateCcw,
+  ChevronRight,
+  ChevronDown,
+  Layers3,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Badge } from "@/components/ui/badge";
+import {
+  Table,
+  TableBody,
+  TableHead,
+  TableHeader,
+  TableRow,
+  TableCell,
+} from "@/components/ui/table";
+import {
+  Dialog,
+  DialogHeader,
+  DialogContent,
+  DialogTitle,
+  DialogDescription,
+} from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuTrigger,
+  DropdownMenuContent,
+  DropdownMenuItem,
+} from "@/components/ui/dropdown-menu";
+import { Toaster, toast } from "sonner";
+import Ridge from "./ridge";
+const Editor = dynamic(() => import("./editor"), {
+  ssr: false,
+  loading: () => <div className="h-[205px] p-4">Loading editor…</div>,
+});
+const Teams = dynamic(() => import("./teams"), { ssr: false });
+const starter = `SELECT a.name AS artist, a.genre, s.price,
+       SUM(t.tickets) AS tickets,
+       SUM(t.tickets * s.price) AS revenue
+FROM artists a JOIN shows s ON a.id = s.artist_id
+JOIN sales t ON s.id = t.show_id
+GROUP BY a.name, a.genre, s.price
+ORDER BY revenue DESC;`;
+const nav = [
+  ["SQL editor", TerminalSquare],
+  ["Branches", GitBranch],
+  ["Activity", Activity],
+  ["Teams", Users],
+] as const;
+type Page = (typeof nav)[number][0];
+type Result = {
+  columns: { name: string }[];
+  rows: (string | null)[][];
+  tag: string;
+  total: number;
+};
+type Response = {
+  active: string;
+  ms: string;
+  error?: string;
+  txn: string;
+  results: Result[];
+  schema?: string[][];
+  fatal?: boolean;
+};
+type Job = {
+  sql?: string;
+  start?: boolean;
+  branch?: string;
+  fork?: string;
+  table?: string;
+  compare?: string;
+};
+const quote = (s: string) => '"' + s.replaceAll('"', '""') + '"';
+const showTable = (name: string) =>
+  "SELECT * FROM public." + quote(name) + " LIMIT 100;";
+export default function Console({ identity }: { identity: boolean }) {
+  const [epoch, reset] = useState(0);
+  return (
+    <Workspace key={epoch} identity={identity} reset={() => reset(epoch + 1)} />
+  );
+}
+function Workspace({
+  identity,
+  reset,
+}: {
+  identity: boolean;
+  reset: () => void;
+}) {
+  const worker = useRef<Worker | null>(null);
+  const [page, go] = useState<Page>("SQL editor");
+  const [active, activate] = useState("main");
+  const [branches, setBranches] = useState([{ name: "main", from: "" }]);
+  const [schema, setSchema] = useState<string[][]>([]);
+  const [text, edit] = useState(starter);
+  const [results, show] = useState<Result[]>([]);
+  const [history, log] = useState<
+    { job: Job; branch: string; ms: string; error?: string }[]
+  >([]);
+  const [dialog, open] = useState("");
+  const [busy, setBusy] = useState(true);
+  const [fatal, fail] = useState(false);
+  const [err, setError] = useState("");
+  const [txn, transaction] = useState("I");
+  const [index, select] = useState(0);
+  const [expanded, expand] = useState("");
+  const catalog = useMemo(() => {
+    const map: Record<string, string[]> = Object.create(null);
+    for (const [table, col] of schema) (map[table] ??= []).push(col);
+    return map;
+  }, [schema]);
+  const tables = Object.keys(catalog);
+  const job = useRef<Job>({ start: true, sql: starter });
+  const inFlight = useRef(true);
+  useEffect(() => {
+    const w = new Worker("/runtime/engine.js", { type: "module" });
+    worker.current = w;
+    w.onerror = () => {
+      fail(true);
+      setBusy(false);
+      setError("The engine stopped. Reset this session to reconnect.");
+    };
+    w.onmessage = ({ data: d }: { data: Response }) => {
+      const task = job.current;
+      inFlight.current = false;
+      setBusy(false);
+      activate(d.active);
+      setError(d.error || "");
+      if (d.fatal) fail(true);
+      if (d.schema) setSchema(d.schema);
+      if (d.txn) transaction(d.txn);
+      if (task.fork && !d.error) {
+        setBranches((b) => [
+          ...b,
+          { name: d.active, from: task.branch || "main" },
+        ]);
+        toast.success("Switched to " + d.active);
+      }
+      log((h) =>
+        [{ job: task, branch: d.active, ms: d.ms, error: d.error }, ...h].slice(
+          0,
+          50,
+        ),
+      );
+      show(d.results || []);
+      select(Math.max(0, (d.results?.length || 1) - 1));
+    };
+    w.postMessage(job.current);
+    return () => w.terminate();
+  }, []);
+  function run(task: Job) {
+    if (inFlight.current || fatal || !worker.current) return;
+    job.current = task;
+    inFlight.current = true;
+    setBusy(true);
+    open("");
+    go("SQL editor");
+    worker.current.postMessage(task);
+  }
+  function query(sql: string) {
+    edit(sql);
+    run({ sql });
+  }
+  const locked = busy || fatal;
+  const branchLocked = locked || txn !== "I";
+  const result = results[index];
+  return (
+    <div className="shell">
+      <div className="fixed">
+        <Toaster position="bottom-right" />
+      </div>
+      <header className="topbar">
+        <div className="brand">
+          <Image src="/icon.svg" width={27} height={27} alt="" />
+          PGArbor
+        </div>
+        <span className="crumb">
+          <ChevronRight />
+          Console
+        </span>
+        <div className="grow" />
+        <a
+          href="https://pgarbor.vercel.app/docs/"
+          target="_blank"
+          rel="noreferrer"
+        >
+          <BookOpen />
+          Docs
+          <ArrowUpRight />
+        </a>
+        <Button variant="outline" onClick={() => open("reset")}>
+          <RotateCcw />
+          Reset
+        </Button>
+      </header>
+      <aside>
+        <div className="label">Project</div>
+        <div className="project">
+          <div className="mark">
+            <Database />
+          </div>
+          <div>
+            Canopy Festival<small>Browser sandbox</small>
+          </div>
+        </div>
+        <nav>
+          {nav.map(([name, Icon]) => (
+            <button
+              key={name}
+              aria-current={name === page ? "page" : undefined}
+              onClick={() => go(name)}
+            >
+              <Icon />
+              {name}
+              {name === "Branches" && (
+                <span className="count">{branches.length}</span>
+              )}
+            </button>
+          ))}
+        </nav>
+        <div className="tree">
+          <div className="label">
+            Public schema <span>{tables.length}</span>
+          </div>
+          {tables.map((t) => (
+            <div key={t}>
+              <div className="tree-row">
+                <button
+                  aria-label={"Columns of " + t}
+                  aria-expanded={expanded === t}
+                  onClick={() => expand(expanded === t ? "" : t)}
+                >
+                  {expanded === t ? <ChevronDown /> : <ChevronRight />}
+                </button>
+                <button disabled={locked} onClick={() => query(showTable(t))}>
+                  <Table2 />
+                  {t}
+                </button>
+              </div>
+              {expanded === t &&
+                schema
+                  .filter(([name]) => name === t)
+                  .map(([, col, type]) => (
+                    <div className="col" key={col}>
+                      {col}
+                      <small>{type}</small>
+                    </div>
+                  ))}
+            </div>
+          ))}
+        </div>
+        <div className="foot">
+          <span className={fatal ? "offline" : "dot"} />
+          {fatal ? "Offline" : busy ? "Working…" : "Engine ready"}
+          <small>PGArbor · WebAssembly</small>
+        </div>
+      </aside>
+      <main>
+        <div className="canvas">
+          <div className="hero">
+            <Ridge />
+            <div className="relative">
+              <div className="eyebrow">
+                <Layers3 /> BROWSER SANDBOX
+              </div>
+              <h1>Canopy Festival</h1>
+              <p>
+                Try a migration on a branch. Refreshing clears this session.
+              </p>
+            </div>
+          </div>
+          <div className="toolbar">
+            <h2>{page}</h2>
+            <div className="grow" />
+            <DropdownMenu>
+              <DropdownMenuTrigger
+                render={<Button variant="outline" disabled={branchLocked} />}
+              >
+                <GitBranch />
+                {active}
+                <ChevronsUpDown />
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                {branches.map((b) => (
+                  <DropdownMenuItem
+                    key={b.name}
+                    onClick={() => run({ branch: b.name })}
+                  >
+                    {b.name}
+                    {b.name === active && <Check />}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+            <Button
+              disabled={branchLocked}
+              variant="outline"
+              onClick={() => open("branch")}
+            >
+              <Plus />
+              New branch
+            </Button>
+          </div>
+          {page === "SQL editor" && (
+            <>
+              <div
+                className="panel"
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                    e.preventDefault();
+                    run({ sql: text });
+                  }
+                }}
+              >
+                <div className="strip">
+                  <span>
+                    <TerminalSquare />
+                    Query
+                  </span>
+                  <div className="grow" />
+                  <DropdownMenu>
+                    <DropdownMenuTrigger
+                      render={<Button variant="ghost" size="sm" />}
+                    >
+                      Examples
+                      <ChevronDown />
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent>
+                      <DropdownMenuItem onClick={() => edit(starter)}>
+                        Revenue by artist
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        onClick={() =>
+                          edit(
+                            "SELECT genre, COUNT(*) AS artists FROM artists GROUP BY genre;",
+                          )
+                        }
+                      >
+                        Artists by genre
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        onClick={() =>
+                          edit(
+                            "UPDATE shows SET price = price + 5 WHERE id = 1 RETURNING *;",
+                          )
+                        }
+                      >
+                        Raise one ticket price
+                      </DropdownMenuItem>
+                      {tables.map((t) => (
+                        <DropdownMenuItem
+                          key={t}
+                          onClick={() => edit(showTable(t))}
+                        >
+                          Browse {t}
+                        </DropdownMenuItem>
+                      ))}
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                  <Button
+                    size="icon-sm"
+                    variant="ghost"
+                    aria-label="Copy SQL"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(text);
+                        toast.success("SQL copied");
+                      } catch {
+                        toast.error("Clipboard unavailable");
+                      }
+                    }}
+                  >
+                    <Copy />
+                  </Button>
+                </div>
+                <Editor value={text} onChange={edit} schema={catalog} />
+                <div className="strip bottom">
+                  {txn !== "I" ? (
+                    <Button
+                      variant="outline"
+                      disabled={locked}
+                      onClick={() => run({ sql: "ROLLBACK;" })}
+                    >
+                      Roll back transaction
+                    </Button>
+                  ) : (
+                    <span className="muted">
+                      {tables.length} tables · public
+                    </span>
+                  )}
+                  <div className="grow" />
+                  {branches.length > 1 && (
+                    <Button
+                      variant="ghost"
+                      disabled={branchLocked || !tables.length}
+                      onClick={() => open("compare")}
+                    >
+                      <ArrowRightLeft />
+                      Compare
+                    </Button>
+                  )}
+                  <Button
+                    disabled={locked || !text.trim()}
+                    onClick={() => run({ sql: text })}
+                  >
+                    <Play fill="currentColor" />
+                    Run SQL <kbd>⌘ ↵</kbd>
+                  </Button>
+                </div>
+              </div>
+              <div className="panel results" aria-live="polite">
+                <div className="strip">
+                  <span>
+                    <Table2 />
+                    Results
+                  </span>
+                  {results.length > 1 && (
+                    <select
+                      aria-label="Statement"
+                      value={index}
+                      onChange={(e) => select(+e.target.value)}
+                    >
+                      {results.map((_, i) => (
+                        <option key={i} value={i}>
+                          Statement {i + 1}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <div className="grow" />
+                  {result && !busy && (
+                    <>
+                      <span className="muted">
+                        {result.total > result.rows.length
+                          ? result.rows.length + " of "
+                          : ""}
+                        {result.total} rows
+                      </span>
+                      <span className="muted">
+                        <Clock3 />
+                        {history[0]?.ms} ms
+                      </span>
+                      <Button
+                        size="icon-sm"
+                        variant="ghost"
+                        aria-label="Download results JSON"
+                        onClick={() => {
+                          const a = document.createElement("a");
+                          a.href = URL.createObjectURL(
+                            new Blob([JSON.stringify(result, null, 2)], {
+                              type: "application/json",
+                            }),
+                          );
+                          a.download = active + ".json";
+                          a.click();
+                          setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+                        }}
+                      >
+                        <Download />
+                      </Button>
+                    </>
+                  )}
+                </div>
+                {busy ? (
+                  <div className="empty">Running in this tab…</div>
+                ) : err ? (
+                  <div role="alert" className="empty text-red-700">
+                    {err}
+                  </div>
+                ) : result?.columns?.length ? (
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        {result.columns.map((c, i) => (
+                          <TableHead key={i}>{c.name}</TableHead>
+                        ))}
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {result.rows.map((r, i) => (
+                        <TableRow key={i}>
+                          {r.map((cell, j) => (
+                            <TableCell key={j}>{cell ?? <i>NULL</i>}</TableCell>
+                          ))}
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                ) : (
+                  <div className="empty">
+                    {result?.tag || "Run SQL to see results on " + active + "."}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+          {page === "Branches" && (
+            <div className="panel">
+              {branches.map((b) => (
+                <div className="record" key={b.name}>
+                  <GitBranch />
+                  <div>
+                    {b.name}
+                    <small>
+                      {b.from ? "From " + b.from : "Original branch"}
+                    </small>
+                  </div>
+                  <div className="grow" />
+                  {b.name === active ? (
+                    <Badge>Current</Badge>
+                  ) : (
+                    <Button
+                      disabled={branchLocked}
+                      variant="outline"
+                      onClick={() => run({ branch: b.name })}
+                    >
+                      Switch
+                    </Button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+          {page === "Activity" && (
+            <div className="panel">
+              {history.map(({ job, branch, ms, error }, i) => (
+                <div className="record" key={i}>
+                  <Activity />
+                  <div className="min-w-0">
+                    <small>
+                      {branch} · {error ? "Failed" : ms + " ms"}
+                    </small>
+                    <code className="truncate block">
+                      {job.sql ||
+                        (job.compare
+                          ? "Compared " + job.table
+                          : job.fork
+                            ? "Created branch"
+                            : "Switched branch")}
+                    </code>
+                  </div>
+                  <div className="grow" />
+                  {job.sql && (
+                    <Button
+                      variant="outline"
+                      onClick={() => {
+                        edit(job.sql!);
+                        go("SQL editor");
+                      }}
+                    >
+                      Open SQL
+                    </Button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+          {page === "Teams" &&
+            (identity ? (
+              <Teams />
+            ) : (
+              <div className="panel p-7">
+                <h2>
+                  <Users />
+                  Shared workspaces{" "}
+                  <Badge variant="secondary">Coming soon</Badge>
+                </h2>
+                <p className="my-3">
+                  Organizations and teams are private while we test hosted
+                  access. This sandbox belongs to your tab.
+                </p>
+                <a href="https://pgarbor.vercel.app/pricing/">
+                  Explore plans <ExternalLink />
+                </a>
+              </div>
+            ))}
+        </div>
+      </main>
+      <Dialog
+        open={!!dialog}
+        onOpenChange={(v) => {
+          if (!v) open("");
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>
+              {dialog === "branch"
+                ? "New branch"
+                : dialog === "compare"
+                  ? "Compare rows"
+                  : "Reset sandbox?"}
+            </DialogTitle>
+            <DialogDescription>
+              {dialog === "branch"
+                ? "Fork committed data from " +
+                  active +
+                  " and switch to the new branch."
+                : dialog === "compare"
+                  ? "Compare a table on " + active + " with another branch."
+                  : "All changes, branches and query history in this tab will be lost."}
+            </DialogDescription>
+          </DialogHeader>
+          {dialog === "branch" ? (
+            <form
+              className="space-y-4"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const name = String(new FormData(e.currentTarget).get("name"));
+                if (branches.some((b) => b.name === name))
+                  return toast.error("Name already in use");
+                run({ fork: name, branch: active });
+              }}
+            >
+              <Input
+                name="name"
+                aria-label="Branch name"
+                placeholder="ticket-pricing"
+                required
+                maxLength={32}
+                pattern="[a-z][a-z0-9_\-]{0,31}"
+                title="Start with a lowercase letter. Use lowercase letters, digits, underscores and dashes."
+              />
+              <Button type="submit">Create branch</Button>
+            </form>
+          ) : dialog === "compare" ? (
+            <form
+              className="space-y-3"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const f = new FormData(e.currentTarget);
+                run({
+                  compare: String(f.get("branch")),
+                  table: String(f.get("table")),
+                });
+              }}
+            >
+              <label>
+                Compare with
+                <select name="branch">
+                  {branches
+                    .filter((b) => b.name !== active)
+                    .map((b) => (
+                      <option key={b.name}>{b.name}</option>
+                    ))}
+                </select>
+              </label>
+              <label>
+                Table
+                <select name="table">
+                  {tables.map((t) => (
+                    <option key={t} value={t}>
+                      {t}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <Button type="submit">Compare rows</Button>
+            </form>
+          ) : (
+            <Button variant="destructive" onClick={reset}>
+              Reset sandbox
+            </Button>
+          )}
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}

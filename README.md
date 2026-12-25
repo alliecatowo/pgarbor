@@ -8,7 +8,7 @@
 
 One file · Copy-on-write branches · Written in Rust · PostgreSQL 18.7 compatibility in progress
 
-[**Try live SQL**](https://pgarbor.vercel.app/demo/) &nbsp; · &nbsp; [Quickstart](https://pgarbor.vercel.app/docs/quickstart/) &nbsp; · &nbsp; [Docs](https://pgarbor.vercel.app/docs/) &nbsp; · &nbsp; [Local console](dashboard/) &nbsp; · &nbsp; [Roadmap](docs/ROADMAP.md)
+[**Try live SQL**](https://pgarbor.vercel.app/demo/) &nbsp; · &nbsp; [Quickstart](https://pgarbor.vercel.app/docs/quickstart/) &nbsp; · &nbsp; [Docs](https://pgarbor.vercel.app/docs/) &nbsp; · &nbsp; [Web console](https://pgarbor-console.vercel.app/) &nbsp; · &nbsp; [Roadmap](docs/ROADMAP.md)
 
 [![Tests](https://github.com/alliecatowo/pgarbor/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/alliecatowo/pgarbor/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/alliecatowo/pgarbor?include_prereleases&sort=semver&color=197346)](https://github.com/alliecatowo/pgarbor/releases)
@@ -57,7 +57,7 @@ Run `pgarbor dashboard start` in a trusted directory of disposable databases. [S
 | Command | What it does |
 |---|---|
 | `mise run dashboard` | Open the local database console |
-| `mise run platform` | Start the [local team console](cloud/) on loopback |
+| `mise run platform` | Run the [Next.js console](console/) on loopback |
 | `mise run test` | Test the Rust workspace, Go bindings, MCP and team console |
 | `mise run site` | Assemble the Zola site, editor and WASM engine |
 | `mise run native` | Package and verify the CLI, Node and Python bindings |

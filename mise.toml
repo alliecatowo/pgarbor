@@ -43,15 +43,6 @@ run = 'rustup target add wasm32-unknown-unknown && sh site/build.sh'
 description = "Start the local console (optional -- --dir PATH)"
 run = 'cargo run --locked -p pgarbor-cli -- dashboard start'
 
-[tasks.platform]
-description = "Run the operator app on loopback with disposable local files"
-run = """
-cargo build --locked -p pgarbor-cli
-export PGARBOR_BIN="$PWD/target/debug/pgarbor"
-cd cloud
-uv run --locked python web.py "$HOME/.pgarbor/rehearsal" --local
-"""
-
 [tasks.native]
 description = "Build and verify this host's prerelease packages"
 run = """
