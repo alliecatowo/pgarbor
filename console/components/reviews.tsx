@@ -1,7 +1,8 @@
 "use client";
 import { useState, useSyncExternalStore } from "react";
 import { GitPullRequest, Link2, ArrowUpRight } from "lucide-react";
-import useSWR, { SWRConfig } from "swr";
+import { usageKey } from "./usage";
+import useSWR, { SWRConfig, useSWRConfig } from "swr";
 import { toast } from "sonner";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -95,6 +96,7 @@ export function Reviews({
   user: string;
   projects: { name: string; id: string }[];
 }) {
+  const { mutate: refresh } = useSWRConfig();
   const url = endpoint(team);
   const { data, error, mutate } = useSWR([url, org, user], () => list(url), {
     shouldRetryOnError: false,
@@ -124,7 +126,7 @@ export function Reviews({
         await post(url, { ...body, migration });
       } else await post(url, body);
       form?.reset();
-      await mutate();
+      await Promise.all([mutate(), refresh(usageKey(org, user))]);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Review unavailable");
     } finally {

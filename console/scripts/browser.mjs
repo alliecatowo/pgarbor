@@ -96,11 +96,35 @@ try {
     await expect(bars.locator("strong")).toHaveText(["-5", "0", "10", "NULL"]);
     await click("Activity");
     await expect(page.getByText("Compared shows")).toBeVisible();
+    await click("Teams");
+    const planner = page.getByRole("region", { name: "Plan comparison" });
+    await expect(planner.getByRole("status")).toContainText("Builder fits");
+    await click("Yearly");
+    await expect(planner.getByText("$120 / year")).toBeVisible();
+    await expect(planner.getByText("$290 / year")).toBeVisible();
+    const seats = planner.getByRole("spinbutton", {
+      name: "Organization members",
+    });
+    await seats.fill("4");
+    await expect(planner.getByRole("status")).toContainText("Team fits");
+    await expect(planner.getByText("Near limit")).toBeVisible();
+    await seats.fill("6");
+    await expect(planner.getByRole("status")).toContainText("more capacity");
+    await seats.fill("");
+    await expect(planner.getByRole("status")).toContainText("Enter valid");
+    await planner.getByRole("button", { name: "Reset" }).click();
+    await expect(planner.getByText("$12 / month")).toBeVisible();
+    expect(
+      await planner.evaluate((el) => el.scrollWidth <= el.clientWidth),
+    ).toBe(true);
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+    ).toBe(width);
     expect(errors).toEqual([]);
     await page.close();
     console.log(
       width,
-      "SQL, filters, signed charts, branch isolation, diff and activity passed",
+      "SQL, filters, signed charts, branch isolation, diff, activity and pricing passed",
     );
   }
 } finally {

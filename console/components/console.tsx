@@ -9,7 +9,6 @@ import {
   BookOpen,
   Users,
   Activity,
-  ExternalLink,
   ArrowUpRight,
   Plus,
   Play,
@@ -50,6 +49,7 @@ const Editor = dynamic(() => import("./editor"), {
   ssr: false,
   loading: () => <div className="h-[205px] p-4">Loading editor…</div>,
 });
+const Plans = dynamic(() => import("./plans"));
 const Teams = dynamic(() => import("./teams"), { ssr: false });
 const starter = `SELECT a.name AS artist, a.genre, s.price,
        SUM(t.tickets) AS tickets,
@@ -699,24 +699,7 @@ function Workspace({
             (identity ? (
               <Teams pilot={pilot} />
             ) : (
-              <div className="panel p-7">
-                <h2>
-                  <Users />
-                  Shared workspaces{" "}
-                  <Badge variant="secondary">Coming soon</Badge>
-                </h2>
-                <p className="my-3">
-                  Organizations and teams are private while we test hosted
-                  access. This sandbox belongs to your tab.
-                </p>
-                <a
-                  href="https://pgarbor.vercel.app/pricing/"
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  Explore plans <ExternalLink />
-                </a>
-              </div>
+              <Plans />
             ))}
         </div>
       </main>

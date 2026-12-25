@@ -166,6 +166,9 @@ export async function check({
     const report = JSON.parse(
       await readFile(await (await statement).path(), "utf8"),
     );
+    expect(report.capacity.members).toBeGreaterThan(0);
+    expect(report.capacity.previews).toBe(0);
+    await expect(usage.getByText("Capacity today")).toBeVisible();
     expect(report.organizationId).toBe(organizationId);
     expect(report.lines).toHaveLength(1);
     expect(report.lines[0].teamId).toBe(team.id);
@@ -176,6 +179,7 @@ export async function check({
     await expect(
       usage.getByText("No verified snapshots in this period."),
     ).toBeVisible();
+    await expect(usage.getByText("Capacity today")).toHaveCount(0);
     await page.setViewportSize({ width: 1280, height: 900 });
     await page
       .getByLabel("Pull requests", { exact: true })
@@ -193,6 +197,15 @@ export async function check({
     await page.getByRole("button", { name: "Copy link", exact: true }).click();
     const link = await page.evaluate(() => navigator.clipboard.readText());
     expect(link.startsWith(origin + "/#review=" + team.id + "/")).toBe(true);
+    await usage.getByLabel("Usage period").selectOption("current");
+    await expect(
+      usage
+        .locator("dt")
+        .filter({ hasText: "Concurrent previews" })
+        .first()
+        .locator("..")
+        .locator("dd"),
+    ).toHaveText("1 / 5");
     const review = await context.newPage();
     review.on("pageerror", (e) => errors.push(e.message));
     await review.goto(link);

@@ -1,4 +1,5 @@
 "use client";
+import Plans from "./plans";
 import { useState } from "react";
 import useSWR from "swr";
 import { Download, RefreshCw } from "lucide-react";
@@ -21,19 +22,24 @@ function save(report: Statement) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
+export const usageKey = (org: string, user: string, period = "current") =>
+  [
+    "/api/organizations/" + encodeURIComponent(org) + "/usage?period=" + period,
+    user,
+  ] as const;
+
 export default function Usage({ org, user }: { org: string; user: string }) {
   const [period, setPeriod] = useState("current");
-  const url =
-    "/api/organizations/" + encodeURIComponent(org) + "/usage?period=" + period;
+  const key = usageKey(org, user, period);
   const { data, error, isValidating, mutate } = useSWR<Statement | null>(
-    [url, user],
+    key,
     async () => {
-      const res = await fetch(url, { cache: "no-store" });
+      const res = await fetch(key[0], { cache: "no-store" });
       if (res.status === 404) return null;
       if (!res.ok) throw Error("Usage unavailable");
       return res.json();
     },
-    { refreshInterval: 30000, shouldRetryOnError: false },
+    { dedupingInterval: 0, refreshInterval: 30000, shouldRetryOnError: false },
   );
   if (error)
     return (
@@ -84,6 +90,21 @@ export default function Usage({ org, user }: { org: string; user: string }) {
             to
             <small>Cutoff {data.end.slice(0, 19).replace("T", " ")} UTC</small>
           </p>
+          {data.capacity && (
+            <Plans
+              observed={{
+                ...data.capacity,
+                projects: lines.length,
+                compute_hours:
+                  built.length === measured.length
+                    ? measured.reduce((sum, l) => sum + (l.buildMs ?? 0), 0) /
+                      3600000
+                    : null,
+                storage_gb: Number(total) / 1e9,
+                egress_gb: Number(prepared) / 1e9,
+              }}
+            />
+          )}
           {lines.length === 0 ? (
             <p className="mt-4 text-sm">
               No verified snapshots in this period.
