@@ -58,6 +58,14 @@ const source = await import(join(dir, 'pgarbor_wasm.js'));
 assert.ok(run('BEGIN').ok);
 assert.throws(() => source.save_image(), /roll back/);
 assert.ok(run('ROLLBACK').ok);
+assert.equal(JSON.parse(source.create_snapshot('main', 'original')).ok, true);
+assert.equal(JSON.parse(source.create_snapshot('main', 'original')).ok, false);
+assert.equal(JSON.parse(source.create_snapshot('main', 'bad label')).error.sqlstate, '42602');
+assert.ok(run('BEGIN').ok);
+assert.equal(JSON.parse(source.create_snapshot('main', 'blocked')).error.sqlstate, '25001');
+assert.equal(JSON.parse(source.fork_snapshot('blocked', 'main', 'original')).error.sqlstate, '25001');
+assert.ok(run('ROLLBACK').ok);
+assert.ok(run("UPDATE t SET n = 'new' WHERE id = 1").ok);
 const bytes = source.save_image();
 assert.ok(bytes.length > 0);
 assert.throws(() => source.open_image(bytes), /fresh instance/);
@@ -70,3 +78,18 @@ assert.deepStrictEqual(count(), [['2']]);
 assert.ok(JSON.parse(reopened.switch_branch('preview')).ok);
 assert.deepStrictEqual(count(), [['0']]);
 console.log('Browser database file round trip OK', bytes.length, 'bytes');
+
+const directory = () => JSON.parse(reopened.branch_directory());
+assert.equal(directory()[0].snapshots.length, 1);
+assert.equal(directory()[0].snapshots[0].label, 'original');
+assert.match(directory()[0].snapshots[0].sequence, /^[0-9]+$/);
+assert.equal(JSON.parse(reopened.fork_snapshot('main', 'main', 'original')).ok, false);
+assert.equal(JSON.parse(reopened.fork_snapshot('lost', 'preview', 'original')).ok, false);
+assert.ok(JSON.parse(reopened.fork_snapshot('restored', 'main', 'original')).ok);
+assert.deepEqual(directory().map(b => b.name), ['main', 'preview', 'restored']);
+assert.equal(directory()[2].from, 'main');
+for (const [branch, expected] of [['restored', 'a'], ['main', 'new']]) {
+  assert.ok(JSON.parse(reopened.switch_branch(branch)).ok);
+  assert.deepEqual(JSON.parse(reopened.exec('SELECT n FROM t WHERE id = 1')).results[0].rows, [[expected]]);
+}
+console.log('Named snapshot recovery, persisted directory and source isolation OK');

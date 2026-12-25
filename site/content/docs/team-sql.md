@@ -16,6 +16,19 @@ You need a [private workspace](https://github.com/alliecatowo/pgarbor/blob/main/
 
 If **Run on server** is missing, ask the operator whether the [private runner](https://github.com/alliecatowo/pgarbor/blob/main/console/STACK.md#run-sql-on-the-private-server) is enabled. Treat SQL and result data as sensitive. The request sends your SQL to the private host.
 
+## Recover a snapshot on a new branch
+
+Try this in the [festival playground](/demo/). You can also use snapshots after **Open in SQL** on a private project. These steps affect your local copy.
+
+1. On `preview`, choose **Branches → New snapshot**. Name it `before-prices` and choose **Save snapshot**.
+2. Return to **SQL editor**. Run **Examples → Raise ticket prices**, then run **Sales by stage**. Canopy’s projected sales rise from 72,675 to 81,550.
+3. Under **Branches**, find `before-prices` and choose **Restore as branch**. Enter `recovered` and choose **Restore and switch**.
+4. Run **Sales by stage** again. Canopy returns to 72,675. Choose **Compare**, select `preview` and `shows`, then **Compare rows**. The 17:00 show costs 35 on `recovered` and 40 on `preview`.
+
+Commit or roll back any open transaction first. A named snapshot pins committed data and schema for the `postgres` database. Other logical databases come from the source branch at recovery time. Choose **Files → Save .pga copy** before refreshing. Reopening the file on `main` also brings back the snapshots on other branches. Anyone with the file may be able to recover old data.
+
+A snapshot inside a file cannot protect against losing that file. Keep independent backups for shared projects.
+
 ## Verify a clean start
 
 In **Teams → Database projects**, open **Run on server** for a fresh orchard project. Paste both statements and choose **Run SQL**.

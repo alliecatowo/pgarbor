@@ -1,4 +1,5 @@
 "use client";
+import type { Branch } from "./snapshots";
 import { WorkspaceLink } from "./reviews";
 import { useEffect, useRef, useState } from "react";
 import { Download, FolderOpen } from "lucide-react";
@@ -13,7 +14,11 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog";
 
-export type Opened = { branches: string[]; schema: string[][] };
+export type Opened = {
+  directory: Branch[];
+  branches: string[];
+  schema: string[][];
+};
 const limit = 16 * 1024 * 1024;
 
 export default function Files({
@@ -86,13 +91,16 @@ export default function Files({
       if (pending.current !== candidate) return;
       if (data.error || !data.schema || data.txn !== "I") return reject();
       if (!opened) {
-        if (!data.branches) return reject();
+        if (!data.branches || !data.directory) return reject();
         opened = data;
         if (branch) {
           candidate.postMessage({ fork: branch, branch: "main" });
           return;
         }
-      } else if (data.active !== branch) return reject();
+      } else {
+        if (data.active !== branch || !data.directory) return reject();
+        opened.directory = data.directory;
+      }
       if (branch && location.hash !== originalHash) return close();
       pending.current = null;
       if (branch) dismiss();
