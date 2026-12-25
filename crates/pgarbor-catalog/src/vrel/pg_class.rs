@@ -790,7 +790,7 @@ mod tests {
     }
 
     fn relation(oid: Oid, name: &str, kind: RelKind, ncols: i16) -> Relation {
-        Relation { filenode: 0,
+        Relation { filenode: 0, unlisted: false,
             tablespace: 0,
             detach_pending: false, had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
             oid,
