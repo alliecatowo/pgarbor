@@ -74,16 +74,6 @@ pub(crate) fn startup_settings() -> ShellSettings {
     settings
 }
 
-fn initial_settings(config: &Config) -> ShellSettings {
-    let mut settings = ShellSettings { timing: config.timing, interactive: true, ..startup_settings() };
-    settings.display.pager = config.pager;
-    settings.display.style.null = config.null.clone();
-    if config.expanded {
-        settings.display.style.expanded = crate::table::Expanded::On;
-    }
-    settings
-}
-
 /// Run the startup file (`~/.pgarborrc`) once, before the first prompt. Returns `true` when it
 /// quit the shell. A missing file is normal; an unreadable one is a warning.
 fn run_startup(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, branch: &str) -> CliResult<bool> {
@@ -117,9 +107,11 @@ fn run_mode(ctx: &mut Ctx, args: &ShellArgs, session: &mut Session, branch: &str
     if !args.sources.is_empty() {
         Ok(run_sources(ctx, args, session, branch, settings))
     } else if interactive && line_edit::terminal_supports_editing() && !args.no_readline {
-        edit_loop(ctx, session, &args.database, branch, config)
+        merge_interactive_defaults(config, args, &mut settings);
+        edit_loop(ctx, session, &args.database, branch, config, settings)
     } else if interactive {
-        interactive_loop(ctx, session, &args.database, branch, config)
+        merge_interactive_defaults(config, args, &mut settings);
+        interactive_loop(ctx, session, &args.database, branch, settings)
     } else {
         let mut text = String::new();
         if let Err(e) = std::io::stdin().read_to_string(&mut text) {
@@ -575,8 +567,24 @@ pub(crate) fn print_query(ctx: &mut Ctx, session: &mut Session, settings: &mut S
     Ok(())
 }
 
-fn interactive_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch: &str, config: &Config) -> CliResult<Exit> {
-    let mut settings = initial_settings(config);
+fn merge_interactive_defaults(config: &Config, args: &ShellArgs, settings: &mut ShellSettings) {
+    settings.interactive = true;
+    settings.timing = config.timing;
+    let sets_pset = |name: &str| {
+        args.pset.iter().any(|p| p.split('=').next().is_some_and(|k| k.trim().eq_ignore_ascii_case(name)))
+    };
+    if !sets_pset("pager") {
+        settings.display.pager = config.pager;
+    }
+    if !sets_pset("null") {
+        settings.display.style.null = config.null.clone();
+    }
+    if config.expanded && !args.expanded && !sets_pset("expanded") {
+        settings.display.style.expanded = crate::table::Expanded::On;
+    }
+}
+
+fn interactive_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch: &str, mut settings: ShellSettings) -> CliResult<Exit> {
     let result = interactive_turns(ctx, session, &mut settings, database, branch);
     // A `\o` redirection still open when the session ends is finished here, as psql closes it at exit.
     shell_meta::close_output(ctx, &mut settings);
@@ -618,8 +626,7 @@ fn interactive_turns(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellS
 
 /// Interactive input through the line editor (terminals only): same splitting and execution as
 /// [`interactive_loop`], plus history, highlighting and completion.
-fn edit_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch: &str, config: &Config) -> CliResult<Exit> {
-    let mut settings = initial_settings(config);
+fn edit_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch: &str, config: &Config, mut settings: ShellSettings) -> CliResult<Exit> {
     let result = edit_turns(ctx, session, &mut settings, database, branch, config);
     // A `\o` redirection still open when the session ends is finished here, as psql closes it at exit.
     shell_meta::close_output(ctx, &mut settings);
@@ -783,6 +790,24 @@ mod tests {
         assert!(!stops_on_error(&settings));
         settings.variables.insert("ON_ERROR_STOP".into(), "on".into());
         assert!(stops_on_error(&settings));
+    }
+
+    #[test]
+    fn merge_interactive_defaults_preserves_explicit_cli_flags() {
+        use clap::{CommandFactory, FromArgMatches};
+        let matches = crate::cli::Cli::command()
+            .try_get_matches_from(["pgarbor", "shell", "-P", "null=<N>", "-x", "--set", "ON_ERROR_STOP=1"])
+            .expect("parse args");
+        let cli = crate::cli::Cli::from_arg_matches(&matches).expect("convert args");
+        let crate::cli::Command::Shell(args) = cli.command else { unreachable!("shell") };
+        let mut settings = shell_options::settings_for(&args, false).expect("settings");
+        let cfg = Config { null: "CFG".into(), timing: true, expanded: false, ..Config::default() };
+        merge_interactive_defaults(&cfg, &args, &mut settings);
+        assert!(settings.interactive);
+        assert!(settings.timing);
+        assert_eq!(settings.display.style.null, "<N>");
+        assert_eq!(settings.display.style.expanded, crate::table::Expanded::On);
+        assert_eq!(settings.variables.get("ON_ERROR_STOP").map(String::as_str), Some("1"));
     }
 
     #[test]
