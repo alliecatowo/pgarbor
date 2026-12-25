@@ -37,13 +37,14 @@
     <nav aria-label="Primary">
       <a href="{{ get_url(path="@/docs/_index.md") }}">Docs</a>
       <a href="{{ get_url(path="@/demo.md") }}">Playground</a>
+      <a href="{{ get_url(path="@/pricing.md") }}">Pricing</a>
       <a class="wide" href="{{ get_url(path="@/docs/compatibility.md") }}">Compatibility</a>
       <a class="github" href="{{ config.extra.repository_url }}">GitHub ↗</a>
     </nav>
   </div></header>
   {% block body %}{% endblock body %}
   <footer class="wrap">
-    <strong>PGArbor</strong> · MIT or Apache-2.0 · <a href="{{ config.extra.repository_url }}">Source ↗</a>
+    <strong>PGArbor</strong> · <a href="{{ config.extra.repository_url }}/blob/main/LICENSING.md">PolyForm Small Business</a> · <a href="{{ config.extra.repository_url }}">Source ↗</a>
     <p>PostgreSQL is a trademark of the PostgreSQL Community Association. PGArbor is an independent project.</p>
   </footer>
   <script defer src="{{ get_url(path="site.js", cachebust=true) }}"></script>

@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block body %}
+<main id="main-content" class="wrap pricing">
+  <div class="eyebrow"><i></i> PGArbor Cloud · Coming soon</div>
+  <h1>Every pull request gets<br>its own <em>database.</em></h1>
+  <p>Fork a file locally today. Soon, give reviewers a private SQL workspace with your migration already applied. Download the result or let the preview expire.</p>
+  <fieldset><legend>Compare proposed prices in USD</legend>
+    <label><input type="radio" name="term" checked> Monthly</label>
+    <label><input type="radio" name="term" id="annual"> Yearly · 2 months free</label>
+  </fieldset>
+  <div class="plans">
+    <section><h2>Local</h2><p>For your own machine</p><strong>$0</strong> for eligible use
+      <ul><li>One file per database</li><li>Local branches and snapshots</li><li>Dashboard, CLI and SDKs</li><li>Your storage, your backups</li></ul>
+      <a class="button" href="{{ get_url(path='@/docs/quickstart.md') }}">Install locally →</a>
+    </section>
+    <section><h2>Builder</h2><p>For solo development</p>
+      <span class="monthly"><strong>$12</strong> / month</span><span class="yearly"><strong>$120</strong> / year</span>
+      <ul><li>1 member · 2 projects</li><li>5 previews · 3 days of backups</li><li>30 active compute hours</li><li>2 GB storage · 2 GB egress</li></ul>
+      <b>Coming soon</b>
+    </section>
+    <section><h2>Team</h2><p>For shared reviews</p>
+      <span class="monthly"><strong>$29</strong> / month</span><span class="yearly"><strong>$290</strong> / year</span>
+      <ul><li>5 members · 5 projects</li><li>15 previews · 7 days of backups</li><li>80 active compute hours</li><li>5 GB storage · 5 GB egress</li></ul>
+      <b>Coming soon</b>
+    </section>
+  </div>
+  <div class="terms">
+    <h2>What would PGArbor manage?</h2>
+    <p>We plan to provision preview branches, control reviewer access, pause idle compute and verify backups. Close the PR and the preview retires. Take a standalone file home whenever you need it.</p>
+    <details open><summary>What happens at the limit?</summary><p>Proposed prices are per workspace. Compute and outbound traffic reset monthly on either plan. We plan to warn you before a cap and pause usage at the limit. No automatic overage charges.</p></details>
+    <details><summary>Can I buy a subscription today?</summary><p>These are planning estimates. There is no checkout or hosted database yet. <a href="{{ config.extra.repository_url }}/blob/main/docs/COMMERCIAL.md">See the launch criteria →</a></p></details>
+    <details><summary>Who qualifies for local use?</summary><p>New first-party work uses PolyForm Small Business 1.0.0. The business must have fewer than 100 employees and contractors combined and prior-year revenue below $1 million in inflation-adjusted 2019 dollars, including related companies as defined in the license. Larger organizations need separate terms. A hosting plan would not expand software rights. <a href="{{ config.extra.repository_url }}/blob/main/LICENSING.md">Read the terms →</a></p></details>
+  </div>
+</main>
+{% endblock body %}

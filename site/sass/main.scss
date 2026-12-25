@@ -163,3 +163,30 @@ pre{padding:45px 18px 18px;overflow:auto;font-size:15px;border:1px solid $line;b
   #sql .cm-editor{font-size:13px}
   .toolbar svg{display:inline}
 }
+
+.pricing {
+  text-align:center;padding:68px 0;
+  .eyebrow{justify-content:center}
+  h1{font-size:clamp(40px,6vw,80px);margin:22px 0}
+  >p{max-width:610px;margin:auto;color:#425e4c;font-size:19px}
+  fieldset{border:0;margin:30px auto;padding:0}
+  legend{font-size:14px;margin:0 auto 8px}
+  label{display:inline-block;cursor:pointer;padding:8px 12px;border-radius:20px;font-size:14px}
+  input{accent-color:$green}
+  label:has(:checked){background:#dcefd9}
+  .yearly,&:has(#annual:checked) .monthly{display:none}
+  &:has(#annual:checked) .yearly{display:inline}
+  .plans{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;text-align:left}
+  section{background:white;border:1px solid $line;border-radius:18px;padding:clamp(20px,2.3vw,34px)}
+  section:nth-child(2){background:$ink;color:white;b{color:#ceefaf}}
+  strong{font-size:44px;letter-spacing:-2px}
+  ul{padding:18px 0 0;border-top:1px solid #83a48566;list-style:none;margin:14px 0 24px;font-size:15px}
+  li{margin-bottom:8px}
+  li:before{content:'↳';margin-right:8px}
+  b{color:$green;display:block;padding-top:10px}
+  .terms{text-align:left;max-width:700px;margin:68px auto 0}
+  details{border-top:1px solid $line;padding:18px 0}
+  summary{cursor:pointer;font-weight:600}
+  @media(max-width:970px){.plans{grid-template-columns:1fr;max-width:500px;margin:auto}}
+}
+@media(max-width:365px){.bar nav{gap:9px;font-size:12px}.brand{font-size:18px}}

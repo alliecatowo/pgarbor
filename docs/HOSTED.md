@@ -16,22 +16,24 @@ The first demo should fit in a pull request review.
 
 **Validate before building billing.** Recruit five design partners with disposable fixtures. Observe their current setup, time to first successful query, a second teammate's first query, preview reuse after seven days, export success and cost per active project. Continue to a paid pilot if three teams independently repeat the workflow and at least two agree to pay within a measured cost envelope. Record objections even when the answer is no.
 
-## Open source and paid service
+## Local software and paid service
 
 | Model | Reference | Decision for PGArbor |
 |---|---|---|
-| Open local software plus managed hosting | [Supabase self-hosting](https://supabase.com/docs/guides/self-hosting) and [managed plans](https://supabase.com/pricing) | Keep file creation, branches, CLI, bindings, dashboard and export under the existing MIT or Apache-2.0 choice. Publish client protocols and usage examples. Require no account for local work. |
+| Open local software plus managed hosting | [Supabase self-hosting](https://supabase.com/docs/guides/self-hosting) and [managed plans](https://supabase.com/pricing) | Apply [PolyForm Small Business](../LICENSING.md) to new first-party work. Preserve earlier grants. Publish client protocols and usage examples. Require no account for local work. |
 | Usage-based database hosting | [Neon pricing examples](https://neon.com/pricing) | Measure active compute and storage separately. Show estimates before fork and restore. Charge for shared physical storage once. |
-| Source-available enterprise licensing | [Cockroach Labs' licensing announcement](https://www.cockroachlabs.com/blog/enterprise-license-announcement/) | This model can monetize self-managed installations but introduces license administration for local users. Keep the current licenses. Revisit only with evidence of demand for paid self-managed support. |
+| Source-available enterprise licensing | [Cockroach Labs' licensing announcement](https://www.cockroachlabs.com/blog/enterprise-license-announcement/) | This model can monetize self-managed installations but introduces license administration for local users. Confirm ownership before offering additional commercial rights. |
 
 Separate hosted operations from the public repository. The managed scheduler, fleet credentials, billing integration and incident tooling belong in a service repository. Keep public API schemas, generated clients, local adapters and file compatibility tests here. A contributor must be able to build and test the dashboard offline after dependency installation. Review new dependencies and preserve third-party notices. No cloud-only file format or export paywall.
 
 ### Pricing hypotheses to test
 
+The [commercial roadmap](COMMERCIAL.md) and [sandbox catalog](../cloud/plans.json) define the current offers. The [local prototype](../cloud/) exercises the first steps offline.
+
 | Offer | Included experience | Limit |
 |---|---|---|
 | Local | Engine, console, bindings and all local branch operations | User's machine |
-| Sandbox | One disposable project, two previews, sleep when idle | Fixed quota, no card or automatic overages |
+| Builder | Two projects, five previews, one member | Test $12 per month or $120 per year |
 | Team pilot | Shared projects, PR previews, backup retention, roles and audit history | Test $29 per workspace per month with an included usage budget and hard stop |
 | Larger teams, later | SSO, policy, dedicated placement, longer retention and contracted support | Quote after reliability and support costs are measured |
 

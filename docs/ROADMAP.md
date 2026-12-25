@@ -31,4 +31,8 @@ them: [#136](https://github.com/alliecatowo/pgarbor/issues/136). It starts as so
 
 ## Hosted development environments
 
-[Hosted service proposal and commit plan](HOSTED.md) explores managed preview branches for teams. The proposal leaves the local engine and dashboard open source. Hosting is still in design.
+[Hosted service proposal and commit plan](HOSTED.md) explores managed preview branches for teams. The [local prototype](../cloud/) rehearses quotas and export. The [commercial roadmap](COMMERCIAL.md) tracks costs, proposed subscriptions and launch blockers. See [licensing](../LICENSING.md) for source availability.
+
+### Agent tools
+
+[Local plugins](../plugins/pgarbor/) support Codex and Claude Code. [Issue #240](https://github.com/alliecatowo/pgarbor/issues/240) tracks an interactive ChatGPT app with scoped access, branch exploration, SQL results and review flows.
