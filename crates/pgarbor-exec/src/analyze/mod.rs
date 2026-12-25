@@ -700,9 +700,14 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
     let shown = work.toast.unwrap_or(oid);
     let snap = cx.se.env.snapshot().clone();
     let wait = if v.skip_locked { WaitPolicy::SkipLocked } else { WaitPolicy::Block };
-    // VACUUM FULL rewrites the table (PG `vacuum_rel`); virtual system catalogs are skipped and must
-    // never take AccessExclusiveLock (which deadlocks with concurrent catalog readers in DDL sessions).
-    let mode = if v.vacuum && v.full && snap.relation(oid).is_some() {
+    // VACUUM FULL rewrites the table (PG `vacuum_rel`); virtual system catalogs (oid < FIRST_NORMAL_OID,
+    // which builtin_relation reports as RelKind::Table) are never rewritten and must not take
+    // AccessExclusiveLock (which deadlocks with concurrent catalog readers in DDL sessions).
+    let mode = if v.vacuum
+        && v.full
+        && oid >= pgarbor_common::FIRST_NORMAL_OID
+        && snap.relation(oid).is_some_and(|r| matches!(r.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable))
+    {
         LockMode::AccessExclusive
     } else {
         LockMode::ShareUpdateExclusive
