@@ -23,6 +23,8 @@ const docker = (...args) =>
   }).trim();
 let pool, container, network;
 try {
+  const image =
+    "postgres@sha256:ee424c089b6914364967a22e5a14775073126c4ac9e6b4b2e377d48dfea46f4f";
   container = docker(
     "run",
     "--rm",
@@ -31,7 +33,7 @@ try {
     "POSTGRES_PASSWORD",
     "-p",
     "127.0.0.1::5432",
-    "postgres@sha256:ee424c089b6914364967a22e5a14775073126c4ac9e6b4b2e377d48dfea46f4f",
+    image,
   );
   const port = docker("port", container, "5432/tcp").split(":")[1];
   const connectionString =
@@ -269,6 +271,10 @@ try {
     ).rowCount,
     3,
   );
+  if (process.argv.includes("recovery")) {
+    const { drill } = await import("./recovery-check.mjs");
+    await drill({ dir, image, port, password, pool, run });
+  }
   if (process.argv.includes("browser")) {
     const { check } = await import("./pilot-local.mjs");
     await check({

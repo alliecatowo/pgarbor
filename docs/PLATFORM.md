@@ -16,7 +16,7 @@ Read against the [Neon product tour](https://neon.com/docs/introduction), [plan 
 | Pooled and direct clients, serverless drivers | CLI, embedded bindings and partial wire compatibility | Verify transaction pinning and cancellation under pool exhaustion. Publish supported driver versions. |
 | Read replicas and availability | No managed replicas | Fence old writers before failover. Prove ordering, lag alarms, split-brain handling and recovery after zone loss. |
 | Branches, protected parents and lifecycle | Copy-on-write branches, local TTL checks and manual retirement | Create sanitized previews by revision. Prohibit parent writes. Automate cleanup and prove physical reclaim. |
-| History, snapshots, restore and schema inspection | Branch diff, local snapshots and verified copy drill | Off-host encrypted backups, continuous replay, point-in-time recovery and independently verified cutover. |
+| History, snapshots, restore and schema inspection | Branch diff, local snapshots and [encrypted project recovery drill](../console/README.md#recover-private-projects) | Off-host encrypted backups, continuous replay, point-in-time recovery and independently verified cutover. |
 | Web SQL, table browser and query history | Local console and browser lab | Redact results in support views, cancel expensive queries and retain access history per workspace. |
 | Monitoring, query analysis, metrics and logs | Control action chart, event list, counters and spans | Database load, lock waits, buffer hits, WAL pressure, disk headroom and query fingerprints without literal values. |
 | Datadog, Grafana and OpenTelemetry | Private scrape endpoint, dashboard and collector examples | Prove end-to-end delivery, backpressure and redaction with isolated tenant destinations. |

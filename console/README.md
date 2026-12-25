@@ -40,7 +40,7 @@ With Chrome and OpenSSL installed, `mise run platform projects browser` also bui
 
 ### Operational limits
 
-The pilot permits five projects per team, including queued and failed jobs. File size is capped at 4,000,000 bytes for a single download. The small snapshots live in PostgreSQL. This design needs external storage, retention, billing metering and encrypted recovery before larger datasets. The team foreign key blocks removal of a team with retained projects. Do not delete data to release a slot without an export and an approved retention decision.
+The pilot permits five projects per team, including queued and failed jobs. File size is capped at 4,000,000 bytes for a single download. The small snapshots live in PostgreSQL. This design needs external storage, retention, billing metering and scheduled off-site recovery tests before larger datasets. The team foreign key blocks removal of a team with retained projects. Do not delete data to release a slot without an export and an approved retention decision.
 
 Check the worker log for failed tasks. Graphile retries execution failures up to three attempts. A revoked grant causes queued work to fail without publishing data. Successful retries cannot replace a ready file. A crashed host can leave local scratch files for operator cleanup. No automated removal or support SLA is offered. Events record file preparation, not receipt by the client.
 
@@ -68,3 +68,25 @@ docker run --rm --init --platform linux/amd64 \
 ```
 
 The worker has no inbound port. The limits apply to the entire worker. This configuration still processes trusted templates only. It does not provide tenant isolation for arbitrary SQL.
+
+## Recover private projects
+
+Run `mise run platform projects recovery` with Docker. Platform CI runs this drill against two disposable PostgreSQL 18.7 clusters. It compares all four tables, verifies both ready files, queries each file, and checks that a bad receipt, an unrelated identity and a damaged project all fail. The drill uses rclone's local filesystem backend. It makes no claim about a remote bucket or recovery time.
+
+### Take a snapshot
+
+Use a dedicated operator machine with a trusted checkout. Mise installs pinned PostgreSQL clients, age and rclone. Configure the following outside the repository.
+
+- Set libpq `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE` and an absolute `PGPASSFILE` with mode 0600. Give the backup role read access to organization, team, pga_projects and pga_events in public. For remote hosts provide `PGSSLROOTCERT` and use a hostname on the certificate. Remote TCP connections require verify-full.
+- Set `PGARBOR_ARCHIVE` to a private rclone location such as `vault:pgarbor/pilot`. Give the writer upload and read-back access. Configure separate provider-enforced retention and deletion protection. The client flag `--immutable` alone cannot enforce retention.
+- Generate an age identity on the recovery host, escrow it separately and test recovery of the key. Give the writer only the public `age1…` recipient in `PGARBOR_RECIPIENT`.
+
+Run `mise run platform backup`. On success, save the object name and SHA-256 digest from stdout with the timestamp, source environment, commit and key identifier in a separately protected log. The writer streams a consistent four-table dump through age, stages ciphertext, uploads it and checks a full read-back. Treat organization metadata, events, actor IDs and files as sensitive. A failed upload may leave an object without a receipt.
+
+### Restore into quarantine
+
+Use an isolated, disposable PostgreSQL cluster with no application or worker connections. Point the libpq variables at its maintenance database and use a dedicated role with CREATEDB. Use read-only archive credentials and set `PGARBOR_IDENTITY` to the absolute path of the private key. Keep scratch space on an encrypted volume. Only restore trusted dumps with independently retained receipts. A party with the public recipient can encrypt arbitrary content.
+
+Run `mise run platform restore "$object" "$digest"` from the matching checkout. The command checks the digest and decryptability before creating a randomly named database. It restores in one transaction, then verifies each ready image with the CLI. It prints the database name and verified count on success. The database remains for inspection even if verification fails. Discard the isolated cluster and scratch volume after the drill.
+
+Compare counts, tenant IDs and a known query against independent records. Record elapsed time and snapshot age. Reconcile deletions and outstanding jobs before exporting any file. The snapshot omits the identity service, grants, sessions and job queue. Revalidate ownership separately. Never point the app at quarantine. This procedure does not provide failover, continuous replay or point-in-time recovery.
