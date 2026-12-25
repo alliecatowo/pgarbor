@@ -82,6 +82,10 @@ use crate::window;
 /// Relations with an OID below this bound are virtual catalog relations (PG `FirstNormalObjectId`).
 const FIRST_NORMAL_OID: u32 = 16384;
 
+/// Scratch key set while expanding a DML target triggered view so its base tables carry
+/// `ROW_MARK_REFERENCE` `ctid` (and `tableoid` when inherited), matching PG 18.7 (`returning:787`).
+const DML_VIEW_ROWMARKS: &str = "dml_view_rowmarks";
+
 /// Internal planner error (a state that the binder should have prevented).
 fn internal(message: impl Into<String>) -> PgError {
     PgError::new(SqlState::INTERNAL_ERROR, message)
@@ -214,14 +218,40 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         q
     };
     crate::placeholder::register(st, &sel.range_table)?;
-    let extras = if pulled.is_empty() {
+    let dml_view_rowmarks = st.scratch.remove(DML_VIEW_ROWMARKS).is_some();
+    let mut extras = if pulled.is_empty() {
         select_extras(sel)?
     } else {
         let (mut from, mut quals) = (sel.from.clone(), sel.where_.iter().cloned().collect());
         pulled.iter().for_each(|p| p.collect(&mut from, &mut quals));
         select_extras(&BoundSelect { from, where_: semijoin::conjunction(quals), ..sel.clone() })?
     };
-    let extras = ScanExtras { rowid: rowid_range_indexes(sel, q), columns_known: true, class_locks: locked_class_indexes(sel, q), ..extras };
+    let mut rowid = rowid_range_indexes(sel, q);
+    if dml_view_rowmarks {
+        let snap = st.ctx.env.snapshot();
+        for rt in row_marks::ranges(&sel.from) {
+            let Ok(entry) = entry_at(&sel.range_table, rt) else { continue };
+            let RangeKind::Relation { oid, only, pseudo: None, .. } = &entry.kind else { continue };
+            if *oid < FIRST_NORMAL_OID {
+                continue;
+            }
+            let Some(rel) = snap.relation(*oid) else { continue };
+            if !matches!(rel.kind, RelKind::Table | RelKind::PartitionedTable) {
+                continue;
+            }
+            if !rowid.contains(&rt) {
+                rowid.push(rt);
+            }
+            let inherited = !only
+                && (rel.kind == RelKind::PartitionedTable
+                    || rel.had_subclass
+                    || !snap.inheritance_children(*oid).is_empty());
+            if inherited && !extras.identity.contains(&(rt, -6)) {
+                extras.identity.push((rt, -6));
+            }
+        }
+    }
+    let extras = ScanExtras { rowid, columns_known: true, class_locks: locked_class_indexes(sel, q), ..extras };
     let mut gates = Vec::new();
     let mut plan = build_from_clause(st, sel, &extras)?;
     add_table_identity(&mut plan, &extras.identity, false);
@@ -977,7 +1007,24 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 st.barrier_scans.insert((level, rt_index));
             }
             let read = if extras.columns_known { without_unread_outputs(query, &extras.columns_of(rt_index)) } else { None };
-            let mut plan = build_query(st, read.as_ref().unwrap_or(query))?;
+            let is_dml_view_target = st.changed_scan == Some((st.current_level(), rt_index));
+            let saved_vm = if is_dml_view_target {
+                st.scratch.insert(DML_VIEW_ROWMARKS, 1)
+            } else {
+                None
+            };
+            let built = build_query(st, read.as_ref().unwrap_or(query));
+            if is_dml_view_target {
+                match saved_vm {
+                    Some(v) => {
+                        st.scratch.insert(DML_VIEW_ROWMARKS, v);
+                    }
+                    None => {
+                        st.scratch.remove(DML_VIEW_ROWMARKS);
+                    }
+                }
+            }
+            let mut plan = built?;
             if let LogicalNode::Project(project) = &mut plan.node
                 && let LogicalNode::LockRows(lock) = &mut project.input.node
             {
@@ -1254,6 +1301,11 @@ fn note_merged(st: &mut PlannerState, q: &BoundQuery) -> Result<()> {
 }
 
 fn build_select_block(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) -> Result<LogicalPlan> {
+    let pushed = push_order_by_into_union_all(sel, q);
+    let (sel, q) = match &pushed {
+        Some((s, qq)) => (s, qq),
+        None => (sel, q),
+    };
     let names = range_names(&sel.range_table);
     in_level(st, names, |st| {
         note_tables(st, &sel.range_table);
@@ -1262,6 +1314,191 @@ fn build_select_block(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) 
         let plan = sort_limit::build_sort_limit_distinct(st, projected, Some(sel), q)?;
         finish_output(st, plan, q)
     })
+}
+
+/// Push computed `ORDER BY` expressions over a simple `UNION ALL` subquery down into each leaf
+/// branch as a resjunk column so `setop`/`append` can plan `Merge Append` (e.g. `inherit:1793`:
+/// `SELECT 1 - id AS c FROM (SELECT id FROM matest3 t1 UNION ALL SELECT id * 2 FROM matest3 t2) ss ORDER BY c`).
+fn push_order_by_into_union_all(sel: &BoundSelect, q: &BoundQuery) -> Option<(BoundSelect, BoundQuery)> {
+    if q.order_by.is_empty()
+        || !q.locking.is_empty()
+        || sel.where_.is_some()
+        || sel.having.is_some()
+        || !sel.group_by.exprs.is_empty()
+        || sel.group_by.sets.is_some()
+        || sel.has_aggs
+        || sel.has_windows
+        || sel.has_target_srfs
+        || sel.distinct != DistinctSpec::None
+        || sel.from.len() != 1
+        || !matches!(sel.from.first(), Some(FromItem::Range(1)))
+    {
+        return None;
+    }
+    let entry = sel.range_table.first()?;
+    let RangeKind::Subquery { query: sub_q } = &entry.kind else {
+        return None;
+    };
+    if !sub_q.ctes.is_empty()
+        || !sub_q.order_by.is_empty()
+        || sub_q.limit.is_some()
+        || sub_q.offset.is_some()
+        || !sub_q.locking.is_empty()
+        || !matches!(&sub_q.body, QueryBody::SetOp(b) if b.op == pgarbor_sql::ir::SetOpKind::Union && b.all)
+    {
+        return None;
+    }
+    fn pure_expr(e: &BoundExpr) -> bool {
+        !e.contains_sublink()
+            && !crate::cte::expr_volatile(e)
+            && !e.contains_srf()
+            && !e.any(&mut |x| matches!(&x.kind, ExprKind::Aggref(_) | ExprKind::WindowFunc(_) | ExprKind::SubPlan(_)))
+    }
+    fn check_union_branches(q: &BoundQuery, width: usize) -> bool {
+        if !q.ctes.is_empty() || !q.order_by.is_empty() || q.limit.is_some() || q.offset.is_some() || !q.locking.is_empty() {
+            return false;
+        }
+        match &q.body {
+            QueryBody::SetOp(b) if b.op == pgarbor_sql::ir::SetOpKind::Union && b.all => {
+                check_union_branches(&b.left, width) && check_union_branches(&b.right, width)
+            }
+            QueryBody::Select(s) => {
+                s.distinct == DistinctSpec::None
+                    && s.group_by.exprs.is_empty()
+                    && s.group_by.sets.is_none()
+                    && s.having.is_none()
+                    && !s.has_aggs
+                    && !s.has_windows
+                    && !s.has_target_srfs
+                    && !s.has_sublinks
+                    && s.target_list.iter().filter(|t| !t.junk).count() == width
+                    && s.target_list.iter().filter(|t| !t.junk).all(|t| pure_expr(&t.expr))
+            }
+            _ => false,
+        }
+    }
+    let width = sub_q.output.len();
+    if width == 0 || !check_union_branches(sub_q, width) {
+        return None;
+    }
+    let mut to_push: Vec<(usize, BoundExpr)> = Vec::new();
+    for key in &q.order_by {
+        if key.using_op.is_some() {
+            return None;
+        }
+        let target = sel.target_list.get(key.target_idx)?;
+        let bare = strip_relabel(&target.expr);
+        if matches!(&bare.kind, ExprKind::Column(_) | ExprKind::Const(_)) {
+            continue;
+        }
+        if !pure_expr(&target.expr) {
+            continue;
+        }
+        let only_sub = !target.expr.any(&mut |x| match &x.kind {
+            ExprKind::Column(c) => {
+                c.levels_up != 0
+                    || c.rt_index != 1
+                    || usize::try_from(c.attnum).ok().is_none_or(|n| n == 0 || n > width)
+            }
+            _ => false,
+        });
+        if only_sub && !to_push.iter().any(|(_, e)| e == &target.expr) {
+            to_push.push((key.target_idx, target.expr.clone()));
+        }
+    }
+    if to_push.is_empty() {
+        return None;
+    }
+    fn append_to_union(q: &mut BoundQuery, pushed: &[BoundExpr]) -> bool {
+        match &mut q.body {
+            QueryBody::SetOp(b) => {
+                if !append_to_union(&mut b.left, pushed) || !append_to_union(&mut b.right, pushed) {
+                    return false;
+                }
+                for e in pushed {
+                    b.types.push(e.ty);
+                    if !b.collations.is_empty() {
+                        b.collations.push(e.collation);
+                    }
+                    q.output.push(pgarbor_sql::ir::OutputColumn {
+                        name: "?column?".to_string(),
+                        ty: e.ty,
+                        origin: None,
+                    });
+                }
+                true
+            }
+            QueryBody::Select(s) => {
+                let visible: Vec<BoundExpr> = s.target_list.iter().filter(|t| !t.junk).map(|t| t.expr.clone()).collect();
+                let mut extra = Vec::with_capacity(pushed.len());
+                for e in pushed {
+                    let mapped = e.clone().transform(&mut |x: BoundExpr| match &x.kind {
+                        ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1 => {
+                            let idx = usize::try_from(c.attnum - 1).map_err(|_| internal("union push col"))?;
+                            let rep = visible.get(idx).cloned().ok_or_else(|| internal("union push oob"))?;
+                            Ok(if x.collation != 0 { rep.collated(x.collation) } else { rep })
+                        }
+                        _ => Ok(x),
+                    });
+                    let Ok(mapped) = mapped else { return false };
+                    extra.push(pgarbor_sql::ir::TargetEntry {
+                        expr: mapped,
+                        name: "?column?".to_string(),
+                        junk: false,
+                        origin: None,
+                    });
+                }
+                // Insert before any trailing junk entries so visible count matches SetOp width.
+                let first_junk = s.target_list.iter().position(|t| t.junk).unwrap_or(s.target_list.len());
+                s.target_list.splice(first_junk..first_junk, extra);
+                for e in pushed {
+                    q.output.push(pgarbor_sql::ir::OutputColumn {
+                        name: "?column?".to_string(),
+                        ty: e.ty,
+                        origin: None,
+                    });
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+    let pushed_exprs: Vec<BoundExpr> = to_push.iter().map(|(_, e)| e.clone()).collect();
+    let mut new_sub = (**sub_q).clone();
+    if !append_to_union(&mut new_sub, &pushed_exprs) {
+        return None;
+    }
+    let mut new_sel = sel.clone();
+    let mut new_q = q.clone();
+    let RangeKind::Subquery { query } = &mut new_sel.range_table[0].kind else {
+        return None;
+    };
+    *query = Box::new(new_sub);
+    let mut next_attnum = width as i16 + 1;
+    let mut remap_idx: Vec<(usize, usize)> = Vec::with_capacity(to_push.len());
+    for (orig_idx, expr) in to_push {
+        new_sel.range_table[0].columns.push(pgarbor_sql::ir::RangeColumn {
+            name: "?column?".to_string(),
+            ty: expr.ty,
+            dropped: false,
+            mark: Default::default(),
+        });
+        let junk_idx = new_sel.target_list.len();
+        new_sel.target_list.push(pgarbor_sql::ir::TargetEntry {
+            expr: BoundExpr::column(0, 1, next_attnum, expr.ty).collated(expr.collation),
+            name: "?column?".to_string(),
+            junk: true,
+            origin: None,
+        });
+        remap_idx.push((orig_idx, junk_idx));
+        next_attnum += 1;
+    }
+    for key in &mut new_q.order_by {
+        if let Some((_, junk_idx)) = remap_idx.iter().find(|(orig, _)| *orig == key.target_idx) {
+            key.target_idx = *junk_idx;
+        }
+    }
+    Some((new_sel, new_q))
 }
 
 fn build_values_block(st: &mut PlannerState, bv: &BoundValues, q: &BoundQuery) -> Result<LogicalPlan> {
@@ -2012,6 +2249,54 @@ mod tests {
         );
         let collapsed = collapse_whole_row_field(&env, sel);
         assert_eq!(collapsed, BoundExpr::column(0, 1, 1, TypeId::OID));
+        Ok(())
+    }
+
+    #[test]
+    fn push_order_by_into_union_all_appends_resjunk_sort_key() -> Result<()> {
+        let (mut kv, mut env) = testing::bootstrapped()?;
+        for ddl in ["create table u1 (id int)", "create table u2 (id int)"] {
+            let raw = pgarbor_sql::parse_one(ddl)?;
+            let bctx = pgarbor_sql::BindContext {
+                env: &env,
+                session: pgarbor_sql::BindSession { database: "postgres".into() },
+                io_config: pgarbor_types::IoConfig::default(),
+                statement_timestamp: 0,
+                declared_params: Vec::new(),
+                transform_null_equals: false,
+            };
+            let bound = pgarbor_sql::bind(&raw, &bctx)?;
+            let (_, next) = testing::run(&mut kv, &env, |t| match &bound.statement {
+                pgarbor_sql::ir::BoundStatement::CreateTable(s) => t.create_table(s).map(|_| ()),
+                _ => Ok(()),
+            })?;
+            env = next;
+        }
+        let sql = "select 1 - id as c from (select id from u1 t1 union all select id * 2 from u2 t2) ss order by c";
+        let raw = pgarbor_sql::parse_one(sql)?;
+        let bctx = pgarbor_sql::BindContext {
+            env: &env,
+            session: pgarbor_sql::BindSession { database: "postgres".into() },
+            io_config: pgarbor_types::IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let bound = pgarbor_sql::bind(&raw, &bctx)?;
+        let pgarbor_sql::ir::BoundStatement::Query(q) = bound.statement else {
+            panic!("expected query");
+        };
+        let QueryBody::Select(sel) = &q.body else {
+            panic!("expected select");
+        };
+        let (pushed_sel, pushed_q) = push_order_by_into_union_all(sel, &q).expect("should push order by");
+        assert_eq!(pushed_sel.target_list.len(), 2);
+        assert!(pushed_sel.target_list[1].junk);
+        assert_eq!(pushed_q.order_by[0].target_idx, 1);
+        let RangeKind::Subquery { query: sub_q } = &pushed_sel.range_table[0].kind else {
+            panic!("expected subquery");
+        };
+        assert_eq!(sub_q.output.len(), 2);
         Ok(())
     }
 }
