@@ -89,7 +89,7 @@ pub struct ServeOpts {
     /// Also listen on a Unix socket `<DIR>/.s.PGSQL.<port>` (unix only).
     #[arg(long, value_name = "DIR")]
     pub socket_dir: Option<PathBuf>,
-    /// Client authentication method.
+    /// Listener authentication method. Omit when using -c hba_file=FILE.
     #[arg(long, value_enum, default_value_t = AuthArg::Auto)]
     pub auth: AuthArg,
     /// Require a trusted client certificate alongside a password method. Needs -c ssl_ca_file=FILE.
@@ -107,9 +107,11 @@ pub struct ServeOpts {
     /// limit, `listen_addresses` one bind host; these override their dedicated options.
     /// Require TCP encryption with -c ssl=on -c ssl_cert_file=server.crt -c ssl_key_file=server.key.
     /// ssl_min_protocol_version accepts TLSv1.2 (default) or TLSv1.3.
+    /// Use -c hba_file=FILE for ordered local, host, hostssl and hostnossl rules.
+    /// The first match selects authentication. Unmatched clients are refused.
     #[arg(short = 'c', long = "set", value_name = "NAME=VALUE")]
     pub settings: Vec<String>,
-    /// Allow non-loopback `--host` (use --auth password|md5|scram-sha-256|cert).
+    /// Allow non-loopback `--host` with password or certificate authentication.
     #[arg(long)]
     pub allow_nonloopback: bool,
     /// Append every wire message of every connection to this JSONL file (diagnostics).

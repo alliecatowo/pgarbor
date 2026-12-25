@@ -127,7 +127,47 @@ psql 'postgres://developer@127.0.0.1:5432/postgres?sslmode=verify-full' \
 
 Use a private CA dedicated to your database clients. With `--auth cert`, anyone who can issue certificates through that CA can act as any login role, including `postgres`. Never point `ssl_ca_file` at a general-purpose system trust store.
 
-The policy covers every branch served by this listener. A certificate cannot create a role or grant LOGIN. PGArbor supports a subset of [PostgreSQL certificate authentication](https://www.postgresql.org/docs/18/auth-cert.html). Role maps and per-host rules are pending. Restart the listener to replace the trust bundle.
+The policy covers every branch served by this listener. A certificate cannot create a role or grant LOGIN. PGArbor supports a subset of [PostgreSQL certificate authentication](https://www.postgresql.org/docs/18/auth-cert.html). Use [host authentication rules](/docs/cli#control-access-by-host) to vary authentication by role or address. Role maps are pending. Restart the listener to replace the trust bundle.
+
+## Control access by host
+
+Use `-c hba_file=PATH` when different clients need different authentication on one listener. For example, require a certificate and a password for a deploy job while developers use SCRAM passwords.
+
+Create the login roles `deploy` and `developer` with SCRAM passwords first. Issue the job a client certificate with CN `deploy`. Save the following as `$HOME/private/pg_hba.conf`.
+
+```text
+# Type    Database  Role       Address         Method          Options
+hostssl   postgres  deploy     127.0.0.1/32    scram-sha-256   clientcert=verify-full
+hostssl   postgres  developer  127.0.0.1/32    scram-sha-256
+host      all       all        all             reject
+```
+
+Start the listener with the same server identity and client CA used above. Omit `--auth` and `--clientcert` because the file selects them.
+
+```sh
+pgarbor serve dev.pga \
+  -c hba_file="$HOME/private/pg_hba.conf" \
+  -c ssl=on \
+  -c ssl_cert_file="$HOME/private/server.crt" \
+  -c ssl_key_file="$HOME/private/server.key" \
+  -c ssl_ca_file="$HOME/private/client-ca.crt"
+```
+
+Connect as `developer` with the server CA and a password. For `deploy`, also set `PGSSLCERT` and `PGSSLKEY` to the job's certificate and key. The example denies other roles, including `postgres`. Test changes with disposable data before using them on shared branches.
+
+**The first matching line decides.** A failed challenge ends the login. An unmatched client is refused, including on loopback. PGArbor parses the complete file before opening a listener. Restart to apply edits. Branches served on demand inherit that snapshot. A standalone `branch exec` without a running listener uses its own local configuration.
+
+| Field | Accepted values |
+| --- | --- |
+| Type | `local` for Unix sockets, `host` for TCP, `hostssl` for encrypted TCP, `hostnossl` for plaintext TCP |
+| Database and role | `all` or comma-separated simple names without spaces. Database also accepts `sameuser` |
+| Address | IPv4 or IPv6 network in CIDR notation, or `all`. Omit for `local` |
+| Method | `reject`, `scram-sha-256`, `md5`, `password`, local-only `trust`, or `cert` on `hostssl` |
+| Option | `clientcert=verify-ca` or `clientcert=verify-full` on a `hostssl` password rule |
+
+A TLS listener still requires encryption for every connection. A rule cannot enable plaintext on it. Configure `ssl_ca_file` when the file contains a certificate rule. TLS validates any certificate presented before the server knows which role is connecting. A missing certificate is allowed only if the matching rule permits it. [Revocation checks](/docs/cli#revoke-a-client-certificate) apply to every presented certificate.
+
+This is a subset of [PostgreSQL host authentication](https://www.postgresql.org/docs/18/auth-pg-hba-conf.html). Use numeric network prefixes with zero host bits. Quoted names, role groups, hostnames, regular expressions, includes, line continuations and live reload are unsupported.
 
 ## Revoke a client certificate
 

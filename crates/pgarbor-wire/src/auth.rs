@@ -151,8 +151,16 @@ pub fn authenticate(
     startup: &StartupInfo,
     deadline: std::time::Instant,
 ) -> WireResult<()> {
-    let client = shared.config.tls_identity.as_ref().and_then(|identity| identity.client_policy());
-    if (shared.config.auth == AuthPolicy::Cert && client != Some(crate::tls::ClientCert::VerifyFull))
+    let (policy, client) = if let Some(rules) = &shared.config.hba {
+        let encrypted = matches!(io.reader.stream(), crate::transport::Stream::Tls { .. });
+        match rules.select(io.peer(), encrypted, &startup.database, &startup.user) {
+            Ok(selected) => selected,
+            Err(error) => return send_fatal(io, error),
+        }
+    } else {
+        (shared.config.auth, shared.config.tls_identity.as_ref().and_then(|identity| identity.client_policy()))
+    };
+    if (policy == AuthPolicy::Cert && client != Some(crate::tls::ClientCert::VerifyFull))
         || client.is_some_and(|policy| !crate::tls::permits_role(io.reader.stream(), policy, &startup.user))
     {
         return send_fatal(io, PgError::new(SqlState::INVALID_AUTHORIZATION_SPECIFICATION,
@@ -162,7 +170,7 @@ pub fn authenticate(
         Ok(r) => r,
         Err(e) => return send_fatal(io, e),
     };
-    let method = match choose_method(shared.config.auth, role.as_ref(), io.peer(), &startup.user, &startup.database) {
+    let method = match choose_method(policy, role.as_ref(), io.peer(), &startup.user, &startup.database) {
         Ok(m) => m,
         Err(e) => return send_fatal(io, e),
     };

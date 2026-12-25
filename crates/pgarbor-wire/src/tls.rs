@@ -24,6 +24,12 @@ pub enum ClientCert {
     VerifyFull,
 }
 
+#[derive(Clone, Copy)]
+enum ClientMode {
+    Listener(ClientCert),
+    PerRule,
+}
+
 #[derive(Clone)]
 pub struct Identity {
     config: Arc<rustls::ServerConfig>,
@@ -31,7 +37,7 @@ pub struct Identity {
     cert: String,
     key: String,
     minimum: String,
-    client: Option<(ClientCert, String)>,
+    client: Option<(ClientMode, String)>,
     crl: Option<String>,
 }
 
@@ -74,7 +80,14 @@ impl Identity {
     }
 
     pub(crate) fn client_policy(&self) -> Option<ClientCert> {
-        self.client.as_ref().map(|(policy, _)| *policy)
+        match &self.client {
+            Some((ClientMode::Listener(policy), _)) => Some(*policy),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn per_rule(&self) -> bool {
+        matches!(self.client, Some((ClientMode::PerRule, _)))
     }
 
     pub(crate) fn settings(&self) -> [(String, String); 7] {
@@ -101,7 +114,7 @@ fn invalid(message: &str) -> PgError {
 }
 
 struct ClientTrust<'a> {
-    policy: ClientCert,
+    policy: ClientMode,
     ca: &'a Path,
     crl: Option<&'a Path>,
 }
@@ -139,14 +152,22 @@ impl ServerConfig {
     pub fn require_mutual_tls(
         &mut self, cert: &Path, key: &Path, minimum: &str, ca: &Path, policy: ClientCert,
     ) -> Result<()> {
-        self.configure_tls(cert, key, minimum, Some(ClientTrust { policy, ca, crl: None }))
+        self.configure_tls(cert, key, minimum, Some(ClientTrust { policy: ClientMode::Listener(policy), ca, crl: None }))
     }
 
     /// Require a current signed revocation list for every issuer in the client chain.
     pub fn require_mutual_tls_with_crl(
         &mut self, cert: &Path, key: &Path, minimum: &str, ca: &Path, policy: ClientCert, crl: &Path,
     ) -> Result<()> {
-        self.configure_tls(cert, key, minimum, Some(ClientTrust { policy, ca, crl: Some(crl) }))
+        self.configure_tls(cert, key, minimum, Some(ClientTrust { policy: ClientMode::Listener(policy), ca, crl: Some(crl) }))
+    }
+
+    /// Request a certificate at TLS negotiation. HBA selects whether it is
+    /// mandatory after the client supplies its startup database and role.
+    pub fn require_hba_tls(
+        &mut self, cert: &Path, key: &Path, minimum: &str, ca: &Path, crl: Option<&Path>,
+    ) -> Result<()> {
+        self.configure_tls(cert, key, minimum, Some(ClientTrust { policy: ClientMode::PerRule, ca, crl }))
     }
 
     fn configure_tls(
@@ -190,6 +211,9 @@ impl ServerConfig {
             }
             if roots.is_empty() { return Err(invalid("ssl_ca_file must contain trusted client CA certificates")); }
             let mut verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
+            if matches!(trust.policy, ClientMode::PerRule) {
+                verifier = verifier.allow_unauthenticated();
+            }
             if let Some(path) = crl {
                 verifier = verifier.with_crls(revocation_lists(path)?).enforce_revocation_expiration();
             }
