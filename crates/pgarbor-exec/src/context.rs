@@ -51,6 +51,10 @@ pub trait GucAccess {
         Ok(Vec::new())
     }
     /// The seed of a `SET seed` not yet applied to the session PRNG.
+    /// What the parameters' values take, as (bytes, allocations).
+    fn held_memory(&self) -> (u64, u64) {
+        (0, 0)
+    }
     /// A temporary table is being accessed: `temp_buffers` cannot change from here on.
     fn temp_buffers_used(&self) {}
     fn take_seed(&self) -> Option<f64> {
@@ -352,6 +356,18 @@ pub trait EngineServices {
     }
     fn safe_snapshot_blocking_pids(&self, _pid: i32) -> Vec<i32> {
         Vec::new()
+    }
+    fn replication_origins(&self) -> Option<&dyn crate::replication_origin::ReplicationOrigins> {
+        None
+    }
+    /// The memory the session holds for prepared statements and cursors.
+    fn held_memory(&self) -> Vec<pgarbor_catalog::session::MemoryContext> {
+        Vec::new()
+    }
+    fn server_log(&self, _message: &str) {}
+    /// Ask the backend `pid` to log its memory contexts; false when there is none.
+    fn request_memory_log(&self, _pid: i32) -> bool {
+        false
     }
     /// Host path of the database file, whose directory is the data directory of server-side file names;
     /// `None` without a host file (amendment exec-large-object-files).

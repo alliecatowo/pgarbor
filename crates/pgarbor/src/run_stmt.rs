@@ -157,6 +157,9 @@ impl Session {
     ) -> Result<StatementOutput> {
         let shared = Arc::clone(self.handle.shared());
         let text = raw.source.text().to_string();
+        if shared.interrupts.take_memory_log() {
+            self.log_memory_contexts();
+        }
         let identified = self.identifies_queries();
         let query_id = identified.then(|| crate::query_id::query_id(&text));
         shared.update_activity(|a| {

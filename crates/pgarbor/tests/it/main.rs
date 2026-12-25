@@ -109,6 +109,8 @@ mod window_run_condition;
 mod apps;
 mod c_functions;
 mod temp_buffers;
+mod memory_contexts;
+mod replication_origins;
 mod partition_whole_row_key;
 mod group_key_unique_index;
 mod pushdown_below_windows;

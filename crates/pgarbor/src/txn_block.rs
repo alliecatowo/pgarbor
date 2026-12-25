@@ -382,6 +382,7 @@ impl Session {
         let pid = self.pid();
         large_object::end_transaction(pid);
         cursors::end_transaction(self.session_key());
+        self.db.end_replayed_transaction(pid, committed);
         {
             let mut listen = self.listen.borrow_mut();
             if committed {

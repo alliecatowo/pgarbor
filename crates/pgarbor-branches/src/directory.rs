@@ -168,6 +168,22 @@ pub fn store_auto_conf(dir: &mut dyn KvWrite, settings: &[(String, String)]) -> 
     dir.put(&keys::meta_key(meta::META_AUTO_CONF), &bytes)
 }
 
+/// How far the replication origins have come: `(roident, remote_lsn, local_lsn)`, under `Mreplorigin`.
+pub fn replication_progress(dir: &dyn KvRead) -> Result<Vec<(u32, u64, u64)>> {
+    match dir.get(&keys::meta_key(META_REPLICATION_PROGRESS))? {
+        Some(value) => serde_json::from_slice(&value).map_err(|_| crate::error::directory_corrupt("bad replication progress")),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Write `Mreplorigin`.
+pub fn store_replication_progress(dir: &mut dyn KvWrite, progress: &[(u32, u64, u64)]) -> Result<()> {
+    let bytes = serde_json::to_vec(progress).map_err(|_| PgError::internal("cannot encode replication progress"))?;
+    dir.put(&keys::meta_key(META_REPLICATION_PROGRESS), &bytes)
+}
+
+const META_REPLICATION_PROGRESS: &str = "replorigin";
+
 /// `Morigin` decoded, if present.
 pub fn origin(dir: &dyn KvRead) -> Result<Option<ExportOrigin>> {
     match dir.get(&keys::meta_key(meta::META_ORIGIN))? {

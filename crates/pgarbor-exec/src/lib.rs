@@ -97,6 +97,8 @@ pub mod index_maint;
 mod internal_fn;
 pub mod index_method;
 mod memory_model;
+pub mod replication_origin;
+pub mod memory_contexts;
 mod local_buffers;
 pub mod memtxn;
 pub mod modify;

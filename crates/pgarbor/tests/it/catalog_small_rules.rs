@@ -45,7 +45,7 @@ fn partition_of_a_table_in_use_and_function_message_level() {
 fn views_of_things_the_engine_has_none_of_are_empty() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");
-    for view in ["pg_aios", "pg_backend_memory_contexts", "pg_shmem_allocations"] {
+    for view in ["pg_aios", "pg_shmem_allocations"] {
         assert!(rows(&mut s, &format!("SELECT * FROM {view}")).is_empty());
     }
 }

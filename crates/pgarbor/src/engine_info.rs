@@ -54,7 +54,42 @@ pub struct SessionServices<'a> {
     pub read_only: bool,
 }
 
+impl pgarbor_exec::replication_origin::ReplicationOrigins for SessionServices<'_> {
+    fn all(&self) -> Result<Vec<(pgarbor_common::Oid, u64, u64)>> {
+        self.db.engine().branches().replication_progress()
+    }
+    fn set_progress(&self, origin: pgarbor_common::Oid, progress: Option<(u64, u64)>) -> Result<()> {
+        self.db.engine().branches().set_replication_progress(origin, progress)
+    }
+    fn session(&self) -> Option<pgarbor_common::Oid> {
+        self.origin_sessions().get(&self.shared.id.0).map(|s| s.0)
+    }
+    fn set_session(&self, origin: Option<pgarbor_common::Oid>) {
+        let mut all = self.origin_sessions();
+        match origin {
+            Some(origin) => all.insert(self.shared.id.0, (origin, None)),
+            None => all.remove(&self.shared.id.0),
+        };
+    }
+    fn holder(&self, origin: pgarbor_common::Oid) -> Option<i32> {
+        let mut all = self.origin_sessions();
+        // A backend that has ended holds nothing.
+        all.retain(|pid, _| *pid == self.shared.id.0 || self.db.engine().has_session(SessionId(*pid)));
+        all.iter().find(|(_, s)| s.0 == origin).map(|(pid, _)| *pid)
+    }
+    fn set_commit_position(&self, remote: Option<u64>) {
+        if let Some(s) = self.origin_sessions().get_mut(&self.shared.id.0) {
+            s.1 = remote;
+        }
+    }
+}
+
 impl SessionServices<'_> {
+    fn origin_sessions(&self) -> std::sync::MutexGuard<'_, HashMap<i32, (pgarbor_common::Oid, Option<u64>)>> {
+        self.db.inner.origin_sessions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+
     /// The parent of branch `name`, while that parent still exists.
     fn parent_branch(&self, name: &str) -> Result<Option<String>> {
         let branches = self.db.list_branches(false)?;
@@ -174,6 +209,7 @@ impl EngineServices for SessionServices<'_> {
     fn transaction_ended(&self, committed: bool) {
         let pid = self.shared.id.0;
         pgarbor_exec::large_object::end_transaction(pid);
+        self.db.end_replayed_transaction(pid, committed);
         pgarbor_exec::cursors::end_transaction(self.session_key());
         let mut listen = self.listen.borrow_mut();
         if committed {
@@ -431,6 +467,40 @@ impl EngineServices for SessionServices<'_> {
     }
     fn safe_snapshot_blocking_pids(&self, pid: i32) -> Vec<i32> {
         diag::safe_snapshot_blocking_pids(self.db.engine(), SessionId(pid))
+    }
+    fn replication_origins(&self) -> Option<&dyn pgarbor_exec::replication_origin::ReplicationOrigins> {
+        Some(self)
+    }
+    fn held_memory(&self) -> Vec<pgarbor_catalog::session::MemoryContext> {
+        use pgarbor_catalog::session::MemoryContext;
+        let mut all = Vec::new();
+        for name in self.prepared.names() {
+            let Some(ps) = self.prepared.get(&name) else { continue };
+            let types = (ps.declared.capacity() + ps.param_types.capacity()) * std::mem::size_of::<pgarbor_types::TypeId>();
+            let bytes = ps.name.capacity() + ps.text.capacity() + types;
+            let blocks = [ps.name.capacity(), ps.text.capacity(), ps.declared.capacity(), ps.param_types.capacity()];
+            all.push(MemoryContext {
+                name: "CachedPlanSource",
+                ident: Some(ps.text.clone()),
+                bytes: bytes as u64,
+                blocks: blocks.iter().filter(|c| **c > 0).count() as u64,
+            });
+        }
+        for c in pgarbor_exec::cursors::listed(self.session_key()) {
+            all.push(MemoryContext {
+                name: "PortalContext",
+                bytes: (c.name.len() + c.statement.len()) as u64,
+                blocks: u64::from(!c.name.is_empty()) + u64::from(!c.statement.is_empty()),
+                ident: Some(c.name),
+            });
+        }
+        all
+    }
+    fn server_log(&self, message: &str) {
+        self.db.server_log(message);
+    }
+    fn request_memory_log(&self, pid: i32) -> bool {
+        self.db.engine().request_memory_log(SessionId(pid))
     }
     fn database_file(&self) -> Option<std::path::PathBuf> {
         self.db.engine().container().host_path()
