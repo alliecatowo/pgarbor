@@ -36,6 +36,28 @@ mod with_the_test_library {
     }
 
     #[test]
+    fn a_support_function_gives_rows_and_selectivity() {
+        let db = Database::in_memory().expect("create");
+        let mut s = session(&db, "main");
+        for sql in [
+            "CREATE TABLE t (a int, b int)",
+            "INSERT INTO t SELECT g, g FROM generate_series(1, 10000) g",
+            "ANALYZE t",
+            "CREATE FUNCTION test_support_func(internal) RETURNS internal AS 'regress', 'test_support_func' LANGUAGE C STRICT",
+            "CREATE FUNCTION my_eq(int, int) RETURNS bool LANGUAGE internal AS 'int4eq'",
+            "CREATE FUNCTION my_series(int, int) RETURNS SETOF int LANGUAGE internal AS 'generate_series_int4' SUPPORT test_support_func",
+        ] {
+            execute(&mut s, sql);
+        }
+        let plan = |s: &mut _, q: &str| format!("{:?}", rows(s, &format!("EXPLAIN {q}")));
+        let filter = "SELECT * FROM t WHERE my_eq(a, 42)";
+        assert!(!plan(&mut s, filter).contains("rows=1 "));
+        execute(&mut s, "ALTER FUNCTION my_eq(int, int) SUPPORT test_support_func");
+        assert!(plan(&mut s, filter).contains("rows=1 "), "{}", plan(&mut s, filter));
+        assert!(plan(&mut s, "SELECT * FROM my_series(1, 10)").contains("rows=10 "));
+    }
+
+    #[test]
     fn functions_are_made_found_and_called() {
         let db = Database::in_memory().expect("create");
         let mut s = session(&db, "main");
