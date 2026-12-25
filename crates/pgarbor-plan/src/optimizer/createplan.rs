@@ -246,6 +246,30 @@ impl PlannerInfo {
         node
     }
 
+    /// The child plan of an `Append` or `Merge Append` at `parent`, sorted by its merge keys if needed and converted to
+    /// `parent`'s column layout.
+    pub(crate) fn create_append_child(&mut self, st: &mut PlannerState, parent: &Path, subpath: &Path, limit_tuples: f64, sort: bool) -> Result<PlanNode> {
+        st.below = Below::default();
+        let level = self.p.level;
+        crate::planner::at_level(st, level, |st| {
+            let mut subplan = self.create_plan_recurse(st, subpath)?;
+            if sort && !parent.pathkeys.is_empty() && !pathkeys_contained_in(&parent.pathkeys, &subpath.pathkeys) {
+                let view = self.enter(subpath.parent);
+                let sorted = self.make_sort_from_pathkeys(st, subplan, subpath, &parent.pathkeys, limit_tuples);
+                self.leave(view);
+                subplan = sorted?;
+            }
+            let mut laid = self.in_layout_of(st, vec![(subplan, subpath.parent)], parent.parent)?;
+            laid.pop().ok_or_else(|| PgError::internal("an append without inputs"))
+        })
+    }
+
+    /// Run-time partition pruning info for an `Append` or `Merge Append` exposed to upper append flattening.
+    pub(crate) fn append_prune(&mut self, st: &mut PlannerState, best_path: &Path, subpaths: &[Rc<Path>]) -> Result<Option<Box<PruneTree>>> {
+        let level = self.p.level;
+        crate::planner::at_level(st, level, |st| self.make_partition_pruneinfo(st, best_path, subpaths))
+    }
+
     /// PG `create_append_plan`.
     fn create_append_plan(&mut self, st: &mut PlannerState, best_path: &Path, subpaths: &[Rc<Path>], first_partial_path: usize) -> Result<PlanNode> {
         let mut children = Vec::with_capacity(subpaths.len());

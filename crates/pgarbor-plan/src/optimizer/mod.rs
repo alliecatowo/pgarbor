@@ -93,19 +93,62 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal, equal:
     let pathlist: Vec<_> = pathlist.iter().map(of).collect();
     let partial_pathlist: Vec<_> = partial_pathlist.iter().map(of).collect();
     let root = Rc::new(RefCell::new(root));
-    let made = |st: &PlannerState, path: Rc<pathnodes::Path>, order: Vec<SortKeySpec>, rows: f64| {
-        let (root, chosen) = (Rc::clone(&root), Rc::clone(&path));
-        let made = crate::paths::Path::new(st, path.cost, rows, width, move |st| root.borrow_mut().create_plan(st, &chosen));
-        crate::paths::Path { disabled: path.disabled_nodes, order, safe: path.parallel_safe, workers: path.parallel_workers, ..made }
+    let made = |st: &mut PlannerState, path: Rc<pathnodes::Path>, order: Vec<SortKeySpec>, rows: f64| -> Result<crate::paths::Path> {
+        let flat = match &path.node {
+            pathnodes::PathNode::MergeAppend(a) if !path.parallel_aware && path.required_outer.is_empty() && a.subpaths.len() > 1 => {
+                Some((&a.subpaths, a.limit_tuples, true))
+            }
+            pathnodes::PathNode::Append(a) if !path.parallel_aware && path.required_outer.is_empty() && path.pathkeys.is_empty() && a.subpaths.len() > 1 => {
+                Some((&a.subpaths, a.limit_tuples, false))
+            }
+            _ => None,
+        };
+        let mut parts = Vec::new();
+        let mut prune = None;
+        if let Some((subpaths, limit_tuples, sort)) = flat {
+            if root.borrow().rel(path.parent).is_simple() {
+                prune = root.borrow_mut().append_prune(st, &path, subpaths)?.map(|p| Rc::new(*p));
+                for subpath in subpaths {
+                    let (disabled, cost) = if sort && !pathkeys::pathkeys_contained_in(&path.pathkeys, &subpath.pathkeys) {
+                        root.borrow().cost_sort(st, subpath.disabled_nodes, subpath.cost.total, subpath.rows, subpath.width, limit_tuples)
+                    } else {
+                        (subpath.disabled_nodes, subpath.cost)
+                    };
+                    let (root_c, parent_c, sub_c) = (Rc::clone(&root), Rc::clone(&path), Rc::clone(subpath));
+                    let part = crate::paths::Path::new(st, cost, subpath.rows, width, move |st| {
+                        root_c.borrow_mut().create_append_child(st, &parent_c, &sub_c, limit_tuples, sort)
+                    });
+                    let part_order = if sort { order.clone() } else { Vec::new() };
+                    parts.push(Rc::new(crate::paths::Path {
+                        disabled,
+                        order: part_order,
+                        safe: subpath.parallel_safe,
+                        workers: subpath.parallel_workers,
+                        ..part
+                    }));
+                }
+            }
+        }
+        let (root_c, chosen) = (Rc::clone(&root), Rc::clone(&path));
+        let made = crate::paths::Path::new(st, path.cost, rows, width, move |st| root_c.borrow_mut().create_plan(st, &chosen));
+        Ok(crate::paths::Path {
+            disabled: path.disabled_nodes,
+            order,
+            safe: path.parallel_safe,
+            workers: path.parallel_workers,
+            parts,
+            prune,
+            ..made
+        })
     };
     let mut rel = Rel::new(goal.first_rows(), Rc::clone(equal));
     rel.consider_parallel = consider_parallel;
     for (path, order) in pathlist {
-        rel.add(made(st, path, order, rows));
+        rel.add(made(st, path, order, rows)?);
     }
     for (path, order) in partial_pathlist {
         let rows = path.rows;
-        rel.add_partial(made(st, path, order, rows));
+        rel.add_partial(made(st, path, order, rows)?);
     }
     if rel.paths.is_empty() {
         return Err(pgarbor_common::PgError::internal("could not devise a query plan for the given query"));

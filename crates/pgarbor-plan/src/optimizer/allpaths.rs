@@ -108,6 +108,9 @@ impl PlannerInfo {
         self.rels[rel].consider_partitionwise_join = st.ctx.options.enable_partitionwise_join && partitioned && !whole_row;
         self.set_relation_partition_info(st, rel, table.oid, id, None)?;
         self.add_member_rels(st, rel, id, &root, &root.tree, &[])?;
+        if !self.rels[rel].live_children.is_empty() && st.ctx.options.enable_partitionwise_aggregate && partitioned {
+            crate::partition_agg::note_scan(st, self.p.level, scan.rt_index, table.oid, &root.tree)?;
+        }
         let rows = self.rels[rel].rows;
         if let Some(entry) = self.p.entry_mut(id) {
             entry.rows = rows.max(1.0);

@@ -8,6 +8,7 @@ use pgarbor_common::Result;
 use pgarbor_sql::ir::BoundExpr;
 
 use super::initsplan::UniqueBy;
+use super::pathkeys::pathkeys_contained_in;
 use super::pathnodes::{
     AppendPath, GatherPath, HashPath, JoinCostWorkspace, JoinPath, JoinPathExtraData, JoinType, MemoizePath, MergeAppendPath, MergePath, Path, PathKey, PathNode,
     PlannerInfo, RelId, RelOptInfo, SortPath, UniqueMethod, UniquePath,
@@ -394,7 +395,8 @@ impl PlannerInfo {
         }
         let first_partial_path = subpaths.len();
         subpaths.append(&mut partial_subpaths);
-        let limit_tuples = if self.rels[rel].relids == self.all_query_rels { self.limit_tuples } else { -1.0 };
+        let full_order = pathkeys.is_empty() || (!self.any_sequence && pathkeys_contained_in(&self.query_pathkeys, &pathkeys));
+        let limit_tuples = if self.rels[rel].relids == self.all_query_rels && full_order { self.limit_tuples } else { -1.0 };
         let parallel_safe = self.rels[rel].consider_parallel && subpaths.iter().all(|p| p.parallel_safe);
         let ppi_clauses = subpaths.first().filter(|_| !required_outer.is_empty()).map(|p| p.ppi_clauses.clone()).unwrap_or_default();
         let node = PathNode::Append(AppendPath { subpaths, first_partial_path, limit_tuples });
@@ -423,7 +425,8 @@ impl PlannerInfo {
 
     /// PG `create_merge_append_path`.
     pub(crate) fn create_merge_append_path(&mut self, st: &PlannerState, rel: RelId, subpaths: Vec<Rc<Path>>, pathkeys: Vec<PathKey>) -> Path {
-        let limit_tuples = if self.rels[rel].relids == self.all_query_rels { self.limit_tuples } else { -1.0 };
+        let full_order = !self.any_sequence && pathkeys_contained_in(&self.query_pathkeys, &pathkeys);
+        let limit_tuples = if self.rels[rel].relids == self.all_query_rels && full_order { self.limit_tuples } else { -1.0 };
         let parallel_safe = self.rels[rel].consider_parallel && subpaths.iter().all(|p| p.parallel_safe);
         let (mut rows, mut disabled_nodes, mut input) = (0.0, 0, Cost::default());
         for subpath in &subpaths {
