@@ -6,3 +6,4 @@
 !worker/*.mjs
 !lib/projects.ts
 !LICENSE
+!lib/fixture-policy.ts
