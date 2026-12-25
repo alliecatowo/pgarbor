@@ -222,7 +222,7 @@ impl ContainerInner {
             return Ok(durable_seq);
         };
         if self.syncing()
-            && let Err(e) = st.pager.sync_data()
+            && let Err(e) = st.pager.sync_barrier()
         {
             self.poison(format!("fsync before deferred superblock failed: {}", e.message));
             return Err(e);

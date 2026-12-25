@@ -70,6 +70,33 @@ pub struct Pager {
     syncs: AtomicU64,
 }
 
+/// Encode `page` directly into a zeroed `page_size`-byte slice inside a coalesced write buffer.
+fn encode_page_into_slot(dst: &mut [u8], expected_id: u64, page: &Page, cap: usize) -> Result<()> {
+    if expected_id == 0 || page.id.is_none() || page.id.0 != expected_id {
+        return Err(PgError::internal(format!(
+            "cannot encode page with mismatched id (key {expected_id}, header {})",
+            page.id.0
+        )));
+    }
+    if page.payload.len() > cap {
+        return Err(PgError::internal(format!(
+            "payload length {} exceeds page capacity {cap}",
+            page.payload.len()
+        )));
+    }
+    let mut hdr = [0u8; PAGE_HEADER_LEN];
+    hdr[0..4].copy_from_slice(&PAGE_MAGIC.to_le_bytes());
+    hdr[4] = page.kind.as_u8();
+    hdr[8..16].copy_from_slice(&page.id.0.to_le_bytes());
+    hdr[16..24].copy_from_slice(&page.commit_seq.0.to_le_bytes());
+    hdr[28..32].copy_from_slice(&(page.payload.len() as u32).to_le_bytes());
+    let crc = crate::format::page::page_checksum(&hdr, &page.payload);
+    hdr[24..28].copy_from_slice(&crc.to_le_bytes());
+    dst[..PAGE_HEADER_LEN].copy_from_slice(&hdr);
+    dst[PAGE_HEADER_LEN..PAGE_HEADER_LEN + page.payload.len()].copy_from_slice(&page.payload);
+    Ok(())
+}
+
 /// Fill `buf` from `offset` until it is full or EOF is reached. Returns the number of bytes
 /// actually read; the caller is responsible for the zero tail (buffers are pre-zeroed).
 fn read_fill_at(file: &dyn FileIo, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -259,29 +286,9 @@ impl Pager {
             let total_bytes = count * ps;
             run_buf.clear();
             run_buf.resize(total_bytes, 0);
-            for (slot, (_, page)) in snapshot[start..end].iter().enumerate() {
-                if page.id.is_none() {
-                    return Err(PgError::internal("cannot encode a page with PageId::NONE"));
-                }
-                if page.payload.len() > cap {
-                    return Err(PgError::internal(format!(
-                        "payload length {} exceeds page capacity {cap}",
-                        page.payload.len()
-                    )));
-                }
+            for (slot, (id, page)) in snapshot[start..end].iter().enumerate() {
                 let base = slot * ps;
-                let dst = &mut run_buf[base..base + ps];
-                let mut hdr = [0u8; PAGE_HEADER_LEN];
-                hdr[0..4].copy_from_slice(&PAGE_MAGIC.to_le_bytes());
-                hdr[4] = page.kind.as_u8();
-                hdr[8..16].copy_from_slice(&page.id.0.to_le_bytes());
-                hdr[16..24].copy_from_slice(&page.commit_seq.0.to_le_bytes());
-                hdr[28..32].copy_from_slice(&(page.payload.len() as u32).to_le_bytes());
-                let crc = crate::format::page::page_checksum(&hdr, &page.payload);
-                hdr[24..28].copy_from_slice(&crc.to_le_bytes());
-                dst[..PAGE_HEADER_LEN].copy_from_slice(&hdr);
-                dst[PAGE_HEADER_LEN..PAGE_HEADER_LEN + page.payload.len()]
-                    .copy_from_slice(&page.payload);
+                encode_page_into_slot(&mut run_buf[base..base + ps], *id, page, cap)?;
             }
             let offset = page_offset(ps_u32, PageId(snapshot[start].0));
             let started = pgarbor_common::time::Instant::now();
@@ -333,6 +340,81 @@ impl Pager {
     /// succeeds. Does not call `sync_data()`. Safe to call when empty or under writer lock.
     pub fn flush_deferred(&self) -> Result<usize> {
         self.flush_deferred_detached()
+    }
+    /// Encode and write `dirty` pages directly into coalesced run buffers (no per-page `Vec<u8>`
+    /// allocation or intermediate copy). Validates every page before issuing any write.
+    pub(crate) fn write_dirty_pages(&self, dirty: &HashMap<u64, PageRef>) -> Result<()> {
+        if dirty.is_empty() {
+            return Ok(());
+        }
+        let ps_u32 = self.page_size;
+        let ps = ps_u32 as usize;
+        let cap = payload_capacity(ps_u32);
+        let mut sorted: Vec<(u64, &Page)> = Vec::with_capacity(dirty.len());
+        for (&id, page) in dirty {
+            if id == 0 || page.id.is_none() || page.id.0 != id {
+                return Err(PgError::internal(format!(
+                    "cannot write page with invalid or mismatched id (key {id}, header {})",
+                    page.id.0
+                )));
+            }
+            if page.payload.len() > cap {
+                return Err(PgError::internal(format!(
+                    "payload length {} exceeds page capacity {cap}",
+                    page.payload.len()
+                )));
+            }
+            sorted.push((id, page.as_ref()));
+        }
+        if sorted.len() > 1 {
+            sorted.sort_unstable_by_key(|(id, _)| *id);
+        }
+        let max_run_pages = (MAX_WRITE_RUN_BYTES / ps).max(1);
+        let mut run_buf: Vec<u8> = Vec::with_capacity(sorted.len().min(max_run_pages) * ps);
+        let mut start = 0usize;
+        while start < sorted.len() {
+            let mut end = start + 1;
+            while end < sorted.len()
+                && end - start < max_run_pages
+                && sorted[end].0 == sorted[end - 1].0 + 1
+            {
+                end += 1;
+            }
+            let count = end - start;
+            let total_bytes = count * ps;
+            run_buf.clear();
+            run_buf.resize(total_bytes, 0);
+            for (slot, (id, page)) in sorted[start..end].iter().enumerate() {
+                let base = slot * ps;
+                encode_page_into_slot(&mut run_buf[base..base + ps], *id, page, cap)?;
+            }
+            let offset = page_offset(ps_u32, PageId(sorted[start].0));
+            let started = pgarbor_common::time::Instant::now();
+            self.file
+                .write_all_at(offset, &run_buf)
+                .map_err(|e| error::write_failed(&self.path, &e))?;
+            pgarbor_common::iocounts::note(|c| {
+                (c.writes, c.write_bytes) =
+                    (c.writes + count as u64, c.write_bytes + total_bytes as u64);
+                c.write_ns += started.elapsed().as_nanos() as u64;
+            });
+            self.page_writes.fetch_add(count as u64, Ordering::Relaxed);
+            self.bytes_written
+                .fetch_add(total_bytes as u64, Ordering::Relaxed);
+            start = end;
+        }
+        Ok(())
+    }
+    /// Encode and write all pinned deferred/in-flight pages together with `dirty` pages using
+    /// single-buffer coalesced encoding.
+    pub(crate) fn flush_deferred_with_dirty(&self, dirty: &HashMap<u64, PageRef>) -> Result<usize> {
+        let _w = self.write_mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.take_deferred_to_in_flight();
+        let removed = self.write_in_flight_locked()?;
+        if !dirty.is_empty() {
+            self.write_dirty_pages(dirty)?;
+        }
+        Ok(removed)
     }
     /// Encode and write all pinned deferred/in-flight pages together with caller-provided `images`.
     /// On write failure, unwritten pages stay in `in_flight` so already-published in-memory
@@ -544,6 +626,15 @@ impl Pager {
     /// `file.sync_data()`; error → `error::fsync_failed(path, e)`. Counts a sync.
     pub fn sync_data(&self) -> Result<()> {
         self.file.sync_data().map_err(|e| error::fsync_failed(&self.path, &e))?;
+        self.count_sync();
+        Ok(())
+    }
+
+    /// `file.sync_barrier()`; error → `error::fsync_failed(path, e)`. Counts a sync.
+    /// Used as the strict ordering barrier between data page writes and the subsequent superblock
+    /// slot write; callers MUST still call [`Pager::sync_data`] after writing the superblock slot.
+    pub fn sync_barrier(&self) -> Result<()> {
+        self.file.sync_barrier().map_err(|e| error::fsync_failed(&self.path, &e))?;
         self.count_sync();
         Ok(())
     }
@@ -803,5 +894,27 @@ mod tests {
         assert_eq!(pager.deferred_page_count(), 0);
         assert_eq!(pager.in_flight_page_count(), 0);
         assert_eq!(*pager.read_page(PageId(1)).unwrap(), sample_page(1, 0xA1));
+    }
+
+    #[test]
+    fn write_dirty_pages_coalesces_runs_and_validates_before_writing() {
+        let writes = Arc::new(AtomicUsize::new(0));
+        let pager = new_pager(writes.clone(), false, 0);
+        let mut bad = HashMap::new();
+        bad.insert(1, Arc::new(sample_page(1, 0x11)));
+        bad.insert(2, Arc::new(sample_page(9, 0x22)));
+        assert!(pager.write_dirty_pages(&bad).is_err());
+        assert_eq!(writes.load(Ordering::Relaxed), 0);
+
+        let mut dirty = HashMap::new();
+        dirty.insert(1, Arc::new(sample_page(1, 0x11)));
+        dirty.insert(2, Arc::new(sample_page(2, 0x22)));
+        dirty.insert(3, Arc::new(sample_page(3, 0x33)));
+        dirty.insert(7, Arc::new(sample_page(7, 0x77)));
+        pager.write_dirty_pages(&dirty).unwrap();
+        assert_eq!(writes.load(Ordering::Relaxed), 2);
+        for (id, fill) in [(1u64, 0x11u8), (2, 0x22), (3, 0x33), (7, 0x77)] {
+            assert_eq!(*pager.read_page(PageId(id)).unwrap(), sample_page(id, fill));
+        }
     }
 }
