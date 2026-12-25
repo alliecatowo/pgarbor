@@ -50,9 +50,9 @@ if (example) {
     const list = refs.join(' ');
     try {
       await navigator.clipboard.writeText(list);
-      copy.textContent = 'Copied';
+      if (refs.join(' ') === list) copy.textContent = 'Copied';
     } catch {
-      output.textContent = list;
+      if (refs.join(' ') === list) output.textContent = list;
     }
   };
   example.addEventListener('input', update);

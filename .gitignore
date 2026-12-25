@@ -13,3 +13,6 @@ demo/web/pkg/
 
 # Generated bindings metadata
 **/*.egg-info/
+
+# Per-machine dependency resolution for mise installations
+/.mise/locks/
