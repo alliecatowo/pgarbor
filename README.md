@@ -67,6 +67,7 @@ The public console runs in your browser. Team sharing requires a private deploym
 | Command | What it does |
 |---|---|
 | `mise run dashboard` | Open the local database console |
+| `mise run stack` | Start the [private team workspace](console/STACK.md) with PostgreSQL and a worker |
 | `mise run platform` | Run the [Next.js console](console/) on loopback |
 | `mise run test` | Test the Rust workspace, Go bindings, MCP and team console |
 | `mise run site` | Assemble the Zola site, editor and WASM engine |

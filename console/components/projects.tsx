@@ -142,7 +142,21 @@ export default function Projects({
         .
       </div>
     );
-  if (data === null) return <small>Project access is off for this team.</small>;
+  if (data === null)
+    return (
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <small>Project access is off for this team.</small>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={isValidating}
+          onClick={() => mutate()}
+        >
+          <RefreshCw className={isValidating ? "animate-spin" : ""} />
+          Refresh capacity
+        </Button>
+      </div>
+    );
   if (!data) return <p>Loading team projects…</p>;
   const activation = data.activation;
   if (activation && !activation.enabled) {

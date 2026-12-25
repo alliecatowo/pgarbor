@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+#MISE description="Run a private Next.js pilot with PostgreSQL and a project worker"
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+set -euo pipefail
+case "${1:-start}" in
+  capacity) cd console; exec node scripts/stack.mjs "$@" ;;
+  start|check) ;;
+  *) echo 'Usage: mise run stack [start|check|capacity ORG_ID SLOTS]' >&2; exit 2 ;;
+esac
+export MISE_LOCKFILE=false
+mise install postgres@18.7
+cargo build --locked -p pgarbor-cli
+mise run wasm
+export PGARBOR_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/pgarbor"
+if [[ "$PGARBOR_BIN" != /* ]]; then export PGARBOR_BIN="$PWD/$PGARBOR_BIN"; fi
+mkdir -p target
+cd console
+pnpm install --frozen-lockfile
+node scripts/runtime.mjs
+# Build in a fresh directory without checkout dotenv files or the public Next cache.
+build=$(mktemp -d "$PWD/../target/private-console.XXXXXXXX")
+trap 'rm -rf "$build"' EXIT
+cp -R app components lib next.config.ts public tsconfig.json package.json pnpm-lock.yaml pnpm-workspace.yaml "$build/"
+mkdir "$build/worker"
+cp worker/package.json "$build/worker/"
+(
+  cd "$build"
+  pnpm install --frozen-lockfile
+  PGARBOR_TENANTS='[]' pnpm build
+)
+export PGARBOR_STACK_BUILD="$build"
+if [[ "${1:-start}" == check ]]; then
+  mise exec postgres@18.7 -- node scripts/stack-check.mjs
+else
+  mise exec postgres@18.7 -- node scripts/stack.mjs start
+fi
