@@ -79,11 +79,18 @@ pub(crate) fn is_empty(lp: &LogicalPlan) -> bool {
 pub(crate) fn paths(st: &PlannerState, inputs: &[Input], goal: &Goal, shape: Shape) -> Result<Rel> {
     let shape = Rc::new(shape);
     let mut out = Rel::new(goal.first_rows(), Rc::default());
-    let cheapest = inputs.iter().map(|i| i.rel.cheapest().cloned()).collect::<Result<_>>()?;
-    out.add(append(st, cheapest, Vec::new(), &shape));
+    let cheapest: Vec<Rc<Path>> = inputs.iter().map(|i| i.rel.cheapest().cloned()).collect::<Result<_>>()?;
+    out.add(append(st, cheapest.clone(), Vec::new(), &shape));
     if goal.first_rows() {
-        let quickest = inputs.iter().map(|i| i.rel.quickest().cloned()).collect::<Result<_>>()?;
-        out.add(append(st, quickest, Vec::new(), &shape));
+        let quickest: Vec<Rc<Path>> = inputs.iter().map(|i| i.rel.quickest().cloned()).collect::<Result<_>>()?;
+        if !same_paths(&quickest, &cheapest) {
+            out.add(append(st, quickest.clone(), Vec::new(), &shape));
+        }
+        // PG `add_paths_to_append_rel`: fractional Append using `get_cheapest_fractional_path`.
+        let fractional: Vec<Rc<Path>> = inputs.iter().map(|i| i.rel.cheapest_part(goal.fraction).cloned()).collect::<Result<_>>()?;
+        if !same_paths(&fractional, &cheapest) && !same_paths(&fractional, &quickest) {
+            out.add(append(st, fractional, Vec::new(), &shape));
+        }
     }
     // The inputs are read in parallel when parallel mode is enabled and every input has a partial or parallel-safe path.
     let enable_parallel_append = st.ctx.options.parallel.append;
@@ -144,11 +151,16 @@ pub(crate) fn paths(st: &PlannerState, inputs: &[Input], goal: &Goal, shape: Sha
         }
     }
     for order in orders {
-        let ways: &[bool] = if goal.first_rows() { &[false, true] } else { &[false] };
         // A limit bounds the sort of an input only when the merge has all of the wanted order: rows that tie on a part of
         // it are still to be told apart above (PG `create_merge_append_path`).
         let kept = goal.kept.filter(|_| !goal.any_sequence && order == goal.order);
-        for by_startup in ways {
+        let selectors: &[OrderSelect] = if goal.first_rows() {
+            &[OrderSelect::Total, OrderSelect::Startup, OrderSelect::Fractional(goal.fraction)]
+        } else {
+            &[OrderSelect::Total]
+        };
+        let mut seen: Vec<Vec<Rc<Path>>> = Vec::with_capacity(selectors.len());
+        for &selector in selectors {
             let mut sorted = Vec::with_capacity(inputs.len());
             for Input { rel, keys } in inputs {
                 let own = order.iter().filter_map(|o| goal.order.iter().position(|k| k == o).and_then(|i| keys.get(i)).cloned());
@@ -158,11 +170,15 @@ pub(crate) fn paths(st: &PlannerState, inputs: &[Input], goal: &Goal, shape: Sha
                 let own: Vec<SortKeySpec> = own
                     .filter(|k| (keep_const && matches!(k.expr.kind, ExprKind::Const(_))) || !rel.equal.redundant(&k.expr, &[]))
                     .collect();
-                sorted.push(match rel.sorted(&own, *by_startup) {
-                    Some(path) => Rc::clone(path),
+                sorted.push(match pick_ordered(rel, &own, selector) {
+                    Some(path) => path,
                     None => Rc::new(crate::paths::sort(st, rel.cheapest()?, own, 0, 1.0, kept)),
                 });
             }
+            if seen.iter().any(|prev| same_paths(prev, &sorted)) {
+                continue;
+            }
+            seen.push(sorted.clone());
             out.add(match shape.partition_order.as_ref().and_then(|p| p.direction(&order)) {
                 Some(false) => ordered(st, sorted, order.clone(), &shape),
                 Some(true) => {
@@ -175,6 +191,47 @@ pub(crate) fn paths(st: &PlannerState, inputs: &[Input], goal: &Goal, shape: Sha
         }
     }
     Ok(out)
+}
+
+#[derive(Clone, Copy)]
+enum OrderSelect {
+    Total,
+    Startup,
+    Fractional(f64),
+}
+
+fn same_paths(a: &[Rc<Path>], b: &[Rc<Path>]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Rc::ptr_eq(x, y))
+}
+
+/// PG `get_cheapest_path_for_pathkeys` / `get_cheapest_fractional_path_for_pathkeys`.
+fn pick_ordered(rel: &Rel, own: &[SortKeySpec], selector: OrderSelect) -> Option<Rc<Path>> {
+    let fraction = match selector {
+        OrderSelect::Total => return rel.sorted(own, false).cloned(),
+        OrderSelect::Startup => return rel.sorted(own, true).cloned(),
+        OrderSelect::Fractional(f) => f,
+    };
+    let cheapest = rel.cheapest().ok()?;
+    let eff_frac = if fraction >= 1.0 && cheapest.rows > 0.0 { fraction / cheapest.rows } else { fraction };
+    let mut best: Option<Rc<Path>> = None;
+    for path in rel.paths.iter().filter(|p| rel.equal.presorted(&p.order, own) == own.len()) {
+        let is_better = best.as_ref().is_none_or(|b| match path.disabled.cmp(&b.disabled) {
+            std::cmp::Ordering::Equal if eff_frac > 0.0 && eff_frac < 1.0 => {
+                path.cost.part(eff_frac).total_cmp(&b.cost.part(eff_frac)).is_lt()
+            }
+            std::cmp::Ordering::Equal => path
+                .cost
+                .total
+                .total_cmp(&b.cost.total)
+                .then_with(|| path.cost.startup.total_cmp(&b.cost.startup))
+                .is_lt(),
+            ord => ord.is_lt(),
+        });
+        if is_better {
+            best = Some(Rc::clone(path));
+        }
+    }
+    best
 }
 
 /// All rows of `inputs` (PG `create_append_path`), merged by `keys` if there are any (PG `create_merge_append_path`), by
@@ -557,6 +614,69 @@ mod tests {
         assert!(g.is_some());
         let built = g.ok_or_else(|| PgError::internal("expected gather path"))?.build(&mut st)?;
         assert!(built.props.iter().any(|p| p.key == crate::parallel::DEFERRED_GATHER_PROP));
+        Ok(())
+    }
+
+    #[test]
+    fn first_rows_append_and_merge_append_include_fractional_paths() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let key = SortKeySpec {
+            expr: BoundExpr::column(0, 1, 1, TypeId::INT4),
+            descending: false,
+            nulls_first: false,
+            collation: 0,
+            using_op: None,
+        };
+        let mk_ordered = |startup: f64, total: f64| {
+            let mut p = Path::clone(&mk_path(&st, Cost { startup, total }, 100.0, 0, false));
+            p.order = vec![key.clone()];
+            p
+        };
+        // Three non-dominated paths when first_rows=true:
+        // - startup=0,   total=100 (quickest startup)
+        // - startup=10,  total=50  (cheapest at fraction=0.25: 10 + 0.25*40 = 20 vs 25 vs 36.25)
+        // - startup=30,  total=45  (cheapest total)
+        let mut r1 = Rel::new(true, Rc::new(Equal::default()));
+        r1.add(mk_ordered(0.0, 100.0));
+        r1.add(mk_ordered(10.0, 50.0));
+        r1.add(mk_ordered(30.0, 45.0));
+        let mut r2 = Rel::new(true, Rc::new(Equal::default()));
+        r2.add(mk_ordered(0.0, 100.0));
+        r2.add(mk_ordered(10.0, 50.0));
+        r2.add(mk_ordered(30.0, 45.0));
+
+        let goal = Goal { order: vec![key.clone()], fraction: 0.25, ..Goal::default() };
+        let shape = Shape {
+            vars: vec![BoundExpr::column(0, 1, 1, TypeId::INT4)],
+            out: vec![OutCol { name: "a".into(), ty: TypeId::INT4 }],
+            rels: vec![1],
+            ..Shape::default()
+        };
+        let rel = paths(
+            &st,
+            &[Input { rel: r1, keys: vec![key.clone()] }, Input { rel: r2, keys: vec![key.clone()] }],
+            &goal,
+            shape,
+        )?;
+        // Unordered Append picks the fractional subpaths (startup=10 each -> total=100+1.0, startup=10).
+        let frac_unordered = rel.paths.iter().any(|p| p.order.is_empty() && (p.cost.startup - 10.0).abs() < 1e-9);
+        assert!(frac_unordered, "expected fractional unordered Append path, got {:?}", rel.paths);
+        // Merge Append picks the fractional subpaths (startup=10 each -> sum=20 + compare startup).
+        let ordered_paths: Vec<&Rc<Path>> = rel.paths.iter().filter(|p| p.order.as_slice() == std::slice::from_ref(&key)).collect();
+        assert_eq!(ordered_paths.len(), 3, "expected total, startup, and fractional Merge Append paths: {ordered_paths:?}");
+        let mut startups: Vec<f64> = ordered_paths.iter().map(|p| p.cost.startup).collect();
+        startups.sort_by(f64::total_cmp);
+        assert!(startups[1] > startups[0] + 15.0 && startups[2] > startups[1] + 35.0, "expected distinct startup/fractional/total Merge Append costs: {startups:?}");
         Ok(())
     }
 }

@@ -90,14 +90,16 @@ pub fn push_down_quals(
     // conditions of inner joins that are not under a null-extended side) imply new WHERE conjuncts.
     let mut sources = conj.clone();
     collect_implied_sources(&plan, false, &mut sources);
-    let derived = derive_constant_quals(st, &sources)?;
+    let secured = st.row_secured || has_policies(&plan);
+    let single_scan = matches!(&plan.node, LogicalNode::Scan(s) if !st.is_inherit_scan(plan.level, s.rt_index));
+    let derived = derive_constant_quals_inner(st, &sources, secured, single_scan)?;
     // Over one table the contradiction is all that is left to test. Above more, and above a table with partitions or
     // children, the conditions stay: pruning leaves those out unplanned.
-    if matches!(&plan.node, LogicalNode::Scan(s) if !st.is_inherit_scan(plan.level, s.rt_index)) && derived.iter().any(BoundExpr::is_false_const) {
+    if single_scan && derived.iter().any(BoundExpr::is_false_const) {
         conj = derived;
     } else {
         conj.extend(derived);
-        drop_implied_equalities(st.ctx.env, &mut conj);
+        drop_implied_equalities(st.ctx.env, secured, &mut conj);
     }
 
     // Constant quals (and quals referencing relations outside this tree) stay at the top.
@@ -126,6 +128,15 @@ pub fn push_down_quals(
 
 /// Derive implied constant quals from equalities (module docs); returns the extra quals only.
 pub fn derive_constant_quals(st: &mut PlannerState, quals: &[BoundExpr]) -> Result<Vec<BoundExpr>> {
+    derive_constant_quals_inner(st, quals, st.row_secured, true)
+}
+
+fn derive_constant_quals_inner(
+    st: &mut PlannerState,
+    quals: &[BoundExpr],
+    secured: bool,
+    allow_cross_type: bool,
+) -> Result<Vec<BoundExpr>> {
     let env = st.ctx.env;
     let mut flat: Vec<&BoundExpr> = Vec::new();
     for q in quals {
@@ -144,10 +155,16 @@ pub fn derive_constant_quals(st: &mut PlannerState, quals: &[BoundExpr]) -> Resu
         if o.op.name != "=" || !o.op.strict || o.op.collation != 0 || o.args.len() != 2 || is_volatile(q) {
             continue;
         }
+        // Under RLS, PG `process_equivalence` rejects non-leakproof clauses from equivalence classes.
+        if secured && !crate::qual_order::leakproof(env, q) {
+            continue;
+        }
         let a = &o.args[0];
         let b = &o.args[1];
         // Operands of two types are linked only by an equality that a user added to a btree family.
-        if a.ty.oid != b.ty.oid && added_equality_family(env, o.op.op).is_none() {
+        // Over joins, leave cross-type propagation to `optimizer/equivclass.rs` so premature derived
+        // equalities are not duplicated if the equivalence class later breaks.
+        if a.ty.oid != b.ty.oid && (!allow_cross_type || added_equality_family(env, o.op.op).is_none()) {
             continue;
         }
         match (plain_column(a), plain_column(b)) {
@@ -201,7 +218,7 @@ pub fn derive_constant_quals(st: &mut PlannerState, quals: &[BoundExpr]) -> Resu
                 make_eq(op.clone(), col, cexpr.clone())
             } else {
                 // PG `select_equality_operator`: the family's equality for the two types, if it has one.
-                let Some(cand) = family_equality(env, op.op, col, cexpr.clone()) else { continue };
+                let Some(cand) = family_equality(env, op.op, col, cexpr.clone(), secured) else { continue };
                 cand
             };
             if flat.iter().any(|&q| is_same_eq(q, &cand))
@@ -215,6 +232,16 @@ pub fn derive_constant_quals(st: &mut PlannerState, quals: &[BoundExpr]) -> Resu
     Ok(out)
 }
 
+/// Does any scan in `plan` carry row-level security policies?
+fn has_policies(plan: &LogicalPlan) -> bool {
+    match &plan.node {
+        LogicalNode::Scan(s) => !s.policies.is_empty(),
+        LogicalNode::Filter(f) => has_policies(&f.input),
+        LogicalNode::Join(j) => has_policies(&j.left) || has_policies(&j.right),
+        _ => false,
+    }
+}
+
 /// The btree family that has `op` as an equality, if a user added `op` to it.
 fn added_equality_family(env: &CatalogEnv, op: Oid) -> Option<Oid> {
     let btree = pgarbor_catalog::model::IndexMethod::Btree.am_oid();
@@ -222,19 +249,28 @@ fn added_equality_family(env: &CatalogEnv, op: Oid) -> Option<Oid> {
 }
 
 /// `left = right` by the equality that the btree family of the equality `like` has for their types.
-fn family_equality(env: &CatalogEnv, like: Oid, left: BoundExpr, right: BoundExpr) -> Option<BoundExpr> {
+fn family_equality(env: &CatalogEnv, like: Oid, left: BoundExpr, right: BoundExpr, secured: bool) -> Option<BoundExpr> {
     let btree = pgarbor_catalog::model::IndexMethod::Btree.am_oid();
     let family = *env.families_of(like, btree, 3).first()?;
     let types = (left.ty.oid, right.ty.oid);
     let member = env.family_operators(family).into_iter().find(|m| m.purpose == b's' && m.strategy == 3 && (m.lefttype, m.righttype) == types)?;
+    if secured && !crate::qual_order::operator_leakproof(env, member.operator) {
+        return None;
+    }
     crate::optimizer::equivclass::operation(env, member.operator, 0, left, right)
 }
 
 /// Remove `a = b` among conjuncts that already compare `a` and `b` with the same constant, which leaves nothing for
 /// it to decide (PG generates no join clause from an equivalence class that holds a constant).
-fn drop_implied_equalities(env: &CatalogEnv, conj: &mut Vec<BoundExpr>) {
+fn drop_implied_equalities(env: &CatalogEnv, secured: bool, conj: &mut Vec<BoundExpr>) {
     let equality = |q: &BoundExpr| match &q.kind {
-        ExprKind::Op(o) if o.op.name == "=" && o.op.strict && o.op.collation == 0 && o.args.len() == 2 => {
+        ExprKind::Op(o)
+            if o.op.name == "="
+                && o.op.strict
+                && o.op.collation == 0
+                && o.args.len() == 2
+                && (!secured || crate::qual_order::leakproof(env, q)) =>
+        {
             Some((o.args[0].clone(), o.args[1].clone(), o.op.clone()))
         }
         _ => None,
@@ -1075,5 +1111,58 @@ mod tests {
 
         let not = BoundExpr::not(bin("=", col(2, 3), int(1)));
         assert!(is_strict_for_rels(&not, &rels).unwrap_or(false));
+    }
+
+    #[test]
+    fn derive_constant_quals_respects_rls_leakproof() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let non_leakproof_eq = OpRef {
+            op: FIRST_NORMAL_OID + 1,
+            proc: FIRST_NORMAL_OID + 1,
+            name: "=".to_string(),
+            volatility: Volatility::Immutable,
+            strict: true,
+            collation: 0,
+        };
+        let join_eq = bin("=", col(1, 1), col(2, 1));
+        let const_eq = bin_with(non_leakproof_eq, col(1, 1), int(43));
+
+        // Without RLS, the non-leakproof equality propagates across the join equality.
+        let mut st_open = PlannerState::new(&ctx);
+        let derived_open = derive_constant_quals(&mut st_open, &[join_eq.clone(), const_eq.clone()])?;
+        assert!(derived_open.iter().any(|q| matches!(&q.kind, ExprKind::Op(o) if o.args[0] == col(2, 1) && o.args[1] == int(43))));
+
+        // With `st.row_secured = true`, the non-leakproof clause is excluded.
+        let mut st_rls = PlannerState::new(&ctx);
+        st_rls.row_secured = true;
+        let derived_rls = derive_constant_quals(&mut st_rls, &[join_eq.clone(), const_eq.clone()])?;
+        assert!(derived_rls.is_empty());
+
+        // Policies on a scan inside `plan` also suppress non-leakproof propagation even if `st.row_secured` is false.
+        let mut plan = t_join_u(JoinType::Inner);
+        if let LogicalNode::Join(j) = &mut plan.node {
+            if let LogicalNode::Scan(s) = &mut j.right.node {
+                s.policies.push(crate::logical::Policy {
+                    level: 0,
+                    qual: bin("<", col(2, 2), int(5)),
+                    merged: false,
+                });
+            }
+        }
+        let mut st_scan_rls = PlannerState::new(&ctx);
+        let out = push_down_quals(&mut st_scan_rls, plan, vec![const_eq])?;
+        let j = join_of(&out);
+        assert!(scan_quals(&j.right).is_empty());
+        assert!(j.quals.contains(&join_eq));
+        Ok(())
     }
 }

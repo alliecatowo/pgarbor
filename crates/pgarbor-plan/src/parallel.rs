@@ -681,16 +681,20 @@ fn safe_expr(cx: Cx<'_, '_>, e: &BoundExpr) -> bool {
     e.walk(&mut |x: &BoundExpr| {
         safe &= match &x.kind {
             ExprKind::SubLink(_) => false,
-            ExprKind::SubPlan(call) => cx.subplans.iter().find(|def| def.id == call.plan_id).is_some_and(|def| {
-                if def.volatility == Volatility::Volatile {
-                    return false;
-                }
-                // PG allows workers to reference deterministic, parallel-safe uncorrelated InitPlans
-                // even when the InitPlan itself contains a Gather (e.g. `max()` via parallel agg).
-                // Limit-bearing InitPlans stay restricted until workers receive leader-computed values.
-                let allow_gather = def.is_initplan && def.n_params == 0 && !contains_limit(&def.plan);
-                runs_in_worker_mode(cx, &def.plan, allow_gather)
-            }),
+            ExprKind::SubPlan(call) => {
+                // Correlated SubPlans receive outer-row params and cannot run safely in workers.
+                call.args.is_empty()
+                    && cx.subplans.iter().find(|def| def.id == call.plan_id).is_some_and(|def| {
+                        if def.volatility == Volatility::Volatile || def.n_params > 0 {
+                            return false;
+                        }
+                        // PG allows workers to reference deterministic, parallel-safe uncorrelated InitPlans
+                        // even when the InitPlan itself contains a Gather (e.g. `max()` via parallel agg).
+                        // Limit-bearing InitPlans stay restricted until workers receive leader-computed values.
+                        let allow_gather = def.is_initplan && def.n_params == 0 && !contains_limit(&def.plan);
+                        runs_in_worker_mode(cx, &def.plan, allow_gather)
+                    })
+            }
             _ => node_hazard(cx.st, x) == Hazard::Safe,
         };
         safe
@@ -1331,6 +1335,63 @@ mod tests {
         st.subplans = vec![safe_def, limited_def];
         assert!(is_parallel_safe(&st, &subplan_expr(0)));
         assert!(!is_parallel_safe(&st, &subplan_expr(1)));
+        Ok(())
+    }
+
+    #[test]
+    fn correlated_subplan_is_not_parallel_safe() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        let result = || {
+            PlanNode::new(
+                NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: None, unscanned: Vec::new() }),
+                Vec::new(),
+            )
+        };
+        st.subplans = vec![
+            SubPlanDef {
+                id: 0,
+                plan_num: 0,
+                kind: SubLinkKind::Exists,
+                plan: result(),
+                n_params: 0,
+                is_initplan: false,
+                volatility: Volatility::Immutable,
+            },
+            SubPlanDef {
+                id: 1,
+                plan_num: 1,
+                kind: SubLinkKind::Exists,
+                plan: result(),
+                n_params: 1,
+                is_initplan: false,
+                volatility: Volatility::Immutable,
+            },
+        ];
+        let with_args = BoundExpr::new(
+            ExprKind::SubPlan(Box::new(SubPlanRef {
+                plan_id: 0,
+                kind: SubLinkKind::Exists,
+                test: None,
+                ops: Vec::new(),
+                eq_ops: Vec::new(),
+                args: vec![BoundExpr::constant(pgarbor_types::Datum::Int4(1), TypeId::INT4)],
+                use_hash: false,
+            })),
+            TypeId::BOOL,
+        );
+        assert!(!is_parallel_safe(&st, &with_args));
+        assert!(!is_parallel_safe(&st, &subplan_expr(1)));
+        assert!(is_parallel_safe(&st, &subplan_expr(0)));
         Ok(())
     }
 }
