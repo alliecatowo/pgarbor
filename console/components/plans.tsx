@@ -133,7 +133,7 @@ export default function Plans({ observed }: { observed?: Values }) {
             }}
           >
             <RotateCcw />
-            Reset
+            Reset example
           </Button>
         )}
       </div>
@@ -168,7 +168,20 @@ export default function Plans({ observed }: { observed?: Values }) {
               {metrics.map(({ key, label, value, cap, status }) => (
                 <div key={key}>
                   <div className="flex flex-wrap justify-between gap-1 text-xs">
-                    <dt>{label}</dt>
+                    <dt className="flex flex-wrap items-center gap-x-2">
+                      {label}
+                      {status !== "Available" && (
+                        <span
+                          className={
+                            status === "Over limit"
+                              ? "font-medium text-rose-800"
+                              : "font-medium text-amber-800"
+                          }
+                        >
+                          {status}
+                        </span>
+                      )}
+                    </dt>
                     <dd className="font-medium tabular-nums">
                       {value === null ? "—" : display(value)} / {cap}
                     </dd>
@@ -191,9 +204,6 @@ export default function Plans({ observed }: { observed?: Values }) {
                       }}
                     />
                   </div>
-                  {status !== "Available" && (
-                    <dd className="text-xs font-medium">{status}</dd>
-                  )}
                 </div>
               ))}
             </dl>
