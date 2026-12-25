@@ -292,3 +292,20 @@ fn grouping_sets_over_a_few_rows_are_hashed_and_a_dummy_relation_has_no_name() {
         &["Nested Loop Left Join", "  Output: a, e", "  Join Filter: false"],
     );
 }
+
+#[test]
+fn a_computed_grouping_key_is_returned_by_the_node_below_the_aggregate() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    assert_lines(
+        &mut s,
+        "EXPLAIN (VERBOSE, COSTS OFF) SELECT i % 2, count(*) FROM generate_series(1, 3) i GROUP BY i % 2",
+        &[
+            "HashAggregate",
+            "  Output: ((i % 2)), count(*)",
+            "  Group Key: (i.i % 2)",
+            "  ->  Function Scan on pg_catalog.generate_series i",
+            "        Output: (i % 2)",
+        ],
+    );
+}

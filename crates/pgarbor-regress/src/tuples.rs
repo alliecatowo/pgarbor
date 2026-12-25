@@ -2,7 +2,7 @@
 
 use pgarbor_common::{PgError, Result};
 use pgarbor_exec::native::NativeCall;
-use pgarbor_types::composite::Record;
+use pgarbor_types::composite::{Record, Stamp};
 use pgarbor_types::{Datum, TypeEnv};
 
 use crate::values::{arg, int4};
@@ -24,13 +24,13 @@ pub(crate) fn make_tuple_indirect(call: &mut NativeCall) -> Result<Datum> {
     Ok(Datum::Record(row(call)?.clone()))
 }
 
-/// The row without the stamp that says which version of its type it was made with.
+/// The row as made before its type had attribute versions: with version 0.
 pub(crate) fn make_tuple_unversioned(call: &mut NativeCall) -> Result<Datum> {
     let row = row(call)?;
-    if row.stamp().is_none() {
+    let Some(stamp) = row.stamp() else {
         return Err(PgError::internal("composite datum is not versioned"));
-    }
-    Ok(Datum::Record(Record::with_stamp(row.clone().into_fields(), None)))
+    };
+    Ok(Datum::Record(Record::with_stamp(row.clone().into_fields(), Stamp::new(stamp.type_oid(), 0))))
 }
 
 // PostgreSQL's "expanded record" is another layout of the same row in memory.

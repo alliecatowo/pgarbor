@@ -1,6 +1,6 @@
 # PGArbor master handoff
 
-Written 2026-12-24 for the next engineer or agent (Codex), last updated that day at 17:00. It says what PGArbor is meant to become, how it is built and
+Written 2026-12-24 for the next engineer or agent (Codex), last updated that day at 17:05. It says what PGArbor is meant to become, how it is built and
 why, where it stands, what was being worked on, what is open and how to work faster than we did.
 Numbers come from real runs and name their revision. Where something was not checked, it says so.
 
@@ -58,8 +58,8 @@ of the worst gaps (missing `pgcrypto`, very slow serial columns) are visible in 
 | Random queries compared with 18.7 | 3,000 queries, no wrong rows | `c802e68a9` |
 
 - **Newer than the full run.** Since then `conversion`, `create_type`, `foreign_key`, `copy2`, `alter_generic`, `select_views`,
-  `vacuum_parallel` and `regex` match in single runs on the merged code (`8f2f42d4f`). That should make 197. A full run is still to come,
-  so quote 189 until then.
+  `vacuum_parallel` and `regex` match in single runs on the merged code (`8f2f42d4f`). That should make 197. A full run of `ecd4b23df`
+  was started at 16:56. Its result goes into `docs/PARITY.md` and into #188. Quote 189 until then.
 - **The test library.** Many regression files need functions from PostgreSQL's `regress.c`. We have them in Rust in
   `crates/pgarbor-regress`, behind the cargo feature `regress-library`, off by default. The 189 were measured with it.
   Always say so next to the number.
@@ -357,7 +357,7 @@ layer can only scan forward (`KvRead::scan`). Add a backward scan to the trait, 
 
 | Unit | PostgreSQL files | What it brings |
 |---|---|---|
-| Path search with partial paths (#237) | `allpaths.c`, `joinpath.c`, `pathnode.c`, `costsize.c` | parallel plans by cost: `select_parallel`, `join_hash`, `incremental_sort`, `select_distinct`, parts of `partition_aggregate`, `aggregates`, `memoize` |
+| Path search with partial paths (#237), in work on `wip/planner-port`, see section 10 | `allpaths.c`, `joinpath.c`, `pathnode.c`, `costsize.c` | parallel plans by cost: `select_parallel`, `join_hash`, `incremental_sort`, `select_distinct`, parts of `partition_aggregate`, `aggregates`, `memoize` |
 | Join order, partitionwise joins | `joinrels.c`, `relnode.c`, `equivclass.c` | `join` and `partition_join`, together the largest part of all differing lines |
 | The rest of sub-query pull-up: `MERGE` sources, and sub-queries that need a computed value below an outer join | `prepjointree.c` | better plans for `MERGE` and `UPDATE ... FROM` |
 | Printing of SQL | `ruleutils.c` | the rest of `create_view`, `rules`, dumps |
@@ -418,21 +418,37 @@ with other text, 91 join method or order, 64 parallel plans, 32 sub-plans (#237)
 
 ## 10. Work that was cut off
 
-Weekly usage was at 98% when this was written, and it resets on December 29. Every engineer commits after each finished step, and a script pushes
-that to `wip/<name>`. A `wip` branch is removed when its work has landed on `parity/integration`. So **a `wip` branch that still exists is
+Weekly usage was at 98% when this was written, and it resets on December 29. A script on the owner's Mac pushes the work of every
+engineer to `wip/<name>` every 5 minutes, committed or not. A commit called `wip: snapshot of unfinished work, not built or tested` is exactly that:
+it may not compile. A `wip` branch is removed when its work has landed on `parity/integration`. So **a `wip` branch that still exists is
 unfinished work**: merge `parity/integration` into it, read its last commits, finish it, check it and land it.
 
-| Branch | What | State at 17:00 |
+| Branch | What | State at 17:05 |
 |---|---|---|
+| `wip/planner-port` | **PostgreSQL's planner, ported file by file** (#237). Clears more test files than anything else, see below | just started, nothing pushed yet |
 | `wip/cat-1` | partition keys with a user's own operator class (`update`, `create_table`), `privileges`, system views, `pg_locks` | failed one Rust test at landing, being repaired |
 | `wip/rowtype-1` | row types that change while values exist (`attribute_version`, `rowtypes_alter`, the isolation files `eval-plan-qual*`, `rowtypes-alter`) | first part landed, going on |
 | `wip/text-6` | plans that differ only in text (`rowtypes`, `returning`, `with`, `union`, `rangefuncs`) | first part landed, going on |
 | `wip/prep-3` | column order below grouping (`generated_virtual`, `sqljson`), plans under row security | being written |
-| `wip/catdml-1` | direct changes to system catalogs, stored `pg_depend` | just started |
-| `wip/server-1` | memory reports, `postmaster.pid`, control data, planner support functions, replication origins, `temp_buffers` | just started |
-| `wip/nodetree-1` | `pg_node_tree`: stored expressions in PostgreSQL's own format | just started |
-| `wip/horizon-1` | `VACUUM` frees rows no snapshot can see (#234). **Touches stored data:** land it only with the stress test of section 14 | just started |
+| `wip/catdml-1` | direct changes to system catalogs, stored `pg_depend` | about 825 lines, not landed |
+| `wip/server-1` | memory reports, `postmaster.pid`, control data, planner support functions, replication origins, `temp_buffers` | about 300 lines, begun with `postmaster.pid` |
+| `wip/nodetree-1` | `pg_node_tree`: stored expressions in PostgreSQL's own format | about 1,200 lines, not landed |
+| `wip/horizon-1` | `VACUUM` frees rows no snapshot can see (#234). **Touches stored data:** land it only with the stress test of section 14 | about 180 lines, first step committed |
 | `wip/ext-5` | extension `seg`: its own test passes, version 1.2 is missing | nobody works on it |
+
+**The planner port, if it was cut off.** It lives in `crates/pgarbor-plan/src/optimizer/` and follows PostgreSQL function by function with the same
+names: `pathnodes.rs`, `pathnode.rs`, `costsize.rs`, `allpaths.rs`, `joinpath.rs`, `joinrels.rs`, `relnode.rs`, `pathkeys.rs`, `equivclass.rs`, the
+upper half of `planner.c`, and `createplan.rs`, which turns a path into our existing plan nodes, so the executor stays as it is. Selectivity, index
+matching, partition pruning, simplification and pull-up are reused through adapters.
+
+1. See which of these files exist, and write the missing ones in that order.
+2. Fix the compile errors in bulk: `cargo check -p pgarbor-plan`.
+3. Switch the planner over. Query shapes the port can't do yet go to the old planner until it can.
+4. Check once: `cargo test -p pgarbor --test it`, the regression files `join`, `partition_join`, `select_parallel`, `join_hash`, `subselect`, `aggregates`,
+   `partition_aggregate`, `memoize` and `incremental_sort`, and the random queries. **No wrong rows**, whatever the plans look like.
+5. Remove the code it replaces (`joins/`, `parallel.rs`, `partitionwise.rs`, `partition_agg.rs`, `cost.rs` and others), then land it.
+
+Until it lands, leave join methods, costs, `Append`, `UNION`, `DISTINCT` and grouping methods in the old planner alone.
 
 Not started: `postgres_fdw`, `pg_stat_statements`, `bloom`, `isn`, `tsm_*`, `intagg`, and the modules that look at pages. The list with check
 boxes is #232.
