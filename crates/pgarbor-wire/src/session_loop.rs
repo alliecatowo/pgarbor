@@ -218,10 +218,8 @@ pub fn run(ctx: &mut SessionCtx<'_>, session: &mut Session) -> WireResult<()> {
                         return Ok(());
                     }
                 }
-                if !ctx.skipping_until_sync && session.txn_status() == TxnStatus::Idle {
-                    let mut io = ctx.io.borrow_mut();
-                    notify_out::deliver(&mut io, session)?;
-                }
+                // Notifications queued during Query/Sync are already sent before ReadyForQuery,
+                // and any that arrive afterwards are delivered at the top of the next iteration.
             }
         }
     }

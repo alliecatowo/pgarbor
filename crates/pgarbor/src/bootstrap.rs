@@ -84,27 +84,29 @@ fn create_template1(db: &Database, branch: &BranchRef) -> Result<()> {
 
 /// Build a connected session (module docs).
 pub(crate) fn connect_session(db: &Database, branch: &BranchRef, opts: SessionOptions) -> Result<Session> {
-    let mut session = attach(db, branch, opts, Login::Client)?;
+    let (mut session, _branch_id, snapshot) = attach(db, branch, opts, Login::Client)?;
     crate::rebuild_keys::rebuild_old_keys(db, &session).map_err(fatal)?;
-    session.run_login_triggers().map_err(fatal)?;
+    if snapshot.event_triggers().any(|t| t.event == "login") {
+        session.run_login_triggers_in(&snapshot).map_err(fatal)?;
+    }
     Ok(session)
 }
 
 /// A session serving a statement of an already connected one (`pgarbor_table_at`): the role needs
 /// no LOGIN and no connection slot.
 pub(crate) fn connect_internal(db: &Database, branch: &BranchRef, opts: SessionOptions, expected_role: Oid) -> Result<Session> {
-    attach(db, branch, opts, Login::Named(expected_role))
+    attach(db, branch, opts, Login::Named(expected_role)).map(|(s, _, _)| s)
 }
 
 /// A session for the engine's own work (`apply_branch`) as the role with this OID, whatever the
 /// branch has renamed it to; `opts.user` is ignored. Like [`connect_internal`] otherwise.
 pub(crate) fn connect_internal_as(db: &Database, branch: &BranchRef, opts: SessionOptions, role: Oid) -> Result<Session> {
-    attach(db, branch, opts, Login::Oid(role))
+    attach(db, branch, opts, Login::Oid(role)).map(|(s, _, _)| s)
 }
 
 /// The session of an autovacuum worker on a database of a branch.
 pub(crate) fn connect_autovacuum(db: &Database, branch: &BranchRef, opts: SessionOptions) -> Result<Session> {
-    attach(db, branch, opts, Login::Autovacuum)
+    attach(db, branch, opts, Login::Autovacuum).map(|(s, _, _)| s)
 }
 
 /// Who [`attach`] connects as.
@@ -119,7 +121,7 @@ enum Login {
     Autovacuum,
 }
 
-fn attach(db: &Database, branch: &BranchRef, mut opts: SessionOptions, login: Login) -> Result<Session> {
+fn attach(db: &Database, branch: &BranchRef, mut opts: SessionOptions, login: Login) -> Result<(Session, BranchId, CatalogSnapshot)> {
     let internal = !matches!(login, Login::Client);
     if internal {
         // It acts as the role it names, whatever `role` setting is stored for that role or the database.
@@ -200,27 +202,28 @@ fn attach(db: &Database, branch: &BranchRef, mut opts: SessionOptions, login: Lo
 
     // Connection limits (PG counts existing backends; superusers are exempt).
     // PGArbor: a branch is its own server here, so only its sessions count.
-    let mut open_sessions = engine.sessions().on_branch(&branch_id, None);
-    open_sessions.retain(|s| !s.internal);
-    if !internal && !role.superuser && role.conn_limit >= 0 {
-        let open = open_sessions.iter().filter(|s| s.user == role.name).count();
-        if open as i64 >= i64::from(role.conn_limit) {
-            return Err(fatal_err(
-                SqlState::TOO_MANY_CONNECTIONS,
-                format!("too many connections for role \"{}\"", role.name),
-            ));
+    if !internal && !role.superuser && (role.conn_limit >= 0 || database.conn_limit >= 0) {
+        let mut open_sessions = engine.sessions().on_branch(&branch_id, None);
+        open_sessions.retain(|s| !s.internal);
+        if role.conn_limit >= 0 {
+            let open = open_sessions.iter().filter(|s| s.user == role.name).count();
+            if open as i64 >= i64::from(role.conn_limit) {
+                return Err(fatal_err(
+                    SqlState::TOO_MANY_CONNECTIONS,
+                    format!("too many connections for role \"{}\"", role.name),
+                ));
+            }
+        }
+        if database.conn_limit >= 0 {
+            let open = open_sessions.iter().filter(|s| s.database_oid == database.oid).count();
+            if open as i64 >= i64::from(database.conn_limit) {
+                return Err(fatal_err(
+                    SqlState::TOO_MANY_CONNECTIONS,
+                    format!("too many connections for database \"{}\"", database.name),
+                ));
+            }
         }
     }
-    if !internal && !role.superuser && database.conn_limit >= 0 {
-        let open = open_sessions.iter().filter(|s| s.database_oid == database.oid).count();
-        if open as i64 >= i64::from(database.conn_limit) {
-            return Err(fatal_err(
-                SqlState::TOO_MANY_CONNECTIONS,
-                format!("too many connections for database \"{}\"", database.name),
-            ));
-        }
-    }
-    drop(open_sessions);
 
     // 5: register the backend with the engine (53300 when full).
     let request = SessionRequest {
@@ -255,11 +258,15 @@ fn attach(db: &Database, branch: &BranchRef, mut opts: SessionOptions, login: Lo
         let built = build_session(db, handle, opts.clone(), &snapshot, &role, &database).and_then(|mut session| {
             // PG leaves them for the first temporary object; here the session would see them. It
             // waits for a schema change only when no other number is free.
-            let removed = session.remove_temp_objects(avoid.contains(&number))?;
+            let removed = if snapshot.namespace(temp_namespace_oid(number)).is_some() {
+                session.remove_temp_objects_in(&snapshot, avoid.contains(&number))?
+            } else {
+                true
+            };
             Ok((session, removed))
         });
         match built {
-            Ok((session, true)) => return Ok(session),
+            Ok((session, true)) => return Ok((session, branch_id, snapshot)),
             Ok((mut session, false)) => {
                 let catalog = session.committed_catalog().map_err(fatal)?;
                 let limit = i32::try_from(engine.options().max_sessions).unwrap_or(i32::MAX);
@@ -294,7 +301,9 @@ fn build_session(
     guc.set_parameter_rights(ParameterRights::of_role(snapshot, database.oid, role.oid).map_err(fatal)?);
     let collation = database.collation_version_warning().map_err(fatal)?;
     let server_settings = db.inner.server.current();
-    guc.reload_file_settings(&[], &server_settings.entries).map_err(fatal)?;
+    if !server_settings.entries.is_empty() {
+        guc.reload_file_settings(&[], &server_settings.entries).map_err(fatal)?;
+    }
     for (name, value) in &db.inner.opts.settings {
         guc.apply_command_line(name, value).map_err(fatal)?;
     }
@@ -365,25 +374,38 @@ fn apply_startup_gucs(
     role: &CatRole,
     database: &CatDatabase,
 ) -> Result<Vec<PgError>> {
-    let graph = RoleGraph::build(snapshot, database.oid)?;
+    let mut role_graph: Option<RoleGraph> = None;
     // The user who connected outranks a stored or requested `session_authorization`, which is only checked.
-    let check = |name: &str, value: &str| -> Result<()> {
+    let mut check = |name: &str, value: &str| -> Result<()> {
         if name.eq_ignore_ascii_case("session_authorization") {
-            settable_session_user(snapshot, &graph, role.oid, value)?;
+            let graph = match &role_graph {
+                Some(g) => g,
+                None => role_graph.insert(RoleGraph::build(snapshot, database.oid)?),
+            };
+            settable_session_user(snapshot, graph, role.oid, value)?;
         } else if name.eq_ignore_ascii_case("role") && value != "none" {
-            settable_role(snapshot, &graph, role.oid, value)?;
+            let graph = match &role_graph {
+                Some(g) => g,
+                None => role_graph.insert(RoleGraph::build(snapshot, database.oid)?),
+            };
+            settable_role(snapshot, graph, role.oid, value)?;
         }
         Ok(())
     };
-    let held = |role: Oid, database: Oid| {
-        let settings = snapshot.role_settings().filter(move |s| s.role == role && s.database == database);
-        settings.flat_map(|s| s.config.iter().map(|e| (e, s.superuser_config.contains(e)))).collect::<Vec<_>>()
-    };
+    let mut global_settings = Vec::new();
+    let mut db_user_settings = Vec::new();
+    for s in snapshot.role_settings() {
+        if s.role == 0 && s.database == 0 {
+            global_settings.extend(s.config.iter().map(|e| (e, s.superuser_config.contains(e))));
+        } else if s.role == role.oid && s.database == database.oid {
+            db_user_settings.extend(s.config.iter().map(|e| (e, s.superuser_config.contains(e))));
+        }
+    }
     let levels = [
-        (GucSource::Global, held(0, 0)),
+        (GucSource::Global, global_settings),
         (GucSource::Database, database.config.iter().map(|e| (e, database.superuser_config.contains(e))).collect()),
         (GucSource::User, role.config.iter().map(|e| (e, role.superuser_config.contains(e))).collect()),
-        (GucSource::DatabaseUser, held(role.oid, database.oid)),
+        (GucSource::DatabaseUser, db_user_settings),
     ];
     let encoding = name_of(database.encoding);
     guc.set_connection_value("server_encoding", encoding, GucSource::Override)?;
@@ -465,8 +487,8 @@ pub(crate) fn read_catalog_of(db: &Database, branch: &BranchRef, database: Oid) 
     let rec = engine.branches().get(branch)?;
     let id = rec.id;
     let head = engine.branch_head(&id, database)?;
-    if persist::is_bootstrapped(&head.tree)? {
-        let snapshot = db.inner.catalog_cache.snapshot(&head)?;
+    let snapshot = db.inner.catalog_cache.snapshot(&head)?;
+    if snapshot.version() != pgarbor_catalog::CatalogVersion::ZERO || persist::is_bootstrapped(&head.tree)? {
         return Ok((id, snapshot));
     }
     if engine.is_read_only() || database != POSTGRES_DATABASE_OID {
@@ -587,5 +609,34 @@ mod tests {
         named.application_name = "tests".to_string();
         let s = connect_session(&db, &BranchRef::name("main"), named).expect("connect as postgres");
         assert_eq!(s.setting("application_name").expect("show"), "tests");
+    }
+
+    #[test]
+    fn conn_limit_and_lazy_role_graph_validation_preserved() {
+        let db = Database::in_memory().expect("in-memory database");
+        let mut admin = connect_session(&db, &BranchRef::name("main"), SessionOptions::default()).expect("admin");
+        admin.simple_query("CREATE ROLE limited LOGIN CONNECTION LIMIT 1").expect("create role");
+        admin.simple_query("CREATE ROLE other_role").expect("create other role");
+
+        let opts = SessionOptions { user: "limited".into(), ..SessionOptions::default() };
+        let s1 = connect_session(&db, &BranchRef::name("main"), opts.clone()).expect("first limited session");
+        let err = match connect_session(&db, &BranchRef::name("main"), opts) {
+            Ok(_) => panic!("second connection must be rejected"),
+            Err(e) => e,
+        };
+        assert_eq!(err.sqlstate.code(), "53300");
+        drop(s1);
+
+        // Lazy RoleGraph still rejects unauthorized startup `role`.
+        let bad_role = SessionOptions {
+            user: "limited".into(),
+            startup_gucs: vec![("role".into(), "other_role".into())],
+            ..SessionOptions::default()
+        };
+        let err = match connect_session(&db, &BranchRef::name("main"), bad_role) {
+            Ok(_) => panic!("unauthorized startup role must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err.sqlstate.code(), "42501");
     }
 }

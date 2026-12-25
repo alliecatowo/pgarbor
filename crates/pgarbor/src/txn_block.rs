@@ -74,7 +74,6 @@ use pgarbor_exec::error::is_catalog_retry;
 use pgarbor_sql::ir::{BoundStatement, IsolationLevel as SqlIsolation, TransactionStmt, TxnModes};
 
 use crate::guc::{GucScope, GucTable};
-use crate::guc_derive;
 use crate::run_stmt::MAX_CATALOG_ATTEMPTS;
 use crate::session::Session;
 use crate::session_utility::identity_slots;
@@ -188,7 +187,7 @@ impl Session {
             return Ok(());
         }
         // Session defaults (GUC-derived) for an implicit transaction (xact.c StartTransactionCommand).
-        let defaults = guc_derive::txn_defaults(&self.guc)?;
+        let defaults = crate::ctx_build::cached_txn_defaults(&self.handle, &self.guc)?;
         let opts = TxnOptions { kind: TxnKind::Implicit, ..options(defaults) };
         let txn = self.db.engine().begin(&self.handle, &opts)?;
         // If this fails the new transaction is dropped (its locks are released by `Drop`).
@@ -304,8 +303,14 @@ impl Session {
 
     /// Fire the `login` event triggers in a transaction of their own, before the client's first
     /// statement. An error ends the connection.
+    #[allow(dead_code)]
     pub(crate) fn run_login_triggers(&mut self) -> Result<()> {
         let (_, snapshot) = crate::bootstrap::read_catalog_in(&self.db, &self.branch_name(), self.database_oid)?;
+        self.run_login_triggers_in(&snapshot)
+    }
+
+    /// [`Self::run_login_triggers`] reusing an already-fetched catalog snapshot.
+    pub(crate) fn run_login_triggers_in(&mut self, snapshot: &pgarbor_catalog::CatalogSnapshot) -> Result<()> {
         if !snapshot.event_triggers().any(|t| t.event == "login") {
             return Ok(());
         }
@@ -330,6 +335,11 @@ impl Session {
     /// Without `wait` nothing is waited for, and false says that they are still there.
     pub(crate) fn remove_temp_objects(&mut self, wait: bool) -> Result<bool> {
         let snapshot = self.committed_catalog()?;
+        self.remove_temp_objects_in(&snapshot, wait)
+    }
+
+    /// [`Self::remove_temp_objects`] reusing an already-fetched catalog snapshot.
+    pub(crate) fn remove_temp_objects_in(&mut self, snapshot: &pgarbor_catalog::CatalogSnapshot, wait: bool) -> Result<bool> {
         if snapshot.namespace(self.temp_namespace_oid()).is_none() {
             return Ok(true);
         }
@@ -1097,5 +1107,23 @@ mod tests {
 
         let after = s1.simple_query_raw("SELECT * FROM temptest");
         assert_eq!(after.error.as_ref().map(|e| e.sqlstate.code()), Some("42P01"));
+    }
+
+    #[test]
+    fn ensure_txn_honors_cached_default_transaction_gucs() {
+        let mut s = session();
+        s.simple_query("SET default_transaction_isolation = 'serializable'").unwrap();
+        s.simple_query("SET default_transaction_read_only = on").unwrap();
+        s.ensure_txn().unwrap();
+        let txn = s.txn.as_ref().unwrap();
+        assert_eq!(txn.isolation(), IsolationLevel::Serializable);
+        assert!(txn.is_read_only());
+        s.end_transaction(true).unwrap();
+
+        s.simple_query("RESET default_transaction_isolation; RESET default_transaction_read_only").unwrap();
+        s.ensure_txn().unwrap();
+        let txn = s.txn.as_ref().unwrap();
+        assert_eq!(txn.isolation(), IsolationLevel::ReadCommitted);
+        assert!(!txn.is_read_only());
     }
 }

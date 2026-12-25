@@ -40,9 +40,15 @@ use crate::types::CommitOutcome;
 use pgarbor_branches::record::BranchState;
 use pgarbor_branches::{directory, ops, OpCtx};
 use pgarbor_common::{CommitSeq, KvRead, Oid, RelId, Result, SpaceId};
+use pgarbor_storage::batch::SortedRun;
 use pgarbor_storage::{WriteBatch, WriteTxn};
 use std::sync::Arc;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
+
+/// Pre-encoded `pgarbor_common::stats_keys::own_stats_stamp_key()` (space 3 + `cat:stats:own`).
+const OWN_STATS_STAMP_KEY: [u8; 17] = [
+    0, 0, 0, 3, b'c', b'a', b't', b':', b's', b't', b'a', b't', b's', b':', b'o', b'w', b'n',
+];
 
 pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -244,7 +250,7 @@ impl Txn {
             }
         };
         let applied = self.save_slot_counters().and_then(|saved| {
-            flush_and_apply(&self, entries.as_deref_mut().filter(|_| copies), &pending, &mut w)?;
+            flush_and_apply_owned(&mut self, entries.as_deref_mut().filter(|_| copies), &pending, &mut w)?;
             Ok(saved)
         });
         let slot_counters = match applied {
@@ -285,10 +291,9 @@ impl Txn {
     }
 }
 
-/// Steps 4a-4d inside an open storage write (shared with tests that inject faults). Returns the new
-/// database root; does not commit `w`.
-fn flush_and_apply(
-    txn: &Txn,
+/// Steps 4a-4d inside an open storage write, moving the overlay parts out without cloning.
+fn flush_and_apply_owned(
+    txn: &mut Txn,
     seqs: Option<&mut SeqEntries>,
     pending: &[(RelId, sequence::SequenceState)],
     w: &mut WriteTxn<'_>,
@@ -297,7 +302,8 @@ fn flush_and_apply(
         let ctx = OpCtx { commit_seq: w.commit_seq(), now_unix_ms: now_unix_ms() };
         SequenceStore::flush_branch(seqs, w, &ctx, &txn.branch)?;
     }
-    apply_commit_with_pending(txn, pending, w).map(|_| ())
+    let (map, range_deletes, sorted_runs) = txn.overlay.take_committed_parts();
+    apply_parts_with_pending(txn, map, range_deletes, sorted_runs, pending, w).map(|_| ())
 }
 
 #[allow(dead_code)]
@@ -307,6 +313,28 @@ pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_co
 
 pub(crate) fn apply_commit_with_pending(
     txn: &Txn,
+    pending: &[(RelId, sequence::SequenceState)],
+    w: &mut WriteTxn<'_>,
+) -> Result<pgarbor_common::PageId> {
+    let (map, range_deletes, sorted_runs) = txn.overlay.committed_parts();
+    apply_parts_with_pending(txn, map, range_deletes, sorted_runs, pending, w)
+}
+
+fn split_shared_and_local(
+    db: Oid,
+    map: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+) -> (BTreeMap<Vec<u8>, Option<Vec<u8>>>, BTreeMap<Vec<u8>, Option<Vec<u8>>>) {
+    if db == SHARED_DATABASE_OID || !map.keys().any(|k| is_shared_key(k)) {
+        return (BTreeMap::new(), map);
+    }
+    map.into_iter().partition(|(k, _)| is_shared_key(k))
+}
+
+fn apply_parts_with_pending(
+    txn: &Txn,
+    map: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    range_deletes: Vec<(Vec<u8>, Vec<u8>)>,
+    sorted_runs: Vec<SortedRun>,
     pending: &[(RelId, sequence::SequenceState)],
     w: &mut WriteTxn<'_>,
 ) -> Result<pgarbor_common::PageId> {
@@ -327,10 +355,7 @@ pub(crate) fn apply_commit_with_pending(
     let old_root = root_of(db)?;
     // Shared rows go to their own tree; both roots move in this one storage transaction.
     // A session of the shared database keeps every key in that one tree.
-    let (map, range_deletes, sorted_runs) = txn.overlay.committed_parts();
-    let (shared, mut local): (BTreeMap<_, _>, BTreeMap<_, _>) =
-        map.into_iter().partition(|(k, _)| db != SHARED_DATABASE_OID && is_shared_key(k));
-    let mut shared = shared;
+    let (mut shared, mut local) = split_shared_and_local(db, map);
     for write in &txn.guarded {
         // As for the other writes: each key is read and written in the tree that has it.
         let in_shared = |key: &[u8]| db != SHARED_DATABASE_OID && is_shared_key(key);
@@ -355,7 +380,7 @@ pub(crate) fn apply_commit_with_pending(
     }
     let shared = (!shared.is_empty()).then(|| WriteBatch::from_map(shared));
     // Readers find changed statistics by their stamp; the commit number is one no other writer has.
-    local.remove(&pgarbor_common::stats_keys::own_stats_stamp_key());
+    local.remove(OWN_STATS_STAMP_KEY.as_slice());
     if local.keys().any(|key| pgarbor_common::stats_keys::is_stats_row_key(key)) {
         let stamp = w.commit_seq().0.to_be_bytes().to_vec();
         local.insert(pgarbor_common::stats_keys::stats_stamp_key(), Some(stamp));
@@ -443,5 +468,18 @@ mod tests {
         let short = vec![0u8, 0, 0, 2];
         let keys = [k, other, short];
         assert_eq!(sequence_relids(keys.iter()), vec![16400]);
+    }
+
+    #[test]
+    fn own_stats_stamp_key_matches_common_and_split_skips_partition() {
+        assert_eq!(
+            OWN_STATS_STAMP_KEY.as_slice(),
+            pgarbor_common::stats_keys::own_stats_stamp_key().as_slice()
+        );
+        let mut local_only = BTreeMap::new();
+        local_only.insert(b"local".to_vec(), Some(b"1".to_vec()));
+        let (shared, local) = split_shared_and_local(5, local_only);
+        assert!(shared.is_empty());
+        assert_eq!(local.len(), 1);
     }
 }

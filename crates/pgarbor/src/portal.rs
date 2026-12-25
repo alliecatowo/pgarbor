@@ -269,6 +269,36 @@ impl Session {
         IoCtx { env: self.type_env(), config: cfg, now }
     }
 
+    /// When `stmt_name` is already validated against `self.env` and the current tracked GUC epoch,
+    /// returns `Some(force_custom_plan)` so `open_portal` skips a redundant `ensure_current()` and
+    /// avoids refreshing `plan_cache_guc_snapshot()` a second time.
+    fn portal_stmt_current_force_custom(&self, stmt_name: &str) -> Option<bool> {
+        if self.prepared.is_invalidated() {
+            return None;
+        }
+        let (Some(ps), Some(env)) = (self.prepared.get(stmt_name), self.env.as_ref()) else {
+            return None;
+        };
+        let old_snap = ps.bound_snapshot.as_ref()?;
+        if ps.raw.is_none() {
+            return Some(false);
+        }
+        let guc_snap = self.plan_cache_guc_snapshot();
+        if guc_snap.discard_caches > 0 || self.env_guc_epoch() != Some(guc_snap.planner_guc_epoch) {
+            return None;
+        }
+        let snap = env.snapshot();
+        let current = old_snap.ptr_eq(snap)
+            && ps.catalog_version == snap.version()
+            && ps.bound_role.is_none()
+            && ps.bound_replica == env.replica_role()
+            && env.current_user() == self.user_oid
+            && env.session_user() == self.session_user_oid
+            && env.database() == self.database_oid
+            && ps.generic_plan.as_ref().is_none_or(|g| g.role.is_none_or(|r| r == env.current_user()));
+        current.then_some(guc_snap.force_custom_plan)
+    }
+
     /// Create portal `portal_name` from prepared statement `stmt_name` (module docs). Errors: unknown
     /// statement 26000; existing named portal 42P03 `cursor "x" already exists`; the unnamed portal is
     /// replaced.
@@ -285,6 +315,75 @@ impl Session {
         }
         if self.prepared.get(stmt_name).is_none() {
             return Err(crate::prepared::missing_statement(stmt_name));
+        }
+        // Fast path: when already current (e.g. immediately after `bind_message` checked/revalidated),
+        // avoid a second `ensure_current()` + `refresh_env()` + full `PreparedStatement` clone.
+        if let Some(force_custom_plan) = self.portal_stmt_current_force_custom(stmt_name) {
+            let (is_cursor_read, param_len, col_len, has_query_generic, force_generic_eligible) = {
+                let ps = self.prepared.get(stmt_name).ok_or_else(|| crate::prepared::missing_statement(stmt_name))?;
+                let is_cursor_read = matches!(
+                    ps.cursor.as_deref(),
+                    Some(SimpleStatement::Read { moving: false, .. })
+                );
+                let has_query_generic = ps.generic_plan.is_some()
+                    && ps.bound.as_ref().is_some_and(BoundStatement::starts_query);
+                let force_generic_eligible = ps.param_types.is_empty() || ps.custom_plans >= 5;
+                (is_cursor_read, ps.param_types.len(), ps.columns.as_ref().map(Vec::len), has_query_generic, force_generic_eligible)
+            };
+            if params.values.len() != param_len {
+                return Err(PgError::new(
+                    SqlState::PROTOCOL_VIOLATION,
+                    format!(
+                        "bind message supplies {} parameters, but prepared statement \"{}\" requires {}",
+                        params.values.len(),
+                        stmt_name,
+                        param_len
+                    ),
+                ));
+            }
+            if !is_cursor_read && has_query_generic && force_generic_eligible && !force_custom_plan {
+                if let Some(ncols) = col_len {
+                    column_formats(ncols, &result_formats)?;
+                }
+                let (text, cursor, statement, views, plan, columns, raw, from_sql) = {
+                    let ps = self
+                        .prepared
+                        .get_mut(stmt_name)
+                        .ok_or_else(|| crate::prepared::missing_statement(stmt_name))?;
+                    ps.generic_plans += 1;
+                    let plan = ps.generic_plan.as_ref().map(|g| Rc::clone(&g.plan));
+                    (
+                        ps.text.clone(),
+                        ps.cursor.clone(),
+                        ps.bound.clone(),
+                        ps.views.clone(),
+                        plan,
+                        ps.columns.clone(),
+                        ps.raw.clone(),
+                        ps.from_sql,
+                    )
+                };
+                let bound_with = self.env.as_ref().map(|env| env.snapshot().clone());
+                let portal = Portal {
+                    name: portal_name.to_string(),
+                    stmt_name: stmt_name.to_string(),
+                    text,
+                    cursor,
+                    statement,
+                    views,
+                    plan,
+                    params,
+                    result_formats,
+                    columns,
+                    state: PortalState::Ready,
+                    depth: self.portals.depth(),
+                    raw,
+                    from_sql,
+                    bound_with,
+                };
+                self.portals.insert(portal);
+                return Ok(());
+            }
         }
         // Revalidate against catalog changes (Bind plans against the current catalog).
         let ps = self.ensure_current(stmt_name)?;
@@ -359,7 +458,7 @@ impl Session {
         if value.is_null() {
             return Ok(None);
         }
-        let cfg = guc_derive::io_config(&self.guc)?;
+        let cfg = crate::ctx_build::cached_io_config(&self.handle, &self.guc)?;
         let ctx = self.io_ctx(&cfg);
         encode_datum(&ctx, ty, value, format)
     }
@@ -369,7 +468,7 @@ impl Session {
     pub fn encode_text_naming(&self, ty: TypeId, value: &Datum) -> Result<(Option<Vec<u8>>, Vec<u32>, Vec<u32>)> {
         let seen = pgarbor_catalog::env::RegSeen::default();
         let env = self.env.clone().map(|env| env.with_reg_seen(seen.clone()));
-        let cfg = guc_derive::io_config(&self.guc)?;
+        let cfg = crate::ctx_build::cached_io_config(&self.handle, &self.guc)?;
         let mut ctx = self.io_ctx(&cfg);
         if let Some(env) = env.as_ref() {
             ctx.env = env;
@@ -389,7 +488,7 @@ impl Session {
     /// Encode a whole row (module docs).
     pub fn encode_row(&self, columns: &[ColumnInfo], formats: &[FormatCode], row: &[Datum]) -> Result<EncodedRow> {
         let per_column = column_formats(columns.len(), formats)?;
-        let cfg = guc_derive::io_config(&self.guc)?;
+        let cfg = crate::ctx_build::cached_io_config(&self.handle, &self.guc)?;
         let ctx = self.io_ctx(&cfg);
         encode_row_with(&ctx, columns, &per_column, row)
     }
@@ -399,7 +498,7 @@ impl Session {
         if bytes.is_none() {
             return Ok(Datum::Null);
         }
-        let cfg = guc_derive::io_config(&self.guc)?;
+        let cfg = crate::ctx_build::cached_io_config(&self.handle, &self.guc)?;
         let ctx = self.io_ctx(&cfg);
         decode_with(&ctx, ty, bytes, format)
     }
@@ -821,7 +920,7 @@ impl Session {
             Some(_) => column_formats(columns.len(), &portal.result_formats)?,
             None => Vec::new(),
         };
-        let cfg = guc_derive::io_config(&self.guc)?;
+        let cfg = crate::ctx_build::cached_io_config(&self.handle, &self.guc)?;
         let ctx = self.io_ctx(&cfg);
         rows.iter().map(|row| encode_row_with(&ctx, columns, &formats, row)).collect()
     }
@@ -930,6 +1029,32 @@ mod tests {
 
     #[test]
     fn portals_disappear_at_commit() {}
+
+    #[test]
+    fn open_portal_fast_path_skips_revalidation_and_invalidates_on_ddl() -> Result<()> {
+        let db = crate::database::Database::in_memory()?;
+        let mut s = db.session("main", crate::types::SessionOptions::default())?;
+        s.simple_query("CREATE TABLE pf (id int PRIMARY KEY, v int); INSERT INTO pf VALUES (1, 10)")?;
+        s.parse("q", "SELECT v FROM pf WHERE id = 1", &[])?;
+        s.bind("", "q", &[], &[], &[])?;
+        let out = s.execute("", 0)?;
+        assert_eq!(out.rows, vec![vec![Some(b"10".to_vec())]]);
+        s.sync()?;
+
+        // Second bind hits the fast path directly and increments generic_plans.
+        s.bind("", "q", &[], &[], &[])?;
+        let out = s.execute("", 0)?;
+        assert_eq!(out.rows, vec![vec![Some(b"10".to_vec())]]);
+        s.sync()?;
+
+        // DDL invalidates the cached snapshot and forces rebind on next bind.
+        s.simple_query("ALTER TABLE pf ADD COLUMN extra int DEFAULT 0")?;
+        s.bind("", "q", &[], &[], &[])?;
+        let out = s.execute("", 0)?;
+        assert_eq!(out.rows, vec![vec![Some(b"10".to_vec())]]);
+        s.sync()?;
+        Ok(())
+    }
 }
 
 // The cursors of SQL, which live in `pgarbor_exec::cursors` with those of PL/pgSQL.
@@ -1048,7 +1173,7 @@ impl Session {
         } else {
             vec![FormatCode::Text; columns.len()]
         };
-        let cfg = guc_derive::io_config(&self.guc)?;
+        let cfg = crate::ctx_build::cached_io_config(&self.handle, &self.guc)?;
         let ctx = self.io_ctx(&cfg);
         let encoded = rows
             .iter()

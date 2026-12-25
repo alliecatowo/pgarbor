@@ -64,6 +64,7 @@ use pgarbor_common::{BranchId, CommitSeq, KvRead, KvWrite, Oid, PageId, PgError,
 use pgarbor_storage::format::superblock::now_unix_ms;
 use pgarbor_storage::{WriteBatch, WriteTxn};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 /// A branch's sequence state change, to reconcile under the sequence cache lock at row commit.
@@ -148,6 +149,10 @@ pub struct SeqEntry {
 #[derive(Debug, Default)]
 pub struct SequenceStore {
     pub(crate) entries: Mutex<SeqEntries>,
+    /// True whenever at least one entry in `entries` may have `pending_persist.is_some()`.
+    /// Callers that mutate `entries` outside this module must call `mark_pending()` when inserting
+    /// a `pending_persist = Some(..)` entry.
+    has_any_pending: AtomicBool,
     /// How often the reserved session CACHE values of a sequence were revoked. A leaf lock.
     revocations: RwLock<HashMap<SeqCacheKey, u64>>,
 }
@@ -155,6 +160,26 @@ pub struct SequenceStore {
 impl SequenceStore {
     pub fn new() -> SequenceStore {
         SequenceStore::default()
+    }
+
+    /// Fast lock-free check for whether any cached sequence entry may have a pending ceiling.
+    ///
+    /// Note: callers outside this module that insert `pending_persist: Some(..)` directly through
+    /// `lock_entries()` must call [`Self::mark_pending`] before releasing the guard.
+    #[allow(dead_code)]
+    pub(crate) fn has_any_pending(&self) -> bool {
+        self.has_any_pending.load(Ordering::Acquire)
+    }
+
+    /// Record that at least one entry in `entries` has a pending durability ceiling.
+    pub(crate) fn mark_pending(&self) {
+        self.has_any_pending.store(true, Ordering::Release);
+    }
+
+    /// Recompute `has_any_pending` while holding `entries`.
+    pub(crate) fn refresh_has_any_pending(&self, entries: &SeqEntries) {
+        let any = entries.values().any(|e| e.pending_persist.is_some());
+        self.has_any_pending.store(any, Ordering::Release);
     }
 
     /// Lock the cache (first step of the lock order in the module docs).
@@ -203,8 +228,14 @@ impl SequenceStore {
     /// Drop cached entries whose `seq_key` appears in `keys` (committed DDL on sequences).
     pub fn invalidate_keys(&self, branch: &BranchId, database: Oid, keys: &[RelId]) {
         let mut m = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut removed_pending = false;
         for relid in keys {
-            m.remove(&SeqCacheKey { branch: *branch, database, relid: *relid });
+            if let Some(old) = m.remove(&SeqCacheKey { branch: *branch, database, relid: *relid }) {
+                removed_pending |= old.pending_persist.is_some();
+            }
+        }
+        if removed_pending {
+            self.refresh_has_any_pending(&m);
         }
     }
 
@@ -292,6 +323,7 @@ impl SequenceStore {
             w.abort();
         }
         entries.clear();
+        self.has_any_pending.store(false, Ordering::Release);
         Ok(())
     }
 }
@@ -547,6 +579,9 @@ fn advance(txn: &mut Txn, relid: RelId, params: &SequenceParams) -> Result<i64> 
         };
         let has_pending = pending_persist.is_some();
         entries.insert(ckey, SeqEntry { state: adv.state, pending_persist });
+        if has_pending {
+            engine.sequences().mark_pending();
+        }
         // Read under `entries`, so a merge cannot fall between the reservation and this count.
         (adv, has_pending, engine.sequences().revocation(&ckey))
     };
@@ -585,6 +620,7 @@ pub fn setval(txn: &mut Txn, relid: RelId, params: &SequenceParams, value: i64, 
         mini_commit(&engine, &ckey.branch, txn.generation, ckey.database, (relid, new_state), &pending)?;
         SequenceStore::clear_pending(&mut entries, &ckey.branch, ckey.database, &pending);
         entries.insert(ckey, SeqEntry { state: new_state, pending_persist: None });
+        engine.sequences().refresh_has_any_pending(&entries);
     }
 
     if !repeated && !discarded {
@@ -1016,5 +1052,30 @@ mod tests {
         let engine = Engine::open(Path::new("seq.pga"), &opts(&vfs)).unwrap();
         let s = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
         assert_eq!(next(&engine, &s), 34, "crash before COMMIT PREPARED never reissues 1");
+    }
+
+    #[test]
+    fn has_any_pending_tracks_deferred_sequence_ceilings() {
+        let (_vfs, engine) = setup();
+        assert!(!engine.sequences().has_any_pending());
+        let s = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let mut t = engine.begin(&s, &TxnOptions::default()).unwrap();
+        t.begin_statement().unwrap();
+        assert_eq!(nextval(&mut t, REL, &params()).unwrap(), 1);
+        assert!(engine.sequences().has_any_pending());
+        // setval flushes pending ceilings and clears the flag.
+        assert_eq!(setval(&mut t, REL, &params(), 10, true).unwrap(), 10);
+        assert!(!engine.sequences().has_any_pending());
+        // A fresh nextval sets the flag again; invalidate_keys clears it when the sole pending entry drops.
+        assert_eq!(nextval(&mut t, REL, &params()).unwrap(), 11);
+        assert!(engine.sequences().has_any_pending());
+        engine.sequences().invalidate_keys(&t.branch, t.database, &[REL]);
+        assert!(!engine.sequences().has_any_pending());
+        // flush_all clears it as well (after invalidate_keys reloaded from durable head value 10).
+        assert_eq!(nextval(&mut t, REL, &params()).unwrap(), 11);
+        assert!(engine.sequences().has_any_pending());
+        t.rollback().unwrap();
+        engine.sequences().flush_all(&engine).unwrap();
+        assert!(!engine.sequences().has_any_pending());
     }
 }

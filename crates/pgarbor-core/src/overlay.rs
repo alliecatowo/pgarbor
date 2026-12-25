@@ -90,6 +90,9 @@ pub struct Overlay {
     /// overridden by any entry for the same key in `map` (later runs override earlier runs).
     pub(crate) sorted_runs: Vec<SortedRun>,
     pub(crate) undo: Vec<UndoRecord>,
+    /// Undo entries for appended `sorted_runs`: `(undo_index, prev_sorted_runs_len)`.
+    /// Allows bulk runs to be rolled back in O(1) without expanding rows into `map` + `undo`.
+    run_undo: Vec<(OverlayMark, usize)>,
     pub(crate) logging: bool,
     /// Keys of `map` that only this transaction reads: a commit leaves them out ([`Overlay::put_private`]).
     private: BTreeSet<Vec<u8>>,
@@ -399,10 +402,31 @@ impl Overlay {
         &self,
     ) -> (BTreeMap<Vec<u8>, Option<Vec<u8>>>, Vec<(Vec<u8>, Vec<u8>)>, Vec<SortedRun>) {
         let mut map = self.map.clone();
-        for key in &self.private {
-            map.remove(key);
+        if !self.private.is_empty() {
+            for key in &self.private {
+                map.remove(key);
+            }
         }
         (map, self.range_deletes.clone(), self.sorted_runs.clone())
+    }
+
+    /// Move committed state out of this overlay without cloning `map`, `range_deletes`, or
+    /// `sorted_runs`. Caller must not read this overlay afterwards.
+    pub(crate) fn take_committed_parts(
+        &mut self,
+    ) -> (BTreeMap<Vec<u8>, Option<Vec<u8>>>, Vec<(Vec<u8>, Vec<u8>)>, Vec<SortedRun>) {
+        let mut map = std::mem::take(&mut self.map);
+        if !self.private.is_empty() {
+            for key in std::mem::take(&mut self.private) {
+                map.remove(&key);
+            }
+        }
+        let range_deletes = std::mem::take(&mut self.range_deletes);
+        let sorted_runs = std::mem::take(&mut self.sorted_runs);
+        self.undo.clear();
+        self.run_undo.clear();
+        self.bytes = 0;
+        (map, range_deletes, sorted_runs)
     }
 
     /// Record a half-open `[start, end)` range deletion. Clears overlapping keys already staged in
@@ -476,12 +500,18 @@ impl Overlay {
             .range::<[u8], _>((Bound::Included(first), Bound::Included(last)))
             .next()
             .is_some();
-        if self.logging || self.has_open_views() || map_overlap {
+        if self.has_open_views() || map_overlap {
             for i in 0..run.len() {
                 let (k, v) = run.entry_at(i);
                 self.put(k, v)?;
             }
             return Ok(());
+        }
+        if self.logging {
+            // Record one O(1) sentinel undo entry so `mark()` advances strictly past this run
+            // without allocating per-row `BTreeMap` nodes or `UndoRecord`s.
+            self.run_undo.push((self.undo.len(), self.sorted_runs.len()));
+            self.undo.push(UndoRecord { key: Vec::new(), prev: None });
         }
         self.bytes += run.bytes_len();
         self.writes += run.len() as u64;
@@ -519,6 +549,7 @@ impl Overlay {
         self.sorted_runs.clear();
         self.private.clear();
         self.undo.clear();
+        self.run_undo.clear();
         self.bytes = 0;
     }
 
@@ -532,7 +563,28 @@ impl Overlay {
             )));
         }
         while self.undo.len() > mark {
+            let undo_idx = self.undo.len() - 1;
             let Some(rec) = self.undo.pop() else { break };
+            if self.run_undo.last().is_some_and(|&(u_idx, _)| u_idx == undo_idx) {
+                if let Some((_, prev_runs_len)) = self.run_undo.pop() {
+                    if prev_runs_len < self.sorted_runs.len() {
+                        if !self.views.is_empty() {
+                            let keys: Vec<Vec<u8>> = self.sorted_runs[prev_runs_len..]
+                                .iter()
+                                .flat_map(|run| (0..run.len()).map(|i| run.key_at(i).to_vec()))
+                                .collect();
+                            for key in keys {
+                                self.preserve(&key, true);
+                            }
+                        }
+                        let removed_bytes: usize =
+                            self.sorted_runs[prev_runs_len..].iter().map(SortedRun::bytes_len).sum();
+                        self.sorted_runs.truncate(prev_runs_len);
+                        self.bytes = self.bytes.saturating_sub(removed_bytes);
+                    }
+                }
+                continue;
+            }
             self.preserve(&rec.key, true);
             match rec.prev {
                 None => self.remove_entry(&rec.key),
@@ -549,6 +601,7 @@ impl Overlay {
         self.logging = on;
         if !on {
             self.undo.clear();
+            self.run_undo.clear();
         }
         Ok(())
     }
@@ -590,6 +643,7 @@ impl Overlay {
         self.sorted_runs.clear();
         self.private.clear();
         self.undo.clear();
+        self.run_undo.clear();
         self.bytes = 0;
     }
 }
@@ -1348,5 +1402,68 @@ mod tests {
         assert!(!batch.is_empty());
         assert_eq!(batch.range_deletes().len(), 1);
         assert_eq!(batch.sorted_runs().len(), 1);
+    }
+
+    #[test]
+    fn logged_sorted_runs_rollback_in_o1_and_preserve_views() {
+        let mut o = Overlay::new();
+        o.set_logging(true).unwrap();
+        o.put(b"meta", b"1").unwrap();
+        let m0 = o.mark();
+        o.put_sorted_fresh(vec![
+            (b"r1".to_vec(), b"v1".to_vec()),
+            (b"r2".to_vec(), b"v2".to_vec()),
+            (b"r3".to_vec(), b"v3".to_vec()),
+        ])
+        .unwrap();
+        assert_eq!(o.mark(), m0 + 1, "sorted run pushes one sentinel undo record");
+        assert!(o.as_map().len() == 1, "sorted run must stay out of BTreeMap");
+        assert_eq!(o.sorted_runs().len(), 1);
+        assert_eq!(o.get(b"r2"), Some(Some(&b"v2"[..])));
+
+        let m1 = o.mark();
+        // Point override on top of a logged sorted run, then rollback to m1 restores run value.
+        o.put(b"r2", b"override").unwrap();
+        assert_eq!(o.get(b"r2"), Some(Some(&b"override"[..])));
+        o.rollback_to(m1).unwrap();
+        assert_eq!(o.get(b"r2"), Some(Some(&b"v2"[..])));
+        assert_eq!(o.sorted_runs().len(), 1);
+
+        // ReadView opened after the run still sees its rows after rollback past m0.
+        let view = o.open_view();
+        o.rollback_to(m0).unwrap();
+        assert!(o.sorted_runs().is_empty());
+        assert_eq!(o.get(b"r1"), None);
+        assert_eq!(o.get(b"meta"), Some(Some(&b"1"[..])));
+        assert_eq!(o.view_get(&view, b"r1"), Some(Some(b"v1".to_vec())));
+        assert_eq!(o.view_get(&view, b"r3"), Some(Some(b"v3".to_vec())));
+        drop(view);
+
+        // Fixed and packed runs also undo cleanly without expanding into map.
+        let m2 = o.mark();
+        o.put_sorted_fixed(2, 1, b"k1ak2bk3c".to_vec()).unwrap();
+        o.put_sorted_packed(vec![0, 2, 4], vec![0, 1, 2], b"x1x2".to_vec(), b"yz".to_vec()).unwrap();
+        assert_eq!(o.sorted_runs().len(), 2);
+        assert_eq!(o.mark(), m2 + 2);
+        let bytes_before = o.bytes();
+        assert!(bytes_before > 5);
+        o.rollback_to(m2).unwrap();
+        assert!(o.sorted_runs().is_empty());
+        assert_eq!(o.bytes(), 5);
+    }
+
+    #[test]
+    fn take_committed_parts_moves_and_strips_private_keys() {
+        let mut o = Overlay::new();
+        o.put(b"pub", b"1").unwrap();
+        o.put_private(b"priv", b"secret").unwrap();
+        o.put_sorted_fixed(1, 1, b"a1b2".to_vec()).unwrap();
+        let (map, rd, runs) = o.take_committed_parts();
+        assert_eq!(map.get(&b"pub"[..]), Some(&Some(b"1".to_vec())));
+        assert!(!map.contains_key(&b"priv"[..]));
+        assert!(rd.is_empty());
+        assert_eq!(runs.len(), 1);
+        assert!(o.is_empty());
+        assert_eq!(o.bytes(), 0);
     }
 }

@@ -33,29 +33,491 @@
 //!   statement = now at statement start. (`now()` must be stable inside a transaction.)
 use pgarbor_exec::error::is_catalog_retry;
 use pgarbor_core::attempt::Basis;
-use std::sync::Arc;
-use std::rc::Rc;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, Weak};
 use pgarbor_sql::printer::SqlPrinter;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 
 use pgarbor_catalog::model::stats::RowsWritten;
-use pgarbor_catalog::{invalidation, CatalogEnv, CatalogSnapshot};
-use pgarbor_common::{PgError, Result};
+use pgarbor_catalog::{invalidation, CatalogEnv, CatalogSnapshot, CatalogVersion, SearchPath};
+use pgarbor_common::{PgError, Result, Severity};
+use pgarbor_core::{SessionHandle, SessionShared, TxnOptions};
 use pgarbor_exec::{ExecContext, SessionEnv};
 use pgarbor_plan::inline::FunctionInlining;
 use pgarbor_plan::plan::ColumnDesc;
-use pgarbor_plan::PlanContext;
+use pgarbor_plan::{PlanContext, PlanOptions};
 use pgarbor_sql::{BindContext, BindSession};
 use pgarbor_types::registry::base_type_and_typmod;
-use pgarbor_types::{Datum, TypeEnv, TypeId};
+use pgarbor_types::{Datum, IoConfig, TypeEnv, TypeId};
 
 use crate::engine_info::SessionServices;
+use crate::guc::{GucInner, GucTable};
 use crate::guc_derive;
 use crate::session::Session;
 use crate::types::ColumnInfo;
 
 /// Microseconds from 1970-01-01 to 2000-01-01 (the timestamptz epoch offset).
 const PG_EPOCH_OFFSET_US: i64 = 946_684_800_000_000;
+
+const TXN_GUC_NAMES: [&str; 3] = [
+    "default_transaction_isolation",
+    "default_transaction_read_only",
+    "default_transaction_deferrable",
+];
+
+const IO_GUC_NAMES: [&str; 11] = [
+    "DateStyle",
+    "IntervalStyle",
+    "extra_float_digits",
+    "bytea_output",
+    "TimeZone",
+    "xmloption",
+    "xmlbinary",
+    "client_encoding",
+    "server_encoding",
+    "max_stack_depth",
+    "composite_type_mismatch",
+];
+
+const ENV_GUC_NAMES: [&str; 7] = [
+    "row_security",
+    "session_replication_role",
+    "restrict_nonsystem_relation_kind",
+    "check_function_bodies",
+    "standard_conforming_strings",
+    "escape_string_warning",
+    "icu_validation_level",
+];
+
+const PLAN_GUC_NAMES: [&str; 37] = [
+    "enable_seqscan",
+    "enable_indexscan",
+    "enable_self_join_elimination",
+    "enable_indexonlyscan",
+    "enable_bitmapscan",
+    "enable_tidscan",
+    "enable_hashjoin",
+    "enable_mergejoin",
+    "enable_nestloop",
+    "enable_hashagg",
+    "enable_sort",
+    "enable_incremental_sort",
+    "enable_presorted_aggregate",
+    "enable_group_by_reordering",
+    "enable_distinct_reordering",
+    "enable_material",
+    "enable_memoize",
+    "from_collapse_limit",
+    "join_collapse_limit",
+    "geqo",
+    "geqo_threshold",
+    "enable_partition_pruning",
+    "enable_partitionwise_join",
+    "enable_partitionwise_aggregate",
+    "constraint_exclusion",
+    "work_mem",
+    "hash_mem_multiplier",
+    "debug_parallel_query",
+    "max_parallel_workers_per_gather",
+    "parallel_setup_cost",
+    "parallel_tuple_cost",
+    "min_parallel_table_scan_size",
+    "min_parallel_index_scan_size",
+    "enable_parallel_hash",
+    "enable_gathermerge",
+    "parallel_leader_participation",
+    "enable_parallel_append",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StaticEnvGucs {
+    row_security: bool,
+    replica_role: bool,
+    restricted_kinds: (bool, bool),
+    check_function_bodies: bool,
+    standard_strings: bool,
+    escape_string_warning: bool,
+    icu_validation_level: Option<Severity>,
+}
+
+struct GucDerivedDefaults {
+    slot_count: usize,
+    txn_slots: [usize; 3],
+    txn_raw: [String; 3],
+    txn_val: TxnOptions,
+    io_slots: [usize; 11],
+    io_raw: [String; 11],
+    io_val: IoConfig,
+    env_slots: [usize; 7],
+    env_raw: [String; 7],
+    env_val: StaticEnvGucs,
+    plan_slots: [usize; 37],
+    plan_raw: [String; 37],
+    plan_val: PlanOptions,
+    search_path_slot: usize,
+    search_path_raw: String,
+    search_path_val: SearchPath,
+    transform_null_slot: usize,
+    transform_null_raw: String,
+    transform_null_val: bool,
+    track_counts_slot: usize,
+    track_counts_raw: String,
+    track_counts_val: bool,
+}
+
+fn find_slot_indices<const N: usize>(inner: &GucInner, names: &[&str; N]) -> Option<[usize; N]> {
+    let mut out = [0usize; N];
+    for (i, &name) in names.iter().enumerate() {
+        out[i] = inner.slots.iter().position(|s| s.def.name == name)?;
+    }
+    Some(out)
+}
+
+fn raw_values<const N: usize>(inner: &GucInner, slots: &[usize; N]) -> [String; N] {
+    std::array::from_fn(|i| inner.slots[slots[i]].value.clone())
+}
+
+fn slots_match<const N: usize>(inner: &GucInner, slots: &[usize; N], expected: &[String; N]) -> bool {
+    slots.iter().zip(expected.iter()).all(|(&idx, raw)| inner.slots[idx].value == *raw)
+}
+
+fn slots_match_names<const N: usize>(inner: &GucInner, slots: &[usize; N], names: &[&str; N]) -> bool {
+    slots.iter().zip(names.iter()).all(|(&idx, &name)| {
+        inner.slots.get(idx).is_some_and(|s| s.def.name == name)
+    })
+}
+
+fn derive_static_env(guc: &GucTable) -> Result<StaticEnvGucs> {
+    Ok(StaticEnvGucs {
+        row_security: guc_derive::row_security(guc)?,
+        replica_role: guc_derive::replica_role(guc)?,
+        restricted_kinds: guc_derive::restricted_kinds(guc)?,
+        check_function_bodies: guc_derive::check_function_bodies(guc)?,
+        standard_strings: guc_derive::standard_conforming_strings(guc)?,
+        escape_string_warning: guc_derive::escape_string_warning(guc)?,
+        icu_validation_level: guc_derive::icu_validation_level(guc)?,
+    })
+}
+
+fn guc_defaults() -> Option<&'static GucDerivedDefaults> {
+    static DEFAULTS: OnceLock<Option<GucDerivedDefaults>> = OnceLock::new();
+    DEFAULTS
+        .get_or_init(|| {
+            let guc = GucTable::new(true);
+            let inner = guc.inner.borrow();
+            let slot_count = inner.slots.len();
+            let txn_slots = find_slot_indices(&inner, &TXN_GUC_NAMES)?;
+            let io_slots = find_slot_indices(&inner, &IO_GUC_NAMES)?;
+            let env_slots = find_slot_indices(&inner, &ENV_GUC_NAMES)?;
+            let plan_slots = find_slot_indices(&inner, &PLAN_GUC_NAMES)?;
+            let search_path_slot = inner.slots.iter().position(|s| s.def.name == "search_path")?;
+            let transform_null_slot = inner.slots.iter().position(|s| s.def.name == "transform_null_equals")?;
+            let track_counts_slot = inner.slots.iter().position(|s| s.def.name == "track_counts")?;
+            let txn_raw = raw_values(&inner, &txn_slots);
+            let io_raw = raw_values(&inner, &io_slots);
+            let env_raw = raw_values(&inner, &env_slots);
+            let plan_raw = raw_values(&inner, &plan_slots);
+            let search_path_raw = inner.slots[search_path_slot].value.clone();
+            let transform_null_raw = inner.slots[transform_null_slot].value.clone();
+            let track_counts_raw = inner.slots[track_counts_slot].value.clone();
+            drop(inner);
+
+            let txn_val = guc_derive::txn_defaults(&guc).ok()?;
+            let io_val = guc_derive::io_config(&guc).ok()?;
+            let env_val = derive_static_env(&guc).ok()?;
+            let mut plan_val = guc_derive::plan_options(&guc).ok()?;
+            plan_val.io_config = IoConfig::default();
+            let search_path_val = guc_derive::search_path(&guc).ok()?;
+            let transform_null_val = guc_derive::transform_null_equals(&guc).ok()?;
+            let track_counts_val = track_counts_raw != "off";
+
+            Some(GucDerivedDefaults {
+                slot_count,
+                txn_slots,
+                txn_raw,
+                txn_val,
+                io_slots,
+                io_raw,
+                io_val,
+                env_slots,
+                env_raw,
+                env_val,
+                plan_slots,
+                plan_raw,
+                plan_val,
+                search_path_slot,
+                search_path_raw,
+                search_path_val,
+                transform_null_slot,
+                transform_null_raw,
+                transform_null_val,
+                track_counts_slot,
+                track_counts_raw,
+                track_counts_val,
+            })
+        })
+        .as_ref()
+}
+
+struct DerivedGucCache {
+    owner: Weak<SessionShared>,
+    txn: Option<([String; 3], TxnOptions)>,
+    io: Option<([String; 11], IoConfig)>,
+    env: Option<([String; 7], StaticEnvGucs)>,
+    plan: Option<([String; 37], PlanOptions)>,
+    search_path: Option<(String, SearchPath)>,
+    transform_null: Option<(String, bool)>,
+    track_counts: Option<(String, bool)>,
+}
+
+thread_local! {
+    static DERIVED_GUC_CACHES: RefCell<HashMap<usize, DerivedGucCache>> = RefCell::new(HashMap::new());
+}
+
+fn with_derived_cache<R>(handle: &SessionHandle, f: impl FnOnce(&mut DerivedGucCache) -> R) -> R {
+    let key = Arc::as_ptr(handle.shared()) as usize;
+    DERIVED_GUC_CACHES.with(|caches| {
+        let mut map = caches.borrow_mut();
+        let needs_reset = map
+            .get(&key)
+            .is_some_and(|e| e.owner.strong_count() == 0 || !std::ptr::eq(e.owner.as_ptr(), Arc::as_ptr(handle.shared())));
+        if needs_reset {
+            map.remove(&key);
+        }
+        if !map.contains_key(&key) && map.len() >= 32 {
+            map.retain(|_, e| e.owner.strong_count() > 0);
+        }
+        let entry = map.entry(key).or_insert_with(|| DerivedGucCache {
+            owner: Arc::downgrade(handle.shared()),
+            txn: None,
+            io: None,
+            env: None,
+            plan: None,
+            search_path: None,
+            transform_null: None,
+            track_counts: None,
+        });
+        f(entry)
+    })
+}
+
+/// Cached `guc_derive::txn_defaults`, checking the 3 raw slot strings directly in one `RefCell`
+/// borrow with a zero-allocation boot-default fast path.
+pub(crate) fn cached_txn_defaults(handle: &SessionHandle, guc: &GucTable) -> Result<TxnOptions> {
+    let Some(d) = guc_defaults() else {
+        return guc_derive::txn_defaults(guc);
+    };
+    {
+        let inner = guc.inner.borrow();
+        if inner.slots.len() != d.slot_count {
+            drop(inner);
+            return guc_derive::txn_defaults(guc);
+        }
+        debug_assert!(slots_match_names(&inner, &d.txn_slots, &TXN_GUC_NAMES));
+        if slots_match(&inner, &d.txn_slots, &d.txn_raw) {
+            return Ok(d.txn_val.clone());
+        }
+        if let Some(hit) = with_derived_cache(handle, |c| {
+            c.txn.as_ref().and_then(|(raw, val)| slots_match(&inner, &d.txn_slots, raw).then(|| val.clone()))
+        }) {
+            return Ok(hit);
+        }
+    }
+    let val = guc_derive::txn_defaults(guc)?;
+    let raw = {
+        let inner = guc.inner.borrow();
+        raw_values(&inner, &d.txn_slots)
+    };
+    with_derived_cache(handle, |c| c.txn = Some((raw, val.clone())));
+    Ok(val)
+}
+
+/// Cached `guc_derive::io_config`, checking the 11 raw slot strings directly with a
+/// zero-allocation boot-default fast path.
+pub(crate) fn cached_io_config(handle: &SessionHandle, guc: &GucTable) -> Result<IoConfig> {
+    let Some(d) = guc_defaults() else {
+        return guc_derive::io_config(guc);
+    };
+    {
+        let inner = guc.inner.borrow();
+        if inner.slots.len() != d.slot_count {
+            drop(inner);
+            return guc_derive::io_config(guc);
+        }
+        debug_assert!(slots_match_names(&inner, &d.io_slots, &IO_GUC_NAMES));
+        if slots_match(&inner, &d.io_slots, &d.io_raw) {
+            return Ok(d.io_val.clone());
+        }
+        if let Some(hit) = with_derived_cache(handle, |c| {
+            c.io.as_ref().and_then(|(raw, val)| slots_match(&inner, &d.io_slots, raw).then(|| val.clone()))
+        }) {
+            return Ok(hit);
+        }
+    }
+    let val = guc_derive::io_config(guc)?;
+    let raw = {
+        let inner = guc.inner.borrow();
+        raw_values(&inner, &d.io_slots)
+    };
+    with_derived_cache(handle, |c| c.io = Some((raw, val.clone())));
+    Ok(val)
+}
+
+fn cached_static_env(handle: &SessionHandle, guc: &GucTable) -> Result<StaticEnvGucs> {
+    let Some(d) = guc_defaults() else {
+        return derive_static_env(guc);
+    };
+    {
+        let inner = guc.inner.borrow();
+        if inner.slots.len() != d.slot_count {
+            drop(inner);
+            return derive_static_env(guc);
+        }
+        debug_assert!(slots_match_names(&inner, &d.env_slots, &ENV_GUC_NAMES));
+        if slots_match(&inner, &d.env_slots, &d.env_raw) {
+            return Ok(d.env_val);
+        }
+        if let Some(hit) = with_derived_cache(handle, |c| {
+            c.env.as_ref().and_then(|(raw, val)| slots_match(&inner, &d.env_slots, raw).then_some(*val))
+        }) {
+            return Ok(hit);
+        }
+    }
+    let val = derive_static_env(guc)?;
+    let raw = {
+        let inner = guc.inner.borrow();
+        raw_values(&inner, &d.env_slots)
+    };
+    with_derived_cache(handle, |c| c.env = Some((raw, val)));
+    Ok(val)
+}
+
+fn cached_search_path(handle: &SessionHandle, guc: &GucTable) -> Result<SearchPath> {
+    let Some(d) = guc_defaults() else {
+        return guc_derive::search_path(guc);
+    };
+    {
+        let inner = guc.inner.borrow();
+        if inner.slots.len() != d.slot_count {
+            drop(inner);
+            return guc_derive::search_path(guc);
+        }
+        debug_assert_eq!(inner.slots[d.search_path_slot].def.name, "search_path");
+        let cur = &inner.slots[d.search_path_slot].value;
+        if *cur == d.search_path_raw {
+            return Ok(d.search_path_val.clone());
+        }
+        if let Some(hit) = with_derived_cache(handle, |c| {
+            c.search_path.as_ref().and_then(|(raw, val)| (*cur == *raw).then(|| val.clone()))
+        }) {
+            return Ok(hit);
+        }
+    }
+    let val = guc_derive::search_path(guc)?;
+    let raw = guc.inner.borrow().slots[d.search_path_slot].value.clone();
+    with_derived_cache(handle, |c| c.search_path = Some((raw, val.clone())));
+    Ok(val)
+}
+
+fn cached_transform_null_equals(handle: &SessionHandle, guc: &GucTable) -> Result<bool> {
+    let Some(d) = guc_defaults() else {
+        return guc_derive::transform_null_equals(guc);
+    };
+    {
+        let inner = guc.inner.borrow();
+        if inner.slots.len() != d.slot_count {
+            drop(inner);
+            return guc_derive::transform_null_equals(guc);
+        }
+        debug_assert_eq!(inner.slots[d.transform_null_slot].def.name, "transform_null_equals");
+        let cur = &inner.slots[d.transform_null_slot].value;
+        if *cur == d.transform_null_raw {
+            return Ok(d.transform_null_val);
+        }
+        if let Some(hit) = with_derived_cache(handle, |c| {
+            c.transform_null.as_ref().and_then(|(raw, val)| (*cur == *raw).then_some(*val))
+        }) {
+            return Ok(hit);
+        }
+    }
+    let val = guc_derive::transform_null_equals(guc)?;
+    let raw = guc.inner.borrow().slots[d.transform_null_slot].value.clone();
+    with_derived_cache(handle, |c| c.transform_null = Some((raw, val)));
+    Ok(val)
+}
+
+fn cached_track_counts(handle: &SessionHandle, guc: &GucTable) -> bool {
+    let Some(d) = guc_defaults() else {
+        return guc.show("track_counts").map_or(true, |v| v != "off");
+    };
+    let inner = guc.inner.borrow();
+    if inner.slots.len() != d.slot_count {
+        drop(inner);
+        return guc.show("track_counts").map_or(true, |v| v != "off");
+    }
+    debug_assert_eq!(inner.slots[d.track_counts_slot].def.name, "track_counts");
+    let cur = &inner.slots[d.track_counts_slot].value;
+    if *cur == d.track_counts_raw {
+        return d.track_counts_val;
+    }
+    if let Some(hit) = with_derived_cache(handle, |c| {
+        c.track_counts.as_ref().and_then(|(raw, val)| (*cur == *raw).then_some(*val))
+    }) {
+        return hit;
+    }
+    let val = cur != "off";
+    let raw = cur.clone();
+    with_derived_cache(handle, |c| c.track_counts = Some((raw, val)));
+    val
+}
+
+fn cached_plan_options(handle: &SessionHandle, guc: &GucTable) -> Result<PlanOptions> {
+    let Some(d) = guc_defaults() else {
+        return guc_derive::plan_options(guc);
+    };
+    let io_config = cached_io_config(handle, guc)?;
+    {
+        let inner = guc.inner.borrow();
+        if inner.slots.len() != d.slot_count {
+            drop(inner);
+            return guc_derive::plan_options(guc);
+        }
+        debug_assert!(slots_match_names(&inner, &d.plan_slots, &PLAN_GUC_NAMES));
+        if slots_match(&inner, &d.plan_slots, &d.plan_raw) {
+            let mut opts = d.plan_val.clone();
+            opts.io_config = io_config;
+            return Ok(opts);
+        }
+        if let Some(mut hit) = with_derived_cache(handle, |c| {
+            c.plan.as_ref().and_then(|(raw, val)| slots_match(&inner, &d.plan_slots, raw).then(|| val.clone()))
+        }) {
+            hit.io_config = io_config;
+            return Ok(hit);
+        }
+    }
+    let mut val = guc_derive::plan_options(guc)?;
+    val.io_config = IoConfig::default();
+    let raw = {
+        let inner = guc.inner.borrow();
+        raw_values(&inner, &d.plan_slots)
+    };
+    with_derived_cache(handle, |c| c.plan = Some((raw, val.clone())));
+    val.io_config = io_config;
+    Ok(val)
+}
+
+fn apply_env_gucs(env: CatalogEnv, gucs: StaticEnvGucs, io: IoConfig, xchecks_errors: u8, xchecks_warnings: u8) -> CatalogEnv {
+    env.with_row_security(gucs.row_security)
+        .with_replica_role(gucs.replica_role)
+        .with_restricted_kinds(gucs.restricted_kinds)
+        .with_check_function_bodies(gucs.check_function_bodies)
+        .with_standard_strings(gucs.standard_strings)
+        .with_escape_string_warning(gucs.escape_string_warning)
+        .with_icu_validation_level(gucs.icu_validation_level)
+        .with_io_config(io)
+        .with_plpgsql_extra_checks(xchecks_errors, xchecks_warnings)
+}
 
 /// What `with_exec` hands back besides the closure's value.
 // CONTRACT
@@ -125,18 +587,11 @@ impl Session {
     /// may have been built before a SET of these, and the statement binds against `self.env`, so
     /// the applied copy is stored there too.
     fn reuse_env(&mut self, env: CatalogEnv) -> Result<CatalogEnv> {
-        let env = env
-            .with_row_security(guc_derive::row_security(&self.guc)?)
-            .with_replica_role(guc_derive::replica_role(&self.guc)?)
-            .with_restricted_kinds(guc_derive::restricted_kinds(&self.guc)?)
-            .with_check_function_bodies(guc_derive::check_function_bodies(&self.guc)?)
-            .with_standard_strings(guc_derive::standard_conforming_strings(&self.guc)?).with_escape_string_warning(guc_derive::escape_string_warning(&self.guc)?)
-            .with_icu_validation_level(guc_derive::icu_validation_level(&self.guc)?)
-            .with_io_config(guc_derive::io_config(&self.guc)?)
-            .with_plpgsql_extra_checks(
-                guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_errors"),
-                guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_warnings"),
-            );
+        let gucs = cached_static_env(&self.handle, &self.guc)?;
+        let io = cached_io_config(&self.handle, &self.guc)?;
+        let xchecks_errors = guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_errors");
+        let xchecks_warnings = guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_warnings");
+        let env = apply_env_gucs(env, gucs, io, xchecks_errors, xchecks_warnings);
         self.env = Some(env.clone());
         Ok(env)
     }
@@ -187,32 +642,26 @@ impl Session {
                 }
             }
             self.note_catalog_change(&snap);
-            let sp = guc_derive::search_path(&self.guc)?;
+            let sp = cached_search_path(&self.handle, &self.guc)?;
+            let gucs = cached_static_env(&self.handle, &self.guc)?;
+            let io = cached_io_config(&self.handle, &self.guc)?;
+            let xchecks_errors = guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_errors");
+            let xchecks_warnings = guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_warnings");
             let env = CatalogEnv::new(snap, &sp, self.user_oid)?
                 .with_temp_namespace(self.temp_namespace_oid(), &sp)?
                 .with_session(self.session_user_oid, self.database_oid)
-                .with_row_security(guc_derive::row_security(&self.guc)?)
-            .with_replica_role(guc_derive::replica_role(&self.guc)?)
-                .with_check_function_bodies(guc_derive::check_function_bodies(&self.guc)?)
-                .with_standard_strings(guc_derive::standard_conforming_strings(&self.guc)?).with_escape_string_warning(guc_derive::escape_string_warning(&self.guc)?)
-                .with_plpgsql_extra_checks(
-                    guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_errors"),
-                    guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_warnings"),
-                )
-                .with_icu_validation_level(guc_derive::icu_validation_level(&self.guc)?)
-                .with_io_config(guc_derive::io_config(&self.guc)?)
                 .with_printer(std::sync::Arc::new(SqlPrinter))
                 .with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid, self.database_oid))
                 .with_record_shapes(self.record_shapes.clone())
-                .with_reads_role_oids(self.reads_role_oids).with_restricted_kinds(guc_derive::restricted_kinds(&self.guc)?);
+                .with_reads_role_oids(self.reads_role_oids);
+            let env = apply_env_gucs(env, gucs, io, xchecks_errors, xchecks_warnings);
             self.env = Some(env.clone());
             return Ok(env);
         }
 
-        // Step 2: bootstrap a branch created before its catalog existed, then read the snapshot
-        // through the statement's transaction view.
-        self.ensure_bootstrapped()?;
-        let snap = {
+        // Step 2: read the snapshot through the statement's transaction view; only check/run
+        // bootstrap when `cat:version` is ZERO (unbootstrapped branch).
+        let mut snap = {
             let txn = self
                 .txn
                 .as_mut()
@@ -220,6 +669,15 @@ impl Session {
             let kv = txn.kv("SELECT");
             self.db.inner.catalog_cache.snapshot(&kv)?
         };
+        if snap.version() == CatalogVersion::ZERO && !self.txn.as_ref().is_some_and(|t| t.is_read_only()) {
+            self.ensure_bootstrapped()?;
+            let txn = self
+                .txn
+                .as_mut()
+                .ok_or_else(|| PgError::internal("catalog environment requested without a transaction"))?;
+            let kv = txn.kv("SELECT");
+            snap = self.db.inner.catalog_cache.snapshot(&kv)?;
+        }
 
         // The catalog as of the transaction's snapshot, if another transaction changed it since.
         let indexed_later: Vec<_> = self.txn.as_ref().map_or_else(Vec::new, |t| t.indexed_later().collect());
@@ -256,13 +714,11 @@ impl Session {
             snap.clone()
         };
 
-        let sp = guc_derive::search_path(&self.guc)?;
-        let row_security = guc_derive::row_security(&self.guc)?;
-        let check_bodies = guc_derive::check_function_bodies(&self.guc)?;
-        let icu_validation = guc_derive::icu_validation_level(&self.guc)?;
+        let sp = cached_search_path(&self.handle, &self.guc)?;
+        let gucs = cached_static_env(&self.handle, &self.guc)?;
         let xchecks_errors = guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_errors");
         let xchecks_warnings = guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_warnings");
-        let io = guc_derive::io_config(&self.guc)?;
+        let io = cached_io_config(&self.handle, &self.guc)?;
         let user = self.user_oid;
         let session_user = self.session_user_oid;
         let database = self.database_oid;
@@ -274,30 +730,43 @@ impl Session {
                 && old.current_user() == user
                 && old.session_user() == session_user
                 && old.database() == database
-                && old.row_security() == row_security
-                && old.check_function_bodies() == check_bodies
-                && old.icu_validation_level() == icu_validation
+                && old.row_security() == gucs.row_security
+                && old.check_function_bodies() == gucs.check_function_bodies
+                && old.icu_validation_level() == gucs.icu_validation_level
                 && old.io_config() == &io
                 && old.follows(&sp)
-                && old.icu_validation_level() == icu_validation
             {
-                let catalogs = crate::table_at::catalogs(&self.db, &sp, user, database);
-                let env = old
+                let mut env = old
                     .clone()
-                    .with_plpgsql_extra_checks(xchecks_errors, xchecks_warnings)
                     .with_committed(Some(committed))
                     .with_transaction_catalog(then, changed)
                     .with_snapshot_xids(snapshot_xids)
                     .with_indexed_later(indexed_later)
-                    .with_shown_catalog(shown)
-                    .with_branch_catalogs(catalogs);
-                return self.reuse_env(env);
+                    .with_shown_catalog(shown);
+                if env.branch_catalogs().is_none() {
+                    env = env.with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, user, database));
+                }
+                let env = apply_env_gucs(env, gucs, io, xchecks_errors, xchecks_warnings);
+                self.env = Some(env.clone());
+                return Ok(env);
             }
         }
 
         // Step 3b: rebuild. A changed snapshot marks the prepared statements for revalidation.
         self.note_catalog_change(&snap);
-        let env = CatalogEnv::new(snap, &sp, user)?.with_temp_namespace(self.temp_namespace_oid(), &sp)?.with_session(session_user, database).with_row_security(row_security).with_replica_role(guc_derive::replica_role(&self.guc)?).with_check_function_bodies(check_bodies).with_standard_strings(guc_derive::standard_conforming_strings(&self.guc)?).with_escape_string_warning(guc_derive::escape_string_warning(&self.guc)?).with_plpgsql_extra_checks(xchecks_errors, xchecks_warnings).with_icu_validation_level(icu_validation).with_io_config(io).with_committed(Some(committed)).with_transaction_catalog(then, changed).with_snapshot_xids(snapshot_xids).with_indexed_later(indexed_later).with_shown_catalog(shown).with_printer(std::sync::Arc::new(SqlPrinter)).with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid, self.database_oid)).with_record_shapes(self.record_shapes.clone()).with_reads_role_oids(self.reads_role_oids).with_restricted_kinds(guc_derive::restricted_kinds(&self.guc)?);
+        let env = CatalogEnv::new(snap, &sp, user)?
+            .with_temp_namespace(self.temp_namespace_oid(), &sp)?
+            .with_session(session_user, database)
+            .with_committed(Some(committed))
+            .with_transaction_catalog(then, changed)
+            .with_snapshot_xids(snapshot_xids)
+            .with_indexed_later(indexed_later)
+            .with_shown_catalog(shown)
+            .with_printer(std::sync::Arc::new(SqlPrinter))
+            .with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid, self.database_oid))
+            .with_record_shapes(self.record_shapes.clone())
+            .with_reads_role_oids(self.reads_role_oids);
+        let env = apply_env_gucs(env, gucs, io, xchecks_errors, xchecks_warnings);
         self.env = Some(env.clone());
         Ok(env)
     }
@@ -348,10 +817,10 @@ impl Session {
         Ok(BindContext {
             env,
             session: BindSession { database: self.database_name().to_string() },
-            io_config: guc_derive::io_config(&self.guc)?,
+            io_config: cached_io_config(&self.handle, &self.guc)?,
             statement_timestamp: self.txn_timestamp(),
             declared_params: declared,
-            transform_null_equals: guc_derive::transform_null_equals(&self.guc)?,
+            transform_null_equals: cached_transform_null_equals(&self.handle, &self.guc)?,
         })
     }
 
@@ -364,7 +833,7 @@ impl Session {
         param_values: Option<Vec<Datum>>,
         for_explain: bool,
     ) -> Result<PlanContext<'a>> {
-        let mut options = guc_derive::plan_options(&self.guc)?;
+        let mut options = cached_plan_options(&self.handle, &self.guc)?;
         options.for_explain = for_explain;
         if self.declaring.is_some() {
             options.cursor_fraction = guc_derive::cursor_fraction(&self.guc)?;
@@ -413,22 +882,30 @@ impl Session {
         f: impl FnOnce(&mut ExecContext) -> Result<R>,
     ) -> Result<(R, ExecSideEffects)> {
         // Everything that needs `&self` methods is computed before the split borrows below.
-        let io = guc_derive::io_config(&self.guc)?;
+        let io = cached_io_config(&self.handle, &self.guc)?;
+        let track_counts = cached_track_counts(&self.handle, &self.guc);
         let statement_ts = self.statement_timestamp()?;
         let txn_ts = self.txn_timestamp();
         let database_name = self.database_name().to_string();
-        let in_block = self.prevent_in_transaction_block(command).is_err();
+        let in_block = matches!(
+            self.block,
+            crate::txn_block::BlockState::ImplicitBlock
+                | crate::txn_block::BlockState::InBlock
+                | crate::txn_block::BlockState::Failed
+        );
         let top_level = self.block == crate::txn_block::BlockState::Started;
 
-        let client_min = self.guc.show("client_min_messages").unwrap_or_default();
         let notice_sink = self.notice_sink.clone();
+        let client_min = notice_sink
+            .as_ref()
+            .map(|_| self.guc.show("client_min_messages").unwrap_or_default());
         let (result, notices, catalog_changed, new_env) = {
             let Session { txn, guc, rng, prepared, db, handle, listen, signatures, pending_notices, deferred, mid_statement_commit, notices_sent, kept_members, .. } = self;
             let txn = txn
                 .as_mut()
                 .ok_or_else(|| PgError::internal("statement execution requested without a transaction"))?;
             let read_only = txn.is_read_only();
-            txn.stats().set_counting(guc.show("track_counts").map_or(true, |v| v != "off"));
+            txn.stats().set_counting(track_counts);
             // A statement that waited may be run again: what it does from here on can be undone.
             txn.set_statement_basis(Some(Basis(Arc::new(env.snapshot().clone()))));
             let mark = txn.mark_attempt()?;
@@ -460,8 +937,10 @@ impl Session {
             // Notices an abandoned attempt sent ahead of a wait are not sent again.
             let ahead = cx.stmt.sent_ahead.clone();
             ahead.skip.set(*notices_sent);
-            *ahead.client_min.borrow_mut() = client_min.clone();
-            let waiting = notice_sink.map(|sink| {
+            if let Some(min) = client_min.as_deref() {
+                *ahead.client_min.borrow_mut() = min.to_string();
+            }
+            let waiting = notice_sink.zip(client_min).map(|(sink, client_min)| {
                 let queued = cx.se.notices.clone();
                 let ahead = ahead.clone();
                 pgarbor_common::block_hook::install(std::rc::Rc::new(move || {
@@ -597,5 +1076,48 @@ mod tests {
         let mut s = db.session("main", SessionOptions::default()).expect("session");
         let err = s.refresh_env().unwrap_err();
         assert_eq!(err.sqlstate.code(), "XX000");
+    }
+
+    #[test]
+    fn cached_guc_helpers_match_guc_derive_across_set_reset_and_defaults() {
+        let db = Database::in_memory().expect("in-memory database");
+        let s = db.session("main", SessionOptions::default()).expect("session");
+        assert_eq!(cached_txn_defaults(&s.handle, &s.guc).unwrap(), guc_derive::txn_defaults(&s.guc).unwrap());
+        assert_eq!(cached_io_config(&s.handle, &s.guc).unwrap(), guc_derive::io_config(&s.guc).unwrap());
+        assert_eq!(cached_search_path(&s.handle, &s.guc).unwrap(), guc_derive::search_path(&s.guc).unwrap());
+        assert_eq!(
+            cached_transform_null_equals(&s.handle, &s.guc).unwrap(),
+            guc_derive::transform_null_equals(&s.guc).unwrap()
+        );
+        assert_eq!(cached_static_env(&s.handle, &s.guc).unwrap(), derive_static_env(&s.guc).unwrap());
+        assert_eq!(cached_plan_options(&s.handle, &s.guc).unwrap(), guc_derive::plan_options(&s.guc).unwrap());
+        assert!(cached_track_counts(&s.handle, &s.guc));
+
+        s.guc.set("default_transaction_isolation", &["serializable".into()], crate::guc::GucScope::Session).unwrap();
+        s.guc.set("default_transaction_read_only", &["on".into()], crate::guc::GucScope::Session).unwrap();
+        s.guc.set("DateStyle", &["SQL, DMY".into()], crate::guc::GucScope::Session).unwrap();
+        s.guc.set("search_path", &["pg_catalog".into()], crate::guc::GucScope::Session).unwrap();
+        s.guc.set("row_security", &["off".into()], crate::guc::GucScope::Session).unwrap();
+        s.guc.set("enable_indexscan", &["off".into()], crate::guc::GucScope::Session).unwrap();
+        s.guc.set("work_mem", &["16MB".into()], crate::guc::GucScope::Session).unwrap();
+        s.guc.set("transform_null_equals", &["on".into()], crate::guc::GucScope::Session).unwrap();
+        s.guc.set("track_counts", &["off".into()], crate::guc::GucScope::Session).unwrap();
+
+        assert_eq!(cached_txn_defaults(&s.handle, &s.guc).unwrap(), guc_derive::txn_defaults(&s.guc).unwrap());
+        assert_eq!(cached_io_config(&s.handle, &s.guc).unwrap(), guc_derive::io_config(&s.guc).unwrap());
+        assert_eq!(cached_search_path(&s.handle, &s.guc).unwrap(), guc_derive::search_path(&s.guc).unwrap());
+        assert!(cached_transform_null_equals(&s.handle, &s.guc).unwrap());
+        assert_eq!(cached_static_env(&s.handle, &s.guc).unwrap(), derive_static_env(&s.guc).unwrap());
+        assert_eq!(cached_plan_options(&s.handle, &s.guc).unwrap(), guc_derive::plan_options(&s.guc).unwrap());
+        assert!(!cached_track_counts(&s.handle, &s.guc));
+
+        s.guc.reset_all().unwrap();
+        assert_eq!(cached_txn_defaults(&s.handle, &s.guc).unwrap(), guc_derive::txn_defaults(&s.guc).unwrap());
+        assert_eq!(cached_io_config(&s.handle, &s.guc).unwrap(), guc_derive::io_config(&s.guc).unwrap());
+        assert_eq!(cached_search_path(&s.handle, &s.guc).unwrap(), guc_derive::search_path(&s.guc).unwrap());
+        assert!(!cached_transform_null_equals(&s.handle, &s.guc).unwrap());
+        assert_eq!(cached_static_env(&s.handle, &s.guc).unwrap(), derive_static_env(&s.guc).unwrap());
+        assert_eq!(cached_plan_options(&s.handle, &s.guc).unwrap(), guc_derive::plan_options(&s.guc).unwrap());
+        assert!(cached_track_counts(&s.handle, &s.guc));
     }
 }
