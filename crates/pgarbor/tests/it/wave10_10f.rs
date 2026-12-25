@@ -150,3 +150,35 @@ fn equivclass_non_commutable_alias_merge_and_hash_full_join() {
     assert!(hash_plan.contains("Hash Cond: (t2.a = t1.b)"), "unexpected hash plan:\n{hash_plan}");
     assert_eq!(seen(&mut s, "SELECT count(*) FROM tbl_nocom t1 FULL JOIN tbl_nocom t2 ON t2.a = t1.b"), "3");
 }
+
+#[test]
+fn sort_append_result_only_for_inheritance_not_partitioned_appends() {
+    let db = Database::in_memory().expect("db");
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET enable_partitionwise_join = on");
+    execute(&mut s, "CREATE TABLE matest0 (id int, name text)");
+    execute(&mut s, "CREATE TABLE matest1 () INHERITS (matest0)");
+    execute(&mut s, "SET enable_indexscan = off");
+    let inh_plan = explain_lines(&mut s, "EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM matest0 ORDER BY 1 - id");
+    assert!(inh_plan.contains("->  Result\n") && inh_plan.contains("->  Append"), "expected Result -> Append for INHERITS:\n{inh_plan}");
+    execute(&mut s, "RESET enable_indexscan");
+
+    execute(&mut s, "CREATE TABLE p1 (a int, b int) PARTITION BY RANGE(a)");
+    execute(&mut s, "CREATE TABLE p1_1 PARTITION OF p1 FOR VALUES FROM (0) TO (100)");
+    execute(&mut s, "CREATE TABLE p1_2 PARTITION OF p1 FOR VALUES FROM (100) TO (200)");
+    let part_plan = explain_lines(&mut s, "EXPLAIN (VERBOSE, COSTS OFF) SELECT p1.a FROM p1 ORDER BY 1 - p1.a");
+    assert!(part_plan.contains("->  Append"), "expected Append for partitioned table:\n{part_plan}");
+    assert!(!part_plan.contains("Result"), "unexpected Result above partitioned table Append:\n{part_plan}");
+
+    execute(&mut s, "CREATE TABLE p3 (a int, b int, c int) PARTITION BY RANGE(((a + b) / 2))");
+    execute(&mut s, "CREATE TABLE p3_1 PARTITION OF p3 FOR VALUES FROM (0) TO (100)");
+    execute(&mut s, "CREATE TABLE p3_2 PARTITION OF p3 FOR VALUES FROM (100) TO (200)");
+    execute(&mut s, "SET enable_incremental_sort = off");
+    execute(&mut s, "SET enable_mergejoin = off");
+    let pwj_plan = explain_lines(
+        &mut s,
+        "EXPLAIN (COSTS OFF) SELECT p1.a, p3.a + p3.b FROM p1 JOIN p3 ON p1.a = (p3.a + p3.b) / 2 ORDER BY p1.a, p3.a + p3.b",
+    );
+    assert!(pwj_plan.contains("Sort\n") && pwj_plan.contains("->  Append"), "expected Sort -> partitionwise Append:\n{pwj_plan}");
+    assert!(!pwj_plan.contains("Result"), "unexpected Result above partitionwise join Append:\n{pwj_plan}");
+}

@@ -3637,7 +3637,14 @@ pub fn annotate_plan(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<(
     });
     marked?;
     each_tree(st, root, &mut |tree| show_inherited_projection(tree));
-    each_tree(st, root, &mut |tree| show_sort_append_result(tree));
+    let partitioned_rts: std::collections::HashSet<(u32, u32)> = {
+        let snap = st.ctx.env.snapshot();
+        st.range_tables
+            .iter()
+            .filter_map(|(&key, &oid)| snap.is_partitioned(oid).then_some(key))
+            .collect()
+    };
+    each_tree(st, root, &mut |tree| show_sort_append_result(&partitioned_rts, tree));
     crate::explain_names::name_ranges(st, root);
     let mut result = Ok(());
     each_tree(st, root, &mut |tree| {
@@ -3682,10 +3689,12 @@ fn show_inherited_projection(node: &mut PlanNode) {
 }
 
 /// PostgreSQL computes non-column `ORDER BY` expressions above an unmerged inheritance `Append` in a
-/// `Result` node (`inherit.out:1667`), because an `Append` cannot project expressions.
-fn show_sort_append_result(node: &mut PlanNode) {
+/// `Result` node (`inherit.out:1667`), because an `Append` cannot project expressions. Partitioned
+/// `Append`s (both table scans and partitionwise joins) drop old paths and project below the `Append`
+/// per `planner.c:8088`, so they never emit `Result -> Append`.
+fn show_sort_append_result(partitioned_rts: &std::collections::HashSet<(u32, u32)>, node: &mut PlanNode) {
     for child in node.children_mut() {
-        show_sort_append_result(child);
+        show_sort_append_result(partitioned_rts, child);
     }
     let NodeKind::Sort(s) = &mut node.kind else { return };
     let mut cur = &s.input;
@@ -3695,7 +3704,10 @@ fn show_sort_append_result(node: &mut PlanNode) {
         cur = &p.input;
     }
     let NodeKind::Append(a) = &cur.kind else { return };
-    if !a.merge.is_empty() || a.rels.is_empty() {
+    let level = terms_level(cur);
+    let is_partitioned_append = a.rels.len() > 1
+        || a.rels.iter().any(|rt| partitioned_rts.contains(&(level, *rt)));
+    if !a.merge.is_empty() || a.rels.is_empty() || is_partitioned_append {
         return;
     }
     let computed = s
