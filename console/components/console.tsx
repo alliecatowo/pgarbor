@@ -785,6 +785,7 @@ function Workspace({
           image={preview}
           base={active}
           initial={text}
+          catalog={catalog}
           branches={branches.map((b) => b.name)}
           cancel={() => stage(null)}
           keep={keep}

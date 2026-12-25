@@ -27,7 +27,11 @@ UPDATE shows SET price = 25 WHERE id = 1;
 SELECT id, price FROM shows WHERE id = 1;
 ```
 
-**Test on copy** forks the active branch in a separate browser worker. Inspect returned rows, statement tags and changes to public column names and types. The comparison omits indexes, defaults, constraints and other schemas. A rename appears as removal and addition. **Edit SQL** starts again from the original snapshot. A failed statement, open transaction or 30-second timeout discards that attempt.
+**Test on copy** or Cmd/Ctrl+Enter tests the entire script in a separate browser worker, even when text is selected. Inspect returned rows, statement tags and the [schema review](https://pgarbor.vercel.app/docs/platform#review-a-migration-before-sharing). Filter by table or object name and switch between columns, indexes and constraints. A rename appears as removal and addition. **Edit SQL** starts again from the original snapshot. A failed statement, open transaction or 30-second timeout discards that attempt.
+
+**Save report** produces local JSON with the full comparison, compatibility version, source and preview branch names, and SHA-256 digests of the source workspace image and tested UTF-8 SQL. The source digest covers the complete serialized image, including other branches. Check the SQL digest against the downloaded SQL file. The report contains no result rows or full script. Object names, default expressions and index or constraint definitions can still disclose private data. It is unsigned and cannot establish reviewer approval or a match to a PR head.
+
+The comparison inspects public columns, their formatted types, defaults, nullability, identity and generated expressions, plus constraint and index definitions exposed by the engine. It uses fresh sessions for the two catalog reads. Unlisted objects, view bodies, column order, permissions, other schemas and changes to rows are outside its scope.
 
 **Keep branch** adopts the tested copy without rerunning the script. Use **Compare** on shows to inspect the price change. **Discard preview** leaves the current workspace intact. A preview uses a fresh session with committed data. Finish any transaction first. Session settings and temporary objects are outside the preview. Database snapshots are limited to 16 MiB. The branch stays in memory until you save a .pga copy.
 
