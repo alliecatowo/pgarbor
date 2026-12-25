@@ -1024,6 +1024,9 @@ impl<'a> CatalogTxn<'a> {
 
 
         self.refuse_column_relation_dependents(&addr)?;
+        if old_col.type_id.oid != new_type.oid {
+            self.record_lost_column(table, attnum)?;
+        }
 
         // New type metadata.
         let info = env

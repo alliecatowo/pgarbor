@@ -1362,7 +1362,8 @@ pub fn check_new_partition_bound(
                 }
             }
             if let Some(name) = containing {
-                let at = match diff_index(env, keys, lower, existing_lower(existing, name))? {
+                // PG reports the key where the last comparison of its search of all bounds differed.
+                let at = match last_probe(env, keys, existing, lower)? {
                     Some(i) => pos.lower.get(i).copied().flatten(),
                     None => pos.lower.first().copied().flatten(),
                 };
@@ -1439,18 +1440,47 @@ pub fn check_new_partition_bound(
     Ok(())
 }
 
-fn existing_lower<'a>(existing: &'a [(String, ResolvedBound)], name: &str) -> &'a [RangeDatum] {
-    for (n, b) in existing {
-        if n == name {
-            if let ResolvedBound::Range { lower, .. } = b {
-                return lower;
+/// Index of the first column where `a` and `b` differ (None when equal).
+/// The first key item at which `probe` differs from the last bound that PG's `partition_range_bsearch` compares it with.
+fn last_probe(env: &dyn TypeEnv, keys: &[KeyOrder], existing: &[(String, ResolvedBound)], probe: &[RangeDatum]) -> Result<Option<usize>> {
+    // Each distinct bound, and whether it ends a partition: PG `boundinfo->datums` and `indexes`.
+    let mut bounds: Vec<(&[RangeDatum], bool)> = Vec::new();
+    for (_, bound) in existing {
+        let ResolvedBound::Range { lower, upper } = bound else { continue };
+        for (end, is_upper) in [(lower, false), (upper, true)] {
+            let mut at = 0;
+            let mut seen = false;
+            while let Some((other, ends)) = bounds.get_mut(at) {
+                match cmp_bounds(env, keys, other, end)? {
+                    Ordering::Less => at += 1,
+                    order => {
+                        seen = order == Ordering::Equal;
+                        *ends |= seen && is_upper;
+                        break;
+                    }
+                }
+            }
+            if !seen {
+                bounds.insert(at, (end, is_upper));
             }
         }
     }
-    &[]
+    let (mut low, mut high, mut last) = (0, bounds.len(), None);
+    while low < high {
+        let middle = (low + high - 1) / 2;
+        let Some((bound, ends)) = bounds.get(middle) else { break };
+        last = diff_index(env, keys, bound, probe)?;
+        match cmp_bounds(env, keys, bound, probe)? {
+            Ordering::Less => low = middle + 1,
+            // The probe is a lower bound: it sorts after an upper bound of the same values.
+            Ordering::Equal if *ends => low = middle + 1,
+            Ordering::Equal => break,
+            Ordering::Greater => high = middle,
+        }
+    }
+    Ok(last)
 }
 
-/// Index of the first column where `a` and `b` differ (None when equal).
 fn diff_index(env: &dyn TypeEnv, keys: &[KeyOrder], a: &[RangeDatum], b: &[RangeDatum]) -> Result<Option<usize>> {
     for i in 0..a.len().min(b.len()) {
         if cmp_bounds(env, keys.get(i..).unwrap_or_default(), &a[i..=i], &b[i..=i])? != Ordering::Equal {

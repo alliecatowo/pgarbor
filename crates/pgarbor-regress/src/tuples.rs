@@ -47,7 +47,9 @@ pub(crate) fn expanded_record_info(call: &mut NativeCall) -> Result<Datum> {
 pub(crate) fn expanded_record_field_text(call: &mut NativeCall) -> Result<Datum> {
     let number = int4(call, 1)?;
     let fields = call.cx.se.env.composite_fields(type_of(call));
-    let row = row(call)?;
+    // PostgreSQL deforms the row with the type's current descriptor, which refuses a value it no longer fits.
+    let io = call.cx.se.io_ctx();
+    let row = pgarbor_types::record_version::readable(io.env, io.config.composite_mismatch, type_of(call), row(call)?)?;
     let at = usize::try_from(number).ok().and_then(|n| n.checked_sub(1)).filter(|at| *at < row.len());
     let (Some(at), Some(value)) = (at, at.and_then(|at| row.get(at))) else {
         return Err(PgError::internal(format!("field number {number} out of range")));

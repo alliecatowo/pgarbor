@@ -488,6 +488,10 @@ pub trait ExecTxn: KvWrite {
     }
     /// Table-level lock (DML: `RowExclusive`/`AccessShare`; DDL: `AccessExclusive`; LOCK TABLE: any).
     /// Returns false only for `NoWait`/`SkipLocked` when the lock is not available.
+    /// How many table locks the transaction has newly taken (core `Txn::relation_locks_taken`).
+    fn relation_locks_taken(&self) -> u64 {
+        0
+    }
     fn lock_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool>;
     /// [`ExecTxn::lock_relation`] for a statement that finds out itself, with [`ExecTxn::catalog_moved_on`], whether
     /// it still means this relation: a stale snapshot is no error here.
@@ -1265,6 +1269,10 @@ impl ExecTxn for TxnKv<'_> {
 
     fn unlock_relation(&mut self, relid: RelId, mode: LockMode) -> Result<()> {
         self.txn_mut().unlock_relation(relid, mode)
+    }
+
+    fn relation_locks_taken(&self) -> u64 {
+        self.txn().relation_locks_taken()
     }
 
     fn note_schema_lock(&mut self, relid: RelId, mode: LockMode) {

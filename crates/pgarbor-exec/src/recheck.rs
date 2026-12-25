@@ -43,9 +43,16 @@ pub enum Recheck {
     Kept,
     /// Kept rows of functions that return composite types, with the version each type had when the statement began.
     /// PostgreSQL stores the whole-row value it formed then, which the type's definition must still be able to read.
-    KeptRows { types: Vec<Oid>, versions: RefCell<Vec<(Oid, RowTypeVersion)>> },
+    KeptRows { types: Vec<Oid>, opened: RefCell<Opened> },
     /// Rows of the table are not in the output row, so the plan cannot run again.
     Unknown,
+}
+
+/// What held when the statement was opened: the version of each row type, and the table locks taken.
+#[derive(Debug, Default)]
+pub struct Opened {
+    versions: Vec<(Oid, RowTypeVersion)>,
+    locks: u64,
 }
 
 /// Where the output of a projection has a slot of its input.
@@ -159,7 +166,7 @@ impl Recheck {
             }
             NodeKind::FunctionScan(scan) => Recheck::KeptRows {
                 types: scan.funcs.iter().map(|f| f.expr.ty.oid).collect(),
-                versions: RefCell::default(),
+                opened: RefCell::default(),
             },
             _ => Recheck::Kept,
         }
@@ -265,10 +272,12 @@ impl Recheck {
                 join.outer.open(b)?;
                 join.inner.open(b)
             }
-            Recheck::KeptRows { types, versions } => {
+            Recheck::KeptRows { types, opened } => {
                 let env = &b.cx.se.env;
-                *versions.borrow_mut() =
-                    types.iter().filter_map(|ty| Some((*ty, env.row_version(*ty, usize::MAX)?))).collect();
+                *opened.borrow_mut() = Opened {
+                    versions: types.iter().filter_map(|ty| Some((*ty, env.row_version(*ty, usize::MAX)?))).collect(),
+                    locks: b.cx.txn.relation_locks_taken(),
+                };
                 Ok(())
             }
             Recheck::Scan { .. } | Recheck::Result { .. } | Recheck::Kept | Recheck::Unknown => Ok(()),
@@ -279,15 +288,21 @@ impl Recheck {
     pub(crate) fn run(&self, ex: &mut Executor, row: &[Datum], was: &[Datum]) -> Result<Option<Row>> {
         match self {
             Recheck::Kept => Ok(Some(row.to_vec())),
-            Recheck::KeptRows { versions, .. } => {
-                if versions.borrow().is_empty() {
+            Recheck::KeptRows { opened, .. } => {
+                let opened = opened.borrow();
+                if opened.versions.is_empty() {
                     return Ok(Some(row.to_vec()));
                 }
-                // PostgreSQL builds the slot's descriptor at the first recheck, from the definition of then:
-                // another session's `ALTER TYPE` counts once it has committed.
-                let env = ex.cx.se.env.with_snapshot(crate::utility::latest_catalog(ex.cx)?);
+                // PostgreSQL builds the slot's descriptor at the first recheck from what it then knows: the
+                // statement's own definitions, and what others committed only if a table lock was taken since,
+                // which makes it read their changes.
+                let env = if ex.cx.txn.relation_locks_taken() == opened.locks {
+                    ex.cx.se.env.clone()
+                } else {
+                    ex.cx.se.env.with_snapshot(crate::utility::latest_catalog(ex.cx)?)
+                };
                 let io = ex.cx.se.io_ctx();
-                for (ty, was) in versions.borrow().iter() {
+                for (ty, was) in &opened.versions {
                     // A value as the statement formed it, to be judged as any stored one is (`heap_datum_check`).
                     let formed = Record::with_stamp(vec![Datum::Null; was.natts], Stamp::new(*ty, was.version));
                     record_version::check_fields(&env, io.config.composite_mismatch, *ty, &formed)?;

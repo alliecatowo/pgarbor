@@ -15,6 +15,7 @@ use pgarbor_catalog::ddl::spec::{
 };
 use pgarbor_catalog::model::{RelKind, Relation};
 use pgarbor_catalog::CatalogEnv;
+use pgarbor_catalog::model::Persistence;
 use pgarbor_catalog::partition::{self, BoundPositions, PartitionBound, RangeValue};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::Volatility;
@@ -491,6 +492,8 @@ fn bound_value(b: &mut Binder, e: &Expr, col_name: &str, ty: TypeId) -> Result<O
             }
             ExprKind::FuncCall(f) if f.args.len() == 1 => inner = &f.args[0],
             ExprKind::Cast(c) => inner = &c.arg,
+            // A written `COLLATE` does not change the value, which PG folds here.
+            ExprKind::Collate(c) => inner = &c.arg,
             // A domain without constraints only relabels; checking one here is not supported yet.
             ExprKind::CoerceToDomain(c) if !domain_is_constrained(env, c.domain) => inner = &c.arg,
             _ => break,
@@ -502,6 +505,19 @@ fn bound_value(b: &mut Binder, e: &Expr, col_name: &str, ty: TypeId) -> Result<O
         Some(d) => Ok(Some(datum_text(env, ty, &d)?)),
         None => Err(at(PgError::unimplemented("SQL-30", "non-constant partition bound expressions"), pos)),
     }
+}
+
+/// A partition is temporary exactly when its parent is (PG `MergeAttributes`).
+pub(super) fn check_partition_persistence(parent: &Relation, persistence: Persistence) -> Result<()> {
+    let temporary = persistence == Persistence::Temp;
+    if (parent.persistence == Persistence::Temp) == temporary {
+        return Ok(());
+    }
+    let (child, of) = if temporary { ("temporary", "permanent") } else { ("permanent", "temporary") };
+    Err(PgError::new(
+        SqlState::WRONG_OBJECT_TYPE,
+        format!("cannot create a {child} relation as partition of {of} relation \"{}\"", parent.name),
+    ))
 }
 
 /// `FOR VALUES ...` / `DEFAULT` against the parent's partition key (PG `transformPartitionBound`).

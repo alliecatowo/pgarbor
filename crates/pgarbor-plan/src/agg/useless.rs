@@ -38,6 +38,10 @@ pub(super) fn dependent_keys(st: &PlannerState, a: &LogicalAggregate) -> Vec<usi
             relation.columns.iter().any(|c| c.attnum == n && c.not_null) && snapshot.not_null_proven(table.oid, n)
         };
         let grouped = |n: i16| of_table().any(|c| c.2 == n);
+        // A unique index tells rows apart as its own collations do, which must say what the grouping's say.
+        let agrees = |n: i16, unique| {
+            of_table().filter(|c| c.2 == n).all(|c| a.group_exprs.get(c.0).is_some_and(|e| crate::join::collations_agree(st, unique, e.collation)))
+        };
         let determines = snapshot
             .indexes_of(table.oid)
             .iter()
@@ -49,7 +53,8 @@ pub(super) fn dependent_keys(st: &PlannerState, a: &LogicalAggregate) -> Vec<usi
             .filter_map(|i| {
                 let keys: Vec<i16> = i.key_columns().iter().filter_map(|k| k.column).collect();
                 let whole = keys.len() == i.key_columns().len()
-                    && keys.iter().all(|&n| grouped(n) && (i.nulls_not_distinct || not_null(n)));
+                    && keys.iter().all(|&n| grouped(n) && (i.nulls_not_distinct || not_null(n)))
+                    && i.key_columns().iter().all(|k| k.column.is_some_and(|n| agrees(n, k.collation)));
                 whole.then_some(keys)
             })
             .min_by_key(Vec::len);
