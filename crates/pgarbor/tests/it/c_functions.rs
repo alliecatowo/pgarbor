@@ -24,6 +24,18 @@ mod with_the_test_library {
     use pgarbor_types::Datum;
 
     #[test]
+    fn path_and_locale_library_functions_run() {
+        let db = Database::in_memory().expect("create");
+        let mut s = session(&db, "main");
+        execute(&mut s, "CREATE FUNCTION test_relpath() RETURNS void AS 'regress' LANGUAGE C");
+        execute(&mut s, "CREATE FUNCTION test_pg_locale_apis(oid) RETURNS void AS 'regress' LANGUAGE C STRICT");
+        execute(&mut s, "SELECT test_relpath()");
+        for name in ["\"C\"", "ucs_basic", "pg_c_utf8", "en-x-icu"] {
+            execute(&mut s, &format!("SELECT test_pg_locale_apis(to_regcollation('{name}'))"));
+        }
+    }
+
+    #[test]
     fn functions_are_made_found_and_called() {
         let db = Database::in_memory().expect("create");
         let mut s = session(&db, "main");
@@ -174,5 +186,20 @@ fn element_types_and_mismatched_layouts_are_declared() {
     );
     for sql in ["select b[0] from c", "update c set b[0] = 1", "select 't'::bt"] {
         assert!(crate::support::seen(&mut s, sql).starts_with("0A000 "), "{sql}");
+    }
+}
+
+/// The checks PostgreSQL makes on a new replication origin's name come first.
+#[test]
+fn a_replication_origin_name_is_checked() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for (name, code, message) in [
+        ("repeat('a', 513)", "54000", "replication origin name is too long"),
+        ("'pg_x'", "42939", "replication origin name \"pg_x\" is reserved"),
+        ("'regress_o'", "0A000", "function pg_replication_origin_create is not supported by PGArbor yet"),
+    ] {
+        let e = s.simple_query(&format!("SELECT pg_replication_origin_create({name})")).expect_err(name);
+        assert_eq!((e.sqlstate.code(), e.message.as_str()), (code, message));
     }
 }

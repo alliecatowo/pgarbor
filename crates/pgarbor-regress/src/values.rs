@@ -1,9 +1,12 @@
 //! The functions over ordinary values.
 
+use std::cmp::Ordering;
+
 use pgarbor_common::{PgError, Result};
 use pgarbor_exec::native::{NativeCall, NativeTrigger, TriggerEvent};
 use pgarbor_types::composite::Record;
 use pgarbor_types::geometry::{self, Geo, Point};
+use pgarbor_types::text::collate::{with_collation, TextOrder};
 use pgarbor_types::{Datum, TypeEnv};
 
 /// A call the SQL declaration cannot make with these values: a declaration with other types.
@@ -225,4 +228,35 @@ mod tests {
             assert_eq!(super::canonical(path), out, "{path}");
         }
     }
+}
+
+/// PG `test_pg_locale_apis`: the comparisons and case mappings of one collation agree with each other.
+pub(crate) fn test_pg_locale_apis(call: &mut NativeCall) -> Result<Datum> {
+    let Datum::Oid(oid) = *arg(call, 0)? else {
+        return Err(wrong_argument());
+    };
+    let env = &call.cx.se.env;
+    let failed = |what: &str| Err(PgError::internal(format!("{what} of the collation is wrong")));
+    with_collation(env, oid, |env| {
+        let order = env.text_order();
+        let code_points = !matches!(order, TextOrder::Icu(_));
+        let less = |a, b| order.compare(a, b).map(Ordering::is_lt);
+        if !order.compare("abc", "abc")?.is_eq() || !order.compare("", "")?.is_eq() {
+            return failed("equality");
+        }
+        if code_points && !(less("abc", "abd")? && !less("abd", "abc")? && less("ab", "abc")?) {
+            return failed("order");
+        }
+        let (lower, upper, title) = match env.open_collation(oid)? {
+            Some(c) => (c.lower("AbC")?, c.upper("AbC")?, c.initcap("hello-world")?),
+            None => {
+                let ctype = env.collation_ctype(oid);
+                (ctype.lower("AbC"), ctype.upper("AbC"), ctype.initcap("hello-world"))
+            }
+        };
+        if lower != "abc" || upper != "ABC" || title.len() != 11 {
+            return failed("case mapping");
+        }
+        Ok(Datum::Null)
+    })
 }
