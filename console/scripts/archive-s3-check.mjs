@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import assert from "node:assert/strict";
+import { coverage } from "../lib/coverage.ts";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, writeFile, readdir } from "node:fs/promises";
+import { mkdir, readFile, writeFile, readdir } from "node:fs/promises";
 import { createInterface } from "node:readline";
 
 // Disposable S3-compatible transport. External cloud credentials never enter this test.
@@ -13,6 +14,7 @@ export async function checkObjectStore({
   recipient,
   identity,
   env,
+  inspect,
 }) {
   const secret = randomBytes(32).toString("hex");
   const archive = "vault:pgarbor/studio";
@@ -81,6 +83,47 @@ no_check_bucket = true
     assert.equal(proof.bytes, receipt.images.bytes);
     assert.equal(proof.digest, receipt.digest);
     assert.ok(proof.elapsedMs > 0 && proof.snapshotAgeMs >= 0);
+    const report = file("restore-report.json");
+    const record = async (data) => {
+      await writeFile(report, JSON.stringify(data), { mode: 0o600 });
+      run(process.execPath, ["scripts/stack.mjs", "record-restore", report]);
+    };
+    await assert.rejects(record({ ...proof, digest: "f".repeat(64) }));
+    await assert.rejects(record({ ...proof, projects: 1 }));
+    await assert.rejects(record({ ...proof, elapsedMs: -1 }));
+    await record(proof);
+    assert.deepEqual(op("backup-status"), receipt);
+    await inspect("Backup verified", true);
+    const path = file("coverage.json");
+    process.env.PGARBOR_COVERAGE = path;
+    try {
+      const { included } = JSON.parse(await readFile(path));
+      const current = { ...included[0], status: "ready" };
+      const read = (team, change = {}) =>
+        coverage(receipt.origin, receipt.issuer, team, [
+          { ...current, ...change },
+        ]);
+      const result = await read(current.team);
+      assert.deepEqual(result.restore, {
+        started: Date.parse(proof.started),
+        elapsedMs: proof.elapsedMs,
+      });
+      assert.equal((await read("other-team")).restore, undefined);
+      assert.equal(
+        (await read(current.team, { generation: current.generation + 1 }))
+          .restore,
+        undefined,
+      );
+      assert.ok(!JSON.stringify(result).includes(receipt.object));
+      const sidecar = path + "." + receipt.object + ".restore";
+      await writeFile(sidecar, "invalid");
+      const missing = await read(current.team);
+      assert.equal(missing.state, "verified");
+      assert.equal(missing.restore, undefined);
+      await record(proof);
+    } finally {
+      delete process.env.PGARBOR_COVERAGE;
+    }
     const altered = file("altered.json");
     await writeFile(
       altered,

@@ -93,7 +93,15 @@ async function main() {
     )
       throw Error();
   const mode = process.argv[2];
-  if (!["capacity", "start", "backup", "backup-status"].includes(mode))
+  if (
+    ![
+      "capacity",
+      "start",
+      "backup",
+      "backup-status",
+      "record-restore",
+    ].includes(mode)
+  )
     throw Error();
   privatePath(file("identity.json"));
   const {
@@ -139,11 +147,17 @@ async function main() {
     if (pid[3] !== dbPort || pid[7]?.trim() !== "ready") throw Error();
     process.kill(Number(pid[0]), 0);
   }
-  if (mode === "backup" || mode === "backup-status") {
+  if (
+    mode === "backup" ||
+    mode === "backup-status" ||
+    mode === "record-restore"
+  ) {
     stage =
-      mode === "backup"
-        ? "archive projects (check archive.json, running stack and storage access)"
-        : "verify the latest backup (check freshness, binding and remote digest)";
+      mode === "record-restore"
+        ? "match a private restore report to the latest backup"
+        : mode === "backup"
+          ? "archive projects (check archive.json, running stack and storage access)"
+          : "verify the latest backup (check freshness, binding and remote digest)";
     await archiveStack({
       mode,
       file,

@@ -92,6 +92,24 @@ Use a private bucket dedicated to one recovery boundary and [configure rclone fo
 
 Run `mise run stack backup` and `mise run stack backup-status` on the writer. Transfer the independent receipt through a trusted channel and run the recovery check above on the other machine. Confirm project counts and bytes against the original inventory. Repeat with disposable fixtures after credential rotation. The automated stack test uses an authenticated loopback S3 server. Live R2 recovery remains a deployment check.
 
+### Record a successful restore
+
+On the isolated recovery machine, save the JSON output of the drill to a fresh private file. Keep the original report and log for auditing.
+
+```sh
+umask 077
+mise run platform restore-check "$HOME/private/latest-backup.json" > "$HOME/private/drill-result.json"
+```
+
+Transfer only the successful result through an authenticated operator channel. Keep the recovery key and read-only storage credentials on the recovery machine. On the stack host, verify provenance and copy the result to a file owned by the stack operator with mode 0600. Then run
+
+```sh
+mise run stack record-restore "$HOME/private/drill-result.json"
+mise run stack backup-status
+```
+
+The first command records the operator's assertion. It compares the archive identity, checksum, timing, project count and byte count with the latest receipt. The report has no digital signature. Accept it only from a trusted operator. A new archive needs its own check. The second command rechecks the stored ciphertext. Recording a drill cannot refresh an overdue archive or clear a failed checksum.
+
 ## Check team coverage
 
 In **Teams → Database projects**, owners and admins who belong to the team can expand the backup summary. Choose **Refresh projects** after an operator check. Times use UTC. Only ready projects count toward coverage.
@@ -103,6 +121,8 @@ In **Teams → Database projects**, owners and admins who belong to the team can
 | Partial backup | Some ready projects were missing from the archive. Expand the summary to identify them and run another backup. |
 | Backup overdue | The archive has aged beyond the limit set when it was written. |
 | Backup check failed | A subsequent receipt or storage check failed. Investigate with the operator before relying on the copy. |
+
+Expand the summary to see **Restore tested** when an operator recorded a successful drill for this archive and at least one current team file matches. The time covers the entire archive. A failed checksum hides this result. Outside projects still require a new backup. The console exposes neither cross-team counts nor recovery credentials.
 
 The report and the encrypted dump use the same PostgreSQL snapshot. A build completed later stays outside the archive until the next backup. The console matches the team, project ID and build generation. Queued and failed jobs have no ready image to recover.
 
