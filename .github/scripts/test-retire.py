@@ -10,8 +10,8 @@ excluded = [dict(first,target="production"), dict(first,projectId="wrong"), dict
 
 
 def select(state, sha="b"):
-    return list(module["candidates"]([first,second,*excluded],
-                lambda n: {"state":state, "head":{"sha":sha*40}}))
+    return [row for row, snapshot in module["candidates"]([first,second,*excluded],
+                lambda n: {"state":state, "head":{"sha":sha*40}})]
 
 
 assert select("closed") == [first,second]
