@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { health, healthy } from "./backup-health.mjs";
 import { coverage } from "../lib/coverage.ts";
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, readFile, writeFile, readdir } from "node:fs/promises";
+import { mkdir, readFile, writeFile, readdir, stat } from "node:fs/promises";
 import { createInterface } from "node:readline";
 
 // Disposable S3-compatible transport. External cloud credentials never enter this test.
@@ -16,6 +16,7 @@ export async function checkObjectStore({
   identity,
   env,
   inspect,
+  download,
 }) {
   const secret = randomBytes(32).toString("hex");
   const archive = "vault:pgarbor/studio";
@@ -104,6 +105,74 @@ no_check_bucket = true
     assert.ok(!JSON.stringify(cli).includes(receipt.object));
     assert.equal(healthy(health(file("."), Date.now() + 169 * 3600000)), false);
     await inspect("Backup verified", true);
+    const requestPath = file("project-request.json");
+    const request = JSON.parse(await readFile(requestPath));
+    const deliveryKey = file("delivery-key");
+    run("age-keygen", ["-o", deliveryKey]);
+    const customer = run("age-keygen", ["-y", deliveryKey]);
+    const output = file("recovered.pga.age");
+    const deliver = (target, key = customer) =>
+      JSON.parse(
+        run(
+          process.execPath,
+          [
+            "scripts/restore-check.mjs",
+            "--project",
+            receiptPath,
+            requestPath,
+            target,
+          ],
+          {
+            RCLONE_CONFIG: remote,
+            PGARBOR_ARCHIVE: archive,
+            PGARBOR_IDENTITY: identity,
+            PGARBOR_EXPORT_RECIPIENT: key,
+            PGHOST: "invalid.example",
+            PGDATABASE: "never_connect",
+          },
+        ),
+      );
+    assert.throws(() => deliver(output, recipient), /validate request/);
+    const attempt = async (change) => {
+      await writeFile(requestPath, JSON.stringify({ ...request, ...change }));
+      assert.throws(
+        () => deliver(output),
+        /validate request|match the requested project/,
+      );
+      await assert.rejects(stat(output), { code: "ENOENT" });
+    };
+    await attempt({ origin: "https://other.example.org" });
+    await attempt({ started: new Date(0).toISOString() });
+    await attempt({ recipient: customer });
+    await attempt({ organization: "other" });
+    await attempt({ team: "other" });
+    await attempt({ generation: 2 });
+    await attempt({ bytes: request.bytes + 1 });
+    await attempt({ project: "00000000-0000-0000-0000-000000000000" });
+    await writeFile(requestPath, JSON.stringify(request));
+    const result = deliver(output);
+    const ciphertext = await readFile(output);
+    assert.equal(
+      result.delivery.encryptedSha256,
+      createHash("sha256").update(ciphertext).digest("hex"),
+    );
+    assert.equal(result.delivery.project, request.project);
+    assert.equal(result.delivery.recipient, customer);
+    assert.equal(result.digest, receipt.digest);
+    assert.equal((await stat(output)).mode & 0o777, 0o600);
+    assert.throws(() => run("age", ["-d", "-i", identity, output]));
+    const recovered = file("recovered.pga");
+    run("age", ["-d", "-i", deliveryKey, "-o", recovered, output]);
+    assert.ok(
+      (await readFile(recovered)).equals(await readFile(download)),
+      "Recovered file differs from browser download",
+    );
+    assert.throws(() => deliver(output), /publish encrypted project/);
+    assert.ok((await readFile(output)).equals(ciphertext));
+    await assert.rejects(record(result));
+    console.log(
+      "Scoped project export, separate recipient, byte-exact recovery and overwrite protection passed",
+    );
     const path = file("coverage.json");
     process.env.PGARBOR_COVERAGE = path;
     try {

@@ -114,6 +114,36 @@ The command initializes a temporary PostgreSQL 18.7 cluster on a private Unix so
 
 Retain the object and digest with the execution date, project count, recovered bytes, `snapshotAgeMs` and `elapsedMs`. The first duration measures time since the snapshot when the check began. The second includes cluster startup, remote reads, verification and teardown. Neither measures full service cutover or establishes an SLA. A separate exercise must recover access control, reconcile jobs and verify application traffic. Keep the receipt itself private.
 
+### Recover one team project
+
+A team administrator can save a recovery request from the backup summary in **Teams**. This JSON file contains identifiers and a snapshot time. Anyone can edit it. It carries no authority to release data.
+
+1. Independently confirm the requester's current team membership and export permission, organization, project ID, approved version and retention rules. Reconcile any deletion or offboarding since the archive. Stop if approval is missing or uncertain.
+2. On the isolated recovery host, use the [same settings and private files as the drill](#test-recovery-on-a-separate-host). Select the independently retained receipt for the exact origin and `started` time. Use a private output directory owned by the operator with mode 0700. Keep the request and receipt at mode 0600.
+3. Verify the intended recipient's public age key through an authenticated channel separate from the request. Use a dedicated delivery key. Never send the archive key, storage configuration or full receipt to the customer.
+
+```sh
+umask 077
+export PGARBOR_EXPORT_RECIPIENT="$(cat "$HOME/private/confirmed-recipient.txt")"
+mise run platform recover-project \
+  "$HOME/private/receipt.json" "$HOME/private/request.json" \
+  "$HOME/private/recovered.pga.age" > "$HOME/private/delivery.json"
+```
+
+Use new filenames for each delivery. The command checks the complete archive in a temporary cluster, compares the full inventory and matches the organization, team, project, generation, size and file digest. It encrypts just that image and publishes the ciphertext after the cluster shuts down. An existing output is never replaced. Allow space and network budget for a full restore. Require a successful exit and a fresh delivery report before releasing anything.
+
+Retain the delivery report with the authorization record. It includes private archive details, scope, recipient, completion time, duration and `delivery.encryptedSha256`. Compare that checksum with the delivered ciphertext over a trusted channel. Transfer only the encrypted project to the approved recipient. No email or upload happens automatically. A delivery cannot be recorded as a scheduled restore drill.
+
+The recipient can open the file in a private directory using the matching delivery identity. Start with a new output path.
+
+```sh
+umask 077
+mise exec age@1.4.0 -- age -d -i "$HOME/private/delivery-key" -o recovered.pga recovered.pga.age
+pgarbor --json verify recovered.pga
+```
+
+Verify a known query before using the recovered copy. The file includes branches and historical pages. Follow your retention policy for the copy, temporary storage and reports. Recovery leaves live projects, access grants and job queues unchanged.
+
 ### Use Cloudflare R2 for the archive
 
 Use a private bucket dedicated to one recovery boundary and [configure rclone for R2](https://developers.cloudflare.com/r2/examples/rclone/). Configure the same remote name on both hosts. Set `type = s3`, `provider = Cloudflare`, the bucket's S3 endpoint and `no_check_bucket = true` for object-scoped credentials. Use separate [bucket-scoped credentials](https://developers.cloudflare.com/r2/api/tokens/) for the writer and recovery host. Configure retention at the provider and test it before relying on the archive.

@@ -457,6 +457,22 @@ try {
       const proof = panel.getByText("Restore tested", { exact: true });
       if (restored) await expect(proof).toBeVisible();
       else await expect(proof).toHaveCount(0);
+      const request = panel.getByRole("button", {
+        name: "Save recovery request for Canopy",
+      });
+      if (label === "Backup verified") {
+        const pending = page.waitForEvent("download");
+        await request.click();
+        const path = await (await pending).path();
+        const details = JSON.parse(await readFile(path, "utf8"));
+        expect(details.origin).toBe(origin);
+        expect(details.team).toBe(team);
+        expect(details.project).toBe(project);
+        expect(details.organization).toBe(id.split(" · ")[1]);
+        await writeFile(file("project-request.json"), JSON.stringify(details), {
+          mode: 0o600,
+        });
+      } else await expect(request).toHaveCount(0);
       await page.setViewportSize({ width: 1280, height: 900 });
       if (label === "Backup verified" && !restored) {
         await click("New project");
@@ -466,6 +482,11 @@ try {
           page.getByText("Partial backup", { exact: true }),
         ).toBeVisible({ timeout: 30000 });
         await expect(page.getByText("1 of 2 included")).toBeVisible();
+        await expect(
+          page.getByRole("button", {
+            name: "Save recovery request for After archive",
+          }),
+        ).toHaveCount(0);
         await expect(
           page
             .getByRole("listitem")

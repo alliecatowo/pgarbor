@@ -15,7 +15,7 @@ recovery_tools() {
   mise install "${tools[@]}" >&2
   mise exec "${tools[@]}" -- "$@"
 }
-if [[ "${1:-}" == restore-check || "${1:-}" == backup || "${1:-}" == restore || "${1:-} ${2:-}" == "projects recovery" ]]; then
+if [[ "${1:-}" == recover-project || "${1:-}" == restore-check || "${1:-}" == backup || "${1:-}" == restore || "${1:-} ${2:-}" == "projects recovery" ]]; then
   if [[ "$1" != backup ]]; then
     cargo build --locked -p pgarbor-cli >&2
     export PGARBOR_BIN="$PWD/target/debug/pgarbor"
@@ -26,7 +26,14 @@ if [[ "${1:-}" == restore-check || "${1:-}" == backup || "${1:-}" == restore || 
     recovery_tools node scripts/projects.mjs recovery
     exit
   fi
+  if [[ "$1" == recover-project ]]; then
+    [[ $# == 4 ]] || { echo 'Use recover-project RECEIPT REQUEST OUTPUT.pga.age' >&2; exit 2; }
+    shift
+    recovery_tools node scripts/restore-check.mjs --project "$@"
+    exit
+  fi
   if [[ "$1" == restore-check ]]; then
+    [[ $# == 2 ]] || { echo 'Use restore-check RECEIPT' >&2; exit 2; }
     shift
     recovery_tools node scripts/restore-check.mjs "$@"
     exit
@@ -92,7 +99,7 @@ if [[ "${1:-}" == worker || "${1:-}" == projects ]]; then
   fi
   exec node worker/start.mjs start
 fi
-case "${1:-dev}" in dev|build|check) ;; *) echo "Usage: mise run platform [dev|build|check|ledger|database|tenants|operator|worker|projects|monitor|backup|restore|restore-check]" >&2; exit 2;; esac
+case "${1:-dev}" in dev|build|check) ;; *) echo "Usage: mise run platform [dev|build|check|ledger|database|tenants|operator|worker|projects|monitor|backup|restore|restore-check|recover-project]" >&2; exit 2;; esac
 env -u PGARBOR_TENANTS mise run wasm
 cd console
 env -u PGARBOR_TENANTS pnpm install --frozen-lockfile
