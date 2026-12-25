@@ -4,7 +4,7 @@ receivers:
     datasource: ${env:PGARBOR_METRICS_DSN}
     collection_interval: 10s
     queries:
-      - sql: SELECT queued, ready, recent_failures, retained_bytes, oldest_seconds, observed_seconds, sql_runs, sql_failures, sql_unpaired, sql_p95_ms FROM public.pga_health
+      - sql: SELECT queued, ready, recent_failures, retained_bytes, oldest_seconds, observed_seconds, sql_runs, sql_failures, sql_disconnects, sql_unpaired, sql_p95_ms FROM public.pga_health
         metrics:
           - {metric_name: pgarbor_queued, value_column: queued, value_type: int, data_type: gauge}
           - {metric_name: pgarbor_ready, value_column: ready, value_type: int, data_type: gauge}
@@ -14,6 +14,7 @@ receivers:
           - {metric_name: pgarbor_observed_seconds, value_column: observed_seconds, value_type: int, data_type: gauge}
           - {metric_name: pgarbor_sql_runs, value_column: sql_runs, value_type: int, data_type: gauge}
           - {metric_name: pgarbor_sql_failures, value_column: sql_failures, value_type: int, data_type: gauge}
+          - {metric_name: pgarbor_sql_disconnects, value_column: sql_disconnects, value_type: int, data_type: gauge}
           - {metric_name: pgarbor_sql_unpaired, value_column: sql_unpaired, value_type: int, data_type: gauge}
           - {metric_name: pgarbor_sql_p95_ms, value_column: sql_p95_ms, value_type: int, data_type: gauge}
 exporters:

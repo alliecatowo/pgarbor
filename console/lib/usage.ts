@@ -5,6 +5,8 @@ export type SqlDay = {
   day: string;
   runs: number;
   failed: number;
+  disconnected: number;
+  disconnectedMs: string;
   missing: number;
   elapsedMs: string;
   failedMs: string;
@@ -86,6 +88,8 @@ export async function usage(
         SELECT to_char(a.at AT TIME ZONE 'UTC','YYYY-MM-DD') AS day,
           count(*)::int AS runs,
           (count(*) FILTER (WHERE r.action='query-failed'))::int AS failed,
+          (count(*) FILTER (WHERE r.action='query-disconnected'))::int AS disconnected,
+          coalesce(sum(r.query_ms) FILTER (WHERE r.action='query-disconnected'),0)::text AS "disconnectedMs",
           (count(*) FILTER (WHERE r.query_ms IS NULL))::int AS missing,
           coalesce(sum(r.query_ms),0)::text AS "elapsedMs",
           coalesce(sum(r.query_ms) FILTER (WHERE r.action='query-failed'),0)::text AS "failedMs"

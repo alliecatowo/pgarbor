@@ -9,6 +9,8 @@ export function sumRuns(days: SqlDay[]) {
   const total = {
     runs: 0,
     failed: 0,
+    disconnected: 0,
+    disconnectedMs: BigInt(0),
     missing: 0,
     elapsedMs: BigInt(0),
     failedMs: BigInt(0),
@@ -16,6 +18,8 @@ export function sumRuns(days: SqlDay[]) {
   for (const d of days) {
     total.runs += d.runs;
     total.failed += d.failed;
+    total.disconnected += d.disconnected ?? 0;
+    total.disconnectedMs += BigInt(d.disconnectedMs ?? "0");
     total.missing += d.missing;
     total.elapsedMs += BigInt(d.elapsedMs);
     total.failedMs += BigInt(d.failedMs);
@@ -75,8 +79,14 @@ export function ServerUsage({
         aria-live="polite"
       >
         <strong className="text-xl">{count(scope.runs)}</strong>
-        <span>{scope.runs - scope.failed - scope.missing} succeeded</span>
+        <span>
+          {scope.runs - scope.failed - scope.missing - scope.disconnected}{" "}
+          succeeded
+        </span>
         <span>{scope.failed} failed</span>
+        {scope.disconnected > 0 && (
+          <span>{scope.disconnected} disconnected</span>
+        )}
         {scope.missing > 0 && (
           <Badge variant="secondary">{scope.missing} unmeasured</Badge>
         )}
@@ -88,6 +98,8 @@ export function ServerUsage({
             " measured · " +
             ms(scope.failedMs) +
             " on failed runs"}
+        {scope.disconnected > 0 &&
+          " · " + ms(scope.disconnectedMs) + " before disconnect"}
       </p>
       <ul className="mt-4 space-y-4">
         {projects.map((p) => (
@@ -97,10 +109,15 @@ export function ServerUsage({
                 {p.team} / {p.name}
               </span>
               <span className="tabular-nums">
-                {count(p.runs)} · {p.failed} failed ·{" "}
-                {p.missing > 0 && p.missing + " unmeasured"}
-                {p.missing > 0 && p.missing < p.runs && " · "}
-                {p.missing < p.runs && ms(p.elapsedMs)}
+                {[
+                  count(p.runs),
+                  p.failed + " failed",
+                  p.disconnected && p.disconnected + " disconnected",
+                  p.missing && p.missing + " unmeasured",
+                  p.missing < p.runs && ms(p.elapsedMs),
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
               </span>
             </div>
             <div
@@ -108,7 +125,11 @@ export function ServerUsage({
               className="mt-1.5 flex h-2 overflow-hidden rounded-full bg-muted"
             >
               {[
-                [p.runs - p.failed - p.missing, "bg-emerald-600"],
+                [
+                  p.runs - p.failed - p.missing - p.disconnected,
+                  "bg-emerald-600",
+                ],
+                [p.disconnected, "bg-sky-500"],
                 [p.failed, "bg-rose-600"],
                 [p.missing, "bg-amber-500"],
               ].map(([n, color]) => (
@@ -124,7 +145,8 @@ export function ServerUsage({
       </ul>
       <p className="mt-4 text-xs text-muted-foreground">
         Each bar shows a project’s share of runs. Green marks success, red marks
-        failure and amber marks missing outcomes. Days use the UTC start time.
+        failure, blue marks client disconnects and amber marks missing outcomes.
+        Days use the UTC start time.
       </p>
       {total.missing > 0 && (
         <p className="mt-2 text-xs font-medium text-amber-800">

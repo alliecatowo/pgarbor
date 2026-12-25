@@ -21,6 +21,7 @@ const files = [
   "012-organization-access",
   "013-query-ledger",
   "014-fixture-access",
+  "015-query-disconnects",
 ];
 async function control(mode) {
   if (
@@ -149,7 +150,7 @@ async function control(mode) {
          AND tgname='pga_attribute_event' AND tgenabled IN ('O','A')
          AND tgfoid='public.pga_attribute_event()'::regprocedure)
  AND EXISTS (SELECT FROM pg_trigger WHERE tgrelid='public.pga_events'::regclass
-   AND tgname='pga_check_query' AND tgenabled IN ('O','A'))
+   AND tgname='pga_check_query' AND tgfoid='public.pga_check_query_v2()'::regprocedure AND tgenabled IN ('O','A'))
  AND to_regclass('public.pga_query_outcome') IS NOT NULL
  AND has_column_privilege('pgarbor_web','public.pga_events','query_start','INSERT')
  AND has_column_privilege('pgarbor_web','public.pga_events','query_ms','INSERT')

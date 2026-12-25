@@ -13,6 +13,7 @@ const names = [
   "observed_seconds",
   "sql_runs",
   "sql_failures",
+  "sql_disconnects",
   "sql_unpaired",
   "sql_p95_ms",
 ]
@@ -63,6 +64,7 @@ createServer(async (req, res) => {
         id,
         code,
         ready: values.pgarbor_ready,
+        disconnected: values.pgarbor_sql_disconnects,
         unpaired: values.pgarbor_sql_unpaired,
         p95: values.pgarbor_sql_p95_ms,
       }),

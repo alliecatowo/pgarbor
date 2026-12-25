@@ -248,7 +248,7 @@ The first run returns zero. The second returns 269 because every run starts with
 
 ### Stop a server query
 
-Choose **Stop query** or close the editor. The browser cancels its request. When the disconnect reaches Next.js, the route closes its private runner connection. The runner requests removal of just that job’s container and holds its slot until the Docker client exits. This is best effort. The original runtime deadlines still apply. An admitted request counts toward the allowance and an interrupted request normally records a failed run. A completion can win the race.
+Choose **Stop query** or close the editor. The browser cancels its request. When the disconnect reaches Next.js, the route closes its private runner connection. The runner requests removal of just that job’s container and holds its slot until the Docker client exits. This is best effort. The original runtime deadlines still apply. An admitted request counts toward the allowance and a detected client disconnect records a separate outcome. A completion can win the race. Apply [migration 015](README.md#organization-ledger) before starting updated web processes.
 
 Configure your HTTPS proxy to propagate client disconnects upstream. To verify the deployment, run `SELECT pg_sleep(7)` and choose **Stop query** once the container starts. Confirm that the container exits early, the attempt appears in Activity and a subsequent `SELECT 1` succeeds. The automated `mise run stack check` exercises this path through its own HTTPS proxy.
 

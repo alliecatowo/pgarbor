@@ -102,7 +102,7 @@ export async function checkMonitoring({
   const { rows: starts } = await pool.query(
     `INSERT INTO pga_events(team,project,actor,action,at)
      SELECT $1,$2,$3,'query-started',now()-age FROM
-     unnest(ARRAY[interval '5 min',interval '4 min',interval '3 min',interval '16 min']) age
+     unnest(ARRAY[interval '5 min',interval '4 min',interval '3 min',interval '16 min',interval '90 sec']) age
      RETURNING event_id`,
     [project.team, project.id, actor],
   );
@@ -114,6 +114,7 @@ export async function checkMonitoring({
     );
   await finish(0, "query-finished", 75);
   await finish(1, "query-failed", 320);
+  await finish(4, "query-disconnected", 135);
   await pool.query(`CREATE ROLE observer LOGIN PASSWORD '${password}';
     GRANT SELECT ON public.pga_health TO observer`);
   const observer = new Pool({
@@ -260,14 +261,15 @@ export async function checkMonitoring({
       });
     await poll(async () => {
       const { dashboard } = await get("dashboards/uid/pgarbor-projects");
-      assert.equal(dashboard.panels.length, 10);
+      assert.equal(dashboard.panels.length, 11);
       for (const panel of dashboard.panels) {
         const { result } = await query(
           "query?query=" + encodeURIComponent(panel.targets[0].expr),
         );
         assert.equal(result.length, 1);
         const sample = {
-          pgarbor_sql_runs: "3",
+          pgarbor_sql_runs: "4",
+          pgarbor_sql_disconnects: "1",
           pgarbor_sql_failures: "1",
           pgarbor_sql_unpaired: "1",
           pgarbor_sql_p95_ms: "320",
@@ -318,6 +320,7 @@ export async function checkMonitoring({
           (m) =>
             m.code === 200 &&
             m.ready === 2 &&
+            m.disconnected === 1 &&
             m.unpaired === 1 &&
             m.p95 === 320,
         ),

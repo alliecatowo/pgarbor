@@ -223,7 +223,7 @@
       "gridPos": {
         "x": 0,
         "y": 14,
-        "w": 6,
+        "w": 4,
         "h": 5
       },
       "targets": [
@@ -255,9 +255,9 @@
         "uid": "pgarbor"
       },
       "gridPos": {
-        "x": 6,
+        "x": 4,
         "y": 14,
-        "w": 6,
+        "w": 5,
         "h": 5
       },
       "targets": [
@@ -281,6 +281,41 @@
       }
     },
     {
+      "title": "SQL disconnects · 15 min",
+      "id": 11,
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgarbor"
+      },
+      "gridPos": {
+        "x": 9,
+        "y": 14,
+        "w": 5,
+        "h": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "pgarbor_sql_disconnects",
+          "legendFormat": "SQL disconnects · 15 min",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "light-blue"
+          }
+        },
+        "overrides": []
+      },
+      "description": "Client connections lost before the response. Includes stop requests, closed tabs and network interruptions."
+    },
+    {
       "title": "Missing outcomes > 2 min · 15 min",
       "id": 9,
       "type": "stat",
@@ -289,9 +324,9 @@
         "uid": "pgarbor"
       },
       "gridPos": {
-        "x": 12,
+        "x": 14,
         "y": 14,
-        "w": 6,
+        "w": 5,
         "h": 5
       },
       "targets": [
@@ -323,9 +358,9 @@
         "uid": "pgarbor"
       },
       "gridPos": {
-        "x": 18,
+        "x": 19,
         "y": 14,
-        "w": 6,
+        "w": 5,
         "h": 5
       },
       "targets": [

@@ -306,10 +306,10 @@ The report uses half-open UTC calendar months. The current month ends at the dat
 | --- | --- |
 | `bytes` and `byteSeconds` | File payload size, and payload size multiplied by seconds held within the period, rounded down per file. Divide total byte-seconds by 3,686,400 for KiB-hours. Excludes physical database overhead and backups. |
 | `exports` and `exportBytes` | Each committed export preparation counts, including repeats. Multiply by payload size. The client may disconnect before receiving the file. |
-| `sqlDays` | One entry per active UTC start day per project. `runs` counts admissions, `failed` counts paired failures and `missing` counts admissions without a paired outcome. Successful runs equal runs minus failed and missing. `elapsedMs` and its subset `failedMs` are decimal strings. No SQL, results or actor IDs are exported. |
+| `sqlDays` | One entry per active UTC start day per project. `runs` counts admissions, `failed` counts paired failures and `missing` counts admissions without a paired outcome. Subtract `failed`, `disconnected` and `missing` from `runs` to get successes. `elapsedMs`, `failedMs` and `disconnectedMs` are decimal strings. No SQL, results or actor IDs are exported. |
 | `builtInPeriod` and `buildMs` | New files and wall time spent creating and verifying each successful file. Excludes queue time, failed attempts and idle capacity. A null timing means an older file or an unmeasured build. |
 
-**Server SQL** appears when the visible projects have admissions in the selected month. The day filter changes just the run breakdown. The plan estimate and download always cover the entire selected period. Compute hours combine successful build time with elapsed server SQL time, including failed runs and response handling. The [operator ledger](#organization-ledger) also covers teams outside your view and separately measures failed build attempts.
+**Server SQL** appears when the visible projects have admissions in the selected month. The day filter changes just the run breakdown. The plan estimate and download always cover the entire selected period. Compute hours combine successful build time with elapsed server SQL time, including failed runs, time before a disconnect and response handling. The [operator ledger](#organization-ledger) also covers teams outside your view and separately measures failed build attempts.
 
 Run `mise run platform projects browser` to check the signed-in report against a downloaded file. The regular projects test also exercises month boundaries, access changes and repeated exports. Encrypted recovery includes timings in the existing project table.
 
@@ -330,6 +330,8 @@ The generated UI primitives retain [shadcn's MIT notice](components/ui/LICENSE.m
 Apply [008](migrations/008-ledger.sql) with `mise run platform database apply` **before** starting a worker that records attempts. Run `mise run platform database verify` afterward. Schedule this upgrade during a quiet period. It locks and backfills the event table, builds indexes and rejects conflicting terminal events. Investigate conflicts before retrying. Old workers continue publishing snapshots but omit attempt telemetry.
 
 Apply [013](migrations/013-query-ledger.sql) before rolling out the SQL meter and refresh the reporting grants below. An old web process can still finish requests, but its admissions lack paired timing and will block reconciliation. Drain requests before upgrading.
+
+For [015](migrations/015-query-disconnects.sql), drain the web processes, run `mise run platform database apply` and `mise run platform database verify`, then upgrade every web process and reporting client together. Reload existing dashboards. Older clients can mistake a disconnected run for a success. Earlier failures keep their original classification.
 
 An operator can reconcile usage across all teams without changing memberships or granting owners access to another team's data. Use a dedicated, trusted reporting login on the control database. This role can read measurements across organizations. Keep it outside both runtime services. Grant database connection, schema usage and only the following columns to the reporting login.
 
@@ -353,6 +355,7 @@ The command returns a single JSON report. No supporting events means the command
 | `prepared_bytes` | Snapshot bytes prepared for downloads, PR reviews and CI. Excludes SQL attachments, headers and delivery confirmation. |
 | `measured_attempt_ms` | Wall time building and verifying files, including `failed_attempt_ms`. Each project, queue job and attempt number contributes at most once. Missing worker completions, process crashes, queue delays and idle time remain unmeasured. |
 | `sql_runs`, `failed_sql_runs`, `unmeasured_sql_runs` | Count admitted requests in their UTC start month. A missing outcome, including a crash or revoked access before completion, blocks closing. Do not infer timing from neighboring events. |
+| `disconnected_sql_runs`, `disconnected_sql_ms` | Client disconnects and their measured time, included in total admissions and elapsed time. Omitted when there are none to preserve existing closed statements. A disconnect can follow a stop request, a closed tab or a network interruption. |
 | `measured_sql_ms` | Elapsed web-to-runner time including transfer and response processing, rounded up per request. Includes `failed_sql_ms` for errors, timeouts and busy responses. This measures elapsed time, separate from provider CPU usage. |
 | `published_build_ms` | Successful publications only. Compare with attempt time and never add the two. A rejected job can fail before a build starts. |
 | `failed_projects` | Failed builds in the month. A project that fails again after a manual retry contributes another failure. Later success preserves the failure history. |
@@ -496,10 +499,10 @@ Run `mise run platform projects monitor` with Docker Compose to test the full op
 
 ### Connect the operator dashboard
 
-1. On a trusted private host, apply [002-monitoring.sql](migrations/002-monitoring.sql) after migration 013. Reapply this optional view before updating the collector. It adds an index for recent SQL admissions. Schedule the index build during a quiet period because it blocks event writes. Create a dedicated login with database connect, public schema usage and `GRANT SELECT ON public.pga_health TO observer`. Ensure it inherits no other data access. Keep the view owner separate. This optional view returns one row across all teams.
+1. On a trusted private host, apply [002-monitoring.sql](migrations/002-monitoring.sql) after migration 015. Reapply this optional view before updating the collector. It adds an index for recent SQL admissions. Schedule the index build during a quiet period because it blocks event writes. Create a dedicated login with database connect, public schema usage and `GRANT SELECT ON public.pga_health TO observer`. Ensure it inherits no other data access. Keep the view owner separate. This optional view returns one row across all teams.
 2. Supply `PGARBOR_METRICS_DSN` for the reader and a dedicated random `GF_SECURITY_ADMIN_PASSWORD` from a secret manager. Use verified TLS for a remote database. Set `PGARBOR_CONTROL_NETWORK` to an existing private Docker network that can reach PostgreSQL. It defaults to `pgarbor-private`. Only trusted operator services may share that network. The collector serves unauthenticated metrics on port 9464 inside its networks.
 3. Run `mise run platform monitor`. Open [Project operations](http://127.0.0.1:3001/d/pgarbor-projects) and sign in as admin. Only Grafana publishes a host port, bound to IPv4 loopback. Stop with Ctrl+C. Treat Docker access and Compose output as privileged. Credentials are in the container environment.
-4. The [collector](ops/collector.yaml) reads the aggregate view every ten seconds. [Prometheus](ops/prometheus.yml) scrapes every five seconds, retaining ten gauges with fixed labels. Snapshot storage measures file payloads only. The query scans projects and aggregates the last 15 minutes of SQL admissions. Measure its cost before increasing pilot limits.
+4. The [collector](ops/collector.yaml) reads the aggregate view every ten seconds. [Prometheus](ops/prometheus.yml) scrapes every five seconds, retaining eleven gauges with fixed labels. Snapshot storage measures file payloads only. The query scans projects and aggregates the last 15 minutes of SQL admissions. Measure its cost before increasing pilot limits.
 
 | Alert | Operator response |
 | --- | --- |
@@ -508,7 +511,7 @@ Run `mise run platform projects monitor` with Docker Compose to test the full op
 | ProjectProvisioningFailed | Review the last 15 minutes of worker logs and grant changes. Access revocation can intentionally fail queued work. Never bypass authorization to clear an alert. |
 | ServerSqlOutcomeMissing | Check runner availability, recent deployments, access revocations during execution and final event writes. Use the [ledger](#organization-ledger) to reconcile the affected month. Never infer success from the alert clearing. |
 
-The SQL panels count runs by admission time across the fleet. Failed runs include invalid SQL, runner timeouts and busy responses. Inspect the trend before escalating. The p95 panel uses the nearest ranked elapsed millisecond value across paired runs, including failures. Zero can mean there are no measurements. The missing outcome gauge counts admissions older than two minutes within the same 15-minute window. An older incident ages out even if the ledger still lacks a measurement. Stale data can also clear this alert.
+The SQL panels count runs by admission time across the fleet. Failed runs include invalid SQL, runner timeouts and busy responses. The `pgarbor_sql_disconnects` gauge separately counts paired client disconnects. Compare it with proxy logs and rollout times if multiple teams report dropped requests. Inspect the trend before escalating. The p95 panel uses the nearest ranked elapsed millisecond value across paired runs, including failures. Zero can mean there are no measurements. The missing outcome gauge counts admissions older than two minutes within the same 15-minute window. An older incident ages out even if the ledger still lacks a measurement. Stale data can also clear this alert.
 
 ### Report server errors to Sentry
 
@@ -524,7 +527,7 @@ Each server instance attempts one event per group per minute, with two in flight
 
 ### Send fleet metrics to Datadog
 
-Enable this only for an operator-owned [Datadog US1 OTLP metrics intake](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest/metrics/). The [relay](ops/datadog.yaml) scrapes the collector every ten seconds. It exports the ten fleet gauges over HTTPS with only the service name and fleet alias as resource attributes. A fleet spans **all teams**. Never connect a customer's account here. Check ingestion costs before enabling delivery.
+Enable this only for an operator-owned [Datadog US1 OTLP metrics intake](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest/metrics/). The [relay](ops/datadog.yaml) scrapes the collector every ten seconds. It exports the eleven fleet gauges over HTTPS with only the service name and fleet alias as resource attributes. A fleet spans **all teams**. Never connect a customer's account here. Check ingestion costs before enabling delivery.
 
 Keep the dashboard settings above. Store a dedicated API key as 32 lowercase hexadecimal characters without a trailing newline (use `printf %s`) in a regular file outside the checkout. Grant the collector user (UID 10001) read access and restrict access to its parent directory. Choose a unique opaque alias starting with a letter and containing up to 32 lowercase letters, digits or hyphens. Keep customer and project names out of it.
 

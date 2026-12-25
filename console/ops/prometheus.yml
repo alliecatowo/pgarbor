@@ -12,7 +12,7 @@ scrape_configs:
       - targets: ['collector:9464']
     metric_relabel_configs:
       - source_labels: [__name__]
-        regex: pgarbor_(queued|ready|recent_failures|retained_bytes|oldest_seconds|observed_seconds|sql_runs|sql_failures|sql_unpaired|sql_p95_ms)
+        regex: pgarbor_(queued|ready|recent_failures|retained_bytes|oldest_seconds|observed_seconds|sql_runs|sql_failures|sql_disconnects|sql_unpaired|sql_p95_ms)
         action: keep
       - regex: __name__|instance|job
         action: labelkeep

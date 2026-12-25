@@ -11,7 +11,7 @@ receivers:
             - targets: ['collector:9464']
           metric_relabel_configs:
             - source_labels: [__name__]
-              regex: pgarbor_(queued|ready|recent_failures|retained_bytes|oldest_seconds|observed_seconds|sql_runs|sql_failures|sql_unpaired|sql_p95_ms)
+              regex: pgarbor_(queued|ready|recent_failures|retained_bytes|oldest_seconds|observed_seconds|sql_runs|sql_failures|sql_disconnects|sql_unpaired|sql_p95_ms)
               action: keep
             - regex: __name__|job|instance
               action: labelkeep
@@ -20,7 +20,7 @@ processors:
   filter:
     error_mode: propagate
     metric_conditions:
-      - 'not IsMatch(metric.name, "^pgarbor_(queued|ready|recent_failures|retained_bytes|oldest_seconds|observed_seconds|sql_runs|sql_failures|sql_unpaired|sql_p95_ms)$")'
+      - 'not IsMatch(metric.name, "^pgarbor_(queued|ready|recent_failures|retained_bytes|oldest_seconds|observed_seconds|sql_runs|sql_failures|sql_disconnects|sql_unpaired|sql_p95_ms)$")'
       - 'metric.type != METRIC_DATA_TYPE_GAUGE'
   transform:
     error_mode: propagate
