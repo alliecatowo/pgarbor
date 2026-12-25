@@ -130,7 +130,7 @@ fn bulk_insert_works_with_attempt_logging_and_preserves_rollback_and_mvcc() {
     let path = Path::new("/wave11_11b_bulk.pga");
     let db = Database::create(
         path,
-        &OpenOptions { vfs: Some(Arc::clone(&vfs)), sync: SyncMode::Off, ..Default::default() },
+        OpenOptions { vfs: Some(Arc::clone(&vfs)), sync: SyncMode::Off, ..Default::default() },
     )
     .expect("create");
     {
@@ -190,7 +190,7 @@ fn bulk_insert_works_with_attempt_logging_and_preserves_rollback_and_mvcc() {
 
     let reopened = Database::open(
         path,
-        &OpenOptions { vfs: Some(vfs), sync: SyncMode::Off, verify: VerifyLevel::Standard, ..Default::default() },
+        OpenOptions { vfs: Some(vfs), sync: SyncMode::Off, verify: VerifyLevel::Full, ..Default::default() },
     )
     .expect("reopen");
     let mut s = reopened.session("main", SessionOptions::default()).expect("session");
