@@ -1,6 +1,6 @@
 # PGArbor master handoff
 
-Written 2026-12-24 for the next engineer or agent (Codex), last updated that day at 17:05. It says what PGArbor is meant to become, how it is built and
+Written 2026-12-24 for the next engineer or agent (Codex), last updated that day at 17:08, with the weekly usage at 99%. It says what PGArbor is meant to become, how it is built and
 why, where it stands, what was being worked on, what is open and how to work faster than we did.
 Numbers come from real runs and name their revision. Where something was not checked, it says so.
 
@@ -135,6 +135,24 @@ Measured over ten engineers on December 24, 13.3 hours of their time together:
 
 Very large combined batches were no cure. They took a day, collided with each other, and reviews still found
 wrong rows in them. What was missing is not more or fewer checks but **the right source to write from**.
+
+### Builds: what makes them slow and big
+
+Found on December 24. Only the first repair has begun (`wip/fast-1`).
+
+1. **`crates/pgarbor/tests` built 105 separate test programs.** Each links a whole copy of the engine, about 160 MB. That is nearly all of the 16 to
+   19 GB in each work folder, and of the 52 GB in the folder the landing tests use. `wip/fast-1` moves 104 of them into the one program `it`;
+   `replace_memory.rs` stays alone, because it replaces the memory allocator. *Left:* compile, check that no test got lost (`cargo nextest list` before and
+   after), land. New tests always go into `it`.
+2. **Incremental builds are off** (`incremental = false` under `[profile.dev]` in `Cargo.toml`). Try `CARGO_INCREMENTAL=1` in the engineers' folders: it
+   should help most after a small change in a large crate, and it costs space. Not measured yet.
+3. **Every new work folder builds everything from zero.** Idea, not tried: copy a finished `target` folder with `cp -cR` (takes no space on APFS) and give
+   the unchanged source files an older time than the build. Check that tests using `CARGO_MANIFEST_DIR` then read the right folder.
+4. **The full suites use the release profile** with `lto = "thin"` and `codegen-units = 1`: 4 min 43 s for one build. A profile of its own without both is enough
+   for test runs.
+5. **Five crates are very large:** types, sql and catalog with about 104,000 lines each, exec 71,000, plan 48,000. Any change compiles the whole crate again.
+   Moving generated tables into crates of their own would help.
+6. Three hung commands cost up to 28 minutes each: `ls` is an alias for `eza` on the owner's Mac and can hang without a terminal. Use `/bin/ls`.
 
 ### Do this instead
 
@@ -423,18 +441,23 @@ engineer to `wip/<name>` every 5 minutes, committed or not. A commit called `wip
 it may not compile. A `wip` branch is removed when its work has landed on `parity/integration`. So **a `wip` branch that still exists is
 unfinished work**: merge `parity/integration` into it, read its last commits, finish it, check it and land it.
 
-| Branch | What | State at 17:05 |
-|---|---|---|
-| `wip/planner-port` | **PostgreSQL's planner, ported file by file** (#237). Clears more test files than anything else, see below | just started, nothing pushed yet |
-| `wip/cat-1` | partition keys with a user's own operator class (`update`, `create_table`), `privileges`, system views, `pg_locks` | failed one Rust test at landing, being repaired |
-| `wip/rowtype-1` | row types that change while values exist (`attribute_version`, `rowtypes_alter`, the isolation files `eval-plan-qual*`, `rowtypes-alter`) | first part landed, going on |
-| `wip/text-6` | plans that differ only in text (`rowtypes`, `returning`, `with`, `union`, `rangefuncs`) | first part landed, going on |
-| `wip/prep-3` | column order below grouping (`generated_virtual`, `sqljson`), plans under row security | being written |
-| `wip/catdml-1` | direct changes to system catalogs, stored `pg_depend` | about 825 lines, not landed |
-| `wip/server-1` | memory reports, `postmaster.pid`, control data, planner support functions, replication origins, `temp_buffers` | about 300 lines, begun with `postmaster.pid` |
-| `wip/nodetree-1` | `pg_node_tree`: stored expressions in PostgreSQL's own format | about 1,200 lines, not landed |
-| `wip/horizon-1` | `VACUUM` frees rows no snapshot can see (#234). **Touches stored data:** land it only with the stress test of section 14 | about 180 lines, first step committed |
-| `wip/ext-5` | extension `seg`: its own test passes, version 1.2 is missing | nobody works on it |
+**Exactly what is going on at 17:08**
+
+| Branch | What | Lines not landed | Files it is in | Next step |
+|---|---|---|---|---|
+| `wip/planner-port` | **PostgreSQL's planner, ported file by file** (#237). Clears more test files than anything else | 0, still reading the source | `pgarbor-plan/src/optimizer/` (new) | see below |
+| `wip/nodetree-1` | stored expressions in PostgreSQL's own format, `pg_node_tree` (`rowsecurity`) | 1,535 | `sql/src/nodetree/`, `catalog/src/nodetree.rs`, `catalog/src/vrel/` | finish, compare trees of about 60 expressions with 18.7, land |
+| `wip/catdml-1` | direct changes to system catalogs, `CAT-35` (`create_view`, `merge`, `intra-grant-inplace`) | 1,089 | `catalog/src/ddl/catalog_dml.rs`, `depend.rs`, `vrel/pg_depend.rs`, `exec/src/catalog_update.rs` | finish; test rollback, reopening after a kill, bad values; land |
+| `wip/server-1` | `postmaster.pid`, control data, memory reports, support functions, replication origins, `temp_buffers` (`misc_functions`, `temp`) | 600 | `catalog/src/sysfuncs/{control_data,server_files}.rs`, `cli/src/pid_file.rs`, `core/src/alloc.rs` | finish item by item, land |
+| `wip/horizon-1` | `VACUUM` frees rows no snapshot can see (#234). **Touches stored data** | 198 | `exec/src/{row_order,heap_space}.rs`, `common/src/rowver.rs`, amendment `core-vacuum-horizon` | in the landing queue. Run the stress test of section 14 on it again before `main` |
+| `wip/cat-1` | partition bounds, partition checks, system views (`update`, `create_table`, `sysviews`) | 134 | `catalog/src/partition.rs`, `sql/src/binder/ddl_partition.rs` | being tested for landing. After it: user operator classes in partition keys, `privileges`, `pg_locks` rows for indexes and TOAST |
+| `wip/rowtype-2` | a table's own row type in `DEFAULT`, `CHECK` and the partition key; types that change during a statement (`attribute_version`, `rowtypes_alter`) | 132 | `catalog/src/ddl/table.rs`, `pending.rs`, `sql/src/binder/ddl_table.rs` | finish, land |
+| `wip/text-6` | constant group keys, conditions in `HAVING`, plan text (`rowtypes`, `with`, `returning`, `rangefuncs`) | 71 | `plan/src/{agg,explain,planner,simplify}.rs` | finish, land |
+| `wip/prep-3` | column order below grouping (`generated_virtual` 2 lines left, `sqljson` 20) | 64 | `plan/src/build.rs` | in the landing queue |
+| `wip/fast-1` | faster and smaller builds, see section 4 | 104 test files moved | `crates/pgarbor/tests/` | compile, compare the number of tests, land |
+| `wip/ext-5` | extension `seg`: its own test passes, version 1.2 is missing | | | nobody works on it |
+
+A full run of both suites on `ecd4b23df` was at 94 of 235 regression files at 17:07.
 
 **The planner port, if it was cut off.** It lives in `crates/pgarbor-plan/src/optimizer/` and follows PostgreSQL function by function with the same
 names: `pathnodes.rs`, `pathnode.rs`, `costsize.rs`, `allpaths.rs`, `joinpath.rs`, `joinrels.rs`, `relnode.rs`, `pathkeys.rs`, `equivclass.rs`, the
