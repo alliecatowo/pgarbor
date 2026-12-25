@@ -1678,9 +1678,16 @@ impl AggregateOp {
                         if self.tables[si].slot_order.is_some()
                             && let Some(procs) = self.sets[si].hash_procs.as_deref()
                         {
-                            let h = tuple_hash(ex, &self.sets[si].key_cols, procs, &member_vals)?;
-                            if let Some(order) = self.tables[si].slot_order.as_mut() {
-                                order.insert(h, gi);
+                            match tuple_hash(ex, &self.sets[si].key_cols, procs, &member_vals) {
+                                Ok(h) => {
+                                    if let Some(order) = self.tables[si].slot_order.as_mut() {
+                                        order.insert(h, gi);
+                                    }
+                                }
+                                Err(e) if e.sqlstate == pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED => {
+                                    self.tables[si].slot_order = None;
+                                }
+                                Err(e) => return Err(e),
                             }
                         }
                     }
@@ -1787,9 +1794,16 @@ impl AggregateOp {
                     if self.tables[si].slot_order.is_some()
                         && let Some(procs) = self.sets[si].hash_procs.as_deref()
                     {
-                        let h = tuple_hash(ex, &self.sets[si].key_cols, procs, &member_vals)?;
-                        if let Some(order) = self.tables[si].slot_order.as_mut() {
-                            order.insert(h, gi);
+                        match tuple_hash(ex, &self.sets[si].key_cols, procs, &member_vals) {
+                            Ok(h) => {
+                                if let Some(order) = self.tables[si].slot_order.as_mut() {
+                                    order.insert(h, gi);
+                                }
+                            }
+                            Err(e) if e.sqlstate == pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED => {
+                                self.tables[si].slot_order = None;
+                            }
+                            Err(e) => return Err(e),
                         }
                     }
                 }

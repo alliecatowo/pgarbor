@@ -180,8 +180,13 @@ impl RowSource for DistinctOp {
                         .iter()
                         .map(|&s| row.get(s).cloned().unwrap_or(Datum::Null))
                         .collect();
-                    let h = tuple_hash(ex, &self.key_cols, procs, &vals)?;
-                    ord.insert(h, rows.len());
+                    match tuple_hash(ex, &self.key_cols, procs, &vals) {
+                        Ok(h) => ord.insert(h, rows.len()),
+                        Err(e) if e.sqlstate == pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED => {
+                            order = None;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
                 rows.push(row);
             }
