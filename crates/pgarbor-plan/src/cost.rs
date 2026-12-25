@@ -108,7 +108,7 @@ pub fn estimate_scan_rows(st: &PlannerState, scan: &LogicalScan) -> Result<f64> 
     if let ScanSource::Table { table, is_virtual: false } = &scan.source {
         if let Some(rel) = RelEstimate::of(st, table.oid)? {
             // `planner::plan_scan` has put the policies among the conditions already.
-            let policies = scan.policies.iter().map(|p| &p.qual).filter(|p| !scan.quals.contains(p));
+            let policies = scan.policies.iter().filter(|p| !p.merged).map(|p| &p.qual);
             let quals: Vec<BoundExpr> = policies.chain(&scan.quals).cloned().collect();
             return Ok(rel.rows(&quals));
         }

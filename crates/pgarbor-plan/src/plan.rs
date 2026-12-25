@@ -177,7 +177,7 @@ impl PlanNode {
     /// the outer side all the way down.
     pub fn driving_scans<'a>(&'a self, found: &mut Vec<&'a PlanNode>) {
         match &self.kind {
-            NodeKind::SeqScan(_) | NodeKind::IndexScan(_) => found.push(self),
+            NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_) => found.push(self),
             NodeKind::HashJoin(n) => {
                 n.outer.driving_scans(found);
                 if n.parallel {

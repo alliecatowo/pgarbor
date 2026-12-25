@@ -408,6 +408,13 @@ pub(crate) fn shared_index_scan<'q>(rel: &RelEstimate, search: &IndexSearch, fil
     Shared { heap_pages, index_pages: Some(search.pages), cpu: search.rows * row_cost(rel, filter) }
 }
 
+/// The shares of a bitmap heap scan ([`bitmap_scan`]), which is not repeated.
+pub(crate) fn shared_bitmap(rel: &RelEstimate, selectivity: f64, quals: &[BoundExpr]) -> Shared {
+    let rows = clamp_rows(rel.tuples * selectivity);
+    let pages = fetched(rows, rel.pages.max(1.0));
+    Shared { heap_pages: Some(pages), index_pages: None, cpu: rows * row_cost(rel, quals) }
+}
+
 /// `cost_index`: fetching each row as its entry is read. `filter` are the conditions the index leaves over.
 /// An index-only scan (`only`) skips the pages VACUUM found to hold nothing but visible rows.
 pub(crate) fn index_scan<'q>(

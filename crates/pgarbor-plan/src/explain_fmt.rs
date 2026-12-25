@@ -1285,7 +1285,7 @@ fn table_extra(table: &TableRef, verbose: bool) -> Vec<(&'static str, Val)> {
 /// The scans and Appends that the participants above `node` share out.
 fn parallel_aware(node: &PlanNode, found: &mut Vec<*const PlanNode>) {
     match &node.kind {
-        NodeKind::SeqScan(_) | NodeKind::IndexScan(_) => found.push(node),
+        NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_) => found.push(node),
         NodeKind::Append(_) => {
             found.push(node);
             node.children().into_iter().for_each(|c| parallel_aware(c, found));
@@ -1464,8 +1464,8 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
                 v.push(e);
             }
         }
-        NodeKind::Memoize(n) => v.extend(n.keys.iter()),
-        NodeKind::Distinct(_)
+        NodeKind::Memoize(_)
+        | NodeKind::Distinct(_)
         | NodeKind::SetOp(_)
         | NodeKind::Materialize(_)
         | NodeKind::LockRows(_) => {}

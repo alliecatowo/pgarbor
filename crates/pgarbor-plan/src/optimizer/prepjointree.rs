@@ -137,8 +137,13 @@ impl Problem {
                     for p in &mut own.policies {
                         p.qual = subplan::process_sublinks(st, p.qual.clone())?;
                         self.security = self.security.max(p.level as u32 + 1);
+                        if p.merged {
+                            if let Some(pos) = quals.iter().position(|q| *q == p.qual) {
+                                quals.remove(pos);
+                            }
+                            p.merged = false;
+                        }
                     }
-                    quals.retain(|q| !own.policies.iter().any(|p| p.qual == *q));
                     if let ScanSource::Table { table, .. } = &own.source {
                         let snap = st.ctx.env.snapshot();
                         // The members of an inheritance tree need not have the constraints of their parent; partitions

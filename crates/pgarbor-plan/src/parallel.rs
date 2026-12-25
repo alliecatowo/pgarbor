@@ -732,6 +732,7 @@ fn splits(node: &PlanNode) -> bool {
     match &node.kind {
         NodeKind::SeqScan(s) => s.tid.is_none() && s.sample.is_none(),
         NodeKind::IndexScan(s) => s.method.is_none(),
+        NodeKind::BitmapHeapScan(_) => true,
         NodeKind::Filter(n) => splits(&n.input),
         NodeKind::Project(n) => splits(&n.input),
         NodeKind::HashJoin(n) => {
@@ -775,6 +776,7 @@ fn partial(cx: Cx<'_, '_>, node: &PlanNode) -> Result<Option<Partial>> {
         let (table, index_oid) = match &scan.kind {
             NodeKind::SeqScan(s) => (&s.table, None),
             NodeKind::IndexScan(s) => (&s.table, Some(s.index.oid)),
+            NodeKind::BitmapHeapScan(s) => (&s.table, None),
             _ => continue,
         };
         let Some(rel) = RelEstimate::of(cx.st, table.oid)? else { return Ok(None) };

@@ -296,7 +296,7 @@ fn expand(st: &mut PlannerState, rel: &Relation, rt: u32, quals: &[BoundExpr], p
             table,
             place,
             quals: own.all(quals)?,
-            policies: policies.iter().map(|p| Ok(Policy { level: p.level, qual: own.apply(p.qual.clone())? })).collect::<Result<_>>()?,
+            policies: policies.iter().map(|p| Ok(Policy { level: p.level, qual: own.apply(p.qual.clone())?, merged: p.merged })).collect::<Result<_>>()?,
             columns: columns.map_or_else(|| own.clone(), |c| c.then(&own)),
             from_parent: own.clone(),
             parts: Vec::new(),

@@ -683,6 +683,23 @@ fn render_all(st: &PlannerState<'_>, exprs: &[BoundExpr], sc: Scope<'_>) -> Resu
     Ok(out)
 }
 
+/// Whether `node`'s rows come up through a set-operation `Append` (`rels.is_empty()`), walking through
+/// transparent wrapper nodes (`Project` without `shown`, `Distinct`, `Sort`, `Filter`, `BindCtes`).
+fn under_setop_append(node: &PlanNode) -> bool {
+    let mut cur = node;
+    loop {
+        match &cur.kind {
+            NodeKind::Append(a) => return a.rels.is_empty(),
+            NodeKind::Project(p) if p.shown.is_none() => cur = &p.input,
+            NodeKind::BindCtes(b) => cur = &b.input,
+            NodeKind::Distinct(d) => cur = &d.input,
+            NodeKind::Sort(s) => cur = &s.input,
+            NodeKind::Filter(f) => cur = &f.input,
+            _ => return false,
+        }
+    }
+}
+
 /// A sort key (PG `show_sort_group_keys`): a plain column stays bare; any other expression is parenthesized, because PG
 /// reaches it through a child output that is not a `Var`.
 fn key_text(st: &PlannerState<'_>, e: &BoundExpr, sc: Scope<'_>) -> Result<String> {
@@ -752,7 +769,7 @@ fn strip_redundant_collate(st: &PlannerState<'_>, level: u32, e: &BoundExpr) -> 
 }
 
 /// `expr [DESC] [USING op] [NULLS FIRST|LAST]`, non-default parts only (PG `show_sortorder_options`).
-fn sort_key_text(st: &PlannerState<'_>, k: &SortKeySpec, sc: Scope<'_>) -> Result<String> {
+fn sort_key_text(st: &PlannerState<'_>, k: &SortKeySpec, sc: Scope<'_>, wrap_const: bool) -> Result<String> {
     // A `COLLATE` written on the key is its sort collation: PG keeps the collation beside the expression.
     // A collation that orders as the default is named by the clause alone: the expression does not carry it.
     let (base, written) = match &k.expr.kind {
@@ -772,6 +789,9 @@ fn sort_key_text(st: &PlannerState<'_>, k: &SortKeySpec, sc: Scope<'_>) -> Resul
         && (in_group_keys || !matches!(key_expr(st, base).kind, ExprKind::Column(_) | ExprKind::InputRef(_)))
         && sc.below.iter().any(|known| known.level == sc.level && known.expr == k.expr);
     let mut text = key_text(st, if has_computed { &k.expr } else { base }, sc)?;
+    if wrap_const && matches!(key_expr(st, base).kind, ExprKind::Const(_)) && !encloses_whole(&text) {
+        text = format!("({text})");
+    }
     // PG `show_sortorder_options`: COLLATE unless the collation is the default of the key's type.
     let type_collation = st.ctx.env.type_info(k.expr.ty.oid).map_or(0, |t| t.collation);
     if collation != 0 && collation != type_collation {
@@ -926,7 +946,7 @@ fn agg_key_props(st: &PlannerState<'_>, props: &mut Vec<Prop>, a: &AggregateNode
                 // The node's keys are the ones that can be printed: they read its input.
                 for (k, m) in rollup.keys.iter().zip(here.first().into_iter().flatten()) {
                     let expr = a.group_keys.get(*m).ok_or_else(|| PgError::internal("grouping set refers to a missing key"))?;
-                    let text = sort_key_text(st, &SortKeySpec { expr: expr.clone(), ..k.clone() }, sc)?;
+                    let text = sort_key_text(st, &SortKeySpec { expr: expr.clone(), ..k.clone() }, sc, false)?;
                     items.push(text.replacen(&render_one(st, expr, sc)?, &key_text(st, expr)?, 1));
                 }
                 props.push(prop_list("Sort Key", items));
@@ -1067,11 +1087,16 @@ fn multi_relation(st: &PlannerState<'_>) -> bool {
         || !st.inherit_scans.is_empty()
         || st.scratch.contains_key(INSERTS_ROWS)
         || st.scratch.contains_key(SET_OPERATION)
+        || st.scratch.contains_key(WRITES_THROUGH_VIEW)
 }
 
 /// Set in `PlannerState::scratch` for a set operation: PostgreSQL's range table has an entry for each of its members,
 /// also for one that reads no table.
 pub(crate) const SET_OPERATION: &str = "explain.set_operation";
+
+/// Set in `PlannerState::scratch` for a DML statement writing through a view: PostgreSQL keeps the view's RTE
+/// beside the base table's RTE, so `rtable_size > 1` in EXPLAIN (VERBOSE).
+const WRITES_THROUGH_VIEW: &str = "explain.writes_through_view";
 
 /// Set in `PlannerState::scratch` for an INSERT of a list of rows: PostgreSQL's range table has the list beside the
 /// table written, and `range_names` has neither.
@@ -1267,6 +1292,11 @@ fn annotate_all(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<()> {
     }
     if matches!(&root.kind, NodeKind::ModifyTable(m) if m.op == ModifyOp::Insert && matches!(m.input.kind, NodeKind::ValuesScan(_))) {
         st.scratch.insert(INSERTS_ROWS, 1);
+    }
+    if let NodeKind::ModifyTable(m) = &root.kind
+        && m.target.meta.requires.iter().any(|r| r.table != m.target.meta.oid)
+    {
+        st.scratch.insert(WRITES_THROUGH_VIEW, 1);
     }
     let n = st.subplans.len();
     let mut visited = vec![false; n];
@@ -1955,8 +1985,9 @@ fn ann_shown(
         if let Some(first) = a.children.first() {
             let scope = Scope { level: terms_level(first), qualify, outer: outer.as_slice(), below: &input.under, reads: input.reads };
             let mut named: Vec<Known> = Vec::new();
+            let setop = a.rels.is_empty();
             for (v, e) in node.vars.iter().zip(&first.vars) {
-                if e == v || matches!(v.kind, ExprKind::Column(_) | ExprKind::Const(_)) {
+                if (!setop && e == v) || matches!(v.kind, ExprKind::Column(_)) || (!setop && matches!(v.kind, ExprKind::Const(_))) {
                     continue;
                 }
                 let (bare, qualified) = match under.iter().find(|k| k.expr == *e) {
@@ -2164,6 +2195,27 @@ fn node_props(
                 items.push(render_with_windows(st, e, scope, windows.to_vec())?);
             }
             if !items.is_empty() {
+                let from_setop_result = matches!(&node.kind, NodeKind::Project(p) if p.shown == Some(ShownProject::Result) && under_setop_append(&p.input));
+                for (item, expr) in items.iter_mut().zip(exprs.iter().filter(|e| !crate::index::is_unread(e) && **e != mask)) {
+                    let target = pgarbor_sql::predicate::strip_relabel(key_expr(st, expr));
+                    let inner = match &target.kind {
+                        ExprKind::Cast(c) => pgarbor_sql::predicate::strip_relabel(&c.arg),
+                        _ => target,
+                    };
+                    let from_term = matches!(&inner.kind, ExprKind::Column(c) if scan_term(st, scope.level, c).is_some_and(|t| !t.simple));
+                    let from_const_or_cast = matches!(target.kind, ExprKind::Const(_) | ExprKind::Cast(_));
+                    if !encloses_whole(item)
+                        && ((from_setop_result && (from_const_or_cast || from_term))
+                            || (from_term && matches!(&node.kind, NodeKind::Project(p) if p.shown == Some(ShownProject::Result)))
+                            || (matches!(target.kind, ExprKind::Const(_))
+                                && sc_keys.below.iter().any(|k| {
+                                    k.level == sc_keys.level
+                                        && pgarbor_sql::predicate::strip_relabel(key_expr(st, &k.expr)) == target
+                                })))
+                    {
+                        *item = format!("({item})");
+                    }
+                }
                 props.push(prop_list("Output", items));
             }
         }
@@ -2327,8 +2379,9 @@ fn node_props(
                 let mut items: Vec<String> = Vec::with_capacity(s.keys.len());
                 // The keys that the input is sorted by are shown without their direction.
                 let mut presorted: Vec<String> = Vec::with_capacity(s.presorted);
+                let wrap_const = under_setop_append(&s.input);
                 for (i, k) in s.keys.iter().enumerate() {
-                    items.push(sort_key_text(st, k, sc_up)?);
+                    items.push(sort_key_text(st, k, sc_up, wrap_const)?);
                     if i < s.presorted {
                         let bare = if let ExprKind::Collate(c) = &k.expr.kind { &c.arg } else { &k.expr };
                         presorted.push(key_text(st, bare, sc_up)?);
@@ -2342,13 +2395,13 @@ fn node_props(
             push_filter(st, &mut props, "Filter", None, pend_all, sc_up)?;
         }
         NodeKind::Append(a) if !a.merge.is_empty() => {
-            let items = a.merge.iter().map(|k| sort_key_text(st, k, sc_up)).collect::<Result<Vec<_>>>()?;
+            let items = a.merge.iter().map(|k| sort_key_text(st, k, sc_up, false)).collect::<Result<Vec<_>>>()?;
             props.push(prop_list("Sort Key", items));
             push_filter(st, &mut props, "Filter", None, pend_all, sc_up)?;
         }
         NodeKind::Distinct(d) => {
-            // Hashed: the keys are the grouping keys. Sorted (`Unique`): the keys appear only in VERBOSE.
-            if matches!(d.strategy, DistinctStrategy::Hashed) || verbose {
+            // Hashed: the keys are the grouping keys. Sorted (`Unique`): PG never prints `Group Key`.
+            if matches!(d.strategy, DistinctStrategy::Hashed) {
                 let mut items: Vec<String> = Vec::with_capacity(d.key_slots.len());
                 for slot in &d.key_slots {
                     let e = match d.input.vars.get(*slot as usize) {

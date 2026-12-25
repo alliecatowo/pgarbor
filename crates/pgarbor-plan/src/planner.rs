@@ -516,6 +516,8 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
                 st.note_relation(table.oid)?;
             }
             let (policies, quals) = scan_conditions(st, lp.level, scan)?;
+            let (gate_quals, quals): (Vec<_>, Vec<_>) =
+                quals.into_iter().partition(|q| crate::gating::is_initplan_gate(&st.subplans, q));
             let scan_with_quals = LogicalScan {
                 rt_index: scan.rt_index,
                 source: source.clone(),
@@ -548,6 +550,16 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             // nodes above locate the table through it.
             if never && (!scan.with_rowid || st.changed_scan == Some((lp.level, scan.rt_index))) {
                 node = dummy_result(st, node);
+            } else if !gate_quals.is_empty()
+                && let Some(predicate) = simplify::make_and(gate_quals)
+            {
+                let (vars, ordering, out) = (node.vars.clone(), node.ordering.clone(), node.out.clone());
+                let est = node.est;
+                let mut gated = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: node, predicate, gate: true })), out);
+                gated.vars = vars;
+                gated.ordering = ordering;
+                gated.est = est;
+                node = gated;
             }
             if identity {
                 let mut exprs = lp.vars[..shown].to_vec();
@@ -1202,10 +1214,18 @@ pub(crate) fn scan_conditions(st: &mut PlannerState, level: u32, scan: &LogicalS
             quals = quals.into_iter().map(|q| qual_order::without_own_collations(rel, scan.rt_index, q)).collect::<Result<_>>()?;
         }
     }
-    let quals = subplan::process_sublinks_in(st, quals)?;
-    let quals = qual_order::equalities_last(st.ctx.env, !policies.is_empty(), quals);
+    let mut quals = subplan::process_sublinks_in(st, quals)?;
+    let mut quals = qual_order::equalities_last(st.ctx.env, !policies.is_empty(), quals);
+    for p in &mut policies {
+        if p.merged {
+            if let Some(pos) = quals.iter().position(|q| *q == p.qual) {
+                quals.remove(pos);
+            }
+        }
+        p.merged = true;
+    }
     let mut all: Vec<BoundExpr> = policies.iter().map(|p| p.qual.clone()).collect();
-    all.extend(quals.into_iter().filter(|q| !policies.iter().any(|p| p.qual == *q)));
+    all.extend(quals);
     if let Some(never) = all.iter().find(|q| is_const_false(std::slice::from_ref(q))) {
         return Ok((Vec::new(), vec![never.clone()]));
     }
