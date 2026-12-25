@@ -20,7 +20,7 @@ One file · Copy-on-write branches · Written in Rust · PostgreSQL 18.7 compati
 PGArbor is an embedded relational database. Put your app's data in a `.pga` file, fork a branch for a migration or a coding agent, then inspect exactly what changed. Branches share unchanged storage pages. You can run the whole workflow offline.
 
 > [!IMPORTANT]
-> **Pre-alpha.** Use disposable data. SQL behavior can differ from PostgreSQL and the wire server has no TLS. Keep it on loopback. Check [release assets](https://github.com/alliecatowo/pgarbor/releases) or build from source.
+> **Pre-alpha.** Use disposable data. SQL behavior can differ from PostgreSQL. Keep the listener on loopback and [enable TLS](https://pgarbor.vercel.app/docs/cli#require-tls) when testing encrypted connections. Check [release assets](https://github.com/alliecatowo/pgarbor/releases) or build from source.
 
 ## Try it in one minute
 

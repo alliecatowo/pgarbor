@@ -102,9 +102,11 @@ pub struct ServeOpts {
     /// Server setting as PostgreSQL's `-c name=value` (repeatable): SHOW reports it and every session
     /// starts with it. `max_connections` sets the session limit, `max_prepared_transactions` the two-phase
     /// limit, `listen_addresses` one bind host; these override their dedicated options.
+    /// Require TCP encryption with -c ssl=on -c ssl_cert_file=server.crt -c ssl_key_file=server.key.
+    /// ssl_min_protocol_version accepts TLSv1.2 (default) or TLSv1.3.
     #[arg(short = 'c', long = "set", value_name = "NAME=VALUE")]
     pub settings: Vec<String>,
-    /// Allow non-loopback `--host` (requires --auth password|md5|scram-sha-256; there is no TLS yet).
+    /// Allow non-loopback `--host` (requires --auth password|md5|scram-sha-256).
     #[arg(long)]
     pub allow_nonloopback: bool,
     /// Append every wire message of every connection to this JSONL file (diagnostics).

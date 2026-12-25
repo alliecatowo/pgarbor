@@ -53,8 +53,9 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         Err(error) => return Err(WireError::Io(error)),
     };
     let _registry_guard = shared.registry.register(conn_id, socket);
-    let mut io = ConnIo::new(stream, conn_id, &shared.config)?;
     let deadline = Instant::now() + shared.config.startup_timeout;
+    let stream = crate::tls::accept(stream, &shared.config, deadline)?;
+    let mut io = ConnIo::new(stream, conn_id, &shared.config)?;
     let startup = match crate::startup_flow::negotiate(&mut io, shared, deadline) {
         Ok(crate::startup_flow::Outcome::Proceed(info)) => info,
         Ok(crate::startup_flow::Outcome::CancelHandled | crate::startup_flow::Outcome::Dropped) => {

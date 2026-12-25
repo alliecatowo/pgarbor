@@ -34,5 +34,5 @@ Read the [parity tracker](https://github.com/alliecatowo/pgarbor/blob/main/docs/
 
 - Unsupported operations typically return SQLSTATE `0A000`. Look for `pgarbor-unimplemented:` in the detail.
 - Serializable conflict detection is experimental. On `40001`, retry the entire transaction and recheck business rules.
-- Keep the wire listener on loopback. It has no TLS.
+- Keep the wire listener on loopback. [Require TLS](/docs/cli#require-tls) to test encrypted clients. Client certificates and SCRAM channel binding are pending.
 - The WebAssembly database is memory-only. These suite counts do not measure the browser build.

@@ -10,11 +10,8 @@
 //! | `ScramSha256` | SCRAM-SHA-256 for every role; a role with an md5 verifier fails with `28P01` |
 //!
 //! ## TLS
-//! TLS is explicitly NOT implemented yet (WIRE-13): an SSLRequest is answered with the single byte
-//! `N` (clients with `sslmode=prefer` then continue in plaintext, `sslmode=require` fails
-//! client-side). `TlsPolicy::Disabled` is the only usable policy; `TlsPolicy::Required` makes
-//! [`ServerConfig::validate`] fail with `0A000 TLS is not supported yet`. Because there is no TLS,
-//! non-loopback binds need the explicit `allow_nonloopback` opt-in and a password policy.
+//! Plain TCP is the default. ServerConfig::require_tls loads a mandatory TLS identity.
+//! Non-loopback binds still require explicit permission and password authentication.
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -69,14 +66,14 @@ impl AuthPolicy {
     }
 }
 
-/// TLS policy (module docs): only `Disabled` works today.
+/// TLS policy (module docs): disabled by default.
 // CONTRACT
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TlsPolicy {
     /// Answer SSLRequest/GSSENCRequest with `N`.
     #[default]
     Disabled,
-    /// Reserved for WIRE-13: rejected by `validate`.
+    /// Reject plaintext, including unencrypted cancellation.
     Required,
 }
 
@@ -92,6 +89,7 @@ pub struct ServerConfig {
     pub listen: Vec<ListenAddr>,
     pub auth: AuthPolicy,
     pub tls: TlsPolicy,
+    pub tls_identity: Option<crate::tls::Identity>,
     /// Maximum simultaneously established sessions (PG `max_connections`). Further connections get
     /// FATAL `53300 sorry, too many clients already`. Default 100.
     pub max_connections: usize,
@@ -127,6 +125,7 @@ impl ServerConfig {
             listen: vec![ListenAddr::Tcp { host: "127.0.0.1".to_string(), port: 0 }],
             auth: AuthPolicy::Auto,
             tls: TlsPolicy::Disabled,
+            tls_identity: None,
             max_connections: 100,
             startup_timeout: Duration::from_secs(60),
             idle_poll: Duration::from_millis(DEFAULT_IDLE_POLL_MS),
@@ -170,8 +169,7 @@ impl ServerConfig {
     /// Reject unsafe or unsupported combinations before binding anything.
     /// * no listeners: `22023 no listen address configured`;
     /// * `max_connections == 0`: `22023 max_connections must be positive`;
-    /// * `TlsPolicy::Required`: `0A000 TLS is not supported yet` (HINT: use a loopback or Unix
-    ///   socket listener);
+    /// * TLS requires an identity, TCP-only listeners and no transcript sink.
     /// * non-loopback TCP host without `allow_nonloopback`: `42501 refusing to listen on non-loopback
     ///   address "H"` (HINT: pass allow_nonloopback with a password auth policy);
     /// * non-loopback TCP host with `allow_nonloopback` and `AuthPolicy::Trust`: `42501 refusing
@@ -183,9 +181,12 @@ impl ServerConfig {
         if self.max_connections == 0 {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "max_connections must be positive"));
         }
-        if self.tls == TlsPolicy::Required {
-            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "TLS is not supported yet")
-                .with_hint("use a loopback TCP or Unix-domain socket listener"));
+        if (self.tls == TlsPolicy::Required) != self.tls_identity.is_some() {
+            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "configure TLS with require_tls"));
+        }
+        if self.tls == TlsPolicy::Required && (self.transcript.is_some()
+            || self.listen.iter().any(|l| matches!(l, ListenAddr::Unix { .. }))) {
+            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "TLS requires TCP only and no wire transcript"));
         }
         for l in &self.listen {
             if let ListenAddr::Tcp { host, .. } = l

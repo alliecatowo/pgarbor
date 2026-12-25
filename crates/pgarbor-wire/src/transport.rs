@@ -10,6 +10,7 @@ pub enum Stream {
     #[cfg(test)]
     Memory { input: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>, output: std::sync::Arc<std::sync::Mutex<Vec<u8>>> },
     Tcp(TcpStream),
+    Tls { socket: TcpStream, state: std::sync::Arc<std::sync::Mutex<rustls::ServerConnection>> },
     #[cfg(unix)]
     Unix(std::os::unix::net::UnixStream),
 }
@@ -49,6 +50,7 @@ impl Stream {
             #[cfg(test)]
             Stream::Memory { input, output } => Ok(Stream::Memory { input: input.clone(), output: output.clone() }),
             Stream::Tcp(s) => Ok(Stream::Tcp(s.try_clone()?)),
+            Stream::Tls { socket, state } => Ok(Stream::Tls { socket: socket.try_clone()?, state: state.clone() }),
             #[cfg(unix)]
             Stream::Unix(s) => Ok(Stream::Unix(s.try_clone()?)),
         }
@@ -59,7 +61,7 @@ impl Stream {
         match self {
             #[cfg(test)]
             Stream::Memory { .. } => Ok(()),
-            Stream::Tcp(s) => s.set_read_timeout(d),
+            Stream::Tcp(s) | Stream::Tls { socket: s, .. } => s.set_read_timeout(d),
             #[cfg(unix)]
             Stream::Unix(s) => s.set_read_timeout(d),
         }
@@ -69,7 +71,7 @@ impl Stream {
         match self {
             #[cfg(test)]
             Stream::Memory { .. } => Ok(()),
-            Stream::Tcp(s) => s.set_write_timeout(d),
+            Stream::Tcp(s) | Stream::Tls { socket: s, .. } => s.set_write_timeout(d),
             #[cfg(unix)]
             Stream::Unix(s) => s.set_write_timeout(d),
         }
@@ -79,7 +81,7 @@ impl Stream {
         match self {
             #[cfg(test)]
             Stream::Memory { .. } => Ok(()),
-            Stream::Tcp(s) => s.set_nodelay(on),
+            Stream::Tcp(s) | Stream::Tls { socket: s, .. } => s.set_nodelay(on),
             #[cfg(unix)]
             Stream::Unix(_) => Ok(()),
         }
@@ -89,7 +91,7 @@ impl Stream {
         match self {
             #[cfg(test)]
             Stream::Memory { .. } => Ok(()),
-            Stream::Tcp(s) => s.shutdown(Shutdown::Both),
+            Stream::Tcp(s) | Stream::Tls { socket: s, .. } => s.shutdown(Shutdown::Both),
             #[cfg(unix)]
             Stream::Unix(s) => s.shutdown(Shutdown::Both),
         }
@@ -97,7 +99,7 @@ impl Stream {
     /// The server side of a TCP connection (`inet_server_addr()`); None for Unix sockets.
     pub fn local_addr(&self) -> Option<SocketAddr> {
         match self {
-            Stream::Tcp(s) => s.local_addr().ok(),
+            Stream::Tcp(s) | Stream::Tls { socket: s, .. } => s.local_addr().ok(),
             _ => None,
         }
     }
@@ -105,7 +107,7 @@ impl Stream {
         match self {
             #[cfg(test)]
             Stream::Memory { .. } => PeerInfo { addr: None, is_unix: true },
-            Stream::Tcp(s) => PeerInfo { addr: s.peer_addr().ok(), is_unix: false },
+            Stream::Tcp(s) | Stream::Tls { socket: s, .. } => PeerInfo { addr: s.peer_addr().ok(), is_unix: false },
             #[cfg(unix)]
             Stream::Unix(_) => PeerInfo { addr: None, is_unix: true },
         }
@@ -122,6 +124,10 @@ impl Read for Stream {
                 Ok(n)
             },
             Stream::Tcp(s) => s.read(buf),
+            Stream::Tls { socket, state } => {
+                let mut session = state.lock().map_err(|_| std::io::Error::other("TLS session unavailable"))?;
+                rustls::Stream::new(&mut *session, socket).read(buf)
+            }
             #[cfg(unix)]
             Stream::Unix(s) => s.read(buf),
         }
@@ -134,6 +140,10 @@ impl Write for Stream {
             #[cfg(test)]
             Stream::Memory { output, .. } => {output.lock().map_err(|_|std::io::Error::other("script output poisoned"))?.extend_from_slice(buf);Ok(buf.len())},
             Stream::Tcp(s) => s.write(buf),
+            Stream::Tls { socket, state } => {
+                let mut session = state.lock().map_err(|_| std::io::Error::other("TLS session unavailable"))?;
+                rustls::Stream::new(&mut *session, socket).write(buf)
+            }
             #[cfg(unix)]
             Stream::Unix(s) => s.write(buf),
         }
@@ -143,6 +153,10 @@ impl Write for Stream {
             #[cfg(test)]
             Stream::Memory { .. } => Ok(()),
             Stream::Tcp(s) => s.flush(),
+            Stream::Tls { socket, state } => {
+                let mut session = state.lock().map_err(|_| std::io::Error::other("TLS session unavailable"))?;
+                rustls::Stream::new(&mut *session, socket).flush()
+            }
             #[cfg(unix)]
             Stream::Unix(s) => s.flush(),
         }

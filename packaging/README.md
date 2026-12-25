@@ -30,7 +30,7 @@ Both bindings bundle the native library. Leave PGARBOR_LIB unset to use it. See 
 
 ## Container
 
-The container runs the wire server as UID 10001. It initializes a named volume once and requires a postgres password on first boot. Restarting with a different environment variable does not rotate it. There is no TLS. Bind to loopback on a trusted development host and keep other containers off the network. The image excludes Node and the dashboard.
+The container runs the wire server as UID 10001. It initializes a named volume once and requires a postgres password on first boot. Restarting with a different environment variable does not rotate it. The default connection is plaintext. To [require TLS](https://pgarbor.vercel.app/docs/cli#require-tls), mount the PEM files read-only for UID 10001 and pass the server settings after `serve`. Bind to loopback on a trusted development host and keep other containers off the network. The image excludes Node and the dashboard.
 
 ```sh
 docker load -i pgarbor-image-linux-x64.tar.gz

@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+#MISE description="Test TLS with PostgreSQL 18.7 psql and the console's pg driver"
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+set -euo pipefail
+export MISE_LOCKFILE=false
+mise install postgres@18.7
+cargo build --locked -p pgarbor-cli
+export PGARBOR_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/pgarbor"
+if [[ "$PGARBOR_BIN" != /* ]]; then export PGARBOR_BIN="$PWD/$PGARBOR_BIN"; fi
+cd console
+pnpm install --frozen-lockfile
+exec mise exec postgres@18.7 -- node scripts/wire-tls.mjs

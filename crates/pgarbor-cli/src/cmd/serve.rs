@@ -91,6 +91,17 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     )?;
     let crate::paths::BoundBranch { id: branch_id, name: branch } = crate::paths::bind_listener_branch(&db, &params.target)?;
     let mut cfg = pgarbor_wire::ServerConfig::loopback(&branch).with_branch_id(branch_id);
+    let setting = |name: &str| settings.iter().rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
+    if setting("ssl") == Some("on") {
+        cfg.require_tls(
+            std::path::Path::new(setting("ssl_cert_file").unwrap_or("server.crt")),
+            std::path::Path::new(setting("ssl_key_file").unwrap_or("server.key")),
+            setting("ssl_min_protocol_version").unwrap_or("TLSv1.2"),
+        ).map_err(|e| CliError::refused(e.message))?;
+    } else if ["ssl_cert_file", "ssl_key_file", "ssl_min_protocol_version"].iter().any(|n| setting(n).is_some()) {
+        return Err(CliError::refused("TLS settings require -c ssl=on"));
+    }
     cfg.command_line_gucs = settings;
     cfg.listen = vec![pgarbor_wire::ListenAddr::Tcp { host: host.clone(), port: opts.port }];
     if let Some(dir) = &opts.socket_dir {
@@ -198,7 +209,10 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
 }
 
 /// Server-level settings that serve applies itself (`command_line_settings`, `run_serve`).
-const SERVED_SERVER_SETTINGS: &[&str] = &["max_connections", "max_prepared_transactions", "listen_addresses"];
+const SERVED_SERVER_SETTINGS: &[&str] = &[
+    "max_connections", "max_prepared_transactions", "listen_addresses",
+    "ssl", "ssl_cert_file", "ssl_key_file", "ssl_min_protocol_version",
+];
 
 /// Validate `-c name=value` settings the way the server applies them at start, and return them in
 /// their SHOW form.
