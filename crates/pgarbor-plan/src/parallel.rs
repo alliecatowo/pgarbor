@@ -118,6 +118,11 @@ pub(crate) const DEFERRED_GATHER_PROP: &str = "__pgarbor_deferred_gather";
 /// stripped by [`parallelize`].
 pub(crate) const PLANNER_HANDLED_PROP: &str = "__pgarbor_planner_handled";
 
+/// Internal prop marking a `Partial HashAggregate` whose grouping keys cover the full partition
+/// key (`patype == PARTITIONWISE_AGGREGATE_FULL`), so `push_partial_agg_into_append` matches
+/// PG 18.7 `planner.c:7604, 8382` when any child lacks a partial path. Unconditionally stripped.
+pub(crate) const FULL_PART_AGG_PROP: &str = "__pgarbor_full_part_agg";
+
 /// Planner-chosen `Gather` / `Gather Merge` metadata carried past `narrow.rs` and `setrefs.rs`.
 #[derive(Clone, Debug)]
 pub(crate) struct DeferredGatherSpec {
@@ -266,7 +271,7 @@ fn take_deferred_gather(node: &mut PlanNode) -> Option<DeferredGatherSpec> {
 }
 
 fn strip_markers(node: &mut PlanNode, clear_parallel_hash: bool) {
-    node.props.retain(|p| p.key != DEFERRED_GATHER_PROP && p.key != PLANNER_HANDLED_PROP);
+    node.props.retain(|p| p.key != DEFERRED_GATHER_PROP && p.key != PLANNER_HANDLED_PROP && p.key != FULL_PART_AGG_PROP);
     if clear_parallel_hash {
         if let NodeKind::HashJoin(h) = &mut node.kind {
             h.parallel = false;
@@ -425,7 +430,7 @@ fn strip_gathers_and_markers(node: &mut PlanNode) {
     for child in node.children_mut() {
         strip_gathers_and_markers(child);
     }
-    node.props.retain(|p| p.key != DEFERRED_GATHER_PROP && p.key != PLANNER_HANDLED_PROP);
+    node.props.retain(|p| p.key != DEFERRED_GATHER_PROP && p.key != PLANNER_HANDLED_PROP && p.key != FULL_PART_AGG_PROP);
     if let NodeKind::HashJoin(h) = &mut node.kind {
         h.parallel = false;
     }
@@ -557,12 +562,15 @@ pub(crate) fn parallelize(st: &PlannerState<'_>, plan: &mut Plan) -> Result<()> 
     }
     wrap_partitionwise_simple_agg_sort(cx, &mut plan.root);
     split_gather_append_initplans(cx, &mut plan.root);
+    restore_nested_append_levels(cx, &mut plan.root);
     if options.enable_partitionwise_aggregate {
-        push_partial_agg_into_append(&mut plan.root);
+        push_partial_agg_into_append(cx, &mut plan.root);
     }
+    strip_full_part_agg_props(&mut plan.root);
     mark_serial(cx, &mut plan.root);
     insert_partial_agg_sort(st, &mut plan.root);
     for def in &mut plan.subplans {
+        strip_full_part_agg_props(&mut def.plan);
         insert_partial_agg_sort(st, &mut def.plan);
     }
     ensure_gather_props(&mut plan.root);
@@ -1195,6 +1203,71 @@ fn split_gather_append_initplans(cx: Cx<'_, '_>, node: &mut PlanNode) {
     }
 }
 
+fn strip_full_part_agg_props(node: &mut PlanNode) {
+    node.props.retain(|p| p.key != FULL_PART_AGG_PROP);
+    for child in node.children_mut() {
+        strip_full_part_agg_props(child);
+    }
+}
+
+/// Restore distinct query levels on nested `Parallel Append` children of a `Gather -> Parallel Append`
+/// when sibling inner `Append` nodes reference distinct uncorrelated `InitPlan`s (PG `partition_prune:4371`),
+/// so `explain_fmt::same_query_level` keeps each branch's `InitPlan` attached to its own inner `Append`
+/// rather than hoisting both onto `Gather`.
+fn restore_nested_append_levels(cx: Cx<'_, '_>, node: &mut PlanNode) {
+    if let NodeKind::Gather(g) = &mut node.kind
+        && !g.single_copy
+        && g.merge.is_empty()
+        && let NodeKind::Append(outer) = &mut g.input.kind
+        && outer.prune.is_none()
+        && outer.merge.is_empty()
+        && outer.children.len() >= 2
+        && outer.children.iter().all(|c| matches!(&c.kind, NodeKind::Append(inner) if inner.merge.is_empty()))
+    {
+        let mut distinct_inits = std::collections::HashSet::new();
+        let mut per_child_inits = 0usize;
+        let mut child_levels = Vec::with_capacity(outer.children.len());
+        for child in &outer.children {
+            let mut exprs = Vec::new();
+            collect_subtree_exprs(child, &mut exprs);
+            let mut here = false;
+            for e in exprs {
+                e.walk(&mut |x: &BoundExpr| {
+                    if let ExprKind::SubPlan(sp) = &x.kind
+                        && cx.subplans.iter().any(|d| d.id == sp.plan_id && d.is_initplan && d.n_params == 0)
+                    {
+                        distinct_inits.insert(sp.plan_id);
+                        here = true;
+                    }
+                    true
+                });
+            }
+            if here {
+                per_child_inits += 1;
+            }
+            let inner_level = match &child.kind {
+                NodeKind::Append(inner) => inner.children.first().map(|gc| gc.level),
+                _ => None,
+            };
+            child_levels.push(inner_level);
+        }
+        if per_child_inits >= 2 && distinct_inits.len() >= 2 {
+            let outer_level = g.input.level;
+            for (idx, child) in outer.children.iter_mut().enumerate() {
+                if child.level == outer_level {
+                    child.level = match child_levels.get(idx).copied().flatten() {
+                        Some(lvl) if lvl != outer_level => lvl,
+                        _ => (1u32 << 30) + idx as u32,
+                    };
+                }
+            }
+        }
+    }
+    for child in node.children_mut() {
+        restore_nested_append_levels(cx, child);
+    }
+}
+
 fn collect_subtree_exprs<'a>(node: &'a PlanNode, out: &mut Vec<&'a BoundExpr>) {
     crate::setrefs::collect_exprs(&node.kind, out);
     for child in node.children() {
@@ -1269,18 +1342,47 @@ fn requalify_props(props: &[Prop], old_alias: &str, new_alias: &str) -> Vec<Prop
         .collect()
 }
 
+fn is_nonpartial_append_child(cx: Cx<'_, '_>, child: &PlanNode) -> bool {
+    let mut scans = Vec::new();
+    child.driving_scans(&mut scans);
+    !scans.is_empty()
+        && scans.iter().all(|s| match &s.kind {
+            NodeKind::SeqScan(ss) => workers_option(cx, ss.table.oid) == Some(0),
+            NodeKind::IndexScan(ss) => workers_option(cx, ss.table.oid) == Some(0),
+            _ => false,
+        })
+}
+
+fn partial_agg_per_row_cost(cx: Cx<'_, '_>, agg: &AggregateNode) -> f64 {
+    let work: f64 = agg
+        .aggs
+        .iter()
+        .map(|c| {
+            1.0 + c
+                .args
+                .iter()
+                .map(|arg| crate::qual_order::per_row(cx.st.ctx.env, cx.subplans, arg))
+                .sum::<f64>()
+        })
+        .sum();
+    (agg.group_keys.len() as f64 + work) * crate::cost::CPU_OPERATOR_COST
+}
+
 /// Push `Partial HashAggregate` below an `Append` directly inside `Gather [Merge]` (running after
 /// `setrefs.rs` so `Finalize` keys/aggs and `Gather.merge` are already resolved). Covers PG 18.7
-/// `partition_aggregate:1207` (sub-partitions), `1281`, `1387`, and `1424`.
-fn push_partial_agg_into_append(node: &mut PlanNode) {
+/// `partition_aggregate:1207` (sub-partitions), `1281`, `1387`, and `1424`, while keeping
+/// `Partial HashAggregate -> Parallel Append` for `partition_aggregate:1463, 1497` (`patype == FULL`
+/// with any nonpartial `parallel_workers = 0` partition) and whenever nonpartial scheduling makes
+/// pushing more expensive than aggregating above `Parallel Append`.
+fn push_partial_agg_into_append(cx: Cx<'_, '_>, node: &mut PlanNode) {
     for child in node.children_mut() {
-        push_partial_agg_into_append(child);
+        push_partial_agg_into_append(cx, child);
     }
     let NodeKind::Gather(g) = &mut node.kind else { return };
     if g.single_copy || !g.append_aware {
         return;
     }
-    let can_push = match &g.input.kind {
+    let (can_push, is_full_pw, any_nonpartial, per_row_cost, partial_rows, partial_total) = match &g.input.kind {
         NodeKind::Aggregate(a)
             if a.split == AggSplit::Partial
                 && a.strategy == AggStrategy::Hashed
@@ -1300,16 +1402,80 @@ fn push_partial_agg_into_append(node: &mut PlanNode) {
                 }
                 _ => &a.input,
             };
-            no_sub && matches!(&input.kind, NodeKind::Append(app) if app.prune.is_none() && app.merge.is_empty() && app.children.len() >= 2)
+            let first_leaf_oid = match &input.kind {
+                NodeKind::Append(app) => app.children.first().and_then(|c| {
+                    let mut scans = Vec::new();
+                    c.driving_scans(&mut scans);
+                    scans.first().and_then(|s| match &s.kind {
+                        NodeKind::SeqScan(ss) => Some(ss.table.oid),
+                        NodeKind::IndexScan(ss) => Some(ss.table.oid),
+                        NodeKind::BitmapHeapScan(ss) => Some(ss.table.oid),
+                        _ => None,
+                    })
+                }),
+                _ => None,
+            };
+            let is_full_pw = g.input.props.iter().any(|p| p.key == FULL_PART_AGG_PROP)
+                || first_leaf_oid.is_some_and(|oid| crate::partition_agg::is_full_partkey_grouping_prop(cx.st, oid, &g.input.props));
+            let (ok_app, any_np) = match &input.kind {
+                NodeKind::Append(app) if app.prune.is_none() && app.merge.is_empty() && app.children.len() >= 2 => {
+                    (true, app.children.iter().any(|c| is_nonpartial_append_child(cx, c)))
+                }
+                _ => (false, false),
+            };
+            (no_sub && ok_app, is_full_pw, any_np, partial_agg_per_row_cost(cx, a), g.input.est.rows, g.input.est.total_cost)
         }
-        _ => false,
+        _ => (false, false, false, 0.0, 0.0, 0.0),
     };
     if !can_push {
         return;
     }
+    // PG 18.7 `planner.c:7604, 8382`: for FULL partitionwise aggregation, `create_partial_grouping_paths`
+    // skips any child that has no partial path (`parallel_workers = 0`), invalidating partial
+    // partitionwise grouping (`partition_aggregate:1463, 1497`).
+    if is_full_pw && any_nonpartial {
+        g.input.props.retain(|p| p.key != FULL_PART_AGG_PROP);
+        return;
+    }
+    // When PARTIAL partitionwise aggregation mixes nonpartial and partial children (or all nonpartial),
+    // compare parallel-aware Append cost of pushing vs keeping `Partial HashAggregate` above `Append`.
+    if any_nonpartial {
+        let app_ref = match &g.input.kind {
+            NodeKind::Aggregate(a) => match &a.input.kind {
+                NodeKind::Project(p) => match &p.input.kind {
+                    NodeKind::Append(app) => Some(app),
+                    _ => None,
+                },
+                NodeKind::Append(app) => Some(app),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(app) = app_ref {
+            let mut nonpartial_totals = Vec::new();
+            let mut partial_sum = 0.0_f64;
+            for child in &app.children {
+                let c_total = child.est.total_cost + per_row_cost * child.est.rows.max(1.0);
+                if is_nonpartial_append_child(cx, child) {
+                    nonpartial_totals.push(c_total);
+                } else {
+                    partial_sum += c_total;
+                }
+            }
+            nonpartial_totals.sort_by(|a, b| b.total_cmp(a));
+            let pushed_total = crate::append::append_nonpartial_cost(&nonpartial_totals, g.workers.max(1))
+                + partial_sum
+                + 0.5 * crate::cost::CPU_TUPLE_COST * partial_rows.max(1.0);
+            if pushed_total >= partial_total {
+                g.input.props.retain(|p| p.key != FULL_PART_AGG_PROP);
+                return;
+            }
+        }
+    }
     let mut partial = take(&mut g.input);
     let partial_est = partial.est;
-    let partial_props = std::mem::take(&mut partial.props);
+    let mut partial_props = std::mem::take(&mut partial.props);
+    partial_props.retain(|p| p.key != FULL_PART_AGG_PROP);
     let partial_out = std::mem::take(&mut partial.out);
     let partial_level = partial.level;
     let NodeKind::Aggregate(mut agg) = partial.kind else { return };
@@ -1365,7 +1531,11 @@ fn push_partial_agg_into_append(node: &mut PlanNode) {
         let mut one_agg = agg.clone();
         one_agg.input = input;
         one_agg.expected_groups = vec![(partial_est.rows * share).ceil().max(1.0)];
-        let est_total = child_est.total_cost + agg_overhead * share;
+        let est_total = if any_nonpartial {
+            child_est.total_cost + per_row_cost * child_est.rows.max(1.0)
+        } else {
+            child_est.total_cost + agg_overhead * share
+        };
         let mut one_node = PlanNode::new(NodeKind::Aggregate(one_agg), partial_out.clone());
         one_node.level = partial_level;
         one_node.props = requalify_props(&partial_props, &old_alias, &child_alias);
@@ -2143,7 +2313,7 @@ mod tests {
         partial.props.push(Prop { key: "Group Key".into(), value: PropValue::List(vec!["pagg.x".into()]) });
         partial.est = Estimate { startup_cost: 200.0, total_cost: 205.0, rows: 30.0, width: 8 };
         let mut gnode = gather(partial, 2, false, vec![key], false, true);
-        push_partial_agg_into_append(&mut gnode);
+        push_partial_agg_into_append(Cx { st: &st, subplans: &[] }, &mut gnode);
         let NodeKind::Gather(g) = &gnode.kind else { panic!("expected Gather") };
         let NodeKind::Append(pushed) = &g.input.kind else { panic!("expected Append below Gather") };
         assert_eq!(pushed.children.len(), 2);
@@ -2154,6 +2324,212 @@ mod tests {
             .map(|p| &p.value)
             .collect();
         assert_eq!(gks, vec![&PropValue::List(vec!["pagg_1.x".into()]), &PropValue::List(vec!["pagg_2.x".into()])]);
+        Ok(())
+    }
+
+    #[test]
+    fn push_partial_agg_skips_full_with_nonpartial_and_compares_partial_cost() -> Result<()> {
+        use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec};
+        use pgarbor_catalog::model::relation::{Persistence, RelKind};
+        use pgarbor_catalog::snapshot::CatalogSnapshot;
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let (mut np_oid, mut p_oid) = (0, 0);
+        let mk_spec = |name: &str, options: Vec<String>| CreateTableSpec {
+            namespace: 2200,
+            name: name.into(),
+            owner: 10,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("x", TypeId::INT4)],
+            constraints: Vec::new(),
+            options,
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: Default::default(),
+        };
+        testing::run(&mut kv, &env, |t| {
+            np_oid = t.create_table(&mk_spec("np_p1", vec!["parallel_workers=0".into()]))?.expect("np").table;
+            p_oid = t.create_table(&mk_spec("par_p2", Vec::new()))?.expect("par").table;
+            Ok(())
+        })?;
+        let env = env.with_snapshot(CatalogSnapshot::load(&kv)?);
+        let mut opts = PlanOptions::default();
+        opts.parallel.workers_per_gather = 2;
+        opts.parallel.setup_cost = 0.0;
+        opts.parallel.tuple_cost = 0.0;
+        opts.enable_partitionwise_aggregate = true;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: opts,
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+
+        let mk_gather = |full_prop: bool, partial_total: f64| {
+            let s1 = simple_seq_scan(np_oid, "np_p1", "pagg_1", 12_000.0, 174.0);
+            let s2 = simple_seq_scan(p_oid, "par_p2", "pagg_2", 4_167.0, 86.67);
+            let mut app = PlanNode::new(
+                NodeKind::Append(crate::plan::AppendNode {
+                    children: vec![s1, s2],
+                    merge: Vec::new(),
+                    rels: Vec::new(),
+                    prune: None,
+                    removed: 0,
+                    partitionwise: false,
+                }),
+                vec![crate::plan::OutCol { name: "x".into(), ty: TypeId::INT4 }],
+            );
+            app.est = Estimate { startup_cost: 0.0, total_cost: 323.0, rows: 12_500.0, width: 8 };
+            let mut partial = PlanNode::new(
+                NodeKind::Aggregate(Box::new(AggregateNode {
+                    strategy: AggStrategy::Hashed,
+                    input: app,
+                    group_keys: vec![BoundExpr::input_ref(0, TypeId::INT4)],
+                    aggs: Vec::new(),
+                    grouping_sets: None,
+                    expected_groups: vec![30.0],
+                    having: None,
+                    split: AggSplit::Partial,
+                    rollups: Vec::new(),
+                    dependent: Vec::new(),
+                    key_order: Vec::new(),
+                })),
+                vec![crate::plan::OutCol { name: "x".into(), ty: TypeId::INT4 }],
+            );
+            partial.props.push(Prop { key: "Group Key".into(), value: PropValue::List(vec!["pagg.x".into()]) });
+            if full_prop {
+                partial.props.push(Prop { key: FULL_PART_AGG_PROP.into(), value: PropValue::Bool(true) });
+            }
+            partial.est = Estimate { startup_cost: partial_total, total_cost: partial_total, rows: 30.0, width: 8 };
+            gather(partial, 2, false, Vec::new(), false, true)
+        };
+
+        // FULL partitionwise with a `parallel_workers = 0` child keeps `Partial HashAggregate` above `Parallel Append`.
+        let mut full_g = mk_gather(true, 500.0);
+        push_partial_agg_into_append(Cx { st: &st, subplans: &[] }, &mut full_g);
+        let NodeKind::Gather(g) = &full_g.kind else { panic!("expected Gather") };
+        assert!(matches!(g.input.kind, NodeKind::Aggregate(_)));
+        assert!(!g.input.props.iter().any(|p| p.key == FULL_PART_AGG_PROP));
+
+        // PARTIAL with mixed nonpartial/partial stays above when keeping above is cheaper than pushing.
+        let mut pricey_push = mk_gather(false, 250.0);
+        push_partial_agg_into_append(Cx { st: &st, subplans: &[] }, &mut pricey_push);
+        let NodeKind::Gather(g2) = &pricey_push.kind else { panic!("expected Gather") };
+        assert!(matches!(g2.input.kind, NodeKind::Aggregate(_)));
+
+        // PARTIAL with mixed nonpartial/partial pushes below when pushing is cheaper.
+        let mut cheap_push = mk_gather(false, 350.0);
+        push_partial_agg_into_append(Cx { st: &st, subplans: &[] }, &mut cheap_push);
+        let NodeKind::Gather(g3) = &cheap_push.kind else { panic!("expected Gather") };
+        assert!(matches!(g3.input.kind, NodeKind::Append(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn restore_nested_append_levels_separates_runtime_pruned_initplans() -> Result<()> {
+        use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec, PartitionKeyItemSpec, PartitionKeySpec};
+        use pgarbor_catalog::model::relation::{Persistence, RelKind};
+        use pgarbor_catalog::snapshot::CatalogSnapshot;
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut parent_oid = 0;
+        let mut parent_spec = CreateTableSpec {
+            namespace: 2200,
+            name: "listp_t".into(),
+            owner: 10,
+            kind: RelKind::PartitionedTable,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("a", TypeId::INT4)],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: Default::default(),
+        };
+        parent_spec.extra.partition_key = Some(PartitionKeySpec {
+            strategy: b'l',
+            items: vec![PartitionKeyItemSpec::column("a".into())],
+        });
+        testing::run(&mut kv, &env, |t| {
+            parent_oid = t.create_table(&parent_spec)?.expect("parent").table;
+            Ok(())
+        })?;
+        let env = env.with_snapshot(CatalogSnapshot::load(&kv)?);
+        let rel = env.snapshot().relation(parent_oid).expect("rel").clone();
+        let bounds = std::sync::Arc::new(crate::partprune::PartitionBounds::of(&env, env.snapshot(), &rel)?);
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let subplans = [0u32, 1u32]
+            .into_iter()
+            .map(|id| SubPlanDef {
+                id,
+                plan_num: id,
+                kind: SubLinkKind::Scalar,
+                plan: PlanNode::new(
+                    NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: None, unscanned: Vec::new() }),
+                    Vec::new(),
+                ),
+                n_params: 0,
+                is_initplan: true,
+                volatility: Volatility::Immutable,
+            })
+            .collect::<Vec<_>>();
+        let mk_inner = |plan_id: u32, leaf_level: u32| {
+            let mut s1 = simple_seq_scan(100, "listp_12_1", "l1", 5.0, 10.0);
+            s1.level = leaf_level;
+            if let NodeKind::SeqScan(s) = &mut s1.kind {
+                s.filter = Some(subplan_expr(plan_id));
+            }
+            let mut app = PlanNode::new(
+                NodeKind::Append(crate::plan::AppendNode {
+                    children: vec![s1],
+                    merge: Vec::new(),
+                    rels: Vec::new(),
+                    prune: Some(Box::new(crate::partprune::PruneTree {
+                        bounds: bounds.clone(),
+                        start: Vec::new(),
+                        scan: Vec::new(),
+                        members: Vec::new(),
+                    })),
+                    removed: 0,
+                    partitionwise: false,
+                }),
+                vec![crate::plan::OutCol { name: "a".into(), ty: TypeId::INT4 }],
+            );
+            app.level = 0;
+            app
+        };
+        let mut outer = PlanNode::new(
+            NodeKind::Append(crate::plan::AppendNode {
+                children: vec![mk_inner(0, 1), mk_inner(1, 2)],
+                merge: Vec::new(),
+                rels: Vec::new(),
+                prune: None,
+                removed: 0,
+                partitionwise: false,
+            }),
+            vec![crate::plan::OutCol { name: "a".into(), ty: TypeId::INT4 }],
+        );
+        outer.level = 0;
+        let mut gnode = gather(outer, 2, false, Vec::new(), false, true);
+        restore_nested_append_levels(Cx { st: &st, subplans: &subplans }, &mut gnode);
+        let NodeKind::Gather(g) = &gnode.kind else { panic!("expected Gather") };
+        let NodeKind::Append(outer_app) = &g.input.kind else { panic!("expected outer Append") };
+        assert_eq!(outer_app.children[0].level, 1);
+        assert_eq!(outer_app.children[1].level, 2);
         Ok(())
     }
 }

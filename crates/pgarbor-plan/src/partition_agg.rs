@@ -41,6 +41,50 @@ impl PartNode {
     fn all_covered(&self, st: &PlannerState, keys: &[BoundExpr]) -> bool {
         covers(st, keys, self) && self.parts.iter().all(|p| p.parts.is_empty() || p.all_covered(st, keys))
     }
+
+    /// Whether this partition tree contains leaf table `oid`.
+    fn contains_table(&self, oid: Oid) -> bool {
+        self.table == oid || self.parts.iter().any(|p| p.contains_table(oid))
+    }
+}
+
+/// Whether `group_key_props` (from EXPLAIN annotation after `setrefs`) covers the top-level
+/// partition key columns of the partitioned table owning `leaf_oid` (`patype == FULL`), matching
+/// PG 18.7 `planner.c:7604, 8382` for `parallel::push_partial_agg_into_append`.
+pub(crate) fn is_full_partkey_grouping_prop(
+    st: &PlannerState,
+    leaf_oid: Oid,
+    group_key_props: &[crate::plan::Prop],
+) -> bool {
+    let Some(tree) = st.partitioned_scans.values().find(|t| t.table != 0 && t.contains_table(leaf_oid)) else {
+        return false;
+    };
+    let snap = st.ctx.env.snapshot();
+    let Some(rel) = snap.relation(tree.table) else { return false };
+    let Some(pk) = &rel.partition_key else { return false };
+    if pk.columns.is_empty() || pk.columns.iter().any(|&a| a <= 0) {
+        return false;
+    }
+    let key_names: Vec<&str> = pk
+        .columns
+        .iter()
+        .filter_map(|&a| rel.columns.iter().find(|c| c.attnum == a).map(|c| c.name.as_str()))
+        .collect();
+    if key_names.len() != pk.columns.len() {
+        return false;
+    }
+    let Some(gk) = group_key_props.iter().find(|p| p.key == "Group Key") else { return false };
+    let items: Vec<&str> = match &gk.value {
+        crate::plan::PropValue::List(list) => list.iter().map(String::as_str).collect(),
+        crate::plan::PropValue::Text(s) => vec![s.as_str()],
+        _ => return false,
+    };
+    fn bare_col(s: &str) -> &str {
+        let s = s.trim();
+        let s = s.strip_prefix('(').and_then(|x| x.strip_suffix(')')).unwrap_or(s).trim();
+        s.rsplit('.').next().unwrap_or(s).trim()
+    }
+    key_names.iter().all(|name| items.iter().any(|item| bare_col(item) == *name))
 }
 
 /// Note how the scan `rt` of the partitioned table `root` divides its rows among `members`.
@@ -1328,6 +1372,83 @@ mod tests {
         assert!(out.est.startup_cost < 32.1648, "startup should beat Sort: {}", out.est.startup_cost);
         assert!((out.est.startup_cost - 31.76).abs() < 0.05, "got {}", out.est.startup_cost);
         assert!((out.est.total_cost - 32.63).abs() < 0.05, "got {}", out.est.total_cost);
+        Ok(())
+    }
+
+    #[test]
+    fn full_partkey_grouping_prop_matches_partition_key_names() -> Result<()> {
+        use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec, PartitionKeyItemSpec, PartitionKeySpec};
+        use pgarbor_catalog::model::relation::{Persistence, RelKind};
+        use pgarbor_catalog::snapshot::CatalogSnapshot;
+        use pgarbor_types::TypeId;
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let (mut parent_oid, mut leaf_oid) = (0, 0);
+        let mut parent_spec = CreateTableSpec {
+            namespace: 2200,
+            name: "pagg_t".into(),
+            owner: 10,
+            kind: RelKind::PartitionedTable,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("x", TypeId::INT4), ColumnSpec::new("y", TypeId::INT4)],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: Default::default(),
+        };
+        parent_spec.extra.partition_key = Some(PartitionKeySpec {
+            strategy: b'r',
+            items: vec![PartitionKeyItemSpec::column("x".into())],
+        });
+        let leaf_spec = CreateTableSpec {
+            namespace: 2200,
+            name: "pagg_t_p1".into(),
+            owner: 10,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("x", TypeId::INT4), ColumnSpec::new("y", TypeId::INT4)],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: Default::default(),
+        };
+        testing::run(&mut kv, &env, |t| {
+            parent_oid = t.create_table(&parent_spec)?.expect("parent").table;
+            leaf_oid = t.create_table(&leaf_spec)?.expect("leaf").table;
+            Ok(())
+        })?;
+        let env = env.with_snapshot(CatalogSnapshot::load(&kv)?);
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        st.partitioned_scans.insert(
+            (0, 1),
+            PartNode {
+                key: None,
+                table: parent_oid,
+                parts: vec![PartNode { key: None, parts: Vec::new(), table: leaf_oid }],
+            },
+        );
+        let gk_x = vec![crate::plan::Prop {
+            key: "Group Key".into(),
+            value: crate::plan::PropValue::List(vec!["pagg_t.x".into()]),
+        }];
+        let gk_y = vec![crate::plan::Prop {
+            key: "Group Key".into(),
+            value: crate::plan::PropValue::List(vec!["pagg_t.y".into()]),
+        }];
+        assert!(is_full_partkey_grouping_prop(&st, leaf_oid, &gk_x));
+        assert!(!is_full_partkey_grouping_prop(&st, leaf_oid, &gk_y));
+        assert!(!is_full_partkey_grouping_prop(&st, 99999, &gk_x));
         Ok(())
     }
 }
