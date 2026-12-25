@@ -108,6 +108,13 @@ impl TxnSnapshot {
             None => base_scan(&self.tree, self.shared.as_ref(), lower, upper),
         }
     }
+
+    pub(crate) fn base_scan_rev<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
+        match &self.later {
+            Some(later) => later.scan_rev((&self.tree, self.shared.as_ref()), lower, upper),
+            None => base_scan_rev(&self.tree, self.shared.as_ref(), lower, upper),
+        }
+    }
 }
 
 /// See [`Txn::with_own_writes`].
@@ -126,6 +133,11 @@ impl KvRead for OwnView<'_> {
         let base = self.view.base_scan(lower, upper)?;
         Ok(Box::new(crate::overlay::merge_scan(base, self.overlay, lower, upper)?))
     }
+
+    fn scan_rev<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
+        let base = self.view.base_scan_rev(lower, upper)?;
+        crate::overlay::merge_scan_rev(base, self.overlay, lower, upper)
+    }
 }
 
 /// The committed rows as of the snapshot, the catalog's too.
@@ -136,6 +148,10 @@ impl KvRead for TxnSnapshot {
 
     fn scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
         self.base_scan(lower, upper)
+    }
+
+    fn scan_rev<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
+        self.base_scan_rev(lower, upper)
     }
 }
 
@@ -148,6 +164,18 @@ pub(crate) fn base_scan<'a>(
     match shared {
         Some(shared) => shared_keys::scan(tree, shared, lower, upper),
         None => tree.scan(lower, upper),
+    }
+}
+
+pub(crate) fn base_scan_rev<'a>(
+    tree: &'a TreeSnapshot,
+    shared: Option<&'a TreeSnapshot>,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+) -> Result<KvIter<'a>> {
+    match shared {
+        Some(shared) => shared_keys::scan_rev(tree, shared, lower, upper),
+        None => tree.scan_rev(lower, upper),
     }
 }
 
