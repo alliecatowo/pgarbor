@@ -366,6 +366,243 @@ pub struct InternalSpan {
 /// inline value "v" at 14 (nkeys=1, level=0, slot0=6, key_len=1, vtag=0, vlen=1).
 /// Parse + validate a leaf payload into a reusable `spans` buffer. All failures are
 /// `error::invalid_page(id, <reason>)` (XX001) — never panic on any input bytes.
+/// Validate a leaf header and slot-array bounds, returning `(nkeys, slots_end)`.
+#[inline(always)]
+pub(crate) fn leaf_header(id: PageId, payload: &[u8]) -> Result<(usize, usize)> {
+    if payload.len() < LEAF_HEADER_LEN {
+        return Err(error::invalid_page(id, "truncated leaf header"));
+    }
+    let nkeys = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+    let level = u16::from_le_bytes([payload[2], payload[3]]);
+    if level != 0 {
+        return Err(error::invalid_page(id, format!("leaf with level {level}")));
+    }
+    let slots_end = LEAF_HEADER_LEN + nkeys * SLOT_LEN;
+    if payload.len() < slots_end {
+        return Err(error::invalid_page(id, "truncated leaf header"));
+    }
+    Ok((nkeys, slots_end))
+}
+
+/// Validate and decode the span for a single leaf cell `i` (`i < nkeys`).
+#[inline(always)]
+fn leaf_cell_at(id: PageId, payload: &[u8], slots_end: usize, i: usize, payload_fits_u32: bool) -> Result<LeafSpan> {
+    let slot_at = LEAF_HEADER_LEN + i * SLOT_LEN;
+    let off = u16::from_le_bytes([payload[slot_at], payload[slot_at + 1]]) as usize;
+    if off < slots_end {
+        return Err(cell_oob(id, i));
+    }
+    let cell = payload.get(off..).ok_or_else(|| cell_oob(id, i))?;
+    if cell.len() < LEAF_CELL_OVERHEAD {
+        return Err(cell_oob(id, i));
+    }
+    let key_len = u16::from_le_bytes([cell[0], cell[1]]) as usize;
+    let vtag = cell[2];
+    let vlen = u32::from_le_bytes([cell[3], cell[4], cell[5], cell[6]]);
+    let key_end_rel = LEAF_CELL_OVERHEAD + key_len;
+    if cell.len() < key_end_rel {
+        return Err(cell_oob(id, i));
+    }
+    if vtag == VTAG_INLINE {
+        let val_end_rel = key_end_rel.checked_add(vlen as usize).ok_or_else(|| cell_oob(id, i))?;
+        if cell.len() < val_end_rel {
+            return Err(cell_oob(id, i));
+        }
+    } else if vtag == VTAG_OVERFLOW {
+        let val_end_rel = key_end_rel.checked_add(OVERFLOW_REF_LEN).ok_or_else(|| cell_oob(id, i))?;
+        if cell.len() < val_end_rel {
+            return Err(cell_oob(id, i));
+        }
+        let first = u64::from_le_bytes([
+            cell[key_end_rel],
+            cell[key_end_rel + 1],
+            cell[key_end_rel + 2],
+            cell[key_end_rel + 3],
+            cell[key_end_rel + 4],
+            cell[key_end_rel + 5],
+            cell[key_end_rel + 6],
+            cell[key_end_rel + 7],
+        ]);
+        if first == 0 {
+            return Err(error::invalid_page(id, format!("cell {i} has null overflow pointer")));
+        }
+    } else {
+        return Err(error::invalid_page(id, format!("cell {i} has unknown value tag {vtag}")));
+    }
+    let key_start = off + LEAF_CELL_OVERHEAD;
+    let val_start = off + key_end_rel;
+    if payload_fits_u32 {
+        Ok(LeafSpan {
+            key_start: key_start as u32,
+            key_len: key_len as u32,
+            vtag,
+            val_start: val_start as u32,
+            vlen,
+        })
+    } else {
+        Ok(LeafSpan {
+            key_start: span_u32(key_start, id, i)?,
+            key_len: key_len as u32,
+            vtag,
+            val_start: span_u32(val_start, id, i)?,
+            vlen,
+        })
+    }
+}
+
+/// Binary-search `slot[lo..nkeys]` directly for `key`, validating every probed cell (slot bounds,
+/// cell bounds, vtag, null overflow pointer, and strict ascending order among probed keys).
+/// If `lo_bound` is provided, the caller guarantees `lo_bound < key`.
+fn leaf_find_cell_direct_from<'a>(
+    id: PageId,
+    payload: &'a [u8],
+    slots_end: usize,
+    mut lo: usize,
+    mut hi: usize,
+    mut lo_key: Option<&'a [u8]>,
+    key: &[u8],
+) -> Result<Option<(usize, LeafSpan)>> {
+    let payload_fits_u32 = payload.len() <= u32::MAX as usize;
+    let mut hi_key: Option<&'a [u8]> = None;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let span = leaf_cell_at(id, payload, slots_end, mid, payload_fits_u32)?;
+        let mid_key = span_key(payload, &span);
+        match mid_key.cmp(key) {
+            std::cmp::Ordering::Equal => return Ok(Some((mid, span))),
+            std::cmp::Ordering::Less => {
+                if let Some(lk) = lo_key
+                    && mid_key <= lk
+                {
+                    return Err(error::invalid_page(id, format!("keys out of order at cell {mid}")));
+                }
+                lo_key = Some(mid_key);
+                lo = mid + 1;
+            }
+            std::cmp::Ordering::Greater => {
+                if let Some(hk) = hi_key
+                    && mid_key >= hk
+                {
+                    return Err(error::invalid_page(id, format!("keys out of order at cell {mid}")));
+                }
+                hi_key = Some(mid_key);
+                hi = mid;
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Direct O(log N) binary-search lookup on a leaf payload using the slot array, without parsing
+/// untouched cells or allocating a spans vector.
+pub(crate) fn leaf_get_direct<'a>(id: PageId, payload: &'a [u8], key: &[u8]) -> Result<Option<LeafValueRef<'a>>> {
+    let (nkeys, slots_end) = leaf_header(id, payload)?;
+    Ok(leaf_find_cell_direct_from(id, payload, slots_end, 0, nkeys, None, key)?
+        .map(|(_, span)| span_value(payload, &span)))
+}
+
+/// Outcome of attempting an in-place same-size inline leaf replace via direct slot binary search.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LeafInPlaceOutcome {
+    /// Every op matched an existing inline cell with identical bytes (no page write needed).
+    Unchanged,
+    /// Every op matched an existing inline cell with identical value byte length; payload cloned
+    /// once with only the changed value bytes overwritten.
+    Replaced(Vec<u8>),
+    /// Caller must fall back to the general path (insert, delete, length change, overflow,
+    /// underflow, non-ascending ops, oversized page, or batch > `MAX_INPLACE_LEAF_OPS`).
+    Fallback,
+}
+
+const MAX_INPLACE_LEAF_OPS: usize = 16;
+
+/// Try applying strictly ascending inline `Put` ops in place on a leaf payload without running
+/// `leaf_spans_into`, shifting slots, or re-encoding cells.
+pub(crate) fn leaf_replace_same_size_inline(
+    id: PageId,
+    payload: &[u8],
+    ops: &[(&[u8], Option<&[u8]>)],
+    max_inline: usize,
+    min_len: usize,
+    cap: usize,
+) -> Result<LeafInPlaceOutcome> {
+    if ops.is_empty() {
+        return Ok(LeafInPlaceOutcome::Unchanged);
+    }
+    let (nkeys, slots_end) = leaf_header(id, payload)?;
+    if ops.len() > MAX_INPLACE_LEAF_OPS || payload.len() > cap || nkeys < ops.len() {
+        return Ok(LeafInPlaceOutcome::Fallback);
+    }
+    if ops.len() == 1 {
+        let (key, Some(val)) = ops[0] else {
+            return Ok(LeafInPlaceOutcome::Fallback);
+        };
+        if val.len() > max_inline {
+            return Ok(LeafInPlaceOutcome::Fallback);
+        }
+        let Some((_idx, span)) = leaf_find_cell_direct_from(id, payload, slots_end, 0, nkeys, None, key)? else {
+            return Ok(LeafInPlaceOutcome::Fallback);
+        };
+        if span.vtag != VTAG_INLINE || span.vlen as usize != val.len() {
+            return Ok(LeafInPlaceOutcome::Fallback);
+        }
+        let start = span.val_start as usize;
+        let end = start + val.len();
+        if &payload[start..end] == val {
+            return Ok(LeafInPlaceOutcome::Unchanged);
+        }
+        if payload.len() < min_len {
+            return Ok(LeafInPlaceOutcome::Fallback);
+        }
+        let mut out = payload.to_vec();
+        out[start..end].copy_from_slice(val);
+        return Ok(LeafInPlaceOutcome::Replaced(out));
+    }
+
+    let mut patches: [(usize, usize); MAX_INPLACE_LEAF_OPS] = [(0, 0); MAX_INPLACE_LEAF_OPS];
+    let mut patch_count = 0usize;
+    let mut lo = 0usize;
+    let mut prev_key: Option<&[u8]> = None;
+    for (op_idx, &(key, op_val)) in ops.iter().enumerate() {
+        let Some(val) = op_val else {
+            return Ok(LeafInPlaceOutcome::Fallback);
+        };
+        if val.len() > max_inline {
+            return Ok(LeafInPlaceOutcome::Fallback);
+        }
+        if prev_key.is_some_and(|prev| key <= prev) {
+            return Ok(LeafInPlaceOutcome::Fallback);
+        }
+        let Some((idx, span)) = leaf_find_cell_direct_from(id, payload, slots_end, lo, nkeys, prev_key, key)? else {
+            return Ok(LeafInPlaceOutcome::Fallback);
+        };
+        if span.vtag != VTAG_INLINE || span.vlen as usize != val.len() {
+            return Ok(LeafInPlaceOutcome::Fallback);
+        }
+        let start = span.val_start as usize;
+        let end = start + val.len();
+        if &payload[start..end] != val {
+            patches[patch_count] = (start, op_idx);
+            patch_count += 1;
+        }
+        lo = idx + 1;
+        prev_key = Some(key);
+    }
+    if patch_count == 0 {
+        return Ok(LeafInPlaceOutcome::Unchanged);
+    }
+    if payload.len() < min_len {
+        return Ok(LeafInPlaceOutcome::Fallback);
+    }
+    let mut out = payload.to_vec();
+    for &(start, op_idx) in &patches[..patch_count] {
+        if let Some(val) = ops[op_idx].1 {
+            out[start..start + val.len()].copy_from_slice(val);
+        }
+    }
+    Ok(LeafInPlaceOutcome::Replaced(out))
+}
+
 pub(crate) fn leaf_spans_into(id: PageId, payload: &[u8], spans: &mut Vec<LeafSpan>) -> Result<()> {
     spans.clear();
     if payload.len() < LEAF_HEADER_LEN {
@@ -463,6 +700,125 @@ pub fn leaf_spans(id: PageId, payload: &[u8]) -> Result<Vec<LeafSpan>> {
 /// Parse + validate an internal payload. Returns `(level, first_child, spans)`. Errors as for
 /// `leaf_spans` plus: level 0 ("internal node with level 0"), nkeys 0 ("internal node without
 /// separators"), any child (incl. first) == 0 ("null child pointer at <i>").
+/// Validate an internal node header and slot-array bounds, returning
+/// `(level, first_child, nkeys, slots_end)`.
+#[inline(always)]
+pub(crate) fn internal_header(id: PageId, payload: &[u8]) -> Result<(u16, PageId, usize, usize)> {
+    if payload.len() < INTERNAL_HEADER_LEN {
+        return Err(error::invalid_page(id, "truncated internal header"));
+    }
+    let nkeys = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+    let level = u16::from_le_bytes([payload[2], payload[3]]);
+    let first_child = u64::from_le_bytes([
+        payload[4], payload[5], payload[6], payload[7], payload[8], payload[9], payload[10], payload[11],
+    ]);
+    if level == 0 {
+        return Err(error::invalid_page(id, "internal node with level 0"));
+    }
+    if nkeys == 0 {
+        return Err(error::invalid_page(id, "internal node without separators"));
+    }
+    if first_child == 0 {
+        return Err(error::invalid_page(id, "null child pointer at 0"));
+    }
+    let slots_end = INTERNAL_HEADER_LEN + nkeys * SLOT_LEN;
+    if payload.len() < slots_end {
+        return Err(error::invalid_page(id, "truncated internal header"));
+    }
+    Ok((level, PageId(first_child), nkeys, slots_end))
+}
+
+/// Validate and decode a single internal cell `i` (`i < nkeys`), returning
+/// `(child_id, child_byte_offset, separator_key)`.
+#[inline(always)]
+pub(crate) fn internal_cell_at<'a>(
+    id: PageId,
+    payload: &'a [u8],
+    slots_end: usize,
+    i: usize,
+) -> Result<(PageId, usize, &'a [u8])> {
+    let slot_at = INTERNAL_HEADER_LEN + i * SLOT_LEN;
+    let off = u16::from_le_bytes([payload[slot_at], payload[slot_at + 1]]) as usize;
+    if off < slots_end {
+        return Err(cell_oob(id, i));
+    }
+    let cell = payload.get(off..).ok_or_else(|| cell_oob(id, i))?;
+    if cell.len() < INTERNAL_CELL_OVERHEAD {
+        return Err(cell_oob(id, i));
+    }
+    let key_len = u16::from_le_bytes([cell[0], cell[1]]) as usize;
+    let child = u64::from_le_bytes([
+        cell[2], cell[3], cell[4], cell[5], cell[6], cell[7], cell[8], cell[9],
+    ]);
+    if child == 0 {
+        // Cell i carries child i + 1 (child 0 is the header's first child).
+        return Err(error::invalid_page(id, format!("null child pointer at {}", i + 1)));
+    }
+    let key_end_rel = INTERNAL_CELL_OVERHEAD + key_len;
+    let key = cell.get(INTERNAL_CELL_OVERHEAD..key_end_rel).ok_or_else(|| cell_oob(id, i))?;
+    Ok((PageId(child), off + 2, key))
+}
+
+/// Result of direct O(log N) binary-search routing inside a validated internal node header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InternalRoute {
+    pub(crate) child_idx: usize,
+    pub(crate) child: PageId,
+    /// Byte offset of the 8-byte `PageId` (`4` for `child0`, else `slot[child_idx - 1] + 2`).
+    pub(crate) child_off: usize,
+}
+
+/// Binary-search `slot[0..nkeys]` directly for the child covering `key` (number of separators
+/// `<= key`), validating every probed cell (slot bounds, cell bounds, null child pointer, and
+/// strict ascending order among probed separators).
+pub(crate) fn internal_child_for_header(
+    id: PageId,
+    payload: &[u8],
+    first_child: PageId,
+    nkeys: usize,
+    slots_end: usize,
+    key: &[u8],
+) -> Result<InternalRoute> {
+    let mut lo = 0usize;
+    let mut hi = nkeys;
+    let mut lo_key: Option<&[u8]> = None;
+    let mut hi_key: Option<&[u8]> = None;
+    let mut child = first_child;
+    let mut child_off = 4usize;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let (cell_child, cell_child_off, mid_key) = internal_cell_at(id, payload, slots_end, mid)?;
+        if mid_key <= key {
+            if let Some(lk) = lo_key
+                && mid_key <= lk
+            {
+                return Err(error::invalid_page(id, format!("keys out of order at cell {mid}")));
+            }
+            lo_key = Some(mid_key);
+            child = cell_child;
+            child_off = cell_child_off;
+            lo = mid + 1;
+        } else {
+            if let Some(hk) = hi_key
+                && mid_key >= hk
+            {
+                return Err(error::invalid_page(id, format!("keys out of order at cell {mid}")));
+            }
+            hi_key = Some(mid_key);
+            hi = mid;
+        }
+    }
+    Ok(InternalRoute { child_idx: lo, child, child_off })
+}
+
+/// Direct O(log N) binary-search routing on an internal node payload (header + probed cells).
+#[cfg(test)]
+pub(crate) fn internal_child_direct(id: PageId, payload: &[u8], key: &[u8]) -> Result<(u16, InternalRoute)> {
+    let (level, first_child, nkeys, slots_end) = internal_header(id, payload)?;
+    let route = internal_child_for_header(id, payload, first_child, nkeys, slots_end, key)?;
+    Ok((level, route))
+}
+
 pub(crate) fn internal_spans_into(
     id: PageId,
     payload: &[u8],
@@ -535,15 +891,22 @@ pub fn internal_spans(id: PageId, payload: &[u8]) -> Result<(u16, PageId, Vec<In
     Ok((level, first_child, spans))
 }
 
-/// Copy `payload` with internal child pointer `i` patched to `id`, using pre-parsed `spans`.
-pub(crate) fn patch_internal_child(payload: &[u8], spans: &[InternalSpan], i: usize, id: PageId) -> Vec<u8> {
+/// Copy `payload` with the 8-byte internal child pointer at `child_off` patched to `id`.
+#[inline]
+pub(crate) fn patch_internal_child_at(payload: &[u8], child_off: usize, id: PageId) -> Vec<u8> {
     let mut out = payload.to_vec();
+    out[child_off..child_off + 8].copy_from_slice(&id.0.to_le_bytes());
+    out
+}
+
+/// Copy `payload` with internal child pointer `i` patched to `id`, using pre-parsed `spans`.
+#[cfg(test)]
+pub(crate) fn patch_internal_child(payload: &[u8], spans: &[InternalSpan], i: usize, id: PageId) -> Vec<u8> {
     let at = match i {
         0 => 4,
         _ => spans[i - 1].key_start as usize - INTERNAL_CELL_OVERHEAD + 2,
     };
-    out[at..at + 8].copy_from_slice(&id.0.to_le_bytes());
-    out
+    patch_internal_child_at(payload, at, id)
 }
 
 /// Apply sorted inline-only `ops` directly to a packed leaf payload without decoding unchanged
@@ -757,6 +1120,24 @@ pub(crate) fn leaf_splice(
     add: Option<(&[u8], &LeafValue)>,
     cap: usize,
 ) -> Option<Vec<u8>> {
+    // Fast path for same-size inline replacement: clone the payload once and overwrite only the
+    // value bytes without checking/shifting slots or re-encoding cells.
+    if replace
+        && let Some((key, LeafValue::Inline(v))) = add
+        && let Some(s) = spans.get(i)
+        && s.vtag == VTAG_INLINE
+        && s.vlen as usize == v.len()
+        && s.key_len as usize == key.len()
+        && span_key(payload, s) == key
+    {
+        let start = s.val_start as usize;
+        let end = start + v.len();
+        if end <= payload.len() && payload.len() <= cap {
+            let mut out = payload.to_vec();
+            out[start..end].copy_from_slice(v);
+            return Some(out);
+        }
+    }
     let n = spans.len();
     let slots_end = LEAF_HEADER_LEN + n * SLOT_LEN;
     let mut ends: usize = slots_end;
@@ -1359,7 +1740,233 @@ mod tests {
                 p.truncate(cut);
                 let _ = leaf_spans(PageId(1), &p);
                 let _ = internal_spans(PageId(1), &p);
+                let _ = leaf_get_direct(PageId(1), &p, b"beta");
+                let _ = internal_child_direct(PageId(1), &p, b"m");
             }
         }
+    }
+
+    #[test]
+    fn leaf_get_direct_and_internal_child_direct_match_spans() {
+        let mut leaf = LeafNode::default();
+        for i in 0..80u32 {
+            let k = format!("key-{i:03}").into_bytes();
+            let v = if i == 42 {
+                LeafValue::Overflow { first: PageId(99), len: 12_345 }
+            } else {
+                LeafValue::Inline(format!("val-{i:03}").into_bytes())
+            };
+            leaf.entries.push(entry(&k, v));
+        }
+        let lp = leaf.encode(PS).unwrap();
+        for i in 0..80u32 {
+            let k = format!("key-{i:03}").into_bytes();
+            let got = leaf_get_direct(PageId(10), &lp, &k).unwrap();
+            if i == 42 {
+                assert_eq!(got, Some(LeafValueRef::Overflow { first: PageId(99), len: 12_345 }));
+            } else {
+                let ev = format!("val-{i:03}").into_bytes();
+                assert_eq!(got, Some(LeafValueRef::Inline(ev.as_slice())));
+            }
+        }
+        for miss in [&b""[..], b"key-", b"key-000a", b"key-079a", b"zzz"] {
+            assert_eq!(leaf_get_direct(PageId(10), &lp, miss).unwrap(), None);
+        }
+
+        // Empty leaf accepted (matches leaf_spans).
+        let empty = LeafNode::default().encode(PS).unwrap();
+        assert_eq!(leaf_get_direct(PageId(10), &empty, b"a").unwrap(), None);
+
+        // Corruption checks on header and probed cells.
+        assert_eq!(
+            leaf_get_direct(PageId(10), &[], b"a").unwrap_err().detail.as_deref(),
+            Some("truncated leaf header")
+        );
+        assert_eq!(
+            leaf_get_direct(PageId(10), &[0, 0, 2, 0], b"a").unwrap_err().detail.as_deref(),
+            Some("leaf with level 2")
+        );
+        assert_eq!(
+            leaf_get_direct(PageId(10), &[1, 0, 0, 0, 2, 0], b"a").unwrap_err().detail.as_deref(),
+            Some("cell 0 out of bounds")
+        );
+        let mut null_ovf = vec![1, 0, 0, 0, 6, 0, 1, 0, 1, 1, 0, 0, 0, b'k'];
+        null_ovf.extend_from_slice(&[0u8; 8]);
+        assert_eq!(
+            leaf_get_direct(PageId(10), &null_ovf, b"k").unwrap_err().detail.as_deref(),
+            Some("cell 0 has null overflow pointer")
+        );
+        let bad_tag = vec![1, 0, 0, 0, 6, 0, 1, 0, 9, 0, 0, 0, 0, b'k'];
+        assert_eq!(
+            leaf_get_direct(PageId(10), &bad_tag, b"k").unwrap_err().detail.as_deref(),
+            Some("cell 0 has unknown value tag 9")
+        );
+        // Probed ordering inversion across 3 cells: ["c", "b", "a"], searching "d".
+        let ooo = vec![
+            3, 0, 0, 0,
+            10, 0, 18, 0, 26, 0,
+            1, 0, 0, 0, 0, 0, 0, b'c',
+            1, 0, 0, 0, 0, 0, 0, b'b',
+            1, 0, 0, 0, 0, 0, 0, b'a',
+        ];
+        let err = leaf_get_direct(PageId(10), &ooo, b"d").unwrap_err();
+        assert_eq!(err.sqlstate, pgarbor_common::SqlState::DATA_CORRUPTED);
+        assert_eq!(err.detail.as_deref(), Some("keys out of order at cell 2"));
+
+        // Internal routing & patch_internal_child_at.
+        let mut internal = InternalNode { level: 2, first_child: PageId(100), entries: Vec::new() };
+        for i in 0..40u32 {
+            internal.entries.push(InternalEntry {
+                key: format!("s{:03}", i * 2 + 1).into_bytes(),
+                child: PageId(101 + i as u64),
+            });
+        }
+        let ip = internal.encode(PS).unwrap();
+        let (_, _, spans) = internal_spans(PageId(20), &ip).unwrap();
+        for i in 0..=81u32 {
+            let k = format!("s{i:03}").into_bytes();
+            let (lvl, route) = internal_child_direct(PageId(20), &ip, &k).unwrap();
+            assert_eq!(lvl, 2);
+            let want_idx = internal.child_index(&k);
+            assert_eq!(route.child_idx, want_idx);
+            assert_eq!(route.child, internal.child_at(want_idx));
+            let patched_direct = patch_internal_child_at(&ip, route.child_off, PageId(9000 + i as u64));
+            let patched_span = patch_internal_child(&ip, &spans, want_idx, PageId(9000 + i as u64));
+            assert_eq!(patched_direct, patched_span);
+            let (_, after) = internal_child_direct(PageId(20), &patched_direct, &k).unwrap();
+            assert_eq!(after.child, PageId(9000 + i as u64));
+        }
+
+        // Internal header and probed-cell errors.
+        assert_eq!(
+            internal_child_direct(PageId(20), &[1, 0], b"a").unwrap_err().detail.as_deref(),
+            Some("truncated internal header")
+        );
+        let mut bad_int = ip.clone();
+        bad_int[2] = 0;
+        assert_eq!(
+            internal_child_direct(PageId(20), &bad_int, b"s000").unwrap_err().detail.as_deref(),
+            Some("internal node with level 0")
+        );
+        let mut null_c0 = ip.clone();
+        null_c0[4..12].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            internal_child_direct(PageId(20), &null_c0, b"s000").unwrap_err().detail.as_deref(),
+            Some("null child pointer at 0")
+        );
+        // Probe cell mid = 20 (child index 21) with null child pointer.
+        let mut null_cmid = ip.clone();
+        let off = u16::from_le_bytes([null_cmid[12 + 20 * 2], null_cmid[13 + 20 * 2]]) as usize;
+        null_cmid[off + 2..off + 10].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            internal_child_direct(PageId(20), &null_cmid, b"s041").unwrap_err().detail.as_deref(),
+            Some("null child pointer at 21")
+        );
+    }
+
+    #[test]
+    fn leaf_replace_same_size_inline_and_leaf_splice_match_encode() {
+        let cap = node_capacity(PS);
+        let max_inline = max_inline_value(PS);
+        let mut node = LeafNode {
+            entries: (0..25u32)
+                .map(|i| entry(&format!("k{i:03}").into_bytes(), LeafValue::Inline(format!("v{i:03}-aaaa").into_bytes())))
+                .collect(),
+        };
+        node.entries.push(entry(b"ovf", LeafValue::Overflow { first: PageId(7), len: 5000 }));
+        let payload = node.encode(PS).unwrap();
+
+        // Single-op no-op.
+        assert_eq!(
+            leaf_replace_same_size_inline(PageId(1), &payload, &[(b"k005", Some(b"v005-aaaa"))], max_inline, 0, cap)
+                .unwrap(),
+            LeafInPlaceOutcome::Unchanged
+        );
+        // Single-op same-size replace.
+        let LeafInPlaceOutcome::Replaced(got) = leaf_replace_same_size_inline(
+            PageId(1),
+            &payload,
+            &[(b"k005", Some(b"v005-ZZZZ"))],
+            max_inline,
+            0,
+            cap,
+        )
+        .unwrap() else {
+            panic!("expected Replaced");
+        };
+        let mut expected = node.clone();
+        expected.entries[5].value = LeafValue::Inline(b"v005-ZZZZ".to_vec());
+        assert_eq!(got, expected.encode(PS).unwrap());
+
+        // Multi-op same-size replace (including one unchanged op).
+        let ops: Vec<(&[u8], Option<&[u8]>)> = vec![
+            (b"k000", Some(b"v000-1111")),
+            (b"k005", Some(b"v005-aaaa")), // unchanged
+            (b"k012", Some(b"v012-2222")),
+            (b"k024", Some(b"v024-3333")),
+        ];
+        let LeafInPlaceOutcome::Replaced(got_multi) =
+            leaf_replace_same_size_inline(PageId(1), &payload, &ops, max_inline, 0, cap).unwrap()
+        else {
+            panic!("expected Replaced for multi-op");
+        };
+        let mut expected_multi = node.clone();
+        expected_multi.entries[0].value = LeafValue::Inline(b"v000-1111".to_vec());
+        expected_multi.entries[12].value = LeafValue::Inline(b"v012-2222".to_vec());
+        expected_multi.entries[24].value = LeafValue::Inline(b"v024-3333".to_vec());
+        assert_eq!(got_multi, expected_multi.encode(PS).unwrap());
+
+        // Fallbacks: insert, delete, length change, overflow, underflow, >16 ops.
+        assert_eq!(
+            leaf_replace_same_size_inline(PageId(1), &payload, &[(b"k999", Some(b"v999-aaaa"))], max_inline, 0, cap)
+                .unwrap(),
+            LeafInPlaceOutcome::Fallback
+        );
+        assert_eq!(
+            leaf_replace_same_size_inline(PageId(1), &payload, &[(b"k005", None)], max_inline, 0, cap).unwrap(),
+            LeafInPlaceOutcome::Fallback
+        );
+        assert_eq!(
+            leaf_replace_same_size_inline(PageId(1), &payload, &[(b"k005", Some(b"short"))], max_inline, 0, cap)
+                .unwrap(),
+            LeafInPlaceOutcome::Fallback
+        );
+        assert_eq!(
+            leaf_replace_same_size_inline(PageId(1), &payload, &[(b"ovf", Some(b"12345678"))], max_inline, 0, cap)
+                .unwrap(),
+            LeafInPlaceOutcome::Fallback
+        );
+        assert_eq!(
+            leaf_replace_same_size_inline(PageId(1), &payload, &[(b"k005", Some(b"v005-ZZZZ"))], max_inline, cap, cap)
+                .unwrap(),
+            LeafInPlaceOutcome::Fallback
+        );
+        // Non-ascending ops fall back.
+        assert_eq!(
+            leaf_replace_same_size_inline(
+                PageId(1),
+                &payload,
+                &[(b"k006", Some(b"v006-XXXX")), (b"k005", Some(b"v005-XXXX"))],
+                max_inline,
+                0,
+                cap,
+            )
+            .unwrap(),
+            LeafInPlaceOutcome::Fallback
+        );
+        // > MAX_INPLACE_LEAF_OPS falls back.
+        let many: Vec<(Vec<u8>, Vec<u8>)> = (0..17u32)
+            .map(|i| (format!("k{i:03}").into_bytes(), format!("v{i:03}-XXXX").into_bytes()))
+            .collect();
+        let many_ops: Vec<(&[u8], Option<&[u8]>)> = many.iter().map(|(k, v)| (k.as_slice(), Some(v.as_slice()))).collect();
+        assert_eq!(
+            leaf_replace_same_size_inline(PageId(1), &payload, &many_ops, max_inline, 0, cap).unwrap(),
+            LeafInPlaceOutcome::Fallback
+        );
+
+        // `leaf_splice` same-size inline fast path matches full encode.
+        let spans = leaf_spans(PageId(1), &payload).unwrap();
+        let spliced = leaf_splice(&payload, &spans, 5, true, Some((b"k005", &LeafValue::Inline(b"v005-ZZZZ".to_vec()))), cap).unwrap();
+        assert_eq!(spliced, expected.encode(PS).unwrap());
     }
 }
