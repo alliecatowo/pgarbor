@@ -587,7 +587,7 @@ impl PlannerInfo {
             rescan: Cost { total: again.total + above, ..again },
             disabled_nodes: crate::join::disabled(st, &node),
             pathkeys: ordering,
-            parallel_safe: r.consider_parallel && crate::parallel::is_node_safe(st, &node),
+            parallel_safe: required_outer.is_empty() && r.consider_parallel && crate::parallel::is_node_safe(st, &node),
             required_outer,
             ppi_clauses,
             ..self.blank_path(rel, PathNode::Planned(Box::new(node)))
@@ -1070,6 +1070,60 @@ mod tests {
         assert_eq!(ap.subpaths.len(), 6);
         let serial = root.rels[parent_id].pathlist.first().unwrap();
         assert!(pa.cost.total < serial.cost.total, "pa={} serial={}", pa.cost.total, serial.cost.total);
+        Ok(())
+    }
+
+    #[test]
+    fn set_planned_pathlist_disables_parallel_safe_when_lateral() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let opts = PlanOptions::default();
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: opts.clone(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        let (mut root, lp) = test_root(&env, opts);
+        let node = crate::plan::PlanNode::new(
+            crate::plan::NodeKind::Result(crate::plan::ResultNode { exprs: Vec::new(), one_time_filter: None, unscanned: Vec::new() }),
+            Vec::new(),
+        );
+        root.p.entries.push(None);
+        root.p.entries.push(Some(super::super::initsplan::Entry {
+            plan: (*lp).clone(),
+            quals: Vec::new(),
+            joins: Vec::new(),
+            nulled_by: Relids::EMPTY,
+            reads: Vec::new(),
+            reads_directly: Relids::EMPTY,
+            reads_all: Relids::EMPTY,
+            read_by: Relids::EMPTY,
+            rows: 1.0,
+            node: Some(node),
+            others: Vec::new(),
+            partial: Vec::new(),
+            inherits: false,
+        }));
+        // Non-lateral planned node remains parallel-safe.
+        let mut non_lat = RelOptInfo::new(RelOptKind::BaseRel, Relids::one(1), 1.0, 4.0);
+        non_lat.consider_parallel = true;
+        let non_lat_id = root.add_rel(non_lat);
+        root.set_planned_pathlist(&mut st, non_lat_id, 1)?;
+        assert_eq!(root.rels[non_lat_id].pathlist.len(), 1);
+        assert!(root.rels[non_lat_id].pathlist[0].parallel_safe);
+
+        // Lateral planned node depends on outer PARAM_EXEC values and must not be marked parallel-safe.
+        let mut lat = RelOptInfo::new(RelOptKind::BaseRel, Relids::one(1), 1.0, 4.0);
+        lat.consider_parallel = true;
+        lat.lateral_relids = Relids::one(2);
+        let lat_id = root.add_rel(lat);
+        root.set_planned_pathlist(&mut st, lat_id, 1)?;
+        assert_eq!(root.rels[lat_id].pathlist.len(), 1);
+        assert!(!root.rels[lat_id].pathlist[0].parallel_safe);
         Ok(())
     }
 }

@@ -489,10 +489,47 @@ impl PlannerInfo {
             other => other.executed(),
         };
         let (left, right) = (self.p.values(st, a, outer.rows)?, self.p.values(st, b, inner.rows)?);
-        let spans = join_size::spans_of(join, (&left, &right), (a.ty, b.ty))?;
+        // PG `mergejoinscansel` (`selfuncs.c`): when histogram/MCV ranges are strictly disjoint, `scalarineqsel`
+        // yields `start == end` (0/0 or 1/1), which PG resets to `[0.0, 1.0]` rather than clamping to `1e-4`.
+        let spans = if Self::ranges_disjoint(&left, &right) {
+            whole
+        } else {
+            join_size::spans_of(join, (&left, &right), (a.ty, b.ty))?
+        };
         self.scansel_cache.insert(key, spans);
-        Ok(spans)
+    Ok(spans)
+}
+
+/// Whether the histogram/MCV value ranges of `left` and `right` are strictly disjoint (`high2 < low1` or `high1 < low2`).
+fn ranges_disjoint(left: &join_size::Values<'_>, right: &join_size::Values<'_>) -> bool {
+    use pgarbor_catalog::model::stats::{KIND_HISTOGRAM, KIND_MCV};
+    use std::cmp::Ordering;
+
+    fn bounds<'a>(v: &'a join_size::Values<'a>) -> Option<(&'a Datum, &'a Datum)> {
+        let (rel, attnum) = v.column.as_ref()?;
+        let stats = rel.column(*attnum)?;
+        let hist = stats.slot(KIND_HISTOGRAM).and_then(|h| Some((h.values.first()?, h.values.last()?)));
+        let mcv = stats.slot(KIND_MCV).map(|m| m.values.as_slice()).unwrap_or_default();
+        if hist.is_none() && mcv.is_empty() {
+            return None;
+        }
+        let mut all = mcv.iter().chain(hist.map(|b| b.0)).chain(hist.map(|b| b.1));
+        let first = all.next()?;
+        all.try_fold((first, first), |(low, high), x| {
+            let low = if crate::relstats::order(x, low)? == Ordering::Less { x } else { low };
+            let high = if crate::relstats::order(x, high)? == Ordering::Greater { x } else { high };
+            Some((low, high))
+        })
     }
+
+    let Some(((low1, high1), (low2, high2))) = bounds(left).zip(bounds(right)) else {
+        return false;
+    };
+    matches!(
+        (crate::relstats::order(high2, low1), crate::relstats::order(high1, low2)),
+        (Some(Ordering::Less), _) | (_, Some(Ordering::Less))
+    )
+}
 
     /// PG `approx_tuple_count`.
     fn approx_tuple_count(&self, st: &PlannerState, outer_rows: f64, inner_rows: f64, quals: &[usize]) -> Result<f64> {
@@ -1069,5 +1106,11 @@ mod tests {
         let (groups, guess) = root.estimate_num_groups(&st, &[phv_col], 2550.0)?;
         assert_eq!((groups, guess), (1.0, false));
         Ok(())
+    }
+
+    #[test]
+    fn ranges_disjoint_without_column_stats_is_false() {
+        let empty = join_size::Values { column: None, tuples: 10.0, rows: 10.0, unique: false };
+        assert!(!PlannerInfo::ranges_disjoint(&empty, &empty));
     }
 }
