@@ -837,29 +837,21 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Res
     }
     // Whose key all rows of a part have in its partition: a grouping by it can be done part by part when the
     // grouping collation agrees with the partition key collation (checked by `partition_agg::covers`).
-    let full_join_keys = if !flattened && found.iter().all(|t| t.nullable) {
-        join_part_keys(st, lp, &found, &snap)
-    } else {
-        None
-    };
-    if let Some(coalesce_keys) = full_join_keys {
-        for (idx, t) in found.iter().enumerate() {
-            let keys = (idx == 0).then(|| coalesce_keys.clone());
-            st.partitioned_scans.insert((lp.level, t.scan.rt_index), PartNode::join(keys));
-        }
-    } else {
-        for t in &found {
-            let relation = snap.relation(t.table.oid);
-            let Some(key) = relation.and_then(|r| r.partition_key.as_ref()) else { continue };
-            let by_key = !t.nullable
-                && !flattened
-                && key.columns.iter().all(|a| *a > 0)
-                && relation.is_some_and(|rel| !keeps_byte_order(st.ctx.env, rel));
-            let keys = by_key.then(|| {
-                t.keys.iter().zip(&t.collations).map(|(k, &coll)| k.clone().collated(coll)).collect()
-            });
-            st.partitioned_scans.insert((lp.level, t.scan.rt_index), PartNode::join(keys));
-        }
+    // PG 18.7 `relnode.c::set_joinrel_partition_key_exprs`: for FULL JOIN both sides are nullable, so all
+    // partition key exprs (including COALESCE) go into `nullable_partexprs`, leaving `partexprs` empty.
+    // `group_by_has_partkey` only inspects `partexprs`, so FULL JOIN grouping uses partial partitionwise
+    // aggregation (`Group -> Merge Append -> [Group -> Sort -> Merge Full Join]`) instead of full.
+    for t in &found {
+        let relation = snap.relation(t.table.oid);
+        let Some(key) = relation.and_then(|r| r.partition_key.as_ref()) else { continue };
+        let by_key = !t.nullable
+            && !flattened
+            && key.columns.iter().all(|a| *a > 0)
+            && relation.is_some_and(|rel| !keeps_byte_order(st.ctx.env, rel));
+        let keys = by_key.then(|| {
+            t.keys.iter().zip(&t.collations).map(|(k, &coll)| k.clone().collated(coll)).collect()
+        });
+        st.partitioned_scans.insert((lp.level, t.scan.rt_index), PartNode::join(keys));
     }
     let rels: Vec<u32> = found.iter().map(|t| t.scan.rt_index).collect();
     let shape = Shape { vars: vars.clone(), out: out.clone(), rels: rels.clone(), ..Shape::default() };
@@ -935,50 +927,6 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Res
         }
     }
     Ok(Some(rel))
-}
-
-/// The partition key expressions produced by join tree `lp` when every row of each split part agrees on them
-/// (PG `set_joinrel_partition_key_exprs` for FULL JOIN `COALESCE` keys).
-fn join_part_keys(
-    st: &PlannerState,
-    lp: &LogicalPlan,
-    found: &[Table],
-    snap: &pgarbor_catalog::CatalogSnapshot,
-) -> Option<Vec<BoundExpr>> {
-    match &lp.node {
-        LogicalNode::Filter(f) => join_part_keys(st, &f.input, found, snap),
-        LogicalNode::Scan(scan) => {
-            let t = found.iter().find(|t| t.scan.rt_index == scan.rt_index)?;
-            let rel = snap.relation(t.table.oid)?;
-            let key = rel.partition_key.as_ref()?;
-            if !key.columns.iter().all(|a| *a > 0) || keeps_byte_order(st.ctx.env, rel) {
-                return None;
-            }
-            Some(t.keys.iter().zip(&t.collations).map(|(k, &coll)| k.clone().collated(coll)).collect())
-        }
-        LogicalNode::Join(j) => match j.join_type {
-            JoinType::Inner => join_part_keys(st, &j.left, found, snap).or_else(|| join_part_keys(st, &j.right, found, snap)),
-            JoinType::Left | JoinType::Anti | JoinType::Semi => join_part_keys(st, &j.left, found, snap),
-            JoinType::Right | JoinType::RightAnti | JoinType::RightSemi => join_part_keys(st, &j.right, found, snap),
-            JoinType::Full => {
-                let left = join_part_keys(st, &j.left, found, snap)?;
-                let right = join_part_keys(st, &j.right, found, snap)?;
-                if left.len() != right.len() {
-                    return None;
-                }
-                let mut out = Vec::with_capacity(left.len());
-                for (l, r) in left.into_iter().zip(right) {
-                    if l.ty != r.ty || !crate::join::collations_agree(st, l.collation, r.collation) {
-                        return None;
-                    }
-                    let (ty, coll) = (l.ty, l.collation);
-                    out.push(BoundExpr::new(ExprKind::Coalesce(vec![l, r]), ty).collated(coll));
-                }
-                Some(out)
-            }
-        },
-        _ => None,
-    }
 }
 
 /// The columns of a part and of the whole, which are the same rows.
@@ -1112,113 +1060,213 @@ mod tests {
     }
 
     #[test]
-    fn join_part_keys_builds_coalesce_for_full_join() -> Result<()> {
-        use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableExtra, CreateTableSpec, PartitionKeyItemSpec, PartitionKeySpec};
+    fn full_join_group_by_emits_partial_partitionwise_group() -> Result<()> {
+        use pgarbor_catalog::ddl::spec::{
+            ColumnSpec, CreateTableExtra, CreateTableSpec, IndexKeySpec, IndexSpec,
+            PartitionKeyItemSpec, PartitionKeySpec, PartitionOfSpec,
+        };
+        use pgarbor_catalog::model::common::StoredExpr;
+        use pgarbor_catalog::model::index::IndexMethod;
         use pgarbor_catalog::model::{Persistence, RelKind};
+        use pgarbor_catalog::partition::{BoundPositions, PartitionBound, RangeValue};
         use pgarbor_catalog::testing;
 
         let (mut kv, env) = testing::bootstrapped()?;
-        let (_, env) = testing::run(&mut kv, &env, |t| {
-            t.create_table(&CreateTableSpec {
-                namespace: 2200,
-                name: "fj1".into(),
-                owner: 10,
-                kind: RelKind::PartitionedTable,
-                persistence: Persistence::Permanent,
-                columns: vec![ColumnSpec::new("a", TypeId::INT4)],
-                constraints: Vec::new(),
-                options: Vec::new(),
-                if_not_exists: false,
-                inherits: Vec::new(),
-                extra: CreateTableExtra {
-                    partition_key: Some(PartitionKeySpec { strategy: b'r', items: vec![PartitionKeyItemSpec::column("a".into())] }),
-                    ..CreateTableExtra::default()
-                },
-            })
-            .map(|_| ())
-        })?;
-        let p1_oid = env.snapshot().user_relations().find(|r| r.name == "fj1").expect("fj1").oid;
-        let (_, env) = testing::run(&mut kv, &env, |t| {
-            t.create_table(&CreateTableSpec {
-                namespace: 2200,
-                name: "fj2".into(),
-                owner: 10,
-                kind: RelKind::PartitionedTable,
-                persistence: Persistence::Permanent,
-                columns: vec![ColumnSpec::new("b", TypeId::INT4)],
-                constraints: Vec::new(),
-                options: Vec::new(),
-                if_not_exists: false,
-                inherits: Vec::new(),
-                extra: CreateTableExtra {
-                    partition_key: Some(PartitionKeySpec { strategy: b'r', items: vec![PartitionKeyItemSpec::column("b".into())] }),
-                    ..CreateTableExtra::default()
-                },
-            })
-            .map(|_| ())
-        })?;
-        let p2_oid = env.snapshot().user_relations().find(|r| r.name == "fj2").expect("fj2").oid;
-        let ctx = crate::context::PlanContext {
-            env: &env,
-            param_types: Vec::new(),
-            param_values: None,
-            options: crate::context::PlanOptions::default(),
-            rows_written: None,
-            notices: Default::default(),
-            functions: Default::default(),
-        };
-        let mut st = PlannerState::new(&ctx);
-        let snap = env.snapshot().clone();
-        let make_scan = |rt: u32, oid: Oid, name: &str| LogicalScan {
-            rt_index: rt,
-            source: ScanSource::Table {
-                table: TableRef {
-                    oid,
-                    schema: "public".into(),
+        let make_part = |kv: &mut _, env: &pgarbor_catalog::CatalogEnv, name: &str, key_spec: PartitionKeySpec, cols: Vec<ColumnSpec>, ranges: &[(&str, &str, &str, f32)], idx_col: Option<&str>, idx_expr: Option<&str>| -> Result<pgarbor_catalog::CatalogEnv> {
+            let (_, env) = testing::run(kv, env, |t| {
+                t.create_table(&CreateTableSpec {
+                    namespace: 2200,
                     name: name.into(),
-                    alias: name.into(),
-                    ncols: 1,
-                    col_types: vec![TypeId::INT4],
-                    check_as: None,
-                    select_cols: Vec::new(),
-                    select_acl: None,
-                },
-                is_virtual: false,
+                    owner: 10,
+                    kind: RelKind::PartitionedTable,
+                    persistence: Persistence::Permanent,
+                    columns: cols.clone(),
+                    constraints: Vec::new(),
+                    options: Vec::new(),
+                    if_not_exists: false,
+                    inherits: Vec::new(),
+                    extra: CreateTableExtra { partition_key: Some(key_spec), ..CreateTableExtra::default() },
+                })
+                .map(|_| ())
+            })?;
+            let parent_oid = env.snapshot().user_relations().find(|r| r.name == name).expect("parent").oid;
+            let (_, env) = testing::run(kv, &env, |t| {
+                for (pname, lo, hi, rows) in ranges {
+                    let created = t.create_table(&CreateTableSpec {
+                        namespace: 2200,
+                        name: (*pname).into(),
+                        owner: 10,
+                        kind: RelKind::Table,
+                        persistence: Persistence::Permanent,
+                        columns: cols.clone(),
+                        constraints: Vec::new(),
+                        options: Vec::new(),
+                        if_not_exists: false,
+                        inherits: Vec::new(),
+                        extra: CreateTableExtra {
+                            partition_of: Some(PartitionOfSpec {
+                                parent: parent_oid,
+                                bound: PartitionBound::Range {
+                                    lower: vec![RangeValue::Value((*lo).into())],
+                                    upper: vec![RangeValue::Value((*hi).into())],
+                                },
+                                positions: BoundPositions::default(),
+                            }),
+                            ..CreateTableExtra::default()
+                        },
+                    })?;
+                    let p_oid = created.expect("part").table;
+                    t.update_stats(p_oid, |s| {
+                        s.pages = 1;
+                        s.tuples = *rows;
+                    })?;
+                    if let Some(col) = idx_col {
+                        let key = if let Some(expr) = idx_expr {
+                            IndexKeySpec {
+                                column: None,
+                                expr: Some(StoredExpr::new(expr)),
+                                expr_func_name: None,
+                                expr_type: Some(TypeId::INT4),
+                                opclass: None,
+                                opclass_options: Vec::new(),
+                                collation: None,
+                                expr_collation: 0,
+                                descending: false,
+                                sort_written: false,
+                                nulls_first: None,
+                            }
+                        } else {
+                            IndexKeySpec {
+                                column: Some(col.into()),
+                                expr: None,
+                                expr_func_name: None,
+                                expr_type: None,
+                                opclass: None,
+                                opclass_options: Vec::new(),
+                                collation: None,
+                                expr_collation: 0,
+                                descending: false,
+                                sort_written: false,
+                                nulls_first: None,
+                            }
+                        };
+                        let created_idx = t.create_index(&IndexSpec {
+                            table: p_oid,
+                            name: Some(format!("i{pname}_{col}")),
+                            unique: false,
+                            nulls_not_distinct: false,
+                            method: IndexMethod::Btree,
+                            user_am: 0,
+                            keys: vec![key],
+                            include: Vec::new(),
+                            predicate: None,
+                            options: Vec::new(),
+                            if_not_exists: false,
+                            concurrently: false,
+                            only: false,
+                            tablespace: None,
+                        })?;
+                        if let Some(io) = created_idx {
+                            t.update_stats(io, |s| {
+                                s.pages = 2;
+                                s.tuples = *rows;
+                            })?;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            Ok(env)
+        };
+        let abc = vec![ColumnSpec::new("a", TypeId::INT4), ColumnSpec::new("b", TypeId::INT4), ColumnSpec::new("c", TypeId::VARCHAR)];
+        let abci = vec![ColumnSpec::new("a", TypeId::INT4), ColumnSpec::new("b", TypeId::INT4), ColumnSpec::new("c", TypeId::INT4)];
+        let env = make_part(
+            &mut kv,
+            &env,
+            "prt1",
+            PartitionKeySpec { strategy: b'r', items: vec![PartitionKeyItemSpec::column("a".into())] },
+            abc.clone(),
+            &[("prt1_p1", "0", "250", 125.0), ("prt1_p2", "250", "500", 125.0), ("prt1_p3", "500", "600", 50.0)],
+            Some("a"),
+            None,
+        )?;
+        let env = make_part(
+            &mut kv,
+            &env,
+            "prt2",
+            PartitionKeySpec { strategy: b'r', items: vec![PartitionKeyItemSpec::column("b".into())] },
+            abc,
+            &[("prt2_p1", "0", "250", 84.0), ("prt2_p2", "250", "500", 83.0), ("prt2_p3", "500", "600", 33.0)],
+            Some("b"),
+            None,
+        )?;
+        let env = make_part(
+            &mut kv,
+            &env,
+            "prt1_e",
+            PartitionKeySpec {
+                strategy: b'r',
+                items: vec![PartitionKeyItemSpec {
+                    column: None,
+                    expr: Some(StoredExpr::new("((a + b) / 2)")),
+                    expr_type: Some(TypeId::INT4),
+                    expr_collation: 0,
+                    collation: None,
+                    opclass: None,
+                    self_row: false,
+                }],
             },
-            quals: Vec::new(),
-            policies: Vec::new(),
-            with_rowid: false,
-            system: Vec::new(),
-            reads: None,
+            abci,
+            &[("prt1_e_p1", "0", "250", 125.0), ("prt1_e_p2", "250", "500", 125.0), ("prt1_e_p3", "500", "600", 50.0)],
+            Some("ab2"),
+            Some("((a + b) / 2)"),
+        )?;
+        let explain = |sql: &str| -> Result<Vec<String>> {
+            let raw = pgarbor_sql::parse_one(sql)?;
+            let bind_ctx = pgarbor_sql::BindContext {
+                env: &env,
+                session: pgarbor_sql::BindSession { database: "postgres".into() },
+                io_config: pgarbor_types::IoConfig::default(),
+                statement_timestamp: 0,
+                declared_params: Vec::new(),
+                transform_null_equals: false,
+            };
+            let bound = pgarbor_sql::bind(&raw, &bind_ctx)?;
+            let ctx = crate::context::PlanContext {
+                env: &env,
+                param_types: Vec::new(),
+                param_values: None,
+                options: crate::context::PlanOptions {
+                    enable_partitionwise_join: true,
+                    enable_partitionwise_aggregate: true,
+                    enable_hashjoin: false,
+                    for_explain: true,
+                    ..crate::context::PlanOptions::default()
+                },
+                rows_written: None,
+                notices: Default::default(),
+                functions: Default::default(),
+            };
+            let plan = crate::planner::plan_statement(&bound.statement, &ctx)?;
+            let sess = crate::explain_fmt::ExplainSession { planner: ctx.options.clone(), ..Default::default() };
+            crate::explain::explain_plan(
+                &plan,
+                &pgarbor_sql::ir::ExplainOptions { costs: false, ..pgarbor_sql::ir::ExplainOptions::default() },
+                &sess,
+            )
         };
-        let s1 = make_scan(1, p1_oid, "fj1");
-        let s2 = make_scan(2, p2_oid, "fj2");
-        let (ScanSource::Table { table: t1_ref, .. }, ScanSource::Table { table: t2_ref, .. }) = (&s1.source, &s2.source) else { unreachable!() };
-        let bounds = st.partition_bounds(snap.relation(p1_oid).unwrap())?;
-        let found = vec![
-            Table { scan: &s1, table: t1_ref, keys: vec![BoundExpr::column(0, 1, 1, TypeId::INT4)], bounds: Rc::clone(&bounds), collations: vec![0], nullable: true },
-            Table { scan: &s2, table: t2_ref, keys: vec![BoundExpr::column(0, 2, 1, TypeId::INT4)], bounds, collations: vec![0], nullable: true },
-        ];
-        let lp = LogicalPlan {
-            node: LogicalNode::Join(Box::new(LogicalJoin {
-                join_type: JoinType::Full,
-                left: LogicalPlan { node: LogicalNode::Scan(Box::new(s1.clone())), vars: Vec::new(), out: Vec::new(), rels: vec![1], level: 0 },
-                right: LogicalPlan { node: LogicalNode::Scan(Box::new(s2.clone())), vars: Vec::new(), out: Vec::new(), rels: vec![2], level: 0 },
-                quals: Vec::new(),
-                lateral: false,
-                above: None,
-                from_list: None,
-            })),
-            vars: Vec::new(),
-            out: Vec::new(),
-            rels: vec![1, 2],
-            level: 0,
-        };
-        let keys = join_part_keys(&st, &lp, &found, &snap).expect("coalesce keys");
-        assert_eq!(keys.len(), 1);
-        assert_eq!(
-            keys[0].kind,
-            ExprKind::Coalesce(vec![BoundExpr::column(0, 1, 1, TypeId::INT4), BoundExpr::column(0, 2, 1, TypeId::INT4)])
+        let lines = explain(
+            "SELECT a, b FROM prt1 FULL JOIN prt2 p2(b,a,c) USING(a,b) WHERE a BETWEEN 490 AND 510 GROUP BY 1, 2 ORDER BY 1, 2",
+        )?;
+        // Without ANALYZE stats, estimated Merge Full Join output is 1 row/partition (so whole Sort beats
+        // Merge Append). Verify that FULL JOIN never runs FULL partitionwise aggregation (which omits the
+        // outer Group node) — i.e. if Merge Append is chosen, an outer Group MUST wrap it, and otherwise
+        // a single outer Group wraps Sort -> Append.
+        assert_eq!(lines.first().map(String::as_str), Some("Group"), "FULL JOIN must keep outer Group, got:\n{}", lines.join("\n"));
+        assert!(
+            lines.get(1).is_some_and(|l| l.contains("Group Key: (COALESCE(prt1.a, p2.a)), (COALESCE(prt1.b, p2.b))")),
+            "lines:\n{}",
+            lines.join("\n")
         );
         Ok(())
     }

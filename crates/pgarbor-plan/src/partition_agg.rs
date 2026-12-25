@@ -740,7 +740,8 @@ fn appended(estimates: &[Estimate], width: u32, hashed: bool) -> Result<Estimate
 fn step(input: &Estimate, strategy: AggStrategy, rows: f64, groups: f64, keys: usize, work: f64) -> Cost {
     let cost = Cost { startup: input.startup_cost, total: input.total_cost };
     match strategy {
-        AggStrategy::Sorted => cost.grouped(rows, groups, keys, work, true),
+        // PG 18.7 `costsize.c::cost_group` (no aggregates) does not add `cpu_tuple_cost * numGroups`.
+        AggStrategy::Sorted => cost.grouped(rows, groups, keys, work, work > 0.0),
         _ => cost.hashed(rows, groups, keys, work),
     }
 }
@@ -965,11 +966,19 @@ fn split(st: &mut PlannerState, mut node: PlanNode, merge_ordered: bool, part_ke
         let cost = step(&input, a.strategy, rows, part_groups, keys, work);
         parts.push(Estimate { startup_cost: cost.startup, total_cost: cost.total, rows: part_groups, width });
     }
-    let together = appended(&parts, width, !sorted)?;
-    let mut finish = step(&together, a.strategy, together.rows, groups, keys, work);
+    let mut together = appended(&parts, width, !sorted)?;
+    // PG 18.7 `costsize.c::cost_merge_append`: MergeAppend startup sums all child startup costs plus heap
+    // creation cost (`2 * cpu_operator_cost * N * log2(N)`), and total adds the same heap creation and
+    // per-tuple heap maintenance cost (`tuples * 2 * cpu_operator_cost * log2(N)`).
     if !merge.is_empty() {
-        finish.total += 2.0 * cost::CPU_OPERATOR_COST * together.rows * (parts.len() as f64).log2();
+        let n_streams = (parts.len().max(2)) as f64;
+        let log_n = n_streams.log2();
+        let heap_startup = 2.0 * cost::CPU_OPERATOR_COST * n_streams * log_n;
+        let child_startup: f64 = parts.iter().map(|p| p.startup_cost).sum();
+        together.startup_cost = child_startup + heap_startup;
+        together.total_cost += heap_startup + 2.0 * cost::CPU_OPERATOR_COST * together.rows * log_n;
     }
+    let finish = step(&together, a.strategy, together.rows, groups, keys, work);
     // As PG `add_path`: totals within a percent of each other leave it to the startup costs, and where those are
     // close too, to whichever total is lower.
     let near = |x: f64, y: f64| x <= y * 1.01 && y <= x * 1.01;
@@ -1241,6 +1250,84 @@ mod tests {
             .collect();
         let pw_cost = estimate_full_parallel_append(&st, &parts, 1200.0, 400.0, 3, 2.0, 29.0, 2);
         assert!(pw_cost.total < 900.0, "expected parallel append cost below serial sum, got {pw_cost:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn split_group_without_aggs_matches_pg187_cost_group_and_merge_append() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions { enable_partitionwise_aggregate: true, ..PlanOptions::default() },
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        let mk_child = |startup: f64, total: f64, rows: f64| {
+            let mut n = PlanNode::new(
+                NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: None, unscanned: Vec::new() }),
+                vec![OutCol { name: "a".into(), ty: TypeId::INT4 }, OutCol { name: "b".into(), ty: TypeId::INT4 }],
+            );
+            n.est = Estimate { startup_cost: startup, total_cost: total, rows, width: 8 };
+            n
+        };
+        let children = vec![
+            mk_child(11.13, 12.74, 14.0),
+            mk_child(11.08, 12.68, 14.0),
+            mk_child(5.07, 5.71, 6.0),
+        ];
+        let mut append = st.new_node(
+            NodeKind::Append(AppendNode {
+                children,
+                merge: Vec::new(),
+                rels: vec![1, 2],
+                prune: None,
+                removed: 0,
+                partitionwise: false,
+            }),
+            vec![OutCol { name: "a".into(), ty: TypeId::INT4 }, OutCol { name: "b".into(), ty: TypeId::INT4 }],
+        );
+        append.est = Estimate { startup_cost: 11.13, total_cost: 31.30, rows: 34.0, width: 8 };
+        let k1 = BoundExpr::column(0, 1, 1, TypeId::INT4);
+        let k2 = BoundExpr::column(0, 1, 2, TypeId::INT4);
+        let sort_keys = vec![
+            SortKeySpec { expr: k1.clone(), descending: false, nulls_first: false, collation: 0, using_op: None },
+            SortKeySpec { expr: k2.clone(), descending: false, nulls_first: false, collation: 0, using_op: None },
+        ];
+        let mut sort_node = st.new_node(
+            NodeKind::Sort(Box::new(SortNode { input: append, keys: sort_keys.clone(), limit: None, presorted: 0 })),
+            vec![OutCol { name: "a".into(), ty: TypeId::INT4 }, OutCol { name: "b".into(), ty: TypeId::INT4 }],
+        );
+        sort_node.est = Estimate { startup_cost: 32.1648, total_cost: 32.2498, rows: 34.0, width: 8 };
+        let mut group = st.new_node(
+            NodeKind::Aggregate(Box::new(AggregateNode {
+                strategy: AggStrategy::Sorted,
+                input: sort_node,
+                group_keys: vec![k1, k2],
+                aggs: Vec::new(),
+                grouping_sets: None,
+                expected_groups: vec![34.0],
+                having: None,
+                split: AggSplit::Simple,
+                rollups: Vec::new(),
+                dependent: Vec::new(),
+                key_order: Vec::new(),
+            })),
+            vec![OutCol { name: "a".into(), ty: TypeId::INT4 }, OutCol { name: "b".into(), ty: TypeId::INT4 }],
+        );
+        group.est = Estimate { startup_cost: 32.1648, total_cost: 32.4198, rows: 34.0, width: 8 };
+        let out = split(&mut st, group, true, false)?;
+        let NodeKind::Aggregate(outer_agg) = &out.kind else { panic!("expected outer Group, got {:?}", out.kind) };
+        let NodeKind::Append(ma) = &outer_agg.input.kind else { panic!("expected Merge Append, got {:?}", outer_agg.input.kind) };
+        assert_eq!(ma.merge.len(), 2);
+        assert_eq!(ma.children.len(), 3);
+        assert!(ma.children.iter().all(|c| matches!(c.kind, NodeKind::Aggregate(_))));
+        assert!(out.est.startup_cost < 32.1648, "startup should beat Sort: {}", out.est.startup_cost);
+        assert!((out.est.startup_cost - 31.76).abs() < 0.05, "got {}", out.est.startup_cost);
+        assert!((out.est.total_cost - 32.63).abs() < 0.05, "got {}", out.est.total_cost);
         Ok(())
     }
 }
