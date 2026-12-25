@@ -216,6 +216,39 @@ try {
     expect(Number(usage.measured_sql_ms)).toBeGreaterThan(
       Number(usage.failed_sql_ms),
     );
+    const monthly = page.getByRole("region", { name: "Monthly usage" });
+    const sqlUsage = monthly.getByRole("region", { name: "Server SQL usage" });
+    await monthly.getByRole("button", { name: "Refresh usage" }).click();
+    await expect(sqlUsage.getByText("5 runs", { exact: true })).toBeVisible();
+    await expect(sqlUsage.getByText("1 failed", { exact: true })).toBeVisible();
+    await page.setViewportSize({ width: 390, height: 850 });
+    const dates = sqlUsage.getByLabel("SQL activity day");
+    await dates.selectOption({ index: 1 });
+    const selectedDay = await dates.inputValue();
+    await expect(sqlUsage.locator("strong")).toBeVisible();
+    const dailyCount = await sqlUsage.locator("strong").innerText();
+    expect(
+      await monthly.evaluate((el) => el.scrollWidth <= el.clientWidth),
+    ).toBe(true);
+    await dates.selectOption("");
+    const download = page.waitForEvent("download");
+    await monthly.getByText("Usage JSON").click();
+    const statement = JSON.parse(
+      await readFile(await (await download).path(), "utf8"),
+    );
+    const { sqlDays } = statement.lines.find(
+      (line) => line.project === project,
+    );
+    const sum = (key) =>
+      sqlDays.reduce((n, d) => n + BigInt(d[key]), 0n).toString();
+    expect(sum("elapsedMs")).toBe(usage.measured_sql_ms);
+    expect(sum("failedMs")).toBe(usage.failed_sql_ms);
+    expect(sum("runs")).toBe("5");
+    expect(parseInt(dailyCount, 10)).toBe(
+      sqlDays.find((d) => d.day === selectedDay).runs,
+    );
+    expect(JSON.stringify(statement)).not.toContain("missing_table");
+    await page.setViewportSize({ width: 1280, height: 900 });
     const before = await allowance();
     expect(before.headers()["cache-control"]).toContain("no-store");
     expect((await before.json()).used).toBe(5);
@@ -260,6 +293,12 @@ try {
       dialog.getByRole("button", { name: "Run SQL", exact: true }),
     ).toBeEnabled();
     await dialog.getByRole("button", { name: "Close", exact: true }).click();
+    await monthly.getByRole("button", { name: "Refresh usage" }).click();
+    await expect(monthly.getByText(/Plan fit is unknown/)).toBeVisible();
+    await expect(sqlUsage.getByText(/no recorded outcome/)).toBeVisible();
+    console.log(
+      "SQL project shares, daily mobile view, ledger parity and incomplete timing warning passed",
+    );
     console.log(
       "Run allowance, expiry, last-slot contention and retry timing passed",
     );

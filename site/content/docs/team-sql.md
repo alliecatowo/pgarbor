@@ -33,6 +33,14 @@ Each team shares 30 attempts across its projects in a rolling hour. An attempt b
 
 An accepted run counts even when the SQL fails or the runner is busy. A request rejected because the team is already at its limit consumes no slot. If a response is interrupted, check **Activity → Server SQL** before retrying. The pilot has no usage charges.
 
+## Find the projects using your runs
+
+Organization owners can open **Teams → Monthly usage → Server SQL** after a run. Pick this month or last month, then select an active UTC day to compare projects. Each bar shows the project's share of accepted requests across enabled teams you belong to. The hourly allowance applies separately to each team.
+
+A run that crosses midnight belongs to the day it started. Failed runs count toward elapsed time. An unmeasured run may still be in progress. Refresh after it finishes. If an outcome stays missing, ask your operator to check the runner. The console withholds the plan recommendation when timings are incomplete.
+
+**Usage JSON** downloads the whole selected month even when the chart shows one day. It includes daily counts and elapsed milliseconds for each project. It excludes SQL text and results. Keep the file private because it identifies teams and projects.
+
 ## Keep working during a pause
 
 When **Export-only mode** appears, check the banner under **Database projects**. An [organization pause](https://github.com/alliecatowo/pgarbor/blob/main/console/STACK.md#pause-one-organization) stops new builds and server SQL across that organization. Work already accepted can finish. A stack-wide pause also stops the worker, so queued jobs wait. Choose **Refresh projects** after a change.

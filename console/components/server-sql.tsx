@@ -2,7 +2,8 @@
 "use client";
 
 import { useRef, useState } from "react";
-import useSWR from "swr";
+import useSWR, { useSWRConfig } from "swr";
+import { usageKey } from "./usage";
 import type { RunBudget } from "@/lib/server-sql";
 import { level } from "@/lib/limits";
 import { Server, Play, LoaderCircle, RefreshCw } from "lucide-react";
@@ -30,6 +31,7 @@ export default function ServerSql({
   team: string;
   project: Project;
 }) {
+  const { mutate: refresh } = useSWRConfig();
   const [open, setOpen] = useState(false);
   const url =
     "/api/teams/" + encodeURIComponent(team) + "/query?project=" + project.id;
@@ -100,6 +102,8 @@ export default function ServerSql({
       inflight.current = null;
       setPending(false);
       if (!controller.signal.aborted) void mutate();
+      void refresh(usageKey(org, user));
+      void refresh(usageKey(org, user, "previous"));
     }
   }
   return (

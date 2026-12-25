@@ -1,7 +1,17 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import type { Pool, PoolClient } from "pg";
 
+export type SqlDay = {
+  day: string;
+  runs: number;
+  failed: number;
+  missing: number;
+  elapsedMs: string;
+  failedMs: string;
+};
+
 type Line = {
+  sqlDays: SqlDay[];
   team: string;
   teamId: string;
   project: string;
@@ -21,7 +31,7 @@ export type Statement = {
   lines: Line[];
 };
 
-// One snapshot for membership, the cutoff, immutable images and export events.
+// One snapshot for membership, the cutoff, immutable images, exports and SQL.
 // PostgreSQL numeric products stay decimal strings through JSON serialization.
 export async function usage(
   db: Pool | PoolClient,
@@ -60,7 +70,8 @@ export async function usage(
            octet_length(p.image) AS bytes,
            floor(octet_length(p.image) * extract(epoch FROM
              b.cutoff - greatest(b.start,p.finished_at)))::text AS "byteSeconds",
-           e.n::int AS exports,(e.n * octet_length(p.image))::text AS "exportBytes"
+           e.n::int AS exports,(e.n * octet_length(p.image))::text AS "exportBytes",
+           coalesce(q.days,'[]'::jsonb) AS "sqlDays"
     FROM scope t CROSS JOIN bounds b
     LEFT JOIN public.pga_projects p ON p.team=t.id AND p.status='ready' AND p.finished_at<b.cutoff
     LEFT JOIN LATERAL (
@@ -68,6 +79,23 @@ export async function usage(
       WHERE e.team=t.id AND e.project=p.id AND e.action='export'
         AND e.at>=b.start AND e.at<b.cutoff
     ) e ON true
+    -- A result belongs to the day the run started, even across a UTC cutoff.
+    -- Aggregate before joining to keep each export and admission independent.
+    LEFT JOIN LATERAL (
+      SELECT jsonb_agg(d ORDER BY d.day) AS days FROM (
+        SELECT to_char(a.at AT TIME ZONE 'UTC','YYYY-MM-DD') AS day,
+          count(*)::int AS runs,
+          (count(*) FILTER (WHERE r.action='query-failed'))::int AS failed,
+          (count(*) FILTER (WHERE r.query_ms IS NULL))::int AS missing,
+          coalesce(sum(r.query_ms),0)::text AS "elapsedMs",
+          coalesce(sum(r.query_ms) FILTER (WHERE r.action='query-failed'),0)::text AS "failedMs"
+        FROM public.pga_events a
+        LEFT JOIN public.pga_events r ON r.query_start=a.event_id AND r.organization_id=$1
+        WHERE a.team=t.id AND a.project=p.id AND a.organization_id=$1
+          AND a.action='query-started' AND a.at>=b.start AND a.at<b.cutoff
+        GROUP BY 1
+      ) d
+    ) q ON true
     ORDER BY t.name,t.id,p.id
   `,
     [actor.organizationId, actor.userId, allowed ?? [], period === "previous"],
@@ -95,6 +123,7 @@ export async function usage(
           byteSeconds,
           exports,
           exportBytes,
+          sqlDays,
         }) => ({
           team,
           teamId,
@@ -106,6 +135,7 @@ export async function usage(
           byteSeconds,
           exports,
           exportBytes,
+          sqlDays,
         }),
       ),
   };

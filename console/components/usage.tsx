@@ -1,4 +1,5 @@
 "use client";
+import { ServerUsage, sumRuns } from "./server-usage";
 import Plans from "./plans";
 import { useState } from "react";
 import useSWR from "swr";
@@ -55,6 +56,7 @@ export default function Usage({ org, user }: { org: string; user: string }) {
   const total = lines.reduce((n, l) => n + BigInt(l.bytes), BigInt(0));
   const held = lines.reduce((n, l) => n + BigInt(l.byteSeconds), BigInt(0));
   const prepared = lines.reduce((n, l) => n + BigInt(l.exportBytes), BigInt(0));
+  const sql = sumRuns(lines.flatMap((l) => l.sqlDays));
   const built = lines.filter((l) => l.builtInPeriod);
   const measured = built.filter((l) => l.buildMs !== null);
   return (
@@ -90,15 +92,24 @@ export default function Usage({ org, user }: { org: string; user: string }) {
             to
             <small>Cutoff {data.end.slice(0, 19).replace("T", " ")} UTC</small>
           </p>
+          {sql.runs > 0 && (
+            <ServerUsage
+              key={org + ":" + user + ":" + data.start}
+              lines={lines}
+              total={sql}
+            />
+          )}
           {data.capacity && (
             <Plans
               observed={{
                 ...data.capacity,
                 projects: lines.length,
                 compute_hours:
-                  built.length === measured.length
-                    ? measured.reduce((sum, l) => sum + (l.buildMs ?? 0), 0) /
-                      3600000
+                  !sql.missing && built.length === measured.length
+                    ? measured.reduce(
+                        (sum, l) => sum + (l.buildMs ?? 0),
+                        Number(sql.elapsedMs),
+                      ) / 3600000
                     : null,
                 storage_gb: Number(total) / 1e9,
                 egress_gb: Number(prepared) / 1e9,
