@@ -18,7 +18,7 @@ native = 'libpgarbor_ffi.' + ('so' if system == 'linux' else 'dylib')
 suffix = f'{system}-{arch}'
 licenses = ['LICENSE','LICENSE-MIT','LICENSE-APACHE','LICENSING.md']
 
-with tempfile.TemporaryDirectory() as tmp:
+with tempfile.TemporaryDirectory(dir=output) as tmp:
     stage = Path(tmp)
     with tarfile.open(output / f'pgarbor-{suffix}.tar.gz','w:gz') as archive:
         for file in [target/'pgarbor', target/native, root/'include/pgarbor.h', *(root/p for p in licenses)]:

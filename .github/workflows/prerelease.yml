@@ -80,9 +80,29 @@ jobs:
           cd assets
           test "$(find . -type f | wc -l)" -eq 7
           sha256sum ./* > SHA256SUMS
-          gh release create "$TAG" --target "$GITHUB_SHA" --prerelease --title "PGArbor $TAG" \
-            --notes "Pre-alpha for disposable local data. Read LICENSING.md and packaging/README.md before use. Includes native CLI/C libraries, Node tarballs, Python wheels and a Docker archive. No public npm, PyPI or crates.io publication." ./*
-          gh api -X POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/bindings/go/$TAG" -f sha="$GITHUB_SHA"
+          ensure_tag() {
+            local ref="repos/$GH_REPO/git/ref/tags/$1"
+            if ! gh api "$ref" --silent 2>/dev/null; then
+              gh api -X POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$1" -f sha="$GITHUB_SHA"
+            fi
+            test "$(gh api "$ref" --jq .object.sha)" = "$GITHUB_SHA"
+          }
+          ensure_tag "$TAG"
+          ensure_tag "bindings/go/$TAG"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --target "$GITHUB_SHA" --draft --prerelease --title "PGArbor $TAG" \
+              --notes "Pre-alpha for disposable local data. Read LICENSING.md and packaging/README.md before use. Includes native CLI/C libraries, Node tarballs, Python wheels and a Docker archive. No public npm, PyPI or crates.io publication."
+          fi
+          test "$(gh release view "$TAG" --json tagName --jq .tagName)" = "$TAG"
+          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ]; then
+            test "$(gh release view "$TAG" --json targetCommitish --jq .targetCommitish)" = "$GITHUB_SHA"
+            gh release upload "$TAG" ./* --clobber
+            gh release edit "$TAG" --draft=false --prerelease
+          else
+            # Never replace published files. Retry GHCR with the original tested image.
+            gh release download "$TAG" --pattern SHA256SUMS --pattern pgarbor-image-linux-x64.tar.gz --clobber
+            grep '  ./pgarbor-image-linux-x64.tar.gz$' SHA256SUMS | sha256sum -c -
+          fi
       - name: Push the tested image to GitHub Container Registry
         env:
           GH_TOKEN: ${{ github.token }}

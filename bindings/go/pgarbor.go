@@ -48,7 +48,12 @@ func (db DB) path() (string, error) {
 	if db.File == "" {
 		return "", errors.New("pgarbor: missing file")
 	}
-	return filepath.Abs(db.File)
+	// Preserve the OS traversal of symlinks followed by "..". Prefixing a
+	// relative path also keeps leading dashes out of CLI option parsing.
+	if filepath.IsAbs(db.File) || filepath.VolumeName(db.File) != "" {
+		return db.File, nil
+	}
+	return "." + string(filepath.Separator) + db.File, nil
 }
 func (db DB) run(ctx context.Context, input string, args ...string) ([]Result, error) {
 	bin := db.Binary

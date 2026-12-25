@@ -40,3 +40,21 @@ func TestBranches(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSymlinkParent(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "actual", "child")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dir, filepath.Join(root, "link")); err != nil {
+		t.Skip(err)
+	}
+	db := DB{File: root + "/link/../orchard.pga", Binary: os.Getenv("PGARBOR_BIN")}
+	if err := db.Init(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "actual", "orchard.pga")); err != nil {
+		t.Fatal(err)
+	}
+}
