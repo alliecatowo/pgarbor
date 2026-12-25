@@ -20,7 +20,7 @@ pub(crate) const SMALL_INDEX_PAGES: f64 = 2.0;
 /// Tuples assumed on an inner btree page, for the height of the tree.
 const FANOUT: f64 = 250.0;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Cost {
     pub startup: f64,
     pub total: f64,
