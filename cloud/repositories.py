@@ -37,7 +37,6 @@ def resolve(text, allowed):
             raise ValueError("Repository outside operator allowlist")
         requests.append((match[1], int(match[2])))
     revisions = []
-    closed = False
     for repo, number in requests:
         pr = lookup(repo, number)
         if (
@@ -48,8 +47,7 @@ def resolve(text, allowed):
         ):
             raise ValueError("Inconsistent GitHub response")
         if pr["state"] == "closed":
-            closed = True
-            continue
+            return " ".join(refs), None
         if str(pr.get("source")).lower() != repo or not re.fullmatch(
             r"[0-9a-f]{40}", str(pr.get("sha"))
         ):
@@ -57,4 +55,4 @@ def resolve(text, allowed):
                 "Only same-repository heads with an exact revision are eligible"
             )
         revisions.append(pr["sha"])
-    return " ".join(refs), None if closed else " ".join(revisions)
+    return " ".join(refs), " ".join(revisions)
