@@ -53,11 +53,15 @@ pub fn build_setop(st: &mut PlannerState, body: &SetOpBody) -> Result<LogicalPla
 fn input(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan> {
     let plan = build::build_query(st, q)?;
     if let QueryBody::Select(sel) = &q.body {
-        // PG `is_safe_append_member`: do not flatten a wrapped SetOp whose outer target list computes
-        // expressions (such as a type coercion `int[] -> bigint[]`).
-        let wraps_setop_with_expr = sel.target_list.iter().any(|t| !matches!(t.expr.kind, ExprKind::Column(_)))
-            && sel.range_table.iter().any(|r| matches!(&r.kind, RangeKind::Subquery { query } if matches!(query.body, QueryBody::SetOp(_))));
-        let bare = !wraps_setop_with_expr && sel.where_.is_none() && matches!(sel.from.as_slice(), [FromItem::Range(_)]);
+        // PG `is_safe_append_member`: do not flatten a wrapped SetOp whose outer target list applies
+        // an implicit setop type coercion (such as `int[] -> bigint[]`), while allowing user FROM-subqueries
+        // that compute expressions over a simple UNION ALL.
+        let wraps_setop_with_coercion = sel.target_list.iter().any(|t| {
+            matches!(&t.expr.kind, ExprKind::Cast(c) if c.form == CoercionForm::Implicit && !c.plan.is_noop())
+        }) && sel.range_table.iter().any(|r| {
+            matches!(&r.kind, RangeKind::Subquery { query } if matches!(query.body, QueryBody::SetOp(_)))
+        });
+        let bare = !wraps_setop_with_coercion && sel.where_.is_none() && matches!(sel.from.as_slice(), [FromItem::Range(_)]);
         st.setop_inputs.insert(plan.level, bare);
     }
     Ok(plan)
@@ -909,6 +913,125 @@ mod tests {
         let built = best.build(&mut st)?;
         assert_eq!(best.rows, 52.0);
         assert!(built.props.iter().any(|p| p.key == crate::parallel::DEFERRED_GATHER_PROP));
+        Ok(())
+    }
+
+    #[test]
+    fn setop_input_flattens_expr_over_union_all_but_keeps_implicit_coercion_wrapper() -> Result<()> {
+        use pgarbor_sql::ir::{AccessNeeded, BoundSelect, RangeColumn, RangeEntry, TargetEntry};
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mk_wrapped = |target: BoundExpr, written_alias: bool, alias: &str| {
+            let sub_q = BoundQuery {
+                ctes: Vec::new(),
+                body: QueryBody::SetOp(SetOpBody {
+                    op: SetOpKind::Union,
+                    all: true,
+                    left: Box::new(BoundQuery {
+                        ctes: Vec::new(),
+                        body: QueryBody::Select(Box::new(BoundSelect {
+                            target_list: vec![TargetEntry {
+                                expr: BoundExpr::constant(Datum::Int4(1), TypeId::INT4),
+                                name: "x".into(),
+                                junk: false,
+                                origin: None,
+                            }],
+                            ..BoundSelect::empty()
+                        })),
+                        output: vec![pgarbor_sql::ir::OutputColumn { name: "x".into(), ty: TypeId::INT4, origin: None }],
+                        order_by: Vec::new(),
+                        limit: None,
+                        offset: None,
+                        limit_with_ties: false,
+                        limit_all: false,
+                        locking: Vec::new(),
+                    }),
+                    right: Box::new(BoundQuery {
+                        ctes: Vec::new(),
+                        body: QueryBody::Select(Box::new(BoundSelect {
+                            target_list: vec![TargetEntry {
+                                expr: BoundExpr::constant(Datum::Int4(2), TypeId::INT4),
+                                name: "x".into(),
+                                junk: false,
+                                origin: None,
+                            }],
+                            ..BoundSelect::empty()
+                        })),
+                        output: vec![pgarbor_sql::ir::OutputColumn { name: "x".into(), ty: TypeId::INT4, origin: None }],
+                        order_by: Vec::new(),
+                        limit: None,
+                        offset: None,
+                        limit_with_ties: false,
+                        limit_all: false,
+                        locking: Vec::new(),
+                    }),
+                    types: vec![TypeId::INT4],
+                    collations: vec![0],
+                }),
+                output: vec![pgarbor_sql::ir::OutputColumn { name: "x".into(), ty: TypeId::INT4, origin: None }],
+                order_by: Vec::new(),
+                limit: None,
+                offset: None,
+                limit_with_ties: false,
+                limit_all: false,
+                locking: Vec::new(),
+            };
+            let mut sel = BoundSelect::empty();
+            sel.range_table.push(RangeEntry {
+                alias: alias.into(),
+                written_alias,
+                visible: true,
+                kind: RangeKind::Subquery { query: Box::new(sub_q) },
+                columns: vec![RangeColumn { name: "x".into(), ty: TypeId::INT4, dropped: false, mark: Default::default() }],
+                lateral: false,
+                access: AccessNeeded::default(),
+            });
+            sel.from.push(FromItem::Range(1));
+            let out_ty = target.ty;
+            sel.target_list.push(TargetEntry { expr: target, name: "x".into(), junk: false, origin: None });
+            BoundQuery {
+                ctes: Vec::new(),
+                body: QueryBody::Select(Box::new(sel)),
+                output: vec![pgarbor_sql::ir::OutputColumn { name: "x".into(), ty: out_ty, origin: None }],
+                order_by: Vec::new(),
+                limit: None,
+                offset: None,
+                limit_with_ties: false,
+                limit_all: false,
+                locking: Vec::new(),
+            }
+        };
+
+        let mut st = PlannerState::new(&ctx);
+        let col = BoundExpr::column(0, 1, 1, TypeId::INT4);
+        let explicit_cast = BoundExpr::new(
+            ExprKind::Cast(Box::new(CastExpr {
+                arg: col.clone(),
+                plan: pgarbor_types::cast::plan_cast(&env, TypeId::INT4, TypeId::INT8, CastContext::Explicit)?,
+                form: CoercionForm::Explicit,
+            })),
+            TypeId::INT8,
+        );
+        let implicit_cast = BoundExpr::new(
+            ExprKind::Cast(Box::new(CastExpr {
+                arg: col,
+                plan: pgarbor_types::cast::plan_cast(&env, TypeId::INT4, TypeId::INT8, CastContext::Implicit)?,
+                form: CoercionForm::Implicit,
+            })),
+            TypeId::INT8,
+        );
+        let p_flat = input(&mut st, &mk_wrapped(explicit_cast, true, "ss0"))?;
+        let p_keep = input(&mut st, &mk_wrapped(implicit_cast, false, "unnamed_subquery"))?;
+        assert_eq!(st.setop_inputs.get(&p_flat.level), Some(&true));
+        assert_eq!(st.setop_inputs.get(&p_keep.level), Some(&false));
         Ok(())
     }
 }

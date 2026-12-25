@@ -465,9 +465,10 @@ pub(crate) fn parallel_append(
     shape: &Rc<Shape>,
 ) -> Path {
     if parallel_aware {
-        // Dearest nonpartial first so workers do not stall at the end; lowest startup partial first.
+        // PG `create_append_path`: sort nonpartial subpaths by total cost descending and partial
+        // subpaths by startup cost descending (`append_total_cost_compare`, `append_startup_cost_compare`).
         nonpartial.sort_by(|a, b| b.cost.total.total_cmp(&a.cost.total).then_with(|| b.cost.startup.total_cmp(&a.cost.startup)));
-        partial.sort_by(|a, b| a.cost.startup.total_cmp(&b.cost.startup).then_with(|| a.cost.total.total_cmp(&b.cost.total)));
+        partial.sort_by(|a, b| b.cost.startup.total_cmp(&a.cost.startup).then_with(|| b.cost.total.total_cmp(&a.cost.total)));
     }
     let first_partial = nonpartial.len();
     let mut subpaths = nonpartial;
@@ -677,6 +678,51 @@ mod tests {
         let mut startups: Vec<f64> = ordered_paths.iter().map(|p| p.cost.startup).collect();
         startups.sort_by(f64::total_cmp);
         assert!(startups[1] > startups[0] + 15.0 && startups[2] > startups[1] + 35.0, "expected distinct startup/fractional/total Merge Append costs: {startups:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_append_sorts_partial_subpaths_by_descending_startup() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        let low = Path::new(&st, Cost { startup: 1.0, total: 10.0 }, 10.0, 4.0, |st| {
+            let mut n = st.new_node(
+                NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: None, unscanned: Vec::new() }),
+                vec![OutCol { name: "a".into(), ty: TypeId::INT4 }],
+            );
+            n.vars = vec![BoundExpr::constant(Datum::Int4(1), TypeId::INT4)];
+            Ok(n)
+        });
+        let high = Path::new(&st, Cost { startup: 5.0, total: 20.0 }, 20.0, 4.0, |st| {
+            let mut n = st.new_node(
+                NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: None, unscanned: Vec::new() }),
+                vec![OutCol { name: "a".into(), ty: TypeId::INT4 }],
+            );
+            n.vars = vec![BoundExpr::constant(Datum::Int4(2), TypeId::INT4)];
+            Ok(n)
+        });
+        let shape = Rc::new(Shape {
+            vars: vec![BoundExpr::constant(Datum::Int4(1), TypeId::INT4)],
+            out: vec![OutCol { name: "a".into(), ty: TypeId::INT4 }],
+            ..Shape::default()
+        });
+        let p = parallel_append(&st, Vec::new(), vec![Rc::new(low), Rc::new(high)], 2, true, &shape);
+        let node = p.build(&mut st)?;
+        let NodeKind::Append(app) = node.kind else {
+            return Err(PgError::internal("expected Append"));
+        };
+        assert_eq!(app.children.len(), 2);
+        assert_eq!(app.children[0].est.startup_cost, 5.0);
+        assert_eq!(app.children[1].est.startup_cost, 1.0);
         Ok(())
     }
 }
