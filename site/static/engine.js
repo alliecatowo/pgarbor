@@ -1,4 +1,4 @@
-import init, {exec, fork_branch, switch_branch, transaction_status} from './demo/pkg/pgarbor_wasm.js'
+import init, {open_image, save_image, exec, fork_branch, switch_branch, transaction_status} from './demo/pkg/pgarbor_wasm.js'
 
 const seed = `CREATE TABLE artists (id int PRIMARY KEY, name text, genre text);
 INSERT INTO artists VALUES (1,'Velvet Circuit','House'),(2,'Sunset Atlas','Indie'),
@@ -70,6 +70,18 @@ function compare(table, reference) {
 
 self.onmessage = async ({data}) => {
   try {
+    if (data.image) {
+      await init()
+      const branches = open_image(new Uint8Array(data.image))
+      const schema = check(exec(catalog))[0].rows
+      postMessage({branches, schema, active, txn: transaction_status()})
+      return
+    }
+    if (data.save) {
+      const image = save_image()
+      postMessage({image: image.buffer}, [image.buffer])
+      return
+    }
     if (data.start) {
       await init()
       check(exec(seed))
@@ -91,7 +103,9 @@ self.onmessage = async ({data}) => {
     const schema = txn === 'I' ? JSON.parse(exec(catalog)).results?.[0]?.rows : undefined
     postMessage({active, results, ms, txn, schema})
   } catch (error) {
-    postMessage({active, error:[error.sqlstate,error.message,error.hint].filter(Boolean).join(' · '),
-      fatal:data.start || error instanceof WebAssembly.RuntimeError})
+    const fatal = Boolean(data.start || data.image || error instanceof WebAssembly.RuntimeError)
+    const message = typeof error === 'string' ? error : [error.sqlstate,error.message,error.hint].filter(Boolean).join(' · ')
+    postMessage({active, error:message || 'Database operation failed', fatal,
+      txn: fatal ? undefined : transaction_status()})
   }
 }

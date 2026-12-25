@@ -44,6 +44,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Toaster, toast } from "sonner";
 import Ridge from "./ridge";
+import Files, { type Opened } from "./files";
 const Editor = dynamic(() => import("./editor"), {
   ssr: false,
   loading: () => <div className="h-[205px] p-4">Loading editor…</div>,
@@ -64,6 +65,7 @@ const nav = [
 ] as const;
 type Page = (typeof nav)[number][0];
 type Response = {
+  image?: ArrayBuffer;
   active: string;
   ms: string;
   error?: string;
@@ -73,6 +75,7 @@ type Response = {
   fatal?: boolean;
 };
 type Job = {
+  save?: boolean;
   sql?: string;
   start?: boolean;
   branch?: string;
@@ -111,6 +114,8 @@ function Workspace({
 }) {
   const worker = useRef<Worker | null>(null);
   const [page, go] = useState<Page>("SQL editor");
+  const [filename, setFilename] = useState("");
+  const [revision, setRevision] = useState(0);
   const [active, activate] = useState("main");
   const [branches, setBranches] = useState([{ name: "main", from: "" }]);
   const [schema, setSchema] = useState<string[][]>([]);
@@ -146,6 +151,25 @@ function Workspace({
       const task = job.current;
       inFlight.current = false;
       setBusy(false);
+      if (task.save) {
+        if (d.image) {
+          const a = document.createElement("a");
+          a.href = URL.createObjectURL(
+            new Blob([d.image], { type: "application/octet-stream" }),
+          );
+          a.download = "pgarbor-copy.pga";
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+          if (d.image.byteLength > 16 * 1024 * 1024)
+            toast.warning(
+              "This file exceeds the browser limit. Open it with the CLI.",
+            );
+        } else {
+          if (d.fatal) fail(true);
+          toast.error(d.error || "Save failed");
+        }
+        return;
+      }
       activate(d.active);
       setError(d.error || "");
       if (d.fatal) fail(true);
@@ -168,14 +192,40 @@ function Workspace({
       select(Math.max(0, (d.results?.length || 1) - 1));
     };
     w.postMessage(job.current);
-    return () => w.terminate();
+    return () => worker.current?.terminate();
   }, []);
+  function replace(candidate: Worker, name: string, data: Opened) {
+    const previous = worker.current;
+    if (!previous || inFlight.current) {
+      candidate.terminate();
+      return;
+    }
+    candidate.onmessage = previous.onmessage;
+    candidate.onerror = previous.onerror;
+    worker.current = candidate;
+    previous.terminate();
+    setFilename(name);
+    setRevision((value) => value + 1);
+    setBranches(data.branches.map((name) => ({ name, from: "" })));
+    setSchema(data.schema);
+    activate("main");
+    show([]);
+    expand("");
+    select(0);
+    log([]);
+    setError("");
+    edit(
+      "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name;",
+    );
+    go("SQL editor");
+    toast.success("Opened a local copy");
+  }
   function run(task: Job) {
     if (inFlight.current || fatal || !worker.current) return;
     job.current = task;
     inFlight.current = true;
     setBusy(true);
-    show([]);
+    if (!task.save) show([]);
     open("");
     go("SQL editor");
     worker.current.postMessage(task);
@@ -223,7 +273,10 @@ function Workspace({
             <Database />
           </div>
           <div>
-            Canopy Festival<small>Browser sandbox</small>
+            <span className="block max-w-36 truncate">
+              {filename || "Canopy Festival"}
+            </span>
+            <small>{filename ? "Local file" : "Browser sandbox"}</small>
           </div>
         </div>
         <nav>
@@ -284,17 +337,24 @@ function Workspace({
             <Ridge />
             <div className="relative">
               <div className="eyebrow">
-                <Layers3 /> BROWSER SANDBOX
+                <Layers3 /> {filename ? "LOCAL COPY" : "BROWSER SANDBOX"}
               </div>
-              <h1>Canopy Festival</h1>
+              <h1 className="truncate">{filename || "Canopy Festival"}</h1>
               <p>
-                Try a migration on a branch. Refreshing clears this session.
+                {filename
+                  ? "Save a copy before refreshing. The original file stays unchanged."
+                  : "Try a migration on a branch. Refreshing clears this session."}
               </p>
             </div>
           </div>
           <div className="toolbar">
             <h2>{page}</h2>
             <div className="grow" />
+            <Files
+              disabled={branchLocked}
+              save={() => run({ save: true })}
+              replace={replace}
+            />
             <DropdownMenu>
               <DropdownMenuTrigger
                 render={<Button variant="outline" disabled={branchLocked} />}
@@ -349,27 +409,39 @@ function Workspace({
                       <ChevronDown />
                     </DropdownMenuTrigger>
                     <DropdownMenuContent>
-                      <DropdownMenuItem onClick={() => edit(starter)}>
-                        Revenue by artist
-                      </DropdownMenuItem>
-                      <DropdownMenuItem
-                        onClick={() =>
-                          edit(
-                            "SELECT genre, COUNT(*) AS artists FROM artists GROUP BY genre;",
-                          )
-                        }
-                      >
-                        Artists by genre
-                      </DropdownMenuItem>
-                      <DropdownMenuItem
-                        onClick={() =>
-                          edit(
-                            "UPDATE shows SET price = price + 5 WHERE id = 1 RETURNING *;",
-                          )
-                        }
-                      >
-                        Raise one ticket price
-                      </DropdownMenuItem>
+                      {filename ? (
+                        <DropdownMenuItem
+                          onClick={() =>
+                            edit("SELECT current_database(), version();")
+                          }
+                        >
+                          Database version
+                        </DropdownMenuItem>
+                      ) : (
+                        <>
+                          <DropdownMenuItem onClick={() => edit(starter)}>
+                            Revenue by artist
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            onClick={() =>
+                              edit(
+                                "SELECT genre, COUNT(*) AS artists FROM artists GROUP BY genre;",
+                              )
+                            }
+                          >
+                            Artists by genre
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            onClick={() =>
+                              edit(
+                                "UPDATE shows SET price = price + 5 WHERE id = 1 RETURNING *;",
+                              )
+                            }
+                          >
+                            Raise one ticket price
+                          </DropdownMenuItem>
+                        </>
+                      )}
                       {tables.map((t) => (
                         <DropdownMenuItem
                           key={t}
@@ -396,7 +468,12 @@ function Workspace({
                     <Copy />
                   </Button>
                 </div>
-                <Editor value={text} onChange={edit} schema={catalog} />
+                <Editor
+                  key={revision}
+                  value={text}
+                  onChange={edit}
+                  schema={catalog}
+                />
                 <div className="strip bottom">
                   {txn !== "I" ? (
                     <Button
@@ -508,7 +585,11 @@ function Workspace({
                   <div>
                     {b.name}
                     <small>
-                      {b.from ? "From " + b.from : "Original branch"}
+                      {b.from
+                        ? "From " + b.from
+                        : filename
+                          ? "From file"
+                          : "Original branch"}
                     </small>
                   </div>
                   <div className="grow" />
@@ -651,7 +732,9 @@ function Workspace({
                   {branches
                     .filter((b) => b.name !== active)
                     .map((b) => (
-                      <option key={b.name}>{b.name}</option>
+                      <option key={b.name} value={b.name}>
+                        {b.name}
+                      </option>
                     ))}
                 </select>
               </label>

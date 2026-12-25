@@ -73,6 +73,37 @@ fn session() -> Result<Handle, FfiError> {
     Ok(s)
 }
 
+/// Initialize a new instance with a trusted complete database, returning its live branches.
+#[wasm_bindgen]
+pub fn open_image(bytes: Vec<u8>) -> Result<Vec<String>, String> {
+    if DATABASE.get() != 0 {
+        return Err("Open a database in a fresh instance".into());
+    }
+    let db = ffi::db_open_image(bytes).map_err(|e| e.message)?;
+    match ffi::branch_list(db).and_then(|names| {
+        ffi::session_open(db, "main", "postgres", "postgres").map(|s| (names, s))
+    }) {
+        Ok((names, s)) => {
+            DATABASE.set(db);
+            SESSION.set(s);
+            Ok(names)
+        }
+        Err(e) => {
+            let _ = ffi::db_close(db);
+            Err(e.message)
+        }
+    }
+}
+
+/// Save all branches. The copy preserves the original database identity.
+#[wasm_bindgen]
+pub fn save_image() -> Result<Vec<u8>, String> {
+    if transaction_status() != "I" {
+        return Err("Commit or roll back before saving".into());
+    }
+    ffi::db_image(DATABASE.get()).map_err(|e| e.message)
+}
+
 /// Fork committed data. The caller chooses when to switch sessions.
 #[wasm_bindgen]
 pub fn fork_branch(name: &str, from: &str) -> String {

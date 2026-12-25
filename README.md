@@ -46,6 +46,8 @@ Ready to bring the row change back? Run `pgarbor branch apply preview --dry-run 
 
 ## Manage files from your browser
 
+[Open the web console](https://pgarbor-console.vercel.app/) and choose **Files**. Open a trusted local development file, try a migration on a branch and save a complete `.pga` copy. [Check both branches with the CLI](https://pgarbor.vercel.app/docs/platform/).
+
 Run `pgarbor dashboard start` in a trusted directory of disposable databases. [See the dashboard and setup guide](https://pgarbor.vercel.app/docs/dashboard/) for Node.js requirements, screenshots and branch workflows.
 
 <a href="https://pgarbor.vercel.app/docs/dashboard/"><img src="dashboard/console.png" alt="PGArbor local dashboard with branch navigation and SQL results" width="100%"></a>

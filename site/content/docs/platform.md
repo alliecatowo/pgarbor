@@ -20,6 +20,18 @@ The useful handoff is a reproducible fixture. A reviewer should be able to downl
 
 Open the [PGArbor console](https://pgarbor-console.vercel.app/). Create a branch called `ticket-price`. Under **Examples**, choose **Raise one ticket price**, then run the SQL. Choose **Compare**, select `main` and the `shows` table. The two rows show the old and new prices. The SQL runs in your browser. Refreshing clears the session.
 
+Choose **Files → Save .pga copy** before reloading to keep both branches. Verify the download and query it with the CLI.
+
+```sh
+pgarbor verify pgarbor-copy.pga
+pgarbor exec pgarbor-copy.pga -b main -c 'SELECT price FROM shows WHERE id = 1'
+pgarbor exec pgarbor-copy.pga -b ticket-price -c 'SELECT price FROM shows WHERE id = 1'
+```
+
+Expect 20 on main and 25 on ticket-price after one update. To continue, open **Files**, choose the saved file and select **Replace workspace**. The console checks the file in a new browser worker and opens main. Switch branches to return to your change. You can also open a verified project download from the private pilot.
+
+Use trusted development files up to 16 MiB with a main branch and the default postgres login and database. The console works on a local copy. It leaves the original alone. A saved file includes all branches, roles, snapshots and potentially old data. Keep it private. SQL editor text and query history stay behind.
+
 Run `mise run platform` from a checkout for the Next.js app on loopback. Hosted sign-in and shared databases are unavailable in the public sandbox.
 
 ## Run a private review locally
