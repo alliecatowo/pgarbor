@@ -6,12 +6,14 @@ use std::rc::Rc;
 
 use pgarbor_catalog::index_am::default_opclass;
 use pgarbor_catalog::model::IndexMethod;
-use pgarbor_common::{Oid, PgError, Result};
-use pgarbor_sql::ir::{BoundExpr, ExprKind, OpRef};
+use pgarbor_common::{Oid, PgError, Result, FIRST_NORMAL_OID};
+use pgarbor_sql::ir::{BoundExpr, CastExpr, CoercionForm, ExprKind, OpRef};
 use pgarbor_sql::predicate::strip_relabel;
+use pgarbor_types::cast::lookup::{is_binary_coercible, plan_cast};
+use pgarbor_types::cast::CastContext;
 use pgarbor_types::compare::{has_equality_key, is_orderable};
 use pgarbor_types::join_key::join_key_type;
-use pgarbor_types::TypeId;
+use pgarbor_types::{TypeEnv, TypeId};
 
 use super::initsplan::{Clause, Problem, UniqueBy};
 use super::pathnodes::{AppendInfo, HashPath, JoinPath, JoinType, MergePath, Path, PathKey, PathNode, PlannerInfo, RelId, ScanPath, Scanned, UniqueMethod};
@@ -35,13 +37,49 @@ pub(crate) fn can_hash(st: &PlannerState, e: &BoundExpr) -> bool {
     has_equality_key(st.ctx.env, e.ty).unwrap_or(false)
 }
 
+/// Common hash/merge key type for `a` and `b`. Besides the built-in widening pairs in
+/// `join_key_type`, accepts pairs where one side is a user-defined binary-coercible alias of the
+/// other (e.g. `int8` and `int8alias1`, matching PG 18.7 `equivclass.sql` `tbl_nocom`).
+pub(crate) fn common_key_type(st: &PlannerState, a: TypeId, b: TypeId) -> Option<TypeId> {
+    if a.oid == pgarbor_types::oids::RECORD || b.oid == pgarbor_types::oids::RECORD {
+        return None;
+    }
+    if let Some(ty) = join_key_type(a, b) {
+        return Some(ty);
+    }
+    let env = st.ctx.env;
+    // Prefer the built-in side when one operand is a user alias type.
+    let candidates = if a.oid < FIRST_NORMAL_OID && b.oid >= FIRST_NORMAL_OID {
+        [(a, b), (b, a)]
+    } else if b.oid < FIRST_NORMAL_OID && a.oid >= FIRST_NORMAL_OID {
+        [(b, a), (a, b)]
+    } else {
+        [(a, b), (b, a)]
+    };
+    for (target, src) in candidates {
+        if target.oid < FIRST_NORMAL_OID
+            && src.oid >= FIRST_NORMAL_OID
+            && join_key_type(target, target).is_some()
+            && (is_binary_coercible(env, src.oid, target.oid).unwrap_or(false)
+                || env.user_cast(src.oid, target.oid).is_some_and(|r| r.method == pgarbor_types::catalog_data::CastMethod::Binary))
+            && plan_cast(env, src, target, CastContext::Explicit).is_ok()
+        {
+            return Some(target);
+        }
+    }
+    None
+}
+
 /// Whether the executor can hash or merge by this condition: it compares the keys of values of one type, so the operator
-/// has to be the usual one of the type, or of two types one of which widens to the other.
+/// has to be the usual one of the type, or of two types one of which widens or binary-coerces to the other.
 pub(crate) fn can_compare(st: &PlannerState, c: &Clause) -> bool {
     let ExprKind::Op(o) = &c.expr.kind else { return false };
     let Some((a, b)) = c.operands() else { return false };
-    let usual = o.op.name == "=" && join_key_type(a.ty, b.ty).is_some() && a.ty.oid != pgarbor_types::oids::RECORD;
-    usual && is_orderable(st.ctx.env, a.ty).unwrap_or(false) && can_hash(st, a)
+    if o.op.name != "=" {
+        return false;
+    }
+    let Some(target) = common_key_type(st, a.ty, b.ty) else { return false };
+    is_orderable(st.ctx.env, target).unwrap_or(false) && has_equality_key(st.ctx.env, target).unwrap_or(false)
 }
 
 fn estimate(path: &Path) -> Estimate {
@@ -667,7 +705,22 @@ impl PlannerInfo {
             // The operator's collation wraps the operand: an operand that has a collation of its own keeps it.
             // HashJoin carries the comparison collation on `eq_ops` (`node_hashjoin.rs`), so outer joins
             // leave bare operands unwrapped to avoid spurious `::text` relabels in EXPLAIN `Hash Cond`.
-            let (a, b) = (self.p.in_view(a)?, self.p.in_view(b)?);
+            let (mut a, mut b) = (self.p.in_view(a)?, self.p.in_view(b)?);
+            // If `a` and `b` only share a key type via a binary-coercible user alias cast, wrap the alias
+            // operand in an implicit cast so the executor sees matching key types while EXPLAIN strips it.
+            if join_key_type(a.ty, b.ty).is_none()
+                && let Some(target) = common_key_type(st, a.ty, b.ty)
+            {
+                let relabel = |e: BoundExpr| -> Result<BoundExpr> {
+                    if e.ty.oid == target.oid {
+                        return Ok(e);
+                    }
+                    let plan = plan_cast(st.ctx.env, e.ty, target, CastContext::Explicit)?;
+                    Ok(BoundExpr { collation: e.collation, ..BoundExpr::new(ExprKind::Cast(Box::new(CastExpr { arg: e, plan, form: CoercionForm::Implicit })), target) })
+                };
+                a = relabel(a)?;
+                b = relabel(b)?;
+            }
             let wrap = |e: BoundExpr| if wrap_collate { crate::join::sort_key(&e, o.op.collation) } else { e };
             outer.push(wrap(a));
             inner.push(wrap(b));
@@ -916,4 +969,31 @@ pub(crate) fn create_limit_plan(
     node.est = est;
     node.ordering = ordering;
     node
+}
+
+#[cfg(test)]
+mod tests {
+    use super::common_key_type;
+    use crate::context::{PlanContext, PlannerState};
+    use pgarbor_catalog::testing::bootstrapped;
+    use pgarbor_types::{oids, TypeId};
+
+    #[test]
+    fn common_key_type_handles_builtin_widening_and_rejects_record() {
+        let (_kv, env) = bootstrapped().expect("bootstrap");
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: crate::context::PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        assert_eq!(common_key_type(&st, TypeId::INT4, TypeId::INT8), Some(TypeId::INT8));
+        assert_eq!(common_key_type(&st, TypeId::INT8, TypeId::INT8), Some(TypeId::INT8));
+        assert_eq!(common_key_type(&st, TypeId::of(oids::RECORD), TypeId::of(oids::RECORD)), None);
+        assert_eq!(common_key_type(&st, TypeId::INT8, TypeId::TEXT), None);
+    }
 }
