@@ -463,7 +463,7 @@ export async function check({
     await expect(review.getByText("Browse seasonal")).toHaveCount(0);
     await review.keyboard.press("Escape");
     await review.getByRole("button", { name: "Preview SQL" }).click();
-    await expect(review.getByLabel("Migration SQL")).toHaveValue(migration);
+    await expect(review.getByLabel("Migration SQL")).toHaveText(migration);
     await review.getByRole("button", { name: "Test on copy" }).click();
     await expect(review.getByText("seasonal.name")).toBeVisible();
     await review.getByRole("button", { name: "Keep branch" }).click();

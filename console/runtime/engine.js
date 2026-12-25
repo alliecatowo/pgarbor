@@ -1,4 +1,4 @@
-import init, {branch_directory, create_snapshot, fork_snapshot, open_image, save_image, exec, fork_branch, switch_branch, transaction_status} from './demo/pkg/pgarbor_wasm.js'
+import init, {version, branch_directory, create_snapshot, fork_snapshot, open_image, save_image, exec, fork_branch, switch_branch, transaction_status} from './demo/pkg/pgarbor_wasm.js'
 
 const seed = `CREATE TABLE artists (id int PRIMARY KEY, name text, genre text);
 INSERT INTO artists VALUES (1,'Velvet Circuit','House'),(2,'Sunset Atlas','Indie'),
@@ -29,6 +29,29 @@ function check(json) {
 function connect(name) {
   check(switch_branch(name))
   active = name
+}
+
+// Only the migration worker asks for definitions. Compare clean sessions so
+// script-local search paths and formatting settings cannot change the diff.
+function inspectSchema() {
+  connect(active)
+  const [columns, constraints, indexes] = check(exec(`
+SELECT c.relname, a.attname, pg_catalog.format_type(a.atttypid,a.atttypmod), a.attnotnull, pg_catalog.pg_get_expr(d.adbin,d.adrelid), a.attidentity, a.attgenerated
+FROM pg_catalog.pg_attribute a
+JOIN pg_catalog.pg_class c ON c.oid=a.attrelid
+JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
+WHERE n.nspname='public' AND c.relkind IN ('r','p','v','m','f') AND a.attnum>0 AND NOT a.attisdropped
+ORDER BY c.relname, a.attnum;
+SELECT c.relname,k.conname,pg_catalog.pg_get_constraintdef(k.oid)
+FROM pg_catalog.pg_constraint k
+JOIN pg_catalog.pg_class c ON c.oid=k.conrelid
+JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+WHERE n.nspname='public' AND k.contype <> 'n'
+ORDER BY c.relname,k.conname;
+SELECT tablename,indexname,indexdef FROM pg_catalog.pg_indexes
+WHERE schemaname='public' ORDER BY tablename,indexname`))
+  return {columns: columns.rows, constraints: constraints.rows, indexes: indexes.rows, version: version()}
 }
 
 function snapshot(table) {
@@ -103,8 +126,9 @@ self.onmessage = async ({data}) => {
     }
     const txn = transaction_status()
     // Avoid changing the outcome of a user's open transaction with a metadata query.
+    const inspection = data.inspect && txn === 'I' ? inspectSchema() : undefined
     const schema = txn === 'I' ? JSON.parse(exec(catalog)).results?.[0]?.rows : undefined
-    postMessage({active, results, ms, txn, schema, directory: txn === "I" ? directory() : undefined})
+    postMessage({active, results, ms, txn, schema, inspection, directory: txn === "I" ? directory() : undefined})
   } catch (error) {
     const fatal = Boolean(data.start || data.image || error instanceof WebAssembly.RuntimeError)
     const message = typeof error === 'string' ? error : [error.sqlstate,error.message,error.hint].filter(Boolean).join(' · ')

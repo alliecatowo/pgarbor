@@ -7,6 +7,7 @@ import { EditorView, keymap } from "@codemirror/view";
 import { PostgreSQL, sql } from "@codemirror/lang-sql";
 
 type Props = {
+  label?: string;
   value: string;
   onRun: (query: string) => void;
   onChange: (query: string) => void;
@@ -32,7 +33,9 @@ export default function Editor(props: Props) {
       extensions: [
         basicSetup,
         EditorView.lineWrapping,
-        EditorView.contentAttributes.of({ "aria-label": "SQL query" }),
+        EditorView.contentAttributes.of({
+          "aria-label": latest.current.label ?? "SQL query",
+        }),
         EditorView.theme({ "&": { height: "205px" } }),
         dialect.of([]),
         Prec.highest(

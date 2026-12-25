@@ -67,6 +67,27 @@ If a workflow needs investigation, stop it from fetching another database copy w
 
 Resuming removes only the project pause. The [operator's GitHub Actions rule](https://github.com/alliecatowo/pgarbor/tree/main/.github/actions/fixture) and the project creator's team permissions are still required. **Copy CI URL** gives you the endpoint without any credentials.
 
+## Review a migration before sharing
+
+Open the [SQL console](/console/) in a fresh tab and choose **Preview SQL**. Replace the example with this script to test a festival pricing change.
+
+```sql
+ALTER TABLE shows ALTER COLUMN price SET DEFAULT 17;
+ALTER TABLE shows ALTER COLUMN price SET NOT NULL;
+ALTER TABLE shows ADD CONSTRAINT positive_price CHECK (price > 0);
+CREATE INDEX shows_price ON shows(price);
+SELECT id, price FROM shows ORDER BY id;
+```
+
+Choose **Test on copy** or press Cmd/Ctrl+Enter. Both run the entire script, including unselected statements. The preview starts on a disposable branch of your current workspace.
+
+1. Review the change to `shows.price`. New rows now default to 17 and the column requires a value. The final query shows the existing prices.
+2. Choose **Constraints** to inspect the positive price check. Switch to **Indexes** to see the new index. Search by table or object name to narrow the list.
+3. Choose **Save report** for a local JSON file with all changes, even those hidden by filters. It includes SHA-256 checksums for the exact source workspace image and tested SQL. It excludes result rows and the full script. Inspect definitions for sensitive literals before sharing. The report is unsigned.
+4. Choose **Discard preview** to return to the unchanged workspace or **Keep branch** to continue on the tested copy. Save a .pga file before closing the tab to keep that branch.
+
+The comparison covers columns, constraints and indexes in the public schema. Renames appear as removals and additions. For changes to rows, use **Compare** on tables with matching columns. Review permissions, view bodies and other schemas separately.
+
 ## Review two pull requests together
 
 Suppose the API changes how it stores ticket prices and the web app changes how it displays them. Give both reviewers the same starting data and pin both revisions in one link. This workflow needs a [private Next.js deployment](https://github.com/alliecatowo/pgarbor/tree/main/console#identity-setup-for-a-private-deployment) with a worker and approved repositories.
@@ -74,7 +95,7 @@ Suppose the API changes how it stores ticket prices and the web app changes how 
 1. **Enable a team.** An operator [allocates team slots](https://github.com/alliecatowo/pgarbor/tree/main/console#activate-projects-for-a-team) to the organization. As an organization owner, join the team, select **Enable projects**, then **New project**. Wait for the worker to verify the snapshot. Only empty teams can release a slot.
 2. **Pin the change.** Under **Teams → PR reviews**, choose the snapshot and enter your open pull requests, such as `studio/api#42 studio/ui#88`. Use **Attach migration SQL** to include a script for inspection. The script comes from the uploader. Check it against the commits.
 3. **Share the link.** Both people need team membership and an owner or admin role in the active organization. Open the link in a fresh tab. Check the commit IDs before choosing **Open private branch**, which replaces the workspace in that tab.
-4. **Test the migration.** Inspect the SQL, then choose **Preview SQL → Test on copy**. Compare the results with the original branch. Download a copy before closing the tab if you want to keep your work.
+4. **Test the migration.** Inspect the SQL, then choose **Preview SQL → Test on copy**. Compare the results with the original branch. Choose **Save report** to record the schema changes. Download a copy before closing the tab if you want to keep your work.
 
 A link expires after 24 hours. Opening it checks the PRs again. A changed head or closed PR retires the link. Already downloaded files remain with the reviewer. [Configure repository access and automatic cleanup](https://github.com/alliecatowo/pgarbor/tree/main/console#multi-repository-review-links).
 
