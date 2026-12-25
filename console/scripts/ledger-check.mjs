@@ -127,11 +127,11 @@ async function checkSqlRuns(db, organization, id, evidence) {
      FROM pga_projects CROSS JOIN generate_series(1,2) WHERE id=$1 RETURNING event_id`,
     [id],
   );
-  const finish = (start, action, ms, actor = "operator") =>
+  const finish = (start, action, ms, actor = "operator", failure = null) =>
     db.query(
-      `INSERT INTO pga_events(team,project,actor,action,at,query_start,query_ms)
-     SELECT team,id,$2,$3,'2021-02-01 00:00:01+00',$4,$5 FROM pga_projects WHERE id=$1`,
-      [id, actor, action, start, ms],
+      `INSERT INTO pga_events(team,project,actor,action,at,query_start,query_ms,query_failure)
+     SELECT team,id,$2,$3,'2021-02-01 00:00:01+00',$4,$5,$6 FROM pga_projects WHERE id=$1`,
+      [id, actor, action, start, ms, failure],
     );
   const first = starts[0].event_id;
   async function reject(run, code) {
@@ -143,7 +143,19 @@ async function checkSqlRuns(db, organization, id, evidence) {
   await reject(() => finish(first, "query-finished", null), "P0001");
   await reject(() => finish(first, "query-finished", -1), "23514");
   await reject(() => finish(first, "query-started", 5), "P0001");
-  await finish(starts[1].event_id, "query-failed", 17);
+  await reject(
+    () => finish(first, "query-finished", 5, "operator", "busy"),
+    "23514",
+  );
+  await reject(
+    () => finish(first, "query-failed", 5, "operator", "private text"),
+    "23514",
+  );
+  await reject(
+    () => finish(null, "query-failed", null, "operator", "statement"),
+    "23514",
+  );
+  await finish(starts[1].event_id, "query-failed", 17, "operator", "statement");
   await reject(() => finish(starts[1].event_id, "query-finished", 1), "23505");
   const input = {
     ...evidence,

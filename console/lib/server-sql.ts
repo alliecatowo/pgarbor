@@ -74,13 +74,16 @@ async function budget(
   };
 }
 
+type Failure = "statement" | "busy" | "stopped" | "unavailable";
+type Outcome = { response: Response; failure?: Failure };
+
 function execute(
   socketPath: string,
   image: Buffer,
   sql: Buffer,
   signal: AbortSignal,
 ) {
-  return new Promise<Response>((resolve, reject) => {
+  return new Promise<Outcome>((resolve, reject) => {
     const req = send(
       {
         socketPath,
@@ -102,10 +105,25 @@ function execute(
         res.on("error", reject);
         res.on("end", () => {
           if (res.statusCode === 429)
-            return resolve(reply(429, "Runner busy. Try again shortly."));
+            return resolve({
+              response: reply(429, "Runner busy. Try again shortly."),
+              failure: "busy",
+            });
+          if (res.statusCode === 503)
+            return resolve({
+              response: reply(
+                503,
+                "Run stopped. Check the runner or reduce query time and output.",
+              ),
+              failure: "stopped",
+            });
           if (res.statusCode !== 200) return reject(Error());
           try {
-            resolve(results(output));
+            const response = results(output);
+            resolve({
+              response,
+              failure: response.ok ? undefined : "statement",
+            });
           } catch {
             reject(Error());
           }
@@ -186,7 +204,7 @@ export async function serverSql(
   // Hold a database connection only during admission and final authorization.
   async function authorize(
     action: string | null,
-    timing?: { start: string; ms: number },
+    timing?: { start: string; ms: number; failure?: Failure },
   ) {
     const db = await pool.connect();
     let committed = false;
@@ -272,8 +290,16 @@ export async function serverSql(
         : null;
       if (starting && !source) return missing();
       const event = await db.query(
-        "INSERT INTO pga_events(team,project,actor,action,query_start,query_ms) VALUES($1,$2,$3,$4,$5,$6) RETURNING event_id",
-        [team, id, actor.userId, action, timing?.start, timing?.ms],
+        "INSERT INTO pga_events(team,project,actor,action,query_start,query_ms,query_failure) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING event_id",
+        [
+          team,
+          id,
+          actor.userId,
+          action,
+          timing?.start,
+          timing?.ms,
+          timing?.failure,
+        ],
       );
       await db.query("COMMIT");
       committed = true;
@@ -349,25 +375,31 @@ export async function serverSql(
   const source = await authorize("query-started");
   if (!source || source instanceof Response) return source ?? missing();
   const began = performance.now();
-  const response = await execute(
+  const { response, failure } = await execute(
     socket,
     source.image,
     sql,
     request.signal,
-  ).catch(() =>
-    reply(
+  ).catch((): Outcome => ({
+    response: reply(
       503,
-      "Run stopped. Check the runner or reduce query time and output.",
+      "Runner unavailable or returned an invalid response. Ask your operator to check the runner.",
     ),
-  );
+    failure: "unavailable",
+  }));
+  const disconnected = request.signal.aborted;
   const denied = await authorize(
     // A transport abort can also mean a tab closed or a proxy dropped the client.
-    request.signal.aborted
+    disconnected
       ? "query-disconnected"
       : response.ok
         ? "query-finished"
         : "query-failed",
-    { start: source.start, ms: Math.ceil(performance.now() - began) },
+    {
+      start: source.start,
+      ms: Math.ceil(performance.now() - began),
+      failure: disconnected ? undefined : failure,
+    },
   );
   return denied instanceof Response ? denied : response;
 }

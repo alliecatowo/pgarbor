@@ -7,6 +7,10 @@ WITH recent_sql AS (
   SELECT count(*) AS sql_runs,
     count(*) FILTER (WHERE r.action='query-disconnected') AS sql_disconnects,
     count(*) FILTER (WHERE r.action='query-failed') AS sql_failures,
+    count(*) FILTER (WHERE r.query_failure='statement') AS sql_statement,
+    count(*) FILTER (WHERE r.query_failure='busy') AS sql_busy,
+    count(*) FILTER (WHERE r.query_failure='stopped') AS sql_stopped,
+    count(*) FILTER (WHERE r.query_failure='unavailable') AS sql_unavailable,
     count(*) FILTER (WHERE r.query_ms IS NULL AND a.at<now()-interval '2 minutes') AS sql_unpaired,
     coalesce(percentile_disc(0.95) WITHIN GROUP (ORDER BY r.query_ms),0) AS sql_p95_ms
   FROM public.pga_events a
@@ -24,7 +28,11 @@ SELECT
   (SELECT sql_failures FROM recent_sql) AS sql_failures,
   (SELECT sql_unpaired FROM recent_sql) AS sql_unpaired,
   (SELECT sql_p95_ms FROM recent_sql) AS sql_p95_ms,
-  (SELECT sql_disconnects FROM recent_sql) AS sql_disconnects
+  (SELECT sql_disconnects FROM recent_sql) AS sql_disconnects,
+  (SELECT sql_statement FROM recent_sql) AS sql_statement,
+  (SELECT sql_busy FROM recent_sql) AS sql_busy,
+  (SELECT sql_stopped FROM recent_sql) AS sql_stopped,
+  (SELECT sql_unavailable FROM recent_sql) AS sql_unavailable
 FROM public.pga_projects;
 REVOKE ALL ON public.pga_health FROM PUBLIC;
 COMMIT;

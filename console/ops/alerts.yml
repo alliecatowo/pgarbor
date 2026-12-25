@@ -22,3 +22,18 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: A server SQL admission in the last 15 minutes has no outcome after two minutes. Check the runner and final authorization.
+      - alert: ServerSqlRunnerBusy
+        expr: pgarbor_sql_busy >= 5 and (abs(time() - pgarbor_observed_seconds) < 45)
+        labels: {severity: warning}
+        annotations:
+          summary: Five or more admitted requests found the runner busy in 15 minutes. Check contention and stagger retries.
+      - alert: ServerSqlRunsStopped
+        expr: pgarbor_sql_stopped >= 3 and (abs(time() - pgarbor_observed_seconds) < 45)
+        labels: {severity: warning}
+        annotations:
+          summary: Three or more runs stopped in 15 minutes. Check execution limits, container failures and output size.
+      - alert: ServerSqlRunnerUnavailable
+        expr: pgarbor_sql_unavailable >= 2 and (abs(time() - pgarbor_observed_seconds) < 45)
+        labels: {severity: critical}
+        annotations:
+          summary: At least two runs in 15 minutes lacked a usable runner response. Check the socket, runner and deployment.

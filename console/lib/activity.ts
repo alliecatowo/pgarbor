@@ -34,6 +34,7 @@ const uuid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
 const headers = { "Cache-Control": "private, no-store", Vary: "Cookie" };
 const unavailable = (status: number) => new Response(null, { status, headers });
 export type ActivityEvent = {
+  failure: "statement" | "busy" | "stopped" | "unavailable" | null;
   id: string;
   project: string;
   name: string;
@@ -99,7 +100,7 @@ export async function activity(
       );
     const { rows } = await db.query<ActivityEvent>(
       `
-      SELECT e.event_id AS id,e.project,p.name,e.action,e.at,
+      SELECT e.event_id AS id,e.project,p.name,e.action,e.at,e.query_failure AS failure,
         coalesce(CASE WHEN e.query_ms<=2147483647 THEN e.query_ms::int END,e.attempt_ms,e.ready_ms) AS ms, e.payload_bytes AS bytes,
         e.generation,e.reconstructed,
         CASE WHEN e.actor ~ '^github:[0-9]+:[0-9]+:[0-9]+$' THEN split_part(e.actor,':',3) END AS run

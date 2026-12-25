@@ -19,6 +19,7 @@ import { checkAttempts, checkLedger } from "./ledger-check.mjs";
 import { checkActivity } from "./activity-check.mjs";
 import { checkSlots } from "./capacity.mjs";
 import { limitHistory } from "../lib/limit-history.ts";
+import { checkRunnerOutcomes } from "./runner-outcomes.mjs";
 import { runLimits } from "./run-limits.mjs";
 import { checkUsage } from "./usage.mjs";
 import { usage } from "../lib/usage.ts";
@@ -524,6 +525,14 @@ try {
       { action: "ready", generation: 2 },
     ],
   );
+  await checkRunnerOutcomes({
+    web,
+    team: team.id,
+    actor,
+    project: retryId,
+    origin,
+    dir,
+  });
   await revoke();
   console.log(
     "Full quota, concurrent retry, stale delivery, revocation and generation history passed",

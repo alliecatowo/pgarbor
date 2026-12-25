@@ -497,6 +497,13 @@ try {
     expect(
       failures.events.filter((e) => e.action === "query-failed"),
     ).toHaveLength(2);
+    expect(
+      failures.events
+        .filter((e) => e.action === "query-failed")
+        .map((e) => e.failure)
+        .sort(),
+    ).toEqual(["busy", "statement"]);
+    expect(interrupted.events[0].failure).toBeNull();
     expect(failures.events.some((e) => e.action === "query-disconnected")).toBe(
       false,
     );
@@ -542,6 +549,9 @@ try {
       await sqlUsage.evaluate((el) => el.scrollWidth <= el.clientWidth),
     ).toBe(true);
     await click("Activity log");
+    await dialog.getByLabel("Event type").selectOption("failures");
+    await expect(dialog.getByText(/Runner busy ·/)).toBeVisible();
+    await expect(dialog.getByText(/Statement error ·/)).toBeVisible();
     await dialog.getByLabel("Event type").selectOption("disconnects");
     await expect(
       dialog.getByText("SQL client disconnected", { exact: true }),

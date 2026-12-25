@@ -61,6 +61,7 @@ export async function setup(pool, port) {
       [worker, "UPDATE pga_events SET payload_bytes=0 WHERE false"],
       [web, "INSERT INTO pga_events(organization_id) VALUES ('other')"],
       [web, "INSERT INTO pga_events(attempt_ms) VALUES (1)"],
+      [worker, "INSERT INTO pga_events(query_failure) VALUES ('busy')"],
       [worker, "INSERT INTO pga_events(fixture_revision) VALUES (1)"],
       [worker, "INSERT INTO pga_events(payload_bytes) VALUES (1)"],
       [worker, "SELECT migration_sql FROM pga_reviews"],
