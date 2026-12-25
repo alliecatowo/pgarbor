@@ -18,9 +18,9 @@ use crate::modify::{push_version, returning_input};
 struct CatalogUpdateOp {
     input: Box<dyn RowSource>,
     op: Op,
-    /// MERGE: the input slot that is NULL for a row without a source, and the slot where the old row of the
-    /// target begins.
-    merge: Option<(usize, usize)>,
+    /// MERGE: the input slot that is NULL for a row without a source, and the input slots of the columns of
+    /// the target's row.
+    merge: Option<(usize, Vec<usize>)>,
     table: Oid,
     ncols: usize,
     returning: Vec<BoundExpr>,
@@ -112,8 +112,11 @@ pub(crate) fn build(n: &ModifyTableNode, b: &mut BuildCtx) -> Result<Box<dyn Row
                 };
                 arms.push(Arm { condition: a.condition.clone(), action });
             }
-            let Some(Some(first)) = spec.target_slots.first() else { return Err(unsupported("merging into")) };
-            (Op::Change(arms), Some((spec.source_marker_slot as usize, *first as usize)))
+            let slots = spec.target_slots.iter().map(|s| s.map(|s| s as usize)).collect::<Option<Vec<_>>>();
+            let Some(slots) = slots.filter(|_| n.returning_system.is_empty()) else {
+                return Err(unsupported("merging into"));
+            };
+            (Op::Change(arms), Some((spec.source_marker_slot as usize, slots)))
         }
         _ => return Err(unsupported("writing")),
     };
@@ -156,15 +159,18 @@ impl CatalogUpdateOp {
             }
             Op::Change(arms) => arms,
         };
-        let first = match self.merge {
+        let cell = |place: usize| input.get(place).cloned().ok_or_else(|| PgError::internal("catalog row is too narrow"));
+        let old: Vec<Datum> = match &self.merge {
             // A source row without a target row, or the other way round, is not matched.
-            Some((source, first)) if input.get(source).is_none_or(Datum::is_null)
-                || input.get(first).is_none_or(Datum::is_null) => return Ok(None),
-            Some((_, first)) => first,
-            None => 0,
+            Some((source, slots))
+                if input.get(*source).is_none_or(Datum::is_null)
+                    || slots.first().and_then(|s| input.get(*s)).is_none_or(Datum::is_null) =>
+            {
+                return Ok(None)
+            }
+            Some((_, slots)) => slots.iter().map(|s| cell(*s)).collect::<Result<_>>()?,
+            None => (0..self.ncols).map(cell).collect::<Result<_>>()?,
         };
-        let old = input.get(first..first + self.ncols).ok_or_else(|| PgError::internal("catalog row is too narrow"))?;
-        let old = old.to_vec();
         let mut chosen = None;
         for arm in arms {
             if crate::eval::eval_opt_qual(ex, &arm.condition, &input)? {
@@ -229,7 +235,24 @@ impl CatalogUpdateOp {
                 continue;
             }
             let Some(shown) = change.new.as_ref().or(change.old.as_ref()) else { continue };
-            let mut row = returning_input(shown.clone(), &change.input, self.returning_extra_from);
+            let mut row = match self.merge {
+                // PG `ExecMerge`: the row shown, the old one, the new one, the input row and the action.
+                Some(_) => {
+                    let nulls = vec![Datum::Null; self.ncols];
+                    let action = if change.new.is_some() { "UPDATE" } else { "DELETE" };
+                    let mut row = shown.clone();
+                    row.extend_from_slice(change.old.as_deref().unwrap_or(&nulls));
+                    row.extend_from_slice(change.new.as_deref().unwrap_or(&nulls));
+                    row.extend_from_slice(&change.input);
+                    row.push(Datum::Text(action.into()));
+                    row.push(Datum::Oid(self.table));
+                    row.push(if change.new.is_some() { Datum::Oid(self.table) } else { Datum::Null });
+                    let out = crate::eval::eval_exprs(ex, &self.returning, &row)?;
+                    self.queue.push_back(out);
+                    continue;
+                }
+                None => returning_input(shown.clone(), &change.input, self.returning_extra_from),
+            };
             row.push(Datum::Oid(self.table));
             if self.returning_versions {
                 push_version(&mut row, change.old.as_deref().map(|r| (r, self.table)), self.ncols);
