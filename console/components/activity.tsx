@@ -29,6 +29,7 @@ import type { Project } from "./projects";
 const titles: Record<string, string> = {
   "query-started": "Server SQL requested",
   "query-finished": "Server SQL finished",
+  "query-disconnected": "SQL client disconnected",
   "query-failed": "Server SQL failed",
   queued: "Build queued",
   retry: "Retry queued",
@@ -170,6 +171,7 @@ function Timeline({
             <option value="all">All events</option>
             <option value="builds">Builds</option>
             <option value="queries">Server SQL</option>
+            <option value="disconnects">SQL disconnects</option>
             <option value="failures">Failures</option>
             <option value="reviews">PR reviews</option>
             <option value="exports">Exports</option>

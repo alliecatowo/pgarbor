@@ -384,25 +384,80 @@ try {
         async () =>
           (
             await admin.query(
-              "SELECT count(*)::int AS failures FROM pga_events WHERE team=$1 AND project=$2 AND action='query-failed'",
+              "SELECT count(*)::int AS disconnects FROM pga_events WHERE team=$1 AND project=$2 AND action='query-disconnected'",
               [team, project],
             )
-          ).rows[0].failures,
+          ).rows[0].disconnects,
         { timeout: 3500 },
       )
-      .toBe(3);
+      .toBe(1);
+    const interrupted = await (
+      await context.request.get(api + "/activity?category=disconnects")
+    ).json();
+    expect(interrupted.events).toHaveLength(1);
+    expect(interrupted.events[0].action).toBe("query-disconnected");
+    expect(interrupted.events[0].ms).toBeGreaterThan(0);
+    expect(JSON.stringify(interrupted)).not.toContain("pg_sleep");
+    const failures = await (
+      await context.request.get(api + "/activity?category=failures")
+    ).json();
+    expect(
+      failures.events.filter((e) => e.action === "query-failed"),
+    ).toHaveLength(2);
+    expect(failures.events.some((e) => e.action === "query-disconnected")).toBe(
+      false,
+    );
     await expect(
       dialog.getByText("22 of 30 team runs left", { exact: true }),
     ).toBeVisible();
-    await editor.fill("SELECT 731 AS recovered");
+    await editor.fill("SELECT 730 + 1 AS recovered");
     await dialog.getByRole("button", { name: "Run SQL", exact: true }).click();
-    await expect(dialog.getByText("731", { exact: true })).toBeVisible();
+    await expect(
+      dialog.getByRole("cell", { name: "731", exact: true }),
+    ).toBeVisible();
     await page.setViewportSize({ width: 1280, height: 900 });
     console.log(
       "Mobile stop removed sleeping container, counted admission and freed runner",
     );
     await dialog.getByRole("button", { name: "Close", exact: true }).click();
     await monthly.getByRole("button", { name: "Refresh usage" }).click();
+    await expect(
+      sqlUsage.getByText("1 disconnected", { exact: true }),
+    ).toBeVisible();
+    await expect(sqlUsage.getByText("2 failed", { exact: true })).toBeVisible();
+    await expect(
+      sqlUsage.getByText("6 succeeded", { exact: true }),
+    ).toBeVisible();
+    await page.setViewportSize({ width: 390, height: 850 });
+    // The synthetic expired admissions can fall in the previous UTC month.
+    const afterStop = await ledger(
+      admin,
+      id.split(" · ")[1],
+      new Date().toISOString().slice(0, 7),
+    );
+    expect(afterStop.disconnected_sql_runs).toBe("1");
+    expect(afterStop.disconnected_sql_ms).toBe(
+      String(interrupted.events[0].ms),
+    );
+    expect(afterStop.failed_sql_runs).toBe("2");
+    await expect(
+      sqlUsage.locator("li").filter({ hasText: "Canopy" }),
+    ).toContainText(
+      "1 disconnected · " + afterStop.unmeasured_sql_runs + " unmeasured · ",
+    );
+    expect(
+      await sqlUsage.evaluate((el) => el.scrollWidth <= el.clientWidth),
+    ).toBe(true);
+    await click("Activity log");
+    await dialog.getByLabel("Event type").selectOption("disconnects");
+    await expect(
+      dialog.getByText("SQL client disconnected", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      dialog.getByText("Server SQL failed", { exact: true }),
+    ).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await page.setViewportSize({ width: 1280, height: 900 });
     await expect(monthly.getByText(/Plan fit is unknown/)).toBeVisible();
     await expect(sqlUsage.getByText(/no recorded outcome/)).toBeVisible();
     console.log(

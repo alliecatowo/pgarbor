@@ -42,21 +42,21 @@ The last statement returns **0**. Highlight just the SELECT and press Cmd/Ctrl+E
 
 ## Stop a server query
 
-Choose **Stop query** while the query is running. The editor keeps your SQL. Closing the dialog also requests a stop. Check **Activity → Server SQL** if you need to know whether the run finished first.
+Choose **Stop query** while the query is running. The editor keeps your SQL. Closing the dialog also requests a stop. Check **Activity log → Server SQL** if you need to know whether the run finished first.
 
-An accepted attempt still uses one team slot. A run interrupted by the stop request appears as failed. A proxy can delay the disconnect, so the runner may stay busy until the query ends or times out. Wait for the runner to clear before submitting more work.
+An accepted attempt still uses one team slot. Open **Activity log → Event type → SQL disconnects** to find interrupted requests and their elapsed time. The server also records closed tabs and lost connections here. A disconnect alone cannot confirm when the container stopped. A proxy can delay the disconnect, so the runner may stay busy until the query ends or times out. Wait for the runner to clear before submitting more work.
 
 ## Read the team allowance
 
 Each team shares 30 attempts across its projects in a rolling hour. An attempt becomes available again one hour after it started. The meter warns after 24 attempts. At 30, the editor pauses submission and shows the next opening in UTC. Refresh the allowance to check for changes from teammates.
 
-An accepted run counts even when the SQL fails or the runner is busy. A request rejected because the team is already at its limit consumes no slot. If a response is interrupted, check **Activity → Server SQL** before retrying. The pilot has no usage charges.
+An accepted run counts even when the SQL fails or the runner is busy. A request rejected because the team is already at its limit consumes no slot. If a response is interrupted, check **Activity log → Server SQL** before retrying. The pilot has no usage charges.
 
 ## Find the projects using your runs
 
 Organization owners can open **Teams → Monthly usage → Server SQL** after a run. Pick this month or last month, then select an active UTC day to compare projects. Each bar shows the project's share of accepted requests across enabled teams you belong to. The hourly allowance applies separately to each team.
 
-A run that crosses midnight belongs to the day it started. Failed runs count toward elapsed time. An unmeasured run may still be in progress. Refresh after it finishes. If an outcome stays missing, ask your operator to check the runner. The console withholds the plan recommendation when timings are incomplete.
+A run that crosses midnight belongs to the day it started. Failed runs and time before a disconnect count toward elapsed time. Blue segments show disconnects separately from failures in red. An unmeasured run may still be in progress. Refresh after it finishes. If an outcome stays missing, ask your operator to check the runner. The console withholds the plan recommendation when timings are incomplete.
 
 **Usage JSON** downloads the whole selected month even when the chart shows one day. It includes daily counts and elapsed milliseconds for each project. It excludes SQL text and results. Keep the file private because it identifies teams and projects.
 

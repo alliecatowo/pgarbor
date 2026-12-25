@@ -13,7 +13,13 @@ const categories = {
     "retry",
     "ready",
   ],
-  queries: ["query-started", "query-finished", "query-failed"],
+  queries: [
+    "query-started",
+    "query-finished",
+    "query-failed",
+    "query-disconnected",
+  ],
+  disconnects: ["query-disconnected"],
   failures: ["attempt-error", "failed", "query-failed"],
   exports: ["export"],
   access: ["fixture-paused", "fixture-resumed"],
@@ -94,7 +100,7 @@ export async function activity(
     const { rows } = await db.query<ActivityEvent>(
       `
       SELECT e.event_id AS id,e.project,p.name,e.action,e.at,
-        coalesce(e.attempt_ms,e.ready_ms) AS ms, e.payload_bytes AS bytes,
+        coalesce(CASE WHEN e.query_ms<=2147483647 THEN e.query_ms::int END,e.attempt_ms,e.ready_ms) AS ms, e.payload_bytes AS bytes,
         e.generation,e.reconstructed,
         CASE WHEN e.actor ~ '^github:[0-9]+:[0-9]+:[0-9]+$' THEN split_part(e.actor,':',3) END AS run
       FROM public.pga_events e JOIN public.pga_projects p ON p.team=e.team AND p.id=e.project

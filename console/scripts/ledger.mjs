@@ -39,6 +39,8 @@ export async function ledger(db, organization, month) {
       coalesce(sum(attempt_ms) FILTER(WHERE action='attempt-error'),0) AS failed_attempt_ms,
       count(*) FILTER(WHERE action='query-started') AS sql_runs,
       count(*) FILTER(WHERE action='query-started' AND q.ms IS NULL) AS unmeasured_sql_runs,
+      count(*) FILTER(WHERE q.outcome='query-disconnected') AS disconnected_sql_runs,
+      coalesce(sum(q.ms) FILTER(WHERE q.outcome='query-disconnected'),0) AS disconnected_sql_ms,
       count(*) FILTER(WHERE q.outcome='query-failed') AS failed_sql_runs,
       coalesce(sum(q.ms),0) AS measured_sql_ms,
       coalesce(sum(q.ms) FILTER(WHERE q.outcome='query-failed'),0) AS failed_sql_ms
@@ -54,6 +56,11 @@ export async function ledger(db, organization, month) {
     [organization, month + "-01"],
   );
   if (!summary) throw Error("No ledger evidence");
+  // Keep previously closed statements byte-compatible when no disconnect was recorded.
+  if (summary.disconnected_sql_runs === "0") {
+    delete summary.disconnected_sql_runs;
+    delete summary.disconnected_sql_ms;
+  }
   // Preserve existing signed-off baselines for periods without server SQL.
   if (summary.sql_runs === "0") {
     for (const field of [

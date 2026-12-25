@@ -5,6 +5,7 @@ CREATE INDEX IF NOT EXISTS pga_sql_admission_time ON public.pga_events(at) INCLU
 CREATE OR REPLACE VIEW public.pga_health AS
 WITH recent_sql AS (
   SELECT count(*) AS sql_runs,
+    count(*) FILTER (WHERE r.action='query-disconnected') AS sql_disconnects,
     count(*) FILTER (WHERE r.action='query-failed') AS sql_failures,
     count(*) FILTER (WHERE r.query_ms IS NULL AND a.at<now()-interval '2 minutes') AS sql_unpaired,
     coalesce(percentile_disc(0.95) WITHIN GROUP (ORDER BY r.query_ms),0) AS sql_p95_ms
@@ -22,7 +23,8 @@ SELECT
   (SELECT sql_runs FROM recent_sql) AS sql_runs,
   (SELECT sql_failures FROM recent_sql) AS sql_failures,
   (SELECT sql_unpaired FROM recent_sql) AS sql_unpaired,
-  (SELECT sql_p95_ms FROM recent_sql) AS sql_p95_ms
+  (SELECT sql_p95_ms FROM recent_sql) AS sql_p95_ms,
+  (SELECT sql_disconnects FROM recent_sql) AS sql_disconnects
 FROM public.pga_projects;
 REVOKE ALL ON public.pga_health FROM PUBLIC;
 COMMIT;

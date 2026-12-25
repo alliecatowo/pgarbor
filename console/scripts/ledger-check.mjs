@@ -162,6 +162,7 @@ async function checkSqlRuns(db, organization, id, evidence) {
   assert.deepEqual(shadow(pending, input).blockers, ["unmeasured_sql_runs"]);
   await finish(first, "query-finished", 53);
   const complete = await report();
+  assert.equal(complete.disconnected_sql_runs, undefined);
   assert.equal(complete.failed_sql_runs, "1");
   assert.equal(complete.failed_sql_ms, "17");
   assert.equal(complete.measured_sql_ms, "70");
@@ -170,6 +171,28 @@ async function checkSqlRuns(db, organization, id, evidence) {
   ]);
   input.observed.measured_sql_ms = "70";
   assert.deepEqual(shadow(complete, input).blockers, []);
+  const extra = await db.query(
+    `INSERT INTO pga_events(team,project,actor,action,at)
+     SELECT team,id,'operator','query-started','2021-01-31 23:59:59+00'
+     FROM pga_projects WHERE id=$1 RETURNING event_id`,
+    [id],
+  );
+  const admission = extra.rows[0].event_id;
+  await reject(
+    () => finish(admission, "query-disconnected", 10, "other"),
+    "P0001",
+  );
+  await reject(() => finish(null, "query-disconnected", null), "P0001");
+  await finish(admission, "query-disconnected", 33);
+  await reject(() => finish(admission, "query-finished", 34), "23505");
+  const counted = await report();
+  assert.equal(counted.sql_runs, "3");
+  assert.equal(counted.failed_sql_runs, "1");
+  assert.equal(counted.failed_sql_ms, "17");
+  assert.equal(counted.disconnected_sql_runs, "1");
+  assert.equal(counted.disconnected_sql_ms, "33");
+  assert.equal(counted.measured_sql_ms, "103");
+  assert.equal(counted.unmeasured_sql_runs, "0");
   assert.equal((await ledger(db, organization, "2021-02")).sql_runs, undefined);
   console.log(
     "SQL timing, missing outcomes, duplicate protection and admission-month reconciliation passed",

@@ -259,7 +259,12 @@ export async function serverSql(
     ),
   );
   const denied = await authorize(
-    response.ok ? "query-finished" : "query-failed",
+    // A transport abort can also mean a tab closed or a proxy dropped the client.
+    request.signal.aborted
+      ? "query-disconnected"
+      : response.ok
+        ? "query-finished"
+        : "query-failed",
     { start: source.start, ms: Math.ceil(performance.now() - began) },
   );
   return denied instanceof Response ? denied : response;
