@@ -752,15 +752,29 @@ impl Session {
             }
         }
         // The caller ends the statement's transaction as it does for any other.
-        self.ensure_txn()?;
-        if own_transactions {
-            let txn = self.live_txn()?;
-            txn.set_limits(limits);
-            txn.begin_statement()?;
+        let mut attempt = 0;
+        let queued = self.pending_notices.len();
+        loop {
+            attempt += 1;
+            self.ensure_txn()?;
+            if own_transactions || attempt > 1 {
+                let txn = self.live_txn()?;
+                txn.set_limits(limits);
+                txn.begin_statement()?;
+            }
+            let env = self.refresh_env()?;
+            match self.with_exec(command, &env, Vec::new(), Vec::new(), |cx| finish_vacuum(cx, v)) {
+                Ok(((), side)) => {
+                    notices.extend(side.notices);
+                    break;
+                }
+                Err(e) if attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) && self.read_committed() => {
+                    self.pending_notices.truncate(queued);
+                    self.end_transaction(false)?;
+                }
+                Err(e) => return Err(e),
+            }
         }
-        let env = self.refresh_env()?;
-        let ((), side) = self.with_exec(command, &env, Vec::new(), Vec::new(), |cx| finish_vacuum(cx, v))?;
-        notices.extend(side.notices);
         Ok(StatementResult::Command { tag: command.to_string() })
     }
 

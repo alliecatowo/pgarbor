@@ -700,8 +700,13 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
     let shown = work.toast.unwrap_or(oid);
     let snap = cx.se.env.snapshot().clone();
     let wait = if v.skip_locked { WaitPolicy::SkipLocked } else { WaitPolicy::Block };
-    // VACUUM FULL rewrites the table (PG `vacuum_rel`); everything else runs alongside readers and writers.
-    let mode = if v.vacuum && v.full { LockMode::AccessExclusive } else { LockMode::ShareUpdateExclusive };
+    // VACUUM FULL rewrites the table (PG `vacuum_rel`); virtual system catalogs are skipped and must
+    // never take AccessExclusiveLock (which deadlocks with concurrent catalog readers in DDL sessions).
+    let mode = if v.vacuum && v.full && snap.relation(oid).is_some() {
+        LockMode::AccessExclusive
+    } else {
+        LockMode::ShareUpdateExclusive
+    };
     if !cx.txn.lock_relation(oid, mode, wait)? {
         let name = snap.class_identity(shown).map(|(_, name, _)| name).unwrap_or_default();
         if !v.skip_locked {
