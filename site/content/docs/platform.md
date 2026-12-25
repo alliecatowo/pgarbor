@@ -16,13 +16,19 @@ weight = 18
 
 The useful handoff is a reproducible fixture. A reviewer should be able to download the exact database that failed CI, open it offline and hand a minimal case to an agent. Keep sensitive information out of fixtures. A branch contains its parent's data.
 
-## Rehearse a review locally
+## Try the web console
+
+Open the [PGArbor console](https://pgarbor-console.vercel.app/). Create a branch called `ticket-price`. Under **Examples**, choose **Raise one ticket price**, then run the SQL. Choose **Compare**, select `main` and the `shows` table. The two rows show the old and new prices. The SQL runs in your browser. Refreshing clears the session.
+
+Run `mise run platform` from a checkout for the Next.js app on loopback. Hosted sign-in and shared databases are unavailable in the public sandbox.
+
+## Run a private review locally
 
 From a trusted checkout, install [mise](https://mise.jdx.dev/). Only run the operator app on a private development machine. Every local process with access to the console can act as the operator. Keep it on loopback.
 
 ```sh
 mise install
-mise run platform
+mise run platform operator
 ```
 
 Visit [the local team console](http://127.0.0.1:8732). Create a team, add a project, and enter a space-separated set of pull requests and a revision. This labels a real database fork. Choose **Restore to new project** to verify a separate copy. Observe the action times and status. The local console uses disposable files on the same machine.
