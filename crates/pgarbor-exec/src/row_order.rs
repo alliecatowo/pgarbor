@@ -23,8 +23,8 @@ use std::ops::{Bound, Range};
 use pgarbor_common::page::{block_of, offset_of, slot_at, CAPACITY, LINE_POINTER, ROWS_PER_BLOCK};
 use pgarbor_common::rowver::{encode_page_room, page_room_key, PageRoom};
 use pgarbor_common::rowver::{
-    decode_free_slots, encode_free_slots, position_key, position_value, positions_key, split_position, split_vacated, vacated_end,
-    vacated_key,
+    decode_free_slots, encode_free_slots, position_key, position_value, positions_key, split_position, split_vacated, vacated_by, vacated_end,
+    vacated_key, vacated_value,
 };
 use pgarbor_common::{Oid, PgError, Result, RowHeader};
 use pgarbor_core::locks::LockMode;
@@ -231,7 +231,10 @@ pub(crate) fn leave(cx: &mut ExecContext, relid: Oid, version: &RowHeader) -> Re
     if version.moved {
         cx.txn.delete_fresh(&position_key(relid, version.slot))?;
     }
-    cx.txn.put_fresh(&vacated_key(relid, version.slot), &[])
+    // The id of the whole transaction, as in the record of the row (`heap_space`): VACUUM keeps the place of
+    // the version while some snapshot does not see that transaction.
+    let xid = cx.txn.request_xid();
+    cx.txn.put_fresh(&vacated_key(relid, version.slot), &vacated_value(xid))
 }
 
 /// Forget the places of all rows of `relid`, whose storage is replaced.
@@ -267,8 +270,9 @@ pub(crate) struct UsedSlots {
     runs: Vec<Range<u64>>,
     /// The slots that were free before.
     free: Vec<Range<u64>>,
-    /// The slots whose version was deleted or replaced, and was not removed yet.
-    vacated: Vec<u64>,
+    /// The slots whose version was deleted or replaced and was not removed yet, with the transaction that
+    /// did it.
+    vacated: Vec<(u64, u64)>,
     /// Versions given to [`UsedSlots::add`], and their bytes.
     seen: (u64, u64),
 }
@@ -323,15 +327,18 @@ impl UsedSlots {
     }
 
     /// The other slots, ascending. `keep_dead`: VACUUM left the line pointers of dead rows because indexes
-    /// still refer to them, so only slots that were free before are. `recent`: dead rows that a snapshot
-    /// may still see stay, with the bytes they take, taken to be those of an average row.
-    pub(crate) fn free(mut self, keep_dead: bool, recent: bool) -> Room {
-        if recent {
-            let taken = gaps(self.runs.iter().chain(&self.free).cloned().collect(), self.end);
-            let len = u32::try_from(self.seen.1.checked_div(self.seen.0).unwrap_or(32)).unwrap_or(CAPACITY);
-            for &slot in self.vacated.iter().filter(|s| taken.iter().any(|run| run.contains(s))) {
+    /// still refer to them, so only slots that were free before are. A version that a transaction from
+    /// `recent_from` on ended may still be seen: its slot stays taken, with the bytes of an average row
+    /// (PG `HeapTupleSatisfiesVacuumHorizon` decides row by row).
+    pub(crate) fn free(mut self, keep_dead: bool, recent_from: u64) -> Room {
+        let unused = gaps(self.runs.clone(), self.end);
+        let len = u32::try_from(self.seen.1.checked_div(self.seen.0).unwrap_or(32)).unwrap_or(CAPACITY);
+        for &(slot, xid) in &self.vacated {
+            let at = unused.partition_point(|run| run.end <= slot);
+            if xid >= recent_from && unused.get(at).is_some_and(|run| run.contains(&slot)) {
                 let bytes = self.bytes.entry(block_of(slot)).or_default();
                 *bytes = bytes.saturating_add(len);
+                self.runs.push(slot..slot + 1);
             }
         }
         if keep_dead {
@@ -343,16 +350,18 @@ impl UsedSlots {
     }
 }
 
-/// The slots below `end` with a record that their version is gone.
-fn vacated_slots(cx: &ExecContext, relid: Oid, end: u64) -> Result<Vec<u64>> {
+/// The slots below `end` with a record that a transaction ended their version, and the transaction. Records
+/// that name none are of older builds, whose transactions ended before the file was opened.
+fn vacated_slots(cx: &ExecContext, relid: Oid, end: u64) -> Result<Vec<(u64, u64)>> {
     let (mut lower, upper) = (Bound::Included(vacated_key(relid, 0)), vacated_key(relid, end));
     let mut slots = Vec::new();
     loop {
         cx.txn.check_interrupts()?;
         let batch = kv_scan_vec(&*cx.txn, lower.as_ref().map(Vec::as_slice), Bound::Excluded(&upper), SCAN_BATCH)?;
-        for (key, _) in &batch {
-            let slot = key.last_chunk::<8>().ok_or_else(|| PgError::corruption("invalid record of a free slot"))?;
-            slots.push(u64::from_be_bytes(*slot));
+        for (key, value) in &batch {
+            if let Some(xid) = vacated_by(value) {
+                slots.push((split_vacated(key)?, xid));
+            }
         }
         match batch.into_iter().last() {
             Some((key, _)) => lower = Bound::Excluded(key),
@@ -494,9 +503,12 @@ mod tests {
             used.add(&version, 32);
         }
         let runs = used.runs.clone();
-        assert_eq!(used.free(false, false).runs, [2..3, 9..10, 11..14]);
-        assert_eq!(UsedSlots { bytes: BTreeMap::new(), end: 14, runs, free: vec![9..10, 12..13], vacated: Vec::new(), seen: (0, 0) }.free(true, false).runs, [9..10, 12..13]);
+        assert_eq!(used.free(false, u64::MAX).runs, [2..3, 9..10, 11..14]);
+        assert_eq!(UsedSlots { bytes: BTreeMap::new(), end: 14, runs, free: vec![9..10, 12..13], vacated: Vec::new(), seen: (0, 0) }.free(true, u64::MAX).runs, [9..10, 12..13]);
         assert_eq!(gaps(Vec::new(), 1), []);
+        // Only the versions ended by transactions that some snapshot does not see keep their slot.
+        let used = UsedSlots { bytes: BTreeMap::new(), end: 6, runs: vec![1..2], free: vec![5..6], vacated: vec![(2, 7), (3, 8), (4, 9), (5, 9)], seen: (1, 32) };
+        assert_eq!(used.free(false, 8).runs, [2..3]);
         // A version written since VACUUM started.
         assert_eq!(gaps(vec![5..6], 3), [1..3]);
     }
