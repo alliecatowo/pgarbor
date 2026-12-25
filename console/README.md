@@ -35,6 +35,24 @@ Configure a dedicated managed PostgreSQL database with verified TLS for the dire
 
 From `console/`, with the above environment supplied by your secret manager, run `mise exec -- node scripts/schema.mjs` to print the [Better Auth schema plan](https://better-auth.com/docs/concepts/database). Review it and use your database migration process before enabling sign-in. The app does not apply migrations. The isolated directory test uses temporary in-memory SQLite and test-only email credentials. The deployed app has no password sign-in or shared test user.
 
+### Invite and manage teammates
+
+Sign in with GitHub and open **Teams**. Create or select an organization. The active organization appears above its people. Each organization supports five people in the pilot.
+
+1. An owner or admin selects **Invite member**, enters the verified email shown in the recipient’s console, and chooses an optional team. The default role is member. The owner can also invite an admin.
+2. The recipient opens **Teams → Invitations → Review invitation**. Check the inviter’s address, organization slug and role before accepting. Accepting switches the active organization. Invitations expire after 48 hours. They appear in the app only. No email is sent.
+3. Select **Refresh directory** to see new members without reloading the SQL editor. Cancel an outstanding invitation from the people list. To change team access, join the team and expand its members. Removing a member from a team leaves their organization membership in place.
+4. To end organization access, select **Remove** beside the person in the organization list and confirm. Admins can rejoin teams, so team removal alone is insufficient for offboarding. Review pending invitations separately. Revocation cannot recall files already downloaded.
+
+| Access | Organization member | Admin | Owner |
+| --- | --- | --- | --- |
+| View assigned team project status | Yes | Yes | Yes |
+| Create teams, invite members, join teams directly | No | Yes | Yes |
+| Create, export and review snapshots on joined teams | No | Yes | Yes |
+| View monthly usage for joined teams | No | No | Yes |
+
+Project features also require an operator-enabled team. The organization directory uses [Better Auth](https://www.better-auth.com/docs/plugins/organization). Run `mise run platform projects browser` for a two-session drill covering invitation cancellation, verified acceptance on mobile, team removal, reassignment and organization revocation. The drill uses isolated test identities and sends no messages.
+
 ## Team project pilot
 
 Use disposable data. This path provisions downloadable, immutable PGArbor files. It has no public SQL listener. No customer SQL or file uploads are accepted. The web app submits work to [Graphile Worker](https://worker.graphile.org/docs/sql-add-job) in the same PostgreSQL transaction as the project and its activity event. The worker runs the native PGArbor CLI in a fresh directory, verifies the output, then checks membership again before recording the file. It exports the original main branch to make independent copies.
