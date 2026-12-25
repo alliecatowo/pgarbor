@@ -230,14 +230,41 @@ struct ChildResult {
     trivial_tlist: bool,
 }
 
-/// PG `pg_leftmost_one_pos32(n) + 1` for `n > 0`.
-pub(crate) fn parallel_append_workers(partial_pathlist: &[SetOpPath], enable_parallel_append: bool, max_workers: u32) -> u32 {
-    let mut parallel_workers = partial_pathlist.iter().map(|p| p.parallel_workers).max().unwrap_or(0);
-    if enable_parallel_append && !partial_pathlist.is_empty() {
-        let for_children = u32::BITS - (partial_pathlist.len() as u32).leading_zeros();
+/// PG `pg_leftmost_one_pos32(n) + 1` worker count rule from `prepunion.c` (`generate_union_paths`) and
+/// `allpaths.c` (`add_paths_to_append_rel`).
+pub(crate) fn parallel_append_worker_count(
+    max_child_workers: u32,
+    num_children: usize,
+    enable_parallel_append: bool,
+    max_workers: u32,
+) -> u32 {
+    let mut parallel_workers = max_child_workers;
+    if enable_parallel_append && num_children > 0 {
+        let for_children = u32::BITS - (num_children as u32).leading_zeros();
         parallel_workers = parallel_workers.max(for_children).min(max_workers);
     }
     parallel_workers
+}
+
+/// PG `pg_leftmost_one_pos32(n) + 1` for `n > 0`.
+pub(crate) fn parallel_append_workers(partial_pathlist: &[SetOpPath], enable_parallel_append: bool, max_workers: u32) -> u32 {
+    let max_child = partial_pathlist.iter().map(|p| p.parallel_workers).max().unwrap_or(0);
+    parallel_append_worker_count(max_child, partial_pathlist.len(), enable_parallel_append, max_workers)
+}
+
+/// PG `plan_union_children` flattening predicate: a child UNION may fold into its parent UNION only when
+/// `all` is compatible (`child_all == parent_all || child_all`) and column type OIDs and collations match.
+pub(crate) fn same_union_signature(
+    child_all: bool,
+    parent_all: bool,
+    child_types: &[TypeId],
+    parent_types: &[TypeId],
+    child_collations: &[Oid],
+    parent_collations: &[Oid],
+) -> bool {
+    (child_all == parent_all || child_all)
+        && child_types.iter().map(|t| t.oid).eq(parent_types.iter().map(|t| t.oid))
+        && child_collations == parent_collations
 }
 
 fn parallel_divisor(leader_participation: bool, parallel_workers: u32) -> f64 {
@@ -667,7 +694,7 @@ fn generate_recursion_path(
     Ok((result_rel, tlist))
 }
 
-fn check_types_hashable(st: &PlannerState<'_>, types: &[TypeId]) -> Result<bool> {
+pub(crate) fn check_types_hashable(st: &PlannerState<'_>, types: &[TypeId]) -> Result<bool> {
     for &ty in types {
         if !matches!(ty.oid, oids::RECORD | oids::RECORD_ARRAY) && !is_hashable(st.ctx.env, ty)? {
             return Ok(false);
@@ -1391,9 +1418,14 @@ fn plan_union_children(
     while let Some(set_op) = pending.pop() {
         if let SetOpTree::Op(op) = set_op {
             if op.op == top_union.op
-                && (op.all == top_union.all || op.all)
-                && op.col_types.iter().map(|t| t.oid).eq(top_union.col_types.iter().map(|t| t.oid))
-                && op.col_collations == top_union.col_collations
+                && same_union_signature(
+                    op.all,
+                    top_union.all,
+                    &op.col_types,
+                    &top_union.col_types,
+                    &op.col_collations,
+                    &top_union.col_collations,
+                )
             {
                 // Push rarg then larg so larg is popped first (left-to-right order, matching PG lcons).
                 pending.push(&op.rarg);
