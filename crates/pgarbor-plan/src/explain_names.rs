@@ -634,15 +634,17 @@ pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
                 break;
             }
         }
-        // Drain main-query subplans in FIFO order; uncorrelated (`n_params == 0`) subplans are printed
-        // as fallback blocks by `explain_fmt.rs`, while correlated subplans referenced only inside
-        // `GROUPING(...)` are never executed and skipped (`groupingsets:2405,2455`).
-        collector.pending_subplans.extend(root_subplans);
+        // Drain main-query subplans with uncorrelated (`n_params == 0`) fallback blocks first in
+        // ascending plan-id order, then reachable root subplans in FIFO order (matching PG 18.7
+        // `planner.c:568-575`: `InitPlan 1` ahead of `InitPlan 2` in `rowsecurity_sje`, and
+        // `SubPlan 2` ahead of `SubPlan 3` in `returning:1023`), while correlated subplans referenced
+        // only inside `GROUPING(...)` are never executed and skipped (`groupingsets:2405,2455`).
         for (i, sub) in st.subplans.iter().enumerate() {
             if sub.n_params == 0 {
                 collector.pending_subplans.push_back(i as u32);
             }
         }
+        collector.pending_subplans.extend(root_subplans);
         loop {
             let mut progressed = false;
             while let Some(sub_id) = collector.pending_subplans.pop_front() {
