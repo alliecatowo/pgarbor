@@ -137,6 +137,7 @@ export async function serverSql(
   const socket = process.env.PGARBOR_COMPUTE_SOCKET;
   const id = new URL(request.url).searchParams.get("project");
   if (
+    settings.PGARBOR_EXPORT_ONLY === "1" ||
     !socket ||
     !id ||
     !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id) ||

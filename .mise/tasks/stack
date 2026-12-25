@@ -5,12 +5,12 @@ set -euo pipefail
 unset PGARBOR_SURFACE
 case "${1:-start}" in
   capacity|record-restore) cd console; exec node scripts/stack.mjs "$@" ;;
-  start|check|backup|backup-status) ;;
-  *) echo 'Usage: mise run stack [start|check|backup|backup-status|record-restore ABSOLUTE_REPORT_PATH|capacity ORG_ID SLOTS]' >&2; exit 2 ;;
+  start|export-only|resume|check|backup|backup-status) ;;
+  *) echo 'Usage: mise run stack [start|export-only|resume|check|backup|backup-status|record-restore ABSOLUTE_REPORT_PATH|capacity ORG_ID SLOTS]' >&2; exit 2 ;;
 esac
 export MISE_LOCKFILE=false
 tools=(postgres@18.7)
-if [[ "${1:-start}" != start ]]; then tools+=(age@1.4.0 rclone@1.76.1); fi
+if [[ "${1:-start}" =~ ^(check|backup|backup-status)$ ]]; then tools+=(age@1.4.0 rclone@1.76.1); fi
 mise install "${tools[@]}" >&2
 if [[ "${1:-}" == backup || "${1:-}" == backup-status ]]; then
   cd console
@@ -39,5 +39,5 @@ export PGARBOR_STACK_BUILD="$build"
 if [[ "${1:-start}" == check ]]; then
   mise exec "${tools[@]}" -- node scripts/stack-check.mjs
 else
-  mise exec postgres@18.7 -- node scripts/stack.mjs start
+  mise exec postgres@18.7 -- node scripts/stack.mjs "${1:-start}"
 fi

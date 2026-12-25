@@ -39,6 +39,7 @@ export type Project = {
 export type ProjectList = {
   projects: Project[];
   manage: boolean;
+  exportOnly?: boolean;
   serverSql?: boolean;
   coverage?: Coverage;
   activation?: { enabled: boolean; slots: number; used: number };
@@ -67,7 +68,9 @@ export default function Projects({
     },
     {
       refreshInterval: (d) =>
-        d?.projects.some((p) => p.status === "queued") ? 3000 : 30000,
+        !d?.exportOnly && d?.projects.some((p) => p.status === "queued")
+          ? 3000
+          : 30000,
       shouldRetryOnError: false,
     },
   );
@@ -165,6 +168,12 @@ export default function Projects({
   if (!data) return <p>Loading team projects…</p>;
   const activation = data.activation;
   if (activation && !activation.enabled) {
+    if (data.exportOnly)
+      return (
+        <p className="my-3 text-sm">
+          Team activation is paused during export-only mode.
+        </p>
+      );
     const available = activation.used < activation.slots;
     return (
       <div className="mt-4 rounded-xl border bg-muted/25 p-4">
@@ -233,7 +242,7 @@ export default function Projects({
         >
           <RefreshCw className={isValidating ? "animate-spin" : ""} />
         </Button>
-        {data.manage && (
+        {data.manage && !data.exportOnly && (
           <Button disabled={full} onClick={() => setCreate("new")}>
             <Plus />
             New project
@@ -244,7 +253,7 @@ export default function Projects({
         Private pilot · Verified .pga snapshots for offline development. The
         browser sandbox runs separately.
       </p>
-      {activation && (
+      {activation && !data.exportOnly && (
         <div className="mb-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
           <Badge variant="outline">
             {activation.used} / {activation.slots} team slots
@@ -288,10 +297,24 @@ export default function Projects({
           ))}
         </dl>
       )}
+      {data.exportOnly && (
+        <div
+          role="status"
+          className="mb-3 rounded-lg border bg-muted/50 p-3 text-sm"
+        >
+          <strong>Export-only mode</strong>
+          <p>
+            Project builds and server SQL are paused.{" "}
+            {data.manage
+              ? "Download a ready snapshot or open it in your browser to keep working locally."
+              : "Ask a team owner or administrator for an export."}
+          </p>
+        </div>
+      )}
       {data.manage && data.coverage && (
         <BackupCoverage report={data.coverage} ready={ready} />
       )}
-      {delayed && (
+      {delayed && !data.exportOnly && (
         <p
           role="status"
           className="mb-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-900"
@@ -321,7 +344,7 @@ export default function Projects({
           </Badge>
           {p.status === "failed" && (
             <div className="flex flex-wrap gap-2 items-center">
-              {data.manage && p.generation < 2 ? (
+              {data.manage && !data.exportOnly && p.generation < 2 ? (
                 <>
                   <small>
                     Check worker access first. Uses the same project slot.
@@ -356,15 +379,17 @@ export default function Projects({
               >
                 Open in SQL <ArrowUpRight />
               </a>
-              <Button
-                variant="outline"
-                disabled={full}
-                onClick={() => setCreate(p)}
-              >
-                <Copy />
-                Copy
-              </Button>
-              {p.template !== "copy" && (
+              {!data.exportOnly && (
+                <Button
+                  variant="outline"
+                  disabled={full}
+                  onClick={() => setCreate(p)}
+                >
+                  <Copy />
+                  Copy
+                </Button>
+              )}
+              {!data.exportOnly && p.template !== "copy" && (
                 <Button
                   variant="outline"
                   onClick={async () => {
@@ -396,7 +421,7 @@ export default function Projects({
         </div>
       ))}
       <ActivityLog projects={data.projects} team={team} user={user} org={org} />
-      {data.manage && (
+      {data.manage && !data.exportOnly && (
         <Reviews
           team={team}
           user={user}
@@ -405,7 +430,7 @@ export default function Projects({
         />
       )}
       <Dialog
-        open={!!create}
+        open={!!create && !data.exportOnly}
         onOpenChange={(v) => {
           if (!v && !saving) setCreate(null);
         }}

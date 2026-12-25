@@ -41,6 +41,17 @@ Replace all four example values. Use the canonical origin without a trailing sla
 - To override defaults, export `PGARBOR_STACK_HOME` (absolute private directory), `PGARBOR_STACK_PORT` (3019) or `PGARBOR_STACK_DB_PORT` (55439) consistently in both terminals. Use distinct ports per stack.
 - This pilot runs a single worker and stores team snapshots. It has no high availability, built-in scheduling, live billing or hosted SQL endpoints. For dedicated infrastructure and optional GitHub integrations see the [operator guide](README.md#team-project-pilot).
 
+## Pause project operations
+
+For an export window or maintenance affecting **every organization on this private stack**, stop the foreground stack with Ctrl+C. Wait for shutdown, then run `mise run stack export-only` with the same host settings. Use an existing initialized stack. Keep the identity provider, proxy and console available.
+
+1. Confirm the startup message **Export-only mode** and the banner in **Teams → Database projects**. The stack skips the worker and the optional Docker SQL runner. The API refuses builds, copies, retries and slot changes. Already queued jobs wait for resume.
+2. Have an owner or admin who belongs to the team download a ready file and run `pgarbor --json verify FILE.pga`. The normal grant checks and export log remain active. Sign-in, membership management, migrations, activity and backups still use the control database.
+3. Ordinary restarts preserve the pause via the private `export-only` marker alongside `keys.json`. Preserve it in stopped-host copies. Project archives alone do not contain this state.
+4. When ready to process queued jobs, stop the stack and run `mise run stack resume`. This clears the marker after the database binding check. Include your usual compute setting if you need server SQL. Verify a new project finishes.
+
+This operational pause has no automatic expiry or billing integration. Use a separate stack for an independent window. It cannot stop separately managed workers or lock a database for forensic recovery.
+
 ## Schedule encrypted project backups
 
 The operator can archive a running stack without stopping the worker. Each archive contains organizations, teams, projects and events. A restore goes into quarantine. Keep separate recovery plans for identity, access grants, queued work and the rest of the host.

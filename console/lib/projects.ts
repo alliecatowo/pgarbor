@@ -57,6 +57,15 @@ export async function projects(
   settings: Record<string, string | undefined> = process.env,
 ) {
   if (!team) return missing();
+  const exportOnly = settings.PGARBOR_EXPORT_ONLY === "1";
+  if (exportOnly && request.method !== "GET")
+    return json(
+      {
+        message:
+          "Project changes are paused. Download a ready snapshot instead.",
+      },
+      409,
+    );
   const fixed = settings.PGARBOR_PROJECT_TEAMS?.split(/\s+/).includes(team);
   if (request.method === "PUT" || request.method === "DELETE") {
     if (
@@ -162,6 +171,7 @@ export async function projects(
     if (!enabled) {
       if (!allocation) return missing();
       return json({
+        exportOnly,
         projects: [],
         events: [],
         manage: false,
@@ -182,6 +192,7 @@ export async function projects(
         [team],
       );
       return json({
+        exportOnly,
         projects: rows,
         events: events.rows,
         manage,
