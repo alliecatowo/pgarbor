@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
-import { access } from "./projects.ts";
+import { access, projectEnabled } from "./projects.ts";
 
 import { numeric, resolve, type Rule, type Pin } from "./review-github.ts";
 type Actor = { organizationId: string; userId: string };
@@ -67,7 +67,10 @@ export async function reviews(
   lookup = fetch,
   settings: Record<string, string | undefined> = process.env,
 ) {
-  if (!team || !settings.PGARBOR_PROJECT_TEAMS?.split(/\s+/).includes(team))
+  if (
+    !team ||
+    !(await projectEnabled(pool, team, actor.organizationId, settings))
+  )
     return missing();
   const rules = policy(team, actor.organizationId, settings);
   if (!rules.size || !(await permitted(pool, team, actor))) return missing();

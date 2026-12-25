@@ -1,6 +1,7 @@
 "use client";
 import { Reviews } from "./reviews";
-import useSWR from "swr";
+import useSWR, { useSWRConfig } from "swr";
+import { usageKey } from "./usage";
 import { useState } from "react";
 import { Database, Download, Plus, Copy, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
@@ -26,6 +27,7 @@ type Project = {
 type Data = {
   projects: Project[];
   manage: boolean;
+  activation?: { enabled: boolean; slots: number; used: number };
   events: {
     project: string;
     action: string;
@@ -42,6 +44,7 @@ export default function Projects({
   user: string;
   org: string;
 }) {
+  const { mutate: refresh } = useSWRConfig();
   const url = "/api/teams/" + encodeURIComponent(team) + "/projects";
   const [create, setCreate] = useState<Project | "new" | null>(null);
   const [saving, setSaving] = useState(false);
@@ -60,6 +63,39 @@ export default function Projects({
       shouldRetryOnError: false,
     },
   );
+  async function changeSlot(enabled: boolean) {
+    if (saving) return;
+    setSaving(true);
+    try {
+      const result = await fetch(url + "/activation", {
+        method: enabled ? "PUT" : "DELETE",
+        headers: { "content-type": "application/json" },
+      });
+      if (result.ok)
+        toast.success(enabled ? "Projects enabled" : "Team slot released");
+      else
+        toast.error(
+          (await result.json().catch(() => null))?.message ??
+            "Could not change project access.",
+        );
+      await Promise.all([
+        refresh(
+          (key) =>
+            Array.isArray(key) &&
+            key[1] === org &&
+            key[2] === user &&
+            typeof key[0] === "string" &&
+            key[0].endsWith("/projects"),
+        ),
+        refresh(usageKey(org, user)),
+        refresh(usageKey(org, user, "previous")),
+      ]);
+    } catch {
+      toast.error("Could not confirm project access. Refresh before retrying.");
+    } finally {
+      setSaving(false);
+    }
+  }
   async function submit(form: FormData) {
     if (!create || saving) return;
     const source = create === "new" ? undefined : create.id;
@@ -100,6 +136,56 @@ export default function Projects({
     );
   if (data === null) return <small>Project access is off for this team.</small>;
   if (!data) return <p>Loading team projects…</p>;
+  const activation = data.activation;
+  if (activation && !activation.enabled) {
+    const available = activation.used < activation.slots;
+    return (
+      <div className="mt-4 rounded-xl border bg-muted/25 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h3 className="flex items-center gap-2 text-sm font-semibold">
+            <Database size={16} />
+            Database projects
+          </h3>
+          <Badge variant="outline">
+            {activation.used} / {activation.slots} team slots
+          </Badge>
+        </div>
+        <div className="my-3 flex gap-1" aria-hidden="true">
+          {Array.from({ length: activation.slots }, (_, i) => (
+            <div
+              key={i}
+              className={
+                "h-1.5 flex-1 rounded-full " +
+                (i < activation.used ? "bg-emerald-600" : "bg-slate-200")
+              }
+            />
+          ))}
+        </div>
+        <p className="mb-3 max-w-xl text-sm text-muted-foreground">
+          {available
+            ? "Use one organization slot to create up to five projects for this team. You can release the slot while the team has no projects."
+            : "All team slots are in use. Release a slot from an empty team or ask your operator for more capacity."}
+        </p>
+        <Button
+          variant={available ? "default" : "outline"}
+          disabled={saving}
+          onClick={() => (available ? changeSlot(true) : mutate())}
+        >
+          {available ? (
+            <>
+              <Plus />
+              Enable projects
+            </>
+          ) : (
+            <>
+              <RefreshCw />
+              Refresh capacity
+            </>
+          )}
+        </Button>
+      </div>
+    );
+  }
   const full = data.projects.length >= 5;
   const queued = data.projects.filter((p) => p.status === "queued");
   const failed = data.projects.filter((p) => p.status === "failed");
@@ -131,6 +217,25 @@ export default function Projects({
         Private pilot · Verified .pga snapshots for offline development. The
         browser sandbox runs separately.
       </p>
+      {activation && (
+        <div className="mb-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          <Badge variant="outline">
+            {activation.used} / {activation.slots} team slots
+          </Badge>
+          {data.projects.length === 0 ? (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={saving}
+              onClick={() => changeSlot(false)}
+            >
+              Release empty slot
+            </Button>
+          ) : (
+            <span>This team keeps its slot while it has projects.</span>
+          )}
+        </div>
+      )}
       {data.projects.length > 0 && (
         <dl
           aria-label="Team project health"

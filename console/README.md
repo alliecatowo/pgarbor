@@ -79,7 +79,7 @@ Run `mise run platform projects browser` with Docker, Chrome and OpenSSL. It sta
 One Next.js deployment can serve independent customer directories. Each customer gets an exact HTTPS origin, its own OIDC issuer, a separate control database and a separate worker. Teams shows the current hostname before and after login. People can use the same verified email on two customer domains. Their accounts, memberships, invitations and projects remain separate. A directory can hold multiple organizations and teams. Assign separate hostnames to organizations that require different identity policies.
 
 1. Point each customer hostname at the deployment and require HTTPS. Preserve the request Host header. Keep preview domains and customer credentials separate. Do not share caches across hosts. Unknown hosts render the public sandbox and have no private API access.
-2. For each customer, [prepare its database](#prepare-the-control-database) including migration 009. On the migration host set only that customer's `PGARBOR_MIGRATION_URL`. Check the exact hostname and issuer against the customer’s onboarding record. Run the following command once per database.
+2. For each customer, [prepare its database](#prepare-the-control-database) including migrations 009 and 010. On the migration host set only that customer's `PGARBOR_MIGRATION_URL`. Check the exact hostname and issuer against the customer’s onboarding record. Run the following command once per database.
 
 ```sh
 mise run platform database bind https://maple.example.org https://identity.example.org/realms/maple
@@ -103,8 +103,8 @@ Binding is a release operation. The same pair can be applied again. A different 
 ]
 ```
 
-4. Run `mise run platform tenants` from a trusted host with the web configuration. It checks every database binding using the runtime login and reports by array position. Check each issuer separately with a real sign-in. Rebuild and redeploy with the same configuration. Start one worker per database with its own worker login and team allowlist. Never pass the full tenant list to a worker.
-5. Open each domain in a fresh browser. Create organizations, enroll teams and confirm the correct invitations and snapshots appear. Until teams exist, omit `PGARBOR_PROJECT_TEAMS` to leave project APIs disabled. Set optional review, GitHub App and fixture settings inside the appropriate object using the existing environment variable names and string values. Register each callback and webhook on that customer's own domain.
+4. Run `mise run platform tenants` from a trusted host with the web configuration. It checks every database binding using the runtime login and reports by array position. Check each issuer separately with a real sign-in. Rebuild and redeploy with the same configuration. Start one worker per database with its own worker login. Never pass the full tenant list to a worker.
+5. Open each domain in a fresh browser. Create organizations, enroll teams and confirm the correct invitations and snapshots appear. Use [team slots](#activate-projects-for-a-team) to let owners choose teams without redeploying. Set optional review, GitHub App and fixture settings inside the appropriate object using the existing environment variable names and string values. Register each callback and webhook on that customer's own domain.
 
 The pilot accepts up to 12 entries to bound database pools. Each server process can open three connections per customer per pool. Account for separate serverless instances. Origins, database destinations, sign-in secrets and issuers must be distinct. Use direct web URLs with only `sslmode` and optional `application_name` parameters. Invalid lists disable private routes. Multi-host mode ignores single-host settings. Leave `PGARBOR_TENANTS` unset for a single unbound directory. The web process is trusted across its configured customers. Use separate deployments when process isolation is required.
 
@@ -112,7 +112,7 @@ The pilot accepts up to 12 entries to bound database pools. Each server process 
 
 ### Prepare the control database
 
-Apply [migration 009](migrations/009-tenant.sql) before upgrading any private console, including single-host deployments. Leave its binding table empty in single-host mode. Use a dedicated PostgreSQL database with the public schema as the current schema. Stop workers and back up the database before upgrading. On an existing deployment, use the role that owns the directory, project and queue objects. Resolve ownership differences before applying changes.
+Apply [migration 009](migrations/009-tenant.sql) and [migration 010](migrations/010-team-capacity.sql) before upgrading any private console or worker. Leave the tenant binding table empty in single-host mode. Use a dedicated PostgreSQL database with the public schema as the current schema. Stop workers and back up the database before upgrading. On an existing deployment, use the role that owns the directory, project and queue objects. Resolve ownership differences before applying changes.
 
 Provision three distinct logins through the database provider. Store their credentials separately in your secret manager. Use direct PostgreSQL URLs with `sslmode=verify-full` and trusted CA certificates. The local Docker test uses loopback instead.
 
@@ -152,7 +152,7 @@ Sign in with the configured provider and open **Teams**. Create or select an org
 | Create, export and review snapshots on joined teams | No | Yes | Yes |
 | View monthly usage for joined teams | No | No | Yes |
 
-Project features also require an operator-enabled team. The organization directory uses [Better Auth](https://www.better-auth.com/docs/plugins/organization). Run `mise run platform projects browser` for a two-session drill covering invitation cancellation, verified acceptance on mobile, team removal, reassignment and organization revocation. The drill uses isolated test identities and sends no messages.
+Project features also require a [team slot](#activate-projects-for-a-team) or a fixed team grant. The organization directory uses [Better Auth](https://www.better-auth.com/docs/plugins/organization). Run `mise run platform projects browser` for a two-session drill covering invitation cancellation, verified acceptance on mobile, team removal, reassignment and organization revocation. The drill uses isolated test identities and sends no messages.
 
 ## Team project pilot
 
@@ -162,10 +162,28 @@ Run `mise run platform projects` with Docker running to exercise the flow withou
 
 With Chrome and OpenSSL installed, `mise run platform projects browser` also builds the app and exercises the signed-in project flow over loopback HTTPS. This test uses the Better Auth test plugin only in the fixture process. It verifies a browser download through the CLI, then removes its test database. This rebuilds the local Next output with fixture settings. Rebuild normally before serving a production build.
 
+### Activate projects for a team
+
+Give an organization a small pool of team slots. An owner can move an unused slot between teams from the console. A slot covers one team with up to five projects. This private pilot limit is separate from proposed subscription pricing. No payment is collected.
+
+1. Apply migration 010 and upgrade the web app and worker together. Start the worker against the same control database. Every organization starts with zero self-service slots.
+2. The owner opens **Teams**, selects the organization and finds its ID below the organization name. The operator checks the ID and target database. From a migration host with `PGARBOR_MIGRATION_URL`, set the total allowance to a value from zero through five.
+
+```sh
+mise run platform database capacity "$ORG_ID" 2
+```
+
+3. The owner joins the intended team and selects **Enable projects**. Choose **New project**, name it and queue a snapshot. The worker reads activation directly from PostgreSQL. Team membership, organization roles, CI fixture rules and repository approval still apply.
+4. To reassign an empty team, select **Release empty slot** and activate another team. Queued, ready and failed projects all keep a team occupied. The server also checks this rule when another person queues a project concurrently. Set capacity to zero after releasing all slots to stop further self-service activation.
+
+Owners can manage slots only on teams they belong to. Admins can manage projects after activation. Losing team membership revokes access without releasing the slot for everyone else. To reconcile changes, an operator can inspect `public.pga_capacity_events` in event ID order. It records changes to the allowance and slot assignments. It includes actor identifiers and is excluded from project recovery archives along with active grants. Revalidate access separately after recovery.
+
+The existing `PGARBOR_PROJECT_TEAMS` list grants fixed access independently of self-service slots. Keep fixed IDs identical on the web and worker. Use a single mechanism per team to avoid overlapping grants. Removing a fixed ID leaves a database activation intact. A grant allows owners to choose any team they join in that organization. Keep capacity at zero if only named teams are eligible.
+
 ### Set up a private worker
 
 1. [Prepare and verify the control database](#prepare-the-control-database). Migration 002 is optional for operator monitoring. Graphile requires a direct connection with session support.
-2. Sign in and create an organization and team. An organization owner or admin can see the team ID in **Teams**. Set `PGARBOR_PROJECT_TEAMS` to a space-separated list of exact team IDs on both the server and worker. Rebuild the app and restart workers after changes. No IDs means no access.
+2. Sign in and create an organization and team. Choose [self-service team slots](#activate-projects-for-a-team) or supply a fixed space-separated `PGARBOR_PROJECT_TEAMS` list on both services. Rebuild and restart for environment changes. Slot changes take effect without a restart.
 3. Run `mise run platform worker` from the root in an isolated private environment with a direct `DATABASE_URL` for the same database. This starts a single consumer. Run the exact same PGArbor version on each worker. Do not give the worker OAuth secrets or deploy the worker inside Vercel.
 4. Join the team explicitly. Team members see status and recent activity. Organization owners and admins who also belong to the team can create a blank or sample project, download a verified file and copy a ready project. Check the exported file offline with `pgarbor verify FILE.pga`.
 
@@ -175,7 +193,7 @@ Choose **Copy CI URL** on a ready orchard or blank project. The URL identifies a
 
 ### Monthly usage
 
-An organization owner can open **Teams → Monthly usage** for this month or last month. Project activity covers **only allowlisted teams they currently belong to** in the active organization. Membership changes affect historical visibility. Refresh after exporting a file. **Usage JSON** saves the displayed snapshot locally with organization, team and project identifiers. Treat names and usage as private.
+An organization owner can open **Teams → Monthly usage** for this month or last month. Project activity covers **only enabled teams they currently belong to** in the active organization. Membership changes affect historical visibility. Refresh after exporting a file. **Usage JSON** saves the displayed snapshot locally with organization, team and project identifiers. Treat names and usage as private.
 
 **Capacity today** compares current measurements with proposed workspace plans. `capacity.members` counts everyone in the active organization once, including people outside your teams. `capacity.previews` counts unexpired review links in visible teams. A shared link for several repositories uses one slot. Last month's statement returns `capacity: null` because historical membership and concurrency are unavailable.
 
@@ -239,7 +257,7 @@ Run `mise run platform projects image` with Docker. It builds the Linux x86-64 w
 
 The **Private project worker image** workflow tests changes on pull requests. Manually running it on main publishes the tested image to `ghcr.io/alliecatowo/pgarbor:worker-<full-commit-sha>`. The image contains no configuration for a particular tenant. Use the registry digest from the workflow summary to pin deployments.
 
-For a private environment, use a dedicated internal network with access to the control database and pass only the direct database connection and allowlisted team IDs from your secret manager. Run migrations separately before starting workers. For example, with a prepared Docker network and environment variables already set, use the following command.
+For a private environment, use a dedicated internal network with access to the control database and pass only the direct database connection and any fixed team IDs from your secret manager. Run migrations separately before starting workers. For example, with a prepared Docker network and environment variables already set, use the following command.
 
 ```sh
 docker run --rm --init --platform linux/amd64 \
@@ -303,7 +321,7 @@ To propose a change, expand **Attach migration SQL** before creating the link. S
 
 The control database stores the text in the temporary review row. Retiring the link removes the row. Expiry blocks access until cleanup removes it. The project recovery archive excludes review rows. Infrastructure backups may retain earlier copies. The provisioning worker has no read grant on the SQL column.
 
-After [database setup](#prepare-the-control-database), enable the team in PGARBOR_PROJECT_TEAMS and supply PGARBOR_REVIEW_REPOS on the server. Replace the example IDs with your organization, team and GitHub numeric identities. Use lowercase public repository names, one rule per team and repository.
+After [database setup](#prepare-the-control-database), enable projects for the team and supply PGARBOR_REVIEW_REPOS on the server. Replace the example IDs with your organization, team and GitHub numeric identities. Use lowercase public repository names, one rule per team and repository.
 
 ```json
 [

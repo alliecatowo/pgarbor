@@ -6,11 +6,7 @@ async function handle(
   ctx: RouteContext<"/api/teams/[team]/reviews">,
 ) {
   const tenant = tenantFor(request.headers.get("host"));
-  if (
-    !tenant ||
-    !tenant.settings.PGARBOR_REVIEW_REPOS ||
-    !tenant.settings.PGARBOR_PROJECT_TEAMS?.trim()
-  )
+  if (!tenant || !tenant.settings.PGARBOR_REVIEW_REPOS)
     return new Response(null, { status: 404 });
   const session = await getAuth(tenant).api.getSession({
     headers: request.headers,

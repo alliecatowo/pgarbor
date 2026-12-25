@@ -3,7 +3,7 @@ import { promisify } from "node:util";
 import { mkdtemp, readFile, writeFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { access } from "../lib/projects.ts";
+import { access, projectEnabled } from "../lib/projects.ts";
 
 const execute = promisify(execFile);
 const fixture = `CREATE TABLE varieties (id int PRIMARY KEY, name text, stock int);
@@ -82,14 +82,14 @@ export function tasks(pool) {
       if (process.env.PGARBOR_REVIEW_CLEANUP !== "true") return;
       const teams =
         process.env.PGARBOR_PROJECT_TEAMS?.split(/\s+/).filter(Boolean);
-      if (!teams?.length) return;
+
       await pool.query(
         `WITH expired AS (
-        DELETE FROM pga_reviews WHERE expires<=now() AND team=ANY($1::text[])
+        DELETE FROM pga_reviews WHERE expires<=now() AND (team=ANY($1::text[]) OR team IN (SELECT team FROM public.pga_enabled_teams))
         RETURNING team,project
       ) INSERT INTO pga_events(team,project,actor,action)
         SELECT team,project,'worker','review-expired' FROM expired`,
-        [teams],
+        [teams ?? []],
       );
       await pool.query(
         "DELETE FROM pga_review_deliveries WHERE received_at<now()-interval '7 days'",
@@ -110,7 +110,7 @@ export function tasks(pool) {
       const grant = await access(pool, row.team, actor);
       if (
         !["admin", "owner"].includes(grant?.role) ||
-        !process.env.PGARBOR_PROJECT_TEAMS?.split(/\s+/).includes(row.team)
+        !(await projectEnabled(pool, row.team, row.org))
       ) {
         await finish(pool, row, null);
         return;

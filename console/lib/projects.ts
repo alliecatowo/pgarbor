@@ -31,6 +31,23 @@ export async function access(
   return res.rows[0];
 }
 
+export async function projectEnabled(
+  db: Store,
+  team: string,
+  organization: string,
+  settings: Record<string, string | undefined> = process.env,
+) {
+  return (
+    !!settings.PGARBOR_PROJECT_TEAMS?.split(/\s+/).includes(team) ||
+    !!(
+      await db.query(
+        "SELECT FROM public.pga_enabled_teams WHERE team=$1 AND organization=$2",
+        [team, organization],
+      )
+    ).rowCount
+  );
+}
+
 export async function projects(
   pool: Pool,
   team: string,
@@ -39,8 +56,30 @@ export async function projects(
   origin: string,
   settings: Record<string, string | undefined> = process.env,
 ) {
-  if (!team || !settings.PGARBOR_PROJECT_TEAMS?.split(/\s+/).includes(team))
-    return missing();
+  if (!team) return missing();
+  const fixed = settings.PGARBOR_PROJECT_TEAMS?.split(/\s+/).includes(team);
+  if (request.method === "PUT" || request.method === "DELETE") {
+    if (
+      fixed ||
+      request.headers.get("origin") !== origin ||
+      request.headers.get("content-type") !== "application/json"
+    )
+      return missing();
+    const {
+      rows: [{ state }],
+    } = await pool.query("SELECT public.pga_activate($1,$2,$3,$4) AS state", [
+      team,
+      actor.organizationId,
+      actor.userId,
+      request.method === "PUT",
+    ]);
+    if (state === "missing") return missing();
+    if (state === "full")
+      return json({ message: "No team slots available." }, 409);
+    if (state === "occupied")
+      return json({ message: "A team with projects must keep its slot." }, 409);
+    return json({ state });
+  }
   const url = new URL(request.url);
   const id = url.searchParams.get("download");
   const create = request.method === "POST";
@@ -93,6 +132,31 @@ export async function projects(
     const allow = await access(db, team, actor, true);
     if (!allow) return missing();
     const manage = ["owner", "admin"].includes(allow.role);
+    const enabled = await projectEnabled(
+      db,
+      team,
+      actor.organizationId,
+      settings,
+    );
+    const allocation =
+      !fixed && allow.role === "owner" && !create && !id
+        ? (
+            await db.query(
+              `SELECT c.slots, (SELECT count(*)::int FROM public.pga_enabled_teams a WHERE a.organization=c.organization) AS used
+        FROM public.pga_capacity c WHERE c.organization=$1 AND c.slots>0`,
+              [actor.organizationId],
+            )
+          ).rows[0]
+        : undefined;
+    if (!enabled) {
+      if (!allocation) return missing();
+      return json({
+        projects: [],
+        events: [],
+        manage: false,
+        activation: { ...allocation, enabled: false },
+      });
+    }
     if (!create && !id) {
       const { rows } = await db.query(
         `SELECT id,name,template,status,created_at,finished_at,octet_length(image) AS bytes,
@@ -106,7 +170,12 @@ export async function projects(
          FROM pga_events WHERE team=$1 ORDER BY at DESC LIMIT 12`,
         [team],
       );
-      return json({ projects: rows, events: events.rows, manage });
+      return json({
+        projects: rows,
+        events: events.rows,
+        manage,
+        activation: allocation ? { ...allocation, enabled: true } : undefined,
+      });
     }
     if (!manage)
       return json(

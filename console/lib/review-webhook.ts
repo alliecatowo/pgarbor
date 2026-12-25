@@ -80,8 +80,10 @@ export async function webhook(
     team: string;
     org: string;
     pins: Pin[];
+    active: boolean;
   }>(
-    `SELECT r.id,r.team,r.pins,t."organizationId" AS org
+    `SELECT r.id,r.team,r.pins,t."organizationId" AS org,
+ EXISTS(SELECT FROM public.pga_enabled_teams e WHERE e.team=r.team AND e.organization=t."organizationId") AS active
  FROM pga_reviews r JOIN "team" t ON t.id=r.team
  WHERE r.pins @> $1::jsonb AND r.expires>now()
  AND NOT EXISTS (SELECT 1 FROM pga_review_deliveries WHERE installation=$2 AND delivery=$3)`,
@@ -89,7 +91,7 @@ export async function webhook(
   );
   const enabled = new Set(settings.PGARBOR_PROJECT_TEAMS?.split(/\s+/));
   const matches = candidates.rows.filter((row) => {
-    if (!enabled.has(row.team)) return false;
+    if (!row.active && !enabled.has(row.team)) return false;
     const rule = policy(row.team, row.org, settings).get(pin.repository);
     return (
       rule?.installation_id === installation_id &&

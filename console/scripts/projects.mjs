@@ -15,6 +15,7 @@ import { checkFixture } from "./fixtures.mjs";
 import { checkGitHubApp } from "./github-app.mjs";
 import { checkReviews } from "./reviews.mjs";
 import { checkAttempts, checkLedger } from "./ledger-check.mjs";
+import { checkSlots } from "./capacity.mjs";
 import { checkUsage } from "./usage.mjs";
 import { usage } from "../lib/usage.ts";
 import { tasks } from "../worker/provision.mjs";
@@ -198,6 +199,23 @@ try {
   const sam = { userId: regular.user.id, organizationId };
   await api.addMember({ body: { ...sam, role: "member" } });
   await api.addTeamMember({ headers, body: { ...sam, teamId: team.id } });
+  await checkSlots({
+    web,
+    actor,
+    sam,
+    team,
+    other,
+    migration: urls.pgarbor_owner,
+  });
+  assert.deepEqual(
+    (
+      await pool.query(
+        "SELECT action FROM pga_capacity_events WHERE organization=$1 ORDER BY id",
+        [organizationId],
+      )
+    ).rows.map((r) => r.action),
+    ["capacity", "enabled", "released", "enabled", "released", "capacity"],
+  );
   const item = { name: "Harvest", template: "orchard" };
   const pending = await call(item);
   assert.equal(pending.status, 202);

@@ -1,3 +1,4 @@
+import { capacity } from "./capacity.mjs";
 import { bindAndCheck } from "./tenant-check.mjs";
 import { keycloak } from "./keycloak.mjs";
 import { onboarding } from "./onboarding.mjs";
@@ -67,7 +68,7 @@ export async function check({
     BETTER_AUTH_SECRET: opts.secret,
     BETTER_AUTH_URL: origin,
     ...provider.env,
-    PGARBOR_PROJECT_TEAMS: team.id,
+
     PGARBOR_REVIEW_REPOS: JSON.stringify(rules),
   };
   process.env.PGARBOR_TENANTS = JSON.stringify([
@@ -85,6 +86,8 @@ export async function check({
   let browser, app;
   try {
     await bindAndCheck(migrationURL, origin, secondOrigin);
+    delete process.env.PGARBOR_PROJECT_TEAMS;
+    expect(capacity(migrationURL, organizationId, 1)).toContain("0 / 1");
     const auth = betterAuth({
       ...opts,
       baseURL: origin,
@@ -130,12 +133,40 @@ export async function check({
     page.setDefaultTimeout(9000);
     await page.goto(origin);
     await page.getByRole("button", { name: "Teams" }).click();
+    await page.setViewportSize({ width: 390, height: 900 });
+    const research = page.getByRole("group", {
+      name: "Research team",
+      exact: true,
+    });
+    const enable = research.getByRole("button", { name: "Enable projects" });
+    await enable.click();
+    await expect(research.getByText("1 / 1 team slots")).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Refresh capacity" }).first(),
+    ).toBeVisible();
+    expect(
+      await research.evaluate((el) => el.scrollWidth <= el.clientWidth),
+    ).toBe(true);
+    await research.getByRole("button", { name: "Release empty slot" }).click();
+    await enable.click();
+    await page.setViewportSize({ width: 1280, height: 900 });
     await page.getByRole("button", { name: "New project" }).click();
     await page.getByLabel("Project name").fill("Browser check");
     await page.getByRole("button", { name: "Queue project" }).click();
     await expect(
       page.getByText("Browser check", { exact: true }).first(),
     ).toBeVisible();
+    const release = await context.request.delete(
+      origin + "/api/teams/" + team.id + "/projects/activation",
+      { headers: { origin, "content-type": "application/json" } },
+    );
+    expect(release.status()).toBe(409);
+    await expect(
+      page.getByRole("button", { name: "Release empty slot" }),
+    ).toHaveCount(0);
+    console.log(
+      "Mobile slot activation, release and protection of queued projects passed",
+    );
     const health = page.getByLabel("Team project health");
     await expect(health.locator("dd")).toHaveText(["0", "1", "0", "0 KiB"]);
     await admin.query(
