@@ -1,12 +1,12 @@
 //! The names EXPLAIN gives to the tables of a plan (PG `select_rtable_names_for_explain`, `ruleutils.c`
 //! `set_rtable_names`), and which member of an inheritance tree stands for its parent in an expression.
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use pgarbor_sql::ir::ExprKind;
+use pgarbor_sql::ir::{BoundExpr, ExprKind};
 
 use crate::context::PlannerState;
 use crate::explain::each_node;
-use crate::plan::{NodeKind, PlanNode, ShownProject, TableRef};
+use crate::plan::{AggSplit, AggStrategy, NodeKind, PlanNode, ShownProject, TableRef};
 
 /// The table a leaf node reads and its range entry.
 pub(crate) fn scanned_table(node: &PlanNode) -> Option<(&TableRef, u32)> {
@@ -108,14 +108,127 @@ fn has_subquery_scan_for(node: &PlanNode, level: u32, rt: u32) -> bool {
     node.children().into_iter().any(|child| has_subquery_scan_for(child, level, rt))
 }
 
+/// If `node` is a `Gather` whose `Partial HashAggregate` over `Append` will be pushed down by
+/// `parallel::push_partial_agg_into_append` (which clears `Append::rels`), return the `Append`
+/// pointer so its root RTE does not consume the un-suffixed alias.
+fn pushed_partial_agg_append(enable_pwa: bool, node: &PlanNode) -> Option<*const PlanNode> {
+    if !enable_pwa {
+        return None;
+    }
+    let NodeKind::Gather(g) = &node.kind else { return None };
+    if g.single_copy || !g.append_aware {
+        return None;
+    }
+    let NodeKind::Aggregate(a) = &g.input.kind else { return None };
+    if a.split != AggSplit::Partial
+        || a.strategy != AggStrategy::Hashed
+        || a.group_keys.is_empty()
+        || a.grouping_sets.is_some()
+        || a.having.is_some()
+    {
+        return None;
+    }
+    let has_sub = |e: &BoundExpr| e.any(&mut |x| matches!(x.kind, ExprKind::SubPlan(_)));
+    if a.aggs.iter().flat_map(|c| c.args.iter().chain(c.filter.iter())).chain(&a.group_keys).any(has_sub) {
+        return None;
+    }
+    let input = match &a.input.kind {
+        NodeKind::Project(p)
+            if p.shown.is_none()
+                && p.scan.is_none()
+                && !p.exprs.iter().any(|e| has_sub(e) || crate::pushdown::is_volatile(e)) =>
+        {
+            &p.input
+        }
+        _ => &a.input,
+    };
+    match &input.kind {
+        NodeKind::Append(app) if app.prune.is_none() && app.merge.is_empty() && app.children.len() >= 2 => {
+            Some(std::ptr::from_ref(input))
+        }
+        _ => None,
+    }
+}
+
+/// For a sub-partition `Append` whose `rels` was cleared (e.g., `partition_agg.rs` grouping over
+/// an intermediate partitioned table like `pagg_tab_ml_p2` or `pagg_tab_ml_p3`), return the lowest
+/// common ancestor RTE in `st.append_rels` if that ancestor is itself a non-root member. This
+/// matches PG 18.7 `ExplainPreScanNode` adding `append->apprelids` to `rels_used`.
+fn intermediate_append_parent(
+    append_rels: &std::collections::BTreeMap<(u32, u32), crate::inherit::AppendRel>,
+    node: &PlanNode,
+) -> Option<u32> {
+    if append_rels.is_empty() {
+        return None;
+    }
+    let NodeKind::Append(a) = &node.kind else { return None };
+    if !a.rels.is_empty() || a.partitionwise {
+        return None;
+    }
+    let mut leaves = Vec::new();
+    collect_scanned_entries(node, &mut leaves);
+    if leaves.len() < 2 {
+        return None;
+    }
+    let level = node.level;
+    let mut common: Option<Vec<u32>> = None;
+    for (leaf_level, leaf_rt) in leaves {
+        if leaf_level != level {
+            return None;
+        }
+        let mut chain = Vec::new();
+        let mut cur = leaf_rt;
+        while let Some(rel) = append_rels.get(&(level, cur)).filter(|rel| rel.parent != cur) {
+            chain.push(rel.parent);
+            cur = rel.parent;
+        }
+        if chain.is_empty() {
+            return None;
+        }
+        common = match common {
+            None => Some(chain),
+            Some(prev) => Some(prev.into_iter().filter(|rt| chain.contains(rt)).collect()),
+        };
+    }
+    let lca = common?.into_iter().next()?;
+    append_rels.contains_key(&(level, lca)).then_some(lca)
+}
+
+fn collect_scanned_entries(node: &PlanNode, out: &mut Vec<(u32, u32)>) {
+    if let Some(rt) = scanned_entry(node) {
+        out.push((node.level, rt));
+    }
+    for child in node.children() {
+        collect_scanned_entries(child, out);
+    }
+}
+
 /// Give every range entry the plan shows a name of its own: the alias, or if an earlier entry has that, the alias with a
 /// number. Entries are named by query level in the order the plan reaches the levels, then by their place.
 pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
+    let enable_pwa = st.ctx.options.enable_partitionwise_aggregate;
+    let append_rels = st.append_rels.clone();
+    let mut skip_append_rels: HashSet<*const PlanNode> = HashSet::new();
     let mut levels: Vec<(u32, BTreeSet<u32>)> = Vec::new();
     each_node(st, root, &mut |node| {
+        if let Some(app_ptr) = pushed_partial_agg_append(enable_pwa, node) {
+            skip_append_rels.insert(app_ptr);
+        }
         let mut level = node.level;
         let shown: Vec<u32> = match &node.kind {
-            NodeKind::Append(a) => a.rels.clone(),
+            NodeKind::Append(a) => {
+                if !a.rels.is_empty() {
+                    if skip_append_rels.contains(&std::ptr::from_ref(node)) {
+                        Vec::new()
+                    } else {
+                        a.rels.clone()
+                    }
+                } else if let Some(parent) = intermediate_append_parent(&append_rels, node) {
+                    vec![parent]
+                } else {
+                    Vec::new()
+                }
+            }
             NodeKind::ModifyTable(m) => {
                 // A partition left out when the plan started takes no name (PG names what the plan shows).
                 let (mut scanned, mut removed) = (Vec::new(), false);
@@ -210,6 +323,159 @@ mod tests {
         assert!(dedup_utf8.len() < 64);
         assert!(dedup_utf8.ends_with("_1"));
         assert_eq!(dedup_utf8, format!("{}_1", "a".repeat(60)));
+    }
+
+    #[test]
+    fn multilevel_partition_sub_append_counts_intermediate_parents() {
+        use crate::context::{PlanContext, PlanOptions};
+        use crate::inherit::AppendRel;
+        use crate::plan::{AggSplit, AggStrategy, AggregateNode, AppendNode, GatherNode, SeqScan};
+        use pgarbor_catalog::testing;
+        use pgarbor_types::TypeId;
+
+        let (_kv, env) = testing::bootstrapped().expect("bootstrapped");
+        let opts = PlanOptions {
+            for_explain: true,
+            enable_partitionwise_aggregate: true,
+            ..PlanOptions::default()
+        };
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: opts,
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = super::PlannerState::new(&ctx);
+        st.range_names.push(vec![
+            ("pagg_tab_ml".into(), vec!["a".into()]),
+            ("pagg_tab_ml".into(), vec!["a".into()]),
+            ("pagg_tab_ml".into(), vec!["a".into()]),
+            ("pagg_tab_ml".into(), vec!["a".into()]),
+            ("pagg_tab_ml".into(), vec!["a".into()]),
+            ("pagg_tab_ml".into(), vec!["a".into()]),
+            ("pagg_tab_ml".into(), vec!["a".into()]),
+            ("pagg_tab_ml".into(), vec!["a".into()]),
+        ]);
+        // root=1, p1=2, p2=3, p2_s1=4, p2_s2=5, p3=6, p3_s1=7, p3_s2=8
+        for (child, parent, oid) in [(2, 1, 12), (3, 1, 13), (4, 3, 14), (5, 3, 15), (6, 1, 16), (7, 6, 17), (8, 6, 18)] {
+            st.append_rels.insert((0, child), AppendRel { parent, table: oid });
+        }
+        let leaf = |rt: u32, oid: u32, name: &str| {
+            let mut n = super::PlanNode::new(
+                super::NodeKind::SeqScan(SeqScan {
+                    table: super::TableRef {
+                        oid,
+                        schema: "public".into(),
+                        name: name.into(),
+                        alias: "pagg_tab_ml".into(),
+                        ncols: 1,
+                        col_types: vec![TypeId::INT4],
+                        check_as: None,
+                        select_cols: Vec::new(),
+                        select_acl: None,
+                    },
+                    filter: None,
+                    with_rowid: false,
+                    system: Vec::new(),
+                    needed: Vec::new(),
+                    sample: None,
+                    tid: None,
+                }),
+                Vec::new(),
+            );
+            n.vars.push(pgarbor_sql::ir::BoundExpr::column(0, rt, 1, TypeId::INT4));
+            n
+        };
+        let sub_append = |c1, c2| {
+            super::PlanNode::new(
+                super::NodeKind::Append(AppendNode { children: vec![c1, c2], ..AppendNode::default() }),
+                Vec::new(),
+            )
+        };
+        let mut root = super::PlanNode::new(
+            super::NodeKind::Append(AppendNode {
+                children: vec![
+                    leaf(2, 12, "pagg_tab_ml_p1"),
+                    sub_append(leaf(7, 17, "pagg_tab_ml_p3_s1"), leaf(8, 18, "pagg_tab_ml_p3_s2")),
+                    sub_append(leaf(4, 14, "pagg_tab_ml_p2_s1"), leaf(5, 15, "pagg_tab_ml_p2_s2")),
+                ],
+                partitionwise: true,
+                ..AppendNode::default()
+            }),
+            Vec::new(),
+        );
+        super::name_ranges(&mut st, &mut root);
+        let super::NodeKind::Append(top) = &root.kind else { unreachable!() };
+        let super::NodeKind::SeqScan(p1) = &top.children[0].kind else { unreachable!() };
+        let super::NodeKind::Append(p3) = &top.children[1].kind else { unreachable!() };
+        let super::NodeKind::Append(p2) = &top.children[2].kind else { unreachable!() };
+        let super::NodeKind::SeqScan(p3_s1) = &p3.children[0].kind else { unreachable!() };
+        let super::NodeKind::SeqScan(p3_s2) = &p3.children[1].kind else { unreachable!() };
+        let super::NodeKind::SeqScan(p2_s1) = &p2.children[0].kind else { unreachable!() };
+        let super::NodeKind::SeqScan(p2_s2) = &p2.children[1].kind else { unreachable!() };
+        assert_eq!(p1.table.alias, "pagg_tab_ml");
+        assert_eq!(p2_s1.table.alias, "pagg_tab_ml_2");
+        assert_eq!(p2_s2.table.alias, "pagg_tab_ml_3");
+        assert_eq!(p3_s1.table.alias, "pagg_tab_ml_5");
+        assert_eq!(p3_s2.table.alias, "pagg_tab_ml_6");
+
+        // Flat Append under Gather -> Partial HashAggregate drops root RTE alias so p1 stays unsuffixed.
+        st.range_names[0] = vec![
+            ("pagg_tab_para".into(), vec!["x".into()]),
+            ("pagg_tab_para".into(), vec!["x".into()]),
+            ("pagg_tab_para".into(), vec!["x".into()]),
+        ];
+        st.append_rels.clear();
+        let flat = super::PlanNode::new(
+            super::NodeKind::Append(AppendNode {
+                children: vec![
+                    leaf(2, 22, "pagg_tab_para_p1"),
+                    leaf(3, 23, "pagg_tab_para_p2"),
+                ],
+                rels: vec![1],
+                ..AppendNode::default()
+            }),
+            Vec::new(),
+        );
+        let partial = super::PlanNode::new(
+            super::NodeKind::Aggregate(Box::new(AggregateNode {
+                strategy: AggStrategy::Hashed,
+                input: flat,
+                group_keys: vec![pgarbor_sql::ir::BoundExpr::column(0, 1, 1, TypeId::INT4)],
+                aggs: Vec::new(),
+                grouping_sets: None,
+                expected_groups: Vec::new(),
+                having: None,
+                split: AggSplit::Partial,
+                rollups: Vec::new(),
+                dependent: Vec::new(),
+                key_order: Vec::new(),
+            })),
+            Vec::new(),
+        );
+        let mut gather = super::PlanNode::new(
+            super::NodeKind::Gather(Box::new(GatherNode {
+                input: partial,
+                workers: 2,
+                single_copy: false,
+                merge: Vec::new(),
+                hidden: false,
+                serial: Vec::new(),
+                append_aware: true,
+            })),
+            Vec::new(),
+        );
+        super::name_ranges(&mut st, &mut gather);
+        let super::NodeKind::Gather(g) = &gather.kind else { unreachable!() };
+        let super::NodeKind::Aggregate(a) = &g.input.kind else { unreachable!() };
+        let super::NodeKind::Append(app) = &a.input.kind else { unreachable!() };
+        let super::NodeKind::SeqScan(q1) = &app.children[0].kind else { unreachable!() };
+        let super::NodeKind::SeqScan(q2) = &app.children[1].kind else { unreachable!() };
+        assert_eq!(q1.table.alias, "pagg_tab_para");
+        assert_eq!(q2.table.alias, "pagg_tab_para_1");
     }
 }
 
