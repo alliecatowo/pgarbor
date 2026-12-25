@@ -1,5 +1,7 @@
 """Run with Playwright and Chromium against the assembled site."""
 import sys
+import json
+from pathlib import Path
 from playwright.sync_api import expect, sync_playwright
 
 base = sys.argv[1].rstrip("/") + "/"
@@ -9,6 +11,12 @@ with sync_playwright() as playwright:
     page.goto(base)
     page.locator(".hero, .sidebar").first.wait_for()
     if page.locator('a[href="#playground"]').count():
+        page.get_by_label("Worker PR").fill("invalid")
+        expect(page.locator(".change button")).to_be_hidden()
+        page.get_by_role("checkbox", name="Worker").uncheck()
+        page.locator(".change button").click()
+        expect(page.locator(".change button")).to_have_text("Copied")
+        assert page.evaluate("navigator.clipboard.readText()") == "festival/web#42 festival/api#17"
         page.locator('a[href="#playground"]').click()
         expect(page).to_have_url(base + "#playground")
     page.goto(base + "demo/")
@@ -56,8 +64,18 @@ with sync_playwright() as playwright:
     page.locator("#annual").check()
     expect(page.locator(".yearly:visible strong")).to_have_text(["$120", "$290"])
     expect(page.locator(".monthly:visible")).to_have_count(0)
+    catalog = json.loads((Path(__file__).resolve().parents[1] / "cloud/plans.json").read_text())
+    for index, key in enumerate(["builder", "team"]):
+        limits = [catalog[key][field] for field in ["members","projects","previews","compute_hours","storage_gb","egress_gb"]]
+        expect(page.locator("[data-limits]").nth(index)).to_have_attribute("data-limits", ",".join(map(str,limits)))
+    estimate = page.locator(".estimate output")
+    expect(estimate).to_contain_text("Team · $290")
+    page.get_by_label("Members", exact=True).fill("1")
+    expect(estimate).to_contain_text("Builder · $120")
+    page.get_by_label("Members", exact=True).fill("6")
+    expect(estimate).to_contain_text("exceeds both")
     page.set_viewport_size({"width": 375, "height": 812})
-    for path in ["", "pricing/", "docs/agents/", "demo/", "docs/", "docs/dashboard/", "docs/quickstart/", "docs/cli/",
+    for path in ["", "pricing/", "docs/agents/", "docs/platform/", "demo/", "docs/", "docs/dashboard/", "docs/quickstart/", "docs/cli/",
                  "docs/branching/", "docs/embedding/", "docs/playground/", "docs/compatibility/"]:
         assert page.goto(base + path).ok, path
         if not path:

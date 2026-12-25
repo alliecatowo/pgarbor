@@ -190,3 +190,32 @@ pre{padding:45px 18px 18px;overflow:auto;font-size:15px;border:1px solid $line;b
   @media(max-width:970px){.plans{grid-template-columns:1fr;max-width:500px;margin:auto}}
 }
 @media(max-width:365px){.bar nav{gap:9px;font-size:12px}.brand{font-size:18px}}
+
+.review{background:$ink;color:#f4f9e8;padding:72px 0}
+.review .wrap{display:grid;grid-template-columns:1fr 1fr;align-items:center;gap:8%}
+.review .eyebrow,.review em,.review a{color:#b4ed97}
+.review h2{font-size:clamp(37px,4vw,58px);margin-top:26px}
+.pitch p{max-width:440px;font-size:18px;color:#d8e6d8}
+.change{border:1px solid #54816a;background:#163d2d;border-radius:20px;padding:clamp(18px,3vw,38px)}
+.change h3{font-size:28px;margin:12px 0}
+.change fieldset{border:0;margin:16px 0;padding:0;min-width:0}
+.change legend,.change p{font-size:14px;color:#c2d9cd}
+.change fieldset > div{border-bottom:1px solid #46765d;display:flex;align-items:center;gap:10px;padding:14px 0;cursor:pointer}
+.change label{display:flex;align-items:center;gap:6px;cursor:pointer}
+.change input[type=checkbox]{accent-color:#acec8b;width:17px;height:17px}
+.change input[type=text]{margin-left:auto;min-width:0;width:60%;font:14px monospace;color:white;border:1px solid #5a826d;border-radius:6px;padding:9px;background:#103324}
+.change button{cursor:pointer;border:0;color:$ink;background:#b4ed97;border-radius:6px;padding:9px 14px;margin-left:12px;font-weight:600}
+.change output{overflow-wrap:anywhere}
+.change output{font-weight:600;color:#b4ed97}
+.change p{margin-bottom:0}
+.estimate{text-align:left;background:#e7f2df;border-radius:18px;padding:clamp(22px,4vw,48px);margin:28px auto}
+.estimate > div{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}
+.estimate label{font-size:15px;padding:0;cursor:auto}
+.estimate input{display:block;width:100%;margin-top:6px;border:1px solid #aec5b2;border-radius:8px;padding:10px 14px;color:$ink;font:inherit}
+.estimate output{display:block;font-size:22px;font-weight:620;margin-top:22px}
+@media(max-width:780px){
+  .review .wrap{grid-template-columns:1fr;gap:32px}
+  .change label{font-size:14px;gap:5px}
+  .change input[type=text]{font-size:12px;width:55%}.change button{margin:10px 0 0;display:block}.change button[hidden]{display:none}
+  .estimate > div{grid-template-columns:repeat(2,minmax(0,1fr))}
+}

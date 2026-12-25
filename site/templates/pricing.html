@@ -13,17 +13,32 @@
       <ul><li>One file per database</li><li>Local branches and snapshots</li><li>Dashboard, CLI and SDKs</li><li>Your storage, your backups</li></ul>
       <a class="button" href="{{ get_url(path='@/docs/quickstart.md') }}">Install locally →</a>
     </section>
-    <section><h2>Builder</h2><p>For solo development</p>
+    <section data-limits="1,2,5,30,2,2"><h2>Builder</h2><p>For solo development</p>
       <span class="monthly"><strong>$12</strong> / month</span><span class="yearly"><strong>$120</strong> / year</span>
       <ul><li>1 member · 2 projects</li><li>5 previews · 3 days of backups</li><li>30 active compute hours</li><li>2 GB storage · 2 GB egress</li></ul>
       <b>Coming soon</b>
     </section>
-    <section><h2>Team</h2><p>For shared reviews</p>
+    <section data-limits="5,5,15,80,5,5"><h2>Team</h2><p>For shared reviews</p>
       <span class="monthly"><strong>$29</strong> / month</span><span class="yearly"><strong>$290</strong> / year</span>
       <ul><li>5 members · 5 projects</li><li>15 previews · 7 days of backups</li><li>80 active compute hours</li><li>5 GB storage · 5 GB egress</li></ul>
       <b>Coming soon</b>
     </section>
   </div>
+  <form class="estimate" onsubmit="return false">
+    <h2>Size your workspace</h2>
+    <p>Enter your busiest month. Count a group of related PRs sharing a database as one preview.</p>
+    <div>
+      <label>Members<input type="number" min="1" required value="3"></label>
+      <label>Projects<input type="number" min="1" required value="2"></label>
+      <label>Concurrent previews<input type="number" min="0" required value="5"></label>
+      <label>Compute hours<input type="number" min="0" required value="30"></label>
+      <label>Storage in GB<input type="number" min="0" required value="2"></label>
+      <label>Outbound GB<input type="number" min="0" required value="2"></label>
+    </div>
+    <output aria-live="polite"></output>
+    <small>Proposed pricing only. No checkout. Estimates stay in this tab.</small>
+  </form>
+  <script defer src="{{ get_url(path='plans.js', cachebust=true) }}"></script>
   <div class="terms">
     <h2>What would PGArbor manage?</h2>
     <p>We plan to provision preview branches, control reviewer access, pause idle compute and verify backups. Close the PR and the preview retires. Take a standalone file home whenever you need it.</p>
