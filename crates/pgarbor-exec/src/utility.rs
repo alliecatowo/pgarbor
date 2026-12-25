@@ -79,6 +79,10 @@ pub fn exec_lock(cx: &mut ExecContext, l: &BoundLock) -> Result<ExecResult> {
             cx.txn.unlock_relation(oid, core_mode)?;
             return Err(error::catalog_retry());
         }
+        follow_definitions(cx)?;
+        // `LOCK TABLE` accepts invalidations from concurrent commits (PG `AcceptInvalidationMessages`),
+        // so `spi::in_own_snapshot` must not roll `cx.se.env` back to the caller's older snapshot.
+        cx.stmt.inval_epoch = cx.stmt.inval_epoch.wrapping_add(1);
         if l.recursive.contains(&oid) {
             lock_descendants(cx, oid, core_mode, policy)?;
         }

@@ -1239,6 +1239,8 @@ struct Pending {
     merged: bool,
     /// `output` is the target list of the input of an UPDATE or DELETE.
     row_change: bool,
+    /// For `ModifyOp::Merge`: `(join_output, join_cond_columns)` propagated down to base scans.
+    merge_cols: Option<(Vec<BoundExpr>, Vec<BoundExpr>)>,
 }
 
 /// A sub-select's scan that is not shown: its columns `vars` have the values `exprs`, terms of the level `within`.
@@ -1740,6 +1742,76 @@ fn is_plain_scan(node: &PlanNode) -> bool {
     }
 }
 
+/// Columns PostgreSQL outputs from a `MERGE` input join: target rowid, action/condition columns
+/// in order of appearance, and source rowid (plus `on_condition` columns needed by the scans).
+fn dml_merge_output(m: &crate::plan::ModifyTableNode) -> Option<(Vec<BoundExpr>, Vec<BoundExpr>)> {
+    let spec = m.merge.as_ref()?;
+    if !m.returning.is_empty() {
+        return None;
+    }
+    let vars = &m.input.vars;
+    let marker_expr = vars.get(spec.source_marker_slot as usize)?;
+    if !matches!(&marker_expr.kind, ExprKind::Column(c) if c.attnum == crate::planner::ROWID_ATTNUM) {
+        return None;
+    }
+    let mut output: Vec<BoundExpr> = Vec::new();
+    let push_unique = |list: &mut Vec<BoundExpr>, e: &BoundExpr| {
+        if !list.contains(e) {
+            list.push(e.clone());
+        }
+    };
+    if let Some(slot) = m.rowid_slot
+        && let Some(rowid) = vars.get(slot as usize)
+    {
+        push_unique(&mut output, rowid);
+    }
+    let mut collect_expr = |e: &BoundExpr, dst: &mut Vec<BoundExpr>| {
+        e.walk(&mut |x: &BoundExpr| {
+            if let ExprKind::InputRef(slot) = &x.kind
+                && let Some(v) = vars.get(*slot as usize)
+            {
+                push_unique(dst, v);
+            }
+            true
+        });
+    };
+    for action in &spec.actions {
+        if let Some(cond) = &action.condition {
+            collect_expr(cond, &mut output);
+        }
+        match &action.kind {
+            crate::plan::MergePlanActionKind::Update(u) => {
+                for (_, expr) in &u.assignments {
+                    collect_expr(expr, &mut output);
+                }
+            }
+            crate::plan::MergePlanActionKind::Insert { values, .. } => {
+                for expr in values {
+                    collect_expr(expr, &mut output);
+                }
+            }
+            crate::plan::MergePlanActionKind::Delete | crate::plan::MergePlanActionKind::DoNothing => {}
+        }
+    }
+    push_unique(&mut output, marker_expr);
+    let mut join_cols: Vec<BoundExpr> = Vec::new();
+    if let Some(on) = &spec.on_condition {
+        collect_expr(on, &mut join_cols);
+    }
+    Some((output, join_cols))
+}
+
+/// Filter `merge_out` / `join_cols` to columns exposed by `child.vars`, preserving `merge_out`'s order.
+fn merge_child_output(child: &PlanNode, merge_out: &[BoundExpr], join_cols: &[BoundExpr]) -> Vec<BoundExpr> {
+    let mut out = Vec::new();
+    for e in merge_out.iter().chain(join_cols) {
+        if child.vars.contains(e) && !out.contains(e) {
+            out.push(e.clone());
+        }
+    }
+    out
+}
+
 /// Annotate a shown node: its children (the inner side of a nested loop runs with the rendered `inner_params` pushed),
 /// then the names of the sub-selects folded into it, then its properties.
 fn ann_shown(
@@ -1758,16 +1830,36 @@ fn ann_shown(
     let dml = match &node.kind {
         NodeKind::ModifyTable(m) => {
             let assigns = m.update.as_ref().map(|u| u.assignments.clone()).unwrap_or_default();
-            Some((m.op, m.rowid_slot, assigns, m.insert.clone(), !m.target.members.is_empty()))
+            let merge_out = (m.op == ModifyOp::Merge).then(|| dml_merge_output(m)).flatten();
+            Some((m.op, m.rowid_slot, assigns, m.insert.clone(), !m.target.members.is_empty(), merge_out))
         }
         _ => None,
     };
+    let is_lock_rows = matches!(&node.kind, NodeKind::LockRows(_));
+    let push_gather_target = match &node.kind {
+        NodeKind::Gather(g) => is_plain_scan(&g.input) && pend.output.as_ref().is_some_and(|(exprs, _)| {
+            exprs.iter().all(|e| !e.any(&mut |x| matches!(x.kind, ExprKind::SubLink(_) | ExprKind::SubPlan(_))))
+                && exprs.iter().all(|e| !e.any(&mut |x| crate::parallel::node_hazard(st, x) != crate::parallel::Hazard::Safe))
+        }),
+        _ => false,
+    };
+    // PG `LockRows` carries all row-identity (`ctid`) columns in its `Output:` and passes them down.
+    if is_lock_rows
+        && let Some((exprs, _)) = &mut pend.output
+    {
+        for v in &node.vars {
+            if matches!(&v.kind, ExprKind::Column(c) if c.attnum == crate::planner::ROWID_ATTNUM) && !exprs.contains(v) {
+                exprs.push(v.clone());
+            }
+        }
+    }
     let gate = matches!(&node.kind, NodeKind::Filter(f) if f.gate);
     let computes_row = matches!(&node.kind, NodeKind::Project(p) if matches!(p.shown, Some(ShownProject::Result)));
     let set_exprs: Option<Vec<BoundExpr>> = match &node.kind {
         NodeKind::ProjectSet(p) => Some(p.exprs.iter().map(|e| over_input(e, &p.input)).collect()),
         _ => None,
     };
+    let is_join = matches!(&node.kind, NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_));
     let mut under: Vec<Known> = Vec::new();
     let mut input = Given::default();
     for (i, child) in node.children_mut().into_iter().enumerate() {
@@ -1779,8 +1871,16 @@ fn ann_shown(
         }
         let mut child_pend = Pending::default();
         if i == 0 {
-            child_pend.output = dml.as_ref().and_then(|(op, slot, assigns, insert, inherited)| dml_scan_output(*op, *slot, assigns, insert.as_ref(), child, *inherited));
-            child_pend.row_change = matches!(dml, Some((ModifyOp::Update | ModifyOp::Delete, ..))) && child_pend.output.is_some();
+            if let Some((_, _, _, _, _, Some((merge_out, join_cols)))) = &dml {
+                child_pend.output = Some((merge_out.clone(), terms_level(child)));
+                child_pend.merge_cols = Some((merge_out.clone(), join_cols.clone()));
+            } else {
+                child_pend.output = dml.as_ref().and_then(|(op, slot, assigns, insert, inherited, _)| dml_scan_output(*op, *slot, assigns, insert.as_ref(), child, *inherited));
+                child_pend.row_change = matches!(dml, Some((ModifyOp::Update | ModifyOp::Delete, ..))) && child_pend.output.is_some();
+            }
+            if is_lock_rows || push_gather_target {
+                child_pend.output = pend.output.clone();
+            }
             if let Some(exprs) = &set_exprs {
                 child_pend.output = under_project_set(exprs, child);
             }
@@ -1791,6 +1891,15 @@ fn ann_shown(
                     (read, terms_level(child))
                 });
             }
+        }
+        if is_join
+            && let Some((merge_out, join_cols)) = &pend.merge_cols
+        {
+            let cols = merge_child_output(child, merge_out, join_cols);
+            if !cols.is_empty() {
+                child_pend.output = Some((cols, terms_level(child)));
+            }
+            child_pend.merge_cols = Some((merge_out.clone(), join_cols.clone()));
         }
         let given = ann(st, child, child_pend, outer, visited);
         if params.is_some() {
@@ -1838,6 +1947,24 @@ fn ann_shown(
         note_terms(st, scan, Scope { level: scan.within, qualify, outer: outer.as_slice(), below: &under, reads }, &windows)?;
     }
     let mut props = node_props(st, node, &pend, outer.as_slice(), &under, &input, &windows)?;
+    if push_gather_target
+        && let Some((exprs, _)) = &pend.output
+    {
+        for prop in &mut props {
+            if prop.key == "Output"
+                && let PropValue::List(items) = &mut prop.value
+                && items.len() == exprs.len()
+            {
+                for (item, expr) in items.iter_mut().zip(exprs) {
+                    if !matches!(expr.kind, ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::Const(_))
+                        && !(item.starts_with('(') && item.ends_with(')'))
+                    {
+                        *item = format!("({item})");
+                    }
+                }
+            }
+        }
+    }
     if let NodeKind::HashJoin(h) = &node.kind
         && st.ctx.options.verbose
     {

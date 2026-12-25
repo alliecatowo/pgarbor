@@ -96,7 +96,8 @@ pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan>
     } else {
         locked = row_marks::spread(st, q)?;
         if let QueryBody::Select(sel) = &locked.body {
-            let level = st.current_level();
+            // `build_select_block` enters the next query level right after this.
+            let level = st.range_names.len() as u32;
             let marked = |rt: &u32| locked.locking.iter().any(|clause| clause.of.contains(rt));
             st.copied_scans.extend(row_marks::ranges(&sel.from).into_iter().filter(|rt| !marked(rt)).map(|rt| (level, rt)));
         }
@@ -104,7 +105,8 @@ pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan>
     };
     let pulled;
     let q = match &q.body {
-        // Row locks and row identities go by the entries of the range table as they were written.
+        // Row locks and row identities go by the entries of the range table as they were written,
+        // except table-less subqueries (PG pulls them up and evaluates their outputs as constants).
         QueryBody::Select(sel) if q.locking.is_empty() => match pull_up::pull_up_subqueries(st, sel)? {
             Some(sel) => {
                 pulled = BoundQuery { body: QueryBody::Select(Box::new(sel)), ..q.clone() };
@@ -112,6 +114,16 @@ pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan>
             }
             None => q,
         },
+        QueryBody::Select(sel) => {
+            let locked_rts: Vec<u32> = q.locking.iter().flat_map(|c| c.of.iter().copied()).collect();
+            match pull_up::pull_up_tableless_subqueries(st, sel, &locked_rts)? {
+                Some(sel) => {
+                    pulled = BoundQuery { body: QueryBody::Select(Box::new(sel)), ..q.clone() };
+                    &pulled
+                }
+                None => q,
+            }
+        }
         _ => q,
     };
     // The binder opens a CTE frame only for query levels that have a WITH clause, so
@@ -1233,14 +1245,22 @@ fn project_targets(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelect)
 pub(crate) const PG_CLASS: u32 = 1259;
 
 /// Range-table indexes that must carry a row-id slot: the tables among the entries that the locking clauses name
-/// ([`row_marks::spread`]).
+/// ([`row_marks::spread`]), plus non-locked base tables referenced in the same query (`ROW_MARK_REFERENCE` for EPQ).
 fn rowid_range_indexes(sel: &BoundSelect, q: &BoundQuery) -> Vec<u32> {
     let is_table = |rt: &u32| {
         entry_at(&sel.range_table, *rt).is_ok_and(|e| {
             matches!(e.kind, RangeKind::Relation { oid, .. } if oid != PG_CLASS) || e.access.rls_wrapper
         })
     };
-    q.locking.iter().flat_map(|clause| clause.of.iter().copied()).filter(is_table).collect()
+    let mut out: Vec<u32> = q.locking.iter().flat_map(|clause| clause.of.iter().copied()).filter(is_table).collect();
+    if !q.locking.is_empty() {
+        for rt in row_marks::ranges(&sel.from) {
+            if !out.contains(&rt) && is_table(&rt) {
+                out.push(rt);
+            }
+        }
+    }
+    out
 }
 
 /// Range-table indexes of the `pg_class` entries that the locking clauses name.

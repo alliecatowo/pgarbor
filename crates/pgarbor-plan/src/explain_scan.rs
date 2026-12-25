@@ -65,7 +65,7 @@ pub(crate) fn mark_shown(
             let same = |(at, e): (usize, &BoundExpr)| matches!(&e.kind, ExprKind::InputRef(slot) if *slot as usize == at);
             let through = returned.filter(|_| scan.is_none() && exprs.len() == input.width() && exprs.iter().enumerate().all(same));
             let below = match scan {
-                Some(scan) if scan.merged => {
+                Some(scan) if scan.merged && !scan.copied => {
                     let value = |e: BoundExpr| match node.vars.iter().position(|v| *v == e) {
                         Some(i) => exprs.get(i).cloned().unwrap_or(e),
                         None => e,
