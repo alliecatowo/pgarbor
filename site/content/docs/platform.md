@@ -56,6 +56,17 @@ Ask your administrator for the private console URL and confirm which email they 
 
 Choose **Review invitation**, check the organization and inviter, then **Accept invitation**. If the invitation expired after 48 hours or was canceled, request a new one. Joining a team lets you work in that organization. Creating a separate organization requires [approval from the operator](https://github.com/alliecatowo/pgarbor/tree/main/console#invitation-only-registration) on restricted directories.
 
+## Pause GitHub downloads for one project
+
+If a workflow needs investigation, stop it from fetching another database copy while the rest of the team keeps working. This control is available in a private console to organization owners and admins who belong to the project team.
+
+1. In **Teams**, find a ready blank or orchard project. Select **CI access** to review the repository, workflow, environment and trigger configured by the operator.
+2. Choose **Pause CI downloads**. New GitHub requests for that project receive a 404. A download already admitted can finish. Files on runners, human downloads and review links are unaffected.
+3. Check **Activity log → Event type → CI access** for the change. Use **Exports** to see previously prepared files and GitHub run IDs.
+4. After reviewing the workflow, choose **CI paused → Resume CI downloads**. Start a fresh run. Identities issued before the change are refused.
+
+Resuming removes only the project pause. The [operator's GitHub Actions rule](https://github.com/alliecatowo/pgarbor/tree/main/.github/actions/fixture) and the project creator's team permissions are still required. **Copy CI URL** gives you the endpoint without any credentials.
+
 ## Review two pull requests together
 
 Suppose the API changes how it stores ticket prices and the web app changes how it displays them. Give both reviewers the same starting data and pin both revisions in one link. This workflow needs a [private Next.js deployment](https://github.com/alliecatowo/pgarbor/tree/main/console#identity-setup-for-a-private-deployment) with a worker and approved repositories.

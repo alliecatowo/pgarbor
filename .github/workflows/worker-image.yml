@@ -11,6 +11,7 @@ on:
       - '.mise/tasks/stack'
       - 'console/scripts/fixtures.mjs'
       - 'console/lib/fixtures.ts'
+      - 'console/lib/fixture-policy.ts'
       - '.github/actions/fixture/**'
       - 'console/lib/projects.ts'
       - 'console/migrations/**'

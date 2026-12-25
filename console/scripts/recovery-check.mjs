@@ -94,6 +94,14 @@ export async function drill({ dir, image, port, password, pool, run }) {
       ).rows.map((row) => row.tablename),
       ["organization", "pga_events", "pga_projects", "team"],
     );
+    assert.equal(
+      (
+        await recovered.query(
+          "SELECT FROM pg_trigger WHERE tgrelid='public.pga_events'::regclass AND NOT tgisinternal",
+        )
+      ).rowCount,
+      0,
+    );
     for (const table of [
       "organization",
       "team",

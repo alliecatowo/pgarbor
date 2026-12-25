@@ -16,6 +16,7 @@ const categories = {
   queries: ["query-started", "query-finished", "query-failed"],
   failures: ["attempt-error", "failed", "query-failed"],
   exports: ["export"],
+  access: ["fixture-paused", "fixture-resumed"],
   reviews: [
     "review-created",
     "review-stale",

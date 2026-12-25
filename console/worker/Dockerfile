@@ -18,7 +18,7 @@ COPY --from=engine /usr/share/doc/pgarbor/ /usr/share/doc/pgarbor/
 COPY --from=deps /runtime/ ./worker/
 COPY package.json ./
 COPY worker/*.mjs worker/
-COPY lib/projects.ts lib/
+COPY lib/projects.ts lib/fixture-policy.ts lib/
 COPY LICENSE ./
 ENV NODE_ENV=production PGARBOR_BIN=/usr/local/bin/pgarbor
 USER node

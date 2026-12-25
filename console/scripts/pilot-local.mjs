@@ -274,12 +274,33 @@ export async function check({
     await page.setViewportSize({ width: 1280, height: 900 });
     console.log("Mobile team activity, failed build and retry timeline passed");
     await context.grantPermissions(["clipboard-read", "clipboard-write"]);
-    await page.getByRole("button", { name: "Copy CI URL" }).click();
+    await research
+      .getByRole("button", { name: "CI access", exact: true })
+      .click();
+    const ci = page.getByRole("dialog", { name: "GitHub Actions access" });
+    await expect(ci.getByText("No matching rule")).toBeVisible();
+    await ci.getByRole("button", { name: "Copy CI URL" }).click();
     const endpoint = await page.evaluate(() => navigator.clipboard.readText());
     expect(
       endpoint.startsWith(origin + "/api/teams/" + team.id + "/fixtures/"),
     ).toBe(true);
     expect((await context.request.post(endpoint)).status()).toBe(404);
+    await page.setViewportSize({ width: 390, height: 900 });
+    expect(await ci.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+      true,
+    );
+    await ci.getByRole("button", { name: "Pause CI downloads" }).click();
+    await expect(ci).toBeHidden();
+    await research.getByRole("button", { name: "CI paused" }).click();
+    await ci.getByRole("button", { name: "Resume CI downloads" }).click();
+    await expect(ci).toBeHidden();
+    await research.getByRole("button", { name: "Activity log" }).click();
+    await log.getByLabel("Event type").selectOption("access");
+    await expect(log.getByText("CI downloads paused")).toBeVisible();
+    await expect(log.getByText("CI downloads resumed")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await page.setViewportSize({ width: 1280, height: 900 });
+    console.log("Mobile fixture controls and CI access history passed");
     const downloaded = page.waitForEvent("download");
     await page.getByText("Download", { exact: true }).first().click();
     const path = await (await downloaded).path();

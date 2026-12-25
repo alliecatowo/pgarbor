@@ -47,12 +47,12 @@ case "$1" in
     [[ $# == 3 && "$2" =~ ^pgarbor-[0-9a-f-]{36}\.dump\.age$ && "$3" =~ ^[0-9a-f]{64}$ ]] || exit 2
     rclone copyto "$PGARBOR_ARCHIVE/$2" "$archive"
     [[ "$(hash <"$archive")" == "$3" ]] || { echo "Archive digest mismatch" >&2; exit 1; }
-    # A table-only dump contains the trigger but omits its function. Quarantine
+    # A table-only dump contains triggers but omits their functions. Quarantine
     # preserves the original measurements and never installs live event writers.
     # Drain the archive after reading the TOC so age authenticates every byte.
     age -d -i "$PGARBOR_IDENTITY" "$archive" |
       { pg_restore --list && cat >/dev/null; } |
-      sed -e '/ TRIGGER public pga_events pga_attribute_event /d' -e '/ TRIGGER public pga_events pga_check_query /d' >"$work/restore.list"
+      sed '/ TRIGGER public pga_events /d' >"$work/restore.list"
     db="quarantine_$(node -p 'crypto.randomUUID().replaceAll("-", "")')"
     createdb -w -T template0 --maintenance-db="$PGDATABASE" "$db"
     echo "Inspect and retire isolated database $db even if validation fails" >&2

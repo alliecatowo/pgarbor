@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
 import type { Pool } from "pg";
+import { githubId, ruleFor, type Policy } from "./fixture-policy.ts";
 import { access, projectEnabled, organizationPaused } from "./projects.ts";
 
 const issuer = "https://token.actions.githubusercontent.com";
@@ -9,54 +10,6 @@ const github = createRemoteJWKSet(new URL(issuer + "/.well-known/jwks"), {
 });
 const headers = { "Cache-Control": "private, no-store" };
 const missing = () => new Response(null, { status: 404, headers });
-const number = /^[1-9][0-9]{0,19}$/;
-type Policy = {
-  organization: string;
-  team: string;
-  project: string;
-  repository: string;
-  repository_id: string;
-  repository_owner_id: string;
-  workflow: string;
-  environment: string;
-  event: "workflow_dispatch" | "workflow_run";
-  sub: string;
-};
-function ruleFor(
-  team: string,
-  project: string,
-  settings: Record<string, string | undefined> = process.env,
-): Policy | undefined {
-  let rules;
-  try {
-    rules = JSON.parse(settings.PGARBOR_CI_FIXTURES || "[]");
-  } catch {
-    return;
-  }
-  if (!Array.isArray(rules)) return;
-  const found = rules.filter((r) => r?.team === team && r.project === project);
-  if (found.length !== 1) return;
-  const r = found[0];
-  if (
-    !Object.values(r).every((v) => typeof v === "string") ||
-    ![r.organization, team].every(
-      (v) => v && /^[A-Za-z0-9_-]{1,128}$/.test(v),
-    ) ||
-    !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(project) ||
-    !number.test(r.repository_id) ||
-    !number.test(r.repository_owner_id) ||
-    !/^[a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+$/.test(r.repository) ||
-    !/^[a-zA-Z0-9_-]+\.ya?ml$/.test(r.workflow) ||
-    !r.environment ||
-    !/^[a-zA-Z0-9_-]+$/.test(r.environment) ||
-    !["workflow_dispatch", "workflow_run"].includes(r.event) ||
-    !r.sub ||
-    !/^\S{1,512}$/.test(r.sub)
-  )
-    return;
-  return r;
-}
-
 async function authenticate(
   request: Request,
   rule: Policy,
@@ -95,9 +48,9 @@ async function authenticate(
       (p.job_workflow_ref !== undefined &&
         p.job_workflow_ref !== expected.workflow_ref) ||
       typeof p.run_id !== "string" ||
-      !number.test(p.run_id) ||
+      !githubId.test(p.run_id) ||
       typeof p.run_attempt !== "string" ||
-      !number.test(p.run_attempt) ||
+      !githubId.test(p.run_attempt) ||
       typeof p.jti !== "string" ||
       !p.jti ||
       !p.iat ||
@@ -106,9 +59,11 @@ async function authenticate(
       p.exp - p.iat > 600
     )
       return;
-    return (
-      "github:" + rule.repository_id + ":" + p.run_id + ":" + p.run_attempt
-    );
+    return {
+      actor:
+        "github:" + rule.repository_id + ":" + p.run_id + ":" + p.run_attempt,
+      issued: p.iat,
+    };
   } catch {
     return;
   }
@@ -129,8 +84,9 @@ export async function fixture(
     return missing();
   if (!(await projectEnabled(pool, team, rule.organization, settings)))
     return missing();
-  const actor = await authenticate(request, rule, origin, keys);
-  if (!actor) return missing();
+  const identity = await authenticate(request, rule, origin, keys);
+  if (!identity) return missing();
+  const { actor, issued } = identity;
   const db = await pool.connect();
   let committed = false;
   try {
@@ -149,6 +105,21 @@ export async function fixture(
     );
     if (!grant || !["owner", "admin"].includes(grant.role)) return missing();
     if (await organizationPaused(db, rule.organization)) return missing();
+    // Read after pga_locked_grant acquires the same team lock as a policy change.
+    // A resume requires a fresh GitHub identity, even for previously unused runs.
+    const {
+      rows: [gate],
+    } = await db.query(
+      `SELECT action, extract(epoch FROM at) AS changed
+         FROM public.pga_events WHERE team=$1 AND project=$2 AND fixture_revision IS NOT NULL
+         ORDER BY fixture_revision DESC LIMIT 1`,
+      [team, project],
+    );
+    if (
+      gate &&
+      (gate.action !== "fixture-resumed" || issued <= Number(gate.changed))
+    )
+      return missing();
     const recorded = await db.query(
       `INSERT INTO pga_events(team,project,actor,action)
        SELECT $1,$2,$3,'export' WHERE NOT EXISTS (

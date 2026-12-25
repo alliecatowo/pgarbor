@@ -117,7 +117,7 @@ Run `mise run platform projects browser` with Docker, Chrome and OpenSSL. It sta
 One Next.js deployment can serve independent customer directories. Each customer gets an exact HTTPS origin, its own OIDC issuer, a separate control database and a separate worker. Teams shows the current hostname before and after login. People can use the same verified email on two customer domains. Their accounts, memberships, invitations and projects remain separate. A directory can hold multiple organizations and teams. Assign separate hostnames to organizations that require different identity policies.
 
 1. Point each customer hostname at the deployment and require HTTPS. Preserve the request Host header. Keep preview domains and customer credentials separate. Do not share caches across hosts. Unknown hosts render the public sandbox and have no private API access.
-2. For each customer, [prepare its database](#prepare-the-control-database) through migration 012. On the migration host set only that customer's `PGARBOR_MIGRATION_URL`. Check the exact hostname and issuer against the customer’s onboarding record. Run the following command once per database.
+2. For each customer, [prepare its database](#prepare-the-control-database) through migration 014. On the migration host set only that customer's `PGARBOR_MIGRATION_URL`. Check the exact hostname and issuer against the customer’s onboarding record. Run the following command once per database.
 
 ```sh
 mise run platform database bind https://maple.example.org https://identity.example.org/realms/maple
@@ -150,7 +150,7 @@ The pilot accepts up to 12 entries to bound database pools. Each server process 
 
 ### Prepare the control database
 
-Apply all migrations through [013](migrations/013-query-ledger.sql) before upgrading any private console or worker. Leave the tenant binding table empty in single-host mode. Use a dedicated PostgreSQL database with the public schema as the current schema. Stop workers and back up the database before upgrading. On an existing deployment, use the role that owns the directory, project and queue objects. Resolve ownership differences before applying changes.
+Apply all migrations through [014](migrations/014-fixture-access.sql) before upgrading any private console or worker. Leave the tenant binding table empty in single-host mode. Use a dedicated PostgreSQL database with the public schema as the current schema. Stop workers and back up the database before upgrading. On an existing deployment, use the role that owns the directory, project and queue objects. Resolve ownership differences before applying changes.
 
 Provision three distinct logins through the database provider. Store their credentials separately in your secret manager. Use direct PostgreSQL URLs with `sslmode=verify-full` and trusted CA certificates. The local Docker test uses loopback instead.
 
@@ -239,7 +239,7 @@ In **Teams**, find a failed project. Confirm the worker is healthy and you still
 
 Each project has two manual retries. Each queued build gets up to three automatic Graphile attempts. Wait for a final failure before retrying. A stalled queue needs operator attention. The activity list keeps the failure and retry events, and the queue timer restarts. After the second manual retry fails, contact the operator.
 
-**Upgrade order.** Stop all old workers, back up the control database and apply the migrations through 013. Upgrade every worker before enabling the updated console. Old jobs without a generation number refer to the original build. Older workers cannot distinguish retried jobs, so keep them stopped following the upgrade. If monitoring is enabled, reapply [the optional view](migrations/002-monitoring.sql).
+**Upgrade order.** Stop all old workers, back up the control database and apply the migrations through 014. Upgrade every worker before enabling the updated console. Old jobs without a generation number refer to the original build. Older workers cannot distinguish retried jobs, so keep them stopped following the upgrade. If monitoring is enabled, reapply [the optional view](migrations/002-monitoring.sql).
 
 ### Open a team snapshot in SQL
 
@@ -253,7 +253,7 @@ The link contains team and project IDs. Opening requires current team membership
 
 Give an organization a small pool of team slots. An owner can move an unused slot between teams from the console. A slot covers one team with up to five projects. This private pilot limit is separate from proposed subscription pricing. No payment is collected.
 
-1. Apply through migration 012 and upgrade the web app and worker together. Start the worker against the same control database. Every organization starts with zero self-service slots.
+1. Apply through migration 014 and upgrade the web app and worker together. Start the worker against the same control database. Every organization starts with zero self-service slots.
 2. The owner opens **Teams**, selects the organization and finds its ID below the organization name. The operator checks the ID and target database. From a migration host with `PGARBOR_MIGRATION_URL`, set the total allowance to a value from zero through five.
 
 ```sh
@@ -282,7 +282,15 @@ Admissions take a shared lock on the organization until commit. An operator chan
 
 ### GitHub Actions
 
-Choose **Copy CI URL** on a ready orchard or blank project. The URL identifies a fixture. Your operator must explicitly authorize the repository, protected workflow and environment before any run can use it. [Set up a disposable CI database](../.github/actions/fixture/README.md). Prepared downloads count toward usage and appear under Recent activity with the GitHub run ID.
+Choose **CI access → Copy CI URL** on a ready orchard or blank project. The URL identifies a fixture. Your operator must explicitly authorize the repository, protected workflow and environment before any run can use it. [Set up a disposable CI database](../.github/actions/fixture/README.md). Prepared downloads count toward usage and appear under Recent activity with the GitHub run ID.
+
+#### Pause project CI downloads
+
+Before upgrading, drain old web instances and apply [014](migrations/014-fixture-access.sql) using `mise run platform database apply`. Run `mise run platform database verify` and replace every web instance before relying on this control. Older instances ignore pauses. Preserve the event ledger during backup and recovery. The latest numbered CI access event for each project is the authoritative setting.
+
+An organization owner or admin who belongs to the project team can open **CI access** and choose **Pause CI downloads**. A pause blocks new GitHub fixture requests, even if an operator configures a workflow later. It leaves team downloads, project copies, review links and other projects alone. A request admitted before the change can finish. An organization or stack export window blocks changes and GitHub deliveries.
+
+Choose **CI paused → Resume CI downloads** to remove the project pause. Only fresh GitHub identities issued after the change can pass. Request a new token on the next second or start a fresh run. All existing workflow, creator, team, organization and duplicate-delivery checks still apply. A stale tab gets a conflict and must review the latest state. Review transitions under **Activity log → Event type → CI access**.
 
 ### Monthly usage
 
