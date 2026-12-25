@@ -364,23 +364,26 @@ def app_for(root, *, local=False):
         project = request.form["project"]
         g.ws.path(project)
         names, heads = resolve(request.form["refs"], allowed)
-        key = (g.team, project, names)
-        prior = g.db.execute(
-            "SELECT revisions,branch FROM tracked WHERE team=? AND project=? AND refs=?",
-            key,
-        ).fetchone()
-        if prior and prior[0] == heads:
-            try:
-                g.ws._check(project, prior[1])
-                return
-            except KeyError:
-                pass
-        if prior:
-            # Only retire a branch created by this integration, never a manual fork.
-            if heads is None:
-                g.ws.retire(project, prior[1])
-            else:
-                with g.db:
+        # Keep network calls outside the write transaction. Serialize the
+        # local lookup and allocation so repeat requests share one branch.
+        with g.db:
+            g.db.execute("BEGIN IMMEDIATE")
+            key = (g.team, project, names)
+            prior = g.db.execute(
+                "SELECT revisions,branch FROM tracked WHERE team=? AND project=? AND refs=?",
+                key,
+            ).fetchone()
+            if prior and prior[0] == heads:
+                try:
+                    g.ws._check(project, prior[1])
+                    return
+                except KeyError:
+                    pass
+            if prior:
+                # Only retire a branch created by this integration, never a manual fork.
+                if heads is None:
+                    g.ws.retire(project, prior[1])
+                else:
                     g.db.execute(
                         "INSERT OR IGNORE INTO environments VALUES(?,?,?,?)",
                         (
@@ -390,16 +393,16 @@ def app_for(root, *, local=False):
                             names + " · previous revision " + prior[0],
                         ),
                     )
-        if heads is None:
-            with g.db:
+            if heads is None:
                 g.db.execute(
                     "DELETE FROM tracked WHERE team=? AND project=? AND refs=?", key
                 )
-            return
-        name = g.ws.fork(
-            project, "github:" + names + "@" + heads + ":" + secrets.token_hex(8), 86400
-        )
-        with g.db:
+                return
+            name = g.ws.fork(
+                project,
+                "github:" + names + "@" + heads + ":" + secrets.token_hex(8),
+                86400,
+            )
             g.db.execute(
                 "INSERT OR REPLACE INTO tracked VALUES(?,?,?,?,?)", (*key, heads, name)
             )

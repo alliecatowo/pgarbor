@@ -24,6 +24,18 @@ class SyncTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             resolve("org/api#1", {"org/api"})
 
+    @patch("repositories.lookup")
+    def test_closed_head_stops_resolution(self, lookup):
+        lookup.side_effect = [
+            {"base": "org/api", "number": 1, "state": "closed"},
+            TimeoutError(),
+        ]
+        self.assertEqual(
+            resolve("org/web#2 org/api#1", {"org/api", "org/web"}),
+            ("org/api#1 org/web#2", None),
+        )
+        lookup.assert_called_once_with("org/api", 1)
+
     def test_revision_lifecycle(self):
         sha = "a" * 40
         state = "open"
