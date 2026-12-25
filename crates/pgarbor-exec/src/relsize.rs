@@ -9,6 +9,7 @@
 //! of one, or for a size of a catalog that counts them, is 0A000. `pg_database_size` leaves them out, as
 //! it does the catalogs that are not materialized.
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::ops::Bound;
 
 use pgarbor_catalog::errors::database_does_not_exist;
@@ -22,7 +23,7 @@ use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::keycodec::{self, KeyColumn};
 use pgarbor_types::physical::{
-    needs_toast_table, stored_row, tuple_size, value_size, HeapLayout, StoredColumn, PAGE_SIZE,
+    btree_dedup_pages, needs_toast_table, stored_row, tuple_size, value_size, HeapLayout, StoredColumn, PAGE_SIZE,
 };
 use pgarbor_types::{oids, Datum, TypeId};
 
@@ -247,6 +248,9 @@ fn table_pages(ex: &mut Executor, oid: Oid, indexes: Indexes) -> Result<Pages> {
     // Entries and total key bytes of each measured index.
     let mut keys = vec![(0u64, 0u64); measured.len()];
     let stored = measured.iter().map(|&i| stored_entries(ex, &td.indexes[i])).collect::<Result<Vec<_>>>()?;
+    // Entries of each key, for the indexes that deduplicate.
+    let mut groups: Vec<Option<HashMap<u64, u64>>> =
+        measured.iter().map(|&i| deduplicates(&ex.se().env, &td.indexes[i]).then(HashMap::new)).collect();
     let mut cursor = HeapCursor::by_rowid(oid);
     let mut ticks = 0u32;
     while let Some((rowid, version, row)) = cursor.next_version(ex, &td, None)? {
@@ -254,27 +258,95 @@ fn table_pages(ex: &mut Executor, oid: Oid, indexes: Indexes) -> Result<Pages> {
         let written = crate::toast::columns_as_written(&columns, &cursor.long_values);
         let (size, external) = stored_row(&ex.se().env, &written, &row)?;
         survey.row(ex.cx, rowid, &version, size, &external)?;
-        for ((&i, total), stored) in measured.iter().zip(&mut keys).zip(&stored) {
+        for (((&i, total), stored), groups) in measured.iter().zip(&mut keys).zip(&stored).zip(&mut groups) {
             let idx = &td.indexes[i];
             let entries = stored.as_ref().and_then(|s| s.get(&rowid));
             // A partial index has the rows that have an entry. BRIN has no entry per row.
             if idx.predicate.is_none() || stored.is_none() || entries.is_some() {
                 let size = entry_size(&ex.se().env, idx, &row, entries.map_or(&[], Vec::as_slice))?;
                 *total = (total.0 + 1, total.1 + size);
+                if let Some(groups) = groups {
+                    let key = key_hash(&ex.se().env, idx, &row, entries.map(Vec::as_slice))?;
+                    *groups.entry(key).or_default() += 1;
+                }
             }
         }
     }
     let space = survey.finish(ex.cx)?;
-    let indexes = measured.iter().zip(&keys).map(|(&i, (entries, size))| {
+    let indexes = measured.iter().zip(&keys).zip(&groups).map(|((&i, (entries, size)), groups)| {
         let idx = &td.indexes[i];
         let average = usize::try_from(size / (*entries).max(1)).unwrap_or(usize::MAX);
-        Ok((idx.oid, space.index_pages(ex.cx, idx, *entries, average)?))
+        let groups = groups.as_ref().map(|g| g.values().copied().collect::<Vec<_>>());
+        Ok((idx.oid, space.index_pages(ex.cx, idx, *entries, average, groups.as_deref())?))
     });
     Ok(Pages {
         heap: space.pages,
         toast: if has_toast { space.toast_pages() } else { (0, 0) },
         indexes: indexes.collect::<Result<_>>()?,
     })
+}
+
+/// Whether building `idx` merges equal keys into posting lists (PG `_bt_load`, `_bt_allequalimage`): a btree that
+/// is not unique, has no INCLUDE columns, keeps `deduplicate_items` on, and whose key types are equal only when
+/// their bytes are.
+fn deduplicates(env: &CatalogEnv, idx: &IndexDesc) -> bool {
+    let off = idx.options.iter().any(|o| o == "deduplicate_items=false" || o == "deduplicate_items=off");
+    let image = |col: &KeyColumn| {
+        let mut oid = col.ty.oid;
+        while let Some(domain) = env.type_info(oid).filter(|t| t.is_domain() && t.basetype != oid) {
+            oid = domain.basetype;
+        }
+        let equal_bytes = matches!(
+            oid,
+            oids::BOOL | oids::INT2 | oids::INT4 | oids::INT8 | oids::OID | oids::DATE | oids::TIME
+                | oids::TIMESTAMP | oids::TIMESTAMPTZ | oids::TEXT | oids::VARCHAR | oids::BPCHAR | oids::NAME
+                | oids::BYTEA | oids::UUID
+        );
+        equal_bytes && !env.collation_info(col.collation).is_some_and(|c| !c.deterministic)
+    };
+    idx.method == IndexMethod::Btree && !idx.unique && !idx.without_overlaps && idx.include.is_empty() && !off
+        && idx.key_cols.iter().all(image)
+}
+
+/// Pages of the btree just built, where it deduplicates: counted from its entries, which hold equal keys together.
+pub(crate) fn dedup_build_pages(ex: &mut Executor, idx: &IndexDesc, key_size: usize) -> Result<Option<u32>> {
+    if !deduplicates(&ex.se().env, idx) {
+        return Ok(None);
+    }
+    let prefix = index_prefix(idx.oid);
+    let end = prefix_upper_bound(&prefix);
+    let upper = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+    let mut groups: HashMap<u64, u64> = HashMap::new();
+    for (key, _) in query_scan(ex, Bound::Included(&prefix), upper, usize::MAX)? {
+        let entry = [key.get(prefix.len()..).unwrap_or_default().to_vec()];
+        let hash = key_hash(&ex.se().env, idx, &[], Some(&entry))?;
+        *groups.entry(hash).or_default() += 1;
+    }
+    Ok((!groups.is_empty()).then(|| btree_dedup_pages(groups.into_values(), key_size)))
+}
+
+/// A hash of the key that `row` has in `idx`: of its stored entry where there is one, without the row id.
+fn key_hash(env: &CatalogEnv, idx: &IndexDesc, row: &[Datum], entries: Option<&[Vec<u8>]>) -> Result<u64> {
+    let mut hasher = std::hash::DefaultHasher::new();
+    if let Some(entry) = entries.and_then(<[_]>::first) {
+        // The types of a deduplicating index say where each value ends; what follows the last is the row id.
+        let mut end = 0;
+        for col in &idx.key_cols {
+            end += stored_value_size(env, col, entry.get(end..).unwrap_or_default(), 8).1;
+        }
+        entry.get(..end).hash(&mut hasher);
+    } else {
+        for (key, col) in idx.keys.iter().zip(&idx.key_cols) {
+            let at = key.column.and_then(|a| usize::try_from(a - 1).ok());
+            let value = at.and_then(|i| row.get(i)).unwrap_or(&Datum::Null);
+            let mut encoded = Vec::new();
+            if !value.is_null() {
+                keycodec::encode_value(env, col, value, &mut encoded)?;
+            }
+            encoded.hash(&mut hasher);
+        }
+    }
+    Ok(hasher.finish())
 }
 
 /// The entries of one index by rowid, each without the index OID.

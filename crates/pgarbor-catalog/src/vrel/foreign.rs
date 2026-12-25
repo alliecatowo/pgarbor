@@ -181,9 +181,16 @@ impl VirtualRelation for ForeignView {
             }
             b.finish()
         };
+        // A heap scan returns rows in the order they were written: a changed row moves behind the others.
+        let written = |rows: Result<Vec<Row>>| -> Result<Vec<Row>> {
+            let versions = crate::row_versions::RowVersions::new(snap, self.0);
+            let mut keyed = rows?.into_iter().map(|r| Ok((versions.of(&r)?, r))).collect::<Result<Vec<_>>>()?;
+            keyed.sort_by_key(|(version, _)| *version);
+            Ok(keyed.into_iter().map(|(_, r)| r).collect())
+        };
         match self.1 {
             View::PgForeignDataWrapper => {
-                return snap
+                return written(snap
                     .foreign_wrappers()
                     .filter(|w| keep_oid(req, 0, w.oid))
                     .map(|w| {
@@ -197,10 +204,10 @@ impl VirtualRelation for ForeignView {
                             ("fdwoptions", options_datum(&w.options)),
                         ])
                     })
-                    .collect();
+                    .collect());
             }
             View::PgForeignServer => {
-                return snap
+                return written(snap
                     .foreign_servers()
                     .filter(|s| keep_oid(req, 0, s.oid))
                     .map(|s| {
@@ -215,10 +222,10 @@ impl VirtualRelation for ForeignView {
                             ("srvoptions", options_datum(&s.options)),
                         ])
                     })
-                    .collect();
+                    .collect());
             }
             View::PgUserMapping => {
-                return snap
+                return written(snap
                     .user_mappings()
                     .filter(|m| keep_oid(req, 0, m.oid))
                     .map(|m| {
@@ -229,7 +236,7 @@ impl VirtualRelation for ForeignView {
                             ("umoptions", options_datum(&m.options)),
                         ])
                     })
-                    .collect();
+                    .collect());
             }
             View::PgForeignTable => {
                 return tables(snap)
