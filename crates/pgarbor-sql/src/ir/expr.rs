@@ -794,6 +794,9 @@ pub enum SqlValueOp {
     User,
     CurrentCatalog,
     CurrentSchema,
+    /// A column a stored view reads that has since been dropped (`has` is `None`) or given the type `has`.
+    /// Evaluating it is PostgreSQL's error from `CheckVarSlotCompatibility`.
+    LostColumn { rt_index: u32, levels_up: u32, attnum: i16, has: Option<Oid>, expected: Oid },
 }
 
 /// The expression variants (module docs).

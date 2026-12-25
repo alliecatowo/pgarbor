@@ -287,12 +287,7 @@ pub fn relation_range_entry(b: &Binder, rel: &Relation, alias: Option<&str>, onl
     let columns = rel
         .columns
         .iter()
-        .map(|c| RangeColumn {
-            name: c.name.clone(),
-            ty: c.type_id.clone(),
-            dropped: c.dropped,
-            mark: column_mark(shape.as_ref(), c.attnum, c.dropped),
-        })
+        .map(|c| stored_column(shape.as_ref(), c.attnum, &c.name, c.type_id.clone(), c.dropped))
         .collect();
     Ok(RangeEntry {
         kind: RangeKind::Relation {
@@ -323,13 +318,20 @@ fn composite_columns(b: &Binder, rowtype: Oid, fields: &[CompositeField]) -> Vec
     let shape = shape.map(|s| RelShape { natts: s.function_natts.unwrap_or(s.natts), ..s });
     (1i16..)
         .zip(fields)
-        .map(|(attnum, f)| RangeColumn {
-            name: f.name.clone(),
-            ty: f.type_id,
-            dropped: f.dropped,
-            mark: column_mark(shape.as_ref(), attnum, f.dropped),
-        })
+        .map(|(attnum, f)| stored_column(shape.as_ref(), attnum, &f.name, f.type_id, f.dropped))
         .collect()
+}
+
+/// The range column of attribute `attnum`, as the stored text being bound sees it.
+fn stored_column(shape: Option<&RelShape>, attnum: i16, name: &str, ty: TypeId, dropped: bool) -> RangeColumn {
+    let lost = shape.and_then(|s| s.lost.iter().find(|l| l.attnum == attnum));
+    match lost {
+        Some(l) if dropped => RangeColumn { name: l.name.clone(), ty: TypeId::of(l.type_id), dropped: false, mark: ColumnMark::Gone },
+        Some(l) if l.type_id != ty.oid => {
+            RangeColumn { name: name.to_string(), ty: TypeId::of(l.type_id), dropped: false, mark: ColumnMark::Retyped(ty.oid) }
+        }
+        _ => RangeColumn { name: name.to_string(), ty, dropped, mark: column_mark(shape, attnum, dropped) },
+    }
 }
 
 /// What column `attnum` of a relation with the recorded columns `shape` is to the stored text.
@@ -354,7 +356,7 @@ pub fn apply_column_aliases(b: &mut Binder, entry: &mut RangeEntry, alias: &Tabl
     }
     let takes_alias = |c: &RangeColumn| match c.mark {
         ColumnMark::DroppedSince => true,
-        ColumnMark::Newer => false,
+        ColumnMark::Newer | ColumnMark::Gone => false,
         _ => !c.dropped,
     };
     let available = entry.columns.iter().filter(|c| takes_alias(c)).count();

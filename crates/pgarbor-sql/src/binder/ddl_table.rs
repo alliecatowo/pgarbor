@@ -368,6 +368,8 @@ fn bind_create_table_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStat
     spec.extra.partition_of = match (hierarchy.partition_parent, &ct.for_values) {
         (Some(parent), Some(fv)) => {
             let after = ct.partition_of.as_ref().and_then(|n| ddl_partition::after_parent_name(b, n));
+            // PG `MergeAttributes` refuses the persistence before the bound is looked at.
+            ddl_partition::check_partition_persistence(parent, persistence)?;
             Some(ddl_partition::bind_partition_bound(b, parent, fv, after)?)
         }
         (Some(_), None) => return Err(diag::syntax_error_near("FOR", pos)),

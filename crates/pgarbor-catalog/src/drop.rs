@@ -746,6 +746,7 @@ impl<'a> CatalogTxn<'a> {
                     .ok_or_else(|| errors::cache_lookup_failed("type", c.type_id.oid))
             })
             .transpose()?;
+        self.record_lost_column(rel, attnum)?;
         self.update_relation(rel, |r| {
             let relid = r.oid;
             let Some(c) = col_mut(r, attnum) else {

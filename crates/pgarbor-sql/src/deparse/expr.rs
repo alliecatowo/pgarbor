@@ -76,6 +76,7 @@ use pgarbor_types::{io, names, oids, registry, Datum, IoConfig, IoCtx, TypeId};
 
 use super::DeparseCtx;
 use crate::ir::{
+    ColumnRef,
     JsonAgg,DistinctSpec, QueryBody, RangeKind, WindowFunc,
     Aggref, BoolExpr, BoolOp, BoolTestKind, BoundExpr, BoundQuery, CaseExpr, CastExpr, CoercionForm, ExprKind,
     FuncCallExpr, OpExpr, OpRef, RowCompareKind, SortExpr, SqlValueOp, SubLink, SubLinkKind, SubPlanRef,
@@ -908,6 +909,16 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             out.push_str(&format!("GROUPING({})", keys.join(", ")));
             Ok(())
         }
+        ExprKind::SqlValue(SqlValueOp::LostColumn { rt_index, levels_up, attnum, has, .. }) => match has {
+            None => {
+                out.push_str("\"?dropped?column?\"");
+                Ok(())
+            }
+            Some(_) => {
+                let column = ColumnRef { rt_index: *rt_index, levels_up: *levels_up, attnum: *attnum, pos: 0 };
+                push_named(out, ctx.namer.column(&column))
+            }
+        },
         ExprKind::SqlValue(op) => {
             let typmod = e.ty.typmod;
             let text = match op {
@@ -926,6 +937,7 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
                 SqlValueOp::User => "USER".to_string(),
                 SqlValueOp::CurrentCatalog => "CURRENT_CATALOG".to_string(),
                 SqlValueOp::CurrentSchema => "CURRENT_SCHEMA".to_string(),
+                SqlValueOp::LostColumn { .. } => return Err(PgError::internal("lost column printed as a value")),
             };
             out.push_str(&text);
             Ok(())

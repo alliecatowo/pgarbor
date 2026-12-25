@@ -1223,12 +1223,18 @@ impl Search {
         let (mut by, mut binary): (Vec<BoundExpr>, bool) = (Vec::new(), false);
         for c in i.checks.iter().map(|c| &self.p.clauses[*c]) {
             let (Some(outer_is_left), Some((a, b))) = (c.sides(x, y), c.operands()) else { return Ok(None) };
-            let key = if outer_is_left { a } else { b };
-            if !super::make::can_hash(st, key) {
+            let mut key = (if outer_is_left { a } else { b }).clone();
+            if !super::make::can_hash(st, &key) {
                 return Ok(None);
             }
-            if !by.contains(key) {
-                by.push(key.clone());
+            // Cached values are told apart as the condition tells them apart (PG `paraminfo_get_equal_hashops`).
+            if let ExprKind::Op(o) = &c.expr.kind {
+                if st.ctx.env.collation_info(o.op.collation).is_some() && !crate::join::collations_agree(st, key.collation, o.op.collation) {
+                    key.collation = o.op.collation;
+                }
+            }
+            if !by.contains(&key) {
+                by.push(key);
             }
             binary |= !c.hashes;
         }
