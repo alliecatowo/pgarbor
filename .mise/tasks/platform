@@ -64,6 +64,10 @@ if [[ "${1:-}" == monitor ]]; then
     node console/ops/check-webhook.mjs
     args+=(-f console/ops/notify.yml)
   fi
+  if [[ -n "${PGARBOR_DD_API_KEY_FILE:-}${PGARBOR_DD_SITE:-}${PGARBOR_FLEET:-}" ]]; then
+    node console/ops/check-datadog.mjs
+    args+=(-f console/ops/datadog.yml)
+  fi
   exec docker compose "${args[@]}" up
 fi
 if [[ "${1:-}" == operator ]]; then

@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+# Separate collector. Reads existing fleet aggregates without a control DB login.
+receivers:
+  prometheus:
+    config:
+      scrape_configs:
+        - job_name: pgarbor
+          scrape_interval: 10s
+          scrape_timeout: 4s
+          static_configs:
+            - targets: ['collector:9464']
+          metric_relabel_configs:
+            - source_labels: [__name__]
+              regex: pgarbor_(queued|ready|recent_failures|retained_bytes|oldest_seconds|observed_seconds|sql_runs|sql_failures|sql_unpaired|sql_p95_ms)
+              action: keep
+            - regex: __name__|job|instance
+              action: labelkeep
+processors:
+  # The Prometheus receiver also creates its own scrape health metrics.
+  filter:
+    error_mode: propagate
+    metric_conditions:
+      - 'not IsMatch(metric.name, "^pgarbor_(queued|ready|recent_failures|retained_bytes|oldest_seconds|observed_seconds|sql_runs|sql_failures|sql_unpaired|sql_p95_ms)$")'
+      - 'metric.type != METRIC_DATA_TYPE_GAUGE'
+  transform:
+    error_mode: propagate
+    metric_statements:
+      - 'set(resource.attributes["service.name"], "pgarbor")'
+      - 'set(resource.attributes["service.instance.id"], "${env:PGARBOR_FLEET}")'
+      - 'keep_keys(resource.attributes, ["service.name", "service.instance.id"])'
+      - 'keep_keys(datapoint.attributes, [])'
+exporters:
+  otlp_http:
+    metrics_endpoint: https://otlp.datadoghq.com/v1/metrics
+    encoding: json
+    compression: gzip
+    headers:
+      dd-api-key: ${file:/run/secrets/datadog_key}
+    timeout: 5s
+    sending_queue:
+      enabled: true
+      num_consumers: 1
+      queue_size: 12
+      block_on_overflow: false
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 5s
+      max_elapsed_time: 30s
+service:
+  pipelines:
+    metrics:
+      receivers: [prometheus]
+      processors: [filter, transform]
+      exporters: [otlp_http]

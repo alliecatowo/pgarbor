@@ -1,5 +1,17 @@
 # Disposable receiver, no published port or external delivery network.
 services:
+  datadog:
+    command: ["--config=/etc/otelcol/datadog.yaml", "--config=/etc/otelcol/test.yaml"]
+    volumes:
+      - ./datadog-test.yaml:/etc/otelcol/test.yaml:ro
+  intake:
+    image: node:24.22.2-bookworm-slim@sha256:01d566e8d94d8c619591d78652babfccd3c6992a3dffa9ed5ab39e11cf6c70e9
+    user: node
+    read_only: true
+    command: ["node", "/intake.mjs"]
+    networks: [metrics_delivery]
+    volumes:
+      - ./intake.mjs:/intake.mjs:ro
   receiver:
     image: node:24.22.2-bookworm-slim@sha256:01d566e8d94d8c619591d78652babfccd3c6992a3dffa9ed5ab39e11cf6c70e9
     user: node
@@ -9,4 +21,6 @@ services:
       - ./receiver.mjs:/receiver.mjs:ro
 networks:
   delivery:
+    internal: true
+  metrics_delivery:
     internal: true

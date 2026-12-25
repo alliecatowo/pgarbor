@@ -469,6 +469,25 @@ Run `mise run platform projects monitor` with Docker Compose to test the full op
 
 The SQL panels count runs by admission time across the fleet. Failed runs include invalid SQL, runner timeouts and busy responses. Inspect the trend before escalating. The p95 panel uses the nearest ranked elapsed millisecond value across paired runs, including failures. Zero can mean there are no measurements. The missing outcome gauge counts admissions older than two minutes within the same 15-minute window. An older incident ages out even if the ledger still lacks a measurement. Stale data can also clear this alert.
 
+### Send fleet metrics to Datadog
+
+Enable this only for an operator-owned [Datadog US1 OTLP metrics intake](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest/metrics/). The [relay](ops/datadog.yaml) scrapes the collector every ten seconds. It exports the ten fleet gauges over HTTPS with only the service name and fleet alias as resource attributes. A fleet spans **all teams**. Never connect a customer's account here. Check ingestion costs before enabling delivery.
+
+Keep the dashboard settings above. Store a dedicated API key as 32 lowercase hexadecimal characters without a trailing newline (use `printf %s`) in a regular file outside the checkout. Grant the collector user (UID 10001) read access and restrict access to its parent directory. Choose a unique opaque alias starting with a letter and containing up to 32 lowercase letters, digits or hyphens. Keep customer and project names out of it.
+
+```sh
+export PGARBOR_DD_SITE=datadoghq.com
+export PGARBOR_DD_API_KEY_FILE=/etc/pgarbor/private/datadog-key
+export PGARBOR_FLEET=pilot-west
+mise run platform monitor
+```
+
+Allow the [separate relay](ops/datadog.yml) outbound HTTPS to `otlp.datadoghq.com`. It has no control network or database login. Compare `pgarbor_ready` with Grafana and check the age of `pgarbor_observed_seconds` before trusting a sample. Set a missing-data alert in Datadog. Local monitoring continues during delivery failures. One sender retries transient errors for up to 30 seconds with a 12-batch memory queue. Permanent rejection, extended outages, queue overflow and restarts can lose samples.
+
+Stop the stack before rotation or removal. With the settings still exported, run `docker compose -p pgarbor-monitor -f console/ops/compose.yml -f console/ops/datadog.yml rm -f datadog` from the repository root. Revoke the old key. Replace the file or unset all three variables to disable delivery, then restart monitoring.
+
+Run `mise run platform projects monitor` to exercise gzip payloads, label filtering, retries and recovery against a disposable private intake. Verify real delivery separately with your operator account.
+
 ### Route operator alerts
 
 By default Prometheus sends [rules](ops/alerts.yml) to a local Alertmanager with no outbound receiver. Only use a trusted operator endpoint that accepts [Alertmanager webhook payloads](https://prometheus.io/docs/alerting/latest/configuration/#webhook_config). Fleet signals span organizations. Keep them out of tenant destinations.
