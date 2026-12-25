@@ -83,6 +83,7 @@ const CHECKPOINTER_PID: i32 = crate::session::FIRST_PID - 2;
 struct Checkpointer {
     running: AtomicBool,
     start_ms: AtomicU64,
+    wake: Arc<AtomicBool>,
     stop: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -93,6 +94,7 @@ impl Checkpointer {
         Self {
             running: AtomicBool::new(false),
             start_ms: AtomicU64::new(0),
+            wake: Arc::new(AtomicBool::new(false)),
             stop: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
             thread: std::sync::Mutex::new(None),
         }
@@ -107,21 +109,34 @@ impl Checkpointer {
             return;
         }
         let stop = Arc::clone(&self.stop);
+        let wake = Arc::clone(&self.wake);
+        let waker_stop = Arc::clone(&self.stop);
+        let waker_flag = Arc::clone(&self.wake);
+        container.set_flush_waker(Arc::new(move || {
+            waker_flag.store(true, Ordering::Release);
+            let (lock, cv) = &*waker_stop;
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            cv.notify_one();
+        }));
         let started_ms = now_unix_ms();
         let spawned = std::thread::Builder::new()
             .name("pgarbor-checkpointer".into())
             .spawn(move || {
                 loop {
                     let (lock, cv) = &*stop;
-                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     if *guard {
                         break;
                     }
-                    let (guard, _) = cv
-                        .wait_timeout(guard, CHECKPOINTER_INTERVAL)
-                        .unwrap_or_else(|e| e.into_inner());
-                    if *guard {
-                        break;
+                    if !wake.swap(false, Ordering::AcqRel) {
+                        let (next_guard, _) = cv
+                            .wait_timeout(guard, CHECKPOINTER_INTERVAL)
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = next_guard;
+                        if *guard {
+                            break;
+                        }
+                        wake.store(false, Ordering::Release);
                     }
                     drop(guard);
                     if container.is_poisoned() {
@@ -248,6 +263,10 @@ pub struct Engine {
     pub(crate) aborted: crate::aborted::AbortedXids,
     pub(crate) group_commit: crate::group_commit::GroupCommit,
     pub(crate) reclaim: pgarbor_storage::gc::ReclaimCoordinator,
+    /// True once `FEATURE_HISTORY_RECLAIM` is observed or any history/reclaim operation starts.
+    /// While false, `reclaim_punch` refuses to punch holes, so `branch_head()` avoids the global
+    /// `reclaim.gate` mutex, per-call `fstat()`, and `RootPinGuard` allocation.
+    has_history_reclaim: AtomicBool,
     /// Per-session `synchronous_commit` mode (defaults to `On` when absent).
     session_sync_commit: std::sync::Mutex<std::collections::HashMap<SessionId, crate::durability::SynchronousCommit>>,
     /// Last `Server::checkpoints` value that triggered `container.flush_durable()`.
@@ -274,6 +293,8 @@ impl Engine {
     /// by tests).
     pub fn from_parts(container: Container, branches: BranchManager, options: EngineOptions) -> Engine {
         let path = container.path().to_path_buf();
+        let has_history_reclaim =
+            (container.superblock().feature_flags & pgarbor_storage::format::FEATURE_HISTORY_RECLAIM) != 0;
         Engine {
             container,
             branches,
@@ -299,6 +320,7 @@ impl Engine {
             prepared: Default::default(),
             group_commit: crate::group_commit::GroupCommit::new(),
             reclaim: pgarbor_storage::gc::ReclaimCoordinator::new(),
+            has_history_reclaim: AtomicBool::new(has_history_reclaim),
             session_sync_commit: std::sync::Mutex::new(std::collections::HashMap::new()),
             last_flushed_checkpoint: AtomicU64::new(0),
             checkpointer: Checkpointer::new(),
@@ -531,10 +553,12 @@ impl Engine {
     }
 
     /// Latest committed head of one database of a branch (module docs).
-    /// Atomically reads the snapshot and pins its `PageId` roots under
-    /// [`pgarbor_storage::gc::ReclaimCoordinator`] (C1).
+    /// When `FEATURE_HISTORY_RECLAIM` is active (or any reclaim operation has started), atomically
+    /// reads the snapshot and pins its `PageId` roots under
+    /// [`pgarbor_storage::gc::ReclaimCoordinator`] (C1). While hole punching is impossible,
+    /// skips the global `reclaim.gate` mutex, `fstat()`, and root-pin allocation.
     pub fn branch_head(&self, branch: &BranchId, database: Oid) -> Result<BranchHead> {
-        let (snapshot, pin, (record, tree, shared)) = self.reclaim.read_and_pin(&self.container, |snapshot| {
+        let extract = |snapshot: &Snapshot| -> Result<(BranchRecord, TreeSnapshot, Option<TreeSnapshot>)> {
             let dir = snapshot.directory();
             let record = match directory::load_record(&dir, branch)? {
                 Some(r) => r,
@@ -551,6 +575,24 @@ impl Engine {
                 Some(shared_root) if database != SHARED_DATABASE_OID => Some(snapshot.tree(shared_root)?),
                 _ => None,
             };
+            Ok((record, tree, shared))
+        };
+        if !self.has_history_reclaim.load(Ordering::Acquire) {
+            let snapshot = self.container.snapshot();
+            let has_flag = (snapshot.superblock().feature_flags
+                & pgarbor_storage::format::FEATURE_HISTORY_RECLAIM)
+                != 0;
+            if has_flag {
+                self.has_history_reclaim.store(true, Ordering::Release);
+            } else {
+                let (record, tree, shared) = extract(&snapshot)?;
+                if !self.has_history_reclaim.load(Ordering::Acquire) {
+                    return Ok(BranchHead { snapshot, record, tree, shared, pin: None });
+                }
+            }
+        }
+        let (snapshot, pin, (record, tree, shared)) = self.reclaim.read_and_pin(&self.container, |snapshot| {
+            let (record, tree, shared) = extract(snapshot)?;
             let roots = record.database_root_ids();
             Ok((roots, (record, tree, shared)))
         })?;
@@ -828,6 +870,7 @@ impl Engine {
     /// Atomically snapshot a branch's current head into the `(branch, commit_seq)` history index,
     /// marking the file with `FEATURE_HISTORY_RECLAIM`.
     pub fn record_history_entry(&self, branch: &BranchId, clock_us: u64) -> Result<history::HistoryEntry> {
+        self.has_history_reclaim.store(true, Ordering::Release);
         let mut w = self.container.begin_write()?;
         let commit_seq = w.commit_seq();
         let dir = w.directory_root();
@@ -863,6 +906,7 @@ impl Engine {
         target: &history::HistoryTarget,
         opts: &CreateOptions,
     ) -> Result<(BranchRecord, history::HistoryEntry)> {
+        self.has_history_reclaim.store(true, Ordering::Release);
         let mut w = self.container.begin_write()?;
         let ctx = OpCtx { commit_seq: w.commit_seq(), now_unix_ms: now_unix_ms() };
         let dir = w.directory_root();
@@ -887,6 +931,7 @@ impl Engine {
         admin: &BranchAdminOptions,
         clock_us: u64,
     ) -> Result<(ResetReport, history::HistoryEntry)> {
+        self.has_history_reclaim.store(true, Ordering::Release);
         let rec = self.branches.get(branch)?;
         let others = self.check_branch_idle(&rec, admin)?;
         let by_id = BranchRef::Id(rec.id);
@@ -936,6 +981,7 @@ impl Engine {
 
     /// Run mark-and-sweep reclaim in report-only mode and verify candidates against `doctor`.
     pub fn reclaim_report(&self, now_us: u64) -> Result<pgarbor_storage::gc::ReclaimReport> {
+        self.has_history_reclaim.store(true, Ordering::Release);
         let page_generation = directory::file_identity(&self.container.snapshot().directory())?
             .map_or(0, |r| r.page_generation);
         let cfg = pgarbor_storage::gc::ReclaimConfig {
@@ -955,6 +1001,7 @@ impl Engine {
     /// Run mark-and-sweep reclaim in punch mode (enforces 10-min grace, file identity, page
     /// generation, `FEATURE_HISTORY_RECLAIM`, and mutual exclusion with `compact`).
     pub fn reclaim_punch(&self, now_us: u64) -> Result<pgarbor_storage::gc::ReclaimReport> {
+        self.has_history_reclaim.store(true, Ordering::Release);
         let page_generation = directory::file_identity(&self.container.snapshot().directory())?
             .map_or(0, |r| r.page_generation);
         let cfg = pgarbor_storage::gc::ReclaimConfig {

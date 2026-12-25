@@ -33,7 +33,7 @@ use crate::container::options::VerifyLevel;
 use pgarbor_common::{CommitSeq, DatabaseUuid, PgError, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 /// Published state: what new snapshots/writers start from.
 #[derive(Debug, Clone)]
@@ -49,33 +49,60 @@ pub(crate) struct ContainerState {
 pub(crate) struct WriterState {
     /// Commits published by this process (diagnostics).
     pub(crate) commits: u64,
+}
+
+impl WriterState {
+    pub(crate) fn new() -> Self {
+        Self { commits: 0 }
+    }
+}
+
+/// Leaf metadata tracking durable vs pending superblock commits. Never held across I/O or while
+/// acquiring any other lock, so `commit_deferred()` never waits behind `flush_durable()` fsyncs.
+#[derive(Debug)]
+pub(crate) struct DurabilityMeta {
     /// Latest superblock known to be durably written to `durable_slot`.
     pub(crate) durable_sb: Superblock,
     /// Slot holding `durable_sb`; the next durable superblock write goes to `1 - durable_slot`.
     pub(crate) durable_slot: usize,
+    /// Weak handle to the `Pager` generation `durable_sb` and `pending_durable` belong to.
+    pub(crate) durable_pager: Weak<Pager>,
     /// Latest commit published in memory whose pages and superblock slot have not yet been synced.
-    pub(crate) pending_durable: Option<(usize, Superblock)>,
+    pub(crate) pending_durable: Option<Superblock>,
 }
 
-impl WriterState {
-    pub(crate) fn new(sb: Superblock, slot: usize) -> Self {
-        Self { commits: 0, durable_sb: sb, durable_slot: slot, pending_durable: None }
+impl DurabilityMeta {
+    pub(crate) fn new(pager: &Arc<Pager>, sb: Superblock, slot: usize) -> Self {
+        Self {
+            durable_sb: sb,
+            durable_slot: slot,
+            durable_pager: Arc::downgrade(pager),
+            pending_durable: None,
+        }
     }
 
-    /// Reconcile writer tracking after an out-of-band durable generation swap (`compact`).
-    /// Only compaction can advance the published `ContainerState.sb.commit_seq` strictly past
-    /// both `durable_sb` and `pending_durable`.
-    pub(crate) fn sync_after_compaction(&mut self, st: &ContainerState) {
-        let tracked = self.pending_durable.as_ref().map_or(self.durable_sb.commit_seq, |(_, sb)| sb.commit_seq);
-        if st.sb.commit_seq > tracked {
-            self.durable_sb = st.sb;
-            self.durable_slot = st.slot;
+    pub(crate) fn durable_pager_is(&self, pager: &Arc<Pager>) -> bool {
+        self.durable_pager.upgrade().is_some_and(|p| Arc::ptr_eq(&p, pager))
+    }
+
+    /// Reconcile durability tracking after an out-of-band durable generation swap (`compact`).
+    /// Only compaction replaces the `Pager` generation and advances `commit_seq` past tracked.
+    pub(crate) fn sync_after_compaction(&mut self, pager: &Arc<Pager>, sb: &Superblock, slot: usize) {
+        if self.durable_pager_is(pager) {
+            return;
+        }
+        let tracked = self.pending_durable.as_ref().map_or(self.durable_sb.commit_seq, |p| p.commit_seq);
+        if sb.commit_seq > tracked {
+            self.durable_sb = *sb;
+            self.durable_slot = slot;
+            self.durable_pager = Arc::downgrade(pager);
             self.pending_durable = None;
+        } else if self.durable_pager.strong_count() == 0 {
+            self.durable_pager = Arc::downgrade(pager);
         }
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct ContainerInner {
     pub(crate) vfs: Arc<dyn Vfs>,
     pub(crate) path: PathBuf,
@@ -85,11 +112,35 @@ pub(crate) struct ContainerInner {
     pub(crate) spill_threshold: usize,
     pub(crate) state: RwLock<ContainerState>,
     pub(crate) writer: Mutex<WriterState>,
+    /// Serializes durability barriers (`pwrite` deferred -> `sync_data` -> `write_slot` -> `sync_data`).
+    /// Lock order: `writer -> slot_sync -> write_mu -> {in_flight, deferred}` and leaf `{meta, state}`.
+    /// `commit_deferred()` never acquires `slot_sync`, and `flush_durable()` never acquires `writer`.
+    pub(crate) slot_sync: Mutex<()>,
+    /// Leaf lock protecting `durable_sb`, `durable_slot`, `durable_pager`, and `pending_durable`.
+    pub(crate) meta: Mutex<DurabilityMeta>,
     pub(crate) poison: Mutex<Option<String>>,
     pub(crate) pins: PinTable,
     pub(crate) recovery: RecoveryReport,
-    /// Lock-free mirror of `writer.pending_durable.is_some()` for the background checkpointer.
+    /// Lock-free mirror of `meta.pending_durable.is_some()` for the background checkpointer.
     pub(crate) has_pending: AtomicBool,
+    /// Edge-triggered flag to avoid notifying the checkpointer on every commit past wake threshold.
+    pub(crate) flush_requested: AtomicBool,
+    /// Optional non-blocking callback registered by the engine's background checkpointer.
+    pub(crate) flush_waker: OnceLock<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for ContainerInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContainerInner")
+            .field("path", &self.path)
+            .field("read_only", &self.read_only)
+            .field("sync", &self.sync)
+            .field("cache_pages", &self.cache_pages)
+            .field("spill_threshold", &self.spill_threshold)
+            .field("recovery", &self.recovery)
+            .field("has_pending", &self.has_pending.load(Ordering::Relaxed))
+            .finish()
+    }
 }
 
 impl ContainerInner {
@@ -124,32 +175,81 @@ impl ContainerInner {
     pub(crate) fn syncing(&self) -> bool {
         self.sync == SyncMode::Full
     }
-    /// Flush any deferred superblock commit while holding the writer mutex.
-    /// Strict ordering: write deferred pages -> `sync_data` (pages) -> `write_slot` -> `sync_data`
-    /// (superblock).
-    pub(crate) fn flush_durable_locked(&self, guard: &mut WriterState, pager: &Pager) -> Result<()> {
-        let Some((slot, sb)) = guard.pending_durable else {
-            if pager.deferred_page_count() > 0 {
-                pager.flush_deferred()?;
-            }
-            return Ok(());
+    /// Non-blockingly wake the background checkpointer when buffered deferred bytes pass the
+    /// high-water mark (`DEFERRED_WAKE_BYTES`).
+    pub(crate) fn maybe_wake_checkpointer(&self, buffered_bytes: u64) {
+        if buffered_bytes >= crate::pager::pager::DEFERRED_WAKE_BYTES as u64
+            && !self.flush_requested.swap(true, Ordering::AcqRel)
+            && let Some(wake) = self.flush_waker.get()
+        {
+            wake();
+        }
+    }
+    /// Flush any deferred superblock commit without holding `self.writer`.
+    /// Strict ordering: drain deferred -> `in_flight` -> encode & `pwrite` -> `sync_data` (pages)
+    /// -> `write_slot` -> `sync_data` (superblock), serialized only on `self.slot_sync` so
+    /// `commit_deferred()` writers never stall behind `pwrite` or APFS `F_FULLFSYNC` barriers.
+    pub(crate) fn flush_durable_seq(&self) -> Result<CommitSeq> {
+        if self.read_only {
+            return Ok(self.current().sb.commit_seq);
+        }
+        if let Some(r) = self.poison_reason() {
+            return Err(error::poisoned(&self.path, &r));
+        }
+        let _dur = self.slot_sync.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = self.poison_reason() {
+            return Err(error::poisoned(&self.path, &r));
+        }
+
+        // Phase 1 (microseconds, WITHOUT writer lock): capture the pending target superblock
+        // and current pager generation from leaf `meta`.
+        let st = self.current();
+        let (target, durable_seq) = {
+            let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+            meta.sync_after_compaction(&st.pager, &st.sb, st.slot);
+            self.has_pending.store(meta.pending_durable.is_some(), Ordering::Release);
+            (meta.pending_durable, meta.durable_sb.commit_seq)
         };
-        // Write all in-memory deferred pages before the page fsync barrier. A write failure leaves
-        // the superblock untouched and the deferred map intact (not poisoned).
-        pager.flush_deferred()?;
+        if target.is_none() && st.pager.deferred_page_count() == 0 {
+            return Ok(durable_seq);
+        }
+
+        // Phase 2 (WITHOUT writer lock): drain deferred pages into `in_flight` (keeping them
+        // readable in memory), CRC32C-encode + `pwrite` them, then run the first `sync_data()`.
+        self.flush_requested.store(false, Ordering::Release);
+        st.pager.flush_deferred_detached()?;
+        let Some(sb) = target else {
+            return Ok(durable_seq);
+        };
         if self.syncing()
-            && let Err(e) = pager.sync_data()
+            && let Err(e) = st.pager.sync_data()
         {
             self.poison(format!("fsync before deferred superblock failed: {}", e.message));
             return Err(e);
         }
+
+        // Phase 3 (under `slot_sync`, WITHOUT writer lock): skip if compaction or a syncing commit
+        // already moved past `sb`; otherwise write the inactive superblock slot and sync it.
+        if let Some(r) = self.poison_reason() {
+            return Err(error::poisoned(&self.path, &r));
+        }
+        let cur = self.current();
+        let slot = {
+            let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+            meta.sync_after_compaction(&cur.pager, &cur.sb, cur.slot);
+            if !meta.durable_pager_is(&st.pager) || meta.durable_sb.commit_seq >= sb.commit_seq {
+                self.has_pending.store(meta.pending_durable.is_some(), Ordering::Release);
+                return Ok(meta.durable_sb.commit_seq);
+            }
+            1 - meta.durable_slot
+        };
         let image = sb.encode()?;
-        if let Err(e) = pager.write_slot(slot, &image) {
+        if let Err(e) = st.pager.write_slot(slot, &image) {
             self.poison(format!("deferred superblock write to slot {slot} failed: {}", e.message));
             return Err(e);
         }
         if self.syncing()
-            && let Err(e) = pager.sync_data()
+            && let Err(e) = st.pager.sync_data()
         {
             self.poison(format!("fsync after deferred superblock write failed: {}", e.message));
             return Err(e);
@@ -159,87 +259,27 @@ impl ContainerInner {
                 c.wal_syncs += 1;
             });
         }
-        guard.durable_slot = slot;
-        guard.durable_sb = sb;
-        guard.pending_durable = None;
-        self.has_pending.store(false, Ordering::Release);
-        Ok(())
+        let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        let cur_after = self.current();
+        meta.sync_after_compaction(&cur_after.pager, &cur_after.sb, cur_after.slot);
+        if meta.durable_pager_is(&st.pager) {
+            if sb.commit_seq > meta.durable_sb.commit_seq {
+                meta.durable_slot = slot;
+                meta.durable_sb = sb;
+            }
+            // Preserve newer deferred commits that arrived during Phase 2/3.
+            if meta
+                .pending_durable
+                .is_some_and(|p| p.commit_seq <= sb.commit_seq)
+            {
+                meta.pending_durable = None;
+            }
+            self.has_pending.store(meta.pending_durable.is_some(), Ordering::Release);
+        }
+        Ok(meta.durable_sb.commit_seq)
     }
     pub(crate) fn flush_durable(&self) -> Result<()> {
-        if self.read_only {
-            return Ok(());
-        }
-        if let Some(r) = self.poison_reason() {
-            return Err(error::poisoned(&self.path, &r));
-        }
-        // Phase 1 (under writer lock): capture the pending target superblock and write all
-        // currently pinned deferred pages to disk.
-        let (slot, sb, pager) = {
-            let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(r) = self.poison_reason() {
-                return Err(error::poisoned(&self.path, &r));
-            }
-            let st = self.current();
-            guard.sync_after_compaction(&st);
-            let Some((slot, sb)) = guard.pending_durable else {
-                if st.pager.deferred_page_count() > 0 {
-                    st.pager.flush_deferred()?;
-                }
-                self.has_pending.store(false, Ordering::Release);
-                return Ok(());
-            };
-            st.pager.flush_deferred()?;
-            (slot, sb, st.pager)
-        };
-
-        // Phase 2 (WITHOUT writer lock): run the expensive page `sync_data` barrier while
-        // concurrent `synchronous_commit = off` writers continue committing into memory.
-        if self.syncing()
-            && let Err(e) = pager.sync_data()
-        {
-            self.poison(format!("fsync before deferred superblock failed: {}", e.message));
-            return Err(e);
-        }
-
-        // Phase 3 (under writer lock): skip if a syncing commit or compaction already moved past
-        // `sb`; otherwise write the inactive superblock slot and sync it.
-        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(r) = self.poison_reason() {
-            return Err(error::poisoned(&self.path, &r));
-        }
-        let st = self.current();
-        guard.sync_after_compaction(&st);
-        if !Arc::ptr_eq(&st.pager, &pager) || guard.durable_sb.commit_seq >= sb.commit_seq {
-            self.has_pending.store(guard.pending_durable.is_some(), Ordering::Release);
-            return Ok(());
-        }
-        let image = sb.encode()?;
-        if let Err(e) = pager.write_slot(slot, &image) {
-            self.poison(format!("deferred superblock write to slot {slot} failed: {}", e.message));
-            return Err(e);
-        }
-        if self.syncing()
-            && let Err(e) = pager.sync_data()
-        {
-            self.poison(format!("fsync after deferred superblock write failed: {}", e.message));
-            return Err(e);
-        }
-        if self.syncing() {
-            pgarbor_common::iocounts::note(|c| {
-                c.wal_syncs += 1;
-            });
-        }
-        guard.durable_slot = slot;
-        guard.durable_sb = sb;
-        // Preserve newer deferred commits that arrived during Phase 2.
-        if guard
-            .pending_durable
-            .is_some_and(|(_, p)| p.commit_seq <= sb.commit_seq)
-        {
-            guard.pending_durable = None;
-        }
-        self.has_pending.store(guard.pending_durable.is_some(), Ordering::Release);
-        Ok(())
+        self.flush_durable_seq().map(|_| ())
     }
 }
 
@@ -284,6 +324,7 @@ impl Container {
         let sb = rec.choice.superblock;
         let slot = rec.choice.slot;
         let pager = Arc::new(Pager::new(rec.file, path.to_path_buf(), sb.page_size, opts.cache_pages));
+        let meta = DurabilityMeta::new(&pager, sb, slot);
         Ok(Container {
             inner: Arc::new(ContainerInner {
                 vfs,
@@ -293,11 +334,15 @@ impl Container {
                 cache_pages: opts.cache_pages,
                 spill_threshold: opts.spill_threshold_bytes,
                 state: RwLock::new(ContainerState { pager, sb, slot }),
-                writer: Mutex::new(WriterState::new(sb, slot)),
+                writer: Mutex::new(WriterState::new()),
+                slot_sync: Mutex::new(()),
+                meta: Mutex::new(meta),
                 poison: Mutex::new(None),
                 pins: PinTable::new(),
                 recovery: rec.report,
                 has_pending: AtomicBool::new(false),
+                flush_requested: AtomicBool::new(false),
+                flush_waker: OnceLock::new(),
             }),
         })
     }
@@ -337,6 +382,7 @@ impl Container {
                 }
             }
         }
+        let meta = DurabilityMeta::new(&pager, sb, slot);
         Ok(Container {
             inner: Arc::new(ContainerInner {
                 vfs,
@@ -346,11 +392,15 @@ impl Container {
                 cache_pages: opts.cache_pages,
                 spill_threshold: opts.spill_threshold_bytes,
                 state: RwLock::new(ContainerState { pager, sb, slot }),
-                writer: Mutex::new(WriterState::new(sb, slot)),
+                writer: Mutex::new(WriterState::new()),
+                slot_sync: Mutex::new(()),
+                meta: Mutex::new(meta),
                 poison: Mutex::new(None),
                 pins: PinTable::new(),
                 recovery: rec.report,
                 has_pending: AtomicBool::new(false),
+                flush_requested: AtomicBool::new(false),
+                flush_waker: OnceLock::new(),
             }),
         })
     }
@@ -431,13 +481,21 @@ impl Container {
         self.inner.has_pending.load(Ordering::Acquire)
     }
 
+    /// Register a non-blocking callback invoked when buffered deferred pages pass
+    /// `DEFERRED_WAKE_BYTES`. Only the first call takes effect.
+    pub fn set_flush_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.inner.flush_waker.set(waker);
+    }
+
     /// Rewrite the file with only live pages (STORE-16). See `gc::compact::compact`.
     pub fn compact(&self, resolver: &dyn RootResolver, opts: &CompactOptions) -> Result<CompactReport> {
         self.flush_durable()?;
         let rep = crate::gc::compact::compact(&self.inner, resolver, opts)?;
-        let mut guard = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
-        guard.sync_after_compaction(&self.inner.current());
-        self.inner.has_pending.store(guard.pending_durable.is_some(), Ordering::Release);
+        let _dur = self.inner.slot_sync.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.current();
+        let mut meta = self.inner.meta.lock().unwrap_or_else(|e| e.into_inner());
+        meta.sync_after_compaction(&st.pager, &st.sb, st.slot);
+        self.inner.has_pending.store(meta.pending_durable.is_some(), Ordering::Release);
         Ok(rep)
     }
 
@@ -537,5 +595,256 @@ mod tests {
         Container::create_with(vfs.clone(), path, &copts).unwrap().close().unwrap();
         let o = OpenOptions { verify: VerifyLevel::Full, sync: SyncMode::Off, ..OpenOptions::default() };
         Container::open_with(vfs, path, &o).unwrap();
+    }
+
+    #[derive(Debug)]
+    struct GateState {
+        ops: Vec<&'static str>,
+        block_page_write: bool,
+        block_sync: bool,
+        entered_tx: Option<std::sync::mpsc::Sender<&'static str>>,
+        release_rx: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
+        fail_page_write: bool,
+    }
+
+    #[derive(Debug)]
+    struct GatedFile {
+        inner: Box<dyn crate::io::FileIo>,
+        gate: Arc<Mutex<GateState>>,
+        sync_count: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl GatedFile {
+        fn wait_gate(&self, kind: &'static str, block: bool) {
+            if !block {
+                return;
+            }
+            let (tx, rx_opt) = {
+                let mut g = self.gate.lock().unwrap();
+                (g.entered_tx.clone(), g.release_rx.take())
+            };
+            if let Some(tx) = tx {
+                let _ = tx.send(kind);
+            }
+            if let Some(rx) = rx_opt {
+                let _ = rx.lock().unwrap().recv();
+                let mut g = self.gate.lock().unwrap();
+                g.release_rx = Some(rx);
+            }
+        }
+    }
+
+    impl crate::io::FileIo for GatedFile {
+        fn read_at(&self, o: u64, b: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.read_at(o, b)
+        }
+        fn write_at(&self, o: u64, b: &[u8]) -> std::io::Result<usize> {
+            let is_slot = o < (2 * SUPERBLOCK_SLOT_SIZE as u64);
+            let (fail, block) = {
+                let mut g = self.gate.lock().unwrap();
+                g.ops.push(if is_slot { "slot" } else { "page" });
+                (!is_slot && g.fail_page_write, !is_slot && g.block_page_write)
+            };
+            if fail {
+                return Err(std::io::Error::from_raw_os_error(28));
+            }
+            self.wait_gate("page", block);
+            self.inner.write_at(o, b)
+        }
+        fn sync_data(&self) -> std::io::Result<()> {
+            let n = self.sync_count.fetch_add(1, Ordering::SeqCst);
+            let block = {
+                let mut g = self.gate.lock().unwrap();
+                g.ops.push("sync");
+                g.block_sync
+            };
+            self.wait_gate(if n == 0 { "sync1" } else { "sync2" }, block);
+            self.inner.sync_data()
+        }
+        fn sync_all(&self) -> std::io::Result<()> {
+            self.sync_data()
+        }
+        fn len(&self) -> std::io::Result<u64> {
+            self.inner.len()
+        }
+        fn set_len(&self, l: u64) -> std::io::Result<()> {
+            self.inner.set_len(l)
+        }
+        fn try_lock(&self, m: crate::io::LockMode) -> std::io::Result<()> {
+            self.inner.try_lock(m)
+        }
+        fn unlock(&self) -> std::io::Result<()> {
+            self.inner.unlock()
+        }
+        fn identity(&self) -> std::io::Result<(u64, u64)> {
+            self.inner.identity()
+        }
+    }
+
+    #[derive(Debug)]
+    struct GatedVfs {
+        inner: MemVfs,
+        gate: Arc<Mutex<GateState>>,
+        sync_count: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Vfs for GatedVfs {
+        fn open(&self, p: &Path, m: crate::io::OpenMode) -> std::io::Result<Box<dyn crate::io::FileIo>> {
+            Ok(Box::new(GatedFile {
+                inner: self.inner.open(p, m)?,
+                gate: self.gate.clone(),
+                sync_count: self.sync_count.clone(),
+            }))
+        }
+        fn exists(&self, p: &Path) -> std::io::Result<bool> {
+            self.inner.exists(p)
+        }
+        fn rename(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            self.inner.rename(a, b)
+        }
+        fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+            self.inner.remove_file(p)
+        }
+        fn sync_dir(&self, d: &Path) -> std::io::Result<()> {
+            self.inner.sync_dir(d)
+        }
+    }
+
+    fn deferred_put(c: &Container, k: &[u8], v: &[u8]) {
+        let mut w = c.begin_write().unwrap();
+        let root = w.directory_root();
+        let new_root = w.put(root, k, v).unwrap().root;
+        w.set_directory_root(new_root);
+        w.commit_deferred().unwrap();
+    }
+
+    #[test]
+    fn flush_durable_does_not_block_commit_deferred_during_pwrite_or_fsync() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new(Mutex::new(GateState {
+            ops: Vec::new(),
+            block_page_write: false,
+            block_sync: false,
+            entered_tx: Some(entered_tx),
+            release_rx: Some(Mutex::new(release_rx)),
+            fail_page_write: false,
+        }));
+        let vfs = Arc::new(GatedVfs {
+            inner: MemVfs::new(),
+            gate: gate.clone(),
+            sync_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
+        let path = Path::new("/nonblock.pga");
+        let copts = CreateOptions { sync: SyncMode::Full, cache_pages: 0, ..CreateOptions::default() };
+        let c = Container::create_with(vfs.clone(), path, &copts).unwrap();
+        deferred_put(&c, b"k1", b"v1");
+        {
+            let mut g = gate.lock().unwrap();
+            g.ops.clear();
+            g.block_page_write = true;
+            g.block_sync = true;
+            vfs.sync_count.store(0, Ordering::SeqCst);
+        }
+
+        let c_bg = c.clone();
+        let flusher = std::thread::spawn(move || c_bg.flush_durable().unwrap());
+
+        assert_eq!(entered_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), "page");
+        // Writer lock MUST be free while deferred pages are being encoded and pwritten.
+        deferred_put(&c, b"k2", b"v2");
+        release_tx.send(()).unwrap();
+
+        assert_eq!(entered_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), "sync1");
+        // Writer lock MUST be free during the first fsync barrier.
+        deferred_put(&c, b"k3", b"v3");
+        release_tx.send(()).unwrap();
+
+        assert_eq!(entered_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), "sync2");
+        // Writer lock MUST be free during write_slot + the second fsync barrier.
+        deferred_put(&c, b"k4", b"v4");
+        release_tx.send(()).unwrap();
+
+        flusher.join().unwrap();
+        // Verify strict crash ordering: page(s) -> sync -> slot -> sync.
+        {
+            let g = gate.lock().unwrap();
+            let first_sync = g.ops.iter().position(|&o| o == "sync").unwrap();
+            let slot_pos = g.ops.iter().position(|&o| o == "slot").unwrap();
+            let last_sync = g.ops.iter().rposition(|&o| o == "sync").unwrap();
+            assert!(first_sync > 0 && first_sync < slot_pos && slot_pos < last_sync, "ops: {:?}", g.ops);
+            assert!(g.ops[..first_sync].iter().all(|&o| o == "page"), "ops: {:?}", g.ops);
+        }
+        // Newer deferred commits (k2..k4) arrived during Phase 2/3, so pending remains true.
+        assert!(c.has_pending_durable());
+
+        {
+            let mut g = gate.lock().unwrap();
+            g.block_page_write = false;
+            g.block_sync = false;
+        }
+        c.flush_durable().unwrap();
+        assert!(!c.has_pending_durable());
+        c.close().unwrap();
+
+        let reopened = Container::open_with(
+            vfs,
+            path,
+            &OpenOptions { verify: VerifyLevel::Full, sync: SyncMode::Full, ..OpenOptions::default() },
+        )
+        .unwrap();
+        let snap = reopened.snapshot();
+        for (k, v) in [(b"k1", b"v1"), (b"k2", b"v2"), (b"k3", b"v3"), (b"k4", b"v4")] {
+            assert_eq!(pgarbor_common::KvRead::get(&snap.directory(), k).unwrap(), Some(v.to_vec()));
+        }
+    }
+
+    #[test]
+    fn flush_durable_enospc_keeps_in_flight_readable_and_retries() {
+        let gate = Arc::new(Mutex::new(GateState {
+            ops: Vec::new(),
+            block_page_write: false,
+            block_sync: false,
+            entered_tx: None,
+            release_rx: None,
+            fail_page_write: false,
+        }));
+        let vfs = Arc::new(GatedVfs {
+            inner: MemVfs::new(),
+            gate: gate.clone(),
+            sync_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
+        let path = Path::new("/enospc_defer.pga");
+        let copts = CreateOptions { sync: SyncMode::Full, cache_pages: 0, ..CreateOptions::default() };
+        let c = Container::create_with(vfs.clone(), path, &copts).unwrap();
+        deferred_put(&c, b"a", b"1");
+        deferred_put(&c, b"b", b"2");
+
+        gate.lock().unwrap().fail_page_write = true;
+        let err = c.flush_durable().unwrap_err();
+        assert_eq!(err.sqlstate.code(), "53100");
+        assert!(!c.is_poisoned());
+        assert!(c.has_pending_durable());
+        // Even with cache_pages == 0, readers still see every in-flight page in memory.
+        let snap = c.snapshot();
+        assert_eq!(pgarbor_common::KvRead::get(&snap.directory(), b"a").unwrap(), Some(b"1".to_vec()));
+        assert_eq!(pgarbor_common::KvRead::get(&snap.directory(), b"b").unwrap(), Some(b"2".to_vec()));
+        drop(snap);
+
+        gate.lock().unwrap().fail_page_write = false;
+        c.flush_durable().unwrap();
+        assert!(!c.has_pending_durable());
+        assert_eq!(c.snapshot().pager().deferred_page_count(), 0);
+        c.close().unwrap();
+
+        let reopened = Container::open_with(
+            vfs,
+            path,
+            &OpenOptions { verify: VerifyLevel::Full, sync: SyncMode::Full, ..OpenOptions::default() },
+        )
+        .unwrap();
+        let snap = reopened.snapshot();
+        assert_eq!(pgarbor_common::KvRead::get(&snap.directory(), b"a").unwrap(), Some(b"1".to_vec()));
+        assert_eq!(pgarbor_common::KvRead::get(&snap.directory(), b"b").unwrap(), Some(b"2".to_vec()));
     }
 }

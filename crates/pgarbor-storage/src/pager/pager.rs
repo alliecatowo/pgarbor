@@ -9,21 +9,26 @@ use crate::error;
 use crate::format::consts::*;
 use crate::format::page::{decode_page, Page, PageRef};
 use crate::io::FileIo;
-use crate::pager::cache::{CacheStats, PageCache};
+use crate::pager::cache::{CacheStats, PageCache, U64BuildHasher};
 use pgarbor_common::{PageId, PgError, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Upper bound on one coalesced write (bytes). Runs of consecutive pages are split at this size.
 const MAX_WRITE_RUN_BYTES: usize = 1024 * 1024;
 
-/// Number of shards for the in-memory deferred page map (`synchronous_commit = off`).
+/// Number of shards for the in-memory deferred and in-flight page maps (`synchronous_commit = off`).
 const DEFERRED_SHARDS: usize = 16;
 
-/// Upper bound on bytes pinned in the deferred dirty-page writeback buffer before flushing to disk.
-pub const DEFERRED_FLUSH_BYTES: usize = 16 * 1024 * 1024;
+/// Upper bound on bytes pinned in the deferred dirty-page writeback buffer before writers flush.
+pub const DEFERRED_FLUSH_BYTES: usize = 64 * 1024 * 1024;
+
+/// High-water threshold at which writers non-blockingly wake the background checkpointer.
+pub const DEFERRED_WAKE_BYTES: usize = DEFERRED_FLUSH_BYTES / 2;
+
+type DeferredShardMap = HashMap<u64, PageRef, U64BuildHasher>;
 
 // CONTRACT
 /// I/O counters (Relaxed atomics).
@@ -44,12 +49,20 @@ pub struct Pager {
     path: PathBuf,
     page_size: u32,
     cache: PageCache,
-    /// Pinned in-memory pages written by `WriteTxn::commit_deferred` and not yet flushed to disk.
+    /// Pinned in-memory pages written by `WriteTxn::commit_deferred` and not yet drained for I/O.
     /// Checked on cache miss in `read_page` and before disk in `read_page_uncached`, so readers
     /// never read an un-flushed page from disk even under cache eviction.
-    deferred: Vec<RwLock<HashMap<u64, PageRef>>>,
+    deferred: Vec<RwLock<DeferredShardMap>>,
+    /// Pages drained out of `deferred` that are currently being CRC32C-encoded and `pwrite`n (or
+    /// waiting for retry after a non-poisoning write error). Always checked after `deferred` and
+    /// moved under nested `in_flight[s] -> deferred[s]` write locks so readers never miss a page.
+    in_flight: Vec<RwLock<DeferredShardMap>>,
+    /// Serializes `take_deferred_to_in_flight` + `write_in_flight_locked` so concurrent overflow
+    /// flushes from `commit_deferred` and durability barriers never race.
+    write_mu: Mutex<()>,
     deferred_count: AtomicUsize,
     deferred_bytes: AtomicU64,
+    in_flight_count: AtomicUsize,
     page_reads: AtomicU64,
     page_writes: AtomicU64,
     bytes_read: AtomicU64,
@@ -81,9 +94,12 @@ impl Pager {
             path,
             page_size,
             cache: PageCache::new(cache_pages),
-            deferred: (0..DEFERRED_SHARDS).map(|_| RwLock::new(HashMap::new())).collect(),
+            deferred: (0..DEFERRED_SHARDS).map(|_| RwLock::new(DeferredShardMap::default())).collect(),
+            in_flight: (0..DEFERRED_SHARDS).map(|_| RwLock::new(DeferredShardMap::default())).collect(),
+            write_mu: Mutex::new(()),
             deferred_count: AtomicUsize::new(0),
             deferred_bytes: AtomicU64::new(0),
+            in_flight_count: AtomicUsize::new(0),
             page_reads: AtomicU64::new(0),
             page_writes: AtomicU64::new(0),
             bytes_read: AtomicU64::new(0),
@@ -92,28 +108,53 @@ impl Pager {
         }
     }
     #[inline]
-    fn deferred_shard(&self, id: PageId) -> &RwLock<HashMap<u64, PageRef>> {
+    fn deferred_shard(&self, id: PageId) -> &RwLock<DeferredShardMap> {
         &self.deferred[(id.0 as usize) % DEFERRED_SHARDS]
     }
     #[inline]
+    fn in_flight_shard(&self, id: PageId) -> &RwLock<DeferredShardMap> {
+        &self.in_flight[(id.0 as usize) % DEFERRED_SHARDS]
+    }
+    #[inline]
     fn get_deferred(&self, id: PageId) -> Option<PageRef> {
-        // Fast path: single acquire load when no deferred pages are buffered.
-        if self.deferred_count.load(Ordering::Acquire) == 0 {
+        // Fast path: check atomics when neither deferred nor in-flight holds pages.
+        let has_deferred = self.deferred_count.load(Ordering::Acquire) != 0;
+        let has_in_flight = self.in_flight_count.load(Ordering::Acquire) != 0;
+        if !has_deferred && !has_in_flight {
             return None;
         }
-        self.deferred_shard(id)
+        // Check `deferred` BEFORE `in_flight` to pair with the writer moving pages under
+        // `in_flight[s].write() -> deferred[s].write()`.
+        if let Some(hit) = self
+            .deferred_shard(id)
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&id.0)
             .cloned()
+        {
+            return Some(hit);
+        }
+        if self.in_flight_count.load(Ordering::Acquire) != 0 {
+            return self
+                .in_flight_shard(id)
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&id.0)
+                .cloned();
+        }
+        None
     }
-    /// Total encoded bytes currently pinned in the deferred writeback buffer.
+    /// Total encoded bytes currently buffered in `deferred` (excluding already in-flight pages).
     pub fn deferred_bytes(&self) -> u64 {
         self.deferred_bytes.load(Ordering::Acquire)
     }
-    /// Number of pages currently pinned in the deferred writeback buffer.
+    /// Number of pages currently pinned in memory awaiting disk writeback (`deferred + in_flight`).
     pub fn deferred_page_count(&self) -> usize {
-        self.deferred_count.load(Ordering::Acquire)
+        self.deferred_count.load(Ordering::Acquire) + self.in_flight_count.load(Ordering::Acquire)
+    }
+    /// Number of pages currently in the `in_flight` writeback map.
+    pub fn in_flight_page_count(&self) -> usize {
+        self.in_flight_count.load(Ordering::Acquire)
     }
     /// Pin committed deferred pages in memory without encoding or issuing `pwrite`.
     /// Callers must finish staging before publishing the superblock that references these pages.
@@ -122,49 +163,81 @@ impl Pager {
             return self.deferred_bytes();
         }
         let ps = u64::from(self.page_size);
-        let mut added = 0usize;
         for (id, page) in pages {
             let mut shard = self
                 .deferred_shard(PageId(id))
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             if shard.insert(id, page).is_none() {
-                added += 1;
+                // Update counters inside the shard write lock so `take_deferred_to_in_flight`
+                // can never observe an entry before its count/byte accounting is added.
+                self.deferred_count.fetch_add(1, Ordering::Release);
+                self.deferred_bytes.fetch_add(ps, Ordering::Release);
             }
-        }
-        if added > 0 {
-            self.deferred_count.fetch_add(added, Ordering::Release);
-            self.deferred_bytes
-                .fetch_add((added as u64).saturating_mul(ps), Ordering::Release);
         }
         self.deferred_bytes()
     }
-    /// Encode and write all pinned deferred pages to disk, clearing them only after `write_pages`
-    /// succeeds. Does not call `sync_data()`. Safe to call when empty or under writer lock.
-    pub fn flush_deferred(&self) -> Result<usize> {
-        let mut images = Vec::new();
-        self.flush_deferred_with(&mut images)
-    }
-    /// Encode and write all pinned deferred pages together with caller-provided `images` in one
-    /// sorted, coalesced `write_pages` call. On write failure, the deferred map stays intact so
-    /// already-published in-memory commits remain readable.
-    ///
-    /// Deferred pages are sorted and encoded directly into a single reusable `MAX_WRITE_RUN_BYTES`
-    /// buffer to avoid per-page heap allocations and a second copy inside `write_pages`.
-    pub fn flush_deferred_with(&self, images: &mut Vec<(PageId, Vec<u8>)>) -> Result<usize> {
+    /// Drain all currently buffered `deferred` pages into `in_flight` with zero cloning
+    /// (swapping empty shards in O(1)) while keeping every page readable in memory.
+    fn take_deferred_to_in_flight(&self) -> usize {
         if self.deferred_count.load(Ordering::Acquire) == 0 {
-            if !images.is_empty() {
-                self.write_pages(images)?;
+            return 0;
+        }
+        let ps = u64::from(self.page_size);
+        let mut total_moved = 0usize;
+        for s in 0..DEFERRED_SHARDS {
+            // Lock `in_flight[s]` before `deferred[s]` so a reader checking `deferred -> in_flight`
+            // can never miss a page during the handoff.
+            let mut inf = self.in_flight[s].write().unwrap_or_else(|e| e.into_inner());
+            let mut def = self.deferred[s].write().unwrap_or_else(|e| e.into_inner());
+            if def.is_empty() {
+                continue;
             }
+            let moved = def.len();
+            let added = if inf.is_empty() {
+                std::mem::swap(&mut *inf, &mut *def);
+                moved
+            } else {
+                let mut n = 0usize;
+                for (id, page) in def.drain() {
+                    if inf.insert(id, page).is_none() {
+                        n += 1;
+                    }
+                }
+                n
+            };
+            // Increment `in_flight_count` BEFORE releasing `deferred` or decrementing `deferred_count`.
+            if added > 0 {
+                self.in_flight_count.fetch_add(added, Ordering::Release);
+            }
+            self.deferred_count.fetch_sub(moved, Ordering::Release);
+            self.deferred_bytes
+                .fetch_sub((moved as u64).saturating_mul(ps), Ordering::Release);
+            total_moved += moved;
+        }
+        total_moved
+    }
+    /// Encode and write all pages currently in `in_flight` to disk (caller holds `write_mu`),
+    /// removing them only after `write_all_at` succeeds for the whole batch.
+    fn write_in_flight_locked(&self) -> Result<usize> {
+        if self.in_flight_count.load(Ordering::Acquire) == 0 {
             return Ok(0);
         }
         let mut snapshot: Vec<(u64, PageRef)> = Vec::new();
-        for shard in &self.deferred {
+        let mut touched = [false; DEFERRED_SHARDS];
+        for (s, shard) in self.in_flight.iter().enumerate() {
             let guard = shard.read().unwrap_or_else(|e| e.into_inner());
+            if guard.is_empty() {
+                continue;
+            }
+            touched[s] = true;
             snapshot.reserve(guard.len());
             for (&id, page) in guard.iter() {
                 snapshot.push((id, page.clone()));
             }
+        }
+        if snapshot.is_empty() {
+            return Ok(0);
         }
         snapshot.sort_unstable_by_key(|(id, _)| *id);
 
@@ -225,23 +298,49 @@ impl Pager {
                 .fetch_add(total_bytes as u64, Ordering::Relaxed);
             start = end;
         }
-        // Only remove after all deferred pages are written so concurrent readers either hit memory
-        // or see the completed write on disk.
-        let mut removed = 0usize;
-        for (id, _) in snapshot {
-            let mut shard = self
-                .deferred_shard(PageId(id))
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            if shard.remove(&id).is_some() {
-                removed += 1;
+        // Only remove after all in-flight pages are written, grouping removals per shard
+        // (at most `DEFERRED_SHARDS` write locks instead of one per page).
+        let mut total_removed = 0usize;
+        for (s, was_touched) in touched.into_iter().enumerate() {
+            if !was_touched {
+                continue;
+            }
+            let mut guard = self.in_flight[s].write().unwrap_or_else(|e| e.into_inner());
+            let mut removed = 0usize;
+            for (id, page) in &snapshot {
+                if (*id as usize) % DEFERRED_SHARDS == s
+                    && guard.get(id).is_some_and(|cur| Arc::ptr_eq(cur, page))
+                {
+                    guard.remove(id);
+                    removed += 1;
+                }
+            }
+            if removed > 0 {
+                self.in_flight_count.fetch_sub(removed, Ordering::Release);
+                total_removed += removed;
             }
         }
-        if removed > 0 {
-            self.deferred_bytes
-                .fetch_sub((removed as u64).saturating_mul(u64::from(ps_u32)), Ordering::Release);
-            self.deferred_count.fetch_sub(removed, Ordering::Release);
-        }
+        Ok(total_removed)
+    }
+    /// Drain currently deferred pages into `in_flight`, encode, and write them outside the
+    /// container's writer mutex. Does not call `sync_data()`.
+    pub(crate) fn flush_deferred_detached(&self) -> Result<usize> {
+        let _w = self.write_mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.take_deferred_to_in_flight();
+        self.write_in_flight_locked()
+    }
+    /// Encode and write all pinned deferred pages to disk, clearing them only after `write_pages`
+    /// succeeds. Does not call `sync_data()`. Safe to call when empty or under writer lock.
+    pub fn flush_deferred(&self) -> Result<usize> {
+        self.flush_deferred_detached()
+    }
+    /// Encode and write all pinned deferred/in-flight pages together with caller-provided `images`.
+    /// On write failure, unwritten pages stay in `in_flight` so already-published in-memory
+    /// commits remain readable and a subsequent flush retries them.
+    pub fn flush_deferred_with(&self, images: &mut Vec<(PageId, Vec<u8>)>) -> Result<usize> {
+        let _w = self.write_mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.take_deferred_to_in_flight();
+        let removed = self.write_in_flight_locked()?;
         // Caller-provided dirty pages are strictly past deferred page ids (no overlap).
         if !images.is_empty() {
             self.write_pages(images)?;
@@ -676,5 +775,33 @@ mod tests {
         pager.sync_data().expect("sync_data");
         pager.sync_all().expect("sync_all");
         assert_eq!(pager.stats().expect("stats").syncs, 2);
+    }
+
+    #[test]
+    fn deferred_thresholds_and_in_flight_handoff() {
+        assert_eq!(DEFERRED_FLUSH_BYTES, 64 * 1024 * 1024);
+        assert_eq!(DEFERRED_WAKE_BYTES, 32 * 1024 * 1024);
+
+        let pager = new_pager(Arc::new(AtomicUsize::new(0)), false, 0);
+        let mut pages = HashMap::new();
+        pages.insert(1, Arc::new(sample_page(1, 0xA1)));
+        pages.insert(2, Arc::new(sample_page(2, 0xB2)));
+        assert_eq!(pager.stage_deferred(pages), 2 * PS as u64);
+        assert_eq!(pager.deferred_page_count(), 2);
+        assert_eq!(pager.in_flight_page_count(), 0);
+
+        // Move into in_flight: buffered bytes drop to 0 while pages stay readable with cache disabled.
+        assert_eq!(pager.take_deferred_to_in_flight(), 2);
+        assert_eq!(pager.deferred_bytes(), 0);
+        assert_eq!(pager.in_flight_page_count(), 2);
+        assert_eq!(pager.deferred_page_count(), 2);
+        assert_eq!(*pager.read_page(PageId(1)).unwrap(), sample_page(1, 0xA1));
+        assert_eq!(pager.read_page_uncached(PageId(2)).unwrap(), sample_page(2, 0xB2));
+
+        // Flush writes in_flight pages to disk and clears both maps.
+        assert_eq!(pager.flush_deferred_detached().unwrap(), 2);
+        assert_eq!(pager.deferred_page_count(), 0);
+        assert_eq!(pager.in_flight_page_count(), 0);
+        assert_eq!(*pager.read_page(PageId(1)).unwrap(), sample_page(1, 0xA1));
     }
 }

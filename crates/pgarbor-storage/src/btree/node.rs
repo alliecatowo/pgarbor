@@ -364,9 +364,15 @@ pub struct InternalSpan {
 /// Whether an overflow `vlen` exceeds `max_inline_value` is NOT checked here (doctor does).
 /// Example: payload `[1,0, 0,0, 6,0, 1,0, 0, 1,0,0,0, b'k', b'v']` → one span: key "k" at 13,
 /// inline value "v" at 14 (nkeys=1, level=0, slot0=6, key_len=1, vtag=0, vlen=1).
-pub fn leaf_spans(id: PageId, payload: &[u8]) -> Result<Vec<LeafSpan>> {
-    let nkeys = le_u16(payload, 0).ok_or_else(|| error::invalid_page(id, "truncated leaf header"))? as usize;
-    let level = le_u16(payload, 2).ok_or_else(|| error::invalid_page(id, "truncated leaf header"))?;
+/// Parse + validate a leaf payload into a reusable `spans` buffer. All failures are
+/// `error::invalid_page(id, <reason>)` (XX001) — never panic on any input bytes.
+pub(crate) fn leaf_spans_into(id: PageId, payload: &[u8], spans: &mut Vec<LeafSpan>) -> Result<()> {
+    spans.clear();
+    if payload.len() < LEAF_HEADER_LEN {
+        return Err(error::invalid_page(id, "truncated leaf header"));
+    }
+    let nkeys = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+    let level = u16::from_le_bytes([payload[2], payload[3]]);
     if level != 0 {
         return Err(error::invalid_page(id, format!("leaf with level {level}")));
     }
@@ -374,47 +380,82 @@ pub fn leaf_spans(id: PageId, payload: &[u8]) -> Result<Vec<LeafSpan>> {
     if payload.len() < slots_end {
         return Err(error::invalid_page(id, "truncated leaf header"));
     }
-    let mut spans: Vec<LeafSpan> = Vec::with_capacity(nkeys);
+    let payload_fits_u32 = payload.len() <= u32::MAX as usize;
+    spans.reserve(nkeys);
+    let slot_bytes = &payload[LEAF_HEADER_LEN..slots_end];
     let mut prev: Option<&[u8]> = None;
-    for i in 0..nkeys {
-        let off = le_u16(payload, LEAF_HEADER_LEN + i * SLOT_LEN).ok_or_else(|| cell_oob(id, i))? as usize;
+    for (i, slot) in slot_bytes.chunks_exact(SLOT_LEN).enumerate() {
+        let off = u16::from_le_bytes([slot[0], slot[1]]) as usize;
         if off < slots_end {
             return Err(cell_oob(id, i));
         }
-        let key_len = le_u16(payload, off).ok_or_else(|| cell_oob(id, i))? as usize;
-        let vtag = *payload.get(off + 2).ok_or_else(|| cell_oob(id, i))?;
-        let vlen = le_u32(payload, off + 3).ok_or_else(|| cell_oob(id, i))?;
-        if vtag != VTAG_INLINE && vtag != VTAG_OVERFLOW {
-            return Err(error::invalid_page(id, format!("cell {i} has unknown value tag {vtag}")));
-        }
-        let key_start = off + LEAF_CELL_OVERHEAD;
-        let key_end = key_start + key_len;
-        let key = payload.get(key_start..key_end).ok_or_else(|| cell_oob(id, i))?;
-        let val_start = key_end;
-        let val_bytes = if vtag == VTAG_OVERFLOW { OVERFLOW_REF_LEN } else { vlen as usize };
-        let val_end = val_start.checked_add(val_bytes).ok_or_else(|| cell_oob(id, i))?;
-        if payload.len() < val_end {
+        let cell = payload.get(off..).ok_or_else(|| cell_oob(id, i))?;
+        if cell.len() < LEAF_CELL_OVERHEAD {
             return Err(cell_oob(id, i));
         }
-        if vtag == VTAG_OVERFLOW {
-            let first = le_u64(payload, val_start).ok_or_else(|| cell_oob(id, i))?;
+        let key_len = u16::from_le_bytes([cell[0], cell[1]]) as usize;
+        let vtag = cell[2];
+        let vlen = u32::from_le_bytes([cell[3], cell[4], cell[5], cell[6]]);
+        let key_end_rel = LEAF_CELL_OVERHEAD + key_len;
+        let key = cell.get(LEAF_CELL_OVERHEAD..key_end_rel).ok_or_else(|| cell_oob(id, i))?;
+        if vtag == VTAG_INLINE {
+            let val_end_rel = key_end_rel.checked_add(vlen as usize).ok_or_else(|| cell_oob(id, i))?;
+            if cell.len() < val_end_rel {
+                return Err(cell_oob(id, i));
+            }
+        } else if vtag == VTAG_OVERFLOW {
+            let val_end_rel = key_end_rel.checked_add(OVERFLOW_REF_LEN).ok_or_else(|| cell_oob(id, i))?;
+            if cell.len() < val_end_rel {
+                return Err(cell_oob(id, i));
+            }
+            let first = u64::from_le_bytes([
+                cell[key_end_rel],
+                cell[key_end_rel + 1],
+                cell[key_end_rel + 2],
+                cell[key_end_rel + 3],
+                cell[key_end_rel + 4],
+                cell[key_end_rel + 5],
+                cell[key_end_rel + 6],
+                cell[key_end_rel + 7],
+            ]);
             if first == 0 {
                 return Err(error::invalid_page(id, format!("cell {i} has null overflow pointer")));
             }
+        } else {
+            return Err(error::invalid_page(id, format!("cell {i} has unknown value tag {vtag}")));
         }
         if let Some(p) = prev
-            && key <= p {
-                return Err(error::invalid_page(id, format!("keys out of order at cell {i}")));
-            }
+            && key <= p
+        {
+            return Err(error::invalid_page(id, format!("keys out of order at cell {i}")));
+        }
         prev = Some(key);
-        spans.push(LeafSpan {
-            key_start: span_u32(key_start, id, i)?,
-            key_len: key_len as u32,
-            vtag,
-            val_start: span_u32(val_start, id, i)?,
-            vlen,
-        });
+        let key_start = off + LEAF_CELL_OVERHEAD;
+        let val_start = off + key_end_rel;
+        if payload_fits_u32 {
+            spans.push(LeafSpan {
+                key_start: key_start as u32,
+                key_len: key_len as u32,
+                vtag,
+                val_start: val_start as u32,
+                vlen,
+            });
+        } else {
+            spans.push(LeafSpan {
+                key_start: span_u32(key_start, id, i)?,
+                key_len: key_len as u32,
+                vtag,
+                val_start: span_u32(val_start, id, i)?,
+                vlen,
+            });
+        }
     }
+    Ok(())
+}
+
+pub fn leaf_spans(id: PageId, payload: &[u8]) -> Result<Vec<LeafSpan>> {
+    let mut spans = Vec::new();
+    leaf_spans_into(id, payload, &mut spans)?;
     Ok(spans)
 }
 
@@ -422,10 +463,20 @@ pub fn leaf_spans(id: PageId, payload: &[u8]) -> Result<Vec<LeafSpan>> {
 /// Parse + validate an internal payload. Returns `(level, first_child, spans)`. Errors as for
 /// `leaf_spans` plus: level 0 ("internal node with level 0"), nkeys 0 ("internal node without
 /// separators"), any child (incl. first) == 0 ("null child pointer at <i>").
-pub fn internal_spans(id: PageId, payload: &[u8]) -> Result<(u16, PageId, Vec<InternalSpan>)> {
-    let nkeys = le_u16(payload, 0).ok_or_else(|| error::invalid_page(id, "truncated internal header"))? as usize;
-    let level = le_u16(payload, 2).ok_or_else(|| error::invalid_page(id, "truncated internal header"))?;
-    let first_child = le_u64(payload, 4).ok_or_else(|| error::invalid_page(id, "truncated internal header"))?;
+pub(crate) fn internal_spans_into(
+    id: PageId,
+    payload: &[u8],
+    spans: &mut Vec<InternalSpan>,
+) -> Result<(u16, PageId)> {
+    spans.clear();
+    if payload.len() < INTERNAL_HEADER_LEN {
+        return Err(error::invalid_page(id, "truncated internal header"));
+    }
+    let nkeys = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+    let level = u16::from_le_bytes([payload[2], payload[3]]);
+    let first_child = u64::from_le_bytes([
+        payload[4], payload[5], payload[6], payload[7], payload[8], payload[9], payload[10], payload[11],
+    ]);
     if level == 0 {
         return Err(error::invalid_page(id, "internal node with level 0"));
     }
@@ -439,49 +490,247 @@ pub fn internal_spans(id: PageId, payload: &[u8]) -> Result<(u16, PageId, Vec<In
     if payload.len() < slots_end {
         return Err(error::invalid_page(id, "truncated internal header"));
     }
-    let mut spans: Vec<InternalSpan> = Vec::with_capacity(nkeys);
+    let payload_fits_u32 = payload.len() <= u32::MAX as usize;
+    spans.reserve(nkeys);
+    let slot_bytes = &payload[INTERNAL_HEADER_LEN..slots_end];
     let mut prev: Option<&[u8]> = None;
-    for i in 0..nkeys {
-        let off = le_u16(payload, INTERNAL_HEADER_LEN + i * SLOT_LEN).ok_or_else(|| cell_oob(id, i))? as usize;
+    for (i, slot) in slot_bytes.chunks_exact(SLOT_LEN).enumerate() {
+        let off = u16::from_le_bytes([slot[0], slot[1]]) as usize;
         if off < slots_end {
             return Err(cell_oob(id, i));
         }
-        let key_len = le_u16(payload, off).ok_or_else(|| cell_oob(id, i))? as usize;
-        let child = le_u64(payload, off + 2).ok_or_else(|| cell_oob(id, i))?;
+        let cell = payload.get(off..).ok_or_else(|| cell_oob(id, i))?;
+        if cell.len() < INTERNAL_CELL_OVERHEAD {
+            return Err(cell_oob(id, i));
+        }
+        let key_len = u16::from_le_bytes([cell[0], cell[1]]) as usize;
+        let child = u64::from_le_bytes([
+            cell[2], cell[3], cell[4], cell[5], cell[6], cell[7], cell[8], cell[9],
+        ]);
         if child == 0 {
             // Cell i carries child i + 1 (child 0 is the header's first child).
             return Err(error::invalid_page(id, format!("null child pointer at {}", i + 1)));
         }
-        let key_start = off + INTERNAL_CELL_OVERHEAD;
-        let key_end = key_start + key_len;
-        let key = payload.get(key_start..key_end).ok_or_else(|| cell_oob(id, i))?;
+        let key_end_rel = INTERNAL_CELL_OVERHEAD + key_len;
+        let key = cell.get(INTERNAL_CELL_OVERHEAD..key_end_rel).ok_or_else(|| cell_oob(id, i))?;
         if let Some(p) = prev
-            && key <= p {
-                return Err(error::invalid_page(id, format!("keys out of order at cell {i}")));
-            }
+            && key <= p
+        {
+            return Err(error::invalid_page(id, format!("keys out of order at cell {i}")));
+        }
         prev = Some(key);
+        let key_start = off + INTERNAL_CELL_OVERHEAD;
         spans.push(InternalSpan {
-            key_start: span_u32(key_start, id, i)?,
+            key_start: if payload_fits_u32 { key_start as u32 } else { span_u32(key_start, id, i)? },
             key_len: key_len as u32,
             child: PageId(child),
         });
     }
-    Ok((level, PageId(first_child), spans))
+    Ok((level, PageId(first_child)))
 }
 
-/// Little-endian u16 at `at`, or `None` when out of bounds.
+pub fn internal_spans(id: PageId, payload: &[u8]) -> Result<(u16, PageId, Vec<InternalSpan>)> {
+    let mut spans = Vec::new();
+    let (level, first_child) = internal_spans_into(id, payload, &mut spans)?;
+    Ok((level, first_child, spans))
+}
+
+/// Copy `payload` with internal child pointer `i` patched to `id`, using pre-parsed `spans`.
+pub(crate) fn patch_internal_child(payload: &[u8], spans: &[InternalSpan], i: usize, id: PageId) -> Vec<u8> {
+    let mut out = payload.to_vec();
+    let at = match i {
+        0 => 4,
+        _ => spans[i - 1].key_start as usize - INTERNAL_CELL_OVERHEAD + 2,
+    };
+    out[at..at + 8].copy_from_slice(&id.0.to_le_bytes());
+    out
+}
+
+/// Apply sorted inline-only `ops` directly to a packed leaf payload without decoding unchanged
+/// entries. Returns:
+/// - `Some(None)` when `ops` makes no changes;
+/// - `Some(Some(payload))` when the updated leaf fits in `[min_len, cap]` with no overflow pages;
+/// - `None` to fall back to the full owned `apply_leaf` path (overflow, non-packed, split, empty,
+///   or underflow).
+pub(crate) fn leaf_apply_ops_raw(
+    payload: &[u8],
+    spans: &[LeafSpan],
+    ops: &[(&[u8], Option<&[u8]>)],
+    max_inline: usize,
+    min_len: usize,
+    cap: usize,
+) -> Option<Option<Vec<u8>>> {
+    let n = spans.len();
+    let slots_end = LEAF_HEADER_LEN + n * SLOT_LEN;
+    let mut ends = slots_end;
+    let mut op_idx = 0usize;
+    let mut changed = false;
+    let mut new_count = 0usize;
+    let mut new_cell_bytes = 0usize;
+
+    // Pass 1: verify cells are packed contiguously in slot order, match against sorted `ops`,
+    // and compute final entry count and encoded byte length with zero allocations.
+    for s in spans {
+        if s.key_start as usize != ends + LEAF_CELL_OVERHEAD {
+            return None;
+        }
+        let cell_start = ends;
+        let cell_end = s.val_start as usize
+            + if s.vtag == VTAG_OVERFLOW { OVERFLOW_REF_LEN } else { s.vlen as usize };
+        let key = span_key(payload, s);
+
+        while op_idx < ops.len() && ops[op_idx].0 < key {
+            let (op_k, op_v) = ops[op_idx];
+            if let Some(val) = op_v {
+                if val.len() > max_inline {
+                    return None;
+                }
+                new_count += 1;
+                new_cell_bytes += LEAF_CELL_OVERHEAD + op_k.len() + val.len();
+                changed = true;
+            }
+            op_idx += 1;
+        }
+
+        if op_idx < ops.len() && ops[op_idx].0 == key {
+            let (op_k, op_v) = ops[op_idx];
+            op_idx += 1;
+            match (s.vtag, op_v) {
+                (VTAG_INLINE, Some(val)) if val.len() <= max_inline => {
+                    let old_val = &payload[s.val_start as usize..s.val_start as usize + s.vlen as usize];
+                    if old_val == val {
+                        new_count += 1;
+                        new_cell_bytes += cell_end - cell_start;
+                    } else {
+                        new_count += 1;
+                        new_cell_bytes += LEAF_CELL_OVERHEAD + op_k.len() + val.len();
+                        changed = true;
+                    }
+                }
+                (VTAG_INLINE, None) => {
+                    changed = true;
+                }
+                // Overflow replacement/deletion or new overflow value falls back.
+                _ => return None,
+            }
+        } else {
+            new_count += 1;
+            new_cell_bytes += cell_end - cell_start;
+        }
+        ends = cell_end;
+    }
+    if ends != payload.len() {
+        return None;
+    }
+    while op_idx < ops.len() {
+        let (op_k, op_v) = ops[op_idx];
+        if let Some(val) = op_v {
+            if val.len() > max_inline {
+                return None;
+            }
+            new_count += 1;
+            new_cell_bytes += LEAF_CELL_OVERHEAD + op_k.len() + val.len();
+            changed = true;
+        }
+        op_idx += 1;
+    }
+
+    if !changed {
+        return Some(None);
+    }
+    if new_count == 0 || new_count > usize::from(u16::MAX) {
+        return None;
+    }
+    let new_slots_end = LEAF_HEADER_LEN + new_count * SLOT_LEN;
+    let total = new_slots_end + new_cell_bytes;
+    if total > cap || total > usize::from(u16::MAX) || total < min_len {
+        return None;
+    }
+
+    // Pass 2: stream unchanged raw cell slices and new inline cells into one exact allocation.
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&(new_count as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.resize(new_slots_end, 0);
+
+    let mut out_slot = 0usize;
+    let mut op_idx = 0usize;
+    let write_inline = |out: &mut Vec<u8>, slot_idx: &mut usize, k: &[u8], v: &[u8]| {
+        let off = (out.len() as u16).to_le_bytes();
+        let slot_at = LEAF_HEADER_LEN + *slot_idx * SLOT_LEN;
+        out[slot_at..slot_at + SLOT_LEN].copy_from_slice(&off);
+        *slot_idx += 1;
+        out.extend_from_slice(&(k.len() as u16).to_le_bytes());
+        out.push(VTAG_INLINE);
+        out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        out.extend_from_slice(k);
+        out.extend_from_slice(v);
+    };
+    let copy_raw = |out: &mut Vec<u8>, slot_idx: &mut usize, raw: &[u8]| {
+        let off = (out.len() as u16).to_le_bytes();
+        let slot_at = LEAF_HEADER_LEN + *slot_idx * SLOT_LEN;
+        out[slot_at..slot_at + SLOT_LEN].copy_from_slice(&off);
+        *slot_idx += 1;
+        out.extend_from_slice(raw);
+    };
+
+    for s in spans {
+        let cell_start = s.key_start as usize - LEAF_CELL_OVERHEAD;
+        let cell_end = s.val_start as usize
+            + if s.vtag == VTAG_OVERFLOW { OVERFLOW_REF_LEN } else { s.vlen as usize };
+        let key = span_key(payload, s);
+
+        while op_idx < ops.len() && ops[op_idx].0 < key {
+            let (op_k, op_v) = ops[op_idx];
+            if let Some(val) = op_v {
+                write_inline(&mut out, &mut out_slot, op_k, val);
+            }
+            op_idx += 1;
+        }
+        if op_idx < ops.len() && ops[op_idx].0 == key {
+            let (op_k, op_v) = ops[op_idx];
+            op_idx += 1;
+            if let Some(val) = op_v {
+                let old_val = &payload[s.val_start as usize..s.val_start as usize + s.vlen as usize];
+                if old_val == val {
+                    copy_raw(&mut out, &mut out_slot, &payload[cell_start..cell_end]);
+                } else {
+                    write_inline(&mut out, &mut out_slot, op_k, val);
+                }
+            }
+        } else {
+            copy_raw(&mut out, &mut out_slot, &payload[cell_start..cell_end]);
+        }
+    }
+    while op_idx < ops.len() {
+        let (op_k, op_v) = ops[op_idx];
+        if let Some(val) = op_v {
+            write_inline(&mut out, &mut out_slot, op_k, val);
+        }
+        op_idx += 1;
+    }
+
+    debug_assert_eq!(out_slot, new_count);
+    debug_assert_eq!(out.len(), total);
+    Some(Some(out))
+}
+
+/// Remove the unused `le_u16` helper warning if unused; keep `le_u32`/`le_u64` clean.
+#[allow(dead_code)]
 fn le_u16(p: &[u8], at: usize) -> Option<u16> {
     let end = at.checked_add(2)?;
     Some(u16::from_le_bytes(<[u8; 2]>::try_from(p.get(at..end)?).ok()?))
 }
 
 /// Little-endian u32 at `at`, or `None` when out of bounds.
+#[allow(dead_code)]
 fn le_u32(p: &[u8], at: usize) -> Option<u32> {
     let end = at.checked_add(4)?;
     Some(u32::from_le_bytes(<[u8; 4]>::try_from(p.get(at..end)?).ok()?))
 }
 
 /// Little-endian u64 at `at`, or `None` when out of bounds.
+#[allow(dead_code)]
 fn le_u64(p: &[u8], at: usize) -> Option<u64> {
     let end = at.checked_add(8)?;
     Some(u64::from_le_bytes(<[u8; 8]>::try_from(p.get(at..end)?).ok()?))
@@ -543,7 +792,7 @@ pub(crate) fn leaf_splice(
     let mut out: Vec<u8> = Vec::with_capacity(total);
     out.extend_from_slice(&u16::try_from(count).ok()?.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
-    let mut slot = |at: usize, out: &mut Vec<u8>| -> Option<()> {
+    let slot = |at: usize, out: &mut Vec<u8>| -> Option<()> {
         out.extend_from_slice(&u16::try_from(at).ok()?.to_le_bytes());
         Some(())
     };
@@ -758,6 +1007,68 @@ mod tests {
             }
             assert_eq!(spliced, node.encode(PS).unwrap(), "round {round}");
         }
+    }
+
+    #[test]
+    fn leaf_apply_ops_raw_matches_owned_encode() {
+        let mut rng = Lcg(0x10A_BEEF_9999);
+        let max_inline = max_inline_value(PS);
+        let cap = node_capacity(PS);
+        let mut node = LeafNode {
+            entries: (0..20u32)
+                .map(|i| entry(&format!("k{:03}", i * 3).into_bytes(), LeafValue::Inline(vec![i as u8; 10])))
+                .collect(),
+        };
+        // Include an untouched overflow value to prove raw copies preserve it.
+        node.entries.push(entry(b"zzz_ovf", LeafValue::Overflow { first: PageId(42), len: 9000 }));
+        let payload = node.encode(PS).unwrap();
+        let spans = leaf_spans(PageId(1), &payload).unwrap();
+
+        // No-op (absent delete + equal inline put).
+        let same_val = [0u8; 10];
+        let noop_ops: Vec<(&[u8], Option<&[u8]>)> = vec![(b"k000", Some(&same_val)), (b"k001", None)];
+        assert_eq!(leaf_apply_ops_raw(&payload, &spans, &noop_ops, max_inline, 0, cap), Some(None));
+
+        // Mixed inserts, updates, deletes (head, middle, tail).
+        for round in 0..50u64 {
+            let mut ops_owned: Vec<(Vec<u8>, Option<Vec<u8>>)> = vec![
+                (b"a000".to_vec(), Some(rng.bytes(8))),
+                (b"k000".to_vec(), None),
+                (b"k003".to_vec(), Some(rng.bytes(16))),
+                (b"k014".to_vec(), Some(rng.bytes(4))),
+                (b"k021".to_vec(), None),
+                (b"k057".to_vec(), Some(vec![round as u8; 20])),
+                (b"m999".to_vec(), Some(b"tail".to_vec())),
+            ];
+            ops_owned.sort_by(|a, b| a.0.cmp(&b.0));
+            let ops_ref: Vec<(&[u8], Option<&[u8]>)> =
+                ops_owned.iter().map(|(k, v)| (k.as_slice(), v.as_deref())).collect();
+            let got = leaf_apply_ops_raw(&payload, &spans, &ops_ref, max_inline, 0, cap)
+                .expect("should take fast raw path")
+                .expect("should modify leaf");
+
+            let mut expected = node.clone();
+            for (k, v) in &ops_owned {
+                match (expected.search(k), v) {
+                    (Ok(i), Some(val)) => expected.entries[i].value = LeafValue::Inline(val.clone()),
+                    (Ok(i), None) => {
+                        expected.entries.remove(i);
+                    }
+                    (Err(i), Some(val)) => {
+                        expected.entries.insert(i, entry(k, LeafValue::Inline(val.clone())));
+                    }
+                    (Err(_), None) => {}
+                }
+            }
+            assert_eq!(got, expected.encode(PS).unwrap(), "round {round}");
+        }
+
+        // Overflow touch falls back.
+        let ovf_touch: Vec<(&[u8], Option<&[u8]>)> = vec![(b"zzz_ovf", None)];
+        assert_eq!(leaf_apply_ops_raw(&payload, &spans, &ovf_touch, max_inline, 0, cap), None);
+        // Underflow falls back when min_len is above resulting length.
+        let del_ops: Vec<(&[u8], Option<&[u8]>)> = vec![(b"k000", None)];
+        assert_eq!(leaf_apply_ops_raw(&payload, &spans, &del_ops, max_inline, cap, cap), None);
     }
 
     #[test]

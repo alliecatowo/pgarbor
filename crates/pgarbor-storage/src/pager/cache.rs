@@ -20,10 +20,65 @@
 //! - Stats counters are `AtomicU64` (Relaxed).
 use crate::format::page::PageRef;
 use pgarbor_common::{PageId, Result};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::RwLock;
 
 pub const SHARDS: usize = 16;
+
+/// Cacheline-padded per-thread-stripe hit/miss counters to avoid bouncing a single atomic across
+/// all reader cores on every page lookup.
+#[repr(align(128))]
+#[derive(Debug, Default)]
+pub(crate) struct StatStripe {
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+static NEXT_STRIPE: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static STRIPE_IDX: usize = NEXT_STRIPE.fetch_add(1, Ordering::Relaxed) % SHARDS;
+}
+
+#[inline]
+fn current_stripe() -> usize {
+    STRIPE_IDX.with(|&i| i)
+}
+
+/// Fast non-cryptographic hasher for internal `u64` page identifiers (never user input).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct U64BuildHasher;
+
+#[derive(Debug, Default)]
+pub(crate) struct U64Hasher(u64);
+
+impl Hasher for U64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        let mut x = i ^ self.0;
+        x = x.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        x ^= x >> 32;
+        self.0 = x;
+    }
+}
+
+impl BuildHasher for U64BuildHasher {
+    type Hasher = U64Hasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        U64Hasher::default()
+    }
+}
 
 // CONTRACT
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -41,12 +96,13 @@ pub struct CacheStats {
 pub(crate) struct Slot {
     pub(crate) id: u64,
     pub(crate) page: PageRef,
-    pub(crate) referenced: bool,
+    /// `AtomicBool` so `PageCache::get` can set `false -> true` under a shared `RwLock::read()`.
+    pub(crate) referenced: AtomicBool,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct Shard {
-    pub(crate) index: std::collections::HashMap<u64, usize>,
+    pub(crate) index: std::collections::HashMap<u64, usize, U64BuildHasher>,
     pub(crate) slots: Vec<Slot>,
     pub(crate) hand: usize,
     pub(crate) capacity: usize,
@@ -66,7 +122,7 @@ impl Shard {
         }
         if self.slots.len() < self.capacity {
             let idx = self.slots.len();
-            self.slots.push(Slot { id, page, referenced: false });
+            self.slots.push(Slot { id, page, referenced: AtomicBool::new(false) });
             self.index.insert(id, idx);
             return false;
         }
@@ -77,12 +133,12 @@ impl Shard {
             let idx = self.hand;
             self.hand = if idx + 1 == len { 0 } else { idx + 1 };
             let slot = &mut self.slots[idx];
-            if slot.referenced {
-                slot.referenced = false;
+            if slot.referenced.load(Ordering::Relaxed) {
+                slot.referenced.store(false, Ordering::Relaxed);
                 continue;
             }
             let old_id = slot.id;
-            *slot = Slot { id, page, referenced: false };
+            *slot = Slot { id, page, referenced: AtomicBool::new(false) };
             self.index.remove(&old_id);
             self.index.insert(id, idx);
             return true;
@@ -94,16 +150,11 @@ impl Shard {
 /// Thread-safe page cache. `Send + Sync`.
 #[derive(Debug)]
 pub struct PageCache {
-    pub(crate) shards: Vec<Mutex<Shard>>,
+    pub(crate) shards: Vec<RwLock<Shard>>,
     pub(crate) capacity: usize,
-    pub(crate) hits: AtomicU64,
-    pub(crate) misses: AtomicU64,
+    pub(crate) stripes: Vec<StatStripe>,
     pub(crate) inserts: AtomicU64,
     pub(crate) evictions: AtomicU64,
-}
-
-fn lock_shard(m: &Mutex<Shard>) -> MutexGuard<'_, Shard> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl PageCache {
@@ -111,10 +162,9 @@ impl PageCache {
     pub fn new(capacity_pages: usize) -> PageCache {
         let per = if capacity_pages == 0 { 0 } else { capacity_pages.div_ceil(SHARDS).max(1) };
         PageCache {
-            shards: (0..SHARDS).map(|_| Mutex::new(Shard { capacity: per, ..Shard::default() })).collect(),
+            shards: (0..SHARDS).map(|_| RwLock::new(Shard { capacity: per, ..Shard::default() })).collect(),
             capacity: capacity_pages,
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
+            stripes: (0..SHARDS).map(|_| StatStripe::default()).collect(),
             inserts: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
         }
@@ -125,26 +175,29 @@ impl PageCache {
     }
 
     #[inline]
-    fn shard_for(&self, id: PageId) -> &Mutex<Shard> {
+    fn shard_for(&self, id: PageId) -> &RwLock<Shard> {
         &self.shards[(id.0 as usize) % SHARDS]
     }
 
-    /// Look up a page. Returns `Ok(None)` on miss. `Err` never happens for valid use; it exists
-    /// so the body can be leased.
+    /// Look up a page under a shared read lock (zero exclusive contention among concurrent readers).
+    /// Returns `Ok(None)` on miss. `Err` never happens for valid use; it exists so the body can be
+    /// leased.
     pub fn get(&self, id: PageId) -> Result<Option<PageRef>> {
-        let mut shard = lock_shard(self.shard_for(id));
+        let shard = self.shard_for(id).read().unwrap_or_else(|e| e.into_inner());
         let found = shard.index.get(&id.0).copied();
         if let Some(slot_idx) = found {
-            let slot = &mut shard.slots[slot_idx];
-            slot.referenced = true;
+            let slot = &shard.slots[slot_idx];
+            if !slot.referenced.load(Ordering::Relaxed) {
+                slot.referenced.store(true, Ordering::Relaxed);
+            }
             let page = slot.page.clone();
             drop(shard);
-            self.hits.fetch_add(1, Ordering::Relaxed);
+            self.stripes[current_stripe()].hits.fetch_add(1, Ordering::Relaxed);
             pgarbor_common::iocounts::note(|c| c.hits += 1);
             Ok(Some(page))
         } else {
             drop(shard);
-            self.misses.fetch_add(1, Ordering::Relaxed);
+            self.stripes[current_stripe()].misses.fetch_add(1, Ordering::Relaxed);
             Ok(None)
         }
     }
@@ -157,7 +210,7 @@ impl PageCache {
         }
         let id = page.id.0;
         let evicted = {
-            let mut shard = lock_shard(self.shard_for(page.id));
+            let mut shard = self.shard_for(page.id).write().unwrap_or_else(|e| e.into_inner());
             shard.insert(id, page)
         };
         self.inserts.fetch_add(1, Ordering::Relaxed);
@@ -168,10 +221,39 @@ impl PageCache {
         Ok(())
     }
 
+    /// Insert (or replace) a batch of committed pages sharing `Arc` handles, updating atomic
+    /// stats once per batch instead of once per page.
+    pub fn insert_refs<'a>(&self, pages: impl Iterator<Item = &'a PageRef>) -> Result<()> {
+        if self.capacity == 0 {
+            return Ok(());
+        }
+        let mut inserted = 0u64;
+        let mut evicted = 0u64;
+        for page in pages {
+            let id = page.id.0;
+            let did_evict = {
+                let mut shard = self.shard_for(page.id).write().unwrap_or_else(|e| e.into_inner());
+                shard.insert(id, page.clone())
+            };
+            inserted += 1;
+            if did_evict {
+                evicted += 1;
+            }
+        }
+        if inserted > 0 {
+            self.inserts.fetch_add(inserted, Ordering::Relaxed);
+        }
+        if evicted > 0 {
+            self.evictions.fetch_add(evicted, Ordering::Relaxed);
+            pgarbor_common::iocounts::note(|c| c.evictions += evicted);
+        }
+        Ok(())
+    }
+
     /// Drop every entry (stats kept).
     pub fn clear(&self) -> Result<()> {
         for m in &self.shards {
-            let mut shard = lock_shard(m);
+            let mut shard = m.write().unwrap_or_else(|e| e.into_inner());
             shard.index.clear();
             shard.slots.clear();
             shard.hand = 0;
@@ -183,11 +265,17 @@ impl PageCache {
     pub fn stats(&self) -> Result<CacheStats> {
         let mut resident: u64 = 0;
         for m in &self.shards {
-            resident += lock_shard(m).slots.len() as u64;
+            resident += m.read().unwrap_or_else(|e| e.into_inner()).slots.len() as u64;
+        }
+        let mut hits: u64 = 0;
+        let mut misses: u64 = 0;
+        for st in &self.stripes {
+            hits += st.hits.load(Ordering::Relaxed);
+            misses += st.misses.load(Ordering::Relaxed);
         }
         Ok(CacheStats {
-            hits: self.hits.load(Ordering::Relaxed),
-            misses: self.misses.load(Ordering::Relaxed),
+            hits,
+            misses,
             inserts: self.inserts.load(Ordering::Relaxed),
             evictions: self.evictions.load(Ordering::Relaxed),
             resident,
@@ -281,7 +369,7 @@ mod tests {
         for id in 1..=1000u64 {
             c.insert(page(id)).unwrap();
             for m in &c.shards {
-                assert!(lock_shard(m).slots.len() <= 3);
+                assert!(m.read().unwrap_or_else(|e| e.into_inner()).slots.len() <= 3);
             }
         }
         let s = c.stats().unwrap();
@@ -311,6 +399,22 @@ mod tests {
         let s = c.stats().unwrap();
         assert_eq!(s.evictions, 1);
         assert_eq!(s.resident, 4);
+    }
+
+    #[test]
+    fn insert_refs_shares_arc_and_counts_batch_once() {
+        let c = PageCache::new(64);
+        let pages: Vec<PageRef> = (1..=8u64).map(page).collect();
+        c.insert_refs(pages.iter()).unwrap();
+        for p in &pages {
+            let got = c.get(p.id).unwrap().expect("cached page");
+            assert!(Arc::ptr_eq(&got, p));
+        }
+        let s = c.stats().unwrap();
+        assert_eq!(s.inserts, 8);
+        assert_eq!(s.hits, 8);
+        assert_eq!(s.resident, 8);
+        assert_eq!(s.evictions, 0);
     }
 
     #[test]
