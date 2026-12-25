@@ -143,3 +143,11 @@ pub(super) static DBLINK: &[&str] = &[
     "REVOKE ALL ON FUNCTION dblink_connect_u(text, text) FROM public",
     "CREATE FOREIGN DATA WRAPPER dblink_fdw VALIDATOR dblink_fdw_validator",
 ];
+
+pub(super) static PG_STAT_STATEMENTS: &[&str] = &[
+    "CREATE VIEW pg_stat_statements AS SELECT * FROM pg_stat_statements(true)",
+    "GRANT SELECT ON pg_stat_statements TO PUBLIC",
+    "CREATE VIEW pg_stat_statements_info AS SELECT * FROM pg_stat_statements_info()",
+    "GRANT SELECT ON pg_stat_statements_info TO PUBLIC",
+    "REVOKE ALL ON FUNCTION pg_stat_statements_reset(oid, oid, bigint, boolean) FROM PUBLIC",
+];

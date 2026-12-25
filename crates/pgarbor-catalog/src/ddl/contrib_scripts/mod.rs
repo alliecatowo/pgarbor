@@ -26,3 +26,8 @@ pub(super) mod moddatetime;
 pub(super) mod autoinc;
 pub(super) mod insert_username;
 pub(super) mod refint;
+pub(super) mod isn;
+pub(super) mod seg;
+pub(super) mod tsm_system_rows;
+pub(super) mod tsm_system_time;
+pub(super) mod pg_stat_statements;
