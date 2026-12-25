@@ -10,11 +10,11 @@
 //! | `ScramSha256` | SCRAM-SHA-256 for every role; a role with an md5 verifier fails with `28P01` |
 //!
 //! ## TLS
-//! TLS is explicitly NOT implemented yet (WIRE-13): an SSLRequest is answered with the single byte
-//! `N` (clients with `sslmode=prefer` then continue in plaintext, `sslmode=require` fails
-//! client-side). `TlsPolicy::Disabled` is the only usable policy; `TlsPolicy::Required` makes
-//! [`ServerConfig::validate`] fail with `0A000 TLS is not supported yet`. Because there is no TLS,
-//! non-loopback binds need the explicit `allow_nonloopback` opt-in and a password policy.
+//! TLS is implemented with `rustls` (WIRE-13, `contracts/amendments/wire-tls.md`). When
+//! `tls_config` is configured (with `TlsPolicy::Optional` or `TlsPolicy::Required`), TCP
+//! `SSLRequest` packets are answered with `S` and upgraded in place. When `tls_config` is absent
+//! (`TlsPolicy::Disabled`), `SSLRequest` is answered with `N` and non-loopback binds require
+//! `allow_nonloopback` together with a password policy. `GSSENCRequest` is always answered `N`.
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -72,14 +72,17 @@ impl AuthPolicy {
     }
 }
 
-/// TLS policy (module docs): only `Disabled` works today.
+/// TLS policy (module docs).
 // CONTRACT
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TlsPolicy {
-    /// Answer SSLRequest/GSSENCRequest with `N`.
+    /// Answer SSLRequest with `N`.
     #[default]
     Disabled,
-    /// Reserved for WIRE-13: rejected by `validate`.
+    /// Answer SSLRequest with `S` when `tls_config` is loaded; also allow plaintext TCP connections
+    /// (PG `ssl = on`, where `pg_hba.conf` `hostssl`/`hostnossl` governs enforcement).
+    Optional,
+    /// Answer SSLRequest with `S` and reject plaintext TCP connections during startup.
     Required,
 }
 
@@ -482,6 +485,8 @@ pub struct ServerConfig {
     /// Optional live-reloadable `pg_hba.conf` rule set. When `Some`, replaces `auth` per connection.
     pub hba: Option<Arc<RwLock<HbaConfig>>>,
     pub tls: TlsPolicy,
+    /// Loaded server TLS certificate/key/optional client CA bundle.
+    pub tls_config: Option<Arc<crate::tls::TlsConfig>>,
     /// Maximum simultaneously established sessions (PG `max_connections`). Further connections get
     /// FATAL `53300 sorry, too many clients already`. Default 100.
     pub max_connections: usize,
@@ -518,6 +523,7 @@ impl ServerConfig {
             auth: AuthPolicy::Auto,
             hba: None,
             tls: TlsPolicy::Disabled,
+            tls_config: None,
             max_connections: 100,
             startup_timeout: Duration::from_secs(60),
             idle_poll: Duration::from_millis(DEFAULT_IDLE_POLL_MS),
@@ -571,6 +577,13 @@ impl ServerConfig {
         self
     }
 
+    /// Install a loaded TLS configuration (`required = false` matches PostgreSQL `ssl = on`).
+    pub fn with_tls(mut self, tls_config: crate::tls::TlsConfig, required: bool) -> ServerConfig {
+        self.tls = if required { TlsPolicy::Required } else { TlsPolicy::Optional };
+        self.tls_config = Some(Arc::new(tls_config));
+        self
+    }
+
     /// Add a Unix-socket listener `<dir>/.s.PGSQL.<port>`.
     pub fn with_unix(mut self, dir: impl Into<PathBuf>, port: u16) -> ServerConfig {
         self.listen.push(ListenAddr::Unix { dir: dir.into(), port });
@@ -580,8 +593,7 @@ impl ServerConfig {
     /// Reject unsafe or unsupported combinations before binding anything.
     /// * no listeners: `22023 no listen address configured`;
     /// * `max_connections == 0`: `22023 max_connections must be positive`;
-    /// * `TlsPolicy::Required`: `0A000 TLS is not supported yet` (HINT: use a loopback or Unix
-    ///   socket listener);
+    /// * `TlsPolicy::Optional` / `TlsPolicy::Required` without `tls_config`: `22023`;
     /// * non-loopback TCP host without `allow_nonloopback`: `42501 refusing to listen on non-loopback
     ///   address "H"` (HINT: pass allow_nonloopback with a password auth policy);
     /// * non-loopback TCP host with `allow_nonloopback` and `AuthPolicy::Trust`: `42501 refusing
@@ -593,9 +605,12 @@ impl ServerConfig {
         if self.max_connections == 0 {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "max_connections must be positive"));
         }
-        if self.tls == TlsPolicy::Required {
-            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "TLS is not supported yet")
-                .with_hint("use a loopback TCP or Unix-domain socket listener"));
+        if matches!(self.tls, TlsPolicy::Optional | TlsPolicy::Required) && self.tls_config.is_none() {
+            return Err(PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "TLS is enabled but no ssl_cert_file/ssl_key_file is configured",
+            )
+            .with_hint("pass --ssl-cert and --ssl-key or configure ssl_cert_file and ssl_key_file"));
         }
         for l in &self.listen {
             if let ListenAddr::Tcp { host, .. } = l

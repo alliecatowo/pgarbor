@@ -73,6 +73,9 @@ pub struct ActivityRow {
     pub backend_type: String,
     /// PGArbor extension column (not in pg_stat_activity; exposed by `pgarbor_stat_branch_sessions`).
     pub branch: String,
+    /// Negotiated TLS parameters for `pg_stat_ssl`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssl: Option<crate::options::SslSessionInfo>,
 }
 
 // CONTRACT
@@ -170,6 +173,7 @@ pub fn activity_rows(engine: &Engine, branch_filter: Option<pgarbor_common::Bran
             query: if s.autovacuum { s.autovacuum_task.lock().unwrap_or_else(|e| e.into_inner()).clone() } else { a.query },
             backend_type: if s.autovacuum { "autovacuum worker" } else { "client backend" }.to_string(),
             branch: s.branch_name(),
+            ssl: s.ssl.clone(),
         });
     }
     Ok(rows)

@@ -192,7 +192,7 @@ pub fn authenticate(
                 io.peer(),
                 &startup.user,
                 &startup.database,
-                false,
+                io.reader.stream().is_tls(),
                 false,
                 server_ip,
                 false,

@@ -25,9 +25,10 @@
 //!   custom_plans`.
 //! - **pg_cursors**: `session.cursors()?`: `name, statement, is_holdable, is_binary, is_scrollable,
 //!   creation_time`.
-//! - **pg_stat_ssl** / **pg_stat_gssapi**: one row per activity row (`pid`, `ssl`/`gss_authenticated`
-//!   false, all other columns NULL; `gss_authenticated` false, `encrypted` false): PGArbor has no TLS or
-//!   GSS in v1.
+//! - **pg_stat_ssl**: one row per activity row (`pid`, `ssl`, `version`, `cipher`, `bits`,
+//!   `client_dn`, `client_serial`, `issuer_dn`) populated from `ActivityRow::ssl` when TLS is active.
+//! - **pg_stat_gssapi**: one row per activity row (`gss_authenticated` false, `encrypted` false):
+//!   PGArbor has no GSSAPI in v1.
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::relid;
@@ -495,6 +496,13 @@ fn set_zone(b: &mut RowBuilder, z: &tz::ZoneListing) {
 #[derive(Clone, Copy, Debug)]
 pub struct PgStatSsl;
 
+fn opt_numeric_str(s: Option<&str>) -> Datum {
+    match s.and_then(|text| pgarbor_types::numeric::io::parse_numeric(text).ok()) {
+        Some(n) => Datum::Numeric(n),
+        None => Datum::Null,
+    }
+}
+
 impl VirtualRelation for PgStatSsl {
     fn oid(&self) -> Oid {
         relid::PG_STAT_SSL
@@ -505,9 +513,22 @@ impl VirtualRelation for PgStatSsl {
         let activity = ctx.session.activity()?;
         let mut rows = Vec::with_capacity(activity.len());
         for a in &activity {
-            // No TLS in v1: `ssl` is false and every other column stays NULL.
             let mut b = RowBuilder::new(schema);
-            b.set("pid", d::int4(a.pid)).set("ssl", d::bool_(false));
+            match &a.ssl {
+                Some(ssl) => {
+                    b.set("pid", d::int4(a.pid))
+                        .set("ssl", d::bool_(true))
+                        .set("version", d::text(&ssl.version))
+                        .set("cipher", d::text(&ssl.cipher))
+                        .set("bits", d::int4(ssl.bits))
+                        .set("client_dn", d::opt_text(ssl.client_dn.as_deref()))
+                        .set("client_serial", opt_numeric_str(ssl.client_serial.as_deref()))
+                        .set("issuer_dn", d::opt_text(ssl.issuer_dn.as_deref()));
+                }
+                None => {
+                    b.set("pid", d::int4(a.pid)).set("ssl", d::bool_(false));
+                }
+            }
             rows.push(b.finish()?);
         }
         Ok(rows)
@@ -789,6 +810,32 @@ mod tests {
         assert!(matches!(&gss[0][1], Datum::Bool(false)));
         assert!(matches!(&gss[0][2], Datum::Null));
         assert!(matches!(&gss[0][3], Datum::Bool(false)));
+
+        let tls_session = FixedSession {
+            activity: vec![ActivityRow {
+                pid: 9,
+                ssl: Some(crate::session::SslInfo {
+                    version: "TLSv1.3".to_string(),
+                    cipher: "TLS_AES_256_GCM_SHA384".to_string(),
+                    bits: 256,
+                    client_dn: Some("/CN=alice".to_string()),
+                    client_serial: Some("42".to_string()),
+                    issuer_dn: Some("/CN=test-ca".to_string()),
+                }),
+                ..ActivityRow::default()
+            }],
+            ..FixedSession::default()
+        };
+        let tls_rows = PgStatSsl.scan(&ctx(&env, &tls_session, &io), &ScanRequest::all())?;
+        assert_eq!(tls_rows.len(), 1);
+        assert!(matches!(&tls_rows[0][0], Datum::Int4(9)));
+        assert!(matches!(&tls_rows[0][1], Datum::Bool(true)));
+        assert!(matches!(&tls_rows[0][2], Datum::Text(v) if v == "TLSv1.3"));
+        assert!(matches!(&tls_rows[0][3], Datum::Text(v) if v == "TLS_AES_256_GCM_SHA384"));
+        assert!(matches!(&tls_rows[0][4], Datum::Int4(256)));
+        assert!(matches!(&tls_rows[0][5], Datum::Text(v) if v == "/CN=alice"));
+        assert!(matches!(&tls_rows[0][6], Datum::Numeric(_)));
+        assert!(matches!(&tls_rows[0][7], Datum::Text(v) if v == "/CN=test-ca"));
         Ok(())
     }
 }
