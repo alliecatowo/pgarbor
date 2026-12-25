@@ -1866,7 +1866,9 @@ fn bitmap_candidates<'c>(all: &[Candidate<'c>], has_wanted_keys: bool) -> Vec<Ca
     // `bitmap_paths::Path::of_index` skips whole-index bitmaps when `ordering` is non-empty.
     // Bitmap scans produce no order, so clear irrelevant index ordering when ordering was requested
     // and this candidate does not satisfy it (e.g. `matest2_pkey` in PG 18.7 `inherit.sql`
-    // `min(1 - id)`), while keeping ordering on unordered fallback passes (`indxpath.c:752-755`).
+    // `min(1 - id)`), or when there are no scan quals (e.g. `rescan_bhs` in `join.sql:11483`),
+    // while keeping ordering when filtered fallback passes may carry an unpassed plain-column
+    // `ORDER BY` (e.g. `pg_proc` in `btree_index.sql:529`).
     for c in &mut out {
         if has_wanted_keys && !c.ordered {
             c.ordering.clear();
@@ -2109,7 +2111,7 @@ fn choices_of<'c>(
         out.push(Choice { order, by, narrows: true, ..plain(Pick::Direct(i), by_index, cost) });
     }
     let columns: Vec<BoundExpr> = (0..table.ncols as usize).map(|i| BoundExpr::column(0, scan.rt_index, (i + 1) as i16, col_type(table, i))).collect();
-    let b_all = bitmap_candidates(&all, !wanted.keys.is_empty());
+    let b_all = bitmap_candidates(&all, !wanted.keys.is_empty() || quals.is_empty());
     if let Some(path) = bitmap_paths::best(st, scan, table, &columns, &rel, &b_all)? {
         let mut cost = path.heap_cost(&rel, quals);
         cost.total += crate::relstats::clamp_rows(rel.tuples * path.selectivity()) * all_sub;
@@ -2211,7 +2213,7 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<
     }
     let way = match &rel {
         Some(rel) => {
-            let b_all = bitmap_candidates(&all, !wanted.keys.is_empty());
+            let b_all = bitmap_candidates(&all, !wanted.keys.is_empty() || quals.is_empty());
             let mut bitmap = || bitmap_paths::best(st, scan, table, &vars, rel, &b_all);
             match &wanted.pick {
                 None => {
@@ -2287,7 +2289,7 @@ fn catalog_index_scan(
     let i = match &wanted.pick {
         // The search over paths has chosen.
         Some(Pick::Bitmap) => {
-            let b_all = bitmap_candidates(&all, !wanted.keys.is_empty());
+            let b_all = bitmap_candidates(&all, !wanted.keys.is_empty() || scan.quals.is_empty());
             let bitmap = bitmap_paths::best(st, scan, table, vars, &rel, &b_all)?;
             return Ok(bitmap.map(|path| path.heap_scan(st, scan, table, out.to_vec(), vars.to_vec(), &rel)));
         }
@@ -2295,7 +2297,7 @@ fn catalog_index_scan(
         Some(_) => return Ok(None),
         None => {
             all.retain(|c| c.ordered && !wanted.keys.is_empty() || c.m.as_ref().is_some_and(IndexMatch::narrows));
-            let b_all = bitmap_candidates(&all, !wanted.keys.is_empty());
+            let b_all = bitmap_candidates(&all, !wanted.keys.is_empty() || scan.quals.is_empty());
             let bitmap = bitmap_paths::best(st, scan, table, vars, &rel, &b_all)?;
             if all.is_empty() && bitmap.is_none() {
                 return Ok(None);
@@ -2855,6 +2857,31 @@ mod tests {
         let wanted = Wanted { loops: Some(5.0), ..Wanted::default() };
         let way = best_way(st.ctx.env, &st.ctx.options, &st.subplans, &scan, &wanted, &rel, &[], &[], None, Vec::new());
         assert!(matches!(way, Some(Way::Seq)));
+        Ok(())
+    }
+
+    #[test]
+    fn empty_quals_allows_whole_index_bitmap_when_seq_and_index_disabled() -> Result<()> {
+        let (_kv, env, tbl) = fixture()?;
+        let options = PlanOptions { enable_seqscan: false, enable_indexscan: false, ..PlanOptions::default() };
+        let ctx = ctx_for(&env, options);
+        let mut st = PlannerState::new(&ctx);
+        let mut scan = table_scan(tbl, Vec::new());
+        scan.reads = Some(crate::logical::ScanReads { columns: vec![1], ..Default::default() });
+        let ScanSource::Table { table, .. } = scan.source.clone() else {
+            return Err(PgError::internal("expected table scan"));
+        };
+        let list = choices(&mut st, &scan, &table, &[], None)?;
+        let bitmap = list.iter().find(|c| matches!(c.pick, Pick::Bitmap));
+        assert!(bitmap.is_some_and(|c| c.disabled == 0), "expected enabled whole-index bitmap choice, got {list:?}");
+        // Non-empty quals with empty wanted keys keep ordering so filtered catalog scans with
+        // unpassed plain-column ORDER BY (`btree_index:529`) do not emit a whole-index bitmap.
+        let filtered = LogicalScan { quals: vec![op("<>", col(1, TypeId::INT4), int4(1))], ..scan };
+        let filtered_list = choices(&mut st, &filtered, &table, &[], None)?;
+        assert!(
+            filtered_list.iter().all(|c| !matches!(c.pick, Pick::Bitmap)),
+            "unexpected whole-index bitmap for filtered scan with empty wanted keys: {filtered_list:?}"
+        );
         Ok(())
     }
 }
