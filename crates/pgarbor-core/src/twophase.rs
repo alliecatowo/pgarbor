@@ -15,6 +15,7 @@ use crate::engine::Engine;
 use crate::later::StorageChange;
 use crate::locks::{LockMode, LockTag};
 use crate::rowmarks::{EndedRun, Marked, StorageKey};
+use crate::sequence::{self, SequenceStore};
 use crate::session::SessionShared;
 use crate::ssi::{KeyRange, PreparedReads};
 use crate::txn::{GuardedWrite, Txn};
@@ -192,13 +193,14 @@ impl Txn {
             conflicts: engine.ssi().prepared_reads(self.id),
         });
         let bytes = encode(&record)?;
-        if let Err(e) = store(&engine, &self.branch, &self.branch_name, self.generation, gid, Some(&bytes)) {
+        if let Err(e) = store(&engine, &self.branch, &self.branch_name, self.generation, Some(self.database), gid, Some(&bytes)) {
             // The rollback that follows discards what the transaction wrote.
             if let Ok(record) = decode(gid, &bytes) {
                 self.versions = record.versions;
             }
             return Err(e);
         }
+        engine.sequences().clear_session_pending(&self);
         // Durable. The stand-in takes over before this session stops running the transaction, so that no
         // snapshot sees it finished and no other transaction gets one of its locks.
         let session = engine.prepared.stand_in(self.branch, &self.branch_name, self.database);
@@ -230,13 +232,55 @@ fn now_us() -> u64 {
 }
 
 /// Write (`Some`) or remove the record of `gid` in one storage transaction.
-fn store(engine: &Engine, branch: &BranchId, name: &str, generation: u64, gid: &str, record: Option<&[u8]>) -> Result<()> {
+/// When preparing (`record` and `database` are `Some`), also flush any pending sequence ceilings
+/// for `(branch, database)` in the same write transaction so a crash before `COMMIT PREPARED`
+/// cannot reissue values already handed out.
+fn store(
+    engine: &Engine,
+    branch: &BranchId,
+    name: &str,
+    generation: u64,
+    database: Option<Oid>,
+    gid: &str,
+    record: Option<&[u8]>,
+) -> Result<()> {
     if engine.is_read_only() {
         return Err(PgError::new(SqlState(*b"25006"), "cannot write to a read-only database"));
     }
+    // Lock order: `SequenceStore.entries` BEFORE `container.begin_write()`.
+    let seq_guard = (record.is_some() && database.is_some()).then(|| engine.sequences().lock_entries());
+    let pending = match (&seq_guard, database) {
+        (Some(guard), Some(db)) => SequenceStore::pending_for(guard, branch, db, &[]),
+        _ => Vec::new(),
+    };
+    let mut seq_guard = if pending.is_empty() { None } else { seq_guard };
     let mut w = engine.container().begin_write()?;
     let dir = w.directory_root();
     let written = (|| {
+        let db_update = match (record, database) {
+            (Some(_), Some(db)) if !pending.is_empty() => {
+                let rec = directory::load_record(&w.tree(dir), branch)?
+                    .filter(|r| r.is_active() && r.generation == generation)
+                    .ok_or_else(|| crate::error::branch_changed_under_transaction(name))?;
+                let old_root = rec
+                    .database_root(db)
+                    .ok_or_else(|| crate::error::database_not_in_branch(db, name))?;
+                let mut batch = pgarbor_storage::WriteBatch::new();
+                for &(relid, st) in &pending {
+                    let key = sequence::seq_key(relid);
+                    if w.get(old_root, &key)?.is_some() {
+                        batch.put(&key, &st.encode()?);
+                    }
+                }
+                if batch.is_empty() {
+                    None
+                } else {
+                    Some((db, w.apply(old_root, &batch)?))
+                }
+            }
+            _ => None,
+        };
+        let ctx = pgarbor_branches::OpCtx { commit_seq: w.commit_seq(), now_unix_ms: now_us() / 1000 };
         let mut t = w.tree(dir);
         match record {
             Some(record) => {
@@ -244,6 +288,9 @@ fn store(engine: &Engine, branch: &BranchId, name: &str, generation: u64, gid: &
                 let found = directory::load_record(&t, branch)?;
                 if !found.is_some_and(|r| r.is_active() && r.generation == generation) {
                     return Err(crate::error::branch_changed_under_transaction(name));
+                }
+                if let Some((db, new_root)) = db_update {
+                    pgarbor_branches::ops::advance_head(&mut t, &ctx, branch, generation, db, new_root)?;
                 }
                 directory::store_prepared(&mut t, gid, record)?;
                 directory::store_next_xid(&mut t, engine.peek_next_txn_id())?;
@@ -262,6 +309,9 @@ fn store(engine: &Engine, branch: &BranchId, name: &str, generation: u64, gid: &
         }
     }
     w.commit()?;
+    if let (Some(guard), Some(db)) = (seq_guard.as_mut(), database) {
+        SequenceStore::clear_pending(guard, branch, db, &pending);
+    }
     Ok(())
 }
 
@@ -323,7 +373,7 @@ impl Engine {
         let gid = &record.info.gid;
         if !commit {
             // Removed first: once the locks go, nothing may bring the transaction back.
-            store(self, &record.info.branch, "", record.generation, gid, None)?;
+            store(self, &record.info.branch, "", record.generation, None, gid, None)?;
         }
         let opts = TxnOptions { kind: TxnKind::Explicit, isolation: record.isolation, ..Default::default() };
         // The record is decoded anew: a commit changes what it is given, and may have to be tried again.
