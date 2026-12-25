@@ -320,6 +320,9 @@ impl PlannerInfo {
             if required_outer != lateral && (!choice.by.iter().any(marked) || by_outer.minus(own).or(lateral) != required_outer) {
                 continue;
             }
+            if reading.ppi_clauses.iter().zip(&used).filter(|(_, used)| **used).any(|(c, _)| self.reads_dropped_semijoin_col(id, *c, required_outer)) {
+                continue;
+            }
             // `has_indexed_join_quals`.
             let one = match &choice.pick {
                 Pick::Bitmap => choice.by.iter().all(|q| reading.scan.quals.contains(q)),
@@ -329,6 +332,42 @@ impl PlannerInfo {
             self.create_scan_paths(st, rel, &reading, choice, searches)?;
         }
         Ok(())
+    }
+
+    /// Whether `clause` reads a column of a unique-ified semijoin RHS that `create_unique_plan`'s
+    /// `HashAggregate` omits from its targetlist (`by.exprs` and `by.same` only).
+    fn reads_dropped_semijoin_col(&self, id: u32, clause: usize, required_outer: Relids) -> bool {
+        let Ok(expr) = self.p.spread(&self.p.clauses[clause].expr, &|c| c.at.within(required_outer)) else {
+            return false;
+        };
+        self.p.specials.iter().any(|s| {
+            if s.kind != Kind::Semi || !s.left.has(id) {
+                return false;
+            }
+            let Some(by) = &s.unique else { return false };
+            // `create_unique_plan` keeps all input vars when it falls back to `DistinctNode`.
+            if !by.hashes || !by.exprs.iter().all(|e| matches!(strip_relabel(e).kind, ExprKind::Column(_))) {
+                return false;
+            }
+            let kept = |rt: u32, attnum: i16| {
+                by.exprs.iter().chain(&by.same).any(|e| {
+                    matches!(
+                        &strip_relabel(e).kind,
+                        ExprKind::Column(c)
+                            if c.levels_up == 0
+                                && super::relids::NullSets::entry(c.rt_index) == rt
+                                && c.attnum == attnum
+                    )
+                })
+            };
+            expr.any(&mut |e| match &e.kind {
+                ExprKind::Column(c) if c.levels_up == 0 => {
+                    let rt = super::relids::NullSets::entry(c.rt_index);
+                    rt != id && s.right.has(rt) && !kept(rt, c.attnum)
+                }
+                _ => false,
+            })
+        })
     }
 
     /// PG `get_loop_count`: how often a scan is repeated for the rows of `outer_relids`.
@@ -345,6 +384,9 @@ impl PlannerInfo {
                     None => continue,
                 },
             };
+            if let Some(parent_rows) = crate::partitionwise::parent_outer_rows(self.p.level, outer) {
+                rows = rows.max(parent_rows);
+            }
             // `adjust_rowcount_for_semijoins`.
             for s in self.p.specials.iter().filter(|s| s.kind == Kind::Semi && s.left.has(id) && s.right.has(outer)) {
                 if let Some(by) = &s.unique {
@@ -446,6 +488,9 @@ impl PlannerInfo {
     /// The same way to read a table, with the conditions that more outer rows make possible as a filter.
     fn reparameterize_scan(&mut self, st: &PlannerState, path: &Path, s: &ScanPath, rel: RelId, id: u32, required_outer: Relids) -> Result<Option<Rc<Path>>> {
         let ppi_clauses = self.get_baserel_parampathinfo(st, id, required_outer);
+        if ppi_clauses.iter().any(|c| self.reads_dropped_semijoin_col(id, *c, required_outer)) {
+            return Ok(None);
+        }
         let rt = self.rels[rel].relid;
         let mut checks = Vec::with_capacity(ppi_clauses.len());
         for c in &ppi_clauses {
@@ -564,6 +609,127 @@ mod tests {
         // and non-dummy rel 3 uses parent rel rows (8.0) rather than stale entry.rows (50.0).
         assert_eq!(root.get_loop_count(&st, 1, Relids::one(2))?, 1.0);
         assert_eq!(root.get_loop_count(&st, 1, Relids::one(2).with(3))?, 8.0);
+        // Active parent_outer_rows frame raises child loop count (8.0 -> 20.0) without shrinking it.
+        {
+            let mut frame = std::collections::HashMap::new();
+            frame.insert((0, 3), 20.0);
+            let _guard = crate::partitionwise::push_parent_rows_for_test(frame);
+            assert_eq!(root.get_loop_count(&st, 1, Relids::one(3))?, 20.0);
+        }
+        {
+            let mut frame = std::collections::HashMap::new();
+            frame.insert((0, 3), 3.0);
+            let _guard = crate::partitionwise::push_parent_rows_for_test(frame);
+            assert_eq!(root.get_loop_count(&st, 1, Relids::one(3))?, 8.0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reads_dropped_semijoin_col_drops_non_key_and_keeps_key() -> Result<()> {
+        use super::super::initsplan::{Clause, Special, UniqueBy};
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let lp = Rc::new(LogicalPlan {
+            node: LogicalNode::Scan(Box::new(LogicalScan {
+                rt_index: 1,
+                source: ScanSource::OneRow,
+                quals: Vec::new(),
+                policies: Vec::new(),
+                with_rowid: false,
+                system: Vec::new(),
+                reads: None,
+            })),
+            vars: Vec::new(),
+            out: Vec::new(),
+            rels: vec![1],
+            level: 0,
+        });
+        let mk_clause = |expr: BoundExpr, relids: Relids| Clause {
+            expr,
+            relids,
+            required: Relids::EMPTY,
+            incompatible: Relids::EMPTY,
+            outer: Relids::EMPTY,
+            filters: false,
+            has_clone: false,
+            is_clone: false,
+            constant: false,
+            security: 0,
+            left: Relids::EMPTY,
+            right: Relids::EMPTY,
+            joins: true,
+            families: Rc::new(Vec::new()),
+            hashes: true,
+            left_class: None,
+            right_class: None,
+            made_for: None,
+            serial: 0,
+            selectivity: None,
+        };
+        let kept_col = BoundExpr::column(0, 2, 1, TypeId::INT4);
+        let same_col = BoundExpr::column(0, 2, 2, TypeId::INT4);
+        let dropped_col = BoundExpr::column(0, 3, 1, TypeId::INT4);
+        let mk_special = |hashes: bool| Special {
+            kind: Kind::Semi,
+            id: 0,
+            min_left: Relids::one(1),
+            read_left: Relids::one(1),
+            min_right: Relids::one(2).with(3),
+            left: Relids::one(1),
+            right: Relids::one(2).with(3),
+            above_left: Relids::EMPTY,
+            above_right: Relids::EMPTY,
+            below_left: Relids::EMPTY,
+            below_right: Relids::EMPTY,
+            strict: true,
+            unique: Some(UniqueBy {
+                exprs: vec![kept_col.clone()],
+                ops: vec![0],
+                sorts: false,
+                hashes,
+                same: vec![same_col.clone()],
+            }),
+        };
+        let mk_root = |hashes: bool| {
+            let p = Problem {
+                level: 0,
+                entries: vec![None, None, None, None],
+                nulls: super::super::relids::NullSets::new(),
+                base: Relids::one(1).with(2).with(3),
+                outer: Relids::EMPTY,
+                specials: vec![mk_special(hashes)],
+                fixed: Relids::EMPTY,
+                clauses: vec![
+                    mk_clause(kept_col.clone(), Relids::one(1).with(2)),
+                    mk_clause(same_col.clone(), Relids::one(1).with(2)),
+                    mk_clause(dropped_col.clone(), Relids::one(1).with(3)),
+                ],
+                domains: Vec::new(),
+                classes: Default::default(),
+                ops: Default::default(),
+                computed: Vec::new(),
+                join_scopes: Vec::new(),
+                seen: Default::default(),
+                needed: Default::default(),
+                needed_order: Vec::new(),
+                security: 0,
+                last_serial: 0,
+                waiting: [Vec::new(), Vec::new(), Vec::new()],
+                limits: (0, 0),
+                shares: None,
+                view: None,
+            };
+            let _ = &env;
+            PlannerInfo::new(p, Rc::clone(&lp), &crate::paths::Goal::default())
+        };
+        let hash_root = mk_root(true);
+        let rhs = Relids::one(2).with(3);
+        assert!(!hash_root.reads_dropped_semijoin_col(1, 0, rhs));
+        assert!(!hash_root.reads_dropped_semijoin_col(1, 1, rhs));
+        assert!(hash_root.reads_dropped_semijoin_col(1, 2, rhs));
+        // When `by.hashes` is false (`DistinctNode` fallback keeps all input vars), do not reject.
+        let sort_root = mk_root(false);
+        assert!(!sort_root.reads_dropped_semijoin_col(1, 2, rhs));
         Ok(())
     }
 }
