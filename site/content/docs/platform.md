@@ -36,6 +36,12 @@ Run `mise run platform` from a checkout for the Next.js app on loopback. Hosted 
 
 For a shared project, [choose where SQL runs, check remaining team runs and verify backup coverage](/docs/team-sql/).
 
+## Sign in without losing your queries
+
+Open **Teams** in your private workspace and check the displayed hostname. Choose your configured provider, then **Sign in separately**. Finish in the new tab. Return to the original tab and choose **Check sign-in** if Teams still shows the sign-in screen. The original tab keeps its branches, SQL and results. Signing in does not upload them.
+
+If your browser blocks new tabs, save a database copy and copy out any SQL text before choosing **Leave and sign in**. The public playground has no account requirement. Operators can configure [Vercel sign-in with workload identity](https://github.com/alliecatowo/pgarbor/tree/main/console#sign-in-with-vercel) for a single directory or [workplace identity](https://github.com/alliecatowo/pgarbor/tree/main/console#workplace-sign-in-with-openid-connect) for separate customer domains.
+
 ## Review two pull requests together
 
 Suppose the API changes how it stores ticket prices and the web app changes how it displays them. Give both reviewers the same starting data and pin both revisions in one link. This workflow needs a [private Next.js deployment](https://github.com/alliecatowo/pgarbor/tree/main/console#identity-setup-for-a-private-deployment) with a worker and approved repositories.

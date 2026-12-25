@@ -106,7 +106,7 @@ export default function Console({
   pilot,
 }: {
   demo?: boolean;
-  identity: "github" | "workforce" | null;
+  identity: "github" | "workforce" | "vercel" | null;
   pilot: boolean;
 }) {
   const [epoch, reset] = useState(0);
@@ -127,7 +127,7 @@ function Workspace({
   reset,
 }: {
   demo?: boolean;
-  identity: "github" | "workforce" | null;
+  identity: "github" | "workforce" | "vercel" | null;
   pilot: boolean;
   reset: () => void;
 }) {

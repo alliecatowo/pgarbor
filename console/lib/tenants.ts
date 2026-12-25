@@ -7,7 +7,7 @@ export type Tenant = {
   origin: string;
   database: string;
   secret: string;
-  provider: "github" | "workforce";
+  provider: "github" | "workforce" | "vercel";
   settings: Settings;
 };
 
@@ -99,10 +99,21 @@ export function directoryForHosts(raw: string) {
   return tenants;
 }
 
+export function singleTenantFor(host: string | null, settings: Settings) {
+  const tenant = parse(settings);
+  if (
+    tenant?.provider === "vercel" &&
+    (tenant.origin !== settings.BETTER_AUTH_URL ||
+      new URL(tenant.origin).host !== host?.toLowerCase())
+  )
+    return null;
+  return tenant;
+}
+
 let configured: Map<string, Tenant> | undefined;
 export function tenantFor(host: string | null) {
   const raw = process.env.PGARBOR_TENANTS;
-  if (raw === undefined) return parse(process.env);
+  if (raw === undefined) return singleTenantFor(host, process.env);
   if (!configured) {
     try {
       configured = directoryForHosts(raw);

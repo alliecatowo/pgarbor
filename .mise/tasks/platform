@@ -66,6 +66,7 @@ if [[ "${1:-}" == operator ]]; then
   exec uv run --locked python web.py "$HOME/.pgarbor/rehearsal" --local
 fi
 if [[ "${1:-}" == worker ]]; then
+  unset PGARBOR_OIDC_CLIENT_SECRET VERCEL_OIDC_TOKEN PGARBOR_VERCEL_CLIENT_SECRET
   unset BETTER_AUTH_SECRET GITHUB_CLIENT_SECRET PGARBOR_REVIEW_PRIVATE_KEY PGARBOR_REVIEW_WEBHOOK_SECRET PGARBOR_MIGRATION_URL
 fi
 if [[ "${1:-}" == worker || "${1:-}" == projects ]]; then

@@ -1,6 +1,6 @@
 import { betterAuth } from "better-auth";
 import { directory } from "./directory.mjs";
-import { workforce } from "./identity.ts";
+import { workforce, socialProviders } from "./identity.ts";
 import { Pool } from "pg";
 import type { Tenant } from "./tenants.ts";
 
@@ -56,14 +56,7 @@ function createAuth(tenant: Tenant) {
         update: { before: discardTokens },
       },
     },
-    socialProviders: oidc
-      ? {}
-      : {
-          github: {
-            clientId: e.GITHUB_CLIENT_ID!,
-            clientSecret: e.GITHUB_CLIENT_SECRET!,
-          },
-        },
+    socialProviders: socialProviders(e),
     plugins: [directory(), ...(oidc ? [workforce(e)] : [])],
     rateLimit: { enabled: true, storage: "database" },
   });

@@ -4,16 +4,92 @@ import { randomBytes } from "node:crypto";
 import { betterAuth } from "better-auth";
 import { getMigrations } from "better-auth/db/migration";
 import { directory } from "../lib/directory.mjs";
-import { identityProvider } from "../lib/identity.ts";
+import { identityProvider, socialProviders } from "../lib/identity.ts";
 const github = { GITHUB_CLIENT_ID: "id", GITHUB_CLIENT_SECRET: "secret" };
 assert.equal(identityProvider({}), null);
 assert.equal(identityProvider(github), "github");
+const vercel = {
+  ...github,
+  PGARBOR_VERCEL_CLIENT_ID: "studio",
+  PGARBOR_VERCEL_CLIENT_SECRET: "test-fixture",
+};
+assert.equal(identityProvider(vercel), "vercel");
+assert.equal(
+  identityProvider({ ...vercel, PGARBOR_VERCEL_CLIENT_SECRET: " " }),
+  null,
+);
+assert.deepEqual(
+  socialProviders({ ...vercel, PGARBOR_VERCEL_CLIENT_ID: undefined }),
+  {},
+);
+const federated = {
+  VERCEL_ENV: "production",
+  PGARBOR_VERCEL_CLIENT_AUTH: "oidc_token",
+  PGARBOR_VERCEL_CLIENT_ID: "studio",
+};
+assert.equal(identityProvider(federated), "vercel");
+for (const overrides of [
+  { VERCEL_ENV: undefined },
+  { VERCEL_ENV: "preview" },
+  { PGARBOR_VERCEL_CLIENT_SECRET: "conflict" },
+  { PGARBOR_VERCEL_CLIENT_AUTH: "invalid" },
+  { PGARBOR_VERCEL_CLIENT_ID: undefined },
+])
+  assert.equal(
+    identityProvider({ ...github, ...federated, ...overrides }),
+    null,
+  );
+assert.equal(identityProvider({ ...vercel, VERCEL_ENV: "preview" }), null);
+let calls = 0;
+const app = socialProviders(federated, async () => "fixture-" + ++calls).vercel;
+assert.equal(calls, 0);
+assert.equal(app.clientSecret, undefined);
+const exchange = app.tokenEndpointAuth.customizeRequest;
+const tokenEndpoint = "https://api.vercel.com/login/oauth/token";
+await assert.rejects(
+  exchange({
+    body: new URLSearchParams(),
+    tokenEndpoint: "https://other.invalid",
+  }),
+);
+for (let i = 1; i <= 2; i++) {
+  const body = new URLSearchParams("grant_type=authorization_code");
+  await exchange({ body, tokenEndpoint });
+  assert.deepEqual(Object.fromEntries(body), {
+    grant_type: "authorization_code",
+    client_id: "studio",
+    client_assertion: "fixture-" + i,
+    client_assertion_type:
+      "urn:vercel:params:oauth:client-assertion-type:oidc-bearer",
+  });
+}
+await assert.rejects(
+  socialProviders(
+    federated,
+    async () => "",
+  ).vercel.tokenEndpointAuth.customizeRequest({
+    body: new URLSearchParams(),
+    tokenEndpoint,
+  }),
+);
+console.log(
+  "Production-only Vercel workload authentication and per-exchange credentials passed",
+);
 const oidc = {
   ...github,
   PGARBOR_OIDC_CLIENT_ID: "id",
   PGARBOR_OIDC_CLIENT_SECRET: "secret",
   PGARBOR_OIDC_ISSUER: "https://id.example.org/realms/studio",
 };
+assert.deepEqual(socialProviders({ ...vercel, ...oidc }), {});
+assert.equal(
+  identityProvider({
+    ...vercel,
+    ...oidc,
+    PGARBOR_OIDC_CLIENT_SECRET: undefined,
+  }),
+  null,
+);
 assert.equal(identityProvider(oidc), "workforce");
 assert.equal(
   identityProvider({ ...oidc, PGARBOR_OIDC_CLIENT_SECRET: undefined }),
@@ -31,7 +107,24 @@ for (const issuer of [
     null,
   );
 }
-import { directoryForHosts } from "../lib/tenants.ts";
+import { directoryForHosts, singleTenantFor } from "../lib/tenants.ts";
+const single = {
+  ...federated,
+  BETTER_AUTH_URL: "https://console.example.org",
+  BETTER_AUTH_SECRET: randomBytes(32).toString("hex"),
+  DATABASE_URL: "postgres://pgarbor_web@localhost/directory",
+};
+assert.equal(singleTenantFor("Console.example.org", single)?.provider, "vercel");
+for (const host of [null, "preview.example.org", "console.example.org:8443"])
+  assert.equal(singleTenantFor(host, single), null);
+assert.equal(
+  singleTenantFor("console.example.org", {
+    ...single,
+    BETTER_AUTH_URL: single.BETTER_AUTH_URL + "/path",
+  }),
+  null,
+);
+assert.equal(identityProvider({ ...vercel, VERCEL_ENV: "" }), null);
 const hosted = (name) => ({
   BETTER_AUTH_URL: "https://" + name + ".example.org",
   BETTER_AUTH_SECRET: randomBytes(32).toString("hex"),
@@ -84,6 +177,109 @@ const opts = {
 };
 try {
   await (await getMigrations(opts)).runMigrations();
+  const login = betterAuth({
+    ...opts,
+    socialProviders: socialProviders(vercel),
+  });
+  const { url } = await login.api.signInSocial({
+    body: {
+      provider: "vercel",
+      callbackURL: "/console?teams=open",
+      disableRedirect: true,
+    },
+  });
+  const authorization = new URL(url);
+  assert.equal(
+    authorization.origin + authorization.pathname,
+    "https://vercel.com/oauth/authorize",
+  );
+  assert.equal(
+    authorization.searchParams.get("redirect_uri"),
+    opts.baseURL + "/api/auth/callback/vercel",
+  );
+  assert.equal(authorization.searchParams.get("code_challenge_method"), "S256");
+  assert.ok(authorization.searchParams.get("state"));
+  assert.deepEqual(authorization.searchParams.get("scope").split(" ").sort(), [
+    "email",
+    "openid",
+    "profile",
+  ]);
+  console.log("Vercel sign-in redirect, scopes, callback and PKCE passed");
+  const appLogin = betterAuth({
+    ...opts,
+    socialProviders: socialProviders(federated, async () => "fixture-workload"),
+  });
+  const start = await appLogin.api.signInSocial({
+    body: {
+      provider: "vercel",
+      callbackURL: "/console?teams=open",
+      disableRedirect: true,
+    },
+    asResponse: true,
+  });
+  const redirect = new URL((await start.json()).url);
+  const mockCallback = new URL(redirect.searchParams.get("redirect_uri"));
+  mockCallback.searchParams.set("state", redirect.searchParams.get("state"));
+  mockCallback.searchParams.set("code", "test-fixture");
+  const realFetch = globalThis.fetch;
+  const visited = [];
+  try {
+    // Exercise the installed provider end to end against synthetic responses.
+    globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      visited.push(request.url);
+      if (request.url === tokenEndpoint) {
+        const body = new URLSearchParams(await request.text());
+        assert.equal(body.get("client_assertion"), "fixture-workload");
+        assert.equal(body.has("client_secret"), false);
+        assert.equal(body.get("client_id"), "studio");
+        assert.ok(body.get("code_verifier"));
+        return Response.json({
+          access_token: "fixture-access",
+          token_type: "Bearer",
+          expires_in: 300,
+        });
+      }
+      assert.equal(request.url, "https://api.vercel.com/login/oauth/userinfo");
+      return Response.json({
+        sub: "local-id",
+        name: "Test user",
+        email: "fixture@example.org",
+        email_verified: true,
+      });
+    };
+    const callback = await appLogin.handler(
+      new Request(mockCallback, {
+        headers: {
+          cookie: start.headers
+            .getSetCookie()
+            .map((c) => c.split(";")[0])
+            .join("; "),
+        },
+      }),
+    );
+    assert.deepEqual(visited, [
+      tokenEndpoint,
+      "https://api.vercel.com/login/oauth/userinfo",
+    ]);
+    assert.equal(callback.headers.get("location"), "/console?teams=open");
+    const signedIn = await appLogin.api.getSession({
+      headers: new Headers({
+        cookie: callback.headers
+          .getSetCookie()
+          .map((c) => c.split(";")[0])
+          .join("; "),
+      }),
+    });
+    assert.equal(signedIn.user.email, "fixture@example.org");
+    assert.equal(signedIn.user.emailVerified, true);
+    assert.ok(!signedIn.session.activeOrganizationId);
+    console.log(
+      "Vercel fixture callback, verified identity and console return passed",
+    );
+  } finally {
+    globalThis.fetch = realFetch;
+  }
   const { api } = betterAuth(opts);
   async function fixture(name) {
     const res = await api.signUpEmail({

@@ -128,8 +128,19 @@ export async function keycloak(file, origin, secondOrigin) {
       if (i === 119) throw Error("Keycloak discovery unavailable");
       await delay(1000);
     }
-    const login = async (view, user, host = origin) => {
-      await view.goto(host);
+    const login = async (view, user, host = origin, separate = false) => {
+      const original = view;
+      await view.goto(host + "/console");
+      const sql = "SELECT 39431 AS kept_in_editor";
+      if (separate) {
+        await view.locator(".cm-content").first().click();
+        await view.keyboard.press("ControlOrMeta+a");
+        await view.keyboard.insertText(sql);
+        await view.getByRole("button", { name: "Run SQL" }).click();
+        await expect(
+          view.getByText("39431", { exact: true }).last(),
+        ).toBeVisible();
+      }
       await view.getByRole("button", { name: "Teams" }).click();
       await expect(
         view.getByText(new URL(host).host, { exact: true }),
@@ -137,7 +148,13 @@ export async function keycloak(file, origin, secondOrigin) {
       await view
         .getByRole("button", { name: "Continue with your organization" })
         .click();
-      await view.getByRole("button", { name: "Leave and sign in" }).click();
+      if (separate) {
+        const next = view.context().waitForEvent("page");
+        await view.getByRole("button", { name: "Sign in separately" }).click();
+        view = await next;
+      } else {
+        await view.getByRole("button", { name: "Leave and sign in" }).click();
+      }
       await view.locator("#username").fill(user);
       expect(new URL(view.url()).origin).toBe(new URL(issuer).origin);
       expect(new URL(view.url()).pathname).toContain(
@@ -152,7 +169,30 @@ export async function keycloak(file, origin, secondOrigin) {
         await expect(
           view.getByRole("button", { name: "Sign out" }),
         ).toBeVisible();
-      return (await view.request.get(host + "/api/auth/get-session")).json();
+      expect(new URL(view.url()).pathname).toBe("/console");
+      if (separate) {
+        expect(await view.evaluate(() => window.opener === null)).toBe(true);
+        await view.close();
+        await original.bringToFront();
+        const check = original.getByRole("button", { name: "Check sign-in" });
+        if (await check.isVisible())
+          await check.click({ timeout: 1500 }).catch(() => {});
+        await expect(
+          original.getByRole("button", { name: "Sign out" }),
+        ).toBeVisible();
+        await original.getByRole("button", { name: "SQL editor" }).click();
+        await expect(original.locator(".cm-content").first()).toHaveText(sql);
+        await expect(
+          original.getByText("39431", { exact: true }).last(),
+        ).toBeVisible();
+        await original.getByRole("button", { name: "Teams" }).click();
+        console.log(
+          "Separate sign-in preserved the original editor and results",
+        );
+      }
+      return (
+        await original.request.get(host + "/api/auth/get-session")
+      ).json();
     };
     return {
       stop,
