@@ -224,13 +224,25 @@ pub fn split_position(key: &[u8], value: &[u8]) -> Result<(u64, u64)> {
 const VACATED: &[u8] = b"\0\0\0\x03gap:";
 
 /// Key that says that no row is in place at `slot` of table `relid`, because its version there was
-/// deleted or replaced. The value is empty, or the end (u64 BE) of a run of slots from `slot` that no
-/// version ever had.
+/// deleted or replaced, with [`vacated_value`] (empty in files of older builds), or with the end (u64 BE)
+/// of a run of slots from `slot` that no version ever had.
 pub fn vacated_key(relid: u32, slot: u64) -> Vec<u8> {
     let mut key = VACATED.to_vec();
     key.extend_from_slice(&relid.to_be_bytes());
     key.extend_from_slice(&slot.to_be_bytes());
     key
+}
+
+/// Value of [`vacated_key`] for a version that transaction `xid` deleted or replaced: a tag byte, which
+/// tells it from the end of a run, and the id (u64 BE).
+pub fn vacated_value(xid: u64) -> [u8; 9] {
+    let [a, b, c, d, e, f, g, h] = xid.to_be_bytes();
+    [b'x', a, b, c, d, e, f, g, h]
+}
+
+/// The transaction of a [`vacated_value`], if the value names one.
+pub fn vacated_by(value: &[u8]) -> Option<u64> {
+    value.strip_prefix(b"x").and_then(|id| <[u8; 8]>::try_from(id).ok()).map(u64::from_be_bytes)
 }
 
 /// The first slot behind those a [`vacated_key`] entry names.
