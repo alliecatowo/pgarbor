@@ -105,6 +105,16 @@ struct ModifyTableOp {
     queue: VecDeque<Row>,
 }
 
+/// Whether `ModifyTable` should pull rows one at a time instead of draining its whole input first.
+/// Data-modifying CTE `INSERT`s also stream when a read view protects them from seeing their own writes
+/// (PG `with.sql`: interleaved `INSERT`/`UPDATE` heap ordering).
+fn should_pull_input(op: ModifyOp, streaming: bool, has_view: bool, kind: RelKind) -> bool {
+    has_view
+        && kind == RelKind::Table
+        && (matches!(op, ModifyOp::Update | ModifyOp::Delete | ModifyOp::Merge)
+            || (op == ModifyOp::Insert && streaming))
+}
+
 /// What the statement needs besides writing its target table: reading it, and the views it came through.
 pub(crate) fn require_target(se: &crate::context::SessionEnv, n: &ModifyTableNode) -> Result<()> {
     n.target.meta.requires.iter().try_for_each(|need| perm::require(se, need))
@@ -557,9 +567,7 @@ impl ModifyTableOp {
         // row comes between the changes of its neighbors. A read view (there is one when functions
         // or subqueries could tell) keeps the scan from seeing those changes; without one the input
         // is read first.
-        let pull = matches!(self.op, ModifyOp::Update | ModifyOp::Delete | ModifyOp::Merge)
-            && ex.cx.stmt.view.is_some()
-            && td.kind == pgarbor_catalog::model::RelKind::Table;
+        let pull = should_pull_input(self.op, self.streaming, ex.cx.stmt.view.is_some(), td.kind);
         if !pull {
             while let Some(row) = self.input.next(ex)? {
                 ex.tick(&mut ticks)?;
@@ -570,6 +578,7 @@ impl ModifyTableOp {
         let order = (ex.cx.stmt.after.len() > queued).then(|| EventOrder { marks: marks.into_iter(), moved: 0 });
 
         if self.op == ModifyOp::Insert
+            && !pull
             && order.is_none()
             && let Some(spec) = &self.insert
             && dml_insert::can_bulk_insert(
@@ -1503,6 +1512,18 @@ mod tests {
         assert_eq!(out, vec![Datum::Int4(9), Datum::Int4(2), Datum::Int4(3)]);
         assert_eq!(returning_input(image.clone(), &input, None), image);
         assert_eq!(returning_input(image.clone(), &input, Some(7)), image);
+    }
+
+    #[test]
+    fn should_pull_input_streams_cte_insert_only_with_view_on_table() {
+        assert!(should_pull_input(ModifyOp::Insert, true, true, RelKind::Table));
+        assert!(!should_pull_input(ModifyOp::Insert, false, true, RelKind::Table));
+        assert!(!should_pull_input(ModifyOp::Insert, true, false, RelKind::Table));
+        assert!(!should_pull_input(ModifyOp::Insert, true, true, RelKind::View));
+        assert!(should_pull_input(ModifyOp::Update, false, true, RelKind::Table));
+        assert!(should_pull_input(ModifyOp::Delete, false, true, RelKind::Table));
+        assert!(should_pull_input(ModifyOp::Merge, false, true, RelKind::Table));
+        assert!(!should_pull_input(ModifyOp::Update, true, false, RelKind::Table));
     }
 
     #[test]
