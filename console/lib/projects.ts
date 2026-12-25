@@ -89,6 +89,7 @@ export async function projects(
       request.headers.get("content-type") !== "application/json")
   )
     return json({ message: "Use the console to submit this request." }, 403);
+  let retry: { id: string; generation: number } | undefined;
   let name = "",
     template = "",
     source: string | null = null;
@@ -114,16 +115,26 @@ export async function projects(
     } catch {
       return json({ message: "Invalid project details." }, 400);
     }
-    name = typeof data?.name === "string" ? data.name.trim() : "";
-    template = data?.template;
-    if (
-      !name ||
-      name.length > 60 ||
-      Array.from(name).some((c) => c.charCodeAt(0) < 32) ||
-      !["blank", "orchard", "copy"].includes(template)
-    )
-      return json({ message: "Choose a name and a template." }, 400);
-    source = template === "copy" ? data.source : null;
+    if (data?.action === "retry") {
+      if (
+        typeof data.id !== "string" ||
+        !uuid.test(data.id) ||
+        ![0, 1].includes(data.generation)
+      )
+        return json({ message: "Invalid retry request." }, 400);
+      retry = { id: data.id, generation: data.generation };
+    } else {
+      name = typeof data?.name === "string" ? data.name.trim() : "";
+      template = data?.template;
+      if (
+        !name ||
+        name.length > 60 ||
+        Array.from(name).some((c) => c.charCodeAt(0) < 32) ||
+        !["blank", "orchard", "copy"].includes(template)
+      )
+        return json({ message: "Choose a name and a template." }, 400);
+      source = template === "copy" ? data.source : null;
+    }
   }
   const db = await pool.connect();
   let committed = false;
@@ -159,8 +170,8 @@ export async function projects(
     }
     if (!create && !id) {
       const { rows } = await db.query(
-        `SELECT id,name,template,status,created_at,finished_at,octet_length(image) AS bytes,
-   greatest(0, floor(extract(epoch FROM coalesce(finished_at, now())-created_at)))::integer AS seconds
+        `SELECT id,name,template,status,generation,created_at,finished_at,octet_length(image) AS bytes,
+   greatest(0, floor(extract(epoch FROM coalesce(finished_at, now())-coalesce(retried_at,created_at))))::integer AS seconds
  FROM pga_projects WHERE team=$1 ORDER BY created_at DESC`,
         [team],
       );
@@ -185,6 +196,25 @@ export async function projects(
         },
         403,
       );
+    if (retry) {
+      const {
+        rows: [{ accepted }],
+      } = await db.query(
+        "SELECT public.pga_retry($1,$2,$3,$4,$5) AS accepted",
+        [retry.id, team, actor.organizationId, actor.userId, retry.generation],
+      );
+      if (!accepted)
+        return json(
+          {
+            message:
+              "This build cannot be retried. Refresh projects to check its status.",
+          },
+          409,
+        );
+      await db.query("COMMIT");
+      committed = true;
+      return json({ id: retry.id }, 202);
+    }
     if (!create) {
       if (!id || !uuid.test(id)) return missing();
       const { rows } = await db.query(

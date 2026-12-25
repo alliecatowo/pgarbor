@@ -79,7 +79,7 @@ Run `mise run platform projects browser` with Docker, Chrome and OpenSSL. It sta
 One Next.js deployment can serve independent customer directories. Each customer gets an exact HTTPS origin, its own OIDC issuer, a separate control database and a separate worker. Teams shows the current hostname before and after login. People can use the same verified email on two customer domains. Their accounts, memberships, invitations and projects remain separate. A directory can hold multiple organizations and teams. Assign separate hostnames to organizations that require different identity policies.
 
 1. Point each customer hostname at the deployment and require HTTPS. Preserve the request Host header. Keep preview domains and customer credentials separate. Do not share caches across hosts. Unknown hosts render the public sandbox and have no private API access.
-2. For each customer, [prepare its database](#prepare-the-control-database) including migrations 009 and 010. On the migration host set only that customer's `PGARBOR_MIGRATION_URL`. Check the exact hostname and issuer against the customer’s onboarding record. Run the following command once per database.
+2. For each customer, [prepare its database](#prepare-the-control-database) through migration 011. On the migration host set only that customer's `PGARBOR_MIGRATION_URL`. Check the exact hostname and issuer against the customer’s onboarding record. Run the following command once per database.
 
 ```sh
 mise run platform database bind https://maple.example.org https://identity.example.org/realms/maple
@@ -112,7 +112,7 @@ The pilot accepts up to 12 entries to bound database pools. Each server process 
 
 ### Prepare the control database
 
-Apply [migration 009](migrations/009-tenant.sql) and [migration 010](migrations/010-team-capacity.sql) before upgrading any private console or worker. Leave the tenant binding table empty in single-host mode. Use a dedicated PostgreSQL database with the public schema as the current schema. Stop workers and back up the database before upgrading. On an existing deployment, use the role that owns the directory, project and queue objects. Resolve ownership differences before applying changes.
+Apply all migrations through [011](migrations/011-retry.sql) before upgrading any private console or worker. Leave the tenant binding table empty in single-host mode. Use a dedicated PostgreSQL database with the public schema as the current schema. Stop workers and back up the database before upgrading. On an existing deployment, use the role that owns the directory, project and queue objects. Resolve ownership differences before applying changes.
 
 Provision three distinct logins through the database provider. Store their credentials separately in your secret manager. Use direct PostgreSQL URLs with `sslmode=verify-full` and trusted CA certificates. The local Docker test uses loopback instead.
 
@@ -162,6 +162,14 @@ Run `mise run platform projects` with Docker running to exercise the flow withou
 
 With Chrome and OpenSSL installed, `mise run platform projects browser` also builds the app and exercises the signed-in project flow over loopback HTTPS. This test uses the Better Auth test plugin only in the fixture process. It verifies a browser download through the CLI, then removes its test database. This rebuilds the local Next output with fixture settings. Rebuild normally before serving a production build.
 
+### Retry a failed build
+
+In **Teams**, find a failed project. Confirm the worker is healthy and you still have access. Select **Retry build** to use the original name, template, source and project slot. An owner or admin on that team can retry even when the original creator has left. The worker checks the requester’s current access before building and before publishing. An existing ready file cannot be replaced.
+
+Each project has two manual retries. Each queued build gets up to three automatic Graphile attempts. Wait for a final failure before retrying. A stalled queue needs operator attention. The activity list keeps the failure and retry events, and the queue timer restarts. After the second manual retry fails, contact the operator.
+
+**Upgrade order.** Stop all old workers, back up the control database and apply the migrations through 011. Upgrade every worker before enabling the updated console. Old jobs without a generation number refer to the original build. Older workers cannot distinguish retried jobs, so keep them stopped following the upgrade. If monitoring is enabled, reapply [the optional view](migrations/002-monitoring.sql).
+
 ### Open a team snapshot in SQL
 
 In **Teams**, find a ready project and choose **Open in SQL**. A fresh tab shows the snapshot name, size and branch. Select **Open private branch** to export the file into that tab and fork `main` into `work-<project prefix>`. The editor opens after the browser engine reads the database and creates the branch. You can also open a ready copy this way. No pull request or GitHub installation is required.
@@ -174,7 +182,7 @@ The link contains team and project IDs. Opening requires current team membership
 
 Give an organization a small pool of team slots. An owner can move an unused slot between teams from the console. A slot covers one team with up to five projects. This private pilot limit is separate from proposed subscription pricing. No payment is collected.
 
-1. Apply migration 010 and upgrade the web app and worker together. Start the worker against the same control database. Every organization starts with zero self-service slots.
+1. Apply through migration 011 and upgrade the web app and worker together. Start the worker against the same control database. Every organization starts with zero self-service slots.
 2. The owner opens **Teams**, selects the organization and finds its ID below the organization name. The operator checks the ID and target database. From a migration host with `PGARBOR_MIGRATION_URL`, set the total allowance to a value from zero through five.
 
 ```sh
@@ -254,6 +262,7 @@ The command returns a single JSON report. No supporting events means the command
 | `prepared_bytes` | Snapshot bytes prepared for downloads, PR reviews and CI. Excludes SQL attachments, headers and delivery confirmation. |
 | `measured_attempt_ms` | Wall time building and verifying files, including `failed_attempt_ms`. Each project, queue job and attempt number contributes at most once. Missing worker completions, process crashes, queue delays and idle time remain unmeasured. |
 | `published_build_ms` | Successful publications only. Compare with attempt time and never add the two. A rejected job can fail before a build starts. |
+| `failed_projects` | Failed builds in the month. A project that fails again after a manual retry contributes another failure. Later success preserves the failure history. |
 | `reviews_created` | New review links during the period. Concurrency is a separate capacity measurement. |
 | `reconstructed_inputs` | Historical rows attributed using the team directory and file size at migration. Investigate nonzero values here, in `missing_sizes` or in `untimed_publications`. |
 
@@ -352,7 +361,7 @@ Run `mise run platform projects monitor` with Docker Compose to test the full op
 
 ### Connect the operator dashboard
 
-1. On a trusted private host, apply [002-monitoring.sql](migrations/002-monitoring.sql) after the project migration. Create a dedicated login with database connect, public schema usage and `GRANT SELECT ON public.pga_health TO observer`. Ensure it inherits no other data access. Keep the view owner separate. This optional view returns one row across all teams.
+1. On a trusted private host, apply [002-monitoring.sql](migrations/002-monitoring.sql) after migration 011. Reapply this optional view on upgrade to measure queue age from the latest retry. Create a dedicated login with database connect, public schema usage and `GRANT SELECT ON public.pga_health TO observer`. Ensure it inherits no other data access. Keep the view owner separate. This optional view returns one row across all teams.
 2. Supply `PGARBOR_METRICS_DSN` for the reader and a dedicated random `GF_SECURITY_ADMIN_PASSWORD` from a secret manager. Use verified TLS for a remote database. Set `PGARBOR_CONTROL_NETWORK` to an existing private Docker network that can reach PostgreSQL. It defaults to `pgarbor-private`. Only trusted operator services may share that network. The collector serves unauthenticated metrics on port 9464 inside its networks.
 3. Run `mise run platform monitor`. Open [Project operations](http://127.0.0.1:3001/d/pgarbor-projects) and sign in as admin. Only Grafana publishes a host port, bound to IPv4 loopback. Stop with Ctrl+C. Treat Docker access and Compose output as privileged. Credentials are in the container environment.
 4. The [collector](ops/collector.yaml) reads the aggregate view every ten seconds. [Prometheus](ops/prometheus.yml) scrapes every five seconds, retaining six project gauges with fixed labels. Snapshot storage measures file payloads only. The query scans the project table, so measure its cost before increasing pilot limits.

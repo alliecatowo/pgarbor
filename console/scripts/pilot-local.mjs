@@ -175,6 +175,25 @@ export async function check({
     );
     await page.getByRole("button", { name: "Refresh projects" }).click();
     await expect(page.getByText(/has waited over two minutes/)).toBeVisible();
+    await admin.query(
+      `UPDATE member SET role='member' WHERE "userId"=$1 AND "organizationId"=$2`,
+      [userId, organizationId],
+    );
+    worker("once");
+    await admin.query(
+      `UPDATE member SET role='owner' WHERE "userId"=$1 AND "organizationId"=$2`,
+      [userId, organizationId],
+    );
+    await page.getByRole("button", { name: "Refresh projects" }).click();
+    await page.setViewportSize({ width: 390, height: 900 });
+    await research
+      .getByRole("button", { name: "Retry build (2 left)" })
+      .click();
+    await expect(health.locator("dd")).toHaveText(["0", "1", "0", "0 KiB"]);
+    await expect(research.getByText(/has waited over two minutes/)).toHaveCount(
+      0,
+    );
+    await page.setViewportSize({ width: 1280, height: 900 });
     worker("once");
     await expect(page.getByText("ready", { exact: true }).first()).toBeVisible({
       timeout: 15000,

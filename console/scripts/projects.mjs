@@ -247,7 +247,7 @@ try {
     ).status,
     403,
   );
-  const post = (user, from) =>
+  const post = (user, from, details = item) =>
     projects(
       web,
       team.id,
@@ -255,7 +255,7 @@ try {
       new Request(origin, {
         method: "POST",
         headers: { origin: from, "content-type": "application/json" },
-        body: JSON.stringify(item),
+        body: JSON.stringify(details),
       }),
       origin,
     );
@@ -341,6 +341,67 @@ try {
     const { drill } = await import("./recovery-check.mjs");
     await drill({ dir, image, port, password, pool, run });
   }
+  const retryId = (
+    await pool.query(
+      "SELECT id FROM pga_projects WHERE team=$1 AND status='failed' LIMIT 1",
+      [team.id],
+    )
+  ).rows[0].id;
+  const retry = { action: "retry", id: retryId, generation: 0 };
+  assert.equal((await call(retry)).status, 404);
+  await enroll(team.id);
+  assert.equal((await call(retry, null, other.id)).status, 409);
+  assert.equal((await call({ ...retry, id })).status, 409);
+  assert.equal((await call({ ...retry, generation: 2 })).status, 400);
+  assert.equal((await post(sam, origin, retry)).status, 403);
+  const race = await Promise.all([call(retry), call(retry)]);
+  assert.deepEqual(race.map((r) => r.status).sort(), [202, 409]);
+  const state = async () => (await list()).find((p) => p.id === retryId);
+  assert.equal((await state()).generation, 1);
+  await tasks(pool).provision(
+    { id: retryId },
+    { job: { id: "100000", attempts: 1, max_attempts: 3 } },
+  );
+  assert.equal((await state()).status, "queued");
+  const revoke = () =>
+    api.removeTeamMember({
+      headers,
+      body: { organizationId, teamId: team.id, userId },
+    });
+  await revoke();
+  worker("once");
+  await enroll(team.id);
+  assert.equal((await state()).status, "failed");
+  assert.equal((await call(retry)).status, 409);
+  assert.equal((await call({ ...retry, generation: 1 })).status, 202);
+  worker("once");
+  assert.equal((await state()).status, "ready");
+  // A full migration replay must preserve multiple terminal outcomes for one ID.
+  exec(process.execPath, ["scripts/control.mjs", "apply"], {
+    env: { PATH: process.env.PATH, PGARBOR_MIGRATION_URL: urls.pgarbor_owner },
+    timeout: 90000,
+  });
+  assert.equal((await state()).generation, 2);
+  assert.equal((await list()).length, 5);
+  assert.deepEqual(
+    (
+      await pool.query(
+        "SELECT action,generation FROM pga_events WHERE project=$1 AND action IN ('retry','ready','failed') ORDER BY generation,action='retry' DESC",
+        [retryId],
+      )
+    ).rows,
+    [
+      { action: "failed", generation: 0 },
+      { action: "retry", generation: 1 },
+      { action: "failed", generation: 1 },
+      { action: "retry", generation: 2 },
+      { action: "ready", generation: 2 },
+    ],
+  );
+  await revoke();
+  console.log(
+    "Full quota, concurrent retry, stale delivery, revocation and generation history passed",
+  );
   if (process.argv.includes("browser")) {
     await pool.query("CREATE DATABASE forest OWNER pgarbor_owner");
     exec(process.execPath, ["scripts/control.mjs", "apply"], {
