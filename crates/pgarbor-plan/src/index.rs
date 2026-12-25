@@ -513,21 +513,37 @@ fn scan_column(e: &BoundExpr, rt: u32) -> Option<(i16, TypeId)> {
 /// sub-plans and no aggregate-like nodes. Stable and immutable expressions, parameters, outer
 /// references and the results of init-plans (run once per execution) pass.
 pub(crate) fn value_ok(e: &BoundExpr, rt: u32, allow_other_rels: bool) -> bool {
-    // An init-plan's output (or an uncorrelated subplan whose test references no disallowed local
-    // column) is invariant across all rows of `rt`.
+    // An init-plan's output, an uncorrelated subplan whose test references no disallowed local
+    // column, or a subplan correlated only to outer/parameterized relations (`levels_up > 0`,
+    // `MARK_LEVEL`, or another rel when `allow_other_rels`) is invariant across all rows of `rt`
+    // (PG `indxpath.c:match_clause_to_indexcol`).
+    let ok_subplan = |sp: &pgarbor_sql::ir::SubPlanRef| {
+        let test_ok = sp.test.as_deref().is_none_or(|t| value_ok(t, rt, allow_other_rels));
+        if !test_ok {
+            return false;
+        }
+        if sp.args.is_empty() {
+            return matches!(sp.kind, SubLinkKind::Scalar | SubLinkKind::Array)
+                || sp.test.as_deref().is_none_or(|t| {
+                    !t.any(&mut |x| {
+                        matches!(&x.kind, ExprKind::Column(c) if c.levels_up == 0 && (!allow_other_rels || c.rt_index == rt))
+                    })
+                });
+        }
+        // Require every arg to be valid for this scan AND at least one arg to reference an outer
+        // rel or runtime parameter (so a constant-arg placeholder subplan stays rejected).
+        sp.args.iter().all(|a| value_ok(a, rt, allow_other_rels))
+            && sp.args.iter().any(|a| {
+                a.any(&mut |x| match &x.kind {
+                    ExprKind::Column(c) => c.levels_up > 0 || (allow_other_rels && c.rt_index != rt),
+                    ExprKind::Param(_) => true,
+                    _ => false,
+                })
+            })
+    };
     let params = e.clone().transform(&mut |n: BoundExpr| -> Result<BoundExpr> {
         Ok(match &n.kind {
-            ExprKind::SubPlan(sp)
-                if sp.args.is_empty()
-                    && (matches!(sp.kind, SubLinkKind::Scalar | SubLinkKind::Array)
-                        || sp.test.as_deref().is_none_or(|t| {
-                            !t.any(&mut |x| {
-                                matches!(&x.kind, ExprKind::Column(c) if c.levels_up == 0 && (!allow_other_rels || c.rt_index == rt))
-                            })
-                        })) =>
-            {
-                BoundExpr::null(n.ty)
-            }
+            ExprKind::SubPlan(sp) if ok_subplan(sp) => BoundExpr::null(n.ty),
             _ => n,
         })
     });
@@ -1783,10 +1799,91 @@ enum Way<'c> {
     Tid(TidSearch),
 }
 
+/// Order bitmap candidates with parameterized join paths before unparameterized restriction paths,
+/// matching PG 18.7 `indxpath.c:406` (`this_path_set = list_concat(join_paths, bitindexpaths)`),
+/// so `BitmapAnd` preserves join-index-first order when cost and selectivity tie.
+fn bitmap_candidates<'c>(all: &[Candidate<'c>]) -> Vec<Candidate<'c>> {
+    let is_param = |c: &Candidate<'_>| {
+        c.m.as_ref().is_some_and(|m| {
+            m.conds.iter().any(|q| {
+                q.any(&mut |e| matches!(&e.kind, ExprKind::Column(col) if col.levels_up == crate::join::MARK_LEVEL))
+            })
+        })
+    };
+    let mut out: Vec<Candidate<'c>> = all.iter().filter(|c| is_param(c)).cloned().collect();
+    out.extend(all.iter().filter(|c| !is_param(c)).cloned());
+    out
+}
+
+/// Whether `expr` is an `OR` qual whose every arm is represented in `uses` (including arms merged into
+/// a grouped sub-`OR` by `bitmap_paths::grouped_arms`), collecting the matched entries of `uses`.
+fn or_covered(expr: &BoundExpr, uses: &[BoundExpr], quals: &[BoundExpr]) -> Option<Vec<BoundExpr>> {
+    let ExprKind::Bool(b) = &expr.kind else { return None };
+    if b.op != BoolOp::Or || b.args.is_empty() {
+        return None;
+    }
+    let mut matched = Vec::new();
+    for arm in &b.args {
+        if let Some(u) = uses.iter().find(|u| *u == arm) {
+            matched.push(u.clone());
+            continue;
+        }
+        if let Some(sub) = or_covered(arm, uses, quals) {
+            matched.extend(sub);
+            continue;
+        }
+        let mut found = false;
+        for u in uses {
+            if let ExprKind::Bool(ub) = &u.kind
+                && ub.op == BoolOp::Or
+                && ub.args.contains(arm)
+            {
+                matched.push(u.clone());
+                found = true;
+                break;
+            }
+        }
+        if found {
+            continue;
+        }
+        let conjuncts = split_conjuncts(arm.clone());
+        let conj_hits: Vec<BoundExpr> = conjuncts.into_iter().filter(|c| uses.contains(c)).collect();
+        if conj_hits.is_empty() {
+            return None;
+        }
+        matched.extend(conj_hits);
+    }
+    // Require at least one matched item not already standing as a top-level qual so unrelated
+    // top-level equalities cannot masquerade as a BitmapOr covering a separate OR clause.
+    matched.iter().any(|u| !quals.contains(u)).then_some(matched)
+}
+
+/// Map `Path::uses()` arm conditions back to any top-level `OR` quals in `quals` that they satisfy,
+/// so `optimizer::indxpath::get_join_index_paths` recognizes parameterized `BitmapOr` join paths.
+fn bitmap_by(quals: &[BoundExpr], uses: Vec<BoundExpr>) -> Vec<BoundExpr> {
+    let mut out = uses.clone();
+    let mut replaced = Vec::new();
+    for q in quals {
+        if out.contains(q) {
+            continue;
+        }
+        if let Some(hits) = or_covered(q, &uses, quals) {
+            replaced.extend(hits);
+            out.push(q.clone());
+        }
+    }
+    if !replaced.is_empty() {
+        out.retain(|u| quals.contains(u) || !replaced.contains(u));
+    }
+    out
+}
+
 /// The cheapest way to read the table for what is `wanted` of its rows, `None` if there is none.
+#[allow(clippy::too_many_arguments)]
 fn best_way<'c>(
     env: &CatalogEnv,
     options: &PlanOptions,
+    subplans: &[crate::plan::SubPlanDef],
     scan: &LogicalScan,
     wanted: &Wanted,
     rel: &RelEstimate,
@@ -1815,22 +1912,34 @@ fn best_way<'c>(
             best = Some((disabled, cost, way));
         }
     };
+    let all_sub = scan_cost::subplan_eval_cost(subplans, quals);
     for tid in tids {
-        offer(options.enable_tidscan, scan_cost::tid_scan(rel, &tid, quals), false, Way::Tid(tid));
+        let mut cost = scan_cost::tid_scan(rel, &tid, quals);
+        let tid_rows = if tid.is_range() { rel.tuples * rel.conjunction(&tid.conds) } else { tid.tests.len() as f64 };
+        cost.total += tid_rows * all_sub;
+        offer(options.enable_tidscan, cost, false, Way::Tid(tid));
     }
     if wanted.loops.is_none() {
-        offer(options.enable_seqscan, scan_cost::sequential(rel, quals), false, Way::Seq);
+        let mut cost = scan_cost::sequential(rel, quals);
+        cost.total += rel.tuples * all_sub;
+        offer(options.enable_seqscan, cost, false, Way::Seq);
     }
     for (i, c) in all.iter().enumerate() {
         let search = scan_cost::btree_search(rel, c.idx, &c.predicate, c.m.as_ref());
-        let cost = scan_cost::index_scan(rel, &search, c.left(env, quals), c.only.is_some());
+        let mut cost = scan_cost::index_scan(rel, &search, c.left(env, quals), c.only.is_some());
+        cost.total += search.rows * scan_cost::subplan_eval_cost(subplans, c.left(env, quals));
         offer(options.enable_indexscan, cost, c.ordered, Way::Index(i));
     }
     for (i, (d, only)) in direct.iter().enumerate() {
-        offer(options.enable_indexscan, direct_cost(rel, d, only.is_some()), !d.search.order_by.is_empty(), Way::Direct(i));
+        let search = scan_cost::method_search(rel, d.index, &d.predicate, &d.conds, d.search.order_by.len());
+        let mut cost = scan_cost::index_scan(rel, &search, &d.left, only.is_some());
+        cost.total += search.rows * scan_cost::subplan_eval_cost(subplans, &d.left);
+        offer(options.enable_indexscan, cost, !d.search.order_by.is_empty(), Way::Direct(i));
     }
     if let Some(path) = bitmap {
-        offer(options.enable_bitmapscan, path.heap_cost(rel, quals), false, Way::Bitmap(path));
+        let mut cost = path.heap_cost(rel, quals);
+        cost.total += crate::relstats::clamp_rows(rel.tuples * path.selectivity()) * all_sub;
+        offer(options.enable_bitmapscan, cost, false, Way::Bitmap(path));
     }
     best.map(|(_, _, way)| way)
 }
@@ -1900,20 +2009,32 @@ fn choices_of<'c>(
         let o = &st.ctx.options;
         (o.enable_seqscan, o.enable_indexscan, o.enable_bitmapscan, o.enable_tidscan)
     };
+    let all_sub = scan_cost::subplan_eval_cost(&st.subplans, quals);
     for (i, tid) in tids(st, scan, loops.is_some()).iter().enumerate() {
-        let cost = rel.as_ref().map_or(zero, |r| scan_cost::tid_scan(r, tid, quals));
+        let cost = rel.as_ref().map_or(zero, |r| {
+            let mut c = scan_cost::tid_scan(r, tid, quals);
+            let tid_rows = if tid.is_range() { r.tuples * r.conjunction(&tid.conds) } else { tid.tests.len() as f64 };
+            c.total += tid_rows * all_sub;
+            c
+        });
         out.push(Choice { by: tid.conds.clone(), narrows: true, ..plain(Pick::Tid(i), by_tid, cost) });
     }
     if out.iter().any(|c| c.by.iter().any(|q| q.any(&mut |e| matches!(e.kind, ExprKind::CurrentOf(_))))) {
         return Ok(out);
     }
     let shared = rel.as_ref().map(|r| scan_cost::shared_sequential(r, quals));
-    out.push(Choice { shared, ..plain(Pick::Seq, seq, rel.as_ref().map_or(zero, |r| scan_cost::sequential(r, quals))) });
+    let seq_cost = rel.as_ref().map_or(zero, |r| {
+        let mut c = scan_cost::sequential(r, quals);
+        c.total += r.tuples * all_sub;
+        c
+    });
+    out.push(Choice { shared, ..plain(Pick::Seq, seq, seq_cost) });
     let Some(rel) = rel else { return Ok(out) };
     let all = candidates(st, scan, table, &wanted)?;
     for c in &all {
         let search = scan_cost::btree_search(&rel, c.idx, &c.predicate, c.m.as_ref());
-        let cost = scan_cost::index_scan(&rel, &search, c.left(st.ctx.env, quals), c.only.is_some());
+        let mut cost = scan_cost::index_scan(&rel, &search, c.left(st.ctx.env, quals), c.only.is_some());
+        cost.total += search.rows * scan_cost::subplan_eval_cost(&st.subplans, c.left(st.ctx.env, quals));
         let by = c.m.iter().flat_map(|m| m.matched.iter().map(|q| q.qual.clone())).collect();
         let narrows = c.m.is_some() || c.only.is_some() || !c.predicate.is_empty();
         let shared = loops.is_none().then(|| scan_cost::shared_index_scan(&rel, &search, c.left(st.ctx.env, quals), c.only.is_some()));
@@ -1924,13 +2045,19 @@ fn choices_of<'c>(
         let only = index_only(st, scan, d.index, &d.predicate).is_some();
         let by = scan.quals.iter().filter(|q| !d.left.contains(q)).cloned().collect();
         let order = if d.search.order_by.is_empty() { Vec::new() } else { names.to_vec() };
-        out.push(Choice { order, by, narrows: true, ..plain(Pick::Direct(i), by_index, direct_cost(&rel, d, only)) });
+        let search = scan_cost::method_search(&rel, d.index, &d.predicate, &d.conds, d.search.order_by.len());
+        let mut cost = scan_cost::index_scan(&rel, &search, &d.left, only);
+        cost.total += search.rows * scan_cost::subplan_eval_cost(&st.subplans, &d.left);
+        out.push(Choice { order, by, narrows: true, ..plain(Pick::Direct(i), by_index, cost) });
     }
     let columns: Vec<BoundExpr> = (0..table.ncols as usize).map(|i| BoundExpr::column(0, scan.rt_index, (i + 1) as i16, col_type(table, i))).collect();
-    if let Some(path) = bitmap_paths::best(st, scan, table, &columns, &rel, &all)? {
-        let cost = path.heap_cost(&rel, quals);
+    let b_all = bitmap_candidates(&all);
+    if let Some(path) = bitmap_paths::best(st, scan, table, &columns, &rel, &b_all)? {
+        let mut cost = path.heap_cost(&rel, quals);
+        cost.total += crate::relstats::clamp_rows(rel.tuples * path.selectivity()) * all_sub;
         let shared = loops.is_none().then(|| scan_cost::shared_bitmap(&rel, path.selectivity(), quals));
-        out.push(Choice { by: path.uses(), narrows: true, shared, ..plain(Pick::Bitmap, by_bitmap, cost) });
+        let by = bitmap_by(quals, path.uses());
+        out.push(Choice { by, narrows: true, shared, ..plain(Pick::Bitmap, by_bitmap, cost) });
     }
     Ok(out)
 }
@@ -2026,11 +2153,12 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<
     }
     let way = match &rel {
         Some(rel) => {
-            let mut bitmap = || bitmap_paths::best(st, scan, table, &vars, rel, &all);
+            let b_all = bitmap_candidates(&all);
+            let mut bitmap = || bitmap_paths::best(st, scan, table, &vars, rel, &b_all);
             match &wanted.pick {
                 None => {
                     let bitmap = bitmap()?;
-                    best_way(st.ctx.env, options, scan, wanted, rel, &all, &direct, bitmap, tids)
+                    best_way(st.ctx.env, options, &st.subplans, scan, wanted, rel, &all, &direct, bitmap, tids)
                 }
                 Some(Pick::Seq) => Some(Way::Seq),
                 Some(Pick::Index(oid, dir)) => all.iter().position(|c| c.idx.oid == *oid && c.dir == *dir).map(Way::Index),
@@ -2101,18 +2229,20 @@ fn catalog_index_scan(
     let i = match &wanted.pick {
         // The search over paths has chosen.
         Some(Pick::Bitmap) => {
-            let bitmap = bitmap_paths::best(st, scan, table, vars, &rel, &all)?;
+            let b_all = bitmap_candidates(&all);
+            let bitmap = bitmap_paths::best(st, scan, table, vars, &rel, &b_all)?;
             return Ok(bitmap.map(|path| path.heap_scan(st, scan, table, out.to_vec(), vars.to_vec(), &rel)));
         }
         Some(Pick::Index(oid, dir)) => all.iter().position(|c| c.idx.oid == *oid && c.dir == *dir).unwrap_or(all.len()),
         Some(_) => return Ok(None),
         None => {
             all.retain(|c| c.ordered && !wanted.keys.is_empty() || c.m.as_ref().is_some_and(IndexMatch::narrows));
-            let bitmap = bitmap_paths::best(st, scan, table, vars, &rel, &all)?;
+            let b_all = bitmap_candidates(&all);
+            let bitmap = bitmap_paths::best(st, scan, table, vars, &rel, &b_all)?;
             if all.is_empty() && bitmap.is_none() {
                 return Ok(None);
             }
-            match best_way(st.ctx.env, &st.ctx.options, scan, wanted, &rel, &all, &[], bitmap, Vec::new()) {
+            match best_way(st.ctx.env, &st.ctx.options, &st.subplans, scan, wanted, &rel, &all, &[], bitmap, Vec::new()) {
                 Some(Way::Index(i)) => i,
                 Some(Way::Bitmap(path)) => return Ok(Some(path.heap_scan(st, scan, table, out.to_vec(), vars.to_vec(), &rel))),
                 _ => return Ok(None),
@@ -2446,6 +2576,35 @@ mod tests {
         };
         assert!(value_ok(&sub(Vec::new()), 1, false));
         assert!(!value_ok(&sub(vec![int4(1)]), 1, false));
+        assert!(!value_ok(&sub(vec![col(1, TypeId::INT4)]), 1, false));
+        let outer_col = BoundExpr::column(crate::join::MARK_LEVEL, 2, 1, TypeId::INT4);
+        assert!(value_ok(&sub(vec![outer_col.clone()]), 1, false));
+        // Outer-parameterized EXISTS subplan (partition_prune:2076).
+        let exists = BoundExpr::new(
+            ExprKind::SubPlan(Box::new(pgarbor_sql::ir::SubPlanRef {
+                plan_id: 0,
+                kind: SubLinkKind::Exists,
+                test: None,
+                ops: Vec::new(),
+                eq_ops: Vec::new(),
+                args: vec![outer_col],
+                use_hash: false,
+            })),
+            TypeId::BOOL,
+        );
+        assert!(value_ok(&exists, 1, false));
+    }
+
+    #[test]
+    fn bitmap_by_maps_or_arms_back_to_parent_or_qual() {
+        let a = op("=", col(2, TypeId::INT4), int4(1));
+        let b = op("=", col(3, TypeId::INT4), int4(2));
+        let or_q = BoundExpr::new(ExprKind::Bool(Box::new(BoolExpr { op: BoolOp::Or, args: vec![a.clone(), b.clone()] })), TypeId::BOOL);
+        let c = op("=", col(1, TypeId::INT4), int4(3));
+        assert_eq!(bitmap_by(&[or_q.clone(), c.clone()], vec![a.clone(), b.clone()]), vec![or_q.clone()]);
+        assert_eq!(bitmap_by(&[or_q.clone(), c.clone()], vec![a.clone(), b.clone(), c.clone()]), vec![c.clone(), or_q.clone()]);
+        // Unrelated top-level quals do not claim an OR qual.
+        assert_eq!(bitmap_by(&[a.clone(), b.clone(), or_q], vec![a.clone(), b.clone()]), vec![a, b]);
     }
 
     #[test]
