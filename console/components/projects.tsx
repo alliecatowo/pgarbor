@@ -1,4 +1,5 @@
 "use client";
+import { Reviews } from "./reviews";
 import useSWR from "swr";
 import { useState } from "react";
 import { Database, Download, Plus, Copy, RefreshCw } from "lucide-react";
@@ -25,7 +26,12 @@ type Project = {
 type Data = {
   projects: Project[];
   manage: boolean;
-  events: { project: string; action: string; at: string }[];
+  events: {
+    project: string;
+    action: string;
+    at: string;
+    github_run: string | null;
+  }[];
 };
 export default function Projects({
   team,
@@ -192,6 +198,29 @@ export default function Projects({
                 <Copy />
                 Copy
               </Button>
+              {p.template !== "copy" && (
+                <Button
+                  variant="outline"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(
+                        window.location.origin +
+                          "/api/teams/" +
+                          encodeURIComponent(team) +
+                          "/fixtures/" +
+                          p.id,
+                      );
+                      toast.success(
+                        "Endpoint copied. Your operator must approve the GitHub workflow.",
+                      );
+                    } catch {
+                      toast.error("Clipboard unavailable");
+                    }
+                  }}
+                >
+                  Copy CI URL
+                </Button>
+              )}
               <a href={url + "?download=" + p.id} download>
                 <Download />
                 Download
@@ -206,11 +235,23 @@ export default function Projects({
           {data.events.map((e, i) => (
             <div key={i} className="flex flex-wrap gap-3 mt-2 text-sm">
               <span>{data.projects.find((p) => p.id === e.project)?.name}</span>
-              <b>{e.action}</b>
+              <b>
+                {e.github_run
+                  ? "GitHub export · run #" + e.github_run
+                  : e.action}
+              </b>
               <small>{new Date(e.at).toLocaleString()}</small>
             </div>
           ))}
         </details>
+      )}
+      {data.manage && (
+        <Reviews
+          team={team}
+          user={user}
+          org={org}
+          projects={ready.filter((p) => p.template !== "copy")}
+        />
       )}
       <Dialog
         open={!!create}

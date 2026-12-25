@@ -78,6 +78,23 @@ async function finish(pool, row, image, duration = null) {
 
 export function tasks(pool) {
   return {
+    async expireReviews() {
+      if (process.env.PGARBOR_REVIEW_CLEANUP !== "true") return;
+      const teams =
+        process.env.PGARBOR_PROJECT_TEAMS?.split(/\s+/).filter(Boolean);
+      if (!teams?.length) return;
+      await pool.query(
+        `WITH expired AS (
+        DELETE FROM pga_reviews WHERE expires<=now() AND team=ANY($1::text[])
+        RETURNING team,project
+      ) INSERT INTO pga_events(team,project,actor,action)
+        SELECT team,project,'worker','review-expired' FROM expired`,
+        [teams],
+      );
+      await pool.query(
+        "DELETE FROM pga_review_deliveries WHERE received_at<now()-interval '7 days'",
+      );
+    },
     async provision({ id }, { job }) {
       const {
         rows: [row],

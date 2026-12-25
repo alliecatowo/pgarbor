@@ -14,6 +14,9 @@ const options = {
   connectionString: process.env.DATABASE_URL,
   taskList: tasks(pgPool),
   concurrency: 1,
+  ...(process.env.PGARBOR_REVIEW_CLEANUP === "true"
+    ? { crontab: "*/15 * * * * expireReviews" }
+    : {}),
 };
 try {
   if (command === "migrate") await runMigrations(options);

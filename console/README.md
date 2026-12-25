@@ -50,6 +50,10 @@ With Chrome and OpenSSL installed, `mise run platform projects browser` also bui
 3. Run `mise run platform worker` from the root in an isolated private environment with a direct `DATABASE_URL` for the same database. This starts a single consumer. Run the exact same PGArbor version on each worker. Do not give the worker OAuth secrets or deploy the worker inside Vercel.
 4. Join the team explicitly. Team members see status and recent activity. Organization owners and admins who also belong to the team can create a blank or sample project, download a verified file and copy a ready project. Check the exported file offline with `pgarbor verify FILE.pga`.
 
+### GitHub Actions
+
+Choose **Copy CI URL** on a ready orchard or blank project. The URL identifies a fixture. Your operator must explicitly authorize the repository, protected workflow and environment before any run can use it. [Set up a disposable CI database](../.github/actions/fixture/README.md). Prepared downloads count toward usage and appear under Recent activity with the GitHub run ID.
+
 ### Monthly usage
 
 An organization owner can open **Teams → Monthly usage** for this month or last month. The statement covers **only allowlisted teams they currently belong to** in the active organization. Membership changes affect historical visibility. Refresh after exporting a file. **Usage JSON** saves the displayed snapshot locally with organization, team and project identifiers. Treat names and usage as private.
@@ -137,3 +141,42 @@ Run `mise run platform projects monitor` with Docker Compose to test the full op
 | ProjectProvisioningFailed | Review the last 15 minutes of worker logs and grant changes. Access revocation can intentionally fail queued work. Never bypass authorization to clear an alert. |
 
 This stack evaluates [alert rules](ops/alerts.yml) locally. Before relying on it for on-call response, configure an Alertmanager route, confirm notification delivery and test persistent storage and retention. Keep this dashboard private to operators. The aggregate view cannot isolate one customer's metrics for forwarding.
+
+### Multi-repository review links
+
+For a coordinated API and UI change, open **Teams → PR reviews**. Choose a ready blank or orchard snapshot and enter `studio/api#42 studio/ui#88`. Create a link, then send it to another team member with export access. Both of you must belong to the team and be an owner or admin of its active organization. Open the link in a fresh tab to see the exact commits and expiry. **Open private branch** replaces that tab's workspace with a local fork. Run SQL there, compare with main and save your work before closing. Repository code and migrations never run automatically.
+
+Operators must apply [004-reviews.sql](migrations/004-reviews.sql), grant the web role SELECT, INSERT, UPDATE (row locking) and DELETE on pga_reviews, enable the team in PGARBOR_PROJECT_TEAMS and supply PGARBOR_REVIEW_REPOS on the server. Replace the example IDs with your organization, team and GitHub numeric identities. Use lowercase public repository names, one rule per team and repository.
+
+```json
+[
+  {"organization":"org_id","team":"team_id","repository":"studio/api","repository_id":"123","repository_owner_id":"789"},
+  {"organization":"org_id","team":"team_id","repository":"studio/ui","repository_id":"456","repository_owner_id":"789"}
+]
+```
+
+- Each team can have five active links with up to five same-repository PRs per link. Forks are excluded. The server calls [GitHub's pull request API](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request) without credentials on creation and on each open. Unavailable or rate-limited lookups block the export. Retry later.
+- On open, a changed head or closed PR retires the link. Removing a repository rule or revoking the creator's export access blocks reopening. **Retire** explicitly deletes a link. Already downloaded files and running tabs stay local.
+- Links expire after 24 hours. Expired rows are pruned on the team's next creation. Recovery excludes all links. Creation and retirement appear in project activity. Opening counts as a snapshot export.
+- Run `mise run platform projects browser` from the repository root for an isolated browser drill with local test identities, simulated GitHub responses, PostgreSQL, the worker and the WASM engine.
+
+### GitHub App and review cleanup
+
+Use this option for private repositories or automatic retirement on PR changes. The team grant controls who can see repository names, PR numbers and revisions. Reviewers use the installation's access, so grant an installation only to a PGArbor team authorized to see those details. Operators still configure each binding manually.
+
+1. Apply [005-review-deliveries.sql](migrations/005-review-deliveries.sql) after 004. Grant the web role SELECT and INSERT on pga_review_deliveries. Keep both tables outside the snapshot recovery set.
+2. Register a dedicated GitHub App with read-only pull request access and subscribe to pull request events. Use the private console's HTTPS origin with path `/api/github/reviews`. Configure a unique random webhook secret of at least 32 characters. Install on selected repositories only.
+3. Set server-only `PGARBOR_REVIEW_APP_ID` (numeric), `PGARBOR_REVIEW_PRIVATE_KEY` (multiline PEM) and `PGARBOR_REVIEW_WEBHOOK_SECRET` through the deployment secret manager. Keep these separate from user OAuth settings. Never pass them to project workers or browser builds.
+4. Add the installation ID to each relevant entry in `PGARBOR_REVIEW_REPOS`. Use this shape, replacing all IDs.
+
+```json
+[{"organization":"org_id","team":"team_id","repository":"studio/api","repository_id":"123","repository_owner_id":"789","installation_id":"51"}]
+```
+
+The **GitHub App** badge identifies a configured rule. Octokit requests a [short-lived installation token](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app) restricted to one repository and read access to PRs. Removing or changing the binding blocks old links. Rules without installation IDs use the public API and check on open only.
+
+The handler [verifies the signature](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries) over the original payload (1 MiB limit). For matching synchronize and closed events, it checks GitHub again before retiring old revisions. A late event leaves a review of the current open head intact. Receipt, retirement and audit share one database statement. After a 503, redeliver the event from GitHub. The check on open stays in force even when deliveries fail.
+
+For periodic deletion, grant the Graphile worker SELECT and DELETE on pga_reviews and pga_review_deliveries plus INSERT on pga_events. Set `PGARBOR_REVIEW_CLEANUP=true` on all workers for the installation. Every 15 minutes the worker removes expired reviews for its enabled teams and prunes installation-wide delivery receipts older than seven days. Expiry is enforced on access even if the scheduler is down.
+
+To verify a deployment, create a link for an approved test PR, update the head and check for a successful delivery and a review-stale activity entry before opening the link. Create a fresh link, redeliver the earlier event, then check the new link still opens. Never run untrusted PR code with installation credentials.

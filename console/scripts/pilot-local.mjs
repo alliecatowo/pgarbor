@@ -1,3 +1,6 @@
+import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
+import { sign } from "@octokit/webhooks-methods";
+import { config, pull } from "./reviews.mjs";
 import { chromium, expect } from "@playwright/test";
 import { createServer } from "node:https";
 import { execFileSync } from "node:child_process";
@@ -45,15 +48,24 @@ export async function check({
   await once(server, "listening");
   const port = server.address().port;
   const origin = "https://127.0.0.1:" + port;
+  const rules = JSON.parse(config(team.id, organizationId));
+  rules[0].installation_id = "51";
   const env = {
+    PGARBOR_REVIEW_APP_ID: "87",
+    PGARBOR_REVIEW_PRIVATE_KEY: generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+    }).privateKey.export({ format: "pem", type: "pkcs8" }),
+    PGARBOR_REVIEW_WEBHOOK_SECRET: randomBytes(32).toString("hex"),
     DATABASE_URL: connectionString + "?application_name=pgarbor-browser-check",
     BETTER_AUTH_SECRET: opts.secret,
     BETTER_AUTH_URL: origin,
     GITHUB_CLIENT_ID: "fixture",
     GITHUB_CLIENT_SECRET: "fixture",
     PGARBOR_PROJECT_TEAMS: team.id,
+    PGARBOR_REVIEW_REPOS: JSON.stringify(rules),
   };
   Object.assign(process.env, env);
+  const original = globalThis.fetch;
   let browser, app;
   try {
     const auth = betterAuth({
@@ -62,6 +74,25 @@ export async function check({
       plugins: [...opts.plugins, testUtils()],
     });
     const { test } = await auth.$context;
+    let closed = false;
+    globalThis.fetch = (input, init) => {
+      const url =
+        typeof input === "string" ? input : input.url || String(input);
+      if (url === "https://api.github.com/app/installations/51/access_tokens")
+        return Promise.resolve(
+          Response.json({
+            token: randomUUID(),
+            expires_at: new Date(Date.now() + 3600000).toISOString(),
+            repositories: [{ id: 1 }],
+            permissions: { pull_requests: "read" },
+          }),
+        );
+      if (url?.startsWith("https://api.github.com/repos/studio/"))
+        return Promise.resolve(
+          Response.json({ ...pull(url), state: closed ? "closed" : "open" }),
+        );
+      return original(input, init);
+    };
     app = next({ dev: false, hostname: "127.0.0.1", port });
     execFileSync("pnpm", ["build"], { stdio: "inherit" });
     const handle = app.getRequestHandler();
@@ -107,6 +138,13 @@ export async function check({
       /[1-9].* KiB/,
     ]);
     await expect(page.getByText(/has waited over two minutes/)).toHaveCount(0);
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    await page.getByRole("button", { name: "Copy CI URL" }).click();
+    const endpoint = await page.evaluate(() => navigator.clipboard.readText());
+    expect(
+      endpoint.startsWith(origin + "/api/teams/" + team.id + "/fixtures/"),
+    ).toBe(true);
+    expect((await context.request.post(endpoint)).status()).toBe(404);
     const downloaded = page.waitForEvent("download");
     await page.getByText("Download", { exact: true }).first().click();
     const path = await (await downloaded).path();
@@ -136,6 +174,78 @@ export async function check({
     await expect(
       usage.getByText("No verified snapshots in this period."),
     ).toBeVisible();
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page
+      .getByLabel("Pull requests", { exact: true })
+      .fill("studio/api#42 studio/ui#88");
+    await page.getByRole("button", { name: "Create review link" }).click();
+    await expect(page.getByText("studio/ui#88", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Copy link", exact: true }).click();
+    const link = await page.evaluate(() => navigator.clipboard.readText());
+    expect(link.startsWith(origin + "/#review=" + team.id + "/")).toBe(true);
+    const review = await context.newPage();
+    review.on("pageerror", (e) => errors.push(e.message));
+    await review.goto(link);
+    await review
+      .getByRole("button", { name: "Open private branch" })
+      .click({ timeout: 15000 });
+    await expect(
+      review.getByRole("heading", { name: "Browser check.pga" }),
+    ).toBeVisible({ timeout: 15000 });
+    await expect(
+      review
+        .getByText("review-" + link.split("/").pop().slice(0, 8), {
+          exact: true,
+        })
+        .first(),
+    ).toBeVisible();
+    await review.getByRole("button", { name: "Examples" }).click();
+    await review.getByText("Browse varieties").click();
+    await review.getByRole("button", { name: "Run SQL" }).click();
+    await expect(review.getByText("Honeycrisp")).toBeVisible();
+    await page.getByRole("button", { name: "Retire", exact: true }).click();
+    await expect(page.getByText("studio/ui#88", { exact: true })).toHaveCount(
+      0,
+    );
+    await review.goto(link);
+    await expect(review.getByText(/Link unavailable/)).toBeVisible();
+    await review.close();
+    await expect(page.getByText("GitHub App", { exact: true })).toBeVisible();
+    await page
+      .getByLabel("Pull requests", { exact: true })
+      .fill("studio/api#42");
+    await page.getByRole("button", { name: "Create review link" }).click();
+    await expect(
+      page.getByText("studio/api#42", { exact: true }),
+    ).toBeVisible();
+    closed = true;
+    const pr = pull("https://api.github.com/repos/studio/api/pulls/42");
+    const body = JSON.stringify({
+      action: "closed",
+      number: 42,
+      repository: pr.base.repo,
+      installation: { id: 51 },
+      pull_request: { ...pr, state: "closed" },
+    });
+    const hook = origin + "/api/github/reviews";
+    const delivery = await context.request.post(hook, {
+      headers: {
+        "content-type": "application/json",
+        "x-hub-signature-256": await sign(
+          env.PGARBOR_REVIEW_WEBHOOK_SECRET,
+          body,
+        ),
+        "x-github-event": "pull_request",
+        "x-github-delivery": randomUUID(),
+      },
+      data: body,
+    });
+    expect(delivery.status()).toBe(204);
+    const list = await context.request.get(
+      origin + "/api/teams/" + team.id + "/reviews",
+    );
+    expect((await list.json()).reviews).toHaveLength(0);
+    console.log("Next GitHub App review and signed closure passed");
     await page.getByRole("button", { name: "Files" }).click();
     await page.locator('input[type="file"]').setInputFiles({
       name: "orchard.pga",
@@ -155,6 +265,7 @@ export async function check({
       "Real Next app, test identity, queued project and download passed",
     );
   } finally {
+    globalThis.fetch = original;
     await browser?.close();
     server.closeAllConnections();
     server.close();
