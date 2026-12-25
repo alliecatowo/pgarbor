@@ -9,9 +9,9 @@ weight = 18
 
 | Environment | Workflow | Status |
 |---|---|---|
-| Local | Rehearse a change on an isolated branch, query both versions and keep a file for debugging. | Available |
-| Review | Group related app, worker and API pull requests around one disposable database. Keep each revision independent. | Private prototype |
-| Staging | Replay migrations against sanitized data, record query regressions and rehearse recovery. | Planned |
+| Local | Test a change on an isolated branch, query both versions and keep a file for debugging. | Available |
+| Review | Group related app, worker and API pull requests around one disposable database. Keep each revision independent. | Private pilot |
+| Staging | Replay migrations against sanitized data, record query regressions and test recovery. | Planned |
 | Production | Run approved migrations under monitored conditions, with an independent restore path. | Blocked |
 
 The useful handoff is a reproducible fixture. A reviewer should be able to download the exact database that failed CI, open it offline and hand a minimal case to an agent. Keep sensitive information out of fixtures. A branch contains its parent's data.
@@ -34,20 +34,28 @@ Use trusted development files up to 16 MiB with a main branch and the default po
 
 Run `mise run platform` from a checkout for the Next.js app on loopback. Hosted sign-in and shared databases are unavailable in the public sandbox.
 
-## Run a private review locally
+## Review two pull requests together
 
-From a trusted checkout, install [mise](https://mise.jdx.dev/). Only run the operator app on a private development machine. Every local process with access to the console can act as the operator. Keep it on loopback.
+Suppose the API changes how it stores ticket prices and the web app changes how it displays them. Give both reviewers the same starting data and pin both revisions in one link. This workflow needs a [private Next.js deployment](https://github.com/alliecatowo/pgarbor/tree/main/console#identity-setup-for-a-private-deployment) with a worker and approved repositories.
+
+1. **Enable a team.** An operator [allocates team slots](https://github.com/alliecatowo/pgarbor/tree/main/console#activate-projects-for-a-team) to the organization. As an organization owner, join the team, select **Enable projects**, then **New project**. Wait for the worker to verify the snapshot. Only empty teams can release a slot.
+2. **Pin the change.** Under **Teams → PR reviews**, choose the snapshot and enter your open pull requests, such as `studio/api#42 studio/ui#88`. Use **Attach migration SQL** to include a script for inspection. The script comes from the uploader. Check it against the commits.
+3. **Share the link.** Both people need team membership and an owner or admin role in the active organization. Open the link in a fresh tab. Check the commit IDs before choosing **Open private branch**, which replaces the workspace in that tab.
+4. **Test the migration.** Inspect the SQL, then choose **Preview SQL → Test on copy**. Compare the results with the original branch. Download a copy before closing the tab if you want to keep your work.
+
+A link expires after 24 hours. Opening it checks the PRs again. A changed head or closed PR retires the link. Already downloaded files remain with the reviewer. [Configure repository access and automatic cleanup](https://github.com/alliecatowo/pgarbor/tree/main/console#multi-repository-review-links).
+
+## Test the private workflow on your machine
+
+With Docker running, Chrome and OpenSSL installed, run the automated browser test from a trusted checkout. It starts disposable PostgreSQL and Keycloak instances, uses test accounts and simulates GitHub responses. The last command rebuilds the console with normal settings.
 
 ```sh
 mise install
-mise run platform operator
+mise run platform projects browser
+mise run platform build
 ```
 
-Visit [the local team console](http://127.0.0.1:8732). Create a team, add a project, and enter a space-separated set of pull requests and a revision. This labels a real database fork. Choose **Restore to new project** to verify a separate copy. Observe the action times and status. The local console uses disposable files on the same machine.
-
-To resolve live commit IDs, authenticate the GitHub CLI with read access. Set `PGARBOR_GITHUB_REPOS` to a space-separated allowlist like `org/web org/api` before starting the operator app. Paste a list such as `org/web#42 org/api#17` into **GitHub PRs**. Choose **Sync GitHub heads**. It reads metadata only and rejects open fork PRs. Sync again to detect changes. Syncing after any linked PR closes retires the current tracked branch, so export wanted data first. Previous revisions expire after 24 hours. Retire expired branches to reclaim preview slots.
-
-[Identity and access setup](https://github.com/alliecatowo/pgarbor/tree/main/cloud#identity-rehearsal) · [Observability examples](https://github.com/alliecatowo/pgarbor/tree/main/cloud/ops) · [Platform roadmap](https://github.com/alliecatowo/pgarbor/blob/main/docs/PLATFORM.md)
+The test checks that two people with the same email at different organizations on separate customer domains see separate directories. It also checks team access, project creation and a downloaded file against the native CLI.
 
 ## What has to be true before production?
 
@@ -58,6 +66,6 @@ To resolve live commit IDs, authenticate the GitHub CLI with read access. Set `P
 
 ## Bring your tools
 
-The private control-plane work starts with OpenID Connect, Prometheus metrics, Grafana, OpenTelemetry traces and error reporting. The roadmap includes Datadog through a collector, Databricks exports and repository automation. These are separate from database query instrumentation. No production integration or hosted account is offered here.
+Use [workplace sign-in](https://github.com/alliecatowo/pgarbor/tree/main/console#workplace-sign-in-with-openid-connect) and [GitHub Actions workload identity](https://github.com/alliecatowo/pgarbor/tree/main/.github/actions/fixture) for people and CI. [Monitor the worker](https://github.com/alliecatowo/pgarbor/tree/main/console#monitor-the-private-pilot) with Prometheus, Grafana and OpenTelemetry. These are separate from database query instrumentation. No production integration or hosted account is offered here.
 
 [Compare proposed plans](@/pricing.md) · [Read the launch checklist](https://github.com/alliecatowo/pgarbor/blob/main/docs/COMMERCIAL.md)
