@@ -104,9 +104,17 @@ impl ConnIo {
 
     /// Wait up to `timeout` for one decoded frontend message (module docs). `Eof` = clean close.
     pub fn poll(&mut self, timeout: Option<Duration>) -> WireResult<Polled<Frontend>> {
-        match self.poll_raw(timeout)? {
-            Polled::Ready(frame) => crate::frontend::decode_frontend(frame.tag, &frame.body, self.codec)
-                .map(Polled::Ready).map_err(WireError::Pg),
+        match self.poll_raw_inner(timeout, false)? {
+            Polled::Ready(frame) => match crate::frontend::decode_frontend(frame.tag, &frame.body, self.codec) {
+                Ok(frontend) => {
+                    self.record(TranscriptDirection::ClientToServer, Some(frame.tag), frontend.name(), &frame.body);
+                    Ok(Polled::Ready(frontend))
+                }
+                Err(err) => {
+                    self.record(TranscriptDirection::ClientToServer, Some(frame.tag), "Invalid", &frame.body);
+                    Err(WireError::Pg(err))
+                }
+            },
             Polled::TimedOut => Ok(Polled::TimedOut),
             Polled::Eof => Ok(Polled::Eof),
         }
@@ -124,17 +132,21 @@ impl ConnIo {
     /// Next RAW frame without decoding (authentication reads `p` messages by context, COPY mode
     /// needs the tag to produce PG's `unexpected message type` error). Records it like `poll`.
     pub fn poll_raw(&mut self, timeout: Option<Duration>) -> WireResult<Polled<Frame>> {
-        if self.writer.pending() > 0 {
+        self.poll_raw_inner(timeout, true)
+    }
+
+    fn poll_raw_inner(&mut self, timeout: Option<Duration>, record_now: bool) -> WireResult<Polled<Frame>> {
+        // PG `pq_getbyte`: flush pending output only when about to block on the socket.
+        if self.writer.pending() > 0 && !self.reader.has_buffered_data() {
             self.writer.flush()?;
         }
         match self.reader.poll_frame(timeout)? {
             Polled::Ready(frame) => {
                 self.extended = matches!(frame.tag, b'P' | b'B' | b'D' | b'E' | b'C' | b'H');
-                let name = match crate::frontend::decode_frontend(frame.tag, &frame.body, self.codec) {
-                    Ok(frontend) => frontend.name(),
-                    Err(_) => "Invalid",
-                };
-                self.record(TranscriptDirection::ClientToServer, Some(frame.tag), name, &frame.body);
+                if record_now {
+                    let name = crate::frontend::tag_name(frame.tag);
+                    self.record(TranscriptDirection::ClientToServer, Some(frame.tag), name, &frame.body);
+                }
                 Ok(Polled::Ready(frame))
             }
             Polled::TimedOut => Ok(Polled::TimedOut),

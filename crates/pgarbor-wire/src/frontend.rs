@@ -36,7 +36,7 @@
 //! Allocation safety: never `Vec::with_capacity(count)` from an unchecked wire count; cap the
 //! reservation at `remaining()` of the body (each element takes at least 2 bytes).
 use crate::buf::MsgReader;
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_common::{PgError, Result, Severity, SqlState};
 use pgarbor_types::text::encoding::TextCodec;
 
 fn invalid_format<T>() -> Result<T> {
@@ -177,10 +177,31 @@ pub fn decode_frontend(tag: u8, body: &[u8], codec: TextCodec) -> Result<Fronten
         b'f' => Frontend::CopyFail(r.read_text(codec)?),
         b'p' => Frontend::Password(r.read_rest().to_vec()),
         b'F' => Frontend::FunctionCall(r.read_rest().to_vec()),
-        other => return Err(PgError::new(SqlState::PROTOCOL_VIOLATION, format!("invalid frontend message type {other}"))),
+        other => return Err(PgError::new(SqlState::PROTOCOL_VIOLATION, format!("invalid frontend message type {other}")).with_severity(Severity::Fatal)),
     };
     r.finish()?;
     Ok(message)
+}
+
+/// Static message name for a frontend tag byte, without decoding the body.
+pub(crate) fn tag_name(tag: u8) -> &'static str {
+    match tag {
+        b'Q' => "Query",
+        b'P' => "Parse",
+        b'B' => "Bind",
+        b'E' => "Execute",
+        b'D' => "Describe",
+        b'C' => "Close",
+        b'S' => "Sync",
+        b'H' => "Flush",
+        b'X' => "Terminate",
+        b'd' => "CopyData",
+        b'c' => "CopyDone",
+        b'f' => "CopyFail",
+        b'p' => "PasswordMessage",
+        b'F' => "FunctionCall",
+        _ => "Invalid",
+    }
 }
 
 /// Interpret a `p` body as PasswordMessage: one NUL-terminated UTF-8 `String password` filling the
@@ -241,6 +262,7 @@ mod tests {
         let err = decode_frontend(b'Z', b"", TextCodec::default()).unwrap_err();
         assert_eq!(err.message, "invalid frontend message type 90");
         assert_eq!(err.sqlstate.code(), "08P01");
+        assert_eq!(err.severity, Severity::Fatal);
     }
 
     #[test]
