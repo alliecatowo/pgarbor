@@ -967,12 +967,15 @@ pub(crate) fn ensure_out(node: &mut PlanNode) -> Result<()> {
 /// Translate every expression of `node` (against its children's `vars`), then recurse into the
 /// children, drop identity projections among them and clear the planner scratch fields.
 fn combines_states(kind: &NodeKind) -> bool {
-    matches!(
-        kind,
-        NodeKind::Aggregate(n)
-            if n.split == AggSplit::Final
-                && matches!(n.input.kind, NodeKind::Append(_) | NodeKind::Gather(_))
-    )
+    let input = match kind {
+        NodeKind::Aggregate(n) if n.split == AggSplit::Final => &n.input.kind,
+        _ => return false,
+    };
+    let source = match input {
+        NodeKind::Sort(s) if s.limit.is_none() => &s.input.kind,
+        other => other,
+    };
+    matches!(source, NodeKind::Append(_) | NodeKind::Gather(_))
 }
 
 fn fix_node(node: &mut PlanNode) -> Result<()> {
@@ -1073,7 +1076,11 @@ fn fix_node(node: &mut PlanNode) -> Result<()> {
     }
     if combines_states(&node.kind) {
         if let NodeKind::Aggregate(n) = &mut node.kind {
-            let part = match &n.input.kind {
+            let source = match &mut n.input.kind {
+                NodeKind::Sort(s) if s.limit.is_none() => &mut s.input.kind,
+                other => other,
+            };
+            let part = match source {
                 NodeKind::Append(append) => append.children.first().and_then(|c| match &c.kind {
                     NodeKind::Aggregate(p) => Some(p),
                     _ => None,
@@ -1090,7 +1097,7 @@ fn fix_node(node: &mut PlanNode) -> Result<()> {
                 n.group_keys = part_keys.clone();
                 n.aggs = part_aggs;
                 // node_agg.rs matches GatherNode::merge against Final's group_keys by expr equality.
-                if let NodeKind::Gather(gather) = &mut n.input.kind {
+                if let NodeKind::Gather(gather) = source {
                     for spec in &mut gather.merge {
                         if let ExprKind::InputRef(slot) = spec.expr.kind {
                             if let Some(key) = part_keys.get(slot as usize) {
@@ -1653,5 +1660,170 @@ mod tests {
         };
         assert_eq!(gn.merge[0].expr.kind, ExprKind::InputRef(1));
         assert!(verify_executable(&plan).is_ok());
+    }
+
+    #[test]
+    fn final_agg_over_sort_append_and_sort_gather_resolves_vars() {
+        let agg_expr = BoundExpr::new(
+            ExprKind::Aggref(Box::new(Aggref {
+                agg: 2147,
+                name: "count".to_string(),
+                args: Vec::new(),
+                direct_args: Vec::new(),
+                kind: pgarbor_types::catalog_data::AggKind::Normal,
+                distinct: false,
+                filter: None,
+                order_by: Vec::new(),
+                star: true,
+                variadic: false,
+                levels_up: 0,
+            })),
+            TypeId::INT8,
+        );
+        let make_partial = || {
+            let mut s = scan(1, 2);
+            let mut partial = PlanNode::new(
+                NodeKind::Aggregate(Box::new(AggregateNode {
+                    split: AggSplit::Partial,
+                    strategy: AggStrategy::Hashed,
+                    input: std::mem::replace(&mut s, PlanNode::new(NodeKind::Append(AppendNode::default()), Vec::new())),
+                    group_keys: vec![col(1, 2)],
+                    aggs: vec![AggCall {
+                        agg: 2147,
+                        name: "count".to_string(),
+                        args: Vec::new(),
+                        direct_args: Vec::new(),
+                        distinct: false,
+                        filter: None,
+                        order_by: Vec::new(),
+                        star: true,
+                        result_type: TypeId::INT8,
+                        arg_types: Vec::new(),
+                    }],
+                    grouping_sets: None,
+                    rollups: Vec::new(),
+                    dependent: Vec::new(),
+                    key_order: Vec::new(),
+                    expected_groups: vec![1.0],
+                    having: None,
+                })),
+                outs(2),
+            );
+            partial.vars = vec![col(1, 2), agg_expr.clone()];
+            partial
+        };
+        let sort_key = crate::plan::SortKeySpec {
+            expr: col(1, 2),
+            descending: false,
+            nulls_first: false,
+            collation: 0,
+            using_op: None,
+        };
+
+        // Case 1: Finalize GroupAggregate -> Sort -> Append -> Partial HashAggregate
+        let mut append = PlanNode::new(
+            NodeKind::Append(AppendNode { children: vec![make_partial(), make_partial()], ..AppendNode::default() }),
+            outs(2),
+        );
+        append.vars = vec![col(1, 2), agg_expr.clone()];
+        let mut sorted = PlanNode::new(
+            NodeKind::Sort(Box::new(crate::plan::SortNode {
+                input: append,
+                keys: vec![sort_key.clone()],
+                limit: None,
+                presorted: 0,
+            })),
+            outs(2),
+        );
+        sorted.vars = vec![col(1, 2), agg_expr.clone()];
+        let mut final_agg = PlanNode::new(
+            NodeKind::Aggregate(Box::new(AggregateNode {
+                split: AggSplit::Final,
+                strategy: AggStrategy::Sorted,
+                input: sorted,
+                group_keys: vec![col(1, 2)],
+                aggs: Vec::new(),
+                grouping_sets: None,
+                rollups: Vec::new(),
+                dependent: Vec::new(),
+                key_order: Vec::new(),
+                expected_groups: vec![1.0],
+                having: Some(agg_expr.clone()),
+            })),
+            outs(2),
+        );
+        final_agg.vars = vec![col(1, 2), agg_expr.clone()];
+        let mut plan = plan_of(final_agg);
+        finalize(&mut plan).expect("finalize sort->append");
+        let NodeKind::Aggregate(fa) = &plan.root.kind else {
+            panic!("root is not final aggregate");
+        };
+        assert_eq!(fa.group_keys[0].kind, ExprKind::InputRef(1));
+        assert_eq!(fa.aggs.len(), 1);
+        assert_eq!(fa.having.as_ref().map(|h| h.kind.clone()), Some(ExprKind::InputRef(1)));
+        let NodeKind::Sort(sn) = &fa.input.kind else {
+            panic!("final input is not sort");
+        };
+        assert_eq!(sn.keys[0].expr.kind, ExprKind::InputRef(0));
+        assert!(matches!(sn.input.kind, NodeKind::Append(_)));
+        assert!(verify_executable(&plan).is_ok());
+
+        // Case 2: Finalize GroupAggregate -> Sort -> Gather -> Partial HashAggregate
+        let mut gathered = PlanNode::new(
+            NodeKind::Gather(Box::new(crate::plan::GatherNode {
+                input: make_partial(),
+                workers: 2,
+                single_copy: false,
+                merge: vec![sort_key.clone()],
+                hidden: false,
+                serial: Vec::new(),
+                append_aware: false,
+            })),
+            outs(2),
+        );
+        gathered.vars = vec![col(1, 2), agg_expr.clone()];
+        let mut sorted_g = PlanNode::new(
+            NodeKind::Sort(Box::new(crate::plan::SortNode {
+                input: gathered,
+                keys: vec![sort_key],
+                limit: None,
+                presorted: 0,
+            })),
+            outs(2),
+        );
+        sorted_g.vars = vec![col(1, 2), agg_expr.clone()];
+        let mut final_agg_g = PlanNode::new(
+            NodeKind::Aggregate(Box::new(AggregateNode {
+                split: AggSplit::Final,
+                strategy: AggStrategy::Sorted,
+                input: sorted_g,
+                group_keys: vec![col(1, 2)],
+                aggs: Vec::new(),
+                grouping_sets: None,
+                rollups: Vec::new(),
+                dependent: Vec::new(),
+                key_order: Vec::new(),
+                expected_groups: vec![1.0],
+                having: Some(agg_expr.clone()),
+            })),
+            outs(2),
+        );
+        final_agg_g.vars = vec![col(1, 2), agg_expr];
+        let mut plan_g = plan_of(final_agg_g);
+        finalize(&mut plan_g).expect("finalize sort->gather");
+        let NodeKind::Aggregate(fa) = &plan_g.root.kind else {
+            panic!("root is not final aggregate");
+        };
+        assert_eq!(fa.group_keys[0].kind, ExprKind::InputRef(1));
+        assert_eq!(fa.aggs.len(), 1);
+        let NodeKind::Sort(sn) = &fa.input.kind else {
+            panic!("final input is not sort");
+        };
+        assert_eq!(sn.keys[0].expr.kind, ExprKind::InputRef(0));
+        let NodeKind::Gather(gn) = &sn.input.kind else {
+            panic!("sort input is not gather");
+        };
+        assert_eq!(gn.merge[0].expr.kind, ExprKind::InputRef(1));
+        assert!(verify_executable(&plan_g).is_ok());
     }
 }
