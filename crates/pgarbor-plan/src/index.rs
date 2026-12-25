@@ -811,6 +811,12 @@ pub(crate) fn coerce_value(env: &CatalogEnv, value: &BoundExpr, key_ty: TypeId) 
     if key_ty.oid == oids::NAME && matches!(from.oid, oids::TEXT | oids::VARCHAR) {
         return Some(value.clone());
     }
+    // `record_ops` compares values of any two composite types using each datum's own descriptor.
+    if env.type_info(from.oid).is_some_and(|t| t.is_composite())
+        && env.type_info(key_ty.oid).is_some_and(|t| t.is_composite())
+    {
+        return Some(value.clone());
+    }
     let fam = family(from.oid)?;
     if family(key_ty.oid)? != fam {
         return None;

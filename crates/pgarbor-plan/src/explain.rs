@@ -561,6 +561,16 @@ impl ColumnNamer for PropNamer<'_, '_> {
     fn subplan(&self, plan_id: u32) -> Option<String> {
         self.base.subplan(plan_id)
     }
+    fn subplan_number(&self, plan_id: u32) -> u32 {
+        self.st.subplans.get(plan_id as usize).map_or(plan_id + 1, |s| s.plan_num + 1)
+    }
+    fn subplan_is_initplan(&self, plan_id: u32) -> Option<bool> {
+        let def = self.st.subplans.get(plan_id as usize)?;
+        Some(def.is_initplan && !matches!(def.kind, SubLinkKind::Any | SubLinkKind::All))
+    }
+    fn dummy_record_fields(&self) -> bool {
+        self.sc.level == 0 && self.st.scratch.contains_key(DUMMY_SINGLE_REL)
+    }
 }
 
 /// The text of a window call, with bare and with qualified column names: each node above writes the one its own
@@ -1077,6 +1087,10 @@ pub(crate) const SET_OPERATION: &str = "explain.set_operation";
 /// table written, and `range_names` has neither.
 const INSERTS_ROWS: &str = "explain.inserts_rows";
 
+/// Set in `PlannerState::scratch` when the whole plan is a dummy `Result` replacing a single
+/// eliminated subquery with no `FROM` clause (PG `ruleutils.c` uses unqualified name and `fN` fields).
+const DUMMY_SINGLE_REL: &str = "explain.dummy_single_rel";
+
 /// Every expression a node owns (not its children's), used to find the sub-plans it references.
 fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
     let mut exprs: Vec<&BoundExpr> = Vec::new();
@@ -1196,6 +1210,9 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
                     exprs.push(e);
                 }
             }
+            for mg in &m.merge {
+                exprs.extend(mg.on_condition.iter());
+            }
             for action in m.merge.iter().flat_map(|mg| &mg.actions) {
                 exprs.extend(action.condition.iter());
                 match &action.kind {
@@ -1264,6 +1281,12 @@ fn annotate_all(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<()> {
     // PG `set_rtable_names` takes an empty `rels_used` for no restriction: a plan that reads nothing names all.
     if !reads_a_relation(root) && !st.subplans.iter().any(|s| reads_a_relation(&s.plan)) {
         st.unshown.clear();
+        if st.range_names.len() == 2
+            && st.range_names[0].len() == 1
+            && st.range_names[1].is_empty()
+        {
+            st.scratch.insert(DUMMY_SINGLE_REL, 1);
+        }
     }
     if matches!(&root.kind, NodeKind::ModifyTable(m) if m.op == ModifyOp::Insert && matches!(m.input.kind, NodeKind::ValuesScan(_))) {
         st.scratch.insert(INSERTS_ROWS, 1);
@@ -1764,8 +1787,8 @@ fn is_plain_scan(node: &PlanNode) -> bool {
     }
 }
 
-/// Columns PostgreSQL outputs from a `MERGE` input join: target rowid, action/condition columns
-/// in order of appearance, and source rowid (plus `on_condition` columns needed by the scans).
+/// Columns PostgreSQL outputs from a `MERGE` input join: action/condition columns and source rowid,
+/// then target `tableoid` (for partitioned targets) and target rowid.
 fn dml_merge_output(m: &crate::plan::ModifyTableNode) -> Option<(Vec<BoundExpr>, Vec<BoundExpr>)> {
     let spec = m.merge.as_ref()?;
     if !m.returning.is_empty() {
@@ -1782,11 +1805,6 @@ fn dml_merge_output(m: &crate::plan::ModifyTableNode) -> Option<(Vec<BoundExpr>,
             list.push(e.clone());
         }
     };
-    if let Some(slot) = m.rowid_slot
-        && let Some(rowid) = vars.get(slot as usize)
-    {
-        push_unique(&mut output, rowid);
-    }
     let mut collect_expr = |e: &BoundExpr, dst: &mut Vec<BoundExpr>| {
         e.walk(&mut |x: &BoundExpr| {
             if let ExprKind::InputRef(slot) = &x.kind
@@ -1816,6 +1834,17 @@ fn dml_merge_output(m: &crate::plan::ModifyTableNode) -> Option<(Vec<BoundExpr>,
         }
     }
     push_unique(&mut output, marker_expr);
+    if let Some(slot) = m.rowid_slot
+        && let Some(rowid) = vars.get(slot as usize)
+    {
+        // PG `add_row_identity_columns`: partitioned MERGE targets also carry `tableoid`.
+        if !m.target.members.is_empty()
+            && let ExprKind::Column(c) = &rowid.kind
+        {
+            push_unique(&mut output, &BoundExpr::column(0, c.rt_index, crate::build_dml::TABLEOID_ATTNUM, TypeId::OID));
+        }
+        push_unique(&mut output, rowid);
+    }
     let mut join_cols: Vec<BoundExpr> = Vec::new();
     if let Some(on) = &spec.on_condition {
         collect_expr(on, &mut join_cols);
@@ -1823,11 +1852,17 @@ fn dml_merge_output(m: &crate::plan::ModifyTableNode) -> Option<(Vec<BoundExpr>,
     Some((output, join_cols))
 }
 
-/// Filter `merge_out` / `join_cols` to columns exposed by `child.vars`, preserving `merge_out`'s order.
+/// Filter `join_cols` / `merge_out` to columns exposed by `child.vars`, placing join key columns
+/// before row-identity columns (`tableoid`, `ctid`).
 fn merge_child_output(child: &PlanNode, merge_out: &[BoundExpr], join_cols: &[BoundExpr]) -> Vec<BoundExpr> {
     let mut out = Vec::new();
-    for e in merge_out.iter().chain(join_cols) {
-        if child.vars.contains(e) && !out.contains(e) {
+    let child_has = |e: &BoundExpr| {
+        child.vars.contains(e)
+            || matches!(&e.kind, ExprKind::Column(c) if c.attnum == crate::build_dml::TABLEOID_ATTNUM
+                && child.vars.iter().any(|v| matches!(&v.kind, ExprKind::Column(vc) if vc.levels_up == 0 && vc.rt_index == c.rt_index && vc.attnum == crate::planner::ROWID_ATTNUM)))
+    };
+    for e in join_cols.iter().chain(merge_out) {
+        if child_has(e) && !out.contains(e) {
             out.push(e.clone());
         }
     }
@@ -1891,6 +1926,7 @@ fn ann_shown(
         _ => None,
     };
     let is_join = matches!(&node.kind, NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_));
+    let propagates_merge = is_join || matches!(&node.kind, NodeKind::Sort(_));
     let mut under: Vec<Known> = Vec::new();
     let mut input = Given::default();
     for (i, child) in node.children_mut().into_iter().enumerate() {
@@ -1923,7 +1959,7 @@ fn ann_shown(
                 });
             }
         }
-        if is_join
+        if propagates_merge
             && let Some((merge_out, join_cols)) = &pend.merge_cols
         {
             let cols = merge_child_output(child, merge_out, join_cols);
@@ -2156,7 +2192,11 @@ fn node_props(
         };
         if let Some((exprs, lvl)) = src {
             // PG `show_plan_tlist`: Vars are prefixed only when the range table has several entries.
-            let scope = Scope { level: lvl, qualify: multi_relation(st), ..sc_up };
+            let scope = Scope {
+                level: lvl,
+                qualify: multi_relation(st) && !st.scratch.contains_key(DUMMY_SINGLE_REL),
+                ..sc_up
+            };
             let mut items = Vec::with_capacity(exprs.len());
             // The mask column of grouping sets is no expression of the query.
             let mask = crate::agg::grouping_mask();
@@ -2562,12 +2602,9 @@ pub(crate) fn each_node(st: &mut PlannerState<'_>, root: &mut PlanNode, f: &mut 
     each_tree(st, root, &mut |tree| walk(tree, f));
 }
 
-/// The root of the plan, then those of its sub-plans and WITH queries.
+/// The root of the plan, then its WITH queries and sub-plans (matching PG `ExplainPrintPlan` order).
 fn each_tree(st: &mut PlannerState<'_>, root: &mut PlanNode, walk: &mut dyn FnMut(&mut PlanNode)) {
     walk(root);
-    for sub in &mut st.subplans {
-        walk(&mut sub.plan);
-    }
     for cte in &mut st.ctes {
         match &mut cte.body {
             CteBodyPlan::Query(n) | CteBodyPlan::Modify(n) => walk(n),
@@ -2576,6 +2613,9 @@ fn each_tree(st: &mut PlannerState<'_>, root: &mut PlanNode, walk: &mut dyn FnMu
                 walk(recursive);
             }
         }
+    }
+    for sub in &mut st.subplans {
+        walk(&mut sub.plan);
     }
 }
 

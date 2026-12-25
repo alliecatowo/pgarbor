@@ -117,6 +117,13 @@ fn pull_up_subqueries_filtered(
         }
         if let Some(view) = entry.access.view {
             let (select_cols, check_as) = (entry.access.select_cols.clone(), entry.access.check_as);
+            // PG checks the view before the underlying relations it pulls up.
+            st.unscanned.push(pgarbor_sql::ir::RulePrivilege {
+                table: view,
+                mode: pgarbor_catalog::model::acl_mode::SELECT,
+                columns: select_cols.clone(),
+                check_as,
+            });
             st.view_access.push(crate::plan::ViewAccess { view, select_cols, check_as });
         }
         crate::unscanned::require_lock(st, &entry);

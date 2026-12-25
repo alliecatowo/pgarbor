@@ -827,9 +827,9 @@ impl<'a> Builder<'a> {
         let first = self.first_node(id);
         let next = std::mem::replace(&mut self.next_index, first);
         let block = if shown_as_init_plan(body) {
-            self.build_node(&body.plan, "InitPlan", Some(format!("InitPlan {}", id + 1)))
+            self.build_node(&body.plan, "InitPlan", Some(format!("InitPlan {}", body.plan_num + 1)))
         } else {
-            self.build_node(&body.plan, "SubPlan", Some(format!("SubPlan {}", id + 1)))
+            self.build_node(&body.plan, "SubPlan", Some(format!("SubPlan {}", body.plan_num + 1)))
         };
         self.next_index = next;
         block.map(Some)
@@ -1460,6 +1460,26 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
                 }
             }
             v.extend(n.returning.iter());
+            for mg in &n.merge {
+                v.extend(mg.on_condition.iter());
+                for action in &mg.actions {
+                    v.extend(action.condition.iter());
+                    match &action.kind {
+                        crate::plan::MergePlanActionKind::Update(u) => {
+                            for (_, e) in u.assignments.iter().chain(&u.generated) {
+                                v.push(e);
+                            }
+                        }
+                        crate::plan::MergePlanActionKind::Insert { values, spec } => {
+                            v.extend(values.iter());
+                            for (_, e) in spec.defaults.iter().chain(&spec.generated) {
+                                v.push(e);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             for (_, _, e) in &n.target.checks {
                 v.push(e);
             }

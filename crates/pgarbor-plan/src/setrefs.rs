@@ -1496,6 +1496,7 @@ mod tests {
         let mut plan = plan_of(filter);
         plan.subplans.push(SubPlanDef {
             id: 0,
+            plan_num: 0,
             kind: SubLinkKind::Exists,
             plan: sub_scan,
             n_params: 1,

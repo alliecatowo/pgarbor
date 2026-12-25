@@ -200,6 +200,8 @@ pub struct PlannerState<'a> {
     pub(crate) from_lists: u32,
     /// Sub-plans created so far (index = `plan_id`).
     pub subplans: Vec<SubPlanDef>,
+    /// Next 0-based PG `glob->subplans` sequence number (shared between sub-plans and materialized CTEs).
+    pub next_plan_num: u32,
     /// CTEs planned so far (index = `cte_id`).
     pub ctes: Vec<CteDef>,
     /// What the initplans of the query level being planned cost (`initplans::charged`).
@@ -332,6 +334,7 @@ impl<'a> PlannerState<'a> {
             below: Below::default(),
             ctx,
             subplans: Vec::new(),
+            next_plan_num: 0,
             initplan_cost: 0.0,
             recursion_seeds: Default::default(),
             ctes: Vec::new(),

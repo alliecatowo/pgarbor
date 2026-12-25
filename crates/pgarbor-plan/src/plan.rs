@@ -1593,10 +1593,12 @@ pub enum MergePlanActionKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SubPlanDef {
     pub id: u32,
+    /// 0-based PG `glob->subplans` sequence number (shared with materialized CTEs) for EXPLAIN labels.
+    pub plan_num: u32,
     pub kind: SubLinkKind,
     pub plan: PlanNode,
     pub n_params: u32,
-    /// Uncorrelated (`n_params == 0` and no `OuterRef`): execute once, cache the result (PG InitPlan).
+    /// No parameter from the owning level (PG `parParam == NIL`); indirect outer references still appear in `args`.
     pub is_initplan: bool,
     pub volatility: Volatility,
 }

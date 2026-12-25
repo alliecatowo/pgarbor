@@ -755,7 +755,8 @@ fn subquery_node(st: &mut PlannerState, mut child: PlanNode, shown: &SubquerySho
             }
             inner = &p.input;
         }
-        if matches!(&inner.kind, NodeKind::CteScan(_)) {
+        let project_set = matches!(&node.kind, NodeKind::Project(p) if matches!(&p.input.kind, NodeKind::ProjectSet(_)));
+        if matches!(&inner.kind, NodeKind::CteScan(_)) || project_set {
             return Ok(dummy_result(st, node));
         }
     }
@@ -1146,6 +1147,9 @@ fn filter_node(st: &mut PlannerState, child: PlanNode, f_quals: &[BoundExpr], le
             | NodeKind::MergeJoin(_)
             | NodeKind::Append(_)
             | NodeKind::CteScan(_)
+    ) || matches!(
+        &inner.kind,
+        NodeKind::Project(p) if p.scan.is_some() && matches!(&p.input.kind, NodeKind::ProjectSet(_))
     );
     if is_relation && is_const_false(std::slice::from_ref(&predicate)) {
         return Ok(dummy_result(st, child));
@@ -1325,8 +1329,9 @@ pub(crate) fn dummy_result(st: &mut PlannerState, node: PlanNode) -> PlanNode {
     let mut unscanned = Vec::new();
     unscanned_relations(&node, &mut unscanned);
     let kind = NodeKind::Result(ResultNode { exprs, one_time_filter: Some(BoundExpr::bool_const(false)), unscanned });
+    let level = node.vars_level();
     let mut dummy = st.new_node(kind, node.out);
-    dummy.level = node.level;
+    dummy.level = level;
     dummy.vars = node.vars;
     dummy.est.rows = 0.0;
     dummy.est.width = node.est.width;

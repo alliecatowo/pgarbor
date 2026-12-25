@@ -733,6 +733,13 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
         RangeKind::Subquery { query } => {
             if let Some(view) = entry.access.view {
                 let (select_cols, check_as) = (entry.access.select_cols.clone(), entry.access.check_as);
+                // PG checks the view before the underlying relations it expands to.
+                st.unscanned.push(pgarbor_sql::ir::RulePrivilege {
+                    table: view,
+                    mode: pgarbor_catalog::model::acl_mode::SELECT,
+                    columns: select_cols.clone(),
+                    check_as,
+                });
                 st.view_access.push(crate::plan::ViewAccess { view, select_cols, check_as });
             }
             if !entry.access.rls_wrapper && row_marks::is_barrier(st, entry.access.view) {
