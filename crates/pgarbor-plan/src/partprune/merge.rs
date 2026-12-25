@@ -30,6 +30,7 @@ impl Keys {
     }
 }
 
+#[derive(Clone)]
 struct Part {
     keys: Keys,
     /// The place of each table's partition, for the tables of this side.
@@ -37,15 +38,37 @@ struct Part {
 }
 
 /// One side of a join, divided into partitions.
+#[derive(Clone)]
 pub(crate) struct Side {
     parts: Vec<Part>,
     /// The keys that the partitions name, those left out of the query too: the others belong to a default partition.
     named: Keys,
 }
 
+impl std::fmt::Debug for Side {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Side").field("parts", &self.parts.len()).finish()
+    }
+}
+
 impl Side {
+    /// The parts by their places in one list, as the side `at` of two.
+    fn one_of_two(&self, at: usize) -> Side {
+        let own = |(i, part): (usize, &Part)| {
+            let place = part.places.iter().flatten().next().copied().unwrap_or(i);
+            let mut places = vec![None; 2];
+            places[at] = Some(place);
+            Part { keys: part.keys.clone(), places }
+        };
+        Side { parts: self.parts.iter().enumerate().map(own).collect(), named: self.named.clone() }
+    }
+
     /// The places of the partitions, table by table, for each partition in the order of their keys.
-    pub(crate) fn groups(mut self, env: &CatalogEnv, like: &PartitionBounds) -> Result<Vec<Vec<Option<usize>>>> {
+    pub(crate) fn groups(self, env: &CatalogEnv, like: &PartitionBounds) -> Result<Vec<Vec<Option<usize>>>> {
+        Ok(self.in_order(env, like)?.into_iter().map(|p| p.places).collect())
+    }
+
+    fn in_order(mut self, env: &CatalogEnv, like: &PartitionBounds) -> Result<Vec<Part>> {
         let mut out: Vec<Part> = Vec::with_capacity(self.parts.len());
         for part in self.parts.drain(..) {
             let mut at = out.len();
@@ -54,7 +77,7 @@ impl Side {
             }
             out.insert(at, part);
         }
-        Ok(out.into_iter().map(|p| p.places).collect())
+        Ok(out)
     }
 }
 
@@ -179,6 +202,18 @@ impl PartitionBounds {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// The two rels `a` and `b` as one (PG `partition_bounds_merge`), and the places of the partitions of each that are
+    /// joined with each other, in the order of their keys. `None` if they cannot be joined part by part.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn merge_pair(&self, env: &CatalogEnv, a: &Side, b: &Side, keep_a: bool, keep_b: bool) -> Result<Option<(Side, Vec<(Option<usize>, Option<usize>)>)>> {
+        let Some(merged) = self.merge_sides(env, a.one_of_two(0), b.one_of_two(1), keep_a, keep_b)? else { return Ok(None) };
+        let named = merged.named.clone();
+        let parts = merged.in_order(env, self)?;
+        let pairs = parts.iter().map(|p| (p.places.first().copied().flatten(), p.places.get(1).copied().flatten())).collect();
+        let parts = parts.into_iter().enumerate().map(|(i, p)| Part { places: vec![Some(i)], ..p }).collect();
+        Ok(Some((Side { parts, named }, pairs)))
     }
 
     /// The sides `a` and `b` of a join as one, which keeps the rows of `a` without a partner if `keep_a`, and likewise

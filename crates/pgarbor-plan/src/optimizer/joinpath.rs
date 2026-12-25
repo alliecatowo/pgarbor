@@ -1,0 +1,671 @@
+//! Ported from PostgreSQL's `src/backend/optimizer/path/joinpath.c` under the PostgreSQL License (THIRD_PARTY_NOTICES.md).
+//!
+//! The ways to join two rels.
+use std::rc::Rc;
+
+use pgarbor_common::Result;
+use pgarbor_sql::ir::{BoundExpr, ExprKind};
+
+use super::initsplan::{Kind, Special};
+use super::pathkeys::{get_cheapest_parallel_safe_total_inner, get_cheapest_path_for_pathkeys, pathkeys_contained_in, pathkeys_count_contained_in};
+use super::pathnode::{
+    add_partial_path, add_partial_path_precheck, add_path, add_path_precheck, calc_nestloop_required_outer, calc_non_nestloop_required_outer, compare_path_costs, CostSelector,
+};
+use super::pathnodes::{JoinPathExtraData, JoinType, Path, PathKey, PlannerInfo, RelId};
+use super::relids::Relids;
+use crate::context::PlannerState;
+use crate::logical::{LogicalNode, LogicalPlan};
+use crate::pushdown::is_volatile;
+use crate::scan_cost::Cost;
+
+/// Which executor nodes can share the rows of the inner side in one hash table: the others keep a table of their own in each
+/// participant.
+fn shares_hash_table(jointype: JoinType) -> bool {
+    matches!(jointype, JoinType::Inner | JoinType::Left | JoinType::Semi | JoinType::Anti)
+}
+
+impl PlannerInfo {
+    /// PG `add_paths_to_joinrel`.
+    pub(crate) fn add_paths_to_joinrel(
+        &mut self,
+        st: &PlannerState,
+        joinrel: RelId,
+        outerrel: RelId,
+        innerrel: RelId,
+        jointype: JoinType,
+        (sjinfo, special): (&Special, Option<usize>),
+        restrictlist: &[usize],
+    ) -> Result<()> {
+        let joinrelids = self.rels[joinrel].relids;
+        let (outer, inner) = (self.rels[outerrel].relids, self.rels[innerrel].relids);
+        let inner_unique = match jointype {
+            JoinType::Semi | JoinType::Anti => false,
+            JoinType::UniqueInner => sjinfo.min_left.within(outer),
+            _ => self.innerrel_is_unique(st, joinrelids, outer, innerrel, jointype.plain().is_outer_join(), restrictlist)?,
+        };
+        let (mut mergeclause_list, mut mergejoin_allowed) = (Vec::new(), true);
+        if st.ctx.options.enable_mergejoin || jointype == JoinType::Full {
+            (mergeclause_list, mergejoin_allowed) = self.select_mergejoin_clauses(st, joinrelids, (outer, inner), restrictlist, jointype);
+        }
+        let semifactors = if matches!(jointype, JoinType::Semi | JoinType::Anti) || inner_unique {
+            Some(self.compute_semi_anti_join_factors(st, joinrel, innerrel, jointype, sjinfo, restrictlist)?)
+        } else {
+            None
+        };
+        let mut param_source_rels = Relids::EMPTY;
+        for sjinfo2 in &self.p.specials {
+            if joinrelids.meets(sjinfo2.min_right) && !joinrelids.meets(sjinfo2.min_left) {
+                param_source_rels = param_source_rels.or(self.p.base.minus(sjinfo2.min_right));
+            }
+            if sjinfo2.kind == Kind::Full && joinrelids.meets(sjinfo2.min_left) && !joinrelids.meets(sjinfo2.min_right) {
+                param_source_rels = param_source_rels.or(self.p.base.minus(sjinfo2.min_left));
+            }
+        }
+        param_source_rels = param_source_rels.or(self.rels[joinrel].lateral_relids);
+        let extra = JoinPathExtraData { restrictlist, mergeclause_list, inner_unique, sjinfo, special, semifactors, param_source_rels };
+        if mergejoin_allowed {
+            self.sort_inner_and_outer(st, joinrel, outerrel, innerrel, jointype, &extra)?;
+            self.match_unsorted_outer(st, joinrel, outerrel, innerrel, jointype, &extra)?;
+        }
+        if st.ctx.options.enable_hashjoin || jointype == JoinType::Full {
+            self.hash_inner_and_outer(st, joinrel, outerrel, innerrel, jointype, &extra)?;
+        }
+        Ok(())
+    }
+
+    /// PG `paraminfo_get_equal_hashops`: the values of outer rows that `inner_path` depends on, and whether they are compared
+    /// byte by byte.
+    fn paraminfo_get_equal_hashops(&self, st: &PlannerState, inner_path: &Path, outer: Relids, inner: Relids, lateral_vars: Vec<BoundExpr>) -> Option<(Vec<BoundExpr>, bool)> {
+        let (mut param_exprs, mut binary_mode): (Vec<BoundExpr>, bool) = (Vec::new(), false);
+        for c in inner_path.ppi_clauses.iter().map(|c| &self.p.clauses[*c]) {
+            let (outer_is_left, (a, b)) = (c.sides(outer, inner)?, c.operands()?);
+            let expr = if outer_is_left { a } else { b };
+            if !super::createplan::can_hash(st, expr) {
+                return None;
+            }
+            if !param_exprs.contains(expr) {
+                param_exprs.push(expr.clone());
+            }
+            binary_mode |= !c.hashes;
+        }
+        for expr in lateral_vars {
+            if is_volatile(&expr) || !super::createplan::can_hash(st, &expr) {
+                return None;
+            }
+            if !param_exprs.contains(&expr) {
+                param_exprs.push(expr);
+            }
+            binary_mode = true;
+        }
+        Some((param_exprs, binary_mode))
+    }
+
+    /// PG `get_memoize_path`.
+    fn get_memoize_path(&self, st: &PlannerState, innerrel: RelId, outerrel: RelId, inner_path: &Rc<Path>, outer_path: &Path, jointype: JoinType, extra: &JoinPathExtraData) -> Result<Option<Rc<Path>>> {
+        if !st.ctx.options.enable_memoize || self.rels[outer_path.parent].rows < 2.0 {
+            return Ok(None);
+        }
+        let (outer, inner) = (self.rels[outerrel].relids, self.rels[innerrel].relids);
+        // `lateral_vars` of the inner rel, and `extract_lateral_vars_from_PHVs`.
+        let entry = inner.single().and_then(|id| self.p.entry(id));
+        let mut lateral_vars: Vec<BoundExpr> = entry.map(|e| e.reads.clone()).unwrap_or_default();
+        lateral_vars.extend(self.p.computed_reads(inner));
+        if inner_path.ppi_clauses.is_empty() && lateral_vars.is_empty() {
+            return Ok(None);
+        }
+        if !extra.inner_unique && matches!(jointype, JoinType::Semi | JoinType::Anti) {
+            return Ok(None);
+        }
+        if extra.inner_unique {
+            if inner_path.required_outer.is_empty() {
+                return Ok(None);
+            }
+            let known = |c: &usize| inner_path.ppi_clauses.iter().any(|k| self.p.clauses[*k].serial == self.p.clauses[*c].serial);
+            if !extra.restrictlist.iter().all(known) {
+                return Ok(None);
+            }
+        }
+        if self.p.returns_volatile(inner) {
+            return Ok(None);
+        }
+        let own = entry.map(|e| e.quals.as_slice()).unwrap_or_default();
+        if own.iter().chain(&inner_path.ppi_clauses).any(|c| is_volatile(&self.p.clauses[*c].expr)) {
+            return Ok(None);
+        }
+        let Some((param_exprs, binary_mode)) = self.paraminfo_get_equal_hashops(st, inner_path, outer, inner, lateral_vars) else { return Ok(None) };
+        if param_exprs.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Rc::new(self.create_memoize_path(st, inner_path, param_exprs, binary_mode, outer_path.rows)?)))
+    }
+
+    /// PG `try_nestloop_path`.
+    fn try_nestloop_path(&mut self, st: &PlannerState, joinrel: RelId, outer_path: &Rc<Path>, inner_path: &Rc<Path>, pathkeys: &[PathKey], jointype: JoinType, extra: &JoinPathExtraData) -> Result<()> {
+        let (inner_paramrels, outer_paramrels) = (inner_path.required_outer, outer_path.required_outer);
+        let ojrelid = extra.sjinfo.id;
+        if ojrelid != 0 && (inner_paramrels.has(ojrelid) || outer_paramrels.has(ojrelid)) {
+            return Ok(());
+        }
+        let outerrelids = outer_path.relids;
+        let required_outer = calc_nestloop_required_outer(outerrelids, outer_paramrels, inner_paramrels);
+        // `allow_star_schema_join`.
+        let star = inner_paramrels.meets(outerrelids) && !inner_paramrels.minus(outerrelids).is_empty();
+        if !required_outer.is_empty() && !required_outer.meets(extra.param_source_rels) && !star {
+            return Ok(());
+        }
+        // The outer rows have nothing of the right side of a semijoin done in them to look up by.
+        if inner_paramrels.meets(self.p.not_passed_on(outerrelids)) {
+            return Ok(());
+        }
+        let workspace = self.initial_cost_nestloop(st, jointype, outer_path, inner_path, extra);
+        let cost = Cost { startup: workspace.startup_cost, total: workspace.total_cost };
+        if add_path_precheck(&self.rels[joinrel], workspace.disabled_nodes, cost, pathkeys, required_outer) {
+            let path = self.create_nestloop_path(st, joinrel, jointype, &workspace, extra, outer_path, inner_path, pathkeys.to_vec(), required_outer)?;
+            add_path(&mut self.rels[joinrel], path);
+        }
+        Ok(())
+    }
+
+    /// PG `try_partial_nestloop_path`.
+    fn try_partial_nestloop_path(&mut self, st: &PlannerState, joinrel: RelId, outer_path: &Rc<Path>, inner_path: &Rc<Path>, pathkeys: &[PathKey], jointype: JoinType, extra: &JoinPathExtraData) -> Result<()> {
+        if !inner_path.required_outer.within(outer_path.relids) || inner_path.required_outer.meets(self.p.not_passed_on(outer_path.relids)) {
+            return Ok(());
+        }
+        let workspace = self.initial_cost_nestloop(st, jointype, outer_path, inner_path, extra);
+        if !add_partial_path_precheck(&self.rels[joinrel], workspace.disabled_nodes, workspace.total_cost, pathkeys) {
+            return Ok(());
+        }
+        let path = self.create_nestloop_path(st, joinrel, jointype, &workspace, extra, outer_path, inner_path, pathkeys.to_vec(), Relids::EMPTY)?;
+        add_partial_path(&mut self.rels[joinrel], path);
+        Ok(())
+    }
+
+    /// PG `try_mergejoin_path`.
+    fn try_mergejoin_path(
+        &mut self,
+        st: &PlannerState,
+        joinrel: RelId,
+        (outer_path, outersortkeys): (&Rc<Path>, &[PathKey]),
+        (inner_path, innersortkeys): (&Rc<Path>, &[PathKey]),
+        pathkeys: &[PathKey],
+        mergeclauses: &[usize],
+        jointype: JoinType,
+        extra: &JoinPathExtraData,
+        is_partial: bool,
+    ) -> Result<()> {
+        let mut required_outer = Relids::EMPTY;
+        if is_partial {
+            // `try_partial_mergejoin_path`.
+            if !inner_path.required_outer.is_empty() {
+                return Ok(());
+            }
+        } else {
+            let ojrelid = extra.sjinfo.id;
+            if ojrelid != 0 && (inner_path.required_outer.has(ojrelid) || outer_path.required_outer.has(ojrelid)) {
+                return Ok(());
+            }
+            required_outer = calc_non_nestloop_required_outer(outer_path, inner_path);
+            if !required_outer.is_empty() && !required_outer.meets(extra.param_source_rels) {
+                return Ok(());
+            }
+        }
+        let (sorted, outer_presorted_keys) = pathkeys_count_contained_in(outersortkeys, &outer_path.pathkeys);
+        let outersortkeys = if sorted { &[] } else { outersortkeys };
+        let innersortkeys = if pathkeys_contained_in(innersortkeys, &inner_path.pathkeys) { &[] } else { innersortkeys };
+        let workspace = self.initial_cost_mergejoin(st, jointype, mergeclauses, (outer_path, outersortkeys, outer_presorted_keys), (inner_path, innersortkeys))?;
+        let useful = if is_partial {
+            add_partial_path_precheck(&self.rels[joinrel], workspace.disabled_nodes, workspace.total_cost, pathkeys)
+        } else {
+            let cost = Cost { startup: workspace.startup_cost, total: workspace.total_cost };
+            add_path_precheck(&self.rels[joinrel], workspace.disabled_nodes, cost, pathkeys, required_outer)
+        };
+        if !useful {
+            return Ok(());
+        }
+        let path = self.create_mergejoin_path(
+            st,
+            joinrel,
+            jointype,
+            &workspace,
+            extra,
+            (outer_path, outersortkeys.to_vec(), outer_presorted_keys),
+            (inner_path, innersortkeys.to_vec()),
+            pathkeys.to_vec(),
+            required_outer,
+            mergeclauses.to_vec(),
+        )?;
+        if is_partial {
+            add_partial_path(&mut self.rels[joinrel], path);
+        } else {
+            add_path(&mut self.rels[joinrel], path);
+        }
+        Ok(())
+    }
+
+    /// PG `try_hashjoin_path`.
+    fn try_hashjoin_path(&mut self, st: &PlannerState, joinrel: RelId, outer_path: &Rc<Path>, inner_path: &Rc<Path>, hashclauses: &[usize], jointype: JoinType, extra: &JoinPathExtraData) -> Result<()> {
+        let ojrelid = extra.sjinfo.id;
+        if ojrelid != 0 && (inner_path.required_outer.has(ojrelid) || outer_path.required_outer.has(ojrelid)) {
+            return Ok(());
+        }
+        let required_outer = calc_non_nestloop_required_outer(outer_path, inner_path);
+        if !required_outer.is_empty() && !required_outer.meets(extra.param_source_rels) {
+            return Ok(());
+        }
+        let workspace = self.initial_cost_hashjoin(st, hashclauses, outer_path, inner_path, false);
+        let cost = Cost { startup: workspace.startup_cost, total: workspace.total_cost };
+        if add_path_precheck(&self.rels[joinrel], workspace.disabled_nodes, cost, &[], required_outer) {
+            let path = self.create_hashjoin_path(st, joinrel, jointype, &workspace, extra, outer_path, inner_path, false, required_outer, hashclauses.to_vec())?;
+            add_path(&mut self.rels[joinrel], path);
+        }
+        Ok(())
+    }
+
+    /// PG `try_partial_hashjoin_path`.
+    fn try_partial_hashjoin_path(
+        &mut self,
+        st: &PlannerState,
+        joinrel: RelId,
+        outer_path: &Rc<Path>,
+        inner_path: &Rc<Path>,
+        hashclauses: &[usize],
+        jointype: JoinType,
+        extra: &JoinPathExtraData,
+        parallel_hash: bool,
+    ) -> Result<()> {
+        if !inner_path.required_outer.is_empty() {
+            return Ok(());
+        }
+        let workspace = self.initial_cost_hashjoin(st, hashclauses, outer_path, inner_path, parallel_hash);
+        if !add_partial_path_precheck(&self.rels[joinrel], workspace.disabled_nodes, workspace.total_cost, &[]) {
+            return Ok(());
+        }
+        let path = self.create_hashjoin_path(st, joinrel, jointype, &workspace, extra, outer_path, inner_path, parallel_hash, Relids::EMPTY, hashclauses.to_vec())?;
+        add_partial_path(&mut self.rels[joinrel], path);
+        Ok(())
+    }
+
+    /// The path of a side that has to be made unique, for `JOIN_UNIQUE_OUTER` and `JOIN_UNIQUE_INNER`.
+    fn unique_side(&mut self, st: &PlannerState, rel: RelId, path: Rc<Path>, wanted: bool, extra: &JoinPathExtraData) -> Result<Option<Rc<Path>>> {
+        match (wanted, extra.special) {
+            (true, Some(special)) => self.create_unique_path(st, rel, special),
+            (true, None) => Ok(None),
+            (false, _) => Ok(Some(path)),
+        }
+    }
+
+    /// Whether partial paths of the outer rel can make partial paths of the join.
+    fn considers_partial(&self, joinrel: RelId, outerrel: RelId) -> bool {
+        self.rels[joinrel].consider_parallel && !self.rels[outerrel].partial_pathlist.is_empty() && self.rels[joinrel].lateral_relids.is_empty()
+    }
+
+    /// PG `sort_inner_and_outer`.
+    fn sort_inner_and_outer(&mut self, st: &PlannerState, joinrel: RelId, outerrel: RelId, innerrel: RelId, save_jointype: JoinType, extra: &JoinPathExtraData) -> Result<()> {
+        if extra.mergeclause_list.is_empty() {
+            return Ok(());
+        }
+        let (outer, inner) = (self.rels[outerrel].relids, self.rels[innerrel].relids);
+        let (Some(outer_path), Some(inner_path)) = (self.rels[outerrel].cheapest_total_path.clone(), self.rels[innerrel].cheapest_total_path.clone()) else { return Ok(()) };
+        if outer_path.required_outer.meets(inner) || inner_path.required_outer.meets(outer) {
+            return Ok(());
+        }
+        let Some(outer_path) = self.unique_side(st, outerrel, outer_path, save_jointype == JoinType::UniqueOuter, extra)? else { return Ok(()) };
+        let Some(inner_path) = self.unique_side(st, innerrel, inner_path, save_jointype == JoinType::UniqueInner, extra)? else { return Ok(()) };
+        let jointype = save_jointype.plain();
+        let mut partial: Option<(Rc<Path>, Rc<Path>)> = None;
+        if self.considers_partial(joinrel, outerrel) && !matches!(save_jointype, JoinType::UniqueOuter | JoinType::Full | JoinType::Right | JoinType::RightAnti) {
+            let cheapest_safe_inner = if inner_path.parallel_safe {
+                Some(Rc::clone(&inner_path))
+            } else if save_jointype != JoinType::UniqueInner {
+                get_cheapest_parallel_safe_total_inner(&self.rels[innerrel].pathlist)
+            } else {
+                None
+            };
+            partial = self.rels[outerrel].partial_pathlist.first().cloned().zip(cheapest_safe_inner);
+        }
+        let all_pathkeys = self.select_outer_pathkeys_for_merge(&extra.mergeclause_list, self.rels[joinrel].relids, outer, inner);
+        for front in 0..all_pathkeys.len() {
+            let mut outerkeys = all_pathkeys.clone();
+            let front_pathkey = outerkeys.remove(front);
+            outerkeys.insert(0, front_pathkey);
+            let cur_mergeclauses = self.find_mergeclauses_for_outer_pathkeys(&outerkeys, &extra.mergeclause_list, outer, inner);
+            let innerkeys = self.make_inner_pathkeys_for_merge(&cur_mergeclauses, &outerkeys, outer, inner);
+            let merge_pathkeys = self.build_join_pathkeys(joinrel, jointype, &outerkeys);
+            self.try_mergejoin_path(st, joinrel, (&outer_path, &outerkeys), (&inner_path, &innerkeys), &merge_pathkeys, &cur_mergeclauses, jointype, extra, false)?;
+            if let Some((partial_outer, safe_inner)) = &partial {
+                self.try_mergejoin_path(st, joinrel, (partial_outer, &outerkeys), (safe_inner, &innerkeys), &merge_pathkeys, &cur_mergeclauses, jointype, extra, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// PG `generate_mergejoin_paths`.
+    fn generate_mergejoin_paths(
+        &mut self,
+        st: &PlannerState,
+        joinrel: RelId,
+        innerrel: RelId,
+        outerpath: &Rc<Path>,
+        save_jointype: JoinType,
+        extra: &JoinPathExtraData,
+        useallclauses: bool,
+        inner_cheapest_total: &Rc<Path>,
+        merge_pathkeys: &[PathKey],
+        is_partial: bool,
+    ) -> Result<()> {
+        let jointype = save_jointype.plain();
+        let (outer, inner) = (outerpath.relids, self.rels[innerrel].relids);
+        let mergeclauses = self.find_mergeclauses_for_outer_pathkeys(&outerpath.pathkeys, &extra.mergeclause_list, outer, inner);
+        if mergeclauses.is_empty() && jointype != JoinType::Full {
+            return Ok(());
+        }
+        if useallclauses && mergeclauses.len() != extra.mergeclause_list.len() {
+            return Ok(());
+        }
+        let innersortkeys = self.make_inner_pathkeys_for_merge(&mergeclauses, &outerpath.pathkeys, outer, inner);
+        self.try_mergejoin_path(st, joinrel, (outerpath, &[]), (inner_cheapest_total, &innersortkeys), merge_pathkeys, &mergeclauses, jointype, extra, is_partial)?;
+        if save_jointype == JoinType::UniqueInner {
+            return Ok(());
+        }
+        let sorted = pathkeys_contained_in(&innersortkeys, &inner_cheapest_total.pathkeys);
+        let mut cheapest_startup_inner = sorted.then(|| Rc::clone(inner_cheapest_total));
+        let mut cheapest_total_inner = cheapest_startup_inner.clone();
+        let num_sortkeys = innersortkeys.len();
+        for sortkeycnt in (1..=num_sortkeys).rev() {
+            let trialsortkeys = &innersortkeys[..sortkeycnt];
+            let mut newclauses: Option<Vec<usize>> = None;
+            let clauses_now = |s: &PlannerInfo| {
+                if sortkeycnt < num_sortkeys { s.trim_mergeclauses_for_inner_pathkeys(&mergeclauses, trialsortkeys, outer, inner) } else { mergeclauses.clone() }
+            };
+            let innerpath = get_cheapest_path_for_pathkeys(&self.rels[innerrel].pathlist, trialsortkeys, Relids::EMPTY, CostSelector::Total, is_partial);
+            if let Some(innerpath) = innerpath {
+                if cheapest_total_inner.as_ref().is_none_or(|c| compare_path_costs(&innerpath, c, CostSelector::Total).is_lt()) {
+                    let clauses = clauses_now(self);
+                    self.try_mergejoin_path(st, joinrel, (outerpath, &[]), (&innerpath, &[]), merge_pathkeys, &clauses, jointype, extra, is_partial)?;
+                    newclauses = Some(clauses);
+                    cheapest_total_inner = Some(innerpath);
+                }
+            }
+            let innerpath = get_cheapest_path_for_pathkeys(&self.rels[innerrel].pathlist, trialsortkeys, Relids::EMPTY, CostSelector::Startup, is_partial);
+            if let Some(innerpath) = innerpath {
+                if cheapest_startup_inner.as_ref().is_none_or(|c| compare_path_costs(&innerpath, c, CostSelector::Startup).is_lt()) {
+                    if !cheapest_total_inner.as_ref().is_some_and(|c| Rc::ptr_eq(c, &innerpath)) {
+                        let clauses = newclauses.unwrap_or_else(|| clauses_now(self));
+                        self.try_mergejoin_path(st, joinrel, (outerpath, &[]), (&innerpath, &[]), merge_pathkeys, &clauses, jointype, extra, is_partial)?;
+                    }
+                    cheapest_startup_inner = Some(innerpath);
+                }
+            }
+            if useallclauses {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// PG `match_unsorted_outer`.
+    fn match_unsorted_outer(&mut self, st: &PlannerState, joinrel: RelId, outerrel: RelId, innerrel: RelId, save_jointype: JoinType, extra: &JoinPathExtraData) -> Result<()> {
+        if save_jointype == JoinType::RightSemi {
+            return Ok(());
+        }
+        let nestjoin_ok = !matches!(save_jointype, JoinType::Right | JoinType::RightAnti | JoinType::Full);
+        let useallclauses = !nestjoin_ok;
+        let jointype = save_jointype.plain();
+        let (outer, inner) = (self.rels[outerrel].relids, self.rels[innerrel].relids);
+        let mut inner_cheapest_total = self.rels[innerrel].cheapest_total_path.clone().filter(|p| !p.required_outer.meets(outer));
+        let mut matpath: Option<Rc<Path>> = None;
+        if save_jointype == JoinType::UniqueInner {
+            let Some(path) = inner_cheapest_total.take() else { return Ok(()) };
+            inner_cheapest_total = self.unique_side(st, innerrel, path, true, extra)?;
+            if inner_cheapest_total.is_none() {
+                return Ok(());
+            }
+        } else if nestjoin_ok && st.ctx.options.enable_material {
+            matpath = inner_cheapest_total.as_ref().filter(|p| !p.materializes_output()).map(|p| Rc::new(self.create_material_path(st, p)));
+        }
+        for mut outerpath in self.rels[outerrel].pathlist.clone() {
+            if outerpath.required_outer.meets(inner) {
+                continue;
+            }
+            if save_jointype == JoinType::UniqueOuter {
+                if !self.rels[outerrel].cheapest_total_path.as_ref().is_some_and(|c| Rc::ptr_eq(c, &outerpath)) {
+                    continue;
+                }
+                let Some(unique) = self.unique_side(st, outerrel, outerpath, true, extra)? else { continue };
+                outerpath = unique;
+            }
+            let merge_pathkeys = self.build_join_pathkeys(joinrel, jointype, &outerpath.pathkeys);
+            if save_jointype == JoinType::UniqueInner {
+                if let Some(innerpath) = &inner_cheapest_total {
+                    self.try_nestloop_path(st, joinrel, &outerpath, innerpath, &merge_pathkeys, jointype, extra)?;
+                }
+            } else if nestjoin_ok {
+                for innerpath in self.rels[innerrel].cheapest_parameterized_paths.clone() {
+                    self.try_nestloop_path(st, joinrel, &outerpath, &innerpath, &merge_pathkeys, jointype, extra)?;
+                    if let Some(mpath) = self.get_memoize_path(st, innerrel, outerrel, &innerpath, &outerpath, jointype, extra)? {
+                        self.try_nestloop_path(st, joinrel, &outerpath, &mpath, &merge_pathkeys, jointype, extra)?;
+                    }
+                }
+                if let Some(matpath) = &matpath {
+                    self.try_nestloop_path(st, joinrel, &outerpath, matpath, &merge_pathkeys, jointype, extra)?;
+                }
+            }
+            if save_jointype == JoinType::UniqueOuter {
+                continue;
+            }
+            if let Some(innerpath) = &inner_cheapest_total {
+                self.generate_mergejoin_paths(st, joinrel, innerrel, &outerpath, save_jointype, extra, useallclauses, innerpath, &merge_pathkeys, false)?;
+            }
+        }
+        if self.considers_partial(joinrel, outerrel) && !matches!(save_jointype, JoinType::UniqueOuter | JoinType::Full | JoinType::Right | JoinType::RightAnti) {
+            if nestjoin_ok {
+                self.consider_parallel_nestloop(st, joinrel, outerrel, innerrel, save_jointype, extra)?;
+            }
+            if !inner_cheapest_total.as_ref().is_some_and(|p| p.parallel_safe) {
+                if save_jointype == JoinType::UniqueInner {
+                    return Ok(());
+                }
+                inner_cheapest_total = get_cheapest_parallel_safe_total_inner(&self.rels[innerrel].pathlist);
+            }
+            if let Some(innerpath) = inner_cheapest_total {
+                self.consider_parallel_mergejoin(st, joinrel, outerrel, innerrel, save_jointype, extra, &innerpath)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// PG `consider_parallel_mergejoin`.
+    fn consider_parallel_mergejoin(&mut self, st: &PlannerState, joinrel: RelId, outerrel: RelId, innerrel: RelId, jointype: JoinType, extra: &JoinPathExtraData, inner_cheapest_total: &Rc<Path>) -> Result<()> {
+        for outerpath in self.rels[outerrel].partial_pathlist.clone() {
+            let merge_pathkeys = self.build_join_pathkeys(joinrel, jointype, &outerpath.pathkeys);
+            self.generate_mergejoin_paths(st, joinrel, innerrel, &outerpath, jointype, extra, false, inner_cheapest_total, &merge_pathkeys, true)?;
+        }
+        Ok(())
+    }
+
+    /// PG `consider_parallel_nestloop`.
+    fn consider_parallel_nestloop(&mut self, st: &PlannerState, joinrel: RelId, outerrel: RelId, innerrel: RelId, save_jointype: JoinType, extra: &JoinPathExtraData) -> Result<()> {
+        let jointype = save_jointype.plain();
+        let outer = self.rels[outerrel].relids;
+        let Some(inner_cheapest_total) = self.rels[innerrel].cheapest_total_path.clone() else { return Ok(()) };
+        let keeps = save_jointype != JoinType::UniqueInner
+            && st.ctx.options.enable_material
+            && inner_cheapest_total.parallel_safe
+            && !inner_cheapest_total.required_outer.meets(outer)
+            && !inner_cheapest_total.materializes_output();
+        let matpath = keeps.then(|| Rc::new(self.create_material_path(st, &inner_cheapest_total)));
+        for outerpath in self.rels[outerrel].partial_pathlist.clone() {
+            let pathkeys = self.build_join_pathkeys(joinrel, jointype, &outerpath.pathkeys);
+            for mut innerpath in self.rels[innerrel].cheapest_parameterized_paths.clone() {
+                if !innerpath.parallel_safe {
+                    continue;
+                }
+                if save_jointype == JoinType::UniqueInner {
+                    if !Rc::ptr_eq(&innerpath, &inner_cheapest_total) {
+                        continue;
+                    }
+                    let Some(unique) = self.unique_side(st, innerrel, innerpath, true, extra)? else { continue };
+                    innerpath = unique;
+                }
+                self.try_partial_nestloop_path(st, joinrel, &outerpath, &innerpath, &pathkeys, jointype, extra)?;
+                if let Some(mpath) = self.get_memoize_path(st, innerrel, outerrel, &innerpath, &outerpath, jointype, extra)? {
+                    self.try_partial_nestloop_path(st, joinrel, &outerpath, &mpath, &pathkeys, jointype, extra)?;
+                }
+            }
+            if let Some(matpath) = &matpath {
+                self.try_partial_nestloop_path(st, joinrel, &outerpath, matpath, &pathkeys, jointype, extra)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// PG `hash_inner_and_outer`.
+    fn hash_inner_and_outer(&mut self, st: &PlannerState, joinrel: RelId, outerrel: RelId, innerrel: RelId, save_jointype: JoinType, extra: &JoinPathExtraData) -> Result<()> {
+        let relids = self.rels[joinrel].relids;
+        let (outer, inner) = (self.rels[outerrel].relids, self.rels[innerrel].relids);
+        let usable = |c: &usize| {
+            let c = &self.p.clauses[*c];
+            !(save_jointype.is_outer_join() && c.filters_in(relids)) && c.hashes && c.sides(outer, inner).is_some() && super::createplan::can_compare(st, c)
+        };
+        let hashclauses: Vec<usize> = extra.restrictlist.iter().copied().filter(usable).collect();
+        if hashclauses.is_empty() {
+            return Ok(());
+        }
+        let cheapest_startup_outer = self.rels[outerrel].cheapest_startup_path.clone();
+        let (Some(cheapest_total_outer), Some(mut cheapest_total_inner)) = (self.rels[outerrel].cheapest_total_path.clone(), self.rels[innerrel].cheapest_total_path.clone()) else {
+            return Ok(());
+        };
+        if cheapest_total_outer.required_outer.meets(inner) || cheapest_total_inner.required_outer.meets(outer) {
+            return Ok(());
+        }
+        let jointype = save_jointype.plain();
+        match save_jointype {
+            JoinType::UniqueOuter => {
+                let Some(unique) = self.unique_side(st, outerrel, cheapest_total_outer, true, extra)? else { return Ok(()) };
+                self.try_hashjoin_path(st, joinrel, &unique, &cheapest_total_inner, &hashclauses, jointype, extra)?;
+            }
+            JoinType::UniqueInner => {
+                let Some(unique) = self.unique_side(st, innerrel, cheapest_total_inner, true, extra)? else { return Ok(()) };
+                cheapest_total_inner = unique;
+                self.try_hashjoin_path(st, joinrel, &cheapest_total_outer, &cheapest_total_inner, &hashclauses, jointype, extra)?;
+                if let Some(startup) = cheapest_startup_outer.filter(|s| !Rc::ptr_eq(s, &cheapest_total_outer)) {
+                    self.try_hashjoin_path(st, joinrel, &startup, &cheapest_total_inner, &hashclauses, jointype, extra)?;
+                }
+            }
+            _ => {
+                if let Some(startup) = &cheapest_startup_outer {
+                    self.try_hashjoin_path(st, joinrel, startup, &cheapest_total_inner, &hashclauses, jointype, extra)?;
+                }
+                for outerpath in self.rels[outerrel].cheapest_parameterized_paths.clone() {
+                    if outerpath.required_outer.meets(inner) {
+                        continue;
+                    }
+                    for innerpath in self.rels[innerrel].cheapest_parameterized_paths.clone() {
+                        let done = cheapest_startup_outer.as_ref().is_some_and(|s| Rc::ptr_eq(s, &outerpath)) && Rc::ptr_eq(&innerpath, &cheapest_total_inner);
+                        if !innerpath.required_outer.meets(outer) && !done {
+                            self.try_hashjoin_path(st, joinrel, &outerpath, &innerpath, &hashclauses, jointype, extra)?;
+                        }
+                    }
+                }
+            }
+        }
+        if !self.considers_partial(joinrel, outerrel) || matches!(save_jointype, JoinType::UniqueOuter | JoinType::RightSemi) {
+            return Ok(());
+        }
+        let Some(cheapest_partial_outer) = self.rels[outerrel].partial_pathlist.first().cloned() else { return Ok(()) };
+        let cheapest_partial_inner = self.rels[innerrel].partial_pathlist.first().cloned();
+        if save_jointype != JoinType::UniqueInner && st.ctx.options.parallel.hash && shares_hash_table(jointype) {
+            if let Some(partial_inner) = cheapest_partial_inner {
+                self.try_partial_hashjoin_path(st, joinrel, &cheapest_partial_outer, &partial_inner, &hashclauses, jointype, extra, true)?;
+            }
+        }
+        let cheapest_safe_inner = if matches!(save_jointype, JoinType::Full | JoinType::Right | JoinType::RightAnti) {
+            None
+        } else if cheapest_total_inner.parallel_safe {
+            Some(cheapest_total_inner)
+        } else if save_jointype != JoinType::UniqueInner {
+            get_cheapest_parallel_safe_total_inner(&self.rels[innerrel].pathlist)
+        } else {
+            None
+        };
+        if let Some(safe_inner) = cheapest_safe_inner {
+            self.try_partial_hashjoin_path(st, joinrel, &cheapest_partial_outer, &safe_inner, &hashclauses, jointype, extra, false)?;
+        }
+        Ok(())
+    }
+
+    /// PG `select_mergejoin_clauses`: the conditions a merge join can go by, and whether there can be one.
+    fn select_mergejoin_clauses(&self, st: &PlannerState, joinrel: Relids, (outer, inner): (Relids, Relids), restrictlist: &[usize], jointype: JoinType) -> (Vec<usize>, bool) {
+        let mut result_list = Vec::new();
+        // An equality of two types is no key here, and still lets a RIGHT or FULL join run (`join::two_types`).
+        let (mut have_nonmergeable_joinclause, mut hashed) = (false, false);
+        for id in restrictlist {
+            let c = &self.p.clauses[*id];
+            if jointype.is_outer_join() && c.filters_in(joinrel) {
+                continue;
+            }
+            if !c.joins || c.families.is_empty() || !super::createplan::can_compare(st, c) {
+                match c.sides(outer, inner).and_then(|_| crate::join::equality_of_two_types(&c.expr)) {
+                    Some(op) => (have_nonmergeable_joinclause, hashed) = (have_nonmergeable_joinclause || !op.can_merge, hashed || op.can_hash),
+                    None => have_nonmergeable_joinclause |= !matches!(c.expr.kind, ExprKind::Const(_)),
+                }
+                continue;
+            }
+            // `EC_MUST_BE_REDUNDANT`.
+            let must_be_redundant = |class: Option<usize>| class.is_none_or(|id| self.p.classes.get(id).has_const);
+            if c.sides(outer, inner).is_none() || must_be_redundant(c.left_class) || must_be_redundant(c.right_class) {
+                have_nonmergeable_joinclause = true;
+                continue;
+            }
+            result_list.push(*id);
+        }
+        // A clause that only hashes leaves no hash keys here: a merge join without them stands in for PG's hash join.
+        let stands_in = hashed && !result_list.iter().any(|c| self.p.clauses[*c].hashes);
+        let mergejoin_allowed = match jointype {
+            JoinType::RightSemi => false,
+            JoinType::Right | JoinType::RightAnti | JoinType::Full => !have_nonmergeable_joinclause || stands_in,
+            _ => true,
+        };
+        (result_list, mergejoin_allowed)
+    }
+
+    /// PG `innerrel_is_unique`: the conditions leave at most one row of `innerrel` for each outer row.
+    fn innerrel_is_unique(&mut self, st: &PlannerState, joinrelids: Relids, outerrelids: Relids, innerrel: RelId, outer_join: bool, restrictlist: &[usize]) -> Result<bool> {
+        if restrictlist.is_empty() && self.rels[innerrel].is_join() {
+            return Ok(false);
+        }
+        let innerrelids = self.rels[innerrel].relids;
+        let Some(entry) = innerrelids.single().and_then(|id| self.p.entry(id)) else { return Ok(false) };
+        let member = self.rels[innerrel].child.clone();
+        let known = (member.is_some().then_some(innerrel), innerrelids, outerrelids);
+        if let Some(known) = self.unique_for_rels.get(&known) {
+            return Ok(*known);
+        }
+        let mut keys = Vec::new();
+        for c in restrictlist.iter().map(|c| &self.p.clauses[*c]) {
+            if (outer_join && c.filters_in(joinrelids)) || !c.joins || c.families.is_empty() {
+                continue;
+            }
+            let (Some(outer_is_left), Some((a, b))) = (c.sides(outerrelids, innerrelids), c.operands()) else { continue };
+            keys.push((self.p.plain(&c.compared(if outer_is_left { b } else { a }))?, c.families.to_vec()));
+        }
+        let unique = match &member {
+            _ if keys.is_empty() => false,
+            // A member goes by its own indexes.
+            Some(child) => match innerrelids.single().and_then(|id| child.members.get(&id)) {
+                Some((scan, _)) => {
+                    for (key, _) in &mut keys {
+                        *key = child.adjust(key.clone())?;
+                    }
+                    let plan = LogicalPlan { node: LogicalNode::Scan(scan.as_ref().clone()), ..entry.plan.clone() };
+                    crate::join::is_unique_by(st, &plan, &keys)
+                }
+                None => false,
+            },
+            None => crate::join::is_unique_by(st, &entry.plan, &keys),
+        };
+        self.unique_for_rels.insert(known, unique);
+        Ok(unique)
+    }
+}
+

@@ -227,7 +227,7 @@ fn family_equality(env: &CatalogEnv, like: Oid, left: BoundExpr, right: BoundExp
     let family = *env.families_of(like, btree, 3).first()?;
     let types = (left.ty.oid, right.ty.oid);
     let member = env.family_operators(family).into_iter().find(|m| m.purpose == b's' && m.strategy == 3 && (m.lefttype, m.righttype) == types)?;
-    crate::joins::classes::operation(env, member.operator, 0, left, right)
+    crate::optimizer::equivclass::operation(env, member.operator, 0, left, right)
 }
 
 /// Remove `a = b` among conjuncts that already compare `a` and `b` with the same constant, which leaves nothing for

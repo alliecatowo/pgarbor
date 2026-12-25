@@ -1,4 +1,6 @@
-//! What a FROM clause and its conditions ask for, before any way to answer it is looked at (PG `initsplan.c`).
+//! Ported from PostgreSQL's `src/backend/optimizer/plan/initsplan.c` under the PostgreSQL License (THIRD_PARTY_NOTICES.md).
+//!
+//! What a FROM clause and its conditions ask for, before any way to answer it is looked at.
 //!
 //! The tree of joins as it was written becomes three lists: the range entries, the outer joins and semijoins with the
 //! members each needs on its sides, and the conditions with the members each needs to be evaluated. Any order of joins
@@ -12,8 +14,9 @@ use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind, NullTest};
 use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_types::TypeId;
 
-use super::classes::{Classes, Operators};
-use super::computed::Computed;
+use super::equivclass::{Classes, Operators};
+use super::pathnodes::{ChildRel, RelId};
+use super::placeholder::Computed;
 use super::relids::{NullSets, Relids, ABOVE};
 use crate::context::PlannerState;
 use crate::join::sort_key;
@@ -79,6 +82,10 @@ pub(crate) struct Entry {
     pub node: Option<crate::plan::PlanNode>,
     /// The other ways to read it, each in an order that this plan does not have.
     pub others: Vec<std::rc::Rc<crate::paths::Path>>,
+    /// Those that workers share.
+    pub partial: Vec<std::rc::Rc<crate::paths::Path>>,
+    /// A table with members, whose scans the paths here put together.
+    pub inherits: bool,
 }
 
 impl Entry {
@@ -280,15 +287,43 @@ pub(crate) struct Problem {
     /// The share of each join condition once the entries have their rows, so that the search estimates it once (PG
     /// `RestrictInfo.norm_selec` and `outer_selec`). `None` before that.
     pub shares: Option<RefCell<HashMap<ShareKey, f64>>>,
+    /// Set while a member of an append relation, or a join of members, is looked at: estimates then go by the values of the
+    /// members instead of those of the tables that the query names.
+    pub view: Option<(RelId, Rc<ChildRel>)>,
 }
 
-/// A condition, and for a semijoin or antijoin the relations on its right and their rows.
-pub(crate) type ShareKey = (usize, Option<(Relids, u64)>);
+/// A condition, for a semijoin or antijoin the relations on its right and their rows, and the member rel it is looked at in.
+pub(crate) type ShareKey = (usize, Option<(Relids, u64)>, Option<RelId>);
 
 /// Columns of each entry as they are at some place: made NULL by which joins.
 pub(crate) type Visible = HashMap<u32, Relids>;
 
 impl Problem {
+    /// The scan of range entry `id`, or of the member that stands for it in the rel that is looked at.
+    pub fn scan_of(&self, id: u32) -> Option<&LogicalScan> {
+        match self.view.as_ref().and_then(|(_, child)| child.members.get(&id)) {
+            Some((scan, _)) => Some(scan.as_ref()),
+            None => self.entry(id).and_then(Entry::scan),
+        }
+    }
+
+    /// The rows of range entry `id`, or of the member that stands for it.
+    pub fn rows_of(&self, id: u32) -> Option<f64> {
+        match self.view.as_ref().and_then(|(_, child)| child.members.get(&id)) {
+            Some((_, rows)) => Some(*rows),
+            None => self.entry(id).map(|e| e.rows),
+        }
+    }
+
+    /// `e`, without what may have made its columns NULL, in the terms of the rel that is looked at.
+    pub fn in_view(&self, e: &BoundExpr) -> Result<BoundExpr> {
+        let e = self.plain(e)?;
+        match &self.view {
+            Some((_, child)) => child.adjust(e),
+            None => Ok(e),
+        }
+    }
+
     pub fn entry(&self, id: u32) -> Option<&Entry> {
         self.entries.get(id as usize).and_then(Option::as_ref)
     }

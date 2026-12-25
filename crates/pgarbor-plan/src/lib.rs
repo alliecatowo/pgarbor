@@ -47,7 +47,7 @@ pub mod inline;
 mod range_support;
 pub mod join;
 mod join_removal;
-mod joins;
+mod optimizer;
 pub mod logical;
 mod minmax;
 mod narrow;
