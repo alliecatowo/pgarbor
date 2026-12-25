@@ -545,6 +545,9 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             };
             let never = is_const_false(&scan_with_quals.quals);
             let mut node = index::choose_scan(st, &scan_with_quals, &wanted)?;
+            if let NodeKind::IndexScan(s) = &mut node.kind {
+                qual_order::order_index_cond(st.ctx.env, scan.rt_index, &mut s.index_cond, &mut s.tested);
+            }
             narrow::set_scan_width(st, &mut node, table.oid, &scan_with_quals)?;
             // The scan's layout is the table row (bind-time `Column`s of the range entry) plus the
             // trailing rowid slot when requested. The planner owns this layout (setrefs matches it).
