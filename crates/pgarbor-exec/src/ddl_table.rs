@@ -83,6 +83,9 @@ fn create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result<ExecResu
         }
     }
     crate::rel_locks::lock_create_table(cx, spec)?;
+    if let Some(of) = &spec.extra.partition_of {
+        check_not_in_use(cx, cx.se.env.snapshot(), of.parent, "CREATE TABLE .. PARTITION OF")?;
+    }
     let locked = lock_new_name(cx, spec.namespace, &spec.name);
     let (created, outcome) = locked.and_then(|()| run_ddl(cx, |ddl| ddl.create_table(spec))).map_err(|e| {
         let e = crate::ddl_objects::name_lost_wait(cx, crate::ddl_objects::NameIndex::Relation, spec.namespace, &spec.name, e);

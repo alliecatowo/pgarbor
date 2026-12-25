@@ -257,6 +257,8 @@ const DATABASE_USERS_WAIT: std::time::Duration = std::time::Duration::from_secs(
 // CONTRACT
 #[derive(Debug)]
 pub struct Txn {
+    /// Table locks granted that the transaction did not hold before ([`Txn::relation_locks_taken`]).
+    pub(crate) relation_locks_taken: u64,
     pub(crate) engine: Arc<Engine>,
     pub(crate) session: Arc<SessionShared>,
     pub(crate) id: TxnId,
@@ -425,6 +427,7 @@ impl Txn {
             initial: opts.clone(),
             read_only,
             temp_writes: false,
+            relation_locks_taken: 0,
             untracked_reads: false,
             deferrable: opts.deferrable,
             state: TxnState::InProgress,
@@ -1461,7 +1464,15 @@ impl Txn {
     pub fn lock_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<AcquireResult> {
         let tag = LockTag::Relation { branch: self.branch, database: self.database, relid };
         let scope = LockScope::Transaction { txn: self.id, subxact: self.current_subxact() };
-        self.engine.locks().acquire(&self.session, scope, &tag, mode, policy, &self.limits)
+        let granted = self.engine.locks().acquire(&self.session, scope, &tag, mode, policy, &self.limits)?;
+        self.relation_locks_taken += u64::from(granted == AcquireResult::Acquired { newly: true });
+        Ok(granted)
+    }
+
+    /// How many table locks the transaction has newly taken. PostgreSQL reads what other sessions did to
+    /// definitions when it takes one.
+    pub fn relation_locks_taken(&self) -> u64 {
+        self.relation_locks_taken
     }
 
     /// Give back one `lock_relation` grant taken in the current subtransaction, for a momentary

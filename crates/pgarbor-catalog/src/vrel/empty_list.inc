@@ -2,6 +2,9 @@
 
 /// Correctly-empty system relations.
 pub static EMPTY_RELATIONS: &[EmptyRelation] = &[
+    EmptyRelation(relid::PG_SHMEM_ALLOCATIONS),
+    EmptyRelation(relid::PG_BACKEND_MEMORY_CONTEXTS),
+    EmptyRelation(relid::PG_AIOS),
     EmptyRelation(relid::IS_TRANSFORMS),
     EmptyRelation(relid::PG_FILE_SETTINGS),
     EmptyRelation(relid::PG_HBA_FILE_RULES),
@@ -25,6 +28,9 @@ pub static EMPTY_RELATIONS: &[EmptyRelation] = &[
 
 /// (oid, qualified name, reason) for every entry of [`EMPTY_RELATIONS`].
 pub static EMPTY_REASONS: &[(Oid, &str, &str)] = &[
+    (relid::PG_SHMEM_ALLOCATIONS, "pg_catalog.pg_shmem_allocations", "there is no shared memory segment"),
+    (relid::PG_BACKEND_MEMORY_CONTEXTS, "pg_catalog.pg_backend_memory_contexts", "memory is not allocated in contexts"),
+    (relid::PG_AIOS, "pg_catalog.pg_aios", "every I/O is synchronous, so none is ever in flight"),
     (relid::IS_TRANSFORMS, "information_schema.transforms", "transforms are unsupported"),
     (relid::PG_FILE_SETTINGS, "pg_catalog.pg_file_settings", "there is no configuration file"),
     (relid::PG_HBA_FILE_RULES, "pg_catalog.pg_hba_file_rules", "there is no pg_hba.conf"),
