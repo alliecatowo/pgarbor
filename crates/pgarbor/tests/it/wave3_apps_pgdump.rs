@@ -431,7 +431,7 @@ fn extended_protocol_portals_formats_and_error_recovery() {
         "34000"
     );
     assert!(s.in_error_state());
-    assert_eq!(s.sync().expect("sync after portal error"), TxnStatus::InFailedTransaction);
+    assert_eq!(s.sync().expect("sync after portal error"), TxnStatus::Failed);
     assert!(!s.in_error_state());
     s.simple_query("ROLLBACK").expect("rollback");
 
