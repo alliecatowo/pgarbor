@@ -17,6 +17,10 @@ use pgarbor_plan::plan::{JoinType, NodeKind, PlanNode};
 use pgarbor_sql::ir::{BoundExpr, ExprKind, OpRef};
 use pgarbor_types::{compare, Datum, TypeId};
 
+use pgarbor_types::composite::{Record, Stamp};
+use pgarbor_types::context::RowTypeVersion;
+use pgarbor_types::{record_version, TypeEnv};
+
 use crate::build::BuildCtx;
 use crate::eval::{eval, eval_opt_qual, eval_qual};
 use crate::runtime::{Executor, Row, RowSource};
@@ -37,6 +41,9 @@ pub enum Recheck {
     Join(Box<Join>),
     /// Any other source: PostgreSQL takes the row it had (`ROW_MARK_COPY`).
     Kept,
+    /// Kept rows of functions that return composite types, with the version each type had when the statement began.
+    /// PostgreSQL stores the whole-row value it formed then, which the type's definition must still be able to read.
+    KeptRows { types: Vec<Oid>, versions: RefCell<Vec<(Oid, RowTypeVersion)>> },
     /// Rows of the table are not in the output row, so the plan cannot run again.
     Unknown,
 }
@@ -125,8 +132,8 @@ impl Recheck {
                 let made_anew = matches!(input, Recheck::Result { .. });
                 let lost = |slot: usize| !made_anew && from.get(slot).is_none_or(Option::is_none);
                 // A condition on a column that did not come up cannot be tested again.
-                if matches!(input, Recheck::Kept) || (0..from.len()).any(|slot| lost(slot) && input.tests(slot)) {
-                    return Recheck::Kept;
+                if matches!(input, Recheck::Kept | Recheck::KeptRows { .. }) || (0..from.len()).any(|slot| lost(slot) && input.tests(slot)) {
+                    return if matches!(input, Recheck::KeptRows { .. }) { input } else { Recheck::Kept };
                 }
                 let reads_lost = |e: &BoundExpr| e.any(&mut |x| matches!(&x.kind, ExprKind::InputRef(i) if lost(*i as usize)));
                 let exprs = p.exprs.iter().map(|e| (!reads_lost(e)).then(|| e.clone())).collect();
@@ -150,6 +157,10 @@ impl Recheck {
                 let keys = sides.map(|(o, i)| JoinKey { outer: o.expr.clone(), inner: i.expr.clone(), op: None });
                 join(n.join_type, &n.left, &n.right, None, keys.collect(), &n.qual)
             }
+            NodeKind::FunctionScan(scan) => Recheck::KeptRows {
+                types: scan.funcs.iter().map(|f| f.expr.ty.oid).collect(),
+                versions: RefCell::default(),
+            },
             _ => Recheck::Kept,
         }
     }
@@ -193,8 +204,8 @@ impl Recheck {
                     })
             }
             Recheck::Join(join) => join.tests(slot, &reads),
-            Recheck::Kept => true,
-            Recheck::Result { .. } | Recheck::Unknown => false,
+            Recheck::Kept | Recheck::KeptRows { .. } => true,
+            Recheck::Result { .. } | Recheck::KeptRows { .. } | Recheck::Unknown => false,
         }
     }
 
@@ -212,7 +223,7 @@ impl Recheck {
                 Some(inner) => join.inner.reaches(inner),
                 None => join.outer.reaches(slot),
             },
-            Recheck::Result { .. } | Recheck::Kept | Recheck::Unknown => false,
+            Recheck::Result { .. } | Recheck::Kept | Recheck::KeptRows { .. } | Recheck::Unknown => false,
         }
     }
 
@@ -254,6 +265,12 @@ impl Recheck {
                 join.outer.open(b)?;
                 join.inner.open(b)
             }
+            Recheck::KeptRows { types, versions } => {
+                let env = &b.cx.se.env;
+                *versions.borrow_mut() =
+                    types.iter().filter_map(|ty| Some((*ty, env.row_version(*ty, usize::MAX)?))).collect();
+                Ok(())
+            }
             Recheck::Scan { .. } | Recheck::Result { .. } | Recheck::Kept | Recheck::Unknown => Ok(()),
         }
     }
@@ -262,6 +279,15 @@ impl Recheck {
     pub(crate) fn run(&self, ex: &mut Executor, row: &[Datum], was: &[Datum]) -> Result<Option<Row>> {
         match self {
             Recheck::Kept => Ok(Some(row.to_vec())),
+            Recheck::KeptRows { versions, .. } => {
+                let io = ex.cx.se.io_ctx();
+                for (ty, was) in versions.borrow().iter() {
+                    // A value as the statement formed it, to be judged as any stored one is (`heap_datum_check`).
+                    let formed = Record::with_stamp(vec![Datum::Null; was.natts], Stamp::new(*ty, was.version));
+                    record_version::check_fields(io.env, io.config.composite_mismatch, *ty, &formed)?;
+                }
+                Ok(Some(row.to_vec()))
+            }
             Recheck::Unknown => {
                 Err(PgError::new(SqlState::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"))
             }
