@@ -72,6 +72,62 @@ pub(crate) fn pull_up(st: &mut PlannerState, sel: &BoundSelect) -> Result<Option
     Ok(Some((out, pulled)))
 }
 
+/// Pull up `EXISTS` / `IN` sublinks inside `sel` directly into `sel.from` (PG `pull_up_sublinks`).
+pub(crate) fn pull_up_into_from(st: &mut PlannerState, sel: &BoundSelect) -> Result<Option<BoundSelect>> {
+    let Some((mut out, pulled)) = pull_up(st, sel)? else { return Ok(None) };
+    if !pulled.is_empty() {
+        let join = |kind, left, right, quals| {
+            FromItem::Join(Box::new(JoinItem { kind, left, right, quals, using: Vec::new(), using_alias: None, alias: None }))
+        };
+        if let Some(base) = out.from.into_iter().reduce(|a, b| join(JoinKind::Inner, a, b, None)) {
+            out.from = vec![joined(base, pulled)];
+        } else {
+            out.from = Vec::new();
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Preprocess simple subqueries in `sel.range_table` with [`pull_up_into_from`] before
+/// `pull_up::pull_up_subqueries` runs (matching PG `pull_up_simple_subquery` calling
+/// `pull_up_sublinks(subroot)` so joins like `t1 JOIN LATERAL (t2 WHERE t2.a IN (... t1.a+t3.a ...))`
+/// keep `t2 SEMI JOIN t3` nested under `t1`).
+pub(crate) fn pull_up_subquery_sublinks(st: &mut PlannerState, sel: &BoundSelect) -> Result<Option<BoundSelect>> {
+    let mut out: Option<BoundSelect> = None;
+    for idx in 0..sel.range_table.len() {
+        let entry = &sel.range_table[idx];
+        if entry.access.rls_wrapper || crate::row_marks::is_barrier(st, entry.access.view) {
+            continue;
+        }
+        let RangeKind::Subquery { query } = &entry.kind else { continue };
+        let QueryBody::Select(sub) = &query.body else { continue };
+        let simple = query.ctes.is_empty()
+            && query.locking.is_empty()
+            && query.order_by.is_empty()
+            && query.limit.is_none()
+            && query.offset.is_none()
+            && !(sub.has_aggs || sub.has_windows || sub.has_target_srfs)
+            && sub.windows.is_empty()
+            && sub.having.is_none()
+            && sub.group_by.exprs.is_empty()
+            && sub.group_by.sets.is_none()
+            && matches!(sub.distinct, DistinctSpec::None);
+        if !simple {
+            continue;
+        }
+        let nested = pull_up_subquery_sublinks(st, sub)?;
+        let cur_sub = nested.as_ref().unwrap_or(sub);
+        let pulled = pull_up_into_from(st, cur_sub)?;
+        if let Some(new_sub) = pulled.or(nested) {
+            let next = out.get_or_insert_with(|| sel.clone());
+            if let RangeKind::Subquery { query: q } = &mut next.range_table[idx].kind {
+                *q = Box::new(BoundQuery { body: QueryBody::Select(Box::new(new_sub)), ..(**q).clone() });
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Whether a condition of a join below `item` has what `f` looks for.
 fn asks(item: &FromItem, f: &dyn Fn(&BoundExpr) -> bool) -> bool {
     match item {
@@ -535,4 +591,164 @@ fn note_ctes(q: &mut BoundQuery, found: &mut bool) -> Result<()> {
         note_ctes(&mut (*q).clone(), found)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pgarbor_sql::ir::{OutputColumn, TargetEntry};
+    use pgarbor_types::TypeId;
+
+    #[test]
+    fn pull_up_subquery_sublinks_keeps_semi_join_inside_lateral_subquery() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let ctx = crate::context::PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: crate::context::PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        let int_col = |name: &str| RangeColumn { name: name.into(), ty: TypeId::INT4, dropped: false, mark: Default::default() };
+        let t1_a_in_t3 = BoundExpr::column(2, 1, 1, TypeId::INT4);
+        let t3_a = BoundExpr::column(0, 1, 1, TypeId::INT4);
+        let add_op = pgarbor_sql::ir::OpRef { op: 551, proc: 177, name: "+".into(), volatility: pgarbor_types::catalog_data::Volatility::Immutable, strict: true, collation: 0 };
+        let eq_op = pgarbor_sql::ir::OpRef { op: 96, proc: 65, name: "=".into(), volatility: pgarbor_types::catalog_data::Volatility::Immutable, strict: true, collation: 0 };
+        let t3_target = BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op: add_op, args: vec![t1_a_in_t3, t3_a] })), TypeId::INT4);
+        let rel_kind = |alias: &str| RangeKind::Relation {
+            oid: 99999,
+            schema: "pg_temp".into(),
+            name: alias.into(),
+            rel_kind: pgarbor_catalog::model::RelKind::Table,
+            only: false,
+            pseudo: None,
+            sample: None,
+        };
+        let t3_query = BoundQuery {
+            body: QueryBody::Select(Box::new(BoundSelect {
+                range_table: vec![RangeEntry {
+                    kind: rel_kind("tbl_rs"),
+                    alias: "t3".into(),
+                    written_alias: true,
+                    columns: vec![int_col("a")],
+                    lateral: false,
+                    visible: true,
+                    access: Default::default(),
+                }],
+                from: vec![FromItem::Range(1)],
+                where_: None,
+                target_list: vec![TargetEntry { expr: t3_target, name: "?column?".into(), junk: false, origin: None }],
+                group_by: Default::default(),
+                having: None,
+                distinct: DistinctSpec::None,
+                windows: Vec::new(),
+                has_aggs: false,
+                has_windows: false,
+                has_target_srfs: false,
+                has_sublinks: false,
+            })),
+            ctes: Vec::new(),
+            output: vec![OutputColumn { name: "?column?".into(), ty: TypeId::INT4, origin: None }],
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+            limit_with_ties: false,
+            limit_all: false,
+            locking: Vec::new(),
+        };
+        let t2_a = BoundExpr::column(0, 1, 1, TypeId::INT4);
+        let sublink = BoundExpr::new(
+            ExprKind::SubLink(Box::new(SubLink {
+                kind: SubLinkKind::Any,
+                test: Some(Box::new(t2_a)),
+                ops: vec![eq_op],
+                eq_ops: Vec::new(),
+                subquery: Arc::new(t3_query),
+            })),
+            TypeId::BOOL,
+        );
+        let t2_query = BoundQuery {
+            body: QueryBody::Select(Box::new(BoundSelect {
+                range_table: vec![RangeEntry {
+                    kind: rel_kind("tbl_rs"),
+                    alias: "t2".into(),
+                    written_alias: true,
+                    columns: vec![int_col("a")],
+                    lateral: false,
+                    visible: true,
+                    access: Default::default(),
+                }],
+                from: vec![FromItem::Range(1)],
+                where_: Some(sublink),
+                target_list: vec![TargetEntry { expr: BoundExpr::column(0, 1, 1, TypeId::INT4), name: "a".into(), junk: false, origin: None }],
+                group_by: Default::default(),
+                having: None,
+                distinct: DistinctSpec::None,
+                windows: Vec::new(),
+                has_aggs: false,
+                has_windows: false,
+                has_target_srfs: false,
+                has_sublinks: true,
+            })),
+            ctes: Vec::new(),
+            output: vec![OutputColumn { name: "a".into(), ty: TypeId::INT4, origin: None }],
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+            limit_with_ties: false,
+            limit_all: false,
+            locking: Vec::new(),
+        };
+        let outer = BoundSelect {
+            range_table: vec![
+                RangeEntry {
+                    kind: rel_kind("tbl_rs"),
+                    alias: "t1".into(),
+                    written_alias: true,
+                    columns: vec![int_col("a")],
+                    lateral: false,
+                    visible: true,
+                    access: Default::default(),
+                },
+                RangeEntry {
+                    kind: RangeKind::Subquery { query: Box::new(t2_query) },
+                    alias: "unnamed_subquery".into(),
+                    written_alias: false,
+                    columns: vec![int_col("a")],
+                    lateral: true,
+                    visible: true,
+                    access: Default::default(),
+                },
+            ],
+            from: vec![FromItem::Join(Box::new(JoinItem {
+                kind: JoinKind::Inner,
+                left: FromItem::Range(1),
+                right: FromItem::Range(2),
+                quals: Some(BoundExpr::bool_const(true)),
+                using: Vec::new(),
+                using_alias: None,
+                alias: None,
+            }))],
+            where_: None,
+            target_list: vec![TargetEntry { expr: BoundExpr::column(0, 1, 1, TypeId::INT4), name: "a".into(), junk: false, origin: None }],
+            group_by: Default::default(),
+            having: None,
+            distinct: DistinctSpec::None,
+            windows: Vec::new(),
+            has_aggs: false,
+            has_windows: false,
+            has_target_srfs: false,
+            has_sublinks: false,
+        };
+        let rewritten = pull_up_subquery_sublinks(&mut st, &outer)?.expect("subquery sublink pulled up");
+        let RangeKind::Subquery { query } = &rewritten.range_table[1].kind else { unreachable!() };
+        let QueryBody::Select(sub) = &query.body else { unreachable!() };
+        assert!(sub.where_.is_none());
+        let [FromItem::Join(j)] = sub.from.as_slice() else { panic!("expected Semi Join in subquery FROM: {:?}", sub.from) };
+        assert_eq!(j.kind, JoinKind::Semi);
+        Ok(())
+    }
 }
