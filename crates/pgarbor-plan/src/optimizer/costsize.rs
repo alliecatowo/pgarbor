@@ -6,18 +6,38 @@
 use std::rc::Rc;
 
 use pgarbor_common::Result;
-use pgarbor_sql::ir::BoundExpr;
+use pgarbor_sql::ir::{BoundExpr, FrameBound, FrameUnits};
+use pgarbor_types::Datum;
 
 use super::clausesel::Partners;
 use super::initsplan::{Kind, Special};
 use super::pathnodes::{AppendPath, JoinCostWorkspace, JoinPathExtraData, JoinType, Path, PathKey, PathNode, PlannerInfo, RelId, RelOptInfo, SemiAntiJoinFactors, UniqueMethod};
 use super::relids::Relids;
 use crate::context::PlannerState;
-use crate::cost::{CPU_OPERATOR_COST, CPU_TUPLE_COST, SEQ_PAGE_COST};
+use crate::cost::{CPU_OPERATOR_COST, CPU_TUPLE_COST, RANDOM_PAGE_COST, SEQ_PAGE_COST};
 use crate::join_cost::Span;
 use crate::join_size;
+use crate::plan::{AggStrategy, SortKeySpec};
 use crate::relstats::clamp_rows;
 use crate::scan_cost::{Cost, SortSize};
+
+/// PG `DEFAULT_INEQ_SEL` (selfuncs.c).
+const DEFAULT_INEQ_SEL: f64 = 1.0 / 3.0;
+
+/// PG `QualCost`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct QualCost {
+    pub startup: f64,
+    pub per_tuple: f64,
+}
+
+/// PG `AggClauseCosts`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AggClauseCosts {
+    pub trans_cost: QualCost,
+    pub final_cost: QualCost,
+    pub transition_space: f64,
+}
 
 const BLCKSZ: f64 = 8192.0;
 /// `APPEND_CPU_COST_MULTIPLIER`.
@@ -661,6 +681,247 @@ pub(crate) fn compute_parallel_worker(st: &PlannerState, rel: &RelOptInfo, heap_
     parallel_workers.min(max_workers)
 }
 
+/// Output of `cost_agg`, `cost_windowagg`, and `cost_group`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct UpperCost {
+    pub cost: Cost,
+    pub rows: f64,
+    pub disabled_nodes: u32,
+}
+
+/// PG `cost_qual_eval` for a list of expressions.
+pub(crate) fn cost_qual_eval_exprs(st: &PlannerState, quals: &[BoundExpr]) -> QualCost {
+    let per_tuple = quals
+        .iter()
+        .map(|q| crate::qual_order::per_row(st.ctx.env, &st.subplans, q) * CPU_OPERATOR_COST)
+        .sum();
+    QualCost { startup: 0.0, per_tuple }
+}
+
+/// PG `cost_agg` (src/backend/optimizer/path/costsize.c).
+///
+/// Determines the cost of performing an Agg plan node, including the cost of its input.
+/// When `mixed` is true, behaves as `AGG_MIXED` (grouped sets mixing sorted and hashed).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cost_agg(
+    st: &PlannerState,
+    aggstrategy: AggStrategy,
+    mixed: bool,
+    aggcosts: Option<&AggClauseCosts>,
+    num_group_cols: usize,
+    num_groups: f64,
+    num_trans: usize,
+    quals: &[BoundExpr],
+    mut disabled_nodes: u32,
+    input_cost: Cost,
+    input_tuples: f64,
+    input_width: f64,
+) -> Result<UpperCost> {
+    let dummy = AggClauseCosts::default();
+    let aggcosts = aggcosts.unwrap_or(&dummy);
+    let enable_hashagg = st.ctx.options.enable_hashagg;
+    let num_group_cols_f = num_group_cols as f64;
+    let (mut startup_cost, mut total_cost, mut output_tuples);
+    if aggstrategy == AggStrategy::Plain && !mixed {
+        startup_cost = input_cost.total;
+        startup_cost += aggcosts.trans_cost.startup;
+        startup_cost += aggcosts.trans_cost.per_tuple * input_tuples;
+        startup_cost += aggcosts.final_cost.startup;
+        startup_cost += aggcosts.final_cost.per_tuple;
+        total_cost = startup_cost + CPU_TUPLE_COST;
+        output_tuples = 1.0;
+    } else if aggstrategy == AggStrategy::Sorted || mixed {
+        startup_cost = input_cost.startup;
+        total_cost = input_cost.total;
+        if mixed && !enable_hashagg {
+            disabled_nodes += 1;
+        }
+        // Keep the same intermediate order as the hashed case to avoid roundoff drift.
+        total_cost += aggcosts.trans_cost.startup;
+        total_cost += aggcosts.trans_cost.per_tuple * input_tuples;
+        total_cost += (CPU_OPERATOR_COST * num_group_cols_f) * input_tuples;
+        total_cost += aggcosts.final_cost.startup;
+        total_cost += aggcosts.final_cost.per_tuple * num_groups;
+        total_cost += CPU_TUPLE_COST * num_groups;
+        output_tuples = num_groups;
+    } else {
+        // AGG_HASHED
+        startup_cost = input_cost.total;
+        if !enable_hashagg {
+            disabled_nodes += 1;
+        }
+        startup_cost += aggcosts.trans_cost.startup;
+        startup_cost += aggcosts.trans_cost.per_tuple * input_tuples;
+        startup_cost += (CPU_OPERATOR_COST * num_group_cols_f) * input_tuples;
+        startup_cost += aggcosts.final_cost.startup;
+        total_cost = startup_cost;
+        total_cost += aggcosts.final_cost.per_tuple * num_groups;
+        total_cost += CPU_TUPLE_COST * num_groups;
+        output_tuples = num_groups;
+    }
+
+    // Spill costs for hashed/mixed aggregation (`hash_agg_entry_size` / `hash_agg_set_limits`).
+    if aggstrategy == AggStrategy::Hashed || mixed {
+        let memory = st.ctx.options.hash_mem;
+        let hashentrysize = 16.0 + maxalign(16.0 + input_width) + 8.0 * num_trans as f64 + aggcosts.transition_space;
+        if memory > 0.0 && num_groups * hashentrysize > memory {
+            let max_partitions = ((memory * 0.25) / BLCKSZ - 1.0).clamp(4.0, 1024.0);
+            let raw_parts = (1.0 + 1.5 * num_groups * hashentrysize / memory).min(max_partitions);
+            let num_partitions = 2f64.powf(raw_parts.floor().max(1.0).log2().ceil()).max(2.0);
+            let buffers = (num_partitions + 1.0) * BLCKSZ;
+            let mem_limit = if memory > 4.0 * buffers { memory - buffers } else { memory * 0.75 }.max(1.0);
+            let ngroups_limit = (mem_limit / hashentrysize.max(1.0)).max(1.0);
+            let nbatches = ((num_groups * hashentrysize) / mem_limit).max(num_groups / ngroups_limit).ceil().max(1.0);
+            let depth = (nbatches.ln() / num_partitions.ln()).ceil().max(0.0);
+            let pages = relation_byte_size(input_tuples, input_width) / BLCKSZ;
+            let pages_written = pages * depth * 2.0;
+            let pages_read = pages * depth * 2.0;
+            startup_cost += pages_written * RANDOM_PAGE_COST;
+            total_cost += pages_written * RANDOM_PAGE_COST;
+            total_cost += pages_read * SEQ_PAGE_COST;
+            let spill_cost = depth * input_tuples * 2.0 * CPU_TUPLE_COST;
+            startup_cost += spill_cost;
+            total_cost += spill_cost;
+        }
+    }
+
+    if !quals.is_empty() {
+        let qual_cost = cost_qual_eval_exprs(st, quals);
+        startup_cost += qual_cost.startup;
+        total_cost += qual_cost.startup + output_tuples * qual_cost.per_tuple;
+        let mut sel = 1.0;
+        for q in quals {
+            sel *= crate::cost::selectivity(q)?;
+        }
+        output_tuples = clamp_rows(output_tuples * sel);
+    }
+
+    Ok(UpperCost { cost: Cost { startup: startup_cost, total: total_cost }, rows: output_tuples, disabled_nodes })
+}
+
+/// PG `get_windowclause_startup_tuples` (src/backend/optimizer/path/costsize.c).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn get_windowclause_startup_tuples(
+    st: &PlannerState,
+    lp: &crate::logical::LogicalPlan,
+    partition_by: &[BoundExpr],
+    order_by: &[SortKeySpec],
+    units: FrameUnits,
+    end: &FrameBound,
+    input_tuples: f64,
+) -> Result<f64> {
+    let partition_tuples = if !partition_by.is_empty() {
+        let (num_partitions, _) = join_size::groups(st, lp, partition_by, input_tuples)?;
+        input_tuples / num_partitions.max(1.0)
+    } else {
+        input_tuples
+    };
+    let peer_tuples = if !order_by.is_empty() {
+        let order_exprs: Vec<BoundExpr> = order_by.iter().map(|k| k.expr.clone()).collect();
+        let (num_groups, _) = join_size::groups(st, lp, &order_exprs, partition_tuples)?;
+        partition_tuples / num_groups.max(1.0)
+    } else {
+        1.0
+    };
+    let mut return_tuples = match end {
+        FrameBound::UnboundedFollowing => partition_tuples,
+        FrameBound::CurrentRow => match units {
+            FrameUnits::Rows => 1.0,
+            FrameUnits::Range | FrameUnits::Groups => {
+                if order_by.is_empty() { partition_tuples } else { peer_tuples }
+            }
+        },
+        FrameBound::Preceding(_) => 1.0,
+        FrameBound::Following(offset_expr) => {
+            let end_offset_value = match offset_expr.as_const() {
+                Some(Datum::Null) => 1.0,
+                Some(Datum::Int2(n)) => f64::from(*n),
+                Some(Datum::Int4(n)) => f64::from(*n),
+                Some(Datum::Int8(n)) => *n as f64,
+                _ => partition_tuples / peer_tuples.max(1.0) * DEFAULT_INEQ_SEL,
+            };
+            match units {
+                FrameUnits::Rows => end_offset_value + 1.0,
+                FrameUnits::Range | FrameUnits::Groups => peer_tuples * (end_offset_value + 1.0),
+            }
+        }
+        FrameBound::UnboundedPreceding => 1.0,
+    };
+    if !partition_by.is_empty() || !order_by.is_empty() {
+        return_tuples = (return_tuples + 1.0).min(partition_tuples);
+    } else {
+        return_tuples = return_tuples.min(partition_tuples);
+    }
+    Ok(clamp_rows(return_tuples))
+}
+
+/// PG `cost_windowagg` (src/backend/optimizer/path/costsize.c).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cost_windowagg(
+    st: &PlannerState,
+    lp: &crate::logical::LogicalPlan,
+    window_funcs: &[BoundExpr],
+    partition_by: &[BoundExpr],
+    order_by: &[SortKeySpec],
+    units: FrameUnits,
+    end: &FrameBound,
+    input_disabled_nodes: u32,
+    input_cost: Cost,
+    input_tuples: f64,
+) -> Result<UpperCost> {
+    let mut startup_cost = input_cost.startup;
+    let mut total_cost = input_cost.total;
+    for f in window_funcs {
+        let mut wfunccost = CPU_OPERATOR_COST;
+        if let pgarbor_sql::ir::ExprKind::WindowFunc(wf) = &f.kind {
+            let args = cost_qual_eval_exprs(st, &wf.args);
+            startup_cost += args.startup;
+            wfunccost += args.per_tuple;
+            if let Some(filter) = &wf.filter {
+                let fc = cost_qual_eval_exprs(st, std::slice::from_ref(filter.as_ref()));
+                startup_cost += fc.startup;
+                wfunccost += fc.per_tuple;
+            }
+        }
+        total_cost += wfunccost * input_tuples;
+    }
+    let num_part_cols = partition_by.len() as f64;
+    let num_order_cols = order_by.len() as f64;
+    total_cost += CPU_OPERATOR_COST * (num_part_cols + num_order_cols) * input_tuples;
+    total_cost += CPU_TUPLE_COST * input_tuples;
+    let startup_tuples = get_windowclause_startup_tuples(st, lp, partition_by, order_by, units, end, input_tuples)?;
+    if startup_tuples > 1.0 && input_tuples > 0.0 {
+        startup_cost += (total_cost - startup_cost) / input_tuples * (startup_tuples - 1.0);
+    }
+    Ok(UpperCost { cost: Cost { startup: startup_cost, total: total_cost }, rows: input_tuples, disabled_nodes: input_disabled_nodes })
+}
+
+/// PG `cost_group` (src/backend/optimizer/path/costsize.c).
+pub(crate) fn cost_group(
+    st: &PlannerState,
+    num_group_cols: usize,
+    num_groups: f64,
+    quals: &[BoundExpr],
+    input_disabled_nodes: u32,
+    input_cost: Cost,
+    input_tuples: f64,
+) -> Result<UpperCost> {
+    let mut output_tuples = num_groups;
+    let mut startup_cost = input_cost.startup;
+    let mut total_cost = input_cost.total + CPU_OPERATOR_COST * input_tuples * num_group_cols as f64;
+    if !quals.is_empty() {
+        let qual_cost = cost_qual_eval_exprs(st, quals);
+        startup_cost += qual_cost.startup;
+        total_cost += qual_cost.startup + output_tuples * qual_cost.per_tuple;
+        let mut sel = 1.0;
+        for q in quals {
+            sel *= crate::cost::selectivity(q)?;
+        }
+        output_tuples = clamp_rows(output_tuples * sel);
+    }
+    Ok(UpperCost { cost: Cost { startup: startup_cost, total: total_cost }, rows: output_tuples, disabled_nodes: input_disabled_nodes })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -678,5 +939,31 @@ mod tests {
         assert_eq!((size.numbuckets, size.numbatches), (1024.0, 1.0));
         let size = exec_choose_hash_table_size(1_000_000.0, 100.0, false, 0, 8_388_608.0);
         assert!(size.numbatches > 1.0);
+    }
+
+    #[test]
+    fn cost_agg_matches_sorted_vs_hashed_startup_and_total() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let ctx = crate::context::PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: crate::context::PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let input = Cost { startup: 1.0, total: 10.0 };
+        let agg = AggClauseCosts { trans_cost: QualCost { startup: 0.0, per_tuple: CPU_OPERATOR_COST }, ..Default::default() };
+        let sorted = cost_agg(&st, AggStrategy::Sorted, false, Some(&agg), 2, 10.0, 1, &[], 0, input, 100.0, 8.0)?;
+        let hashed = cost_agg(&st, AggStrategy::Hashed, false, Some(&agg), 2, 10.0, 1, &[], 0, input, 100.0, 8.0)?;
+        assert!((sorted.cost.total - hashed.cost.total).abs() < 1e-12);
+        assert!(sorted.cost.startup < hashed.cost.startup);
+        assert_eq!(sorted.rows, 10.0);
+        let plain = cost_agg(&st, AggStrategy::Plain, false, Some(&agg), 0, 1.0, 1, &[], 0, input, 100.0, 8.0)?;
+        assert_eq!(plain.rows, 1.0);
+        assert_eq!(plain.cost.total, plain.cost.startup + CPU_TUPLE_COST);
+        Ok(())
     }
 }
