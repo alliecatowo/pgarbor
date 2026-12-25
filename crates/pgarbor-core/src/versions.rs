@@ -470,23 +470,42 @@ impl Txn {
             }
         }
         if !versions.own.is_empty() {
-            let own: Vec<u64> = versions.own.into_iter().collect();
             let horizon = self.engine.peek_next_txn_id();
             if let Some(seq) = seq {
-                marks.rows_moved(horizon, versions.moved_away);
-                marks.rows_rekeyed(horizon, seq, versions.rekeyed);
+                if !versions.moved_away.is_empty() {
+                    marks.rows_moved(horizon, versions.moved_away);
+                }
+                if !versions.rekeyed.is_empty() {
+                    marks.rows_rekeyed(horizon, seq, versions.rekeyed);
+                }
             }
-            if committed {
+            if committed && !versions.ended.is_empty() {
                 self.record_dead(&versions.ended, &versions.heap_only);
             }
-            marks.finish(&own, horizon, if committed { versions.ended } else { Vec::new() });
+            let ended = if committed { versions.ended } else { Vec::new() };
+            // Avoid heap allocation on the dominant single-xid transaction path.
+            if versions.own.len() == 1 {
+                if let Some(&only) = versions.own.iter().next() {
+                    marks.finish(&[only], horizon, ended);
+                }
+            } else {
+                let own: Vec<u64> = versions.own.into_iter().collect();
+                marks.finish(&own, horizon, ended);
+            }
         }
+        // Check lock-free atomics first and compute `oldest` outside all RowMarks locks so
+        // SessionRegistry contention never happens inside row-mark critical sections.
         marks.prune(|| {
             // Read first: an importer is listed before the exporter it copies is dropped.
             let imported = self.engine.exported.horizon().unwrap_or(u64::MAX);
             let sessions = self.engine.transaction_sessions();
             let others = sessions.iter().filter(|s| s.id != self.session.id);
-            others.filter_map(|s| s.activity().txn).map(|x| x.0).min().unwrap_or(u64::MAX).min(imported)
+            others
+                .filter_map(|s| s.activity().txn)
+                .map(|x| x.0)
+                .min()
+                .unwrap_or(u64::MAX)
+                .min(imported)
         });
     }
 }
