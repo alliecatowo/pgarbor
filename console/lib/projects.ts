@@ -48,6 +48,25 @@ export async function projectEnabled(
   );
 }
 
+// Called inside a READ COMMITTED transaction. Lock even when there is no
+// window yet, then use a new statement snapshot after a waiting operator.
+export async function organizationPaused(db: PoolClient, org: string) {
+  if (
+    !(
+      await db.query("SELECT FROM public.organization WHERE id=$1 FOR SHARE", [
+        org,
+      ])
+    ).rowCount
+  )
+    return true;
+  return !!(
+    await db.query(
+      "SELECT FROM public.pga_export_windows WHERE organization=$1",
+      [org],
+    )
+  ).rowCount;
+}
+
 export async function projects(
   pool: Pool,
   team: string,
@@ -57,38 +76,15 @@ export async function projects(
   settings: Record<string, string | undefined> = process.env,
 ) {
   if (!team) return missing();
-  const exportOnly = settings.PGARBOR_EXPORT_ONLY === "1";
-  if (exportOnly && request.method !== "GET")
-    return json(
-      {
-        message:
-          "Project changes are paused. Download a ready snapshot instead.",
-      },
-      409,
-    );
   const fixed = settings.PGARBOR_PROJECT_TEAMS?.split(/\s+/).includes(team);
-  if (request.method === "PUT" || request.method === "DELETE") {
-    if (
-      fixed ||
+  const activation = request.method === "PUT" || request.method === "DELETE";
+  if (
+    activation &&
+    (fixed ||
       request.headers.get("origin") !== origin ||
-      request.headers.get("content-type") !== "application/json"
-    )
-      return missing();
-    const {
-      rows: [{ state }],
-    } = await pool.query("SELECT public.pga_activate($1,$2,$3,$4) AS state", [
-      team,
-      actor.organizationId,
-      actor.userId,
-      request.method === "PUT",
-    ]);
-    if (state === "missing") return missing();
-    if (state === "full")
-      return json({ message: "No team slots available." }, 409);
-    if (state === "occupied")
-      return json({ message: "A team with projects must keep its slot." }, 409);
-    return json({ state });
-  }
+      request.headers.get("content-type") !== "application/json")
+  )
+    return missing();
   const url = new URL(request.url);
   const id = url.searchParams.get("download");
   const create = request.method === "POST";
@@ -148,9 +144,41 @@ export async function projects(
   const db = await pool.connect();
   let committed = false;
   try {
-    await db.query("BEGIN");
+    await db.query("BEGIN ISOLATION LEVEL READ COMMITTED");
     const allow = await access(db, team, actor, true);
     if (!allow) return missing();
+    const stackPaused = settings.PGARBOR_EXPORT_ONLY === "1";
+    const exportOnly =
+      stackPaused || (await organizationPaused(db, actor.organizationId));
+    if (exportOnly && request.method !== "GET")
+      return json(
+        {
+          message:
+            "Project changes are paused. Download a ready snapshot instead.",
+        },
+        409,
+      );
+    if (activation) {
+      const {
+        rows: [{ state }],
+      } = await db.query("SELECT public.pga_activate($1,$2,$3,$4) AS state", [
+        team,
+        actor.organizationId,
+        actor.userId,
+        request.method === "PUT",
+      ]);
+      if (state === "missing") return missing();
+      if (state === "full")
+        return json({ message: "No team slots available." }, 409);
+      if (state === "occupied")
+        return json(
+          { message: "A team with projects must keep its slot." },
+          409,
+        );
+      await db.query("COMMIT");
+      committed = true;
+      return json({ state });
+    }
     const manage = ["owner", "admin"].includes(allow.role);
     const enabled = await projectEnabled(
       db,
@@ -172,6 +200,7 @@ export async function projects(
       if (!allocation) return missing();
       return json({
         exportOnly,
+        stackPaused,
         projects: [],
         events: [],
         manage: false,
@@ -193,6 +222,7 @@ export async function projects(
       );
       return json({
         exportOnly,
+        stackPaused,
         projects: rows,
         events: events.rows,
         manage,

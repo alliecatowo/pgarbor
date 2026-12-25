@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { request as send } from "node:http";
 import type { Pool, PoolClient } from "pg";
-import { access, projectEnabled } from "./projects.ts";
+import { access, projectEnabled, organizationPaused } from "./projects.ts";
 
 const headers = { "Cache-Control": "private, no-store", Vary: "Cookie" };
 function reply(status: number, message: string) {
@@ -149,7 +149,7 @@ export async function serverSql(
     const db = await pool.connect();
     let committed = false;
     try {
-      await db.query("BEGIN");
+      await db.query("BEGIN ISOLATION LEVEL READ COMMITTED");
       const grant = await access(db, team, actor, true);
       if (
         !["owner", "admin"].includes(grant?.role ?? "") ||
@@ -157,6 +157,11 @@ export async function serverSql(
       )
         return missing();
       const starting = action === "query-started";
+      if (
+        (starting || action === null) &&
+        (await organizationPaused(db, actor.organizationId))
+      )
+        return missing();
       if (starting) {
         await db.query("SELECT pg_advisory_xact_lock(52819, hashtext($1))", [
           team,

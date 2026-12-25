@@ -41,6 +41,22 @@ Replace all four example values. Use the canonical origin without a trailing sla
 - To override defaults, export `PGARBOR_STACK_HOME` (absolute private directory), `PGARBOR_STACK_PORT` (3019) or `PGARBOR_STACK_DB_PORT` (55439) consistently in both terminals. Use distinct ports per stack.
 - This pilot runs a single worker and stores team snapshots. It has no high availability, built-in scheduling, live billing or hosted SQL endpoints. For dedicated infrastructure and optional GitHub integrations see the [operator guide](README.md#team-project-pilot).
 
+## Pause one organization
+
+Keep the stack running. Copy the organization ID from **Teams**, verify the target and use a second terminal with the same stack settings. Replace `ORG_ID` with that identifier.
+
+```sh
+mise run stack organization ORG_ID status
+mise run stack organization ORG_ID export-only
+mise run stack organization ORG_ID status
+```
+
+Choose **Refresh projects** to see the organization banner. Test a download with a team owner or admin. Other organizations continue working. To reopen access, run `mise run stack organization ORG_ID active` and check status again.
+
+The change applies to all teams in the selected organization, including fixed grants. It stops new builds, copies, retries, capacity changes, slot changes, server SQL, review access and GitHub fixture downloads. Previously accepted jobs and queries can finish. Review expiry and webhook cleanup continue. Sign-in, directory management, activity, usage and authorized project exports remain available.
+
+The control database stores this decision across restarts. Stack-wide mode takes precedence and blocks these operator commands. Resuming the stack preserves each organization's decision. Both modes require manual release. Neither is connected to billing.
+
 ## Pause project operations
 
 For an export window or maintenance affecting **every organization on this private stack**, stop the foreground stack with Ctrl+C. Wait for shutdown, then run `mise run stack export-only` with the same host settings. Use an existing initialized stack. Keep the identity provider, proxy and console available.
@@ -50,7 +66,7 @@ For an export window or maintenance affecting **every organization on this priva
 3. Ordinary restarts preserve the pause via the private `export-only` marker alongside `keys.json`. Preserve it in stopped-host copies. Project archives alone do not contain this state.
 4. When ready to process queued jobs, stop the stack and run `mise run stack resume`. This clears the marker after the database binding check. Include your usual compute setting if you need server SQL. Verify a new project finishes.
 
-This operational pause has no automatic expiry or billing integration. Use a separate stack for an independent window. It cannot stop separately managed workers or lock a database for forensic recovery.
+This operational pause cannot stop separately managed workers or lock a database for forensic recovery.
 
 ## Schedule encrypted project backups
 

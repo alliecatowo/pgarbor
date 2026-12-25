@@ -97,6 +97,7 @@ async function main() {
     ![
       "export-only",
       "resume",
+      "organization",
       "capacity",
       "start",
       "backup",
@@ -144,7 +145,7 @@ async function main() {
       },
     ]);
   directoryForHosts(tenants());
-  if (mode === "capacity" || mode === "backup") {
+  if (mode === "capacity" || mode === "organization" || mode === "backup") {
     stage = "locate running stack on configured database port";
     privatePath(data, true);
     const pid = readFileSync(join(data, "postmaster.pid"), "utf8").split("\n");
@@ -180,12 +181,12 @@ async function main() {
       timeout: 90000,
     });
   const marker = file("export-only");
-  if (mode === "capacity") {
-    stage = "change capacity while projects are paused";
+  if (mode === "capacity" || mode === "organization") {
+    stage = "change organization settings while projects are paused";
     if (lstatSync(marker, { throwIfNoEntry: false })) throw Error();
-    stage = "set capacity on running stack";
+    stage = "configure organization on running stack";
     control("bind", BETTER_AUTH_URL, PGARBOR_OIDC_ISSUER);
-    control("capacity", ...process.argv.slice(3));
+    control(mode, ...process.argv.slice(3));
     return;
   }
   if (!process.env.PGARBOR_STACK_BUILD || !process.env.PGARBOR_BIN)

@@ -4,9 +4,9 @@
 set -euo pipefail
 unset PGARBOR_SURFACE
 case "${1:-start}" in
-  capacity|record-restore) cd console; exec node scripts/stack.mjs "$@" ;;
+  organization|capacity|record-restore) cd console; exec node scripts/stack.mjs "$@" ;;
   start|export-only|resume|check|backup|backup-status) ;;
-  *) echo 'Usage: mise run stack [start|export-only|resume|check|backup|backup-status|record-restore ABSOLUTE_REPORT_PATH|capacity ORG_ID SLOTS]' >&2; exit 2 ;;
+  *) echo 'Usage: mise run stack [start|export-only|resume|check|backup|backup-status|record-restore ABSOLUTE_REPORT_PATH|capacity ORG_ID SLOTS|organization ORG_ID active/export-only/status]' >&2; exit 2 ;;
 esac
 export MISE_LOCKFILE=false
 tools=(postgres@18.7)

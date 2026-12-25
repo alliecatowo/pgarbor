@@ -23,7 +23,16 @@ export function pull(url) {
     head: { repo, sha: "a".repeat(40) },
   };
 }
-export async function checkReviews({ web, pool, team, actor, sam, id, clone }) {
+export async function checkReviews({
+  windowMode,
+  web,
+  pool,
+  team,
+  actor,
+  sam,
+  id,
+  clone,
+}) {
   const original = process.env.PGARBOR_REVIEW_REPOS;
   process.env.PGARBOR_REVIEW_REPOS = config(team.id, actor.organizationId);
   const origin = "https://test.local";
@@ -63,6 +72,10 @@ export async function checkReviews({ web, pool, team, actor, sam, id, clone }) {
     id,
     refs: ["studio/api#42", "studio/ui#88"],
   };
+  windowMode("export-only");
+  assert.equal((await call(create)).status, 404);
+  assert.equal((await call()).status, 404);
+  windowMode("active");
   assert.equal((await call(create, sam)).status, 404);
   assert.equal((await call(create, actor, "https://other.local")).status, 403);
   assert.equal((await call({ ...create, id: clone.id })).status, 404);

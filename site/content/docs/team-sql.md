@@ -35,7 +35,9 @@ An accepted run counts even when the SQL fails or the runner is busy. A request 
 
 ## Keep working during a pause
 
-When **Export-only mode** appears, the operator has paused project builds and server SQL for the whole private stack. Existing jobs wait. Organization owners and admins who belong to the team can still choose **Open in SQL** to work on a browser copy of a ready project. Use **Files → Save .pga copy** before closing the tab to keep your edits.
+When **Export-only mode** appears, check the banner under **Database projects**. An [organization pause](https://github.com/alliecatowo/pgarbor/blob/main/console/STACK.md#pause-one-organization) stops new builds and server SQL across that organization. Work already accepted can finish. A stack-wide pause also stops the worker, so queued jobs wait. Choose **Refresh projects** after a change.
+
+Organization owners and admins who belong to the team can still choose **Open in SQL** to work on a browser copy of a ready project. Use **Files → Save .pga copy** before closing the tab to keep your edits.
 
 For an unchanged snapshot, choose **Download** beside the project. Run `pgarbor --json verify FILE.pga` with a matching local CLI. Contact your operator for [resume instructions](https://github.com/alliecatowo/pgarbor/blob/main/console/STACK.md#pause-project-operations).
 

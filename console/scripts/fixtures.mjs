@@ -10,7 +10,16 @@ import {
 } from "../../.github/actions/fixture/client.mjs";
 import { fixture } from "../lib/fixtures.ts";
 
-export async function checkFixture({ pool, team, actor, id, clone, dir, run }) {
+export async function checkFixture({
+  windowMode,
+  pool,
+  team,
+  actor,
+  id,
+  clone,
+  dir,
+  run,
+}) {
   const original = process.env.PGARBOR_CI_FIXTURES;
   const rule = {
     organization: actor.organizationId,
@@ -75,6 +84,9 @@ export async function checkFixture({ pool, team, actor, id, clone, dir, run }) {
     else process.env.PGARBOR_CI_FIXTURES = original;
   };
   try {
+    windowMode("export-only");
+    assert.equal((await send()).status, 404);
+    windowMode("active");
     for (const change of [
       { aud: origin },
       { aud: [url] },
