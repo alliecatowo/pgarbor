@@ -730,8 +730,19 @@ impl PlannerInfo {
                 continue;
             }
             if !c.joins || c.families.is_empty() || !super::createplan::can_compare(st, c) {
-                match c.sides(outer, inner).and_then(|_| crate::join::equality_of_two_types(&c.expr)) {
-                    Some(op) => (have_nonmergeable_joinclause, hashed) = (have_nonmergeable_joinclause || !op.can_merge, hashed || op.can_hash),
+                match c.sides(outer, inner) {
+                    Some(outer_is_left) => {
+                        if let Some(op) = crate::join::equality_of_two_types(&c.expr) {
+                            (have_nonmergeable_joinclause, hashed) = (have_nonmergeable_joinclause || !op.can_merge, hashed || op.can_hash);
+                        } else if c.joins && !c.expr.is_volatile_around_sublinks() && let ExprKind::Op(o) = &c.expr.kind {
+                            let info = st.ctx.env.operator_info(o.op.op);
+                            let commutable = info.as_ref().is_some_and(|i| i.name == "=" && (outer_is_left || i.commutator != 0));
+                            have_nonmergeable_joinclause |= !(commutable && info.as_ref().is_some_and(|i| i.can_merge));
+                            hashed |= commutable && info.as_ref().is_some_and(|i| i.can_hash);
+                        } else {
+                            have_nonmergeable_joinclause |= !matches!(c.expr.kind, ExprKind::Const(_));
+                        }
+                    }
                     None => have_nonmergeable_joinclause |= !matches!(c.expr.kind, ExprKind::Const(_)),
                 }
                 continue;
@@ -975,6 +986,153 @@ mod tests {
         assert!(!memoize_is_volatile(&st, &mk(0, Vec::new())));
         assert!(memoize_is_volatile(&st, &mk(1, Vec::new())));
         assert!(memoize_is_volatile(&st, &mk(0, vec![BoundExpr::constant(pgarbor_types::Datum::Int4(1), TypeId::INT4)])));
+        Ok(())
+    }
+
+    #[test]
+    fn select_mergejoin_clauses_checks_commutator_for_user_operator() -> Result<()> {
+        use pgarbor_catalog::ddl::ext_spec::{DefItem, DefVal, QName};
+        use pgarbor_types::names::TypeName;
+
+        let (mut kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let tn = |name: &str| TypeName {
+            schema: if name == "int8" { None } else { Some("public".to_string()) },
+            name: name.to_string(),
+            quoted: false,
+            typmods: Vec::new(),
+            deferred_typmod: None,
+            array_dims: 0,
+            interval_range: None,
+        };
+        let def = |name: &str, value: Option<DefVal>| DefItem { name: name.to_string(), value, pos: None, arg_pos: None };
+        let qn = |name: &str| QName { schema: Some("public".to_string()), name: name.to_string() };
+        let mut a1 = 0;
+        let mut op_oid = 0;
+        let mk_io = |name: &str, arg: pgarbor_common::Oid, ret: pgarbor_common::Oid, body: &str| pgarbor_catalog::model::Function {
+            oid: 0,
+            name: name.to_string(),
+            namespace: 2200,
+            owner: 10,
+            kind: pgarbor_catalog::model::FuncKind::Function,
+            language: 12,
+            args: vec![pgarbor_catalog::model::FuncArg {
+                name: String::new(),
+                type_oid: arg,
+                mode: pgarbor_catalog::model::ArgMode::In,
+                default: None,
+            }],
+            ret,
+            retset: false,
+            volatility: pgarbor_catalog::model::FuncVolatility::Immutable,
+            strict: true,
+            security_definer: false,
+            leakproof: false,
+            parallel: b's',
+            cost: 1.0,
+            rows: 0.0,
+            support: 0,
+            body: body.to_string(),
+            probin: None,
+            sql_body: None,
+            extensions: Vec::new(),
+            config: Vec::new(),
+            acl: None,
+            depends_on: Vec::new(),
+        };
+        let (_, env) = pgarbor_catalog::testing::run(&mut kv, &env, |t| {
+            let s1 = t.create_shell_type(&qn("int8alias1"))?;
+            t.create_function(&mk_io("int8alias1in", 2275, s1, "int8in"), false)?;
+            t.create_function(&mk_io("int8alias1out", s1, 2275, "int8out"), false)?;
+            a1 = t.create_base_type(&qn("int8alias1"), &[
+                def("input", Some(DefVal::Oper(qn("int8alias1in")))),
+                def("output", Some(DefVal::Oper(qn("int8alias1out")))),
+                def("like", Some(DefVal::Type { tn: tn("int8"), setof: false, qname: None })),
+            ])?;
+            let mut eq_fn = mk_io("int8alias1eq", 20, 16, "int8eq");
+            eq_fn.args.push(pgarbor_catalog::model::FuncArg {
+                name: String::new(),
+                type_oid: a1,
+                mode: pgarbor_catalog::model::ArgMode::In,
+                default: None,
+            });
+            t.create_function(&eq_fn, false)?;
+            let defs = vec![
+                def("procedure", Some(DefVal::Oper(qn("int8alias1eq")))),
+                def("leftarg", Some(DefVal::Type { tn: tn("int8"), setof: false, qname: None })),
+                def("rightarg", Some(DefVal::Type { tn: tn("int8alias1"), setof: false, qname: None })),
+                def("merges", None),
+            ];
+            op_oid = t.create_operator(&qn("="), &defs)?;
+            Ok(())
+        })?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions { enable_hashjoin: false, enable_mergejoin: true, ..PlanOptions::default() },
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let lp = crate::logical::LogicalPlan {
+            node: LogicalNode::Scan(Box::new(crate::logical::LogicalScan {
+                rt_index: 0,
+                source: crate::logical::ScanSource::OneRow,
+                quals: Vec::new(),
+                policies: Vec::new(),
+                with_rowid: false,
+                system: Vec::new(),
+                reads: None,
+            })),
+            vars: Vec::new(),
+            out: Vec::new(),
+            rels: vec![1, 2],
+            level: 0,
+        };
+        let mut p = super::super::initsplan::Problem {
+            level: 0,
+            entries: Vec::new(),
+            nulls: super::super::relids::NullSets::new(),
+            base: Relids::one(1).or(Relids::one(2)),
+            outer: Relids::EMPTY,
+            specials: Vec::new(),
+            fixed: Relids::EMPTY,
+            clauses: Vec::new(),
+            domains: vec![Relids::one(1).or(Relids::one(2))],
+            classes: Default::default(),
+            ops: Default::default(),
+            computed: Vec::new(),
+            join_scopes: Vec::new(),
+            seen: Default::default(),
+            needed: Default::default(),
+            needed_order: Vec::new(),
+            security: 0,
+            last_serial: 0,
+            waiting: [Vec::new(), Vec::new(), Vec::new()],
+            limits: (8, 8),
+            shares: None,
+            view: None,
+        };
+        // t2.a = t1.b where `=` has merges=true, hashes=false, commutator=0.
+        let expr = super::super::equivclass::operation(
+            &env,
+            op_oid,
+            0,
+            BoundExpr::column(0, 2, 1, TypeId::INT8),
+            BoundExpr::column(0, 1, 2, TypeId::of(a1)),
+        ).ok_or_else(|| pgarbor_common::PgError::internal("missing op"))?;
+        let mut clause = p.condition(&st, expr, Relids::one(1).or(Relids::one(2)));
+        clause.filters = false;
+        p.clauses.push(clause);
+        let mut info = PlannerInfo::new(p, Rc::new(lp), &crate::paths::Goal::default());
+        let both = Relids::one(1).or(Relids::one(2));
+        let (r_t2_t1, allowed_t2_t1) = info.select_mergejoin_clauses(&st, both, (Relids::one(2), Relids::one(1)), &[0], JoinType::Full);
+        assert!(r_t2_t1.is_empty());
+        assert!(allowed_t2_t1, "expected outer_is_left=true to allow FULL MERGE JOIN");
+        let (r_t1_t2, allowed_t1_t2) = info.select_mergejoin_clauses(&st, both, (Relids::one(1), Relids::one(2)), &[0], JoinType::Full);
+        assert!(r_t1_t2.is_empty());
+        assert!(!allowed_t1_t2, "expected outer_is_left=false without commutator to disallow FULL MERGE JOIN");
         Ok(())
     }
 }
