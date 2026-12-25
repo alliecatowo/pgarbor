@@ -173,6 +173,25 @@ pub fn insert_heap(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<u
     Ok(rowid)
 }
 
+/// Insert a NEW row using an already-allocated `(rowid, slot, moved)` tuple from `alloc_rows`.
+pub(crate) fn insert_heap_allocated(
+    ex: &mut Executor,
+    td: &TableDesc,
+    row: &[Datum],
+    rowid: u64,
+    slot: u64,
+    moved: bool,
+) -> Result<()> {
+    let tuple = encode_for_storage(ex, td, row)?;
+    let values = toast::long_values(ex, td, row, tuple.len(), None, &[])?;
+    let cid = ex.output_command()?;
+    let header = RowHeader { moved, ..RowHeader::new(ex.txn().write_xid(), cid, slot) };
+    ex.txn().put_fresh(&row_key(td.oid, rowid), &stored(&header, rowid, &values, &tuple))?;
+    row_order::place(ex.cx, td.oid, rowid, &header)?;
+    ex.rt.versions.wrote(td.oid, rowid, header);
+    Ok(())
+}
+
 /// Insert many rows with ONE `alloc_rowids(n)` call (COPY, INSERT..SELECT). Returns the rowids.
 pub fn insert_heap_batch(ex: &mut Executor, td: &TableDesc, rows: &[Vec<Datum>]) -> Result<Vec<u64>> {
     if rows.is_empty() {

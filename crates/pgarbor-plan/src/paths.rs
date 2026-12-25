@@ -230,6 +230,17 @@ impl Rel {
         Ok(out)
     }
 
+    /// Transform every path in place without re-running fuzzy `add_path` pruning (PG
+    /// `apply_projection_to_path`), keeping paths sorted by `(disabled, cost.total)`.
+    pub fn map_preserve(&self, mut step: impl FnMut(&Path) -> Result<Path>) -> Result<Rel> {
+        let mut out = self.next();
+        for path in &self.paths {
+            out.paths.push(Rc::new(step(path)?));
+        }
+        out.paths.sort_by(|a, b| a.disabled.cmp(&b.disabled).then_with(|| a.cost.total.total_cmp(&b.cost.total)));
+        Ok(out)
+    }
+
     /// Keep `new` unless another path is as good in every respect, and drop those it beats (PG `add_path`).
     pub fn add(&mut self, new: Path) {
         let (mut at, mut i) = (0, 0);

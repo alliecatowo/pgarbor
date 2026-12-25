@@ -1402,8 +1402,8 @@ struct Pending {
     merged: bool,
     /// `output` is the target list of the input of an UPDATE or DELETE.
     row_change: bool,
-    /// For `ModifyOp::Merge`: `(join_output, join_cond_columns)` propagated down to base scans.
-    merge_cols: Option<(Vec<BoundExpr>, Vec<BoundExpr>)>,
+    /// For `ModifyOp::Merge`: `(join_output, join_cond_columns, partitioned)` propagated down to base scans.
+    merge_cols: Option<(Vec<BoundExpr>, Vec<BoundExpr>, bool)>,
 }
 
 /// A sub-select's scan that is not shown: its columns `vars` have the values `exprs`, terms of the level `within`.
@@ -1423,7 +1423,12 @@ fn annotate_all(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<()> {
     // PG `set_rtable_names` takes an empty `rels_used` for no restriction: a plan that reads nothing names all.
     if !reads_a_relation(root) && !st.subplans.iter().any(|s| reads_a_relation(&s.plan)) {
         st.unshown.clear();
-        if st.range_names.len() == 2
+        let mut cur = &*root;
+        while let NodeKind::Project(p) = &cur.kind {
+            cur = &p.input;
+        }
+        if matches!(&cur.kind, NodeKind::Result(r) if r.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const))
+            && st.range_names.len() == 2
             && st.range_names[0].len() == 1
             && st.range_names[1].is_empty()
         {
@@ -1953,9 +1958,10 @@ fn is_plain_scan(node: &PlanNode) -> bool {
     }
 }
 
-/// Columns PostgreSQL outputs from a `MERGE` input join: action/condition columns and source rowid,
-/// then target `tableoid` (for partitioned targets) and target rowid.
-fn dml_merge_output(m: &crate::plan::ModifyTableNode) -> Option<(Vec<BoundExpr>, Vec<BoundExpr>)> {
+/// Columns PostgreSQL outputs from a `MERGE` input join: for non-partitioned targets, target rowid,
+/// action/condition columns, and source rowid (`merge.out:1829`, `merge-join.out:46`); for partitioned
+/// targets, action/condition columns, source rowid, target `tableoid`, and target rowid (`merge.out:2390`).
+fn dml_merge_output(m: &crate::plan::ModifyTableNode) -> Option<(Vec<BoundExpr>, Vec<BoundExpr>, bool)> {
     let spec = m.merge.as_ref()?;
     if !m.returning.is_empty() {
         return None;
@@ -1965,12 +1971,19 @@ fn dml_merge_output(m: &crate::plan::ModifyTableNode) -> Option<(Vec<BoundExpr>,
     if !matches!(&marker_expr.kind, ExprKind::Column(c) if c.attnum == crate::planner::ROWID_ATTNUM) {
         return None;
     }
+    let partitioned = !m.target.members.is_empty();
     let mut output: Vec<BoundExpr> = Vec::new();
     let push_unique = |list: &mut Vec<BoundExpr>, e: &BoundExpr| {
         if !list.contains(e) {
             list.push(e.clone());
         }
     };
+    if !partitioned
+        && let Some(slot) = m.rowid_slot
+        && let Some(rowid) = vars.get(slot as usize)
+    {
+        push_unique(&mut output, rowid);
+    }
     let mut collect_expr = |e: &BoundExpr, dst: &mut Vec<BoundExpr>| {
         e.walk(&mut |x: &BoundExpr| {
             if let ExprKind::InputRef(slot) = &x.kind
@@ -2000,13 +2013,12 @@ fn dml_merge_output(m: &crate::plan::ModifyTableNode) -> Option<(Vec<BoundExpr>,
         }
     }
     push_unique(&mut output, marker_expr);
-    if let Some(slot) = m.rowid_slot
+    if partitioned
+        && let Some(slot) = m.rowid_slot
         && let Some(rowid) = vars.get(slot as usize)
     {
         // PG `add_row_identity_columns`: partitioned MERGE targets also carry `tableoid`.
-        if !m.target.members.is_empty()
-            && let ExprKind::Column(c) = &rowid.kind
-        {
+        if let ExprKind::Column(c) = &rowid.kind {
             push_unique(&mut output, &BoundExpr::column(0, c.rt_index, crate::build_dml::TABLEOID_ATTNUM, TypeId::OID));
         }
         push_unique(&mut output, rowid);
@@ -2015,19 +2027,25 @@ fn dml_merge_output(m: &crate::plan::ModifyTableNode) -> Option<(Vec<BoundExpr>,
     if let Some(on) = &spec.on_condition {
         collect_expr(on, &mut join_cols);
     }
-    Some((output, join_cols))
+    Some((output, join_cols, partitioned))
 }
 
-/// Filter `join_cols` / `merge_out` to columns exposed by `child.vars`, placing join key columns
-/// before row-identity columns (`tableoid`, `ctid`).
-fn merge_child_output(child: &PlanNode, merge_out: &[BoundExpr], join_cols: &[BoundExpr]) -> Vec<BoundExpr> {
+/// Filter `merge_out` / `join_cols` to columns exposed by `child.vars`. Partitioned targets place
+/// join key columns before row-identity columns (`tableoid`, `ctid`); non-partitioned targets keep
+/// `merge_out` order (target `ctid` first).
+fn merge_child_output(child: &PlanNode, merge_out: &[BoundExpr], join_cols: &[BoundExpr], partitioned: bool) -> Vec<BoundExpr> {
     let mut out = Vec::new();
     let child_has = |e: &BoundExpr| {
         child.vars.contains(e)
             || matches!(&e.kind, ExprKind::Column(c) if c.attnum == crate::build_dml::TABLEOID_ATTNUM
                 && child.vars.iter().any(|v| matches!(&v.kind, ExprKind::Column(vc) if vc.levels_up == 0 && vc.rt_index == c.rt_index && vc.attnum == crate::planner::ROWID_ATTNUM)))
     };
-    for e in join_cols.iter().chain(merge_out) {
+    let ordered: Vec<&BoundExpr> = if partitioned {
+        join_cols.iter().chain(merge_out).collect()
+    } else {
+        merge_out.iter().chain(join_cols).collect()
+    };
+    for e in ordered {
         if child_has(e) && !out.contains(e) {
             out.push(e.clone());
         }
@@ -2106,9 +2124,9 @@ fn ann_shown(
         }
         let mut child_pend = Pending::default();
         if i == 0 {
-            if let Some((_, _, _, _, _, Some((merge_out, join_cols)))) = &dml {
+            if let Some((_, _, _, _, _, Some((merge_out, join_cols, partitioned)))) = &dml {
                 child_pend.output = Some((merge_out.clone(), terms_level(child)));
-                child_pend.merge_cols = Some((merge_out.clone(), join_cols.clone()));
+                child_pend.merge_cols = Some((merge_out.clone(), join_cols.clone(), *partitioned));
             } else {
                 child_pend.output = dml.as_ref().and_then(|(op, slot, assigns, insert, inherited, _)| dml_scan_output(*op, *slot, assigns, insert.as_ref(), child, *inherited));
                 child_pend.row_change = matches!(dml, Some((ModifyOp::Update | ModifyOp::Delete, ..))) && child_pend.output.is_some();
@@ -2128,13 +2146,13 @@ fn ann_shown(
             }
         }
         if propagates_merge
-            && let Some((merge_out, join_cols)) = &pend.merge_cols
+            && let Some((merge_out, join_cols, partitioned)) = &pend.merge_cols
         {
-            let cols = merge_child_output(child, merge_out, join_cols);
+            let cols = merge_child_output(child, merge_out, join_cols, *partitioned);
             if !cols.is_empty() {
                 child_pend.output = Some((cols, terms_level(child)));
             }
-            child_pend.merge_cols = Some((merge_out.clone(), join_cols.clone()));
+            child_pend.merge_cols = Some((merge_out.clone(), join_cols.clone(), *partitioned));
         }
         let given = ann(st, child, child_pend, outer, visited);
         if params.is_some() {
@@ -2649,7 +2667,11 @@ fn node_props(
                     };
                     let mut text = render_one(st, e, sc_keys)?;
                     let column = matches!(key_expr(st, e).kind, ExprKind::Column(_) | ExprKind::InputRef(_));
-                    if passed_up && !column && !sc_keys.below.iter().any(|k| k.level == sc_keys.level && k.expr == *e) {
+                    if passed_up
+                        && !column
+                        && !encloses_whole(&text)
+                        && (constant || !sc_keys.below.iter().any(|k| k.level == sc_keys.level && k.expr == *e))
+                    {
                         text = format!("({text})");
                     }
                     items.push(text);

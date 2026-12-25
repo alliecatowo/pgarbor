@@ -527,6 +527,7 @@ impl Session {
         let pgss = crate::pg_stat_statements::global();
         let pgss_t0 = (pgss.is_enabled() && !sql.is_empty()).then(pgarbor_common::time::Instant::now);
         let mut cache_entry: Option<SimpleCacheEntry> = None;
+        let mut fallback = false;
         let outcome = (|| -> Result<StatementOutput> {
             self.follow_server_settings()?;
             let limits = guc_derive::wait_limits(&self.guc, pgarbor_common::time::Instant::now())?;
@@ -546,7 +547,7 @@ impl Session {
                 attempt += 1;
                 self.pending_notices.truncate(queued_before);
                 cache_entry = None;
-                let attempt_res = (|| -> Result<(StatementResult, Vec<PgError>)> {
+                let attempt_res = (|| -> Result<Option<(StatementResult, Vec<PgError>)>> {
                     self.live_txn()?.begin_statement()?;
                     let env = self.refresh_env()?;
                     let bound = pgarbor_sql::binder::plhook::no_parameters(&stmt.source, || {
@@ -569,7 +570,11 @@ impl Session {
                     self.lock_views(&views)?;
                     let before_plan_notices = self.pending_notices.len();
                     let generic = if statement.starts_query() && param_types.is_empty() {
-                        Some(self.build_plan(&statement, Vec::new(), None)?)
+                        if views.is_empty() {
+                            Some(self.build_plan_with_env(&env, &statement, Vec::new(), None)?)
+                        } else {
+                            Some(self.build_plan(&statement, Vec::new(), None)?)
+                        }
                     } else {
                         None
                     };
@@ -582,12 +587,14 @@ impl Session {
                         }
                         _ => None,
                     };
-                    let cmd = match (&statement, plan.as_ref()) {
+                    let Some(exec_cmd) = (match (&statement, plan.as_ref()) {
                         (BoundStatement::Query(_), Some(_)) => Some("SELECT"),
                         (BoundStatement::Insert(_), Some(_)) => Some("INSERT"),
                         (BoundStatement::Update(_), Some(_)) => Some("UPDATE"),
                         (BoundStatement::Delete(_), Some(_)) => Some("DELETE"),
                         _ => None,
+                    }) else {
+                        return Ok(None);
                     };
                     let mut earlier: Vec<PgError> = Vec::new();
                     let outlet = match (&statement, plan.as_ref(), columns.as_ref()) {
@@ -603,7 +610,6 @@ impl Session {
                         earlier.append(&mut self.pending_notices);
                     }
                     let mut notices = bind_notices.clone();
-                    let exec_cmd = cmd.unwrap_or("SELECT");
                     let mut channel = self.copy_channel.take();
                     let executed = self.with_exec(exec_cmd, &env, Vec::new(), param_types, |cx| {
                         cx.stmt.for_cursor = false;
@@ -629,7 +635,7 @@ impl Session {
                     let had_any_notices = !notices.is_empty()
                         || plan_had_notices
                         || self.pending_notices.len() > queued_before;
-                    if !had_any_notices {
+                    if !had_any_notices && self.kept_members.is_empty() {
                         if let Some(built) = generic {
                             if let Some(command) = cacheable_command_name(
                                 &statement,
@@ -682,11 +688,16 @@ impl Session {
                             StatementResult::Rows { columns, rows, tag }
                         }
                     };
-                    Ok((res, notices))
+                    Ok(Some((res, notices)))
                 })();
 
                 match attempt_res {
-                    Ok(ok) => break Ok(ok),
+                    Ok(Some(ok)) => break Ok(ok),
+                    Ok(None) => {
+                        self.pending_notices.truncate(queued_before);
+                        fallback = true;
+                        break Err(PgError::internal("fallback to run_query_statement"));
+                    }
                     Err(e)
                         if attempt < MAX_CATALOG_ATTEMPTS
                             && is_catalog_retry(&e)
@@ -702,6 +713,9 @@ impl Session {
             if let Some(txn) = self.txn.as_mut() {
                 txn.end_passing_statement();
             }
+            if fallback {
+                return Err(PgError::internal("fallback to run_query_statement"));
+            }
             let (res, mut notices) = match result {
                 Ok(v) => v,
                 Err(e) => return self.settle_attempts(Err(e), &limits),
@@ -713,6 +727,9 @@ impl Session {
             self.settle_attempts(Ok(out), &limits)
         })();
         shared.interrupts.end_statement();
+        if fallback {
+            return None;
+        }
 
         self.record_plan_cache_miss();
         if outcome.is_ok() {

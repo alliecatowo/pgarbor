@@ -124,9 +124,11 @@ impl<'t> TxnKv<'t> {
     }
 
     /// Whether bulk overlay operations (`delete_range`, `put_sorted_fresh`) are currently safe
-    /// (no undo logging / savepoints, no open read views, no speculative token, not SERIALIZABLE).
+    /// (implicit single-statement transaction so `Exclusive` lock never persists across statements,
+    /// no undo logging / savepoints, no open read views, no speculative token, not SERIALIZABLE).
     pub fn can_bulk_write(&mut self) -> bool {
-        !self.txn.overlay.is_logging()
+        self.txn.kind == crate::types::TxnKind::Implicit
+            && !self.txn.overlay.is_logging()
             && !self.txn.overlay.has_open_views()
             && self.txn.savepoints.is_empty()
             && self.txn.speculative.is_empty()
@@ -375,8 +377,24 @@ impl<'t> TxnKv<'t> {
             let Some((vals, last_val)) = compute(&cur) else {
                 return Ok(None);
             };
-            let need_log = cur.log_cnt < count as i64 || !cur.is_called || force_log;
-            let (new_log_cnt, pending_persist) = if need_log {
+            let mut rem = count as i64;
+            let mut log = cur.log_cnt;
+            let mut logged = false;
+            if !cur.is_called || force_log {
+                rem -= 1;
+                log = SEQ_LOG_VALS;
+                logged = true;
+            }
+            if rem > log {
+                rem -= log;
+                let period = SEQ_LOG_VALS + 1;
+                let pos = (rem - 1) % period;
+                log = SEQ_LOG_VALS - pos;
+                logged = true;
+            } else {
+                log -= rem;
+            }
+            let (new_log_cnt, pending_persist) = if logged {
                 let snap = engine.container().snapshot();
                 let rec = pgarbor_branches::directory::load_record(&snap.directory(), &ckey.branch)?
                     .ok_or_else(|| pgarbor_branches::error::branch_id_not_found(&ckey.branch))?;
@@ -390,15 +408,19 @@ impl<'t> TxnKv<'t> {
                     return Err(error::database_not_in_branch(ckey.database, &rec.name));
                 }
                 let mut persist_last = last_val;
-                for _ in 0..SEQ_LOG_VALS {
+                let mut steps = 0i64;
+                while steps < log {
                     match persist_last.checked_add(params.increment) {
-                        Some(n) if n <= params.max_value => persist_last = n,
+                        Some(n) if n <= params.max_value => {
+                            persist_last = n;
+                            steps += 1;
+                        }
                         _ => break,
                     }
                 }
-                (SEQ_LOG_VALS, Some(SequenceState { last_value: persist_last, log_cnt: 0, is_called: true }))
+                (steps, Some(SequenceState { last_value: persist_last, log_cnt: 0, is_called: true }))
             } else {
-                (cur.log_cnt - count as i64, prev_pending)
+                (log, prev_pending)
             };
             let has_pending = pending_persist.is_some();
             entries.insert(

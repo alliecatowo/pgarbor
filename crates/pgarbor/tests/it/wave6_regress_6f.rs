@@ -62,7 +62,7 @@ fn join_hash_parallel_oblivious_and_full_hash_and_subplans() {
     execute(s, "SET enable_parallel_hash = off");
     let plan = explain(s, "EXPLAIN (COSTS OFF) SELECT count(*) FROM simple r JOIN extremely_skewed s USING (id)");
     assert!(
-        plan.contains("Aggregate\n   ->  Gather\n         Workers Planned: 2\n         ->  Hash Join"),
+        plan.contains("Aggregate\n  ->  Gather\n        Workers Planned: 2\n        ->  Hash Join"),
         "got:\n{plan}"
     );
     assert!(plan.contains("->  Hash\n") && plan.contains("->  Seq Scan on extremely_skewed s"), "got:\n{plan}");
@@ -75,6 +75,7 @@ fn join_hash_parallel_oblivious_and_full_hash_and_subplans() {
     assert_eq!(seen(s, "SELECT count(*) FROM simple r FULL OUTER JOIN simple s ON (r.id = 0 - s.id)"), "40000");
 
     // Verify HashJoin inner_keys subplans attach to Hash and Seq Scan Output uses tableoid.
+    execute(s, "RESET parallel_setup_cost; RESET parallel_tuple_cost; RESET min_parallel_table_scan_size; RESET max_parallel_workers_per_gather");
     execute(s, "BEGIN");
     execute(s, "SET LOCAL enable_sort = OFF");
     execute(s, "SET LOCAL from_collapse_limit = 1");
@@ -94,7 +95,7 @@ fn join_hash_parallel_oblivious_and_full_hash_and_subplans() {
     assert!(hj_plan.contains("hjtest_1.tableoid"), "expected hjtest_1.tableoid:\n{hj_plan}");
     assert!(hj_plan.contains("hjtest_2.tableoid"), "expected hjtest_2.tableoid:\n{hj_plan}");
     assert!(!hj_plan.contains("'::oid"), "unexpected constant oid in Output:\n{hj_plan}");
-    let hash_pos = hj_plan.find("->  Hash\n").expect("Hash node");
+    let hash_pos = hj_plan.find("->  Hash\n").unwrap_or_else(|| panic!("Hash node missing in:\n{hj_plan}"));
     let sub1_pos = hj_plan.find("SubPlan 1\n").expect("SubPlan 1");
     let sub2_pos = hj_plan.find("SubPlan 2\n").expect("SubPlan 2");
     assert!(sub1_pos > hash_pos && sub1_pos < sub2_pos, "expected SubPlan 1 under Hash before SubPlan 2:\n{hj_plan}");

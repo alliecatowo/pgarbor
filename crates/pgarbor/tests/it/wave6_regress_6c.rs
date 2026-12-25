@@ -309,7 +309,7 @@ fn rowtypes_alter_cached_plans_domains_and_index_bounds() {
            END;
          END; $$",
     );
-    assert_eq!(seen(&mut s, "SELECT * FROM rta_f7()"), STALE);
+    assert_eq!(seen(&mut s, "SELECT a, c::text FROM rta_f7()"), STALE);
 
     // Hunk 10: json_populate_record caches composite layout across rows.
     execute(&mut s, "CREATE TYPE rta_t10 AS (b bytea)");

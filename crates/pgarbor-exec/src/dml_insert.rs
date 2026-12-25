@@ -737,11 +737,10 @@ pub(crate) fn insert_rows_bulk(
             n
         )));
     }
-    let all_in_place_ascending = new.rows.iter().all(|&(_, _, moved)| !moved)
-        && new.rows.windows(2).all(|w| w[0].0 < w[1].0);
+    let all_ascending_rowids = new.rows.windows(2).all(|w| w[0].0 < w[1].0);
 
     // Build and validate all index runs BEFORE writing anything to the overlay.
-    let mut index_runs: Option<Vec<BuiltIndexRun>> = if all_in_place_ascending {
+    let mut index_runs: Option<Vec<BuiltIndexRun>> = if all_ascending_rowids {
         let mut runs = Vec::with_capacity(td.indexes.len());
         let mut ok = true;
         for (idx_pos, idx) in td.indexes.iter().enumerate() {
@@ -758,15 +757,24 @@ pub(crate) fn insert_rows_bulk(
         None
     };
 
-    // If any index check couldn't use the fast path (e.g., duplicate, descending key, NULL in
-    // unique, or moved slot), replay the already-assembled rows row-by-row so reserved sequence
-    // values are never consumed a second time.
+    // If any index check couldn't use the fast path (e.g., duplicate, descending key, or NULL in
+    // unique), replay the already-assembled rows using the already-allocated rowids/slots so
+    // neither sequence values nor page-space allocations are consumed a second time.
     let Some(runs) = index_runs.take() else {
         let mut done = 0u64;
         let mut ticks = 0u32;
-        for row in rows {
+        let mut ready = Vec::new();
+        for (i, row) in rows.into_iter().enumerate() {
             ex.tick(&mut ticks)?;
-            let _ = insert_row_ref(ex, td, &row, WcoKind::RlsInsert)?;
+            let (rowid, slot, moved) = new.rows[i];
+            check_new_row(ex, td, &row, WcoKind::RlsInsert)?;
+            rowstore::insert_heap_allocated(ex, td, &row, rowid, slot, moved)?;
+            crate::stat_counts::changed(ex, td, [1, 0, 0]);
+            let rechecks = index_maint::insert_entries_with(ex, td, rowid, &row, &mut ready)?;
+            after::queue_row_events(ex, td, rowid, None, Some(&row), &rechecks, &[])?;
+            constraints::check_routed_wco_system(ex, td)?;
+            constraints::check_stored_wco(ex, td, rowid, &row, WcoKind::ViewCheck)?;
+            ex.cx.stmt.rows_modified += 1;
             done += 1;
         }
         return Ok(Some(done));
@@ -787,10 +795,10 @@ pub(crate) fn insert_rows_bulk(
     let mut use_packed = true;
     for (i, row) in rows.iter().enumerate() {
         ex.tick(&mut ticks)?;
-        let (rowid, slot, _moved) = new.rows[i];
+        let (rowid, slot, moved) = new.rows[i];
         keys.extend_from_slice(&rowstore::row_key(td.oid, rowid));
         let val_start = vals.len();
-        let header = RowHeader::new(xmin, cid, slot);
+        let header = RowHeader { moved, ..RowHeader::new(xmin, cid, slot) };
         header.encode_with(rowid, &[], &mut vals);
         let tuple_start = vals.len();
         let fast_encoded = encode_plain_tuple_into(row, &mut vals);
@@ -832,11 +840,17 @@ pub(crate) fn insert_rows_bulk(
 
     if use_packed {
         ex.txn().put_sorted_packed(key_offsets, val_offsets, keys, vals)?;
+        for &(rowid, slot, moved) in &new.rows {
+            if moved {
+                let header = RowHeader { moved, ..RowHeader::new(xmin, cid, slot) };
+                crate::row_order::place(ex.cx, td.oid, rowid, &header)?;
+            }
+        }
     } else {
         let mut heap_entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(n);
         for (i, row) in rows.iter().enumerate() {
             ex.tick(&mut ticks)?;
-            let (rowid, slot, _moved) = new.rows[i];
+            let (rowid, slot, moved) = new.rows[i];
             let tuple = rowstore::encode_row(td, row)?;
             if !has_stamps && tuple::has_stamps(row, &tuple) {
                 has_stamps = true;
@@ -846,7 +860,7 @@ pub(crate) fn insert_rows_bulk(
             } else {
                 toast::long_values(ex, td, row, tuple.len(), None, &[])?
             };
-            let header = RowHeader::new(xmin, cid, slot);
+            let header = RowHeader { moved, ..RowHeader::new(xmin, cid, slot) };
             let mut val = Vec::with_capacity(tuple.len() + 8 + 8 * long.len());
             header.encode_with(rowid, &long, &mut val);
             val.extend_from_slice(&tuple);
@@ -856,6 +870,12 @@ pub(crate) fn insert_rows_bulk(
             ex.txn().note_composite_versions();
         }
         ex.txn().put_sorted_fresh(heap_entries)?;
+        for &(rowid, slot, moved) in &new.rows {
+            if moved {
+                let header = RowHeader { moved, ..RowHeader::new(xmin, cid, slot) };
+                crate::row_order::place(ex.cx, td.oid, rowid, &header)?;
+            }
+        }
     }
     for run in runs {
         match run {

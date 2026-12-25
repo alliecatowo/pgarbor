@@ -25,15 +25,32 @@ fn setup_tenk1(s: &mut pgarbor::Session) {
         "CREATE TABLE tenk1 (
              unique1 int4,
              unique2 int4,
+             two int4,
+             four int4,
+             ten int4,
              twenty int4,
-             hundred int4
+             hundred int4,
+             thousand int4,
+             twothousand int4,
+             fivethous int4,
+             tenthous int4,
+             odd int4,
+             even int4,
+             stringu1 name,
+             stringu2 name,
+             string4 name
          );
          INSERT INTO tenk1
-         SELECT i, i, i % 20, i % 100 FROM generate_series(0, 9999) g(i);
+         SELECT ((i * 7919) % 10000), i, i % 2, i % 4, i % 10, i % 20, i % 100, i % 1000,
+                i % 2000, i % 5000, i, (i % 100) * 2 + 1, (i % 100) * 2,
+                'S' || lpad(i::text, 5, '0'),
+                'T' || lpad(((i * 31) % 10000)::text, 5, '0'),
+                'U' || (i % 4)::text
+         FROM generate_series(0, 9999) g(i);
          CREATE UNIQUE INDEX tenk1_unique1 ON tenk1 (unique1);
-         CREATE INDEX tenk1_hundred ON tenk1 (hundred);
-         VACUUM ANALYZE tenk1;",
+         CREATE INDEX tenk1_hundred ON tenk1 (hundred);",
     );
+    execute(s, "VACUUM ANALYZE tenk1");
 }
 
 #[test]
@@ -100,7 +117,7 @@ fn memoize_case_with_uncorrelated_all_subplan() {
     assert!(plan.contains("Index Only Scan using tenk1_unique1 on tenk1 t1"), "{plan}");
     // SubPlan 1 must attach to the Index Only Scan below Memoize, not to Memoize itself.
     let idx_pos = plan.find("Index Only Scan using tenk1_unique1 on tenk1 t1").expect("idx");
-    let sub_pos = plan.find("SubPlan 1").expect("subplan");
+    let sub_pos = plan.find("SubPlan 1\n").expect("subplan");
     assert!(sub_pos > idx_pos, "{plan}");
     let out = rows(
         &mut s,

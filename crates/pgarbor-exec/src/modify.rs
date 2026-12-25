@@ -486,6 +486,9 @@ impl ModifyTableOp {
         let count = ex.txn().count_prefix_range(&heap_start, &heap_end)?;
         if count == 0 {
             ex.txn().unlock_relation(td.oid, LockMode::Exclusive)?;
+        } else if count < 10_000 {
+            ex.txn().unlock_relation(td.oid, LockMode::Exclusive)?;
+            return Ok(None);
         } else {
             ex.txn().write_xid();
             ex.txn().delete_range(&heap_start, &heap_end)?;
@@ -503,12 +506,6 @@ impl ModifyTableOp {
             let (spc_lo, spc_hi) = crate::heap_space::record_range(td.oid);
             if let std::ops::Bound::Excluded(hi) = spc_hi {
                 ex.txn().delete_range(&spc_lo, &hi)?;
-            }
-            for idx in &td.indexes {
-                let (idx_lo, idx_hi) = crate::heap_space::record_range(idx.oid);
-                if let std::ops::Bound::Excluded(hi) = idx_hi {
-                    ex.txn().delete_range(&idx_lo, &hi)?;
-                }
             }
             crate::stat_counts::changed(ex, td, [0, 0, count as i64]);
             ex.cx.stmt.rows_modified += count;

@@ -249,7 +249,11 @@ fn condition(st: &PlannerState<'_>, q: &BoundExpr, sides: (&LogicalPlan, &Logica
         return cost::selectivity(q);
     };
     let (a, b) = (values(st, sides.0, a, rows.0)?, values(st, sides.1, b, rows.1)?);
-    let collation = if o.op.collation != 0 { st.ctx.env.open_collation(o.op.collation)? } else { None };
+    let collation = if o.op.collation != 0 && o.op.collation != pgarbor_types::oids::INDETERMINATE_COLLATION {
+        st.ctx.env.open_collation(o.op.collation)?
+    } else {
+        None
+    };
     let same = equal(&a, &b, semi.then_some(rows.1), collation.as_deref()).clamp(0.0, 1.0);
     if o.op.name == "=" {
         return Ok(same);

@@ -653,8 +653,18 @@ impl Session {
         param_values: Option<Vec<Datum>>,
     ) -> Result<GenericPlan> {
         let env = self.refresh_env()?;
+        self.build_plan_with_env(&env, stmt, param_types, param_values)
+    }
+
+    pub(crate) fn build_plan_with_env(
+        &mut self,
+        env: &pgarbor_catalog::CatalogEnv,
+        stmt: &BoundStatement,
+        param_types: Vec<TypeId>,
+        param_values: Option<Vec<Datum>>,
+    ) -> Result<GenericPlan> {
         let sizes = Rc::new(PlannedSizes::default());
-        let mut pc = self.plan_context(&env, param_types, param_values, false)?;
+        let mut pc = self.plan_context(env, param_types, param_values, false)?;
         if let Some(live) = pc.rows_written.take() {
             let sizes = Rc::clone(&sizes);
             pc.rows_written = Some(Box::new(move |table| sizes.of(table, || live(table))));

@@ -133,7 +133,11 @@ impl Problem {
         let (a, b) = if reversed { (b, a) } else { (a, b) };
         let rows = |e: &BoundExpr| self.relids(e).iter().filter_map(|id| self.rows_of(id)).fold(1.0, f64::max);
         let (left, right) = (self.values(st, a, rows(a))?, self.values(st, b, rows(b))?);
-        let collation = if coll != 0 { st.ctx.env.open_collation(coll)? } else { None };
+        let collation = if coll != 0 && coll != pgarbor_types::oids::INDETERMINATE_COLLATION {
+            st.ctx.env.open_collation(coll)?
+        } else {
+            None
+        };
         let same = equal(&left, &right, partners.map(|p| p.right_rows), collation.as_deref()).clamp(0.0, 1.0);
         if name == "=" {
             return Ok(same);

@@ -235,7 +235,7 @@ pub(crate) fn project_paths(st: &mut PlannerState, lp: &LogicalPlan, p: &Logical
     let fresh = sorted && !p.has_srf && p.exprs.iter().any(|e| !p.input.vars.contains(e));
     let target = Rc::new(Target { fresh, costed, exprs: p.exprs.clone(), has_srf: p.has_srf, vars: lp.vars.clone(), out: lp.out.clone() });
     let width = f64::from(cost::output_width(&lp.out));
-    input.map(|path| {
+    input.map_preserve(|path| {
         let mut parts = Vec::with_capacity(path.parts.len());
         for part in &path.parts {
             parts.push(Rc::new(project(st, part, &target)));
@@ -516,8 +516,10 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
                 st.note_relation(table.oid)?;
             }
             let (policies, quals) = scan_conditions(st, lp.level, scan)?;
-            let (gate_quals, quals): (Vec<_>, Vec<_>) =
-                quals.into_iter().partition(|q| crate::gating::is_initplan_gate(&st.subplans, q));
+            let (gate_quals, quals): (Vec<_>, Vec<_>) = quals.into_iter().partition(|q| {
+                !policies.iter().any(|p| p.qual == *q)
+                    && crate::gating::is_initplan_gate(&st.subplans, q)
+            });
             let scan_with_quals = LogicalScan {
                 rt_index: scan.rt_index,
                 source: source.clone(),
