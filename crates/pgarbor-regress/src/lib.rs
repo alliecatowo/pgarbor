@@ -4,9 +4,7 @@
 //!
 //! Left out, because there is nothing here they could truthfully do: `regress_setenv` and `wait_pid`
 //! (the server has no processes of its own, and only PostgreSQL's TAP tests call them), `test_relpath`
-//! (checks a C buffer size), `test_pg_locale_apis` (PostgreSQL's locale C API), and
-//! `test_text_to_wchars` and `test_wchars_to_text` (their inputs are text holding invalid UTF-8, which
-//! no PGArbor value can).
+//! (checks a C buffer size), and `test_pg_locale_apis` (PostgreSQL's locale C API).
 
 mod encoding;
 mod tuples;
@@ -69,7 +67,9 @@ symbols! {
     // The planner asks no support function of a user, so a call has nothing to answer.
     "test_support_func" => Value(values::nothing),
     "test_text_to_bytea" => Value(encoding::test_text_to_bytea),
+    "test_text_to_wchars" => Value(encoding::test_text_to_wchars),
     "test_valid_server_encoding" => Value(encoding::test_valid_server_encoding),
+    "test_wchars_to_text" => Value(encoding::test_wchars_to_text),
     "trigger_return_old" => Trigger(values::trigger_return_old),
     "widget_in" => Value(types::widget_in),
     "widget_out" => Value(types::widget_out),

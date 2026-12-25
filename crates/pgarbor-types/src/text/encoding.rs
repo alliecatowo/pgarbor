@@ -95,6 +95,501 @@ fn untranslatable(bytes: &[u8], from: i32, to: i32) -> PgError {
 pub const UNMAPPED: u32 = 0x10_FF00;
 pub const LATIN1: i32 = 8;
 
+/// Unicode noncharacters used to losslessly carry invalid UTF-8 and embedded NUL bytes inside a
+/// valid Rust `String` (for values created via `test_bytea_to_text` / `test_wchars_to_text` in a
+/// UTF-8 database). Normal SQL client input remains strictly validated.
+const RAW_ESC: char = '\u{FDD0}';
+const RAW_ESC_BYTES: [u8; 3] = [0xEF, 0xB7, 0x90];
+const RAW_NIBBLE_BASE: u32 = 0xFDE0;
+
+fn raw_escape_at(b: &[u8]) -> Option<u8> {
+    if b.len() >= 9
+        && b[..3] == RAW_ESC_BYTES
+        && b[3] == 0xEF
+        && b[4] == 0xB7
+        && (0xA0..=0xAF).contains(&b[5])
+        && b[6] == 0xEF
+        && b[7] == 0xB7
+        && (0xA0..=0xAF).contains(&b[8])
+    {
+        Some(((b[5] - 0xA0) << 4) | (b[8] - 0xA0))
+    } else {
+        None
+    }
+}
+
+fn find_raw_escape(b: &[u8]) -> Option<usize> {
+    if b.len() < 9 || !b.contains(&0xEF) {
+        return None;
+    }
+    let mut i = 0;
+    while i + 9 <= b.len() {
+        if b[i] == 0xEF && raw_escape_at(&b[i..]).is_some() {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn push_raw_byte(out: &mut String, byte: u8) {
+    out.push(RAW_ESC);
+    if let Some(hi) = char::from_u32(RAW_NIBBLE_BASE + u32::from(byte >> 4)) {
+        out.push(hi);
+    }
+    if let Some(lo) = char::from_u32(RAW_NIBBLE_BASE + u32::from(byte & 0x0F)) {
+        out.push(lo);
+    }
+}
+
+/// Whether `text` contains any raw-byte escape sequence produced by [`encode_raw_bytes`].
+pub fn has_raw_bytes(text: &str) -> bool {
+    find_raw_escape(text.as_bytes()).is_some()
+}
+
+/// Encode arbitrary bytes into a valid UTF-8 `String` without NUL bytes.
+/// Valid UTF-8 without NUL or the escape marker is returned verbatim.
+pub fn encode_raw_bytes(bytes: &[u8]) -> String {
+    if !bytes.contains(&0) {
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            if !has_raw_bytes(s) {
+                return s.to_string();
+            }
+        }
+    }
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match std::str::from_utf8(&bytes[i..]) {
+            Ok(s) => {
+                let sb = s.as_bytes();
+                let stop = match (sb.iter().position(|&x| x == 0), find_raw_escape(sb)) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                match stop {
+                    None => {
+                        out.push_str(s);
+                        break;
+                    }
+                    Some(pos) => {
+                        out.push_str(&s[..pos]);
+                        push_raw_byte(&mut out, bytes[i + pos]);
+                        i += pos + 1;
+                    }
+                }
+            }
+            Err(e) => {
+                let valid_len = e.valid_up_to();
+                let valid = &bytes[i..i + valid_len];
+                let stop = match (valid.iter().position(|&x| x == 0), find_raw_escape(valid)) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                match stop {
+                    Some(pos) => {
+                        if let Ok(prefix) = std::str::from_utf8(&valid[..pos]) {
+                            out.push_str(prefix);
+                        }
+                        push_raw_byte(&mut out, bytes[i + pos]);
+                        i += pos + 1;
+                    }
+                    None => {
+                        if let Ok(prefix) = std::str::from_utf8(valid) {
+                            out.push_str(prefix);
+                        }
+                        push_raw_byte(&mut out, bytes[i + valid_len]);
+                        i += valid_len + 1;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Decode a `String` produced by [`encode_raw_bytes`] back to its exact raw byte sequence.
+pub fn decode_raw_bytes(text: &str) -> Cow<'_, [u8]> {
+    let b = text.as_bytes();
+    let Some(first) = find_raw_escape(b) else {
+        return Cow::Borrowed(b);
+    };
+    let mut out = Vec::with_capacity(b.len());
+    out.extend_from_slice(&b[..first]);
+    let mut i = first;
+    while i < b.len() {
+        if b[i] == 0xEF {
+            if let Some(byte) = raw_escape_at(&b[i..]) {
+                out.push(byte);
+                i += 9;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    Cow::Owned(out)
+}
+
+/// Byte length of `text` after decoding any raw-byte escape sequences.
+pub fn raw_byte_len(text: &str) -> usize {
+    let b = text.as_bytes();
+    let Some(mut i) = find_raw_escape(b) else {
+        return b.len();
+    };
+    let mut len = b.len();
+    while i + 9 <= b.len() {
+        if b[i] == 0xEF && raw_escape_at(&b[i..]).is_some() {
+            len -= 8;
+            i += 9;
+        } else {
+            i += 1;
+        }
+    }
+    len
+}
+
+/// Longest prefix of raw UTF-8 bytes before the first NUL or incomplete/invalid character,
+/// matching PostgreSQL's `textout` (C-string termination) + psql's `mbprint.c`.
+pub fn utf8_display_prefix(bytes: &[u8]) -> &str {
+    let mut i = 0;
+    while i < bytes.len() && bytes[i] != 0 {
+        let len = announced_length(UTF8, &bytes[i..]);
+        if i + len > bytes.len() {
+            break;
+        }
+        if std::str::from_utf8(&bytes[i..i + len]).is_err() {
+            break;
+        }
+        i += len;
+    }
+    std::str::from_utf8(&bytes[..i]).unwrap_or("")
+}
+
+/// PG `pg_encoding_max_length`: maximum bytes per character in `encoding`.
+pub fn max_length(encoding: i32) -> usize {
+    match encoding {
+        encoding_mb::EUC_JP
+        | encoding_mb::EUC_CN
+        | encoding_mb::EUC_KR
+        | encoding_mb::EUC_JIS_2004
+        | encoding_mb::JOHAB => 3,
+        encoding_mb::EUC_TW | UTF8 | MULE_INTERNAL | encoding_mb::GB18030 => 4,
+        encoding_mb::SJIS
+        | encoding_mb::BIG5
+        | encoding_mb::GBK
+        | encoding_mb::UHC
+        | encoding_mb::SHIFT_JIS_2004 => 2,
+        _ => 1,
+    }
+}
+
+/// PG `pg_mbstrlen_with_len`: character count up to `bytes.len()` or the first NUL byte.
+/// Errors with 22021 if a multibyte character extends past `bytes.len()`.
+pub fn mbstrlen_with_len(encoding: i32, bytes: &[u8]) -> Result<usize> {
+    if max_length(encoding) == 1 {
+        return Ok(bytes.len());
+    }
+    let mut i = 0;
+    let mut chars = 0;
+    while i < bytes.len() && bytes[i] != 0 {
+        let len = announced_length(encoding, &bytes[i..]);
+        if i + len > bytes.len() {
+            return Err(invalid_character(encoding, &bytes[i..]));
+        }
+        i += len;
+        chars += 1;
+    }
+    Ok(chars)
+}
+
+/// PG `pg_mbcharcliplen_chars`: character count up to `limit` characters, `bytes.len()`, or the
+/// first NUL byte. Errors with 22021 if a multibyte character extends past `bytes.len()`.
+pub fn mbcharcliplen_chars(encoding: i32, bytes: &[u8], limit: usize) -> Result<usize> {
+    if limit == 0 || bytes.is_empty() {
+        return Ok(0);
+    }
+    if max_length(encoding) == 1 {
+        return Ok(bytes.len().min(limit));
+    }
+    let mut i = 0;
+    let mut chars = 0;
+    while i < bytes.len() && bytes[i] != 0 {
+        let len = announced_length(encoding, &bytes[i..]);
+        if i + len > bytes.len() {
+            return Err(invalid_character(encoding, &bytes[i..]));
+        }
+        chars += 1;
+        if chars == limit {
+            break;
+        }
+        i += len;
+    }
+    Ok(chars)
+}
+
+/// PG `pg_encoding_mb2wchar_with_len` (src/common/wchar.c), returning `(wchar, byte_start)` pairs.
+/// Stops at NUL or any incomplete trailing multibyte sequence without raising an error.
+pub fn mb2wchar_with_offsets(encoding: i32, bytes: &[u8]) -> Result<Vec<(u32, usize)>> {
+    if !is_server_encoding(encoding) {
+        return Err(PgError::internal(format!("encoding \"{}\" has no wchar conversion", name_of(encoding))));
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let rem = |pos: usize| bytes.len() - pos;
+    match encoding {
+        encoding_mb::EUC_JP | encoding_mb::EUC_KR | encoding_mb::EUC_JIS_2004 => {
+            while i < bytes.len() && bytes[i] != 0 {
+                let start = i;
+                let b0 = bytes[i];
+                let w = if b0 == 0x8e {
+                    if rem(i) < 2 {
+                        break;
+                    }
+                    i += 2;
+                    (0x8eu32 << 8) | u32::from(bytes[start + 1])
+                } else if b0 == 0x8f {
+                    if rem(i) < 3 {
+                        break;
+                    }
+                    i += 3;
+                    (0x8fu32 << 16) | (u32::from(bytes[start + 1]) << 8) | u32::from(bytes[start + 2])
+                } else if b0 >= 0x80 {
+                    if rem(i) < 2 {
+                        break;
+                    }
+                    i += 2;
+                    (u32::from(b0) << 8) | u32::from(bytes[start + 1])
+                } else {
+                    i += 1;
+                    u32::from(b0)
+                };
+                out.push((w, start));
+            }
+        }
+        encoding_mb::EUC_CN => {
+            while i < bytes.len() && bytes[i] != 0 {
+                let start = i;
+                let b0 = bytes[i];
+                let w = if b0 == 0x8e || b0 == 0x8f {
+                    if rem(i) < 3 {
+                        break;
+                    }
+                    i += 3;
+                    (u32::from(b0) << 16) | (u32::from(bytes[start + 1]) << 8) | u32::from(bytes[start + 2])
+                } else if b0 >= 0x80 {
+                    if rem(i) < 2 {
+                        break;
+                    }
+                    i += 2;
+                    (u32::from(b0) << 8) | u32::from(bytes[start + 1])
+                } else {
+                    i += 1;
+                    u32::from(b0)
+                };
+                out.push((w, start));
+            }
+        }
+        encoding_mb::EUC_TW => {
+            while i < bytes.len() && bytes[i] != 0 {
+                let start = i;
+                let b0 = bytes[i];
+                let w = if b0 == 0x8e {
+                    if rem(i) < 4 {
+                        break;
+                    }
+                    i += 4;
+                    (0x8eu32 << 24)
+                        | (u32::from(bytes[start + 1]) << 16)
+                        | (u32::from(bytes[start + 2]) << 8)
+                        | u32::from(bytes[start + 3])
+                } else if b0 == 0x8f {
+                    if rem(i) < 3 {
+                        break;
+                    }
+                    i += 3;
+                    (0x8fu32 << 16) | (u32::from(bytes[start + 1]) << 8) | u32::from(bytes[start + 2])
+                } else if b0 >= 0x80 {
+                    if rem(i) < 2 {
+                        break;
+                    }
+                    i += 2;
+                    (u32::from(b0) << 8) | u32::from(bytes[start + 1])
+                } else {
+                    i += 1;
+                    u32::from(b0)
+                };
+                out.push((w, start));
+            }
+        }
+        UTF8 => {
+            while i < bytes.len() && bytes[i] != 0 {
+                let start = i;
+                let b0 = bytes[i];
+                let w = if b0 & 0x80 == 0 {
+                    i += 1;
+                    u32::from(b0)
+                } else if b0 & 0xe0 == 0xc0 {
+                    if rem(i) < 2 {
+                        break;
+                    }
+                    i += 2;
+                    (u32::from(b0 & 0x1f) << 6) | u32::from(bytes[start + 1] & 0x3f)
+                } else if b0 & 0xf0 == 0xe0 {
+                    if rem(i) < 3 {
+                        break;
+                    }
+                    i += 3;
+                    (u32::from(b0 & 0x0f) << 12)
+                        | (u32::from(bytes[start + 1] & 0x3f) << 6)
+                        | u32::from(bytes[start + 2] & 0x3f)
+                } else if b0 & 0xf8 == 0xf0 {
+                    if rem(i) < 4 {
+                        break;
+                    }
+                    i += 4;
+                    (u32::from(b0 & 0x07) << 18)
+                        | (u32::from(bytes[start + 1] & 0x3f) << 12)
+                        | (u32::from(bytes[start + 2] & 0x3f) << 6)
+                        | u32::from(bytes[start + 3] & 0x3f)
+                } else {
+                    i += 1;
+                    u32::from(b0)
+                };
+                out.push((w, start));
+            }
+        }
+        MULE_INTERNAL => {
+            while i < bytes.len() && bytes[i] != 0 {
+                let start = i;
+                let b0 = bytes[i];
+                let w = if (0x81..=0x8d).contains(&b0) {
+                    if rem(i) < 2 {
+                        break;
+                    }
+                    i += 2;
+                    (u32::from(b0) << 16) | u32::from(bytes[start + 1])
+                } else if b0 == 0x9a || b0 == 0x9b {
+                    if rem(i) < 3 {
+                        break;
+                    }
+                    i += 3;
+                    (u32::from(bytes[start + 1]) << 16) | u32::from(bytes[start + 2])
+                } else if (0x90..=0x99).contains(&b0) {
+                    if rem(i) < 3 {
+                        break;
+                    }
+                    i += 3;
+                    (u32::from(b0) << 16) | (u32::from(bytes[start + 1]) << 8) | u32::from(bytes[start + 2])
+                } else if b0 == 0x9c || b0 == 0x9d {
+                    if rem(i) < 4 {
+                        break;
+                    }
+                    i += 4;
+                    (u32::from(bytes[start + 1]) << 16)
+                        | (u32::from(bytes[start + 2]) << 8)
+                        | u32::from(bytes[start + 3])
+                } else {
+                    i += 1;
+                    u32::from(b0)
+                };
+                out.push((w, start));
+            }
+        }
+        _ => {
+            // Single-byte server encodings (SQL_ASCII, LATIN1..=KOI8U).
+            while i < bytes.len() && bytes[i] != 0 {
+                out.push((u32::from(bytes[i]), i));
+                i += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// PG `pg_encoding_mb2wchar_with_len`: convert raw bytes in `encoding` to `pg_wchar` values.
+pub fn mb2wchar_with_len(encoding: i32, bytes: &[u8]) -> Result<Vec<u32>> {
+    Ok(mb2wchar_with_offsets(encoding, bytes)?.into_iter().map(|(w, _)| w).collect())
+}
+
+/// PG `pg_encoding_wchar2mb_with_len` (src/common/wchar.c): convert `pg_wchar` values to bytes.
+pub fn wchar2mb_with_len(encoding: i32, wchars: &[u32]) -> Result<Vec<u8>> {
+    if !is_server_encoding(encoding) {
+        return Err(PgError::internal(format!("encoding \"{}\" has no wchar conversion", name_of(encoding))));
+    }
+    let mut out = Vec::with_capacity(wchars.len().saturating_mul(max_length(encoding)));
+    match encoding {
+        encoding_mb::EUC_JP
+        | encoding_mb::EUC_CN
+        | encoding_mb::EUC_KR
+        | encoding_mb::EUC_TW
+        | encoding_mb::EUC_JIS_2004 => {
+            for &w in wchars {
+                if w == 0 {
+                    break;
+                }
+                if (w >> 24) != 0 {
+                    out.extend_from_slice(&[(w >> 24) as u8, (w >> 16) as u8, (w >> 8) as u8, w as u8]);
+                } else if (w >> 16) != 0 {
+                    out.extend_from_slice(&[(w >> 16) as u8, (w >> 8) as u8, w as u8]);
+                } else if (w >> 8) != 0 {
+                    out.extend_from_slice(&[(w >> 8) as u8, w as u8]);
+                } else {
+                    out.push(w as u8);
+                }
+            }
+        }
+        UTF8 => {
+            for &w in wchars {
+                if w == 0 {
+                    break;
+                }
+                if w <= 0x7f {
+                    out.push(w as u8);
+                } else if w <= 0x7ff {
+                    out.push((0xc0 | ((w >> 6) & 0x1f)) as u8);
+                    out.push((0x80 | (w & 0x3f)) as u8);
+                } else if w <= 0xffff {
+                    out.push((0xe0 | ((w >> 12) & 0x0f)) as u8);
+                    out.push((0x80 | ((w >> 6) & 0x3f)) as u8);
+                    out.push((0x80 | (w & 0x3f)) as u8);
+                } else {
+                    out.push((0xf0 | ((w >> 18) & 0x07)) as u8);
+                    out.push((0x80 | ((w >> 12) & 0x3f)) as u8);
+                    out.push((0x80 | ((w >> 6) & 0x3f)) as u8);
+                    out.push((0x80 | (w & 0x3f)) as u8);
+                }
+            }
+        }
+        MULE_INTERNAL => {
+            for &w in wchars {
+                if w == 0 {
+                    break;
+                }
+                let lb = (w >> 16) as u8;
+                match lb {
+                    0x81..=0x8d => out.extend_from_slice(&[lb, w as u8]),
+                    0x90..=0x99 => out.extend_from_slice(&[lb, (w >> 8) as u8, w as u8]),
+                    0xa0..=0xdf => out.extend_from_slice(&[0x9a, lb, w as u8]),
+                    0xe0..=0xef => out.extend_from_slice(&[0x9b, lb, w as u8]),
+                    0xf0..=0xf4 => out.extend_from_slice(&[0x9c, lb, (w >> 8) as u8, w as u8]),
+                    0xf5..=0xfe => out.extend_from_slice(&[0x9d, lb, (w >> 8) as u8, w as u8]),
+                    _ => out.push(w as u8),
+                }
+            }
+        }
+        _ => {
+            for &w in wchars {
+                if w == 0 {
+                    break;
+                }
+                out.push(w as u8);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Whether PGArbor can keep text in this server encoding.
 pub fn is_supported_server_encoding(encoding: i32) -> bool {
     matches!(encoding, UTF8 | SQL_ASCII) || (is_server_encoding(encoding) && single_byte(encoding).is_some())
@@ -102,7 +597,10 @@ pub fn is_supported_server_encoding(encoding: i32) -> bool {
 
 /// The bytes `text` has in a database with `encoding`.
 pub fn server_bytes(encoding: i32, text: &str) -> Cow<'_, [u8]> {
-    if encoding == UTF8 || text.is_ascii() {
+    if encoding == UTF8 {
+        return decode_raw_bytes(text);
+    }
+    if text.is_ascii() {
         return Cow::Borrowed(text.as_bytes());
     }
     let table = single_byte(encoding);
@@ -117,7 +615,7 @@ pub fn server_bytes(encoding: i32, text: &str) -> Cow<'_, [u8]> {
 
 /// Number of bytes `text` has in a database with `encoding`.
 pub fn server_length(encoding: i32, text: &str) -> usize {
-    if encoding == UTF8 { text.len() } else { text.chars().count() }
+    if encoding == UTF8 { raw_byte_len(text) } else { text.chars().count() }
 }
 
 /// `name` cut to the length of an identifier, which is 63 bytes of the database encoding, on a character
@@ -551,5 +1049,76 @@ mod tests {
         assert_eq!(err.sqlstate, SqlState::UNTRANSLATABLE_CHARACTER);
         let err = converted(b"a", id("latin1"), latin2).map(|_| ()).map_err(|e| e.sqlstate);
         assert_eq!(err, Err(SqlState::UNDEFINED_FUNCTION));
+    }
+
+    #[test]
+    fn raw_bytes_round_trip_arbitrary_sequences() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"caf\xc3\xa9",
+            b"caf\xc3",
+            b"caf\xc3\xa9\x00dcba",
+            b"caf\xc3\x00dcba",
+            b"\x00",
+            b"\x80",
+            b"\xfb\x82\x83\x84\x85",
+            b"\xfd\x82\x83\x84\x85\x86",
+            "\u{FDD0}".as_bytes(),
+            "\u{FDD0}\u{FDE0}\u{FDE0}".as_bytes(),
+            b"a\xef\xb7\x90\xef\xb7\xa0\xef\xb7\xa0\x00\xc3",
+        ];
+        for &bytes in cases {
+            let encoded = encode_raw_bytes(bytes);
+            assert!(!encoded.contains('\0'));
+            assert_eq!(decode_raw_bytes(&encoded).as_ref(), bytes, "{bytes:?}");
+            assert_eq!(raw_byte_len(&encoded), bytes.len(), "{bytes:?}");
+            assert_eq!(server_bytes(UTF8, &encoded).as_ref(), bytes, "{bytes:?}");
+            assert_eq!(server_length(UTF8, &encoded), bytes.len(), "{bytes:?}");
+        }
+        // Valid UTF-8 without NUL or escape sequence stays untouched.
+        assert!(!has_raw_bytes("café"));
+        assert!(!has_raw_bytes("\u{FDD0}"));
+        assert_eq!(encode_raw_bytes("café".as_bytes()), "café");
+    }
+
+    #[test]
+    fn wchar_round_trip_matches_pg18_encoding_tests() {
+        let check = |enc: &str, input: &[u8], expected_wchars: &[i32], expected_rt: &[u8]| {
+            let eid = id(enc);
+            let wchars = mb2wchar_with_len(eid, input).unwrap();
+            let got_i32: Vec<i32> = wchars.iter().map(|&w| w as i32).collect();
+            assert_eq!(got_i32, expected_wchars, "{enc} {input:x?}");
+            let rt = wchar2mb_with_len(eid, &wchars).unwrap();
+            assert_eq!(rt, expected_rt, "{enc} {input:x?}");
+        };
+        check("LATIN1", b"a", &[97], b"a");
+        check("LATIN1", &[0xe9], &[233], &[0xe9]);
+        check("EUC_JP", &[0x80], &[], &[]);
+        check("EUC_JP", &[0x80, 0x02], &[32770], &[0x80, 0x02]);
+        check("EUC_JP", &[0x8e, 0x02], &[36354], &[0x8e, 0x02]);
+        check("EUC_JP", &[0x8f, 0x02, 0x03], &[9372163], &[0x8f, 0x02, 0x03]);
+        check("EUC_CN", &[0x8e, 0x02], &[], &[]);
+        check("EUC_CN", &[0x8e, 0x02, 0x03], &[9306627], &[0x8e, 0x02, 0x03]);
+        check("EUC_TW", &[0x8e, 0x02, 0x03], &[], &[]);
+        check("EUC_TW", &[0x8e, 0x02, 0x03, 0x04], &[-1912470780], &[0x8e, 0x02, 0x03, 0x04]);
+        check("UTF8", &[0xdf], &[], &[]);
+        check("UTF8", &[0xdf, 0x82], &[1986], &[0xdf, 0x82]);
+        check("UTF8", &[0xef, 0x82, 0x83], &[61571], &[0xef, 0x82, 0x83]);
+        check("UTF8", &[0xf7, 0x82, 0x83, 0x84], &[1843396], &[0xf7, 0x82, 0x83, 0x84]);
+        check("UTF8", &[0xfb, 0x82], &[251, 130], &[0xc3, 0xbb, 0xc2, 0x82]);
+        check("UTF8", &[0xfd, 0x82, 0x83], &[253, 130, 131], &[0xc3, 0xbd, 0xc2, 0x82, 0xc2, 0x83]);
+        check("MULE_INTERNAL", &[0x81, 0x82], &[8454274], &[0x81, 0x82]);
+        check("MULE_INTERNAL", &[0x90, 0x82, 0x83], &[9470595], &[0x90, 0x82, 0x83]);
+        assert_eq!(utf8_display_prefix(b"caf\xc3"), "caf");
+        assert_eq!(utf8_display_prefix(b"caf\xc3\xa9\x00dcba"), "caf\u{e9}");
+        assert_eq!(utf8_display_prefix(b"abcd\xc3\x00fac"), "abcd");
+        assert_eq!(utf8_display_prefix(b"\xc3\x00"), "");
+        assert_eq!(mbstrlen_with_len(UTF8, b"caf\xc3\xa9\x00dcba").unwrap(), 4);
+        assert_eq!(mbstrlen_with_len(UTF8, b"caf\xc3\x00dcba").unwrap(), 8);
+        assert_eq!(mbstrlen_with_len(UTF8, b"caf\xc3").unwrap_err().message, "invalid byte sequence for encoding \"UTF8\": 0xc3");
+        assert_eq!(max_length(UTF8), 4);
+        assert_eq!(max_length(LATIN1), 1);
+        assert_eq!(max_length(id("EUC_JP")), 3);
+        assert_eq!(max_length(id("SJIS")), 2);
     }
 }

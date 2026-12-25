@@ -27,7 +27,7 @@ use crate::context::IoCtx;
 use crate::datum::{Datum, TypeId};
 use crate::io::invalid_binary;
 use crate::oids;
-use crate::text::encoding::{from_client, server_length, to_client};
+use crate::text::encoding::{decode_raw_bytes, from_client, has_raw_bytes, server_length, to_client, utf8_display_prefix, UTF8};
 use pgarbor_common::{PgError, Result, SqlState};
 
 /// `NAMEDATALEN - 1`: the longest `name` in bytes.
@@ -107,7 +107,13 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
 pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
     match (ty.oid, d) {
         (oids::CHAR, Datum::Char(b)) => Ok(char_to_string(*b)),
-        (_, Datum::Text(s)) if ty.oid != oids::CHAR => Ok(s.clone()),
+        (_, Datum::Text(s)) if ty.oid != oids::CHAR => {
+            if ctx.env.database_text().encoding == UTF8 && has_raw_bytes(s) {
+                Ok(utf8_display_prefix(&decode_raw_bytes(s)).to_string())
+            } else {
+                Ok(s.clone())
+            }
+        }
         _ => Err(unexpected_datum("character output", ty)),
     }
 }
@@ -325,5 +331,18 @@ mod tests {
         let long = "x".repeat(64);
         let e = recv(&c, TypeId::NAME, long.as_bytes()).unwrap_err();
         assert_eq!(e.sqlstate, SqlState::NAME_TOO_LONG);
+    }
+
+    #[test]
+    fn raw_byte_text_output_matches_pg_textout_and_mbprint() {
+        let cfg = IoConfig::default();
+        let c = IoCtx::new(registry::builtin_env(), &cfg);
+        let enc = crate::text::encoding::encode_raw_bytes;
+        assert_eq!(output(&c, TypeId::TEXT, &Datum::Text(enc(b"caf\xc3"))).unwrap(), "caf");
+        assert_eq!(output(&c, TypeId::TEXT, &Datum::Text(enc(b"caf\xc3\xa9\x00dcba"))).unwrap(), "café");
+        assert_eq!(output(&c, TypeId::TEXT, &Datum::Text(enc(b"abcd\x00\xc3\xa9fac"))).unwrap(), "abcd");
+        assert_eq!(output(&c, TypeId::TEXT, &Datum::Text(enc(b"abcd\xc3\x00fac"))).unwrap(), "abcd");
+        assert_eq!(output(&c, TypeId::TEXT, &Datum::Text(enc(b"\xc3\x00"))).unwrap(), "");
+        assert_eq!(send(&c, TypeId::TEXT, &Datum::Text(enc(b"caf\xc3\x00dcba"))).unwrap(), b"caf\xc3\x00dcba");
     }
 }
