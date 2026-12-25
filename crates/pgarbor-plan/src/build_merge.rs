@@ -178,6 +178,14 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
     }
     let marker = BoundExpr::bool_const(true);
     let level = st.current_level();
+    // Only use `src.ctid` as the source presence marker when the source scan stays unwrapped and
+    // carries no computed/virtual/system/identity columns that drop `ROWID_ATTNUM`.
+    let source_rowid_rt = source_rowid_rt.filter(|src_rt| {
+        matches!(&source_lp.node, LogicalNode::Scan(s) if s.with_rowid)
+            && !source_lp.rels.iter().any(|rt| st.computed.contains_key(&(level, *rt)))
+            && !extras.identity.iter().any(|(rt, _)| rt == src_rt)
+            && !extras.system.iter().any(|(rt, _)| rt == src_rt)
+    });
     let quals = simplify::simplify_quals(st, simplify::split_conjuncts(m.join_condition.clone()))?;
     // When `pull_up_merge` reduced an INNER-join source to a bare one-row placeholder with no columns or
     // PlaceHolderVars, push the inlined join condition straight onto the target scan (matching PG 18.7).

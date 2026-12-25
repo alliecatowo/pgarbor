@@ -1860,8 +1860,17 @@ fn ann_shown(
     let is_lock_rows = matches!(&node.kind, NodeKind::LockRows(_));
     let push_gather_target = match &node.kind {
         NodeKind::Gather(g) => is_plain_scan(&g.input) && pend.output.as_ref().is_some_and(|(exprs, _)| {
-            exprs.iter().all(|e| !e.any(&mut |x| matches!(x.kind, ExprKind::SubLink(_) | ExprKind::SubPlan(_))))
-                && exprs.iter().all(|e| !e.any(&mut |x| crate::parallel::node_hazard(st, x) != crate::parallel::Hazard::Safe))
+            let check = |y: &BoundExpr| {
+                matches!(y.kind, ExprKind::SubLink(_) | ExprKind::SubPlan(_))
+                    || crate::parallel::node_hazard(st, y) != crate::parallel::Hazard::Safe
+            };
+            exprs.iter().all(|e| !e.any(&mut |x| {
+                let resolved = match &x.kind {
+                    ExprKind::InputRef(i) => g.input.vars.get(*i as usize),
+                    _ => None,
+                };
+                check(x) || resolved.is_some_and(|t| t.any(&mut |y| check(y)))
+            }))
         }),
         _ => false,
     };

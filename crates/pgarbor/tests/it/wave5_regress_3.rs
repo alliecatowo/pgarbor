@@ -64,7 +64,7 @@ fn stats_pg_stat_io_temp_relation_real_counters() {
     let s = &mut s;
     let before = rows(
         s,
-        "SELECT coalesce(sum(reads),0), coalesce(sum(writes),0), coalesce(sum(extends),0), coalesce(sum(evictions),0) \
+        "SELECT coalesce(sum(reads),0)::int8, coalesce(sum(writes),0)::int8, coalesce(sum(extends),0)::int8, coalesce(sum(evictions),0)::int8 \
          FROM pg_stat_io WHERE context = 'normal' AND object = 'temp relation'",
     );
     let b = &before[0];
@@ -81,7 +81,7 @@ fn stats_pg_stat_io_temp_relation_real_counters() {
     execute(s, "SELECT pg_stat_force_next_flush()");
     let after = rows(
         s,
-        "SELECT coalesce(sum(reads),0), coalesce(sum(writes),0), coalesce(sum(extends),0), \
+        "SELECT coalesce(sum(reads),0)::int8, coalesce(sum(writes),0)::int8, coalesce(sum(extends),0)::int8, \
                 coalesce(sum(write_bytes),0)::int8, coalesce(sum(extend_bytes),0)::int8 \
          FROM pg_stat_io WHERE context = 'normal' AND object = 'temp relation'",
     );

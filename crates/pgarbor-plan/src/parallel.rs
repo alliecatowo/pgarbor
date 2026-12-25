@@ -890,9 +890,14 @@ fn take(node: &mut PlanNode) -> PlanNode {
 /// Align `Gather`'s `Output:` with PostgreSQL `show_plan_tlist` and push projected expressions
 /// from a hidden `Project` onto the underlying plain scan (PG `apply_scanjoin_target_to_paths`).
 fn apply_gather_input_props(props: &mut [Prop], input: &mut PlanNode) {
-    // Push the unparenthesized projected `Output:` onto the underlying plain scan first.
+    // Push the unparenthesized projected `Output:` onto the underlying plain scan first, only when
+    // the projected expressions compute non-trivial values (not a narrow pass-through Project that
+    // could inherit a Gather Output computed above Gather) and contain no function calls or subplans
+    // (so parallel-restricted calls stay above the scan while plain ROW casts push down).
     if let NodeKind::Project(p) = &mut input.kind
         && p.shown.is_none()
+        && p.exprs.iter().any(|e| !matches!(e.kind, ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::Const(_)))
+        && !p.exprs.iter().any(|e| e.any(&mut |x| matches!(&x.kind, ExprKind::FuncCall(_) | ExprKind::SubPlan(_) | ExprKind::SubLink(_))))
         && let Some(out_prop) = props.iter().find(|prop| prop.key == "Output").cloned()
     {
         let mut target = &mut p.input;
@@ -913,10 +918,10 @@ fn apply_gather_input_props(props: &mut [Prop], input: &mut PlanNode) {
     }
     // The entries of the Gather are PG Vars over those of its input, and a Var of what is no Var itself prints in
     // parentheses. A `Result` or hidden `Project` has its expressions at hand, one for each entry.
-    let projected_exprs = match &input.kind {
-        NodeKind::Result(r) => Some(r.exprs.as_slice()),
-        NodeKind::Project(p) if p.shown.is_none() => Some(p.exprs.as_slice()),
-        _ => None,
+    let (projected_exprs, is_project) = match &input.kind {
+        NodeKind::Result(r) => (Some(r.exprs.as_slice()), false),
+        NodeKind::Project(p) if p.shown.is_none() => (Some(p.exprs.as_slice()), true),
+        _ => (None, false),
     };
     if let Some(exprs) = projected_exprs {
         for prop in props {
@@ -928,7 +933,7 @@ fn apply_gather_input_props(props: &mut [Prop], input: &mut PlanNode) {
             {
                 for (item, expr) in items.iter_mut().zip(exprs) {
                     if !matches!(expr.kind, ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::Const(_))
-                        && !(item.starts_with('(') && item.ends_with(')'))
+                        && !(is_project && item.starts_with('(') && item.ends_with(')'))
                     {
                         *item = format!("({item})");
                     }
