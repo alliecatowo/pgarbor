@@ -212,6 +212,7 @@ fn simp_node(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Resul
         kind @ ExprKind::SqlJson(_) => simp_json(ctx, BoundExpr { kind, ty, collation }, case_val),
         kind => {
             let e = BoundExpr { kind, ty, collation }.map_children(&mut |c| simp(ctx, c, case_val))?;
+            let e = uncheck_dummy_domain(ctx, e);
             if let Some(d) = try_fold(ctx, &e)? {
                 return Ok(BoundExpr::constant(d, ty));
             }
@@ -1088,6 +1089,57 @@ fn negated_op(op: &OpRef, left: Oid, right: Option<Oid>) -> Option<OpRef> {
     })
 }
 
+/// PG `eval_const_expressions_mutator` (`T_CoerceToDomain`): replace a constraint-free domain
+/// coercion with a plain `Relabel` cast so stacked no-op casts collapse in `rewrite_cast`
+/// (e.g. `((f1)::information_schema.sql_identifier)::name` -> `f1`).
+///
+/// Array/composite literals carrying domain elements also use `CoerceToDomain` with a non-domain
+/// type OID; those must be preserved because `is_constrained_domain` only inspects `TypeDef::Domain`.
+fn is_dummy_domain(snap: &pgarbor_catalog::CatalogSnapshot, mut oid: Oid) -> bool {
+    for step in 0..64 {
+        match snap.type_obj(oid).map(|t| &t.def) {
+            Some(pgarbor_catalog::model::TypeDef::Domain { base, not_null, .. }) => {
+                if *not_null || !snap.domain_constraints(oid).is_empty() {
+                    return false;
+                }
+                oid = base.oid;
+            }
+            Some(_) => return step > 0,
+            None => {
+                // Builtin constraint-free `information_schema` domains (PG `information_schema.sql`):
+                // `character_data` (13310), `sql_identifier` (13312), `time_stamp` (13318).
+                // `cardinal_number` (13307) and `yes_or_no` (13320) carry CHECK constraints.
+                return if matches!(oid, 13310 | 13312 | 13318) {
+                    snap.domain_constraints(oid).is_empty()
+                } else {
+                    step > 0 && !matches!(oid, 13307 | 13320)
+                };
+            }
+        }
+    }
+    false
+}
+
+fn uncheck_dummy_domain(ctx: &PlanContext, e: BoundExpr) -> BoundExpr {
+    let BoundExpr { kind, ty, collation } = e;
+    match kind {
+        ExprKind::CoerceToDomain(c) => {
+            let snap = ctx.env.snapshot();
+            if c.domain == ty.oid && is_dummy_domain(snap, c.domain) {
+                let plan = CastPlan {
+                    from: c.arg.ty,
+                    to: ty,
+                    context: pgarbor_types::cast::CastContext::Explicit,
+                    steps: vec![CastStep::Relabel],
+                };
+                return BoundExpr { kind: ExprKind::Cast(Box::new(CastExpr { arg: c.arg, plan, form: c.form })), ty, collation };
+            }
+            BoundExpr { kind: ExprKind::CoerceToDomain(c), ty, collation }
+        }
+        other => BoundExpr { kind: other, ty, collation },
+    }
+}
+
 /// Cast cleanup for a node whose children are already simplified: identity casts disappear and a
 /// relabel over a relabel is collapsed into one cast from the innermost operand.
 fn rewrite_cast(c: CastExpr, ty: TypeId) -> BoundExpr {
@@ -1481,6 +1533,57 @@ mod tests {
             simplify_join_quals(&mut st, vec![null_bool, BoundExpr::bool_const(false)])?,
             vec![BoundExpr::bool_const(false)],
         );
+        Ok(())
+    }
+
+    #[test]
+    fn dummy_domain_cast_collapses_while_constrained_builtin_stays() -> Result<()> {
+        use pgarbor_sql::ir::{CoerceToDomain, CoercionForm};
+        let (_kv, env) = testing::bootstrapped()?;
+        // ((f1)::information_schema.sql_identifier)::name -> f1
+        let sql_ident = TypeId::of(13312);
+        let f1 = col(1, TypeId::NAME);
+        let to_dom = BoundExpr::new(
+            ExprKind::CoerceToDomain(Box::new(CoerceToDomain {
+                arg: f1.clone(),
+                domain: sql_ident.oid,
+                form: CoercionForm::Explicit,
+                pos: None,
+            })),
+            sql_ident,
+        );
+        let back_to_name = BoundExpr::new(
+            ExprKind::Cast(Box::new(CastExpr {
+                arg: to_dom,
+                plan: CastPlan { from: sql_ident, to: TypeId::NAME, context: CastContext::Implicit, steps: vec![CastStep::Relabel] },
+                form: CoercionForm::Implicit,
+            })),
+            TypeId::NAME,
+        );
+        assert_eq!(simplify_with(&env, back_to_name, None)?, f1);
+
+        // ((c1)::information_schema.cardinal_number)::int4 must stay wrapped (has CHECK >= 0).
+        let card = TypeId::of(13307);
+        let c1 = col(2, TypeId::INT4);
+        let to_card = BoundExpr::new(
+            ExprKind::CoerceToDomain(Box::new(CoerceToDomain {
+                arg: c1,
+                domain: card.oid,
+                form: CoercionForm::Explicit,
+                pos: None,
+            })),
+            card,
+        );
+        let back_to_int = BoundExpr::new(
+            ExprKind::Cast(Box::new(CastExpr {
+                arg: to_card,
+                plan: CastPlan { from: card, to: TypeId::INT4, context: CastContext::Implicit, steps: vec![CastStep::Relabel] },
+                form: CoercionForm::Implicit,
+            })),
+            TypeId::INT4,
+        );
+        let kept = simplify_with(&env, back_to_int, None)?;
+        assert!(matches!(kept.kind, ExprKind::Cast(ref c) if matches!(c.arg.kind, ExprKind::CoerceToDomain(_))));
         Ok(())
     }
 }
