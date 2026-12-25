@@ -384,6 +384,45 @@ impl RowSource for SortOp {
         }
     }
 
+    fn sort_memory(&self, out: &mut Vec<(u64, u64, u64)>) {
+        if !self.filled || self.spilled.is_some() || self.rows.is_empty() {
+            return;
+        }
+        // Model PG 18.7 `BumpContext` (`src/backend/utils/mmgr/bump.c`, `tuplesort.c` "Caller tuples"):
+        // dedicated blocks for chunks exceeding `allocChunkLimit` (8 KiB), doubling blocks for the rest.
+        const INIT_BLOCK: u64 = 8 * 1024;
+        const MAX_BLOCK: u64 = 8 * 1024 * 1024;
+        const BLOCK_HDR: u64 = 32;
+        const CHUNK_HDR: u64 = 8;
+        let mut total_bytes: u64 = 0;
+        let mut blocks: u64 = 0;
+        let mut free_bytes: u64 = 0;
+        let mut cur_free: u64 = 0;
+        let mut next_block: u64 = INIT_BLOCK;
+        for row in &self.rows {
+            let payload: u64 = estimate_row_bytes(row) as u64;
+            let chunk = ((payload + CHUNK_HDR) + 7) & !7;
+            if chunk > INIT_BLOCK {
+                let block = chunk + BLOCK_HDR;
+                total_bytes += block;
+                blocks += 1;
+            } else if cur_free >= chunk {
+                cur_free -= chunk;
+                free_bytes -= chunk;
+            } else {
+                let block = next_block;
+                next_block = (next_block * 2).min(MAX_BLOCK);
+                total_bytes += block;
+                blocks += 1;
+                let avail = block.saturating_sub(BLOCK_HDR);
+                let left = avail.saturating_sub(chunk);
+                cur_free = left;
+                free_bytes += left;
+            }
+        }
+        out.push((total_bytes, blocks, free_bytes));
+    }
+
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         if !self.filled {
             self.fill(ex)?;
@@ -705,6 +744,9 @@ impl LimitOp {
 impl RowSource for LimitOp {
     fn positions(&self, out: &mut Vec<RowPosition>) {
         self.input.positions(out);
+    }
+    fn sort_memory(&self, out: &mut Vec<(u64, u64, u64)>) {
+        self.input.sort_memory(out);
     }
 
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {

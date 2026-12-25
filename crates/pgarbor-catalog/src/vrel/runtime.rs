@@ -310,8 +310,7 @@ impl VirtualRelation for PgCursors {
     }
 }
 
-/// Producer for `pg_backend_memory_contexts`. The contexts are all in the process heap (`type`), and the
-/// heap's free space is not any one context's.
+/// Producer for `pg_backend_memory_contexts`.
 #[derive(Clone, Copy, Debug)]
 pub struct PgBackendMemoryContexts;
 
@@ -324,23 +323,67 @@ impl VirtualRelation for PgBackendMemoryContexts {
         let schema = self.schema()?;
         let contexts = ctx.session.memory_contexts()?;
         let mut rows = Vec::with_capacity(contexts.len());
+        let mut path: Vec<i32> = Vec::new();
         for (i, c) in contexts.iter().enumerate() {
-            let mut path = vec![1];
-            if i > 0 {
-                path.push(i32::try_from(i + 1).unwrap_or(i32::MAX));
-            }
+            let depth = c.level.max(1) as usize;
+            let parent_len = depth.saturating_sub(1).min(path.len());
+            path.truncate(parent_len);
+            path.push(i32::try_from(i + 1).unwrap_or(i32::MAX));
             let size = |v: u64| d::int8(i64::try_from(v).unwrap_or(i64::MAX));
             let mut b = RowBuilder::new(schema);
             b.set("name", d::text(c.name))
                 .set("ident", c.ident.as_deref().map_or(Datum::Null, d::text))
-                .set("type", d::text("Heap"))
+                .set("type", d::text(c.kind))
                 .set("level", d::int4(path.len() as i32))
-                .set("path", Datum::array(pgarbor_types::Array::from_vec(pgarbor_types::oids::INT4, path.into_iter().map(Datum::Int4).collect())))
+                .set("path", Datum::array(pgarbor_types::Array::from_vec(pgarbor_types::oids::INT4, path.iter().copied().map(Datum::Int4).collect())))
                 .set("total_bytes", size(c.bytes))
                 .set("total_nblocks", size(c.blocks))
-                .set("free_bytes", size(0))
-                .set("free_chunks", size(0))
-                .set("used_bytes", size(c.bytes));
+                .set("free_bytes", size(c.free_bytes))
+                .set("free_chunks", size(c.free_chunks))
+                .set("used_bytes", size(c.bytes.saturating_sub(c.free_bytes)));
+            rows.push(b.finish()?);
+        }
+        Ok(rows)
+    }
+}
+
+/// Producer for `pg_hba_file_rules`: reports the default local trust authentication rules when no
+/// custom `pg_hba.conf` is loaded, matching PostgreSQL's `initdb` defaults.
+#[derive(Clone, Copy, Debug)]
+pub struct PgHbaFileRules;
+
+impl VirtualRelation for PgHbaFileRules {
+    fn oid(&self) -> Oid {
+        relid::PG_HBA_FILE_RULES
+    }
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let _ = req;
+        let schema = self.schema()?;
+        let file_name = ctx
+            .session
+            .database_file()
+            .and_then(|p| p.parent().map(|dir| dir.join("pg_hba.conf").to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "pg_hba.conf".to_string());
+        let all = vec!["all".to_string()];
+        let rules: &[(i32, i32, &str, Option<&str>, Option<&str>, &str)] = &[
+            (1, 1, "local", None, None, "trust"),
+            (2, 2, "host", Some("127.0.0.1"), Some("255.255.255.255"), "trust"),
+            (3, 3, "host", Some("::1"), Some("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), "trust"),
+        ];
+        let mut rows = Vec::with_capacity(rules.len());
+        for &(rule_number, line_number, conn_type, address, netmask, auth_method) in rules {
+            let mut b = RowBuilder::new(schema);
+            b.set("rule_number", d::int4(rule_number))
+                .set("file_name", d::text(&file_name))
+                .set("line_number", d::int4(line_number))
+                .set("type", d::text(conn_type))
+                .set("database", d::text_array(&all))
+                .set("user_name", d::text_array(&all))
+                .set("address", d::opt_text(address))
+                .set("netmask", d::opt_text(netmask))
+                .set("auth_method", d::text(auth_method))
+                .set("options", Datum::Null)
+                .set("error", Datum::Null);
             rows.push(b.finish()?);
         }
         Ok(rows)
@@ -508,6 +551,7 @@ pub static RELATIONS: &[&dyn VirtualRelation] = &[
     &PgPreparedXacts,
     &PgCursors,
     &PgBackendMemoryContexts,
+    &PgHbaFileRules,
     &PgReplicationOrigin,
     &PgReplicationOriginStatus,
     &PgStatSsl,

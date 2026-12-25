@@ -847,7 +847,11 @@ pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, co
     }
     crate::after::check_not_in_use(cx, cx.se.env.snapshot(), view, "REFRESH MATERIALIZED VIEW")?;
     let folded_usable = if concurrently {
-        crate::ctas::has_usable_matview_index(cx, view).unwrap_or(false)
+        let owner = env.snapshot().relation(view).map_or_else(|| env.current_user(), |r| r.owner);
+        crate::ctas::with_restricted_search_path(cx, owner, true, |cx| {
+            crate::ctas::has_usable_matview_index(cx, view)
+        })
+        .unwrap_or(false)
     } else {
         false
     };

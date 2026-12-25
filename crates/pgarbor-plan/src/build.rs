@@ -608,6 +608,14 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
             let env = st.ctx.env;
             // A sequence (`SELECT * FROM seq`) is a one-row virtual relation: last_value, log_cnt, is_called.
             if env.snapshot().relation(*oid).is_none() && env.snapshot().sequence(*oid).is_some() {
+                if entry.access.select || !entry.access.select_cols.is_empty() {
+                    st.unscanned.push(pgarbor_sql::ir::RulePrivilege {
+                        table: *oid,
+                        mode: pgarbor_catalog::model::acl_mode::SELECT,
+                        columns: entry.access.select_cols.clone(),
+                        check_as: entry.access.check_as,
+                    });
+                }
                 return Ok(LogicalScan {
                     rt_index,
                     source: ScanSource::Table {
@@ -657,6 +665,14 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
             let reader = crate::relstats::StatReader { table: *oid, check_as: entry.access.check_as, secured: has_policies, root: None };
             if !st.stat_readers.contains(&reader) {
                 st.stat_readers.push(reader);
+            }
+            if entry.access.select || !entry.access.select_cols.is_empty() {
+                st.unscanned.push(pgarbor_sql::ir::RulePrivilege {
+                    table: *oid,
+                    mode: pgarbor_catalog::model::acl_mode::SELECT,
+                    columns: entry.access.select_cols.clone(),
+                    check_as: entry.access.check_as,
+                });
             }
             ScanSource::Table {
                 table: TableRef {

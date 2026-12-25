@@ -650,19 +650,23 @@ fn ranges_of(st: &PlannerState<'_>, e: &BoundExpr, level: u32) -> Vec<(String, V
     let names = st.range_names.get(level as usize).map(Vec::as_slice).unwrap_or_default();
     let mut out: Vec<(String, Vec<String>)> = Vec::new();
     e.walk(&mut |part| {
-        let ExprKind::Column(c) = &part.kind else { return true };
+        let (rt_index, levels_up) = match &part.kind {
+            ExprKind::Column(c) => (c.rt_index, c.levels_up),
+            ExprKind::SqlValue(pgarbor_sql::ir::SqlValueOp::LostColumn { rt_index, levels_up, .. }) => (*rt_index, *levels_up),
+            _ => return true,
+        };
         let place = |rt: u32| (rt as usize).checked_sub(1).filter(|at| *at < names.len());
-        let Some(at) = place(c.rt_index).filter(|_| c.levels_up == 0) else { return true };
+        let Some(at) = place(rt_index).filter(|_| levels_up == 0) else { return true };
         if out.len() <= at {
             out.resize(at + 1, Default::default());
         }
         if out[at].0.is_empty() {
             out[at] = names[at].clone();
             // A member of an inheritance tree stands for all of it.
-            if let Some(member) = st.stand_ins.get(&(level, c.rt_index)).and_then(|rt| place(*rt)) {
+            if let Some(member) = st.stand_ins.get(&(level, rt_index)).and_then(|rt| place(*rt)) {
                 out[at].0.clone_from(&names[member].0);
             }
-            if st.unshown.contains(&(level, c.rt_index)) {
+            if st.unshown.contains(&(level, rt_index)) {
                 out[at].0.clear();
             }
         }
@@ -1563,7 +1567,10 @@ pub(crate) fn drops_junk(node: &PlanNode) -> bool {
     let NodeKind::Project(p) = &node.kind else { return false };
     let result = match &p.input.kind {
         NodeKind::Sort(_) | NodeKind::Limit(_) | NodeKind::Distinct(_) => true,
-        NodeKind::Project(targets) => matches!(targets.input.kind, NodeKind::WindowAgg(_)),
+        NodeKind::Project(targets) if targets.scan.is_none() => {
+            matches!(targets.shown, Some(ShownProject::Result))
+                || matches!(targets.input.kind, NodeKind::WindowAgg(_) | NodeKind::Sort(_))
+        }
         _ => false,
     };
     result

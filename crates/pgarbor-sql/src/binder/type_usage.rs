@@ -56,9 +56,14 @@ pub(crate) fn require(env: &CatalogEnv, e: &BoundExpr) -> Result<()> {
 }
 
 /// [`require`] for an index, which is built with the search path `pg_catalog, pg_temp`.
+/// PG `CheckUsageOnTypesInSingleRelExpr` also checks USAGE on the expression's result type.
 pub(crate) fn require_for_index(env: &CatalogEnv, e: &BoundExpr) -> Result<()> {
     let safe = env.with_current_user(env.current_user(), &SearchPath::parse("pg_catalog, pg_temp")?)?;
-    require_shown(env, &safe, e)
+    require_shown(env, &safe, e)?;
+    if e.ty.oid >= FIRST_NORMAL_OID {
+        env.require_type_usage(e.ty.oid, &safe)?;
+    }
+    Ok(())
 }
 
 /// [`require`] for a query; `views` are the views expanded while it was bound.
