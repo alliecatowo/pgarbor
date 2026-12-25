@@ -565,6 +565,10 @@ fn add_column_rewrite(spec: &ColumnSpec, attnum: i16) -> Option<ColumnRewrite> {
 /// value (PG `ATExecAddColumn`). Other commands are returned as they are.
 fn with_missing_value<'c>(cx: &mut ExecContext, table: Oid, cmd: &'c AlterTableCmd) -> Result<Cow<'c, AlterTableCmd>> {
     let AlterTableCmd::AddColumn { spec, if_not_exists } = cmd else { return Ok(Cow::Borrowed(cmd)) };
+    // If the column already exists, `alter_add_column` reports 42701 before evaluating any default.
+    if cx.se.env.snapshot().relation(table).is_some_and(|r| r.column_by_name(&spec.name).is_some()) {
+        return Ok(Cow::Borrowed(cmd));
+    }
     // A constrained domain's values are checked as the rows are rewritten, not ahead of them.
     if cx.se.env.snapshot().is_constrained_domain(spec.type_id.oid) {
         return Ok(Cow::Borrowed(cmd));

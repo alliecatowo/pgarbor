@@ -1140,9 +1140,7 @@ fn cmd_add_column(
     spec.fdw_options = super::ddl_ext::option_changes(b, &options);
     let name = spec.name.clone();
     let exists = ev.find(&name).is_some();
-    if exists && !if_not_exists {
-        return Err(errors::column_already_exists(&name, &ev.rel_name));
-    }
+    // Defer duplicate-column error (42701) until after exec_alter_table runs CheckTableNotInUse (55006).
     let entry = EvCol {
         name: name.clone(),
         type_id: spec.type_id,

@@ -841,6 +841,8 @@ pub(crate) fn survey(
 pub(crate) enum Visibility {
     /// No VACUUM has marked a page all-visible, and there is no dead row.
     Nothing,
+    /// No VACUUM has marked a page all-visible; there may be dead rows (counted only on full scan).
+    NoneVisible,
     /// The table has not changed since VACUUM: every row with a lower id is on an all-visible page.
     Below(u64),
     /// What changed since is known from the pages of all rows.
@@ -848,8 +850,13 @@ pub(crate) enum Visibility {
 }
 
 impl Visibility {
+    /// First row id not known to be all-visible from the last VACUUM (0 if never VACUUMed).
+    pub(crate) fn visible_below(ex: &Executor, td: &TableDesc) -> u64 {
+        ex.se().env.snapshot().relation_stats(td.oid).map_or(0, |s| s.visible_below)
+    }
+
     pub(crate) fn of(ex: &mut Executor, td: &TableDesc, index: Oid) -> Result<Visibility> {
-        let below = ex.se().env.snapshot().relation_stats(td.oid).map_or(0, |s| s.visible_below);
+        let below = Self::visible_below(ex, td);
         // PostgreSQL takes no predicate lock on the visibility map.
         ex.untracked(|ex| {
             if DeadRows::new(td.oid).peek(ex.cx)?.is_none() {
@@ -861,6 +868,20 @@ impl Visibility {
                 if kv_scan_vec(&*ex.cx.txn, Bound::Included(&first), Bound::Included(&last), 1)?.is_empty() {
                     return Ok(Visibility::Below(below));
                 }
+            } else if below == 0 {
+                // No page is all-visible, so skip surveying the whole table unless dead entries are needed.
+                return Ok(Visibility::NoneVisible);
+            }
+            let marked = ex.txn().dead_entries_marked_before(index);
+            Ok(Visibility::Surveyed(Box::new(survey(ex, td, marked, |_, _, _| {})?)))
+        })
+    }
+
+    /// Survey the table when needed to count dead index entries at the end of a full index-only scan.
+    pub(crate) fn of_for_dead(ex: &mut Executor, td: &TableDesc, index: Oid) -> Result<Visibility> {
+        ex.untracked(|ex| {
+            if DeadRows::new(td.oid).peek(ex.cx)?.is_none() {
+                return Ok(Visibility::Nothing);
             }
             let marked = ex.txn().dead_entries_marked_before(index);
             Ok(Visibility::Surveyed(Box::new(survey(ex, td, marked, |_, _, _| {})?)))
@@ -870,7 +891,7 @@ impl Visibility {
     /// Whether row `rowid` is on an all-visible page.
     pub(crate) fn covers(&self, rowid: u64) -> bool {
         match self {
-            Visibility::Nothing => false,
+            Visibility::Nothing | Visibility::NoneVisible => false,
             Visibility::Below(below) => rowid < *below,
             Visibility::Surveyed(space) => space.is_visible(rowid),
         }
