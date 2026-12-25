@@ -64,7 +64,7 @@ pub fn can_insert(catalog: Oid) -> bool {
 
 /// Whether rows of `catalog` can be deleted.
 pub fn can_delete(catalog: Oid) -> bool {
-    matches!(catalog, relid::PG_DEPEND | relid::PG_SHDEPEND)
+    matches!(catalog, relid::PG_CLASS | relid::PG_DEPEND | relid::PG_SHDEPEND)
 }
 
 fn refused(what: impl std::fmt::Display) -> PgError {
@@ -187,6 +187,7 @@ impl<'a> CatalogTxn<'a> {
     pub fn write_catalog_row(&mut self, catalog: Oid, write: RowWrite<'_>) -> Result<bool> {
         match (catalog, write) {
             (relid::PG_DEPEND | relid::PG_SHDEPEND, write) => self.write_depend_row(catalog, write),
+            (relid::PG_CLASS, RowWrite::Delete(old)) => self.delete_class_row(oid_of(value_of(catalog, old, "oid")?)?),
             (_, RowWrite::Update { old, new, assigned }) => {
                 let mut there = true;
                 for &place in assigned {
@@ -237,6 +238,24 @@ impl<'a> CatalogTxn<'a> {
 
     fn acl_value(&mut self, value: &Datum) -> Result<Option<Acl>> {
         acl_from_datum(&self.env()?, value)
+    }
+
+    fn delete_class_row(&mut self, oid: Oid) -> Result<bool> {
+        if builtin::builtin_relation(oid).is_some() || oid < pgarbor_common::FIRST_NORMAL_OID {
+            return Err(refused("deleting a built-in relation from pg_class"));
+        }
+        let kind = if self.data().relations.contains_key(&oid) {
+            ObjKind::Relation
+        } else if self.data().indexes.contains_key(&oid) {
+            ObjKind::Index
+        } else if self.data().sequences.contains_key(&oid) {
+            ObjKind::Sequence
+        } else {
+            return Ok(false);
+        };
+        // PG: `DELETE FROM pg_class` removes only the catalog tuple; storage and other catalog objects stay.
+        self.remove(kind, oid)?;
+        Ok(true)
     }
 
     fn update_class_column(&mut self, oid: Oid, name: &str, value: &Datum) -> Result<bool> {

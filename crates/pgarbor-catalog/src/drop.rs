@@ -704,6 +704,9 @@ impl<'a> CatalogTxn<'a> {
                 self.forget_relation_stats(toast.table)?;
                 self.clear_descriptions(class_oid::PG_CLASS, toast.table)?;
                 self.clear_descriptions(class_oid::PG_CLASS, toast.index)?;
+                // PG `performDeletion`: dropping a table drops its TOAST table and index internally.
+                self.record_dropped_as(ObjectAddress::relation(toast.index), false, false);
+                self.record_dropped_as(ObjectAddress::relation(toast.table), false, false);
             }
             if matches!(kind, RelKind::Table | RelKind::MatView) {
                 self.follow_up(FollowUp::DropRelationData { relation: oid });
