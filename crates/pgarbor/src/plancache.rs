@@ -18,7 +18,60 @@
 use pgarbor_catalog::invalidation::{self, PlanDeps};
 use pgarbor_catalog::{CatalogEnv, CatalogSnapshot, ResolvedSearchPath};
 use pgarbor_common::Oid;
+use pgarbor_plan::plan::Plan;
 use pgarbor_types::TypeEnv;
+
+/// PG `plancache.c` `choose_custom_plan`: auto mode builds custom plans for the first 5 executions.
+pub const CUSTOM_PLAN_LIMIT: i64 = 5;
+
+/// PG default `DEFAULT_CPU_OPERATOR_COST`, used in `cached_plan_cost` for planning effort estimate.
+pub const CPU_OPERATOR_COST: f64 = 0.0025;
+
+/// Estimated cost of a cached plan, matching PG 18.7 `plancache.c::cached_plan_cost`.
+/// When `include_planner` is true, adds `1000.0 * cpu_operator_cost * (nrelations + 1)` to model
+/// the cost of constructing a custom plan on each execution.
+pub fn cached_plan_cost(plan: &Plan, include_planner: bool) -> f64 {
+    let base = plan.root.est.total_cost;
+    let mut result = if base.is_finite() { base } else { 0.0 };
+    if include_planner {
+        let nrelations = plan.deps.relations.len();
+        result += 1000.0 * CPU_OPERATOR_COST * (nrelations as f64 + 1.0);
+    }
+    result
+}
+
+/// Decide whether to build a custom plan or reuse/build a generic plan, matching PG 18.7
+/// `plancache.c::choose_custom_plan`:
+/// * Statements without parameters always use a generic plan.
+/// * `force_generic_plan` / `force_custom_plan` override `auto`.
+/// * In `auto` mode, builds custom plans until `CUSTOM_PLAN_LIMIT` (5) custom plans have run;
+///   thereafter, tries a generic plan once (`generic_cost == None`) and prefers the generic plan
+///   whenever `generic_cost <= avg_custom_cost`.
+pub fn choose_custom_plan(
+    mode: &str,
+    param_count: usize,
+    num_custom_plans: i64,
+    total_custom_cost: f64,
+    generic_cost: Option<f64>,
+) -> bool {
+    if param_count == 0 {
+        return false;
+    }
+    match mode {
+        "force_generic_plan" => false,
+        "force_custom_plan" => true,
+        _ => {
+            if num_custom_plans < CUSTOM_PLAN_LIMIT {
+                return true;
+            }
+            let Some(g_cost) = generic_cost else {
+                return false;
+            };
+            let avg_custom_cost = total_custom_cost / num_custom_plans as f64;
+            g_cost > avg_custom_cost
+        }
+    }
+}
 
 /// Snapshot of a composite type's attribute version at plan/fold time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -259,5 +312,62 @@ mod tests {
         let deps = PlanDeps { relations: vec![10, 20], ..PlanDeps::default() };
         let merged = merge_view_deps(deps, &[20, 30]);
         assert_eq!(merged.relations, vec![10, 20, 30]);
+    }
+
+    #[test]
+    fn choose_custom_plan_matches_pg_cost_rule() {
+        // No parameters always chooses generic.
+        assert!(!choose_custom_plan("auto", 0, 0, 0.0, None));
+        assert!(!choose_custom_plan("force_custom_plan", 0, 0, 0.0, None));
+
+        // Explicit modes override auto.
+        assert!(!choose_custom_plan("force_generic_plan", 1, 0, 0.0, Some(9999.0)));
+        assert!(choose_custom_plan("force_custom_plan", 1, 10, 100.0, Some(0.0)));
+
+        // Auto mode runs 5 custom plans first.
+        assert!(choose_custom_plan("auto", 1, 0, 0.0, None));
+        assert!(choose_custom_plan("auto", 1, 4, 40.0, None));
+
+        // After 5 custom plans, unknown generic cost tries generic once.
+        assert!(!choose_custom_plan("auto", 1, 5, 50.0, None));
+
+        // Generic chosen iff generic_cost <= avg_custom_cost.
+        assert!(!choose_custom_plan("auto", 1, 5, 50.0, Some(9.5)));
+        assert!(!choose_custom_plan("auto", 1, 5, 50.0, Some(10.0)));
+        assert!(choose_custom_plan("auto", 1, 5, 50.0, Some(10.5)));
+    }
+
+    #[test]
+    fn cached_plan_cost_includes_pg_planner_overhead() {
+        use pgarbor_plan::plan::{Estimate, NodeKind, PlanKind, PlanNode, ResultNode};
+        let node = PlanNode {
+            kind: NodeKind::Result(ResultNode {
+                exprs: Vec::new(),
+                one_time_filter: None,
+                unscanned: Vec::new(),
+            }),
+            out: Vec::new(),
+            est: Estimate { startup_cost: 0.0, total_cost: 12.5, rows: 1.0, width: 4 },
+            props: Vec::new(),
+            vars: Vec::new(),
+            ordering: Vec::new(),
+            level: 0,
+        };
+        let plan = Plan {
+            kind: PlanKind::Select,
+            root: node,
+            subplans: Vec::new(),
+            ctes: Vec::new(),
+            output: Vec::new(),
+            param_types: Vec::new(),
+            deps: PlanDeps { relations: vec![101, 102], ..PlanDeps::default() },
+            view_access: Vec::new(),
+            unscanned: Vec::new(),
+            partitioned: Vec::new(),
+            depends_on_role: false,
+            catalog_version: pgarbor_catalog::CatalogVersion::default(),
+        };
+        assert_eq!(cached_plan_cost(&plan, false), 12.5);
+        assert!((cached_plan_cost(&plan, true) - (12.5 + 1000.0 * CPU_OPERATOR_COST * 3.0)).abs() < 1e-9);
     }
 }

@@ -100,6 +100,8 @@ pub struct Portal {
     from_sql: bool,
     /// The catalog that `plan` was made with.
     bound_with: Option<CatalogSnapshot>,
+    /// Precomputed `pgarbor_sql::jumble::query_id` for plannable statements.
+    pub(crate) query_id: Option<i64>,
 }
 
 /// Open portals by name (`""` = unnamed).
@@ -270,9 +272,13 @@ impl Session {
     }
 
     /// When `stmt_name` is already validated against `self.env` and the current tracked GUC epoch,
-    /// returns `Some(force_custom_plan)` so `open_portal` skips a redundant `ensure_current()` and
-    /// avoids refreshing `plan_cache_guc_snapshot()` a second time.
-    fn portal_stmt_current_force_custom(&self, stmt_name: &str) -> Option<bool> {
+    /// returns `Some(plan_cache_mode)` so `open_portal_with_guc` skips a redundant `ensure_current()`
+    /// and avoids refreshing `plan_cache_guc_snapshot()` a second time.
+    fn portal_stmt_current_mode(
+        &self,
+        stmt_name: &str,
+        cached_guc: Option<&crate::session::PlanCacheGucSnapshot>,
+    ) -> Option<&'static str> {
         if self.prepared.is_invalidated() {
             return None;
         }
@@ -281,9 +287,16 @@ impl Session {
         };
         let old_snap = ps.bound_snapshot.as_ref()?;
         if ps.raw.is_none() {
-            return Some(false);
+            return Some("auto");
         }
-        let guc_snap = self.plan_cache_guc_snapshot();
+        let owned_guc;
+        let guc_snap = match cached_guc {
+            Some(g) => g,
+            None => {
+                owned_guc = self.plan_cache_guc_snapshot();
+                &owned_guc
+            }
+        };
         if guc_snap.discard_caches > 0 || self.env_guc_epoch() != Some(guc_snap.planner_guc_epoch) {
             return None;
         }
@@ -296,7 +309,7 @@ impl Session {
             && env.session_user() == self.session_user_oid
             && env.database() == self.database_oid
             && ps.generic_plan.as_ref().is_none_or(|g| g.role.is_none_or(|r| r == env.current_user()));
-        current.then_some(guc_snap.force_custom_plan)
+        current.then_some(guc_snap.plan_cache_mode())
     }
 
     /// Create portal `portal_name` from prepared statement `stmt_name` (module docs). Errors: unknown
@@ -309,6 +322,17 @@ impl Session {
         params: ParamValues,
         result_formats: Vec<FormatCode>,
     ) -> Result<()> {
+        self.open_portal_with_guc(portal_name, stmt_name, params, result_formats, None)
+    }
+
+    pub(crate) fn open_portal_with_guc(
+        &mut self,
+        portal_name: &str,
+        stmt_name: &str,
+        params: ParamValues,
+        result_formats: Vec<FormatCode>,
+        cached_guc: Option<&crate::session::PlanCacheGucSnapshot>,
+    ) -> Result<()> {
         // PG creates the portal (duplicate check) before looking the statement up.
         if !portal_name.is_empty() && self.name_taken(portal_name) {
             return Err(PgError::new(SqlState(*b"42P03"), format!("cursor \"{portal_name}\" already exists")));
@@ -318,8 +342,8 @@ impl Session {
         }
         // Fast path: when already current (e.g. immediately after `bind_message` checked/revalidated),
         // avoid a second `ensure_current()` + `refresh_env()` + full `PreparedStatement` clone.
-        if let Some(force_custom_plan) = self.portal_stmt_current_force_custom(stmt_name) {
-            let (is_cursor_read, param_len, col_len, has_query_generic, force_generic_eligible) = {
+        if let Some(mode) = self.portal_stmt_current_mode(stmt_name, cached_guc) {
+            let (is_cursor_read, param_len, col_len, has_query_generic, uses_generic) = {
                 let ps = self.prepared.get(stmt_name).ok_or_else(|| crate::prepared::missing_statement(stmt_name))?;
                 let is_cursor_read = matches!(
                     ps.cursor.as_deref(),
@@ -327,8 +351,8 @@ impl Session {
                 );
                 let has_query_generic = ps.generic_plan.is_some()
                     && ps.bound.as_ref().is_some_and(BoundStatement::starts_query);
-                let force_generic_eligible = ps.param_types.is_empty() || ps.custom_plans >= 5;
-                (is_cursor_read, ps.param_types.len(), ps.columns.as_ref().map(Vec::len), has_query_generic, force_generic_eligible)
+                let uses_generic = ps.uses_generic(mode);
+                (is_cursor_read, ps.param_types.len(), ps.columns.as_ref().map(Vec::len), has_query_generic, uses_generic)
             };
             if params.values.len() != param_len {
                 return Err(PgError::new(
@@ -341,11 +365,11 @@ impl Session {
                     ),
                 ));
             }
-            if !is_cursor_read && has_query_generic && force_generic_eligible && !force_custom_plan {
+            if !is_cursor_read && has_query_generic && uses_generic {
                 if let Some(ncols) = col_len {
                     column_formats(ncols, &result_formats)?;
                 }
-                let (text, cursor, statement, views, plan, columns, raw, from_sql) = {
+                let (text, cursor, statement, views, plan, columns, raw, from_sql, query_id) = {
                     let ps = self
                         .prepared
                         .get_mut(stmt_name)
@@ -361,6 +385,7 @@ impl Session {
                         ps.columns.clone(),
                         ps.raw.clone(),
                         ps.from_sql,
+                        ps.query_id,
                     )
                 };
                 let bound_with = self.env.as_ref().map(|env| env.snapshot().clone());
@@ -380,6 +405,7 @@ impl Session {
                     raw,
                     from_sql,
                     bound_with,
+                    query_id,
                 };
                 self.portals.insert(portal);
                 return Ok(());
@@ -409,6 +435,7 @@ impl Session {
         }
         let plan = self.plan_for(&ps, &params.values)?;
         let bound_with = self.env.as_ref().map(|env| env.snapshot().clone());
+        let query_id = ps.query_id;
         let portal = Portal {
             name: portal_name.to_string(),
             stmt_name: stmt_name.to_string(),
@@ -425,6 +452,7 @@ impl Session {
             raw: ps.raw,
             from_sql: ps.from_sql,
             bound_with,
+            query_id,
         };
         self.portals.insert(portal);
         Ok(())
@@ -568,6 +596,14 @@ impl Session {
             }
             PortalState::Ready => match (portal.plan.as_ref(), portal.statement.as_ref()) {
                 (Some(_), Some(BoundStatement::Query(_))) => self.start_stream(portal, limit, notices),
+                (
+                    Some(plan),
+                    Some(
+                        BoundStatement::Insert(_)
+                        | BoundStatement::Update(_)
+                        | BoundStatement::Delete(_),
+                    ),
+                ) if !plan.depends_on_role => self.start_planned_dml(portal, limit, notices),
                 _ => self.run_once(portal, limit, notices),
             },
         }
@@ -607,6 +643,191 @@ impl Session {
         };
         let limits = guc_derive::wait_limits(&self.guc, pgarbor_common::time::Instant::now())?;
         self.settle_attempts(outcome, &limits)
+    }
+
+    /// Execute a planned `INSERT` / `UPDATE` / `DELETE` portal directly from its bound statement
+    /// and cached plan, avoiding the full re-bind and re-plan in `run_once` -> `run_statement`.
+    /// Falls back to `run_once` if catalog invalidation turns the statement into a rewritten or
+    /// non-DML command, and preserves `pg_stat_activity.query_id` clearing when `track_activities`
+    /// is off, statement timeouts, catalog retries, notices, and `RETURNING` row suspension.
+    fn start_planned_dml(
+        &mut self,
+        portal: &mut Portal,
+        limit: Option<usize>,
+        mut notices: Vec<PgError>,
+    ) -> Result<(PortalState, PortalOutput)> {
+        self.follow_server_settings()?;
+        let guc_snap = self.plan_cache_guc_snapshot();
+        let limits = guc_snap.wait_limits();
+        let shared = std::sync::Arc::clone(self.handle.shared());
+        if shared.interrupts.take_memory_log() {
+            self.log_memory_contexts();
+        }
+        let started = pgarbor_common::time::SystemTime::now()
+            .duration_since(pgarbor_common::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX));
+        let query_id = guc_snap.identifies_queries.then_some(portal.query_id).flatten();
+        shared.update_activity(|a| {
+            a.query_id = query_id;
+            a.state = pgarbor_core::BackendState::Active;
+            if a.query != portal.text {
+                a.query.clear();
+                a.query.push_str(&portal.text);
+            }
+            a.query_start_us = Some(started);
+            a.state_change_ms = started / 1000;
+        });
+
+        shared.interrupts.begin_statement(limits.statement_deadline);
+        if let Some(txn) = self.txn.as_mut() {
+            txn.set_limits(limits);
+        }
+        self.notices_sent = 0;
+        self.mid_statement_commit = false;
+        self.rows_left = false;
+        self.copied = false;
+        self.forget_kept_members();
+        let queued = self.pending_notices.len();
+
+        let mut attempt = 0u32;
+        let mut fallback = false;
+        let mut retry_notices = Vec::new();
+        let outcome = loop {
+            attempt += 1;
+            retry_notices.clear();
+            self.pending_notices.truncate(queued);
+            let run = (|| -> Result<Option<pgarbor_exec::ExecResult>> {
+                let txn = self
+                    .txn
+                    .as_mut()
+                    .ok_or_else(|| PgError::internal("portal executed outside a transaction"))?;
+                txn.begin_statement()?;
+                if !portal.views.is_empty() {
+                    self.lock_views(&portal.views)?;
+                }
+                let env = self.fast_refresh_env(guc_snap.planner_guc_epoch)?;
+                if attempt == 1 {
+                    self.replan_portal(portal, &env)?;
+                } else {
+                    let Some(raw) = portal.raw.as_ref() else {
+                        return Ok(None);
+                    };
+                    let types = portal.params.types.clone();
+                    let (rebound, columns) =
+                        self.rebind(&env, raw, types.clone(), portal.from_sql, portal.columns.as_deref())?;
+                    let values = Some(portal.params.values.clone()).filter(|v| !v.is_empty());
+                    portal.query_id = crate::prepared::statement_query_id(Some(&rebound.statement));
+                    portal.plan = Some(self.build_plan(&rebound.statement, types, values)?.plan);
+                    portal.statement = Some(rebound.statement);
+                    portal.views = rebound.views;
+                    portal.columns = columns;
+                    portal.bound_with = Some(env.snapshot().clone());
+                }
+                if !matches!(
+                    portal.statement.as_ref(),
+                    Some(
+                        BoundStatement::Insert(_)
+                            | BoundStatement::Update(_)
+                            | BoundStatement::Delete(_)
+                    )
+                ) || portal.plan.as_ref().is_some_and(|p| p.depends_on_role)
+                {
+                    return Ok(None);
+                }
+                let stmt = portal
+                    .statement
+                    .take()
+                    .ok_or_else(|| PgError::internal("the portal has no statement"))?;
+                let plan = portal
+                    .plan
+                    .take()
+                    .ok_or_else(|| PgError::internal("the portal has no plan"))?;
+                let command = plan_command(plan.kind);
+                let param_values = portal.params.values.clone();
+                let param_types = portal.params.types.clone();
+                let mut channel = self.copy_channel.take();
+                let exec = self.with_exec(command, &env, param_values, param_types, |cx| {
+                    cx.stmt.for_cursor = false;
+                    cx.stmt.rule_rows = None;
+                    cx.stmt.generic_plan = None;
+                    match channel.as_deref_mut() {
+                        Some(chan) => pgarbor_exec::execute_with_channel(&stmt, Some(&plan), cx, chan),
+                        None => pgarbor_exec::execute_with_channel(
+                            &stmt,
+                            Some(&plan),
+                            cx,
+                            &mut pgarbor_exec::execute::NoCopyChannel,
+                        ),
+                    }
+                });
+                self.copy_channel = channel;
+                portal.statement = Some(stmt);
+                portal.plan = Some(plan);
+                let (exec_result, side) = exec?;
+                retry_notices.extend(side.notices);
+                Ok(Some(exec_result))
+            })();
+            match run {
+                Ok(Some(exec_result)) => break Ok(exec_result),
+                Ok(None) => {
+                    fallback = true;
+                    break Err(PgError::internal("fallback to run_once"));
+                }
+                Err(e)
+                    if attempt < MAX_CATALOG_ATTEMPTS
+                        && is_catalog_retry(&e)
+                        && self.read_committed()
+                        && !self.mid_statement_commit
+                        && !self.rows_left
+                        && !self.copied => {}
+                Err(e) => break Err(e),
+            }
+        };
+
+        if let Some(txn) = self.txn.as_mut() {
+            txn.unpin_snapshot();
+        }
+        shared.interrupts.end_statement();
+        let finished = pgarbor_common::time::SystemTime::now()
+            .duration_since(pgarbor_common::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let state = match &outcome {
+            Err(_) if self.block == crate::txn_block::BlockState::InBlock => {
+                pgarbor_core::BackendState::IdleInTransactionAborted
+            }
+            _ => pgarbor_core::BackendState::after_statement(
+                self.txn.as_ref().map_or(pgarbor_core::types::TxnState::Idle, |t| t.state()),
+            ),
+        };
+        shared.update_activity(|a| {
+            a.state = state;
+            a.state_change_ms = finished;
+            a.wait = None;
+        });
+
+        if fallback {
+            self.pending_notices.truncate(queued);
+            return self.run_once(portal, limit, notices);
+        }
+
+        let exec_result = self.settle_attempts(outcome, &limits)?;
+        notices.extend(retry_notices);
+        notices.append(&mut self.pending_notices);
+        let param_status = self.take_reported_changes();
+        match exec_result {
+            pgarbor_exec::ExecResult::Empty => Ok((
+                PortalState::Done { tag: String::new() },
+                portal_output(Vec::new(), PortalStatus::Empty, notices, param_status),
+            )),
+            pgarbor_exec::ExecResult::Command { tag } => {
+                let status = status_for(&tag);
+                Ok((PortalState::Done { tag }, portal_output(Vec::new(), status, notices, param_status)))
+            }
+            pgarbor_exec::ExecResult::Rows { rows, tag, .. } => {
+                let queue: VecDeque<Row> = rows.into();
+                self.serve_buffered(portal, queue, tag, limit, notices, param_status)
+            }
+        }
     }
 
     /// The bound plan stays, whatever names mean by now. Only if an object it uses was changed since Bind,
@@ -1053,6 +1274,40 @@ mod tests {
         let out = s.execute("", 0)?;
         assert_eq!(out.rows, vec![vec![Some(b"10".to_vec())]]);
         s.sync()?;
+        Ok(())
+    }
+
+    #[test]
+    fn planned_dml_portal_updates_and_clears_query_id_with_track_activities() -> Result<()> {
+        let db = crate::database::Database::in_memory()?;
+        let mut s = db.session("main", crate::types::SessionOptions::default())?;
+        s.simple_query("CREATE TABLE pdml (id int PRIMARY KEY, b int NOT NULL); INSERT INTO pdml VALUES (1, 0), (2, 0)")?;
+        s.simple_query("SET compute_query_id = on; SET track_activities = on")?;
+
+        let sql = "UPDATE pdml SET b = b + 1 WHERE id = $1";
+        for _ in 0..4 {
+            s.parse("", sql, &[23])?;
+            s.bind("", "", &[], &[Some(b"1".to_vec())], &[])?;
+            let out = s.execute("", 0)?;
+            assert_eq!(out.status, PortalStatus::Complete { tag: "UPDATE 1".into() });
+            s.sync()?;
+        }
+        assert!(
+            s.handle.shared().activity().query_id.is_some(),
+            "planned DML should report query_id when compute_query_id=on and track_activities=on"
+        );
+
+        s.simple_query("SET track_activities = off")?;
+        s.parse("", sql, &[23])?;
+        s.bind("", "", &[], &[Some(b"2".to_vec())], &[])?;
+        let out = s.execute("", 0)?;
+        assert_eq!(out.status, PortalStatus::Complete { tag: "UPDATE 1".into() });
+        s.sync()?;
+        assert_eq!(
+            s.handle.shared().activity().query_id,
+            None,
+            "planned DML must clear query_id when track_activities=off"
+        );
         Ok(())
     }
 }
