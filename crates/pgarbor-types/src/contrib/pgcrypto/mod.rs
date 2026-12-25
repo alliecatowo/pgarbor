@@ -11,6 +11,7 @@ mod cipher;
 mod crypt;
 mod des;
 mod digest;
+mod extra_hash;
 mod pgp;
 mod tables;
 
