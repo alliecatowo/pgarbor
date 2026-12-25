@@ -15,14 +15,42 @@
 <header><a href="{{ url_for('home') }}">⑂ &nbsp; PGArbor</a><span>{{ 'Local operator' if local else 'OIDC session' }} · Private preview</span>
 {% if not local %}<form action="{{ url_for('logout') }}" method="post">{{ csrf() }}<button>Log out</button></form>{% endif %}</header>
 <main>
-<aside><h3>Workspaces</h3>
+<aside><h3>Organizations</h3>
+{% for id,name,role in orgs %}
+<a href="{{ url_for('home',org=id) }}" {% if selected and id==selected[0] %}aria-current="true"{% endif %}>{{ name }}<small>{{ role }}</small></a>
+{% endfor %}
+{% if can_create %}
+<details {% if not selected %}open{% endif %}><summary>New organization</summary>
+<form action="{{ url_for('new_org') }}" method="post">{{ csrf() }}<label>Organization name<input name="name" maxlength="60" required placeholder="Maple Labs"></label><button>Create organization</button></form></details>
+{% endif %}
+{% if selected %}<h3>Teams</h3>{% endif %}
 {% for id,name,role in teams %}<a href="{{ url_for('home',team=id) }}" {% if id==g.team %}aria-current="page"{% endif %}>{{ name }}<small>{{ role }}</small></a>{% endfor %}
-{% if can_create %}<form action="{{ url_for('create') }}" method="post">{{ csrf() }}<label>Team name<input name="name" maxlength="60" required placeholder="Maple Labs"></label><button>＋ Create team</button></form>{% endif %}
+{% if org_owner %}<form action="{{ url_for('create') }}" method="post">{{ csrf() }}<input type="hidden" name="org" value="{{ selected[0] }}"><label>Team name<input name="name" maxlength="60" required placeholder="Payments"></label><button>＋ Create team</button></form>{% endif %}
 </aside>
 <article>
 {% if not g.team %}
-<h1>Review a database change.</h1><p>Create a team or select one to manage its projects and previews. Only use disposable data.</p>
+{% if selected %}
+<h1>{{ selected[1] }}</h1>
+<p>Organization · {{ teams|length }} teams you can access</p>
+<section><h2>Your teams</h2>
+{% for id,name,role in teams %}<a class="row branch" href="{{ url_for('home',team=id) }}"><b>{{ name }}</b>{{ role }} →</a>
+{% else %}<p>{{ 'Create a team to start a project.' if org_owner else 'Ask a team owner for access to a project.' }}</p>{% endfor %}</section>
+{% if org_owner %}
+<section><h2>Organization directory</h2>
+<p>Membership alone grants no team access. Removing a member revokes access across this organization.</p>
+{% for principal,role in directory %}
+<div class="row event"><span>{{ principal }}</span><b>{{ role }}</b>
+{% if role=='member' %}<form method="post" action="{{ url_for('membership',org=selected[0]) }}">{{ csrf() }}
+<input type="hidden" name="subject" value="{{ principal if local else subject_id(principal) }}"><button name="action" value="remove">Remove from organization</button></form>{% endif %}</div>
+{% endfor %}
+<form class="row" method="post" action="{{ url_for('membership',org=selected[0]) }}">{{ csrf() }}
+<label>Identity provider subject<input name="subject" maxlength="255" required></label>
+<button name="action" value="add">Add member</button></form>
+<small>Organization ID · {{ selected[0] }}</small></section>
+{% endif %}
+{% else %}<h1>Organize your projects.</h1><p>{{ 'Create an organization, then add your first team.' if can_create else 'Ask an organization owner for membership.' }}</p>{% endif %}
 {% else %}
+<a href="{{ url_for('home',org=g.org) }}">← {{ selected[1] }}</a>
 <h1>{{ g.name }}</h1><p>Team plan · Local simulation · 24-hour previews · Disposable data only</p>
 <div class="tiles">
 <section><h3>Projects</h3><strong>{{ projects|length }}</strong> / {{ g.ws.plan.projects }}</section>
@@ -86,6 +114,7 @@
 {% else %}<p>Start an operation to record its duration and outcome.</p>{% endif %}
 </section>
 <section><h2>Team access</h2>
+{% if g.role=='owner' %}<small>Team ID · {{ g.team }}</small><p>Granting access also adds new people to the organization directory. Revoking here affects only this team.</p>{% endif %}
 {% for subject,role in members %}<p>{{ subject }} · {{ role }}</p>{% endfor %}
 {% if g.role=='owner' %}
 <form class="row" method="post" action="{{ url_for('grant',team=g.team) }}">{{ csrf() }}
