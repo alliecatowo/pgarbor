@@ -571,5 +571,4 @@ mod explain_returning_whole_row;
 mod explain_constant_group_key;
 mod explain_row_null_test;
 mod explain_dummy_names;
-||||||| f4306cd38
 mod catalog_small_rules;
