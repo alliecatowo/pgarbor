@@ -44,7 +44,7 @@ async function build(row) {
   }
 }
 
-async function finish(pool, row, image) {
+async function finish(pool, row, image, duration = null) {
   const db = await pool.connect();
   try {
     await db.query("BEGIN");
@@ -53,8 +53,14 @@ async function finish(pool, row, image) {
     const approved = ["admin", "owner"].includes(current?.role);
     const status = approved && image ? "ready" : "failed";
     const result = await db.query(
-      "UPDATE pga_projects SET status=$1,image=$2,finished_at=now() WHERE team=$3 AND id=$4 AND status='queued'",
-      [status, status === "ready" ? image : null, row.team, row.id],
+      "UPDATE pga_projects SET status=$1,image=$2,build_ms=$5,finished_at=now() WHERE team=$3 AND id=$4 AND status='queued'",
+      [
+        status,
+        status === "ready" ? image : null,
+        row.team,
+        row.id,
+        status === "ready" ? duration : null,
+      ],
     );
     if (result.rowCount)
       await db.query(
@@ -93,13 +99,14 @@ export function tasks(pool) {
         return;
       }
       let image;
+      const started = performance.now();
       try {
         image = await build(row);
       } catch {
         if (job.attempts >= job.max_attempts) await finish(pool, row, null);
         throw Error("PGArbor file creation or verification failed");
       }
-      await finish(pool, row, image);
+      await finish(pool, row, image, Math.round(performance.now() - started));
     },
   };
 }

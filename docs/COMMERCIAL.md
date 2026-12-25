@@ -45,6 +45,12 @@ Adopt [PolyForm Small Business 1.0.0](https://polyformproject.org/licenses/small
 
 Preserve prior [MIT](../LICENSE-MIT) and [Apache](../LICENSE-APACHE) grants and third-party notices. A source-available change cannot reclaim rights previously granted. Cloud subscriptions cover a service. They do not automatically extend software rights. Before selling any other license, audit contribution provenance, establish a contributor agreement that permits commercial licensing, verify rights to existing contributions and reference data, and have counsel review terms, entity ownership, trademarks and distribution. Decide separately whether to grant personal-use rights. Do not offer rights the company cannot grant.
 
+## Reconcile the pilot
+
+Use [monthly usage](../console/README.md#monthly-usage) to check prepared export bytes, file storage over time and successful build durations. Reconcile each project ID with the worker log and an independent download. The report only covers currently visible teams. Never use it to charge a customer.
+
+Before a shadow invoice, persist an organization-wide ledger independent of membership changes. Account for failed attempts, idle reservations, backup overhead, actual transfer and deletion. Deduplicate job deliveries, reconcile with provider statements and freeze each closed month. Investigate any unexplained variance before enabling checkout.
+
 ## Launch gates in order
 
 1. **Internal rehearsal.** Run [the prototype](../cloud/README.md) with generated data. Record provisioning time, cancellation, expiry, export and actual allocated bytes. The local SQLite ledger is for experiments.

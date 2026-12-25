@@ -16,6 +16,7 @@ import { toast } from "sonner";
 import { Users, LogOut, Building2, Plus } from "lucide-react";
 import { useState } from "react";
 import Projects from "./projects";
+import Usage from "./usage";
 import useSWR from "swr";
 const client = createAuthClient({
   plugins: [organizationClient({ teams: { enabled: true } })],
@@ -161,6 +162,9 @@ export default function Teams({ pilot }: { pilot: boolean }) {
           </Button>
         </form>
       </section>
+      {pilot && role === "owner" && org && user && (
+        <Usage key={org} org={org} user={user} />
+      )}
       {active.data && (
         <section className="panel p-5">
           <h2>

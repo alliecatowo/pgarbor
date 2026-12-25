@@ -37,10 +37,24 @@ With Chrome and OpenSSL installed, `mise run platform projects browser` also bui
 
 ### Set up a private worker
 
-1. Prepare the identity database above. Use separate deployment credentials for migrations. From `console/`, run `mise exec -- node worker/start.mjs migrate` to install the queue, then apply [the project tables](migrations/001-projects.sql) with your migration tool. Graphile requires a direct connection with session support.
+1. Prepare the identity database above. Use separate deployment credentials for migrations. From `console/`, run `mise exec -- node worker/start.mjs migrate` to install the queue, then apply [the project tables](migrations/001-projects.sql) and [build timing](migrations/003-usage.sql) with your migration tool. Apply 003 before upgrading either the worker or the web app. Migration 002 is optional for operator monitoring. Graphile requires a direct connection with session support.
 2. Sign in and create an organization and team. An organization owner or admin can see the team ID in **Teams**. Set `PGARBOR_PROJECT_TEAMS` to a space-separated list of exact team IDs on both the server and worker. Rebuild the app and restart workers after changes. No IDs means no access.
 3. Run `mise run platform worker` from the root in an isolated private environment with a direct `DATABASE_URL` for the same database. This starts a single consumer. Run the exact same PGArbor version on each worker. Do not give the worker OAuth secrets or deploy the worker inside Vercel.
 4. Join the team explicitly. Team members see status and recent activity. Organization owners and admins who also belong to the team can create a blank or sample project, download a verified file and copy a ready project. Check the exported file offline with `pgarbor verify FILE.pga`.
+
+### Monthly usage
+
+An organization owner can open **Teams → Monthly usage** for this month or last month. The statement covers **only allowlisted teams they currently belong to** in the active organization. Membership changes affect historical visibility. Refresh after exporting a file. **Usage JSON** saves the displayed snapshot locally with organization, team and project identifiers. Treat names and usage as private.
+
+The report uses half-open UTC calendar months. The current month ends at the database query timestamp. Each row represents one verified file retained at the cutoff, including copies. Project names and team names reflect the current directory. There is no invoice, payment or Stripe request.
+
+| Field | How to reconcile it |
+| --- | --- |
+| `bytes` and `byteSeconds` | File payload size, and payload size multiplied by seconds held within the period, rounded down per file. Divide total byte-seconds by 3,686,400 for KiB-hours. Excludes physical database overhead and backups. |
+| `exports` and `exportBytes` | Each committed export preparation counts, including repeats. Multiply by payload size. The client may disconnect before receiving the file. |
+| `builtInPeriod` and `buildMs` | New files and wall time spent creating and verifying each successful file. Excludes queue time, failed attempts and idle capacity. A null timing means an older file or an unmeasured build. |
+
+Run `mise run platform projects browser` to check the signed-in report against a downloaded file. The regular projects test also exercises month boundaries, access changes and repeated exports. Encrypted recovery includes timings in the existing project table.
 
 ### Operational limits
 
