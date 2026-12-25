@@ -20,10 +20,16 @@ type Review = {
   id: string;
   name: string;
   expires: string;
-  pins: { repository: string; number: number; sha: string }[];
+  pins: {
+    repository: string;
+    number: number;
+    sha: string;
+    migration?: { path: string; sqlSha256: string };
+  }[];
 };
 type List = {
   appRepositories: string[];
+  migrationSources?: { repository: string; path: string }[];
   repositories: string[];
   reviews: Review[];
 };
@@ -50,17 +56,46 @@ async function post(url: string, body: object) {
   return res;
 }
 function Pins({ review }: { review: Review }) {
+  const matched = review.pins.find((p) => p.migration);
   return (
-    <div className="grid gap-1 text-sm">
+    <div className="grid min-w-0 gap-1 text-sm">
       <b className="break-all">{review.name}</b>
       {review.scriptBytes && (
-        <Badge variant="secondary">
-          Attached SQL · {review.scriptBytes.toLocaleString()} bytes
-        </Badge>
+        <div className="grid min-w-0 gap-1 rounded-lg border p-2 text-xs">
+          <span>
+            {matched ? "SQL matched at creation" : "Uploaded SQL · Unverified"}{" "}
+            · {review.scriptBytes.toLocaleString()} bytes
+          </span>
+          {matched?.migration && (
+            <>
+              <a
+                className="break-all font-mono underline"
+                href={
+                  "https://github.com/" +
+                  matched.repository +
+                  "/blob/" +
+                  matched.sha +
+                  "/" +
+                  matched.migration.path
+                }
+                target="_blank"
+                rel="noreferrer"
+              >
+                {matched.repository}#{matched.number} · {matched.migration.path}
+              </a>
+              <details>
+                <summary>SQL checksum</summary>
+                <code className="break-all">
+                  SHA-256 {matched.migration.sqlSha256}
+                </code>
+              </details>
+            </>
+          )}
+        </div>
       )}
       {review.pins.map(({ repository, number, sha }) => (
         <div
-          key={repository + number}
+          key={repository + "#" + number}
           className="flex flex-wrap items-center gap-2"
         >
           <a
@@ -104,6 +139,26 @@ export function Reviews({
     refreshInterval: 60000,
   });
   const [busy, setBusy] = useState(false);
+  const [refs, setRefs] = useState("");
+  const [source, setSource] = useState("");
+  const pulls = refs
+    .trim()
+    .toLowerCase()
+    .split(/[\s,]+/);
+  const choices = Array.from(
+    new Set(
+      pulls.flatMap((ref) =>
+        (data?.migrationSources ?? [])
+          .filter(
+            (item) =>
+              ref.split("#")[0] === item.repository &&
+              /^[^#]+#[1-9]\d{0,8}$/.test(ref),
+          )
+          .map((item) => ref + ":" + item.path),
+      ),
+    ),
+  );
+  const stale = !!source && !choices.includes(source);
   if (error) return <p role="alert">Review links unavailable.</p>;
   if (!data) return null;
   async function submit(
@@ -118,15 +173,20 @@ export function Reviews({
           throw Error("Choose a nonempty SQL file up to 32 KiB.");
         let migration;
         try {
-          migration = new TextDecoder("utf-8", { fatal: true }).decode(
-            await file.arrayBuffer(),
-          );
+          migration = new TextDecoder("utf-8", {
+            fatal: true,
+            ignoreBOM: !!source,
+          }).decode(await file.arrayBuffer());
         } catch {
           throw Error("Choose a UTF-8 SQL file.");
         }
         await post(url, { ...body, migration });
       } else await post(url, body);
-      form?.reset();
+      if (form) {
+        form.reset();
+        setRefs("");
+        setSource("");
+      }
       await Promise.all([mutate(), refresh(usageKey(org, user))]);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Review unavailable");
@@ -146,7 +206,7 @@ export function Reviews({
       </p>
       {projects.length > 0 && data.reviews.length < 5 ? (
         <form
-          className="grid gap-2"
+          className="grid min-w-0 gap-2"
           onSubmit={(e) => {
             e.preventDefault();
             const form = e.currentTarget,
@@ -155,10 +215,8 @@ export function Reviews({
               {
                 action: "create",
                 id: values.get("id"),
-                refs: String(values.get("refs"))
-                  .trim()
-                  .toLowerCase()
-                  .split(/[\s,]+/),
+                refs: pulls,
+                migrationSource: source || undefined,
               },
               form,
               values.get("migration") as File,
@@ -175,6 +233,9 @@ export function Reviews({
           <Input
             aria-label="Pull requests"
             name="refs"
+            value={refs}
+            disabled={busy}
+            onChange={(e) => setRefs(e.target.value)}
             maxLength={900}
             required
             placeholder={data.repositories[0] + "#123"}
@@ -192,7 +253,7 @@ export function Reviews({
               </li>
             ))}
           </ul>
-          <details className="text-sm">
+          <details className="min-w-0 text-sm">
             <summary>Attach migration SQL</summary>
             <p className="my-2 text-xs text-muted-foreground">
               Optional · Up to 32 KiB. Creating the link stores this file with
@@ -206,8 +267,36 @@ export function Reviews({
               accept=".sql"
               disabled={busy}
             />
+            {(choices.length > 0 || stale) && (
+              <label className="mt-3 grid min-w-0 gap-1">
+                Verify SQL against
+                <select
+                  className="min-w-0 w-full rounded-lg border p-2"
+                  disabled={busy}
+                  value={source}
+                  onChange={(e) => setSource(e.target.value)}
+                >
+                  <option value="">Upload only · Unverified</option>
+                  {stale && (
+                    <option value={source} disabled>
+                      Choose a new source
+                    </option>
+                  )}
+                  {choices.map((value) => (
+                    <option key={value} value={value}>
+                      {value}
+                    </option>
+                  ))}
+                </select>
+                <small>
+                  {stale
+                    ? "The selected source is no longer available. Choose again."
+                    : "The file must match the pinned commit byte for byte, including line endings."}
+                </small>
+              </label>
+            )}
           </details>
-          <Button type="submit" disabled={busy}>
+          <Button type="submit" disabled={busy || stale}>
             Create review link
           </Button>
         </form>
@@ -221,7 +310,10 @@ export function Reviews({
       {data.reviews.map((r) => {
         const path = "/#review=" + team + "/" + r.id;
         return (
-          <article className="rounded-lg border p-3 space-y-3" key={r.id}>
+          <article
+            className="min-w-0 rounded-lg border p-3 space-y-3"
+            key={r.id}
+          >
             <Pins review={r} />
             <div className="flex flex-wrap gap-2 items-center">
               <a href={path} target="_blank" rel="noopener">
@@ -356,6 +448,18 @@ function WorkspaceDialog({
           script.size !== r.scriptBytes
         )
           throw Error("Review attachment unavailable.");
+        const verified = r.pins.find((p) => p.migration)?.migration;
+        if (verified) {
+          const digest = await crypto.subtle.digest(
+            "SHA-256",
+            await script.arrayBuffer(),
+          );
+          const hex = Array.from(new Uint8Array(digest), (b) =>
+            b.toString(16).padStart(2, "0"),
+          ).join("");
+          if (hex !== verified.sqlSha256)
+            throw Error("SQL checksum changed. Reopen the review.");
+        }
         image = snapshot;
         migration = await script.text();
       } else image = await response.blob();

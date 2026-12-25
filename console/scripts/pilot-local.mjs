@@ -56,6 +56,8 @@ export async function check({
   const origin = "https://127.0.0.1:" + port;
   const rules = JSON.parse(config(team.id, organizationId));
   rules[0].installation_id = "51";
+  rules[0].migration_paths = ["db/season.sql"];
+  const migration = "CREATE TABLE seasonal (name text); SELECT 321 AS result;";
   const secondOrigin = "https://localhost:" + port;
   const provider = await keycloak(file, origin, secondOrigin);
   const env = {
@@ -106,9 +108,15 @@ export async function check({
             token: randomUUID(),
             expires_at: new Date(Date.now() + 3600000).toISOString(),
             repositories: [{ id: 1 }],
-            permissions: { pull_requests: "read" },
+            permissions: JSON.parse(init.body).permissions,
           }),
         );
+      if (
+        url ===
+        "https://api.github.com/repos/studio/api/contents/db/season.sql?ref=" +
+          "a".repeat(40)
+      )
+        return Promise.resolve(new Response(migration));
       if (url?.startsWith("https://api.github.com/repos/studio/"))
         return Promise.resolve(
           Response.json({ ...pull(url), state: closed ? "closed" : "open" }),
@@ -418,15 +426,27 @@ export async function check({
     await page
       .getByLabel("Pull requests", { exact: true })
       .fill("studio/api#42 studio/ui#88");
-    const migration =
-      "CREATE TABLE seasonal (name text); SELECT 321 AS result;";
+
     await page.getByText("Attach migration SQL").click();
     await page.getByLabel("Attach SQL file").setInputFiles({
       name: "season.sql",
       mimeType: "text/plain",
       buffer: Buffer.from(migration),
     });
+    await page
+      .getByLabel("Verify SQL against")
+      .selectOption("studio/api#42:db/season.sql");
+    await page
+      .getByLabel("Pull requests", { exact: true })
+      .fill("studio/ui#88");
+    await expect(
+      page.getByRole("button", { name: "Create review link" }),
+    ).toBeDisabled();
+    await page
+      .getByLabel("Pull requests", { exact: true })
+      .fill("studio/api#42 studio/ui#88");
     await page.getByRole("button", { name: "Create review link" }).click();
+    await expect(page.getByText(/SQL matched at creation/)).toBeVisible();
     await expect(page.getByText("studio/ui#88", { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Copy link", exact: true }).click();
     const link = await page.evaluate(() => navigator.clipboard.readText());
@@ -442,7 +462,25 @@ export async function check({
     ).toHaveText("1 / 5");
     const review = await context.newPage();
     review.on("pageerror", (e) => errors.push(e.message));
+    await review.setViewportSize({ width: 390, height: 850 });
     await review.goto(link);
+    await expect(review.getByText(/SQL matched at creation/)).toBeVisible();
+    await expect(
+      review.getByRole("link", { name: /db\/season.sql/ }),
+    ).toHaveAttribute(
+      "href",
+      "https://github.com/studio/api/blob/" + "a".repeat(40) + "/db/season.sql",
+    );
+    await review.getByText("SQL checksum").click();
+    const checksum = await review
+      .getByText(/^SHA-256 [0-9a-f]{64}$/)
+      .innerText();
+    expect(
+      await review
+        .getByRole("dialog")
+        .evaluate((el) => el.scrollWidth <= el.clientWidth),
+    ).toBe(true);
+    await review.setViewportSize({ width: 1280, height: 850 });
     await review
       .getByRole("button", { name: "Open private branch" })
       .click({ timeout: 15000 });
@@ -466,6 +504,12 @@ export async function check({
     await expect(review.getByLabel("Migration SQL")).toHaveText(migration);
     await review.getByRole("button", { name: "Test on copy" }).click();
     await expect(review.getByText("seasonal.name")).toBeVisible();
+    const saving = review.waitForEvent("download");
+    await review.getByRole("button", { name: "Save report" }).click();
+    const savedReport = JSON.parse(
+      await readFile(await (await saving).path(), "utf8"),
+    );
+    expect(checksum).toBe("SHA-256 " + savedReport.sqlSha256);
     await review.getByRole("button", { name: "Keep branch" }).click();
     await expect(review.locator("td").first()).toHaveText("321");
     await review.getByRole("button", { name: "Examples" }).click();
@@ -476,6 +520,7 @@ export async function check({
     await expect(page.getByText("studio/ui#88", { exact: true })).toHaveCount(
       0,
     );
+    await review.setViewportSize({ width: 390, height: 850 });
     await review.goto(link);
     await expect(review.getByText(/Link unavailable/)).toBeVisible();
     await review.close();

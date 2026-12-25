@@ -563,7 +563,7 @@ The named volume retains Alertmanager state across container replacements. This 
 
 For a coordinated API and UI change, open **Teams → PR reviews**. Choose a ready blank or orchard snapshot and enter `studio/api#42 studio/ui#88`. Create a link, then send it to another team member with export access. Both of you must belong to the team and be an owner or admin of its active organization. Open the link in a fresh tab to see the exact commits and expiry. **Open private branch** replaces that tab's workspace with a local fork. Run SQL there, compare with main and save your work before closing. Repository code and migrations never run automatically.
 
-To propose a change, expand **Attach migration SQL** before creating the link. Select a UTF-8 .sql file up to 32 KiB. The script is supplied by the review creator and may differ from the pinned commits. Exclude credentials and customer data. Only the byte count appears in the list. Authorized reviewers receive the script when they open the snapshot after revision checks. Inspect the text before selecting **Preview SQL**. Opening the link runs no attached SQL.
+To propose a change, expand **Attach migration SQL** before creating the link. Select a UTF-8 .sql file up to 32 KiB. The script is supplied by the review creator and may differ from the pinned commits. Exclude credentials and customer data. The list shows the byte count, verification status and, for matched files, the source and checksum. Authorized reviewers receive the script when they open the snapshot after revision checks. Inspect the text before selecting **Preview SQL**. Opening the link runs no attached SQL.
 
 The control database stores the text in the temporary review row. Retiring the link removes the row. Expiry blocks access until cleanup removes it. The project recovery archive excludes review rows. Infrastructure backups may retain earlier copies. The provisioning worker has no read grant on the SQL column.
 
@@ -580,6 +580,20 @@ After [database setup](#prepare-the-control-database), enable projects for the t
 - On open, a changed head or closed PR retires the link. Removing a repository rule or revoking the creator's export access blocks reopening. **Retire** explicitly deletes a link. Already downloaded files and running tabs stay local.
 - Links expire after 24 hours. Expired rows are pruned on the team's next creation. Recovery excludes all links. Creation and retirement appear in project activity. Opening counts as a snapshot export.
 - Run `mise run platform projects browser` from the repository root for an isolated browser drill with local test identities, simulated GitHub responses, PostgreSQL, the worker and the WASM engine.
+
+### Verify an uploaded migration
+
+Deploy all web instances together before enabling this option. Older servers ignore the source selection and path policy. The existing JSON pins store the matched path and SHA-256 digest, so no database migration is needed.
+
+Add `migration_paths` to a team’s repository rule in `PGARBOR_REVIEW_REPOS`. Use up to 20 unique relative paths ending in `.sql`, each up to 240 characters. Each segment accepts ASCII letters, digits, underscores, hyphens and dots except for a leading dot. Invalid rules disable the team’s review configuration.
+
+```json
+[{"organization":"org_id","team":"team_id","repository":"studio/api","repository_id":"123","repository_owner_id":"789","installation_id":"51","migration_paths":["db/season.sql"]}]
+```
+
+For public access omit `installation_id`. For an installation, grant **Contents read** in addition to **Pull requests read**. Only a selected file comparison requests a separate repository-scoped Contents token. The server reads raw bytes from the [GitHub Contents API](https://docs.github.com/en/rest/repos/contents#get-repository-content) at the pinned commit. GitHub can follow in-repository symlinks. Only enable this for trusted repositories and teams authorized to read their contents.
+
+Enter `studio/api#42`, attach the exact UTF-8 file without a byte order mark and choose `studio/api#42:db/season.sql` under **Verify SQL against**. Creation checks the bytes and rechecks the selected PR head. Upload-only reviews remain available. The match records what GitHub served at creation. It is unsigned and makes no claim about safety or which files changed. Removing a path blocks reopening corresponding matched links. Retire them before restoring the path if they should stay inaccessible.
 
 ### GitHub App and review cleanup
 

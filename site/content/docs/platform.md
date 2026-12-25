@@ -93,11 +93,19 @@ The comparison covers columns, constraints and indexes in the public schema. Ren
 Suppose the API changes how it stores ticket prices and the web app changes how it displays them. Give both reviewers the same starting data and pin both revisions in one link. This workflow needs a [private Next.js deployment](https://github.com/alliecatowo/pgarbor/tree/main/console#identity-setup-for-a-private-deployment) with a worker and approved repositories.
 
 1. **Enable a team.** An operator [allocates team slots](https://github.com/alliecatowo/pgarbor/tree/main/console#activate-projects-for-a-team) to the organization. As an organization owner, join the team, select **Enable projects**, then **New project**. Wait for the worker to verify the snapshot. Only empty teams can release a slot.
-2. **Pin the change.** Under **Teams → PR reviews**, choose the snapshot and enter your open pull requests, such as `studio/api#42 studio/ui#88`. Use **Attach migration SQL** to include a script for inspection. The script comes from the uploader. Check it against the commits.
+2. **Pin the change.** Under **Teams → PR reviews**, choose the snapshot and enter your open pull requests, such as `studio/api#42 studio/ui#88`. Use **Attach migration SQL** to include a script for inspection. If your team has enabled file matching, select the source under **Verify SQL against**.
 3. **Share the link.** Both people need team membership and an owner or admin role in the active organization. Open the link in a fresh tab. Check the commit IDs before choosing **Open private branch**, which replaces the workspace in that tab.
 4. **Test the migration.** Inspect the SQL, then choose **Preview SQL → Test on copy**. Compare the results with the original branch. Choose **Save report** to record the schema changes. Download a copy before closing the tab if you want to keep your work.
 
 A link expires after 24 hours. Opening it checks the PRs again. A changed head or closed PR retires the link. Already downloaded files remain with the reviewer. [Configure repository access and automatic cleanup](https://github.com/alliecatowo/pgarbor/tree/main/console#multi-repository-review-links).
+
+## Match SQL to a pinned commit
+
+A reviewer needs to know which migration was tested. Ask your operator to [enable the exact SQL path](https://github.com/alliecatowo/pgarbor/tree/main/console#verify-an-uploaded-migration). Enter the PR, attach the file and choose a source such as `studio/api#42:db/season.sql`. Use UTF-8 without a byte order mark. Even a different line ending will prevent a match.
+
+**SQL matched at creation** links to the file at the pinned commit. PGArbor compared the upload byte for byte with the file GitHub served. Read the SQL before testing it. A match tells you nothing about whether the change is safe or whether this PR introduced it. **Uploaded SQL · Unverified** means there was no comparison.
+
+After **Test on copy**, choose **Save report**. Compare the report’s `sqlSha256` with **SQL checksum** on the original review. If they differ, the tested text differs from the matched file. Check for edits and line ending changes before relying on the report.
 
 ## Test the private workflow on your machine
 
