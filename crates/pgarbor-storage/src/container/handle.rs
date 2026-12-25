@@ -32,6 +32,7 @@ use crate::roots::RootResolver;
 use crate::container::options::VerifyLevel;
 use pgarbor_common::{CommitSeq, DatabaseUuid, PgError, Result};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// Published state: what new snapshots/writers start from.
@@ -87,6 +88,8 @@ pub(crate) struct ContainerInner {
     pub(crate) poison: Mutex<Option<String>>,
     pub(crate) pins: PinTable,
     pub(crate) recovery: RecoveryReport,
+    /// Lock-free mirror of `writer.pending_durable.is_some()` for the background checkpointer.
+    pub(crate) has_pending: AtomicBool,
 }
 
 impl ContainerInner {
@@ -122,11 +125,18 @@ impl ContainerInner {
         self.sync == SyncMode::Full
     }
     /// Flush any deferred superblock commit while holding the writer mutex.
-    /// Strict ordering: `sync_data` (pages) -> `write_slot` -> `sync_data` (superblock).
+    /// Strict ordering: write deferred pages -> `sync_data` (pages) -> `write_slot` -> `sync_data`
+    /// (superblock).
     pub(crate) fn flush_durable_locked(&self, guard: &mut WriterState, pager: &Pager) -> Result<()> {
         let Some((slot, sb)) = guard.pending_durable else {
+            if pager.deferred_page_count() > 0 {
+                pager.flush_deferred()?;
+            }
             return Ok(());
         };
+        // Write all in-memory deferred pages before the page fsync barrier. A write failure leaves
+        // the superblock untouched and the deferred map intact (not poisoned).
+        pager.flush_deferred()?;
         if self.syncing()
             && let Err(e) = pager.sync_data()
         {
@@ -152,6 +162,7 @@ impl ContainerInner {
         guard.durable_slot = slot;
         guard.durable_sb = sb;
         guard.pending_durable = None;
+        self.has_pending.store(false, Ordering::Release);
         Ok(())
     }
     pub(crate) fn flush_durable(&self) -> Result<()> {
@@ -161,13 +172,74 @@ impl ContainerInner {
         if let Some(r) = self.poison_reason() {
             return Err(error::poisoned(&self.path, &r));
         }
+        // Phase 1 (under writer lock): capture the pending target superblock and write all
+        // currently pinned deferred pages to disk.
+        let (slot, sb, pager) = {
+            let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(r) = self.poison_reason() {
+                return Err(error::poisoned(&self.path, &r));
+            }
+            let st = self.current();
+            guard.sync_after_compaction(&st);
+            let Some((slot, sb)) = guard.pending_durable else {
+                if st.pager.deferred_page_count() > 0 {
+                    st.pager.flush_deferred()?;
+                }
+                self.has_pending.store(false, Ordering::Release);
+                return Ok(());
+            };
+            st.pager.flush_deferred()?;
+            (slot, sb, st.pager)
+        };
+
+        // Phase 2 (WITHOUT writer lock): run the expensive page `sync_data` barrier while
+        // concurrent `synchronous_commit = off` writers continue committing into memory.
+        if self.syncing()
+            && let Err(e) = pager.sync_data()
+        {
+            self.poison(format!("fsync before deferred superblock failed: {}", e.message));
+            return Err(e);
+        }
+
+        // Phase 3 (under writer lock): skip if a syncing commit or compaction already moved past
+        // `sb`; otherwise write the inactive superblock slot and sync it.
         let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(r) = self.poison_reason() {
             return Err(error::poisoned(&self.path, &r));
         }
         let st = self.current();
         guard.sync_after_compaction(&st);
-        self.flush_durable_locked(&mut guard, &st.pager)
+        if !Arc::ptr_eq(&st.pager, &pager) || guard.durable_sb.commit_seq >= sb.commit_seq {
+            self.has_pending.store(guard.pending_durable.is_some(), Ordering::Release);
+            return Ok(());
+        }
+        let image = sb.encode()?;
+        if let Err(e) = pager.write_slot(slot, &image) {
+            self.poison(format!("deferred superblock write to slot {slot} failed: {}", e.message));
+            return Err(e);
+        }
+        if self.syncing()
+            && let Err(e) = pager.sync_data()
+        {
+            self.poison(format!("fsync after deferred superblock write failed: {}", e.message));
+            return Err(e);
+        }
+        if self.syncing() {
+            pgarbor_common::iocounts::note(|c| {
+                c.wal_syncs += 1;
+            });
+        }
+        guard.durable_slot = slot;
+        guard.durable_sb = sb;
+        // Preserve newer deferred commits that arrived during Phase 2.
+        if guard
+            .pending_durable
+            .is_some_and(|(_, p)| p.commit_seq <= sb.commit_seq)
+        {
+            guard.pending_durable = None;
+        }
+        self.has_pending.store(guard.pending_durable.is_some(), Ordering::Release);
+        Ok(())
     }
 }
 
@@ -225,6 +297,7 @@ impl Container {
                 poison: Mutex::new(None),
                 pins: PinTable::new(),
                 recovery: rec.report,
+                has_pending: AtomicBool::new(false),
             }),
         })
     }
@@ -277,6 +350,7 @@ impl Container {
                 poison: Mutex::new(None),
                 pins: PinTable::new(),
                 recovery: rec.report,
+                has_pending: AtomicBool::new(false),
             }),
         })
     }
@@ -354,9 +428,7 @@ impl Container {
 
     /// Whether in-memory deferred commits are awaiting [`Container::flush_durable`].
     pub fn has_pending_durable(&self) -> bool {
-        let mut guard = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
-        guard.sync_after_compaction(&self.inner.current());
-        guard.pending_durable.is_some()
+        self.inner.has_pending.load(Ordering::Acquire)
     }
 
     /// Rewrite the file with only live pages (STORE-16). See `gc::compact::compact`.
@@ -365,6 +437,7 @@ impl Container {
         let rep = crate::gc::compact::compact(&self.inner, resolver, opts)?;
         let mut guard = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
         guard.sync_after_compaction(&self.inner.current());
+        self.inner.has_pending.store(guard.pending_durable.is_some(), Ordering::Release);
         Ok(rep)
     }
 

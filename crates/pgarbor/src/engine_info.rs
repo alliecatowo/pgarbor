@@ -434,6 +434,16 @@ impl EngineServices for SessionServices<'_> {
         let engine: &Engine = self.db.engine();
         let rows = diag::activity_rows(engine, Some(self.shared.branch))?;
         let mut rows: Vec<ActivityRow> = rows.into_iter().map(activity_from_diag).collect();
+        if let Some((pid, start_ms)) = engine.checkpointer_info() {
+            rows.push(ActivityRow {
+                pid,
+                backend_start: Some(unix_ms_to_timestamptz(start_ms)),
+                wait_event_type: Some("Activity".into()),
+                wait_event: Some("CheckpointerMain".into()),
+                backend_type: "checkpointer".into(),
+                ..ActivityRow::default()
+            });
+        }
         rows.extend(crate::autovacuum::launcher_row(self.db)?);
         Ok(rows)
     }

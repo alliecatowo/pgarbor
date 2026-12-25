@@ -11,12 +11,19 @@ use crate::format::page::{decode_page, Page, PageRef};
 use crate::io::FileIo;
 use crate::pager::cache::{CacheStats, PageCache};
 use pgarbor_common::{PageId, PgError, Result};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 
 /// Upper bound on one coalesced write (bytes). Runs of consecutive pages are split at this size.
 const MAX_WRITE_RUN_BYTES: usize = 1024 * 1024;
+
+/// Number of shards for the in-memory deferred page map (`synchronous_commit = off`).
+const DEFERRED_SHARDS: usize = 16;
+
+/// Upper bound on bytes pinned in the deferred dirty-page writeback buffer before flushing to disk.
+pub const DEFERRED_FLUSH_BYTES: usize = 16 * 1024 * 1024;
 
 // CONTRACT
 /// I/O counters (Relaxed atomics).
@@ -37,6 +44,12 @@ pub struct Pager {
     path: PathBuf,
     page_size: u32,
     cache: PageCache,
+    /// Pinned in-memory pages written by `WriteTxn::commit_deferred` and not yet flushed to disk.
+    /// Checked on cache miss in `read_page` and before disk in `read_page_uncached`, so readers
+    /// never read an un-flushed page from disk even under cache eviction.
+    deferred: Vec<RwLock<HashMap<u64, PageRef>>>,
+    deferred_count: AtomicUsize,
+    deferred_bytes: AtomicU64,
     page_reads: AtomicU64,
     page_writes: AtomicU64,
     bytes_read: AtomicU64,
@@ -68,12 +81,172 @@ impl Pager {
             path,
             page_size,
             cache: PageCache::new(cache_pages),
+            deferred: (0..DEFERRED_SHARDS).map(|_| RwLock::new(HashMap::new())).collect(),
+            deferred_count: AtomicUsize::new(0),
+            deferred_bytes: AtomicU64::new(0),
             page_reads: AtomicU64::new(0),
             page_writes: AtomicU64::new(0),
             bytes_read: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
             syncs: AtomicU64::new(0),
         }
+    }
+    #[inline]
+    fn deferred_shard(&self, id: PageId) -> &RwLock<HashMap<u64, PageRef>> {
+        &self.deferred[(id.0 as usize) % DEFERRED_SHARDS]
+    }
+    #[inline]
+    fn get_deferred(&self, id: PageId) -> Option<PageRef> {
+        // Fast path: single acquire load when no deferred pages are buffered.
+        if self.deferred_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.deferred_shard(id)
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id.0)
+            .cloned()
+    }
+    /// Total encoded bytes currently pinned in the deferred writeback buffer.
+    pub fn deferred_bytes(&self) -> u64 {
+        self.deferred_bytes.load(Ordering::Acquire)
+    }
+    /// Number of pages currently pinned in the deferred writeback buffer.
+    pub fn deferred_page_count(&self) -> usize {
+        self.deferred_count.load(Ordering::Acquire)
+    }
+    /// Pin committed deferred pages in memory without encoding or issuing `pwrite`.
+    /// Callers must finish staging before publishing the superblock that references these pages.
+    pub fn stage_deferred(&self, pages: HashMap<u64, PageRef>) -> u64 {
+        if pages.is_empty() {
+            return self.deferred_bytes();
+        }
+        let ps = u64::from(self.page_size);
+        let mut added = 0usize;
+        for (id, page) in pages {
+            let mut shard = self
+                .deferred_shard(PageId(id))
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if shard.insert(id, page).is_none() {
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.deferred_count.fetch_add(added, Ordering::Release);
+            self.deferred_bytes
+                .fetch_add((added as u64).saturating_mul(ps), Ordering::Release);
+        }
+        self.deferred_bytes()
+    }
+    /// Encode and write all pinned deferred pages to disk, clearing them only after `write_pages`
+    /// succeeds. Does not call `sync_data()`. Safe to call when empty or under writer lock.
+    pub fn flush_deferred(&self) -> Result<usize> {
+        let mut images = Vec::new();
+        self.flush_deferred_with(&mut images)
+    }
+    /// Encode and write all pinned deferred pages together with caller-provided `images` in one
+    /// sorted, coalesced `write_pages` call. On write failure, the deferred map stays intact so
+    /// already-published in-memory commits remain readable.
+    ///
+    /// Deferred pages are sorted and encoded directly into a single reusable `MAX_WRITE_RUN_BYTES`
+    /// buffer to avoid per-page heap allocations and a second copy inside `write_pages`.
+    pub fn flush_deferred_with(&self, images: &mut Vec<(PageId, Vec<u8>)>) -> Result<usize> {
+        if self.deferred_count.load(Ordering::Acquire) == 0 {
+            if !images.is_empty() {
+                self.write_pages(images)?;
+            }
+            return Ok(0);
+        }
+        let mut snapshot: Vec<(u64, PageRef)> = Vec::new();
+        for shard in &self.deferred {
+            let guard = shard.read().unwrap_or_else(|e| e.into_inner());
+            snapshot.reserve(guard.len());
+            for (&id, page) in guard.iter() {
+                snapshot.push((id, page.clone()));
+            }
+        }
+        snapshot.sort_unstable_by_key(|(id, _)| *id);
+
+        let ps_u32 = self.page_size;
+        let ps = ps_u32 as usize;
+        let cap = payload_capacity(ps_u32);
+        let max_run_pages = (MAX_WRITE_RUN_BYTES / ps).max(1);
+        let mut run_buf: Vec<u8> = Vec::with_capacity(snapshot.len().min(max_run_pages) * ps);
+        let mut start = 0usize;
+        while start < snapshot.len() {
+            let mut end = start + 1;
+            while end < snapshot.len()
+                && end - start < max_run_pages
+                && snapshot[end].0 == snapshot[end - 1].0 + 1
+            {
+                end += 1;
+            }
+            let count = end - start;
+            let total_bytes = count * ps;
+            run_buf.clear();
+            run_buf.resize(total_bytes, 0);
+            for (slot, (_, page)) in snapshot[start..end].iter().enumerate() {
+                if page.id.is_none() {
+                    return Err(PgError::internal("cannot encode a page with PageId::NONE"));
+                }
+                if page.payload.len() > cap {
+                    return Err(PgError::internal(format!(
+                        "payload length {} exceeds page capacity {cap}",
+                        page.payload.len()
+                    )));
+                }
+                let base = slot * ps;
+                let dst = &mut run_buf[base..base + ps];
+                let mut hdr = [0u8; PAGE_HEADER_LEN];
+                hdr[0..4].copy_from_slice(&PAGE_MAGIC.to_le_bytes());
+                hdr[4] = page.kind.as_u8();
+                hdr[8..16].copy_from_slice(&page.id.0.to_le_bytes());
+                hdr[16..24].copy_from_slice(&page.commit_seq.0.to_le_bytes());
+                hdr[28..32].copy_from_slice(&(page.payload.len() as u32).to_le_bytes());
+                let crc = crate::format::page::page_checksum(&hdr, &page.payload);
+                hdr[24..28].copy_from_slice(&crc.to_le_bytes());
+                dst[..PAGE_HEADER_LEN].copy_from_slice(&hdr);
+                dst[PAGE_HEADER_LEN..PAGE_HEADER_LEN + page.payload.len()]
+                    .copy_from_slice(&page.payload);
+            }
+            let offset = page_offset(ps_u32, PageId(snapshot[start].0));
+            let started = pgarbor_common::time::Instant::now();
+            self.file
+                .write_all_at(offset, &run_buf)
+                .map_err(|e| error::write_failed(&self.path, &e))?;
+            pgarbor_common::iocounts::note(|c| {
+                (c.writes, c.write_bytes) =
+                    (c.writes + count as u64, c.write_bytes + total_bytes as u64);
+                c.write_ns += started.elapsed().as_nanos() as u64;
+            });
+            self.page_writes.fetch_add(count as u64, Ordering::Relaxed);
+            self.bytes_written
+                .fetch_add(total_bytes as u64, Ordering::Relaxed);
+            start = end;
+        }
+        // Only remove after all deferred pages are written so concurrent readers either hit memory
+        // or see the completed write on disk.
+        let mut removed = 0usize;
+        for (id, _) in snapshot {
+            let mut shard = self
+                .deferred_shard(PageId(id))
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if shard.remove(&id).is_some() {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.deferred_bytes
+                .fetch_sub((removed as u64).saturating_mul(u64::from(ps_u32)), Ordering::Release);
+            self.deferred_count.fetch_sub(removed, Ordering::Release);
+        }
+        // Caller-provided dirty pages are strictly past deferred page ids (no overlap).
+        if !images.is_empty() {
+            self.write_pages(images)?;
+        }
+        Ok(removed)
     }
     pub fn page_size(&self) -> u32 {
         self.page_size
@@ -132,16 +305,24 @@ impl Pager {
         if let Some(hit) = self.cache.get(id)? {
             return Ok(hit);
         }
+        if let Some(hit) = self.get_deferred(id) {
+            let _ = self.cache.insert(hit.clone());
+            return Ok(hit);
+        }
         let page: PageRef = Arc::new(self.read_verified(id)?);
         self.cache.insert(page.clone())?;
         Ok(page)
     }
 
     /// Same as `read_page` but bypasses (neither reads nor fills) the cache. Used by doctor
-    /// full scans and by compaction reading pages once.
+    /// full scans and by compaction reading pages once. Pinned deferred pages are still returned
+    /// from memory because they have not been written to disk yet.
     pub fn read_page_uncached(&self, id: PageId) -> Result<Page> {
         if id.is_none() {
             return Err(error::invalid_page(id, "null page reference"));
+        }
+        if let Some(hit) = self.get_deferred(id) {
+            return Ok(hit.as_ref().clone());
         }
         self.read_verified(id)
     }
