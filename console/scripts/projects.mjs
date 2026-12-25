@@ -21,7 +21,7 @@ const docker = (...args) =>
     encoding: "utf8",
     env: { ...process.env, POSTGRES_PASSWORD: password },
   }).trim();
-let pool, container;
+let pool, container, network;
 try {
   container = docker(
     "run",
@@ -54,12 +54,61 @@ try {
     plugins: [directory()],
   };
   await (await getMigrations(opts)).runMigrations();
-  const worker = (command) =>
-    exec(process.execPath, ["worker/start.mjs", command], {
+  if (process.argv.includes("image")) {
+    network = docker(
+      "network",
+      "create",
+      "--internal",
+      "pgarbor-" + randomBytes(8).toString("hex"),
+    );
+    docker("network", "connect", "--alias", "directory", network, container);
+  }
+  const worker = (command) => {
+    if (network) {
+      return exec(
+        "docker",
+        [
+          "run",
+          "--rm",
+          "--platform",
+          "linux/amd64",
+          "--network",
+          network,
+          "--cap-drop=ALL",
+          "--security-opt=no-new-privileges",
+          "--read-only",
+          "--tmpfs",
+          "/tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777",
+          "--memory",
+          "512m",
+          "--pids-limit",
+          "96",
+          "--cpus",
+          "1",
+          "-e",
+          "DATABASE_URL",
+          "-e",
+          "PGARBOR_PROJECT_TEAMS",
+          "pgarbor-worker:check",
+          command,
+        ],
+        {
+          env: {
+            ...process.env,
+            DATABASE_URL:
+              "postgres://postgres:" + password + "@directory:5432/postgres",
+          },
+          timeout: 90000,
+          stdio: ["ignore", "inherit", "inherit"],
+        },
+      );
+    }
+    return exec(process.execPath, ["worker/start.mjs", command], {
       env: { ...process.env, DATABASE_URL: connectionString },
       timeout: 60000,
       stdio: ["ignore", "inherit", "inherit"],
     });
+  };
   worker("migrate");
   await pool.query(await readFile("migrations/001-projects.sql", "utf8"));
   const { api } = betterAuth(opts);
@@ -240,6 +289,7 @@ try {
     await pool?.end();
   } finally {
     if (container) docker("stop", container);
+    if (network) docker("network", "rm", network);
     await rm(dir, { recursive: true, force: true });
   }
 }

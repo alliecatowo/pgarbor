@@ -49,3 +49,22 @@ Check the worker log for failed tasks. Graphile retries execution failures up to
 Build from the repo root first to refresh the WASM assets. Deploy the prepared `console/` directory to the **pgarbor-console** Next.js project using the Vercel CLI through mise. Verify the production URL with the browser script. Git-triggered builds are ignored because this standalone project needs the engine generated from the monorepo. Never place server credentials in public assets.
 
 The generated UI primitives retain [shadcn's MIT notice](components/ui/LICENSE.md). New PGArbor code is covered by the [repository license](../LICENSING.md).
+
+## Containerized worker
+
+Run `mise run platform projects image` with Docker. It builds the Linux x86-64 worker with the released PGArbor CLI from v0.1.0-pre-alpha.3, then runs the PostgreSQL integration suite using the container for every queue consumer. A separate pnpm workspace keeps the web dependencies out of the worker. Repeat this test before changing the engine digest or the file format.
+
+The **Private project worker image** workflow tests changes on pull requests. Manually running it on main publishes the tested image to `ghcr.io/alliecatowo/pgarbor:worker-<full-commit-sha>`. The image contains no configuration for a particular tenant. Use the registry digest from the workflow summary to pin deployments.
+
+For a private environment, use a dedicated internal network with access to the control database and pass only the direct database connection and allowlisted team IDs from your secret manager. Run migrations separately before starting workers. For example, with a prepared Docker network and environment variables already set, use the following command.
+
+```sh
+docker run --rm --init --platform linux/amd64 \
+  --network pgarbor-private --read-only --cap-drop=ALL \
+  --security-opt=no-new-privileges --pids-limit=96 --memory=512m --cpus=1 \
+  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777 \
+  -e DATABASE_URL -e PGARBOR_PROJECT_TEAMS \
+  "ghcr.io/alliecatowo/pgarbor@${WORKER_DIGEST}"
+```
+
+The worker has no inbound port. The limits apply to the entire worker. This configuration still processes trusted templates only. It does not provide tenant isolation for arbitrary SQL.

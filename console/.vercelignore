@@ -3,5 +3,6 @@ node_modules
 scripts
 *.log
 .env*
-worker
+worker/*
+!worker/package.json
 migrations

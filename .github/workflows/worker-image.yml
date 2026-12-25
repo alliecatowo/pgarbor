@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+name: Private project worker image
+on:
+  pull_request:
+    paths:
+      - 'console/worker/**'
+      - 'console/lib/projects.ts'
+      - 'console/migrations/**'
+      - 'console/scripts/projects.mjs'
+      - 'console/pnpm*.yaml'
+      - 'console/package.json'
+      - '.mise/tasks/platform'
+      - '.github/workflows/worker-image.yml'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28
+        with:
+          version: 2026.11.2
+          install_args: rust node pnpm
+          cache: false
+      - name: Exercise the packaged worker with an isolated database
+        env:
+          MISE_AUTO_INSTALL: "false"
+        run: mise run platform projects image
+      - name: Save the tested worker
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        run: docker save pgarbor-worker:check | gzip > worker.tar.gz
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        with:
+          name: worker-linux-amd64
+          path: worker.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+  publish:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'alliecatowo/pgarbor'
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: worker-linux-amd64
+      - name: Publish commit-specific worker and record registry digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          docker load -i worker.tar.gz
+          image="ghcr.io/alliecatowo/pgarbor:worker-$GITHUB_SHA"
+          docker tag pgarbor-worker:check "$image"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$image"
+          docker buildx imagetools inspect "$image" >> "$GITHUB_STEP_SUMMARY"

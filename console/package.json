@@ -18,7 +18,6 @@
     "class-variance-authority": "^0.7.1",
     "cn": "^0.5.2",
     "geist": "^1.10.0",
-    "graphile-worker": "0.18.1",
     "lucide-react": "^1.96.0",
     "next": "16.5.3",
     "pg": "^8.23.1",
