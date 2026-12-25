@@ -56,11 +56,11 @@ class SignalTest(unittest.TestCase):
                 ):
                     c.post(
                         url + "/preview",
-                        data=dict(
-                            project="private-project",
-                            revision="invalid",
-                            refs="private-ref",
-                        ),
+                        data={
+                            "project": "private-project",
+                            "revision": "invalid",
+                            "refs": "private-ref",
+                        },
                     )
                     capture.assert_called_once_with(
                         "PGArbor action failed: preview", level="error"

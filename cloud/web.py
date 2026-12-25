@@ -3,7 +3,6 @@
 import argparse
 import hmac
 import json
-import logging
 import os
 import re
 import secrets
@@ -174,11 +173,11 @@ def app_for(root, *, local=False):
             "SELECT id,name,role FROM members JOIN teams ON team=id WHERE principal=? ORDER BY name",
             (g.actor,),
         ).fetchall()
-        context = dict(
-            local=local,
-            teams=teams,
-            can_create=local or g.actor in app.config["CREATORS"],
-        )
+        context = {
+            "local": local,
+            "teams": teams,
+            "can_create": local or g.actor in app.config["CREATORS"],
+        }
         if team:
             projects = g.ws.db.execute("SELECT id FROM projects").fetchall()
             refs = dict(
@@ -246,7 +245,7 @@ def app_for(root, *, local=False):
                     OSError,
                     subprocess.SubprocessError,
                 ) as exc:
-                    logging.warning(
+                    app.logger.warning(
                         "control action %s failed (%s)", path, type(exc).__name__
                     )
                     if os.getenv("SENTRY_DSN"):

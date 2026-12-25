@@ -21,13 +21,13 @@ class WebTest(unittest.TestCase):
     def test_membership(self):
         with patch.dict(
             os.environ,
-            dict(
-                OIDC_ISSUER="https://accounts.example.org",
-                PUBLIC_ORIGIN="https://test.example.org",
-                OIDC_TEAM_CREATORS="[]",
-                OIDC_CLIENT_ID="test",
-                OIDC_CLIENT_SECRET="test",
-            ),
+            {
+                "OIDC_ISSUER": "https://accounts.example.org",
+                "PUBLIC_ORIGIN": "https://test.example.org",
+                "OIDC_TEAM_CREATORS": "[]",
+                "OIDC_CLIENT_ID": "test",
+                "OIDC_CLIENT_SECRET": "test",
+            },
         ):
             app = app_for(self.root)
         app.config.update(
@@ -43,13 +43,13 @@ class WebTest(unittest.TestCase):
         self.assertEqual(c.get(self.url).status_code, 404)
         self.assertEqual(c.post("/teams", data={"name": "rogue"}).status_code, 403)
         for role in ["viewer", "editor", "revoke"]:
-            self.c.post(self.url + "/grant", data=dict(subject="reviewer", role=role))
+            self.c.post(self.url + "/grant", data={"subject": "reviewer", "role": role})
             self.assertEqual(
                 c.get(self.url).status_code, 404 if role == "revoke" else 200
             )
             self.assertEqual(
                 c.post(self.url + "/project").status_code,
-                dict(viewer=403, editor=302, revoke=404)[role],
+                {"viewer": 403, "editor": 302, "revoke": 404}[role],
             )
             self.assertIn(c.post(self.url + "/grant").status_code, [403, 404])
 
@@ -62,11 +62,15 @@ class WebTest(unittest.TestCase):
         for _ in range(2):
             self.c.post(
                 self.url + "/preview",
-                data=dict(project=project, refs="org/api#9 org/web#4", revision="abc"),
+                data={
+                    "project": project,
+                    "refs": "org/api#9 org/web#4",
+                    "revision": "abc",
+                },
             )
         [(branch,)] = w.db.execute("SELECT name FROM previews").fetchall()
         w.query(project, "UPDATE trees SET n=42", branch)
-        self.c.post(self.url + "/recover", data=dict(project=project, branch=branch))
+        self.c.post(self.url + "/recover", data={"project": project, "branch": branch})
         copy = w.db.execute(
             "SELECT id FROM projects WHERE id!=?", (project,)
         ).fetchone()[0]

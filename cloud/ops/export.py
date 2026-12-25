@@ -19,15 +19,15 @@ def aggregate(root, start, end):
         """,
             (start, end),
         ):
-            yield dict(
-                version=1,
-                start=start,
-                end=end,
-                action=action,
-                outcome=outcome,
-                operations=count,
-                total_ms=total,
-            )
+            yield {
+                "version": 1,
+                "start": start,
+                "end": end,
+                "action": action,
+                "outcome": outcome,
+                "operations": count,
+                "total_ms": total,
+            }
 
 
 if __name__ == "__main__":
