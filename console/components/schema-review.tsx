@@ -7,7 +7,87 @@ import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Badge } from "./ui/badge";
 
+type TableImpact = {
+  table: string;
+  before: number | null;
+  after: number | null;
+  removed?: number;
+  added?: number;
+};
+type Impact = { state: "limit" } | { state: "compared"; tables: TableImpact[] };
+
+function RowReview({ impact }: { impact?: Impact }) {
+  if (!impact || impact.state === "limit")
+    return (
+      <p className="text-sm text-muted-foreground">
+        {impact
+          ? "Row comparison skipped. A branch has more than 32 public tables."
+          : "Row comparison off."}
+      </p>
+    );
+  const changed = impact.tables.filter(
+    (t) => t.before !== t.after || t.removed || t.added,
+  );
+  const counts = impact.tables.filter((t) => t.removed === undefined);
+  const loss = changed.some(
+    (t) => t.after === null || (t.before !== null && t.after < t.before),
+  );
+  const visible = [...changed, ...counts.filter((t) => t.before === t.after)];
+  return (
+    <section
+      className="rounded-lg border p-3 space-y-2 text-xs"
+      aria-label="Row comparison"
+    >
+      <div className="flex flex-wrap gap-2 items-center justify-between">
+        <h4 className="font-semibold text-sm">
+          Row changes · {changed.length} of {impact.tables.length} tables
+        </h4>
+        {loss && (
+          <Badge variant="destructive">Fewer rows or dropped table</Badge>
+        )}
+      </div>
+      {visible.map(({ table, before, after, removed, added }) => (
+        <div
+          key={table}
+          className="flex flex-wrap items-center justify-between gap-2 border-t pt-2"
+        >
+          <code className="break-all font-semibold">{identifier(table)}</code>
+          <div className="flex flex-wrap items-center gap-2 tabular-nums">
+            <span>
+              {before === null ? "New" : before} →{" "}
+              {after === null ? "Dropped" : after}
+            </span>
+            {removed === undefined ? (
+              <Badge variant="secondary">Counts only</Badge>
+            ) : (
+              <>
+                {!!removed && (
+                  <span className="text-rose-700 dark:text-rose-300">
+                    −{removed} removed
+                  </span>
+                )}
+                {!!added && (
+                  <span className="text-emerald-700 dark:text-emerald-300">
+                    +{added} added
+                  </span>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      ))}
+      <p className="text-muted-foreground leading-relaxed">
+        Updates count as a removal and an addition. Compares displayed values in
+        ordinary public tables, including duplicates.
+        {counts.length > 0 &&
+          " Counts only means the columns differ or the row limit was reached. Equal totals can hide edits."}
+      </p>
+    </section>
+  );
+}
+
 export type Inspection = {
+  impact?: Impact;
   version: string;
   columns: [string, string, string, string, string | null, string, string][];
   constraints: [string, string, string][];
@@ -98,12 +178,14 @@ function identifier(value: string) {
 
 export default function SchemaReview({
   diff,
+  impact,
   base,
   branch,
   sql,
   image,
   version,
 }: {
+  impact?: Impact;
   diff: ReturnType<typeof changes>;
   base: string;
   branch: string;
@@ -139,6 +221,7 @@ export default function SchemaReview({
         sourceImageSha256,
         sqlSha256,
         changes: diff,
+        rowImpact: impact ?? { state: "disabled" },
       };
       const a = document.createElement("a");
       a.href = URL.createObjectURL(
@@ -177,6 +260,7 @@ export default function SchemaReview({
           Could not create the report. Try an HTTPS or localhost workspace.
         </p>
       )}
+      <RowReview impact={impact} />
       {diff.length === 0 && (
         <p className="text-sm">
           No column, constraint or index differences detected. Row data may

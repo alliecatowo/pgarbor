@@ -77,11 +77,13 @@ export default function Migration({
     return "migration-" + n;
   });
   const [error, fail] = useState("");
+  const [compareRows, setCompareRows] = useState(true);
   const [busy, working] = useState(false);
   const [done, finish] = useState<{
     preview: Preview;
     diff: ReturnType<typeof changes>;
     version: string;
+    impact: Inspection["impact"];
   } | null>(null);
   const form = useRef<HTMLFormElement>(null);
   const current = useRef<Worker | null>(null);
@@ -129,7 +131,11 @@ export default function Migration({
       if (!d.schema) return reject("Could not read the public schema.");
       if (phase === "opening") {
         phase = "base";
-        w.postMessage({ branch: base, inspect: true });
+        w.postMessage({
+          branch: base,
+          inspect: true,
+          rowPhase: compareRows && "before",
+        });
       } else if (phase === "base") {
         if (d.active !== base)
           return reject("Could not open the source branch.");
@@ -142,14 +148,17 @@ export default function Migration({
         if (d.active !== name)
           return reject("Could not create the preview branch.");
         phase = "run";
-        w.postMessage({ sql, inspect: true });
+        w.postMessage({ sql, inspect: true, rowPhase: compareRows && "after" });
       } else {
         if (d.active !== name) return reject("Unexpected branch change.");
         clearTimeout(timer.current);
         working(false);
         if (!d.inspection)
           return reject("Could not inspect the preview schema.");
+        if (compareRows && !d.inspection.impact)
+          return reject("Reload the console to enable row comparison.");
         finish({
+          impact: d.inspection.impact,
           preview: d,
           diff: changes(before, d.inspection),
           version: before.version,
@@ -278,6 +287,15 @@ export default function Migration({
                 {error} Your workspace is unchanged.
               </p>
             )}
+            <label className="flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={compareRows}
+                disabled={busy}
+                onChange={(event) => setCompareRows(event.target.checked)}
+              />
+              Compare rows in public tables
+            </label>
             <Button type="submit" disabled={busy || !sql.trim()}>
               <Play />
               {busy ? "Testing…" : "Test on copy"}
@@ -303,6 +321,7 @@ export default function Migration({
             </div>
             <SchemaReview
               diff={done.diff}
+              impact={done.impact}
               base={base}
               branch={name}
               sql={sql}
