@@ -25,6 +25,8 @@
 //! `rescan(params)`: rescan the outer child; the build side is reused when the epoch is unchanged,
 //! otherwise rebuilt after rescanning the inner child.
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use pgarbor_common::{PgError, Result};
 use pgarbor_plan::explain_fmt::{HashTableReport, ScanCounters};
@@ -43,8 +45,242 @@ use crate::runtime::{Executor, Row, RowSource};
 /// One inner (build side) row.
 struct InnerEntry {
     row: Row,
-    /// Satisfied the residual qual for at least one outer row (Right/Full tail).
+    /// Satisfied the residual qual for at least one outer row (Right/Full/RightSemi/RightAnti).
     matched: bool,
+}
+
+/// Shared hash table built cooperatively by all participants of a `Gather` (PG `Parallel Hash`).
+struct SharedHashState {
+    table: HashMap<Vec<u8>, Vec<usize>>,
+    rows: Vec<Row>,
+    build_arrived: usize,
+    built: Option<Arc<SharedBuilt>>,
+    probe_arrived: usize,
+    aborted: bool,
+}
+
+struct SharedBuilt {
+    table: HashMap<Vec<u8>, Vec<usize>>,
+    rows: Vec<Row>,
+    matched: Vec<AtomicBool>,
+    report: Option<HashTableReport>,
+}
+
+/// Coordinator for one parallel `HashJoin` node under a `Gather`.
+pub(crate) struct SharedHashTable {
+    participants: usize,
+    state: Mutex<SharedHashState>,
+    cond: Condvar,
+}
+
+fn hash_worker_failed() -> PgError {
+    PgError::internal("a parallel worker failed during a hash join")
+}
+
+impl SharedHashTable {
+    pub(crate) fn new(participants: usize) -> SharedHashTable {
+        SharedHashTable {
+            participants: participants.max(1),
+            state: Mutex::new(SharedHashState {
+                table: HashMap::new(),
+                rows: Vec::new(),
+                build_arrived: 0,
+                built: None,
+                probe_arrived: 0,
+                aborted: false,
+            }),
+            cond: Condvar::new(),
+        }
+    }
+
+    /// Wake any participant waiting at the build or probe barrier so errors never deadlock.
+    pub(crate) fn abort(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.aborted = true;
+            self.cond.notify_all();
+        }
+    }
+
+    fn build_and_sync(
+        &self,
+        ex: &mut Executor,
+        local_rows: Vec<(Row, Option<Vec<u8>>)>,
+        need_tail: bool,
+        measure: impl FnOnce(&mut Executor, &[Row]) -> Result<Option<HashTableReport>>,
+    ) -> Result<Arc<SharedBuilt>> {
+        let finalized = {
+            let mut state = self.state.lock().map_err(|_| hash_worker_failed())?;
+            if state.aborted {
+                ex.check_interrupts()?;
+                return Err(hash_worker_failed());
+            }
+            for (row, key) in local_rows {
+                match key {
+                    Some(key) => {
+                        let idx = state.rows.len();
+                        state.rows.push(row);
+                        state.table.entry(key).or_default().push(idx);
+                    }
+                    None if need_tail => state.rows.push(row),
+                    None => {}
+                }
+            }
+            state.build_arrived += 1;
+            if state.build_arrived == self.participants {
+                Some((std::mem::take(&mut state.table), std::mem::take(&mut state.rows)))
+            } else {
+                None
+            }
+        };
+        if let Some((table, rows)) = finalized {
+            let report = match measure(ex, &rows) {
+                Ok(report) => report,
+                Err(err) => {
+                    self.abort();
+                    return Err(err);
+                }
+            };
+            let matched = (0..rows.len()).map(|_| AtomicBool::new(false)).collect();
+            let built = Arc::new(SharedBuilt { table, rows, matched, report });
+            let mut state = self.state.lock().map_err(|_| hash_worker_failed())?;
+            if state.aborted {
+                ex.check_interrupts()?;
+                return Err(hash_worker_failed());
+            }
+            state.built = Some(Arc::clone(&built));
+            self.cond.notify_all();
+            return Ok(built);
+        }
+        let mut state = self.state.lock().map_err(|_| hash_worker_failed())?;
+        loop {
+            if state.aborted {
+                ex.check_interrupts()?;
+                return Err(hash_worker_failed());
+            }
+            if let Some(built) = &state.built {
+                return Ok(Arc::clone(built));
+            }
+            #[cfg(not(target_family = "wasm"))]
+            {
+                state = self.cond.wait(state).map_err(|_| hash_worker_failed())?;
+            }
+            #[cfg(target_family = "wasm")]
+            {
+                return Err(hash_worker_failed());
+            }
+        }
+    }
+
+    /// Wait until every participant has finished probing; returns `true` for exactly one
+    /// participant (the last to arrive), which emits the unmatched inner rows.
+    fn finish_probe(&self, ex: &Executor) -> Result<bool> {
+        let mut state = self.state.lock().map_err(|_| hash_worker_failed())?;
+        if state.aborted {
+            ex.check_interrupts()?;
+            return Err(hash_worker_failed());
+        }
+        state.probe_arrived += 1;
+        if state.probe_arrived == self.participants {
+            self.cond.notify_all();
+            return Ok(true);
+        }
+        loop {
+            if state.aborted {
+                ex.check_interrupts()?;
+                return Err(hash_worker_failed());
+            }
+            if state.probe_arrived == self.participants {
+                return Ok(false);
+            }
+            #[cfg(not(target_family = "wasm"))]
+            {
+                state = self.cond.wait(state).map_err(|_| hash_worker_failed())?;
+            }
+            #[cfg(target_family = "wasm")]
+            {
+                return Err(hash_worker_failed());
+            }
+        }
+    }
+}
+
+/// Ensures an early drop (e.g. error or unwind) aborts any sibling waiting at a barrier.
+struct SharedHandle {
+    table: Arc<SharedHashTable>,
+    build_done: bool,
+    probe_done: bool,
+}
+
+impl Drop for SharedHandle {
+    fn drop(&mut self) {
+        if !self.build_done || !self.probe_done {
+            self.table.abort();
+        }
+    }
+}
+
+/// Backing storage for either a local single-worker table or a shared parallel table.
+enum TableData {
+    Local { table: HashMap<Vec<u8>, Vec<usize>>, entries: Vec<InnerEntry> },
+    Shared(Arc<SharedBuilt>),
+}
+
+impl TableData {
+    fn empty() -> TableData {
+        TableData::Local { table: HashMap::new(), entries: Vec::new() }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            TableData::Local { entries, .. } => entries.len(),
+            TableData::Shared(built) => built.rows.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn bucket(&self, key: &[u8]) -> Option<&[usize]> {
+        match self {
+            TableData::Local { table, .. } => table.get(key).map(Vec::as_slice),
+            TableData::Shared(built) => built.table.get(key).map(Vec::as_slice),
+        }
+    }
+
+    fn row(&self, idx: usize) -> &[Datum] {
+        match self {
+            TableData::Local { entries, .. } => &entries[idx].row,
+            TableData::Shared(built) => &built.rows[idx],
+        }
+    }
+
+    fn is_matched(&self, idx: usize) -> bool {
+        match self {
+            TableData::Local { entries, .. } => entries[idx].matched,
+            TableData::Shared(built) => built.matched[idx].load(Ordering::Acquire),
+        }
+    }
+
+    /// Mark `idx` matched and return `true` iff this call transitioned it from unmatched to matched.
+    fn mark_matched(&mut self, idx: usize) -> bool {
+        match self {
+            TableData::Local { entries, .. } => !std::mem::replace(&mut entries[idx].matched, true),
+            TableData::Shared(built) => !built.matched[idx].swap(true, Ordering::AcqRel),
+        }
+    }
+
+    fn clear_local(&mut self) {
+        *self = TableData::empty();
+    }
+
+    fn reset_matched_local(&mut self) {
+        if let TableData::Local { entries, .. } = self {
+            for entry in entries.iter_mut() {
+                entry.matched = false;
+            }
+        }
+    }
 }
 
 /// The outer row currently being probed.
@@ -80,14 +316,15 @@ struct HashJoinOp {
     qual: Option<BoundExpr>,
     outer_width: usize,
     inner_width: usize,
-    /// Right/Full: NULL-key inner rows are kept in `entries` for the unmatched tail.
+    /// Right/Full/RightAnti: NULL-key inner rows are kept in `entries` for the unmatched tail.
     need_tail: bool,
-    /// The table in `entries`/`table` is valid (built and not invalidated by a rescan).
+    /// The table in `data` is valid (built and not invalidated by a rescan).
     built: bool,
     /// `Executor::epoch()` observed when the table was built.
     built_epoch: u64,
-    table: HashMap<Vec<u8>, Vec<usize>>,
-    entries: Vec<InnerEntry>,
+    data: TableData,
+    /// Set when participants of a `Gather` cooperatively build one shared hash table.
+    shared: Option<SharedHandle>,
     phase: Phase,
     probe: Option<Probe>,
     /// Output rows produced but not yet returned by `next`.
@@ -142,11 +379,11 @@ impl HashJoinOp {
             qual,
             outer_width,
             inner_width,
-            need_tail: matches!(join_type, JoinType::Right | JoinType::Full),
+            need_tail: matches!(join_type, JoinType::Right | JoinType::Full | JoinType::RightAnti),
             built: false,
             built_epoch: 0,
-            table: HashMap::new(),
-            entries: Vec::new(),
+            data: TableData::empty(),
+            shared: None,
             phase: Phase::Probe,
             probe: None,
             pending: VecDeque::new(),
@@ -163,63 +400,77 @@ impl HashJoinOp {
     /// Whether the join has no rows, known without one of its inputs. PostgreSQL does not read that input then.
     fn start(&mut self, ex: &mut Executor) -> Result<bool> {
         let pads_outer = matches!(self.join_type, JoinType::Left | JoinType::Full | JoinType::Anti);
-        if !self.need_tail && (pads_outer || self.outer_first) {
+        // Every participant of a parallel hash join must join the shared build barrier, even if its
+        // own share of outer rows is empty.
+        if self.shared.is_none() && !self.need_tail && (pads_outer || self.outer_first) {
             self.first_outer = self.outer.next(ex)?;
             if self.first_outer.is_none() {
                 return Ok(true);
             }
         }
         self.build(ex)?;
-        Ok(self.entries.is_empty() && !pads_outer)
+        let empty = self.data.is_empty();
+        if let Some(handle) = &mut self.shared {
+            handle.build_done = true;
+            if !self.need_tail || empty {
+                handle.probe_done = true;
+            }
+        }
+        Ok(empty && !pads_outer)
     }
 
-    /// The table PostgreSQL has for the rows in this one.
-    fn measure(&mut self, ex: &mut Executor) -> Result<()> {
-        let Some((types, size)) = &self.measured else { return Ok(()) };
-        let rows: Option<Vec<usize>> = self
-            .entries
-            .iter()
-            .map(|e| minimal_tuple(ex.cx, types, &e.row).map(|tuple| tuple + hash_join_space::TUPLE_OVERHEAD))
-            .collect();
-        let Some(rows) = rows else {
-            self.report = None;
-            return Ok(());
-        };
-        let key_types: Vec<TypeId> = self.key_cols.iter().map(|k| k.ty).collect();
-        let built = hash_join_space::report(*size, &rows, || {
-            let hash = |e: &InnerEntry| {
-                let keys = eval_exprs(ex, &self.inner_keys, &e.row)?;
-                let keys: Vec<Datum> = keys.into_iter().zip(&key_types).map(|(v, ty)| widen_join_key(v, *ty)).collect();
-                hash_join_space::hash_keys(ex, &key_types, &keys)
-            };
-            self.entries.iter().map(hash).collect()
-        })?;
-        self.report = Some(self.report.map_or(built, |before| before.and(built)));
-        Ok(())
-    }
-
-    /// Drain the inner child into the hash table (module docs, "Build").
+    /// Drain the inner child into the local or shared hash table (module docs, "Build").
     fn build(&mut self, ex: &mut Executor) -> Result<()> {
-        self.table.clear();
-        self.entries.clear();
+        if let Some(handle) = &self.shared {
+            let mut local_rows = Vec::new();
+            while let Some(row) = self.inner.next(ex)? {
+                ex.tick(&mut self.ticks)?;
+                let key = eval_key(ex, &self.inner_keys, &self.key_cols, &row)?;
+                if key.is_some() || self.need_tail {
+                    local_rows.push((row, key));
+                }
+            }
+            let measured = &self.measured;
+            let inner_keys = &self.inner_keys;
+            let key_cols = &self.key_cols;
+            let built = handle.table.build_and_sync(ex, local_rows, self.need_tail, |ex, rows| {
+                measure_rows(ex, measured, inner_keys, key_cols, rows)
+            })?;
+            self.report = built.report;
+            self.data = TableData::Shared(built);
+            self.built = true;
+            self.built_epoch = ex.epoch();
+            return Ok(());
+        }
+        let mut table: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        let mut entries: Vec<InnerEntry> = Vec::new();
         while let Some(row) = self.inner.next(ex)? {
             ex.tick(&mut self.ticks)?;
             match eval_key(ex, &self.inner_keys, &self.key_cols, &row)? {
                 Some(key) => {
-                    let idx = self.entries.len();
-                    self.entries.push(InnerEntry { row, matched: false });
-                    self.table.entry(key).or_default().push(idx);
+                    let idx = entries.len();
+                    entries.push(InnerEntry { row, matched: false });
+                    table.entry(key).or_default().push(idx);
                 }
                 None => {
                     if self.need_tail {
-                        self.entries.push(InnerEntry { row, matched: false });
+                        entries.push(InnerEntry { row, matched: false });
                     }
                 }
             }
         }
         self.built = true;
         self.built_epoch = ex.epoch();
-        self.measure(ex)
+        if self.measured.is_some() {
+            let rows: Vec<Row> = entries.iter().map(|e| e.row.clone()).collect();
+            if let Some(built) = measure_rows(ex, &self.measured, &self.inner_keys, &self.key_cols, &rows)? {
+                self.report = Some(self.report.map_or(built, |before| before.and(built)));
+            } else {
+                self.report = None;
+            }
+        }
+        self.data = TableData::Local { table, entries };
+        Ok(())
     }
 }
 
@@ -235,13 +486,16 @@ impl RowSource for HashJoinOp {
             match self.phase {
                 Phase::Done => return Ok(None),
                 Phase::Tail => {
-                    while self.tail_pos < self.entries.len() {
+                    while self.tail_pos < self.data.len() {
                         let i = self.tail_pos;
                         self.tail_pos += 1;
-                        let entry = &self.entries[i];
-                        if !entry.matched {
+                        if !self.data.is_matched(i) {
+                            let inner = self.data.row(i);
+                            if self.join_type == JoinType::RightAnti {
+                                return Ok(Some(inner.to_vec()));
+                            }
                             let mut row = vec![Datum::Null; self.outer_width];
-                            row.extend(entry.row.iter().cloned());
+                            row.extend(inner.iter().cloned());
                             return Ok(Some(row));
                         }
                     }
@@ -260,7 +514,19 @@ impl RowSource for HashJoinOp {
                         Probe { row, key, next_cand: 0, matched: false }
                     }
                     None => {
-                        self.phase = if self.need_tail { Phase::Tail } else { Phase::Done };
+                        if self.need_tail && !self.data.is_empty() {
+                            let emit_tail = match &mut self.shared {
+                                Some(handle) => {
+                                    let winner = handle.table.finish_probe(ex)?;
+                                    handle.probe_done = true;
+                                    winner
+                                }
+                                None => true,
+                            };
+                            self.phase = if emit_tail { Phase::Tail } else { Phase::Done };
+                        } else {
+                            self.phase = Phase::Done;
+                        }
                         self.tail_pos = 0;
                         continue;
                     }
@@ -273,23 +539,28 @@ impl RowSource for HashJoinOp {
             let cand = probe
                 .key
                 .as_ref()
-                .and_then(|k| self.table.get(k))
+                .and_then(|k| self.data.bucket(k))
                 .and_then(|bucket| bucket.len().checked_sub(probe.next_cand + 1).and_then(|at| bucket.get(at)))
                 .copied();
             match cand {
                 Some(idx) => {
                     probe.next_cand += 1;
+                    // PG `nodeHashjoin.c`: in a right-semijoin, skip inner rows already matched.
+                    if self.join_type == JoinType::RightSemi && self.data.is_matched(idx) {
+                        self.probe = Some(probe);
+                        continue;
+                    }
                     let is_match = match &self.qual {
                         None => true,
                         Some(_) => {
-                            let combined = concat(&probe.row, &self.entries[idx].row);
+                            let combined = concat(&probe.row, self.data.row(idx));
                             eval_opt_qual(ex, &self.qual, &combined)?
                         }
                     };
                     let mut keep = true;
                     self.removed += u64::from(!is_match);
                     if is_match {
-                        self.entries[idx].matched = true;
+                        let first_match = self.data.mark_matched(idx);
                         probe.matched = true;
                         match self.join_type {
                             JoinType::Semi => {
@@ -300,8 +571,17 @@ impl RowSource for HashJoinOp {
                                 // A match disqualifies the outer row: nothing is emitted for it.
                                 keep = false;
                             }
+                            JoinType::RightSemi => {
+                                // Emit each matching inner row at most once, even across parallel workers.
+                                if first_match {
+                                    self.pending.push_back(self.data.row(idx).to_vec());
+                                }
+                            }
+                            JoinType::RightAnti => {
+                                // Keep scanning the bucket so every matching inner row gets marked.
+                            }
                             _ => {
-                                let row = concat(&probe.row, &self.entries[idx].row);
+                                let row = concat(&probe.row, self.data.row(idx));
                                 self.pending.push_back(row);
                             }
                         }
@@ -329,18 +609,18 @@ impl RowSource for HashJoinOp {
     }
 
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
+        if self.shared.is_some() {
+            return Err(PgError::internal("cannot rescan a parallel shared hash join"));
+        }
         // The epoch is read before the children are rescanned: their own frames must not count as
         // a change of the build side's inputs. Parameterized rescans always rebuild.
         let reuse = self.built && params.is_empty() && ex.epoch() == self.built_epoch;
         self.outer.rescan(ex, params)?;
         if reuse {
-            for entry in self.entries.iter_mut() {
-                entry.matched = false;
-            }
+            self.data.reset_matched_local();
         } else {
             self.built = false;
-            self.table.clear();
-            self.entries.clear();
+            self.data.clear_local();
             self.inner.rescan(ex, params)?;
         }
         self.phase = Phase::Probe;
@@ -358,6 +638,34 @@ impl RowSource for HashJoinOp {
             ..ScanCounters::default()
         }
     }
+}
+
+/// The table PostgreSQL has for `rows`, if statistics are collected.
+fn measure_rows(
+    ex: &mut Executor,
+    measured: &Option<(Vec<TypeId>, Size)>,
+    inner_keys: &[BoundExpr],
+    key_cols: &[KeyColumn],
+    rows: &[Row],
+) -> Result<Option<HashTableReport>> {
+    let Some((types, size)) = measured else { return Ok(None) };
+    let sizes: Option<Vec<usize>> = rows
+        .iter()
+        .map(|row| minimal_tuple(ex.cx, types, row).map(|tuple| tuple + hash_join_space::TUPLE_OVERHEAD))
+        .collect();
+    let Some(sizes) = sizes else {
+        return Ok(None);
+    };
+    let key_types: Vec<TypeId> = key_cols.iter().map(|k| k.ty).collect();
+    let built = hash_join_space::report(*size, &sizes, || {
+        let hash = |row: &Row| {
+            let keys = eval_exprs(ex, inner_keys, row)?;
+            let keys: Vec<Datum> = keys.into_iter().zip(&key_types).map(|(v, ty)| widen_join_key(v, *ty)).collect();
+            hash_join_space::hash_keys(ex, &key_types, &keys)
+        };
+        rows.iter().map(hash).collect()
+    })?;
+    Ok(Some(built))
 }
 
 /// Key bytes of `row` under `exprs` (module docs), `None` when any key value is NULL. Every key
@@ -402,6 +710,13 @@ pub fn build_hash_join(node: &PlanNode, n: &HashJoinNode, b: &mut BuildCtx) -> R
     )?;
     op.outer_first = n.outer.est.startup_cost < n.inner.est.total_cost;
     op.measured = b.stats.is_some().then(|| (n.inner.out_types(), Size::new(b.cx, n)));
+    if n.parallel {
+        op.shared = b.participant.as_ref().and_then(|p| p.hash_table(node)).map(|table| SharedHandle {
+            table,
+            build_done: false,
+            probe_done: false,
+        });
+    }
     // Keys are equal under the collation of their operator, whatever that of the operands.
     for (key, eq) in op.key_cols.iter_mut().zip(&n.eq_ops) {
         key.collation = eq.collation;
@@ -651,5 +966,120 @@ mod tests {
             assert_eq!(first, second);
             Ok(())
         })
+    }
+
+    #[test]
+    fn right_semi_emits_each_matching_inner_row_once() -> Result<()> {
+        let outer = vec![int_row(Some(1), 10), int_row(Some(1), 11), int_row(Some(2), 12), int_row(None, 13)];
+        let inner = vec![int_row(Some(1), 20), int_row(Some(1), 20), int_row(Some(1), 21), int_row(Some(3), 22), int_row(None, 23)];
+        let got = run(JoinType::RightSemi, outer, inner, None)?;
+        // Newest inner row in the bucket is probed first; duplicates are distinct inner rows.
+        assert_eq!(got, vec![int_row(Some(1), 21), int_row(Some(1), 20), int_row(Some(1), 20)]);
+        Ok(())
+    }
+
+    #[test]
+    fn right_semi_residual_qual_waits_for_matching_outer() -> Result<()> {
+        let qual = Some(BoundExpr::input_ref(1, TypeId::BOOL));
+        let outer = vec![flag_row(Some(1), false), flag_row(Some(1), true), flag_row(Some(1), true)];
+        let inner = vec![flag_row(Some(1), true)];
+        let mut op = join(JoinType::RightSemi, outer, inner, qual)?;
+        let got = with_executor(|ex| drain(&mut op, ex))?;
+        assert_eq!(got, vec![flag_row(Some(1), true)]);
+        // Third outer row skips the already-matched inner row without re-evaluating qual.
+        assert_eq!(op.removed, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn right_anti_emits_unmatched_inner_including_null_keys() -> Result<()> {
+        let outer = vec![int_row(Some(1), 10), int_row(None, 11)];
+        let inner = vec![int_row(Some(1), 20), int_row(Some(1), 21), int_row(Some(2), 22), int_row(None, 23)];
+        assert_eq!(run(JoinType::RightAnti, outer, inner, None)?, vec![int_row(Some(2), 22), int_row(None, 23)]);
+        assert_eq!(
+            run(JoinType::RightAnti, Vec::new(), vec![int_row(Some(1), 20), int_row(None, 21)], None)?,
+            vec![int_row(Some(1), 20), int_row(None, 21)]
+        );
+        assert_eq!(run(JoinType::RightAnti, vec![int_row(Some(1), 10)], Vec::new(), None)?, Vec::<Row>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn right_semi_and_right_anti_rescan() -> Result<()> {
+        for jt in [JoinType::RightSemi, JoinType::RightAnti] {
+            let outer = vec![int_row(Some(1), 10), int_row(Some(1), 11)];
+            let inner = vec![int_row(Some(1), 20), int_row(Some(2), 21), int_row(None, 22)];
+            let mut op = join(jt, outer, inner, None)?;
+            with_executor(|ex| {
+                let first = drain(&mut op, ex)?;
+                op.rescan(ex, &[])?;
+                let second = drain(&mut op, ex)?;
+                assert_eq!(first, second);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn parallel_shared_hash_join_matches_serial() -> Result<()> {
+        let sort_key = |r: &Row| format!("{r:?}");
+        let inner_all = vec![int_row(Some(1), 20), int_row(Some(1), 21), int_row(Some(2), 22), int_row(Some(4), 23), int_row(None, 24)];
+        let outer_0 = vec![int_row(Some(1), 10), int_row(Some(2), 11), int_row(None, 12)];
+        let outer_1 = vec![int_row(Some(1), 13), int_row(Some(3), 14), int_row(None, 15)];
+        let mut outer_all = outer_0.clone();
+        outer_all.extend(outer_1.clone());
+
+        for jt in [JoinType::Inner, JoinType::Right, JoinType::Full, JoinType::RightSemi, JoinType::RightAnti] {
+            let mut expected = run(jt, outer_all.clone(), inner_all.clone(), None)?;
+            expected.sort_by_key(sort_key);
+
+            let shared = Arc::new(SharedHashTable::new(2));
+            let (mut rows_0, mut rows_1) = (Vec::new(), Vec::new());
+            std::thread::scope(|scope| {
+                let s0 = Arc::clone(&shared);
+                let s1 = Arc::clone(&shared);
+                let o0 = outer_0.clone();
+                let o1 = outer_1.clone();
+                let i0 = inner_all.clone();
+                // Worker 0 supplies all inner rows; worker 1 supplies none, proving worker 1 waits
+                // at the build barrier and never probes a partial/empty table.
+                let t0 = scope.spawn(move || -> Result<Vec<Row>> {
+                    let mut op = join(jt, o0, i0, None)?;
+                    op.shared = Some(SharedHandle { table: s0, build_done: false, probe_done: false });
+                    with_executor(|ex| drain(&mut op, ex))
+                });
+                let t1 = scope.spawn(move || -> Result<Vec<Row>> {
+                    let mut op = join(jt, o1, Vec::new(), None)?;
+                    op.shared = Some(SharedHandle { table: s1, build_done: false, probe_done: false });
+                    with_executor(|ex| drain(&mut op, ex))
+                });
+                rows_0 = t0.join().expect("thread 0")?;
+                rows_1 = t1.join().expect("thread 1")?;
+                Ok::<(), PgError>(())
+            })?;
+            let mut got = rows_0;
+            got.extend(rows_1);
+            got.sort_by_key(sort_key);
+            assert_eq!(got, expected, "mismatch for join type {jt:?}");
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn parallel_shared_hash_join_abort_wakes_waiter() -> Result<()> {
+        let shared = Arc::new(SharedHashTable::new(2));
+        let waiter = Arc::clone(&shared);
+        std::thread::scope(|scope| {
+            let t = scope.spawn(move || {
+                with_executor(|ex| waiter.build_and_sync(ex, Vec::new(), false, |_, _| Ok(None)).map(|_| ()))
+            });
+            std::thread::yield_now();
+            shared.abort();
+            assert!(t.join().expect("waiter").is_err());
+        });
+        Ok(())
     }
 }

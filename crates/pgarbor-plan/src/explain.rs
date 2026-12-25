@@ -209,6 +209,8 @@ fn join_word(join_type: JoinType) -> Option<&'static str> {
         JoinType::Full => Some("Full"),
         JoinType::Semi => Some("Semi"),
         JoinType::Anti => Some("Anti"),
+        JoinType::RightSemi => Some("Right Semi"),
+        JoinType::RightAnti => Some("Right Anti"),
     }
 }
 
@@ -1518,6 +1520,11 @@ fn dml_scan_output(
     }
     // The dummy relation in place of the scan has PostgreSQL's target list too.
     let dummy = matches!(&child.kind, NodeKind::Result(r) if r.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const));
+    // The `Result` that `show_inherited_projection` puts above the scan has the target list the scan would have.
+    let child = match &child.kind {
+        NodeKind::Project(p) if matches!(p.shown, Some(ShownProject::Result)) => &p.input,
+        _ => child,
+    };
     if !is_plain_scan(child) && !dummy {
         return None;
     }
@@ -1539,6 +1546,12 @@ fn dml_scan_output(
         exprs.push(BoundExpr::null(TypeId::OID));
         exprs.push(BoundExpr::null(rowid.ty));
     } else {
+        // PG `add_row_identity_columns`: `tableoid` tells which table of an inheritance tree a row is in.
+        if let ExprKind::Column(c) = &rowid.kind
+            && inherited
+        {
+            exprs.push(BoundExpr::column(0, c.rt_index, -6, TypeId::OID));
+        }
         exprs.push(rowid);
     }
     Some((exprs, terms_level(child)))
@@ -1602,6 +1615,20 @@ fn insert_output(ins: &InsertSpec, child: &PlanNode) -> Option<(Vec<BoundExpr>, 
         }
     }
     Some((exprs, terms_level(child)))
+}
+
+/// The columns `exprs` read, system columns too, in the order they are first read (PG `pull_var_clause`).
+fn columns_of(exprs: &[BoundExpr]) -> Vec<BoundExpr> {
+    let mut out: Vec<BoundExpr> = Vec::new();
+    for e in exprs {
+        e.walk(&mut |x: &BoundExpr| {
+            if matches!(x.kind, ExprKind::Column(_)) && !out.contains(x) {
+                out.push(x.clone());
+            }
+            true
+        });
+    }
+    out
 }
 
 /// The columns of `scan` that `exprs` read, in the order of the table. The executor reads the whole row and decides
@@ -1668,6 +1695,7 @@ fn ann_shown(
         _ => None,
     };
     let gate = matches!(&node.kind, NodeKind::Filter(f) if f.gate);
+    let computes_row = matches!(&node.kind, NodeKind::Project(p) if matches!(p.shown, Some(ShownProject::Result)));
     let set_exprs: Option<Vec<BoundExpr>> = match &node.kind {
         NodeKind::ProjectSet(p) => Some(p.exprs.iter().map(|e| over_input(e, &p.input)).collect()),
         _ => None,
@@ -1689,8 +1717,11 @@ fn ann_shown(
                 child_pend.output = under_project_set(exprs, child);
             }
             // PG's gating `Result` computes that target list, and the scan below it returns the columns it reads.
-            if gate && pend.row_change && is_plain_scan(child) {
-                child_pend.output = pend.output.as_ref().map(|(exprs, _)| (read_by(exprs, child), terms_level(child)));
+            if (gate || computes_row) && pend.row_change && is_plain_scan(child) {
+                child_pend.output = pend.output.as_ref().map(|(exprs, _)| {
+                    let read = if gate { read_by(exprs, child) } else { columns_of(exprs) };
+                    (read, terms_level(child))
+                });
             }
         }
         let given = ann(st, child, child_pend, outer, visited);
@@ -2402,6 +2433,7 @@ mod tests {
             inner_keys: Vec::new(),
             eq_ops: Vec::new(),
             qual: None,
+            parallel: false,
         };
         PlanNode::new(NodeKind::HashJoin(Box::new(join)), Vec::new())
     }
@@ -2463,6 +2495,8 @@ mod tests {
         assert_eq!(node_label(&hash_join(JoinType::Inner), false).unwrap(), "Hash Join");
         assert_eq!(node_label(&hash_join(JoinType::Left), false).unwrap(), "Hash Left Join");
         assert_eq!(node_label(&hash_join(JoinType::Full), false).unwrap(), "Hash Full Join");
+        assert_eq!(node_label(&hash_join(JoinType::RightSemi), false).unwrap(), "Hash Right Semi Join");
+        assert_eq!(node_label(&hash_join(JoinType::RightAnti), false).unwrap(), "Hash Right Anti Join");
         assert_eq!(node_label(&nested_loop(JoinType::Inner), false).unwrap(), "Nested Loop");
         assert_eq!(node_label(&nested_loop(JoinType::Left), false).unwrap(), "Nested Loop Left Join");
         assert_eq!(node_label(&nested_loop(JoinType::Anti), false).unwrap(), "Nested Loop Anti Join");
@@ -2526,6 +2560,46 @@ mod tests {
         assert_eq!(node.props.len(), 1);
         assert_eq!(node.props[0].key, "Filter");
         assert_eq!(node.props[0].value, PropValue::Text("false".to_string()));
+    }
+
+    #[test]
+    fn explain_parallel_hash_and_workers_planned_text() {
+        let mut join = hash_join(JoinType::RightSemi);
+        if let NodeKind::HashJoin(h) = &mut join.kind {
+            h.parallel = true;
+        }
+        let mut gather = PlanNode::new(
+            NodeKind::Gather(Box::new(crate::plan::GatherNode {
+                input: join,
+                workers: 2,
+                single_copy: false,
+                merge: Vec::new(),
+                hidden: false,
+                serial: Vec::new(),
+                append_aware: false,
+            })),
+            Vec::new(),
+        );
+        gather.props.push(Prop { key: "Workers Planned".to_string(), value: PropValue::Int(2) });
+        let plan = crate::plan::Plan {
+            kind: crate::plan::PlanKind::Select,
+            root: gather,
+            subplans: Vec::new(),
+            ctes: Vec::new(),
+            output: Vec::new(),
+            param_types: Vec::new(),
+            view_access: Vec::new(),
+            depends_on_role: false,
+            deps: Default::default(),
+            unscanned: Vec::new(),
+            partitioned: Vec::new(),
+            catalog_version: pgarbor_catalog::CatalogVersion::default(),
+        };
+        let opts = pgarbor_sql::ir::ExplainOptions { costs: false, ..Default::default() };
+        let lines = crate::explain_fmt::render(&plan, &opts, &crate::explain_fmt::ExplainSession::default()).expect("render");
+        assert!(lines.iter().any(|l| l == "  Workers Planned: 2"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Parallel Hash Right Semi Join")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("->  Parallel Hash")), "{lines:?}");
     }
 }
 

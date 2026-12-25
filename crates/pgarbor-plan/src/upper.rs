@@ -78,7 +78,7 @@ fn rows(st: &mut PlannerState, lp: &LogicalPlan, goal: Goal) -> Result<Rel> {
             return Ok(rel);
         }
         let looked_up = goal.loops.is_some() && matches!(lp.node, LogicalNode::Scan(_));
-        if let Some(rel) = if looked_up { None } else { crate::joins::paths(st, lp, &goal, &equal)? } {
+        if let Some(rel) = if looked_up { None } else { crate::optimizer::paths(st, lp, &goal, &equal)? } {
             return Ok(rel);
         }
         if let Some(lp) = crate::placeholder::in_projections(st, lp)? {

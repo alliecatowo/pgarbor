@@ -151,6 +151,29 @@ impl PruneTree {
         }
     }
 
+    /// The tree for the children of a node of which `at` gives the place for each one numbered here, and whether that child
+    /// stands for several of them. One without a place is not read.
+    pub(crate) fn placed(&self, at: &dyn Fn(usize) -> Option<(usize, bool)>) -> PruneTree {
+        let mut members = Vec::with_capacity(self.members.len());
+        for (place, member) in &self.members {
+            let member = match member {
+                PruneMember::Child(i) => at(*i).map(|(to, _)| PruneMember::Child(to)),
+                PruneMember::Below(tree) => {
+                    let mut read = Vec::new();
+                    tree.children(&mut read);
+                    let to: BTreeSet<(usize, bool)> = read.iter().filter_map(|i| at(*i)).collect();
+                    match (to.len(), to.first()) {
+                        (0, _) => None,
+                        (1, Some((to, true))) => Some(PruneMember::Child(*to)),
+                        _ => Some(PruneMember::Below(Box::new(tree.placed(at)))),
+                    }
+                }
+            };
+            members.extend(member.map(|m| (*place, m)));
+        }
+        PruneTree { bounds: self.bounds.clone(), start: self.start.clone(), scan: self.scan.clone(), members }
+    }
+
     /// Change the number of every child.
     pub(crate) fn renumber(&mut self, to: &dyn Fn(usize) -> usize) {
         for (_, member) in &mut self.members {

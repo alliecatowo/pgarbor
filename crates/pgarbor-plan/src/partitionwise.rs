@@ -49,9 +49,9 @@ fn tables<'p>(lp: &'p LogicalPlan, level: u32, nullable: bool, out: &mut Vec<(&'
     match &lp.node {
         LogicalNode::Join(j) => {
             let (left, right) = match j.join_type {
-                JoinType::Inner | JoinType::Semi => (false, false),
+                JoinType::Inner | JoinType::Semi | JoinType::RightSemi => (false, false),
                 JoinType::Left | JoinType::Anti => (false, true),
-                JoinType::Right => (true, false),
+                JoinType::Right | JoinType::RightAnti => (true, false),
                 JoinType::Full => (true, true),
             };
             !j.quals.iter().any(has_subquery)
@@ -257,9 +257,9 @@ fn side(st: &PlannerState, lp: &LogicalPlan, tables: &[Table], members: &[Vec<Me
     Ok(match &lp.node {
         LogicalNode::Join(j) => {
             let (keep_left, keep_right) = match j.join_type {
-                JoinType::Inner | JoinType::Semi => (false, false),
+                JoinType::Inner | JoinType::Semi | JoinType::RightSemi => (false, false),
                 JoinType::Left | JoinType::Anti => (true, false),
-                JoinType::Right => (false, true),
+                JoinType::Right | JoinType::RightAnti => (false, true),
                 JoinType::Full => (true, true),
             };
             let (Some(left), Some(right)) = (side(st, &j.left, tables, members)?, side(st, &j.right, tables, members)?) else {
