@@ -122,6 +122,14 @@ pub fn open_target_table(
 
     // System catalogs open like tables: the executor checks the privilege and applies or rejects the
     // change (`catalog_update`). COPY has no such path, and system views are read-only here.
+    // PG lets a superuser COPY into a catalog, which is not done here; anyone else lacks the privilege.
+    if rel.is_virtual() && kind == DmlKind::Copy && rel.kind == RelKind::Table {
+        let graph = pgarbor_catalog::acl::RoleGraph::build(env.snapshot(), env.database())?;
+        return Err(match graph.is_superuser(env.current_user()) {
+            true => PgError::unimplemented("CAT-35", format!("COPY into system catalog \"{}\"", rel.name)),
+            false => pgarbor_catalog::errors::permission_denied_for("table", &rel.name),
+        });
+    }
     if rel.is_virtual() && (kind == DmlKind::Copy || !matches!(rel.kind, RelKind::Table | RelKind::Toast)) {
         return Err(reject(
             SqlState::INSUFFICIENT_PRIVILEGE,

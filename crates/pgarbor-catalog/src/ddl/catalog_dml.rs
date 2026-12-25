@@ -64,7 +64,7 @@ pub fn can_insert(catalog: Oid) -> bool {
 
 /// Whether rows of `catalog` can be deleted.
 pub fn can_delete(catalog: Oid) -> bool {
-    matches!(catalog, relid::PG_DEPEND | relid::PG_SHDEPEND | relid::PG_CLASS)
+    matches!(catalog, relid::PG_DEPEND | relid::PG_SHDEPEND)
 }
 
 fn refused(what: impl std::fmt::Display) -> PgError {
@@ -187,7 +187,6 @@ impl<'a> CatalogTxn<'a> {
     pub fn write_catalog_row(&mut self, catalog: Oid, write: RowWrite<'_>) -> Result<bool> {
         match (catalog, write) {
             (relid::PG_DEPEND | relid::PG_SHDEPEND, write) => self.write_depend_row(catalog, write),
-            (relid::PG_CLASS, RowWrite::Delete(old)) => self.delete_class_row(oid_of(value_of(catalog, old, "oid")?)?),
             (_, RowWrite::Update { old, new, assigned }) => {
                 let mut there = true;
                 for &place in assigned {
@@ -516,36 +515,6 @@ impl<'a> CatalogTxn<'a> {
             _ => return Err(refused(format_args!("updating \"{name}\" in pg_namespace"))),
         }
         self.put(CatalogObject::Namespace(n))?;
-        Ok(true)
-    }
-
-    /// `DELETE FROM pg_class`: only that row goes. The relation is no longer found by name, while the rows of
-    /// its attributes and types stay. It is done for a table that nothing else needs: PG fails in other ways
-    /// with what still refers to a relation without a row.
-    fn delete_class_row(&mut self, oid: Oid) -> Result<bool> {
-        let snap = self.snapshot()?;
-        if snap.class_identity(oid).is_none() {
-            return Ok(false);
-        }
-        let plain = snap.data().relations.get(&oid).is_some_and(|r| {
-            r.kind == RelKind::Table && r.inherits.is_empty() && r.partition_of.is_none() && r.toast.is_none()
-        });
-        let alone = plain
-            && snap.indexes_of(oid).is_empty()
-            && snap.constraints_of(oid).is_empty()
-            && !snap.has_triggers(oid)
-            && !snap.data().relations.values().any(|r| crate::txn::parents(r).contains(&oid))
-            && !crate::depend::DepGraph::build(&snap)?
-                .dependents_of_object_and_columns(&snap, &ObjectAddress::relation(oid))
-                .iter()
-                .any(|e| e.dependent.oid != oid && e.dependent.class != ObjClass::Type);
-        if !alone {
-            return Err(refused("deleting the pg_class row of anything but a table with nothing that depends on it"));
-        }
-        self.update_relation(oid, |r| {
-            r.unlisted = true;
-            Ok(())
-        })?;
         Ok(true)
     }
 

@@ -433,7 +433,7 @@ impl<'a> CatalogTxn<'a> {
 
         // 4. the relation row. NOT NULL flags are set by the constraint creator (and re-asserted below).
         self.put(CatalogObject::Relation(Relation { filenode: 0,
-    detach_pending: false, had_subclass: false, had_index: false, had_trigger: false, unlisted: false, system_acls: Vec::new(),
+    detach_pending: false, had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
             oid: table_oid,
             name: spec.name.clone(),
             namespace: ns,

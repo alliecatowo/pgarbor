@@ -352,7 +352,7 @@ fn class_row(r: &Relation) -> (usize, bool, Relation) {
         detach_pending: false,
         had_subclass: false,
         had_index: false,
-            had_trigger: false, unlisted: false,
+            had_trigger: false,
         view: r.view.clone().map(|v| ViewDef { query: Default::default(), ..v }),
         ..r.clone()
     };

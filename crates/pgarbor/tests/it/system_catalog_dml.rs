@@ -84,6 +84,8 @@ fn updated_columns_take_effect_and_bad_values_are_refused() {
         "UPDATE pg_class SET relhasindex = false WHERE relname = 't'",
         "DELETE FROM pg_class WHERE relname = 't'",
         "DELETE FROM pg_type WHERE typname = 'e'",
+        "UPDATE pg_proc SET proowner = 10 WHERE proname = 'f'",
+        "COPY pg_class FROM STDIN",
         "INSERT INTO pg_type (oid) VALUES (1)",
     ] {
         assert_eq!(code(&mut s, bad), "0A000", "{bad}");
@@ -102,9 +104,7 @@ fn what_was_written_is_there_after_a_crash() {
     for sql in [
         "CREATE TABLE t (a int, b int)",
         "CREATE VIEW v AS SELECT a, b FROM t",
-        "CREATE TABLE gone (c int)",
         VIEW_DEPENDENCY,
-        "DELETE FROM pg_class WHERE relname = 'gone'",
     ] {
         execute(&mut s, sql);
     }
@@ -114,6 +114,5 @@ fn what_was_written_is_there_after_a_crash() {
     let db = Database::open(PATH, options(&after)).expect("recover");
     let mut s = session(&db, "main");
     assert_eq!(count(&mut s, "SELECT 1 FROM pg_depend WHERE refobjid = 't'::regclass AND refobjsubid = 2"), 0);
-    assert_eq!(code(&mut s, "SELECT * FROM gone"), "42P01");
     execute(&mut s, "ALTER TABLE t ALTER COLUMN b TYPE bigint");
 }

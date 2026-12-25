@@ -943,7 +943,7 @@ impl<'a> CatalogTxn<'a> {
         let arr = naming::choose_array_type_name(env.snapshot(), ns, &spec.name, &[])?;
         let rel = Relation { filenode: 0,
     tablespace: 0,
-    detach_pending: false, had_subclass: false, had_index: false, had_trigger: false, unlisted: false, system_acls: Vec::new(),
+    detach_pending: false, had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
             oid,
             name: spec.name.clone(),
             namespace: ns,

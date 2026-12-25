@@ -507,7 +507,7 @@ impl Relation {
             detach_pending: false,
             had_subclass: false,
             had_index: false,
-            had_trigger: false, unlisted: false,
+            had_trigger: false,
             inherits: Vec::new(),
             of_type: None,
             access_method: self.access_method,
@@ -617,9 +617,6 @@ pub struct Relation {
     /// Likewise `relhastriggers`, after the last trigger or foreign key went.
     #[serde(default)]
     pub had_trigger: bool,
-    /// A superuser deleted the `pg_class` row: the relation is found by no name.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub unlisted: bool,
 }
 
 pub(crate) fn no_tablespace(oid: &Oid) -> bool {

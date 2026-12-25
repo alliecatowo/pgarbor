@@ -282,7 +282,7 @@ impl CatalogSnapshot {
     /// (namespace, relname, relkind) of any pg_class OID.
     pub fn class_identity(&self, oid: Oid) -> Option<(Oid, &str, RelKind)> {
         match self.class(oid)? {
-            ClassRef::Relation(o) => self.relation(o).filter(|r| !r.unlisted).map(|r| (r.namespace, r.name.as_str(), r.kind)),
+            ClassRef::Relation(o) => self.relation(o).map(|r| (r.namespace, r.name.as_str(), r.kind)),
             ClassRef::Index(o) => self.index(o).map(|i| {
                 let partitioned = self.relation(i.table).is_some_and(|t| t.kind == RelKind::PartitionedTable);
                 let kind = if partitioned { RelKind::PartitionedIndex } else { RelKind::Index };

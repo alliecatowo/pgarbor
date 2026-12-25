@@ -74,7 +74,7 @@ impl CatalogEnv {
                 detach_pending: false,
                 had_subclass: false,
                 had_index: false,
-                had_trigger: false, unlisted: false,
+                had_trigger: false,
                 system_acls: Vec::new(),
                 oid: PENDING_TABLE,
                 name: name.to_string(),
