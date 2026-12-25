@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_types::TypeId;
 use sqlparser::ast::{With,
     BinaryOperator, Cte, Distinct, Expr, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor,
 };
@@ -13,8 +14,59 @@ use sqlparser::parser::Parser;
 
 use super::context::{Binder, ExprCtx};
 use super::{coerce, expr, order};
-use crate::ir::{CycleClause, SearchClause, SearchCycle};
+use crate::ir::{BoundExpr, CycleClause, ExprKind, QueryBody, RangeEntry, RangeKind, SearchClause, SearchCycle};
 use crate::parser::{unescape_marker_field, CTE_SEARCH_CYCLE_MARKER, QUANTIFIED_OPERATOR_MARKER};
+
+/// Internal field name PG `rewriteSearchCycle.c` assigns to the depth counter of `SEARCH BREADTH FIRST`.
+pub(super) const DEPTH_FIELD_NAME: &str = "*DEPTH*";
+const DEPTH_SCRATCH_KEY: &str = "cte_search.depth_fields";
+
+fn record_depth_field(b: &mut Binder, cte_name: &str, prev_col: &str) {
+    let entry = format!("{}:{}:{}{}", prev_col.len(), cte_name.len(), prev_col, cte_name);
+    let slot = b.scratch.entry(DEPTH_SCRATCH_KEY).or_default();
+    if !slot.is_empty() {
+        slot.push('\x1e');
+    }
+    slot.push_str(&entry);
+}
+
+fn has_depth_field(b: &Binder<'_>, cte_name: &str, prev_col: &str) -> bool {
+    let Some(raw) = b.scratch.get(DEPTH_SCRATCH_KEY) else { return false };
+    let target = format!("{}:{}:{}{}", prev_col.len(), cte_name.len(), prev_col, cte_name);
+    raw.split('\x1e').any(|entry| entry == target)
+}
+
+/// While binding the recursive term of a `SEARCH BREADTH FIRST` rewrite, expose the hidden `"*DEPTH*"`
+/// field (type `int8`) on the wrapper's previous sequence column so `int8inc((seq)."*DEPTH*")` binds
+/// cleanly as a `FieldSelect` without exposing `"*DEPTH*"` to user queries.
+pub(super) fn depth_record_fields(
+    b: &Binder<'_>,
+    levels: &[&[RangeEntry]],
+    value: &BoundExpr,
+) -> Option<Vec<(String, TypeId)>> {
+    let ExprKind::Column(var) = &value.kind else { return None };
+    let level = levels.len().checked_sub(1 + var.levels_up as usize)?;
+    let entry = levels.get(level)?.get((var.rt_index as usize).checked_sub(1)?)?;
+    if entry.alias != "*w*" {
+        return None;
+    }
+    let col_idx = usize::try_from(var.attnum).ok()?.checked_sub(1)?;
+    let prev_col = &entry.columns.get(col_idx)?.name;
+    let RangeKind::Subquery { query } = &entry.kind else { return None };
+    let QueryBody::Select(sel) = &query.body else { return None };
+    let target = sel.target_list.iter().filter(|t| !t.junk).nth(col_idx)?;
+    let ExprKind::Column(inner) = &target.expr.kind else { return None };
+    if inner.levels_up != 0 {
+        return None;
+    }
+    let inner_entry = sel.range_table.get((inner.rt_index as usize).checked_sub(1)?)?;
+    let RangeKind::Cte { cte_index, frame, .. } = &inner_entry.kind else { return None };
+    let cte = b.cte_frames.get(*frame)?.entries.get(*cte_index as usize)?;
+    if !cte.in_progress || !cte.recursive || !has_depth_field(b, &cte.name, prev_col) {
+        return None;
+    }
+    Some(vec![(DEPTH_FIELD_NAME.to_string(), TypeId::INT8)])
+}
 
 struct Search {
     position: u32,
@@ -381,23 +433,22 @@ impl Clauses {
         let mut hidden: Vec<String> = Vec::new();
         let mut previous: Vec<String> = Vec::new();
         let mut inner_columns = passed.clone();
-        let mut pass = |column: &String| -> String {
+        let mut pass = |column: &String| -> (String, String) {
             let h = own_name("previous", hidden.len(), columns);
             previous.push(format!("SELECT {}.{} AS {}", quote(&alias), quote(column), quote(&h)));
             hidden.push(h.clone());
-            w(&h)
+            (h.clone(), w(&h))
         };
         if let Some(s) = &self.search {
             let seq = quote(&s.sequence);
-            let prev = pass(&s.sequence);
+            let (prev_col, prev) = pass(&s.sequence);
             let cols = s.columns.iter().map(w).collect::<Vec<_>>().join(", ");
             if s.breadth {
-                // The depth is the first field of the previous `ROW(depth, columns..)`.
+                // PG `rewriteSearchCycle.c`: field 1 of the breadth-first sequence record is `"*DEPTH*"` (int8),
+                // incremented in the recursive term with `int8inc((seq)."*DEPTH*")`.
+                record_depth_field(b, name, &prev_col);
                 left_items.push(format!("ROW(0::pg_catalog.int8, {cols}) AS {seq}"));
-                let depth = format!(
-                    "pg_catalog.split_part(pg_catalog.ltrim({prev}::pg_catalog.text, '('), ',', 1)::pg_catalog.int8"
-                );
-                right_items.push(format!("ROW({depth} OPERATOR(pg_catalog.+) 1, {cols}) AS {seq}"));
+                right_items.push(format!("ROW(pg_catalog.int8inc(({prev}).\"{DEPTH_FIELD_NAME}\"), {cols}) AS {seq}"));
             } else {
                 left_items.push(format!("ARRAY[{}] AS {seq}", row(&s.columns)));
                 right_items.push(format!("pg_catalog.array_cat({prev}, ARRAY[{}]) AS {seq}", row(&s.columns)));
@@ -408,7 +459,7 @@ impl Clauses {
             let [to, default] = c.mark_values(b)?;
             let (mark, path) = (quote(&c.mark), quote(&c.path));
             pass(&c.mark);
-            let prev = pass(&c.path);
+            let (_, prev) = pass(&c.path);
             let key = row(&c.columns);
             left_items.push(format!("{default} AS {mark}"));
             left_items.push(format!("ARRAY[{key}] AS {path}"));
@@ -453,5 +504,76 @@ impl Clauses {
         let new_left = wrap(&left_items.join(", "), columns, (*left.body).clone(), left)?;
         let new_right = wrap(&visible.join(", "), &inner_columns, SetExpr::Select(select), left)?;
         Ok((new_left, *new_right.body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binder::context::{BindContext, BindSession};
+    use crate::deparse::{ColumnNamer, DeparseCtx, DeparseOptions};
+    use crate::ir::{BoundStatement, CteBody, QueryBody};
+    use pgarbor_types::context::IoConfig;
+
+    struct DummyNamer;
+    impl ColumnNamer for DummyNamer {
+        fn column(&self, c: &crate::ir::ColumnRef) -> Option<String> {
+            Some(format!("r{}_c{}", c.rt_index, c.attnum))
+        }
+        fn input_ref(&self, i: u32) -> Option<String> {
+            Some(format!("in{i}"))
+        }
+        fn outer_ref(&self, o: &crate::ir::OuterRef) -> Option<String> {
+            Some(format!("out{}_{}", o.levels_up, o.index))
+        }
+        fn subplan(&self, id: u32) -> Option<String> {
+            Some(format!("(SubPlan {})", id + 1))
+        }
+    }
+
+    #[test]
+    fn breadth_first_binds_int8inc_depth_field_select() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let ctx = BindContext {
+            env: &env,
+            session: BindSession { database: "postgres".to_string() },
+            io_config: IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let raw = crate::parse_one(
+            "with recursive test as (select 1 as x union all select x + 1 from test) search breadth first by x set y select * from test limit 5",
+        )?;
+        let BoundStatement::Query(query) = crate::bind(&raw, &ctx)?.statement else {
+            panic!("expected query");
+        };
+        let CteBody::Query(cte_q) = &query.ctes[0].body else {
+            panic!("expected query CTE");
+        };
+        let QueryBody::SetOp(so) = &cte_q.body else {
+            panic!("expected setop");
+        };
+        let QueryBody::Select(right_sel) = &so.right.body else {
+            panic!("expected select");
+        };
+        let seq_expr = &right_sel.target_list[1].expr;
+        let namer = DummyNamer;
+        let dctx = DeparseCtx {
+            env: &env,
+            catalog: &env,
+            namer: &namer,
+            opts: DeparseOptions { explain: true, ..DeparseOptions::default() },
+            io: &ctx.io_config,
+        };
+        let text = crate::deparse::expr::deparse_expr(&dctx, seq_expr)?;
+        assert!(text.contains("int8inc(") && text.contains(".\"*DEPTH*\""), "got: {text}");
+        assert!(!text.contains("split_part") && !text.contains("ltrim"), "got: {text}");
+        // Verify "*DEPTH*" is NOT exposed to the outer query.
+        let bad = crate::parse_one(
+            "with recursive test as (select 1 as x union all select x + 1 from test) search breadth first by x set y select (y).\"*DEPTH*\" from test",
+        )?;
+        assert!(crate::bind(&bad, &ctx).is_err());
+        Ok(())
     }
 }
