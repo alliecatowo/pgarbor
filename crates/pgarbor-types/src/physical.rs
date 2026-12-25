@@ -452,9 +452,15 @@ pub fn typical_width(env: &dyn TypeEnv, ty: TypeId) -> usize {
 
 /// Rows of these columns expected on a full page of a table without statistics.
 pub fn rows_per_page(env: &dyn TypeEnv, types: impl IntoIterator<Item = TypeId>) -> u32 {
+    rows_per_page_with_fillfactor(env, types, 100)
+}
+
+/// Rows of these columns expected on a page of an unanalyzed table with the given `fillfactor` (PG `tableam.c`).
+pub fn rows_per_page_with_fillfactor(env: &dyn TypeEnv, types: impl IntoIterator<Item = TypeId>, fillfactor: u32) -> u32 {
     let width: usize = types.into_iter().map(|ty| typical_width(env, ty)).sum();
     let row = width + max_align(TUPLE_HEADER) + LINE_POINTER;
-    u32::try_from((PAGE_SIZE - PAGE_HEADER) / row).unwrap_or(0).max(1)
+    let usable = (PAGE_SIZE - PAGE_HEADER) * usize::try_from(fillfactor.clamp(1, 100)).unwrap_or(100) / 100;
+    u32::try_from(usable / row).unwrap_or(0).max(1)
 }
 
 /// Rows whose values take `width` bytes that fit on a page.

@@ -560,6 +560,7 @@ fn simplify_select_exprs(st: &mut PlannerState, sel: &BoundSelect) -> Result<Bou
     let changed: Vec<(BoundExpr, BoundExpr)> = grouped.into_iter().filter(|(written, folded)| written != folded).collect();
     let marker = |i: usize, ty| BoundExpr::column(1, 0, crate::index::unread_attnum(i16::try_from(i + 2).unwrap_or(i16::MAX)), ty);
     let fold = |st: &mut PlannerState, mut e: BoundExpr| -> Result<BoundExpr> {
+        expand_values_whole_row_null_tests(&out.range_table, &mut e);
         if !changed.iter().any(|(written, _)| e != *written && e.any(&mut |x| x == written)) {
             return simplify::simplify_expr(st, e);
         }
@@ -595,6 +596,30 @@ fn simplify_select_exprs(st: &mut PlannerState, sel: &BoundSelect) -> Result<Bou
         }
     }
     Ok(out)
+}
+
+/// Expand whole-row references to `FROM (VALUES ...)` inside `IS [NOT] NULL` into `ROW(...)`
+/// so `simplify::split_row_test` breaks them into per-field tests matching PG 18.7 (bug #14235).
+fn expand_values_whole_row_null_tests(range_table: &[RangeEntry], e: &mut BoundExpr) {
+    if let ExprKind::NullTest(nt) = &mut e.kind {
+        if nt.row_semantics
+            && let ExprKind::Column(c) = &nt.arg.kind
+            && c.levels_up == 0
+            && c.attnum == 0
+            && let Some(entry) = c.rt_index.checked_sub(1).and_then(|i| range_table.get(i as usize))
+            && matches!(entry.kind, RangeKind::Values { .. })
+            && !entry.columns.is_empty()
+        {
+            let args: Vec<BoundExpr> = (1i16..)
+                .zip(&entry.columns)
+                .map(|(attnum, col)| BoundExpr::column(0, c.rt_index, attnum, col.ty))
+                .collect();
+            let names: Vec<String> = entry.columns.iter().map(|col| col.name.clone()).collect();
+            let row = pgarbor_sql::ir::RowExpr { args, names, explicit_cast: false, join_alias: None, version: None };
+            nt.arg = BoundExpr::new(ExprKind::Row(Box::new(row)), nt.arg.ty);
+        }
+    }
+    e.for_each_child_mut(&mut |child| expand_values_whole_row_null_tests(range_table, child));
 }
 
 /// Leaf scan for range entry `rt_index` (1-based) of `sel.range_table`.
@@ -1213,7 +1238,9 @@ fn project_targets(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelect)
     let mut exprs: Vec<BoundExpr> = Vec::with_capacity(sel.target_list.len());
     let mut out: Vec<OutCol> = Vec::with_capacity(sel.target_list.len());
     for target in &sel.target_list {
-        let expr = simplify::simplify_expr(st, target.expr.clone())?;
+        let mut raw = target.expr.clone();
+        expand_values_whole_row_null_tests(&sel.range_table, &mut raw);
+        let expr = simplify::simplify_expr(st, raw)?;
         out.push(OutCol {
             name: target.name.clone(),
             ty: expr.type_id(),

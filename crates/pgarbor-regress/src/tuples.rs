@@ -39,9 +39,12 @@ pub(crate) fn expanded_record_identity(call: &mut NativeCall) -> Result<Datum> {
 }
 
 pub(crate) fn expanded_record_info(call: &mut NativeCall) -> Result<Datum> {
-    let natts = call.cx.se.env.composite_fields(type_of(call)).map_or_else(|| row(call).map(|r| r.len()), |f| Ok(f.len()))?;
-    let name = pgarbor_types::names::format_type(&call.cx.se.env, type_of(call), -1)?;
-    Ok(Datum::Text(format!("type {name}, typmod is default: yes, natts {natts}")))
+    let ty = call.arg_types.first().copied().unwrap_or(pgarbor_types::TypeId::of(0));
+    let natts = call.cx.se.env.composite_fields(ty.oid).map_or_else(|| row(call).map(|r| r.len()), |f| Ok(f.len()))?;
+    let name = pgarbor_types::names::format_type(&call.cx.se.env, ty.oid, -1)?;
+    // A named rowtype keeps typmod -1; an anonymous RECORD carries a blessed typmod.
+    let is_default = if ty.typmod == -1 && ty.oid != pgarbor_types::oids::RECORD { "yes" } else { "no" };
+    Ok(Datum::Text(format!("type {name}, typmod is default: {is_default}, natts {natts}")))
 }
 
 pub(crate) fn expanded_record_field_text(call: &mut NativeCall) -> Result<Datum> {

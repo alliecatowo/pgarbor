@@ -14,7 +14,7 @@ use pgarbor_catalog::{CatalogEnv, Index};
 use pgarbor_catalog::Relation;
 use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::{BoolTestKind, BoolOp, BoundExpr, ExprKind, OpExpr, ScalarArrayOp};
-use pgarbor_types::physical::{rows_of_width, rows_per_page, typical_width};
+use pgarbor_types::physical::{rows_of_width, rows_per_page_with_fillfactor, typical_width};
 use pgarbor_types::{tid, Datum};
 
 use crate::context::PlannerState;
@@ -108,7 +108,12 @@ impl<'a> RelEstimate<'a> {
         let Some(rel) = env.snapshot().relation(table).filter(|r| r.kind.has_storage()) else { return Ok(None) };
         let stats = env.snapshot().relation_stats(table).map(|s| &**s);
         let written = st.ctx.rows_written.as_ref().map_or(Ok(None), |of| of(table))?;
-        let per_page = f64::from(rows_per_page(env, rel.columns.iter().filter(|c| c.is_visible()).map(|c| c.type_id)));
+        let fillfactor = rel.options.iter().find_map(|o| o.strip_prefix("fillfactor=")?.parse::<u32>().ok()).unwrap_or(100);
+        let per_page = f64::from(rows_per_page_with_fillfactor(
+            env,
+            rel.columns.iter().filter(|c| c.is_visible()).map(|c| c.type_id),
+            fillfactor,
+        ));
         let counted = stats.filter(|s| s.tuples >= 0.0);
         let (pages, tuples, entries) = match (counted, written) {
             (Some(s), Some(now)) => grown(s, now, per_page),

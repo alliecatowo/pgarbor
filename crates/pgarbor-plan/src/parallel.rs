@@ -772,14 +772,23 @@ fn partial(cx: Cx<'_, '_>, node: &PlanNode) -> Result<Option<Partial>> {
     node.driving_scans(&mut scans);
     let (mut workers, mut io) = (0u32, 0.0);
     for scan in &scans {
-        let (table, index) = match &scan.kind {
-            NodeKind::SeqScan(s) => (&s.table, false),
-            NodeKind::IndexScan(s) => (&s.table, true),
+        let (table, index_oid) = match &scan.kind {
+            NodeKind::SeqScan(s) => (&s.table, None),
+            NodeKind::IndexScan(s) => (&s.table, Some(s.index.oid)),
             _ => continue,
         };
         let Some(rel) = RelEstimate::of(cx.st, table.oid)? else { return Ok(None) };
-        // An index scan reads the part of the table its rows are on.
+        let index = index_oid.is_some();
+        // An index scan reads the part of the table its rows are on; its own size gates parallelism
+        // against `min_parallel_index_scan_size` (PG `compute_parallel_worker`).
+        let idx_pages = index_oid.and_then(|oid| {
+            let snap = cx.st.ctx.env.snapshot();
+            let stats = snap.relation_stats(table.oid)?;
+            stats.index(oid).map(|i| f64::from(i.pages.max(0)))
+        });
         let pages = if index { (rel.pages * (scan.est.rows / rel.tuples.max(1.0)).min(1.0)).ceil() } else { rel.pages };
+        let gate_pages = if let Some(ip) = idx_pages { ip } else { pages };
+        let min_pages = if index { p.min_index_scan_pages } else { p.min_table_scan_pages };
         // What reading costs, the part that is not shared out, is no more than the scan's cost without its rows.
         io += pages.min((scan.est.total_cost - scan.est.rows * 0.01).max(0.0));
         let option = workers_option(cx, table.oid);
@@ -787,10 +796,10 @@ fn partial(cx: Cx<'_, '_>, node: &PlanNode) -> Result<Option<Partial>> {
         let member = matches!(node.kind, NodeKind::Append(_));
         workers = workers.max(match option {
             Some(n) => n,
-            None if pages < p.min_table_scan_pages && !member => 0,
+            None if gate_pages < min_pages && !member => 0,
             None => {
-                let (mut n, mut threshold) = (1, p.min_table_scan_pages.max(1.0));
-                while pages >= threshold * 3.0 && n < p.workers_per_gather {
+                let (mut n, mut threshold) = (1, min_pages.max(1.0));
+                while gate_pages >= threshold * 3.0 && n < p.workers_per_gather {
                     n += 1;
                     threshold *= 3.0;
                 }
@@ -1018,8 +1027,21 @@ fn descend(cx: Cx<'_, '_>, node: &mut PlanNode, ordered: bool) -> Result<bool> {
         _ => ordered,
     };
     Ok(match &mut node.kind {
-        // A limit stops early, which a gathered input would not.
-        NodeKind::Limit(n) if matches!(n.input.kind, NodeKind::Sort(_) | NodeKind::Aggregate(_)) => descend(cx, &mut n.input, ordered)?,
+        // A limit stops early, which a gathered input would not — except a `Limit 1` from constant-keyed
+        // DISTINCT when the scan is expected to produce at most ~1 row (PG `create_partial_distinct_paths`),
+        // or a Limit over Sort/Aggregate/Distinct.
+        NodeKind::Limit(n) if matches!(n.input.kind, NodeKind::Sort(_) | NodeKind::Aggregate(_) | NodeKind::Distinct(_)) => {
+            descend(cx, &mut n.input, ordered)?
+        }
+        NodeKind::Limit(n)
+            if !ordered
+                && !n.with_ties
+                && n.offset.is_none()
+                && n.count.as_ref().and_then(BoundExpr::as_const).is_some_and(|d| matches!(d, pgarbor_types::Datum::Int8(1) | pgarbor_types::Datum::Int4(1)))
+                && n.input.est.rows <= 1.5 =>
+        {
+            split_limit_one(cx, n)?
+        }
         NodeKind::Limit(_) => false,
         // The inner side of a nested loop starts over for each outer row.
         NodeKind::NestedLoop(n) => descend(cx, &mut n.outer, ordered)?,
@@ -1135,6 +1157,36 @@ fn passed_up(value: &mut PropValue) {
             *item = format!("({item})");
         }
     }
+}
+
+/// `Limit 1 -> Gather -> Limit 1 -> Parallel Scan` when a single row is wanted from a scan expected
+/// to visit all rows (e.g. `SELECT DISTINCT four FROM tenk1 WHERE four = 10`).
+fn split_limit_one(cx: Cx<'_, '_>, limit: &mut crate::plan::LimitNode) -> Result<bool> {
+    let p = cx.st.ctx.options.parallel.clone();
+    let Some(shared) = partial(cx, &limit.input)? else { return Ok(false) };
+    let est = limit.input.est;
+    let worker_cost = shared.cost(est.total_cost);
+    let gather_cost = worker_cost + p.setup_cost + p.tuple_cost * 1.0_f64;
+    if gather_cost >= est.total_cost {
+        return Ok(false);
+    }
+    let mut scan = take(&mut limit.input);
+    per_worker(&mut scan, shared.divisor);
+    scan.est.total_cost = worker_cost;
+    let mut inner_limit = scan.clone_without_children(NodeKind::ValuesScan(crate::plan::ValuesScan::new(Vec::new(), None)));
+    inner_limit.props.retain(|prop| prop.key == "Output");
+    inner_limit.est = Estimate { rows: 1.0, total_cost: worker_cost, ..est };
+    inner_limit.kind = NodeKind::Limit(Box::new(crate::plan::LimitNode {
+        input: scan,
+        count: limit.count.clone(),
+        offset: None,
+        with_ties: false,
+        ties_keys: Vec::new(),
+    }));
+    let mut gathered = gather(inner_limit, shared.workers, false, Vec::new(), false, p.append);
+    gathered.est = Estimate { startup_cost: est.startup_cost + p.setup_cost, total_cost: gather_cost, rows: f64::from(shared.workers + 1).min(est.rows.max(1.0)), ..est };
+    limit.input = gathered;
+    Ok(true)
 }
 
 /// `Sort` over a subtree that splits: each participant sorts its rows and `Gather Merge` merges them.

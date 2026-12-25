@@ -249,6 +249,47 @@ impl VirtualRelation for Counted {
                 rows.push(row.finish()?);
             }
         }
+        // Include shared system catalogs (e.g. `pg_shdescription`) so their cumulative counters and resets are visible.
+        if matches!(self.view, View::Tables | View::XactTables) && self.lists("pg_catalog") {
+            for rel in crate::builtin::SYSTEM_RELS.iter().filter(|r| r.kind == b'r' && crate::builtin::is_shared_relation(r.oid)) {
+                let own = counts(stats, &ctx, self.view, rel.oid)?;
+                let mut row = RowBuilder::new(self.schema()?);
+                row.set("relid", d::oid(rel.oid))
+                    .set("schemaname", d::name("pg_catalog"))
+                    .set("relname", d::name(rel.name))
+                    .set("seq_scan", d::int8(own.numscans))
+                    .set("seq_tup_read", d::int8(own.tuples_returned))
+                    .set("idx_scan", d::opt_int8(None))
+                    .set("idx_tup_fetch", d::opt_int8(None))
+                    .set("n_tup_ins", d::int8(own.tuples_inserted))
+                    .set("n_tup_upd", d::int8(own.tuples_updated))
+                    .set("n_tup_del", d::int8(own.tuples_deleted))
+                    .set("n_tup_hot_upd", d::int8(own.tuples_hot_updated))
+                    .set("n_tup_newpage_upd", d::int8(own.tuples_newpage_updated));
+                if self.view == View::Tables {
+                    let millis = |us: i64| pgarbor_types::Datum::Float8(us as f64 / 1000.0);
+                    row.set("last_seq_scan", d::opt_tstz(own.lastscan))
+                        .set("last_idx_scan", d::opt_tstz(None))
+                        .set("n_live_tup", d::int8(own.live_tuples))
+                        .set("n_dead_tup", d::int8(own.dead_tuples))
+                        .set("n_mod_since_analyze", d::int8(own.mod_since_analyze))
+                        .set("n_ins_since_vacuum", d::int8(own.ins_since_vacuum))
+                        .set("last_vacuum", d::opt_tstz(own.last_vacuum))
+                        .set("last_autovacuum", d::opt_tstz(own.last_autovacuum))
+                        .set("last_analyze", d::opt_tstz(own.last_analyze))
+                        .set("last_autoanalyze", d::opt_tstz(own.last_autoanalyze))
+                        .set("vacuum_count", d::int8(own.vacuum_count))
+                        .set("autovacuum_count", d::int8(own.autovacuum_count))
+                        .set("analyze_count", d::int8(own.analyze_count))
+                        .set("autoanalyze_count", d::int8(own.autoanalyze_count))
+                        .set("total_vacuum_time", millis(own.total_vacuum_us))
+                        .set("total_autovacuum_time", millis(own.total_autovacuum_us))
+                        .set("total_analyze_time", millis(own.total_analyze_us))
+                        .set("total_autoanalyze_time", millis(own.total_autoanalyze_us));
+                }
+                rows.push(row.finish()?);
+            }
+        }
         Ok(rows)
     }
 }
