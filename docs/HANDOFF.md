@@ -1,6 +1,6 @@
 # PGArbor master handoff
 
-Written 2026-12-24 for the next engineer or agent (Codex). It says what PGArbor is meant to become, how it is built and
+Written 2026-12-24 for the next engineer or agent (Codex), last updated that day at 17:00. It says what PGArbor is meant to become, how it is built and
 why, where it stands, what was being worked on, what is open and how to work faster than we did.
 Numbers come from real runs and name their revision. Where something was not checked, it says so.
 
@@ -57,6 +57,9 @@ of the worst gaps (missing `pgcrypto`, very slow serial columns) are visible in 
 | Our recorded cases | 5,828 of 5,837 on Linux, 5,826 on a Mac | every landing |
 | Random queries compared with 18.7 | 3,000 queries, no wrong rows | `c802e68a9` |
 
+- **Newer than the full run.** Since then `conversion`, `create_type`, `foreign_key`, `copy2`, `alter_generic`, `select_views`,
+  `vacuum_parallel` and `regex` match in single runs on the merged code (`8f2f42d4f`). That should make 197. A full run is still to come,
+  so quote 189 until then.
 - **The test library.** Many regression files need functions from PostgreSQL's `regress.c`. We have them in Rust in
   `crates/pgarbor-regress`, behind the cargo feature `regress-library`, off by default. The 189 were measured with it.
   Always say so next to the number.
@@ -74,14 +77,17 @@ of the worst gaps (missing `pgcrypto`, very slow serial columns) are visible in 
 | `main` | everything up to #231 |
 | `parity/integration` | the working branch: every tested piece lands here first |
 | #233, draft, `release/2026-12-24-d` | everything on `parity/integration` that `main` lacks. Stays a draft until the owner says otherwise |
-| `lane/<name>` | one piece of work, in its own worktree |
+| `lane/<name>` | one piece of work, in its own worktree, on the owner's Mac only |
+| `wip/<name>` | the same work on GitHub while it has not landed (section 10) |
 
 ### What landed last (in #233)
 
-Extensions `unaccent`, `fuzzystrmatch`, `tablefunc`, `dict_int`, `dict_xsyn`, `uuid-ossp`, `file_fdw`; all character set
-conversions; same-named tables of two schemas in one query; views that read the wrong table; drivers (server-side
-cursors, JDBC key lookup, 65,535 parameters); `VACUUM` that gives room back while others work; query identifiers;
-`DROP DATABASE` that waits for sessions to leave; PostgreSQL's C test library.
+Extensions `unaccent`, `fuzzystrmatch`, `tablefunc`, `dict_int`, `dict_xsyn`, `uuid-ossp`, `file_fdw`, `dblink`, `pgcrypto`, `lo`, `tcn`,
+`moddatetime`, `autoinc`, `insert_username`, `refint`; all character set conversions; `CREATE TYPE` with `ELEMENT`, `ANALYZE` and `SUBSCRIPT`;
+same-named tables of two schemas in one query; views that read the wrong table; drivers (server-side cursors, JDBC key lookup, 65,535
+parameters); `VACUUM` that gives room back while others work; query identifiers; `DROP DATABASE` that waits for sessions to leave; indexes for
+`LIKE` in the default collation; simple sub-queries of `UPDATE ... FROM` and `DELETE ... USING` are merged like in `SELECT`; JSON aggregates as
+PostgreSQL builds them; B-tree sizes with deduplication; PostgreSQL's C test library.
 
 ## 3. Your first hour
 
@@ -98,7 +104,7 @@ cargo build -p pgarbor-cli         # then: ./target/debug/pgarbor --help
 1. Read section 1, 4, 6 and 8 here, then `AGENTS.md` and `contracts/ARCHITECTURE.md`.
 2. Start the reference server: `cd harness && uv run python -m pgarbor_harness oracle up`.
 3. Take the first item of section 8 that is not in work, and read PostgreSQL's code for it first (section 5).
-4. Look at `git for-each-ref refs/heads/lane` for unfinished branches (section 10).
+4. Look at the `wip/*` branches on GitHub for unfinished work (section 10).
 
 ## 4. Work faster: read and port PostgreSQL's source
 
@@ -171,8 +177,8 @@ MIT OR Apache-2.0, which fits. Before the first ported file lands: add PostgreSQ
 as a third-party notice and mark ported files at the top. Some code already follows PostgreSQL's data files (character
 set maps, `unaccent.rules`), so the notice is due in any case. RFC 001 asks for "an original storage engine and planner
 rather than copying incompatible code into the source tree without licenses and provenance". Storage stays original. A
-planner ported with license and provenance goes against the first half of that sentence, so it needs the owner's word
-and an amendment (section 17).
+planner ported with license and provenance goes against the first half of that sentence. The owner has left the choice to the engineer
+(section 17), so write the amendment when the first whole file is ported. PostgreSQL's notice is in `THIRD_PARTY_NOTICES.md`.
 
 ## 5. Where PostgreSQL's code is, and which part of ours answers to it
 
@@ -313,7 +319,7 @@ The order is by how many applications it hits, then by effort. Each entry says w
 
 ### 8.1 Do these first
 
-**1. Tables grow without end while any snapshot is open.** (#215)
+**1. Tables grow without end while any snapshot is open.** (#234, in work on `wip/horizon-1`)
 - *Seen:* two sessions with overlapping one-second `REPEATABLE READ` snapshots, 80 rounds of "delete a fifth, insert as
   many, `VACUUM`". The table grows from 1.4 MB to 20 MB. PostgreSQL stays at 2.4 MB.
 - *Cause:* `VACUUM` frees no newly deleted row of a table if some snapshot may still see *any* of its dead rows.
@@ -322,7 +328,7 @@ The order is by how many applications it hits, then by effort. Each entry says w
 - *Where:* `pgarbor-exec/src/row_order.rs`, `pgarbor-core/src/page_space.rs`, amendment `core-vacuum-room`.
 - *Done when:* the size levels off, and the stress test of section 14 finds no lost or doubled row.
 
-**2. Serial and identity columns are about 150 times slower to insert into.**
+**2. Serial and identity columns are about 150 times slower to insert into.** (#138)
 - *Seen:* 50,000 rows take 17.7 s, against 0.11 s without the column.
 - *Cause:* every 33rd `nextval` makes a durable commit of its own, with two flushes (`pgarbor-core/src/sequence/store.rs`,
   `advance`).
@@ -332,10 +338,10 @@ The order is by how many applications it hits, then by effort. Each entry says w
   be given out twice after a crash if a committed transaction used it.
 - *Done when:* the insert is about as fast as without the column, and a kill at any moment gives no duplicate.
 
-**3. The rest of `pgcrypto`.** (#232) Unfinished work is on `lane/crypto-2` if it has not landed. Rules: random numbers
-from the operating system only, constant-time compares where the C code has them, no panic on corrupt input.
+**3. The gaps left in the new extensions.** (#232) `pgcrypto` refuses the digests `sha3-*`, `blake2*`, `ripemd160` and `sm3`, and its RSA and ElGamal
+arithmetic is not constant-time. The comment of December 24 on #232 lists the rest.
 
-**4. No TLS.** `sslmode=require` can't connect (`pgarbor-wire/src/tls.rs`). Hosted applications often insist on it. A TLS
+**4. No TLS.** (#235) `sslmode=require` can't connect (`pgarbor-wire/src/tls.rs`). Hosted applications often insist on it. A TLS
 crate is a new dependency: ask first.
 
 **5. `ORDER BY id DESC LIMIT 1` and `max(id)` read the whole index.** 21 to 24 ms on 200,000 rows, ascending under 2 ms. The storage
@@ -343,21 +349,21 @@ layer can only scan forward (`KvRead::scan`). Add a backward scan to the trait, 
 
 **6. No group commit.** pgbench reaches 62 to 70 transactions a second with 8 clients on a loaded machine. The design is in section 12: freeze each member's pages, then flush once.
 
-**7. The other extensions.** (#232) `pg_stat_statements` (query identifiers exist now), `dblink` (section 10), `postgres_fdw`, then the rest.
+**7. The other extensions.** (#232) `pg_stat_statements` (query identifiers exist now), `postgres_fdw` (can use the protocol client written for `dblink`), then the rest.
 
-**8. Direct changes to system catalogs.** `DELETE FROM pg_class ...` and similar. Needs a design.
+**8. Direct changes to system catalogs** (`CAT-35`), such as `DELETE FROM pg_depend`. In work on `wip/catdml-1`. Holds back `create_view`, `merge` and `intra-grant-inplace`.
 
 ### 8.2 Large units, best done as ports
 
 | Unit | PostgreSQL files | What it brings |
 |---|---|---|
-| Path search with partial paths | `allpaths.c`, `joinpath.c`, `pathnode.c`, `costsize.c` | parallel plans by cost: `select_parallel`, `join_hash`, `incremental_sort`, `select_distinct`, parts of `partition_aggregate`, `aggregates`, `memoize` |
+| Path search with partial paths (#237) | `allpaths.c`, `joinpath.c`, `pathnode.c`, `costsize.c` | parallel plans by cost: `select_parallel`, `join_hash`, `incremental_sort`, `select_distinct`, parts of `partition_aggregate`, `aggregates`, `memoize` |
 | Join order, partitionwise joins | `joinrels.c`, `relnode.c`, `equivclass.c` | `join` and `partition_join`, together the largest part of all differing lines |
-| Pull-up of sub-queries in `UPDATE` and `DELETE` | `prepjointree.c` | `foreign_key`, better plans for `DELETE ... USING` |
+| The rest of sub-query pull-up: `MERGE` sources, and sub-queries that need a computed value below an outer join | `prepjointree.c` | better plans for `MERGE` and `UPDATE ... FROM` |
 | Printing of SQL | `ruleutils.c` | the rest of `create_view`, `rules`, dumps |
-| Parser | `gram.y`, `scan.l`, `parse_*.c` | syntax errors, and the parser items in #215 |
+| Parser (#236) | `gram.y`, `scan.l`, `parse_*.c` | syntax errors, and the parser items in #215 |
 | Partition keys with user comparison functions | `partbounds.c`, `partprune.c` | `update`, `SQL-30` |
-| Large sorts and hashes on disk | `tuplesort.c`, `nodeHash.c`, `logtape.c` | data larger than memory |
+| Large sorts and hashes on disk (#238) | `tuplesort.c`, `nodeHash.c`, `logtape.c` | data larger than memory |
 
 ### 8.3 Smaller findings with a known cause
 
@@ -369,11 +375,10 @@ layer can only scan forward (`KvRead::scan`). Add a backward scan to the trait, 
 - `REFRESH MATERIALIZED VIEW CONCURRENTLY` with an index condition that folds to true is judged before folding.
 - Semi-join plan: `where id in (select uid from o where total = 7) limit 50` takes 290 ms instead of 7 (merge join instead of a hashed right semi join).
 - `pg_column_size(row(1,'a'))` gives 10, PostgreSQL 30.
-- `vacuum_parallel` needs PostgreSQL's estimate for deduplicated B-tree pages.
-- `regex` needs PostgreSQL's accounting of NFA size for "regular expression is too complex".
+- The limit behind "regular expression is too complex" is an approximation, so the exact boundary can differ.
 - `pg_stat_io`, `pg_aios` and the background process statistics are thin.
 
-About 100 more, each with its place in the code, are in **#215**. #160 has older small ones, #186 is about
+About 100 more are in **#215**, which was brought up to date on December 24. #160 has older small ones, #186 is about
 `CREATE INDEX CONCURRENTLY` blocking writers, #151 about `sql_drop`, #210 about row addresses.
 
 ### 8.4 Drop-in checks nobody has run yet (#189)
@@ -388,14 +393,19 @@ Differing lines at `c802e68a9`. Later landings improved some.
 
 | Lines | Regression files | Mostly |
 |---|---|---|
-| 2 to 15 | vacuum_parallel 2, copy2 2, alter_generic 4, regex 6, select_views 10, temp 12, foreign_key 15 | single causes |
-| 20 to 45 | sysviews 23, opr_sanity 25, privileges 27, update 30, stats 30, rowsecurity 32, sqljson 36, generated_virtual 39, create_table 42, select_distinct 43, attribute_version 45 | |
-| 50 to 120 | rowtypes 57, create_type 76, memoize 77, create_view 81, union 95, alter_table 99, rangefuncs 110, merge 116, rowtypes_alter 116 | row types, catalogs, plans |
-| over 150 | equivclass 154, with 155, returning 163, and the plan-heavy files: aggregates, join_hash, select_parallel, partition_aggregate, partition_prune, subselect, **join, partition_join** | plans |
+| 0 since then | conversion, create_type, foreign_key, copy2, alter_generic, select_views, vacuum_parallel, regex | landed, confirmed in single runs |
+| closer since then | generated_virtual 2, sqljson 20, misc_functions 121, groupingsets 167, updatable_views 172, returning 104, subselect 267 | |
+| 12 to 45 | temp 12, sysviews 23, opr_sanity 25, privileges 27, update 30, stats 30, rowsecurity 32, create_table 42, select_distinct 43, attribute_version 45 | single causes |
+| 50 to 120 | rowtypes 57, memoize 77, create_view 81, union 95, alter_table 99, rangefuncs 110, merge 116, rowtypes_alter 116 | row types, catalogs, plans |
+| over 150 | equivclass 154, with 155, encoding 202, and the plan-heavy files: aggregates, join_hash, select_parallel, partition_aggregate, partition_prune, subselect, **join, partition_join** | plans, except `encoding` |
 
-Known causes: `foreign_key`: sub-query in `DELETE ... USING` is not pulled up. `sqljson`: `JSON_ARRAYAGG` is one node, PostgreSQL computes aggregate and wrapper at two levels.
-`rowsecurity`: self-join removal with row security. `generated_virtual`: sorted instead of hashed grouping sets. `alter_table`: rows for indexes and toast tables in
-`pg_locks`. `opr_sanity`: catalog contents.
+**The cause for each file is in the newest comment on #188.** 382 of the 2,171 plans in these files differed at `c802e68a9`: 134 are the same plan
+with other text, 91 join method or order, 64 parallel plans, 32 sub-plans (#237).
+
+- `encoding` needs text values with bytes that are invalid in the character set. Our text is a Rust `String`, which can't hold them.
+- `temp` needs a real limit on the memory of temporary tables (`temp_buffers`) and cursors that hold pages.
+- `rowsecurity` needs stored expressions as trees (`pg_node_tree`), next to self-join removal under policies.
+- `generated_virtual` and `sqljson` need the column order PostgreSQL gives the input of a grouping (`make_group_input_target`).
 
 | Lines | Isolation files | Cause |
 |---|---|---|
@@ -408,28 +418,27 @@ Known causes: `foreign_key`: sub-query in `DELETE ... USING` is not pulled up. `
 
 ## 10. Work that was cut off
 
-Weekly usage ran out on December 24. Each engineer left its work on a branch. To see what is not on `parity/integration`:
+Weekly usage was at 98% when this was written, and it resets on December 29. Every engineer commits after each finished step, and a script pushes
+that to `wip/<name>`. A `wip` branch is removed when its work has landed on `parity/integration`. So **a `wip` branch that still exists is
+unfinished work**: merge `parity/integration` into it, read its last commits, finish it, check it and land it.
 
-```bash
-for b in $(git for-each-ref --format='%(refname:short)' refs/heads/lane); do n=$(git rev-list --count --no-merges parity/integration..$b); [ "$n" != 0 ] && echo "$n $b"; done
-```
-
-Many old lanes show up there too: they were superseded or landed in another form. These are the ones that matter:
-
-| Branch | What | Next step |
+| Branch | What | State at 17:00 |
 |---|---|---|
-| `lane/fdw-2` | `dblink`, with a client for PostgreSQL's protocol inside the engine. Access rules for ordinary users compared with 18.7: equal | was in the landing queue |
-| `lane/enc-2` | `CREATE TYPE` with `ELEMENT`, `ANALYZE`, `SUBSCRIPT`, type modifiers | was in the queue |
-| `lane/small-2` | typed NULLs in record comparison, `(f()).*` errors | was in the queue |
-| `lane/ext-4` | `LIKE` and anchored patterns use an index in the default collation | was in the queue |
-| `lane/crypto-2` | `pgcrypto` | was in the queue; section 8.1 |
-| `lane/ext-5` | `seg` | unfinished |
+| `wip/cat-1` | partition keys with a user's own operator class (`update`, `create_table`), `privileges`, system views, `pg_locks` | failed one Rust test at landing, being repaired |
+| `wip/rowtype-1` | row types that change while values exist (`attribute_version`, `rowtypes_alter`, the isolation files `eval-plan-qual*`, `rowtypes-alter`) | first part landed, going on |
+| `wip/text-6` | plans that differ only in text (`rowtypes`, `returning`, `with`, `union`, `rangefuncs`) | first part landed, going on |
+| `wip/prep-3` | column order below grouping (`generated_virtual`, `sqljson`), plans under row security | being written |
+| `wip/catdml-1` | direct changes to system catalogs, stored `pg_depend` | just started |
+| `wip/server-1` | memory reports, `postmaster.pid`, control data, planner support functions, replication origins, `temp_buffers` | just started |
+| `wip/nodetree-1` | `pg_node_tree`: stored expressions in PostgreSQL's own format | just started |
+| `wip/horizon-1` | `VACUUM` frees rows no snapshot can see (#234). **Touches stored data:** land it only with the stress test of section 14 | just started |
+| `wip/ext-5` | extension `seg`: its own test passes, version 1.2 is missing | nobody works on it |
 
-Not started: `postgres_fdw`, `pg_stat_statements`, `bloom`, `isn`, `lo`, `tcn`, the `spi` modules, `tsm_*`, `intagg`, and the
-modules that look at pages. The list with check boxes is #232.
+Not started: `postgres_fdw`, `pg_stat_statements`, `bloom`, `isn`, `tsm_*`, `intagg`, and the modules that look at pages. The list with check
+boxes is #232.
 
-Two older branches change protected harness files and were never landed: `lane/p18-suites` (settings of PostgreSQL's test
-runner; the suites are run from there) and `lane/p17-ispell`. They need a person to look at them.
+Two older branches change protected harness files and were never landed: `wip/p18-suites` (settings of PostgreSQL's test
+runner; the suites are run from there) and `wip/p17-ispell`. They need a person to look at them.
 
 ## 11. Speed
 
@@ -534,14 +543,12 @@ From `AGENTS.md`, plus what was agreed with the owner:
 
 ## 17. Decisions only the owner can make
 
-1. **Port PostgreSQL's planner, printer and parser file by file** (section 4)? Recommended: yes, with PostgreSQL's copyright notice in the repository. It changes one
-   sentence of RFC 001.
-2. A TLS library as a new dependency.
-3. Container image and app matrix: which downloads are fine (#189).
-4. The open decisions about compiled extensions, listed at the end of RFC 003. Asked only after parity.
-5. When #233 goes to `main`.
+1. A TLS library as a new dependency.
+2. Container image and app matrix: which downloads are fine (#189).
+3. The open decisions about compiled extensions, listed at the end of RFC 003. Asked only after parity.
+4. When #233 goes to `main`.
 
-Already decided and not to be asked again: undo is on by default; file-level PostgreSQL tools come later but are not given up; compliance questions are answered by what PostgreSQL does.
+Already decided and not to be asked again: PostgreSQL's source is the reference for every repair, and how closely to port it is the engineer's call ("this Postgres, but better, but also drop-in"); undo is on by default; file-level PostgreSQL tools come later but are not given up; compliance questions are answered by what PostgreSQL does.
 
 ## 18. Map of the documents
 
