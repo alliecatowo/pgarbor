@@ -449,12 +449,22 @@ fn merge(sel: &mut BoundSelect, part: Part, place: &Place, keep_one_row: bool) -
             }
         }
         let mut moved = |e: &mut BoundExpr, depth: u32| {
-            if let ExprKind::Column(c) = &mut e.kind {
-                if c.levels_up == depth {
-                    c.rt_index += added;
-                } else if c.levels_up > depth {
-                    c.levels_up -= 1;
+            match &mut e.kind {
+                ExprKind::Column(c) => {
+                    if c.levels_up == depth {
+                        c.rt_index += added;
+                    } else if c.levels_up > depth {
+                        c.levels_up -= 1;
+                    }
                 }
+                ExprKind::SqlValue(pgarbor_sql::ir::SqlValueOp::LostColumn { rt_index, levels_up, .. }) => {
+                    if *levels_up == depth {
+                        *rt_index += added;
+                    } else if *levels_up > depth {
+                        *levels_up -= 1;
+                    }
+                }
+                _ => {}
             }
             Ok(false)
         };
@@ -503,10 +513,14 @@ fn merge(sel: &mut BoundSelect, part: Part, place: &Place, keep_one_row: bool) -
         }
         if depth > 0 {
             walk_expr(&mut output, 0, &mut |e, below| {
-                if let ExprKind::Column(c) = &mut e.kind
-                    && c.levels_up >= below
-                {
-                    c.levels_up += depth;
+                match &mut e.kind {
+                    ExprKind::Column(c) if c.levels_up >= below => {
+                        c.levels_up += depth;
+                    }
+                    ExprKind::SqlValue(pgarbor_sql::ir::SqlValueOp::LostColumn { levels_up, .. }) if *levels_up >= below => {
+                        *levels_up += depth;
+                    }
+                    _ => {}
                 }
                 Ok(false)
             })?;

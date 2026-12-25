@@ -252,11 +252,18 @@ pub struct ControlData {
 #[derive(Clone, Debug)]
 pub struct MemoryContext {
     pub name: &'static str,
+    pub kind: &'static str,
     pub ident: Option<String>,
+    /// 1-based depth in the context tree (`TopMemoryContext` = 1).
+    pub level: i32,
     /// Bytes allocated for what the context counts.
     pub bytes: u64,
-    /// Number of separate allocations.
+    /// Number of separate blocks.
     pub blocks: u64,
+    /// Bytes free inside those blocks.
+    pub free_bytes: u64,
+    /// Free chunks on allocator freelists (always 0 for Bump contexts).
+    pub free_chunks: u64,
 }
 
 pub trait SessionInfo {

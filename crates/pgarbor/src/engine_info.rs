@@ -611,26 +611,59 @@ impl EngineServices for SessionServices<'_> {
     }
     fn held_memory(&self) -> Vec<pgarbor_catalog::session::MemoryContext> {
         use pgarbor_catalog::session::MemoryContext;
+        let alloc = |name, level, ident, bytes, blocks| MemoryContext {
+            name,
+            kind: "AllocSet",
+            ident,
+            level,
+            bytes,
+            blocks,
+            free_bytes: 0,
+            free_chunks: 0,
+        };
         let mut all = Vec::new();
+        // CacheMemoryContext and its catalog/function caches (level 2 + level 3 children, matching PG mcxt.c).
+        let sigs = self.signatures.borrow();
+        let sig_bytes: u64 = sigs.values().map(|s| s.capacity() as u64).sum();
+        let sig_blocks = sigs.len() as u64;
+        drop(sigs);
+        all.push(alloc("CacheMemoryContext", 2, None, 0, 0));
+        all.push(alloc("Relcache by OID", 3, None, 0, 0));
+        all.push(alloc("CatCache", 3, None, sig_bytes, sig_blocks));
         for name in self.prepared.names() {
             let Some(ps) = self.prepared.get(&name) else { continue };
             let types = (ps.declared.capacity() + ps.param_types.capacity()) * std::mem::size_of::<pgarbor_types::TypeId>();
             let bytes = ps.name.capacity() + ps.text.capacity() + types;
             let blocks = [ps.name.capacity(), ps.text.capacity(), ps.declared.capacity(), ps.param_types.capacity()];
-            all.push(MemoryContext {
-                name: "CachedPlanSource",
-                ident: Some(ps.text.clone()),
-                bytes: bytes as u64,
-                blocks: blocks.iter().filter(|c| **c > 0).count() as u64,
-            });
+            all.push(alloc(
+                "CachedPlanSource",
+                2,
+                Some(ps.text.clone()),
+                bytes as u64,
+                blocks.iter().filter(|c| **c > 0).count() as u64,
+            ));
         }
+        let sort_mem = pgarbor_exec::cursors::active_sort_memory(self.session_key());
         for c in pgarbor_exec::cursors::listed(self.session_key()) {
-            all.push(MemoryContext {
-                name: "PortalContext",
-                bytes: (c.name.len() + c.statement.len()) as u64,
-                blocks: u64::from(!c.name.is_empty()) + u64::from(!c.statement.is_empty()),
-                ident: Some(c.name),
-            });
+            all.push(alloc(
+                "PortalContext",
+                2,
+                Some(c.name.clone()),
+                (c.name.len() + c.statement.len()) as u64,
+                u64::from(!c.name.is_empty()) + u64::from(!c.statement.is_empty()),
+            ));
+            for (_, total_bytes, blocks, free_bytes) in sort_mem.iter().filter(|(n, ..)| n == &c.name) {
+                all.push(MemoryContext {
+                    name: "Caller tuples",
+                    kind: "Bump",
+                    ident: None,
+                    level: 3,
+                    bytes: *total_bytes,
+                    blocks: *blocks,
+                    free_bytes: *free_bytes,
+                    free_chunks: 0,
+                });
+            }
         }
         all
     }
