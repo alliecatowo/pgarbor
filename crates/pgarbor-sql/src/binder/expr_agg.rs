@@ -104,7 +104,11 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
         let Some(func) = snapshot.function(resolved.oid) else {
             return Err(PgError::unimplemented("SQL-13", format!("user-defined aggregate {call_name}")));
         };
-        let Some(def) = snapshot.aggregate_def(resolved.oid).filter(|_| func.all_in()) else {
+        let Some(def) = snapshot.aggregate_def(resolved.oid).filter(|_| {
+            func.args
+                .iter()
+                .all(|a| matches!(a.mode, pgarbor_catalog::model::ArgMode::In | pgarbor_catalog::model::ArgMode::Variadic))
+        }) else {
             return Err(PgError::unimplemented("SQL-13", format!("user-defined aggregate {call_name}")));
         };
         let kind = match def.kind {
@@ -113,25 +117,60 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
             _ => AggKind::Normal,
         };
         if matches!(&f.args, FunctionArguments::List(list) if list.args.iter().any(|arg| {
-            !matches!(arg, FunctionArg::Unnamed(_))
+            !matches!(arg, FunctionArg::Unnamed(_)) && !super::expr_func::is_variadic_marker(arg)
         })) {
             return Err(at(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "aggregates cannot use named arguments"), pos));
         }
-        // parse_func.c: the call must split into as many direct arguments as declared.
+        // parse_func.c: check direct argument count for ordered-set and hypothetical-set calls.
         let direct = positional_count(f);
-        if def.kind != b'n' && !f.within_group.is_empty() && i32::from(def.num_direct_args) != direct as i32 {
-            let types: Vec<String> = args
-                .iter()
-                .map(|a| pgarbor_types::names::display_name(b.env, a.expr.ty.oid))
-                .collect();
-            return Err(at(
-                PgError::new(SqlState::UNDEFINED_FUNCTION, format!("function {call_name}({}) does not exist", types.join(", ")))
-                    .with_hint(format!(
-                        "There is an ordered-set aggregate {call_name}, but it requires {} direct arguments, not {direct}.",
-                        def.num_direct_args
-                    )),
-                pos,
-            ));
+        let num_agg = f.within_group.len();
+        let var_param = func.args.last().filter(|a| a.mode == pgarbor_catalog::model::ArgMode::Variadic);
+        let pronargs = func.in_arg_types().len();
+        if def.kind != b'n' && !f.within_group.is_empty() {
+            let err_types = || -> Vec<String> {
+                args.iter()
+                    .map(|a| pgarbor_types::names::display_name(b.env, a.expr.ty.oid))
+                    .collect()
+            };
+            if var_param.is_some() && i32::from(def.num_direct_args) >= pronargs as i32 {
+                if def.kind == b'h' {
+                    if direct != num_agg {
+                        let types = err_types();
+                        return Err(at(
+                            PgError::new(SqlState::UNDEFINED_FUNCTION, format!("function {call_name}({}) does not exist", types.join(", ")))
+                                .with_hint(format!(
+                                    "To use the hypothetical-set aggregate {call_name}, the number of hypothetical direct arguments (here {direct}) must match the number of ordering columns (here {num_agg}).",
+                                )),
+                            pos,
+                        ));
+                    }
+                } else {
+                    let nvargs = (direct + num_agg).saturating_sub(pronargs.saturating_sub(1));
+                    if nvargs <= num_agg {
+                        let types = err_types();
+                        let noun = if def.num_direct_args == 1 { "argument" } else { "arguments" };
+                        return Err(at(
+                            PgError::new(SqlState::UNDEFINED_FUNCTION, format!("function {call_name}({}) does not exist", types.join(", ")))
+                                .with_hint(format!(
+                                    "There is an ordered-set aggregate {call_name}, but it requires at least {} direct {noun}.",
+                                    def.num_direct_args
+                                )),
+                            pos,
+                        ));
+                    }
+                }
+            } else if i32::from(def.num_direct_args) != direct as i32 {
+                let types = err_types();
+                let noun = if def.num_direct_args == 1 { "argument" } else { "arguments" };
+                return Err(at(
+                    PgError::new(SqlState::UNDEFINED_FUNCTION, format!("function {call_name}({}) does not exist", types.join(", ")))
+                        .with_hint(format!(
+                            "There is an ordered-set aggregate {call_name}, but it requires {} direct {noun}, not {direct}.",
+                            def.num_direct_args
+                        )),
+                    pos,
+                ));
+            }
         }
         (func.name.clone(), kind)
     };
@@ -172,8 +211,9 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
     if clauses.ignore_nulls.is_some() {
         return Err(diag::unsupported_construct("IGNORE NULLS / RESPECT NULLS in an aggregate call", pos));
     }
-    if resolved.nvariadic > 0 {
-        return Err(PgError::unimplemented("SQL-13", "VARIADIC arguments of an aggregate call"));
+    let variadic_kw = super::expr_func::variadic_call(f, pos)?;
+    if resolved.nvariadic > 0 && ordered_set {
+        return Err(PgError::internal("ordered-set aggregate call with non-any VARIADIC packing"));
     }
 
     // Sort keys: WITHIN GROUP items for ordered-set aggregates, ORDER BY items otherwise.
@@ -241,7 +281,13 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
         let snapshot = b.env.snapshot();
         let declared_any = |pos: usize| {
             builtin_aggregate(resolved.oid).is_some()
-                || snapshot.function(resolved.oid).and_then(|f| f.args.get(pos)).is_some_and(|a| a.type_oid == oids::ANY)
+                || snapshot.function(resolved.oid).is_some_and(|f| {
+                    f.args.get(pos).is_some_and(|a| a.type_oid == oids::ANY)
+                        || (pos >= f.args.len()
+                            && f.args.last().is_some_and(|a| {
+                                a.mode == pgarbor_catalog::model::ArgMode::Variadic && a.type_oid == oids::ANY
+                            }))
+                })
         };
         for (i, (hyp, key)) in direct.iter().zip(key_args.iter()).enumerate() {
             let key_pos = direct.len() + i;
@@ -322,6 +368,31 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
                 return Err(at(e, arg.pos));
             }
         }
+    }
+
+    // PG `ParseFuncOrColumn`: pack trailing VARIADIC arguments into one ArrayExpr (except VARIADIC "any").
+    let mut packed = false;
+    if resolved.nvariadic > 0 && !ordered_set {
+        let fixed = agg_out
+            .len()
+            .checked_sub(resolved.nvariadic)
+            .ok_or_else(|| PgError::internal("aggregate call: variadic argument count mismatch"))?;
+        let elements = agg_out.split_off(fixed);
+        let elem = resolved.coerce_to[fixed];
+        let arr = pgarbor_types::registry::array_type_of(b.env, elem).ok_or_else(|| {
+            at(
+                PgError::new(
+                    SqlState::UNDEFINED_OBJECT,
+                    format!("could not find array type for data type {}", b.type_name(TypeId::of(elem))),
+                ),
+                pos,
+            )
+        })?;
+        agg_out.push(BoundExpr::new(
+            ExprKind::Array(Box::new(crate::ir::ArrayExpr { elements, elem_type: elem, multidims: false })),
+            TypeId::of(arr),
+        ));
+        packed = true;
     }
 
     // Level and nesting (PG `check_agg_arguments`).
@@ -434,7 +505,7 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
         filter: filter.map(Box::new),
         order_by,
         star,
-        variadic: false,
+        variadic: variadic_kw || packed,
         levels_up: level,
     };
     Ok(BoundExpr::new(ExprKind::Aggref(Box::new(aggref)), ret))
@@ -1174,6 +1245,173 @@ mod tests {
         let a = ColumnRef { levels_up: 0, rt_index: 1, attnum: 2, pos: 3 };
         let b = ColumnRef { levels_up: 0, rt_index: 1, attnum: 2, pos: 9 };
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn user_defined_variadic_and_hypothetical_aggregates_bind() -> Result<()> {
+        use pgarbor_catalog::model::ext::AggregateDef;
+        use pgarbor_catalog::model::{ArgMode, CatalogObject, ExtObject, FuncArg, FuncKind, FuncVolatility, Function};
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let ns = oids::PUBLIC_NAMESPACE;
+        let (_r, env) = testing::run(&mut kv, &env, |txn| {
+            let least_oid = txn.new_oid()?;
+            txn.put(CatalogObject::Function(Function {
+                probin: None,
+                oid: least_oid,
+                name: "least_agg".to_string(),
+                namespace: ns,
+                owner: 10,
+                kind: FuncKind::Aggregate,
+                language: 12,
+                args: vec![FuncArg { name: "items".to_string(), type_oid: oids::ANYARRAY, mode: ArgMode::Variadic, default: None }],
+                ret: oids::ANYELEMENT,
+                retset: false,
+                volatility: FuncVolatility::Immutable,
+                strict: false,
+                security_definer: false,
+                leakproof: false,
+                parallel: b'u',
+                cost: 1.0,
+                rows: 0.0,
+                body: "aggregate_dummy".to_string(),
+                sql_body: None,
+                extensions: Vec::new(),
+                config: Vec::new(),
+                acl: None,
+                depends_on: Vec::new(),
+                support: 0,
+            }))?;
+            txn.put_ext(ExtObject::Aggregate(AggregateDef {
+                fnoid: least_oid,
+                kind: b'n',
+                num_direct_args: 0,
+                transfn: 0,
+                finalfn: 0,
+                combinefn: 0,
+                serialfn: 0,
+                deserialfn: 0,
+                mtransfn: 0,
+                minvtransfn: 0,
+                mfinalfn: 0,
+                finalextra: false,
+                mfinalextra: false,
+                finalmodify: b'r',
+                mfinalmodify: b'r',
+                sortop: 0,
+                transtype: oids::ANYELEMENT,
+                transspace: 0,
+                mtranstype: 0,
+                mtransspace: 0,
+                initval: None,
+                minitval: None,
+            }))?;
+            let rank_oid = txn.new_oid()?;
+            txn.put(CatalogObject::Function(Function {
+                probin: None,
+                oid: rank_oid,
+                name: "test_rank".to_string(),
+                namespace: ns,
+                owner: 10,
+                kind: FuncKind::Aggregate,
+                language: 12,
+                args: vec![FuncArg { name: String::new(), type_oid: oids::ANY, mode: ArgMode::Variadic, default: None }],
+                ret: oids::INT8,
+                retset: false,
+                volatility: FuncVolatility::Immutable,
+                strict: false,
+                security_definer: false,
+                leakproof: false,
+                parallel: b'u',
+                cost: 1.0,
+                rows: 0.0,
+                body: "aggregate_dummy".to_string(),
+                sql_body: None,
+                extensions: Vec::new(),
+                config: Vec::new(),
+                acl: None,
+                depends_on: Vec::new(),
+                support: 0,
+            }))?;
+            txn.put_ext(ExtObject::Aggregate(AggregateDef {
+                fnoid: rank_oid,
+                kind: b'h',
+                num_direct_args: 1,
+                transfn: 3971,
+                finalfn: 3987,
+                combinefn: 0,
+                serialfn: 0,
+                deserialfn: 0,
+                mtransfn: 0,
+                minvtransfn: 0,
+                mfinalfn: 0,
+                finalextra: true,
+                mfinalextra: false,
+                finalmodify: b'w',
+                mfinalmodify: b'w',
+                sortop: 0,
+                transtype: oids::INTERNAL,
+                transspace: 0,
+                mtranstype: 0,
+                mtransspace: 0,
+                initval: None,
+                minitval: None,
+            }))?;
+            Ok(())
+        })?;
+        let ctx = BindContext {
+            env: &env,
+            session: BindSession { database: "postgres".to_string() },
+            io_config: Default::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+
+        // Variadic call packed into an ArrayExpr.
+        let BoundStatement::Query(q) = crate::bind(&crate::parse_one("SELECT least_agg(1::int8, 2::int8)")?, &ctx)?.statement else {
+            panic!("expected query");
+        };
+        let QueryBody::Select(sel) = q.body else { panic!("expected select") };
+        let ExprKind::Aggref(a) = &sel.target_list[0].expr.kind else { panic!("expected aggref") };
+        assert!(a.variadic);
+        assert_eq!(a.args.len(), 1);
+        assert!(matches!(a.args[0].kind, ExprKind::Array(_)));
+        assert_eq!(sel.target_list[0].expr.ty.oid, oids::INT8);
+
+        // Explicit VARIADIC array call.
+        let BoundStatement::Query(q) = crate::bind(&crate::parse_one("SELECT least_agg(VARIADIC ARRAY[1::int8, 2::int8])")?, &ctx)?.statement else {
+            panic!("expected query");
+        };
+        let QueryBody::Select(sel) = q.body else { panic!("expected select") };
+        let ExprKind::Aggref(a) = &sel.target_list[0].expr.kind else { panic!("expected aggref") };
+        assert!(a.variadic);
+        assert_eq!(a.args.len(), 1);
+        assert_eq!(a.args[0].ty.oid, oids::INT8_ARRAY);
+
+        // User-defined hypothetical VARIADIC "any" aggregate with type unification.
+        let BoundStatement::Query(q) = crate::bind(
+            &crate::parse_one("SELECT test_rank(3.0) WITHIN GROUP (ORDER BY x) FROM (VALUES (1),(2),(3)) v(x)")?,
+            &ctx,
+        )?
+        .statement else {
+            panic!("expected query");
+        };
+        let QueryBody::Select(sel) = q.body else { panic!("expected select") };
+        let ExprKind::Aggref(a) = &sel.target_list[0].expr.kind else { panic!("expected aggref") };
+        assert_eq!(a.kind, AggKind::Hypothetical);
+        assert_eq!(a.direct_args[0].ty.oid, oids::NUMERIC);
+        assert_eq!(a.args[0].ty.oid, oids::NUMERIC);
+
+        // Mismatched hypothetical argument count fails with 42883.
+        let err = crate::bind(
+            &crate::parse_one("SELECT test_rank(1, 2) WITHIN GROUP (ORDER BY x) FROM (VALUES (1)) v(x)")?,
+            &ctx,
+        )
+        .err()
+        .expect("mismatched hypothetical args must fail");
+        assert_eq!(err.sqlstate, SqlState::UNDEFINED_FUNCTION);
+        Ok(())
     }
 }
 

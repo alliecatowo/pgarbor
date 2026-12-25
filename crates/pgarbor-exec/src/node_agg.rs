@@ -648,6 +648,18 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
         } else {
             crate::perm::require_builtin_privilege(&b.cx.se, call.agg)?;
         }
+        // PG 18.7 `aggpresorted`: if the input is already sorted on a DISTINCT aggregate's
+        // sort keys, feed unique rows directly during input consumption rather than buffering
+        // and sorting them at finalization (preserves transition-function notice order).
+        if rt.call.distinct
+            && rt.call.order_by.is_empty()
+            && !rt.sorts_by_operator()
+            && !rt.sort_keys.is_empty()
+            && input_presorted_by(n, &rt.sort_keys)
+        {
+            rt.order_exprs.clear();
+            rt.sort_keys.clear();
+        }
         calls.push(rt);
     }
     for i in 1..calls.len() {
@@ -797,6 +809,42 @@ fn drop_repeats(ex: &mut Executor, c: &AggCallRt, sorted: Vec<(Vec<Datum>, Vec<D
         }
     }
     Ok(kept)
+}
+
+/// Whether `n.input` already delivers rows ordered by `n.group_keys` (when `Sorted`) followed by
+/// `sort_keys` as a prefix of an explicit `Sort` node's keys.
+fn input_presorted_by(n: &AggregateNode, sort_keys: &[SortKeyRt]) -> bool {
+    if n.split != AggSplit::Simple || n.grouping_sets.is_some() || matches!(n.strategy, AggStrategy::Hashed) {
+        return false;
+    }
+    let NodeKind::Sort(sort) = &n.input.kind else {
+        return false;
+    };
+    let prefix = n.group_keys.len();
+    if prefix > 0 {
+        if !matches!(n.strategy, AggStrategy::Sorted) || sort.keys.len() < prefix {
+            return false;
+        }
+        if !n.group_keys.iter().zip(&sort.keys[..prefix]).all(|(g, s)| {
+            s.expr == *g && s.using_op.is_none() && s.expr.collation == g.collation
+        }) {
+            return false;
+        }
+    }
+    let Some(rest) = sort.keys.get(prefix..) else {
+        return false;
+    };
+    if rest.len() < sort_keys.len() {
+        return false;
+    }
+    sort_keys.iter().zip(rest).all(|(want, have)| {
+        want.using_op.is_none()
+            && have.using_op.is_none()
+            && want.expr == have.expr
+            && want.descending == have.descending
+            && want.nulls_first == have.nulls_first
+            && want.collation == have.expr.collation
+    })
 }
 
 /// Static information of one aggregate call.
@@ -2164,5 +2212,49 @@ mod tests {
             Ok(())
         })
         .expect("final agg over sort->append");
+    }
+
+    #[test]
+    fn input_presorted_by_matches_plain_sort_prefix_only() {
+        use pgarbor_plan::plan::{OutCol, SortNode, ValuesScan};
+        let sort_child = |keys: Vec<SortKeySpec>| {
+            let vscan = PlanNode::new(
+                NodeKind::ValuesScan(ValuesScan::new(Vec::new(), None)),
+                vec![OutCol { name: "a".into(), ty: int4() }],
+            );
+            PlanNode::new(
+                NodeKind::Sort(Box::new(SortNode { input: vscan, keys, limit: None, presorted: 0 })),
+                vec![OutCol { name: "a".into(), ty: int4() }],
+            )
+        };
+        let asc_spec = SortKeySpec { expr: BoundExpr::input_ref(0, int4()), descending: false, nulls_first: false, collation: 0, using_op: None };
+        let desc_spec = SortKeySpec { descending: true, nulls_first: true, ..asc_spec.clone() };
+        let rt_asc = vec![SortKeyRt::from_spec(&asc_spec)];
+
+        let make_node = |strategy: AggStrategy, input: PlanNode, group_keys: Vec<BoundExpr>| AggregateNode {
+            strategy,
+            input,
+            group_keys,
+            aggs: Vec::new(),
+            grouping_sets: None,
+            expected_groups: vec![1.0],
+            having: None,
+            split: AggSplit::Simple,
+            rollups: Vec::new(),
+            dependent: Vec::new(),
+            key_order: Vec::new(),
+        };
+
+        assert!(input_presorted_by(&make_node(AggStrategy::Plain, sort_child(vec![asc_spec.clone()]), Vec::new()), &rt_asc));
+        assert!(!input_presorted_by(&make_node(AggStrategy::Plain, sort_child(vec![desc_spec]), Vec::new()), &rt_asc));
+        assert!(!input_presorted_by(&make_node(AggStrategy::Hashed, sort_child(vec![asc_spec.clone()]), Vec::new()), &rt_asc));
+        assert!(input_presorted_by(
+            &make_node(
+                AggStrategy::Sorted,
+                sort_child(vec![SortKeySpec { expr: BoundExpr::input_ref(1, int4()), ..asc_spec.clone() }, asc_spec]),
+                vec![BoundExpr::input_ref(1, int4())],
+            ),
+            &rt_asc
+        ));
     }
 }
