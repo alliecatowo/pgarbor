@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import assert from "node:assert/strict";
+import { health, healthy } from "./backup-health.mjs";
 import { coverage } from "../lib/coverage.ts";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -93,6 +94,15 @@ no_check_bucket = true
     await assert.rejects(record({ ...proof, elapsedMs: -1 }));
     await record(proof);
     assert.deepEqual(op("backup-status"), receipt);
+    const metrics = () => health(file("."));
+    const first = metrics();
+    assert.ok(healthy(first));
+    const cli = JSON.parse(
+      run(process.execPath, ["scripts/recovery-monitor.mjs", "backup-health"]),
+    );
+    assert.equal(cli.restored_seconds, first.restored_seconds);
+    assert.ok(!JSON.stringify(cli).includes(receipt.object));
+    assert.equal(healthy(health(file("."), Date.now() + 169 * 3600000)), false);
     await inspect("Backup verified", true);
     const path = file("coverage.json");
     process.env.PGARBOR_COVERAGE = path;
@@ -117,6 +127,7 @@ no_check_bucket = true
       assert.ok(!JSON.stringify(result).includes(receipt.object));
       const sidecar = path + "." + receipt.object + ".restore";
       await writeFile(sidecar, "invalid");
+      assert.equal(metrics().restored_seconds, 0);
       const missing = await read(current.team);
       assert.equal(missing.state, "verified");
       assert.equal(missing.restore, undefined);
@@ -137,6 +148,32 @@ no_check_bucket = true
     assert.deepEqual(await readdir(file("storage/pgarbor/studio")), [
       receipt.object,
     ]);
+    const config = file("archive.json");
+    await writeFile(
+      config,
+      JSON.stringify({ archive, recipient: "age1other", maxAgeHours: 24 }),
+    );
+    assert.equal(metrics().restored_seconds, 0);
+    assert.equal(metrics().backup_ok, 0);
+    await writeFile(
+      config,
+      JSON.stringify({
+        archive,
+        recipient,
+        maxAgeHours: 24,
+        maxRestoreAgeHours: 1,
+      }),
+    );
+    const next = op("backup");
+    assert.notEqual(next.object, receipt.object);
+    assert.equal(metrics().restored_seconds, first.restored_seconds);
+    assert.ok(healthy(metrics()));
+    const later = health(file("."), Date.now() + 2 * 3600000);
+    assert.ok(later.backup_deadline_seconds > later.observed_seconds);
+    assert.equal(healthy(later), false);
+    console.log(
+      "Backup and independent restore deadlines, rotation and missing evidence passed",
+    );
     console.log(
       "S3 fixture restored and verified",
       proof.projects,

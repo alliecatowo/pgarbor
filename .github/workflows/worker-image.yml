@@ -6,6 +6,9 @@ on:
       - 'console/worker/**'
       - 'console/ops/**'
       - 'console/scripts/monitor.mjs'
+      - 'console/scripts/recovery-monitor.mjs'
+      - 'console/scripts/backup-health.mjs'
+      - '.mise/tasks/stack'
       - 'console/scripts/fixtures.mjs'
       - 'console/lib/fixtures.ts'
       - '.github/actions/fixture/**'
@@ -43,6 +46,10 @@ jobs:
         env:
           MISE_AUTO_INSTALL: "false"
         run: mise run platform projects monitor
+      - name: Verify private recovery alerts and dashboard
+        env:
+          MISE_AUTO_INSTALL: "false"
+        run: mise run stack monitor-check
       - name: Save the tested worker
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         run: docker save pgarbor-worker:check | gzip > worker.tar.gz

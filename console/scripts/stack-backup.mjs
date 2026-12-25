@@ -90,6 +90,7 @@ export async function archiveStack({
       started,
       elapsedMs,
     });
+    publish(file("last-tested-backup.json"), receipt);
     console.log("Recorded operator restore check");
     return;
   }
