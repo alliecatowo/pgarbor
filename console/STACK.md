@@ -84,3 +84,31 @@ In **Teams → Database projects**, owners and admins who belong to the team can
 The report and the encrypted dump use the same PostgreSQL snapshot. A build completed later stays outside the archive until the next backup. The console matches the team, project ID and build generation. Queued and failed jobs have no ready image to recover.
 
 The Next.js server reads local `coverage.json` and a per-archive check result from the private state directory. Protect these files with the receipts. Each team receives only the matching project IDs, timestamps and status. The console does not contact storage. Schedule `backup-status` to detect changes after upload. A green checksum alone cannot establish that decryption and restore will succeed.
+
+## Run SQL on the private server
+
+For a trusted pilot group using disposable fixtures, enable the optional runner on a dedicated host with Docker and Linux amd64 container support. Restart the stack with the following command.
+
+```sh
+PGARBOR_STACK_COMPUTE=docker mise run stack
+```
+
+The stack account needs local Docker access. The runner uses the account's default Docker configuration. It pulls the pinned [PGArbor image](scripts/compute.mjs) if absent. Keep the private directory path short enough for a Unix socket. To disable the runner, stop the stack and start it without the variable.
+
+In **Teams**, choose **Run on server** next to a ready orchard project. Try the following two statements together. Then select just the last statement and press Cmd/Ctrl+Enter.
+
+```sql
+UPDATE varieties SET stock = 0;
+SELECT sum(stock) AS total FROM varieties;
+```
+
+The first run returns zero. The second returns 269 because every run starts with the stored project. For edits you want to keep, use **Open in SQL** and save a local copy.
+
+### How a run works
+
+1. The Next.js route checks the session, origin, active organization, team membership, project access and admin or owner role. Each team has 30 admitted attempts per rolling hour. An admitted attempt counts even if the runner is busy or the SQL fails.
+2. A separate local process accepts the snapshot and SQL over a Unix socket in the stack directory. The runner allows one active job per stack. It streams inputs over stdin into a new unprivileged container. The container has no host mounts, external network or database credentials. Its writable database directory is a 32 MiB memory filesystem. Docker limits the process to one CPU, 256 MiB memory and 32 processes.
+3. The CLI runs the submitted statements on that copy. The engine gets eight seconds, with a separate 15-second Docker client deadline. Input is limited to 16 KiB of SQL. Keep the entire CLI response under 256 KiB, including earlier statements. The console displays up to 100 rows from the last statement. Use SQL limits for large results. Closing the dialog stops waiting for the response. An admitted run may finish before the container is removed.
+4. The route rechecks membership, role and project access before returning the result. **Activity → Server SQL** records requests and outcomes without SQL text or result rows. A missing outcome can indicate interrupted service or revoked access. Runner time and results are outside the current shadow invoice.
+
+This feature uses the same trusted OS account as the control stack. Docker access is privileged and the containers share a kernel. Keep this pilot private to trusted testers. Do not expose it to arbitrary tenants or use it for authoritative data. It provides disposable request-scoped compute. Persistent connections, cancellation guarantees, independent host isolation and billable metering remain open.

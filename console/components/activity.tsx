@@ -27,6 +27,9 @@ import type { ActivityEvent, HistoryPage } from "@/lib/activity";
 import type { Project } from "./projects";
 
 const titles: Record<string, string> = {
+  "query-started": "Server SQL requested",
+  "query-finished": "Server SQL finished",
+  "query-failed": "Server SQL failed",
   queued: "Build queued",
   retry: "Retry queued",
   ready: "Snapshot ready",
@@ -51,7 +54,10 @@ function savePage(events: ActivityEvent[]) {
   setTimeout(() => URL.revokeObjectURL(link.href), 5000);
 }
 function Row({ event: e }: { event: ActivityEvent }) {
-  const failed = e.action === "failed" || e.action === "attempt-error";
+  const failed =
+    e.action === "query-failed" ||
+    e.action === "failed" ||
+    e.action === "attempt-error";
   const Icon = failed
     ? CircleAlert
     : e.action === "ready"
@@ -161,6 +167,7 @@ function Timeline({
           >
             <option value="all">All events</option>
             <option value="builds">Builds</option>
+            <option value="queries">Server SQL</option>
             <option value="failures">Failures</option>
             <option value="reviews">PR reviews</option>
             <option value="exports">Exports</option>
@@ -272,7 +279,7 @@ function Panel({ chart, ...props }: Props & { chart: boolean }) {
         <DialogDescription>
           {overview
             ? "UTC days including today so far. Choose a metric and open any day to see its events."
-            : "Builds, reviews and prepared exports. The first page refreshes every 30 seconds."}
+            : "Builds, server SQL, reviews and prepared exports. The first page refreshes every 30 seconds."}
         </DialogDescription>
       </DialogHeader>
       {chart && (

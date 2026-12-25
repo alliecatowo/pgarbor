@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { request as send } from "node:http";
+import type { Pool } from "pg";
+import { access, projectEnabled } from "./projects.ts";
+
+const headers = { "Cache-Control": "private, no-store", Vary: "Cookie" };
+function reply(status: number, message: string) {
+  return Response.json({ message }, { status, headers });
+}
+const missing = () => new Response(null, { status: 404, headers });
+
+function execute(socketPath: string, image: Buffer, sql: Buffer) {
+  return new Promise<Response>((resolve, reject) => {
+    const req = send(
+      {
+        socketPath,
+        method: "POST",
+        path: "/",
+        headers: {
+          "x-image-size": image.length,
+          "content-length": image.length + sql.length,
+        },
+        signal: AbortSignal.timeout(22000),
+      },
+      (res) => {
+        let output = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          output += chunk;
+          if (output.length > 262144) res.destroy(Error());
+        });
+        res.on("error", reject);
+        res.on("end", () => {
+          if (res.statusCode === 429)
+            return resolve(reply(429, "Runner busy. Try again shortly."));
+          if (res.statusCode !== 200) return reject(Error());
+          try {
+            resolve(results(output));
+          } catch {
+            reject(Error());
+          }
+        });
+      },
+    );
+    req.on("error", reject);
+    req.write(image);
+    req.end(sql);
+  });
+}
+
+function results(output: string) {
+  // Retain integer and decimal literals exactly as serialized by the native CLI.
+  const parse = JSON.parse as (
+    text: string,
+    reviver: (
+      key: string,
+      value: unknown,
+      context: { source?: string },
+    ) => unknown,
+  ) => {
+    ok: boolean;
+    statements: Array<{
+      error?: { sqlstate: string; message: string };
+      tag: string;
+      columns?: { name: string }[];
+      rows?: unknown[][];
+    }>;
+  };
+  const parsed = parse(output, (_, v, c) =>
+    typeof v === "number" ? c.source : v,
+  );
+  const error = parsed.statements.find((s) => s.error)?.error;
+  if (error)
+    return reply(422, (error.sqlstate + " · " + error.message).slice(0, 512));
+  const last = parsed.statements.at(-1);
+  if (!parsed.ok || !last || typeof last.tag !== "string") throw Error();
+  const rows = last.rows ?? [];
+  const columns = last.columns ?? [];
+  if (
+    columns.some((c) => typeof c.name !== "string") ||
+    rows.some((row) => !Array.isArray(row) || row.length !== columns.length)
+  )
+    throw Error();
+  return Response.json(
+    {
+      tag: last.tag,
+      columns: columns.map((c) => ({ name: c.name })),
+      rows: rows
+        .slice(0, 100)
+        .map((row) => row.map((v) => (v === null ? null : String(v)))),
+      total: rows.length,
+    },
+    { headers },
+  );
+}
+
+export async function serverSql(
+  pool: Pool,
+  team: string,
+  actor: { userId: string; organizationId: string },
+  request: Request,
+  origin: string,
+  settings: Record<string, string | undefined> = process.env,
+) {
+  const socket = process.env.PGARBOR_COMPUTE_SOCKET;
+  const id = new URL(request.url).searchParams.get("project");
+  if (
+    !socket ||
+    !id ||
+    !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id) ||
+    request.method !== "POST"
+  )
+    return missing();
+  if (
+    request.headers.get("origin") !== origin ||
+    request.headers.get("content-type") !== "text/plain;charset=UTF-8"
+  )
+    return reply(403, "Use the console to submit SQL.");
+  const reader = request.body?.getReader();
+  if (!reader) return reply(400, "Enter SQL.");
+  let bytes = 0;
+  const chunks = [];
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    bytes += value.length;
+    if (bytes > 16384) {
+      await reader.cancel();
+      return reply(413, "Use up to 16 KiB of SQL.");
+    }
+    chunks.push(value);
+  }
+  const sql = Buffer.concat(chunks);
+  if (!sql.toString().trim() || sql.includes(0))
+    return reply(400, "Enter SQL.");
+  // Hold a database connection only during admission and final authorization.
+  async function authorize(action: string) {
+    const db = await pool.connect();
+    let committed = false;
+    try {
+      await db.query("BEGIN");
+      const grant = await access(db, team, actor, true);
+      if (
+        !["owner", "admin"].includes(grant?.role ?? "") ||
+        !(await projectEnabled(db, team, actor.organizationId, settings))
+      )
+        return missing();
+      const starting = action === "query-started";
+      if (starting) {
+        await db.query("SELECT pg_advisory_xact_lock(52819, hashtext($1))", [
+          team,
+        ]);
+        const count = await db.query(
+          "SELECT count(*)::int AS n FROM pga_events WHERE team=$1 AND action='query-started' AND at > now()-interval '1 hour'",
+          [team],
+        );
+        if (count.rows[0].n >= 30)
+          return reply(
+            429,
+            "Team limit reached. Up to 30 runs per rolling hour.",
+          );
+      }
+      const source = await db.query(
+        "SELECT " +
+          (starting ? "image" : "id") +
+          " FROM pga_projects WHERE team=$1 AND id=$2 AND status='ready'",
+        [team, id],
+      );
+      if (!source.rowCount) return missing();
+      await db.query(
+        "INSERT INTO pga_events(team,project,actor,action) VALUES($1,$2,$3,$4)",
+        [team, id, actor.userId, action],
+      );
+      await db.query("COMMIT");
+      committed = true;
+      return starting ? (source.rows[0].image as Buffer) : null;
+    } finally {
+      try {
+        if (!committed) await db.query("ROLLBACK");
+      } finally {
+        db.release();
+      }
+    }
+  }
+  const source = await authorize("query-started");
+  if (!Buffer.isBuffer(source)) return source ?? missing();
+  const response = await execute(socket, source, sql).catch(() =>
+    reply(
+      503,
+      "Run stopped. Check the runner or reduce query time and output.",
+    ),
+  );
+  const denied = await authorize(
+    response.ok ? "query-finished" : "query-failed",
+  );
+  return denied instanceof Response ? denied : response;
+}
