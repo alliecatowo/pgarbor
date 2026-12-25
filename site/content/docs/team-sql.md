@@ -1,0 +1,44 @@
++++
+title = "Team SQL and recovery"
+weight = 19
++++
+
+Use a private team project when several people need the same starting data. Everyone can try a different change without overwriting another person's work. Use disposable fixtures during the pilot.
+
+You need a [private workspace](https://github.com/alliecatowo/pgarbor/blob/main/console/STACK.md), membership in the selected team and an owner or admin role in the active organization. The [public playground](/demo/) runs in your browser and has no access to private projects.
+
+## Choose where SQL runs
+
+| Action | Where it runs | What survives |
+| --- | --- | --- |
+| Open in SQL | A copy downloads into your browser | Changes stay in the tab. Choose **Files → Save .pga copy** to keep them. |
+| Run on server | A disposable container on the private host | Each request starts from the team's saved snapshot. Changes disappear after each run. |
+
+If **Run on server** is missing, ask the operator whether the [private runner](https://github.com/alliecatowo/pgarbor/blob/main/console/STACK.md#run-sql-on-the-private-server) is enabled. Treat SQL and result data as sensitive. The request sends your SQL to the private host.
+
+## Verify a clean start
+
+In **Teams → Database projects**, open **Run on server** for a fresh orchard project. Paste both statements and choose **Run SQL**.
+
+```sql
+UPDATE varieties SET stock = 0;
+SELECT sum(stock) AS total FROM varieties;
+```
+
+The last statement returns **0**. Highlight just the SELECT and press Cmd/Ctrl+Enter. The next run returns **269** from the original snapshot. Each request has an eight-second engine limit. The console shows up to 100 rows of the final result.
+
+## Read the team allowance
+
+Each team shares 30 attempts across its projects in a rolling hour. An attempt becomes available again one hour after it started. The meter warns after 24 attempts. At 30, the editor pauses submission and shows the next opening in UTC. Refresh the allowance to check for changes from teammates.
+
+An accepted run counts even when the SQL fails or the runner is busy. A request rejected because the team is already at its limit consumes no slot. If a response is interrupted, check **Activity → Server SQL** before retrying. The pilot has no usage charges.
+
+## Check which files can be recovered
+
+Expand the backup summary above the projects. Match each project to its current generation before relying on an archive.
+
+- **Backup verified** means the stored ciphertext passed a checksum check within the backup policy window.
+- **Restore tested** means an operator recorded a successful recovery drill for the included files. The duration covers the whole archive.
+- **Outside archive** means this version needs a new backup. An earlier restore test does not cover it.
+
+If the summary says the backup is overdue or failed, ask the operator to [check the archive and repeat the drill](https://github.com/alliecatowo/pgarbor/blob/main/console/STACK.md#test-recovery-on-a-separate-host). A project archive excludes sign-in sessions, grants and queued jobs. It cannot recover unsaved browser edits or provide a production failover.

@@ -34,6 +34,8 @@ Use trusted development files up to 16 MiB with a main branch and the default po
 
 Run `mise run platform` from a checkout for the Next.js app on loopback. Hosted sign-in and shared databases are unavailable in the public sandbox.
 
+For a shared project, [choose where SQL runs, check remaining team runs and verify backup coverage](/docs/team-sql/).
+
 ## Review two pull requests together
 
 Suppose the API changes how it stores ticket prices and the web app changes how it displays them. Give both reviewers the same starting data and pin both revisions in one link. This workflow needs a [private Next.js deployment](https://github.com/alliecatowo/pgarbor/tree/main/console#identity-setup-for-a-private-deployment) with a worker and approved repositories.

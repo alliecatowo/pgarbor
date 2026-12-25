@@ -144,10 +144,18 @@ try {
   const href = await link.getAttribute("href");
   await click("Run on server");
   const dialog = page.getByRole("dialog");
+  await expect(
+    dialog.getByText("30 of 30 team runs left", { exact: true }),
+  ).toBeVisible();
+  await expect(dialog.getByRole("meter")).toHaveAttribute("aria-valuenow", "0");
   await dialog.getByRole("button", { name: "Run SQL", exact: true }).click();
   await expect(dialog.getByText("Honeycrisp", { exact: true })).toBeVisible({
     timeout: 25000,
   });
+  await expect(
+    dialog.getByText("29 of 30 team runs left", { exact: true }),
+  ).toBeVisible();
+  await expect(dialog.locator("time")).toHaveText(/UTC/);
   await page.setViewportSize({ width: 390, height: 850 });
   expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
     true,
@@ -156,6 +164,8 @@ try {
   await page.setViewportSize({ width: 1280, height: 900 });
   const [team, project] = href.split("#snapshot=")[1].split("/");
   const api = origin + "/api/teams/" + team;
+  const allowance = () =>
+    context.request.get(api + "/query?project=" + project);
   const query = (data, from = origin) =>
     context.request.post(api + "/query?project=" + project, {
       data,
@@ -193,15 +203,53 @@ try {
   });
   await admin.connect();
   try {
+    const before = await allowance();
+    expect(before.headers()["cache-control"]).toContain("no-store");
+    expect((await before.json()).used).toBe(5);
     await admin.query("UPDATE member SET role='member' WHERE role='owner'");
+    expect((await allowance()).status()).toBe(404);
     expect((await query(read)).status()).toBe(404);
     await admin.query("UPDATE member SET role='owner' WHERE role='member'");
-    // Fill the disposable team's remaining budget without starting 25 extra containers.
+    // One expired attempt and 24 current attempts leave exactly one slot.
     await admin.query(
-      "INSERT INTO pga_events(team,project,actor,action) SELECT $1,$2,'test','query-started' FROM generate_series(1,25)",
+      "INSERT INTO pga_events(team,project,actor,action,at) SELECT $1,$2,'test','query-started',now()-CASE WHEN i=1 THEN interval '61 min' ELSE interval '0' END FROM generate_series(1,25) i",
       [team, project],
     );
-    expect((await query(read)).status()).toBe(429);
+    await click("Run on server");
+    await expect(
+      dialog.getByText("1 of 30 team runs left", { exact: true }),
+    ).toBeVisible();
+    await expect(dialog.getByText(/Near limit/)).toBeVisible();
+    const races = await Promise.all([query(read), query(read)]);
+    expect(races.map((r) => r.status()).sort()).toEqual([200, 429]);
+    const denied = races.find((r) => r.status() === 429);
+    expect(Number(denied.headers()["retry-after"])).toBeGreaterThan(0);
+    expect(Number(denied.headers()["retry-after"])).toBeLessThanOrEqual(3600);
+    const refresh = dialog.getByRole("button", {
+      name: "Refresh run allowance",
+    });
+    await refresh.click();
+    await expect(
+      dialog.getByText("0 of 30 team runs left", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      dialog.getByRole("button", { name: "Run SQL", exact: true }),
+    ).toBeDisabled();
+    await admin.query(
+      "UPDATE pga_events SET at=now()-interval '61 minutes' WHERE actor='test' AND team=$1",
+      [team],
+    );
+    await refresh.click();
+    await expect(
+      dialog.getByText("24 of 30 team runs left", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      dialog.getByRole("button", { name: "Run SQL", exact: true }),
+    ).toBeEnabled();
+    await dialog.getByRole("button", { name: "Close", exact: true }).click();
+    console.log(
+      "Run allowance, expiry, last-slot contention and retry timing passed",
+    );
   } finally {
     await admin.end();
   }

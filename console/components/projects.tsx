@@ -345,7 +345,9 @@ export default function Projects({
           {p.status === "ready" && data.manage && (
             <>
               <div className="grow" />
-              {data.serverSql && <ServerSql team={team} project={p} />}
+              {data.serverSql && (
+                <ServerSql team={team} project={p} org={org} user={user} />
+              )}
               <a
                 className={buttonVariants()}
                 href={`/#snapshot=${encodeURIComponent(team)}/${p.id}`}
