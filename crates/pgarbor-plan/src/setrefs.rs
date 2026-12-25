@@ -1231,7 +1231,6 @@ mod tests {
                 star: false,
                 variadic: false,
                 levels_up: 0,
-                json: None,
             })),
             TypeId::INT8,
         )
@@ -1391,7 +1390,6 @@ mod tests {
                 distinct: false,
                 filter: None,
                 ignore_nulls: false,
-                json: None,
                 window: 0,
             })),
             TypeId::INT8,

@@ -75,7 +75,8 @@ use pgarbor_types::text::format::quote_identifier;
 use pgarbor_types::{io, names, oids, registry, Datum, IoConfig, IoCtx, TypeId};
 
 use super::DeparseCtx;
-use crate::ir::{DistinctSpec, QueryBody, RangeKind, WindowFunc,
+use crate::ir::{
+    JsonAgg,DistinctSpec, QueryBody, RangeKind, WindowFunc,
     Aggref, BoolExpr, BoolOp, BoolTestKind, BoundExpr, BoundQuery, CaseExpr, CastExpr, CoercionForm, ExprKind,
     FuncCallExpr, OpExpr, OpRef, RowCompareKind, SortExpr, SqlValueOp, SubLink, SubLinkKind, SubPlanRef,
 };
@@ -889,13 +890,13 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
         }
         ExprKind::SubLink(s) => sublink_expr(ctx, s, out),
         ExprKind::SubPlan(p) => subplan_expr(ctx, p, out),
-        ExprKind::Aggref(a) => agg_expr(ctx, a, out),
+        ExprKind::Aggref(a) => agg_expr(ctx, a, None, out),
         ExprKind::WindowFunc(w) => match ctx.namer.window_call(e) {
             Some(text) => {
                 out.push_str(&text);
                 Ok(())
             }
-            None => window_expr(ctx, w, out),
+            None => window_expr(ctx, w, None, out),
         },
         ExprKind::Grouping(g) => {
             let key = |&index: &usize| match g.levels_up {
@@ -1307,10 +1308,25 @@ fn subplan_expr(ctx: &DeparseCtx, p: &SubPlanRef, out: &mut String) -> Result<()
     Ok(())
 }
 
-fn window_expr(ctx: &DeparseCtx, w: &WindowFunc, out: &mut String) -> Result<()> {
-    let over = super::query::window_over(w.window)
+/// `JSON_ARRAYAGG` and `JSON_OBJECTAGG` around `call`, which is written from its arguments even where a node below computes
+/// it (PG `get_json_agg_constructor`, `get_json_agg_constructor_expr`).
+pub(super) fn json_aggregate(ctx: &DeparseCtx, json: JsonAgg, call: &BoundExpr, out: &mut String) -> Result<()> {
+    match &call.kind {
+        ExprKind::Aggref(a) => agg_expr(ctx, a, Some(json), out),
+        ExprKind::WindowFunc(w) => window_expr(ctx, w, Some((json, call)), out),
+        _ => expr(ctx, call, out),
+    }
+}
+
+fn window_expr(ctx: &DeparseCtx, w: &WindowFunc, json: Option<(JsonAgg, &BoundExpr)>, out: &mut String) -> Result<()> {
+    // A plan names the window where it shows the call: the constructor around it takes the name from there.
+    let planned = json.and_then(|(_, call)| ctx.namer.merged_column(call).or_else(|| ctx.namer.window_call(call)));
+    let planned = planned.as_deref().and_then(|text| text.rsplit_once(" OVER ")).map(|(_, name)| name.trim_end_matches(')').to_string());
+    let over = planned
+        .or_else(|| super::query::window_over(w.window))
         .ok_or_else(|| PgError::unimplemented("SQL-43", "window function deparse outside its query"))?;
-    match w.json {
+    let json = json.map(|(json, _)| json);
+    match json {
         Some(json) => out.push_str(if json.object { "JSON_OBJECTAGG" } else { "JSON_ARRAYAGG" }),
         None => out.push_str(&function_display_name(ctx, w.func, &w.name, &w.args, false)?),
     }
@@ -1321,7 +1337,7 @@ fn window_expr(ctx: &DeparseCtx, w: &WindowFunc, out: &mut String) -> Result<()>
         if w.distinct {
             out.push_str("DISTINCT ");
         }
-        match (w.json, w.args.as_slice()) {
+        match (json, w.args.as_slice()) {
             (Some(json), [key, value]) if json.object => {
                 expr(ctx, key, out)?;
                 out.push_str(" : ");
@@ -1330,7 +1346,7 @@ fn window_expr(ctx: &DeparseCtx, w: &WindowFunc, out: &mut String) -> Result<()>
             _ => push_args(ctx, &w.args, false, out)?,
         }
     }
-    if let Some(json) = w.json {
+    if let Some(json) = json {
         super::json::aggregate_clauses(ctx, json, out)?;
     }
     out.push(')');
@@ -1344,8 +1360,8 @@ fn window_expr(ctx: &DeparseCtx, w: &WindowFunc, out: &mut String) -> Result<()>
     Ok(())
 }
 
-fn agg_expr(ctx: &DeparseCtx, a: &Aggref, out: &mut String) -> Result<()> {
-    if let Some(json) = a.json {
+fn agg_expr(ctx: &DeparseCtx, a: &Aggref, json: Option<JsonAgg>, out: &mut String) -> Result<()> {
+    if let Some(json) = json {
         out.push_str(if json.object { "JSON_OBJECTAGG(" } else { "JSON_ARRAYAGG(" });
     } else {
         out.push_str(&function_display_name(ctx, a.agg, &a.name, &a.args, a.variadic)?);
@@ -1359,7 +1375,7 @@ fn agg_expr(ctx: &DeparseCtx, a: &Aggref, out: &mut String) -> Result<()> {
                 if a.distinct {
                     out.push_str("DISTINCT ");
                 }
-                match (a.json, a.args.as_slice()) {
+                match (json, a.args.as_slice()) {
                     (Some(json), [key, value]) if json.object => {
                         expr(ctx, key, out)?;
                         out.push_str(" : ");
@@ -1372,7 +1388,7 @@ fn agg_expr(ctx: &DeparseCtx, a: &Aggref, out: &mut String) -> Result<()> {
                     sort_list(ctx, &a.order_by, out)?;
                 }
             }
-            if let Some(json) = a.json {
+            if let Some(json) = json {
                 super::json::aggregate_clauses(ctx, json, out)?;
             }
             out.push(')');
@@ -1745,7 +1761,6 @@ mod tests {
                     star: true,
                     variadic: false,
                     levels_up: 0,
-                    json: None,
                 })),
                 TypeId::INT8,
             );
