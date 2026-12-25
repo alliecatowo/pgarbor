@@ -1,6 +1,26 @@
 #!/usr/bin/env bash
 #MISE description="Run, check, or build the Next.js console"
 set -euo pipefail
+recovery_tools() {
+  export MISE_LOCKFILE=false
+  local tools=(postgres@18.7 age@1.4.0 rclone@1.76.1)
+  mise install "${tools[@]}" >&2
+  mise exec "${tools[@]}" -- "$@"
+}
+if [[ "${1:-}" == backup || "${1:-}" == restore || "${1:-} ${2:-}" == "projects recovery" ]]; then
+  if [[ "$1" != backup ]]; then
+    cargo build --locked -p pgarbor-cli >&2
+    export PGARBOR_BIN="$PWD/target/debug/pgarbor"
+  fi
+  cd console
+  if [[ "$1" == projects ]]; then
+    pnpm install --frozen-lockfile
+    recovery_tools node scripts/projects.mjs recovery
+    exit
+  fi
+  recovery_tools bash scripts/recovery.sh "$@"
+  exit
+fi
 if [[ "${1:-}" == operator ]]; then
   cargo build --locked -p pgarbor-cli
   export PGARBOR_BIN="$PWD/target/debug/pgarbor"
@@ -27,7 +47,7 @@ if [[ "${1:-}" == worker || "${1:-}" == projects ]]; then
   fi
   exec node worker/start.mjs start
 fi
-case "${1:-dev}" in dev|build|check) ;; *) echo "Usage: mise run platform [dev|build|check|operator|worker|projects]" >&2; exit 2;; esac
+case "${1:-dev}" in dev|build|check) ;; *) echo "Usage: mise run platform [dev|build|check|operator|worker|projects|backup|restore]" >&2; exit 2;; esac
 mise run wasm
 cd console
 pnpm install --frozen-lockfile
@@ -37,7 +57,7 @@ case "${1:-dev}" in
   check)
     pnpm lint
     node scripts/directory.mjs
-    if [[ "${GITHUB_ACTIONS:-}" == true ]]; then pnpm run projects; fi
+    if [[ "${GITHUB_ACTIONS:-}" == true ]]; then recovery_tools node scripts/projects.mjs recovery; fi
     pnpm build ;;
   build) exec pnpm build ;;
 esac
