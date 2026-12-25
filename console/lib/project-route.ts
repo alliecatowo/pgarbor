@@ -38,7 +38,7 @@ export const projectRequest = teamRoute(
       settings,
     );
     if (
-      !process.env.PGARBOR_COVERAGE ||
+      (!process.env.PGARBOR_COVERAGE && !process.env.PGARBOR_COMPUTE_SOCKET) ||
       request.method !== "GET" ||
       !response.ok ||
       response.headers.get("Content-Type") !== "application/json"
@@ -46,12 +46,14 @@ export const projectRequest = teamRoute(
       return response;
     const data = await response.json();
     if (data.manage && data.projects?.length) {
-      data.coverage = await coverage(
-        origin,
-        settings?.PGARBOR_OIDC_ISSUER,
-        team,
-        data.projects,
-      );
+      data.serverSql = !!process.env.PGARBOR_COMPUTE_SOCKET;
+      if (process.env.PGARBOR_COVERAGE)
+        data.coverage = await coverage(
+          origin,
+          settings?.PGARBOR_OIDC_ISSUER,
+          team,
+          data.projects,
+        );
     }
     return Response.json(data, { headers: response.headers });
   },

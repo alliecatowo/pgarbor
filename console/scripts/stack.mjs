@@ -73,8 +73,8 @@ function launch(bin, args, env, cwd) {
 function running() {
   if (stopping || children.some((c) => c.exited)) throw Error();
 }
-async function waitUntil(fn) {
-  for (let i = 0; i < 300; i++) {
+async function waitUntil(fn, attempts = 300) {
+  for (let i = 0; i < attempts; i++) {
     running();
     if (await fn()) return;
     await delay(100);
@@ -246,6 +246,17 @@ async function main() {
   control("apply");
   control("bind", BETTER_AUTH_URL, PGARBOR_OIDC_ISSUER);
   running();
+  let socket;
+  if (process.env.PGARBOR_STACK_COMPUTE === "docker") {
+    stage = "start isolated SQL runner";
+    socket = file("sql-" + randomBytes(5).toString("hex") + ".sock");
+    launch(process.execPath, ["scripts/compute.mjs"], {
+      ...base,
+      HOME: process.env.HOME,
+      PGARBOR_COMPUTE_SOCKET: socket,
+    });
+    await waitUntil(() => existsSync(socket), 1350);
+  }
   stage = "start worker and console";
   launch(process.execPath, ["worker/start.mjs", "start"], {
     ...base,
@@ -258,6 +269,7 @@ async function main() {
     {
       ...base,
       PGARBOR_TENANTS: tenants,
+      PGARBOR_COMPUTE_SOCKET: socket,
       PGARBOR_COVERAGE: file("coverage.json"),
       NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS,
     },

@@ -6,6 +6,8 @@ The Next.js app uses shadcn/ui, CodeMirror and PGArbor compiled to WebAssembly. 
 
 [Run a private team workspace](STACK.md) with `mise run stack`. Test sign-in, project creation and restart with `mise run stack check`.
 
+For a ready team project, [run SQL on the private server](STACK.md#run-sql-on-the-private-server) to test a script against a disposable native copy. Choose **Open in SQL** to work with a longer-lived browser branch instead.
+
 ### Explore the festival
 
 The [playground link](https://pgarbor-console.vercel.app/?playground=festival) starts on a private `preview` branch and runs **Sales by stage**. Select **Examples → Raise ticket prices** and run it to compare changes against `main`. Cmd/Ctrl + Enter runs the selection or the entire query when no text is selected. The normal console URL starts on `main` with revenue by artist. The launcher accepts only the named festival preset. The examples come from [the shared catalog](../site/static/festival.js), copied alongside the engine by `mise run platform`.

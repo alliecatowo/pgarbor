@@ -1,6 +1,7 @@
 "use client";
 import { BackupCoverage } from "./backup-coverage";
 import type { Coverage } from "@/lib/coverage";
+import ServerSql from "./server-sql";
 import ActivityLog from "./activity";
 import { Reviews } from "./reviews";
 import useSWR, { useSWRConfig } from "swr";
@@ -38,6 +39,7 @@ export type Project = {
 export type ProjectList = {
   projects: Project[];
   manage: boolean;
+  serverSql?: boolean;
   coverage?: Coverage;
   activation?: { enabled: boolean; slots: number; used: number };
 };
@@ -343,6 +345,7 @@ export default function Projects({
           {p.status === "ready" && data.manage && (
             <>
               <div className="grow" />
+              {data.serverSql && <ServerSql team={team} project={p} />}
               <a
                 className={buttonVariants()}
                 href={`/#snapshot=${encodeURIComponent(team)}/${p.id}`}

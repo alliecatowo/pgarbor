@@ -13,7 +13,8 @@ const categories = {
     "retry",
     "ready",
   ],
-  failures: ["attempt-error", "failed"],
+  queries: ["query-started", "query-finished", "query-failed"],
+  failures: ["attempt-error", "failed", "query-failed"],
   exports: ["export"],
   reviews: [
     "review-created",
