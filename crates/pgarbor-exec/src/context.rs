@@ -514,7 +514,7 @@ impl<'a> SessionEnv<'a> {
         self.collect_type_warnings();
         // PG `errstart` decides by the setting in force where the message is raised: a function's own
         // `SET client_min_messages` hides it, whatever the statement's setting is when it is sent.
-        if !reaches_client(n.severity, &self.guc.get("client_min_messages").unwrap_or_default()) {
+        if !reaches_client(n.severity, self.guc.get("client_min_messages").as_deref().unwrap_or("notice")) {
             return;
         }
         self.notices.borrow_mut().push(n);
