@@ -268,6 +268,24 @@ struct Named {
     always: Vec<bool>,
 }
 
+fn follows_rt(sel: &BoundSelect, origins: &Origins, members: &[u32], rt: u32, rel: u32, depth: usize) -> bool {
+    if members.contains(&rel) || origins.follows(rel, rt) {
+        return true;
+    }
+    if depth >= 32 {
+        return false;
+    }
+    let Some(entry) = rel.checked_sub(1).and_then(|i| sel.range_table.get(i as usize)) else {
+        return false;
+    };
+    match &entry.kind {
+        RangeKind::Computed { members: ph_members, .. } if !ph_members.is_empty() => {
+            ph_members.iter().all(|m| follows_rt(sel, origins, members, rt, *m, depth + 1))
+        }
+        _ => false,
+    }
+}
+
 fn named(sel: &BoundSelect, rt: u32, outputs: &[BoundExpr], members: &[u32]) -> Named {
     // PostgreSQL keeps apart what grouping sets make NULL one by one, whether or not it is the same expression.
     let sets = sel.group_by.sets.is_some();
@@ -275,7 +293,9 @@ fn named(sel: &BoundSelect, rt: u32, outputs: &[BoundExpr], members: &[u32]) -> 
     let always = (0..outputs.len()).map(|i| sets && (!is_own_column(&outputs[i]) || repeated(i))).collect();
     let origins = Origins::of(&sel.from);
     // An outer join that makes the columns of the sub-query NULL makes these NULL, too.
-    let follows = |c: &pgarbor_sql::ir::ColumnRef| members.contains(&c.rt_index) || origins.follows(c.rt_index, rt);
+    // A `RangeKind::Computed` entry (PlaceHolderVar) is absent from `sel.from`, so inspect its
+    // `members` (PG `pullup_replace_vars_callback` checks `phrels` nullingrels).
+    let follows = |c: &pgarbor_sql::ir::ColumnRef| follows_rt(sel, &origins, members, rt, c.rt_index, 0);
     let nulled = outputs.iter().map(|e| match &e.kind {
         ExprKind::Column(c) if c.levels_up == 0 => !follows(c),
         _ => {
@@ -1044,5 +1064,76 @@ mod tests {
         other.visit(&mut grp, 0, Seen::Plain)?;
         assert_eq!(hits, 1);
         Ok(())
+    }
+
+    #[test]
+    fn named_follows_computed_phv_members_for_lateral_same_oj() {
+        // t1 LEFT JOIN ((t2 LEFT JOIN t3) INNER JOIN ss2) where ss1 (Computed over t3) is referenced
+        // by ss2 (subselect:2601): t3 is nulled by both t1 LJ and t2 LJ, so ss1.x follows ss2.
+        let mut sel = BoundSelect::empty();
+        let entry = |alias: &str, kind: RangeKind| RangeEntry {
+            alias: alias.into(),
+            written_alias: false,
+            visible: true,
+            kind,
+            columns: vec![col_meta("q1", TypeId::INT8)],
+            lateral: false,
+            access: AccessNeeded::default(),
+        };
+        let rel = RangeKind::Relation {
+            oid: 16384,
+            schema: "public".into(),
+            name: "int8_tbl".into(),
+            rel_kind: RelKind::Table,
+            only: false,
+            pseudo: None,
+            sample: None,
+        };
+        sel.range_table = vec![
+            entry("t1", rel.clone()),
+            entry("t2", rel.clone()),
+            entry("t3", rel.clone()),
+            entry("ss1", RangeKind::Computed { exprs: vec![(1, BoundExpr::column(0, 3, 1, TypeId::INT8))], members: vec![3] }),
+            entry("ss2", rel),
+        ];
+        sel.from = vec![FromItem::Join(Box::new(JoinItem {
+            kind: JoinKind::Left,
+            left: FromItem::Range(1),
+            right: FromItem::Join(Box::new(JoinItem {
+                kind: JoinKind::Inner,
+                left: FromItem::Join(Box::new(JoinItem {
+                    kind: JoinKind::Left,
+                    left: FromItem::Range(2),
+                    right: FromItem::Range(3),
+                    quals: None,
+                    using: Vec::new(),
+                    using_alias: None,
+                    alias: None,
+                })),
+                right: FromItem::Range(5),
+                quals: None,
+                using: Vec::new(),
+                using_alias: None,
+                alias: None,
+            })),
+            quals: None,
+            using: Vec::new(),
+            using_alias: None,
+            alias: None,
+        }))];
+        let phv_col = BoundExpr::column(0, 4, 1, TypeId::INT8);
+        let res = named(&sel, 5, &[phv_col.clone()], &[5]);
+        assert!(!res.nulled[0], "ss1 (over t3) is under the same outer join as ss2 and must not re-wrap");
+
+        // When ss2 is instead on the nullable side of t2 LJ (t1 LJ ((t2 LJ t3) LEFT JOIN ss2)),
+        // t2 LJ_outer nulls ss2 without nulling t3, so ss1.x MUST be wrapped (subselect:2680).
+        let mut sel_left = sel;
+        if let FromItem::Join(j1) = &mut sel_left.from[0]
+            && let FromItem::Join(j2) = &mut j1.right
+        {
+            j2.kind = JoinKind::Left;
+        }
+        let res_left = named(&sel_left, 5, &[phv_col], &[5]);
+        assert!(res_left.nulled[0], "ss2 nulled by an outer join not nulling t3 must re-wrap ss1");
     }
 }
