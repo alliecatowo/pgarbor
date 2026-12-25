@@ -585,6 +585,7 @@ impl<'a> TreeWriter<'a> {
                     SqlValueOp::SessionUser => 12,
                     SqlValueOp::CurrentCatalog => 13,
                     SqlValueOp::CurrentSchema => 14,
+                    SqlValueOp::LostColumn { .. } => return Err(unsupported("a lost column")),
                 };
                 let own = self.type_collation(ty);
                 let coll = if own == 0 { Coll::default() } else { Coll { oid: own, strength: 1 } };
