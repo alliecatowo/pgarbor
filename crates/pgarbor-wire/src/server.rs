@@ -47,6 +47,7 @@ pub struct Server {
     pub(crate) tcp_addrs: Vec<SocketAddr>,
     pub(crate) unix_paths: Vec<PathBuf>,
     pub(crate) accept_threads: Mutex<Vec<JoinHandle<()>>>,
+    replication: Mutex<Option<crate::replication_stream::ReplicationServer>>,
     done: Mutex<bool>,
 }
 
@@ -115,7 +116,79 @@ impl Server {
                 }
             }
         }
-        Ok(Server { shared, tcp_addrs, unix_paths, accept_threads: Mutex::new(accept_threads), done: Mutex::new(false) })
+        Ok(Server {
+            shared,
+            tcp_addrs,
+            unix_paths,
+            accept_threads: Mutex::new(accept_threads),
+            replication: Mutex::new(None),
+            done: Mutex::new(false),
+        })
+    }
+
+    /// Start both the PostgreSQL v3 listener and the PGArbor streaming replication endpoint.
+    pub fn start_with_replication(
+        db: Database,
+        cfg: ServerConfig,
+        repl_cfg: crate::replication_stream::ReplicationServerConfig,
+    ) -> Result<Server> {
+        let server = Server::start(db.clone(), cfg)?;
+        match crate::replication_stream::ReplicationServer::start(db, repl_cfg) {
+            Ok(repl) => {
+                *server.replication.lock().unwrap_or_else(|e| e.into_inner()) = Some(repl);
+                Ok(server)
+            }
+            Err(err) => {
+                let _ = server.shutdown();
+                Err(err)
+            }
+        }
+    }
+
+    /// Bound address of the primary streaming replication endpoint, if enabled.
+    pub fn replication_addr(&self) -> Option<SocketAddr> {
+        self.replication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(crate::replication_stream::ReplicationServer::local_addr)
+    }
+
+    /// Replication URL (`pgarbor-repl://host:port`), if enabled.
+    pub fn replication_url(&self) -> Option<String> {
+        self.replication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(crate::replication_stream::ReplicationServer::url)
+    }
+
+    /// Synchronous acknowledgment hub for this server's replication stream, if enabled.
+    pub fn replication_hub(&self) -> Option<Arc<crate::replication_stream::SyncAckHub>> {
+        self.replication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(crate::replication_stream::ReplicationServer::hub)
+    }
+
+    /// Wake replication senders after a commit has released the primary's writer mutex.
+    pub fn notify_commit(&self, commit_seq: u64) {
+        if let Some(repl) = self.replication.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            repl.notify_commit(commit_seq);
+        }
+    }
+
+    /// Wait for synchronous standby flush acknowledgment without holding the primary's writer mutex.
+    pub fn wait_for_sync_ack(&self, commit_seq: u64) -> Result<crate::replication_stream::SyncAckResult> {
+        match self.replication.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            Some(repl) => repl.wait_for_sync_ack(commit_seq),
+            None => Ok(crate::replication_stream::SyncAckResult {
+                commit_seq,
+                acked_standbys: 0,
+                waited: Duration::ZERO,
+            }),
+        }
     }
 
     pub fn handle(&self) -> ServerHandle {
@@ -182,6 +255,9 @@ impl Server {
             while !self.shared.registry.is_empty() && Instant::now() < close_deadline {
                 std::thread::sleep(Duration::from_millis(20));
             }
+        }
+        if let Some(repl) = self.replication.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = repl.shutdown();
         }
         *done = true;
         Ok(())
