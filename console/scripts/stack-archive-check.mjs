@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFile, writeFile, readdir } from "node:fs/promises";
+import { join } from "node:path";
+
+export async function checkArchive({ env, file, download }) {
+  const run = (cmd, args, extra = {}) =>
+    execFileSync(cmd, args, {
+      env: { ...env, HOME: env.PGARBOR_STACK_HOME, ...extra },
+      stdio: "pipe",
+      encoding: "utf8",
+      timeout: 90000,
+    }).trim();
+  const op = (mode) => run(process.execPath, ["scripts/stack.mjs", mode]);
+  const archive = file("archives");
+  const identity = file("restore-key");
+  run("age-keygen", ["-o", identity]);
+  const recipient = run("age-keygen", ["-y", identity]);
+  await writeFile(
+    file("archive.json"),
+    JSON.stringify({ archive, recipient, maxAgeHours: 24 }),
+    { mode: 0o600 },
+  );
+  assert.throws(() => op("backup-status"));
+  const receipt = JSON.parse(op("backup"));
+  assert.equal(receipt.recipient, recipient);
+  assert.deepEqual(JSON.parse(op("backup-status")), receipt);
+  assert.deepEqual(
+    JSON.parse(await readFile(file(receipt.object + ".json"))),
+    receipt,
+  );
+  const latest = file("latest-backup.json");
+  await writeFile(
+    latest,
+    JSON.stringify({ ...receipt, started: "2001-01-01T00:00:00.000Z" }),
+  );
+  assert.throws(() => op("backup-status"));
+  await writeFile(
+    latest,
+    JSON.stringify({ ...receipt, issuer: "https://different.example.org" }),
+  );
+  assert.throws(() => op("backup-status"));
+  await writeFile(latest, JSON.stringify(receipt));
+  // Local Unix socket only. Restore into a second cluster with no runtime processes.
+  const data = file("drill");
+  run("initdb", [
+    "-D",
+    data,
+    "-U",
+    "postgres",
+    "-A",
+    "trust",
+    "--locale=C",
+    "--encoding=UTF8",
+  ]);
+  run("pg_ctl", [
+    "-D",
+    data,
+    "-l",
+    file("drill.log"),
+    "-o",
+    "-h '' -k .",
+    "-w",
+    "start",
+  ]);
+  try {
+    const target = {
+      PGHOST: data,
+      PGUSER: "postgres",
+      PGDATABASE: "postgres",
+      PGARBOR_IDENTITY: identity,
+      PGARBOR_ARCHIVE: archive,
+    };
+    const [database, count] = run(
+      "bash",
+      ["scripts/recovery.sh", "restore", receipt.object, receipt.digest],
+      target,
+    ).split(" ");
+    assert.equal(count, "1");
+    const hex = run(
+      "psql",
+      [
+        "-XwAt",
+        "-c",
+        "SELECT encode(image,'hex') FROM pga_projects WHERE status='ready'",
+      ],
+      { ...target, PGDATABASE: database },
+    );
+    assert.ok(
+      hex === (await readFile(download)).toString("hex"),
+      "Restored project differs from signed-in download",
+    );
+  } finally {
+    run("pg_ctl", ["-D", data, "-m", "fast", "-w", "stop"]);
+  }
+  await writeFile(join(archive, receipt.object), "damaged");
+  assert.throws(() => op("backup-status"));
+  const config = file("archive.json");
+  await writeFile(
+    config,
+    JSON.stringify({ archive, recipient: "age1broken", maxAgeHours: 24 }),
+  );
+  assert.throws(() => op("backup"));
+  assert.deepEqual(JSON.parse(await readFile(latest)), receipt);
+  assert.equal(
+    (await readdir(file("."))).some((name) => name.endsWith(".pgpass")),
+    false,
+  );
+  const keys = JSON.parse(await readFile(file("keys.json")));
+  assert.equal(
+    run(
+      "psql",
+      [
+        "-XwAt",
+        "-c",
+        "SELECT count(*) FROM pg_roles WHERE rolname LIKE 'pga_backup_%'",
+      ],
+      {
+        PGHOST: "127.0.0.1",
+        PGPORT: env.PGARBOR_STACK_DB_PORT,
+        PGUSER: "postgres",
+        PGDATABASE: "postgres",
+        PGPASSWORD: keys.postgres,
+      },
+    ),
+    "0",
+  );
+  console.log(
+    "Verified encrypted archive, isolated byte-exact restore, stale and damaged backup rejection, writer cleanup",
+  );
+}

@@ -2,7 +2,17 @@
 # SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 set -euo pipefail
 umask 077
-: "${PGHOST:?}" "${PGUSER:?}" "${PGDATABASE:?}" "${PGARBOR_ARCHIVE:?}"
+: "${PGARBOR_ARCHIVE:?}"
+hash() {
+  node --input-type=commonjs -e 'process.stdin.pipe(require("node:crypto").createHash("sha256").setEncoding("hex")).pipe(process.stdout)'
+}
+if [[ "$1" == verify ]]; then
+  [[ $# == 3 && "$2" =~ ^pgarbor-[0-9a-f-]{36}\.dump\.age$ && "$3" =~ ^[0-9a-f]{64}$ ]] || exit 2
+  remote=$(rclone cat "$PGARBOR_ARCHIVE/$2" | hash)
+  [[ "$3" == "$remote" ]] || exit 1
+  exit 0
+fi
+: "${PGHOST:?}" "${PGUSER:?}" "${PGDATABASE:?}"
 [[ "$PGDATABASE" =~ ^[a-zA-Z0-9_-]+$ ]] || exit 2
 unset PGSERVICE PGHOSTADDR
 case "$PGHOST" in
@@ -13,9 +23,6 @@ export PGCONNECT_TIMEOUT=10
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 archive="$work/archive.age"
-hash() {
-  node --input-type=commonjs -e 'process.stdin.pipe(require("node:crypto").createHash("sha256").setEncoding("hex")).pipe(process.stdout)'
-}
 case "$1" in
   backup)
     [[ $# == 1 && "${PGARBOR_RECIPIENT:-}" =~ ^age1[a-z0-9]+$ ]] || exit 2

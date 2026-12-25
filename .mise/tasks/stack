@@ -4,11 +4,17 @@
 set -euo pipefail
 case "${1:-start}" in
   capacity) cd console; exec node scripts/stack.mjs "$@" ;;
-  start|check) ;;
-  *) echo 'Usage: mise run stack [start|check|capacity ORG_ID SLOTS]' >&2; exit 2 ;;
+  start|check|backup|backup-status) ;;
+  *) echo 'Usage: mise run stack [start|check|backup|backup-status|capacity ORG_ID SLOTS]' >&2; exit 2 ;;
 esac
 export MISE_LOCKFILE=false
-mise install postgres@18.7
+tools=(postgres@18.7)
+if [[ "${1:-start}" != start ]]; then tools+=(age@1.4.0 rclone@1.76.1); fi
+mise install "${tools[@]}" >&2
+if [[ "${1:-}" == backup || "${1:-}" == backup-status ]]; then
+  cd console
+  exec mise exec "${tools[@]}" -- node scripts/stack.mjs "$@"
+fi
 cargo build --locked -p pgarbor-cli
 mise run wasm
 export PGARBOR_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/pgarbor"
@@ -30,7 +36,7 @@ cp worker/package.json "$build/worker/"
 )
 export PGARBOR_STACK_BUILD="$build"
 if [[ "${1:-start}" == check ]]; then
-  mise exec postgres@18.7 -- node scripts/stack-check.mjs
+  mise exec "${tools[@]}" -- node scripts/stack-check.mjs
 else
   mise exec postgres@18.7 -- node scripts/stack.mjs start
 fi

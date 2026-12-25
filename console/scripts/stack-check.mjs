@@ -8,6 +8,7 @@ import { createServer as socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium, expect } from "@playwright/test";
+import { checkArchive } from "./stack-archive-check.mjs";
 import { keycloak } from "./keycloak.mjs";
 
 const dir = await mkdtemp(join(tmpdir(), "stack-check-"));
@@ -166,6 +167,7 @@ try {
     "verify",
     await (await downloaded).path(),
   ]);
+  await checkArchive({ env, file, download: await (await downloaded).path() });
   const tab = context.waitForEvent("page");
   await link.click();
   const snapshot = await tab;
