@@ -15,6 +15,7 @@ pass every file in the same setup, because some need its C test library or anoth
 | 2026-12-24 | `45f85f6c3` (`main`) | 163 / 235 | 120 / 130 |
 | 2026-12-24 | `90511f270` | 176 / 235 | 123 / 130 |
 | 2026-12-24 | `c802e68a9`, with the test library | 189 / 235 | 124 / 130 |
+| 2026-12-24 | `ecd4b23df`, with the test library | 196 / 235 | 125 / 130 |
 
 The last row was built with the cargo feature `regress-library`: PostgreSQL's C test functions, written in Rust. Normal
 builds don't have them. In that run the isolation file `multiple-row-versions` ran into a time limit on a loaded machine;
