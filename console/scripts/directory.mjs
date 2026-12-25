@@ -4,6 +4,33 @@ import { randomBytes } from "node:crypto";
 import { betterAuth } from "better-auth";
 import { getMigrations } from "better-auth/db/migration";
 import { directory } from "../lib/directory.mjs";
+import { identityProvider } from "../lib/identity.ts";
+const github = { GITHUB_CLIENT_ID: "id", GITHUB_CLIENT_SECRET: "secret" };
+assert.equal(identityProvider({}), null);
+assert.equal(identityProvider(github), "github");
+const oidc = {
+  ...github,
+  PGARBOR_OIDC_CLIENT_ID: "id",
+  PGARBOR_OIDC_CLIENT_SECRET: "secret",
+  PGARBOR_OIDC_ISSUER: "https://id.example.org/realms/studio",
+};
+assert.equal(identityProvider(oidc), "workforce");
+assert.equal(
+  identityProvider({ ...oidc, PGARBOR_OIDC_CLIENT_SECRET: undefined }),
+  null,
+);
+for (const issuer of [
+  "",
+  "http://example.org",
+  "https://id.example.org?q=1",
+  "https://id.example.org/#foo",
+  "https://user@id.example.org",
+]) {
+  assert.equal(
+    identityProvider({ ...oidc, PGARBOR_OIDC_ISSUER: issuer }),
+    null,
+  );
+}
 const database = new DatabaseSync(":memory:");
 const opts = {
   database,

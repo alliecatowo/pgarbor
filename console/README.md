@@ -41,7 +41,7 @@ The platform CI job runs the signed-in browser drill against disposable PostgreS
 
 ## Identity setup for a private deployment
 
-Better Auth handles GitHub sign-in, sessions, organizations and teams. Its directory is separate from the local Python operator. Creating an organization grants no access to worker files. The SQL editor remains a disposable browser sandbox even when signed in. Private team projects use a separate worker and verified snapshots.
+Better Auth handles GitHub or workplace sign-in, sessions, organizations and teams. Its directory is separate from the local Python operator. Creating an organization grants no access to worker files. The SQL editor remains a disposable browser sandbox even when signed in. Private team projects use a separate worker and verified snapshots.
 
 Configure a dedicated managed PostgreSQL database with verified TLS for the directory. Set the following variables on the server before building and running. Keep production, preview and local credentials separate.
 
@@ -50,9 +50,29 @@ Configure a dedicated managed PostgreSQL database with verified TLS for the dire
 | BETTER_AUTH_URL | Canonical HTTPS origin of this deployment |
 | BETTER_AUTH_SECRET | Dedicated random secret of at least 32 characters |
 | DATABASE_URL | Connection URL for the pgarbor_web runtime login |
-| GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET | GitHub OAuth application with callback at `/api/auth/callback/github` on that origin |
+| GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET | For GitHub login only, a GitHub OAuth application with callback at `/api/auth/callback/github` on that origin |
 
 The deployed app has no password sign-in or shared test user. Prepare the control database before enabling identity. The web server never applies migrations at startup.
+
+### Workplace sign-in with OpenID Connect
+
+Choose one provider per private deployment. To use an existing employee directory, configure a confidential web client with authorization code flow and PKCE S256. Use the exact callback `https://your-console.example/api/auth/callback/workforce`. In the identity provider, assign this client only to intended users and configure your MFA policy. Use a separate client and database per environment.
+
+Set all three server variables alongside `BETTER_AUTH_URL`, `BETTER_AUTH_SECRET` and `DATABASE_URL` before building and running the console.
+
+| Setting | Value |
+| --- | --- |
+| `PGARBOR_OIDC_ISSUER` | Exact HTTPS issuer, for example `https://id.example.org/realms/studio`. Preserve a trailing slash if the issuer includes it. |
+| `PGARBOR_OIDC_CLIENT_ID` | Client ID from the provider |
+| `PGARBOR_OIDC_CLIENT_SECRET` | Confidential client secret from the operator's secret manager |
+
+[Better Auth's OAuth plugin](https://better-auth.com/docs/plugins/generic-oauth) discovers the provider below the issuer at `.well-known/openid-configuration`. It needs signing keys, a token endpoint and an authorization endpoint. The console requests `openid email profile`. The signed ID token must contain a stable subject, an email and boolean `email_verified: true`. Test your claim mapping before onboarding people. A partial OIDC configuration disables sign-in. Remove all three variables to use GitHub. The independent GitHub App for PR reviews still works with workplace sign-in.
+
+In **Teams**, choose **Continue with your organization**. Save any local edits before redirecting. A verified login establishes an identity. Existing organization and team assignments control project access. The console never imports roles from claims. Organization-specific identity providers, automatic directory sync and single logout remain outside this pilot. Signing out of PGArbor leaves the provider session active.
+
+The directory identifies a workplace account by issuer and subject. Automatic account linking is disabled. Switching issuers or moving from GitHub requires a planned directory migration and revocation of existing sessions. Disabling a person at the provider alone does not remove an existing PGArbor session. Remove organization access during offboarding. [Account write hooks](https://better-auth.com/docs/concepts/database#database-hooks) discard login tokens. Existing rows and historical backups require separate review.
+
+Run `mise run platform projects browser` with Docker, Chrome and OpenSSL. It starts a short-lived Keycloak realm and PostgreSQL on loopback, signs a teammate in twice, checks an unverified email denial, verifies token disposal and exercises team access changes. It creates no external accounts. The expected denial appears as an invalid provider account subject in the test log. Run `mise run platform build` afterward to restore the normal build settings.
 
 ### Prepare the control database
 
@@ -82,7 +102,7 @@ Verification checks the directory diff, queue revision and selected effective pe
 
 ### Invite and manage teammates
 
-Sign in with GitHub and open **Teams**. Create or select an organization. The active organization appears above its people. Each organization supports five people in the pilot.
+Sign in with the configured provider and open **Teams**. Create or select an organization. The active organization appears above its people. Each organization supports five people in the pilot.
 
 1. An owner or admin selects **Invite member**, enters the verified email shown in the recipient’s console, and chooses an optional team. The default role is member. The owner can also invite an admin.
 2. The recipient opens **Teams → Invitations → Review invitation**. Check the inviter’s address, organization slug and role before accepting. Accepting switches the active organization. Invitations expire after 48 hours. They appear in the app only. No email is sent.

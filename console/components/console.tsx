@@ -1,5 +1,11 @@
 "use client";
-import { useState, useRef, useEffect, useMemo } from "react";
+import {
+  useState,
+  useRef,
+  useEffect,
+  useMemo,
+  useSyncExternalStore,
+} from "react";
 import dynamic from "next/dynamic";
 import Image from "next/image";
 import {
@@ -88,11 +94,15 @@ type Job = {
 const quote = (s: string) => '"' + s.replaceAll('"', '""') + '"';
 const showTable = (name: string) =>
   "SELECT * FROM public." + quote(name) + " LIMIT 100;";
+const subscribeNavigation = (change: () => void) => {
+  window.addEventListener("popstate", change);
+  return () => window.removeEventListener("popstate", change);
+};
 export default function Console({
   identity,
   pilot,
 }: {
-  identity: boolean;
+  identity: "github" | "workforce" | null;
   pilot: boolean;
 }) {
   const [epoch, reset] = useState(0);
@@ -110,12 +120,22 @@ function Workspace({
   pilot,
   reset,
 }: {
-  identity: boolean;
+  identity: "github" | "workforce" | null;
   pilot: boolean;
   reset: () => void;
 }) {
   const worker = useRef<Worker | null>(null);
-  const [page, go] = useState<Page>("SQL editor");
+  const entry = useSyncExternalStore(
+    subscribeNavigation,
+    () => new URLSearchParams(location.search).get("teams"),
+    () => null,
+  );
+  const [selected, go] = useState<Page | null>(null);
+  const page =
+    selected ??
+    (identity && (entry === "open" || entry === "retry")
+      ? "Teams"
+      : "SQL editor");
   const [preview, stage] = useState<ArrayBuffer | null>(null);
   const [filename, setFilename] = useState("");
   const [revision, setRevision] = useState(0);
@@ -396,7 +416,7 @@ function Workspace({
             <h2>{page}</h2>
             <div className="grow" />
             <Files
-              pilot={identity && pilot && !preview}
+              pilot={!!identity && pilot && !preview}
               disabled={branchLocked}
               save={() => run({ save: true })}
               replace={replace}
@@ -697,7 +717,11 @@ function Workspace({
           )}
           {page === "Teams" &&
             (identity ? (
-              <Teams pilot={pilot} />
+              <Teams
+                pilot={pilot}
+                provider={identity}
+                retry={entry === "retry"}
+              />
             ) : (
               <Plans />
             ))}

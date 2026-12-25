@@ -3,15 +3,18 @@ import { expect } from "@playwright/test";
 export async function onboarding({
   browser,
   page,
-  test,
+  login,
   origin,
   team,
   errors,
 }) {
   const email = "lee@example.org";
-  const person = await test.saveUser(
-    test.createUser({ name: "Lee", email, emailVerified: true }),
-  );
+  const denied = await browser.newContext({ ignoreHTTPSErrors: true });
+  try {
+    expect(await login(await denied.newPage(), "guest")).toBeNull();
+  } finally {
+    await denied.close();
+  }
   const invite = async (address) => {
     await page.getByRole("button", { name: "Invite member" }).click();
     const dialog = page.getByRole("dialog");
@@ -31,12 +34,23 @@ export async function onboarding({
     viewport: { width: 390, height: 850 },
   });
   try {
-    await guest.addCookies(
-      await test.getCookies({ userId: person.id, domain: "127.0.0.1" }),
-    );
     const view = await guest.newPage();
     view.on("pageerror", (e) => errors.push(e.message));
     view.setDefaultTimeout(9000);
+    const session = await login(view, "lee");
+    expect(session?.user.email).toBe(email);
+    expect(session.user.emailVerified).toBe(true);
+    const person = session.user;
+    const returning = await browser.newContext({ ignoreHTTPSErrors: true });
+    try {
+      const again = await login(await returning.newPage(), "lee");
+      expect(again?.user.id).toBe(person.id);
+    } finally {
+      await returning.close();
+    }
+    console.log(
+      "Keycloak authorization code login and verified email gate passed",
+    );
     const teams = async () => {
       await view.goto(origin);
       await view.getByRole("button", { name: "Teams" }).click();
