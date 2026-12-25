@@ -236,7 +236,7 @@ impl CatalogSnapshot {
             let c = if r.kind == b'i' { ClassRef::SystemIndex(r.oid) } else { ClassRef::Relation(r.oid) };
             idx.class_by_name.insert((r.namespace, r.name.to_string()), c);
         }
-        for r in data.relations.values() {
+        for r in data.relations.values().filter(|r| !r.unlisted) {
             insert_class(&mut idx, r.namespace, &r.name, ClassRef::Relation(r.oid))?;
         }
         for i in data.indexes.values() {

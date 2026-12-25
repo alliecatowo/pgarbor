@@ -23,24 +23,24 @@ pub enum RowWrite<'a> {
 const UPDATABLE: &[(Oid, &[&str])] = &[
     (relid::PG_CLASS, &[
         "relacl", "reloptions", "relpages", "reltuples", "relallvisible", "relhasindex", "relhassubclass",
-        "relhastriggers", "relrowsecurity", "relforcerowsecurity", "relowner", "relispopulated",
+        "relhastriggers", "relrowsecurity", "relforcerowsecurity", "relispopulated",
     ]),
     (relid::PG_ATTRIBUTE, &["attoptions", "attstattarget", "attislocal", "attinhcount", "attnotnull", "attacl"]),
     (relid::PG_PROC, &[
         "provolatile", "proisstrict", "prosecdef", "proleakproof", "proparallel", "procost", "prorows", "prosrc",
-        "proowner", "proacl",
+        "proacl",
     ]),
-    (relid::PG_TYPE, &["typowner", "typacl"]),
+    (relid::PG_TYPE, &["typacl"]),
     (relid::PG_INDEX, &["indisvalid", "indisclustered", "indisreplident"]),
     (relid::PG_CONSTRAINT, &["convalidated", "condeferrable", "condeferred", "conislocal", "coninhcount", "connoinherit"]),
-    (relid::PG_OPERATOR, &["oprowner", "oprcanmerge", "oprcanhash", "oprcom", "oprnegate"]),
-    (relid::PG_OPCLASS, &["opcowner", "opcdefault"]),
-    (relid::PG_DATABASE, &["datacl", "datconnlimit", "datallowconn", "datistemplate", "datdba"]),
+    (relid::PG_OPERATOR, &["oprcanmerge", "oprcanhash", "oprcom", "oprnegate"]),
+    (relid::PG_OPCLASS, &["opcdefault"]),
+    (relid::PG_DATABASE, &["datacl", "datconnlimit", "datallowconn", "datistemplate"]),
     (relid::PG_AUTHID, &[
         "rolsuper", "rolinherit", "rolcreaterole", "rolcreatedb", "rolcanlogin", "rolreplication", "rolbypassrls",
         "rolconnlimit", "rolvaliduntil",
     ]),
-    (relid::PG_NAMESPACE, &["nspowner", "nspacl"]),
+    (relid::PG_NAMESPACE, &["nspacl"]),
     (relid::PG_COLLATION, &["collversion"]),
     (relid::PG_DEPEND, &["classid", "objid", "objsubid", "refclassid", "refobjid", "refobjsubid", "deptype"]),
     (relid::PG_SHDEPEND, &["dbid", "classid", "objid", "objsubid", "refclassid", "refobjid", "deptype"]),
@@ -236,15 +236,6 @@ impl<'a> CatalogTxn<'a> {
         }
     }
 
-    /// The role an owner column names. PG takes any OID; an object here must have an owner that is there.
-    fn owner_value(&mut self, value: &Datum) -> Result<Oid> {
-        let oid = oid_of(value)?;
-        match self.snapshot()?.role(oid) {
-            Some(_) => Ok(oid),
-            None => Err(refused(format_args!("an owner that is no role (OID {oid})"))),
-        }
-    }
-
     fn acl_value(&mut self, value: &Datum) -> Result<Option<Acl>> {
         acl_from_datum(&self.env()?, value)
     }
@@ -320,7 +311,6 @@ impl<'a> CatalogTxn<'a> {
             }
             "relrowsecurity" => new.row_security = boolean(value)?,
             "relforcerowsecurity" => new.force_row_security = boolean(value)?,
-            "relowner" => new.owner = self.owner_value(value)?,
             "relispopulated" => match new.view.as_mut().filter(|_| rel.kind == RelKind::MatView) {
                 Some(view) => view.populated = boolean(value)?,
                 None => return Err(refused("updating relispopulated of anything but a materialized view")),
@@ -387,7 +377,6 @@ impl<'a> CatalogTxn<'a> {
             "procost" => f.cost = float4(value)?,
             "prorows" => f.rows = float4(value)?,
             "prosrc" if f.sql_body.is_none() => f.body = text(value)?,
-            "proowner" => f.owner = self.owner_value(value)?,
             "proacl" => f.acl = self.acl_value(value)?,
             _ => return Err(refused(format_args!("updating \"{name}\" in pg_proc"))),
         }
@@ -406,7 +395,6 @@ impl<'a> CatalogTxn<'a> {
             };
         };
         match name {
-            "typowner" => t.owner = self.owner_value(value)?,
             "typacl" => t.acl = self.acl_value(value)?,
             _ => return Err(refused(format_args!("updating \"{name}\" in pg_type"))),
         }
@@ -449,7 +437,6 @@ impl<'a> CatalogTxn<'a> {
             };
         };
         match name {
-            "oprowner" => o.owner = self.owner_value(value)?,
             "oprcanmerge" => o.can_merge = boolean(value)?,
             "oprcanhash" => o.can_hash = boolean(value)?,
             "oprcom" | "oprnegate" => {
@@ -476,7 +463,6 @@ impl<'a> CatalogTxn<'a> {
             };
         };
         match name {
-            "opcowner" => c.owner = self.owner_value(value)?,
             "opcdefault" => c.is_default = boolean(value)?,
             _ => return Err(refused(format_args!("updating \"{name}\" in pg_opclass"))),
         }
@@ -493,7 +479,6 @@ impl<'a> CatalogTxn<'a> {
             "datconnlimit" => db.conn_limit = int4(value)?,
             "datallowconn" => db.allow_conn = boolean(value)?,
             "datistemplate" => db.is_template = boolean(value)?,
-            "datdba" => db.owner = self.owner_value(value)?,
             _ => return Err(refused(format_args!("updating \"{name}\" in pg_database"))),
         }
         self.put(CatalogObject::Database(db))?;
@@ -527,7 +512,6 @@ impl<'a> CatalogTxn<'a> {
     fn update_namespace_column(&mut self, oid: Oid, name: &str, value: &Datum) -> Result<bool> {
         let Some(mut n) = stored(&self.data().namespaces, oid, "schema")? else { return Ok(false) };
         match name {
-            "nspowner" => n.owner = self.owner_value(value)?,
             "nspacl" => n.acl = self.acl_value(value)?,
             _ => return Err(refused(format_args!("updating \"{name}\" in pg_namespace"))),
         }
@@ -535,9 +519,9 @@ impl<'a> CatalogTxn<'a> {
         Ok(true)
     }
 
-    /// `DELETE FROM pg_class`: the relation is no longer found by name or OID. PG leaves the rows of its
-    /// attributes, types and indexes behind; here they are part of the relation and go with it, so it is
-    /// only done for a table that nothing else needs.
+    /// `DELETE FROM pg_class`: only that row goes. The relation is no longer found by name, while the rows of
+    /// its attributes and types stay. It is done for a table that nothing else needs: PG fails in other ways
+    /// with what still refers to a relation without a row.
     fn delete_class_row(&mut self, oid: Oid) -> Result<bool> {
         let snap = self.snapshot()?;
         if snap.class_identity(oid).is_none() {
@@ -558,8 +542,10 @@ impl<'a> CatalogTxn<'a> {
         if !alone {
             return Err(refused("deleting the pg_class row of anything but a table with nothing that depends on it"));
         }
-        self.forget_relation_stats(oid)?;
-        self.remove(ObjKind::Relation, oid)?;
+        self.update_relation(oid, |r| {
+            r.unlisted = true;
+            Ok(())
+        })?;
         Ok(true)
     }
 

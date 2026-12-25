@@ -359,7 +359,7 @@ impl<'a> CatalogTxn<'a> {
 
         let kind = if spec.materialized { RelKind::MatView } else { RelKind::View };
         let relation = Relation { filenode: 0,
-    detach_pending: false, had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
+    detach_pending: false, had_subclass: false, had_index: false, had_trigger: false, unlisted: false, system_acls: Vec::new(),
             oid,
             name: spec.name.clone(),
             namespace: spec.namespace,

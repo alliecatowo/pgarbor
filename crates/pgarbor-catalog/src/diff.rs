@@ -1004,7 +1004,7 @@ mod tests {
     fn table(oid: Oid, name: &str, columns: Vec<Column>) -> Relation {
         Relation { filenode: 0,
             tablespace: 0,
-            detach_pending: false, had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
+            detach_pending: false, had_subclass: false, had_index: false, had_trigger: false, unlisted: false, system_acls: Vec::new(),
             oid,
             name: name.to_string(),
             namespace: PUBLIC,

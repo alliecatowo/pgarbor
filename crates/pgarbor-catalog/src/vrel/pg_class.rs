@@ -306,6 +306,7 @@ fn class_entries<'a>(snap: &'a CatalogSnapshot, req: &ScanRequest) -> Vec<ClassE
             out.extend(data.sequences.values().map(ClassEntry::Sequence));
         }
     }
+    out.retain(|e| !matches!(e, ClassEntry::Relation(r) if r.unlisted));
     out.retain(|e| keep_oid(req, 0, e.oid()) && keep_name(req, 1, e.name()) && keep_oid(req, 2, e.namespace()));
     out.sort_by_key(|e| e.oid());
     out
