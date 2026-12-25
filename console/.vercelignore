@@ -6,3 +6,4 @@ scripts
 worker/*
 !worker/package.json
 migrations
+ops

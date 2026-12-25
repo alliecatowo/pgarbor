@@ -94,3 +94,24 @@ Use an isolated, disposable PostgreSQL cluster with no application or worker con
 Run `mise run platform restore "$object" "$digest"` from the matching checkout. The command checks the digest and decryptability before creating a randomly named database. It restores in one transaction, then verifies each ready image with the CLI. It prints the database name and verified count on success. The database remains for inspection even if verification fails. Discard the isolated cluster and scratch volume after the drill.
 
 Compare counts, tenant IDs and a known query against independent records. Record elapsed time and snapshot age. Reconcile deletions and outstanding jobs before exporting any file. The snapshot omits the identity service, grants, sessions and job queue. Revalidate ownership separately. Never point the app at quarantine. This procedure does not provide failover, continuous replay or point-in-time recovery.
+
+## Monitor the private pilot
+
+**Teams** shows ready, queued and failed projects and the combined size of retained images for each team you can access. The project API calculates elapsed seconds using the database clock. A request still queued after two minutes displays a warning. The panel refreshes every three seconds while work is queued in the foreground. Team members never need access to Grafana.
+
+Run `mise run platform projects monitor` with Docker Compose to test the full operator path. This creates disposable services and a restricted database login. It checks every Grafana panel against Prometheus, verifies queue and provisioning alerts, drains the queue, interrupts the collector and waits for fresh data after restart. The worker image workflow runs this check with synthetic data.
+
+### Connect the operator dashboard
+
+1. On a trusted private host, apply [002-monitoring.sql](migrations/002-monitoring.sql) after the project migration. Create a dedicated login with database connect, public schema usage and `GRANT SELECT ON public.pga_health TO observer`. Ensure it inherits no other data access. Keep the view owner separate. This optional view returns one row across all teams.
+2. Supply `PGARBOR_METRICS_DSN` for the reader and a dedicated random `GF_SECURITY_ADMIN_PASSWORD` from a secret manager. Use verified TLS for a remote database. Set `PGARBOR_CONTROL_NETWORK` to an existing private Docker network that can reach PostgreSQL. It defaults to `pgarbor-private`. Only trusted operator services may share that network. The collector serves unauthenticated metrics on port 9464 inside its networks.
+3. Run `mise run platform monitor`. Open [Project operations](http://127.0.0.1:3001/d/pgarbor-projects) and sign in as admin. Only Grafana publishes a host port, bound to IPv4 loopback. Stop with Ctrl+C. Treat Docker access and Compose output as privileged. Credentials are in the container environment.
+4. The [collector](ops/collector.yaml) reads the aggregate view every ten seconds. [Prometheus](ops/prometheus.yml) scrapes every five seconds, retaining six project gauges with fixed labels. Snapshot storage measures file payloads only. The query scans the project table, so measure its cost before increasing pilot limits.
+
+| Alert | Operator response |
+| --- | --- |
+| ProjectMetricsStale | Check scrape status, database connectivity, reader grants and clock synchronization. An absent sample or one over 45 seconds old must persist for 30 seconds. Treat other values as unknown until fresh data arrives. |
+| ProjectQueueStalled | Check worker availability, queue attempts and disk space when the oldest queued project exceeds two minutes. Confirm recovery from the ready count and project events before retrying. |
+| ProjectProvisioningFailed | Review the last 15 minutes of worker logs and grant changes. Access revocation can intentionally fail queued work. Never bypass authorization to clear an alert. |
+
+This stack evaluates [alert rules](ops/alerts.yml) locally. Before relying on it for on-call response, configure an Alertmanager route, confirm notification delivery and test persistent storage and retention. Keep this dashboard private to operators. The aggregate view cannot isolate one customer's metrics for forwarding.

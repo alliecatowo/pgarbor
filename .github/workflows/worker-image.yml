@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - 'console/worker/**'
+      - 'console/ops/**'
+      - 'console/scripts/monitor.mjs'
       - 'console/lib/projects.ts'
       - 'console/migrations/**'
       - 'console/scripts/projects.mjs'
@@ -32,6 +34,10 @@ jobs:
         env:
           MISE_AUTO_INSTALL: "false"
         run: mise run platform projects image
+      - name: Verify telemetry, alerts and collector recovery
+        env:
+          MISE_AUTO_INSTALL: "false"
+        run: mise run platform projects monitor
       - name: Save the tested worker
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         run: docker save pgarbor-worker:check | gzip > worker.tar.gz

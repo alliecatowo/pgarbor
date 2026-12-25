@@ -93,7 +93,8 @@ export async function projects(
     const manage = ["owner", "admin"].includes(allow.role);
     if (!create && !id) {
       const { rows } = await db.query(
-        `SELECT id,name,template,status,created_at,finished_at,octet_length(image) AS bytes
+        `SELECT id,name,template,status,created_at,finished_at,octet_length(image) AS bytes,
+   greatest(0, floor(extract(epoch FROM coalesce(finished_at, now())-created_at)))::integer AS seconds
  FROM pga_projects WHERE team=$1 ORDER BY created_at DESC`,
         [team],
       );

@@ -1,0 +1,23 @@
+receivers:
+  sql_query:
+    driver: postgres
+    datasource: ${env:PGARBOR_METRICS_DSN}
+    collection_interval: 10s
+    queries:
+      - sql: SELECT queued, ready, recent_failures, retained_bytes, oldest_seconds, observed_seconds FROM public.pga_health
+        metrics:
+          - {metric_name: pgarbor_queued, value_column: queued, value_type: int, data_type: gauge}
+          - {metric_name: pgarbor_ready, value_column: ready, value_type: int, data_type: gauge}
+          - {metric_name: pgarbor_recent_failures, value_column: recent_failures, value_type: int, data_type: gauge}
+          - {metric_name: pgarbor_retained_bytes, value_column: retained_bytes, value_type: int, data_type: gauge}
+          - {metric_name: pgarbor_oldest_seconds, value_column: oldest_seconds, value_type: int, data_type: gauge}
+          - {metric_name: pgarbor_observed_seconds, value_column: observed_seconds, value_type: int, data_type: gauge}
+exporters:
+  prometheus:
+    endpoint: 0.0.0.0:9464
+    metric_expiration: 1m
+service:
+  pipelines:
+    metrics:
+      receivers: [sql_query]
+      exporters: [prometheus]

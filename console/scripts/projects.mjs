@@ -271,6 +271,18 @@ try {
     ).rowCount,
     3,
   );
+  if (process.argv.includes("monitor")) {
+    const { checkMonitoring } = await import("./monitor.mjs");
+    await checkMonitoring({
+      pool,
+      container,
+      port,
+      docker,
+      call,
+      other,
+      worker,
+    });
+  }
   if (process.argv.includes("recovery")) {
     const { drill } = await import("./recovery-check.mjs");
     await drill({ dir, image, port, password, pool, run });
