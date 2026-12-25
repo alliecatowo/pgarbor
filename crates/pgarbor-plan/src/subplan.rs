@@ -368,6 +368,13 @@ fn plan_one_sublink_with_top(
             }
         }
     }
+    let (mut test, mut ops) = (test, ops);
+    if matches!(kind, SubLinkKind::Any | SubLinkKind::All)
+        && let Some((new_test, new_op)) = simplify_quantified_test(st, test.as_deref(), &ops, &root)?
+    {
+        test = Some(Box::new(new_test));
+        ops = vec![new_op];
+    }
     let use_hash = kind == SubLinkKind::Any && unrelated && hash_ok(st, test.as_deref(), &ops, &root)?;
     // PG `build_subplan`: rows read again for every outer row are kept, unless the plan's top keeps them itself.
     // A scan computes its target list itself in PostgreSQL: a projection over one computes anew over the kept rows.
@@ -410,6 +417,60 @@ fn plan_one_sublink_with_top(
     Ok(BoundExpr::new(ExprKind::SubPlan(Box::new(sub)), ty))
 }
 
+/// Sentinel parameter number standing for the sub-plan's output column while simplifying an
+/// `ANY`/`ALL` test expression with an inlinable SQL operator (PG `convert_testexpr` +
+/// `eval_const_expressions`). User parameters are 1-based, so `0` never collides.
+const SUBLINK_TEST_PARAM: u32 = 0;
+
+/// Simplify a single-column `ANY`/`ALL` test expression when its operator is backed by an
+/// inlinable SQL function (PG `subselect.c` `testexpr_is_hashable` after function inlining).
+///
+/// Rewrites `test op param` to `(lhs, new_op)` when inlining yields `lhs new_op param` (or an
+/// `AND` of identical non-volatile copies) with `param` only on the RHS. Flipped or asymmetric
+/// expressions are left untouched so hashing is abandoned without inverting operator order.
+fn simplify_quantified_test(
+    st: &PlannerState,
+    test: Option<&BoundExpr>,
+    ops: &[OpRef],
+    root: &PlanNode,
+) -> Result<Option<(BoundExpr, OpRef)>> {
+    let (Some(test_expr), [op], [col]) = (test, ops, root.out.as_slice()) else {
+        return Ok(None);
+    };
+    if op.proc < pgarbor_common::FIRST_NORMAL_OID {
+        return Ok(None);
+    }
+    let param = BoundExpr::new(ExprKind::Param(SUBLINK_TEST_PARAM), col.ty);
+    let op_expr = OpExpr { op: op.clone(), args: vec![test_expr.clone(), param] };
+    let Some(inlined) = crate::inline::simplify_operator(st.ctx, &op_expr, TypeId::BOOL, op.collation)? else {
+        return Ok(None);
+    };
+    let conjuncts = crate::simplify::split_conjuncts(inlined);
+    let Some((first, rest)) = conjuncts.split_first() else {
+        return Ok(None);
+    };
+    if !rest.is_empty() && !rest.iter().all(|c| c == first) {
+        return Ok(None);
+    }
+    let ExprKind::Op(inner) = &first.kind else {
+        return Ok(None);
+    };
+    if inner.args.len() != 2 {
+        return Ok(None);
+    }
+    let lhs = &inner.args[0];
+    let rhs = &inner.args[1];
+    let is_param = matches!(rhs.kind, ExprKind::Param(SUBLINK_TEST_PARAM));
+    let leaks_param = lhs.any(&mut |x| matches!(x.kind, ExprKind::Param(SUBLINK_TEST_PARAM)));
+    if !is_param || leaks_param {
+        return Ok(None);
+    }
+    if !rest.is_empty() && (inner.op.volatility == Volatility::Volatile || lhs.volatility() == Volatility::Volatile) {
+        return Ok(None);
+    }
+    Ok(Some((lhs.clone(), inner.op.clone())))
+}
+
 /// `ANY`/`IN` may use a hash set when the sub-plan is uncorrelated, every operator is `=`, and the
 /// tested values have the same type as the sub-plan output and an orderable (hashable) type.
 fn hash_ok(st: &PlannerState, test: Option<&BoundExpr>, ops: &[OpRef], root: &PlanNode) -> Result<bool> {
@@ -417,10 +478,13 @@ fn hash_ok(st: &PlannerState, test: Option<&BoundExpr>, ops: &[OpRef], root: &Pl
         Some(t) => t,
         None => return Ok(false),
     };
-    // Equal keys answer for an operator only if it is the equality of an operator class: any other is called.
+    // Equal keys answer for an operator only if it is the strict, hashable equality of an operator class.
     let equality = |o: &OpRef| {
         let member = |method: IndexMethod, strategy| !st.ctx.env.families_of(o.op, method.am_oid(), strategy).is_empty();
-        o.name == "=" && (member(IndexMethod::Btree, 3) || member(IndexMethod::Hash, 1))
+        o.name == "="
+            && o.strict
+            && st.ctx.env.operator_info(o.op).is_none_or(|info| info.can_hash)
+            && (member(IndexMethod::Btree, 3) || member(IndexMethod::Hash, 1))
     };
     if ops.is_empty() || !ops.iter().all(equality) {
         return Ok(false);
@@ -741,10 +805,14 @@ fn try_exists_to_any(
     if !any_corr.args.is_empty()
         || !hash_ok(st, Some(&any_test), &any_ops, &any_root)?
     {
+        st.subplans.truncate(saved_subplans_len);
+        st.next_plan_num = saved_plan_num;
         return Ok(None);
     }
     let mem_bytes = any_root.est.rows.max(1.0) * f64::from(any_root.est.width.max(8));
     if mem_bytes > st.ctx.options.hash_mem {
+        st.subplans.truncate(saved_subplans_len);
+        st.next_plan_num = saved_plan_num;
         return Ok(None);
     }
     let outer_rows = estimate_exists_probes(st, &any_test, sibling_quals)?;
@@ -754,6 +822,8 @@ fn try_exists_to_any(
     let hash_build = any_root.est.total_cost + crate::cost::CPU_OPERATOR_COST * any_root.est.rows;
     let hash_total = hash_build + outer_rows * crate::cost::CPU_OPERATOR_COST * any_ops.len() as f64;
     if hash_total >= exists_total {
+        st.subplans.truncate(saved_subplans_len);
+        st.next_plan_num = saved_plan_num;
         return Ok(None);
     }
     // Mirror PG 18.7 `AlternativeSubPlan` numbering: EXISTS claimed `saved_plan_num`, hashed ANY gets the next slot.
@@ -1509,6 +1579,173 @@ mod tests {
         };
         assert_eq!(sp.kind, SubLinkKind::Exists);
         assert!(!sp.use_hash);
+        Ok(())
+    }
+
+    fn bogus_int8_text_env(body: &str) -> PgResult<(CatalogEnv, pgarbor_common::Oid)> {
+        use pgarbor_catalog::model::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function};
+        let (mut kv, env) = testing::bootstrapped()?;
+        let int8_tbl = CreateTableSpec {
+            namespace: 2200,
+            name: "int8_tbl".to_string(),
+            owner: 10,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("q1", TypeId::INT8), ColumnSpec::new("q2", TypeId::INT8)],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: Default::default(),
+        };
+        let inner_text = CreateTableSpec {
+            namespace: 2200,
+            name: "inner_text".to_string(),
+            owner: 10,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("c1", TypeId::TEXT)],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: Default::default(),
+        };
+        let f = Function {
+            oid: 0,
+            name: "bogus_int8_text_eq".into(),
+            namespace: 2200,
+            owner: 10,
+            language: 14,
+            kind: FuncKind::Function,
+            volatility: FuncVolatility::Volatile,
+            strict: false,
+            leakproof: false,
+            security_definer: false,
+            parallel: b'u',
+            ret: TypeId::BOOL.oid,
+            retset: false,
+            cost: 100.0,
+            rows: 0.0,
+            args: vec![
+                FuncArg { name: String::new(), type_oid: TypeId::INT8.oid, mode: ArgMode::In, default: None },
+                FuncArg { name: String::new(), type_oid: TypeId::TEXT.oid, mode: ArgMode::In, default: None },
+            ],
+            support: 0,
+            config: Vec::new(),
+            body: body.into(),
+            probin: None,
+            sql_body: None,
+            extensions: Vec::new(),
+            acl: None,
+            depends_on: Vec::new(),
+        };
+        let mut fn_oid = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            use pgarbor_catalog::ddl::ext_spec::{DefItem, DefVal, QName};
+            use pgarbor_types::names::TypeName;
+            t.create_table(&int8_tbl)?;
+            t.create_table(&inner_text)?;
+            fn_oid = t.create_function(&f, false)?;
+            let qn = |name: &str| QName { schema: Some("public".to_string()), name: name.to_string() };
+            let tn = |name: &str| TypeName {
+                schema: None,
+                name: name.to_string(),
+                quoted: false,
+                typmods: Vec::new(),
+                deferred_typmod: None,
+                array_dims: 0,
+                interval_range: None,
+            };
+            let def = |name: &str, value: Option<DefVal>| DefItem { name: name.to_string(), value, pos: None, arg_pos: None };
+            let defs = vec![
+                def("procedure", Some(DefVal::Oper(qn("bogus_int8_text_eq")))),
+                def("leftarg", Some(DefVal::Type { tn: tn("int8"), setof: false, qname: None })),
+                def("rightarg", Some(DefVal::Type { tn: tn("text"), setof: false, qname: None })),
+            ];
+            t.create_operator(&qn("="), &defs)?;
+            Ok(())
+        })?;
+        Ok((env, fn_oid))
+    }
+
+    #[test]
+    fn inlined_any_operator_cases() -> PgResult<()> {
+        let bind_ctx_settings = || {
+            let (_kv, dummy) = testing::bootstrapped()?;
+            Ok(crate::inline::BodySettings::from(pgarbor_sql::BindContext {
+                env: &dummy,
+                session: pgarbor_sql::BindSession { database: "postgres".into() },
+                io_config: IoConfig::default(),
+                statement_timestamp: 0,
+                declared_params: Vec::new(),
+                transform_null_equals: false,
+            }))
+        };
+        let explain = |body: &str| -> PgResult<(SubPlanRef, pgarbor_common::Oid, Vec<String>)> {
+            let (env, fn_oid) = bogus_int8_text_env(body)?;
+            let q = bind_query(&env, "select * from int8_tbl where q1 in (select c1 from inner_text)")?;
+            let w = q.as_select().and_then(|s| s.where_.clone()).ok_or_else(|| PgError::internal("missing WHERE"))?;
+            let ctx = PlanContext {
+                env: &env,
+                param_types: Vec::new(),
+                param_values: None,
+                options: PlanOptions { for_explain: true, ..PlanOptions::default() },
+                rows_written: None,
+                notices: Default::default(),
+                functions: crate::inline::FunctionInlining::new(bind_ctx_settings),
+            };
+            let mut st = PlannerState::new(&ctx);
+            let out = process_sublinks(&mut st, w)?;
+            let sp = find_subplan(&out).cloned().ok_or_else(|| PgError::internal("missing SubPlan"))?;
+            let plan = crate::planner::plan_statement(&BoundStatement::Query(Box::new(q)), &ctx)?;
+            let sess = crate::explain_fmt::ExplainSession {
+                planner: ctx.options.clone(),
+                ..Default::default()
+            };
+            let lines = crate::explain::explain_plan(
+                &plan,
+                &pgarbor_sql::ir::ExplainOptions { costs: false, ..pgarbor_sql::ir::ExplainOptions::default() },
+                &sess,
+            )?;
+            Ok((sp, fn_oid, lines))
+        };
+
+        // Case 1: `$1::text = $2` inlines to `q1::text = param`, hashes with texteq.
+        let (sp1, _, lines1) = explain("select $1::text = $2")?;
+        assert!(sp1.use_hash, "expected hashed ANY for $1::text = $2, got {sp1:?}");
+        assert!(sp1.ops[0].proc < pgarbor_common::FIRST_NORMAL_OID);
+        assert_eq!(sp1.test.as_deref().map(|e| e.ty), Some(TypeId::TEXT));
+        assert_eq!(
+            lines1,
+            vec![
+                "Seq Scan on int8_tbl",
+                "  Filter: (ANY ((q1)::text = (hashed SubPlan 1).col1))",
+                "  SubPlan 1",
+                "    ->  Seq Scan on inner_text",
+            ],
+            "unexpected Case 1 EXPLAIN: {lines1:?}"
+        );
+
+        // Case 2: `$1::text = $2 and $1::text = $2` hashes with texteq.
+        let (sp2, _, lines2) = explain("select $1::text = $2 and $1::text = $2")?;
+        assert!(sp2.use_hash, "expected hashed ANY for duplicated AND, got {sp2:?}");
+        assert!(sp2.ops[0].proc < pgarbor_common::FIRST_NORMAL_OID);
+        assert_eq!(sp2.test.as_deref().map(|e| e.ty), Some(TypeId::TEXT));
+        assert!(lines2.iter().any(|l| l.contains("hashed SubPlan 1")), "unexpected Case 2 EXPLAIN: {lines2:?}");
+        assert!(!lines2.iter().any(|l| l.contains("Materialize")), "unexpected Case 2 EXPLAIN: {lines2:?}");
+
+        // Case 3: `$2 = $1::text` leaves subplan unhashed and keeps original operator order.
+        let (sp3, fn3, lines3) = explain("select $2 = $1::text")?;
+        assert!(!sp3.use_hash, "flipped operator must not hash: {sp3:?}");
+        assert_eq!(sp3.ops[0].proc, fn3);
+        assert!(lines3.iter().any(|l| l.contains("Materialize")), "unexpected Case 3 EXPLAIN: {lines3:?}");
+
+        // Case 4: asymmetric AND leaves subplan unhashed and keeps original operator.
+        let (sp4, fn4, lines4) = explain("select $1::text = $2 and $1::text <> $2")?;
+        assert!(!sp4.use_hash, "asymmetric AND must not hash: {sp4:?}");
+        assert_eq!(sp4.ops[0].proc, fn4);
+        assert!(lines4.iter().any(|l| l.contains("Materialize")), "unexpected Case 4 EXPLAIN: {lines4:?}");
         Ok(())
     }
 }

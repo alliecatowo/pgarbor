@@ -22,9 +22,15 @@ pub(crate) fn spread(st: &mut PlannerState, q: &BoundQuery) -> Result<BoundQuery
     out.locking = Vec::new();
     let QueryBody::Select(sel) = &mut out.body else { return Ok(out) };
     let mut marks: Vec<LockingClause> = Vec::new();
+    let nullable = nullable_ranges(&sel.from);
     for clause in &q.locking {
         for rt in ranges(&sel.from).into_iter().filter(|rt| clause.of.is_empty() || clause.of.contains(rt)) {
-            mark(&mut marks, sel, rt, clause)?;
+            // PG records non-nullable CTE references without pushing row marks into the CTE body;
+            // marking them here keeps `build.rs` from flagging them in `copied_scans`, while
+            // `wrap_lock_rows` ignores `RangeKind::Cte`.
+            let is_cte = matches!(entry_mut(sel, rt)?.kind, RangeKind::Cte { .. });
+            let mark_cte = is_cte && clause.of.is_empty() && !nullable.contains(&rt);
+            mark_entry(&mut marks, sel, rt, clause, mark_cte)?;
         }
     }
     let mut at = 0;
@@ -68,7 +74,22 @@ pub(crate) fn spread(st: &mut PlannerState, q: &BoundQuery) -> Result<BoundQuery
 /// Lock range entry `rt` as `clause` says, on top of an earlier mark: the stronger lock wins, and so does the policy
 /// that waits less.
 fn mark(marks: &mut Vec<LockingClause>, sel: &mut BoundSelect, rt: u32, clause: &LockingClause) -> Result<()> {
-    if !matches!(entry_mut(sel, rt)?.kind, RangeKind::Relation { .. } | RangeKind::Subquery { .. }) {
+    mark_entry(marks, sel, rt, clause, false)
+}
+
+fn mark_entry(
+    marks: &mut Vec<LockingClause>,
+    sel: &mut BoundSelect,
+    rt: u32,
+    clause: &LockingClause,
+    allow_cte: bool,
+) -> Result<()> {
+    let ok = match entry_mut(sel, rt)?.kind {
+        RangeKind::Relation { .. } | RangeKind::Subquery { .. } => true,
+        RangeKind::Cte { .. } => allow_cte,
+        _ => false,
+    };
+    if !ok {
         return Ok(());
     }
     let strength = |s: LockStrength| match s {
@@ -384,5 +405,124 @@ pub(crate) fn check_outer_joins(plan: &LogicalPlan, marks: &[LockingClause]) -> 
         LogicalNode::Filter(f) => check_outer_joins(&f.input, marks),
         LogicalNode::Project(p) => check_outer_joins(&p.input, marks),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{PlanContext, PlanOptions};
+    use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec};
+    use pgarbor_catalog::model::relation::{Persistence, RelKind};
+    use pgarbor_catalog::{testing, CatalogEnv};
+    use pgarbor_sql::ir::BoundStatement;
+    use pgarbor_types::context::IoConfig;
+    use pgarbor_types::TypeId;
+
+    fn make_env() -> Result<CatalogEnv> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            for name in ["t1", "t2"] {
+                let spec = CreateTableSpec {
+                    namespace: 2200,
+                    name: name.to_string(),
+                    owner: 10,
+                    kind: RelKind::Table,
+                    persistence: Persistence::Permanent,
+                    columns: vec![ColumnSpec::new("a", TypeId::INT4), ColumnSpec::new("b", TypeId::INT4)],
+                    constraints: Vec::new(),
+                    options: Vec::new(),
+                    if_not_exists: false,
+                    inherits: Vec::new(),
+                    extra: Default::default(),
+                };
+                t.create_table(&spec)?;
+            }
+            Ok(())
+        })?;
+        Ok(env)
+    }
+
+    fn bind_query(env: &CatalogEnv, sql: &str) -> Result<BoundQuery> {
+        let raw = pgarbor_sql::parse_one(sql)?;
+        let ctx = pgarbor_sql::BindContext {
+            env,
+            session: pgarbor_sql::BindSession { database: "postgres".into() },
+            io_config: IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        match pgarbor_sql::bind(&raw, &ctx)?.statement {
+            BoundStatement::Query(q) => Ok(*q),
+            _ => Err(PgError::internal("expected query")),
+        }
+    }
+
+    fn plan_ctx(env: &CatalogEnv) -> PlanContext<'_> {
+        PlanContext {
+            env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions { for_explain: true, ..PlanOptions::default() },
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        }
+    }
+
+    #[test]
+    fn spread_marks_non_nullable_cte_and_elides_subquery_scan() -> Result<()> {
+        let env = make_env()?;
+        let q = bind_query(&env, "with x as (select * from t1) select * from x for update")?;
+        let ctx = plan_ctx(&env);
+        let mut st = PlannerState::new(&ctx);
+        let out = spread(&mut st, &q)?;
+        assert_eq!(out.locking.len(), 1);
+        assert_eq!(out.locking[0].of, vec![1]);
+
+        let plan = crate::planner::plan_statement(&BoundStatement::Query(Box::new(q)), &ctx)?;
+        let sess = crate::explain_fmt::ExplainSession {
+            planner: ctx.options.clone(),
+            ..Default::default()
+        };
+        let lines = crate::explain::explain_plan(
+            &plan,
+            &pgarbor_sql::ir::ExplainOptions {
+                verbose: true,
+                costs: false,
+                ..pgarbor_sql::ir::ExplainOptions::default()
+            },
+            &sess,
+        )?;
+        assert_eq!(lines[0], "Seq Scan on public.t1", "unexpected plan: {lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("Subquery Scan") || l.contains("LockRows")), "unexpected plan: {lines:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn spread_skips_nullable_cte_under_left_join() -> Result<()> {
+        let env = make_env()?;
+        let q = bind_query(
+            &env,
+            "with x as (select * from t1) select * from t2 left join x on t2.a = x.a for update",
+        )?;
+        let ctx = plan_ctx(&env);
+        let mut st = PlannerState::new(&ctx);
+        let out = spread(&mut st, &q)?;
+        assert_eq!(out.locking.len(), 1);
+        assert_eq!(out.locking[0].of, vec![1], "only non-nullable base table t2 should be marked");
+        let plan = crate::planner::plan_statement(&BoundStatement::Query(Box::new(q)), &ctx)?;
+        let sess = crate::explain_fmt::ExplainSession {
+            planner: ctx.options.clone(),
+            ..Default::default()
+        };
+        let lines = crate::explain::explain_plan(
+            &plan,
+            &pgarbor_sql::ir::ExplainOptions { costs: false, ..pgarbor_sql::ir::ExplainOptions::default() },
+            &sess,
+        )?;
+        assert!(lines.iter().any(|l| l.contains("LockRows")), "expected LockRows for t2: {lines:?}");
+        Ok(())
     }
 }
