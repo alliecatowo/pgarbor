@@ -12,6 +12,7 @@ const files = [
   "004-reviews",
   "005-review-deliveries",
   "006-runtime-roles",
+  "007-review-migration",
 ];
 async function control(mode) {
   if (!["plan", "apply", "verify"].includes(mode))
@@ -112,6 +113,8 @@ async function control(mode) {
  AND NOT has_table_privilege('pgarbor_worker','public.member','DELETE') AS worker,
  has_column_privilege('pgarbor_worker','public.pga_review_deliveries','received_at','SELECT')
  AND has_table_privilege('pgarbor_web','public.pga_reviews','INSERT')
+ AND has_column_privilege('pgarbor_web','public.pga_reviews','migration_sql','SELECT')
+ AND NOT has_column_privilege('pgarbor_worker','public.pga_reviews','migration_sql','SELECT')
  AND NOT has_table_privilege('pgarbor_web','public.pga_events','DELETE')
  AND NOT has_table_privilege('pgarbor_worker','public.pga_events','DELETE') AS lifecycle`);
       const failures = Object.keys(checks).filter((key) => !checks[key]);

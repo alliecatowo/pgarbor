@@ -41,6 +41,7 @@ export async function setup(pool, port) {
   const web = new Pool({ connectionString: urls.pgarbor_web });
   try {
     for (const [service, sql] of [
+      [worker, "SELECT migration_sql FROM pga_reviews"],
       [worker, "SELECT * FROM session"],
       [worker, "SELECT * FROM account"],
       [worker, "UPDATE member SET role='owner' WHERE false"],

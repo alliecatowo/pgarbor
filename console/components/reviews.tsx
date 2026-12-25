@@ -14,6 +14,7 @@ import {
   DialogDescription,
 } from "./ui/dialog";
 type Review = {
+  scriptBytes: number | null;
   id: string;
   name: string;
   expires: string;
@@ -50,6 +51,11 @@ function Pins({ review }: { review: Review }) {
   return (
     <div className="grid gap-1 text-sm">
       <b className="break-all">{review.name}</b>
+      {review.scriptBytes && (
+        <Badge variant="secondary">
+          Attached SQL · {review.scriptBytes.toLocaleString()} bytes
+        </Badge>
+      )}
       {review.pins.map(({ repository, number, sha }) => (
         <div
           key={repository + number}
@@ -97,10 +103,26 @@ export function Reviews({
   const [busy, setBusy] = useState(false);
   if (error) return <p role="alert">Review links unavailable.</p>;
   if (!data) return null;
-  async function submit(body: object, form?: HTMLFormElement) {
+  async function submit(
+    body: object,
+    form: HTMLFormElement | undefined = undefined,
+    file?: File,
+  ) {
     setBusy(true);
     try {
-      await post(url, body);
+      if (file?.name) {
+        if (!file.size || file.size > 32768)
+          throw Error("Choose a nonempty SQL file up to 32 KiB.");
+        let migration;
+        try {
+          migration = new TextDecoder("utf-8", { fatal: true }).decode(
+            await file.arrayBuffer(),
+          );
+        } catch {
+          throw Error("Choose a UTF-8 SQL file.");
+        }
+        await post(url, { ...body, migration });
+      } else await post(url, body);
       form?.reset();
       await mutate();
     } catch (e) {
@@ -136,6 +158,7 @@ export function Reviews({
                   .split(/[\s,]+/),
               },
               form,
+              values.get("migration") as File,
             );
           }}
         >
@@ -166,6 +189,21 @@ export function Reviews({
               </li>
             ))}
           </ul>
+          <details className="text-sm">
+            <summary>Attach migration SQL</summary>
+            <p className="my-2 text-xs text-muted-foreground">
+              Optional · Up to 32 KiB. Creating the link stores this file with
+              the review. Teammates with export access can read it. Exclude
+              secrets and customer data.
+            </p>
+            <Input
+              type="file"
+              name="migration"
+              aria-label="Attach SQL file"
+              accept=".sql"
+              disabled={busy}
+            />
+          </details>
           <Button type="submit" disabled={busy}>
             Create review link
           </Button>
@@ -223,7 +261,7 @@ export function ReviewLink({
   cancel,
 }: {
   disabled: boolean;
-  load: (file: File, branch: string) => void;
+  load: (file: File, branch: string, migration?: string) => void;
   error: string;
   cancel: () => void;
 }) {
@@ -257,7 +295,7 @@ function ReviewDialog({
   team: string;
   id: string;
   disabled: boolean;
-  load: (file: File, branch: string) => void;
+  load: (file: File, branch: string, migration?: string) => void;
   error: string;
   cancel: () => void;
 }) {
@@ -272,10 +310,28 @@ function ReviewDialog({
     setFetching(true);
     setMessage("");
     try {
-      const response = await post(url, { action: "open", id });
-      const file = new File([await response.blob()], r.name + ".pga");
+      const response = await post(url, {
+        action: "open",
+        id,
+        includeMigration: true,
+      });
+      let image: Blob, migration: string | undefined;
+      if (r.scriptBytes) {
+        const bundle = await response.formData();
+        const snapshot = bundle.get("snapshot"),
+          script = bundle.get("migration");
+        if (
+          !(snapshot instanceof Blob) ||
+          !(script instanceof Blob) ||
+          script.size !== r.scriptBytes
+        )
+          throw Error("Review attachment unavailable.");
+        image = snapshot;
+        migration = await script.text();
+      } else image = await response.blob();
+      const file = new File([image], r.name + ".pga");
       if (location.hash === "#review=" + team + "/" + id)
-        load(file, "review-" + id.slice(0, 8));
+        load(file, "review-" + id.slice(0, 8), migration);
     } catch (e) {
       setMessage(e instanceof Error ? e.message : "Review unavailable");
     } finally {
@@ -289,7 +345,7 @@ function ReviewDialog({
         if (!v && !fetching) cancel();
       }}
     >
-      <DialogContent>
+      <DialogContent className="max-h-[90dvh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>Review a database change</DialogTitle>
           <DialogDescription>
@@ -307,8 +363,10 @@ function ReviewDialog({
           <>
             <Pins review={review} />
             <p className="text-sm">
-              We’ll verify each revision with GitHub. No PR code or migrations
-              will run.
+              We’ll verify each revision with GitHub.{" "}
+              {review.scriptBytes
+                ? "The attached SQL opens in the editor. Inspect it before testing. No SQL runs automatically."
+                : "No PR code or migrations will run."}
             </p>
             <Button
               disabled={disabled || fetching}
