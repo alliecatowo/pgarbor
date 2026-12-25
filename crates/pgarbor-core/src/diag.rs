@@ -57,6 +57,8 @@ pub struct ActivityRow {
     /// The address this session was reached on (None = embedded or Unix socket).
     pub server_addr: Option<String>,
     pub server_port: Option<i32>,
+    #[serde(skip)]
+    pub tls: Option<pgarbor_common::serverstats::TlsStats>,
     pub backend_start_ms: u64,
     pub xact_start_us: Option<u64>,
     pub query_start_us: Option<u64>,
@@ -155,6 +157,7 @@ pub fn activity_rows(engine: &Engine, branch_filter: Option<pgarbor_common::Bran
             client_port: s.client_port,
             server_addr: s.server_addr.clone(),
             server_port: s.server_port,
+            tls: s.tls.clone(),
             backend_start_ms: s.backend_start_ms,
             xact_start_us: a.xact_start_us,
             query_start_us: a.query_start_us,

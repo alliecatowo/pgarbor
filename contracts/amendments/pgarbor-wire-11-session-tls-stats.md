@@ -1,0 +1,8 @@
+# WIRE-17 · live TLS statistics
+
+This amends the common, core, embedded API, catalog and wire contracts for [#235](https://github.com/alliecatowo/pgarbor/issues/235).
+
+- The authenticated listener snapshots rustls protocol, cipher, symmetric key bits and optional verified client identity in `pgarbor_common::serverstats::TlsStats`. Certificate names use slash-delimited readable attributes capped at 63 UTF-8 bytes. Control characters are escaped and unsupported attributes omitted. Preserve serials as decimal strings until SQL numeric conversion. No keys, certificate buffers or live socket references enter the engine.
+- `Database::session_on_tls` registers the snapshot before login triggers. Existing `SessionOptions` and embedded entry points stay unchanged. Core `SessionRequest`, `SessionShared` and core and catalog activity rows carry optional TLS metadata. Direct core constructors supply `None` without TLS. Core JSON diagnostics skip this field.
+- [PostgreSQL 18 pg_stat_ssl](https://www.postgresql.org/docs/18/monitoring-stats.html#MONITORING-PG-STAT-SSL-VIEW) and `pg_stat_get_activity` use the same column producer, existing branch scope and role permissions. Hidden backends have NULL TLS fields in the function. The view only includes visible rows with a client port. Unix sockets use -1 in activity and NULL for `inet_client_port()`. Background and embedded sessions without a client port are absent from the view.
+- Run `mise run wire-tls` to compare SQL with client sockets, including certificate identity, role masking, cross-branch isolation, plaintext and Unix sockets. The sslinfo extension is separate. No SQL oracle changes.

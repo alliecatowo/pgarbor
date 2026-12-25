@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
-import { randomBytes } from "node:crypto";
+import { randomBytes, X509Certificate } from "node:crypto";
 import pg from "pg";
 
 const bin = process.env.PGARBOR_BIN;
@@ -45,8 +45,8 @@ function rejected(args, pattern) {
   assert.ok(run.status > 0);
   assert.match(run.stderr + run.stdout, pattern);
 }
-async function withServer(args, test) {
-  const child = spawn(bin, [...serve, ...tls, ...args], {
+async function withServer(args, test, encrypted = true) {
+  const child = spawn(bin, [...serve, ...(encrypted ? tls : []), ...args], {
     ...opts,
     timeout: 45000,
   });
@@ -62,7 +62,10 @@ async function withServer(args, test) {
     const { url, port } = JSON.parse(line);
     assert.equal(
       url,
-      "postgres://postgres@127.0.0.1:" + port + "/postgres?sslmode=verify-full",
+      "postgres://postgres@127.0.0.1:" +
+        port +
+        "/postgres?sslmode=" +
+        (encrypted ? "verify-full" : "disable"),
     );
     await test(url, port);
   } finally {
@@ -70,6 +73,38 @@ async function withServer(args, test) {
     const [status] = await exit;
     assert.equal(status, 0);
   }
+}
+
+async function checkStats(client, member = false) {
+  const socket = client.connection.stream;
+  const cert = member
+    ? new X509Certificate(readFileSync(join(dir, "member.crt")))
+    : null;
+  const expected = {
+    ssl: true,
+    version: socket.getProtocol(),
+    cipher: socket.getCipher().name,
+    bits: socket.getCipher().name.includes("128") ? 128 : 256,
+    client_dn: member ? "/CN=postgres" : null,
+    client_serial: cert ? BigInt("0x" + cert.serialNumber).toString() : null,
+    issuer_dn: member ? "/CN=clients" : null,
+  };
+  const view =
+    "SELECT ssl, version, cipher, bits, client_dn, client_serial, issuer_dn FROM pg_stat_ssl WHERE pid = pg_backend_pid()";
+  const activity =
+    "SELECT ssl, sslversion AS version, sslcipher AS cipher, sslbits AS bits, ssl_client_dn AS client_dn, ssl_client_serial AS client_serial, ssl_issuer_dn AS issuer_dn FROM pg_stat_get_activity(pg_backend_pid())";
+  assert.deepEqual((await client.query(view)).rows, [expected]);
+  assert.deepEqual((await client.query(activity)).rows, [expected]);
+  await client.query("SET ROLE disabled");
+  assert.deepEqual((await client.query(view)).rows, []);
+  assert.deepEqual((await client.query(activity)).rows, [
+    Object.fromEntries(Object.keys(expected).map((k) => [k, null])),
+  ]);
+  await client.query("RESET ROLE");
+  await client.query("SET ROLE observer");
+  assert.deepEqual((await client.query(view)).rows, [expected]);
+  assert.deepEqual((await client.query(activity)).rows, [expected]);
+  await client.query("RESET ROLE");
 }
 
 async function exercise(minimum) {
@@ -128,7 +163,7 @@ async function exercise(minimum) {
         user: "postgres",
         password,
         enableChannelBinding: true,
-        ssl: { ca: readFileSync(cert) },
+        ssl: { ca: readFileSync(cert), maxVersion: minimum },
         connectionTimeoutMillis: 5000,
         query_timeout: 8000,
       });
@@ -140,6 +175,24 @@ async function exercise(minimum) {
         await client.connect();
         assert.deepEqual(offered, ["SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"]);
         assert.equal(client.connection.stream.authorized, true);
+        await checkStats(client);
+        const findSession =
+          "SELECT count(*) FROM pg_stat_ssl WHERE pid = " + client.processID;
+        assert.equal(sql(url, findSession), "1");
+        const otherBranch = cli(
+          "branch",
+          "exec",
+          "preview",
+          "--db",
+          db,
+          "--",
+          "sh",
+          "-ec",
+          'psql -XAtw "$DATABASE_URL" -c "$1"',
+          "check",
+          findSession,
+        );
+        assert.equal(otherBranch.trim(), "0");
         await delay(250);
         const value = "x".repeat(180000);
         const { rows } = await client.query("SELECT $1::text AS payload", [
@@ -151,7 +204,7 @@ async function exercise(minimum) {
       }
       console.log(
         minimum,
-        "verified psql upgrade and direct, SCRAM-PLUS, branch leases, idle and large pg frames passed",
+        "verified psql upgrade and direct, SCRAM-PLUS, pg_stat_ssl, branch leases, idle and large pg frames passed",
       );
     },
   );
@@ -374,6 +427,7 @@ async function checkClients(mode, list) {
     });
     try {
       await client.connect();
+      await checkStats(client, true);
       assert.equal(
         (await client.query("SELECT current_user AS name")).rows[0].name,
         "postgres",
@@ -442,7 +496,7 @@ try {
   execFileSync(bin, ["exec", db], {
     ...opts,
     input:
-      "CREATE ROLE disabled NOLOGIN;\nALTER ROLE postgres PASSWORD '" +
+      "CREATE ROLE disabled NOLOGIN;\nCREATE ROLE observer NOLOGIN;\nGRANT pg_read_all_stats TO observer;\nALTER ROLE postgres PASSWORD '" +
       password +
       "';\n",
   });
@@ -455,6 +509,52 @@ try {
   chmodSync(join(dir, "server.key"), 0o644);
   rejected(tls, /must be private/);
   chmodSync(join(dir, "server.key"), 0o600);
+  await withServer(
+    [...scram, "--socket-dir", dir],
+    async (url, port) => {
+      const result = execFileSync(
+        "psql",
+        [
+          "-XAtw",
+          url,
+          "-c",
+          "SELECT ssl, version, cipher, bits, client_dn, client_serial, issuer_dn FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+        ],
+        opts,
+      );
+      assert.equal(result.trim(), "f||||||");
+      const plaintext = execFileSync(
+        "psql",
+        [
+          "-XAtw",
+          url,
+          "-c",
+          "SELECT a.pid, a.usename, a.application_name, a.client_port FROM pg_stat_ssl s JOIN pg_stat_activity a USING (pid) WHERE NOT s.ssl AND a.client_port > 0",
+        ],
+        opts,
+      );
+      assert.match(plaintext.trim(), /^\d+\|postgres\|[^|]*\|\d+$/);
+      const local = execFileSync(
+        "psql",
+        [
+          "-XAtw",
+          "-h",
+          dir,
+          "-p",
+          String(port),
+          "-U",
+          "postgres",
+          "-d",
+          "postgres",
+          "-c",
+          "SELECT s.ssl, a.client_port, inet_client_port() IS NULL FROM pg_stat_ssl s JOIN pg_stat_activity a USING (pid) WHERE s.pid = pg_backend_pid()",
+        ],
+        opts,
+      );
+      assert.equal(local.trim(), "f|-1|t");
+    },
+    false,
+  );
   await exercise("TLSv1.2");
   await exercise("TLSv1.3");
   for (const name of Object.keys(signatures)) {

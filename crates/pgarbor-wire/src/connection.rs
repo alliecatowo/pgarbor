@@ -96,7 +96,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         database: startup.database,
         application_name: startup.application_name,
         client_addr: peer.client_addr(),
-        client_port: peer.client_port(),
+        client_port: peer.client_port().or_else(|| peer.is_unix.then_some(-1)),
         server_addr: io.local_addr().map(|a| a.ip().to_string()),
         server_port: io.local_addr().map(|a| i32::from(a.port())),
         cancel_key_len: startup.cancel_key_len,
@@ -104,7 +104,12 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         command_line_gucs: startup.command_line_gucs,
         converts_text: true,
     };
-    let mut session = match shared.db.session_on(&shared.config.branch_ref(), options.clone()) {
+    let branch = shared.config.branch_ref();
+    let opened = crate::tls::session_stats(io.reader.stream()).and_then(|tls| match tls {
+        Some(stats) => shared.db.session_on_tls(&branch, options.clone(), stats),
+        None => shared.db.session_on(&branch, options.clone()),
+    });
+    let mut session = match opened {
         Ok(session) => session,
         Err(error) => {
             send_fatal(&mut io, error);

@@ -8,6 +8,18 @@ use std::sync::{Mutex, MutexGuard};
 use crate::iocounts::IoCounts;
 use crate::relstats::StatScope;
 
+/// Public handshake metadata for a single live client backend. No keys or DER.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsStats {
+    pub version: &'static str,
+    pub cipher: &'static str,
+    pub bits: i32,
+    pub client_dn: Option<String>,
+    /// Decimal, so a certificate serial never passes through a machine integer.
+    pub client_serial: Option<String>,
+    pub issuer_dn: Option<String>,
+}
+
 /// The SLRUs `pg_stat_slru` lists. PGArbor has none of them; only the pages PostgreSQL's notification
 /// queue would zero are counted.
 pub const SLRU_NAMES: [&str; 8] = [

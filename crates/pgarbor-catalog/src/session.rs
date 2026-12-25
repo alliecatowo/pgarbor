@@ -89,6 +89,7 @@ pub struct ActivityRow {
     /// The address this session was reached on (None = embedded or Unix socket).
     pub server_addr: Option<String>,
     pub server_port: Option<i32>,
+    pub tls: Option<pgarbor_common::serverstats::TlsStats>,
     pub backend_start: Option<i64>,
     pub xact_start: Option<i64>,
     pub query_start: Option<i64>,

@@ -63,6 +63,7 @@ pub struct SessionRequest {
     /// The address this session was reached on (None = embedded or Unix socket).
     pub server_addr: Option<String>,
     pub server_port: Option<i32>,
+    pub tls: Option<pgarbor_common::serverstats::TlsStats>,
     /// Cancel secret length: 4 for protocol 3.0, up to 256 bytes for 3.2 (PG18 uses 32).
     pub cancel_key_len: usize,
     /// A session serving another session's statement, not a client connection: visible like any
@@ -87,6 +88,7 @@ impl SessionRequest {
             client_port: None,
             server_addr: None,
             server_port: None,
+            tls: None,
             cancel_key_len: 4,
             internal: false,
             autovacuum: false,

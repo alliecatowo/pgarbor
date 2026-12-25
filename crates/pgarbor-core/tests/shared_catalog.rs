@@ -42,6 +42,7 @@ fn session(engine: &Arc<Engine>, database: Oid) -> SessionHandle {
             client_port: None,
             server_addr: None,
             server_port: None,
+            tls: None,
             cancel_key_len: 4,
             internal: false,
             autovacuum: false,
