@@ -592,3 +592,19 @@ label select {
 .cm-editor .cm-lineNumbers .cm-gutterElement {
   padding-right: 10px;
 }
+@media (max-width: 590px) {
+  .strip.bottom {
+    height: auto;
+    min-height: 53px;
+    padding-block: 9px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .toolbar h2 {
+    margin-right: auto;
+  }
+  .toolbar .grow,
+  .bottom .grow {
+    display: none;
+  }
+}
