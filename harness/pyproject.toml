@@ -3,7 +3,7 @@ name = "pgarbor-harness"
 version = "0.1.0"
 description = "PGArbor verification harness: PG18 oracle, differential runner and comparator"
 requires-python = ">=3.12"
-license = "Apache-2.0 OR MIT"
+license = "PolyForm-Small-Business-1.0.0"
 dependencies = [
   "psycopg[binary]>=3.2",
   "pyyaml>=6.0",
