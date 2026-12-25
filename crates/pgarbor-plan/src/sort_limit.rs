@@ -99,14 +99,22 @@ fn postpone_targets(st: &PlannerState, projected: LogicalPlan, sel: &BoundSelect
     let computed = |i: usize, e: &BoundExpr| !is_key(i) && !e.contains_srf() && !p.input.vars.contains(e) && !e.contains_sublink();
     let volatile = |i: usize, e: &BoundExpr| computed(i, e) && crate::cte::calls_volatile(e);
     let dear = |i: usize, e: &BoundExpr| computed(i, e) && crate::qual_order::per_row(st.ctx.env, &st.subplans, e) > 10.0;
-    let later = |i: usize| p.exprs.get(i).is_some_and(|e| volatile(i, e) || dear(i, e) || (sets && makes_set(e) && !is_key(i)));
-    // Mark sortgroupref positions: keys, grouping expressions, and columns kept below (sublinks or
-    // already-materialized input vars) stay in the sort input target.
+    // PG `select_parallel:1254`: when SRFs are postponed to a post-sort `ProjectSet`, also postpone
+    // non-key `SubLink` targets (e.g. `ARRAY(SELECT ...)`) so they run above `Sort` / `Gather Merge`
+    // rather than inside `Gather Merge`'s input target list.
+    let sublink_later = |i: usize, e: &BoundExpr| sets && !is_key(i) && !p.input.vars.contains(e) && e.contains_sublink();
+    let later = |i: usize| {
+        p.exprs
+            .get(i)
+            .is_some_and(|e| volatile(i, e) || dear(i, e) || sublink_later(i, e) || (sets && makes_set(e) && !is_key(i)))
+    };
+    // Mark sortgroupref positions: keys, grouping expressions, and columns kept below (already-materialized
+    // input vars, or non-postponed sublinks) stay in the sort input target.
     let sortgrouprefs: Vec<bool> = p
         .exprs
         .iter()
         .enumerate()
-        .map(|(i, e)| is_key(i) || p.input.vars.contains(e) || e.contains_sublink())
+        .map(|(i, e)| is_key(i) || p.input.vars.contains(e) || (!sets && e.contains_sublink()))
         .collect();
     let target = crate::optimizer::planner::make_sort_input_target(
         st,
@@ -154,7 +162,7 @@ fn postpone_targets(st: &PlannerState, projected: LogicalPlan, sel: &BoundSelect
     for expr in &target.exprs {
         if let Some((i, _)) = p.exprs.iter().enumerate().find(|(i, e)| !later(*i) && *e == expr && !slot_for.contains_key(i)) {
             slot_of(i, &mut lower, &mut lower_out, &mut slot_for);
-        } else if !lower.contains(expr) {
+        } else if !p.exprs.iter().enumerate().any(|(i, e)| sublink_later(i, e) && e == expr) && !lower.contains(expr) {
             let out_col = p.input.vars.iter().position(|v| v == expr).and_then(|k| p.input.out.get(k).cloned());
             lower.push(expr.clone());
             lower_out.push(out_col);
@@ -180,6 +188,27 @@ fn postpone_targets(st: &PlannerState, projected: LogicalPlan, sel: &BoundSelect
     for (i, e) in p.exprs.iter().enumerate() {
         if !later(i) && !p.input.vars.contains(e) && !e.contains_sublink() {
             slot_of(i, &mut lower, &mut lower_out, &mut slot_for);
+        } else if sublink_later(i, e) {
+            // Pull outer columns referenced inside postponed `SubLink`s so `ProjectSet` can supply them.
+            let mut cols = Vec::new();
+            let _ = pgarbor_sql::binder::rule_walk::walk_expr(&mut e.clone(), 0, &mut |n, depth| {
+                if let ExprKind::Column(c) = &n.kind {
+                    if c.levels_up == depth {
+                        let own = BoundExpr::column(0, c.rt_index, c.attnum, n.ty);
+                        if !cols.contains(&own) {
+                            cols.push(own);
+                        }
+                    }
+                }
+                Ok(false)
+            });
+            for col in cols {
+                if !lower.contains(&col) {
+                    let out_col = p.input.vars.iter().position(|v| v == &col).and_then(|k| p.input.out.get(k).cloned());
+                    lower.push(col);
+                    lower_out.push(out_col);
+                }
+            }
         }
     }
     let out: Vec<_> = lower
@@ -745,5 +774,142 @@ mod tests {
         assert_eq!(part_below(&share(None, known(5.0)), 0.0), 0.0);
         assert_eq!(part_below(&share(None, known(5.0)), 1.0), 6.0);
         assert_eq!(part_below(&share(None, Some(RowCount::Unknown)), 0.95), 0.0);
+    }
+
+    #[test]
+    fn postpone_targets_defers_nonkey_sublink_alongside_srf() {
+        use pgarbor_catalog::testing;
+        use pgarbor_sql::ir::{FuncCallExpr, SubLink, SubLinkKind};
+        use crate::context::{PlanContext, PlanOptions};
+        use crate::logical::{LogicalScan, ScanSource};
+        use crate::plan::OutCol;
+
+        let (_kv, env) = testing::bootstrapped().expect("bootstrap");
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let two = BoundExpr::column(0, 1, 1, TypeId::INT4);
+        let tenthous = BoundExpr::column(0, 1, 2, TypeId::INT4);
+        let srf = BoundExpr::new(
+            ExprKind::FuncCall(Box::new(FuncCallExpr {
+                func: 1067,
+                name: "generate_series".into(),
+                args: vec![BoundExpr::constant(Datum::Int4(1), TypeId::INT4), two.clone()],
+                variadic: false,
+                retset: true,
+                volatility: Volatility::Immutable,
+                strict: true,
+                is_cast_call: false,
+                sql_extract: false,
+                sql_normalize: false,
+                sql_at_time_zone: false,
+                sql_at_local: false,
+                input_collation: 0,
+                packed_arg: false,
+                identity_next: false,
+                written_args: None,
+            })),
+            TypeId::INT4,
+        );
+        let sub_q = BoundQuery {
+            body: pgarbor_sql::ir::QueryBody::Select(Box::new(BoundSelect {
+                range_table: Vec::new(),
+                from: Vec::new(),
+                where_: None,
+                target_list: vec![pgarbor_sql::ir::TargetEntry {
+                    expr: BoundExpr::column(1, 1, 1, TypeId::INT4),
+                    name: "two".into(),
+                    junk: false,
+                    origin: None,
+                }],
+                group_by: pgarbor_sql::ir::GroupBy::default(),
+                having: None,
+                distinct: DistinctSpec::None,
+                windows: Vec::new(),
+                has_aggs: false,
+                has_windows: false,
+                has_target_srfs: false,
+                has_sublinks: false,
+            })),
+            ctes: Vec::new(),
+            output: Vec::new(),
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+            limit_with_ties: false,
+            limit_all: false,
+            locking: Vec::new(),
+        };
+        let arr_sub = BoundExpr::new(
+            ExprKind::SubLink(Box::new(SubLink {
+                kind: SubLinkKind::Array,
+                test: None,
+                ops: Vec::new(),
+                eq_ops: Vec::new(),
+                subquery: std::sync::Arc::new(sub_q.clone()),
+            })),
+            TypeId::of(oids::INT4_ARRAY),
+        );
+        let scan = LogicalPlan {
+            node: LogicalNode::Scan(Box::new(LogicalScan {
+                rt_index: 1,
+                source: ScanSource::Values { rows: Vec::new() },
+                quals: Vec::new(),
+                with_rowid: false,
+                system: Vec::new(),
+                policies: Vec::new(),
+                reads: None,
+            })),
+            vars: vec![two.clone(), tenthous.clone()],
+            out: vec![OutCol { name: "two".into(), ty: TypeId::INT4 }, OutCol { name: "tenthous".into(), ty: TypeId::INT4 }],
+            rels: vec![1],
+            level: 0,
+        };
+        let proj = LogicalPlan {
+            node: LogicalNode::Project(Box::new(LogicalProject {
+                input: scan,
+                exprs: vec![srf, arr_sub.clone(), tenthous.clone()],
+                n_visible: 2,
+                has_srf: true,
+            })),
+            vars: Vec::new(),
+            out: vec![
+                OutCol { name: "generate_series".into(), ty: TypeId::INT4 },
+                OutCol { name: "array".into(), ty: TypeId::of(oids::INT4_ARRAY) },
+                OutCol { name: "tenthous".into(), ty: TypeId::INT4 },
+            ],
+            rels: vec![1],
+            level: 0,
+        };
+        let sel = BoundSelect {
+            range_table: Vec::new(),
+            from: Vec::new(),
+            where_: None,
+            target_list: Vec::new(),
+            group_by: pgarbor_sql::ir::GroupBy::default(),
+            having: None,
+            distinct: DistinctSpec::None,
+            windows: Vec::new(),
+            has_aggs: false,
+            has_windows: false,
+            has_target_srfs: true,
+            has_sublinks: true,
+        };
+        let q = BoundQuery {
+            order_by: vec![SortKey { target_idx: 2, descending: false, nulls_first: false, using_op: None }],
+            ..sub_q
+        };
+        let (lower, postponed) = postpone_targets(&st, proj, &sel, &q);
+        assert!(postponed.is_some());
+        assert!(!lower.vars.iter().any(|e| e.contains_sublink()), "expected SubLink postponed out of lower: {:?}", lower.vars);
+        assert!(lower.vars.contains(&two), "expected outer column `two` pulled into lower: {:?}", lower.vars);
+        assert!(lower.vars.contains(&tenthous), "expected sort key `tenthous` in lower: {:?}", lower.vars);
     }
 }

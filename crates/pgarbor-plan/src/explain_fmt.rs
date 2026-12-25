@@ -947,6 +947,11 @@ impl<'a> Builder<'a> {
                 if !same_query_level(parent, below) {
                     continue;
                 }
+                // PG `select_parallel:1217`: keep `InitPlan`s on each `Gather` child of an `Append`
+                // instead of hoisting them above the `Append` onto an enclosing `Sort`.
+                if matches!(parent.kind, NodeKind::Append(_)) && matches!(below.kind, NodeKind::Gather(_)) {
+                    continue;
+                }
                 self.below_top.insert(std::ptr::from_ref(below));
                 let is_init = |id: &u32| self.plan.subplans.get(*id as usize).is_some_and(shown_as_init_plan);
                 extra_inits.extend(owned_subplan_ids(below).into_iter().filter(is_init));
@@ -2834,5 +2839,61 @@ mod string_list_tests {
         let plan = plan_of(mt, Vec::new());
         let text = super::render(&plan, &text_opts(), &super::ExplainSession::default()).expect("render").join("\n");
         assert!(!text.contains("Merge on part_abc_2"), "unexpected Merge on part_abc_2:\n{text}");
+    }
+
+    #[test]
+    fn append_gather_keeps_initplans_on_each_gather() {
+        use crate::plan::{AppendNode, GatherNode, NodeKind, SeqScan, SortNode};
+
+        let make_branch = |id: u32, alias: &str| {
+            let mut scan = plain_node(NodeKind::SeqScan(SeqScan {
+                table: table_ref(300, "tenk1", alias),
+                filter: Some(subplan_ref(id)),
+                with_rowid: false,
+                system: Vec::new(),
+                needed: Vec::new(),
+                sample: None,
+                tid: None,
+            }));
+            scan.props.push(crate::plan::Prop {
+                key: "Filter".into(),
+                value: crate::plan::PropValue::Text(format!("(fivethous = (InitPlan {}).col1)", id + 1)),
+            });
+            let mut g = plain_node(NodeKind::Gather(Box::new(GatherNode {
+                input: scan,
+                workers: 4,
+                single_copy: false,
+                merge: Vec::new(),
+                hidden: false,
+                serial: Vec::new(),
+                append_aware: true,
+            })));
+            g.props.push(crate::plan::Prop { key: "Workers Planned".into(), value: crate::plan::PropValue::Int(4) });
+            g
+        };
+        let app = plain_node(NodeKind::Append(AppendNode {
+            children: vec![make_branch(0, "tenk1"), make_branch(1, "tenk1_1")],
+            merge: Vec::new(),
+            rels: Vec::new(),
+            prune: None,
+            removed: 0,
+            partitionwise: false,
+        }));
+        let sort = plain_node(NodeKind::Sort(Box::new(SortNode { input: app, keys: Vec::new(), limit: None, presorted: 0 })));
+        let mut init1 = subplan_def(0, 0, result_leaf());
+        init1.n_params = 0;
+        init1.is_initplan = true;
+        let mut init2 = subplan_def(1, 1, result_leaf());
+        init2.n_params = 0;
+        init2.is_initplan = true;
+        let plan = plan_of(sort, vec![init1, init2]);
+        let text = super::render(&plan, &text_opts(), &super::ExplainSession::default()).expect("render").join("\n");
+        let p_app = text.find("->  Append").expect("Append");
+        let p_g1 = text.find("->  Gather").expect("first Gather");
+        let p_i1 = text.find("InitPlan 1").expect("InitPlan 1");
+        let p_i2 = text.find("InitPlan 2").expect("InitPlan 2");
+        assert!(p_app < p_g1 && p_g1 < p_i1 && p_i1 < p_i2, "unexpected InitPlan placement:\n{text}");
+        assert!(text.contains("              InitPlan 1"), "expected InitPlan 1 indented under Gather:\n{text}");
+        assert!(text.contains("              InitPlan 2"), "expected InitPlan 2 indented under Gather:\n{text}");
     }
 }
