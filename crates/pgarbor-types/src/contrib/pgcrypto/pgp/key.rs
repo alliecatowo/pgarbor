@@ -1,7 +1,8 @@
 //! Public and secret keys (`pgp-pubkey.c`, `pgp-mpi.c`, `pgp-mpi-openssl.c`, `pgp-pubenc.c`,
 //! `pgp-pubdec.c`, `pgp-info.c`).
 //!
-//! The arithmetic is not constant in time.
+//! Modular exponentiation uses a constant-time Montgomery ladder (CIOS multiplication with
+//! branchless conditional swap and subtraction over fixed-width limb arrays).
 
 use super::algo::{block_size, Cfb, S2k};
 use super::packet::{Length, Reader};
@@ -47,11 +48,148 @@ impl Mpi {
     }
 }
 
+/// `-m0^{-1} mod 2^64` for odd `m0`, via Hensel lifting (Newton's method).
+fn mont_inv_u64(m0: u64) -> u64 {
+    let mut inv = 1u64;
+    for _ in 0..6 {
+        inv = inv.wrapping_mul(2u64.wrapping_sub(m0.wrapping_mul(inv)));
+    }
+    inv.wrapping_neg()
+}
+
+/// Branchless conditional swap: swaps `a` and `b` iff `cond == 1` (`cond` must be `0` or `1`).
+#[inline]
+fn ct_cswap(cond: u64, a: &mut [u64], b: &mut [u64]) {
+    let mask = 0u64.wrapping_sub(cond);
+    for (x, y) in a.iter_mut().zip(b.iter_mut()) {
+        let diff = (*x ^ *y) & mask;
+        *x ^= diff;
+        *y ^= diff;
+    }
+}
+
+/// Branchless conditional subtraction: if `(carry, a) >= m`, replace `a` with `(carry, a) - m`.
+#[inline]
+fn ct_sub_if_ge(a: &mut [u64], carry: u64, m: &[u64], tmp: &mut [u64]) {
+    let mut borrow = 0u64;
+    for ((dst, &ai), &mi) in tmp.iter_mut().zip(a.iter()).zip(m.iter()) {
+        let d = (ai as u128).wrapping_sub(mi as u128).wrapping_sub(borrow as u128);
+        *dst = d as u64;
+        borrow = (d >> 127) as u64;
+    }
+    // Keep original `a` when `carry < borrow`, i.e., `carry == 0 && borrow == 1`.
+    let keep = borrow & (carry ^ 1);
+    let mask = 0u64.wrapping_sub(keep);
+    for (ai, &ti) in a.iter_mut().zip(tmp.iter()) {
+        *ai = (*ai & mask) | (ti & !mask);
+    }
+}
+
+/// Multiply-add with carry: returns `(lo, hi)` such that `lo + hi * 2^64 = acc + a * b + carry`.
+#[inline]
+fn mac(acc: u64, a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let wide = (acc as u128) + (a as u128) * (b as u128) + (carry as u128);
+    (wide as u64, (wide >> 64) as u64)
+}
+
+/// Constant-time CIOS Montgomery multiplication: `out = a * b * R^{-1} mod m`
+/// where `R = 2^{64 * m.len()}` and `0 <= a, b < m`.
+fn mont_mul(a: &[u64], b: &[u64], m: &[u64], m0_inv: u64, out: &mut [u64], t: &mut [u64]) {
+    let k = m.len();
+    t[..k + 2].fill(0);
+    for &bi in b.iter().take(k) {
+        let mut carry = 0u64;
+        for j in 0..k {
+            let (lo, hi) = mac(t[j], a[j], bi, carry);
+            t[j] = lo;
+            carry = hi;
+        }
+        let (s, c) = t[k].overflowing_add(carry);
+        t[k] = s;
+        t[k + 1] = t[k + 1].wrapping_add(c as u64);
+
+        let u = t[0].wrapping_mul(m0_inv);
+        let (_, mut carry) = mac(t[0], u, m[0], 0);
+        for j in 1..k {
+            let (lo, hi) = mac(t[j], u, m[j], carry);
+            t[j - 1] = lo;
+            carry = hi;
+        }
+        let (s, c) = t[k].overflowing_add(carry);
+        t[k - 1] = s;
+        t[k] = t[k + 1].wrapping_add(c as u64);
+        t[k + 1] = 0;
+    }
+    let carry = t[k];
+    out.copy_from_slice(&t[..k]);
+    ct_sub_if_ge(out, carry, m, &mut t[..k]);
+}
+
+/// Constant-time Montgomery ladder modular exponentiation for odd `modulus >= 3`.
 fn power(base: &BigUint, exponent: &BigUint, modulus: &BigUint) -> Result<BigUint, Error> {
     if modulus.bits() < 2 || modulus.bits() > MAX_BITS || exponent.bits() > MAX_BITS {
         return Err(Fault::Math.into());
     }
-    Ok(base.modpow(exponent, modulus))
+    let mut m = modulus.to_u64_digits();
+    if m.is_empty() || (m[0] & 1) == 0 {
+        return Err(Fault::Math.into());
+    }
+    let k = m.len();
+    let m0_inv = mont_inv_u64(m[0]);
+
+    // Fixed-width little-endian limb arrays.
+    let mut base_mod = (base % modulus).to_u64_digits();
+    base_mod.resize(k, 0);
+    let mut exp = exponent.to_u64_digits();
+    let exp_limbs = k.max(exp.len());
+    exp.resize(exp_limbs, 0);
+    m.resize(k, 0);
+
+    // Compute R^2 mod m via 2 * 64 * k branchless doublings (depends only on public modulus size).
+    let mut r2 = vec![0u64; k];
+    r2[0] = 1;
+    let mut sub_tmp = vec![0u64; k];
+    for _ in 0..(2 * k * 64) {
+        let mut carry = 0u64;
+        for w in &mut r2 {
+            let next = *w >> 63;
+            *w = (*w << 1) | carry;
+            carry = next;
+        }
+        ct_sub_if_ge(&mut r2, carry, &m, &mut sub_tmp);
+    }
+
+    let mut one = vec![0u64; k];
+    one[0] = 1;
+    let mut scratch = vec![0u64; k + 2];
+    let mut tmp = vec![0u64; k];
+
+    // r0 = Mont(1), r1 = Mont(base mod m)
+    let mut r0 = vec![0u64; k];
+    let mut r1 = vec![0u64; k];
+    mont_mul(&one, &r2, &m, m0_inv, &mut r0, &mut scratch);
+    mont_mul(&base_mod, &r2, &m, m0_inv, &mut r1, &mut scratch);
+
+    let mut prev = 0u64;
+    for bit_idx in (0..(exp_limbs * 64)).rev() {
+        let b = (exp[bit_idx / 64] >> (bit_idx % 64)) & 1;
+        let swap = b ^ prev;
+        prev = b;
+        ct_cswap(swap, &mut r0, &mut r1);
+        mont_mul(&r0, &r1, &m, m0_inv, &mut tmp, &mut scratch);
+        r1.copy_from_slice(&tmp);
+        mont_mul(&r0, &r0, &m, m0_inv, &mut tmp, &mut scratch);
+        r0.copy_from_slice(&tmp);
+    }
+    ct_cswap(prev, &mut r0, &mut r1);
+
+    // Convert back from Montgomery domain.
+    mont_mul(&r0, &one, &m, m0_inv, &mut tmp, &mut scratch);
+    Ok(BigUint::new(
+        tmp.iter()
+            .flat_map(|&w| [w as u32, (w >> 32) as u32])
+            .collect(),
+    ))
 }
 
 /// A subkey that can encrypt.
@@ -349,4 +487,42 @@ pub(super) fn key_id(data: &[u8]) -> Result<String, Error> {
     } else {
         return Err(Fault::NoUsableKey.into());
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ct_power_matches_biguint_modpow() {
+        let cases: &[(&str, &str, &str)] = &[
+            ("123456789", "0", "1000000007"),
+            ("123456789", "1", "1000000007"),
+            ("123456789", "2", "1000000007"),
+            ("123456789", "65537", "1000000007"),
+            ("2", "1000000005", "1000000007"),
+            ("987654321098765432109876543210987654321", "1234567890123456789012345678901", "170141183460469231731687303715884105727"),
+            // Large multi-limb odd modulus (512-bit-ish)
+            ("0xabcdef0123456789fedcba98765432100123456789abcdef", "0x10001", "0xffffffffffffffffffffffffffffff61"),
+            ("0x123456789abcdef0123456789abcdef0", "0x5555555555555555aaaaaaaa55555555", "0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f"),
+        ];
+        for &(b, e, m) in cases {
+            let parse = |s: &str| {
+                if let Some(h) = s.strip_prefix("0x") {
+                    BigUint::parse_bytes(h.as_bytes(), 16).unwrap()
+                } else {
+                    BigUint::parse_bytes(s.as_bytes(), 10).unwrap()
+                }
+            };
+            let (base, exp, modulus) = (parse(b), parse(e), parse(m));
+            let got = match power(&base, &exp, &modulus) {
+                Ok(v) => v,
+                Err(_) => panic!("power failed for base={b} exp={e} mod={m}"),
+            };
+            let want = base.modpow(&exp, &modulus);
+            assert_eq!(got, want, "base={b} exp={e} mod={m}");
+        }
+        // Even modulus rejected.
+        assert!(power(&BigUint::from(3u32), &BigUint::from(5u32), &BigUint::from(10u32)).is_err());
+    }
 }
