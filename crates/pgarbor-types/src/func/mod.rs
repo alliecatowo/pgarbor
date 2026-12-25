@@ -340,6 +340,8 @@ fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
             .or_else(|| SERVER_FILE_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| BACKEND_STATUS_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| SIGNAL_PROCS.contains(&p.name).then_some(FuncImpl::External))
+            // Only the checks of the name; no origin is stored.
+            .or_else(|| (p.name == "pg_replication_origin_create").then_some(FuncImpl::External))
             .or_else(|| STATS_IMPORT_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| LARGE_OBJECT_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| TRIGGER_PROCS.contains(&p.name).then_some(FuncImpl::External))

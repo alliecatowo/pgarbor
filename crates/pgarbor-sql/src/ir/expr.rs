@@ -496,6 +496,9 @@ pub struct XmlExpr {
 // CONTRACT
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JsonCtorKind {
+    /// `JSON_ARRAYAGG` or `JSON_OBJECTAGG` around the one argument, its `Aggref` or `WindowFunc` (PG `JSCTOR_JSON_ARRAYAGG`,
+    /// `JSCTOR_JSON_OBJECTAGG`): computed where the expression is, over the value of the aggregate below.
+    Agg(JsonAgg),
     /// `JSON_OBJECT`: `args` alternate keys and values.
     Object,
     /// `JSON_ARRAY(value, ..)`.
@@ -727,11 +730,9 @@ pub struct Aggref {
     /// Query level that evaluates the aggregate (PG `agglevelsup`): `0` = the query where it is
     /// written; `1` = it only references outer-query variables, so the enclosing query computes it.
     pub levels_up: u32,
-    /// Written as `JSON_ARRAYAGG` or `JSON_OBJECTAGG`.
-    pub json: Option<JsonAgg>,
 }
 
-/// The clauses of an SQL/JSON aggregate constructor, which the aggregate function carries out.
+/// The clauses of `JSON_ARRAYAGG` and `JSON_OBJECTAGG` ([`JsonCtorKind::Agg`]), which the aggregate function carries out.
 // CONTRACT
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JsonAgg {
@@ -758,8 +759,6 @@ pub struct WindowFunc {
     pub ignore_nulls: bool,
     /// Index into `BoundSelect::windows`.
     pub window: usize,
-    /// As [`Aggref::json`].
-    pub json: Option<JsonAgg>,
 }
 
 /// `GROUPING(a, b)`: bitmask of which arguments are NOT grouped in the current grouping set

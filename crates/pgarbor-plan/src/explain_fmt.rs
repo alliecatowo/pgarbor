@@ -1520,9 +1520,16 @@ fn text_node(out: &mut Vec<String>, t: &TNode, arrow: Option<usize>, opts: &Expl
     if t.disabled {
         out.push(format!("{pad}Disabled: true"));
     }
-    out.extend(t.members.iter().map(|m| format!("{pad}{m}")));
-    for p in &t.props {
+    // PG `ExplainNode` shows the target list before `show_modifytable_info` names the result relations.
+    let output = t.props.iter().take_while(|p| p.key == "Output").count();
+    for (i, p) in t.props.iter().enumerate() {
+        if i == output {
+            out.extend(t.members.iter().map(|m| format!("{pad}{m}")));
+        }
         out.push(format!("{}{}: {}", pad, p.key, prop_text(&p.value)));
+    }
+    if output == t.props.len() {
+        out.extend(t.members.iter().map(|m| format!("{pad}{m}")));
     }
     for c in &t.children {
         match &c.heading {

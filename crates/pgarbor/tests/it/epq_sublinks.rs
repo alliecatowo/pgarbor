@@ -113,3 +113,33 @@ fn of_several_partners_the_recheck_takes_the_one_the_join_met() {
         assert_eq!(table, triples(&[(1, 1, v)]), "{partners} {statement}");
     }
 }
+
+#[test]
+fn a_recheck_refuses_a_function_row_whose_type_changed() {
+    let db = Database::in_memory().expect("create");
+    let mut a = session(&db, "main");
+    for sql in [
+        "CREATE TYPE rta_type AS (b bytea)",
+        "CREATE FUNCTION rta_func() RETURNS rta_type LANGUAGE plpgsql AS $$ BEGIN RETURN ROW('x'::bytea); END $$",
+        "CREATE FUNCTION rta_exec(cmd text) RETURNS int LANGUAGE plpgsql AS $$ BEGIN EXECUTE cmd; RETURN 1; END $$",
+        "CREATE TABLE t (s text, n int)",
+        "INSERT INTO t VALUES (NULL, NULL)",
+        "BEGIN",
+        "UPDATE t SET n = 0",
+    ] {
+        execute(&mut a, sql);
+    }
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| {
+            let update = "UPDATE t SET s = x::text, n = (SELECT rta_exec('ALTER TYPE rta_type ALTER ATTRIBUTE b TYPE text')) \
+                          FROM rta_func() x";
+            session(&db, "main").query(update, &[]).map(|_| ()).map_err(|e| e.message.to_string())
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        execute(&mut a, "COMMIT");
+        assert_eq!(
+            waiting.join().expect("the waiting statement"),
+            Err("row type of datum tuple was altered after the datum's creation".to_string())
+        );
+    });
+}

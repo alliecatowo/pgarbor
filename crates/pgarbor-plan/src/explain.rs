@@ -155,7 +155,7 @@ impl ColumnNamer for PlanColumnNamer {
             return Some("MERGE_ACTION()".to_string());
         }
         let name = pgarbor_types::text::format::quote_identifier(cols.get(col.attnum as usize - 1)?).ok()?;
-        if self.qualify {
+        if self.qualify && !alias.is_empty() {
             Some(format!("{}.{}", pgarbor_types::text::format::quote_identifier(alias).ok()?, name))
         } else {
             Some(name)
@@ -355,6 +355,25 @@ pub fn annotate_node(st: &mut PlannerState<'_>, node: &mut PlanNode) -> Result<(
     annotate_all(st, node)
 }
 
+fn note_unshown(st: &mut PlannerState<'_>, node: &PlanNode) -> Result<()> {
+    pgarbor_common::stack::check()?;
+    if let NodeKind::Result(r) = &node.kind
+        && r.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const)
+    {
+        let columns = node.vars.iter().filter_map(|v| match &v.kind {
+            ExprKind::Column(c) if c.levels_up == 0 => Some((node.level, c.rt_index)),
+            _ => None,
+        });
+        st.unshown.extend(columns);
+    }
+    node.children().into_iter().try_for_each(|child| note_unshown(st, child))?;
+    // The relation written to has its name whether or not a scan reads it (`nominalRelation`).
+    if let NodeKind::ModifyTable(m) = &node.kind {
+        st.unshown.remove(&(node.level, m.target.rt));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------------------------
 // Rendering of expressions for properties
 // ---------------------------------------------------------------------------------------------
@@ -515,7 +534,8 @@ impl ColumnNamer for PropNamer<'_, '_> {
             crate::planner::ROWID_ATTNUM => "ctid",
             _ => return None,
         };
-        Some(if self.base.qualify { format!("{alias}.{system}") } else { system.to_string() })
+        let named = self.base.qualify && alias != "\"\"";
+        Some(if named { format!("{alias}.{system}") } else { system.to_string() })
     }
     fn input_ref(&self, index: u32) -> Option<String> {
         self.base.input_ref(index)
@@ -555,29 +575,6 @@ fn window_calls(st: &PlannerState<'_>, node: &PlanNode, sc: Scope<'_>) -> Result
             text.push_str(&format!(" FILTER (WHERE {})", render_one(st, filter, sc)?));
         }
         text.push_str(&format!(" OVER {}", quote_identifier(&w.window_name)?));
-        // `JSON_ARRAYAGG` and `JSON_OBJECTAGG` are written as the aggregate would be, and keep their
-        // clauses.
-        if let ExprKind::WindowFunc(wf) = &expr.kind {
-            if wf.json.is_some() {
-                let mut planned = expr.clone();
-                planned.kind = ExprKind::Aggref(Box::new(Aggref {
-                    agg: wf.func,
-                    name: call.name.clone(),
-                    args: call.args.clone(),
-                    direct_args: Vec::new(),
-                    kind: AggKind::Normal,
-                    distinct: false,
-                    filter: call.filter.clone().map(Box::new),
-                    order_by: Vec::new(),
-                    star: false,
-                    variadic: false,
-                    levels_up: 0,
-                    json: wf.json,
-                }));
-                text = render_one(st, &planned, sc)?;
-                text.push_str(&format!(" OVER {}", quote_identifier(&w.window_name)?));
-            }
-        }
         out.push((expr.clone(), text));
     }
     Ok(out)
@@ -642,6 +639,9 @@ fn ranges_of(st: &PlannerState<'_>, e: &BoundExpr, level: u32) -> Vec<(String, V
             // A member of an inheritance tree stands for all of it.
             if let Some(member) = st.stand_ins.get(&(level, c.rt_index)).and_then(|rt| place(*rt)) {
                 out[at].0.clone_from(&names[member].0);
+            }
+            if st.unshown.contains(&(level, c.rt_index)) {
+                out[at].0.clear();
             }
         }
         true
@@ -976,7 +976,15 @@ fn all_of(st: &PlannerState<'_>, conds: &[(BoundExpr, u32)], sc: Scope<'_>) -> R
 /// True when PostgreSQL's flat range table holds more than one entry: the members of an inheritance tree have one each.
 fn multi_relation(st: &PlannerState<'_>) -> bool {
     // PostgreSQL reads a VALUES list in FROM as a sub-query, so its range table has an entry for each of the two.
-    st.range_names.iter().flatten().map(|(alias, _)| 1 + usize::from(alias == "*VALUES*")).sum::<usize>() > 1
+    let entries = st.range_names.iter().flatten().map(|(alias, _)| 1 + usize::from(alias == "*VALUES*")).sum::<usize>();
+    // A table read through the sub-select that computes its virtual columns for grouping sets is one entry to PostgreSQL,
+    // which puts no sub-select there (`expand_virtual_generated_columns`): the two entries have one name.
+    let wrappers = st.computed.iter().filter(|((level, rt), computed)| {
+        let names = st.range_names.get(*level as usize);
+        let name = |rt: u32| names.and_then(|n| n.get((rt as usize).checked_sub(1)?)).map(|(alias, _)| alias);
+        matches!(computed.members.as_slice(), [only] if name(*only).is_some() && name(*only) == name(*rt))
+    });
+    entries.saturating_sub(wrappers.count()) > 1
         || !st.inherit_scans.is_empty()
         || st.scratch.contains_key(INSERTS_ROWS)
         || st.scratch.contains_key(SET_OPERATION)
@@ -1171,6 +1179,7 @@ struct HiddenScan {
 /// Annotate the whole plan: the root, the sub-plans it references, every CTE body, and any sub-plan no
 /// node references. Each sub-plan is annotated once, with the parameter values of its first reference.
 fn annotate_all(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<()> {
+    note_unshown(st, root)?;
     if matches!(&root.kind, NodeKind::ModifyTable(m) if m.op == ModifyOp::Insert && matches!(m.input.kind, NodeKind::ValuesScan(_))) {
         st.scratch.insert(INSERTS_ROWS, 1);
     }
@@ -1849,7 +1858,8 @@ fn node_props(
                 // PG's target list of ModifyTable is its RETURNING list, read from the statement's rows.
                 NodeKind::ModifyTable(m) if !m.returning.is_empty() => {
                     let row = st.dml_rows.get(&level).map(|r| r.returning_row(&m.target)).unwrap_or_default();
-                    projected = m.returning.iter().map(|e| over_row(e, &row)).collect();
+                    let columns = m.target.meta.columns.len();
+                    projected = m.returning.iter().map(|e| crate::explain_rows::name_whole_rows(over_row(e, &row), columns)).collect();
                     Some((projected.as_slice(), level))
                 }
                 NodeKind::IndexScan(IndexScan { index_only: Some(only), .. }) => {

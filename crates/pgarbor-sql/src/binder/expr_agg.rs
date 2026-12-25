@@ -436,7 +436,6 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
         star,
         variadic: false,
         levels_up: level,
-        json: None,
     };
     Ok(BoundExpr::new(ExprKind::Aggref(Box::new(aggref)), ret))
 }
@@ -576,7 +575,6 @@ pub fn bind_window_call(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, a
         distinct: false,
         filter: filter.map(Box::new),
         ignore_nulls: ignores,
-        json: None,
         window,
     };
     Ok(BoundExpr::new(ExprKind::WindowFunc(Box::new(wf)), ret))
@@ -1154,7 +1152,6 @@ mod tests {
                 star: false,
                 variadic: false,
                 levels_up: 1,
-                json: None,
             })),
             TypeId::INT8,
         );

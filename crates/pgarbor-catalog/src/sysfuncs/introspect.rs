@@ -78,6 +78,7 @@ pub const NAMES: &[&str] = &[
     "aclremove",
     "hash_aclitem",
     "hash_aclitem_extended",
+    "pg_replication_origin_create",
 ];
 
 /// Set-returning procs among [`NAMES`].
@@ -105,6 +106,7 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         "pg_relation_filepath" => relation_filepath(ctx, args),
         "pg_filenode_relation" => filenode_relation(ctx, args),
         "makeaclitem" => makeaclitem(ctx, args),
+        "pg_replication_origin_create" => replication_origin_create(args),
         "acldefault" => acldefault_fn(ctx, args),
         "aclcontains" => aclcontains(ctx, args),
         "aclitemeq" => {
@@ -1037,6 +1039,23 @@ fn options_rows(args: &[Datum]) -> Result<Vec<Datum>> {
         });
     }
     Ok(rows)
+}
+
+/// PostgreSQL's `pg_replication_origin_create` (`replication/logical/origin.c`), up to the point where it
+/// stores the origin: the reserved names and the name's length. PGArbor stores no origins.
+fn replication_origin_create(args: &[Datum]) -> Result<Datum> {
+    let Some(name) = args.first().and_then(Datum::as_str) else {
+        return Err(PgError::internal("pg_replication_origin_create takes a name"));
+    };
+    if name.starts_with("pg_") || name.eq_ignore_ascii_case("none") || name.eq_ignore_ascii_case("any") {
+        return Err(PgError::new(SqlState::RESERVED_NAME, format!("replication origin name \"{name}\" is reserved"))
+            .with_detail("Origin names \"any\", \"none\", and names starting with \"pg_\" are reserved."));
+    }
+    if name.len() > 512 {
+        return Err(PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "replication origin name is too long")
+            .with_detail("Replication origin names must be no longer than 512 bytes."));
+    }
+    Err(PgError::unimplemented("TYP-42", "function pg_replication_origin_create"))
 }
 
 #[cfg(test)]
