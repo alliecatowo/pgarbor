@@ -106,6 +106,21 @@ fn rows_written_by(txn: &pgarbor_core::txn::Txn) -> pgarbor_plan::context::RowsW
 }
 
 impl Session {
+    /// What another session asked for with `pg_log_backend_memory_contexts`.
+    pub(crate) fn log_memory_contexts(&self) {
+        let services = SessionServices {
+            db: &self.db,
+            shared: self.handle.shared(),
+            prepared: &self.prepared,
+            listen: &self.listen,
+            signatures: &self.signatures,
+            database_name: self.database_name().to_string(),
+            in_block: false,
+            read_only: true,
+        };
+        pgarbor_exec::memory_contexts::log(&services, &self.guc, self.handle.shared().id.0);
+    }
+
     /// Keep `env` as the session env, with the settings that come from the GUCs applied: a reused env
     /// may have been built before a SET of these, and the statement binds against `self.env`, so
     /// the applied copy is stored there too.

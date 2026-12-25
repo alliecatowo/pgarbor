@@ -251,7 +251,7 @@ const BACKEND_STATUS_PROCS: &[&str] = &[
 ];
 
 /// Server signalling functions that `ImplModule` leaves unsupported and the executor implements.
-const SIGNAL_PROCS: &[&str] = &["pg_rotate_logfile"];
+const SIGNAL_PROCS: &[&str] = &["pg_rotate_logfile", "pg_log_backend_memory_contexts"];
 
 /// The statistics import functions write the catalog, so the executor implements them.
 const STATS_IMPORT_PROCS: &[&str] =

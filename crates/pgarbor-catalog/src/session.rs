@@ -248,6 +248,17 @@ pub struct ControlData {
     pub oldest_active_xid: u64,
 }
 
+/// Memory a session holds, one kind of thing to a context. The first is the root; the others are its children.
+#[derive(Clone, Debug)]
+pub struct MemoryContext {
+    pub name: &'static str,
+    pub ident: Option<String>,
+    /// Bytes allocated for what the context counts.
+    pub bytes: u64,
+    /// Number of separate allocations.
+    pub blocks: u64,
+}
+
 pub trait SessionInfo {
     /// The oldest transaction id of the database file (`Engine::oldest_xid`).
     fn oldest_xid(&self) -> u64 {
@@ -349,6 +360,10 @@ pub trait SessionInfo {
     /// `None` for a view that is not backed by a database file.
     fn control_data(&self) -> Result<Option<ControlData>> {
         Ok(None)
+    }
+    /// `pg_backend_memory_contexts`.
+    fn memory_contexts(&self) -> Result<Vec<MemoryContext>> {
+        Ok(Vec::new())
     }
     /// `current_query()` (text of the statement being executed).
     fn current_query(&self) -> Option<String> {

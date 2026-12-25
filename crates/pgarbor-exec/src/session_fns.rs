@@ -82,6 +82,7 @@ pub const EXEC_OWNED: &[&str] = &[
     "pg_event_trigger_table_rewrite_reason",
     "pg_notification_queue_usage",
     "pg_cancel_backend",
+    "pg_log_backend_memory_contexts",
     "pg_reload_conf",
     "pg_rotate_logfile",
     "pg_terminate_backend",
@@ -652,6 +653,20 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
                 ));
             }
             Ok(Datum::Bool(signalled))
+        }
+        "pg_log_backend_memory_contexts" => {
+            let pid = i32::try_from(int_arg(args, 0)?).map_err(|_| bad_arg(0))?;
+            let se = ex.se();
+            let found = if pid == se.services.backend_pid() {
+                crate::memory_contexts::log(se.services, se.guc, pid);
+                true
+            } else {
+                se.services.request_memory_log(pid)
+            };
+            if !found {
+                se.notice(crate::error::warning(SqlState::WARNING, format!("PID {pid} is not a PostgreSQL server process")));
+            }
+            Ok(Datum::Bool(found))
         }
         "pg_trigger_depth" => Ok(Datum::Int4(crate::plpgsql::trigger_depth())),
         "pg_export_snapshot" => Ok(Datum::Text(ex.txn().export_snapshot()?)),

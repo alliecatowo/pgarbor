@@ -7,7 +7,6 @@ pub static UNSUPPORTED_RELATIONS: &[UnsupportedRelation] = &[
     UnsupportedRelation(relid::IS_SQL_PARTS),
     UnsupportedRelation(relid::IS_SQL_SIZING),
     UnsupportedRelation(relid::PG_AIOS),
-    UnsupportedRelation(relid::PG_BACKEND_MEMORY_CONTEXTS),
     UnsupportedRelation(relid::PG_SHMEM_ALLOCATIONS),
 ];
 
@@ -18,6 +17,5 @@ pub static UNSUPPORTED_REASONS: &[(Oid, &str, &str)] = &[
     (relid::IS_SQL_PARTS, "information_schema.sql_parts", "static table not materialized"),
     (relid::IS_SQL_SIZING, "information_schema.sql_sizing", "static table not materialized"),
     (relid::PG_AIOS, "pg_catalog.pg_aios", "asynchronous I/O is not implemented"),
-    (relid::PG_BACKEND_MEMORY_CONTEXTS, "pg_catalog.pg_backend_memory_contexts", "memory contexts are not tracked"),
     (relid::PG_SHMEM_ALLOCATIONS, "pg_catalog.pg_shmem_allocations", "shared memory is not used"),
 ];

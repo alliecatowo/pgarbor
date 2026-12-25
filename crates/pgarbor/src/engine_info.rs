@@ -432,6 +432,37 @@ impl EngineServices for SessionServices<'_> {
     fn safe_snapshot_blocking_pids(&self, pid: i32) -> Vec<i32> {
         diag::safe_snapshot_blocking_pids(self.db.engine(), SessionId(pid))
     }
+    fn held_memory(&self) -> Vec<pgarbor_catalog::session::MemoryContext> {
+        use pgarbor_catalog::session::MemoryContext;
+        let mut all = Vec::new();
+        for name in self.prepared.names() {
+            let Some(ps) = self.prepared.get(&name) else { continue };
+            let types = (ps.declared.capacity() + ps.param_types.capacity()) * std::mem::size_of::<pgarbor_types::TypeId>();
+            let bytes = ps.name.capacity() + ps.text.capacity() + types;
+            let blocks = [ps.name.capacity(), ps.text.capacity(), ps.declared.capacity(), ps.param_types.capacity()];
+            all.push(MemoryContext {
+                name: "CachedPlanSource",
+                ident: Some(ps.text.clone()),
+                bytes: bytes as u64,
+                blocks: blocks.iter().filter(|c| **c > 0).count() as u64,
+            });
+        }
+        for c in pgarbor_exec::cursors::listed(self.session_key()) {
+            all.push(MemoryContext {
+                name: "PortalContext",
+                bytes: (c.name.len() + c.statement.len()) as u64,
+                blocks: u64::from(!c.name.is_empty()) + u64::from(!c.statement.is_empty()),
+                ident: Some(c.name),
+            });
+        }
+        all
+    }
+    fn server_log(&self, message: &str) {
+        self.db.server_log(message);
+    }
+    fn request_memory_log(&self, pid: i32) -> bool {
+        self.db.engine().request_memory_log(SessionId(pid))
+    }
     fn database_file(&self) -> Option<std::path::PathBuf> {
         self.db.engine().container().host_path()
     }

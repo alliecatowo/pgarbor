@@ -677,6 +677,14 @@ impl pgarbor_exec::GucAccess for GucTable {
         GucTable::take_seed(self)
     }
 
+    fn held_memory(&self) -> (u64, u64) {
+        let inner = self.inner.borrow();
+        let slots = inner.slots.capacity() * std::mem::size_of::<GucSlot>();
+        let values = inner.slots.iter().map(|s| s.value.capacity()).filter(|c| *c > 0);
+        let (bytes, blocks) = values.fold((slots, 1u64), |(bytes, blocks), c| (bytes + c, blocks + 1));
+        (bytes as u64, blocks)
+    }
+
     fn temp_buffers_used(&self) {
         self.inner.borrow_mut().temp_buffers_used = true;
     }

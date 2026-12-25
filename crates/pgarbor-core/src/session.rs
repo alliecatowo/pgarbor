@@ -25,6 +25,7 @@ use pgarbor_common::time::{Instant, SystemTime, UNIX_EPOCH};
 pub struct Interrupts {
     cancel: AtomicBool,
     terminate: AtomicBool,
+    log_memory: AtomicBool,
     deadline: Mutex<Option<Instant>>,
     parent: Mutex<Option<Weak<SessionShared>>>,
 }
@@ -32,6 +33,13 @@ pub struct Interrupts {
 impl Interrupts {
     pub fn new() -> Interrupts {
         Interrupts::default()
+    }
+    pub fn request_memory_log(&self) {
+        self.log_memory.store(true, Ordering::SeqCst);
+    }
+    /// True once for each request.
+    pub fn take_memory_log(&self) -> bool {
+        self.log_memory.swap(false, Ordering::SeqCst)
     }
     /// A short-lived internal session also observes its calling statement's interrupts.
     pub fn set_parent(&self, parent: &Arc<SessionShared>) {
