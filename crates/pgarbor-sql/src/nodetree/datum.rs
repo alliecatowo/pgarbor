@@ -158,7 +158,7 @@ pub(super) fn image(env: &dyn TypeEnv, ty: Oid, value: &Datum) -> Option<Vec<u8>
         Datum::Float4(v) => word(i64::from(v.to_bits() as i32)),
         Datum::Float8(v) => word(v.to_bits() as i64),
         Datum::Oid(v) => word(i64::from(*v)),
-        Datum::Char(v) => word(i64::from(*v as i8)),
+        Datum::Char(v) => word(i64::from(*v)),
         Datum::Date(v) => word(i64::from(*v)),
         Datum::Time(v) | Datum::Timestamp(v) | Datum::TimestampTz(v) => word(*v),
         Datum::TimeTz(time, zone) => {
@@ -266,7 +266,7 @@ pub(super) fn image(env: &dyn TypeEnv, ty: Oid, value: &Datum) -> Option<Vec<u8>
                                     // A short varlena needs no alignment.
                                     let full = image(env, subtype, v)?;
                                     let payload = full.get(4..)?;
-                                    if payload.len() < 126 {
+                                    if payload.len() <= 126 {
                                         out.push((((payload.len() + 1) as u8) << 1) | 1);
                                         out.extend_from_slice(payload);
                                     } else {
@@ -311,4 +311,39 @@ pub(super) fn write(out: &mut String, ty: Oid, len: i16, byval: bool, bytes: &[u
         out.push_str(&format!("{b} "));
     }
     out.push(']');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::image;
+    use pgarbor_types::range::{Range, RangeBound};
+    use pgarbor_types::{oids, registry, Datum};
+
+    #[test]
+    fn char_datum_is_zero_extended_for_arm64() {
+        let bytes = image(registry::builtin_env(), oids::CHAR, &Datum::Char(200)).expect("char image");
+        assert_eq!(bytes, 200u64.to_le_bytes());
+    }
+
+    #[test]
+    fn range_short_varlena_boundary_is_126_payload_bytes() {
+        let env = registry::builtin_env();
+        let make = |groups: usize| {
+            let num = pgarbor_types::numeric::io::parse_numeric(&"1".repeat(groups * 4)).expect("numeric");
+            let r = Range {
+                type_oid: oids::NUMRANGE,
+                bounds: Some((
+                    RangeBound { value: Some(Datum::Numeric(num)), inclusive: true },
+                    RangeBound { value: None, inclusive: false },
+                )),
+            };
+            image(env, oids::NUMRANGE, &Datum::Range(Box::new(r))).expect("numrange image")
+        };
+        // 62 base-10000 digits with 2-byte short numeric header = 126 payload bytes -> 1-byte varlena header.
+        // 4 (vl_len_) + 4 (rngtypid) + 1 (short hdr) + 126 (payload) + 1 (flags) = 136 bytes.
+        assert_eq!(make(62).len(), 136);
+        // 63 base-10000 digits = 128 payload bytes -> 4-byte varlena header.
+        // 4 (vl_len_) + 4 (rngtypid) + 4 (full hdr) + 128 (payload) + 1 (flags) = 141 bytes.
+        assert_eq!(make(63).len(), 141);
+    }
 }

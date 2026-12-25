@@ -45,7 +45,7 @@ fn token(s: &str) -> String {
     let mut out = String::new();
     let mut chars = s.chars();
     let (first, second) = (chars.next(), chars.next());
-    if matches!(first, Some('<' | '0'..='9'))
+    if matches!(first, Some('<' | '"' | '0'..='9'))
         || (matches!(first, Some('+' | '-')) && matches!(second, Some('0'..='9' | '.')))
     {
         out.push('\\');
@@ -492,12 +492,12 @@ impl<'a> TreeWriter<'a> {
             ExprKind::Row(r) => {
                 let args = self.nodes(&r.args, &mut inputs)?;
                 let anonymous = ty == oids::RECORD;
-                let how = if r.explicit_cast { 1 } else if anonymous { 0 } else { 2 };
+                let how = if r.explicit_cast { 1 } else { 2 };
                 let names: Vec<String> = match anonymous {
                     true => (0..args.len())
                         .map(|i| {
                             let name = r.names.get(i).cloned().unwrap_or_else(|| format!("f{}", i + 1));
-                            format!("\"{}\"", token(&name))
+                            format!("\"{}\"", if name.is_empty() { String::new() } else { token(&name) })
                         })
                         .collect(),
                     false => Vec::new(),
@@ -635,5 +635,22 @@ impl<'a> TreeWriter<'a> {
             }
             _ => return Err(unsupported("this expression")),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::token;
+
+    #[test]
+    fn out_token_matches_pg_quoting() {
+        assert_eq!(token(""), "\"\"");
+        assert_eq!(token("\"a"), "\\\"a");
+        assert_eq!(token("<x"), "\\<x");
+        assert_eq!(token("1a"), "\\1a");
+        assert_eq!(token("-1"), "\\-1");
+        assert_eq!(token("+.5"), "\\+.5");
+        assert_eq!(token("a b(c){d}\\e\n\t"), "a\\ b\\(c\\)\\{d\\}\\\\e\\\n\\\t");
+        assert_eq!(token("plain_name"), "plain_name");
     }
 }

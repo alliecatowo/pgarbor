@@ -48,7 +48,6 @@
 //! lanispl, lanpltrusted, lanplcallfoid, laninline, lanvalidator, lanacl` (NULL).
 use pgarbor_types::catalog_data::estimators::{aggregate_sort_operator, operator_selectivity};
 use crate::env::CatalogEnv;
-use crate::vrel::rowbuild::expr_list;
 use crate::printer::TextOwner;
 use super::pg_type::regproc_oid;
 use super::rowbuild::{d, RowBuilder};
