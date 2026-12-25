@@ -1,0 +1,17 @@
+{
+  "name": "pgarbor",
+  "version": "0.1.0",
+  "author": {
+    "name": "PGArbor"
+  },
+  "description": "Inspect local database branches, query disposable data and rehearse migrations.",
+  "mcpServers": {
+    "pgarbor": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/server.mjs"
+      ]
+    }
+  }
+}

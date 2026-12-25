@@ -1,0 +1,12 @@
+{
+  "name": "pgarbor-tools",
+  "owner": {
+    "name": "PGArbor"
+  },
+  "plugins": [
+    {
+      "name": "pgarbor",
+      "source": "./plugins/pgarbor"
+    }
+  ]
+}
