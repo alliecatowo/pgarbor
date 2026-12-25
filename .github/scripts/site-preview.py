@@ -21,7 +21,8 @@ def live():
 
 def api(route, method="GET", **params):
     url = "https://api.vercel.com/" + route + "?" + urlencode(dict(teamId=team, **params))
-    req = Request(url, method=method, headers={"Authorization": "Bearer " + env["VERCEL_TOKEN"]})
+    key = "VERCEL_PREVIEW_RETIRE_TOKEN" if method == "DELETE" else "VERCEL_TOKEN"
+    req = Request(url, method=method, headers={"Authorization": "Bearer " + env[key]})
     with urlopen(req, timeout=30) as response:
         return json.loads(response.read() or b"{}")
 
@@ -87,5 +88,8 @@ elif (pr["head"]["sha"] == env["HEAD_REV"] and pr["head"]["repo"]["full_name"] =
 else:
     obsolete = []
 for uid in set(obsolete):
+    if not env.get("VERCEL_PREVIEW_RETIRE_TOKEN"):
+        print("Pending operator reconciliation", uid)
+        continue
     api("v13/deployments/" + uid, method="DELETE")
     print("Retired", uid)
