@@ -57,7 +57,7 @@ def publish():
     (out / "config.json").write_text(json.dumps({"version": 3}))
     root.rename(out / "static")
     result = subprocess.check_output([
-        "npx", "--yes", "vercel@69.10.0", "deploy", "--prebuilt", "--environment", "preview", "--yes", "--project", project,
+        "vercel", "deploy", "--prebuilt", "--environment", "preview", "--yes", "--project", project,
         "--meta", f"pgarborPR={number}", "--meta", "revision=" + env["HEAD_REV"], "--json"
     ], cwd=work, text=True)
     data = json.loads(result)
