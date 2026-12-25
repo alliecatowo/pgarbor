@@ -25,7 +25,16 @@ type Line = {
   exports: number;
   exportBytes: string;
 };
+export type TeamCap = {
+  teamId: string;
+  team: string;
+  used: number;
+  limit: number | null;
+  revision: number;
+};
 export type Statement = {
+  runLimits: TeamCap[];
+  canEditLimits: boolean;
   organizationId: string;
   start: string;
   end: string;
@@ -44,7 +53,15 @@ export async function usage(
   const allowed = settings.PGARBOR_PROJECT_TEAMS?.trim().split(/\s+/);
   if (!["current", "previous"].includes(period)) return null;
   const { rows } = await db.query<
-    Line & { members: number; previews: number; start: string; end: string }
+    Line & {
+      revision: number;
+      monthly: number | null;
+      paused: boolean;
+      members: number;
+      previews: number;
+      start: string;
+      end: string;
+    }
   >(
     `
     WITH clock AS (
@@ -62,7 +79,9 @@ export async function usage(
         AND EXISTS (SELECT FROM public."teamMember" tm
                     WHERE tm."teamId"=t.id AND tm."userId"=$2)
     )
-    SELECT (SELECT count(*)::int FROM public.member WHERE "organizationId"=$1) AS members,
+    SELECT coalesce(l.revision,0) AS revision, l.monthly,
+           EXISTS (SELECT FROM public.pga_export_windows WHERE organization=$1) AS paused,
+           (SELECT count(*)::int FROM public.member WHERE "organizationId"=$1) AS members,
            (SELECT count(*)::int FROM public.pga_reviews r JOIN scope s ON s.id=r.team
             WHERE r.expires>statement_timestamp()) AS previews,
            to_char(b.start AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS start,
@@ -75,6 +94,11 @@ export async function usage(
            e.n::int AS exports,(e.n * octet_length(p.image))::text AS "exportBytes",
            coalesce(q.days,'[]'::jsonb) AS "sqlDays"
     FROM scope t CROSS JOIN bounds b
+    LEFT JOIN LATERAL (
+      SELECT revision, monthly FROM public.pga_run_limits
+      WHERE organization=$1 AND team=t.id AND at < b.cutoff
+      ORDER BY revision DESC LIMIT 1
+    ) l ON true
     LEFT JOIN public.pga_projects p ON p.team=t.id AND p.status='ready' AND p.finished_at<b.cutoff
     LEFT JOIN LATERAL (
       SELECT count(*) AS n FROM public.pga_events e
@@ -105,7 +129,26 @@ export async function usage(
     [actor.organizationId, actor.userId, allowed ?? [], period === "previous"],
   );
   if (!rows.length) return null;
+  const teams = new Map<string, TeamCap>();
+  for (const row of rows) {
+    if (!row.project) continue;
+    const team = teams.get(row.teamId) ?? {
+      team: row.team,
+      teamId: row.teamId,
+      used: 0,
+      limit: row.monthly,
+      revision: row.revision,
+    };
+    team.used += row.sqlDays.reduce((n, day) => n + day.runs, 0);
+    teams.set(row.teamId, team);
+  }
   return {
+    runLimits: [...teams.values()],
+    canEditLimits:
+      period === "current" &&
+      !rows[0].paused &&
+      settings.PGARBOR_EXPORT_ONLY !== "1" &&
+      !!process.env.PGARBOR_COMPUTE_SOCKET,
     organizationId: actor.organizationId,
     start: rows[0].start,
     end: rows[0].end,

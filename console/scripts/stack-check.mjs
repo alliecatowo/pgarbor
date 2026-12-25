@@ -335,13 +335,55 @@ try {
       sqlDays.find((d) => d.day === selectedDay).runs,
     );
     expect(JSON.stringify(statement)).not.toContain("missing_table");
+    const caps = monthly.getByRole("region", { name: "Team run limits" });
+    expect(statement.runLimits).toEqual([
+      {
+        teamId: team,
+        team: expect.any(String),
+        limit: null,
+        revision: 4,
+        used: 5,
+      },
+    ]);
+    expect(statement.canEditLimits).toBe(true);
+    await caps.locator("summary").first().click();
+    await expect(caps.getByText("#4 · 5 → No cap")).toBeVisible();
+    await expect(caps.getByText(/^Actor ID ·/)).toHaveCount(4);
+    const actorId = (
+      await caps
+        .getByText(/^Actor ID ·/)
+        .first()
+        .innerText()
+    ).split(" · ")[1];
+    expect(JSON.stringify(statement)).not.toContain(actorId);
+    await caps.getByText("Manage monthly cap").click();
+    await caps.getByLabel("Runs per month").fill("6");
+    await caps.getByRole("button", { name: "Save cap" }).click();
+    await expect(caps.getByText("Near cap", { exact: true })).toBeVisible();
+    await expect(caps.getByText("#5 · No cap → 6")).toBeVisible();
+    await expect(caps.getByText("Manage monthly cap")).toHaveCount(1);
+    await expect(caps.getByText(/^Actor ID ·/)).toHaveCount(5);
+    expect((await (await allowance()).json()).monthly.limit).toBe(6);
+    expect(
+      await monthly.evaluate((el) => el.scrollWidth <= el.clientWidth),
+    ).toBe(true);
+    await caps.getByText("Manage monthly cap").click();
+    await caps.getByRole("button", { name: "Remove cap" }).click();
+    await expect(caps.getByText("#6 · 6 → No cap")).toBeVisible();
+    await caps.locator("summary").first().click();
     await page.setViewportSize({ width: 1280, height: 900 });
+    console.log(
+      "Owner overview, mobile cap edits, revision history and private export passed",
+    );
     const before = await allowance();
     expect(before.headers()["cache-control"]).toContain("no-store");
     expect((await before.json()).used).toBe(5);
     await admin.query("UPDATE member SET role='admin' WHERE role='owner'");
     expect((await (await allowance()).json()).monthly.editable).toBe(false);
-    expect((await cap(5, 4)).status()).toBe(404);
+    expect((await cap(5, 6)).status()).toBe(404);
+    expect(
+      (await context.request.get(api + "/run-limits?through=6")).status(),
+    ).toBe(404);
     await admin.query("UPDATE member SET role='owner' WHERE role='admin'");
     await admin.query("UPDATE member SET role='member' WHERE role='owner'");
     expect((await allowance()).status()).toBe(404);

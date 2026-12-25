@@ -62,13 +62,21 @@ For a team running a migration trial, you might allow 100 server runs each month
 
 This setting counts admitted server requests. It does not limit project builds, storage, downloads or browser SQL. The private pilot has no checkout or overage charges.
 
+## Review team caps and changes
+
+Open **Teams → Monthly usage → Team run limits** as an organization owner. Paused teams appear first, followed by teams at or above their cap, then those at 80% or more. Only enabled teams you belong to with a verified snapshot at the cutoff appear. A team can have more runs than its limit if someone lowered the cap after the runs started.
+
+Expand a team to see its ID and change history. Each revision shows the previous and new limits, the time in UTC and the actor’s account ID. Use **Older changes** to page back. Select **Last month** to see the limit recorded at month end. Later edits stay out of that view.
+
+To adjust a current limit, open **Manage monthly cap** in the team row. The change applies to all its projects. A team pause leaves local work available. During an operator’s export-only window you can review recorded changes, but you cannot edit caps.
+
 ## Find the projects using your runs
 
 Organization owners can open **Teams → Monthly usage → Server SQL** after a run. Pick this month or last month, then select an active UTC day to compare projects. Each bar shows the project's share of accepted requests across enabled teams you belong to. The hourly allowance applies separately to each team.
 
 A run that crosses midnight belongs to the day it started. Failed runs and time before a disconnect count toward elapsed time. Blue segments show disconnects separately from failures in red. An unmeasured run may still be in progress. Refresh after it finishes. If an outcome stays missing, ask your operator to check the runner. The console withholds the plan recommendation when timings are incomplete.
 
-**Usage JSON** downloads the whole selected month even when the chart shows one day. It includes daily counts and elapsed milliseconds for each project. It excludes SQL text and results. Keep the file private because it identifies teams and projects.
+**Usage JSON** downloads the whole selected month even when the chart shows one day. It includes daily counts and elapsed milliseconds for each project, plus the cap and revision for each team at the cutoff. It excludes SQL text, results and actor IDs. Keep the file private because it identifies teams and projects.
 
 ## Keep working during a pause
 

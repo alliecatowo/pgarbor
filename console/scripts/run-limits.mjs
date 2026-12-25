@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import assert from "node:assert/strict";
+import { limitHistory } from "../lib/limit-history.ts";
 import { serverSql } from "../lib/server-sql.ts";
 
 export async function runLimits({
@@ -77,6 +78,47 @@ export async function runLimits({
         )
       ).rows,
       [0, 1, null].map((monthly) => ({ actor: actor.userId, monthly })),
+    );
+    const history = (through, person = actor, settings = process.env) =>
+      limitHistory(
+        web,
+        team.id,
+        person,
+        new Request(origin + "?through=" + through),
+        origin,
+        settings,
+      );
+    for (const cursor of ["0", "-1", "2147483648", "1e2", "4.5"])
+      assert.equal((await history(cursor)).status, 404);
+    assert.equal((await history(3, sam)).status, 404);
+    assert.equal(
+      (await history(3, { ...actor, organizationId: "wrong" })).status,
+      404,
+    );
+    assert.equal((await history(3, actor, {})).status, 404);
+    const original = await history(3);
+    assert.match(original.headers.get("cache-control"), /no-store/);
+    const revisions = await original.json();
+    assert.deepEqual(
+      revisions.map((r) => [r.actor, r.revision, r.before, r.after]),
+      [
+        [actor.userId, 3, 1, null],
+        [actor.userId, 2, 0, 1],
+        [actor.userId, 1, null, 0],
+      ],
+    );
+    for (let i = 3; i < 14; i++)
+      assert.equal((await put(i === 13 ? null : i, i)).status, 204);
+    const latest = await (await history(14)).json();
+    assert.equal(latest.length, 10);
+    const older = await (await history(latest.at(-1).revision - 1)).json();
+    assert.deepEqual(
+      [...latest, ...older].map((r) => r.revision),
+      Array.from({ length: 14 }, (_, i) => 14 - i),
+    );
+    assert.deepEqual(await (await history(3)).json(), revisions);
+    console.log(
+      "Owner-only run limit revision pages and pinned history passed",
     );
     console.log(
       "Team monthly caps, stale edits, UTC cutoff, export and permission checks passed",
