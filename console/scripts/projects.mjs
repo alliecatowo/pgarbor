@@ -2,13 +2,13 @@
 import assert from "node:assert/strict";
 import { execFileSync as exec } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { Pool } from "pg";
 import { betterAuth } from "better-auth";
-import { getMigrations } from "better-auth/db/migration";
+import { setup } from "./runtime-roles.mjs";
 import { directory } from "../lib/directory.mjs";
 import { projects } from "../lib/projects.ts";
 import { checkFixture } from "./fixtures.mjs";
@@ -26,7 +26,7 @@ const docker = (...args) =>
     encoding: "utf8",
     env: { ...process.env, POSTGRES_PASSWORD: password },
   }).trim();
-let pool, container, network;
+let pool, web, container, network;
 try {
   const image =
     "postgres@sha256:ee424c089b6914364967a22e5a14775073126c4ac9e6b4b2e377d48dfea46f4f";
@@ -52,15 +52,17 @@ try {
       await delay(500);
     }
   }
+  const urls = await setup(pool, port);
+  web = new Pool({ connectionString: urls.pgarbor_web });
   const opts = {
-    database: pool,
+    database: web,
     secret: randomBytes(32).toString("hex"),
     baseURL: origin,
     emailAndPassword: { enabled: true },
     rateLimit: { enabled: true, storage: "database" },
     plugins: [directory()],
   };
-  await (await getMigrations(opts)).runMigrations();
+
   if (process.argv.includes("image")) {
     network = docker(
       "network",
@@ -104,8 +106,10 @@ try {
         {
           env: {
             ...process.env,
-            DATABASE_URL:
-              "postgres://postgres:" + password + "@directory:5432/postgres",
+            DATABASE_URL: urls.pgarbor_worker.replace(
+              "127.0.0.1:" + port,
+              "directory:5432",
+            ),
           },
           timeout: 90000,
           stdio: ["ignore", "inherit", "inherit"],
@@ -113,18 +117,18 @@ try {
       );
     }
     return exec(process.execPath, ["worker/start.mjs", command], {
-      env: { ...process.env, DATABASE_URL: connectionString },
+      env: {
+        PATH: process.env.PATH,
+        HOME: dir,
+        DATABASE_URL: urls.pgarbor_worker,
+        PGARBOR_PROJECT_TEAMS: process.env.PGARBOR_PROJECT_TEAMS,
+        PGARBOR_REVIEW_CLEANUP: process.env.PGARBOR_REVIEW_CLEANUP,
+        PGARBOR_BIN: process.env.PGARBOR_BIN,
+      },
       timeout: 60000,
       stdio: ["ignore", "inherit", "inherit"],
     });
   };
-  worker("migrate");
-  await pool.query(await readFile("migrations/001-projects.sql", "utf8"));
-  await pool.query(await readFile("migrations/003-usage.sql", "utf8"));
-  await pool.query(await readFile("migrations/004-reviews.sql", "utf8"));
-  await pool.query(
-    await readFile("migrations/005-review-deliveries.sql", "utf8"),
-  );
   const { api } = betterAuth(opts);
   const name = "Maple";
   const res = await api.signUpEmail({
@@ -157,7 +161,7 @@ try {
   const actor = { userId, organizationId };
   const call = (data, id, scope = team.id) =>
     projects(
-      pool,
+      web,
       scope,
       actor,
       new Request(
@@ -209,13 +213,13 @@ try {
   );
   assert.equal((await call(null, id, other.id)).status, 404);
   assert.equal(
-    (await projects(pool, team.id, sam, new Request(origin), origin)).status,
+    (await projects(web, team.id, sam, new Request(origin), origin)).status,
     200,
   );
   assert.equal(
     (
       await projects(
-        pool,
+        web,
         team.id,
         sam,
         new Request(origin + "?download=" + id),
@@ -226,7 +230,7 @@ try {
   );
   const post = (user, from) =>
     projects(
-      pool,
+      web,
       team.id,
       user,
       new Request(origin, {
@@ -264,7 +268,7 @@ try {
   );
   await checkUsage({ pool, actor, sam, id, clone, team, other });
   const checkRevocation = await checkFixture({
-    pool,
+    pool: web,
     team,
     actor,
     id,
@@ -275,8 +279,8 @@ try {
   const { events } = await (await call()).json();
   assert.equal(events.filter((e) => e.github_run).length, 2);
   assert.ok(events.every((e) => !("actor" in e)));
-  await checkReviews({ pool, team, actor, sam, id, clone });
-  await checkGitHubApp({ pool, team, other, actor, id, worker });
+  await checkReviews({ web, pool, team, actor, sam, id, clone });
+  await checkGitHubApp({ web, pool, team, other, actor, id, worker });
   const pendingResults = await Promise.all(
     [1, 2, 3, 4].map((n) => call({ name: "Test " + n, template: "blank" })),
   );
@@ -321,7 +325,8 @@ try {
     await check({
       opts,
       dir,
-      connectionString,
+      connectionString: urls.pgarbor_web,
+      admin: pool,
       userId,
       organizationId,
       team: other,
@@ -333,6 +338,7 @@ try {
   );
 } finally {
   try {
+    await web?.end();
     await pool?.end();
   } finally {
     if (container) docker("stop", container);

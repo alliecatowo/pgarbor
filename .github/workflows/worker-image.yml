@@ -12,6 +12,8 @@ on:
       - 'console/lib/projects.ts'
       - 'console/migrations/**'
       - 'console/scripts/projects.mjs'
+      - 'console/scripts/control.mjs'
+      - 'console/scripts/runtime-roles.mjs'
       - 'console/pnpm*.yaml'
       - 'console/package.json'
       - '.mise/tasks/platform'
