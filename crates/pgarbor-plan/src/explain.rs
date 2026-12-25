@@ -1849,7 +1849,8 @@ fn node_props(
                 // PG's target list of ModifyTable is its RETURNING list, read from the statement's rows.
                 NodeKind::ModifyTable(m) if !m.returning.is_empty() => {
                     let row = st.dml_rows.get(&level).map(|r| r.returning_row(&m.target)).unwrap_or_default();
-                    projected = m.returning.iter().map(|e| over_row(e, &row)).collect();
+                    let columns = m.target.meta.columns.len();
+                    projected = m.returning.iter().map(|e| crate::explain_rows::name_whole_rows(over_row(e, &row), columns)).collect();
                     Some((projected.as_slice(), level))
                 }
                 NodeKind::IndexScan(IndexScan { index_only: Some(only), .. }) => {

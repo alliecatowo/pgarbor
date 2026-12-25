@@ -79,6 +79,10 @@ impl DmlRows {
 /// as that row again: PG prints `t.*`.
 pub(crate) fn name_whole_rows(e: BoundExpr, columns: usize) -> BoundExpr {
     let whole = e.clone().transform(&mut |x: BoundExpr| {
+        // A version of the row that may be absent is still one Var to PG (`transformWholeRowRef`).
+        if let Some(var) = unless_absent(&x) {
+            return Ok(var);
+        }
         let ExprKind::Row(row) = &x.kind else { return Ok(x) };
         if row.explicit_cast || x.ty.oid == pgarbor_types::oids::RECORD || row.args.len() != columns {
             return Ok(x);
@@ -95,6 +99,17 @@ pub(crate) fn name_whole_rows(e: BoundExpr, columns: usize) -> BoundExpr {
         })
     });
     whole.unwrap_or(e)
+}
+
+/// The whole row in `CASE WHEN t.tableoid IS NULL THEN NULL ELSE t.* END`, which is how a row that may be absent is
+/// read.
+fn unless_absent(e: &BoundExpr) -> Option<BoundExpr> {
+    let ExprKind::Case(case) = &e.kind else { return None };
+    let (None, [arm], Some(row)) = (&case.arg, case.arms.as_slice(), &case.default) else { return None };
+    let ExprKind::NullTest(test) = &arm.cond.kind else { return None };
+    let (ExprKind::Column(id), ExprKind::Column(var)) = (&test.arg.kind, &row.kind) else { return None };
+    let absent = test.is_null && matches!(&arm.result.kind, ExprKind::Const(_));
+    (absent && var.attnum == 0 && id.attnum < 0 && id.rt_index == var.rt_index).then(|| (**row).clone())
 }
 
 fn version(target: &ModifyTarget, rt: u32) -> Vec<BoundExpr> {
