@@ -1,6 +1,6 @@
 # PGArbor master handoff
 
-Written 2026-12-24 for the next engineer or agent (Codex), last updated that day at 17:30, with the weekly usage at 99%. It says what PGArbor is meant to become, how it is built and
+Written 2026-12-24 for the next engineer or agent (Codex), last updated that day at 17:45, with the weekly usage at 99%. It says what PGArbor is meant to become, how it is built and
 why, where it stands, what was being worked on, what is open and how to work faster than we did.
 Numbers come from real runs and name their revision. Where something was not checked, it says so.
 
@@ -63,8 +63,7 @@ of the worst gaps (missing `pgcrypto`, very slow serial columns) are visible in 
 - **The test library.** Many regression files need functions from PostgreSQL's `regress.c`. We have them in Rust in
   `crates/pgarbor-regress`, behind the cargo feature `regress-library`, off by default. All numbers since `c802e68a9` were measured with it.
   Always say so next to the number.
-- **One isolation file, `multiple-row-versions`, ran into a time limit** in the full run on an overloaded machine. It
-  passed three times out of three alone, on this build and on the one before. It is counted as passing.
+- **`multiple-row-versions` can run into a time limit** on an overloaded machine. It passed in the full run of `ecd4b23df`.
 - PostgreSQL itself fails 32 regression files in our setup (platform, collation, libraries). So 29 regression files and
   5 isolation files are really ours.
 - 2 recorded cases differ on a Mac only, in the last digit of a floating point function. 9 cases can't be recorded by
@@ -87,7 +86,8 @@ Extensions `unaccent`, `fuzzystrmatch`, `tablefunc`, `dict_int`, `dict_xsyn`, `u
 same-named tables of two schemas in one query; views that read the wrong table; drivers (server-side cursors, JDBC key lookup, 65,535
 parameters); `VACUUM` that gives room back while others work; query identifiers; `DROP DATABASE` that waits for sessions to leave; indexes for
 `LIKE` in the default collation; simple sub-queries of `UPDATE ... FROM` and `DELETE ... USING` are merged like in `SELECT`; JSON aggregates as
-PostgreSQL builds them; B-tree sizes with deduplication; PostgreSQL's C test library.
+PostgreSQL builds them; B-tree sizes with deduplication; PostgreSQL's C test library; `VACUUM` that frees every row no open snapshot can see (#234);
+direct changes to some system catalogs; a table's own row type in its defaults and partition key; `postmaster.pid` and control data.
 
 ## 3. Your first hour
 
@@ -374,7 +374,7 @@ layer can only scan forward (`KvRead::scan`). Add a backward scan to the trait, 
 
 | Unit | PostgreSQL files | What it brings |
 |---|---|---|
-| Path search with partial paths (#237), in work on `wip/planner-port`, see section 10 | `allpaths.c`, `joinpath.c`, `pathnode.c`, `costsize.c` | parallel plans by cost: `select_parallel`, `join_hash`, `incremental_sort`, `select_distinct`, parts of `partition_aggregate`, `aggregates`, `memoize` |
+| Path search with partial paths (#237), about half written on `wip/planner-port`, see section 10 | `allpaths.c`, `joinpath.c`, `pathnode.c`, `costsize.c` | parallel plans by cost: `select_parallel`, `join_hash`, `incremental_sort`, `select_distinct`, parts of `partition_aggregate`, `aggregates`, `memoize` |
 | Join order, partitionwise joins | `joinrels.c`, `relnode.c`, `equivclass.c` | `join` and `partition_join`, together the largest part of all differing lines |
 | The rest of sub-query pull-up: `MERGE` sources, and sub-queries that need a computed value below an outer join | `prepjointree.c` | better plans for `MERGE` and `UPDATE ... FROM` |
 | Printing of SQL | `ruleutils.c` | the rest of `create_view`, `rules`, dumps |
@@ -406,15 +406,15 @@ the statements those tools send, about 15 batches, which mostly matched; the too
 
 ## 9. PostgreSQL's test files that still differ
 
-Differing lines at `c802e68a9`. Later landings improved some.
+Differing lines at `ecd4b23df`, with what landed after it in brackets.
 
 | Lines | Regression files | Mostly |
 |---|---|---|
-| 0 since then | conversion, create_type, foreign_key, copy2, alter_generic, select_views, vacuum_parallel, regex | landed, confirmed in single runs |
-| closer since then | generated_virtual 2, sqljson 20, misc_functions 121, groupingsets 167, updatable_views 172, returning 104, subselect 267 | |
-| 12 to 45 | temp 12, sysviews 23, opr_sanity 25, privileges 27, update 30, stats 30, rowsecurity 32, create_table 42, select_distinct 43, attribute_version 45 | single causes |
-| 50 to 120 | rowtypes 57, memoize 77, create_view 81, union 95, alter_table 99, rangefuncs 110, merge 116, rowtypes_alter 116 | row types, catalogs, plans |
-| over 150 | equivclass 154, with 155, encoding 202, and the plan-heavy files: aggregates, join_hash, select_parallel, partition_aggregate, partition_prune, subselect, **join, partition_join** | plans, except `encoding` |
+| 0 since then | `generated_virtual`, `attribute_version` | landed, confirmed in single runs |
+| 6 to 45 | tsrf 6, temp 12, sqljson 18 (10), opr_sanity 20, sysviews 23, privileges 27, update 30, stats 30, rowsecurity 32, create_table 42, select_distinct 43 | single causes |
+| 50 to 120 | rowtypes 57, memoize 77, create_view 81 (61), union 95, alter_table 98, returning 104, rangefuncs 110, merge 116 (110), rowtypes_alter 116 | row types, catalogs, plans |
+| 121 to 270 | misc_functions 121, equivclass 154, with 155, groupingsets 163, aggregates 169, incremental_sort 170, updatable_views 172, encoding 202, collate.icu.utf8 208, inherit 231, subselect 267 | plans, except `encoding`, `misc_functions` and `collate.icu.utf8` |
+| over 370 | join_hash 376, select_parallel 381, partition_prune 517, partition_aggregate 547, **join 1,598, partition_join 1,630** | plans |
 
 **The cause for each file is in the newest comment on #188.** 382 of the 2,171 plans in these files differed at `c802e68a9`: 134 are the same plan
 with other text, 91 join method or order, 64 parallel plans, 32 sub-plans (#237).
@@ -422,12 +422,11 @@ with other text, 91 join method or order, 64 parallel plans, 32 sub-plans (#237)
 - `encoding` needs text values with bytes that are invalid in the character set. Our text is a Rust `String`, which can't hold them.
 - `temp` needs a real limit on the memory of temporary tables (`temp_buffers`) and cursors that hold pages.
 - `rowsecurity` needs stored expressions as trees (`pg_node_tree`), next to self-join removal under policies.
-- `generated_virtual` and `sqljson` need the column order PostgreSQL gives the input of a grouping (`make_group_input_target`).
+- `sqljson` needs `make_sort_input_target` of `planner.c` for its last 10 lines.
 
 | Lines | Isolation files | Cause |
 |---|---|---|
-| 12 | eval-plan-qual-rowtype-alter | row type change while waiting |
-| 16 | intra-grant-inplace | needs `DELETE FROM pg_class` |
+| 1 | intra-grant-inplace | says `relation ... does not exist` instead of `cache lookup failed` |
 | 16 | rowtypes-alter | |
 | 19 | eval-plan-qual-dropped-column | set-returning function is inlined with a coercion layer |
 | 41 | eval-plan-qual | |
@@ -435,42 +434,44 @@ with other text, 91 join method or order, 64 parallel plans, 32 sub-plans (#237)
 
 ## 10. Work that was cut off
 
-Weekly usage was at 98% when this was written, and it resets on December 29. A script on the owner's Mac pushes the work of every
+Weekly usage was at 99% when this was written, and it resets on December 29. A script on the owner's Mac pushes the work of every
 engineer to `wip/<name>` every 5 minutes, committed or not. A commit called `wip: snapshot of unfinished work, not built or tested` is exactly that:
 it may not compile. A `wip` branch is removed when its work has landed on `parity/integration`. So **a `wip` branch that still exists is
 unfinished work**: merge `parity/integration` into it, read its last commits, finish it, check it and land it.
 
-**Exactly what is going on at 17:08**
+**State on December 24 at 17:45, when the engineers were told to save and stop**
 
-| Branch | What | Lines not landed | Files it is in | Next step |
-|---|---|---|---|---|
-| `wip/planner-port` | **PostgreSQL's planner, ported file by file** (#237). Clears more test files than anything else | 0, still reading the source | `pgarbor-plan/src/optimizer/` (new) | see below |
-| `wip/nodetree-1` | stored expressions in PostgreSQL's own format, `pg_node_tree` (`rowsecurity`) | 1,535 | `sql/src/nodetree/`, `catalog/src/nodetree.rs`, `catalog/src/vrel/` | finish, compare trees of about 60 expressions with 18.7, land |
-| `wip/catdml-1` | direct changes to system catalogs, `CAT-35` (`create_view`, `merge`, `intra-grant-inplace`) | 1,089 | `catalog/src/ddl/catalog_dml.rs`, `depend.rs`, `vrel/pg_depend.rs`, `exec/src/catalog_update.rs` | finish; test rollback, reopening after a kill, bad values; land |
-| `wip/server-1` | `postmaster.pid`, control data, memory reports, support functions, replication origins, `temp_buffers` (`misc_functions`, `temp`) | 600 | `catalog/src/sysfuncs/{control_data,server_files}.rs`, `cli/src/pid_file.rs`, `core/src/alloc.rs` | finish item by item, land |
-| `wip/horizon-1` | `VACUUM` frees rows no snapshot can see (#234). **Touches stored data** | 198 | `exec/src/{row_order,heap_space}.rs`, `common/src/rowver.rs`, amendment `core-vacuum-horizon` | in the landing queue. Run the stress test of section 14 on it again before `main` |
-| `wip/cat-1` | partition bounds, partition checks, system views (`update`, `create_table`, `sysviews`) | 134 | `catalog/src/partition.rs`, `sql/src/binder/ddl_partition.rs` | being tested for landing. After it: user operator classes in partition keys, `privileges`, `pg_locks` rows for indexes and TOAST |
-| `wip/rowtype-2` | a table's own row type in `DEFAULT`, `CHECK` and the partition key; types that change during a statement (`attribute_version`, `rowtypes_alter`) | 132 | `catalog/src/ddl/table.rs`, `pending.rs`, `sql/src/binder/ddl_table.rs` | finish, land |
-| `wip/text-6` | constant group keys, conditions in `HAVING`, plan text (`rowtypes`, `with`, `returning`, `rangefuncs`) | 71 | `plan/src/{agg,explain,planner,simplify}.rs` | finish, land |
-| `wip/prep-3` | column order below grouping (`generated_virtual` 2 lines left, `sqljson` 20) | 64 | `plan/src/build.rs` | in the landing queue |
-| `wip/fast-1` | faster and smaller builds, see section 4 | 104 test files moved | `crates/pgarbor/tests/` | compile, compare the number of tests, land |
-| `wip/ext-5` | extension `seg`: its own test passes, version 1.2 is missing | | | nobody works on it |
+| Branch | What | State | Next step |
+|---|---|---|---|
+| `wip/planner-port` | **PostgreSQL's planner, ported file by file** (#237). Clears more test files than anything else | about 7,000 lines. **Does not compile, nothing tested** | see below |
+| `wip/nodetree-1` | stored expressions in PostgreSQL's own format, `pg_node_tree` (`rowsecurity`) | about 1,900 lines with a test that compares trees | finish the missing node types, land |
+| `wip/catdml-2` | after `catdml-1`, which landed: views over dropped columns, alias names, `COPY` into catalogs, error codes. **`DELETE FROM pg_class` on `parity/integration` removes the whole relation; PostgreSQL removes only the row** | about 180 lines | that repair first, then `merge` (110 lines left) and `create_view` (61) |
+| `wip/server-1` | second part: replication origins, memory contexts, support functions, `temp_buffers` (`misc_functions`, `temp`) | about 640 lines | land what is finished |
+| `wip/cat-1` | partition bounds, partition checks, system views (`update`, `create_table`, `sysviews`) | finished, in the landing queue | then user operator classes in partition keys, `privileges`, `pg_locks` rows for indexes and TOAST |
+| `wip/text-7` | names in the plan of an empty result (`tsrf`, a file that passed before `ecd4b23df`) | about 30 lines, with a test | land, then `rowtypes`, `with`, `returning`, `rangefuncs` |
+| `wip/rowtype-3` | the row type a recheck reads after waiting for a lock (`eval-plan-qual*`), `rowtypes_alter` | about 70 lines, begun | `execMain.c`, `plancache.c`, `typcache.c` |
+| `wip/coll-1` | `collate.icu.utf8` | about 70 lines, begun | `pg_locale_icu.c`, `varlena.c` |
+| `wip/views-3` | `updatable_views`, `rowsecurity` | begun | `rewriteHandler.c`, `rowsecurity.c` |
+| `wip/ext-5` | extension `seg`: its own test passes | version 1.2 is missing | nobody works on it |
 
-Landed after this table was written: `horizon-1`, `prep-3`, `catdml-1`, `fast-1`, `rowtype-2`, `text-6` and the first part of `server-1`. The engineers
-went on in `wip/catdml-2` (rest of `create_view` and `merge`, `COPY` into catalogs), `wip/rowtype-3` (`eval-plan-qual*`, `rowtypes_alter`), `wip/views-3`
-(`updatable_views`, `rowsecurity`), `wip/coll-1` (`collate.icu.utf8`, `stats`) and a new `text` branch (`tsrf` first).
+Landed this afternoon: `horizon-1`, `prep-3`, `catdml-1`, `fast-1`, `rowtype-2`, `text-6` and the first part of `server-1`.
 
-**The planner port, if it was cut off.** It lives in `crates/pgarbor-plan/src/optimizer/` and follows PostgreSQL function by function with the same
-names: `pathnodes.rs`, `pathnode.rs`, `costsize.rs`, `allpaths.rs`, `joinpath.rs`, `joinrels.rs`, `relnode.rs`, `pathkeys.rs`, `equivclass.rs`, the
-upper half of `planner.c`, and `createplan.rs`, which turns a path into our existing plan nodes, so the executor stays as it is. Selectivity, index
-matching, partition pruning, simplification and pull-up are reused through adapters.
+**The planner port.** It lives in `crates/pgarbor-plan/src/optimizer/` and has PostgreSQL's file and function names.
+[`STATUS.md`](https://github.com/alliecatowo/pgarbor/blob/wip/planner-port/crates/pgarbor-plan/src/optimizer/STATUS.md) next to the code lists every open point.
 
-1. See which of these files exist, and write the missing ones in that order.
-2. Fix the compile errors in bulk: `cargo check -p pgarbor-plan`.
-3. Switch the planner over. Query shapes the port can't do yet go to the old planner until it can.
-4. Check once: `cargo test -p pgarbor --test it`, the regression files `join`, `partition_join`, `select_parallel`, `join_hash`, `subselect`, `aggregates`,
-   `partition_aggregate`, `memoize` and `incremental_sort`, and the random queries. **No wrong rows**, whatever the plans look like.
-5. Remove the code it replaces (`joins/`, `parallel.rs`, `partitionwise.rs`, `partition_agg.rs`, `cost.rs` and others), then land it.
+- **Written:** everything a `FROM` clause needs, from `pathnode.c`, `allpaths.c`, `joinpath.c`, `joinrels.c`, `relnode.c`, `pathkeys.c`, the join, sort, append and gather
+  costs of `costsize.c`, and the matching parts of `createplan.c`.
+- **Not started:** the upper half, `planner.c` and `prepunion.c` (grouping, `DISTINCT`, `UNION`, windows, `LIMIT`).
+- **Old code moved as it is:** equivalence classes, clause sizes, placeholders, the join tree.
+
+1. Fix the compile errors (30 known, the borrow checker has not run yet): `cargo check -p pgarbor-plan`, then `cargo check -p pgarbor-exec`.
+2. Write the missing joins in the executor: right semi and right anti joins, and a hash table that parallel workers fill together. **Until that exists, leave
+   `parallel_mode_ok` off: each worker would build a table of its own from part of the rows, and the result would be wrong.**
+3. Shapes for which `optimizer::paths` returns `None` go to the older code. The old join search is gone from this branch; it is `crates/pgarbor-plan/src/joins/` in
+   commit `858ae42f6`.
+4. Then `planner.c`, beginning with `apply_scanjoin_target_to_paths`.
+5. Check once: `cargo test -p pgarbor --test it`, the regression files `join`, `partition_join`, `select_parallel`, `join_hash`, `subselect`, `aggregates`,
+   `partition_aggregate`, `memoize` and `incremental_sort`, and the random queries. **No wrong rows**, whatever the plans look like. Then remove what it replaces and land it.
 
 Until it lands, leave join methods, costs, `Append`, `UNION`, `DISTINCT` and grouping methods in the old planner alone.
 
