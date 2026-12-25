@@ -16,6 +16,7 @@ use crate::reports::{BranchRow, BranchSpaceRow};
 
 pub mod basic;
 pub mod detach_export;
+pub mod dx;
 pub mod apply;
 pub mod diff;
 pub mod exec;
@@ -24,6 +25,7 @@ pub mod link;
 pub mod reset_compare;
 pub mod snapshot;
 pub mod tree;
+pub mod url;
 
 /// Route a `branch` subcommand.
 pub fn run(ctx: &mut Ctx, cmd: &BranchCommand) -> CliResult<Exit> {

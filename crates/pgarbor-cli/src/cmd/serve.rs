@@ -59,6 +59,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     let mut host = opts.host.clone();
     let mut max_connections = opts.max_connections;
     let mut max_prepared_transactions = opts.max_prepared_transactions;
+    let branch_port_range = branch_port_range(&settings)?;
     for (name, value) in &settings {
         match name.to_ascii_lowercase().as_str() {
             "max_connections" => {
@@ -90,6 +91,36 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         },
     )?;
     let crate::paths::BoundBranch { id: branch_id, name: branch } = crate::paths::bind_listener_branch(&db, &params.target)?;
+    if !opts.read_only {
+        if let Ok(sweep) = db.engine().branches().sweep_expired(crate::humanize::now_unix_ms(), |_| false) {
+            for name in &sweep.deleted {
+                ctx.info(&format!("pgarbor: expired branch \"{name}\" deleted"));
+            }
+            for name in &sweep.purged {
+                ctx.info(&format!("pgarbor: expired branch \"{name}\" purged"));
+            }
+        }
+        let _ = db.engine().branches().record_connection(&branch_id, crate::humanize::now_unix_ms());
+    }
+    if let Some(range) = branch_port_range {
+        let recorded = db.engine().branches().all_branch_ports().unwrap_or_default();
+        let _allocator = pgarbor_wire::listener::BranchPortAllocator::new(range.start, range.end)
+            .map(|a| a.with_recorded(recorded))
+            .map_err(CliError::from)?;
+        let is_default = db
+            .engine()
+            .branches()
+            .default_branch()
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.id == branch_id);
+        if !is_default {
+            let _ = db.engine().branches().assign_branch_port(&branch_id, range, |p| {
+                std::net::TcpListener::bind((host.as_str(), p)).is_err()
+            });
+        }
+        ctx.info(&format!("pgarbor: branch port range enabled: {range}"));
+    }
     let mut cfg = pgarbor_wire::ServerConfig::loopback(&branch).with_branch_id(branch_id);
     cfg.command_line_gucs = settings;
     cfg.listen = vec![pgarbor_wire::ListenAddr::Tcp { host: host.clone(), port: opts.port }];
@@ -179,12 +210,38 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         ctx.out_line(&format!("pgarbor: listening on {}:{}", host, addr.port()));
         ctx.info(&format!("pgarbor: url: {url}"));
     }
+    let sweep_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sweep_thread = if !opts.read_only {
+        let stop_flag = std::sync::Arc::clone(&sweep_stop);
+        let sweep_db = db.clone();
+        std::thread::Builder::new()
+            .name("pgarbor-branch-sweep".into())
+            .spawn(move || {
+                let mut waited = 0u32;
+                while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    waited += 1;
+                    if waited >= 1200 {
+                        waited = 0;
+                        let now = crate::humanize::now_unix_ms();
+                        let _ = sweep_db.engine().branches().sweep_expired(now, |_| false);
+                    }
+                }
+            })
+            .ok()
+    } else {
+        None
+    };
     let closing = std::cell::Cell::new(0);
     let waited = server.wait_for(&|| {
         let stop = crate::signals::shutdown_requested();
         if stop { closing.set(server.connection_count()); }
         stop
     });
+    sweep_stop.store(true, std::sync::atomic::Ordering::Release);
+    if let Some(t) = sweep_thread {
+        let _ = t.join();
+    }
     if let Some(c) = control { c.stop()?; }
     server.shutdown()?;
     if !opts.no_registry { crate::serve_registry::remove_info(&params.target.db_path)?; }
@@ -202,7 +259,24 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
 }
 
 /// Server-level settings that serve applies itself (`command_line_settings`, `run_serve`).
-const SERVED_SERVER_SETTINGS: &[&str] = &["max_connections", "max_prepared_transactions", "listen_addresses"];
+const SERVED_SERVER_SETTINGS: &[&str] = &[
+    "max_connections",
+    "max_prepared_transactions",
+    "listen_addresses",
+    "pgarbor.branch_ports",
+];
+
+/// Extract the configured `--branch-ports START-END` range from `-c pgarbor.branch_ports=...`.
+pub fn branch_port_range(settings: &[(String, String)]) -> CliResult<Option<pgarbor_branches::options::BranchPortRange>> {
+    for (name, value) in settings.iter().rev() {
+        if name.eq_ignore_ascii_case("pgarbor.branch_ports") {
+            return pgarbor_branches::options::BranchPortRange::parse(value)
+                .map(Some)
+                .map_err(CliError::from);
+        }
+    }
+    Ok(None)
+}
 
 /// Validate `-c name=value` settings the way the server applies them at start, and return them in
 /// their SHOW form.
@@ -213,6 +287,11 @@ fn command_line_settings(raw: &[String]) -> CliResult<Vec<(String, String)>> {
         let Some((name, value)) = item.split_once('=') else {
             return Err(CliError::refused(format!("invalid -c setting \"{item}\": expected name=value")));
         };
+        if name.eq_ignore_ascii_case("pgarbor.branch_ports") {
+            let range = pgarbor_branches::options::BranchPortRange::parse(value).map_err(CliError::from)?;
+            out.push((name.to_string(), range.to_string()));
+            continue;
+        }
         table.apply_command_line(name, value)?;
         // A server-level setting is reported only where serve applies it; the session settings
         // (SET-able by clients) take effect in every session.
