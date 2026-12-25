@@ -1,4 +1,5 @@
 "use client";
+import { FixtureAccess, type FixtureState } from "./fixture-access";
 import { BackupCoverage } from "./backup-coverage";
 import type { Coverage } from "@/lib/coverage";
 import ServerSql from "./server-sql";
@@ -35,6 +36,7 @@ export type Project = {
   generation: number;
   bytes: number | null;
   seconds: number;
+  ci?: FixtureState;
 };
 export type ProjectList = {
   projects: Project[];
@@ -401,28 +403,14 @@ export default function Projects({
                   Copy
                 </Button>
               )}
-              {!data.exportOnly && p.template !== "copy" && (
-                <Button
-                  variant="outline"
-                  onClick={async () => {
-                    try {
-                      await navigator.clipboard.writeText(
-                        window.location.origin +
-                          "/api/teams/" +
-                          encodeURIComponent(team) +
-                          "/fixtures/" +
-                          p.id,
-                      );
-                      toast.success(
-                        "Endpoint copied. Your operator must approve the GitHub workflow.",
-                      );
-                    } catch {
-                      toast.error("Clipboard unavailable");
-                    }
-                  }}
-                >
-                  Copy CI URL
-                </Button>
+              {!data.exportOnly && p.ci && (
+                <FixtureAccess
+                  id={p.id}
+                  name={p.name}
+                  team={team}
+                  ci={p.ci}
+                  refresh={() => mutate()}
+                />
               )}
               <a href={url + "?download=" + p.id} download>
                 <Download />

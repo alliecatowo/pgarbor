@@ -375,6 +375,8 @@ try {
   );
   await checkUsage({ pool, actor, sam, id, clone, team, other });
   const checkRevocation = await checkFixture({
+    sam,
+    other,
     windowMode,
     pool: web,
     team,

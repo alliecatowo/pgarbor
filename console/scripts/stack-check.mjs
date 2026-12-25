@@ -404,7 +404,14 @@ try {
   });
   await expect(page.getByLabel("Organization name")).toHaveCount(0);
   await expect(link).toHaveAttribute("href", href);
-  for (const name of ["New project", "Copy", "Run on server", "Copy CI URL"]) {
+  for (const name of [
+    "New project",
+    "Copy",
+    "Run on server",
+    "CI access",
+    "CI paused",
+    "Copy CI URL",
+  ]) {
     await expect(page.getByRole("button", { name, exact: true })).toHaveCount(
       0,
     );

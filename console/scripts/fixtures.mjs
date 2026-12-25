@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { access } from "node:fs/promises";
+import { join } from "node:path";
+import { access, writeFile } from "node:fs/promises";
 import { SignJWT, generateKeyPair } from "jose";
 import {
   checkout,
   identity,
   revision,
 } from "../../.github/actions/fixture/client.mjs";
+import { setTimeout as delay } from "node:timers/promises";
+import { projects } from "../lib/projects.ts";
 import { fixture } from "../lib/fixtures.ts";
 
 export async function checkFixture({
@@ -15,6 +18,8 @@ export async function checkFixture({
   pool,
   team,
   actor,
+  sam,
+  other,
   id,
   clone,
   dir,
@@ -152,6 +157,89 @@ export async function checkFixture({
       env: { RUNNER_TEMP: dir, STATE_folder: folder },
     });
     await assert.rejects(access(folder), { code: "ENOENT" });
+    const change = (
+      paused,
+      revision,
+      who = actor,
+      project = id,
+      scope = team.id,
+      from = origin,
+    ) =>
+      projects(
+        pool,
+        scope,
+        who,
+        new Request(origin, {
+          method: "POST",
+          headers: { origin: from, "content-type": "application/json" },
+          body: JSON.stringify({
+            action: "fixture-access",
+            id: project,
+            paused,
+            revision,
+          }),
+        }),
+        origin,
+      );
+    const state = async (who = actor) =>
+      (
+        await (
+          await projects(pool, team.id, who, new Request(origin), origin)
+        ).json()
+      ).projects.find((p) => p.id === id).ci;
+    assert.equal(await state(sam), undefined);
+    const current = await state();
+    assert.equal(current.workflow.repository, rule.repository);
+    assert.equal(current.workflow.sub, undefined);
+    assert.equal(current.revision, 0);
+    assert.equal((await change(true, 0, sam)).status, 403);
+    assert.equal((await change(true, 0, actor, clone.id)).status, 404);
+    assert.equal((await change(true, 0, actor, id, other.id)).status, 404);
+    assert.equal(
+      (await change(true, 0, actor, id, team.id, "https://else.invalid"))
+        .status,
+      403,
+    );
+    assert.equal((await change(true, -1)).status, 400);
+    const old = await sign({ run_attempt: "33" });
+    const prior = () =>
+      deliver(url, {
+        method: "POST",
+        headers: { authorization: "Bearer " + old },
+      });
+    assert.deepEqual(
+      (await Promise.all([change(true, 0), change(true, 0)]))
+        .map((r) => r.status)
+        .sort(),
+      [200, 409],
+    );
+    assert.equal((await state()).paused, true);
+    const manual = await projects(
+      pool,
+      team.id,
+      actor,
+      new Request(origin + "?download=" + id),
+      origin,
+    );
+    assert.equal(manual.status, 200);
+    const offline = join(dir, "ci-paused.pga");
+    await writeFile(offline, new Uint8Array(await manual.arrayBuffer()));
+    run("verify", offline);
+    assert.equal((await prior()).status, 404);
+    assert.equal((await send({ run_attempt: "4" })).status, 404);
+    assert.equal((await change(false, 0)).status, 409);
+    windowMode("export-only");
+    assert.equal((await change(false, 1)).status, 409);
+    windowMode("active");
+    assert.equal((await change(false, 1)).status, 200);
+    assert.equal((await state()).revision, 2);
+    assert.equal((await prior()).status, 404);
+    await delay(1100);
+    // A fresh identity reaches the existing one-delivery-per-attempt check.
+    assert.equal((await send()).status, 409);
+    console.log(
+      "CI access roles, stale changes, signed identities and fresh credentials after resume passed",
+    );
     console.log(
       live
         ? "Real GitHub fixture identity verified"

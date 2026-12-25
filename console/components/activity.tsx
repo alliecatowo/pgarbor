@@ -37,6 +37,8 @@ const titles: Record<string, string> = {
   "attempt-error": "Worker attempt failed",
   "attempt-built": "Worker finished building",
   export: "Export prepared",
+  "fixture-paused": "CI downloads paused",
+  "fixture-resumed": "CI downloads resumed",
   "review-created": "Review created",
   "review-retired": "Review retired",
   "review-expired": "Review expired",
@@ -171,6 +173,7 @@ function Timeline({
             <option value="failures">Failures</option>
             <option value="reviews">PR reviews</option>
             <option value="exports">Exports</option>
+            <option value="access">CI access</option>
           </select>
         </label>
         <label className="min-w-0">

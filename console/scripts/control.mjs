@@ -20,6 +20,7 @@ const files = [
   "011-retry",
   "012-organization-access",
   "013-query-ledger",
+  "014-fixture-access",
 ];
 async function control(mode) {
   if (
@@ -110,6 +111,11 @@ async function control(mode) {
       const {
         rows: [checks],
       } = await client.query(`SELECT
+ has_column_privilege('pgarbor_web','public.pga_events','fixture_revision','INSERT')
+ AND NOT has_column_privilege('pgarbor_worker','public.pga_events','fixture_revision','INSERT')
+ AND EXISTS (SELECT FROM pg_index WHERE indexrelid='public.pga_fixture_revision'::regclass AND indisunique AND indisvalid)
+ AND EXISTS (SELECT FROM pg_trigger WHERE tgrelid='public.pga_events'::regclass
+   AND tgname='pga_fixture_transition' AND tgenabled IN ('O','A')) AS fixture_access,
  has_table_privilege('pgarbor_web','public.pga_export_windows','SELECT')
  AND NOT EXISTS (SELECT FROM unnest(ARRAY['pgarbor_web','pgarbor_worker']) r(name)
    WHERE has_any_column_privilege(r.name,'public.pga_access_events','SELECT,INSERT,UPDATE')
