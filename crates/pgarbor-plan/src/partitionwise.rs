@@ -359,8 +359,10 @@ fn restate(st: &PlannerState, lp: &mut LogicalPlan, parts: &[(&Table, &Member)],
     Ok(match &mut lp.node {
         LogicalNode::Join(j) => {
             for column in j.above.iter_mut().flatten() {
-                let moved = translate(&BoundExpr::column(0, column.0, column.1, TypeId::of(0)), to)?;
-                if let Some(BoundExpr { kind: ExprKind::Column(c), .. }) = moved {
+                let Some(moved) = translate(&BoundExpr::column(0, column.0, column.1, TypeId::of(0)), to)? else {
+                    return Ok(false);
+                };
+                if let ExprKind::Column(c) = moved.kind {
                     *column = (c.rt_index, c.attnum);
                 }
             }

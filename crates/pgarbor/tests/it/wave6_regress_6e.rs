@@ -625,3 +625,34 @@ fn with_materialized_cte_in_sublink_pulled_up_to_join() {
     );
     execute(&mut s, "ROLLBACK");
 }
+
+#[test]
+fn finalize_aggregate_does_not_leak_partial_into_sort_key() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "SET enable_partitionwise_aggregate TO true;
+         SET max_parallel_workers_per_gather TO 0;
+         CREATE TABLE pagg_tab (a int, b int, c text, d int) PARTITION BY LIST(c);
+         CREATE TABLE pagg_tab_p1 PARTITION OF pagg_tab FOR VALUES IN ('0000', '0001', '0002', '0003', '0004');
+         CREATE TABLE pagg_tab_p2 PARTITION OF pagg_tab FOR VALUES IN ('0005', '0006', '0007', '0008');
+         CREATE TABLE pagg_tab_p3 PARTITION OF pagg_tab FOR VALUES IN ('0009', '0010', '0011');
+         INSERT INTO pagg_tab SELECT i % 20, i % 30, to_char(i % 12, 'FM0000'), i % 30 FROM generate_series(0, 2999) i;
+         ANALYZE pagg_tab;",
+    );
+    let out = plan(
+        &mut s,
+        "SELECT a, sum(b), avg(b), count(*), min(a), max(b)
+         FROM pagg_tab GROUP BY a HAVING avg(d) < 15 ORDER BY 1, 2, 3",
+    );
+    assert!(
+        out.iter().any(|l| l.contains("Finalize HashAggregate")),
+        "expected Finalize HashAggregate plan, got {out:?}"
+    );
+    let sort_key = out.iter().find(|l| l.starts_with("Sort Key:")).expect("Sort Key line");
+    assert!(
+        sort_key.contains("(sum(pagg_tab.b))") && !sort_key.contains("PARTIAL"),
+        "expected non-PARTIAL aggregate in Sort Key, got {sort_key:?} in {out:?}"
+    );
+}

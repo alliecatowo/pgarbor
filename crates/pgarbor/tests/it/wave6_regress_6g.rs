@@ -210,3 +210,69 @@ fn explain_skips_dead_correlated_subplans_from_discarded_paths() {
     );
     assert!(rows(&mut s, join_sql).is_empty());
 }
+
+#[test]
+fn explain_on_conflict_do_update_attaches_correlated_subplan() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE TABLE insertconflicttest (key int4, fruit text);
+         CREATE UNIQUE INDEX both_index_key ON insertconflicttest (key);",
+    );
+    let plan = explain_lines(
+        &mut s,
+        "EXPLAIN (COSTS OFF)
+         INSERT INTO insertconflicttest VALUES (0, 'Crowberry')
+         ON CONFLICT (key) DO UPDATE SET fruit = excluded.fruit
+         WHERE EXISTS (SELECT 1 FROM insertconflicttest ii WHERE ii.key = excluded.key)",
+    );
+    assert!(
+        plan.iter().any(|l| l.contains("Conflict Filter: EXISTS(SubPlan 1)")),
+        "expected Conflict Filter with SubPlan 1, got {plan:?}"
+    );
+    assert!(
+        plan.iter().any(|l| l.trim() == "SubPlan 1"),
+        "expected attached SubPlan 1 block under Insert, got {plan:?}"
+    );
+}
+
+#[test]
+fn partitionwise_join_skips_whole_row_reference_above_join() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "SET enable_partitionwise_join TO on;
+         SET enable_partitionwise_aggregate TO on;
+         CREATE TABLE pagg_tab1(x int, y int) PARTITION BY RANGE(x);
+         CREATE TABLE pagg_tab1_p1 PARTITION OF pagg_tab1 FOR VALUES FROM (0) TO (10);
+         CREATE TABLE pagg_tab1_p2 PARTITION OF pagg_tab1 FOR VALUES FROM (10) TO (20);
+         CREATE TABLE pagg_tab1_p3 PARTITION OF pagg_tab1 FOR VALUES FROM (20) TO (30);
+         CREATE TABLE pagg_tab2(x int, y int) PARTITION BY RANGE(y);
+         CREATE TABLE pagg_tab2_p1 PARTITION OF pagg_tab2 FOR VALUES FROM (0) TO (10);
+         CREATE TABLE pagg_tab2_p2 PARTITION OF pagg_tab2 FOR VALUES FROM (10) TO (20);
+         CREATE TABLE pagg_tab2_p3 PARTITION OF pagg_tab2 FOR VALUES FROM (20) TO (30);
+         INSERT INTO pagg_tab1 SELECT i % 30, i % 20 FROM generate_series(0, 299, 2) i;
+         INSERT INTO pagg_tab2 SELECT i % 20, i % 30 FROM generate_series(0, 299, 3) i;
+         ANALYZE pagg_tab1;
+         ANALYZE pagg_tab2;",
+    );
+    let plan = explain_lines(
+        &mut s,
+        "EXPLAIN (COSTS OFF) SELECT t1.x, sum(t1.y), count(t1)
+         FROM pagg_tab1 t1, pagg_tab2 t2
+         WHERE t1.x = t2.y
+         GROUP BY t1.x
+         ORDER BY 1, 2, 3",
+    );
+    assert_eq!(
+        plan.iter().filter(|l| l.contains("HashAggregate")).count(),
+        1,
+        "whole-row count(t1) must disable partitionwise join/agg, got {plan:?}"
+    );
+    assert!(
+        plan.iter().any(|l| l.contains("->  Hash Join")),
+        "expected single Hash Join under HashAggregate, got {plan:?}"
+    );
+}

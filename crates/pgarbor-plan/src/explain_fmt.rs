@@ -1493,6 +1493,14 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
                 for (_, e) in ins.defaults.iter().chain(ins.generated.iter()) {
                     v.push(e);
                 }
+                if let Some(cs) = &ins.on_conflict {
+                    if let crate::plan::ConflictPlanAction::DoUpdate { assignments, where_ } = &cs.action {
+                        for (_, e) in assignments {
+                            v.push(e);
+                        }
+                        v.extend(where_.iter());
+                    }
+                }
             }
             if let Some(upd) = &n.update {
                 for (_, e) in upd.assignments.iter().chain(upd.generated.iter()) {
@@ -1523,6 +1531,7 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
             for (_, _, e) in &n.target.checks {
                 v.push(e);
             }
+            v.extend(n.target.wco.iter().map(|w| &w.expr));
         }
         NodeKind::Memoize(_)
         | NodeKind::Distinct(_)

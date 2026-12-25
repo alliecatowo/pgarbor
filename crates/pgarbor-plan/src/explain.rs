@@ -2242,13 +2242,11 @@ fn ann_shown(
         NodeKind::Materialize(_) | NodeKind::Memoize(_) => false,
         _ => true,
     };
+    if matches!(&node.kind, NodeKind::Aggregate(a) if a.split == AggSplit::Final) {
+        under.retain(|k| !matches!(k.expr.kind, ExprKind::Aggref(_)) && !k.bare.starts_with("(PARTIAL "));
+    }
     let scope = Scope { level, qualify, outer: outer.as_slice(), below: &under, reads: false };
-    let mut out = if matches!(&node.kind, NodeKind::Aggregate(a) if a.split == AggSplit::Final) {
-        let non_agg: Vec<Known> = under.iter().filter(|k| !matches!(k.expr.kind, ExprKind::Aggref(_))).cloned().collect();
-        values_of(st, &node.vars, &non_agg, scope, &windows, &computed)?
-    } else {
-        values_of(st, &node.vars, &under, scope, &windows, &computed)?
-    };
+    let mut out = values_of(st, &node.vars, &under, scope, &windows, &computed)?;
     if matches!(&node.kind, NodeKind::Aggregate(a) if a.split == AggSplit::Partial) {
         for known in &mut out {
             if matches!(known.expr.kind, ExprKind::Aggref(_)) {
