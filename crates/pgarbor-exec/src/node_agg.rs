@@ -261,7 +261,8 @@ pub(crate) fn resolve_set_hash_procs(env: &pgarbor_catalog::CatalogEnv, key_cols
     key_cols
         .iter()
         .map(|col| {
-            let opclass = type_opclass(env, col.ty.oid, IndexMethod::Hash.am_oid())?;
+            let base_oid = pgarbor_types::registry::base_type(env, col.ty.oid);
+            let opclass = type_opclass(env, base_oid, IndexMethod::Hash.am_oid())?;
             support_proc(env, opclass, 1)
         })
         .collect()
@@ -275,7 +276,9 @@ pub(crate) fn tuple_hash(ex: &mut Executor, key_cols: &[KeyColumn], hash_procs: 
             acc = acc.rotate_left(1);
         }
         if !val.is_null() {
-            let res = call_support_proc(ex, proc, std::slice::from_ref(val), &[col.ty], TypeId::INT4, col.collation)?;
+            let base_oid = pgarbor_types::registry::base_type(&ex.se().env, col.ty.oid);
+            let base_ty = if base_oid == col.ty.oid { col.ty } else { TypeId::of(base_oid) };
+            let res = call_support_proc(ex, proc, std::slice::from_ref(val), &[base_ty], TypeId::INT4, col.collation)?;
             let h = match res {
                 Datum::Int4(v) => v as u32,
                 _ => return Err(PgError::internal("hash support function did not return integer")),

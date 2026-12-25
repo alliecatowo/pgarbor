@@ -29,9 +29,13 @@ use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::build::BuildCtx;
 use crate::hash_memory::HashMemory;
+use crate::node_agg::{
+    hash_choose_num_buckets, resolve_set_hash_procs, tuple_hash, SimpleHashOrder, DEFAULT_HASH_ENTRY_SIZE,
+};
 use crate::runtime::{Executor, Row, RowSource};
 use crate::sortutil::{compare_keys, row_key_bytes, SortKeyRt};
 use pgarbor_types::compare::{has_equality_key, not_distinct};
+use pgarbor_types::keycodec::KeyColumn;
 use pgarbor_types::text::collate::with_collation;
 
 /// The slots that form a row key, with their types (`types[i]` is the type of `slots[i]`).
@@ -90,6 +94,10 @@ struct DistinctOp {
     counter: u32,
     /// Memory of the hash table, when statistics are collected.
     memory: Option<HashMemory>,
+    /// Key columns + PG hash support procs for `simplehash` emission ordering (`union:550`).
+    key_cols: Vec<KeyColumn>,
+    hash_procs: Option<Vec<Oid>>,
+    expected: f64,
 }
 
 impl DistinctOp {
@@ -156,10 +164,36 @@ impl RowSource for DistinctOp {
             return self.fresh(ex);
         }
         if self.groups.is_none() {
-            let mut groups = VecDeque::new();
+            let mut rows = Vec::new();
+            let mut order = self.hash_procs.as_ref().map(|_| {
+                SimpleHashOrder::new(hash_choose_num_buckets(
+                    DEFAULT_HASH_ENTRY_SIZE,
+                    self.expected,
+                    crate::memory_model::hash_mem(ex.cx),
+                ))
+            });
             while let Some(row) = self.fresh(ex)? {
-                groups.push_back(row);
+                if let (Some(procs), Some(ord)) = (self.hash_procs.as_ref(), order.as_mut()) {
+                    let vals: Vec<Datum> = self
+                        .key
+                        .slots
+                        .iter()
+                        .map(|&s| row.get(s).cloned().unwrap_or(Datum::Null))
+                        .collect();
+                    let h = tuple_hash(ex, &self.key_cols, procs, &vals)?;
+                    ord.insert(h, rows.len());
+                }
+                rows.push(row);
             }
+            let groups = if let Some(ord) = order {
+                let mut slots: Vec<Option<Row>> = rows.into_iter().map(Some).collect();
+                ord.emit_order()
+                    .into_iter()
+                    .filter_map(|idx| slots.get_mut(idx).and_then(Option::take))
+                    .collect()
+            } else {
+                VecDeque::from(rows)
+            };
             self.groups = Some(groups);
         }
         Ok(self.groups.as_mut().and_then(VecDeque::pop_front))
@@ -387,6 +421,17 @@ pub fn build_distinct(node: &PlanNode, n: &DistinctNode, b: &mut BuildCtx) -> Re
     let hashed = matches!(n.strategy, DistinctStrategy::Hashed);
     // The table is sized for the groups expected, which are the rows the node shows.
     let expected = node.est.rows;
+    let key_cols: Vec<KeyColumn> = types
+        .iter()
+        .enumerate()
+        .map(|(i, &ty)| KeyColumn {
+            ty,
+            desc: false,
+            nulls_first: false,
+            collation: n.collations.get(i).copied().unwrap_or(0),
+        })
+        .collect();
+    let hash_procs = if hashed { resolve_set_hash_procs(&b.cx.se.env, &key_cols) } else { None };
     let memory = if hashed && b.stats.is_some() { HashMemory::new(b.cx, &[(types.len(), expected)], &[], &[]) } else { None };
     let input = b.child(&n.input)?;
     Ok(Box::new(DistinctOp {
@@ -400,6 +445,9 @@ pub fn build_distinct(node: &PlanNode, n: &DistinctNode, b: &mut BuildCtx) -> Re
         by_comparison: None,
         counter: 0,
         memory,
+        key_cols,
+        hash_procs,
+        expected,
     }))
 }
 
@@ -513,6 +561,9 @@ mod tests {
             by_comparison: None,
             counter: 0,
             memory: None,
+            key_cols: Vec::new(),
+            hash_procs: None,
+            expected: 0.0,
         }
     }
 

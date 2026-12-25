@@ -98,7 +98,11 @@ fn join_empty_group_by_folds_to_bare_result() {
         assert_eq!(rows(&mut s, q), vec![vec![Datum::Int4(1)]]);
     }
 
-    assert_eq!(rows(&mut s, "SELECT 1 FROM parted_b GROUP BY (), ()"), vec![vec![Datum::Int4(1)], vec![Datum::Int4(1)]]);
+    assert_eq!(rows(&mut s, "SELECT 1 FROM parted_b GROUP BY (), ()"), vec![vec![Datum::Int4(1)]]);
+    assert_eq!(
+        rows(&mut s, "SELECT 1 FROM parted_b GROUP BY GROUPING SETS ((), ())"),
+        vec![vec![Datum::Int4(1)], vec![Datum::Int4(1)]]
+    );
     assert!(rows(&mut s, "SELECT 1 FROM parted_b GROUP BY () HAVING false").is_empty());
 }
 

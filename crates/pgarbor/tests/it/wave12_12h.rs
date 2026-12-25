@@ -120,6 +120,8 @@ fn union_all_branch_prefers_seq_scan_under_loops() {
          CREATE FUNCTION int8alias1eq(int8, int8alias1) RETURNS bool STRICT IMMUTABLE LANGUAGE internal AS 'int8eq';
          CREATE OPERATOR = (procedure = int8alias1eq, leftarg = int8, rightarg = int8alias1, restrict = eqsel, join = eqjoinsel, merges);
          ALTER OPERATOR FAMILY integer_ops USING btree ADD OPERATOR 3 = (int8, int8alias1);
+         CREATE FUNCTION int8alias1cmp(int8, int8alias1) RETURNS int STRICT IMMUTABLE LANGUAGE internal AS 'btint8cmp';
+         ALTER OPERATOR FAMILY integer_ops USING btree ADD FUNCTION 1 int8alias1cmp (int8, int8alias1);
          CREATE TABLE ec1 (ff int8 primary key, f1 int8alias1);
          CREATE UNIQUE INDEX ec1_expr1 ON ec1 ((ff + 1));
          CREATE UNIQUE INDEX ec1_expr2 ON ec1 ((ff + 2 + 1));

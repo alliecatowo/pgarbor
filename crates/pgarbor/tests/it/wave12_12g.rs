@@ -95,8 +95,11 @@ fn partition_prune_null_in_subplan_materializes_and_prints_null_boolean() {
     assert!(plan.contains("Materialize"), "missing Materialize:\n{plan}");
     assert!(!plan.contains("hashed SubPlan"), "unexpected hashed SubPlan:\n{plan}");
 
-    // Empty subquery: NULL IN () is false -> 0 rows.
-    assert!(rows(&mut s, "SELECT * FROM asptab WHERE id = (null::int IN (SELECT f1 FROM int4_tbl))::int").is_empty());
+    // Empty subquery: NULL IN () is false -> false::int = 0 -> returns row (0).
+    assert_eq!(
+        rows(&mut s, "SELECT * FROM asptab WHERE id = (null::int IN (SELECT f1 FROM int4_tbl))::int"),
+        vec![vec![Datum::Int4(0)]]
+    );
     // Non-empty subquery: NULL IN (1) is NULL -> 0 rows.
     execute(&mut s, "INSERT INTO int4_tbl VALUES (1)");
     assert!(rows(&mut s, "SELECT * FROM asptab WHERE id = (null::int IN (SELECT f1 FROM int4_tbl))::int").is_empty());

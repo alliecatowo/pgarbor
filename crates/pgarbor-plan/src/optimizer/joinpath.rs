@@ -392,6 +392,16 @@ impl PlannerInfo {
                 None
             };
             if let Some((entry_id, tuples, rows, d)) = recorded_distinct {
+                let d = if param_exprs.len() == 1 {
+                    let scaled = if rows < tuples && d > 0.0 && tuples > 0.0 {
+                        d * (1.0 - ((tuples - rows) / tuples).powf(tuples / d))
+                    } else {
+                        d
+                    };
+                    scaled.min(rows)
+                } else {
+                    d
+                };
                 bound *= d;
                 tightened = true;
                 match &mut same_rel {

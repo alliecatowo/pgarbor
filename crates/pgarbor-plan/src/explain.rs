@@ -1640,6 +1640,9 @@ fn attach_unowned_ctes(st: &mut PlannerState<'_>, root: &mut PlanNode, bound: &[
             if *done {
                 continue;
             }
+            if matches!(&node.kind, NodeKind::CteScan(c) if c.cte_id as usize == id) {
+                continue;
+            }
             if let Some(base) = cte_owner_base.get(id).copied().flatten()
                 && node_bases.contains(&base)
                 && !parent_bases.contains(&base)

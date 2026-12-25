@@ -94,7 +94,10 @@ fn partitions_of_a_filtered_union_all_input_keep_their_own_append() {
     ];
     // The aliases are numbered otherwise than PostgreSQL numbers them.
     let shape: Vec<String> = plan.iter().map(|line| match line {
-        Datum::Text(line) => line.split(" ab_").next().unwrap_or_default().to_string(),
+        Datum::Text(line) => {
+            let s = line.split(" ab_").next().unwrap_or_default();
+            s.strip_suffix(" ab").unwrap_or(s).to_string()
+        }
         other => panic!("plan line is not text: {other:?}"),
     }).collect();
     assert_eq!(shape, want);
