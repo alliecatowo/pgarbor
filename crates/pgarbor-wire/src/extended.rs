@@ -95,14 +95,20 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
                 Ok(v) => v, Err(e) => return report_error(ctx, session, e),
             };
             let codec = session.text_codec()?;
-            ctx.reporter.note_all(&output.param_status);
+            if !output.param_status.is_empty() {
+                ctx.reporter.note_all(&output.param_status);
+            }
             // Notices raised while a COPY ran went out with its data; the rest follow CopyDone.
             if let Some(copy) = &ctx.copy {
                 copy.finish_statement(true, &ctx.io)?;
             }
             let mut io = ctx.io.borrow_mut();
-            io.codec = codec;
-            result_encode::send_notices(&mut io, &output.notices)?;
+            if io.codec != codec {
+                io.codec = codec;
+            }
+            if !output.notices.is_empty() {
+                result_encode::send_notices(&mut io, &output.notices)?;
+            }
             for row in output.rows { io.send(&Backend::DataRow(row))?; }
             match output.status {
                 PortalStatus::Suspended => io.send(&Backend::PortalSuspended),
@@ -126,9 +132,13 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
             let codec = session.text_codec()?;
             let notices = session.take_client_notices();
             let mut io = ctx.io.borrow_mut();
-            io.codec = codec;
+            if io.codec != codec {
+                io.codec = codec;
+            }
             // What the commit raised (deferred triggers).
-            result_encode::send_notices(&mut io, &notices)?;
+            if !notices.is_empty() {
+                result_encode::send_notices(&mut io, &notices)?;
+            }
             let status = match result {
                 Ok(status) => status,
                 Err(e) => {

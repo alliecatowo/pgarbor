@@ -498,8 +498,15 @@ fn update_in_place_with(
 ) -> Result<Option<Vec<Datum>>> {
     let event = pgarbor_catalog::model::object::TriggerEvent::Update;
     let updated = assigned.unwrap_or_default();
-    let new_row = crate::triggers::before_row_computing(ex.cx, td, event, Some(old_row), new_row, updated)?;
-    let Some(new_row) = new_row else { return Ok(None) };
+    let has_trigger = known_has_trigger.unwrap_or_else(|| crate::triggers::has_row_before(ex.cx, td.oid, event));
+    let new_row = if !has_trigger && td.stored_generated.is_empty() {
+        new_row
+    } else {
+        let Some(r) = crate::triggers::before_row_computing(ex.cx, td, event, Some(old_row), new_row, updated)? else {
+            return Ok(None);
+        };
+        r
+    };
     // PG `ExecCrossPartitionUpdate`: ON CONFLICT DO UPDATE may not move its row, even one named as a
     // leaf partition.
     if on_conflict
@@ -510,7 +517,6 @@ fn update_in_place_with(
         return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "invalid ON UPDATE specification")
             .with_detail("The result tuple would appear in a different partition than the original tuple."));
     }
-    let has_trigger = known_has_trigger.unwrap_or_else(|| crate::triggers::has_row_before(ex.cx, td.oid, event));
     let written = assigned.and_then(|cols| written_columns_cow(td, cols, has_trigger));
     // A part of this statement that its expressions ran (a WITH query read by SET) wrote the row in the meantime:
     // it is left as that wrote it (PG `TM_SelfModified` by the statement's own command).
