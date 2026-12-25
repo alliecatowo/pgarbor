@@ -774,7 +774,13 @@ impl<'a> RelEstimate<'a> {
         let common: f64 = mcv.numbers.iter().map(|f| f64::from(*f)).sum();
         let others = (distinct - mcv.numbers.len() as f64).max(1.0);
         let least = mcv.numbers.last().map_or(1.0, |f| f64::from(*f));
-        ((present - common).max(0.0) / others).min(least)
+        let non_mcv = (present - common).max(0.0) / others;
+        // Avoid f32 MCV-frequency rounding pushing a uniform non-MCV estimate just below
+        // `present / distinct` (e.g., 100 entries of 10/1700 rounded up in f32 on prtx2_2).
+        let avg = present / distinct;
+        let eps = 0.5 * f64::from(f32::EPSILON) * common / others;
+        let non_mcv = if non_mcv < avg && avg - non_mcv <= eps { avg } else { non_mcv };
+        non_mcv.min(least)
     }
 
     /// Share of the rows whose column compares as `op` (`<`, `<=`, `>`, `>=`) with the constant `value`.
@@ -1215,5 +1221,71 @@ mod tests {
         // LIKE selectivity skips leading wildcards.
         assert!((like_selectivity(b"%a1") - 0.04).abs() < 1e-12);
         assert!((like_selectivity(b"%") - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn equal_uniform_mcv_f32_rounding_ties_with_non_const() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let oid = 50002;
+        let mut stats = RelationStats::new(oid);
+        stats.pages = 10;
+        stats.tuples = 1700.0;
+        let f0 = 10.0_f32 / 1700.0_f32;
+        stats.columns = vec![ColumnStats {
+            attnum: 1,
+            inherited: false,
+            null_frac: 0.0,
+            width: 4,
+            distinct: 170.0,
+            slots: vec![StatSlot {
+                kind: KIND_MCV,
+                op: 0,
+                collation: 0,
+                numbers: vec![f0; 100],
+                value_type: 0,
+                values: (1..=100).map(Datum::Int4).collect(),
+            }],
+        }];
+        let mut est = hist_estimate(&env, oid, &stats);
+        est.tuples = 1700.0;
+        est.pages = 10.0;
+        let non_const = est.equal(1, None);
+        let non_mcv_const = est.equal(1, Some(&Datum::Int4(999)));
+        assert_eq!(non_const, 1.0 / 170.0);
+        assert_eq!(non_mcv_const, non_const, "non_mcv_const={non_mcv_const} non_const={non_const}");
+        Ok(())
+    }
+
+    #[test]
+    fn equal_skewed_mcv_is_not_snapped_to_avg() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let oid = 50003;
+        let mut stats = RelationStats::new(oid);
+        stats.pages = 10;
+        stats.tuples = 1700.0;
+        let f0 = 11.0_f32 / 1700.0_f32;
+        stats.columns = vec![ColumnStats {
+            attnum: 1,
+            inherited: false,
+            null_frac: 0.0,
+            width: 4,
+            distinct: 170.0,
+            slots: vec![StatSlot {
+                kind: KIND_MCV,
+                op: 0,
+                collation: 0,
+                numbers: vec![f0; 100],
+                value_type: 0,
+                values: (1..=100).map(Datum::Int4).collect(),
+            }],
+        }];
+        let mut est = hist_estimate(&env, oid, &stats);
+        est.tuples = 1700.0;
+        est.pages = 10.0;
+        let non_const = est.equal(1, None);
+        let non_mcv_const = est.equal(1, Some(&Datum::Int4(999)));
+        assert_eq!(non_const, 1.0 / 170.0);
+        assert!(non_mcv_const < non_const, "expected skewed non-MCV {non_mcv_const} < avg {non_const}");
+        Ok(())
     }
 }

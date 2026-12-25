@@ -3,7 +3,74 @@
 //!
 //! Every table of the FROM clause takes part: joins of some partitioned tables with other ones are planned as usual, and
 //! so are joins of tables where a partition of one can have the keys of two partitions of another.
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
+
+thread_local! {
+    /// Stack of `(level, member_rt_index) -> topmost parent filtered row count` frames active while
+    /// `partitionwise::paths` plans each split child join, so `optimizer::indxpath::get_loop_count`
+    /// costs parameterized inner scans with parent loop counts (matching PG 18.7).
+    static PARENT_OUTER_ROWS: RefCell<Vec<HashMap<(u32, u32), f64>>> = const { RefCell::new(Vec::new()) };
+}
+
+struct ParentRowsGuard;
+
+impl ParentRowsGuard {
+    fn push(frame: HashMap<(u32, u32), f64>) -> Self {
+        PARENT_OUTER_ROWS.with(|stack| stack.borrow_mut().push(frame));
+        Self
+    }
+}
+
+impl Drop for ParentRowsGuard {
+    fn drop(&mut self) {
+        PARENT_OUTER_ROWS.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+/// Topmost parent filtered row count for child range entry `rt` at `level`, if currently planning
+/// inside `partitionwise::paths`.
+pub(crate) fn parent_outer_rows(level: u32, rt: u32) -> Option<f64> {
+    PARENT_OUTER_ROWS.with(|stack| stack.borrow().last().and_then(|frame| frame.get(&(level, rt)).copied()))
+}
+
+#[cfg(test)]
+pub(crate) fn push_parent_rows_for_test(frame: HashMap<(u32, u32), f64>) -> impl Drop {
+    ParentRowsGuard::push(frame)
+}
+
+/// Sum of estimated rows over all live leaf partitions in `members`, matching PG's parent base rel
+/// row count (`optimizer/allpaths.rs::add_member_rels`).
+fn parent_member_rows(
+    st: &PlannerState,
+    base_scan: &LogicalScan,
+    table: &TableRef,
+    members: &[Member],
+    fquals: &[&BoundExpr],
+) -> Result<f64> {
+    let snap = st.ctx.env.snapshot();
+    let mut total = 0.0;
+    for m in members {
+        if snap.is_partitioned(m.table) {
+            total += parent_member_rows(st, base_scan, table, &m.parts, fquals)?;
+            continue;
+        }
+        let mut leaf_scan = inherit::member_scan(st, base_scan, table, m)?;
+        for q in fquals {
+            if let Some(moved) = translate(q, &[(base_scan.rt_index, &m.columns)])? {
+                leaf_scan.quals.push(moved);
+            }
+        }
+        if crate::planner::is_const_false(&leaf_scan.quals) && !leaf_scan.with_rowid {
+            continue;
+        }
+        total += crate::relstats::clamp_rows(crate::cost::estimate_scan_rows(st, &leaf_scan)?);
+    }
+    Ok(total)
+}
 
 use pgarbor_catalog::index_am;
 use pgarbor_catalog::model::Relation;
@@ -520,6 +587,14 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Res
     if joins.is_empty() {
         return Ok(None);
     }
+    let mut parent_rows: Vec<f64> = Vec::with_capacity(found.len());
+    for ((t, of), fquals) in found.iter().zip(&members).zip(&filter_quals) {
+        let rows = match parent_outer_rows(lp.level, t.scan.rt_index) {
+            Some(existing) => existing,
+            None => parent_member_rows(st, t.scan, t.table, of, fquals)?.max(1.0),
+        };
+        parent_rows.push(rows);
+    }
     let mut inputs = Vec::with_capacity(joins.len());
     // Set when a nested join was split again: its parts became children of this one, so the rows of a top-level
     // partition no longer share a child and no grouping by its key is done part by part.
@@ -561,7 +636,15 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Res
         }
         let keys = goal.order[..order.len()].to_vec();
         let wanted = Goal { order: order.clone(), any_sequence: goal.any_sequence, fraction: goal.fraction, ..Goal::default() };
-        let rel = crate::upper::paths(st, &one, wanted)?;
+        let mut frame: HashMap<(u32, u32), f64> = PARENT_OUTER_ROWS
+            .with(|stack| stack.borrow().last().cloned().unwrap_or_default());
+        for ((_, m), &rows) in parts.iter().zip(&parent_rows) {
+            frame.insert((lp.level, m.rt), rows);
+        }
+        let rel = {
+            let _guard = ParentRowsGuard::push(frame);
+            crate::upper::paths(st, &one, wanted)?
+        };
         let columns = Rc::new((one.vars.clone(), vars.clone(), out.clone()));
         // Each way to get the rows of this part, with the columns in the order of the whole.
         let mut of_part = Rel::new(goal.first_rows(), Rc::clone(&equal));
@@ -973,6 +1056,154 @@ mod tests {
             keys[0].kind,
             ExprKind::Coalesce(vec![BoundExpr::column(0, 1, 1, TypeId::INT4), BoundExpr::column(0, 2, 1, TypeId::INT4)])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn parent_outer_rows_guard_push_pop_and_unwind() {
+        assert_eq!(parent_outer_rows(0, 7), None);
+        {
+            let mut outer = HashMap::new();
+            outer.insert((0, 7), 12.0);
+            let _g1 = ParentRowsGuard::push(outer);
+            assert_eq!(parent_outer_rows(0, 7), Some(12.0));
+            assert_eq!(parent_outer_rows(1, 7), None);
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut inner = HashMap::new();
+                inner.insert((0, 7), 3.0);
+                inner.insert((0, 8), 5.0);
+                let _g2 = ParentRowsGuard::push(inner);
+                assert_eq!(parent_outer_rows(0, 7), Some(3.0));
+                assert_eq!(parent_outer_rows(0, 8), Some(5.0));
+                panic!("unwind guard");
+            }));
+            assert!(panicked.is_err());
+            assert_eq!(parent_outer_rows(0, 7), Some(12.0));
+            assert_eq!(parent_outer_rows(0, 8), None);
+        }
+        assert_eq!(parent_outer_rows(0, 7), None);
+    }
+
+    #[test]
+    fn parent_member_rows_sums_leaf_partitions() -> Result<()> {
+        use pgarbor_catalog::ddl::spec::{
+            ColumnSpec, CreateTableExtra, CreateTableSpec, PartitionKeyItemSpec, PartitionKeySpec, PartitionOfSpec,
+        };
+        use pgarbor_catalog::model::{Persistence, RelKind};
+        use pgarbor_catalog::partition::{BoundPositions, PartitionBound};
+        use pgarbor_catalog::testing;
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            t.create_table(&CreateTableSpec {
+                namespace: 2200,
+                name: "pmr_parent".into(),
+                owner: 10,
+                kind: RelKind::PartitionedTable,
+                persistence: Persistence::Permanent,
+                columns: vec![ColumnSpec::new("a", TypeId::INT4)],
+                constraints: Vec::new(),
+                options: Vec::new(),
+                if_not_exists: false,
+                inherits: Vec::new(),
+                extra: CreateTableExtra {
+                    partition_key: Some(PartitionKeySpec { strategy: b'l', items: vec![PartitionKeyItemSpec::column("a".into())] }),
+                    ..CreateTableExtra::default()
+                },
+            })
+            .map(|_| ())
+        })?;
+        let parent_oid = env.snapshot().user_relations().find(|r| r.name == "pmr_parent").expect("pmr_parent").oid;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let p1 = t.create_table(&CreateTableSpec {
+                namespace: 2200,
+                name: "pmr_p1".into(),
+                owner: 10,
+                kind: RelKind::Table,
+                persistence: Persistence::Permanent,
+                columns: vec![ColumnSpec::new("a", TypeId::INT4)],
+                constraints: Vec::new(),
+                options: Vec::new(),
+                if_not_exists: false,
+                inherits: Vec::new(),
+                extra: CreateTableExtra {
+                    partition_of: Some(PartitionOfSpec {
+                        parent: parent_oid,
+                        bound: PartitionBound::List(vec![Some("1".into())]),
+                        positions: BoundPositions::default(),
+                    }),
+                    ..CreateTableExtra::default()
+                },
+            })?;
+            let p2 = t.create_table(&CreateTableSpec {
+                namespace: 2200,
+                name: "pmr_p2".into(),
+                owner: 10,
+                kind: RelKind::Table,
+                persistence: Persistence::Permanent,
+                columns: vec![ColumnSpec::new("a", TypeId::INT4)],
+                constraints: Vec::new(),
+                options: Vec::new(),
+                if_not_exists: false,
+                inherits: Vec::new(),
+                extra: CreateTableExtra {
+                    partition_of: Some(PartitionOfSpec {
+                        parent: parent_oid,
+                        bound: PartitionBound::Default,
+                        positions: BoundPositions::default(),
+                    }),
+                    ..CreateTableExtra::default()
+                },
+            })?;
+            let p1_oid = p1.expect("pmr_p1").table;
+            let p2_oid = p2.expect("pmr_p2").table;
+            t.update_stats(p1_oid, |s| {
+                s.pages = 1;
+                s.tuples = 30.0;
+            })?;
+            t.update_stats(p2_oid, |s| {
+                s.pages = 1;
+                s.tuples = 45.0;
+            })?;
+            Ok(())
+        })?;
+        let ctx = crate::context::PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: crate::context::PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        let base_scan = LogicalScan {
+            rt_index: 1,
+            source: ScanSource::Table {
+                table: TableRef {
+                    oid: parent_oid,
+                    schema: "public".into(),
+                    name: "pmr_parent".into(),
+                    alias: "pmr_parent".into(),
+                    ncols: 1,
+                    col_types: vec![TypeId::INT4],
+                    check_as: None,
+                    select_cols: Vec::new(),
+                    select_acl: None,
+                },
+                is_virtual: false,
+            },
+            quals: Vec::new(),
+            policies: Vec::new(),
+            with_rowid: false,
+            system: Vec::new(),
+            reads: None,
+        };
+        let ScanSource::Table { table, .. } = &base_scan.source else { unreachable!() };
+        let members = inherit::members(&mut st, &base_scan, table)?;
+        assert_eq!(members.len(), 2);
+        let total = parent_member_rows(&st, &base_scan, table, &members, &[])?;
+        assert_eq!(total, 75.0);
         Ok(())
     }
 }

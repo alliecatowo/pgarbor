@@ -301,12 +301,32 @@ fn mode_of(vars: &[BoundExpr], mode: GroupingMode) -> GroupingMode {
 // ---------------------------------------------------------------------------------------------
 
 /// Translate one expression: every subtree equal to a source var becomes `InputRef`, top-down
-/// (PG `search_indexed_tlist_for_non_var` / `fix_join_expr`).
+/// (PG `search_indexed_tlist_for_non_var` / `fix_join_expr`), then collapse redundant
+/// `CASE WHEN (x IS NOT DISTINCT FROM NULL) THEN NULL ELSE x END` wrappers bottom-up.
 fn translate(e: BoundExpr, ctx: &Ctx<'_>) -> Result<BoundExpr> {
-    e.transform_down(&mut |n| translate_step(n, ctx))
+    let translated = e.transform_down(&mut |n| translate_step(n, ctx))?;
+    translated.transform(&mut |n| Ok(unwrap_redundant_null_case(n)))
+}
+
+/// Collapse `CASE WHEN (x IS NOT DISTINCT FROM NULL) THEN NULL ELSE x END` (with scalar,
+/// non-row-semantics null test and matching type) to `x`, since both branches yield `x`.
+fn unwrap_redundant_null_case(node: BoundExpr) -> BoundExpr {
+    let ExprKind::Case(case) = &node.kind else { return node };
+    if case.arg.is_some() || case.arms.len() != 1 {
+        return node;
+    }
+    let Some(default) = case.default.as_deref() else { return node };
+    let arm = &case.arms[0];
+    let is_null_result = matches!(&arm.result.kind, ExprKind::Const(Datum::Null));
+    let ExprKind::NullTest(nt) = &arm.cond.kind else { return node };
+    if is_null_result && nt.is_null && !nt.row_semantics && default.ty == node.ty && nt.arg == *default {
+        return default.clone();
+    }
+    node
 }
 
 fn translate_step(node: BoundExpr, ctx: &Ctx<'_>) -> Result<(BoundExpr, bool)> {
+    let node = unwrap_redundant_null_case(node);
     if let Some(slot) = ctx.lookup(&node) {
         let ty = node.ty;
         return Ok((BoundExpr::new(ExprKind::InputRef(slot), ty), false));
@@ -1825,5 +1845,39 @@ mod tests {
         };
         assert_eq!(gn.merge[0].expr.kind, ExprKind::InputRef(1));
         assert!(verify_executable(&plan_g).is_ok());
+    }
+
+    #[test]
+    fn unwrap_redundant_null_case_collapses_scalar_identity_only() {
+        let mk_case = |nt_arg: BoundExpr, row_semantics: bool, default: BoundExpr, node_ty: TypeId| {
+            BoundExpr::new(
+                ExprKind::Case(Box::new(CaseExpr {
+                    arg: None,
+                    arms: vec![CaseArm {
+                        cond: BoundExpr::new(
+                            ExprKind::NullTest(Box::new(NullTest { arg: nt_arg, is_null: true, row_semantics })),
+                            TypeId::BOOL,
+                        ),
+                        result: BoundExpr::null(node_ty),
+                    }],
+                    default: Some(Box::new(default)),
+                })),
+                node_ty,
+            )
+        };
+        let x = BoundExpr::input_ref(0, TypeId::RECORD);
+        let y = BoundExpr::input_ref(1, TypeId::RECORD);
+
+        // Matching scalar non-row-semantics identity collapses to `x`.
+        assert_eq!(unwrap_redundant_null_case(mk_case(x.clone(), false, x.clone(), TypeId::RECORD)), x);
+        // `row_semantics: true` must stay wrapped.
+        let row_sem = mk_case(x.clone(), true, x.clone(), TypeId::RECORD);
+        assert_eq!(unwrap_redundant_null_case(row_sem.clone()), row_sem);
+        // Non-matching default (e.g., tableoid test around ROW(...)) must stay wrapped.
+        let diff_def = mk_case(x.clone(), false, y, TypeId::RECORD);
+        assert_eq!(unwrap_redundant_null_case(diff_def.clone()), diff_def);
+        // Mismatched node type vs default type must stay wrapped.
+        let diff_ty = mk_case(x.clone(), false, x, TypeId::TEXT);
+        assert_eq!(unwrap_redundant_null_case(diff_ty.clone()), diff_ty);
     }
 }
