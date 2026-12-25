@@ -710,6 +710,7 @@ struct PrintedAliases {
     written: Vec<String>,
     /// Those made up here.
     generated: Vec<String>,
+    suffixed: Vec<String>,
 }
 
 type SharedAliases = std::rc::Rc<std::cell::RefCell<PrintedAliases>>;
@@ -1568,7 +1569,12 @@ impl<'e> Printer<'e> {
                 });
                 let plain = current_name(self.env, *oid, name);
                 if entry.written_alias {
-                    self.aliases.borrow_mut().written.push(refname.clone());
+                    let mut aliases = self.aliases.borrow_mut();
+                    aliases.written.push(refname.clone());
+                    // A written alias that had to give way to another name: `shown\u{1}written`.
+                    if refname != entry.alias {
+                        aliases.suffixed.push(format!("{refname}\u{1}{}", entry.alias));
+                    }
                 } else if refname != plain {
                     self.aliases.borrow_mut().generated.push(refname.clone());
                 }
@@ -1673,7 +1679,7 @@ impl<'e> Printer<'e> {
                 if let Some((default_name, declared)) = funcs.first().and_then(|f| table_syntax(&f.expr)) {
                     // The names the alias gives: the entry's own columns, not the functions' (an alias list renames them).
                     let own = &entry.columns[..entry.columns.len().saturating_sub(usize::from(*with_ordinality))];
-                    let names: Vec<String> = own.iter().filter(|c| !c.dropped).map(|c| c.name.clone()).collect();
+                    let names: Vec<String> = own.iter().filter(|c| !c.dropped && c.mark != ColumnMark::Gone).map(|c| c.name.clone()).collect();
                     // A column list can only follow an alias, whatever the alias is called.
                     if entry.written_alias || refname != default_name || declared != names {
                         self.push_alias(&refname)?;
@@ -1697,7 +1703,7 @@ impl<'e> Printer<'e> {
                     .iter()
                     .zip(shown)
                     .enumerate()
-                    .filter(|(position, (c, _))| !c.dropped && c.mark != ColumnMark::Newer && !dropped_now(*position))
+                    .filter(|(position, (c, _))| !c.dropped && !matches!(c.mark, ColumnMark::Newer | ColumnMark::Gone) && !dropped_now(*position))
                     .map(|(_, (_, name))| name.clone())
                     .collect();
                 // PG `set_relation_column_names`: a function RTE always gets its complete
@@ -2254,8 +2260,9 @@ pub(crate) fn deparse_stored_viewdef(
     };
     p.query_def(q, None, &[], false, names, true)?;
     p.buf.push(';');
-    let PrintedAliases { written, mut generated } = p.aliases.take();
+    let PrintedAliases { written, mut generated, suffixed } = p.aliases.take();
     generated.retain(|a| !written.contains(a));
+    generated.extend(suffixed);
     generated.sort();
     generated.dedup();
     Ok((p.buf, generated))

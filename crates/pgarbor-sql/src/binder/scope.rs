@@ -52,7 +52,7 @@ use pgarbor_types::TypeId;
 use super::context::{Binder, ExprCtx};
 use super::stored::virtual_generation_exprs;
 use crate::diag;
-use crate::ir::{AccessNeeded, BoundExpr, CastExpr, CoercionForm, ColumnRef, ExprKind, PseudoRelation, RangeEntry, RangeKind, WindowDef};
+use crate::ir::{AccessNeeded, BoundExpr, CastExpr, CoercionForm, ColumnRef, ExprKind, PseudoRelation, RangeEntry, RangeKind, SqlValueOp, WindowDef};
 use crate::names::QualName;
 
 /// What kind of statement owns the scope (affects which pseudo columns/hidden rules apply).
@@ -573,7 +573,7 @@ fn range_nsitem(scope: &QueryScope, rt_index: u32, rel_visible: bool, cols_visib
         let newer = col.mark == crate::ir::ColumnMark::Newer;
         columns.push(NsColumn {
             name: if newer { String::new() } else { col.name.clone() },
-            expr: BoundExpr::column(0, rt_index, attnum_of(i)?, col.ty),
+            expr: column_value(col, rt_index, attnum_of(i)?),
             dropped: col.dropped,
             hidden_from_star: newer,
         });
@@ -680,11 +680,25 @@ pub(super) fn shift_levels(expr: BoundExpr, by: u32) -> Result<BoundExpr> {
         return Ok(expr);
     }
     expr.transform(&mut |mut e: BoundExpr| -> Result<BoundExpr> {
-        if let ExprKind::Column(c) = &mut e.kind {
-            c.levels_up += by;
+        match &mut e.kind {
+            ExprKind::Column(c) => c.levels_up += by,
+            ExprKind::SqlValue(SqlValueOp::LostColumn { levels_up, .. }) => *levels_up += by,
+            _ => {}
         }
         Ok(e)
     })
+}
+
+/// What a reference to the range column `col` reads.
+fn column_value(col: &crate::ir::RangeColumn, rt_index: u32, attnum: i16) -> BoundExpr {
+    use crate::ir::ColumnMark;
+    let has = match col.mark {
+        ColumnMark::Gone => None,
+        ColumnMark::Retyped(now) => Some(now),
+        _ => return BoundExpr::column(0, rt_index, attnum, col.ty),
+    };
+    let op = SqlValueOp::LostColumn { rt_index, levels_up: 0, attnum, has, expected: col.ty.oid };
+    BoundExpr::new(ExprKind::SqlValue(op), col.ty)
 }
 
 /// A successful column lookup before `levels_up` is applied.
