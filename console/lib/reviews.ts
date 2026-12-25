@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import { access, projectEnabled, organizationPaused } from "./projects.ts";
 
-import { numeric, resolve, type Rule, type Pin } from "./review-github.ts";
+import {
+  matchesMigration,
+  numeric,
+  resolve,
+  type Rule,
+  type Pin,
+} from "./review-github.ts";
 type Actor = { organizationId: string; userId: string };
 const headers = { "Cache-Control": "private, no-store", Vary: "Cookie" };
 const fail = (message: string, status = 404) =>
@@ -16,7 +22,7 @@ export function policy(
   organization: string,
   settings: Record<string, string | undefined> = process.env,
 ) {
-  const rules = new Map<string, Rule>();
+  const rules = new Map<string, Rule & { migration_paths: string[] }>();
   try {
     const config = JSON.parse(settings.PGARBOR_REVIEW_REPOS || "[]");
     if (!Array.isArray(config)) return rules;
@@ -27,20 +33,34 @@ export function policy(
         repository_id,
         repository_owner_id,
         installation_id,
+        migration_paths = [],
       } = r;
       if (
         typeof repository !== "string" ||
         !/^[-a-z0-9]+\/[a-z0-9_-][a-z0-9_.-]*$/.test(repository) ||
         rules.has(repository) ||
+        !Array.isArray(migration_paths) ||
+        migration_paths.length > 20 ||
+        new Set(migration_paths).size !== migration_paths.length ||
+        !migration_paths.every(
+          (path: unknown) =>
+            typeof path === "string" &&
+            path.length <= 240 &&
+            path.endsWith(".sql") &&
+            path
+              .split("/")
+              .every((part) => /^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(part)),
+        ) ||
         (installation_id !== undefined && !numeric(installation_id)) ||
         ![repository_id, repository_owner_id].every(numeric)
       )
-        return new Map<string, Rule>();
+        return new Map<string, Rule & { migration_paths: string[] }>();
       rules.set(repository, {
         repository,
         repository_id,
         repository_owner_id,
         installation_id,
+        migration_paths,
       });
     }
   } catch {
@@ -92,7 +112,8 @@ export async function reviews(
       rule &&
       rule.repository_id === pin.repository_id &&
       rule.repository_owner_id === pin.repository_owner_id &&
-      rule.installation_id === pin.installation_id
+      rule.installation_id === pin.installation_id &&
+      (!pin.migration || rule.migration_paths.includes(pin.migration.path))
     );
   }
   if (request.method === "GET") {
@@ -101,6 +122,12 @@ export async function reviews(
     return Response.json(
       {
         repositories: [...rules.keys()],
+        migrationSources: [...rules.values()].flatMap((rule) =>
+          rule.migration_paths.map((path) => ({
+            repository: rule.repository,
+            path,
+          })),
+        ),
         appRepositories: [...rules.values()]
           .filter((rule) => rule.installation_id)
           .map((rule) => rule.repository),
@@ -110,7 +137,8 @@ export async function reviews(
             scriptBytes: script_bytes,
             id,
             name,
-            pins: pins.map(({ repository, number, sha }: Pin) => ({
+            pins: pins.map(({ repository, number, sha, migration }: Pin) => ({
+              migration,
               repository,
               number,
               sha,
@@ -168,6 +196,18 @@ export async function reviews(
       Buffer.byteLength(script) > 32768)
   )
     return fail("Provide a UTF-8 migration up to 32 KiB.", 400);
+  const source = body.migrationSource;
+  if (
+    source !== undefined &&
+    (!create ||
+      !script ||
+      typeof source !== "string" ||
+      script.startsWith("\uFEFF"))
+  )
+    return fail(
+      "Choose a UTF-8 SQL file without a byte order mark to verify.",
+      400,
+    );
   const id = create ? randomUUID() : body.id;
   let project = body.id;
   let pins: Pin[] = [];
@@ -185,8 +225,21 @@ export async function reviews(
         typeof ref === "string" && /^([^#]+)#([1-9]\d{0,8})$/.exec(ref);
       const rule = parts && rules.get(parts[1]);
       if (!rule) return fail("Use an approved repository and PR number.", 400);
-      pins.push({ ...rule, number: Number(parts[2]), sha: "" });
+      const { migration_paths, ...repository } = rule;
+      const path = migration_paths.find((path) => source === ref + ":" + path);
+      const pin: Pin = { ...repository, number: Number(parts[2]), sha: "" };
+      if (path)
+        pin.migration = {
+          path,
+          sqlSha256: createHash("sha256").update(script).digest("hex"),
+        };
+      pins.push(pin);
     }
+    if (source !== undefined && !pins.some((p) => p.migration))
+      return fail(
+        "Select an approved SQL file from one of these pull requests.",
+        400,
+      );
     if (
       !(
         await pool.query(
@@ -221,6 +274,27 @@ export async function reviews(
           409,
         );
       if (!changed) pins = results as Pin[];
+      const selected = pins.find((p) => p.migration);
+      if (create && selected?.migration) {
+        if (
+          !(await matchesMigration(
+            selected,
+            selected.migration.path,
+            script,
+            lookup,
+            settings,
+          ))
+        )
+          return fail(
+            "The uploaded SQL differs from the pinned file. Check the revision and line endings.",
+            409,
+          );
+        if (!(await resolve(selected, lookup, settings)))
+          return fail(
+            "The pull request changed during verification. Try again.",
+            409,
+          );
+      }
     } catch {
       return fail(
         "GitHub could not verify every revision. Try again later.",
@@ -296,6 +370,16 @@ export async function reviews(
             [team, id],
           )
         ).rows[0];
+        const matched: Pin | undefined = row.pins.find((p: Pin) => p.migration);
+        if (
+          matched?.migration &&
+          createHash("sha256").update(migration_sql).digest("hex") !==
+            matched.migration.sqlSha256
+        )
+          return fail(
+            "The attachment no longer matches the verified file.",
+            409,
+          );
         const bundle = new FormData();
         bundle.set("snapshot", new Blob([image]), "snapshot.pga");
         bundle.set(
