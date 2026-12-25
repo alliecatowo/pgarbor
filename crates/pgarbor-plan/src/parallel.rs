@@ -421,6 +421,32 @@ fn clear_dangling_parallel_hash(node: &mut PlanNode, under_gather: bool) {
     }
 }
 
+fn strip_gathers_and_markers(node: &mut PlanNode) {
+    for child in node.children_mut() {
+        strip_gathers_and_markers(child);
+    }
+    node.props.retain(|p| p.key != DEFERRED_GATHER_PROP && p.key != PLANNER_HANDLED_PROP);
+    if let NodeKind::HashJoin(h) = &mut node.kind {
+        h.parallel = false;
+    }
+    if matches!(node.kind, NodeKind::Gather(_)) {
+        let placeholder = PlanNode::new(NodeKind::ValuesScan(crate::plan::ValuesScan::new(Vec::new(), None)), Vec::new());
+        if let NodeKind::Gather(g) = std::mem::replace(&mut node.kind, placeholder.kind) {
+            *node = g.input;
+        }
+    } else if matches!(&node.kind, NodeKind::Aggregate(a) if a.split == AggSplit::Final && matches!(&a.input.kind, NodeKind::Aggregate(p) if p.split == AggSplit::Partial)) {
+        if let NodeKind::Aggregate(a) = &mut node.kind {
+            let placeholder = PlanNode::new(NodeKind::ValuesScan(crate::plan::ValuesScan::new(Vec::new(), None)), Vec::new());
+            let prev = std::mem::replace(&mut a.input, placeholder);
+            if let NodeKind::Aggregate(p) = prev.kind {
+                a.input = p.input;
+                a.split = AggSplit::Simple;
+                a.strategy = p.strategy;
+            }
+        }
+    }
+}
+
 /// Ensure native `Gather` nodes emitted before `explain::annotate_plan` (which replaces
 /// `node.props`) carry `"Workers Planned"` / `"Single Copy"`, and finalize-over-gather `Group Key`
 /// entries wrap expressions in parentheses matching PG EXPLAIN.
@@ -464,9 +490,9 @@ pub(crate) fn parallelize(st: &PlannerState<'_>, plan: &mut Plan) -> Result<()> 
         || plan.deps.functions.iter().any(|f| parallel_class(st, *f) == b'u')
         || unsafe_anywhere(st, plan)
     {
-        strip_markers(&mut plan.root, true);
+        strip_gathers_and_markers(&mut plan.root);
         for def in &mut plan.subplans {
-            strip_markers(&mut def.plan, true);
+            strip_gathers_and_markers(&mut def.plan);
         }
         return Ok(());
     }

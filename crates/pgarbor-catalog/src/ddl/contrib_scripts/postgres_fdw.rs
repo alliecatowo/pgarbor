@@ -4,7 +4,7 @@
 //! Unregistered in this unit — wire into `contrib_scripts/mod.rs` and `contrib.rs`
 //! (see unit `registrations`).
 
-use super::super::contrib::{f, Script};
+use super::super::contrib::{f, f_defaults, Script};
 
 /// Version indices: 0 = `"1.0"`, 1 = `"1.1"`, 2 = `"1.2"` (PG 18.7 default).
 pub(crate) static SCRIPTS: &[Script] = &[
@@ -97,7 +97,7 @@ pub(crate) static SCRIPTS: &[Script] = &[
         versions: (2, 2),
         types: &[],
         functions: &[
-            f(
+            f_defaults(
                 "postgres_fdw_get_connections",
                 &[
                     ("bool", "check_conn", b'i'),
@@ -108,6 +108,7 @@ pub(crate) static SCRIPTS: &[Script] = &[
                     ("bool", "closed", b'o'),
                     ("int4", "remote_backend_pid", b'o'),
                 ],
+                &["false"],
                 "record",
                 true,
                 "postgres_fdw_get_connections_1_2",

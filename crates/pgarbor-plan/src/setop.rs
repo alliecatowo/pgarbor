@@ -27,7 +27,7 @@
 use std::rc::Rc;
 
 use pgarbor_common::{Oid, PgError, Result};
-use pgarbor_sql::ir::{BoundExpr, BoundQuery, CastExpr, CoercionForm, ExprKind, FromItem, QueryBody, SetOpBody, SetOpKind};
+use pgarbor_sql::ir::{BoundExpr, BoundQuery, CastExpr, CoercionForm, ExprKind, FromItem, QueryBody, RangeKind, SetOpBody, SetOpKind};
 use pgarbor_types::cast::{CastContext, CastPlan, CastStep};
 use pgarbor_types::TypeId;
 
@@ -53,7 +53,11 @@ pub fn build_setop(st: &mut PlannerState, body: &SetOpBody) -> Result<LogicalPla
 fn input(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan> {
     let plan = build::build_query(st, q)?;
     if let QueryBody::Select(sel) = &q.body {
-        let bare = sel.where_.is_none() && matches!(sel.from.as_slice(), [FromItem::Range(_)]);
+        // PG `is_safe_append_member`: do not flatten a wrapped SetOp whose outer target list computes
+        // expressions (such as a type coercion `int[] -> bigint[]`).
+        let wraps_setop_with_expr = sel.target_list.iter().any(|t| !matches!(t.expr.kind, ExprKind::Column(_)))
+            && sel.range_table.iter().any(|r| matches!(&r.kind, RangeKind::Subquery { query } if matches!(query.body, QueryBody::SetOp(_))));
+        let bare = !wraps_setop_with_expr && sel.where_.is_none() && matches!(sel.from.as_slice(), [FromItem::Range(_)]);
         st.setop_inputs.insert(plan.level, bare);
     }
     Ok(plan)

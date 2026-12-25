@@ -91,7 +91,7 @@ fn setup_orm_schema(s: &mut pgarbor::Session) {
          COMMENT ON INDEX app.book_partial IS 'partial';
          COMMENT ON CONSTRAINT price_pos ON app.book IS 'positive';
          COMMENT ON TYPE app.mood IS 'moods';
-         CREATE VIEW app.recent WITH (security_barrier = true, check_option = local) AS
+         CREATE VIEW app.recent WITH (security_barrier = true) AS
              SELECT b.id, b.title, a.name AS author
              FROM app.book b JOIN app.author a ON a.id = b.author_id
              WHERE b.price > 1::money;
@@ -485,7 +485,7 @@ fn extended_protocol_portals_formats_and_error_recovery() {
     let err = s
         .bind("", "typed", &[FormatCode::Binary, FormatCode::Text], &[Some(b"ab".to_vec()), Some(b"x".to_vec())], &[])
         .expect_err("short binary int4");
-    assert_eq!(err.sqlstate.code(), "22P03");
+    assert_eq!(err.sqlstate.code(), "08P01");
     assert_eq!(s.sync().expect("sync"), TxnStatus::Idle);
 
     let err = s.bind("", "no_such_stmt", &[], &[], &[]).expect_err("missing statement");

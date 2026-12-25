@@ -151,4 +151,3 @@ fn invalid_option(name: &str, valid: &[&str]) -> PgError {
         None => error,
     }
 }
-

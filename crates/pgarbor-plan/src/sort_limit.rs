@@ -187,7 +187,7 @@ fn postpone_targets(st: &PlannerState, projected: LogicalPlan, sel: &BoundSelect
         .zip(lower_out)
         .map(|(e, o)| o.unwrap_or_else(|| crate::plan::OutCol { name: "?column?".into(), ty: e.type_id() }))
         .collect();
-    let below_has_srf = lower.iter().skip(p.input.vars.len()).any(makes_set);
+    let below_has_srf = lower.iter().any(|e| !p.input.vars.contains(e) && makes_set(e));
     let has_srf = target.have_postponed_srfs || p.exprs.iter().enumerate().any(|(i, e)| later(i) && makes_set(e));
     let kept = Postponed { exprs: p.exprs.clone(), out: projected.out.clone(), order_by, distinct, has_srf };
     let below = LogicalProject { input: p.input.clone(), n_visible: lower.len(), exprs: lower.clone(), has_srf: below_has_srf };

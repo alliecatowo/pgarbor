@@ -29,6 +29,7 @@ fn merge_full_join_keeps_desc_subquery_pathkeys() {
          INSERT INTO j2_tbl VALUES (1, -1), (2, 2), (2, 4), (5, -5);
          ANALYZE j1_tbl, j2_tbl;",
     );
+    execute(&mut s, "SET enable_hashjoin = off;");
     let query = "SELECT * FROM j1_tbl FULL JOIN \
                  (SELECT * FROM j2_tbl ORDER BY j2_tbl.i DESC, j2_tbl.k ASC) j2_tbl \
                  ON j1_tbl.i = j2_tbl.i AND j1_tbl.i = j2_tbl.k";

@@ -119,6 +119,7 @@ jobs:
           cargo nextest archive --locked "${flags[@]}" --archive-file nextest-archive.tar.zst
       - name: Build FFI, CLI, and embedded case runner
         if: >-
+          needs.changes.outputs.run_engine == 'true' ||
           needs.changes.outputs.run_ffi == 'true' ||
           needs.changes.outputs.run_corpus == 'true' ||
           needs.changes.outputs.run_dashboard == 'true'
@@ -136,6 +137,7 @@ jobs:
           retention-days: 1
       - name: Upload Linux binaries
         if: >-
+          needs.changes.outputs.run_engine == 'true' ||
           needs.changes.outputs.run_ffi == 'true' ||
           needs.changes.outputs.run_corpus == 'true' ||
           needs.changes.outputs.run_dashboard == 'true'
@@ -173,6 +175,13 @@ jobs:
         with:
           name: nextest-archive
           path: .
+      - name: Download Linux binaries
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: linux-binaries
+          path: target/debug
+      - name: Mark downloaded binaries executable
+        run: chmod +x target/debug/pgarbor target/debug/examples/embedded_case
       - name: Run sharded nextest archive
         env:
           MISE_AUTO_INSTALL: "false"

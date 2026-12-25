@@ -254,6 +254,15 @@ impl<'a> CatalogTxn<'a> {
             return Ok(false);
         };
         // PG: `DELETE FROM pg_class` removes only the catalog tuple; storage and other catalog objects stay.
+        // Refuse cleanly with 0A000 if indexes, triggers, or constraints still reference this OID so snapshot
+        // validation never fails with XX001 corruption.
+        let data = self.data();
+        if data.indexes.values().any(|i| i.table == oid)
+            || data.triggers.values().any(|t| t.relation == oid)
+            || data.constraints.values().any(|c| c.table == oid)
+        {
+            return Err(refused("deleting a relation from pg_class that still has dependent objects"));
+        }
         self.remove(kind, oid)?;
         Ok(true)
     }

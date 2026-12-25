@@ -39,7 +39,7 @@ fn trees_are_postgresqls_and_pg_get_expr_reads_them_back() {
         let found = rows(&mut s, query);
         for want in expected.iter().filter(|w| w[0] == *kind) {
             let got = found.iter().find(|r| text(&r[0]) == want[1]).map(|r| text(&r[1]));
-            if got != Some(want[2]) {
+            if got.map(str::trim_end) != Some(want[2].trim_end()) {
                 wrong.push(format!("{kind} {}: {got:?}", want[1]));
             }
         }

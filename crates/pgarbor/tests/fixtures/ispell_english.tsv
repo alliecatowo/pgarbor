@@ -4,7 +4,7 @@ reincorporate	{incorporate}	'incorporate':1
 reexemplary	NULL	'reexemplari':1
 recompulsiveness	{compulsive}	'compulsive':1
 effable	{effable,eff}	'eff':1 'effable':1
-willable	{}	
+willable	{}
 laudable	{laudable,laud}	'laud':1 'laudable':1
 agreeable	{agree}	'agree':1
 foreseeable	{foreseeable,foresee}	'foresee':1 'foreseeable':1
@@ -248,15 +248,15 @@ propositions	{position}	'position':1
 uncloaked	{cloak}	'cloak':1
 depressed	{press}	'press':1
 unarming	{arm}	'arm':1
-the	{}	
-The	{}	
-THE	{}	
-and	{}	
-is	{}	
-was	{}	
+the	{}
+The	{}
+THE	{}
+and	{}
+is	{}
+was	{}
 does	{doe}	'doe':1
-their	{}	
-ourselves	{}	
+their	{}
+ourselves	{}
 1st	{1st}	'1st':1
 2nd	{2nd}	'2nd':1
 3rd	{3rd}	'3rd':1
@@ -285,15 +285,15 @@ londons	NULL	'london':1
 dog's	{dog}	'dog':1
 dogs'	NULL	'dog':1
 Dog'S	{dog}	'dog':1
-don't	{don't}	
-don’t	NULL	
+don't	{don't}
+don’t	NULL
 isn't	{isn't}	'isn':1
-can't	{can't}	
+can't	{can't}
 we're	{we're}	're':2
 o'clock	{o'clock}	'clock':2 'o':1
 rock'n'roll	NULL	'n':2 'rock':1 'roll':3
-'s	NULL	
-'	NULL	
+'s	NULL
+'	NULL
 y'all	{y'all}	'y':1
 café	NULL	'café':1
 cafés	NULL	'café':1
@@ -332,8 +332,8 @@ proactive	{proactive}	'proactive':1
 overdo	{overdo}	'overdo':1
 xyzzy	NULL	'xyzzi':1
 qwerty	{qwerty}	'qwerty':1
-a	{}	
-I	{}	
+a	{}
+I	{}
 x	{x}	'x':1
 aaa	{aaa}	'aaa':1
 e-mail	NULL	'e':2 'e-mail':1 'mail':3
@@ -343,7 +343,7 @@ nasa	{nasa}	'nasa':1
 iPhone	{iphone}	'iphone':1
 McDonald's	{mcdonald}	'mcdonald':1
 unthe	NULL	'unth':1
-reis	{}	
+reis	{}
 1th1th	{1th,1th}	'1th1th':1
 1th1st	NULL	'1th1st':1
 0th1th	NULL	'0th1th':1

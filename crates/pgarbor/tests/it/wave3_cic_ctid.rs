@@ -81,7 +81,7 @@ fn vacuum_freeze_after_concurrent_database_grant_keeps_datfrozenxid_monotonic() 
         "INSERT INTO frozen_witness SELECT datfrozenxid FROM pg_database WHERE datname = current_catalog",
     );
     execute(&mut s1, "BEGIN");
-    execute(&mut s1, "GRANT TEMP ON DATABASE main TO w3_temp_grantee");
+    execute(&mut s1, "GRANT TEMP ON DATABASE postgres TO w3_temp_grantee");
     execute(&mut s1, "COMMIT");
     execute(&mut s2, "VACUUM (FREEZE)");
     let retreated = rows(

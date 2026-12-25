@@ -55,6 +55,7 @@ pub(crate) fn init_parallel_mode_ok(st: &mut PlannerState, lp: &LogicalPlan) {
         && st.changed_scan.is_none()
         && st.dml_rows.is_empty()
         && st.ctes.is_empty()
+        && !st.dep_functions.iter().any(|f| parallel::function_hazard(st, *f) == Hazard::Unsafe)
         && !logical_blocks_parallel(st, lp);
     st.parallel_mode_ok = ok;
 }

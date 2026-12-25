@@ -25,7 +25,7 @@ use crate::context::PlannerState;
 use crate::logical::{LogicalJoin, LogicalNode, LogicalPlan, LogicalProject, ScanSource};
 use crate::plan::{
     InsertSpec, JoinType, MergePlanAction, MergePlanActionKind, MergeSpec, ModifyOp, ModifyTableNode, ModifyTarget,
-    NodeKind, OutCol, PlanNode, UpdateSpec,
+    NodeKind, OutCol, PlanNode, ProjectNode, UpdateSpec,
 };
 use crate::{planner, pushdown, simplify, subplan};
 
@@ -162,9 +162,29 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         && source_lp.vars.is_empty()
         && !source_lp.rels.iter().any(|rt| st.computed.contains_key(&(level, *rt)))
         && matches!(&source_lp.node, LogicalNode::Scan(s) if matches!(s.source, ScanSource::OneRow) && s.quals.is_empty());
-    let joined = if bare_one_row {
+    let mut input = if bare_one_row {
         let target_lp = pushdown::push_down_quals(st, target_lp, quals)?;
-        with_marker(st, target_lp, marker.clone(), "?merge_source?")
+        let scan_node = planner::plan_logical(st, &target_lp)?;
+        // Wrap the physical scan directly so `ROWID_ATTNUM` appended by `SeqScan`/`IndexScan` is preserved
+        // (`scan_to_plan` does not carry `ROWID_ATTNUM` in `LogicalPlan::vars`).
+        let mut exprs: Vec<BoundExpr> = scan_node
+            .vars
+            .iter()
+            .enumerate()
+            .map(|(i, v)| BoundExpr::input_ref(i as u32, v.ty))
+            .collect();
+        exprs.push(marker.clone());
+        let mut vars = scan_node.vars.clone();
+        vars.push(marker.clone());
+        let mut out = scan_node.out.clone();
+        out.push(OutCol { name: "?merge_source?".to_string(), ty: TypeId::BOOL });
+        let (est, scan_level, ordering) = (scan_node.est, scan_node.level, scan_node.ordering.clone());
+        let mut wrapped = st.new_node(NodeKind::Project(Box::new(ProjectNode::new(scan_node, exprs))), out);
+        wrapped.vars = vars;
+        wrapped.est = est;
+        wrapped.level = scan_level;
+        wrapped.ordering = ordering;
+        wrapped
     } else {
         let source_lp = with_marker(st, source_lp, marker.clone(), "?merge_source?");
         let (left, right, join_type) = match (by_source, by_target) {
@@ -190,9 +210,9 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         };
         // A condition of ON that reads one side only filters that side's scan, where the join keeps no row for failing it.
         // The executor checks the whole condition again against a target row that changed meanwhile.
-        pushdown::push_down_quals(st, joined, Vec::new())?
+        let joined = pushdown::push_down_quals(st, joined, Vec::new())?;
+        planner::plan_logical(st, &joined)?
     };
-    let mut input = planner::plan_logical(st, &joined)?;
 
     // Slots of the physical join output.
     let in_vars: Vec<BoundExpr> = input.vars.clone();

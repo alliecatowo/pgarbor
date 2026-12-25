@@ -1117,8 +1117,15 @@ fn filter_node(st: &mut PlannerState, child: PlanNode, f_quals: &[BoundExpr], le
         Some(p) => p,
         None => return Ok(child),
     };
+    let mut inner = &child;
+    while let NodeKind::Project(p) = &inner.kind {
+        if p.shown.is_some() || p.scan.is_some() {
+            break;
+        }
+        inner = &p.input;
+    }
     let is_relation = matches!(
-        child.kind,
+        inner.kind,
         NodeKind::SeqScan(_) | NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) | NodeKind::Append(_)
     );
     if is_relation && is_const_false(std::slice::from_ref(&predicate)) {
@@ -1302,6 +1309,7 @@ pub(crate) fn dummy_result(st: &mut PlannerState, node: PlanNode) -> PlanNode {
     let mut dummy = st.new_node(kind, node.out);
     dummy.level = node.level;
     dummy.vars = node.vars;
+    dummy.est.rows = 0.0;
     dummy.est.width = node.est.width;
     dummy
 }
