@@ -228,6 +228,8 @@ pub(crate) fn equal(a: &Values<'_>, b: &Values<'_>, semi: Option<f64>) -> f64 {
 
 /// Selectivity of the join condition `q` (`clause_selectivity`).
 fn condition(st: &PlannerState<'_>, q: &BoundExpr, sides: (&LogicalPlan, &LogicalPlan), rows: (f64, f64), semi: bool) -> Result<f64> {
+    let rewritten = crate::planner_support::as_operator(st.ctx.env, q);
+    let q = rewritten.as_ref().unwrap_or(q);
     let ExprKind::Op(o) = &q.kind else { return cost::selectivity(q) };
     let ([a, b], true) = (o.args.as_slice(), matches!(o.op.name.as_str(), "=" | "<>")) else { return cost::selectivity(q) };
     let within = |e: &BoundExpr, side: &LogicalPlan| {

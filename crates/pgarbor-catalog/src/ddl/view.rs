@@ -406,6 +406,8 @@ impl<'a> CatalogTxn<'a> {
 
     /// CREATE OR REPLACE VIEW over the existing view `oid` (module docs, step 4).
     fn replace_view(&mut self, spec: &ViewSpec, oid: Oid, env: &CatalogEnv) -> Result<()> {
+        // PG deletes and records the rule's dependencies anew.
+        self.forget_dependency_edits(oid, false)?;
         let snap = self.snapshot()?;
         let old = snap.relation(oid).ok_or_else(|| errors::cache_lookup_failed("relation", oid))?.clone();
         if old.kind != RelKind::View {

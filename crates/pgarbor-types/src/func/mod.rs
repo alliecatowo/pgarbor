@@ -191,6 +191,10 @@ const RECOVERY_PROCS: &[&str] = &[
 pub const WAL_POSITION_PROCS: &[&str] =
     &["pg_current_wal_lsn", "pg_current_wal_insert_lsn", "pg_current_wal_flush_lsn"];
 
+/// What the database file says about itself (`utils/misc/pg_controldata.c`).
+pub const CONTROL_DATA_PROCS: &[&str] =
+    &["pg_control_system", "pg_control_checkpoint", "pg_control_recovery", "pg_control_init"];
+
 /// The functions over the server's data and log directories; `pgarbor_catalog::sysfuncs::server_files`
 /// implements them.
 pub const SERVER_FILE_PROCS: &[&str] = &[
@@ -337,6 +341,7 @@ fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
             .or_else(|| XML_MAPPING_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| RECOVERY_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| WAL_POSITION_PROCS.contains(&p.name).then_some(FuncImpl::External))
+            .or_else(|| CONTROL_DATA_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| SERVER_FILE_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| BACKEND_STATUS_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| SIGNAL_PROCS.contains(&p.name).then_some(FuncImpl::External))

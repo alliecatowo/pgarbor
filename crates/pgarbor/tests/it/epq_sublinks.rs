@@ -143,3 +143,21 @@ fn a_recheck_refuses_a_function_row_whose_type_changed() {
         );
     });
 }
+
+#[test]
+fn a_table_may_name_its_own_row_type() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE rowself_def (a int, b int DEFAULT ('(5,6)'::rowself_def).a)");
+    execute(&mut s, "INSERT INTO rowself_def (a) VALUES (1)");
+    assert_eq!(rows(&mut s, "SELECT a, b FROM rowself_def"), vec![vec![Datum::Int4(1), Datum::Int4(5)]]);
+    execute(
+        &mut s,
+        "CREATE TABLE rowself_tbl (a int, b int, k int) PARTITION BY LIST ((CASE WHEN k > 0 THEN '(1,2,0)'::rowself_tbl ELSE '(3,4,0)'::rowself_tbl END))",
+    );
+    execute(&mut s, "CREATE TABLE rowself_tbl_1 PARTITION OF rowself_tbl FOR VALUES IN ('(1,2,0)')");
+    execute(&mut s, "CREATE TABLE rowself_tbl_2 PARTITION OF rowself_tbl FOR VALUES IN ('(3,4,0)')");
+    execute(&mut s, "INSERT INTO rowself_tbl VALUES (7, 8, 1), (9, 10, -1)");
+    assert_eq!(rows(&mut s, "SELECT a FROM rowself_tbl_1"), vec![vec![Datum::Int4(7)]]);
+    execute(&mut s, "DROP TABLE rowself_def, rowself_tbl");
+}

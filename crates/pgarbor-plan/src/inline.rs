@@ -227,6 +227,8 @@ fn operator_calls(ctx: &PlanContext, arg: &BoundExpr) -> f64 {
     arg.walk(&mut |e| {
         calls += match &e.kind {
             ExprKind::Op(_) | ExprKind::DistinctFrom(_) | ExprKind::NullIf(_) | ExprKind::Cast(_) => 1.0,
+            // `SupportRequestCost` of the test library: two operators' worth.
+            ExprKind::FuncCall(f) if crate::planner_support::has_test_support(ctx.env, f.func) => 2.0,
             ExprKind::FuncCall(f) => ctx.env.snapshot().function(f.func).map_or(1.0, |f| f64::from(f.cost)),
             ExprKind::ScalarArrayOp(s) => array_length(&s.right) * 0.5,
             _ => 0.0,

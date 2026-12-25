@@ -1038,9 +1038,8 @@ pub(crate) struct Vacuumed {
     toast: bool,
     /// Dead line pointers and index entries stay.
     keep_entries: bool,
-    /// Dead rows from this transaction on stay, and whether there are any.
+    /// Dead rows from this transaction on stay.
     recent_from: u64,
-    keeps_recent: bool,
     moved: Vec<(u64, u32)>,
     records: bool,
     map: Option<SpaceMap>,
@@ -1123,7 +1122,6 @@ impl HeapSpace {
             toast: what.toast,
             keep_entries,
             recent_from: self.recent_from,
-            keeps_recent: self.found.recent_rows > 0,
             moved: self.moved.clone(),
             records: self.found.records > 0,
             map: (map != SpaceMap::default()).then_some(map),
@@ -1134,12 +1132,12 @@ impl HeapSpace {
 impl Vacuumed {
     /// Line pointers of dead rows stay.
     pub(crate) fn keeps_dead(&self) -> bool {
-        self.keep_entries || self.keeps_recent
+        self.keep_entries
     }
 
-    /// Dead rows that a snapshot may still see stay.
-    pub(crate) fn keeps_recent(&self) -> bool {
-        self.keeps_recent
+    /// Dead rows of transactions from this one on stay: some snapshot may still see them.
+    pub(crate) fn recent_from(&self) -> u64 {
+        self.recent_from
     }
 
     /// Write the outcome. `indexes`: the OID of each index, its pages, and those its live entries need.
