@@ -34,10 +34,30 @@ claude
 
 ## Verify a branch
 
-Ask the agent to “Use PGArbor MCP to list branches and public tables, then show stock for tree 1 on main.” Expect 8. The four tools are `branches`, `tables`, `schema_diff` and `query`. Each call starts a separate process. Schema comparisons show changes since the fork. Compare selected rows by querying each branch.
+Ask the agent to “Use PGArbor MCP to list branches and public tables, then show stock for tree 1 on main.” Expect 8. The agent can inspect the fixture with `branches`, `tables` and `query`.
 
-Next, ask “Use the CLI skill on sample.pga to fork rehearsal from main and add one unit to tree 1 there. Verify both values and stop before apply.” This step needs separate shell permission. You should see 9 on rehearsal and 8 on main. [Review the branch rules](/docs/branching/) before applying changes.
+Next, ask “Use the CLI skill on sample.pga to fork stock-preview from main and add one unit to tree 1 there. Verify both values and stop before apply.” This step needs separate shell permission. [Review the branch rules](/docs/branching/) before applying changes.
+
+## Compare two branches
+
+Ask “Use PGArbor MCP to compare stock by id on main and stock-preview. Give me counts first.” The agent can call `compare_rows` with these arguments.
+
+```json
+{
+  "base": "main",
+  "branch": "stock-preview",
+  "table": "trees",
+  "keys": ["id"],
+  "columns": ["stock"]
+}
+```
+
+Both branches have one row. The result shows **one changed**, zero added and zero removed. Counts come with branch IDs and sequences. To see the synthetic values, request `"examples": 1`. The changed sample shows key `["1"]`, before `["8"]` and after `["9"]`. The tool compares text to preserve large integers and keeps SQL null separate. Editing a key produces a removal and an addition.
+
+Pick up to four key columns that together uniquely identify each row and never contain null. Choose up to sixteen other columns. The comparison covers those columns in one public table, up to 500 rows on each side. Larger tables need narrower `query` samples. A sample cannot prove the whole table matches.
+
+Use `schema_diff` with `branch` alone for changes since the fork. Include `base` to compare against its current head. A stock update changes data and leaves the schema unchanged.
 
 ## Troubleshooting
 
-Close writers before querying. Limit output to selected keys and columns. Calls stop at 10 seconds or 256 KiB of output. Check that the host can find `pgarbor` on PATH. Hosts that forward `PGARBOR_AGENT_DB` use that value in preference to the selector. Restart the client after changing the file.
+Close writers before querying. Limit output to selected keys and columns. Each call has a ten-second CLI budget and a 256 KiB output limit. Row comparison uses separate reads and checks for moved branch heads. Stop writers before retrying. Check that the host can find `pgarbor` on PATH. Hosts that forward `PGARBOR_AGENT_DB` use that value in preference to the selector. Restart the client after changing the file.

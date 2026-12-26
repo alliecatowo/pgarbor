@@ -1,3 +1,4 @@
+import {checkComparisons} from './compare-test.mjs';
 import {execFileSync} from 'node:child_process';
 import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -29,10 +30,11 @@ try {
   const result=execFileSync(process.execPath,[fileURLToPath(new URL('server.mjs',import.meta.url))],
     {input,encoding:'utf8',env:{...process.env,HOME:dir,USERPROFILE:dir,PGARBOR_AGENT_DB:''}}).trim().split('\n').map(x=>JSON.parse(x).result);
   assert.equal(result[0].protocolVersion,'2025-06-18');
-  assert.equal(result[1].tools.length,4);
+  assert.equal(result[1].tools.length,5);
   for(const i of [2,3,4,6]) assert.ok(!result[i].isError,result[i].content[0].text);
   assert.match(result[2].content[0].text,/preview/);
   assert.match(result[3].content[0].text,/trees/);
   assert.match(result[6].content[0].text,/42/);
   for(const i of [5,7,8]) assert.equal(result[i].isError,true);
+  checkComparisons(db,cli);
 } finally { rmSync(dir,{recursive:true,force:true}); }
