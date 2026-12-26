@@ -93,6 +93,14 @@ Expand a team to see its ID and change history. Each revision shows the previous
 
 To adjust a current limit, open **Manage monthly cap** in the team row. The change applies to all its projects. A team pause leaves local work available. During an operator’s export-only window you can review recorded changes, but you cannot edit caps.
 
+## Plan the rest of the month
+
+Expand a team under **Monthly usage → Team run limits** for this month and choose **Plan remaining runs**. Enter the extra runs you expect today and the daily volume you expect after today. The starting daily value is the average for up to seven complete UTC days this month, rounded up. It includes idle days. On the first day, enter your own estimate.
+
+For example, with 60 runs used, 4 more today and 5 days left after today at 8 runs per day, the team would need 104 runs. A cap of 100 would leave 4 requests uncovered. The chart shows when the planned total crosses the saved cap. Expand **Daily totals** for the counts behind each point.
+
+**Preview 104 as cap** copies the total into the editor. Review how many runs would remain, then choose **Save cap** to apply the new limit. The preview itself changes nothing. The scenario estimates demand before enforcement, so check hourly limits separately. A saved cap repeats monthly even when next month has more days.
+
 ## Find the projects using your runs
 
 Organization owners can open **Teams → Monthly usage → Server SQL** after a run. Pick this month or last month, then select an active UTC day to compare projects. Each bar shows the project's share of accepted requests across enabled teams you belong to. The hourly allowance applies separately to each team.

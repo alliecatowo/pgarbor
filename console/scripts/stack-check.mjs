@@ -371,11 +371,40 @@ try {
         .innerText()
     ).split(" · ")[1];
     expect(JSON.stringify(statement)).not.toContain(actorId);
-    await caps.getByText("Manage monthly cap").click();
+    await caps.getByText("Plan remaining runs").click();
+    const extra = caps.getByLabel("More runs today (UTC)");
+    await extra.fill("-1");
+    await expect(
+      caps.getByText("Enter whole numbers from 0 to 22,320."),
+    ).toBeVisible();
+    await extra.fill("1");
+    const daily = caps.getByLabel("Runs per day after today");
+    if (await daily.count()) await daily.fill("0");
+    await expect(caps.getByText("6 runs by month end")).toBeVisible();
+    await caps.getByText("Daily totals (UTC)").click();
+    const row = caps.getByRole("row").filter({ hasText: "Today" });
+    expect(await row.locator("td").allTextContents()).toEqual(["5", "1", "6"]);
+    expect(
+      await monthly.evaluate((el) => el.scrollWidth <= el.clientWidth),
+    ).toBe(true);
+    await caps.getByRole("button", { name: "Preview 6 as cap" }).click();
+    await expect(caps.getByLabel("Runs per month")).toHaveValue("6");
+    expect((await (await allowance()).json()).monthly.limit).toBeNull();
+    await caps.getByLabel("Runs per month").fill("4");
+    await expect(
+      caps.getByText("Saving blocks new runs for the rest of this month."),
+    ).toBeVisible();
     await caps.getByLabel("Runs per month").fill("6");
     await caps.getByRole("button", { name: "Save cap" }).click();
     await expect(caps.getByText("Near cap", { exact: true })).toBeVisible();
     await expect(caps.getByText("#5 · No cap → 6")).toBeVisible();
+    await caps.getByText("Plan remaining runs").click();
+    await extra.fill("2");
+    if (await daily.count()) await daily.fill("0");
+    await expect(
+      caps.getByText(/First over cap on .* UTC · 1 more run needed/),
+    ).toBeVisible();
+    await caps.getByText("Plan remaining runs").click();
     await expect(caps.getByText("Manage monthly cap")).toHaveCount(1);
     await expect(caps.getByText(/^Actor ID ·/)).toHaveCount(5);
     expect((await (await allowance()).json()).monthly.limit).toBe(6);

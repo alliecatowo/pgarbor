@@ -133,6 +133,7 @@ case "${1:-dev}" in
     pnpm lint
     node scripts/directory.mjs
     node scripts/drill-history-check.mjs
+    node scripts/run-plan-check.mjs
     node scripts/restore-record-check.mjs
     if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
       recovery_tools node scripts/projects.mjs recovery
