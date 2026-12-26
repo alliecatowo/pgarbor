@@ -118,7 +118,11 @@ A reviewer needs to know which migration was tested. Ask your operator to [enabl
 
 **SQL matched at creation** links to the file at the pinned commit. PGArbor compared the upload byte for byte with the file GitHub served. Read the SQL before testing it. A match tells you nothing about whether the change is safe or whether this PR introduced it. **Uploaded SQL · Unverified** means there was no comparison.
 
-After **Test on copy**, choose **Save report**. Compare the report’s `sqlSha256` with **SQL checksum** on the original review. If they differ, the tested text differs from the matched file. Check for edits and line ending changes before relying on the report.
+In **Preview SQL**, expand **Original review** to inspect each pull request and its pinned commit. **Matches pinned SQL** means the editor still contains the matched file. If you change the SQL, even its line endings, check the difference before testing. Matching an unverified upload only confirms that the attachment is unchanged.
+
+After **Test on copy**, choose **Save report**. Repository details stay out of the JSON by default. Choose **Include original review sources** to share the repositories, PR numbers, commits, migration path and checksums with someone who has access. The report is unsigned. It cannot prove approval or tell you whether the PR has moved.
+
+Compare `reviewOrigin.snapshotSha256` with the original download and `sourceImageSha256` with the workspace used for testing. Creating a branch changes the workspace image. For SQL, `reviewOrigin.testedSqlMatchesAttachment` compares the tested script with the original attachment. It is `null` when there was no attachment.
 
 ## Test the private workflow on your machine
 

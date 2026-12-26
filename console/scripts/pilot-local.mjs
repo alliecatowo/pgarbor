@@ -502,6 +502,16 @@ export async function check({
     await review.keyboard.press("Escape");
     await review.getByRole("button", { name: "Preview SQL" }).click();
     await expect(review.getByLabel("Migration SQL")).toHaveText(migration);
+    await expect(review.getByText("Matches pinned SQL")).toBeVisible();
+    await review.setViewportSize({ width: 390, height: 850 });
+    await review.getByText("Original review · 2 pull requests").click();
+    await expect(review.getByText("studio/ui#88")).toBeVisible();
+    expect(
+      await review
+        .getByRole("dialog")
+        .evaluate((el) => el.scrollWidth <= el.clientWidth),
+    ).toBe(true);
+    await review.setViewportSize({ width: 1280, height: 850 });
     await review.getByRole("button", { name: "Test on copy" }).click();
     await expect(review.getByText("seasonal.name")).toBeVisible();
     const saving = review.waitForEvent("download");
@@ -510,6 +520,42 @@ export async function check({
       await readFile(await (await saving).path(), "utf8"),
     );
     expect(checksum).toBe("SHA-256 " + savedReport.sqlSha256);
+    expect(savedReport.reviewOrigin).toBeUndefined();
+    expect(JSON.stringify(savedReport)).not.toContain("studio/");
+    const include = review.getByLabel(/Include original review sources/);
+    async function withSources() {
+      await expect(include).not.toBeChecked();
+      await include.check();
+      const file = review.waitForEvent("download");
+      await review.getByRole("button", { name: "Save report" }).click();
+      const contents = await readFile(await (await file).path(), "utf8");
+      expect(contents).not.toContain("CREATE TABLE seasonal");
+      return JSON.parse(contents).reviewOrigin;
+    }
+    const originalReport = await withSources();
+    expect(originalReport.attachmentSha256).toBe(savedReport.sqlSha256);
+    expect(originalReport.testedSqlMatchesAttachment).toBe(true);
+    expect(originalReport.snapshotSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(originalReport.snapshotSha256).not.toBe(
+      savedReport.sourceImageSha256,
+    );
+    expect(originalReport.pins).toHaveLength(2);
+    expect(originalReport.pins).toContainEqual({
+      repository: "studio/api",
+      number: 42,
+      sha: "a".repeat(40),
+      migration: { path: "db/season.sql", sqlSha256: savedReport.sqlSha256 },
+    });
+    await review.getByRole("button", { name: "Edit SQL" }).click();
+    await review.getByLabel("Migration SQL").fill(migration + " -- edited");
+    await expect(
+      review.getByText("SQL differs from pinned file"),
+    ).toBeVisible();
+    await review.getByRole("button", { name: "Test on copy" }).click();
+    expect(await withSources()).toEqual({
+      ...originalReport,
+      testedSqlMatchesAttachment: false,
+    });
     await review.getByRole("button", { name: "Keep branch" }).click();
     await expect(review.locator("td").first()).toHaveText("321");
     await review.getByRole("button", { name: "Examples" }).click();

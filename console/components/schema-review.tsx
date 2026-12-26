@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
+import { digest, reportOrigin, type ReviewOrigin } from "./review-origin";
 
 import { useState } from "react";
 import { Download } from "lucide-react";
@@ -163,13 +164,6 @@ export function changes(before: Inspection, after: Inspection) {
   return diff;
 }
 
-async function digest(input: ArrayBuffer) {
-  const bytes = await crypto.subtle.digest("SHA-256", input);
-  return Array.from(new Uint8Array(bytes), (v) =>
-    v.toString(16).padStart(2, "0"),
-  ).join("");
-}
-
 function identifier(value: string) {
   return /^[a-z_][a-z0-9_]*$/.test(value)
     ? value
@@ -177,6 +171,7 @@ function identifier(value: string) {
 }
 
 export default function SchemaReview({
+  origin,
   diff,
   impact,
   base,
@@ -186,6 +181,7 @@ export default function SchemaReview({
   version,
 }: {
   impact?: Impact;
+  origin?: ReviewOrigin;
   diff: ReturnType<typeof changes>;
   base: string;
   branch: string;
@@ -193,6 +189,7 @@ export default function SchemaReview({
   image: ArrayBuffer;
   version: string;
 }) {
+  const [include, setInclude] = useState(false);
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState("");
   const search = query.trim().toLowerCase();
@@ -220,6 +217,8 @@ export default function SchemaReview({
         branch,
         sourceImageSha256,
         sqlSha256,
+        reviewOrigin:
+          include && origin ? reportOrigin(origin, sqlSha256) : undefined,
         changes: diff,
         rowImpact: impact ?? { state: "disabled" },
       };
@@ -240,6 +239,19 @@ export default function SchemaReview({
   }
   return (
     <section className="min-w-0 space-y-3" aria-label="Schema review">
+      {origin && (
+        <label className="flex items-start gap-2 text-xs">
+          <input
+            type="checkbox"
+            checked={include}
+            disabled={busy}
+            onChange={(e) => setInclude(e.target.checked)}
+          />
+          Include original review sources in JSON. This shares potentially
+          private repository names, PR numbers, commits, file paths and
+          checksums.
+        </label>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="font-semibold">
           Public schema · {diff.length}{" "}
