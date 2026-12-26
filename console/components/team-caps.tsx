@@ -5,6 +5,7 @@ import useSWR, { SWRConfig } from "swr";
 import { ChevronDown, History } from "lucide-react";
 import type { Statement, TeamCap } from "@/lib/usage";
 import type { CapChange } from "@/lib/limit-history";
+import { runCalendar } from "@/lib/run-plan";
 import { level } from "@/lib/limits";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -150,6 +151,7 @@ function TeamRow({
           {statement.capacity && (
             <MonthlyLimit
               key={"edit-" + cap.revision}
+              calendar={runCalendar(statement, cap.teamId)}
               month={{
                 ...cap,
                 editable: statement.canEditLimits,
