@@ -169,7 +169,7 @@ async function main() {
   ) {
     stage =
       mode === "record-restore"
-        ? "match a private restore report to the latest backup"
+        ? "record a private restore report (check receipt history, timing and record-restore.lock)"
         : mode === "backup"
           ? "archive projects (check archive.json, running stack and storage access)"
           : "verify the latest backup (check freshness, binding and remote digest)";

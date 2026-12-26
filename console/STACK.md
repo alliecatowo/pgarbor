@@ -225,7 +225,15 @@ mise run stack record-restore "$HOME/private/drill-result.json"
 mise run stack backup-status
 ```
 
-The first command records the operator's assertion. It compares the archive identity, checksum, timing, project count and byte count with the latest receipt. The report has no digital signature. Accept it only from a trusted operator. A new archive needs its own check. The second command rechecks the stored ciphertext. Recording a drill cannot refresh an overdue archive or clear a failed checksum.
+The first command records the operator's assertion. It checks archive identity, checksum, timing, project count and byte count against the receipt current when the drill started. The report has no digital signature. Accept it only from a trusted operator. The second command rechecks the latest stored ciphertext. Recording a drill cannot refresh an overdue archive or clear a failed checksum.
+
+#### When a backup rotates during recovery
+
+Keep scheduled backups running. For example, if a drill of archive A starts at 10:02 UTC, B is verified at 10:05 and C at 10:10, the writer can still record A's result at 10:15. Only A receives restore evidence. **Teams** shows C as tested only after a separate successful drill of C. A new drill of A starting at or after 10:05 is ineligible for the active restore deadline. Use the [monthly history](#measure-monthly-recovery-drills) to track deliberate historical restores.
+
+- Synchronize both clocks. Verification time defines the start of each archive's window. Retain the original bytes of all intervening private `pgarbor-*.dump.age.json` receipts until outstanding reports arrive. Each new receipt links to the preceding receipt by object name and SHA-256 within one origin, issuer, archive and recipient. Missing, altered or inaccessible links stop the lookup. An older receipt without a link can still be the endpoint. Run a fresh drill after changing the recovery configuration.
+- The latest completion time controls the restore deadline. Delivering an older result again cannot move that deadline backwards. A repeated report can repair missing per-archive evidence. The writer can record results with PostgreSQL stopped.
+- If two recorders overlap, retry after the first exits. A crash can leave an empty `record-restore.lock` directory in the private stack home. Confirm that no recorder is running before removing that empty directory with `rmdir`. Replay the trusted report and check `mise run stack backup-health`.
 
 ## Check storage before a recovery incident
 
