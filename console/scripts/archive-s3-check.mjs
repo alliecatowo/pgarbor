@@ -105,7 +105,8 @@ no_check_bucket = true
     assert.equal(summary.snapshotAge.worstMs, proof.snapshotAgeMs);
     assert.equal(summary.largestBytes, proof.bytes);
     assert.ok(!JSON.stringify(summary).includes(receipt.digest));
-    assert.equal(drill(receiptPath, false).digest, receipt.digest);
+    const delayed = drill(receiptPath, false);
+    assert.equal(delayed.digest, receipt.digest);
     const report = file("restore-report.json");
     const record = async (data) => {
       await writeFile(report, JSON.stringify(data), { mode: 0o600 });
@@ -279,6 +280,43 @@ no_check_bucket = true
     const later = health(file("."), Date.now() + 2 * 3600000);
     assert.ok(later.backup_deadline_seconds > later.observed_seconds);
     assert.equal(healthy(later), false);
+    // Two backups arrived before the isolated operator delivered the second drill.
+    const current = op("backup");
+    assert.equal(next.previous.object, receipt.object);
+    assert.equal(current.previous.object, next.object);
+    await record(delayed);
+    assert.equal(
+      metrics().restored_seconds,
+      Math.floor((Date.parse(delayed.started) + delayed.elapsedMs) / 1000),
+    );
+    assert.deepEqual(op("backup-status"), current);
+    await assert.rejects(
+      stat(file("coverage.json." + current.object + ".restore")),
+      { code: "ENOENT" },
+    );
+    const latestProof = drill(file(current.object + ".json"), false);
+    await record(latestProof);
+    const recent = metrics();
+    assert.ok(healthy(recent));
+    await record(proof);
+    assert.equal(
+      metrics().restore_deadline_seconds,
+      recent.restore_deadline_seconds,
+    );
+    assert.equal(
+      JSON.parse(await readFile(file("last-tested-backup.json"))).object,
+      current.object,
+    );
+    const oldProof = JSON.parse(
+      await readFile(file("coverage.json." + receipt.object + ".restore")),
+    );
+    assert.equal(oldProof.started, Date.parse(delayed.started));
+    // A new drill of a superseded snapshot cannot reset the active deadline.
+    await assert.rejects(record(drill(receiptPath, false)));
+    await inspect("Backup verified", true);
+    console.log(
+      "Delayed restore across two rotations, current coverage and replay ordering passed",
+    );
     console.log(
       "Backup and independent restore deadlines, rotation and missing evidence passed",
     );
