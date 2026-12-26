@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { startDrill, steps } from "./drill-history.mjs";
 import { execFileSync } from "node:child_process";
 import { lstatSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
@@ -12,7 +13,7 @@ import {
 import { inventory, inventoryQuery } from "./image-inventory.mjs";
 
 process.umask(0o077);
-let stage = "check the trusted receipt and recovery settings";
+let stage = steps.setup;
 function privateFile(path) {
   if (!path || !isAbsolute(path)) throw Error();
   const stat = lstatSync(path);
@@ -20,9 +21,7 @@ function privateFile(path) {
     throw Error();
 }
 
-function drill() {
-  const started = Date.now();
-  const begin = performance.now();
+function drill(started, begin, tracked) {
   const {
     PGARBOR_ARCHIVE: archive,
     PGARBOR_IDENTITY: identity,
@@ -32,8 +31,10 @@ function drill() {
     RCLONE_CONFIG,
   } = process.env;
   const exporting = process.argv[2] === "--project";
-  const [path, requestPath, output] = process.argv.slice(exporting ? 3 : 2);
-  if (process.argv.length !== (exporting ? 6 : 3)) throw Error();
+  const [path, requestPath, output] = process.argv.slice(
+    exporting ? 3 : tracked ? 4 : 2,
+  );
+  if (process.argv.length !== (exporting ? 6 : tracked ? 5 : 3)) throw Error();
   privateFile(path);
   privateFile(identity);
   const receipt = JSON.parse(readFileSync(path, "utf8"));
@@ -91,7 +92,7 @@ function drill() {
     }).trim();
   let startedCluster = false;
   try {
-    stage = "initialize isolated cluster";
+    stage = steps.init;
     run("initdb", [
       "-D",
       data,
@@ -102,7 +103,7 @@ function drill() {
       "--locale=C",
       "--encoding=UTF8",
     ]);
-    stage = "start isolated cluster";
+    stage = steps.startup;
     run("pg_ctl", [
       "-D",
       data,
@@ -114,7 +115,7 @@ function drill() {
       "start",
     ]);
     startedCluster = true;
-    stage = "download, decrypt and verify project files";
+    stage = steps.restore;
     const [database, count] = run(
       "bash",
       ["scripts/recovery.sh", "restore", object, digest],
@@ -127,7 +128,7 @@ function drill() {
       },
     ).split(" ");
     if (!/^quarantine_[0-9a-f]{32}$/.test(database)) throw Error();
-    stage = "compare project inventory with snapshot";
+    stage = steps.inventory;
     const query = (sql) =>
       run("psql", ["-XwAt", "-v", "ON_ERROR_STOP=1", "-c", sql], {
         PGDATABASE: database,
@@ -152,12 +153,11 @@ function drill() {
     // Never delete a cluster directory while a postmaster could still be running.
     if (startedCluster) {
       const previous = stage;
-      stage = "stop isolated cluster";
+      stage = steps.shutdown;
       run("pg_ctl", ["-D", data, "-m", "fast", "-w", "stop"]);
       stage = previous;
     }
-    if (stage !== "start isolated cluster")
-      rmSync(work, { recursive: true, force: true });
+    if (stage !== steps.startup) rmSync(work, { recursive: true, force: true });
   }
   if (selection) {
     stage = "publish encrypted project to a new file";
@@ -173,8 +173,9 @@ function drill() {
     );
     return;
   }
-  console.log(
-    JSON.stringify({
+  return {
+    receipt,
+    proof: {
       object,
       digest,
       started: new Date(started).toISOString(),
@@ -182,11 +183,32 @@ function drill() {
       elapsedMs: Math.ceil(performance.now() - begin),
       projects: images.count,
       bytes: images.bytes,
-    }),
-  );
+    },
+  };
 }
 try {
-  drill();
+  const tracked = process.argv[2] === "--track";
+  const started = Date.now(),
+    begin = performance.now();
+  let finish;
+  if (tracked) {
+    stage = "create a private restore history entry";
+    if (process.argv.length !== 5) throw Error();
+    finish = startDrill(process.argv[3], started);
+  }
+  stage = steps.setup;
+  let result;
+  try {
+    result = drill(started, begin, tracked);
+  } catch (error) {
+    finish?.(null, null, stage);
+    throw error;
+  }
+  if (result) {
+    stage = "record the completed restore check";
+    finish?.(result.proof, result.receipt);
+    console.log(JSON.stringify(result.proof));
+  }
 } catch {
   console.error("Recovery check failed at step — " + stage);
   process.exitCode = 1;

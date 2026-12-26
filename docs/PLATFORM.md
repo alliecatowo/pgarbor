@@ -47,7 +47,7 @@ The Octeto-inspired target is an environment per change set. Example: a web PR c
 |---|---|
 | Durability | Crash, disk-full, torn-write, version-upgrade and corruption drills. Verify every acknowledged commit or explicitly bound data loss. |
 | Recovery | Encrypted off-site backups with immutable retention, separate restore credentials, key recovery and restore canaries. A clean cluster must pass application invariants. |
-| Service objectives | Proposed pilot targets of ≤5 minutes data loss and ≤30 minutes to restore on a defined fixture. Measure p95 and worst case across monthly drills. These are targets with no current SLA. |
+| Service objectives | Proposed pilot targets of ≤5 minutes data loss and ≤30 minutes to restore on a defined fixture. Review [monthly drill history](../console/STACK.md#measure-monthly-recovery-drills) for failed or interrupted attempts, p95 and worst-case archive age and restore time. Verify actual data loss and time to resume traffic during cutover. These are targets with no current SLA. |
 | Incident command | Freeze writes, preserve evidence, select a timestamp, restore separately, replay to the boundary, verify checksums and business invariants, approve cutover with two operators, keep the prior copy isolated, notify customers and publish the timeline. |
 | Security and privacy | Test cross-tenant denials on every route, export and metric. Rotate keys, revoke sessions, validate backups, test deletion requests and document subprocessors. |
 | Operations | Alert on storage pressure, stalled backup, recovery lag, error budget burn, and failed exports. Route to an accountable person with runbooks, escalation and a status page. Drill alert delivery. |
