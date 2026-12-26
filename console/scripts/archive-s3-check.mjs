@@ -115,6 +115,9 @@ no_check_bucket = true
     await assert.rejects(record({ ...proof, digest: "f".repeat(64) }));
     await assert.rejects(record({ ...proof, projects: 1 }));
     await assert.rejects(record({ ...proof, elapsedMs: -1 }));
+    assert.equal(proof.inventorySha256, receipt.images.sha256);
+    await assert.rejects(record({ ...proof, inventorySha256: undefined }));
+    await assert.rejects(record({ ...proof, inventorySha256: "0".repeat(64) }));
     await record(proof);
     assert.deepEqual(op("backup-status"), receipt);
     const metrics = () => health(file("."));
@@ -201,9 +204,18 @@ no_check_bucket = true
       const { included } = JSON.parse(await readFile(path));
       const current = { ...included[0], status: "ready" };
       const read = (team, change = {}) =>
-        coverage(receipt.origin, receipt.issuer, team, [
+        coverage(receipt.origin, receipt.issuer, current.organization, team, [
           { ...current, ...change },
         ]);
+      const other = await coverage(
+        receipt.origin,
+        receipt.issuer,
+        "other-org",
+        current.team,
+        [current],
+      );
+      assert.deepEqual(other.included, []);
+      assert.equal(other.restore, undefined);
       const result = await read(current.team);
       assert.deepEqual(result.restore, {
         started: Date.parse(proof.started),

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { inventory, inventoryQuery } from "./image-inventory.mjs";
 import { checkObjectStore } from "./archive-s3-check.mjs";
 import { health, healthy } from "./backup-health.mjs";
 import { coverage } from "../lib/coverage.ts";
@@ -45,8 +46,29 @@ export async function checkArchive({ env, file, download, inspect }) {
   const report = JSON.parse(await readFile(reportPath));
   assert.equal(report.included.length, 1);
   const [project] = report.included;
+  assert.ok(project.organization);
+  assert.equal(receipt.images.version, 2);
+  assert.ok(!JSON.stringify(receipt).includes(project.organization));
+  await writeFile(
+    reportPath,
+    JSON.stringify({
+      ...report,
+      included: [{ ...project, organization: undefined }],
+    }),
+  );
+  assert.deepEqual(
+    await coverage(
+      receipt.origin,
+      receipt.issuer,
+      project.organization,
+      project.team,
+      [{ ...project, status: "ready" }],
+    ),
+    { state: "unknown" },
+  );
+  await writeFile(reportPath, JSON.stringify(report));
   const read = (team, issuer, change = {}) =>
-    coverage(receipt.origin, issuer, team, [
+    coverage(receipt.origin, issuer, project.organization, team, [
       { ...project, status: "ready", ...change },
     ]);
   assert.deepEqual((await read("other", receipt.issuer)).included, []);
@@ -118,6 +140,37 @@ export async function checkArchive({ env, file, download, inspect }) {
       target,
     ).split(" ");
     assert.equal(count, "1");
+    const rows = JSON.parse(
+      run(
+        "psql",
+        [
+          "-XwAt",
+          "-c",
+          "SELECT json_agg(q ORDER BY id) FROM (" + inventoryQuery + ") q",
+        ],
+        { ...target, PGDATABASE: database },
+      ),
+    );
+    assert.deepEqual(inventory(rows), receipt.images);
+    assert.equal(rows[0].organization, project.organization);
+    const moved = [{ ...rows[0], organization: "other-organization" }];
+    assert.notEqual(inventory(moved).sha256, receipt.images.sha256);
+    assert.throws(() => inventory([{ ...rows[0], organization: null }]));
+    assert.throws(() => inventory(rows, 3));
+    const legacy = inventory(rows, 1);
+    assert.deepEqual(legacy, inventory(moved, 1));
+    const legacyPath = file("legacy-receipt.json");
+    await writeFile(
+      legacyPath,
+      JSON.stringify({ ...receipt, images: legacy }),
+      { mode: 0o600 },
+    );
+    const legacyProof = JSON.parse(
+      run(process.execPath, ["scripts/restore-check.mjs", legacyPath], target),
+    );
+    assert.equal(legacyProof.projects, 1);
+    assert.equal(legacyProof.inventorySha256, undefined);
+    console.log("Organization-bound inventory and legacy recovery passed");
     const hex = run(
       "psql",
       [

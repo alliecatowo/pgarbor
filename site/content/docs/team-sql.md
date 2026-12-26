@@ -111,7 +111,7 @@ For an unchanged snapshot, choose **Download** beside the project. Run `pgarbor 
 
 ## Check which files can be recovered
 
-Expand the backup summary above the projects. Match each project to its current generation before relying on an archive.
+Expand the backup summary above the projects. The console matches the project, generation, team and organization to the backup. If a team changes organizations, take a fresh backup before requesting recovery from the new organization. Older coverage records without organization IDs show **Backup coverage unavailable** until the next backup.
 
 - **Backup verified** means the stored ciphertext passed a checksum check within the backup policy window.
 - **Restore tested** means an operator recorded a successful recovery drill for the included files. The duration covers the whole archive.

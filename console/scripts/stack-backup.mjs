@@ -137,7 +137,8 @@ export async function archiveStack({
           rows: [{ snapshot }],
         } = await db.query("SELECT pg_export_snapshot() AS snapshot");
         const { rows } = await db.query(inventoryQuery);
-        included = rows.map(({ id, team, generation }) => ({
+        included = rows.map(({ id, team, organization, generation }) => ({
+          organization,
           id,
           team,
           generation,

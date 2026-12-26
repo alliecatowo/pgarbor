@@ -17,6 +17,7 @@ export type Coverage =
 export async function coverage(
   origin: string,
   issuer: string | undefined,
+  organization: string,
   team: string,
   projects: ProjectRef[],
 ): Promise<Coverage> {
@@ -39,7 +40,11 @@ export async function coverage(
       !Number.isInteger(maxAgeHours) ||
       maxAgeHours < 1 ||
       maxAgeHours > 168 ||
-      !Array.isArray(included)
+      !organization ||
+      !Array.isArray(included) ||
+      included.some(
+        (row) => typeof row.organization !== "string" || !row.organization,
+      )
     )
       return unknown;
     const check = JSON.parse(await readFile(path + "." + object, "utf8"));
@@ -58,6 +63,7 @@ export async function coverage(
           p.status === "ready" &&
           included.some(
             (row) =>
+              row.organization === organization &&
               row.team === team &&
               row.id === p.id &&
               row.generation === p.generation,
