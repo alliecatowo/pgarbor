@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { startDrill, steps } from "./drill-history.mjs";
-import { execFileSync } from "node:child_process";
-import { lstatSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { recoveryCluster } from "./recovery-cluster.mjs";
+import { lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { tmpdir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import {
   projectRequest,
@@ -26,7 +25,6 @@ function drill(started, begin, tracked) {
     PGARBOR_ARCHIVE: archive,
     PGARBOR_IDENTITY: identity,
     PGARBOR_BIN: bin,
-    PATH,
     HOME,
     RCLONE_CONFIG,
   } = process.env;
@@ -67,101 +65,83 @@ function drill(started, begin, tracked) {
     throw Error();
 
   let selection, encrypted;
+  const canary = receipt.kind === "pgarbor-archive-canary-v1";
+  if (receipt.kind !== undefined && !canary) throw Error();
+  if (
+    canary &&
+    (tracked || exporting || images.version !== 2 || images.count !== 1)
+  )
+    throw Error();
   if (exporting) {
     stage = "validate request, trusted recipient and output location";
     privateFile(requestPath);
     selection = projectRequest(requestPath, output, receipt);
   }
-  const work = mkdtempSync(join(tmpdir(), "pga-"));
-  const data = join(work, "db");
-  const env = {
-    PATH,
-    HOME: work,
-    LANG: "C",
-    TMPDIR: work,
-    PGUSER: "postgres",
-    PGDATABASE: "postgres",
-    PGHOST: data,
-  };
-  const run = (cmd, args, extra = {}) =>
-    execFileSync(cmd, args, {
-      env: { ...env, ...extra },
-      encoding: "utf8",
-      stdio: "pipe",
-      maxBuffer: 32 * 1024 * 1024,
-    }).trim();
-  let startedCluster = false;
-  try {
-    stage = steps.init;
-    run("initdb", [
-      "-D",
-      data,
-      "-U",
-      "postgres",
-      "-A",
-      "trust",
-      "--locale=C",
-      "--encoding=UTF8",
-    ]);
-    stage = steps.startup;
-    run("pg_ctl", [
-      "-D",
-      data,
-      "-l",
-      join(work, "cluster.log"),
-      "-o",
-      "-h '' -k .",
-      "-w",
-      "start",
-    ]);
-    startedCluster = true;
-    stage = steps.restore;
-    const [database, count] = run(
-      "bash",
-      ["scripts/recovery.sh", "restore", object, digest],
-      {
-        HOME,
-        RCLONE_CONFIG,
-        PGARBOR_ARCHIVE: archive,
-        PGARBOR_IDENTITY: identity,
-        PGARBOR_BIN: bin,
-      },
-    ).split(" ");
-    if (!/^quarantine_[0-9a-f]{32}$/.test(database)) throw Error();
-    stage = steps.inventory;
-    const query = (sql) =>
-      run("psql", ["-XwAt", "-v", "ON_ERROR_STOP=1", "-c", sql], {
-        PGDATABASE: database,
-      });
-    const rows = JSON.parse(
-      query(
-        "SELECT coalesce(json_agg(q ORDER BY id),'[]') FROM (" +
-          inventoryQuery +
-          ") q",
-      ),
-    );
-    if (
-      String(images.count) !== count ||
-      !isDeepStrictEqual(
-        inventory(rows, images.version === undefined ? 1 : images.version),
-        images,
-      )
-    )
-      throw Error();
-    if (selection) {
-      stage = "match the requested project and encrypt the recovered file";
-      encrypted = sealProject(selection, rows, query, env);
-    }
-  } finally {
-    // Never delete a cluster directory while a postmaster could still be running.
-    if (startedCluster) {
+  recoveryCluster(
+    (next) => {
       const previous = stage;
-      stage = steps.shutdown;
-      run("pg_ctl", ["-D", data, "-m", "fast", "-w", "stop"]);
-      stage = previous;
-    }
-    if (stage !== steps.startup) rmSync(work, { recursive: true, force: true });
-  }
+      stage = next;
+      return previous;
+    },
+    ({ run, env, work }) => {
+      stage = steps.restore;
+      const [database, count] = run(
+        "bash",
+        ["scripts/recovery.sh", "restore", object, digest],
+        {
+          HOME,
+          RCLONE_CONFIG,
+          PGARBOR_ARCHIVE: archive,
+          PGARBOR_IDENTITY: identity,
+          PGARBOR_BIN: bin,
+        },
+      ).split(" ");
+      if (!/^quarantine_[0-9a-f]{32}$/.test(database)) throw Error();
+      stage = steps.inventory;
+      const query = (sql) =>
+        run("psql", ["-XwAt", "-v", "ON_ERROR_STOP=1", "-c", sql], {
+          PGDATABASE: database,
+        });
+      const rows = JSON.parse(
+        query(
+          "SELECT coalesce(json_agg(q ORDER BY id),'[]') FROM (" +
+            inventoryQuery +
+            ") q",
+        ),
+      );
+      if (
+        String(images.count) !== count ||
+        !isDeepStrictEqual(
+          inventory(rows, images.version === undefined ? 1 : images.version),
+          images,
+        )
+      )
+        throw Error();
+      if (canary) {
+        stage = "verify the restored canary row";
+        const path = join(work, "restored.pga");
+        const hex = query(
+          "SELECT encode(image,'hex') FROM public.pga_projects WHERE status='ready'",
+        );
+        writeFileSync(path, Buffer.from(hex, "hex"), { flag: "wx" });
+        const result = JSON.parse(
+          run(bin, [
+            "--json",
+            "exec",
+            path,
+            "-c",
+            "SELECT marker FROM archive_canary",
+          ]),
+        );
+        if (!isDeepStrictEqual(result.statements[0].rows, [[rows[0].id]]))
+          throw Error();
+      }
+      if (selection) {
+        stage = "match the requested project and encrypt the recovered file";
+        encrypted = sealProject(selection, rows, query, env);
+      }
+    },
+  );
   if (selection) {
     stage = "publish encrypted project to a new file";
     const delivery = publishProject(selection, encrypted);
@@ -179,6 +159,7 @@ function drill(started, begin, tracked) {
   return {
     receipt,
     proof: {
+      ...(canary ? { kind: receipt.kind, canaryRowVerified: true } : {}),
       object,
       digest,
       started: new Date(started).toISOString(),

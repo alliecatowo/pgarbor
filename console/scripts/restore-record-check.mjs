@@ -68,6 +68,9 @@ try {
   assert.equal(c.previous.object, b.object);
   assert.throws(() => record(a, 2000));
   assert.throws(() => record(b, 1999));
+  assert.throws(() =>
+    record(a, 1000, 1, { kind: "pgarbor-archive-canary-v1" }),
+  );
   assert.throws(() => record(a, 1000, 1, { delivery: {} }));
   assert.throws(() => record(a, 1000, 1, { digest: "b".repeat(64) }));
   const middle = file(b.object + ".json");

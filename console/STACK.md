@@ -213,6 +213,40 @@ Use a private bucket dedicated to one recovery boundary and [configure rclone fo
 
 Run `mise run stack backup` and `mise run stack backup-status` on the writer. Transfer the independent receipt through a trusted channel and run the recovery check above on the other machine. Confirm project counts and bytes against the original inventory. Repeat with disposable fixtures after credential rotation. The automated stack test uses an authenticated loopback S3 server. Live R2 recovery remains a deployment check.
 
+### Test a new archive destination without customer data
+
+Run a synthetic backup before onboarding a tenant or after rotating storage credentials. The writer creates a private PostgreSQL cluster and one PGArbor file with a random marker. It uses the regular dump, encryption, upload and read-back path. No stack, database credentials or customer files are needed. Run as a non-root user with encrypted temporary storage. Use a separate test bucket, an absolute rclone configuration path and the same remote name on both machines.
+
+On the recovery host, create a fresh test identity and send only the public recipient file to the writer. Use a private directory and new filenames for every drill.
+
+```sh
+umask 077
+mise exec age@1.4.0 -- age-keygen -o "$HOME/private/test-key"
+mise exec age@1.4.0 -- age-keygen -y "$HOME/private/test-key" > "$HOME/private/recipient.txt"
+```
+
+On the writer, replace the example remote and bucket. Remote destinations require the literal prefix `canary`. For a local test, use the same absolute archive directory on both sides instead of a remote.
+
+```sh
+umask 077
+export RCLONE_CONFIG="$HOME/private/write.conf"
+export PGARBOR_RECIPIENT="$(cat "$HOME/private/recipient.txt")"
+mise run platform archive-canary vault:pgarbor-test/canary > "$HOME/private/canary.json"
+```
+
+Transfer the successful receipt through a trusted channel. Run the following on the recovery host with read-only storage credentials.
+
+```sh
+export RCLONE_CONFIG="$HOME/private/read.conf"
+export PGARBOR_ARCHIVE=vault:pgarbor-test/canary
+export PGARBOR_IDENTITY="$HOME/private/test-key"
+mise run platform restore-check "$HOME/private/canary.json"
+```
+
+Require a successful exit, `canaryRowVerified: true` and a matching object and digest. The check decrypts into a new cluster, compares the ownership inventory, verifies the database file and executes a query to match its marker to the original project ID. A canary cannot be recorded as a successful customer restore. Run a separate [project drill](#test-recovery-on-a-separate-host) for actual coverage.
+
+The command leaves the encrypted object in the test bucket. Retire only the exact object named in the receipt according to your retention policy. Check the test prefix for incomplete uploads after failures. Never grant deletion rights to the recovery host.
+
 ### Record a successful restore
 
 On the isolated recovery machine, save the JSON output of the drill to a fresh private file. Keep the original report and log for auditing.
