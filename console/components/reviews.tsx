@@ -1,4 +1,5 @@
 "use client";
+import { digest, PinLinks, type ReviewOrigin } from "./review-origin";
 import { useState, useSyncExternalStore } from "react";
 import { GitPullRequest, Link2, ArrowUpRight } from "lucide-react";
 import { usageKey } from "./usage";
@@ -20,12 +21,7 @@ type Review = {
   id: string;
   name: string;
   expires: string;
-  pins: {
-    repository: string;
-    number: number;
-    sha: string;
-    migration?: { path: string; sqlSha256: string };
-  }[];
+  pins: ReviewOrigin["pins"];
 };
 type List = {
   appRepositories: string[];
@@ -93,30 +89,7 @@ function Pins({ review }: { review: Review }) {
           )}
         </div>
       )}
-      {review.pins.map(({ repository, number, sha }) => (
-        <div
-          key={repository + "#" + number}
-          className="flex flex-wrap items-center gap-2"
-        >
-          <a
-            className="break-all underline"
-            href={"https://github.com/" + repository + "/pull/" + number}
-            target="_blank"
-            rel="noreferrer"
-          >
-            {repository}#{number}
-          </a>
-          <a
-            className="font-mono text-xs bg-muted px-2 rounded"
-            href={"https://github.com/" + repository + "/commit/" + sha}
-            title={sha}
-            target="_blank"
-            rel="noreferrer"
-          >
-            {sha.slice(0, 8)}
-          </a>
-        </div>
-      ))}
+      <PinLinks pins={review.pins} />
       <small>Expires {new Date(review.expires).toLocaleString()}</small>
     </div>
   );
@@ -356,7 +329,7 @@ export function WorkspaceLink({
   cancel,
 }: {
   disabled: boolean;
-  load: (file: File, branch: string, migration?: string) => void;
+  load: (file: File, branch: string, origin?: ReviewOrigin) => void;
   error: string;
   cancel: () => void;
 }) {
@@ -395,7 +368,7 @@ function WorkspaceDialog({
   team: string;
   id: string;
   disabled: boolean;
-  load: (file: File, branch: string, migration?: string) => void;
+  load: (file: File, branch: string, origin?: ReviewOrigin) => void;
   error: string;
   cancel: () => void;
 }) {
@@ -437,7 +410,9 @@ function WorkspaceDialog({
         throw Error(
           "Snapshot unavailable. Check your team access and try again.",
         );
-      let image: Blob, migration: string | undefined;
+      let image: Blob,
+        migration: string | undefined,
+        attachmentSha256: string | null = null;
       if ("scriptBytes" in r && r.scriptBytes) {
         const bundle = await response.formData();
         const snapshot = bundle.get("snapshot"),
@@ -449,29 +424,30 @@ function WorkspaceDialog({
         )
           throw Error("Review attachment unavailable.");
         const verified = r.pins.find((p) => p.migration)?.migration;
-        if (verified) {
-          const digest = await crypto.subtle.digest(
-            "SHA-256",
-            await script.arrayBuffer(),
-          );
-          const hex = Array.from(new Uint8Array(digest), (b) =>
-            b.toString(16).padStart(2, "0"),
-          ).join("");
-          if (hex !== verified.sqlSha256)
-            throw Error("SQL checksum changed. Reopen the review.");
-        }
+        const bytes = await script.arrayBuffer();
+        attachmentSha256 = await digest(bytes);
+        if (verified && attachmentSha256 !== verified.sqlSha256)
+          throw Error("SQL checksum changed. Reopen the review.");
         image = snapshot;
-        migration = await script.text();
+        migration = new TextDecoder("utf-8", {
+          fatal: true,
+          ignoreBOM: true,
+        }).decode(bytes);
       } else image = await response.blob();
       const file = new File([image], r.name + ".pga");
       if ("bytes" in r && file.size !== r.bytes)
         throw Error("Snapshot size changed. Reopen the link to try again.");
+      const origin =
+        "pins" in r
+          ? {
+              pins: r.pins,
+              snapshotSha256: await digest(await image.arrayBuffer()),
+              attachmentSha256,
+              migration,
+            }
+          : undefined;
       if (location.hash === hash)
-        load(
-          file,
-          (snapshot ? "work-" : "review-") + id.slice(0, 8),
-          migration,
-        );
+        load(file, (snapshot ? "work-" : "review-") + id.slice(0, 8), origin);
     } catch (e) {
       setMessage(e instanceof Error ? e.message : "Review unavailable");
     } finally {

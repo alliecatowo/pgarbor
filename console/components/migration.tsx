@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
+import { PinLinks, type ReviewOrigin } from "./review-origin";
 import type { Branch } from "./snapshots";
 import { useEffect, useRef, useState } from "react";
 import { Download, GitBranch, Play, Upload } from "lucide-react";
@@ -54,6 +55,7 @@ function Results({ results }: { results: Result[] }) {
   );
 }
 export default function Migration({
+  origin,
   image,
   base,
   initial,
@@ -62,6 +64,7 @@ export default function Migration({
   cancel,
   keep,
 }: {
+  origin?: ReviewOrigin;
   image: ArrayBuffer;
   base: string;
   initial: string;
@@ -70,6 +73,7 @@ export default function Migration({
   cancel: () => void;
   keep: (worker: Worker, preview: Preview, sql: string) => void;
 }) {
+  const pinned = origin?.pins.find((p) => p.migration)?.migration;
   const [sql, edit] = useState(initial);
   const [name, rename] = useState(() => {
     let n = 1;
@@ -183,6 +187,36 @@ export default function Migration({
             unchanged.
           </DialogDescription>
         </DialogHeader>
+        {origin && (
+          <div className="min-w-0 rounded-lg border p-3 text-sm">
+            <strong role="status">
+              {origin.migration === undefined
+                ? "No SQL attached"
+                : sql === origin.migration
+                  ? pinned
+                    ? "Matches pinned SQL"
+                    : "Matches unverified attachment"
+                  : pinned
+                    ? "SQL differs from pinned file"
+                    : "SQL differs from unverified attachment"}
+            </strong>
+            <details className="text-xs space-y-2">
+              <summary className="cursor-pointer">
+                Original review · {origin.pins.length}{" "}
+                {origin.pins.length === 1 ? "pull request" : "pull requests"}
+              </summary>
+              <PinLinks pins={origin.pins} />
+              {pinned && <p className="break-all font-mono">{pinned.path}</p>}
+              <p>
+                These commits were checked when you opened the review. Your
+                workspace may have changed since then.
+              </p>
+              <code className="break-all">
+                Original snapshot SHA-256 {origin.snapshotSha256}
+              </code>
+            </details>
+          </div>
+        )}
         {!done ? (
           <form
             ref={form}
@@ -320,6 +354,7 @@ export default function Migration({
               ))}
             </div>
             <SchemaReview
+              origin={origin}
               diff={done.diff}
               impact={done.impact}
               base={base}

@@ -1,4 +1,5 @@
 "use client";
+import type { ReviewOrigin } from "./review-origin";
 import {
   useState,
   useRef,
@@ -252,12 +253,13 @@ function Workspace({
     w.postMessage(job.current);
     return () => worker.current?.terminate();
   }, [identity]);
+  const [origin, setOrigin] = useState<ReviewOrigin>();
   function replace(
     candidate: Worker,
     name: string,
     data: Opened,
     branch?: string,
-    migration?: string,
+    source?: ReviewOrigin,
   ) {
     const previous = worker.current;
     if (!previous || inFlight.current) {
@@ -268,6 +270,8 @@ function Workspace({
     candidate.onerror = previous.onerror;
     worker.current = candidate;
     previous.terminate();
+    setOrigin(source);
+    const migration = source?.migration;
     setFilename(name);
     setRevision((value) => value + 1);
     setBranches(data.directory);
@@ -782,6 +786,7 @@ function Workspace({
       </main>
       {preview && (
         <Migration
+          origin={origin}
           image={preview}
           base={active}
           initial={text}

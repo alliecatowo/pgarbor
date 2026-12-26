@@ -1,4 +1,5 @@
 "use client";
+import type { ReviewOrigin } from "./review-origin";
 import type { Branch } from "./snapshots";
 import { WorkspaceLink } from "./reviews";
 import { useEffect, useRef, useState } from "react";
@@ -35,7 +36,7 @@ export default function Files({
     name: string,
     data: Opened,
     branch?: string,
-    migration?: string,
+    origin?: ReviewOrigin,
   ) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -66,7 +67,7 @@ export default function Files({
     );
     window.dispatchEvent(new HashChangeEvent("hashchange"));
   }
-  async function load(file: File, branch?: string, migration?: string) {
+  async function load(file: File, branch?: string, origin?: ReviewOrigin) {
     if (disabled || pending.current) return;
     if (!file.size || file.size > limit) {
       setError("Choose a nonempty file up to 16 MiB.");
@@ -105,7 +106,7 @@ export default function Files({
       pending.current = null;
       if (branch) dismiss();
       else close();
-      replace(candidate, file.name, opened!, branch, migration);
+      replace(candidate, file.name, opened!, branch, origin);
     };
     timer.current = window.setTimeout(reject, 30000);
     try {
