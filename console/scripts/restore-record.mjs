@@ -107,6 +107,7 @@ export function recordRestore({ file, privatePath, publish, scope, report }) {
     !Number.isSafeInteger(snapshotAgeMs) ||
     snapshotAgeMs < 0 ||
     started + elapsedMs > now ||
+    Object.hasOwn(evidence, "kind") ||
     Object.hasOwn(evidence, "delivery")
   )
     throw Error();

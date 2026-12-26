@@ -24,7 +24,7 @@ if [[ "${1:-}" == restore-report ]]; then
   [[ $# == 3 ]] || { echo 'Use restore-report HISTORY_DIR YYYY-MM' >&2; exit 2; }
   exec node console/scripts/drill-history.mjs "$2" "$3"
 fi
-if [[ "${1:-}" == restore-drill || "${1:-}" == recover-project || "${1:-}" == restore-check || "${1:-}" == backup || "${1:-}" == restore || "${1:-} ${2:-}" == "projects recovery" ]]; then
+if [[ "${1:-}" == archive-canary || "${1:-}" == restore-drill || "${1:-}" == recover-project || "${1:-}" == restore-check || "${1:-}" == backup || "${1:-}" == restore || "${1:-} ${2:-}" == "projects recovery" ]]; then
   if [[ "$1" != backup ]]; then
     cargo build --locked -p pgarbor-cli >&2
     export PGARBOR_BIN="$PWD/target/debug/pgarbor"
@@ -33,6 +33,11 @@ if [[ "${1:-}" == restore-drill || "${1:-}" == recover-project || "${1:-}" == re
   if [[ "$1" == projects ]]; then
     pnpm install --frozen-lockfile
     recovery_tools node scripts/projects.mjs recovery
+    exit
+  fi
+  if [[ "$1" == archive-canary ]]; then
+    [[ $# == 2 ]] || { echo 'Use archive-canary ABSOLUTE_DIRECTORY_OR_REMOTE:BUCKET/canary' >&2; exit 2; }
+    recovery_tools node scripts/archive-canary.mjs "$2"
     exit
   fi
   if [[ "$1" == recover-project ]]; then
@@ -117,7 +122,7 @@ if [[ "${1:-}" == worker || "${1:-}" == projects ]]; then
   fi
   exec node worker/start.mjs start
 fi
-case "${1:-dev}" in dev|build|check) ;; *) echo "Usage: mise run platform [dev|build|check|sentry-test|ledger|database|tenants|operator|worker|projects|monitor|backup|restore|restore-check|restore-drill|restore-report|recover-project]" >&2; exit 2;; esac
+case "${1:-dev}" in dev|build|check) ;; *) echo "Usage: mise run platform [dev|build|check|sentry-test|ledger|database|tenants|operator|worker|projects|monitor|archive-canary|backup|restore|restore-check|restore-drill|restore-report|recover-project]" >&2; exit 2;; esac
 env -u PGARBOR_TENANTS mise run wasm
 cd console
 env -u PGARBOR_TENANTS pnpm install --frozen-lockfile

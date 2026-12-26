@@ -67,6 +67,35 @@ no_check_bucket = true
           RCLONE_CONFIG: remote,
         }),
       );
+    const destination = "vault:pgarbor/canary";
+    const synthetic = (path) =>
+      JSON.parse(
+        run(process.execPath, ["scripts/archive-canary.mjs", path], {
+          RCLONE_CONFIG: remote,
+          PGARBOR_RECIPIENT: recipient,
+          PGHOST: "invalid.example",
+          PGDATABASE: "never_connect",
+        }),
+      );
+    assert.throws(() => synthetic(archive), /check the destination/);
+    const sample = synthetic(destination);
+    assert.equal(sample.archive, destination);
+    assert.equal(sample.images.count, 1);
+    const samplePath = file("canary.json");
+    await writeFile(samplePath, JSON.stringify(sample), { mode: 0o600 });
+    const restored = JSON.parse(
+      run(process.execPath, ["scripts/restore-check.mjs", samplePath], {
+        RCLONE_CONFIG: remote,
+        PGARBOR_ARCHIVE: destination,
+        PGARBOR_IDENTITY: identity,
+      }),
+    );
+    assert.equal(restored.canaryRowVerified, true);
+    assert.equal(restored.inventorySha256, sample.images.sha256);
+    assert.equal(restored.digest, sample.digest);
+    console.log(
+      "Synthetic S3 archive restored and queried independently of the live stack",
+    );
     const receipt = op("backup");
     assert.deepEqual(op("backup-status"), receipt);
     assert.equal(receipt.images.count, 2);
@@ -112,6 +141,7 @@ no_check_bucket = true
       await writeFile(report, JSON.stringify(data), { mode: 0o600 });
       run(process.execPath, ["scripts/stack.mjs", "record-restore", report]);
     };
+    await assert.rejects(record(restored));
     await assert.rejects(record({ ...proof, digest: "f".repeat(64) }));
     await assert.rejects(record({ ...proof, projects: 1 }));
     await assert.rejects(record({ ...proof, elapsedMs: -1 }));

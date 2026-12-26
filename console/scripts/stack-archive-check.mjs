@@ -104,6 +104,21 @@ export async function checkArchive({ env, file, download, inspect }) {
   assert.throws(() => op("backup-status"));
   await writeFile(latest, JSON.stringify(receipt));
   assert.deepEqual(JSON.parse(op("backup-status")), receipt);
+  // A real, intact one-project archive lacks the independent marker row.
+  const mislabeled = file("mislabeled.json");
+  await writeFile(
+    mislabeled,
+    JSON.stringify({ ...receipt, kind: "pgarbor-archive-canary-v1" }),
+    { mode: 0o600 },
+  );
+  assert.throws(
+    () =>
+      run(process.execPath, ["scripts/restore-check.mjs", mislabeled], {
+        PGARBOR_ARCHIVE: archive,
+        PGARBOR_IDENTITY: identity,
+      }),
+    /verify the restored canary row/,
+  );
   // Local Unix socket only. Restore into a second cluster with no runtime processes.
   const data = file("drill");
   run("initdb", [
