@@ -121,6 +121,12 @@ export function recordRestore({ file, privatePath, publish, scope, report }) {
     receipt.digest !== digest ||
     receipt.images?.count !== projects ||
     receipt.images.bytes !== bytes ||
+    (receipt.images.version === undefined
+      ? evidence.inventorySha256 !== undefined
+      : receipt.images.version !== 2 ||
+        typeof receipt.images.sha256 !== "string" ||
+        !/^[a-f0-9]{64}$/.test(receipt.images.sha256) ||
+        evidence.inventorySha256 !== receipt.images.sha256) ||
     started - Date.parse(receipt.started) !== snapshotAgeMs
   )
     throw Error();

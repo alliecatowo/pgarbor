@@ -142,7 +142,10 @@ function drill(started, begin, tracked) {
     );
     if (
       String(images.count) !== count ||
-      !isDeepStrictEqual(inventory(rows), images)
+      !isDeepStrictEqual(
+        inventory(rows, images.version === undefined ? 1 : images.version),
+        images,
+      )
     )
       throw Error();
     if (selection) {
@@ -181,6 +184,7 @@ function drill(started, begin, tracked) {
       started: new Date(started).toISOString(),
       snapshotAgeMs: started - snapshotTime,
       elapsedMs: Math.ceil(performance.now() - begin),
+      inventorySha256: images.version === 2 ? images.sha256 : undefined,
       projects: images.count,
       bytes: images.bytes,
     },

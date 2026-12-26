@@ -51,6 +51,7 @@ export const projectRequest = teamRoute(
         data.coverage = await coverage(
           origin,
           settings?.PGARBOR_OIDC_ISSUER,
+          actor.organizationId,
           team,
           data.projects,
         );
