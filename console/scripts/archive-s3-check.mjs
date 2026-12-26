@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import assert from "node:assert/strict";
+import { summarize } from "./drill-history.mjs";
 import { health, healthy } from "./backup-health.mjs";
 import { coverage } from "../lib/coverage.ts";
 import { spawn } from "node:child_process";
@@ -70,21 +71,41 @@ no_check_bucket = true
     assert.deepEqual(op("backup-status"), receipt);
     assert.equal(receipt.images.count, 2);
     const receiptPath = file(receipt.object + ".json");
-    const drill = (path) =>
+    const history = file("drills");
+    await mkdir(history, { mode: 0o700 });
+    const drill = (path, tracked = true) =>
       JSON.parse(
-        run(process.execPath, ["scripts/restore-check.mjs", path], {
-          RCLONE_CONFIG: remote,
-          PGARBOR_ARCHIVE: archive,
-          PGARBOR_IDENTITY: identity,
-          PGHOST: "invalid.example",
-          PGDATABASE: "never_connect",
-        }),
+        run(
+          process.execPath,
+          [
+            "scripts/restore-check.mjs",
+            ...(tracked ? ["--track", history] : []),
+            path,
+          ],
+          {
+            RCLONE_CONFIG: remote,
+            PGARBOR_ARCHIVE: archive,
+            PGARBOR_IDENTITY: identity,
+            PGHOST: "invalid.example",
+            PGDATABASE: "never_connect",
+          },
+        ),
       );
     const proof = drill(receiptPath);
     assert.equal(proof.projects, 2);
     assert.equal(proof.bytes, receipt.images.bytes);
     assert.equal(proof.digest, receipt.digest);
     assert.ok(proof.elapsedMs > 0 && proof.snapshotAgeMs >= 0);
+    const month = proof.started.slice(0, 7);
+    const summary = JSON.parse(
+      run(process.execPath, ["scripts/drill-history.mjs", history, month]),
+    );
+    assert.equal(summary.succeeded, 1);
+    assert.equal(summary.restore.p95Ms, proof.elapsedMs);
+    assert.equal(summary.snapshotAge.worstMs, proof.snapshotAgeMs);
+    assert.equal(summary.largestBytes, proof.bytes);
+    assert.ok(!JSON.stringify(summary).includes(receipt.digest));
+    assert.equal(drill(receiptPath, false).digest, receipt.digest);
     const report = file("restore-report.json");
     const record = async (data) => {
       await writeFile(report, JSON.stringify(data), { mode: 0o600 });
@@ -213,7 +234,25 @@ no_check_bucket = true
       }),
       { mode: 0o600 },
     );
+    const beforeFailure = new Date().toISOString().slice(0, 7);
     assert.throws(() => drill(altered), /compare project inventory/);
+    const months = new Set([
+      month,
+      beforeFailure,
+      new Date().toISOString().slice(0, 7),
+    ]);
+    const reports = [...months].map((m) => summarize(history, m));
+    assert.equal(
+      reports.reduce((n, r) => n + r.attempts, 0),
+      2,
+    );
+    assert.equal(
+      reports.reduce((n, r) => n + r.failuresByStep.inventory, 0),
+      1,
+    );
+    console.log(
+      "Monthly history counted a full restore and a failed inventory check, excluding project deliveries",
+    );
     assert.deepEqual(await readdir(file("storage/pgarbor/studio")), [
       receipt.object,
     ]);

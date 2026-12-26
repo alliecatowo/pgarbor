@@ -137,6 +137,42 @@ The command initializes a temporary PostgreSQL 18.7 cluster on a private Unix so
 
 Retain the object and digest with the execution date, project count, recovered bytes, `snapshotAgeMs` and `elapsedMs`. The first duration measures time since the snapshot when the check began. The second includes cluster startup, remote reads, verification and teardown. Neither measures full service cutover or establishes an SLA. A separate exercise must recover access control, reconcile jobs and verify application traffic. Keep the receipt itself private.
 
+### Measure monthly recovery drills
+
+On the isolated recovery host, use the same trusted receipt, archive, identity and read-only configuration as above. Create a dedicated private directory once per recovery boundary and fixture. Keep it outside the scratch cluster. Use absolute paths.
+
+```sh
+umask 077
+mkdir -m 700 "$HOME/private/drills"
+```
+
+Schedule the following command in place of `restore-check` to keep a local history. Use a new result path for each run and require a successful exit before transferring the proof to the stack operator. The result is compatible with [record-restore](#record-a-successful-restore).
+
+```sh
+umask 077
+result=$(mktemp "$HOME/private/drill-result.XXXXXXXX")
+mise run platform restore-drill "$HOME/private/latest-backup.json" "$HOME/private/drills" > "$result"
+```
+
+The command writes a start record before checking the receipt. It writes a separate outcome after the check. A failed run records the step without raw diagnostics. A start without a result means the drill is in progress, was interrupted or could not save its result. Inspect the recovery host for a remaining cluster before retrying. Keep scheduler logs separately to identify missed runs and failures before the history writer started. The existing `restore-check` and single-project deliveries do not enter this history.
+
+Review a UTC month by start date, even when a drill finishes in the following month. Run the report after active checks finish. It reads local evidence only and needs no recovery credentials.
+
+```sh
+mise run platform restore-report "$HOME/private/drills" 2026-11
+```
+
+| Field | How to use it |
+| --- | --- |
+| `periodEnded`, `attempts`, `failed`, `unfinished` | Compare attempts with the scheduler log. Review `failuresByStep` before interpreting percentiles. Current months are provisional. |
+| `distinctArchives`, `mostProjects`, `largestBytes` | Repeated tests of one archive count as separate drills. Compare the largest restored project count and total file bytes against the intended fixture size. |
+| `restore` | Elapsed time for successful drills, including download, restore, verification and teardown. The pilot target is 30 minutes. |
+| `snapshotAge` | Age of the archive when a successful drill began. The pilot freshness target is five minutes. Deliberately restoring an older backup will exceed it. |
+
+Both distributions give the nearest-rank 95th percentile and worst value in milliseconds, plus the number strictly above target. With no successes both times are null. Exit 2 prints the report and flags any failed or unfinished attempt, no successes or a missed target. Exit 1 means no valid report. Check file permissions, unexpected files, missing starts and mixed recovery boundaries. Keep a separate directory after changing the origin, issuer, recipient or archive. Successful records contain a fingerprint of that boundary and the ciphertext digest. The summary omits both.
+
+Archive the private evidence independently. Local records alone cannot establish completeness or tamper resistance. The sample measures file recovery. Actual data loss and time to restore application traffic require a separate cutover exercise.
+
 ### Recover one team project
 
 A team administrator can save a recovery request from the backup summary in **Teams**. This JSON file contains identifiers and a snapshot time. Anyone can edit it. It carries no authority to release data.
