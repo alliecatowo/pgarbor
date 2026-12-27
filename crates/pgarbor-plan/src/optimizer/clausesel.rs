@@ -27,15 +27,57 @@ pub(crate) struct Partners {
 impl Problem {
     /// What is known of the values of `e`, which the rows of `rows` joined rows have.
     pub fn values<'a>(&self, st: &PlannerState<'a>, e: &BoundExpr, rows: f64) -> Result<Values<'a>> {
-        if let ExprKind::Column(c) = &strip_relabel(e).kind {
+        let bare = strip_relabel(e);
+        if let ExprKind::Column(c) = &bare.kind {
             let entry = NullSets::entry(c.rt_index);
             if let Some(scan) = self.scan_of(entry).filter(|_| c.levels_up == 0) {
                 if self.view.is_none() || scan.rt_index == entry {
                     return values_of_scan(st, self.level, scan, c.attnum);
                 }
                 // The column of the member.
-                if let ExprKind::Column(own) = &strip_relabel(&self.in_view(strip_relabel(e))?).kind {
+                if let ExprKind::Column(own) = &strip_relabel(&self.in_view(bare)?).kind {
                     return values_of_scan(st, self.level, scan, own.attnum);
+                }
+            }
+            return Ok(Values { column: None, tuples: rows, rows, unique: false });
+        }
+        // PG `examine_variable`: consult expression-index `pg_statistic` when all columns belong to one scan.
+        let mut found = Vec::new();
+        e.collect_columns(0, &mut found);
+        if let Some(entry) = found
+            .first()
+            .map(|c| NullSets::entry(c.rt_index))
+            .filter(|entry| found.iter().all(|c| NullSets::entry(c.rt_index) == *entry))
+        {
+            if let Some(scan) = self.scan_of(entry) {
+                let table = match &scan.source {
+                    ScanSource::Table { table, is_virtual }
+                        if !is_virtual || crate::system_index::is_indexed_catalog(table.oid) =>
+                    {
+                        Some(table)
+                    }
+                    ScanSource::Sample { table, .. } => Some(table),
+                    _ => None,
+                };
+                if let Some(table) = table {
+                    let rel = if st.is_inherit_scan(self.level, scan.rt_index) {
+                        match RelEstimate::of_tree(st, table.oid)? {
+                            Some(rel) => Some(rel),
+                            None => RelEstimate::of(st, table.oid)?,
+                        }
+                    } else {
+                        RelEstimate::of(st, table.oid)?
+                    };
+                    if let Some(rel) = rel {
+                        let expr = if self.view.is_none() || scan.rt_index == entry {
+                            self.plain(e)?
+                        } else {
+                            self.in_view(e)?
+                        };
+                        if let Some(id) = rel.expression_id(&expr) {
+                            return values_of_scan(st, self.level, scan, id);
+                        }
+                    }
                 }
             }
         }
@@ -810,6 +852,191 @@ mod tests {
         };
         assert!(problem.is_always_null(&null_int));
         assert_eq!(problem.share_of(&st, &eq_null, None)?, 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn values_uses_expression_index_stats() -> Result<()> {
+        use pgarbor_catalog::ddl::spec::{IndexKeySpec, IndexSpec};
+        use pgarbor_catalog::model::stats::{ColumnStats, IndexStats, RelationStats};
+        use pgarbor_catalog::model::{IndexMethod, StoredExpr};
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut tbl_oid = 0;
+        let mut idx_oid = 0;
+        let spec = CreateTableSpec {
+            namespace: 2200,
+            name: "expr_t".to_string(),
+            owner: 10,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("a", TypeId::INT4), ColumnSpec::new("b", TypeId::INT4)],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: Default::default(),
+        };
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            if let Some(created) = t.create_table(&spec)? {
+                tbl_oid = created.table;
+            }
+            Ok(())
+        })?;
+        let idx_spec = IndexSpec {
+            table: tbl_oid,
+            name: Some("expr_t_ab2".to_string()),
+            unique: false,
+            nulls_not_distinct: false,
+            method: IndexMethod::Btree,
+            user_am: 0,
+            keys: vec![IndexKeySpec {
+                column: None,
+                expr: Some(StoredExpr::new("((a + b) / 2)")),
+                expr_func_name: None,
+                expr_type: Some(TypeId::INT4),
+                opclass: None,
+                opclass_options: Vec::new(),
+                collation: None,
+                expr_collation: 0,
+                descending: false,
+                sort_written: false,
+                nulls_first: None,
+            }],
+            include: Vec::new(),
+            predicate: None,
+            options: Vec::new(),
+            if_not_exists: false,
+            concurrently: false,
+            only: false,
+            tablespace: None,
+        };
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            if let Some(created) = t.create_index(&idx_spec)? {
+                idx_oid = created;
+            }
+            Ok(())
+        })?;
+        let stats = RelationStats {
+            relation: tbl_oid,
+            pages: 1,
+            tuples: 50.0,
+            indexes: vec![IndexStats {
+                index: idx_oid,
+                pages: 2,
+                tuples: 50.0,
+                columns: vec![ColumnStats {
+                    attnum: 1,
+                    inherited: false,
+                    null_frac: 0.0,
+                    width: 4,
+                    distinct: -1.0,
+                    slots: Vec::new(),
+                }],
+            }],
+            ..RelationStats::default()
+        };
+        persist::put_object_version(&mut kv, &CatalogObject::Stats(Arc::new(stats)), None)?;
+        let env = env.with_snapshot(CatalogSnapshot::load(&kv)?);
+
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let scan = LogicalPlan {
+            node: LogicalNode::Scan(Box::new(crate::logical::LogicalScan {
+                rt_index: 1,
+                source: ScanSource::Table {
+                    table: TableRef {
+                        oid: tbl_oid,
+                        schema: "public".into(),
+                        name: "expr_t".into(),
+                        alias: "t".into(),
+                        ncols: 2,
+                        col_types: vec![TypeId::INT4; 2],
+                        check_as: None,
+                        select_cols: Vec::new(),
+                        select_acl: None,
+                    },
+                    is_virtual: false,
+                },
+                quals: Vec::new(),
+                with_rowid: false,
+                system: Vec::new(),
+                policies: Vec::new(),
+                reads: None,
+            })),
+            vars: vec![BoundExpr::column(0, 1, 1, TypeId::INT4), BoundExpr::column(0, 1, 2, TypeId::INT4)],
+            out: Vec::new(),
+            rels: vec![1],
+            level: 0,
+        };
+        let problem = Problem {
+            level: 0,
+            entries: vec![
+                None,
+                Some(super::super::initsplan::Entry {
+                    plan: scan,
+                    quals: Vec::new(),
+                    joins: Vec::new(),
+                    nulled_by: Relids::EMPTY,
+                    reads: Vec::new(),
+                    reads_directly: Relids::EMPTY,
+                    reads_all: Relids::EMPTY,
+                    read_by: Relids::EMPTY,
+                    rows: 50.0,
+                    node: None,
+                    others: Vec::new(),
+                    partial: Vec::new(),
+                    inherits: false,
+                }),
+            ],
+            nulls: NullSets::new(),
+            base: Relids::one(1),
+            outer: Relids::EMPTY,
+            specials: Vec::new(),
+            fixed: Relids::EMPTY,
+            clauses: Vec::new(),
+            domains: Vec::new(),
+            classes: Default::default(),
+            ops: Default::default(),
+            computed: Vec::new(),
+            join_scopes: Vec::new(),
+            seen: Default::default(),
+            needed: Default::default(),
+            needed_order: Vec::new(),
+            security: 0,
+            last_serial: 0,
+            waiting: [Vec::new(), Vec::new(), Vec::new()],
+            limits: (0, 0),
+            shares: None,
+            view: None,
+        };
+        let add_op = crate::index::op_ref(&env, 551, 0).expect("int4pl");
+        let div_op = crate::index::op_ref(&env, 528, 0).expect("int4div");
+        let sum = BoundExpr::new(
+            ExprKind::Op(Box::new(OpExpr {
+                op: add_op,
+                args: vec![BoundExpr::column(0, 1, 1, TypeId::INT4), BoundExpr::column(0, 1, 2, TypeId::INT4)],
+            })),
+            TypeId::INT4,
+        );
+        let expr = BoundExpr::new(
+            ExprKind::Op(Box::new(OpExpr { op: div_op, args: vec![sum, BoundExpr::constant(Datum::Int4(2), TypeId::INT4)] })),
+            TypeId::INT4,
+        );
+        let vals = problem.values(&st, &expr, 2.0)?;
+        let Some((rel, attnum)) = vals.column else {
+            panic!("expected expression-index stats column, got None");
+        };
+        assert_eq!(rel.known_distinct(attnum), Some(50.0));
+        assert!((vals.tuples - 50.0).abs() < 1e-6);
         Ok(())
     }
 }
