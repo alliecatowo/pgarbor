@@ -6,7 +6,6 @@ concurrency:
   group: pgarbor-prerelease
   cancel-in-progress: false
 env:
-  TAG: v0.1.0-pre-alpha.3
   IMAGE: ghcr.io/alliecatowo/pgarbor
 jobs:
   native:
@@ -37,6 +36,8 @@ jobs:
           if-no-files-found: error
           retention-days: 3
   image:
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     if: github.ref == 'refs/heads/main' && github.repository == 'alliecatowo/pgarbor'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -46,8 +47,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - run: |
-          docker build --label org.opencontainers.image.revision="$GITHUB_SHA" -t "$IMAGE:$TAG" .
+      - id: version
+        run: |
+          version=$(cat packaging/VERSION)
+          [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+-pre-alpha[.][1-9][0-9]*$ ]]
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+      - env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          docker build --label org.opencontainers.image.version="$TAG" --label org.opencontainers.image.revision="$GITHUB_SHA" -t "$IMAGE:$TAG" .
           packaging/test-image.sh "$IMAGE:$TAG"
           docker save "$IMAGE:$TAG" | gzip > pgarbor-image-linux-x64.tar.gz
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -57,6 +65,8 @@ jobs:
           retention-days: 3
   publish:
     needs: [native, image]
+    env:
+      TAG: ${{ needs.image.outputs.tag }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -75,6 +85,9 @@ jobs:
           set -euo pipefail
           cd assets
           test "$(find . -type f | wc -l)" -eq 7
+          for arch in linux-x64 darwin-arm64; do
+            test "v$(tar -xOzf "pgarbor-$arch.tar.gz" pgarbor/VERSION)" = "$TAG"
+          done
           sha256sum ./* > SHA256SUMS
           ensure_tag() {
             local ref="repos/$GH_REPO/git/ref/tags/$1"
@@ -87,7 +100,7 @@ jobs:
           ensure_tag "bindings/go/$TAG"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --verify-tag --target "$GITHUB_SHA" --draft --prerelease --title "PGArbor $TAG" \
-              --notes "Pre-alpha for disposable local data. Read LICENSING.md and packaging/README.md before use. Includes native CLI/C libraries, Node tarballs, Python wheels and a Docker archive. No public npm, PyPI or crates.io publication."
+              --notes "Pre-alpha for disposable local data. [Install and verify](https://github.com/$GH_REPO/blob/$TAG/packaging/README.md) · [License](https://github.com/$GH_REPO/blob/$TAG/LICENSING.md) · [SQL compatibility](https://github.com/$GH_REPO/blob/$TAG/docs/PARITY.md). Includes CLI and C libraries, Node tarballs, Python wheels and a Linux x64 Docker archive. Go module tag bindings/go/$TAG. No npm, PyPI or crates.io publication."
           fi
           test "$(gh release view "$TAG" --json tagName --jq .tagName)" = "$TAG"
           if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ]; then
