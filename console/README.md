@@ -304,6 +304,37 @@ An organization owner or admin who belongs to the project team can open **CI acc
 
 Choose **CI paused → Resume CI downloads** to remove the project pause. Only fresh GitHub identities issued after the change can pass. Request a new token on the next second or start a fresh run. All existing workflow, creator, team, organization and duplicate-delivery checks still apply. A stale tab gets a conflict and must review the latest state. Review transitions under **Activity log → Event type → CI access**.
 
+### Stripe sandbox subscription events
+
+This optional test receiver is off by default. It only runs on a private, host-bound tenant with an explicit mapping. It has no Stripe API key and makes no Stripe API calls. It never grants capacity, changes access or collects money.
+
+1. Apply [migration 018](migrations/018-sandbox-events.sql) and run the control database verification before upgrading the web process. Run `mise run pricing` to compare the sandbox's PGArbor products and prices with the catalog.
+2. For a dedicated test customer, independently confirm the sandbox customer and subscription IDs and the intended organization ID. Use a [Stripe sandbox webhook endpoint](https://docs.stripe.com/webhooks) for that host's `/api/stripe/sandbox`. Select snapshot events for `customer.subscription.created`, `customer.subscription.updated` and `customer.subscription.deleted` from the account itself. Preserve the raw request body and [Stripe-Signature header](https://docs.stripe.com/webhooks/signature). Keep endpoint secrets out of browser settings, logs and source control.
+3. In a private stack, save a mode 0600 file named `stripe-sandbox.json` beside `identity.json` and restart. With a managed tenant directory, supply the same JSON as a string in that host's `PGARBOR_STRIPE_SANDBOX` field inside `PGARBOR_TENANTS`. Run `mise run platform tenants` against that directory to check organization IDs and database bindings. Replace all placeholders below.
+
+```json
+{
+  "secret": "whsec_REPLACE_WITH_TEST_ENDPOINT_SECRET",
+  "bindings": [
+    {
+      "organization": "ORGANIZATION_ID",
+      "customer": "cus_REPLACE",
+      "subscription": "sub_REPLACE"
+    }
+  ]
+}
+```
+
+Use one binding per organization and up to 100 per host. Give every host a separate endpoint secret. Never share a customer or subscription across bindings. Invalid or duplicate configuration disables sandbox delivery across the directory while leaving sign-in available. Remove a binding and restart to stop displaying its history. Disable the endpoint in Stripe before retiring the receiver.
+
+4. Resend a matching test event. In **Teams → Monthly usage → This month**, refresh as an organization owner with access to an enabled team. Check the plan, cadence, event time, status and scheduled cancellation. Resend the same event and confirm the list stays unchanged. The newest ten events span all months. Equal Stripe timestamps use receipt time as a display tie-breaker. Treat the list as history only. [Delivery order can vary](https://docs.stripe.com/webhooks#event-ordering). Reconcile with Stripe before acting.
+
+The endpoint verifies up to 512 KiB with Stripe's SDK and a five-minute signature tolerance. It ignores unrelated subscriptions and event types, rejects live mode and Connect events, and requires one unit of an active PGArbor monthly or yearly USD price matching the catalog. A successful delivery or ignored event returns 204. An unconfigured host returns 404. Check signature failures (401), unsupported payloads (400), oversized bodies (413) and database failures (503) separately.
+
+The control database stores the event ID, organization ID, a digest of the binding, event and receipt times, action, plan, term, status and cancellation flag. It retains these until organization deletion or operator cleanup. Customer and subscription IDs remain in private configuration. The usage download excludes this history. Never use a test event for entitlement or invoice decisions.
+
+Run `mise run platform projects browser` for signed local fixtures, retries, role changes, isolation, mobile display and export checks. This test never contacts Stripe.
+
 ### Monthly usage
 
 An organization owner can open **Teams → Monthly usage** for this month or last month. Project activity covers **only enabled teams they currently belong to** in the active organization. Membership changes affect historical visibility. Refresh after exporting a file. **Usage JSON** saves the displayed snapshot locally with organization, team and project identifiers. Treat names and usage as private.

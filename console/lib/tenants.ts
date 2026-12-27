@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { sandboxConfig, type Sandbox } from "./sandbox-config.ts";
 import { identityProvider } from "./identity.ts";
 import { creators, type Creators } from "./admission.ts";
 
 type Settings = Record<string, string | undefined>;
 export type Tenant = {
+  sandbox?: Sandbox;
   bound: boolean;
   creators: Creators;
   origin: string;
@@ -49,6 +51,7 @@ function parse(e: Settings): Tenant | null {
 // Multi-host deployments are an explicit allowlist. Never fill missing fields
 // from a second tenant or the single-deployment environment.
 export function directoryForHosts(raw: string) {
+  const sandboxIds = new Set<string>();
   const tenants = new Map<string, Tenant>();
   const secrets = new Set<string>(),
     databases = new Set<string>(),
@@ -100,10 +103,22 @@ export function directoryForHosts(raw: string) {
       issuers.has(entry.PGARBOR_OIDC_ISSUER)
     )
       invalid();
+
     tenants.set(host, { ...tenant, bound: true });
     databases.add(db);
     secrets.add(tenant.secret);
     issuers.add(entry.PGARBOR_OIDC_ISSUER);
+  }
+  // A broken test destination must not disable sign-in or project access.
+  try {
+    for (const tenant of tenants.values()) {
+      const config = tenant.settings.PGARBOR_STRIPE_SANDBOX;
+      if (config !== undefined)
+        tenant.sandbox = sandboxConfig(config, sandboxIds);
+    }
+  } catch {
+    for (const tenant of tenants.values()) delete tenant.sandbox;
+    console.error("Sandbox billing disabled for invalid tenant configuration");
   }
   return tenants;
 }

@@ -141,11 +141,21 @@ async function main() {
     "@127.0.0.1:" +
     dbPort +
     "/postgres";
+  const sandboxPath = file("stripe-sandbox.json");
+  let sandbox;
+  if (
+    ["start", "resume", "export-only"].includes(mode) &&
+    existsSync(sandboxPath)
+  ) {
+    privatePath(sandboxPath);
+    sandbox = readFileSync(sandboxPath, "utf8");
+  }
   const tenants = (exportOnly = false) =>
     JSON.stringify([
       {
         BETTER_AUTH_URL,
         BETTER_AUTH_SECRET: values.session,
+        PGARBOR_STRIPE_SANDBOX: sandbox,
         PGARBOR_OIDC_CLIENT_ID,
         PGARBOR_OIDC_CLIENT_SECRET,
         PGARBOR_OIDC_ISSUER,

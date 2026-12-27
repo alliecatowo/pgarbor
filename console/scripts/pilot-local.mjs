@@ -1,3 +1,4 @@
+import { sandboxFixture, exerciseBilling } from "./sandbox-check.mjs";
 import { capacity } from "./capacity.mjs";
 import { bindAndCheck } from "./tenant-check.mjs";
 import { keycloak } from "./keycloak.mjs";
@@ -61,6 +62,7 @@ export async function check({
   const secondOrigin = "https://localhost:" + port;
   const provider = await keycloak(file, origin, secondOrigin);
   const env = {
+    PGARBOR_STRIPE_SANDBOX: sandboxFixture(organizationId),
     PGARBOR_REVIEW_APP_ID: "87",
     PGARBOR_REVIEW_PRIVATE_KEY: generateKeyPairSync("rsa", {
       modulusLength: 2048,
@@ -130,6 +132,13 @@ export async function check({
     server.on("request", (req, res) => handle(req, res));
     browser = await chromium.launch({ channel: "chrome" });
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    await exerciseBilling(
+      context.request,
+      origin,
+      secondOrigin,
+      env.PGARBOR_STRIPE_SANDBOX,
+      admin,
+    );
     await context.addCookies(
       await test.getCookies({
         userId,
@@ -189,6 +198,13 @@ export async function check({
       `UPDATE member SET role='member' WHERE "userId"=$1 AND "organizationId"=$2`,
       [userId, organizationId],
     );
+    expect(
+      (
+        await context.request.get(
+          origin + "/api/organizations/" + organizationId + "/usage",
+        )
+      ).status(),
+    ).toBe(404);
     worker("once");
     await admin.query(
       `UPDATE member SET role='owner' WHERE "userId"=$1 AND "organizationId"=$2`,
@@ -316,6 +332,14 @@ export async function check({
     const usage = page.getByRole("region", { name: "Monthly usage" });
     await usage.getByRole("button", { name: "Refresh usage" }).click();
     await expect(usage.getByText("1 of 1 measured")).toBeVisible();
+    const sandbox = usage.getByRole("region", { name: "Test subscriptions" });
+    await expect(sandbox.getByRole("listitem")).toHaveCount(3);
+    await expect(sandbox.getByRole("listitem").first()).toContainText(
+      "deleted · canceled",
+    );
+    await expect(sandbox.getByRole("listitem").last()).toContainText(
+      "created · trialing",
+    );
     await usage.getByText("Usage by project").click();
     await expect(usage.getByText("Research / Browser check")).toBeVisible();
     await page.setViewportSize({ width: 390, height: 900 });
@@ -328,6 +352,7 @@ export async function check({
     const report = JSON.parse(
       await readFile(await (await statement).path(), "utf8"),
     );
+    expect(report.sandbox).toBeUndefined();
     expect(report.capacity.members).toBeGreaterThan(0);
     expect(report.capacity.previews).toBe(0);
     await expect(usage.getByText("Capacity today")).toBeVisible();
@@ -422,6 +447,7 @@ export async function check({
       usage.getByText("No verified snapshots in this period."),
     ).toBeVisible();
     await expect(usage.getByText("Capacity today")).toHaveCount(0);
+    await expect(sandbox).toHaveCount(0);
     await page.setViewportSize({ width: 1280, height: 900 });
     await page
       .getByLabel("Pull requests", { exact: true })

@@ -15,6 +15,12 @@ try {
   const handle = app.getRequestHandler();
   await app.prepare();
   server.on("request", (req, res) => handle(req, res));
+  const response = await fetch(
+    "http://127.0.0.1:" + port + "/api/stripe/sandbox",
+    { method: "POST" },
+  );
+  if (response.status !== 404)
+    throw Error("Unexpected sandbox receiver on the public site");
   for (const script of ["playground", "migration", "browser", "files"]) {
     const { stdout } = await promisify(execFile)(
       process.execPath,
