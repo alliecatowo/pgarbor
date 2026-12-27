@@ -112,6 +112,51 @@ impl FileIo for OsFile {
         self.file.sync_data()
     }
 
+    fn sync_barrier(&self) -> io::Result<()> {
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos"
+        ))]
+        {
+            use std::os::unix::io::AsRawFd;
+            // Apple `fcntl(F_BARRIERFSYNC)` (man 2 fcntl) calls fsync(2) and issues a hardware
+            // write barrier so prior page writes are ordered strictly before the subsequent
+            // superblock write, while deferring the volatile-cache flush to the final
+            // `sync_data()` (`F_FULLFSYNC`) after the superblock write.
+            loop {
+                // SAFETY: valid open fd; F_BARRIERFSYNC ignores arg.
+                let rc = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_BARRIERFSYNC, 0) };
+                if rc != -1 {
+                    return Ok(());
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL | libc::ENOTTY)
+                ) {
+                    return self.sync_data();
+                }
+                return Err(err);
+            }
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos"
+        )))]
+        {
+            self.sync_data()
+        }
+    }
+
     fn sync_all(&self) -> io::Result<()> {
         self.file.sync_all()
     }
@@ -273,6 +318,20 @@ impl Vfs for OsVfs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn os_sync_barrier_succeeds_after_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("barrier.bin");
+        let f = OsFile::open(&path, OpenMode::CreateNew).unwrap();
+        f.write_all_at(8192, &[0xAB; 8192]).unwrap();
+        f.sync_barrier().unwrap();
+        f.write_all_at(0, &[0xCD; 4096]).unwrap();
+        f.sync_data().unwrap();
+        let mut head = [0u8; 4];
+        f.read_exact_at(0, &mut head).unwrap();
+        assert_eq!(head, [0xCD; 4]);
+    }
 
     #[test]
     fn os_punch_hole_keeps_size_and_zeros_when_supported() {

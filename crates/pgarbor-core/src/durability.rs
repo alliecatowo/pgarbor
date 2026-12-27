@@ -251,8 +251,10 @@ impl DeferredDurability {
                 "durability barrier unavailable after an earlier I/O failure",
             ));
         }
-        // Step 1: persist every page referenced by `pending` BEFORE touching either superblock.
-        if let Err(e) = file.sync_data() {
+        // Step 1: order every page referenced by `pending` strictly BEFORE touching either
+        // superblock (Apple `F_BARRIERFSYNC`, `sync_data()` elsewhere), then run full `sync_data()`
+        // in Step 3 after writing the superblock slot.
+        if let Err(e) = file.sync_barrier() {
             self.poisoned.store(true, Ordering::Release);
             return Err(PgError::new(SqlState::IO_ERROR, format!("fsync before superblock failed: {e}")));
         }

@@ -71,6 +71,18 @@ pub const MAX_BATCH_SIZE: usize = 64;
 /// Maximum pre-commit coalesce wait when `SyncMode::Full` and active writer siblings exist.
 pub const COMMIT_DELAY: Duration = Duration::from_micros(200);
 
+/// Per-arrival idle gap before flushing an incomplete multi-client `SyncMode::Full` batch so
+/// waking siblings returning over loopback TCP coalesce into one wave instead of phase-locking
+/// into alternating half-size batches.
+pub const COMMIT_GAP: Duration = Duration::from_micros(500);
+
+/// Hard cap on total pre-commit coalesce waiting for one `SyncMode::Full` batch.
+pub const COMMIT_DELAY_MAX: Duration = Duration::from_micros(1500);
+
+/// Rolling window during which recently committing `SyncMode::Full` sessions count toward the
+/// expected concurrent writer target (bridging the brief `backend_xid = None` round-trip gap).
+const RECENT_SYNC_WINDOW: Duration = Duration::from_millis(25);
+
 /// Minimum number of other active writer sessions outside the current batch required to wait
 /// `COMMIT_DELAY` (PG `commit_siblings` heuristic).
 pub const COMMIT_SIBLINGS: usize = 1;
@@ -849,11 +861,33 @@ mod native {
     }
 
     #[derive(Debug, Default)]
-    struct QueueState {
+    pub(super) struct QueueState {
         leader_active: bool,
         leader_waiting: bool,
         last_batch_size: usize,
+        recent_sync_writers: Vec<(SessionId, Instant)>,
         queue: VecDeque<(Arc<CommitSlot>, bool)>,
+    }
+
+    impl QueueState {
+        pub(super) fn record_sync_writer(&mut self, sid: SessionId, now: Instant) {
+            self.prune_sync_writers(now);
+            if let Some(entry) = self.recent_sync_writers.iter_mut().find(|(id, _)| *id == sid) {
+                entry.1 = now;
+            } else if self.recent_sync_writers.len() < MAX_BATCH_SIZE {
+                self.recent_sync_writers.push((sid, now));
+            }
+        }
+
+        fn prune_sync_writers(&mut self, now: Instant) {
+            self.recent_sync_writers
+                .retain(|(_, ts)| now.saturating_duration_since(*ts) <= RECENT_SYNC_WINDOW);
+        }
+
+        pub(super) fn sync_target(&mut self, now: Instant) -> usize {
+            self.prune_sync_writers(now);
+            self.recent_sync_writers.len().max(self.last_batch_size).min(MAX_BATCH_SIZE)
+        }
     }
 
     struct LeaderGuard<'a> {
@@ -956,8 +990,9 @@ mod native {
                         state.last_batch_size = batch.len();
                         drained_deferred = true;
                     } else {
-                        batch = Vec::with_capacity(1);
-                        followers = Vec::new();
+                        let cap = state.last_batch_size.clamp(1, MAX_BATCH_SIZE);
+                        batch = Vec::with_capacity(cap);
+                        followers = Vec::with_capacity(cap.saturating_sub(1));
                         batch.push(req);
                         drained_deferred = false;
                     }
@@ -1023,8 +1058,14 @@ mod native {
                 state.last_batch_size = batch.len();
                 true
             } else {
-                batch = Vec::with_capacity(1);
-                followers = Vec::new();
+                let cap = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .last_batch_size
+                    .clamp(1, MAX_BATCH_SIZE);
+                batch = Vec::with_capacity(cap);
+                followers = Vec::with_capacity(cap.saturating_sub(1));
                 batch.push(first);
                 false
             };
@@ -1110,8 +1151,9 @@ mod native {
             finalize_member(leader_res)
         }
 
-        // Drain already-queued committers immediately, then coalesce up to `COMMIT_DELAY` only
-        // when `SyncMode::Full` and other active writer sessions exist outside the batch.
+        // Drain already-queued committers immediately, then adaptively coalesce `SyncMode::Full`
+        // batches while other active writer sessions (or recently committing sync=on siblings in
+        // their client round-trip) are expected to join. Single-client workloads pay zero wait.
         fn collect_batch(
             &self,
             engine: &Engine,
@@ -1119,8 +1161,14 @@ mod native {
             batch: &mut Vec<CommitRequest>,
             batch_sessions: &mut Vec<SessionId>,
         ) {
+            let start = Instant::now();
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            Self::drain_queue(&mut state, followers, batch, batch_sessions);
+            for req in batch.iter() {
+                if !req.only_pending && req.txn.synchronous_commit().requires_sync_on_commit() {
+                    state.record_sync_writer(req.txn.session.id, start);
+                }
+            }
+            Self::drain_queue(&mut state, followers, batch, batch_sessions, start);
             if batch.len() >= MAX_BATCH_SIZE
                 || !engine.container().is_syncing()
                 || batch.iter().all(|r| !r.txn.synchronous_commit().requires_sync_on_commit())
@@ -1128,22 +1176,31 @@ mod native {
                 state.last_batch_size = batch.len();
                 return;
             }
-            let wait_for_siblings = |state: &QueueState, batch_len: usize, sessions: &[SessionId]| {
-                minimum_active_backends(engine, sessions, COMMIT_SIBLINGS)
-                    || (state.last_batch_size > 1 && batch_len < state.last_batch_size)
+            let wait_for_siblings = |state: &mut QueueState, batch_len: usize, sessions: &[SessionId], now: Instant| {
+                let target = state.sync_target(now);
+                (target > 1 && batch_len < target)
+                    || minimum_active_backends(engine, sessions, COMMIT_SIBLINGS)
             };
-            if !wait_for_siblings(&state, batch.len(), batch_sessions) {
+            if !wait_for_siblings(&mut state, batch.len(), batch_sessions, start) {
                 state.last_batch_size = batch.len();
                 return;
             }
-            let deadline = Instant::now() + COMMIT_DELAY;
+            let hard_deadline = start + COMMIT_DELAY_MAX;
+            let mut gap_deadline = start + COMMIT_GAP;
             loop {
-                Self::drain_queue(&mut state, followers, batch, batch_sessions);
-                if batch.len() >= MAX_BATCH_SIZE || !wait_for_siblings(&state, batch.len(), batch_sessions) {
+                let before = batch.len();
+                let now = Instant::now();
+                Self::drain_queue(&mut state, followers, batch, batch_sessions, now);
+                if batch.len() > before {
+                    gap_deadline = now + COMMIT_GAP;
+                }
+                if batch.len() >= MAX_BATCH_SIZE
+                    || !wait_for_siblings(&mut state, batch.len(), batch_sessions, now)
+                {
                     state.last_batch_size = batch.len();
                     return;
                 }
-                let now = Instant::now();
+                let deadline = gap_deadline.min(hard_deadline);
                 if now >= deadline {
                     state.last_batch_size = batch.len();
                     return;
@@ -1161,12 +1218,16 @@ mod native {
             followers: &mut Vec<Arc<CommitSlot>>,
             batch: &mut Vec<CommitRequest>,
             batch_sessions: &mut Vec<SessionId>,
+            now: Instant,
         ) {
             while batch.len() < MAX_BATCH_SIZE {
                 let Some((slot, _)) = state.queue.pop_front() else {
                     break;
                 };
                 if let Some(req) = slot.take_request() {
+                    if !req.only_pending && req.txn.synchronous_commit().requires_sync_on_commit() {
+                        state.record_sync_writer(req.txn.session.id, now);
+                    }
                     batch_sessions.push(req.txn.session.id);
                     batch.push(req);
                     followers.push(slot);
@@ -1562,6 +1623,28 @@ mod tests {
         rt.begin_statement().unwrap();
         assert!(!minimum_active_backends(&engine, &[writer.id()], COMMIT_SIBLINGS));
         rt.rollback().unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn adaptive_sync_writer_window_tracks_active_siblings_and_expires_idle_ones() {
+        let mut qs = native::QueueState::default();
+        let t0 = Instant::now();
+        qs.record_sync_writer(SessionId(1), t0);
+        assert_eq!(qs.sync_target(t0), 1);
+
+        // Eight distinct sync=on writers stay tracked across a client round-trip gap.
+        for id in 2..=8 {
+            qs.record_sync_writer(SessionId(id), t0 + Duration::from_micros(id as u64 * 20));
+        }
+        assert_eq!(qs.sync_target(t0 + Duration::from_millis(2)), 8);
+
+        // Refreshing the same writer updates its timestamp without duplicating entries.
+        qs.record_sync_writer(SessionId(1), t0 + Duration::from_millis(20));
+        assert_eq!(qs.sync_target(t0 + Duration::from_millis(20)), 8);
+
+        // Once the other 7 writers go idle past RECENT_SYNC_WINDOW, only the active one remains.
+        assert_eq!(qs.sync_target(t0 + RECENT_SYNC_WINDOW + Duration::from_millis(2)), 1);
     }
 
     #[test]
