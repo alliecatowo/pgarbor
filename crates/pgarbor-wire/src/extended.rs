@@ -131,6 +131,7 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
             let result = session.sync();
             let codec = session.text_codec()?;
             let notices = session.take_client_notices();
+            let changed = session.take_reported_changes();
             let mut io = ctx.io.borrow_mut();
             if io.codec != codec {
                 io.codec = codec;
@@ -140,17 +141,25 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
                 result_encode::send_notices(&mut io, &notices)?;
             }
             let status = match result {
-                Ok(status) => status,
+                Ok(status) => {
+                    if !changed.is_empty() {
+                        ctx.reporter.note_all(&changed);
+                    }
+                    status
+                }
                 Err(e) => {
                     if e.severity == Severity::Fatal || e.severity == Severity::Panic {
                         ctx.skipping_until_sync = false;
                         return Err(WireError::Pg(e));
                     }
-                    result_encode::send_error_cycle(&mut io, &mut ctx.reporter, &[], &e, &[])?;
+                    result_encode::send_error_cycle(&mut io, &mut ctx.reporter, &[], &e, &changed)?;
                     session.txn_status()
                 }
             };
             ctx.skipping_until_sync = false;
+            if status == pgarbor::TxnStatus::Idle {
+                ctx.portal_formats.clear();
+            }
             crate::notify_out::queue(&mut io, session)?;
             result_encode::finish_cycle(&mut io, &mut ctx.reporter, status)
         }
@@ -242,5 +251,117 @@ mod tests {
         let wide = SmallFormats::from_raw(&[0, 1, 0, 1, 0, 1, 0, 1, 0]).expect("heap formats");
         assert!(matches!(wide, SmallFormats::Heap(_)));
         assert_eq!(wide.into_vec().len(), 9);
+    }
+
+    fn read_frames(stream: &mut std::net::TcpStream) -> Vec<(u8, Vec<u8>)> {
+        use std::io::Read;
+        let mut out = Vec::new();
+        loop {
+            let mut hdr = [0u8; 5];
+            stream.read_exact(&mut hdr).expect("read header");
+            let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize - 4;
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).expect("read body");
+            let tag = hdr[0];
+            out.push((tag, body));
+            if tag == b'Z' {
+                return out;
+            }
+        }
+    }
+
+    fn row_desc_formats(body: &[u8]) -> Vec<i16> {
+        let ncols = i16::from_be_bytes([body[0], body[1]]) as usize;
+        let mut pos = 2;
+        let mut formats = Vec::with_capacity(ncols);
+        for _ in 0..ncols {
+            let end = body[pos..].iter().position(|&b| b == 0).expect("cstr") + pos;
+            pos = end + 1 + 16;
+            formats.push(i16::from_be_bytes([body[pos], body[pos + 1]]));
+            pos += 2;
+        }
+        formats
+    }
+
+    fn setup_ctx() -> (pgarbor::Database, Session, std::sync::Arc<crate::shared::Shared>, std::net::TcpStream, crate::session_loop::SharedIo) {
+        use std::cell::RefCell;
+        use std::net::{TcpListener, TcpStream};
+        use std::rc::Rc;
+        use std::time::Duration;
+        let db = pgarbor::Database::in_memory().expect("db");
+        let cfg = crate::config::ServerConfig::loopback("main");
+        let shared = crate::shared::Shared::new(db.clone(), cfg.clone());
+        let session = db.session("main", pgarbor::SessionOptions::default()).expect("session");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = TcpStream::connect(addr).expect("connect");
+        client.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+        let (server, _) = listener.accept().expect("accept");
+        let io = Rc::new(RefCell::new(crate::conn_io::ConnIo::new(crate::transport::Stream::Tcp(server), 1, &cfg).expect("conn_io")));
+        (db, session, shared, client, io)
+    }
+
+    #[test]
+    fn sync_clears_portal_formats_when_idle_and_keeps_them_in_txn() {
+        let (_db, mut session, shared, mut client, io) = setup_ctx();
+        let mut ctx = SessionCtx::new(io, &shared, &[]);
+        session.simple_query("BEGIN").expect("begin");
+
+        handle(&mut ctx, &mut session, Frontend::Parse { name: "sp".into(), query: "SELECT 1::int4 AS a".into(), param_oids: vec![] }).expect("parse");
+        handle(&mut ctx, &mut session, Frontend::Bind { portal: "p".into(), statement: "sp".into(), param_formats: vec![], params: vec![], result_formats: vec![1] }).expect("bind");
+        handle(&mut ctx, &mut session, Frontend::Describe { kind: TargetKind::Portal, name: "p".into() }).expect("describe");
+        handle(&mut ctx, &mut session, Frontend::Sync).expect("sync");
+
+        let frames = read_frames(&mut client);
+        let desc = frames.iter().find(|(t, _)| *t == b'T').expect("rowdesc");
+        assert_eq!(row_desc_formats(&desc.1), vec![1]);
+        assert!(ctx.portal_formats.contains_key("p"), "named portal format must persist while in transaction");
+
+        // Roll back via extended protocol; returning to Idle must clear stale portal formats.
+        handle(&mut ctx, &mut session, Frontend::Parse { name: String::new(), query: "ROLLBACK".into(), param_oids: vec![] }).expect("parse rollback");
+        handle(&mut ctx, &mut session, Frontend::Bind { portal: String::new(), statement: String::new(), param_formats: vec![], params: vec![], result_formats: vec![] }).expect("bind rollback");
+        handle(&mut ctx, &mut session, Frontend::Execute { portal: String::new(), max_rows: 0 }).expect("exec rollback");
+        handle(&mut ctx, &mut session, Frontend::Sync).expect("sync rollback");
+        let _ = read_frames(&mut client);
+        assert!(ctx.portal_formats.is_empty(), "Idle Sync must clear portal_formats");
+
+        session.simple_query("BEGIN; DECLARE p CURSOR FOR SELECT 1::int4 AS a;").expect("declare cursor");
+        handle(&mut ctx, &mut session, Frontend::Describe { kind: TargetKind::Portal, name: "p".into() }).expect("describe cursor");
+        handle(&mut ctx, &mut session, Frontend::Sync).expect("sync cursor");
+        let frames = read_frames(&mut client);
+        let desc = frames.iter().find(|(t, _)| *t == b'T').expect("cursor rowdesc");
+        assert_eq!(row_desc_formats(&desc.1), vec![0]);
+    }
+
+    #[test]
+    fn sync_error_supersedes_rolled_back_param_status() {
+        let (_db, mut session, shared, mut client, io) = setup_ctx();
+        let mut ctx = SessionCtx::new(io, &shared, &[("application_name".into(), "before_sync_err".into())]);
+        session.simple_query("SET application_name = 'before_sync_err'").expect("set");
+        let _ = session.take_reported_changes();
+        session.simple_query("CREATE TABLE fk_p (id int PRIMARY KEY); CREATE TABLE fk_c (p int REFERENCES fk_p DEFERRABLE INITIALLY DEFERRED);").expect("ddl");
+
+        handle(&mut ctx, &mut session, Frontend::Parse { name: "s1".into(), query: "SET application_name = 'inside_pipe'".into(), param_oids: vec![] }).expect("p1");
+        handle(&mut ctx, &mut session, Frontend::Bind { portal: String::new(), statement: "s1".into(), param_formats: vec![], params: vec![], result_formats: vec![] }).expect("b1");
+        handle(&mut ctx, &mut session, Frontend::Execute { portal: String::new(), max_rows: 0 }).expect("e1");
+        handle(&mut ctx, &mut session, Frontend::Parse { name: "s2".into(), query: "INSERT INTO fk_c VALUES (999)".into(), param_oids: vec![] }).expect("p2");
+        handle(&mut ctx, &mut session, Frontend::Bind { portal: String::new(), statement: "s2".into(), param_formats: vec![], params: vec![], result_formats: vec![] }).expect("b2");
+        handle(&mut ctx, &mut session, Frontend::Execute { portal: String::new(), max_rows: 0 }).expect("e2");
+        handle(&mut ctx, &mut session, Frontend::Sync).expect("sync");
+
+        let frames = read_frames(&mut client);
+        assert!(frames.iter().any(|(t, b)| *t == b'E' && b.windows(6).any(|w| w == b"C23503")), "expected 23503 error: {frames:?}");
+        assert!(!frames.iter().any(|(t, _)| *t == b'S'), "rolled-back application_name must not be emitted: {frames:?}");
+        assert_eq!(frames.last().map(|(t, b)| (*t, b.as_slice())), Some((b'Z', &b"I"[..])));
+
+        // Follow-up command must not emit a stranded ParameterStatus either.
+        handle(&mut ctx, &mut session, Frontend::Parse { name: String::new(), query: "SHOW application_name".into(), param_oids: vec![] }).expect("p3");
+        handle(&mut ctx, &mut session, Frontend::Bind { portal: String::new(), statement: String::new(), param_formats: vec![], params: vec![], result_formats: vec![] }).expect("b3");
+        handle(&mut ctx, &mut session, Frontend::Execute { portal: String::new(), max_rows: 0 }).expect("e3");
+        handle(&mut ctx, &mut session, Frontend::Sync).expect("sync3");
+        let frames = read_frames(&mut client);
+        assert!(!frames.iter().any(|(t, _)| *t == b'S'), "no stranded ParameterStatus expected: {frames:?}");
+        let row = frames.iter().find(|(t, _)| *t == b'D').expect("show row");
+        assert!(row.1.ends_with(b"before_sync_err"), "expected reverted app name: {:?}", row.1);
     }
 }
