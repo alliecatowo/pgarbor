@@ -1,17 +1,35 @@
 import "./catalog.mjs";
+import { randomUUID } from "node:crypto";
 import {
   copyFileSync,
   mkdirSync,
+  renameSync,
+  rmSync,
   readdirSync,
   readFileSync,
   writeFileSync,
 } from "node:fs";
+// A dev server can still be streaming the previous file during a build.
+// Stage beside the destination so each rename stays on one filesystem.
+function publish(destination, write) {
+  const next = destination + "." + randomUUID() + ".tmp";
+  try {
+    write(next);
+    renameSync(next, destination);
+  } finally {
+    rmSync(next, { force: true });
+  }
+}
+function publishCopy(source, destination) {
+  publish(destination, (next) => copyFileSync(source, next));
+}
+
 mkdirSync("public/runtime/demo/pkg", { recursive: true });
-copyFileSync("../dashboard/console.png", "public/console.png");
+publishCopy("../dashboard/console.png", "public/console.png");
 for (const file of ["engine.js", "festival.js"])
-  copyFileSync("runtime/" + file, "public/runtime/" + file);
+  publishCopy("runtime/" + file, "public/runtime/" + file);
 for (const f of ["pgarbor_wasm.js", "pgarbor_wasm_bg.wasm"])
-  copyFileSync("../demo/web/pkg/" + f, "public/runtime/demo/pkg/" + f);
+  publishCopy("../demo/web/pkg/" + f, "public/runtime/demo/pkg/" + f);
 
 const docs = readdirSync("../site/content/docs")
   .filter((f) => f.endsWith(".md"))
@@ -30,4 +48,4 @@ const docs = readdirSync("../site/content/docs")
     };
   })
   .sort((a, b) => a.order - b.order);
-writeFileSync("docs.json", JSON.stringify(docs));
+publish("docs.json", (next) => writeFileSync(next, JSON.stringify(docs)));

@@ -138,6 +138,7 @@ case "${1:-dev}" in
   dev) exec pnpm dev --hostname 127.0.0.1 ;;
   check)
     pnpm lint
+    node scripts/runtime-check.mjs
     node scripts/directory.mjs
     node scripts/drill-history-check.mjs
     node scripts/run-plan-check.mjs
