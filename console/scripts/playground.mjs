@@ -118,6 +118,14 @@ try {
     const file = await (await saving).path();
     await button("Files").click();
     await page.getByLabel("Open a trusted .pga file").setInputFiles(file);
+    const picker = page.getByLabel("Open branch", { exact: true });
+    await expect(picker).toHaveValue("main", { timeout: 35000 });
+    await picker.selectOption("preview");
+    await expect(
+      page.getByRole("dialog").getByText(/Snapshots .*before-prices/),
+    ).toBeVisible({ timeout: 35000 });
+    await picker.selectOption("main");
+    await expect(button("Replace workspace")).toBeEnabled({ timeout: 35000 });
     await button("Replace workspace").click();
     await expect(page.getByText("LOCAL COPY", { exact: true })).toBeVisible();
     await button("Branches").click();
@@ -198,6 +206,7 @@ try {
       }
       await button("Files").click();
       await page.getByLabel("Open a trusted .pga file").setInputFiles(path);
+      await expect(button("Replace workspace")).toBeEnabled({ timeout: 35000 });
       await button("Replace workspace").click();
       await expect(
         page.getByRole("heading", { name: path.split("/").pop() }),
