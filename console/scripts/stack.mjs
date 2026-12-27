@@ -111,6 +111,7 @@ async function main() {
       "backup",
       "backup-status",
       "record-restore",
+      "reconcile-sandbox",
     ].includes(mode)
   )
     throw Error();
@@ -144,7 +145,7 @@ async function main() {
   const sandboxPath = file("stripe-sandbox.json");
   let sandbox;
   if (
-    ["start", "resume", "export-only"].includes(mode) &&
+    ["start", "resume", "export-only", "reconcile-sandbox"].includes(mode) &&
     existsSync(sandboxPath)
   ) {
     privatePath(sandboxPath);
@@ -164,13 +165,23 @@ async function main() {
         PGARBOR_EXPORT_ONLY: exportOnly ? "1" : undefined,
       },
     ]);
-  directoryForHosts(tenants());
-  if (mode === "capacity" || mode === "organization" || mode === "backup") {
+  const hosts = directoryForHosts(tenants());
+  if (
+    ["capacity", "organization", "backup", "reconcile-sandbox"].includes(mode)
+  ) {
     stage = "locate running stack on configured database port";
     privatePath(data, true);
     const pid = readFileSync(join(data, "postmaster.pid"), "utf8").split("\n");
     if (pid[3] !== dbPort || pid[7]?.trim() !== "ready") throw Error();
     process.kill(Number(pid[0]), 0);
+  }
+  if (mode === "reconcile-sandbox") {
+    stage =
+      "reconcile test subscriptions (check stripe-sandbox.json and migration 018)";
+    if (process.argv.length !== 3) throw Error();
+    const { report } = await import("./sandbox-reconcile.mjs");
+    await report(hosts);
+    return;
   }
   if (
     mode === "backup" ||

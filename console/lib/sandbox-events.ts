@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { createHash } from "node:crypto";
+import type Stripe from "stripe";
 import type { Pool } from "pg";
 import type { Sandbox } from "./sandbox-config";
 import plans from "./plans.json" with { type: "json" };
@@ -12,7 +13,7 @@ export type SandboxEvent = {
   status: string;
   ending: boolean;
 };
-const scope = (binding: Sandbox["bindings"][number]) =>
+export const scope = (binding: Sandbox["bindings"][number]) =>
   createHash("sha256")
     .update(
       JSON.stringify([
@@ -89,14 +90,47 @@ export async function receive(db: Pool, config: Sandbox, request: Request) {
   const binding = config.bindings.find((b) => b.subscription === sub?.id);
   if (!binding) return reply();
   if (
-    sub.object !== "subscription" ||
-    sub.livemode !== false ||
-    sub.customer !== binding.customer ||
     typeof event.id !== "string" ||
     !/^evt_[a-zA-Z0-9]{1,128}$/.test(event.id) ||
     !Number.isSafeInteger(event.created) ||
     event.created <= 0 ||
-    event.created > Date.now() / 1000 + 300 ||
+    event.created > Date.now() / 1000 + 300
+  )
+    return reply(400);
+  const state = subscriptionState(sub, binding);
+  if (!state) return reply(400);
+  try {
+    await db.query(
+      `INSERT INTO public.pga_sandbox_events(event_id,organization,binding,created_at,action,plan,term,status,cancel_at_period_end)
+ VALUES($1,$2,$3,to_timestamp($4),$5,$6,$7,$8,$9) ON CONFLICT(event_id) DO NOTHING`,
+      [
+        event.id,
+        binding.organization,
+        scope(binding),
+        event.created,
+        event.type.split(".")[2],
+        state.plan,
+        state.term,
+        state.status,
+        state.ending,
+      ],
+    );
+    return reply();
+  } catch {
+    return reply(503);
+  }
+}
+
+// Webhook delivery and operator reconciliation must accept the same catalog.
+export function subscriptionState(
+  sub: Stripe.Subscription,
+  binding: Sandbox["bindings"][number],
+) {
+  if (
+    sub?.id !== binding.subscription ||
+    sub.object !== "subscription" ||
+    sub.livemode !== false ||
+    sub.customer !== binding.customer ||
     typeof sub.cancel_at_period_end !== "boolean" ||
     ![
       "incomplete",
@@ -111,7 +145,7 @@ export async function receive(db: Pool, config: Sandbox, request: Request) {
     sub.items?.has_more !== false ||
     sub.items.data?.length !== 1
   )
-    return reply(400);
+    return null;
   const item = sub.items.data[0];
   const price = item?.price;
   const plan = (["builder", "team"] as const).find(
@@ -131,25 +165,6 @@ export async function receive(db: Pool, config: Sandbox, request: Request) {
     price.recurring.usage_type !== "licensed" ||
     item.quantity !== 1
   )
-    return reply(400);
-  try {
-    await db.query(
-      `INSERT INTO public.pga_sandbox_events(event_id,organization,binding,created_at,action,plan,term,status,cancel_at_period_end)
- VALUES($1,$2,$3,to_timestamp($4),$5,$6,$7,$8,$9) ON CONFLICT(event_id) DO NOTHING`,
-      [
-        event.id,
-        binding.organization,
-        scope(binding),
-        event.created,
-        event.type.split(".")[2],
-        plan,
-        term,
-        sub.status,
-        sub.cancel_at_period_end,
-      ],
-    );
-    return reply();
-  } catch {
-    return reply(503);
-  }
+    return null;
+  return { plan, term, status: sub.status, ending: sub.cancel_at_period_end };
 }

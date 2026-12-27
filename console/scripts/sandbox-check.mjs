@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import assert from "node:assert/strict";
 import Stripe from "stripe";
+import { compareBinding } from "./sandbox-reconcile.mjs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { sandboxConfig } from "../lib/sandbox-config.ts";
 
@@ -101,6 +106,8 @@ export async function exerciseBilling(request, origin, other, config, admin) {
     (await admin.query("SELECT * FROM pga_sandbox_events ORDER BY created_at"))
       .rows;
   assert.equal((await events()).length, 0);
+  const missing = await compareBinding(admin, binding, () => assert.fail());
+  assert.equal(missing.result, "no_event");
   assert.deepEqual(await Promise.all([send(), send()]), [204, 204]);
   assert.equal(
     await send(
@@ -119,6 +126,104 @@ export async function exerciseBilling(request, origin, other, config, admin) {
       { status: "trialing" },
     ),
     204,
+  );
+  const canceled = { ...subscription, status: "canceled" };
+  const compare = async (change) =>
+    compareBinding(admin, binding, () => ({ ...canceled, ...change }));
+  assert.equal(
+    (await compare({ livemode: true })).result,
+    "invalid_subscription",
+  );
+  assert.equal(
+    (await compare({ customer: "cus_other" })).result,
+    "invalid_subscription",
+  );
+  assert.equal(
+    (await compare({ id: "sub_other" })).result,
+    "invalid_subscription",
+  );
+  const builder = {
+    ...price,
+    lookup_key: "pgarbor_builder_v1_month",
+    product: "pgarbor_builder_v1",
+    unit_amount: 1200,
+    recurring: { ...price.recurring, interval: "month" },
+  };
+  const drift = await compare({
+    status: "active",
+    cancel_at_period_end: true,
+    items: { data: [{ quantity: 1, price: builder }], has_more: false },
+  });
+  assert.deepEqual(drift.differences, ["plan", "term", "status", "ending"]);
+  assert.equal(drift.result, "drift");
+  const client = await admin.connect();
+  try {
+    await client.query("BEGIN");
+    const conflict = await compareBinding(client, binding, async () => {
+      await client.query(`INSERT INTO pga_sandbox_events (event_id,organization,binding,created_at,action,plan,term,status,cancel_at_period_end)
+        SELECT 'evt_conflict',organization,binding,created_at,'updated',plan,term,'active',false FROM pga_sandbox_events WHERE event_id='evt_cancel'`);
+      return canceled;
+    });
+    assert.equal(conflict.result, "changed_during_check");
+    assert.equal(
+      (await compareBinding(client, binding, () => assert.fail())).result,
+      "ambiguous",
+    );
+  } finally {
+    await client.query("ROLLBACK");
+    client.release();
+  }
+  // The test CLI sees only the synthetic subscription and an isolated HOME.
+  const dir = mkdtempSync(join(tmpdir(), "sandbox-lookup-"));
+  try {
+    const cli = join(dir, "stripe");
+    writeFileSync(
+      cli,
+      `#!/bin/sh
+[ "$*" = "subscriptions retrieve sub_pgarborTest --color off" ] || exit 2
+[ -z "$PGARBOR_TENANTS$STRIPE_API_KEY" ] || exit 3
+cat "$HOME/reply"
+`,
+      { mode: 0o700 },
+    );
+    const run = (value, code) => {
+      writeFileSync(join(dir, "reply"), value);
+      const child = spawnSync(
+        process.execPath,
+        ["scripts/sandbox-reconcile.mjs"],
+        {
+          env: {
+            HOME: dir,
+            PATH: dir + ":/usr/bin:/bin",
+            PGARBOR_TENANTS: process.env.PGARBOR_TENANTS,
+            STRIPE_API_KEY: "must-not-forward",
+          },
+          encoding: "utf8",
+          timeout: 15000,
+        },
+      );
+      assert.equal(child.status, code);
+      for (const value of [
+        binding.subscription,
+        binding.customer,
+        secret,
+        binding.organization,
+        "do-not-trust",
+      ])
+        assert.ok(!(child.stdout + child.stderr).includes(value));
+      const result = JSON.parse(child.stdout);
+      assert.equal(result.ok, code === 0);
+      assert.equal(result.checks.length, 1);
+      return result.checks[0].result;
+    };
+    assert.equal(run(JSON.stringify(canceled), 0), "match");
+    assert.equal(run(JSON.stringify(subscription), 1), "drift");
+    assert.equal(run("do-not-trust", 1), "lookup_failed");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  console.log(
+    "Sandbox reconciliation, conflicting timestamps, concurrent delivery, redaction and CLI exit codes passed",
   );
   const rows = await events();
   assert.deepEqual(
