@@ -27,7 +27,7 @@
 //! | diagnostics / tests | [`client`] |
 //!
 //! ## One connection, end to end (`connection::serve_connection`)
-//! 1. `startup_flow::negotiate`: SSLRequest/GSSENCRequest -> `N`; CancelRequest -> `cancel::handle` and
+//! 1. `tls::accept` when required, then `startup_flow::negotiate`; CancelRequest -> `cancel::handle` and
 //!    close; StartupMessage -> `StartupInfo` (user, database, protocol minor, startup GUCs).
 //! 2. connection-limit gate (`limits`), `auth::authenticate` (trust / cleartext / md5 / SCRAM-SHA-256).
 //! 3. `Database::session_on(&config.branch_ref(), SessionOptions{..})` on THIS thread (`Session` is `!Send`).
@@ -49,6 +49,7 @@
 #![allow(dead_code)]
 
 pub mod auth;
+pub mod hba;
 pub mod backend;
 pub mod buf;
 pub mod cancel;

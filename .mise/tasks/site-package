@@ -4,7 +4,7 @@ set -euo pipefail
 mkdir -p target
 out="$(mktemp -d "$PWD/target/product-XXXXXXXX")"
 cd console
-git archive HEAD -- app components lib public/arbor.png worker/package.json package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json next.config.ts | tar -x -C "$out"
+git archive HEAD -- app components lib public/arbor.png worker/package.json package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json next.config.ts instrumentation.ts | tar -x -C "$out"
 cp docs.json "$out/"
 cp public/console.png "$out/public/"
 mkdir -p "$out/public/runtime/demo/pkg"

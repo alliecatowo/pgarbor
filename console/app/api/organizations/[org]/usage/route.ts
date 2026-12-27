@@ -1,5 +1,6 @@
 import { tenantFor } from "@/lib/tenants";
 import { getAuth, controlPool } from "@/lib/auth";
+import { history, type SandboxEvent } from "@/lib/sandbox-events";
 import { usage } from "@/lib/usage";
 
 export async function GET(
@@ -22,5 +23,20 @@ export async function GET(
     new URL(request.url).searchParams.get("period") ?? "current",
     tenant.settings,
   );
-  return result ? Response.json(result, { headers }) : missing();
+  if (!result) return missing();
+  let sandbox: SandboxEvent[] | null | undefined;
+  if (
+    result.capacity &&
+    tenant.bound &&
+    tenant.sandbox &&
+    process.env.PGARBOR_SURFACE !== "site"
+  ) {
+    sandbox = await history(
+      controlPool(tenant),
+      tenant.sandbox,
+      org,
+      session.user.id,
+    ).catch(() => null);
+  }
+  return Response.json({ ...result, sandbox }, { headers });
 }

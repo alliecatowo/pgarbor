@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+#MISE description="Run the recorded PostgreSQL corpus and refresh the Next.js compatibility report"
+set -euo pipefail
+revision=$(git rev-parse HEAD)
+clean_inputs() {
+  test "$revision" = "$(git rev-parse HEAD)" && test -z "$(git status --porcelain -- crates tests harness Cargo.toml Cargo.lock contracts rust-toolchain.toml .cargo)" || {
+    echo 'Run from a clean, stable engine and corpus revision.' >&2
+    exit 1
+  }
+}
+clean_inputs
+mkdir -p target
+out=$(mktemp -d "$PWD/target/compatibility.XXXXXXXX")
+echo "Results in $out"
+cargo build --locked -p pgarbor-cli --example embedded_case --bin pgarbor
+root=$PWD
+(
+  cd harness
+  uv run --frozen python -m pgarbor_harness.runner.embedded \
+    --binary "$root/target/debug/examples/embedded_case" --out "$out" --jobs 8 --timeout 60 --summary || test "$?" -eq 1
+)
+clean_inputs
+cd harness
+uv run --frozen python ../scripts/site-compatibility.py "$out" "$revision"

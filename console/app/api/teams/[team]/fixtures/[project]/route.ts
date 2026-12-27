@@ -6,7 +6,11 @@ export async function POST(
   ctx: RouteContext<"/api/teams/[team]/fixtures/[project]">,
 ) {
   const tenant = tenantFor(request.headers.get("host"));
-  if (!tenant || !tenant.settings.PGARBOR_CI_FIXTURES)
+  if (
+    !tenant ||
+    tenant.settings.PGARBOR_EXPORT_ONLY === "1" ||
+    !tenant.settings.PGARBOR_CI_FIXTURES
+  )
     return new Response(null, {
       status: 404,
       headers: { "Cache-Control": "private, no-store" },

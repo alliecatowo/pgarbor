@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
-import { execFileSync, spawn } from "node:child_process";
+import { observe, controlResult } from "./stack-output.mjs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   existsSync,
@@ -37,6 +38,7 @@ const roles = [
 ];
 const children = [];
 let stopping = false;
+let ready = false;
 let stage = "check private directory and identity.json";
 const stop = () => {
   stopping = true;
@@ -52,13 +54,19 @@ function privatePath(path, directory = false) {
   )
     throw Error();
 }
-function launch(bin, args, env, cwd) {
+function launch(component, bin, args, env, cwd) {
   const child = spawn(bin, args, {
     env,
     cwd,
-    stdio: ["ignore", "inherit", "inherit"],
+    stdio: ["ignore", "ignore", "pipe"],
     detached: true,
   });
+  observe(
+    component,
+    child,
+    () => stopping,
+    () => ready,
+  );
   const done = new Promise((resolve) => {
     child.once("error", resolve);
     child.once("exit", resolve);
@@ -95,6 +103,9 @@ async function main() {
   const mode = process.argv[2];
   if (
     ![
+      "export-only",
+      "resume",
+      "organization",
       "capacity",
       "start",
       "backup",
@@ -109,6 +120,7 @@ async function main() {
     PGARBOR_OIDC_CLIENT_ID,
     PGARBOR_OIDC_CLIENT_SECRET,
     PGARBOR_OIDC_ISSUER,
+    PGARBOR_ORGANIZATION_CREATORS,
   } = JSON.parse(readFileSync(file("identity.json"), "utf8"));
   const keys = file("keys.json");
   const first = !existsSync(keys);
@@ -129,18 +141,31 @@ async function main() {
     "@127.0.0.1:" +
     dbPort +
     "/postgres";
-  const tenants = JSON.stringify([
-    {
-      BETTER_AUTH_URL,
-      BETTER_AUTH_SECRET: values.session,
-      PGARBOR_OIDC_CLIENT_ID,
-      PGARBOR_OIDC_CLIENT_SECRET,
-      PGARBOR_OIDC_ISSUER,
-      DATABASE_URL: db("pgarbor_web"),
-    },
-  ]);
-  directoryForHosts(tenants);
-  if (mode === "capacity" || mode === "backup") {
+  const sandboxPath = file("stripe-sandbox.json");
+  let sandbox;
+  if (
+    ["start", "resume", "export-only"].includes(mode) &&
+    existsSync(sandboxPath)
+  ) {
+    privatePath(sandboxPath);
+    sandbox = readFileSync(sandboxPath, "utf8");
+  }
+  const tenants = (exportOnly = false) =>
+    JSON.stringify([
+      {
+        BETTER_AUTH_URL,
+        BETTER_AUTH_SECRET: values.session,
+        PGARBOR_STRIPE_SANDBOX: sandbox,
+        PGARBOR_OIDC_CLIENT_ID,
+        PGARBOR_OIDC_CLIENT_SECRET,
+        PGARBOR_OIDC_ISSUER,
+        PGARBOR_ORGANIZATION_CREATORS,
+        DATABASE_URL: db("pgarbor_web"),
+        PGARBOR_EXPORT_ONLY: exportOnly ? "1" : undefined,
+      },
+    ]);
+  directoryForHosts(tenants());
+  if (mode === "capacity" || mode === "organization" || mode === "backup") {
     stage = "locate running stack on configured database port";
     privatePath(data, true);
     const pid = readFileSync(join(data, "postmaster.pid"), "utf8").split("\n");
@@ -154,7 +179,7 @@ async function main() {
   ) {
     stage =
       mode === "record-restore"
-        ? "match a private restore report to the latest backup"
+        ? "record a private restore report (check receipt history, timing and record-restore.lock)"
         : mode === "backup"
           ? "archive projects (check archive.json, running stack and storage access)"
           : "verify the latest backup (check freshness, binding and remote digest)";
@@ -170,15 +195,21 @@ async function main() {
     return;
   }
   const control = (...args) =>
-    execFileSync(process.execPath, ["scripts/control.mjs", ...args], {
-      env: { ...base, PGARBOR_MIGRATION_URL: db("pgarbor_owner") },
-      stdio: "inherit",
-      timeout: 90000,
-    });
-  if (mode === "capacity") {
-    stage = "set capacity on running stack";
+    controlResult(
+      spawnSync(process.execPath, ["scripts/control.mjs", ...args], {
+        env: { ...base, PGARBOR_MIGRATION_URL: db("pgarbor_owner") },
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 90000,
+      }),
+    );
+  const marker = file("export-only");
+  if (mode === "capacity" || mode === "organization") {
+    stage = "change organization settings while projects are paused";
+    if (lstatSync(marker, { throwIfNoEntry: false })) throw Error();
+    stage = "configure organization on running stack";
     control("bind", BETTER_AUTH_URL, PGARBOR_OIDC_ISSUER);
-    control("capacity", ...process.argv.slice(3));
+    control(mode, ...process.argv.slice(3));
     return;
   }
   if (!process.env.PGARBOR_STACK_BUILD || !process.env.PGARBOR_BIN)
@@ -204,7 +235,7 @@ async function main() {
         ],
         {
           env: base,
-          stdio: ["ignore", "ignore", "inherit"],
+          stdio: "ignore",
         },
       );
     } finally {
@@ -214,6 +245,7 @@ async function main() {
   privatePath(data, true);
   stage = "start PostgreSQL";
   const postgres = launch(
+    "database",
     "postgres",
     [
       "-D",
@@ -260,11 +292,29 @@ async function main() {
   control("apply");
   control("bind", BETTER_AUTH_URL, PGARBOR_OIDC_ISSUER);
   running();
+  // Change the persisted mode only after this process owns the database
+  // and the database has been matched to the configured origin and issuer.
+  stage = "check export-only mode";
+  const paused = lstatSync(marker, { throwIfNoEntry: false });
+  if (paused) privatePath(marker);
+  if (mode === "export-only" && !paused)
+    writeFileSync(marker, "Paused project operations\n", {
+      flag: "wx",
+      mode: 0o600,
+    });
+  if (mode === "resume") {
+    stage = "resume a paused stack";
+    if (!paused) throw Error();
+    unlinkSync(marker);
+  }
+  const exportOnly = mode === "export-only" || (mode !== "resume" && !!paused);
+  if (exportOnly)
+    console.log("Export-only mode. Project worker and server SQL paused.");
   let socket;
-  if (process.env.PGARBOR_STACK_COMPUTE === "docker") {
+  if (!exportOnly && process.env.PGARBOR_STACK_COMPUTE === "docker") {
     stage = "start isolated SQL runner";
     socket = file("sql-" + randomBytes(5).toString("hex") + ".sock");
-    launch(process.execPath, ["scripts/compute.mjs"], {
+    launch("runner", process.execPath, ["scripts/compute.mjs"], {
       ...base,
       HOME: process.env.HOME,
       PGARBOR_COMPUTE_SOCKET: socket,
@@ -272,17 +322,20 @@ async function main() {
     await waitUntil(() => existsSync(socket), 1350);
   }
   stage = "start worker and console";
-  launch(process.execPath, ["worker/start.mjs", "start"], {
-    ...base,
-    DATABASE_URL: db("pgarbor_worker"),
-    PGARBOR_BIN: process.env.PGARBOR_BIN,
-  });
+  if (!exportOnly)
+    launch("worker", process.execPath, ["worker/start.mjs", "start"], {
+      ...base,
+      DATABASE_URL: db("pgarbor_worker"),
+      PGARBOR_BIN: process.env.PGARBOR_BIN,
+    });
   launch(
+    "web",
     process.execPath,
     ["node_modules/next/dist/bin/next", "start", "-H", "127.0.0.1", "-p", port],
     {
       ...base,
-      PGARBOR_TENANTS: tenants,
+      PGARBOR_TENANTS: tenants(exportOnly),
+      PGARBOR_SENTRY_DSN: process.env.PGARBOR_SENTRY_DSN,
       PGARBOR_COMPUTE_SOCKET: socket,
       PGARBOR_COVERAGE: file("coverage.json"),
       NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS,
@@ -296,9 +349,8 @@ async function main() {
     await res?.body?.cancel();
     return res?.ok;
   });
-  console.log(
-    "Private stack listening on 127.0.0.1:" + port + " for " + BETTER_AUTH_URL,
-  );
+  ready = true;
+  console.log("Private stack listening on 127.0.0.1:" + port);
   stage = "supervise private stack";
   while (!stopping) {
     running();
@@ -313,6 +365,7 @@ try {
     process.exitCode = 1;
   }
 } finally {
+  stopping = true;
   for (const { child, done, exited } of children.reverse()) {
     if (exited) continue;
     const database = child.spawnfile === "postgres";

@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
 
-import { useRef, useState } from "react";
-import { Server, Play, LoaderCircle } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import useSWR, { useSWRConfig } from "swr";
+import { usageKey } from "./usage";
+import type { RunBudget } from "@/lib/server-sql";
+import { level } from "@/lib/limits";
+import { Server, Play, Square, LoaderCircle, RefreshCw } from "lucide-react";
+import { MonthlyLimit } from "./monthly-limit";
 import { Button } from "./ui/button";
 import {
   Dialog,
@@ -19,44 +24,78 @@ import type { Project } from "./projects";
 export default function ServerSql({
   team,
   project,
+  org,
+  user,
 }: {
+  org: string;
+  user: string;
   team: string;
   project: Project;
 }) {
+  const { mutate: refresh } = useSWRConfig();
+  const [open, setOpen] = useState(false);
+  const url =
+    "/api/teams/" + encodeURIComponent(team) + "/query?project=" + project.id;
+  const {
+    data,
+    error: budgetError,
+    mutate,
+    isValidating,
+  } = useSWR<RunBudget>(
+    open ? [url, org, user] : null,
+    async () => {
+      const response = await fetch(url, { cache: "no-store" });
+      if (!response.ok) throw Error("Run allowance unavailable");
+      return response.json();
+    },
+    {
+      dedupingInterval: 0,
+      refreshInterval: (d) => Math.min(30000, (d?.waitSeconds ?? 30) * 1000),
+      shouldRetryOnError: false,
+    },
+  );
+  const budget = budgetError ? undefined : data;
+  const hourlyFull = !!budget && budget.used >= budget.limit;
+  const full =
+    hourlyFull ||
+    !!(
+      budget &&
+      budget.monthly.limit !== null &&
+      budget.monthly.used >= budget.monthly.limit
+    );
+  const warning = budget && level(budget.used, budget.limit) === "Near limit";
   const [sql, setSql] = useState(
     project.template === "orchard"
       ? "SELECT name, stock\nFROM varieties\nORDER BY stock DESC;"
       : "SELECT 42 AS answer;",
   );
   const [pending, setPending] = useState(false);
+  const [stopped, setStopped] = useState(false);
   const [error, setError] = useState("");
+  const [limitError, setLimitError] = useState("");
   const [result, setResult] = useState<Result | null>(null);
   const [elapsed, setElapsed] = useState(0);
   const inflight = useRef<AbortController | null>(null);
+  useEffect(() => () => inflight.current?.abort(), []);
   async function run(text: string) {
-    if (inflight.current || !text.trim()) return;
+    if (!budget || full || inflight.current || !text.trim()) return;
     const controller = new AbortController();
     inflight.current = controller;
     setPending(true);
+    setStopped(false);
     setError("");
     setResult(null);
     const start = performance.now();
     try {
-      const res = await fetch(
-        "/api/teams/" +
-          encodeURIComponent(team) +
-          "/query?project=" +
-          project.id,
-        {
-          method: "POST",
-          body: text,
-          headers: { "Content-Type": "text/plain;charset=UTF-8" },
-          signal: AbortSignal.any([
-            controller.signal,
-            AbortSignal.timeout(26000),
-          ]),
-        },
-      );
+      const res = await fetch(url, {
+        method: "POST",
+        body: text,
+        headers: { "Content-Type": "text/plain;charset=UTF-8" },
+        signal: AbortSignal.any([
+          controller.signal,
+          AbortSignal.timeout(26000),
+        ]),
+      });
       const body = await res.json().catch(() => null);
       if (controller.signal.aborted) return;
       if (!res.ok || !body?.rows)
@@ -74,13 +113,20 @@ export default function ServerSql({
       setElapsed(Math.round(performance.now() - start));
       inflight.current = null;
       setPending(false);
+      void mutate();
+      void refresh(usageKey(org, user));
+      void refresh(usageKey(org, user, "previous"));
     }
   }
   return (
     <Dialog
+      open={open}
       onOpenChange={(open) => {
+        setOpen(open);
         if (!open) {
+          setLimitError("");
           inflight.current?.abort();
+          setStopped(false);
           setResult(null);
           setError("");
         }
@@ -101,6 +147,73 @@ export default function ServerSql({
             statement’s result is shown.
           </DialogDescription>
         </DialogHeader>
+        <div className="rounded-lg border bg-muted/20 px-3 py-2 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-medium" aria-live="polite">
+              {budget
+                ? `${budget.limit - budget.used} of ${budget.limit} team runs left`
+                : budgetError
+                  ? "Run allowance unavailable"
+                  : "Checking team allowance…"}
+            </span>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label="Refresh run allowance"
+              disabled={isValidating}
+              onClick={() => void mutate()}
+            >
+              <RefreshCw className={isValidating ? "animate-spin" : ""} />
+            </Button>
+          </div>
+          {budget && (
+            <>
+              <div
+                className="my-1 h-1 overflow-hidden rounded bg-muted"
+                role="meter"
+                aria-label="Team runs used"
+                aria-valuenow={budget.used}
+                aria-valuemin={0}
+                aria-valuemax={budget.limit}
+              >
+                <div
+                  className={
+                    hourlyFull
+                      ? "h-full bg-destructive"
+                      : warning
+                        ? "h-full bg-amber-600"
+                        : "h-full bg-emerald-600"
+                  }
+                  style={{ width: (100 * budget.used) / budget.limit + "%" }}
+                />
+              </div>
+              <p className="mt-2 text-muted-foreground">
+                {hourlyFull ? "Limit reached. " : warning ? "Near limit. " : ""}
+                Rolling hour · Failed attempts count.
+                {budget.nextAt && (
+                  <>
+                    {" "}
+                    Next slot at{" "}
+                    <time dateTime={budget.nextAt}>
+                      {new Date(budget.nextAt).toISOString().slice(11, 19)} UTC
+                    </time>
+                    .
+                  </>
+                )}
+              </p>
+              <MonthlyLimit
+                key={budget.monthly.revision}
+                month={budget.monthly}
+                url={url}
+                refresh={() =>
+                  Promise.all([mutate(), refresh(usageKey(org, user))])
+                }
+                setMessage={setLimitError}
+              />
+              {limitError && <p role="alert">{limitError}</p>}
+            </>
+          )}
+        </div>
         <div className="overflow-hidden rounded-lg border">
           <Editor
             value={sql}
@@ -115,25 +228,42 @@ export default function ServerSql({
         </div>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs text-muted-foreground">
-            8 seconds · 100 rows shown · 30 runs per team per hour
+            8 seconds · 100 rows shown
           </span>
-          <Button
-            disabled={pending || !sql.trim()}
-            onClick={() => void run(sql)}
-          >
-            {pending ? (
-              <>
-                <LoaderCircle className="animate-spin" />
-                Running…
-              </>
-            ) : (
-              <>
-                <Play />
-                Run SQL
-              </>
+          <div className="flex flex-wrap items-center gap-2">
+            {pending && (
+              <Button
+                variant="outline"
+                onClick={() => {
+                  inflight.current?.abort();
+                  setStopped(true);
+                }}
+              >
+                <Square /> Stop query
+              </Button>
             )}
-          </Button>
+            <Button
+              disabled={pending || !budget || full || !sql.trim()}
+              onClick={() => void run(sql)}
+            >
+              {pending ? (
+                <>
+                  <LoaderCircle className="animate-spin" /> Running…
+                </>
+              ) : (
+                <>
+                  <Play /> Run SQL
+                </>
+              )}
+            </Button>
+          </div>
         </div>
+        {stopped && (
+          <p role="status" className="text-sm text-muted-foreground">
+            Stop requested. An accepted run still counts toward the team
+            allowance.
+          </p>
+        )}
         {error && (
           <p
             role="alert"

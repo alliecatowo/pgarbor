@@ -46,11 +46,12 @@ export const projectRequest = teamRoute(
       return response;
     const data = await response.json();
     if (data.manage && data.projects?.length) {
-      data.serverSql = !!process.env.PGARBOR_COMPUTE_SOCKET;
+      data.serverSql = !data.exportOnly && !!process.env.PGARBOR_COMPUTE_SOCKET;
       if (process.env.PGARBOR_COVERAGE)
         data.coverage = await coverage(
           origin,
           settings?.PGARBOR_OIDC_ISSUER,
+          actor.organizationId,
           team,
           data.projects,
         );

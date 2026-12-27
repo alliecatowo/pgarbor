@@ -257,8 +257,7 @@ pub struct SessionShared {
     /// The address this session was reached on (None = embedded or Unix socket).
     pub server_addr: Option<String>,
     pub server_port: Option<i32>,
-    /// Negotiated TLS details (`None` when plaintext/Unix/embedded).
-    pub ssl: Option<crate::options::SslSessionInfo>,
+    pub tls: Option<pgarbor_common::serverstats::TlsStats>,
     pub backend_start_ms: u64,
     /// Secret for CancelRequest (length per `SessionRequest::cancel_key_len`).
     pub cancel_key: Vec<u8>,
@@ -331,7 +330,7 @@ impl SessionShared {
             client_port: None,
             server_addr: None,
             server_port: None,
-            ssl: None,
+            tls: None,
             backend_start_ms: 0,
             cancel_key: Vec::new(),
             interrupts: Interrupts::new(),
@@ -582,7 +581,7 @@ impl SessionRegistry {
             client_port: req.client_port,
             server_addr: req.server_addr.clone(),
             server_port: req.server_port,
-            ssl: req.ssl.clone(),
+            tls: req.tls.clone(),
             backend_start_ms: now_ms,
             cancel_key,
             interrupts: Interrupts::new(),

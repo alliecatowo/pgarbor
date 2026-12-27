@@ -25,10 +25,8 @@
 //!   custom_plans`.
 //! - **pg_cursors**: `session.cursors()?`: `name, statement, is_holdable, is_binary, is_scrollable,
 //!   creation_time`.
-//! - **pg_stat_ssl**: one row per activity row (`pid`, `ssl`, `version`, `cipher`, `bits`,
-//!   `client_dn`, `client_serial`, `issuer_dn`) populated from `ActivityRow::ssl` when TLS is active.
-//! - **pg_stat_gssapi**: one row per activity row (`gss_authenticated` false, `encrypted` false):
-//!   PGArbor has no GSSAPI in v1.
+//! - **pg_stat_ssl**: visible client backends, with negotiated TLS metadata from the wire.
+//! - **pg_stat_gssapi**: GSS is unavailable.
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::relid;
@@ -114,7 +112,8 @@ impl VirtualRelation for PgSettings {
 /// owner's privileges or those of `pg_read_all_stats`; `query` says so, the rest is NULL.
 pub(crate) const PRIVATE_ACTIVITY: &[&str] = &[
     "state", "wait_event_type", "wait_event", "xact_start", "query_start", "backend_start", "state_change",
-    "client_addr", "client_hostname", "client_port", "backend_type", "ssl", "gss_auth", "gss_enc",
+    "client_addr", "client_hostname", "client_port", "backend_type", "ssl",
+    "sslversion", "sslcipher", "sslbits", "ssl_client_dn", "ssl_client_serial", "ssl_issuer_dn", "gss_auth", "gss_enc",
     "gss_delegation", "leader_pid", "query_id",
 ];
 pub(crate) const HIDDEN_QUERY: &str = "<insufficient privilege>";
@@ -492,6 +491,24 @@ fn set_zone(b: &mut RowBuilder, z: &tz::ZoneListing) {
     b.set("abbrev", d::text(&z.abbrev)).set("utc_offset", utc_offset(z)).set("is_dst", d::bool_(z.is_dst));
 }
 
+/// Both pg_stat_get_activity and pg_stat_ssl use the negotiated backend snapshot.
+pub(crate) fn ssl_column(row: &crate::session::ActivityRow, name: &str) -> Result<Datum> {
+    if name == "ssl" { return Ok(Datum::Bool(row.tls.is_some())); }
+    let Some(tls) = &row.tls else { return Ok(Datum::Null) };
+    Ok(match name {
+        "sslversion" => d::text(tls.version),
+        "sslcipher" => d::text(tls.cipher),
+        "sslbits" => d::int4(tls.bits),
+        "ssl_client_dn" => d::opt_text(tls.client_dn.as_deref()),
+        "ssl_issuer_dn" => d::opt_text(tls.issuer_dn.as_deref()),
+        "ssl_client_serial" => match &tls.client_serial {
+            Some(serial) => Datum::Numeric(pgarbor_types::numeric::io::parse_numeric(serial)?),
+            None => Datum::Null,
+        },
+        _ => Datum::Null,
+    })
+}
+
 /// Producer for `pg_stat_ssl`.
 #[derive(Clone, Copy, Debug)]
 pub struct PgStatSsl;
@@ -512,22 +529,18 @@ impl VirtualRelation for PgStatSsl {
         let schema = self.schema()?;
         let activity = ctx.session.activity()?;
         let mut rows = Vec::with_capacity(activity.len());
-        for a in &activity {
+        let visible = may_read_stats(ctx.env.snapshot(), ctx.env.database(), ctx.env.current_user(),
+            activity.iter().map(|a| a.usesysid))?;
+        for (a, visible) in activity.iter().zip(visible) {
+            // The PostgreSQL view filters on client_port after activity masking.
+            if !visible || a.client_port.is_none() { continue; }
             let mut b = RowBuilder::new(schema);
-            match &a.ssl {
-                Some(ssl) => {
-                    b.set("pid", d::int4(a.pid))
-                        .set("ssl", d::bool_(true))
-                        .set("version", d::text(&ssl.version))
-                        .set("cipher", d::text(&ssl.cipher))
-                        .set("bits", d::int4(ssl.bits))
-                        .set("client_dn", d::opt_text(ssl.client_dn.as_deref()))
-                        .set("client_serial", opt_numeric_str(ssl.client_serial.as_deref()))
-                        .set("issuer_dn", d::opt_text(ssl.issuer_dn.as_deref()));
-                }
-                None => {
-                    b.set("pid", d::int4(a.pid)).set("ssl", d::bool_(false));
-                }
+            b.set("pid", d::int4(a.pid));
+            for (column, source) in [
+                ("ssl", "ssl"), ("version", "sslversion"), ("cipher", "sslcipher"), ("bits", "sslbits"),
+                ("client_dn", "ssl_client_dn"), ("client_serial", "ssl_client_serial"), ("issuer_dn", "ssl_issuer_dn"),
+            ] {
+                b.set(column, ssl_column(a, source)?);
             }
             rows.push(b.finish()?);
         }
@@ -792,11 +805,11 @@ mod tests {
     }
 
     #[test]
-    fn ssl_and_gssapi_rows_one_per_activity_row() -> Result<()> {
+    fn plaintext_client_has_no_ssl_or_gss_details() -> Result<()> {
         let (_kv, env) = testing::bootstrapped()?;
         let io = pgarbor_types::IoConfig::default();
         let session = FixedSession {
-            activity: vec![ActivityRow { pid: 7, ..ActivityRow::default() }],
+            activity: vec![ActivityRow { pid: 7, client_port: Some(52345), ..ActivityRow::default() }],
             ..FixedSession::default()
         };
         let c = ctx(&env, &session, &io);
@@ -814,9 +827,10 @@ mod tests {
         let tls_session = FixedSession {
             activity: vec![ActivityRow {
                 pid: 9,
-                ssl: Some(crate::session::SslInfo {
-                    version: "TLSv1.3".to_string(),
-                    cipher: "TLS_AES_256_GCM_SHA384".to_string(),
+                client_port: Some(54321),
+                tls: Some(pgarbor_common::serverstats::TlsStats {
+                    version: "TLSv1.3",
+                    cipher: "TLS_AES_256_GCM_SHA384",
                     bits: 256,
                     client_dn: Some("/CN=alice".to_string()),
                     client_serial: Some("42".to_string()),

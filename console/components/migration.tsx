@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
+import { PinLinks, type ReviewOrigin } from "./review-origin";
+import type { Branch } from "./snapshots";
 import { useEffect, useRef, useState } from "react";
 import { Download, GitBranch, Play, Upload } from "lucide-react";
 import { Button } from "./ui/button";
@@ -11,39 +13,17 @@ import {
   DialogHeader,
   DialogTitle,
 } from "./ui/dialog";
+import Editor from "./editor";
+import SchemaReview, { changes, type Inspection } from "./schema-review";
 import ResultView, { type Result } from "./result-view";
 
 export type Preview = {
+  directory: Branch[];
   active: string;
   schema: string[][];
   results: Result[];
   ms: string;
 };
-function changes(before: string[][], after: string[][]) {
-  const index = (rows: string[][]) =>
-    new Map(
-      rows.map(([table, column, type]) => [
-        JSON.stringify([table, column]),
-        { table, column, type },
-      ]),
-    );
-  const a = index(before),
-    b = index(after);
-  return Array.from(new Set([...a.keys(), ...b.keys()])).flatMap((key) => {
-    const from = a.get(key),
-      to = b.get(key);
-    if (from?.type === to?.type) return [];
-    const row = from ?? to!;
-    return [
-      {
-        key,
-        name: row.table + "." + row.column,
-        from: from?.type,
-        to: to?.type,
-      },
-    ];
-  });
-}
 function Results({ results }: { results: Result[] }) {
   const statements = results.flatMap((r, i) => (r.columns?.length ? [i] : []));
   const [index, setIndex] = useState(statements.at(-1));
@@ -75,20 +55,25 @@ function Results({ results }: { results: Result[] }) {
   );
 }
 export default function Migration({
+  origin,
   image,
   base,
   initial,
+  catalog,
   branches,
   cancel,
   keep,
 }: {
+  origin?: ReviewOrigin;
   image: ArrayBuffer;
   base: string;
   initial: string;
+  catalog: Record<string, string[]>;
   branches: string[];
   cancel: () => void;
   keep: (worker: Worker, preview: Preview, sql: string) => void;
 }) {
+  const pinned = origin?.pins.find((p) => p.migration)?.migration;
   const [sql, edit] = useState(initial);
   const [name, rename] = useState(() => {
     let n = 1;
@@ -96,11 +81,15 @@ export default function Migration({
     return "migration-" + n;
   });
   const [error, fail] = useState("");
+  const [compareRows, setCompareRows] = useState(true);
   const [busy, working] = useState(false);
   const [done, finish] = useState<{
     preview: Preview;
     diff: ReturnType<typeof changes>;
+    version: string;
+    impact: Inspection["impact"];
   } | null>(null);
+  const form = useRef<HTMLFormElement>(null);
   const current = useRef<Worker | null>(null);
   const timer = useRef<number | undefined>(undefined);
   function discard() {
@@ -116,7 +105,7 @@ export default function Migration({
     fail("");
   }
   function start() {
-    if (busy || done) return;
+    if (busy || done || current.current) return;
     if (branches.includes(name)) return fail("That branch already exists.");
     if (!sql.trim()) return fail("Choose a SQL file or enter a migration.");
     fail("");
@@ -135,7 +124,7 @@ export default function Migration({
       30000,
     );
     let phase = "opening";
-    let before: string[][] = [];
+    let before: Inspection;
     w.onmessage = ({ data: d }) => {
       if (current.current !== w) return;
       if (d.error) return reject(d.error);
@@ -146,23 +135,38 @@ export default function Migration({
       if (!d.schema) return reject("Could not read the public schema.");
       if (phase === "opening") {
         phase = "base";
-        w.postMessage({ branch: base });
+        w.postMessage({
+          branch: base,
+          inspect: true,
+          rowPhase: compareRows && "before",
+        });
       } else if (phase === "base") {
         if (d.active !== base)
           return reject("Could not open the source branch.");
-        before = d.schema;
+        if (!d.inspection)
+          return reject("Could not inspect the source schema.");
+        before = d.inspection;
         phase = "fork";
         w.postMessage({ fork: name });
       } else if (phase === "fork") {
         if (d.active !== name)
           return reject("Could not create the preview branch.");
         phase = "run";
-        w.postMessage({ sql });
+        w.postMessage({ sql, inspect: true, rowPhase: compareRows && "after" });
       } else {
         if (d.active !== name) return reject("Unexpected branch change.");
         clearTimeout(timer.current);
         working(false);
-        finish({ preview: d, diff: changes(before, d.schema) });
+        if (!d.inspection)
+          return reject("Could not inspect the preview schema.");
+        if (compareRows && !d.inspection.impact)
+          return reject("Reload the console to enable row comparison.");
+        finish({
+          impact: d.inspection.impact,
+          preview: d,
+          diff: changes(before, d.inspection),
+          version: before.version,
+        });
       }
     };
     w.postMessage({ image });
@@ -183,8 +187,39 @@ export default function Migration({
             unchanged.
           </DialogDescription>
         </DialogHeader>
+        {origin && (
+          <div className="min-w-0 rounded-lg border p-3 text-sm">
+            <strong role="status">
+              {origin.migration === undefined
+                ? "No SQL attached"
+                : sql === origin.migration
+                  ? pinned
+                    ? "Matches pinned SQL"
+                    : "Matches unverified attachment"
+                  : pinned
+                    ? "SQL differs from pinned file"
+                    : "SQL differs from unverified attachment"}
+            </strong>
+            <details className="text-xs space-y-2">
+              <summary className="cursor-pointer">
+                Original review · {origin.pins.length}{" "}
+                {origin.pins.length === 1 ? "pull request" : "pull requests"}
+              </summary>
+              <PinLinks pins={origin.pins} />
+              {pinned && <p className="break-all font-mono">{pinned.path}</p>}
+              <p>
+                These commits were checked when you opened the review. Your
+                workspace may have changed since then.
+              </p>
+              <code className="break-all">
+                Original snapshot SHA-256 {origin.snapshotSha256}
+              </code>
+            </details>
+          </div>
+        )}
         {!done ? (
           <form
+            ref={form}
             className="grid gap-3 min-w-0"
             onSubmit={(e) => {
               e.preventDefault();
@@ -204,7 +239,7 @@ export default function Migration({
               />
             </label>
             <div className="flex flex-wrap justify-between gap-2 items-center">
-              <label htmlFor="migration-sql">Migration SQL</label>
+              <span>Migration SQL</span>
               <div className="flex gap-1">
                 <Button
                   type="button"
@@ -265,23 +300,36 @@ export default function Migration({
                 </Button>
               </div>
             </div>
-            <textarea
-              id="migration-sql"
-              className="w-full rounded-md border bg-muted/30 p-3 font-mono text-xs leading-5"
-              rows={8}
-              disabled={busy}
-              value={sql}
-              onChange={(e) => edit(e.target.value)}
-              spellCheck={false}
-            />
+            <div
+              inert={busy}
+              className="min-w-0 overflow-hidden rounded-lg border"
+            >
+              <Editor
+                label="Migration SQL"
+                value={sql}
+                onChange={edit}
+                schema={catalog}
+                onRun={() => form.current?.requestSubmit()}
+              />
+            </div>
             <small>
-              SQL runs only in this tab. Inspect files before running them.
+              Cmd/Ctrl+Enter tests the entire script in this tab. Inspect files
+              before running them.
             </small>
             {error && (
               <p role="alert" className="break-words text-red-700">
                 {error} Your workspace is unchanged.
               </p>
             )}
+            <label className="flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={compareRows}
+                disabled={busy}
+                onChange={(event) => setCompareRows(event.target.checked)}
+              />
+              Compare rows in public tables
+            </label>
             <Button type="submit" disabled={busy || !sql.trim()}>
               <Play />
               {busy ? "Testing…" : "Test on copy"}
@@ -305,30 +353,16 @@ export default function Migration({
                 </code>
               ))}
             </div>
-            <div>
-              <h3 className="font-medium">
-                Public columns · {done.diff.length}{" "}
-                {done.diff.length === 1 ? "change" : "changes"}
-              </h3>
-              {done.diff.map((c) => (
-                <div
-                  key={c.key}
-                  className="flex flex-wrap justify-between gap-2 border-b py-2"
-                >
-                  <code className="break-all text-xs">{c.name}</code>
-                  <span className="text-xs">
-                    {c.from && (
-                      <span className="text-red-700">− {c.from} </span>
-                    )}
-                    {c.to && <span className="text-emerald-800">+ {c.to}</span>}
-                  </span>
-                </div>
-              ))}
-              <small className="mt-2">
-                Checks column names and types. Indexes, defaults and constraints
-                are outside this comparison. Keep the branch to compare rows.
-              </small>
-            </div>
+            <SchemaReview
+              origin={origin}
+              diff={done.diff}
+              impact={done.impact}
+              base={base}
+              branch={name}
+              sql={sql}
+              image={image}
+              version={done.version}
+            />
             <Results results={done.preview.results} />
             <div className="flex justify-end flex-wrap gap-2">
               <Button variant="outline" onClick={reset}>

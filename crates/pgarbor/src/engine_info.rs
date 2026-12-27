@@ -280,6 +280,7 @@ fn activity_from_diag(r: pgarbor_core::diag::ActivityRow) -> ActivityRow {
         client_port: r.client_port,
         server_addr: r.server_addr,
         server_port: r.server_port,
+        tls: r.tls,
         backend_start: Some(unix_ms_to_timestamptz(r.backend_start_ms)),
         xact_start: r.xact_start_us.map(unix_us_to_timestamptz),
         query_start: r.query_start_us.map(unix_us_to_timestamptz),
@@ -292,14 +293,6 @@ fn activity_from_diag(r: pgarbor_core::diag::ActivityRow) -> ActivityRow {
         query_id: r.query_id,
         query: r.query,
         backend_type: r.backend_type,
-        ssl: r.ssl.map(|s| pgarbor_catalog::session::SslInfo {
-            version: s.version,
-            cipher: s.cipher,
-            bits: s.bits,
-            client_dn: s.client_dn,
-            client_serial: s.client_serial,
-            issuer_dn: s.issuer_dn,
-        }),
     }
 }
 

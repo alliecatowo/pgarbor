@@ -14,7 +14,7 @@
 //!
 //! ## Server exchange ([`ScramServer`])
 //! 1. client-first-message (from SASLInitialResponse): `n,,n=<ignored>,r=<client nonce>` (gs2 header
-//!    `n,,` or `y,,`; `p=...` channel binding is refused: `28000`-class failure below).
+//!    `n,,`, `y,,` when PLUS is unavailable, or `p=tls-server-end-point,,` with PLUS).
 //!    PG ignores the username in `n=` (uses the startup user). Optional extensions `m=` are
 //!    refused. Parse errors: `malformed SCRAM message` (SQLSTATE `08P01`) with DETAIL variants:
 //!    `The message is empty.`, `Invalid SCRAM message prefix... ` - use the PG texts in
@@ -22,7 +22,7 @@
 //! 2. server-first-message: `r=<client nonce><server nonce>,s=<salt_b64>,i=<iterations>`; server nonce =
 //!    18 random bytes base64-encoded (24 chars).
 //! 3. client-final-message: `c=<b64 of gs2 header ("biws" for "n,,")>,r=<full nonce>,p=<ClientProof_b64>`.
-//!    Verify: nonce equals the full nonce; channel binding attr equals the base64 of the gs2 header;
+//!    Verify: nonce equals the full nonce; channel binding attr equals the base64 of the GS2 header and binding bytes;
 //!    `AuthMessage = client-first-bare + "," + server-first + "," + client-final-without-proof`;
 //!    `ClientSignature = HMAC(StoredKey, AuthMessage)`; `ClientKey = ClientProof XOR ClientSignature`;
 //!    accept iff `SHA256(ClientKey) == StoredKey` (constant-time compare).
@@ -133,6 +133,13 @@ pub enum ScramOutcome {
     Failed,
 }
 
+#[derive(Debug)]
+pub(crate) enum ChannelBinding {
+    Unavailable,
+    Offered,
+    Plus(Vec<u8>),
+}
+
 /// Server side state machine (module docs). One instance per authentication attempt.
 #[derive(Debug)]
 pub struct ScramServer {
@@ -141,7 +148,8 @@ pub struct ScramServer {
     pub(crate) client_first_bare: String,
     pub(crate) server_first: String,
     pub(crate) nonce: String,
-    pub(crate) gs2_header: String,
+    pub(crate) binding: ChannelBinding,
+    expected_binding: Vec<u8>,
 }
 
 impl ScramServer {
@@ -153,23 +161,31 @@ impl ScramServer {
             client_first_bare: String::new(),
             server_first: String::new(),
             nonce: String::new(),
-            gs2_header: String::new(),
+            binding: ChannelBinding::Unavailable,
+            expected_binding: Vec::new(),
         }
     }
 
     /// Consume the client-first-message, return the server-first-message (module docs step 1-2).
-    /// Errors: `08P01 malformed SCRAM message` (+ DETAIL texts from `auth-scram.c`); a gs2 header
-    /// starting with `p=` (channel binding requested; PGArbor offers no -PLUS mechanism) is
-    /// `08P01 SCRAM channel binding is not supported`.
+    /// The GS2 flag must agree with both the offer and the selected mechanism (RFC 5802 §6).
     pub fn client_first(&mut self, message: &str) -> Result<String> {
-        let (header, bare) = if let Some(v) = message.strip_prefix("n,,") { ("n,,", v) } else if let Some(v) = message.strip_prefix("y,,") { ("y,,", v) } else if message.starts_with("p=") { return Err(PgError::new(pgarbor_common::SqlState::PROTOCOL_VIOLATION, "SCRAM channel binding is not supported")); } else { return Err(malformed("Invalid SCRAM message prefix.")); };
+        const PLUS_HEADER: &str = "p=tls-server-end-point,,";
+        let (header, data): (&str, &[u8]) = match &self.binding {
+            ChannelBinding::Plus(endpoint) => (PLUS_HEADER, endpoint),
+            ChannelBinding::Unavailable if message.starts_with("y,,") => ("y,,", &[]),
+            ChannelBinding::Offered if message.starts_with("y,,") =>
+                return Err(malformed("Client supports channel binding but did not use it.")),
+            ChannelBinding::Unavailable | ChannelBinding::Offered => ("n,,", &[]),
+        };
+        let bare = message.strip_prefix(header).ok_or_else(|| malformed("Invalid SCRAM message prefix."))?;
+        self.expected_binding = [header.as_bytes(), data].concat();
         let a = attrs(bare).map_err(|_| malformed("Invalid SCRAM message."))?;
         if a.first().map(|x| x.0) == Some('m') { return Err(malformed("SCRAM messages with extensions are not supported.")); }
         let _username = attr(&a, 'n').map_err(|_| malformed("Attribute \"n\" expected."))?;
         let nonce = attr(&a, 'r').map_err(|_| malformed("Attribute \"r\" expected."))?;
         if nonce.is_empty() || nonce.contains(',') { return Err(malformed("Invalid SCRAM nonce.")); }
         let mut random = [0u8;18]; rand::fill(&mut random); let server_nonce = STANDARD.encode(random);
-        self.gs2_header = header.to_string(); self.client_first_bare = bare.to_string(); self.nonce = format!("{nonce}{server_nonce}");
+        self.client_first_bare = bare.to_string(); self.nonce = format!("{nonce}{server_nonce}");
         self.server_first = format!("r={},s={},i={}", self.nonce, STANDARD.encode(&self.verifier.salt), self.verifier.iterations);
         Ok(self.server_first.clone())
     }
@@ -182,7 +198,7 @@ impl ScramServer {
         if a.last().map(|x| x.0) != Some('p') { return Err(malformed("Attribute \"p\" expected.")); }
         let c = attr(&a,'c').map_err(|_| malformed("Attribute \"c\" expected."))?;
         let bind = STANDARD.decode(c).map_err(|_| malformed("Invalid channel-binding data."))?;
-        if bind != self.gs2_header.as_bytes() { return Err(malformed("Channel binding mismatch.")); }
+        if self.expected_binding.is_empty() || bind != self.expected_binding { return Err(malformed("Channel binding mismatch.")); }
         let nonce = attr(&a,'r').map_err(|_| malformed("Attribute \"r\" expected."))?;
         if nonce != self.nonce { return Err(malformed("Nonce does not match.")); }
         let proof = STANDARD.decode(attr(&a,'p').map_err(|_| malformed("Attribute \"p\" expected."))?).map_err(|_| malformed("Invalid proof."))?;
@@ -293,6 +309,38 @@ mod tests {
         let challenge = server.client_first(&first).expect("challenge");
         let final_msg = wrong.client_final(&challenge).expect("client final");
         assert_eq!(server.client_final(&final_msg).expect("exchange"), ScramOutcome::Failed);
+    }
+
+    #[test]
+    fn gs2_flags_agree_with_the_sasl_exchange() {
+        let mut server = ScramServer::new(verifier_for("pencil", b"salt", 4096), false);
+        let plus = "p=tls-server-end-point,,n=,r=nonce";
+        assert!(server.client_first(plus).is_err());
+        assert!(server.client_first("y,,n=,r=nonce").is_ok());
+        server.binding = ChannelBinding::Offered;
+        assert!(server.client_first("n,,n=,r=nonce").is_ok());
+        assert!(server.client_first("y,,n=,r=nonce").is_err());
+        assert!(server.client_first(plus).is_err());
+        server.binding = ChannelBinding::Plus(vec![1; 32]);
+        for prefix in ["n", "y", "p=tls-unique", "p=tls-exporter"] {
+            assert!(server.client_first(&format!("{prefix},,n=,r=nonce")).is_err());
+        }
+        assert!(server.client_first(plus).is_ok());
+    }
+
+    #[test]
+    fn plus_checks_certificate_bytes_before_verifying_the_password_proof() {
+        let mut server = ScramServer::new(verifier_for("pencil", b"salt", 4096), false);
+        server.binding = ChannelBinding::Plus(vec![1; 32]);
+        server.client_first("p=tls-server-end-point,,n=,r=nonce").expect("challenge");
+        let nonce = server.nonce.clone();
+        let response = |digest: &[u8]| {
+            let c = STANDARD.encode([b"p=tls-server-end-point,,".as_slice(), digest].concat());
+            format!("c={c},r={nonce},p={}", STANDARD.encode([0u8; 32]))
+        };
+        assert!(server.client_final(&response(&[])).is_err());
+        assert!(server.client_final(&response(&[2; 32])).is_err());
+        assert_eq!(server.client_final(&response(&[1; 32])).expect("bad proof"), ScramOutcome::Failed);
     }
 
     #[test]

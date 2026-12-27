@@ -1,6 +1,6 @@
 # PGArbor Cloud · product proposal and commit plan
 
-**Status — proposed.** The public site serves static files. The browser playground is ephemeral. The dashboard runs on loopback. There is no hosted database, signup, price commitment or service guarantee yet.
+**Private pilot.** The public Next.js app includes an ephemeral browser playground. The [private stack](../console/STACK.md) supports signed-in team snapshots, disposable SQL runs and an [operator-controlled export window](../console/STACK.md#pause-project-operations). The local dashboard runs on loopback. Public hosted databases, paid signup and a service guarantee remain future work.
 
 ## The first thing worth paying for
 

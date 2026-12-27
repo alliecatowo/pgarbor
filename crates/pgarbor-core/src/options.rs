@@ -47,17 +47,6 @@ impl Default for EngineOptions {
 // CONTRACT
 /// What a client session binds to at startup (RFC 001 §8: a connection binds to ONE branch for its
 /// lifetime). `database_oid` comes from the catalog (pgarbor crate resolves the startup `database`
-/// TLS metadata attached to an active backend session (`pg_stat_ssl`).
-#[derive(Clone, Debug, PartialEq, Eq, Default, serde::Serialize)]
-pub struct SslSessionInfo {
-    pub version: String,
-    pub cipher: String,
-    pub bits: i32,
-    pub client_dn: Option<String>,
-    pub client_serial: Option<String>,
-    pub issuer_dn: Option<String>,
-}
-
 /// name); v1 supports only `pgarbor_branches::POSTGRES_DATABASE_OID` (5).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionRequest {
@@ -74,6 +63,7 @@ pub struct SessionRequest {
     /// The address this session was reached on (None = embedded or Unix socket).
     pub server_addr: Option<String>,
     pub server_port: Option<i32>,
+    pub tls: Option<pgarbor_common::serverstats::TlsStats>,
     /// Cancel secret length: 4 for protocol 3.0, up to 256 bytes for 3.2 (PG18 uses 32).
     pub cancel_key_len: usize,
     /// A session serving another session's statement, not a client connection: visible like any
@@ -82,8 +72,6 @@ pub struct SessionRequest {
     /// An autovacuum worker: it takes no session slot, gives way to whoever waits for its locks, and is
     /// stopped by whatever needs its database or branch to itself.
     pub autovacuum: bool,
-    /// Negotiated TLS details for this session (`None` when plaintext/Unix/embedded).
-    pub ssl: Option<SslSessionInfo>,
 }
 
 impl SessionRequest {
@@ -100,10 +88,10 @@ impl SessionRequest {
             client_port: None,
             server_addr: None,
             server_port: None,
+            tls: None,
             cancel_key_len: 4,
             internal: false,
             autovacuum: false,
-            ssl: None,
         }
     }
 }

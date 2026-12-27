@@ -2,3 +2,5 @@
 import { teamRoute } from "@/lib/project-route";
 import { serverSql } from "@/lib/server-sql";
 export const POST = teamRoute(serverSql);
+export const GET = teamRoute(serverSql);
+export const PUT = teamRoute(serverSql);

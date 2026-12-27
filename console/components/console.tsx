@@ -1,4 +1,5 @@
 "use client";
+import type { ReviewOrigin } from "./review-origin";
 import {
   useState,
   useRef,
@@ -49,8 +50,10 @@ import {
   DropdownMenuItem,
 } from "@/components/ui/dropdown-menu";
 import { Toaster, toast } from "sonner";
+import { ShareSql } from "./share-sql";
 import Ridge from "./ridge";
 import Migration, { type Preview } from "./migration";
+import Snapshots, { type Branch } from "./snapshots";
 import Files, { type Opened } from "./files";
 const Editor = dynamic(() => import("./editor"), {
   ssr: false,
@@ -73,6 +76,7 @@ const nav = [
 ] as const;
 type Page = (typeof nav)[number][0];
 type Response = {
+  directory?: Branch[];
   image?: ArrayBuffer;
   active: string;
   ms: string;
@@ -83,6 +87,8 @@ type Response = {
   fatal?: boolean;
 };
 type Job = {
+  snapshot?: string;
+  restore?: { branch: string; label: string };
   save?: boolean;
   preview?: boolean;
   sql?: string;
@@ -100,16 +106,19 @@ const subscribeNavigation = (change: () => void) => {
   return () => window.removeEventListener("popstate", change);
 };
 export default function Console({
+  demo = false,
   identity,
   pilot,
 }: {
-  identity: "github" | "workforce" | null;
+  demo?: boolean;
+  identity: "github" | "workforce" | "vercel" | null;
   pilot: boolean;
 }) {
   const [epoch, reset] = useState(0);
   return (
     <Workspace
       key={epoch}
+      demo={demo}
       identity={identity}
       pilot={pilot}
       reset={() => reset(epoch + 1)}
@@ -117,11 +126,13 @@ export default function Console({
   );
 }
 function Workspace({
+  demo,
   identity,
   pilot,
   reset,
 }: {
-  identity: "github" | "workforce" | null;
+  demo?: boolean;
+  identity: "github" | "workforce" | "vercel" | null;
   pilot: boolean;
   reset: () => void;
 }) {
@@ -141,7 +152,9 @@ function Workspace({
   const [filename, setFilename] = useState("");
   const [revision, setRevision] = useState(0);
   const [active, activate] = useState("main");
-  const [branches, setBranches] = useState([{ name: "main", from: "" }]);
+  const [branches, setBranches] = useState<Branch[]>([
+    { name: "main", from: "", snapshots: [] },
+  ]);
   const [schema, setSchema] = useState<string[][]>([]);
   const [text, edit] = useState(starter);
   const [results, show] = useState<Result[]>([]);
@@ -209,19 +222,20 @@ function Workspace({
       if (d.fatal) fail(true);
       if (d.schema) setSchema(d.schema);
       if (d.txn) transaction(d.txn);
-      if (task.fork && !d.error) {
-        setBranches((b) => [
-          ...b,
-          { name: d.active, from: task.branch || "main" },
-        ]);
+      if (d.directory) setBranches(d.directory);
+      if (task.fork && !d.error && !task.start)
         toast.success("Switched to " + d.active);
-      }
       log((h) =>
         [{ job: task, branch: d.active, ms: d.ms, error: d.error }, ...h].slice(
           0,
           50,
         ),
       );
+      if (task.snapshot) {
+        if (d.error) toast.error(d.error);
+        else toast.success("Saved " + task.snapshot + " on " + d.active);
+        return;
+      }
       show(d.results || []);
       select(Math.max(0, (d.results?.length || 1) - 1));
     };
@@ -239,12 +253,13 @@ function Workspace({
     w.postMessage(job.current);
     return () => worker.current?.terminate();
   }, [identity]);
+  const [origin, setOrigin] = useState<ReviewOrigin>();
   function replace(
     candidate: Worker,
     name: string,
     data: Opened,
     branch?: string,
-    migration?: string,
+    source?: ReviewOrigin,
   ) {
     const previous = worker.current;
     if (!previous || inFlight.current) {
@@ -255,11 +270,11 @@ function Workspace({
     candidate.onerror = previous.onerror;
     worker.current = candidate;
     previous.terminate();
+    setOrigin(source);
+    const migration = source?.migration;
     setFilename(name);
     setRevision((value) => value + 1);
-    const loaded = data.branches.map((name) => ({ name, from: "" }));
-    if (branch) loaded.push({ name: branch, from: "main" });
-    setBranches(loaded);
+    setBranches(data.directory);
     setSchema(data.schema);
     activate(branch || "main");
     show([]);
@@ -287,7 +302,7 @@ function Workspace({
     candidate.onerror = previous.onerror;
     worker.current = candidate;
     previous.terminate();
-    setBranches((b) => [...b, { name: data.active, from: active }]);
+    setBranches(data.directory);
     activate(data.active);
     setSchema(data.schema);
     edit(sql);
@@ -306,9 +321,9 @@ function Workspace({
     job.current = task;
     inFlight.current = true;
     setBusy(true);
-    if (!task.save) show([]);
+    if (!task.save && !task.snapshot) show([]);
     open("");
-    go("SQL editor");
+    if (!task.snapshot) go("SQL editor");
     worker.current.postMessage(task);
   }
   function query(sql: string) {
@@ -545,6 +560,18 @@ function Workspace({
                   >
                     <Copy />
                   </Button>
+                  {demo && !identity && !filename && (
+                    <ShareSql
+                      text={text}
+                      locked={locked}
+                      load={(sql) => {
+                        edit(sql);
+                        show([]);
+                        select(0);
+                        setError("");
+                      }}
+                    />
+                  )}
                 </div>
                 <Editor
                   key={revision}
@@ -624,7 +651,7 @@ function Workspace({
                       </span>
                       <span className="muted">
                         <Clock3 />
-                        {history[0]?.ms} ms
+                        {history.find((entry) => !entry.job.snapshot)?.ms} ms
                       </span>
                       <Button
                         size="icon-sm"
@@ -664,35 +691,45 @@ function Workspace({
             </>
           )}
           {page === "Branches" && (
-            <div className="panel">
-              {branches.map((b) => (
-                <div className="record" key={b.name}>
-                  <GitBranch />
-                  <div>
-                    {b.name}
-                    <small>
-                      {b.from
-                        ? "From " + b.from
-                        : filename
-                          ? "From file"
-                          : "Original branch"}
-                    </small>
+            <>
+              <div className="panel">
+                {branches.map((b) => (
+                  <div className="record" key={b.name}>
+                    <GitBranch />
+                    <div className="min-w-0 break-all">
+                      {b.name}
+                      <small>
+                        {b.from
+                          ? "From " + b.from
+                          : filename
+                            ? "From file"
+                            : "Original branch"}
+                      </small>
+                    </div>
+                    <div className="grow" />
+                    {b.name === active ? (
+                      <Badge>Current</Badge>
+                    ) : (
+                      <Button
+                        disabled={branchLocked}
+                        variant="outline"
+                        onClick={() => run({ branch: b.name })}
+                      >
+                        Switch
+                      </Button>
+                    )}
                   </div>
-                  <div className="grow" />
-                  {b.name === active ? (
-                    <Badge>Current</Badge>
-                  ) : (
-                    <Button
-                      disabled={branchLocked}
-                      variant="outline"
-                      onClick={() => run({ branch: b.name })}
-                    >
-                      Switch
-                    </Button>
-                  )}
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+              <Snapshots
+                branches={branches}
+                active={active}
+                disabled={branchLocked}
+                inTransaction={txn !== "I"}
+                save={(snapshot) => run({ snapshot })}
+                restore={(restore, fork) => run({ restore, fork })}
+              />
+            </>
           )}
           {page === "Activity" && (
             <div className="panel">
@@ -705,11 +742,18 @@ function Workspace({
                     </small>
                     <code className="truncate block">
                       {job.sql ||
-                        (job.compare
-                          ? "Compared " + job.table
-                          : job.fork
-                            ? "Created branch"
-                            : "Switched branch")}
+                        (job.snapshot
+                          ? "Saved snapshot " + job.snapshot
+                          : job.restore
+                            ? "Recovered " +
+                              job.restore.branch +
+                              " / " +
+                              job.restore.label
+                            : job.compare
+                              ? "Compared " + job.table
+                              : job.fork
+                                ? "Created branch"
+                                : "Switched branch")}
                     </code>
                   </div>
                   <div className="grow" />
@@ -742,9 +786,11 @@ function Workspace({
       </main>
       {preview && (
         <Migration
+          origin={origin}
           image={preview}
           base={active}
           initial={text}
+          catalog={catalog}
           branches={branches.map((b) => b.name)}
           cancel={() => stage(null)}
           keep={keep}

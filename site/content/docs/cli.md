@@ -27,8 +27,168 @@ The database is the positional `FILE`, else `--db`, else `$PGARBOR_DB`, else the
 ## Serving
 
 `serve` defaults to `127.0.0.1:5432`; `--port 0` picks a free port. `--auth` accepts `auto`, `trust`,
-`password`, `md5` and `scram-sha-256`. A non-loopback `--host` needs `--allow-nonloopback` and password
-authentication. **There is no TLS**, so keep it on your own machine.
+`password`, `md5`, `scram-sha-256` and `cert`. A non-loopback `--host` needs `--allow-nonloopback` and password
+or certificate authentication. Keep the listener on loopback. The default is plaintext.
+
+## Require TLS
+
+To test a PostgreSQL client with disposable data, start with a PEM certificate chain and matching unencrypted PEM key. The certificate needs an IP subject alternative name for `127.0.0.1` when using the URL printed by the CLI. Keep the key outside the checkout. On Unix, give only the server account access.
+
+```sh
+chmod 600 "$HOME/private/server.key"
+pgarbor serve dev.pga --port 5432 \
+  -c ssl=on \
+  -c ssl_cert_file="$HOME/private/server.crt" \
+  -c ssl_key_file="$HOME/private/server.key" \
+  -c ssl_min_protocol_version=TLSv1.3
+```
+
+In another terminal, point libpq at the issuing CA and verify the server identity. Use the public certificate itself for a self-signed development certificate.
+
+```sh
+export PGSSLROOTCERT="$HOME/private/ca.crt"
+psql 'postgres://postgres@127.0.0.1:5432/postgres?sslmode=verify-full' \
+  -c 'SHOW ssl' -c 'SHOW ssl_min_protocol_version'
+```
+
+Expect `on` and `TLSv1.3`. Check the negotiated protocol with `\conninfo` in psql. For a direct handshake with a supporting client, append `&sslnegotiation=direct` to the URL. Run `mise run wire-tls` from a checkout to test both handshakes with temporary keys and a disposable database.
+
+- **Encryption is mandatory** on an enabled listener. The default minimum is TLS 1.2. A plaintext client cannot connect. Omitted paths default to `server.crt` and `server.key` in the working directory. Restart after replacing the key or certificate.
+- **Authentication is separate.** Local roles without passwords still use the default local trust behavior. Set a role password before requiring `--auth scram-sha-256`.
+- **Branch leases** inherit the active server's TLS policy. A standalone `branch exec` starts its own plaintext loopback listener. TLS listeners reject `--socket-dir` and `--transcript`.
+
+## Inspect live TLS sessions
+
+Run this in psql to check the actual handshake of the current connection.
+
+```sql
+SELECT ssl, version, cipher, bits, client_dn, client_serial, issuer_dn
+FROM pg_stat_ssl
+WHERE pid = pg_backend_pid();
+```
+
+On an encrypted connection, expect `ssl = true`, a negotiated version such as `TLSv1.3`, a cipher name and its key size. The client certificate fields stay NULL unless the client presented a certificate. Plain TCP and Unix sockets report `ssl = false` and NULL details. An embedded session has no wire connection of its own.
+
+To find clients still using plaintext, join the [PostgreSQL statistics views](https://www.postgresql.org/docs/18/monitoring-stats.html#MONITORING-PG-STAT-SSL-VIEW) on the backend PID.
+
+```sql
+SELECT a.pid, a.usename, a.application_name, a.client_port
+FROM pg_stat_ssl s
+JOIN pg_stat_activity a USING (pid)
+WHERE NOT s.ssl AND a.client_port > 0;
+```
+
+The port filter excludes local Unix sockets. Results cover the current branch and the roles whose activity you can inspect. A role with `pg_read_all_stats` can see all client connections on that branch. Certificate names are shortened to 63 bytes for display. Use the issuer and exact numeric serial to check a certificate against the CA's records.
+
+## Bind SCRAM to the server certificate
+
+When you use a SCRAM password over TLS, PGArbor offers [SCRAM-SHA-256-PLUS](https://www.postgresql.org/docs/18/sasl-authentication.html) first if it can compute the server certificate digest. This ties the password exchange to the certificate your client saw. Keep `sslmode=verify-full` to check the issuer and hostname as well.
+
+Start the TLS listener above with `--auth scram-sha-256` after setting the role password. Require channel binding in psql so the connection fails if the server cannot provide it.
+
+```sh
+PGSSLROOTCERT="$HOME/private/ca.crt" \
+psql 'postgres://postgres@127.0.0.1:5432/postgres?sslmode=verify-full&channel_binding=require' \
+  -c 'SELECT current_user'
+```
+
+For a branch on that running listener, set `PGCHANNELBINDING=require` in the client environment. A standalone plaintext branch listener cannot satisfy this requirement. Node's `pg` driver can opt in with `enableChannelBinding: true` alongside a verified TLS configuration.
+
+Ordinary SCRAM remains available. Use a SHA-256, SHA-384 or SHA-512 signed RSA or ECDSA server certificate for client compatibility. Unsupported signature algorithms leave PLUS unavailable. You can combine channel binding with a client certificate and SCRAM. Certificate-only login skips SCRAM, so it cannot satisfy `channel_binding=require`.
+
+## Require client certificates
+
+To require both a password and a certificate, give the role a SCRAM password and issue a client certificate with its exact role name as the subject common name (CN). For this example, create a login role named `developer`. Start the listener with a dedicated client CA.
+
+```sh
+pgarbor serve dev.pga --auth scram-sha-256 --clientcert verify-full \
+  -c ssl=on \
+  -c ssl_cert_file="$HOME/private/server.crt" \
+  -c ssl_key_file="$HOME/private/server.key" \
+  -c ssl_ca_file="$HOME/private/client-ca.crt"
+```
+
+From the client, verify the server and present your own certificate. Enter the role password when prompted.
+
+```sh
+chmod 600 "$HOME/private/developer.key"
+PGSSLROOTCERT="$HOME/private/ca.crt" \
+PGSSLCERT="$HOME/private/developer.crt" \
+PGSSLKEY="$HOME/private/developer.key" \
+psql 'postgres://developer@127.0.0.1:5432/postgres?sslmode=verify-full' \
+  -c 'SELECT current_user'
+```
+
+| Listener options | What a client needs |
+| --- | --- |
+| `--auth scram-sha-256 --clientcert verify-full` | A trusted certificate with exactly one case-sensitive matching CN and the role password |
+| `--auth scram-sha-256 --clientcert verify-ca` | Any trusted client certificate and the role password |
+| `--auth cert` | A trusted certificate with exactly one matching CN. No password prompt. |
+
+Use a private CA dedicated to your database clients. With `--auth cert`, anyone who can issue certificates through that CA can act as any login role, including `postgres`. Never point `ssl_ca_file` at a general-purpose system trust store.
+
+The policy covers every branch served by this listener. A certificate cannot create a role or grant LOGIN. PGArbor supports a subset of [PostgreSQL certificate authentication](https://www.postgresql.org/docs/18/auth-cert.html). Use [host authentication rules](/docs/cli#control-access-by-host) to vary authentication by role or address. Role maps are pending. Restart the listener to replace the trust bundle.
+
+## Control access by host
+
+Use `-c hba_file=PATH` when different clients need different authentication on one listener. For example, require a certificate and a password for a deploy job while developers use SCRAM passwords.
+
+Create the login roles `deploy` and `developer` with SCRAM passwords first. Issue the job a client certificate with CN `deploy`. Save the following as `$HOME/private/pg_hba.conf`.
+
+```text
+# Type    Database  Role       Address         Method          Options
+hostssl   postgres  deploy     127.0.0.1/32    scram-sha-256   clientcert=verify-full
+hostssl   postgres  developer  127.0.0.1/32    scram-sha-256
+host      all       all        all             reject
+```
+
+Start the listener with the same server identity and client CA used above. Omit `--auth` and `--clientcert` because the file selects them.
+
+```sh
+pgarbor serve dev.pga \
+  -c hba_file="$HOME/private/pg_hba.conf" \
+  -c ssl=on \
+  -c ssl_cert_file="$HOME/private/server.crt" \
+  -c ssl_key_file="$HOME/private/server.key" \
+  -c ssl_ca_file="$HOME/private/client-ca.crt"
+```
+
+Connect as `developer` with the server CA and a password. For `deploy`, also set `PGSSLCERT` and `PGSSLKEY` to the job's certificate and key. The example denies other roles, including `postgres`. Test changes with disposable data before using them on shared branches.
+
+**The first matching line decides.** A failed challenge ends the login. An unmatched client is refused, including on loopback. PGArbor parses the complete file before opening a listener. Restart to apply edits. Branches served on demand inherit that snapshot. A standalone `branch exec` without a running listener uses its own local configuration.
+
+| Field | Accepted values |
+| --- | --- |
+| Type | `local` for Unix sockets, `host` for TCP, `hostssl` for encrypted TCP, `hostnossl` for plaintext TCP |
+| Database and role | `all` or comma-separated simple names without spaces. Database also accepts `sameuser` |
+| Address | IPv4 or IPv6 network in CIDR notation, or `all`. Omit for `local` |
+| Method | `reject`, `scram-sha-256`, `md5`, `password`, local-only `trust`, or `cert` on `hostssl` |
+| Option | `clientcert=verify-ca` or `clientcert=verify-full` on a `hostssl` password rule |
+
+A TLS listener still requires encryption for every connection. A rule cannot enable plaintext on it. Configure `ssl_ca_file` when the file contains a certificate rule. TLS validates any certificate presented before the server knows which role is connecting. A missing certificate is allowed only if the matching rule permits it. [Revocation checks](/docs/cli#revoke-a-client-certificate) apply to every presented certificate.
+
+This is a subset of [PostgreSQL host authentication](https://www.postgresql.org/docs/18/auth-pg-hba-conf.html). Use numeric network prefixes with zero host bits. Quoted names, role groups, hostnames, regular expressions, includes, line continuations and live reload are unsupported.
+
+## Revoke a client certificate
+
+If a device is lost, revoke its certificate by serial number with the issuing CA. Export a fresh signed PEM certificate revocation list (CRL). This lets another certificate for the same role keep working. A CA update alone has no effect on a running listener.
+
+Add `ssl_crl_file` to the client certificate configuration, then restart the listener. Use an absolute path. PGArbor resolves relative paths from its working directory.
+
+```sh
+pgarbor serve dev.pga --auth scram-sha-256 --clientcert verify-full \
+  -c ssl=on \
+  -c ssl_cert_file="$HOME/private/server.crt" \
+  -c ssl_key_file="$HOME/private/server.key" \
+  -c ssl_ca_file="$HOME/private/client-ca.crt" \
+  -c ssl_crl_file="$HOME/private/client-crls.pem"
+```
+
+- **Cover the whole chain.** Include one current list per issuing CA in the bundle, including the issuers of intermediate certificates. The listener refuses empty, expired, future-dated and duplicate-issuer lists at startup. Each new connection checks signatures and coverage. Missing coverage or an invalid signature blocks that connection.
+- **Verify the change.** Connect with an unaffected certificate and run `SHOW ssl_crl_file`. Confirm the revoked certificate fails on a fresh connection. Run `mise run wire-tls` to try the flow with disposable certificates.
+- **Schedule renewal.** Replace the bundle and restart before the earliest `nextUpdate`. An expired list blocks new connections that rely on it. Existing sessions stay open until disconnected. TLS session resumption is disabled while CRL checks are enabled.
+
+The same setting works with `--auth cert` and `--clientcert verify-ca`. Without a CRL file the listener skips revocation checks. PGArbor does not fetch lists or watch a directory for changes.
 
 ## Dump and import
 

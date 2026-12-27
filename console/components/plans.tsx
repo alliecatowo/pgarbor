@@ -213,7 +213,7 @@ export default function Plans({ observed }: { observed?: Values }) {
       <p className="mt-4 text-sm font-medium" role="status">
         {unknown
           ? observed
-            ? "Missing build duration. Plan fit is unknown."
+            ? "Build or SQL timing is incomplete. Plan fit is unknown."
             : "Enter valid amounts. Use whole counts and at least one member."
           : fit
             ? (fit.id === "builder" ? "Builder" : "Team") +
@@ -224,7 +224,7 @@ export default function Plans({ observed }: { observed?: Values }) {
       </p>
       <p className="my-2 text-xs leading-relaxed text-muted-foreground">
         {observed &&
-          "Projects count ready snapshots. Successful builds, snapshot size and prepared downloads approximate compute, storage and outbound traffic. Actual costs can differ. "}
+          "Projects count ready snapshots. Compute estimates combine successful builds and server SQL elapsed time, including failed runs. Storage uses snapshot size. Outbound traffic uses prepared downloads. Actual costs can differ. "}
         Proposed USD prices per workspace. Allowances reset monthly on either
         term. Checkout is disabled.
       </p>

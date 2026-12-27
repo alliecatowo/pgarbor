@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { request as send } from "node:http";
-import type { Pool } from "pg";
-import { access, projectEnabled } from "./projects.ts";
+import type { Pool, PoolClient } from "pg";
+import { access, projectEnabled, organizationPaused } from "./projects.ts";
 
 const headers = { "Cache-Control": "private, no-store", Vary: "Cookie" };
 function reply(status: number, message: string) {
@@ -9,8 +9,81 @@ function reply(status: number, message: string) {
 }
 const missing = () => new Response(null, { status: 404, headers });
 
-function execute(socketPath: string, image: Buffer, sql: Buffer) {
-  return new Promise<Response>((resolve, reject) => {
+const cap = 30;
+export type RunBudget = {
+  limit: number;
+  used: number;
+  nextAt: string | null;
+  waitSeconds: number | null;
+  monthly: {
+    limit: number | null;
+    used: number;
+    reset: string;
+    revision: number;
+    editable: boolean;
+  };
+};
+
+// The ledger defaults to transaction_timestamp(). Use the same clock here,
+// including when a waiting admission straddles midnight.
+async function budget(
+  db: PoolClient,
+  team: string,
+  org: string,
+  editable: boolean,
+): Promise<RunBudget> {
+  const {
+    rows: [row],
+  } = await db.query(
+    `
+    WITH bounds AS (
+      SELECT date_trunc('month', now() AT TIME ZONE 'UTC') AS start
+    ), hourly AS (
+      SELECT at FROM public.pga_events
+      WHERE team=$1 AND organization_id=$3 AND action='query-started'
+        AND at>statement_timestamp()-interval '1 hour'
+      ORDER BY at DESC LIMIT $2
+    )
+    SELECT (SELECT count(*)::int FROM hourly) AS used,
+           (SELECT min(at) FROM hourly)+interval '1 hour' AS next,
+           ceil(extract(epoch FROM (SELECT min(at) FROM hourly)+interval '1 hour'-statement_timestamp()))::int AS wait,
+           (SELECT count(*)::int FROM public.pga_events
+            WHERE team=$1 AND organization_id=$3 AND action='query-started'
+              AND at >= b.start AT TIME ZONE 'UTC'
+              AND at < (b.start + interval '1 month') AT TIME ZONE 'UTC') AS admissions,
+           (b.start + interval '1 month') AT TIME ZONE 'UTC' AS reset,
+           l.monthly, coalesce(l.revision,0) AS revision
+    FROM bounds b LEFT JOIN (
+      SELECT revision,monthly FROM public.pga_run_limits
+      WHERE organization=$3 AND team=$1 ORDER BY revision DESC LIMIT 1
+    ) l ON true`,
+    [team, cap, org],
+  );
+  return {
+    limit: cap,
+    used: row.used,
+    nextAt: row.next?.toISOString() ?? null,
+    waitSeconds: row.wait,
+    monthly: {
+      limit: row.monthly,
+      used: row.admissions,
+      reset: row.reset.toISOString(),
+      revision: row.revision,
+      editable,
+    },
+  };
+}
+
+type Failure = "statement" | "busy" | "stopped" | "unavailable";
+type Outcome = { response: Response; failure?: Failure };
+
+function execute(
+  socketPath: string,
+  image: Buffer,
+  sql: Buffer,
+  signal: AbortSignal,
+) {
+  return new Promise<Outcome>((resolve, reject) => {
     const req = send(
       {
         socketPath,
@@ -20,7 +93,7 @@ function execute(socketPath: string, image: Buffer, sql: Buffer) {
           "x-image-size": image.length,
           "content-length": image.length + sql.length,
         },
-        signal: AbortSignal.timeout(22000),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(22000)]),
       },
       (res) => {
         let output = "";
@@ -32,10 +105,25 @@ function execute(socketPath: string, image: Buffer, sql: Buffer) {
         res.on("error", reject);
         res.on("end", () => {
           if (res.statusCode === 429)
-            return resolve(reply(429, "Runner busy. Try again shortly."));
+            return resolve({
+              response: reply(429, "Runner busy. Try again shortly."),
+              failure: "busy",
+            });
+          if (res.statusCode === 503)
+            return resolve({
+              response: reply(
+                503,
+                "Run stopped. Check the runner or reduce query time and output.",
+              ),
+              failure: "stopped",
+            });
           if (res.statusCode !== 200) return reject(Error());
           try {
-            resolve(results(output));
+            const response = results(output);
+            resolve({
+              response,
+              failure: response.ok ? undefined : "statement",
+            });
           } catch {
             reject(Error());
           }
@@ -105,40 +193,23 @@ export async function serverSql(
   const socket = process.env.PGARBOR_COMPUTE_SOCKET;
   const id = new URL(request.url).searchParams.get("project");
   if (
+    settings.PGARBOR_EXPORT_ONLY === "1" ||
     !socket ||
     !id ||
     !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id) ||
-    request.method !== "POST"
+    !["GET", "POST", "PUT"].includes(request.method)
   )
     return missing();
-  if (
-    request.headers.get("origin") !== origin ||
-    request.headers.get("content-type") !== "text/plain;charset=UTF-8"
-  )
-    return reply(403, "Use the console to submit SQL.");
-  const reader = request.body?.getReader();
-  if (!reader) return reply(400, "Enter SQL.");
-  let bytes = 0;
-  const chunks = [];
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    bytes += value.length;
-    if (bytes > 16384) {
-      await reader.cancel();
-      return reply(413, "Use up to 16 KiB of SQL.");
-    }
-    chunks.push(value);
-  }
-  const sql = Buffer.concat(chunks);
-  if (!sql.toString().trim() || sql.includes(0))
-    return reply(400, "Enter SQL.");
+  let change: { revision: number; limit: number | null } | undefined;
   // Hold a database connection only during admission and final authorization.
-  async function authorize(action: string) {
+  async function authorize(
+    action: string | null,
+    timing?: { start: string; ms: number; failure?: Failure },
+  ) {
     const db = await pool.connect();
     let committed = false;
     try {
-      await db.query("BEGIN");
+      await db.query("BEGIN ISOLATION LEVEL READ COMMITTED");
       const grant = await access(db, team, actor, true);
       if (
         !["owner", "admin"].includes(grant?.role ?? "") ||
@@ -146,34 +217,98 @@ export async function serverSql(
       )
         return missing();
       const starting = action === "query-started";
-      if (starting) {
+      if (
+        (starting || action === null) &&
+        (await organizationPaused(db, actor.organizationId))
+      )
+        return missing();
+      const owner = grant?.role === "owner";
+      if (change && !owner) return missing();
+      if (starting || change) {
         await db.query("SELECT pg_advisory_xact_lock(52819, hashtext($1))", [
           team,
         ]);
-        const count = await db.query(
-          "SELECT count(*)::int AS n FROM pga_events WHERE team=$1 AND action='query-started' AND at > now()-interval '1 hour'",
-          [team],
-        );
-        if (count.rows[0].n >= 30)
+      }
+      const project =
+        " FROM pga_projects WHERE team=$1 AND id=$2 AND status='ready'";
+      if (
+        !starting &&
+        !(await db.query("SELECT id" + project, [team, id])).rowCount
+      )
+        return missing();
+      if (starting || action === null) {
+        const usage = await budget(db, team, actor.organizationId, owner);
+        const month = usage.monthly;
+        if (change) {
+          if (month.revision !== change.revision)
+            return reply(
+              409,
+              "The team limit changed. Refresh and review it before saving.",
+            );
+          if (month.limit !== change.limit)
+            await db.query(
+              "INSERT INTO public.pga_run_limits(organization,team,actor,revision,monthly) VALUES($1,$2,$3,$4,$5)",
+              [
+                actor.organizationId,
+                team,
+                actor.userId,
+                month.revision + 1,
+                change.limit,
+              ],
+            );
+          await db.query("COMMIT");
+          committed = true;
+          return new Response(null, { status: 204, headers });
+        }
+        if (!starting) return Response.json(usage, { headers });
+        if (month.limit !== null && month.used >= month.limit)
           return reply(
             429,
-            "Team limit reached. Up to 30 runs per rolling hour.",
+            month.limit === 0
+              ? "Server runs paused by an organization owner."
+              : "Monthly team limit reached. Ask an owner or wait until " +
+                  month.reset.slice(0, 10) +
+                  " UTC.",
           );
+
+        if (usage.used >= usage.limit) {
+          return Response.json(
+            {
+              message:
+                "Team run limit reached. Wait for a slot before retrying.",
+            },
+            {
+              status: 429,
+              headers: { ...headers, "Retry-After": String(usage.waitSeconds) },
+            },
+          );
+        }
       }
-      const source = await db.query(
-        "SELECT " +
-          (starting ? "image" : "id") +
-          " FROM pga_projects WHERE team=$1 AND id=$2 AND status='ready'",
-        [team, id],
-      );
-      if (!source.rowCount) return missing();
-      await db.query(
-        "INSERT INTO pga_events(team,project,actor,action) VALUES($1,$2,$3,$4)",
-        [team, id, actor.userId, action],
+      // Fetch the image only after both admission checks.
+      const source = starting
+        ? (await db.query("SELECT image" + project, [team, id])).rows[0]
+        : null;
+      if (starting && !source) return missing();
+      const event = await db.query(
+        "INSERT INTO pga_events(team,project,actor,action,query_start,query_ms,query_failure) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING event_id",
+        [
+          team,
+          id,
+          actor.userId,
+          action,
+          timing?.start,
+          timing?.ms,
+          timing?.failure,
+        ],
       );
       await db.query("COMMIT");
       committed = true;
-      return starting ? (source.rows[0].image as Buffer) : null;
+      return starting
+        ? {
+            image: source.image as Buffer,
+            start: event.rows[0].event_id as string,
+          }
+        : null;
     } finally {
       try {
         if (!committed) await db.query("ROLLBACK");
@@ -182,16 +317,89 @@ export async function serverSql(
       }
     }
   }
+  if (request.method === "GET") {
+    const status = await authorize(null);
+    return status instanceof Response ? status : missing();
+  }
+  const editing = request.method === "PUT";
+  if (
+    request.headers.get("origin") !== origin ||
+    request.headers.get("content-type") !==
+      (editing ? "application/json" : "text/plain;charset=UTF-8")
+  )
+    return reply(403, "Use the console to submit this request.");
+  const reader = request.body?.getReader();
+  if (!reader)
+    return reply(400, editing ? "Provide a monthly limit." : "Enter SQL.");
+  let bytes = 0;
+  const chunks = [];
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    bytes += value.length;
+    if (bytes > (editing ? 128 : 16384)) {
+      await reader.cancel();
+      return reply(
+        413,
+        editing ? "Limit request too large." : "Use up to 16 KiB of SQL.",
+      );
+    }
+    chunks.push(value);
+  }
+  const sql = Buffer.concat(chunks);
+  if (editing) {
+    const invalid = () =>
+      reply(
+        400,
+        "Use a whole number from 0 to 22,320 or remove the monthly limit.",
+      );
+    try {
+      const { limit, revision } = JSON.parse(sql.toString());
+      if (
+        !Number.isSafeInteger(revision) ||
+        revision < 0 ||
+        (limit !== null &&
+          (!Number.isInteger(limit) || limit < 0 || limit > 22320))
+      )
+        return invalid();
+      change = { limit, revision };
+    } catch {
+      return invalid();
+    }
+    const updated = await authorize(null);
+    return updated instanceof Response ? updated : missing();
+  }
+  if (!sql.toString().trim() || sql.includes(0))
+    return reply(400, "Enter SQL.");
+  if (request.signal.aborted) return missing();
   const source = await authorize("query-started");
-  if (!Buffer.isBuffer(source)) return source ?? missing();
-  const response = await execute(socket, source, sql).catch(() =>
-    reply(
+  if (!source || source instanceof Response) return source ?? missing();
+  const began = performance.now();
+  const { response, failure } = await execute(
+    socket,
+    source.image,
+    sql,
+    request.signal,
+  ).catch((): Outcome => ({
+    response: reply(
       503,
-      "Run stopped. Check the runner or reduce query time and output.",
+      "Runner unavailable or returned an invalid response. Ask your operator to check the runner.",
     ),
-  );
+    failure: "unavailable",
+  }));
+  const disconnected = request.signal.aborted;
   const denied = await authorize(
-    response.ok ? "query-finished" : "query-failed",
+    // A transport abort can also mean a tab closed or a proxy dropped the client.
+    disconnected
+      ? "query-disconnected"
+      : response.ok
+        ? "query-finished"
+        : "query-failed",
+    {
+      start: source.start,
+      ms: Math.ceil(performance.now() - began),
+      failure: disconnected ? undefined : failure,
+    },
   );
   return denied instanceof Response ? denied : response;
 }

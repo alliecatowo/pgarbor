@@ -34,16 +34,95 @@ Use trusted development files up to 16 MiB with a main branch and the default po
 
 Run `mise run platform` from a checkout for the Next.js app on loopback. Hosted sign-in and shared databases are unavailable in the public sandbox.
 
+For a shared project, [choose where SQL runs, check remaining team runs and verify backup coverage](/docs/team-sql/).
+
+## Sign in without losing your queries
+
+Open **Teams** in your private workspace and check the displayed hostname. Choose your configured provider, then **Sign in separately**. Finish in the new tab. Return to the original tab and choose **Check sign-in** if Teams still shows the sign-in screen. The original tab keeps its branches, SQL and results. Signing in does not upload them.
+
+If your browser blocks new tabs, save a database copy and copy out any SQL text before choosing **Leave and sign in**. The public playground has no account requirement. Operators can configure [Vercel sign-in with workload identity](https://github.com/alliecatowo/pgarbor/tree/main/console#sign-in-with-vercel) for a single directory or [workplace identity](https://github.com/alliecatowo/pgarbor/tree/main/console#workplace-sign-in-with-openid-connect) for separate customer domains.
+
+## Sign out other browsers
+
+On a private deployment, open **Teams → Sessions**. Check **This session** before continuing. The list covers your account across all organizations on this host. Browser names are estimates. Sign-in and expiry times use your local time zone.
+
+Choose **Sign out other sessions → Confirm sign-out** to keep this browser signed in and end the others. Choose **Refresh** to check the result. If the list requires a fresh login, save your work and sign in again.
+
+Other sessions lose access on their next authenticated request. This cannot remove downloaded files or data already open in a browser. If you lost a device, also sign it out at your identity provider so it cannot immediately sign back in.
+
+## Join an invitation-only workspace
+
+Ask your administrator for the private console URL and confirm which email they invited. Open **Teams** on that host and sign in with the matching verified email. PGArbor shows pending invitations in the console. No invitation email is sent.
+
+Choose **Review invitation**, check the organization and inviter, then **Accept invitation**. If the invitation expired after 48 hours or was canceled, request a new one. Joining a team lets you work in that organization. Creating a separate organization requires [approval from the operator](https://github.com/alliecatowo/pgarbor/tree/main/console#invitation-only-registration) on restricted directories.
+
+## Pause GitHub downloads for one project
+
+If a workflow needs investigation, stop it from fetching another database copy while the rest of the team keeps working. This control is available in a private console to organization owners and admins who belong to the project team.
+
+1. In **Teams**, find a ready blank or orchard project. Select **CI access** to review the repository, workflow, environment and trigger configured by the operator.
+2. Choose **Pause CI downloads**. New GitHub requests for that project receive a 404. A download already admitted can finish. Files on runners, human downloads and review links are unaffected.
+3. Check **Activity log → Event type → CI access** for the change. Use **Exports** to see previously prepared files and GitHub run IDs.
+4. After reviewing the workflow, choose **CI paused → Resume CI downloads**. Start a fresh run. Identities issued before the change are refused.
+
+Resuming removes only the project pause. The [operator's GitHub Actions rule](https://github.com/alliecatowo/pgarbor/tree/main/.github/actions/fixture) and the project creator's team permissions are still required. **Copy CI URL** gives you the endpoint without any credentials.
+
+## Review a migration before sharing
+
+Open the [SQL console](/console/) in a fresh tab and choose **Preview SQL**. Replace the example with this script to test a festival pricing change.
+
+```sql
+ALTER TABLE shows ALTER COLUMN price SET DEFAULT 17;
+ALTER TABLE shows ALTER COLUMN price SET NOT NULL;
+ALTER TABLE shows ADD CONSTRAINT positive_price CHECK (price > 0);
+CREATE INDEX shows_price ON shows(price);
+SELECT id, price FROM shows ORDER BY id;
+```
+
+Choose **Test on copy** or press Cmd/Ctrl+Enter. Both run the entire script, including unselected statements. The preview starts on a disposable branch of your current workspace.
+
+1. Review the change to `shows.price`. New rows now default to 17 and the column requires a value. The final query shows the existing prices.
+2. Choose **Constraints** to inspect the positive price check. Switch to **Indexes** to see the new index. Search by table or object name to narrow the list.
+3. Choose **Save report** for a local JSON file with all changes, even those hidden by filters. It includes SHA-256 checksums for the exact source workspace image and tested SQL. It excludes result rows and the full script. Inspect definitions for sensitive literals before sharing. The report is unsigned.
+4. Choose **Discard preview** to return to the unchanged workspace or **Keep branch** to continue on the tested copy. Save a .pga file before closing the tab to keep that branch.
+
+The schema comparison covers columns, constraints and indexes in the public schema. Renames appear as removals and additions. Review permissions, view bodies and other schemas separately.
+
+## Catch row loss before keeping a branch
+
+On a fresh festival workspace, open **Preview SQL** and leave **Compare rows in public tables** checked. Try this script on the copy.
+
+```sql
+DELETE FROM sales WHERE id = 1;
+UPDATE shows SET price = price + 5 WHERE id = 1;
+```
+
+The schema stays the same, yet `sales` falls from 10 rows to 9. The six rows in `shows` include a price change. Look for one removal and one addition. The comparison uses displayed values, counts duplicates and ignores row order. It cannot distinguish an update from a delete followed by an insert. Choose **Discard preview** to leave both tables intact.
+
+The report includes table names and counts without the row values. **Counts only** means that columns differ or the value comparison exceeded 500 rows per table or 2,000 rows per branch. Equal totals can hide edits. With more than 32 ordinary public tables on either branch, the preview skips row comparison. You can also turn it off for a faster schema check.
+
 ## Review two pull requests together
 
 Suppose the API changes how it stores ticket prices and the web app changes how it displays them. Give both reviewers the same starting data and pin both revisions in one link. This workflow needs a [private Next.js deployment](https://github.com/alliecatowo/pgarbor/tree/main/console#identity-setup-for-a-private-deployment) with a worker and approved repositories.
 
 1. **Enable a team.** An operator [allocates team slots](https://github.com/alliecatowo/pgarbor/tree/main/console#activate-projects-for-a-team) to the organization. As an organization owner, join the team, select **Enable projects**, then **New project**. Wait for the worker to verify the snapshot. Only empty teams can release a slot.
-2. **Pin the change.** Under **Teams → PR reviews**, choose the snapshot and enter your open pull requests, such as `studio/api#42 studio/ui#88`. Use **Attach migration SQL** to include a script for inspection. The script comes from the uploader. Check it against the commits.
+2. **Pin the change.** Under **Teams → PR reviews**, choose the snapshot and enter your open pull requests, such as `studio/api#42 studio/ui#88`. Use **Attach migration SQL** to include a script for inspection. If your team has enabled file matching, select the source under **Verify SQL against**.
 3. **Share the link.** Both people need team membership and an owner or admin role in the active organization. Open the link in a fresh tab. Check the commit IDs before choosing **Open private branch**, which replaces the workspace in that tab.
-4. **Test the migration.** Inspect the SQL, then choose **Preview SQL → Test on copy**. Compare the results with the original branch. Download a copy before closing the tab if you want to keep your work.
+4. **Test the migration.** Inspect the SQL, then choose **Preview SQL → Test on copy**. Compare the results with the original branch. Choose **Save report** to record the schema changes. Download a copy before closing the tab if you want to keep your work.
 
 A link expires after 24 hours. Opening it checks the PRs again. A changed head or closed PR retires the link. Already downloaded files remain with the reviewer. [Configure repository access and automatic cleanup](https://github.com/alliecatowo/pgarbor/tree/main/console#multi-repository-review-links).
+
+## Match SQL to a pinned commit
+
+A reviewer needs to know which migration was tested. Ask your operator to [enable the exact SQL path](https://github.com/alliecatowo/pgarbor/tree/main/console#verify-an-uploaded-migration). Enter the PR, attach the file and choose a source such as `studio/api#42:db/season.sql`. Use UTF-8 without a byte order mark. Even a different line ending will prevent a match.
+
+**SQL matched at creation** links to the file at the pinned commit. PGArbor compared the upload byte for byte with the file GitHub served. Read the SQL before testing it. A match tells you nothing about whether the change is safe or whether this PR introduced it. **Uploaded SQL · Unverified** means there was no comparison.
+
+In **Preview SQL**, expand **Original review** to inspect each pull request and its pinned commit. **Matches pinned SQL** means the editor still contains the matched file. If you change the SQL, even its line endings, check the difference before testing. Matching an unverified upload only confirms that the attachment is unchanged.
+
+After **Test on copy**, choose **Save report**. Repository details stay out of the JSON by default. Choose **Include original review sources** to share the repositories, PR numbers, commits, migration path and checksums with someone who has access. The report is unsigned. It cannot prove approval or tell you whether the PR has moved.
+
+Compare `reviewOrigin.snapshotSha256` with the original download and `sourceImageSha256` with the workspace used for testing. Creating a branch changes the workspace image. For SQL, `reviewOrigin.testedSqlMatchesAttachment` compares the tested script with the original attachment. It is `null` when there was no attachment.
 
 ## Test the private workflow on your machine
 
@@ -61,7 +140,7 @@ The test checks that two people with the same email at different organizations o
 
 - **Compatibility.** Run your application's SQL and drivers against PostgreSQL and PGArbor. [Review known differences](/docs/compatibility/).
 - **Recovery.** Store independent backups outside the failure domain. Restore into a fresh project, check the application and measure both downtime and data loss. A snapshot on the same disk cannot cover a lost volume.
-- **Isolation.** Require encrypted connections, scoped identities, tenant isolation, resource budgets and audited access. The current wire server lacks TLS.
+- **Isolation.** Require encrypted connections, scoped identities, tenant isolation, resource budgets and audited access. The [wire listener supports required TLS](/docs/cli#require-tls). You can [require client certificates](/docs/cli#require-client-certificates) across a listener. Per-branch network policies remain open.
 - **Operations.** Monitor errors, latency, disk growth, backup age and restore success. Page the team on sustained failures. Publish incident history and measured recovery targets before promising service levels.
 
 ## Bring your tools

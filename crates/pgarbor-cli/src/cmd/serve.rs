@@ -59,10 +59,6 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     let mut host = opts.host.clone();
     let mut max_connections = opts.max_connections;
     let mut max_prepared_transactions = opts.max_prepared_transactions;
-    let mut ssl_enabled: Option<bool> = None;
-    let mut ssl_cert = opts.ssl_cert.clone();
-    let mut ssl_key = opts.ssl_key.clone();
-    let mut ssl_ca = opts.ssl_ca.clone();
     let branch_port_range = branch_port_range(&settings)?;
     for (name, value) in &settings {
         match name.to_ascii_lowercase().as_str() {
@@ -81,18 +77,6 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
                     )));
                 }
                 host = value.clone();
-            }
-            "ssl" => {
-                ssl_enabled = parse_pg_bool(value);
-            }
-            "ssl_cert_file" if ssl_cert.is_none() && !value.is_empty() => {
-                ssl_cert = Some(std::path::PathBuf::from(value));
-            }
-            "ssl_key_file" if ssl_key.is_none() && !value.is_empty() => {
-                ssl_key = Some(std::path::PathBuf::from(value));
-            }
-            "ssl_ca_file" if ssl_ca.is_none() && !value.is_empty() => {
-                ssl_ca = Some(std::path::PathBuf::from(value));
             }
             _ => {}
         }
@@ -138,6 +122,52 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         ctx.info(&format!("pgarbor: branch port range enabled: {range}"));
     }
     let mut cfg = pgarbor_wire::ServerConfig::loopback(&branch).with_branch_id(branch_id);
+    let setting = |name: &str| settings.iter().rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
+    use crate::cli::{AuthArg, ClientCertArg};
+    use pgarbor_wire::tls::ClientCert;
+    use std::path::Path;
+    if let Some(path) = setting("hba_file") {
+        if opts.auth != AuthArg::Auto || opts.clientcert.is_some() {
+            return Err(CliError::refused("hba_file selects authentication; omit --auth and --clientcert"));
+        }
+        cfg = cfg.with_hba(pgarbor_wire::hba::Rules::load(Path::new(path)).map_err(|e| CliError::refused(e.message))?);
+    }
+    let hba_certs = cfg
+        .hba
+        .as_ref()
+        .is_some_and(|rules| rules.read().unwrap_or_else(|e| e.into_inner()).needs_client_ca());
+    let policy = match (opts.auth, opts.clientcert) {
+        (AuthArg::Cert, Some(_)) => return Err(CliError::refused("--auth cert already requires verify-full; omit --clientcert")),
+        (AuthArg::Cert, None) => Some(ClientCert::VerifyFull),
+        (_, Some(ClientCertArg::VerifyFull)) => Some(ClientCert::VerifyFull),
+        (_, Some(ClientCertArg::VerifyCa)) => Some(ClientCert::VerifyCa),
+        (_, None) => None,
+    };
+    if setting("ssl") == Some("on") {
+        let cert = Path::new(setting("ssl_cert_file").unwrap_or("server.crt"));
+        let key = Path::new(setting("ssl_key_file").unwrap_or("server.key"));
+        let minimum = setting("ssl_min_protocol_version").unwrap_or("TLSv1.2");
+        let crl = setting("ssl_crl_file").map(Path::new);
+        if crl.is_some() && policy.is_none() && !hba_certs {
+            return Err(CliError::refused("ssl_crl_file requires --clientcert or --auth cert"));
+        }
+        match (policy, setting("ssl_ca_file")) {
+            (None, Some(ca)) if hba_certs => cfg.require_hba_tls(cert, key, minimum, Path::new(ca), crl),
+            (None, None) if hba_certs => return Err(CliError::refused("hba_file certificate rules require -c ssl_ca_file=FILE")),
+            (Some(mode), Some(ca)) => match crl {
+                Some(file) => cfg.require_mutual_tls_with_crl(cert, key, minimum, Path::new(ca), mode, file),
+                None => cfg.require_mutual_tls(cert, key, minimum, Path::new(ca), mode),
+            },
+            (Some(_), None) => return Err(CliError::refused("client certificates require -c ssl_ca_file=FILE")),
+            (None, Some(_)) => return Err(CliError::refused("ssl_ca_file requires --clientcert or --auth cert")),
+            (None, None) => cfg.require_tls(cert, key, minimum),
+        }.map_err(|e| CliError::refused(e.message))?;
+    } else if hba_certs || policy.is_some() || ["ssl_cert_file", "ssl_key_file", "ssl_min_protocol_version", "ssl_ca_file", "ssl_crl_file"]
+        .iter().any(|n| setting(n).is_some()) {
+        return Err(CliError::refused("TLS settings require -c ssl=on"));
+    }
+    let has_ssl_setting = setting("ssl").is_some();
     cfg.command_line_gucs = settings;
     cfg.listen = vec![pgarbor_wire::ListenAddr::Tcp { host: host.clone(), port: opts.port }];
     if let Some(dir) = &opts.socket_dir {
@@ -145,6 +175,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     }
     cfg.auth = match opts.auth {
         crate::cli::AuthArg::Auto => pgarbor_wire::AuthPolicy::Auto,
+        crate::cli::AuthArg::Cert => pgarbor_wire::AuthPolicy::Cert,
         crate::cli::AuthArg::Trust => pgarbor_wire::AuthPolicy::Trust,
         crate::cli::AuthArg::Password => pgarbor_wire::AuthPolicy::Password,
         crate::cli::AuthArg::Md5 => pgarbor_wire::AuthPolicy::Md5,
@@ -152,21 +183,11 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     };
     cfg.max_connections = max_connections;
     cfg.allow_nonloopback = opts.allow_nonloopback;
-    match ssl_enabled {
-        Some(false) => {}
-        Some(true) => {
-            let (Some(cert), Some(key)) = (ssl_cert.clone(), ssl_key.clone()) else {
-                return Err(CliError::refused(
-                    "ssl = on requires both --ssl-cert/ssl_cert_file and --ssl-key/ssl_key_file",
-                ));
-            };
-            let tls_cfg = pgarbor_wire::tls::TlsConfig::from_files(cert, key, ssl_ca.clone(), false)?;
-            cfg = cfg.with_tls(tls_cfg, false);
-        }
-        None => match (ssl_cert.clone(), ssl_key.clone(), ssl_ca.clone()) {
+    if !has_ssl_setting {
+        match (opts.ssl_cert.as_deref(), opts.ssl_key.as_deref(), opts.ssl_ca.as_deref()) {
             (Some(cert), Some(key), ca) => {
-                let tls_cfg = pgarbor_wire::tls::TlsConfig::from_files(cert, key, ca, false)?;
-                cfg = cfg.with_tls(tls_cfg, false);
+                cfg.enable_optional_tls(cert, key, "TLSv1.2", ca)
+                    .map_err(|e| CliError::refused(e.message))?;
             }
             (None, None, None) => {}
             (None, None, Some(_)) => {
@@ -175,7 +196,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
             _ => {
                 return Err(CliError::refused("both --ssl-cert and --ssl-key must be specified together"));
             }
-        },
+        }
     }
     if let Some(value) = &opts.statement_timeout {
         cfg.default_gucs.push(("statement_timeout".into(), value.clone()));
@@ -192,7 +213,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     let server = pgarbor_wire::Server::start(db.clone(), cfg.clone())?;
     let addr = server.tcp_addr().ok_or_else(|| CliError::internal("server has no TCP listener"))?;
     pid_file.ready(&listening(addr.port()))?;
-    let url = if cfg.tls_config.is_some() {
+    let url = if cfg.tls == pgarbor_wire::TlsPolicy::Optional {
         server.url("postgres", "postgres").replace("sslmode=disable", "sslmode=require")
     } else {
         server.url("postgres", "postgres")
@@ -309,19 +330,14 @@ const SERVED_SERVER_SETTINGS: &[&str] = &[
     "max_prepared_transactions",
     "listen_addresses",
     "pgarbor.branch_ports",
+    "hba_file",
     "ssl",
     "ssl_cert_file",
     "ssl_key_file",
+    "ssl_min_protocol_version",
     "ssl_ca_file",
+    "ssl_crl_file",
 ];
-
-fn parse_pg_bool(raw: &str) -> Option<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "on" | "true" | "yes" | "1" => Some(true),
-        "off" | "false" | "no" | "0" => Some(false),
-        _ => None,
-    }
-}
 
 /// Extract the configured `--branch-ports START-END` range from `-c pgarbor.branch_ports=...`.
 pub fn branch_port_range(settings: &[(String, String)]) -> CliResult<Option<pgarbor_branches::options::BranchPortRange>> {

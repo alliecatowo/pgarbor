@@ -84,7 +84,16 @@ fn create_template1(db: &Database, branch: &BranchRef) -> Result<()> {
 
 /// Build a connected session (module docs).
 pub(crate) fn connect_session(db: &Database, branch: &BranchRef, opts: SessionOptions) -> Result<Session> {
-    let (mut session, _branch_id, db_snapshot) = attach(db, branch, opts, Login::Client)?;
+    connect_client(db, branch, opts, None)
+}
+
+pub(crate) fn connect_client(
+    db: &Database,
+    branch: &BranchRef,
+    opts: SessionOptions,
+    tls: Option<pgarbor_common::serverstats::TlsStats>,
+) -> Result<Session> {
+    let (mut session, _branch_id, db_snapshot) = attach(db, branch, opts, Login::Client, tls)?;
     crate::rebuild_keys::rebuild_old_keys(db, &session).map_err(fatal)?;
     if db_snapshot.event_triggers().any(|t| t.event == "login") {
         session.run_login_triggers_in(&db_snapshot).map_err(fatal)?;
@@ -95,18 +104,18 @@ pub(crate) fn connect_session(db: &Database, branch: &BranchRef, opts: SessionOp
 /// A session serving a statement of an already connected one (`pgarbor_table_at`): the role needs
 /// no LOGIN and no connection slot.
 pub(crate) fn connect_internal(db: &Database, branch: &BranchRef, opts: SessionOptions, expected_role: Oid) -> Result<Session> {
-    attach(db, branch, opts, Login::Named(expected_role)).map(|(s, _, _)| s)
+    attach(db, branch, opts, Login::Named(expected_role), None).map(|(s, _, _)| s)
 }
 
 /// A session for the engine's own work (`apply_branch`) as the role with this OID, whatever the
 /// branch has renamed it to; `opts.user` is ignored. Like [`connect_internal`] otherwise.
 pub(crate) fn connect_internal_as(db: &Database, branch: &BranchRef, opts: SessionOptions, role: Oid) -> Result<Session> {
-    attach(db, branch, opts, Login::Oid(role)).map(|(s, _, _)| s)
+    attach(db, branch, opts, Login::Oid(role), None).map(|(s, _, _)| s)
 }
 
 /// The session of an autovacuum worker on a database of a branch.
 pub(crate) fn connect_autovacuum(db: &Database, branch: &BranchRef, opts: SessionOptions) -> Result<Session> {
-    attach(db, branch, opts, Login::Autovacuum).map(|(s, _, _)| s)
+    attach(db, branch, opts, Login::Autovacuum, None).map(|(s, _, _)| s)
 }
 
 /// Who [`attach`] connects as.
@@ -121,7 +130,13 @@ enum Login {
     Autovacuum,
 }
 
-fn attach(db: &Database, branch: &BranchRef, mut opts: SessionOptions, login: Login) -> Result<(Session, BranchId, CatalogSnapshot)> {
+fn attach(
+    db: &Database,
+    branch: &BranchRef,
+    mut opts: SessionOptions,
+    login: Login,
+    tls: Option<pgarbor_common::serverstats::TlsStats>,
+) -> Result<(Session, BranchId, CatalogSnapshot)> {
     let internal = !matches!(login, Login::Client);
     if internal {
         // It acts as the role it names, whatever `role` setting is stored for that role or the database.
@@ -243,10 +258,10 @@ fn attach(db: &Database, branch: &BranchRef, mut opts: SessionOptions, login: Lo
         client_port: opts.client_port,
         server_addr: opts.server_addr.clone(),
         server_port: opts.server_port,
+        tls,
         cancel_key_len: opts.cancel_key_len,
         internal,
         autovacuum: matches!(login, Login::Autovacuum),
-        ssl: opts.ssl.clone(),
     };
     // Numbers whose temporary objects a dead process left, when they cannot be dropped at once.
     let mut avoid = Vec::new();

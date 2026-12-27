@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 #MISE description="Run, check, or build the Next.js console"
 set -euo pipefail
+if [[ "${1:-}" == sentry-test ]]; then
+  cd console
+  env -u PGARBOR_SENTRY_DSN -u PGARBOR_TENANTS pnpm install --frozen-lockfile
+  exec node scripts/sentry-test.mjs
+fi
 if [[ "${1:-}" == tenants ]]; then
   cd console
   env -u PGARBOR_TENANTS pnpm install --frozen-lockfile >&2
@@ -15,7 +20,11 @@ recovery_tools() {
   mise install "${tools[@]}" >&2
   mise exec "${tools[@]}" -- "$@"
 }
-if [[ "${1:-}" == restore-check || "${1:-}" == backup || "${1:-}" == restore || "${1:-} ${2:-}" == "projects recovery" ]]; then
+if [[ "${1:-}" == restore-report ]]; then
+  [[ $# == 3 ]] || { echo 'Use restore-report HISTORY_DIR YYYY-MM' >&2; exit 2; }
+  exec node console/scripts/drill-history.mjs "$2" "$3"
+fi
+if [[ "${1:-}" == archive-canary || "${1:-}" == restore-drill || "${1:-}" == recover-project || "${1:-}" == restore-check || "${1:-}" == backup || "${1:-}" == restore || "${1:-} ${2:-}" == "projects recovery" ]]; then
   if [[ "$1" != backup ]]; then
     cargo build --locked -p pgarbor-cli >&2
     export PGARBOR_BIN="$PWD/target/debug/pgarbor"
@@ -26,7 +35,24 @@ if [[ "${1:-}" == restore-check || "${1:-}" == backup || "${1:-}" == restore || 
     recovery_tools node scripts/projects.mjs recovery
     exit
   fi
+  if [[ "$1" == archive-canary ]]; then
+    [[ $# == 2 ]] || { echo 'Use archive-canary ABSOLUTE_DIRECTORY_OR_REMOTE:BUCKET/canary' >&2; exit 2; }
+    recovery_tools node scripts/archive-canary.mjs "$2"
+    exit
+  fi
+  if [[ "$1" == recover-project ]]; then
+    [[ $# == 4 ]] || { echo 'Use recover-project RECEIPT REQUEST OUTPUT.pga.age' >&2; exit 2; }
+    shift
+    recovery_tools node scripts/restore-check.mjs --project "$@"
+    exit
+  fi
+  if [[ "$1" == restore-drill ]]; then
+    [[ $# == 3 ]] || { echo 'Use restore-drill RECEIPT HISTORY_DIR' >&2; exit 2; }
+    recovery_tools node scripts/restore-check.mjs --track "$3" "$2"
+    exit
+  fi
   if [[ "$1" == restore-check ]]; then
+    [[ $# == 2 ]] || { echo 'Use restore-check RECEIPT' >&2; exit 2; }
     shift
     recovery_tools node scripts/restore-check.mjs "$@"
     exit
@@ -48,7 +74,20 @@ if [[ "${1:-}" == database ]]; then
   exec node scripts/control.mjs "$@"
 fi
 if [[ "${1:-}" == monitor ]]; then
-  exec docker compose -p pgarbor-monitor -f console/ops/compose.yml up
+  args=(-p pgarbor-monitor -f console/ops/compose.yml)
+  if [[ -n "${PGARBOR_ALERT_WEBHOOK_FILE:-}" ]]; then
+    [[ "$PGARBOR_ALERT_WEBHOOK_FILE" = /* && -f "$PGARBOR_ALERT_WEBHOOK_FILE" ]] || {
+      echo 'Use an absolute path to the operator webhook file' >&2
+      exit 2
+    }
+    node console/ops/check-webhook.mjs
+    args+=(-f console/ops/notify.yml)
+  fi
+  if [[ -n "${PGARBOR_DD_API_KEY_FILE:-}${PGARBOR_DD_SITE:-}${PGARBOR_FLEET:-}" ]]; then
+    node console/ops/check-datadog.mjs
+    args+=(-f console/ops/datadog.yml)
+  fi
+  exec docker compose "${args[@]}" up
 fi
 if [[ "${1:-}" == operator ]]; then
   cargo build --locked -p pgarbor-cli
@@ -57,6 +96,7 @@ if [[ "${1:-}" == operator ]]; then
   exec uv run --locked python web.py "$HOME/.pgarbor/rehearsal" --local
 fi
 if [[ "${1:-}" == worker ]]; then
+  unset PGARBOR_OIDC_CLIENT_SECRET VERCEL_OIDC_TOKEN PGARBOR_VERCEL_CLIENT_SECRET
   unset BETTER_AUTH_SECRET GITHUB_CLIENT_SECRET PGARBOR_REVIEW_PRIVATE_KEY PGARBOR_REVIEW_WEBHOOK_SECRET PGARBOR_MIGRATION_URL
 fi
 if [[ "${1:-}" == worker || "${1:-}" == projects ]]; then
@@ -82,7 +122,7 @@ if [[ "${1:-}" == worker || "${1:-}" == projects ]]; then
   fi
   exec node worker/start.mjs start
 fi
-case "${1:-dev}" in dev|build|check) ;; *) echo "Usage: mise run platform [dev|build|check|ledger|database|tenants|operator|worker|projects|monitor|backup|restore|restore-check]" >&2; exit 2;; esac
+case "${1:-dev}" in dev|build|check) ;; *) echo "Usage: mise run platform [dev|build|check|sentry-test|ledger|database|tenants|operator|worker|projects|monitor|archive-canary|backup|restore|restore-check|restore-drill|restore-report|recover-project]" >&2; exit 2;; esac
 env -u PGARBOR_TENANTS mise run wasm
 cd console
 env -u PGARBOR_TENANTS pnpm install --frozen-lockfile
@@ -92,12 +132,16 @@ case "${1:-dev}" in
   check)
     pnpm lint
     node scripts/directory.mjs
+    node scripts/drill-history-check.mjs
+    node scripts/run-plan-check.mjs
+    node scripts/restore-record-check.mjs
     if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
       recovery_tools node scripts/projects.mjs recovery
       node scripts/projects.mjs browser
     fi
     # Restore public settings after the signed-in fixture build.
     pnpm build
+    node scripts/sentry-check.mjs
     if [[ "${GITHUB_ACTIONS:-}" == true ]]; then node scripts/smoke.mjs; fi ;;
   build) exec pnpm build ;;
 esac

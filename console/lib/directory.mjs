@@ -1,6 +1,8 @@
 import { organization } from "better-auth/plugins";
-export const directory = () =>
+/** @param {import("better-auth/plugins").OrganizationOptions["allowUserToCreateOrganization"]} [allowUserToCreateOrganization] */
+export const directory = (allowUserToCreateOrganization = true) =>
   organization({
+    allowUserToCreateOrganization,
     teams: { enabled: true },
     membershipLimit: 5,
     requireEmailVerificationOnInvitation: true,

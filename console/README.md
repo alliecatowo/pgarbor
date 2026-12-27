@@ -27,7 +27,17 @@ UPDATE shows SET price = 25 WHERE id = 1;
 SELECT id, price FROM shows WHERE id = 1;
 ```
 
-**Test on copy** forks the active branch in a separate browser worker. Inspect returned rows, statement tags and changes to public column names and types. The comparison omits indexes, defaults, constraints and other schemas. A rename appears as removal and addition. **Edit SQL** starts again from the original snapshot. A failed statement, open transaction or 30-second timeout discards that attempt.
+**Test on copy** or Cmd/Ctrl+Enter tests the entire script in a separate browser worker, even when text is selected. Inspect returned rows, statement tags and the [schema review](https://pgarbor.vercel.app/docs/platform#review-a-migration-before-sharing). Filter by table or object name and switch between columns, indexes and constraints. A rename appears as removal and addition. **Edit SQL** starts again from the original snapshot. A failed statement, open transaction or 30-second timeout discards that attempt.
+
+**Save report** produces local JSON with the full comparison, compatibility version, source and preview branch names, and SHA-256 digests of the source workspace image and tested UTF-8 SQL. The source digest covers the complete serialized image, including other branches. Check the SQL digest against the downloaded SQL file. The report contains no result rows or full script. Object names, default expressions and index or constraint definitions can still disclose private data. It is unsigned and cannot establish reviewer approval or a match to a PR head.
+
+For a linked review, **Include original review sources** adds an optional `reviewOrigin` to the v1 report. It lists the original PR pins (repository, number, commit and optional migration path and digest), downloaded snapshot SHA-256 and attachment SHA-256. Treat these fields as private. `testedSqlMatchesAttachment` compares the tested SQL digest to the attachment digest, including for unverified uploads. Both the attachment digest and comparison are null without SQL. Opening a branch changes the workspace digest even before editing. The pins describe the review when opened and are not refreshed on export. Editing after a test resets sharing.
+
+The comparison inspects public columns, their formatted types, defaults, nullability, identity and generated expressions, plus constraint and index definitions exposed by the engine. It uses fresh sessions for the two catalog reads. Unlisted objects, view bodies, column order, permissions and other schemas are outside its scope.
+
+**Compare rows in public tables** runs by default in the disposable worker. It reads ordinary public tables with `ONLY` so parent scans exclude descendants. It compares unordered sets of displayed rows with duplicate counts, matching tables by name and columns by position, name and type OID. An update appears as a removal and an addition. Renaming a table looks like dropping one and creating another. Equivalent displayed values can mask storage differences.
+
+The optional `rowImpact` field in v1 reports has state `disabled`, `limit` (more than 32 ordinary public tables on either side) or `compared`. Older reports omit the field. Each entry in `tables` has a table name and before and after totals, with null for an absent table. Missing `removed` and `added` means counts only. This happens for incompatible columns or when value comparison exceeds 500 rows per table or a cumulative 2,000 rows per side in catalog name order. Table names and counts can be sensitive. For expensive scans, clear the checkbox and retry within the 30-second preview limit.
 
 **Keep branch** adopts the tested copy without rerunning the script. Use **Compare** on shows to inspect the price change. **Discard preview** leaves the current workspace intact. A preview uses a fresh session with committed data. Finish any transaction first. Session settings and temporary objects are outside the preview. Database snapshots are limited to 16 MiB. The branch stays in memory until you save a .pga copy.
 
@@ -49,7 +59,7 @@ The platform CI job runs the signed-in browser drill against disposable PostgreS
 
 ## Identity setup for a private deployment
 
-Better Auth handles GitHub or workplace sign-in, sessions, organizations and teams. Its directory is separate from the local Python operator. Creating an organization grants no access to worker files. The SQL editor remains a disposable browser sandbox even when signed in. Private team projects use a separate worker and verified snapshots.
+Better Auth handles Vercel, GitHub or workplace sign-in, sessions, organizations and teams. Its directory is separate from the local Python operator. Creating an organization grants no access to worker files. The SQL editor remains a disposable browser sandbox even when signed in. Private team projects use a separate worker and verified snapshots.
 
 Configure a dedicated managed PostgreSQL database with verified TLS for the directory. Set the following variables on the server before building and running. Keep production, preview and local credentials separate.
 
@@ -61,6 +71,36 @@ Configure a dedicated managed PostgreSQL database with verified TLS for the dire
 | GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET | For GitHub login only, a GitHub OAuth application with callback at `/api/auth/callback/github` on that origin |
 
 The deployed app has no password sign-in or shared test user. Prepare the control database before enabling identity. The web server never applies migrations at startup.
+
+### Invitation-only registration
+
+Set `PGARBOR_ORGANIZATION_CREATORS` on the web server to a comma-separated list of up to 100 individual verified addresses, for example `lee@example.org,ops@example.org`. For multiple hosts, put the setting **inside each entry** of `PGARBOR_TENANTS`. For the private stack, use `identity.json`. Restart the web service after editing. The list stays on the server.
+
+| Setting | Who can register | Who can create organizations |
+| --- | --- | --- |
+| One or more addresses | Listed users and recipients of pending, unexpired invitations with verified email | Listed users with verified email |
+| Empty string | Verified recipients of active invitations | Nobody |
+| Omitted with Vercel | Same as an empty string | Nobody |
+| Omitted with workforce or GitHub | Users admitted by the provider | Any signed-in user |
+
+Use an approved address for the first organization. Then choose **Invite member**, select a team and send the private console URL through your usual channel. The recipient must review and accept the invitation in Teams. Invitations expire after 48 hours. The server checks permission separately when anyone tries to create an organization. Operator capacity grants still control project provisioning.
+
+Addresses are compared in lowercase. Use individual addresses with no wildcard or domain rules. An invalid list disables identity. Removing an address ends its creation privilege after restart. Existing accounts can still sign in and keep their memberships. For offboarding, remove access, cancel pending invitations and revoke sessions separately. Restrict access at the identity provider as well.
+
+### Sign in with Vercel
+
+For a single directory, [register a Vercel app](https://vercel.com/docs/sign-in-with-vercel/getting-started) with the exact redirect URL `https://your-console.example/api/auth/callback/vercel`. Request `openid email profile`. Set `BETTER_AUTH_URL` to the exact HTTPS origin without a trailing slash. Set `PGARBOR_VERCEL_CLIENT_ID` to your app ID. Use just one client authentication method.
+
+| Deployment | Client authentication |
+| --- | --- |
+| Vercel production | Enable OpenID Connect client authentication on the Vercel app. Restrict issuer, audience and trusted claims to the intended team, project and production environment. Set `PGARBOR_VERCEL_CLIENT_AUTH=oidc_token` and leave `PGARBOR_VERCEL_CLIENT_SECRET` unset. [Better Auth and the Vercel SDK](https://www.better-auth.com/docs/authentication/vercel#oidc-client-authentication) request the deployment identity at each exchange. |
+| Separate confidential deployment | Enable client secret POST on the Vercel app. Supply `PGARBOR_VERCEL_CLIENT_SECRET` from the secret manager and leave `PGARBOR_VERCEL_CLIENT_AUTH` unset. |
+
+Both modes still require a dedicated session secret and the control database. Keep provider credentials out of preview builds. Vercel sign-in requires a matching canonical hostname and is disabled when `VERCEL_ENV` identifies a preview. Workload authentication requires `VERCEL_ENV=production`. Never set this system variable manually to emulate production.
+
+Open **Console → Teams → Continue with Vercel**. Choose **Sign in separately** to preserve the current browser database. Return to the original tab and choose **Check sign-in** if needed. **Leave and sign in** replaces the current session. Test the full redirect on the registered hostname before onboarding people. The local test uses synthetic token and profile responses.
+
+A Vercel login creates no organization membership by itself. Invitations require a verified email. Deployment protection is a separate access check. Workforce settings take precedence over Vercel, then GitHub. Incomplete settings for the selected provider disable sign-in. Keep multi-domain directories on their assigned workforce issuers. Plan a directory migration before changing providers.
 
 ### Workplace sign-in with OpenID Connect
 
@@ -74,9 +114,9 @@ Set all three server variables alongside `BETTER_AUTH_URL`, `BETTER_AUTH_SECRET`
 | `PGARBOR_OIDC_CLIENT_ID` | Client ID from the provider |
 | `PGARBOR_OIDC_CLIENT_SECRET` | Confidential client secret from the operator's secret manager |
 
-[Better Auth's OAuth plugin](https://better-auth.com/docs/plugins/generic-oauth) discovers the provider below the issuer at `.well-known/openid-configuration`. It needs signing keys, a token endpoint and an authorization endpoint. The console requests `openid email profile`. The signed ID token must contain a stable subject, an email and boolean `email_verified: true`. Test your claim mapping before onboarding people. A partial OIDC configuration disables sign-in. Remove all three variables to use GitHub. The independent GitHub App for PR reviews still works with workplace sign-in.
+[Better Auth's OAuth plugin](https://better-auth.com/docs/plugins/generic-oauth) discovers the provider below the issuer at `.well-known/openid-configuration`. It needs signing keys, a token endpoint and an authorization endpoint. The console requests `openid email profile`. The signed ID token must contain a stable subject, an email and boolean `email_verified: true`. Test your claim mapping before onboarding people. A partial OIDC configuration disables sign-in. Remove all three variables and the Vercel credentials to use GitHub. The independent GitHub App for PR reviews still works with workplace sign-in.
 
-In **Teams**, choose **Continue with your organization**. Save any local edits before redirecting. A verified login establishes an identity. Existing organization and team assignments control project access. The console never imports roles from claims. All organizations under one hostname share the same provider. Automatic directory sync and single logout remain outside this pilot. Signing out of PGArbor leaves the provider session active.
+In **Teams**, choose **Continue with your organization**. Choose **Sign in separately** to keep your editor open. A verified login establishes an identity. Existing organization and team assignments control project access. The console never imports roles from claims. All organizations under one hostname share the same provider. Automatic directory sync and single logout remain outside this pilot. Signing out of PGArbor leaves the provider session active.
 
 The directory identifies a workplace account by issuer and subject. Automatic account linking is disabled. Switching issuers or moving from GitHub requires a planned directory migration and revocation of existing sessions. Disabling a person at the provider alone does not remove an existing PGArbor session. Remove organization access during offboarding. [Account write hooks](https://better-auth.com/docs/concepts/database#database-hooks) discard login tokens. Existing rows and historical backups require separate review.
 
@@ -87,7 +127,7 @@ Run `mise run platform projects browser` with Docker, Chrome and OpenSSL. It sta
 One Next.js deployment can serve independent customer directories. Each customer gets an exact HTTPS origin, its own OIDC issuer, a separate control database and a separate worker. Teams shows the current hostname before and after login. People can use the same verified email on two customer domains. Their accounts, memberships, invitations and projects remain separate. A directory can hold multiple organizations and teams. Assign separate hostnames to organizations that require different identity policies.
 
 1. Point each customer hostname at the deployment and require HTTPS. Preserve the request Host header. Keep preview domains and customer credentials separate. Do not share caches across hosts. Unknown hosts render the public sandbox and have no private API access.
-2. For each customer, [prepare its database](#prepare-the-control-database) through migration 011. On the migration host set only that customer's `PGARBOR_MIGRATION_URL`. Check the exact hostname and issuer against the customer’s onboarding record. Run the following command once per database.
+2. For each customer, [prepare its database](#prepare-the-control-database) through migration 014. On the migration host set only that customer's `PGARBOR_MIGRATION_URL`. Check the exact hostname and issuer against the customer’s onboarding record. Run the following command once per database.
 
 ```sh
 mise run platform database bind https://maple.example.org https://identity.example.org/realms/maple
@@ -120,7 +160,7 @@ The pilot accepts up to 12 entries to bound database pools. Each server process 
 
 ### Prepare the control database
 
-Apply all migrations through [011](migrations/011-retry.sql) before upgrading any private console or worker. Leave the tenant binding table empty in single-host mode. Use a dedicated PostgreSQL database with the public schema as the current schema. Stop workers and back up the database before upgrading. On an existing deployment, use the role that owns the directory, project and queue objects. Resolve ownership differences before applying changes.
+Apply all migrations through [017](migrations/017-sql-failure-reasons.sql) before upgrading any private console or worker. Leave the tenant binding table empty in single-host mode. Use a dedicated PostgreSQL database with the public schema as the current schema. Stop workers and back up the database before upgrading. On an existing deployment, use the role that owns the directory, project and queue objects. Resolve ownership differences before applying changes.
 
 Provision three distinct logins through the database provider. Store their credentials separately in your secret manager. Use direct PostgreSQL URLs with `sslmode=verify-full` and trusted CA certificates. The local Docker test uses loopback instead.
 
@@ -143,6 +183,14 @@ The plan prints the [Better Auth schema diff](https://better-auth.com/docs/conce
 [Migration 006](migrations/006-runtime-roles.sql) is required **before upgrading either runtime**. Apply [007](migrations/007-review-migration.sql) before deploying the review attachment UI and API. It restricts public schema creation and Graphile schema access in this dedicated database. The web role uses a fixed [provisioning job](https://worker.graphile.org/docs/sql-add-job) function. The worker checks and locks team grants without permission to edit directory members. Both functions use [restricted search paths](https://www.postgresql.org/docs/18/sql-createfunction.html). Application checks still enforce tenant access. Both services are trusted across the teams they serve.
 
 Verification checks the directory diff, queue revision and selected effective permissions, including the worker's lack of account and session reads. Run a separate privilege audit before admitting customers. Run `mise run platform projects` to test a clean installation, repeat application, permission drift and actual job execution on a disposable database. The browser drill exercises both identities and service roles. The encrypted restore drill restores project data into quarantine and does not recreate live logins.
+
+### Review account sessions
+
+Open **Teams → Sessions** from a recent sign-in. The [session summary](app/api/directory/sessions/route.ts) uses the host's Better Auth instance and checks session freshness. Its private, uncached response contains only a browser family estimate, sign-in and expiration times, and a current-session flag. An account can have multiple sessions from the same browser family.
+
+**Sign out other sessions** requires confirmation. It uses [Better Auth session management](https://better-auth.com/docs/concepts/session-management) to keep the current session and revoke the account's other sessions on this host across all organizations. Identity provider sessions, other customer hosts, downloaded files and browser copies remain separate. Follow your provider's lost-device procedure as well. **Sign out** ends the current session instead.
+
+Run `mise run platform projects browser` to test two Keycloak sign-ins, cancellation, revocation and an unrelated account with a disposable database.
 
 ### Invite and manage teammates
 
@@ -178,10 +226,12 @@ In **Teams → Trends**, choose a project or keep the whole team selected. Compa
 | --- | --- |
 | Build outcomes | Ready and failed builds shown side by side. A manual retry produces a separate outcome. An automatic attempt that recovers before publication adds no failed build. |
 | Worker p95 | The smallest duration covering at least 95% of measured worker attempts, including failures. The window uses all samples across days. With fewer than 20 measurements, this is the slowest attempt. A day without timed attempts shows **No data**. Queue time and unrecorded crashes are excluded. |
+| SQL outcomes | Successes, failures and disconnects by UTC completion day. Filter by outcome or failure reason to inspect its daily counts and events. Unclassified failures have no recorded reason. Admissions without a result have no outcome. |
+| SQL p95 | The 95th percentile across all measured successful server requests in the window. Includes runner startup. Excludes failures, disconnects and successes without a duration. Open a day to see that day's timed successes. |
 | Exports | Files prepared for download, CI or review. This counts events even when the recipient disconnects. |
 | Review events | Link creation, manual retirement, expiration cleanup and retirement after a change. A single link can produce several events. |
 
-Bars scale to the largest daily value of the selected metric. The chart refreshes every 30 seconds while open. Use **Activity log** for event details and individual timestamps. These are project operations, separate from database query latency or application uptime.
+Bars scale to the largest daily value of the selected metric. The chart refreshes every 30 seconds while open. Use **Activity log** for event details and individual timestamps. SQL trends use the timestamp of the outcome event. Monthly usage tracks the admission instead, which may fall in a different day or month. Apply migration 017 before starting this version of the console.
 
 ### Investigate project activity
 
@@ -201,7 +251,7 @@ In **Teams**, find a failed project. Confirm the worker is healthy and you still
 
 Each project has two manual retries. Each queued build gets up to three automatic Graphile attempts. Wait for a final failure before retrying. A stalled queue needs operator attention. The activity list keeps the failure and retry events, and the queue timer restarts. After the second manual retry fails, contact the operator.
 
-**Upgrade order.** Stop all old workers, back up the control database and apply the migrations through 011. Upgrade every worker before enabling the updated console. Old jobs without a generation number refer to the original build. Older workers cannot distinguish retried jobs, so keep them stopped following the upgrade. If monitoring is enabled, reapply [the optional view](migrations/002-monitoring.sql).
+**Upgrade order.** Stop all old workers, back up the control database and apply the migrations through 014. Upgrade every worker before enabling the updated console. Old jobs without a generation number refer to the original build. Older workers cannot distinguish retried jobs, so keep them stopped following the upgrade. If monitoring is enabled, reapply [the optional view](migrations/002-monitoring.sql).
 
 ### Open a team snapshot in SQL
 
@@ -215,7 +265,7 @@ The link contains team and project IDs. Opening requires current team membership
 
 Give an organization a small pool of team slots. An owner can move an unused slot between teams from the console. A slot covers one team with up to five projects. This private pilot limit is separate from proposed subscription pricing. No payment is collected.
 
-1. Apply through migration 011 and upgrade the web app and worker together. Start the worker against the same control database. Every organization starts with zero self-service slots.
+1. Apply through migration 014 and upgrade the web app and worker together. Start the worker against the same control database. Every organization starts with zero self-service slots.
 2. The owner opens **Teams**, selects the organization and finds its ID below the organization name. The operator checks the ID and target database. From a migration host with `PGARBOR_MIGRATION_URL`, set the total allowance to a value from zero through five.
 
 ```sh
@@ -229,6 +279,12 @@ Owners can manage slots only on teams they belong to. Admins can manage projects
 
 The existing `PGARBOR_PROJECT_TEAMS` list grants fixed access independently of self-service slots. Keep fixed IDs identical on the web and worker. Use a single mechanism per team to avoid overlapping grants. Removing a fixed ID leaves a database activation intact. A grant allows owners to choose any team they join in that organization. Keep capacity at zero if only named teams are eligible.
 
+### Organization export windows
+
+Upgrade every web instance before using this control. For the private stack, follow [Pause one organization](STACK.md#pause-one-organization). For a separately managed deployment, select the correct tenant database with `PGARBOR_MIGRATION_URL` on the operator host and use `mise run platform database organization ORG_ID status`. Substitute `export-only` or `active` for `status` to make a change.
+
+Admissions take a shared lock on the organization until commit. An operator change waits up to ten seconds for the exclusive row lock. If it times out, check status before retrying. Repeating the same mode preserves the original start time. Inspect `public.pga_export_windows` for current windows and `public.pga_access_events` in ID order for changes. The actor is the database login. Keep operator attribution in your deployment logs if you share a migration login. These records are outside project archives. Reconcile them from your control database backup before reopening a recovered service.
+
 ### Set up a private worker
 
 1. [Prepare and verify the control database](#prepare-the-control-database). Migration 002 is optional for operator monitoring. Graphile requires a direct connection with session support.
@@ -238,7 +294,46 @@ The existing `PGARBOR_PROJECT_TEAMS` list grants fixed access independently of s
 
 ### GitHub Actions
 
-Choose **Copy CI URL** on a ready orchard or blank project. The URL identifies a fixture. Your operator must explicitly authorize the repository, protected workflow and environment before any run can use it. [Set up a disposable CI database](../.github/actions/fixture/README.md). Prepared downloads count toward usage and appear under Recent activity with the GitHub run ID.
+Choose **CI access → Copy CI URL** on a ready orchard or blank project. The URL identifies a fixture. Your operator must explicitly authorize the repository, protected workflow and environment before any run can use it. [Set up a disposable CI database](../.github/actions/fixture/README.md). Prepared downloads count toward usage and appear under Recent activity with the GitHub run ID.
+
+#### Pause project CI downloads
+
+Before upgrading, drain old web instances and apply [014](migrations/014-fixture-access.sql) using `mise run platform database apply`. Run `mise run platform database verify` and replace every web instance before relying on this control. Older instances ignore pauses. Preserve the event ledger during backup and recovery. The latest numbered CI access event for each project is the authoritative setting.
+
+An organization owner or admin who belongs to the project team can open **CI access** and choose **Pause CI downloads**. A pause blocks new GitHub fixture requests, even if an operator configures a workflow later. It leaves team downloads, project copies, review links and other projects alone. A request admitted before the change can finish. An organization or stack export window blocks changes and GitHub deliveries.
+
+Choose **CI paused → Resume CI downloads** to remove the project pause. Only fresh GitHub identities issued after the change can pass. Request a new token on the next second or start a fresh run. All existing workflow, creator, team, organization and duplicate-delivery checks still apply. A stale tab gets a conflict and must review the latest state. Review transitions under **Activity log → Event type → CI access**.
+
+### Stripe sandbox subscription events
+
+This optional test receiver is off by default. It only runs on a private, host-bound tenant with an explicit mapping. It has no Stripe API key and makes no Stripe API calls. It never grants capacity, changes access or collects money.
+
+1. Apply [migration 018](migrations/018-sandbox-events.sql) and run the control database verification before upgrading the web process. Run `mise run pricing` to compare the sandbox's PGArbor products and prices with the catalog.
+2. For a dedicated test customer, independently confirm the sandbox customer and subscription IDs and the intended organization ID. Use a [Stripe sandbox webhook endpoint](https://docs.stripe.com/webhooks) for that host's `/api/stripe/sandbox`. Select snapshot events for `customer.subscription.created`, `customer.subscription.updated` and `customer.subscription.deleted` from the account itself. Preserve the raw request body and [Stripe-Signature header](https://docs.stripe.com/webhooks/signature). Keep endpoint secrets out of browser settings, logs and source control.
+3. In a private stack, save a mode 0600 file named `stripe-sandbox.json` beside `identity.json` and restart. With a managed tenant directory, supply the same JSON as a string in that host's `PGARBOR_STRIPE_SANDBOX` field inside `PGARBOR_TENANTS`. Run `mise run platform tenants` against that directory to check organization IDs and database bindings. Replace all placeholders below.
+
+```json
+{
+  "secret": "whsec_REPLACE_WITH_TEST_ENDPOINT_SECRET",
+  "bindings": [
+    {
+      "organization": "ORGANIZATION_ID",
+      "customer": "cus_REPLACE",
+      "subscription": "sub_REPLACE"
+    }
+  ]
+}
+```
+
+Use one binding per organization and up to 100 per host. Give every host a separate endpoint secret. Never share a customer or subscription across bindings. Invalid or duplicate configuration disables sandbox delivery across the directory while leaving sign-in available. Remove a binding and restart to stop displaying its history. Disable the endpoint in Stripe before retiring the receiver.
+
+4. Resend a matching test event. In **Teams → Monthly usage → This month**, refresh as an organization owner with access to an enabled team. Check the plan, cadence, event time, status and scheduled cancellation. Resend the same event and confirm the list stays unchanged. The newest ten events span all months. Equal Stripe timestamps use receipt time as a display tie-breaker. Treat the list as history only. [Delivery order can vary](https://docs.stripe.com/webhooks#event-ordering). Reconcile with Stripe before acting.
+
+The endpoint verifies up to 512 KiB with Stripe's SDK and a five-minute signature tolerance. It ignores unrelated subscriptions and event types, rejects live mode and Connect events, and requires one unit of an active PGArbor monthly or yearly USD price matching the catalog. A successful delivery or ignored event returns 204. An unconfigured host returns 404. Check signature failures (401), unsupported payloads (400), oversized bodies (413) and database failures (503) separately.
+
+The control database stores the event ID, organization ID, a digest of the binding, event and receipt times, action, plan, term, status and cancellation flag. It retains these until organization deletion or operator cleanup. Customer and subscription IDs remain in private configuration. The usage download excludes this history. Never use a test event for entitlement or invoice decisions.
+
+Run `mise run platform projects browser` for signed local fixtures, retries, role changes, isolation, mobile display and export checks. This test never contacts Stripe.
 
 ### Monthly usage
 
@@ -246,7 +341,7 @@ An organization owner can open **Teams → Monthly usage** for this month or las
 
 **Capacity today** compares current measurements with proposed workspace plans. `capacity.members` counts everyone in the active organization once, including people outside your teams. `capacity.previews` counts unexpired review links in visible teams. A shared link for several repositories uses one slot. Last month's statement returns `capacity: null` because historical membership and concurrency are unavailable.
 
-The public sandbox offers the same comparison under **Teams** with editable local inputs. Try changing one seat to four to see the Team threshold. Amber starts at 80%, an exact limit still fits and exceeding either plan never incurs an overage. Missing build times suppress the recommendation. The comparison uses decimal GB. The yearly switch changes the displayed term while allowances remain monthly. Actual pilot provisioning limits still apply independently.
+The public sandbox offers the same comparison under **Teams** with editable local inputs. Try changing one seat to four to see the Team threshold. Amber starts at 80%, an exact limit still fits and exceeding either plan never incurs an overage. Missing build or server SQL timings suppress the recommendation. The comparison uses decimal GB. The yearly switch changes the displayed term while allowances remain monthly. Actual pilot provisioning limits still apply independently.
 
 The report uses half-open UTC calendar months. The current month ends at the database query timestamp. Each row represents one verified file retained at the cutoff, including copies. Project names and team names reflect the current directory. There is no invoice, payment or Stripe request.
 
@@ -254,7 +349,16 @@ The report uses half-open UTC calendar months. The current month ends at the dat
 | --- | --- |
 | `bytes` and `byteSeconds` | File payload size, and payload size multiplied by seconds held within the period, rounded down per file. Divide total byte-seconds by 3,686,400 for KiB-hours. Excludes physical database overhead and backups. |
 | `exports` and `exportBytes` | Each committed export preparation counts, including repeats. Multiply by payload size. The client may disconnect before receiving the file. |
+| `sqlDays` | One entry per active UTC start day per project. `runs` counts admissions, `failed` counts paired failures and `missing` counts admissions without a paired outcome. Subtract `failed`, `disconnected` and `missing` from `runs` to get successes. `elapsedMs`, `failedMs` and `disconnectedMs` are decimal strings. No SQL, results or actor IDs are exported. |
 | `builtInPeriod` and `buildMs` | New files and wall time spent creating and verifying each successful file. Excludes queue time, failed attempts and idle capacity. A null timing means an older file or an unmeasured build. |
+
+**Team run limits** shows the monthly cap for each visible team with a verified snapshot. The statement's `runLimits` array includes team ID, name, admissions, limit and effective revision. A null limit means no monthly cap, zero means paused and revision zero means no recorded setting. The cap applies across the team's projects and stays independent of the day filter. The previous period uses the latest revision recorded strictly before the cutoff. A month-end cap alone cannot explain every admission earlier that month.
+
+**[Plan remaining runs](../site/content/docs/team-sql.md#plan-the-rest-of-the-month)** uses the active statement cutoff and team-scoped daily admissions. The starting rate rounds up the mean of the last seven complete UTC days available this month, including inactive days. Planned volume equals admitted runs plus extra runs today plus the daily rate times remaining full days. The chart compares demand to the current saved cap and ignores hourly enforcement. Inputs stay local and out of exports. A preview fills the usual cap form. Saving still requires an editable team and the current revision.
+
+**Cap history** loads separately on expansion. The owner-only route checks active organization, membership and project enablement on every page. It returns ten revisions at a time through the selected revision, including the previous and new limits and the stored actor ID. It can include changes from prior months. Treat screenshots as private. History and actor IDs stay out of the usage download. [Review and adjust limits](../site/content/docs/team-sql.md#review-team-caps-and-changes).
+
+**Server SQL** appears when the visible projects have admissions in the selected month. The day filter changes just the run breakdown. The plan estimate and download always cover the entire selected period. Compute hours combine successful build time with elapsed server SQL time, including failed runs, time before a disconnect and response handling. The [operator ledger](#organization-ledger) also covers teams outside your view and separately measures failed build attempts.
 
 Run `mise run platform projects browser` to check the signed-in report against a downloaded file. The regular projects test also exercises month boundaries, access changes and repeated exports. Encrypted recovery includes timings in the existing project table.
 
@@ -274,10 +378,19 @@ The generated UI primitives retain [shadcn's MIT notice](components/ui/LICENSE.m
 
 Apply [008](migrations/008-ledger.sql) with `mise run platform database apply` **before** starting a worker that records attempts. Run `mise run platform database verify` afterward. Schedule this upgrade during a quiet period. It locks and backfills the event table, builds indexes and rejects conflicting terminal events. Investigate conflicts before retrying. Old workers continue publishing snapshots but omit attempt telemetry.
 
+Apply [013](migrations/013-query-ledger.sql) before rolling out the SQL meter and refresh the reporting grants below. An old web process can still finish requests, but its admissions lack paired timing and will block reconciliation. Drain requests before upgrading.
+
+For [017](migrations/017-sql-failure-reasons.sql), drain web requests, apply and verify migrations, then upgrade every web instance. For monitored deployments, reapply the optional health view before restarting the collector, Prometheus, Grafana and any Datadog relay. Verify the four new gauges. Older web processes leave failure reasons blank. The ledger keeps earlier outcomes unchanged.
+
+For [016](migrations/016-team-run-limits.sql), see [monthly server run limits](STACK.md#monthly-server-run-limits) for rollout, audit history and recovery.
+
+For [015](migrations/015-query-disconnects.sql), drain the web processes, run `mise run platform database apply` and `mise run platform database verify`, then upgrade every web process and reporting client together. Reload existing dashboards. Older clients can mistake a disconnected run for a success. Earlier failures keep their original classification.
+
 An operator can reconcile usage across all teams without changing memberships or granting owners access to another team's data. Use a dedicated, trusted reporting login on the control database. This role can read measurements across organizations. Keep it outside both runtime services. Grant database connection, schema usage and only the following columns to the reporting login.
 
 ```sql
-GRANT SELECT (organization_id, at, action, reconstructed, payload_bytes, ready_ms, attempt_ms)
+GRANT SELECT (organization_id, at, action, reconstructed, payload_bytes, ready_ms, attempt_ms,
+              event_id, query_start, query_ms)
 ON public.pga_events TO pga_reader;
 ```
 
@@ -294,6 +407,9 @@ The command returns a single JSON report. No supporting events means the command
 | `retained_bytes`, `byte_seconds` | Verified file payloads through the cutoff, including earlier publications. Assumes immutable retained files. No deletion path exists yet. |
 | `prepared_bytes` | Snapshot bytes prepared for downloads, PR reviews and CI. Excludes SQL attachments, headers and delivery confirmation. |
 | `measured_attempt_ms` | Wall time building and verifying files, including `failed_attempt_ms`. Each project, queue job and attempt number contributes at most once. Missing worker completions, process crashes, queue delays and idle time remain unmeasured. |
+| `sql_runs`, `failed_sql_runs`, `unmeasured_sql_runs` | Count admitted requests in their UTC start month. A missing outcome, including a crash or revoked access before completion, blocks closing. Do not infer timing from neighboring events. |
+| `disconnected_sql_runs`, `disconnected_sql_ms` | Client disconnects and their measured time, included in total admissions and elapsed time. Omitted when there are none to preserve existing closed statements. A disconnect can follow a stop request, a closed tab or a network interruption. |
+| `measured_sql_ms` | Elapsed web-to-runner time including transfer and response processing, rounded up per request. Includes `failed_sql_ms` for errors, timeouts and busy responses. This measures elapsed time, separate from provider CPU usage. |
 | `published_build_ms` | Successful publications only. Compare with attempt time and never add the two. A rejected job can fail before a build starts. |
 | `failed_projects` | Failed builds in the month. A project that fails again after a manual retry contributes another failure. Later success preserves the failure history. |
 | `reviews_created` | New review links during the period. Concurrency is a separate capacity measurement. |
@@ -328,6 +444,21 @@ Use the same read-only ledger login. Prepare an independent evidence file for **
 }
 ```
 
+**Cloudflare credits.** Enter all costs before promotional credits. Optionally add this top-level field for the share of an actual Cloudflare statement allocated to the organization. This example assigns 36 cents of storage and 5 cents of shared costs to Cloudflare.
+
+```json
+{
+  "cloudflare": {
+    "cost_cents": { "compute": "0", "storage": "36", "transfer": "0", "shared": "5" },
+    "applied_credit_cents": "30"
+  }
+}
+```
+
+The report shows 11 cents of net Cloudflare spend in `cash.cloudflare_net_cents` and 182 cents of total allocated costs after credit. Gross costs remain 212 cents for both margin scenarios. Include only credits applied for this month. Keep the unused balance and expiry in your forecast. Reconcile all organization shares to the provider statement before closing. Use the [portfolio check](#reconcile-a-cloudflare-statement) to catch excess allocations across organizations. Omit the field to reproduce older reports.
+
+If the month includes SQL admissions, also supply `observed.measured_sql_ms` as a decimal string from independent runner records. Assign the whole duration to the admission month even when the response arrives in the next month. Explain differences in timing boundaries. Include the cost in `cost_cents.compute` once alongside builds. Without admissions the ledger omits all five SQL fields and the evidence format above stays unchanged. Earlier baselines that include unpaired SQL admissions must be kept for review and cannot be verified as complete.
+
 Use `builder` or `team` with `month` or `year`. Supply unsigned whole numbers as decimal strings. Use a short internal allocation reference with letters, digits, dots, hyphens or underscores. Keep account numbers, credentials and customer data out of these files.
 
 1. Attribute provider compute time in milliseconds, storage over time in byte-seconds and outbound bytes to the organization. Record the corresponding monthly costs in USD cents plus allocated shared operations and loaded support. Include idle time, backups and other overhead exactly once. Keep the source invoices and allocation rules separately.
@@ -344,6 +475,60 @@ mise run platform ledger org_example 2026-11 "$HOME/private/evidence.json" verif
 The report compares the proposed full subscription price with allocated spend. The annual model spreads one payment and its estimated fee over twelve months. It uses the [commercial assumptions](../docs/COMMERCIAL.md#will-it-make-money) of 3.6% plus 30 cents per payment. It rounds only for display. `margin_bps` uses 100 basis points per percentage point. Targets are 70% at reported costs and 50% at double allocated costs, with the payment fee held constant. A loss can still be recorded. These estimates omit taxes, churn, refunds, discounts, plan changes and proration.
 
 This is a local comparison of aggregate totals. It cannot verify the source records, determine plan eligibility, detect offsetting errors or lock a database period. No Stripe calls, customer invoices, charges or overages occur. The reported amount due is always zero.
+
+## Reconcile a Cloudflare statement
+
+After closing each organization, compare the whole cohort to the PGArbor share of one settled USD statement. Use the read-only ledger connection above. Save a private manifest with an internal statement reference and absolute file paths. The example assigns 116 cents of storage and 10 cents of shared operations across two organizations. A credit of 111 cents leaves 15 cents of Cloudflare spend.
+
+```json
+{
+  "month": "2026-11",
+  "reference": "archive-2026-11",
+  "cloudflare": {
+    "cost_cents": { "compute": "0", "storage": "116", "transfer": "0", "shared": "10" },
+    "applied_credit_cents": "111"
+  },
+  "accounts": [
+    { "organization": "org_a", "evidence": "/private/a.json", "baseline": "/private/a-closed.json" },
+    { "organization": "org_b", "evidence": "/private/b.json", "baseline": "/private/b-closed.json" }
+  ]
+}
+```
+
+```sh
+mise run platform ledger --portfolio "$HOME/private/portfolio.json"
+```
+
+The command verifies each baseline against its evidence, current prices and one read-only database snapshot. A repeated organization, blocked or changed baseline, unequal resource total or credit mismatch stops the report. Organizations without a Cloudflare allocation contribute zero to the statement and still count toward margin. The report includes aggregate amounts only, plus the month, reference and organization count.
+
+For mixed plans the command sums revenue, processing fees and costs before rounding. It divides total contribution by total revenue to evaluate both targets. Credits affect only the cash figures. A missed margin target returns a valid report with `meets_target` set to `false`.
+
+Check the roster against the pilot list and the totals against the original invoice. The command cannot establish roster completeness, detect offsetting mistakes or prevent the same statement from being used in separate runs. Retain the manifest and report with the protected baselines. This workflow requires no Cloudflare or Stripe credentials.
+
+## Export a closed month to Databricks
+
+Use this operator-only export to compare projected contribution with actual allocated spend. Keep it in a restricted finance workspace. Anyone with access can link an account across months and infer its usage and costs. Obtain authorization for that destination before transferring any data.
+
+1. Close the month using the procedure above. Keep the read-only ledger connection configured. On a trusted POSIX filesystem with hard links, create a private landing directory and a dedicated random key **once per control database**. Keep the key outside the directory and back it up separately.
+
+```sh
+umask 077
+mkdir "$HOME/private/monthly"
+mise exec -- node -e 'require("node:fs").writeFileSync(process.argv[1], require("node:crypto").randomBytes(32), {flag:"wx",mode:0o600})' "$HOME/private/monthly.key"
+```
+
+2. Export one organization and UTC month. Use absolute paths. The command checks the current ledger, catalog and evidence against the closed baseline before writing one JSON line.
+
+```sh
+mise run platform ledger org_example 2026-11 "$HOME/private/evidence.json" export \
+  "$HOME/private/baseline.json" "$HOME/private/monthly" "$HOME/private/monthly.key"
+```
+
+3. Keep the local directory and its hidden key binding intact. The receipt gives the filename and whether this invocation created it. Identical retries reuse the existing file. A changed key, a changed baseline or conflicting bytes require investigation. Never replace a published window. For corrections or key rotation, rebuild the affected history in a separate directory and volume, reconcile it and switch readers together. Mixing key generations double counts accounts.
+4. Copy only the named JSON file to a dedicated restricted volume using a create-only transfer. Preserve its name. Never upload the key, evidence, baseline, hidden files or directory tree. The command makes no warehouse connection. Enforce immutable retention at the destination. The local owner can still edit files.
+5. Adapt [monthly.sql](ops/monthly.sql) to the volume and run the statements in order in Databricks SQL. Use one [streaming table](https://docs.databricks.com/aws/en/sql/language-manual/functions/read_files) and refresh it after delivery. Compare expected account-month receipts with ingested rows and investigate missing, duplicate or invalid windows before sharing totals. The review view flags duplicates even when the files have different names. It performs basic shape checks only. Test the stream on synthetic data before enabling any recurring transfer.
+
+The account is an HMAC-SHA256 pseudonym of the organization ID. The projection excludes raw identifiers, SQL, evidence references and free text. Resource quantities, cents and basis points travel as decimal strings to preserve precision. Missing Cloudflare allocations are null. Gross costs drive contribution and target checks even when a credit lowers net spend. The file is a nonbillable forecast. Keep the [local prototype activity stream](../cloud/ops/databricks.sql) in a separate location.
 
 ## Containerized worker
 
@@ -366,7 +551,7 @@ The worker has no inbound port. The limits apply to the entire worker. This conf
 
 ## Recover private projects
 
-For the single-host stack, [schedule encrypted backups and monitor freshness](STACK.md#schedule-encrypted-project-backups). Run the [separate-host restore check](STACK.md#test-recovery-on-a-separate-host) to verify every ready image against the saved inventory. The `mise run stack backup` receipt supplies the object and digest for the same isolated restore procedure below.
+For the single-host stack, [schedule encrypted backups and monitor freshness](STACK.md#schedule-encrypted-project-backups). Run the [separate-host restore check](STACK.md#test-recovery-on-a-separate-host) to verify every ready image against the saved inventory. [Record the result after a backup rotation](STACK.md#when-a-backup-rotates-during-recovery) without pausing the backup schedule. For an authorized customer handoff, [recover one team project](STACK.md#recover-one-team-project) into a separately encrypted file. The `mise run stack backup` receipt supplies the object and digest for the same isolated restore procedure below.
 
 Run `mise run platform projects recovery` with Docker. Platform CI runs this drill against two disposable PostgreSQL 18.7 clusters. It compares all four tables, verifies both ready files, queries each file, and checks that a bad receipt, an unrelated identity and a damaged project all fail. The drill uses rclone's local filesystem backend. It makes no claim about a remote bucket or recovery time.
 
@@ -392,28 +577,76 @@ Compare counts, tenant IDs and a known query against independent records. Record
 
 **Teams** shows ready, queued and failed projects and the combined size of retained images for each team you can access. The project API calculates elapsed seconds using the database clock. A request still queued after two minutes displays a warning. The panel refreshes every three seconds while work is queued in the foreground. Team members never need access to Grafana.
 
-Run `mise run platform projects monitor` with Docker Compose to test the full operator path. This creates disposable services and a restricted database login. It checks every Grafana panel against Prometheus, verifies queue and provisioning alerts, drains the queue, interrupts the collector and waits for fresh data after restart. The worker image workflow runs this check with synthetic data.
+Run `mise run platform projects monitor` with Docker Compose to test the full operator path. This creates disposable services and a restricted database login. It checks every Grafana panel against Prometheus, drains the queue, pairs a late SQL outcome and interrupts the collector. An isolated test receiver rejects the first delivery of each alert with HTTP 503. The drill checks retries, firing and resolution notifications and the payload label set without contacting your webhook. The worker image workflow runs this check with synthetic data.
 
 ### Connect the operator dashboard
 
-1. On a trusted private host, apply [002-monitoring.sql](migrations/002-monitoring.sql) after migration 011. Reapply this optional view on upgrade to measure queue age from the latest retry. Create a dedicated login with database connect, public schema usage and `GRANT SELECT ON public.pga_health TO observer`. Ensure it inherits no other data access. Keep the view owner separate. This optional view returns one row across all teams.
+1. On a trusted private host, apply [002-monitoring.sql](migrations/002-monitoring.sql) after migration 017. Reapply this optional view before updating the collector. It adds an index for recent SQL admissions. Schedule the index build during a quiet period because it blocks event writes. Create a dedicated login with database connect, public schema usage and `GRANT SELECT ON public.pga_health TO observer`. Ensure it inherits no other data access. Keep the view owner separate. This optional view returns one row across all teams.
 2. Supply `PGARBOR_METRICS_DSN` for the reader and a dedicated random `GF_SECURITY_ADMIN_PASSWORD` from a secret manager. Use verified TLS for a remote database. Set `PGARBOR_CONTROL_NETWORK` to an existing private Docker network that can reach PostgreSQL. It defaults to `pgarbor-private`. Only trusted operator services may share that network. The collector serves unauthenticated metrics on port 9464 inside its networks.
 3. Run `mise run platform monitor`. Open [Project operations](http://127.0.0.1:3001/d/pgarbor-projects) and sign in as admin. Only Grafana publishes a host port, bound to IPv4 loopback. Stop with Ctrl+C. Treat Docker access and Compose output as privileged. Credentials are in the container environment.
-4. The [collector](ops/collector.yaml) reads the aggregate view every ten seconds. [Prometheus](ops/prometheus.yml) scrapes every five seconds, retaining six project gauges with fixed labels. Snapshot storage measures file payloads only. The query scans the project table, so measure its cost before increasing pilot limits.
+4. The [collector](ops/collector.yaml) reads the aggregate view every ten seconds. [Prometheus](ops/prometheus.yml) scrapes every five seconds, retaining fifteen gauges with fixed labels. Snapshot storage measures file payloads only. The query scans projects and aggregates the last 15 minutes of SQL admissions. Measure its cost before increasing pilot limits.
 
 | Alert | Operator response |
 | --- | --- |
 | ProjectMetricsStale | Check scrape status, database connectivity, reader grants and clock synchronization. An absent sample or one over 45 seconds old must persist for 30 seconds. Treat other values as unknown until fresh data arrives. |
 | ProjectQueueStalled | Check worker availability, queue attempts and disk space when the oldest queued project exceeds two minutes. Confirm recovery from the ready count and project events before retrying. |
 | ProjectProvisioningFailed | Review the last 15 minutes of worker logs and grant changes. Access revocation can intentionally fail queued work. Never bypass authorization to clear an alert. |
+| ServerSqlRunnerUnavailable | Critical at two unusable responses in 15 minutes. Check the runner process, Unix socket, transport deadlines and image compatibility. Pause new requests if service is unreliable. |
+| ServerSqlRunnerBusy | Warning at five busy responses in 15 minutes. Look for competing requests, stagger retries and check the single active job before expanding capacity. |
+| ServerSqlRunsStopped | Warning at three stopped executions in 15 minutes. Check container startup, engine deadlines, output size and resource pressure. |
+| ServerSqlOutcomeMissing | Check runner availability, recent deployments, access revocations during execution and final event writes. Use the [ledger](#organization-ledger) to reconcile the affected month. Never infer success from the alert clearing. |
 
-This stack evaluates [alert rules](ops/alerts.yml) locally. Before relying on it for on-call response, configure an Alertmanager route, confirm notification delivery and test persistent storage and retention. Keep this dashboard private to operators. The aggregate view cannot isolate one customer's metrics for forwarding.
+The SQL panels count runs by admission time across the fleet. The three new runner alerts require samples less than 45 seconds from the Prometheus clock. A quiet window or a stale collector can clear an alert. Confirm recovery with an authorized test on a disposable project. Revisit the pilot thresholds as traffic grows.
+
+The failure total includes earlier unclassified events. New failures contribute to one of four gauges. `pgarbor_sql_statement` counts explicit statement errors and triggers no runner alert. `pgarbor_sql_busy` counts admitted requests that encountered an occupied runner. `pgarbor_sql_stopped` counts execution failures reported by the runner. `pgarbor_sql_unavailable` counts communication failures, unexpected responses and unusable output. No raw errors, actor IDs, tenant names or statements are included in the extra gauges. The `pgarbor_sql_disconnects` gauge separately counts paired client disconnects. Compare it with proxy logs and rollout times if multiple teams report dropped requests. Inspect the trend before escalating. The p95 panel uses the nearest ranked elapsed millisecond value across paired runs, including failures. Zero can mean there are no measurements. The missing outcome gauge counts admissions older than two minutes within the same 15-minute window. An older incident ages out even if the ledger still lacks a measurement. Stale data can also clear this alert.
+
+### Report server errors to Sentry
+
+Use a dedicated operator project for each deployment. Supply its **public DSN** in the server runtime environment as `PGARBOR_SENTRY_DSN`. The [Next.js server hook](instrumentation.ts) runs in production builds and skips Vercel previews and development. Supported DSNs use HTTPS, a 32-character lowercase hex public key, an organization host such as `o123.ingest.us.sentry.io`, `o123.ingest.de.sentry.io` or `o123.ingest.sentry.io`, and a numeric project ID. Omit the variable to disable delivery. Restart or redeploy after changes.
+
+1. From the operator host with that variable set, run `mise run platform sentry-test`. This sends **one real error event** labeled `PGArbor operator delivery test`. Coordinate with on-call before testing. Look up the returned event ID in Sentry to confirm ingestion and drill the notification route.
+2. Group issues by `surface` and `operation`. For an `api/teams` route failure, check the deployment timeline, project queue, SQL outcomes and database connectivity around the event time. Correlate with [private stack events](STACK.md#read-private-runtime-logs). The hook leaves Next.js and hosting logs unchanged. Keep raw request data out of shared incident reports.
+3. Run `mise run platform check` to verify the compiled hook and delivery command with mocked transport. This check uses synthetic credentials and never needs a Sentry account.
+
+The [reporter](lib/sentry.ts) uses Sentry's SDK for [event envelopes](https://develop.sentry.dev/sdk/foundations/envelopes/) and transport backoff. Only a fixed area, operation, grouping fields, event ID and timestamps accompany the generic message. It omits exception text, stack, route parameters, request headers, identity and SQL. It covers errors surfaced by Next.js through `onRequestError`. Handled API responses, background worker failures and browser errors are outside this hook.
+
+Each server instance attempts one event per group per minute, with two in flight at most and a 1.2-second HTTP timeout. Delivery can add latency to a failing request. Drops trigger a generic local warning at most once per minute. Counts are sampled and limits reset on cold starts. Use fleet metrics for rates and set an ingestion budget in the provider.
+
+### Send fleet metrics to Datadog
+
+Enable this only for an operator-owned [Datadog US1 OTLP metrics intake](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest/metrics/). The [relay](ops/datadog.yaml) scrapes the collector every ten seconds. It exports the fifteen fleet gauges over HTTPS with only the service name and fleet alias as resource attributes. A fleet spans **all teams**. Never connect a customer's account here. Check ingestion costs before enabling delivery.
+
+Keep the dashboard settings above. Store a dedicated API key as 32 lowercase hexadecimal characters without a trailing newline (use `printf %s`) in a regular file outside the checkout. Grant the collector user (UID 10001) read access and restrict access to its parent directory. Choose a unique opaque alias starting with a letter and containing up to 32 lowercase letters, digits or hyphens. Keep customer and project names out of it.
+
+```sh
+export PGARBOR_DD_SITE=datadoghq.com
+export PGARBOR_DD_API_KEY_FILE=/etc/pgarbor/private/datadog-key
+export PGARBOR_FLEET=pilot-west
+mise run platform monitor
+```
+
+Allow the [separate relay](ops/datadog.yml) outbound HTTPS to `otlp.datadoghq.com`. It has no control network or database login. Compare `pgarbor_ready` with Grafana and check the age of `pgarbor_observed_seconds` before trusting a sample. Set a missing-data alert in Datadog. Local monitoring continues during delivery failures. One sender retries transient errors for up to 30 seconds with a 12-batch memory queue. Permanent rejection, extended outages, queue overflow and restarts can lose samples.
+
+Stop the stack before rotation or removal. With the settings still exported, run `docker compose -p pgarbor-monitor -f console/ops/compose.yml -f console/ops/datadog.yml rm -f datadog` from the repository root. Revoke the old key. Replace the file or unset all three variables to disable delivery, then restart monitoring.
+
+Run `mise run platform projects monitor` to exercise gzip payloads, label filtering, retries and recovery against a disposable private intake. Verify real delivery separately with your operator account.
+
+### Route operator alerts
+
+By default Prometheus sends [rules](ops/alerts.yml) to a local Alertmanager with no outbound receiver. Only use a trusted operator endpoint that accepts [Alertmanager webhook payloads](https://prometheus.io/docs/alerting/latest/configuration/#webhook_config). Fleet signals span organizations. Keep them out of tenant destinations.
+
+1. Store a single HTTPS webhook URL in a dedicated file outside the checkout. Have the secret manager grant read access to the mise operator and the Alertmanager container user (UID 65534) and restrict access to the parent directory. Pass the absolute **file path** as `PGARBOR_ALERT_WEBHOOK_FILE`. Keep URLs out of shell history. Compose mounts the file only into Alertmanager.
+2. With the dashboard settings above, run `mise run platform monitor`. The [notification override](ops/notify.yml) adds a delivery network to Alertmanager. Restrict egress to the intended destination on the host. The [route](ops/webhook.yml) groups by alert name, waits five seconds before initial delivery and repeats active alerts every four hours. Redirects are disabled.
+3. Test in a staging stack with the intended on-call operator. Stop the collector for two minutes, check for a firing ProjectMetricsStale notification, restart it and confirm the resolved notice. Record acknowledgment and escalation separately. Check Alertmanager logs for receiver errors. Treat logs as sensitive.
+4. Stop the stack before rotating or revoking a URL. Remove the stopped Alertmanager container with `docker compose -p pgarbor-monitor -f console/ops/compose.yml rm -f alertmanager` from the repository root before restarting so the mount follows the new file. Unset `PGARBOR_ALERT_WEBHOOK_FILE` and restart for local-only operation. Verify delivery again after changes.
+
+The named volume retains Alertmanager state across container replacements. This single-host setup still needs independent monitoring for host loss, notification failures and storage exhaustion. Test retention, receiver availability and escalation before relying on it for production.
 
 ### Multi-repository review links
 
 For a coordinated API and UI change, open **Teams → PR reviews**. Choose a ready blank or orchard snapshot and enter `studio/api#42 studio/ui#88`. Create a link, then send it to another team member with export access. Both of you must belong to the team and be an owner or admin of its active organization. Open the link in a fresh tab to see the exact commits and expiry. **Open private branch** replaces that tab's workspace with a local fork. Run SQL there, compare with main and save your work before closing. Repository code and migrations never run automatically.
 
-To propose a change, expand **Attach migration SQL** before creating the link. Select a UTF-8 .sql file up to 32 KiB. The script is supplied by the review creator and may differ from the pinned commits. Exclude credentials and customer data. Only the byte count appears in the list. Authorized reviewers receive the script when they open the snapshot after revision checks. Inspect the text before selecting **Preview SQL**. Opening the link runs no attached SQL.
+To propose a change, expand **Attach migration SQL** before creating the link. Select a UTF-8 .sql file up to 32 KiB. The script is supplied by the review creator and may differ from the pinned commits. Exclude credentials and customer data. The list shows the byte count, verification status and, for matched files, the source and checksum. Authorized reviewers receive the script when they open the snapshot after revision checks. Inspect the text before selecting **Preview SQL**. Opening the link runs no attached SQL.
 
 The control database stores the text in the temporary review row. Retiring the link removes the row. Expiry blocks access until cleanup removes it. The project recovery archive excludes review rows. Infrastructure backups may retain earlier copies. The provisioning worker has no read grant on the SQL column.
 
@@ -430,6 +663,20 @@ After [database setup](#prepare-the-control-database), enable projects for the t
 - On open, a changed head or closed PR retires the link. Removing a repository rule or revoking the creator's export access blocks reopening. **Retire** explicitly deletes a link. Already downloaded files and running tabs stay local.
 - Links expire after 24 hours. Expired rows are pruned on the team's next creation. Recovery excludes all links. Creation and retirement appear in project activity. Opening counts as a snapshot export.
 - Run `mise run platform projects browser` from the repository root for an isolated browser drill with local test identities, simulated GitHub responses, PostgreSQL, the worker and the WASM engine.
+
+### Verify an uploaded migration
+
+Deploy all web instances together before enabling this option. Older servers ignore the source selection and path policy. The existing JSON pins store the matched path and SHA-256 digest, so no database migration is needed.
+
+Add `migration_paths` to a team’s repository rule in `PGARBOR_REVIEW_REPOS`. Use up to 20 unique relative paths ending in `.sql`, each up to 240 characters. Each segment accepts ASCII letters, digits, underscores, hyphens and dots except for a leading dot. Invalid rules disable the team’s review configuration.
+
+```json
+[{"organization":"org_id","team":"team_id","repository":"studio/api","repository_id":"123","repository_owner_id":"789","installation_id":"51","migration_paths":["db/season.sql"]}]
+```
+
+For public access omit `installation_id`. For an installation, grant **Contents read** in addition to **Pull requests read**. Only a selected file comparison requests a separate repository-scoped Contents token. The server reads raw bytes from the [GitHub Contents API](https://docs.github.com/en/rest/repos/contents#get-repository-content) at the pinned commit. GitHub can follow in-repository symlinks. Only enable this for trusted repositories and teams authorized to read their contents.
+
+Enter `studio/api#42`, attach the exact UTF-8 file without a byte order mark and choose `studio/api#42:db/season.sql` under **Verify SQL against**. Creation checks the bytes and rechecks the selected PR head. Upload-only reviews remain available. The match records what GitHub served at creation. It is unsigned and makes no claim about safety or which files changed. Removing a path blocks reopening corresponding matched links. Retire them before restoring the path if they should stay inaccessible.
 
 ### GitHub App and review cleanup
 

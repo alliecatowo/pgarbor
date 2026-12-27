@@ -4,9 +4,9 @@ Start a trusted CI job with a verified database from a [private PGArbor pilot](.
 
 ## Operator setup
 
-1. Configure a dedicated, HTTPS Next.js pilot and a private worker. The project creator must remain a team member and organization owner or admin. In **Teams**, prepare a blank or orchard project. Select **Copy CI URL**. Copies and arbitrary user files are ineligible.
+1. Configure a dedicated, HTTPS Next.js pilot and a private worker. The project creator must remain a team member and organization owner or admin. In **Teams**, prepare a blank or orchard project. Select **CI access → Copy CI URL**. Copies and arbitrary user files are ineligible.
 2. Protect main and the GitHub environment. Limit it to the intended workflow and require approval where appropriate. Only trusted code should run in a job with `id-token: write`. Never check out a PR head, execute PR artifacts or interpolate PR text into that job. Use a fresh runner with a pinned PGArbor CLI on PATH.
-3. Get the repository and owner IDs with `gh api repos/OWNER/REPO --jq '[.id,.owner.id]'`. Match the exact [GitHub OIDC subject](https://docs.github.com/en/actions/reference/security/oidc) for your organization, including immutable IDs when enabled. Do not log tokens. Add one server-only `PGARBOR_CI_FIXTURES` rule per project and redeploy. Replace every example value. The team must also be in `PGARBOR_PROJECT_TEAMS`.
+3. Get the repository and owner IDs with `gh api repos/OWNER/REPO --jq '[.id,.owner.id]'`. Match the exact [GitHub OIDC subject](https://docs.github.com/en/actions/reference/security/oidc) for your organization, including immutable IDs when enabled. Do not log tokens. Add one server-only `PGARBOR_CI_FIXTURES` rule per project and redeploy. For multi-host deployments, set this variable as a JSON string inside the matching `PGARBOR_TENANTS` entry. The local stack launcher leaves GitHub downloads disabled. Replace every example value. The team must have project access through an active team slot or `PGARBOR_PROJECT_TEAMS`.
 
 ```json
 [{
@@ -24,6 +24,8 @@ Start a trusted CI job with a verified database from a [private PGArbor pilot](.
 ```
 
 Use the organization ID in the owner usage JSON. Team and project IDs are in the CI URL. Removing the rule and redeploying revokes future requests. It cannot recall copies already downloaded.
+
+For an immediate project pause, a team member with the organization owner or admin role can use [CI access](../../../console/README.md#pause-project-ci-downloads). Paused requests return 404. After resume, use a fresh identity issued after the change. An existing file on a runner is unaffected.
 
 ## Workflow
 

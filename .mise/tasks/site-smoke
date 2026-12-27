@@ -5,3 +5,4 @@ cd console
 base="${1:-http://127.0.0.1:8149}"
 node scripts/site.mjs "$base"
 node scripts/playground.mjs "${base%/}/demo"
+node scripts/migration.mjs "${base%/}/console"

@@ -25,8 +25,25 @@ claude
 
 For other stdio clients run `node /absolute/path/to/plugins/pgarbor/server.mjs` with the same environment. Set PGARBOR_BIN to an absolute CLI path if needed.
 
-Try “List my branches and show stock for tree 1 on main.” The MCP skill uses branches, tables, schema_diff and query. Only read-only SQL is exposed. Calls are independent and limited to 10 seconds and 256 KiB of output. Close writers first. Branch names must start with an ASCII letter, digit or underscore and use letters, digits, underscores, dots, slashes or hyphens (128 characters maximum).
+Try “List my branches and show stock for tree 1 on main.” Only read-only SQL is exposed. Calls are independent and limited to 10 seconds and 256 KiB of output. Close writers first. Branch names must start with an ASCII letter, digit or underscore and use letters, digits, underscores, dots, slashes or hyphens (128 characters maximum).
 
-Try “Use the CLI skill to rehearse adding one unit to tree 1 on a new rehearsal branch. Verify main and stop before apply.” This requires separate shell access with write permissions. The MCP server cannot perform that workflow.
+## Review a change
 
-Run `node plugins/pgarbor/test.mjs` to exercise the stdio protocol against a temporary database. See [license terms](../../LICENSING.md).
+Ask “Use the CLI skill to create stock-preview from main and add one unit to tree 1. Verify main and stop before apply.” This requires separate shell access with write permissions. Then ask “Compare stock by id on main and stock-preview using MCP. Give me counts first.”
+
+| Tool | Scope |
+| --- | --- |
+| `branches`, `tables` | List branches or public tables on one branch. |
+| `schema_diff` | Compare a branch with its fork point. Supply `base` for another branch’s current head. |
+| `query` | Execute bounded read-only SQL. |
+| `compare_rows` | Compare selected columns in one public table on two branches. |
+
+```json
+{"base":"main","branch":"stock-preview","table":"trees","keys":["id"],"columns":["stock"]}
+```
+
+Expect one changed row with the sample above. Only counts and comparison metadata return by default. Add `"examples":1` for one example per kind. Key and value arrays follow the specified column order. A key edit appears as a removal and addition. SQL null remains null. Other values use engine text, including large integers. Differences in text formatting count as changes.
+
+Use 1–4 unique non-null key columns and 1–16 other columns. Names must start with an ASCII letter or underscore and contain only letters, underscores and digits, up to 63 characters. The tool checks branch IDs and sequences before and after reading up to 500 rows per side. Each CLI response and the comparison output must fit 256 KiB. It rejects oversized tables, duplicate or null keys, different selected type IDs and changed heads. These are separate reads. Keep writers closed and use stable data. Matching projections say nothing about other columns or tables.
+
+Run `node plugins/pgarbor/test.mjs` to exercise the stdio protocol against a temporary database. See [license terms](LICENSE).

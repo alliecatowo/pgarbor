@@ -89,9 +89,12 @@ pub struct ServeOpts {
     /// Also listen on a Unix socket `<DIR>/.s.PGSQL.<port>` (unix only).
     #[arg(long, value_name = "DIR")]
     pub socket_dir: Option<PathBuf>,
-    /// Client authentication method.
+    /// Listener authentication method. Omit when using -c hba_file=FILE.
     #[arg(long, value_enum, default_value_t = AuthArg::Auto)]
     pub auth: AuthArg,
+    /// Require a trusted client certificate alongside a password method. Needs -c ssl_ca_file=FILE.
+    #[arg(long, value_enum)]
+    pub clientcert: Option<ClientCertArg>,
     /// Maximum number of simultaneous sessions.
     #[arg(long, default_value_t = 100)]
     pub max_connections: usize,
@@ -102,9 +105,13 @@ pub struct ServeOpts {
     /// Server setting as PostgreSQL's `-c name=value` (repeatable): SHOW reports it and every session
     /// starts with it. `max_connections` sets the session limit, `max_prepared_transactions` the two-phase
     /// limit, `listen_addresses` one bind host; these override their dedicated options.
+    /// Require TCP encryption with -c ssl=on -c ssl_cert_file=server.crt -c ssl_key_file=server.key.
+    /// ssl_min_protocol_version accepts TLSv1.2 (default) or TLSv1.3.
+    /// Use -c hba_file=FILE for ordered local, host, hostssl and hostnossl rules.
+    /// The first match selects authentication. Unmatched clients are refused.
     #[arg(short = 'c', long = "set", value_name = "NAME=VALUE")]
     pub settings: Vec<String>,
-    /// Allow non-loopback `--host` (requires --auth password|md5|scram-sha-256).
+    /// Allow non-loopback `--host` with password or certificate authentication.
     #[arg(long)]
     pub allow_nonloopback: bool,
     /// PEM server TLS certificate chain file (enables TLS with --ssl-key).
@@ -143,6 +150,16 @@ pub enum AuthArg {
     /// SCRAM-SHA-256 password exchange.
     #[value(name = "scram-sha-256")]
     ScramSha256,
+    /// Require a trusted certificate matching the login role instead of a password.
+    Cert,
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientCertArg {
+    /// Verify the client certificate chain.
+    VerifyCa,
+    /// Also match the certificate subject common name to the login role.
+    VerifyFull,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]

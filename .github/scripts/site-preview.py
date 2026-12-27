@@ -52,7 +52,7 @@ def publish():
         rel = path.relative_to(root)
         if path.is_symlink() or any(p.startswith(".") for p in rel.parts):
             raise ValueError("Invalid preview path")
-        if (source and str(rel) not in inputs | {"docs.json", "worker", "worker/package.json"}
+        if (source and str(rel) not in inputs | {"docs.json", "instrumentation.ts", "worker", "worker/package.json"}
                 and rel.parts[0] not in {"app", "components", "lib", "public"}):
             raise ValueError("Unexpected application input")
         if path.is_file() and path.suffix not in extensions:

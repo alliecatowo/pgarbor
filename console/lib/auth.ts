@@ -1,6 +1,7 @@
 import { betterAuth } from "better-auth";
+import { canCreate, canRegister } from "./admission.ts";
 import { directory } from "./directory.mjs";
-import { workforce } from "./identity.ts";
+import { workforce, socialProviders } from "./identity.ts";
 import { Pool } from "pg";
 import type { Tenant } from "./tenants.ts";
 
@@ -45,26 +46,31 @@ function createAuth(tenant: Tenant) {
       refreshTokenExpiresAt: null,
     },
   });
+  const database = controlPool(tenant);
   return betterAuth({
     baseURL: tenant.origin,
     secret: tenant.secret,
-    database: controlPool(tenant),
+    database,
     account: { accountLinking: { enabled: false } },
     databaseHooks: {
+      user: {
+        create: {
+          before: async (person) => {
+            if (!(await canRegister(tenant.creators, person, database)))
+              return false;
+          },
+        },
+      },
       account: {
         create: { before: discardTokens },
         update: { before: discardTokens },
       },
     },
-    socialProviders: oidc
-      ? {}
-      : {
-          github: {
-            clientId: e.GITHUB_CLIENT_ID!,
-            clientSecret: e.GITHUB_CLIENT_SECRET!,
-          },
-        },
-    plugins: [directory(), ...(oidc ? [workforce(e)] : [])],
+    socialProviders: socialProviders(e),
+    plugins: [
+      directory((person) => canCreate(tenant.creators, person)),
+      ...(oidc ? [workforce(e)] : []),
+    ],
     rateLimit: { enabled: true, storage: "database" },
   });
 }

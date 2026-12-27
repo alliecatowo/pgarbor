@@ -1,0 +1,9 @@
+# WIRE-18 · host authentication rules
+
+This amends architecture §12 and the CLI and wire contracts for [#235](https://github.com/alliecatowo/pgarbor/issues/235).
+
+- `ServerConfig::hba` optionally holds an immutable `hba::Rules` snapshot. `serve` and `branch serve` accept `-c hba_file=PATH`. Read UTF-8 relative to the working directory, parse every record before binding, refuse empty or invalid files, and report the configured path. A file requires the default Auto setting and no listener-wide certificate method. Auto never provides fallback when a file is present.
+- Match [PostgreSQL host authentication](https://www.postgresql.org/docs/18/auth-pg-hba-conf.html) records in order using actual socket type, negotiated TLS state, source IP, startup database and role. Support local, host, hostssl, hostnossl, IPv4/IPv6 CIDR or all, lists of simple names, all and database sameuser. Local omits the address. Explicit reject and no match return FATAL 28000 before role lookup. A selected method is final. Remote trust is always refused.
+- Password, MD5 and SCRAM use existing challenges. Only hostssl supports cert and password methods with clientcert=verify-ca or verify-full. When rules need certificates, require TLS and a dedicated client CA. Request a certificate at handshake, verify every supplied chain including configured revocation checks, then enforce presence and any role match before authentication. Certificate-only login requires verify-full. Global mTLS stays mandatory outside HBA mode.
+- Existing bind restrictions and TLS-only listeners remain in force. New branch listeners inherit the snapshot. Restart to replace it. No includes, quoted names, DNS, role groups, maps, regex, live reload or mixed-encryption TCP listener. No change to listeners without a file.
+- Verify with wire unit tests and `mise run wire-tls` for real PostgreSQL 18.7 psql logins. No SQL oracle changes.
