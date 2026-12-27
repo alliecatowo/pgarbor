@@ -122,3 +122,29 @@ fn join_subquery_distinct_and_group_by_match_pg187_plans() {
     db.close().expect("close");
     drop(db);
 }
+
+/// `stats_ext:3563`: `logical_rows` uses `join_size::groups` for `LogicalNode::Aggregate` so a
+/// single-column `GROUP BY` subquery reports its analyzed distinct count (1000, not the 200 cap).
+#[test]
+fn stats_ext_3563_grouped_subquery_unique_join_rows() {
+    let db = Database::in_memory().expect("in_memory");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE TABLE grouping_unique (x integer);
+         INSERT INTO grouping_unique (x) SELECT gs FROM generate_series(1, 1000) AS gs;
+         ANALYZE grouping_unique;",
+    );
+    let plan = explain_lines(
+        &mut s,
+        "EXPLAIN
+         SELECT * FROM generate_series(1, 1) t1 LEFT JOIN (
+           SELECT x FROM grouping_unique t2 GROUP BY x) AS q1
+         ON t1.t1 = q1.x",
+    );
+    let first = plan.lines().next().unwrap_or_default();
+    assert!(first.contains("rows=1 "), "expected top join rows=1, got:\n{plan}");
+    drop(s);
+    db.close().expect("close");
+    drop(db);
+}

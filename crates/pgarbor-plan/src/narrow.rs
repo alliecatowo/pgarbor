@@ -347,7 +347,7 @@ impl Cutter<'_, '_> {
                     Some(entry) => kept_targets(exprs, &self.in_named_order(entry, &node.vars, need)),
                     None => kept_targets(exprs, need),
                 };
-                if matches!(node.kind, NodeKind::ProjectSet(_)) && mode != Mode::Exact && !shows_junk {
+                if matches!(node.kind, NodeKind::ProjectSet(_)) && mode == Mode::Projects && !shows_junk {
                     reorder_split_srfs(exprs, &mut kept);
                 }
                 let exprs = pick(exprs, &kept);

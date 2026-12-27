@@ -388,10 +388,22 @@ fn logical_rows(st: &PlannerState, plan: &LogicalPlan) -> Result<f64> {
         }
         LogicalNode::Aggregate(a) => {
             let input = logical_rows(st, &a.input)?;
-            let mut groups = estimate_groups(input, a.group_exprs.len())?;
-            if let Some(sets) = &a.grouping_sets {
-                groups *= sets.len().max(1) as f64;
-            }
+            let mut groups = if let Some(sets) = &a.grouping_sets {
+                let mut total = 0.0;
+                for set in sets {
+                    let exprs: Vec<BoundExpr> = set.iter().filter_map(|&i| a.group_exprs.get(i).cloned()).collect();
+                    total += if exprs.is_empty() {
+                        1.0
+                    } else {
+                        crate::join_size::groups(st, &a.input, &exprs, input)?.0
+                    };
+                }
+                total.max(1.0)
+            } else if !a.group_exprs.is_empty() {
+                crate::join_size::groups(st, &a.input, &a.group_exprs, input)?.0
+            } else {
+                1.0
+            };
             if !a.having.is_empty() {
                 groups = (groups * conjunction_selectivity(&a.having)).max(1.0);
             }

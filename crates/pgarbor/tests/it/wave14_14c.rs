@@ -185,3 +185,27 @@ fn join_5659_9226_9240_pull_up_quals() {
     );
     assert!(p9240.contains("Filter: ((c IS NOT NULL) AND (a IS NOT NULL) AND (b IS NOT NULL))"), "{p9240}");
 }
+
+/// `limit:444`: a non-split `ProjectSet` directly under `Limit` (`Mode::Loose`) keeps SQL target order.
+#[test]
+fn limit_444_non_split_project_set_keeps_sql_order() {
+    let db = Database::in_memory().expect("in_memory");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE TABLE t (a int, b int);
+         CREATE INDEX t_b_idx ON t (b);
+         INSERT INTO t SELECT g, g FROM generate_series(1, 100) g;
+         ANALYZE t;",
+    );
+    let plan = explain_text(
+        &mut s,
+        "EXPLAIN (VERBOSE, COSTS OFF)
+         SELECT a, b, generate_series(1, 10) FROM t ORDER BY b LIMIT 7",
+    );
+    let lines: Vec<&str> = plan.lines().map(str::trim).collect();
+    assert!(
+        lines.windows(2).any(|w| w[0].ends_with("ProjectSet") && w[1] == "Output: a, b, generate_series(1, 10)"),
+        "{plan}"
+    );
+}
