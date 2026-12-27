@@ -537,6 +537,50 @@ impl<'a, 'c> NameCollector<'a, 'c> {
     }
 }
 
+/// Collect executable subplan IDs and `BindCtes` CTE IDs reachable anywhere inside `node`.
+fn collect_exec_refs(node: &PlanNode, subplans: &mut Vec<u32>, ctes: &mut Vec<u32>) {
+    if let NodeKind::BindCtes(b) = &node.kind {
+        ctes.extend(b.binds.iter().map(|bind| bind.cte_id));
+    }
+    owned_exec_subplan_ids(node, subplans);
+    for child in node.children() {
+        collect_exec_refs(child, subplans, ctes);
+    }
+}
+
+/// Topmost non-member parent RTE of `rt` at `level`, or `rt` itself if not in `append_rels`.
+pub(crate) fn top_append_parent(
+    append_rels: &BTreeMap<(u32, u32), crate::inherit::AppendRel>,
+    level: u32,
+    mut rt: u32,
+) -> u32 {
+    while let Some(rel) = append_rels.get(&(level, rt)).filter(|rel| rel.parent != rt) {
+        rt = rel.parent;
+    }
+    rt
+}
+
+/// Order range entries matching PG 18.7 `expand_inherited_rtentry`: original RTEs first in `rtable`
+/// order, then expanded inheritance/partition children grouped by their topmost parent's `rtable`
+/// position (preserving relative `rt` order within each inheritance tree, e.g. `pagg_tab_ml`).
+fn rtable_explain_order(
+    append_rels: &BTreeMap<(u32, u32), crate::inherit::AppendRel>,
+    level: u32,
+    entries: &BTreeSet<u32>,
+) -> Vec<u32> {
+    let mut ordered: Vec<u32> = entries.iter().copied().collect();
+    if !append_rels.is_empty() && ordered.len() > 1 {
+        ordered.sort_by_key(|&rt| {
+            if append_rels.contains_key(&(level, rt)) {
+                (1u8, top_append_parent(append_rels, level, rt), rt)
+            } else {
+                (0u8, rt, rt)
+            }
+        });
+    }
+    ordered
+}
+
 /// Give every range entry the plan shows a name of its own: the alias, or if an earlier entry has that, the alias with a
 /// number. Entries are named in query-level (`rtable`) order, then by their place within the level.
 pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
@@ -596,20 +640,36 @@ pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
                 break;
             }
         }
-        // Drain main-query subplans with uncorrelated (`n_params == 0`) fallback blocks first in
-        // ascending plan-id order, then reachable root subplans in FIFO order (matching PG 18.7
-        // `planner.c:568-575`: `InitPlan 1` ahead of `InitPlan 2` in `rowsecurity_sje`, and
-        // `SubPlan 2` ahead of `SubPlan 3` in `returning:1023`), while correlated subplans referenced
-        // only inside `GROUPING(...)` are never executed and skipped (`groupingsets:2405,2455`).
+        // Drain main-query subplans in ascending `sub_id` order (matching PG 18.7 `planner.c:572`
+        // `glob->subplans` order: `InitPlan 2` (`sub_id = 1`) claims `r_1` ahead of `SubPlan 4`
+        // (`sub_id = 3`) `r_2` in `merge:1844`, `InitPlan 1` ahead of `InitPlan 2` in
+        // `rowsecurity_sje`, and `SubPlan 2` ahead of `SubPlan 3` in `returning:1023`), while
+        // correlated subplans referenced only inside `GROUPING(...)` are never executed and
+        // skipped (`groupingsets:2405,2455`).
+        let mut reachable_subplans: BTreeSet<u32> = BTreeSet::new();
+        let mut work: VecDeque<u32> = VecDeque::new();
         for (i, sub) in st.subplans.iter().enumerate() {
             if sub.n_params == 0 {
-                collector.pending_subplans.push_back(i as u32);
+                work.push_back(i as u32);
             }
         }
-        collector.pending_subplans.extend(root_subplans);
+        work.extend(root_subplans);
         loop {
             let mut progressed = false;
-            while let Some(sub_id) = collector.pending_subplans.pop_front() {
+            while let Some(sub_id) = work.pop_front() {
+                let idx = sub_id as usize;
+                if visited_subplans.contains(&idx) || !reachable_subplans.insert(sub_id) {
+                    continue;
+                }
+                if let Some(sub) = st.subplans.get(idx) {
+                    let mut nested_subs = Vec::new();
+                    let mut nested_ctes = Vec::new();
+                    collect_exec_refs(&sub.plan, &mut nested_subs, &mut nested_ctes);
+                    work.extend(nested_subs);
+                    collector.pending_ctes.extend(nested_ctes);
+                }
+            }
+            for sub_id in std::mem::take(&mut reachable_subplans) {
                 let idx = sub_id as usize;
                 if !visited_subplans.insert(idx) {
                     continue;
@@ -633,9 +693,10 @@ pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
                             collector.walk(recursive, Bucket::Cte);
                         }
                     }
+                    work.extend(collector.pending_subplans.drain(..));
                 }
             }
-            if !progressed {
+            if !progressed && work.is_empty() {
                 break;
             }
         }
@@ -660,7 +721,7 @@ pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
         .chain(cte_entries)
         .chain(subplan_entries)
     {
-        for rt in entries {
+        for rt in rtable_explain_order(&st.append_rels, level, &entries) {
             if given.contains_key(&(level, rt)) {
                 continue;
             }
@@ -1252,6 +1313,85 @@ mod tests {
         assert!(win_u.contains("Output: \"*SELECT* 1_1\".min"), "win_u:\n{win_u}");
         assert!(win_u.contains("Subquery Scan on \"*SELECT* 2\""), "win_u:\n{win_u}");
         assert!(win_u.contains("Output: \"*SELECT* 2\".min"), "win_u:\n{win_u}");
+    }
+
+    #[test]
+    fn wave14_14b_subplan_id_order_and_rtable_parent_order() {
+        use crate::context::{PlanContext, PlanOptions};
+        use crate::explain_fmt::{render, ExplainSession};
+        use crate::inherit::AppendRel;
+        use pgarbor_catalog::testing;
+        use pgarbor_sql::ir::{ExplainFormat, ExplainOptions};
+
+        // 1. rtable_explain_order keeps original RTEs first, then children ordered by topmost parent
+        // (so OLD child rt=4 of parent rt=1 precedes UPDATE target child rt=3 of parent rt=2,
+        // while pagg_tab_ml single-tree children keep their exact relative order).
+        let mut append_rels = std::collections::BTreeMap::new();
+        append_rels.insert((0, 3), AppendRel { parent: 2, table: 100 });
+        append_rels.insert((0, 4), AppendRel { parent: 1, table: 100 });
+        let entries: std::collections::BTreeSet<u32> = [2, 3, 4].into_iter().collect();
+        assert_eq!(super::rtable_explain_order(&append_rels, 0, &entries), vec![2, 4, 3]);
+
+        // 2. merge:1844 drains reachable subplans in ascending sub_id order so InitPlan 2 claims r_1
+        // ahead of SubPlan 4's r_2.
+        let (mut kv, mut env) = testing::bootstrapped().expect("bootstrapped");
+        for ddl in [
+            "create table src (a int, b int, c int, d int)",
+            "create table tgt (a int, b int, c int, d int)",
+            "create table ref (ab int, cd int)",
+        ] {
+            let raw = pgarbor_sql::parse_one(ddl).expect("parse ddl");
+            let bctx = pgarbor_sql::BindContext {
+                env: &env,
+                session: pgarbor_sql::BindSession { database: "postgres".into() },
+                io_config: pgarbor_types::IoConfig::default(),
+                statement_timestamp: 0,
+                declared_params: Vec::new(),
+                transform_null_equals: false,
+            };
+            let bound = pgarbor_sql::bind(&raw, &bctx).expect("bind ddl");
+            let (_, next) = testing::run(&mut kv, &env, |t| match &bound.statement {
+                pgarbor_sql::ir::BoundStatement::CreateTable(s) => t.create_table(s).map(|_| ()),
+                _ => Ok(()),
+            })
+            .expect("ddl");
+            env = next;
+        }
+        let sql = "merge into tgt t \
+            using (select *, (select count(*) from ref r where r.ab = s.a + s.b and r.cd = s.c - s.d) cnt from src s) s \
+            on t.a = s.a and t.b < s.cnt \
+            when matched and t.c > s.cnt then update set (b, c) = (select s.b, s.cnt)";
+        let raw = pgarbor_sql::parse_one(sql).expect("parse");
+        let bctx = pgarbor_sql::BindContext {
+            env: &env,
+            session: pgarbor_sql::BindSession { database: "postgres".into() },
+            io_config: pgarbor_types::IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let bound = pgarbor_sql::bind(&raw, &bctx).expect("bind");
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions { for_explain: true, verbose: true, ..PlanOptions::default() },
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let plan = crate::plan(&bound.statement, &ctx).expect("plan");
+        let opts = ExplainOptions {
+            format: ExplainFormat::Text,
+            costs: false,
+            verbose: true,
+            ..ExplainOptions::default()
+        };
+        let text = render(&plan, &opts, &ExplainSession::default()).expect("render").join("\n");
+        let sp4_pos = text.find("SubPlan 4").expect("SubPlan 4");
+        let ip2_pos = text.find("InitPlan 2").expect("InitPlan 2");
+        assert!(text[sp4_pos..ip2_pos].contains("Seq Scan on public.ref r_2"), "merge:1844 SubPlan 4:\n{text}");
+        assert!(text[ip2_pos..].contains("Seq Scan on public.ref r_1"), "merge:1844 InitPlan 2:\n{text}");
     }
 }
 

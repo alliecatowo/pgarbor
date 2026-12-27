@@ -157,14 +157,99 @@ fn pull_up_sources(
     Ok(true)
 }
 
+fn is_plain_same_target_rule_rows(entries: &[RangeEntry], from: &[FromItem], target_oid: Oid) -> bool {
+    let [FromItem::Range(rt)] = from else { return false };
+    let Some(entry) = usize::try_from(*rt).ok().and_then(|i| i.checked_sub(1)).and_then(|i| entries.get(i)) else {
+        return false;
+    };
+    if entry.alias != pgarbor_sql::ir::RULE_ROWS_ALIAS {
+        return false;
+    }
+    let RangeKind::Subquery { query } = &entry.kind else { return false };
+    let pgarbor_sql::ir::QueryBody::Select(sel) = &query.body else { return false };
+    let [FromItem::Range(srt)] = sel.from.as_slice() else { return false };
+    let Some(sub) = usize::try_from(*srt).ok().and_then(|i| i.checked_sub(1)).and_then(|i| sel.range_table.get(i)) else {
+        return false;
+    };
+    matches!(&sub.kind, RangeKind::Relation { oid, pseudo: None, .. } if *oid == target_oid)
+}
+
+/// Swap two 1-based range-table indices `a` and `b` at the top query level of `u` (used when
+/// pulling up a `DELETE -> UPDATE` rule's `*rule_rows*` source on the same table so the original
+/// scan precedes the rule action target, matching PG 18.7 `returning:682`).
+fn swap_update_rts(u: &mut BoundUpdate, a: u32, b: u32) -> Result<()> {
+    if a == b || a == 0 || b == 0 {
+        return Ok(());
+    }
+    let (ia, ib) = ((a - 1) as usize, (b - 1) as usize);
+    if ia >= u.range_table.len() || ib >= u.range_table.len() {
+        return Ok(());
+    }
+    let swap = |rt: u32| if rt == a { b } else if rt == b { a } else { rt };
+    u.range_table.swap(ia, ib);
+    u.target_rt = swap(u.target_rt);
+    if u.old_rt != 0 {
+        u.old_rt = swap(u.old_rt);
+    }
+    if u.new_rt != 0 {
+        u.new_rt = swap(u.new_rt);
+    }
+    fn swap_from(item: &mut FromItem, swap: &dyn Fn(u32) -> u32) {
+        match item {
+            FromItem::Range(rt) => *rt = swap(*rt),
+            FromItem::Join(j) => {
+                swap_from(&mut j.left, swap);
+                swap_from(&mut j.right, swap);
+            }
+        }
+    }
+    for item in &mut u.from {
+        swap_from(item, &swap);
+    }
+    let rewrite = |e: &mut BoundExpr| -> Result<()> {
+        pgarbor_sql::binder::rule_walk::walk_expr(e, 0, &mut |x, depth| {
+            if let ExprKind::Column(c) = &mut x.kind
+                && c.levels_up == depth
+            {
+                c.rt_index = swap(c.rt_index);
+            }
+            Ok(false)
+        })
+    };
+    if let Some(w) = &mut u.where_ {
+        rewrite(w)?;
+    }
+    for a in &mut u.assignments {
+        rewrite(&mut a.value)?;
+    }
+    for t in &mut u.returning {
+        rewrite(&mut t.expr)?;
+    }
+    for p in &mut u.policies {
+        rewrite(p)?;
+    }
+    Ok(())
+}
+
 fn pull_up_update(st: &mut PlannerState, upd: &BoundUpdate) -> Result<Option<BoundUpdate>> {
     if upd.from.is_empty() {
         return Ok(None);
     }
+    let rule_same_target = is_plain_same_target_rule_rows(&upd.range_table, &upd.from, upd.target.oid);
     let mut out = upd.clone();
     let exprs = out.assignments.iter_mut().map(|a| &mut a.value).chain(out.returning.iter_mut().map(|t| &mut t.expr)).collect();
     let pulled = pull_up_sources(st, &mut out.range_table, &mut out.from, &mut out.where_, exprs)?;
-    Ok(pulled.then_some(out))
+    if !pulled {
+        return Ok(None);
+    }
+    if rule_same_target
+        && let [FromItem::Range(old_rt)] = out.from.as_slice()
+        && *old_rt > out.target_rt
+    {
+        let (target_rt, old_rt) = (out.target_rt, *old_rt);
+        swap_update_rts(&mut out, target_rt, old_rt)?;
+    }
+    Ok(Some(out))
 }
 
 fn pull_up_delete(st: &mut PlannerState, del: &BoundDelete) -> Result<Option<BoundDelete>> {
@@ -1369,6 +1454,43 @@ fn query_input(st: &mut PlannerState, q: &BoundQuery, ins: &BoundInsert, kept: &
 // UPDATE / DELETE
 // ---------------------------------------------------------------------------------------------
 
+/// Record columns that appear in a top-level join equality (`target.col = from.col`) in `where_`
+/// so `explain.rs` keeps them in `Seq Scan` `Output:` even after equivalence-class simplification
+/// replaces the join qual with constant filters (matching PG 18.7 `returning:682`).
+pub(crate) const DML_EC_JOIN_LEVEL: &str = "dml_ec_join_level";
+pub(crate) const DML_EC_JOIN_TARGET_COLS: &str = "dml_ec_join_target_cols";
+pub(crate) const DML_EC_JOIN_FROM_COLS: &str = "dml_ec_join_from_cols";
+
+fn note_dml_ec_join_cols(st: &mut PlannerState, where_: Option<&BoundExpr>, target_rt: u32) {
+    let Some(w) = where_ else { return };
+    let mut target_mask: u64 = 0;
+    let mut from_mask: u64 = 0;
+    for q in simplify::split_conjuncts(w.clone()) {
+        let ExprKind::Op(o) = &q.kind else { continue };
+        if o.args.len() != 2 || o.op.name != "=" {
+            continue;
+        }
+        let (ExprKind::Column(l), ExprKind::Column(r)) = (&o.args[0].kind, &o.args[1].kind) else {
+            continue;
+        };
+        if l.levels_up != 0 || r.levels_up != 0 || l.rt_index == r.rt_index || l.attnum <= 0 || r.attnum <= 0 {
+            continue;
+        }
+        if l.rt_index == target_rt && l.attnum < 64 && r.attnum < 64 {
+            target_mask |= 1u64 << l.attnum;
+            from_mask |= 1u64 << r.attnum;
+        } else if r.rt_index == target_rt && l.attnum < 64 && r.attnum < 64 {
+            target_mask |= 1u64 << r.attnum;
+            from_mask |= 1u64 << l.attnum;
+        }
+    }
+    if target_mask != 0 || from_mask != 0 {
+        st.scratch.insert(DML_EC_JOIN_LEVEL, i64::from(st.current_level()));
+        st.scratch.insert(DML_EC_JOIN_TARGET_COLS, target_mask as i64);
+        st.scratch.insert(DML_EC_JOIN_FROM_COLS, from_mask as i64);
+    }
+}
+
 fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNode> {
     let target = &upd.target;
     let ncols = target.columns.len() as u32;
@@ -1380,6 +1502,7 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
         .chain(carried_reads.iter().map(|(_, e)| e))
         .collect();
     let extras = input_extras(st, &upd.range_table, upd.target_rt, &upd.from, &read, &upd.returning)?;
+    note_dml_ec_join_cols(st, upd.where_.as_ref(), upd.target_rt);
     st.changed_scan = Some((st.current_level(), upd.target_rt));
     let res = dml_input(st, &upd.range_table, upd.target_rt, &upd.from, &upd.policies, upd.where_.as_ref(), &extras);
     st.changed_scan = None;
@@ -1757,5 +1880,55 @@ mod tests {
         assert_eq!(rowmarks, vec![foo_ctid, j_ctid, foo_oid]);
         assert_eq!(proj.vars.len(), 5);
         assert_eq!(proj.out.len(), 5);
+    }
+
+    #[test]
+    fn wave14_14b_swap_update_rts_swaps_target_and_old() {
+        let e1 = pgarbor_sql::ir::RangeEntry {
+            kind: RangeKind::Relation {
+                oid: 42,
+                schema: "pg_temp".into(),
+                name: "foo".into(),
+                rel_kind: RelKind::Table,
+                pseudo: None,
+                sample: None,
+                only: false,
+            },
+            alias: "foo_target".into(),
+            columns: Vec::new(),
+            lateral: false,
+            visible: true,
+            written_alias: false,
+            access: Default::default(),
+        };
+        let mut e2 = e1.clone();
+        e2.alias = "foo_old".into();
+        let mut upd = BoundUpdate {
+            target: table(vec![col(1, "f1", None)]),
+            target_rt: 1,
+            range_table: vec![e1, e2],
+            ctes: Vec::new(),
+            from: vec![FromItem::Range(2)],
+            assignments: Vec::new(),
+            policies: Vec::new(),
+            where_: Some(BoundExpr::column(0, 1, 1, int4())),
+            returning: vec![TargetEntry {
+                expr: BoundExpr::column(0, 2, 1, int4()),
+                name: "old_f1".into(),
+                junk: false,
+                origin: None,
+            }],
+            old_rt: 2,
+            new_rt: 1,
+        };
+        swap_update_rts(&mut upd, 1, 2).unwrap();
+        assert_eq!(upd.target_rt, 2);
+        assert_eq!(upd.old_rt, 1);
+        assert_eq!(upd.new_rt, 2);
+        assert_eq!(upd.from, vec![FromItem::Range(1)]);
+        assert_eq!(upd.range_table[0].alias, "foo_old");
+        assert_eq!(upd.range_table[1].alias, "foo_target");
+        assert_eq!(upd.where_, Some(BoundExpr::column(0, 2, 1, int4())));
+        assert_eq!(upd.returning[0].expr, BoundExpr::column(0, 1, 1, int4()));
     }
 }

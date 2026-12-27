@@ -2744,21 +2744,47 @@ fn dml_join_output(
             push_unique(&mut output, BoundExpr::column(0, rt, 0, TypeId::of(pgarbor_types::oids::RECORD)));
         }
     }
-    // Carry target `tableoid` (when present or inherited) and target `rowid`, then non-target `tableoid`s.
+    // Carry `tableoid` columns in PG `rtable` order (`(top_parent(rt), rt)`), placing target
+    // `ctid` immediately after target `tableoid` (`returning:682`: `foo_1.tableoid, foo_2.tableoid,
+    // foo_2.ctid`; `returning:722`: `foo_1.tableoid, foo_1.ctid, foo_2.tableoid`).
     let target_rowid_rt = rowid_col.rt_index;
+    let rt_rank = |rt: u32| (crate::explain_names::top_append_parent(&st.append_rels, join_level, rt), rt);
+    let target_rank = rt_rank(target_rowid_rt);
+    let mut tableoids: Vec<BoundExpr> = child
+        .vars
+        .iter()
+        .filter(|v| matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum == crate::build_dml::TABLEOID_ATTNUM))
+        .cloned()
+        .collect();
     if inherited {
-        push_unique(&mut output, BoundExpr::column(0, target_rowid_rt, crate::build_dml::TABLEOID_ATTNUM, TypeId::OID));
-    }
-    for v in &child.vars {
-        if matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum == crate::build_dml::TABLEOID_ATTNUM && c.rt_index == target_rowid_rt) {
-            push_unique(&mut output, v.clone());
+        let tgt_oid = BoundExpr::column(0, target_rowid_rt, crate::build_dml::TABLEOID_ATTNUM, TypeId::OID);
+        if !tableoids.contains(&tgt_oid) {
+            tableoids.push(tgt_oid);
         }
     }
-    push_unique(&mut output, rowid);
-    for v in &child.vars {
-        if matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum == crate::build_dml::TABLEOID_ATTNUM && c.rt_index != target_rowid_rt) {
-            push_unique(&mut output, v.clone());
+    tableoids.sort_by_key(|v| match &v.kind {
+        ExprKind::Column(c) => rt_rank(c.rt_index),
+        _ => (u32::MAX, u32::MAX),
+    });
+    let mut target_emitted = false;
+    for v in tableoids {
+        let is_target = matches!(&v.kind, ExprKind::Column(c) if c.rt_index == target_rowid_rt);
+        let rank = match &v.kind {
+            ExprKind::Column(c) => rt_rank(c.rt_index),
+            _ => (u32::MAX, u32::MAX),
+        };
+        if !target_emitted && rank > target_rank {
+            push_unique(&mut output, rowid.clone());
+            target_emitted = true;
         }
+        push_unique(&mut output, v);
+        if is_target {
+            push_unique(&mut output, rowid.clone());
+            target_emitted = true;
+        }
+    }
+    if !target_emitted {
+        push_unique(&mut output, rowid);
     }
     let mut needed = columns_of(&output);
     let mut add_expr = |e: &BoundExpr| {
@@ -2890,12 +2916,43 @@ fn dml_child_cols(st: &PlannerState<'_>, child: &PlanNode, needed: &[BoundExpr],
     for c in needed {
         push_unique(&mut out, c);
     }
+    let ec_join_col = |e: &BoundExpr| -> bool {
+        let ExprKind::Column(c) = &e.kind else { return false };
+        if c.levels_up != 0 || c.attnum <= 0 || c.attnum >= 64 {
+            return false;
+        }
+        let Some(&ec_level) = st.scratch.get(crate::build_dml::DML_EC_JOIN_LEVEL) else {
+            return false;
+        };
+        if ec_level != i64::from(level) {
+            return false;
+        }
+        let Some(tgt_rt) = target_rt else { return false };
+        let top_c = crate::explain_names::top_append_parent(&st.append_rels, level, c.rt_index);
+        let top_t = crate::explain_names::top_append_parent(&st.append_rels, level, tgt_rt);
+        let key = if top_c == top_t {
+            crate::build_dml::DML_EC_JOIN_TARGET_COLS
+        } else {
+            crate::build_dml::DML_EC_JOIN_FROM_COLS
+        };
+        st.scratch.get(key).is_some_and(|&mask| ((mask as u64) & (1u64 << c.attnum)) != 0)
+    };
+    let mut own_qual_cols: Vec<BoundExpr> = Vec::new();
+    let mut ec_filter_cols: Vec<BoundExpr> = Vec::new();
+    let mut push_own = |e: &BoundExpr| {
+        if let Some(resolved) = resolve_var(e)
+            && !out.contains(&resolved)
+            && !own_qual_cols.contains(&resolved)
+        {
+            own_qual_cols.push(resolved);
+        }
+    };
     let mut cur = child;
     loop {
         match &cur.kind {
             NodeKind::Filter(f) => {
                 for c in columns_of(std::slice::from_ref(&f.predicate)) {
-                    push_unique(&mut out, &c);
+                    push_own(&c);
                 }
                 cur = &f.input;
             }
@@ -2905,7 +2962,17 @@ fn dml_child_cols(st: &PlannerState<'_>, child: &PlanNode, needed: &[BoundExpr],
             NodeKind::SeqScan(s) => {
                 if let Some(f) = &s.filter {
                     for c in columns_of(std::slice::from_ref(f)) {
-                        push_unique(&mut out, &c);
+                        if let Some(resolved) = resolve_var(&c) {
+                            if !out.contains(&resolved) && !own_qual_cols.contains(&resolved) {
+                                own_qual_cols.push(resolved);
+                            }
+                        } else if ec_join_col(&c)
+                            && !out.contains(&c)
+                            && !own_qual_cols.contains(&c)
+                            && !ec_filter_cols.contains(&c)
+                        {
+                            ec_filter_cols.push(c);
+                        }
                     }
                 }
                 break;
@@ -2913,7 +2980,7 @@ fn dml_child_cols(st: &PlannerState<'_>, child: &PlanNode, needed: &[BoundExpr],
             NodeKind::IndexScan(s) => {
                 for q in s.index_cond.iter().chain(s.filter.iter()) {
                     for c in columns_of(std::slice::from_ref(q)) {
-                        push_unique(&mut out, &c);
+                        push_own(&c);
                     }
                 }
                 break;
@@ -2921,12 +2988,12 @@ fn dml_child_cols(st: &PlannerState<'_>, child: &PlanNode, needed: &[BoundExpr],
             NodeKind::HashJoin(h) => {
                 for k in h.outer_keys.iter().chain(&h.inner_keys) {
                     for c in columns_of(std::slice::from_ref(k)) {
-                        push_unique(&mut out, &c);
+                        push_own(&c);
                     }
                 }
                 if let Some(q) = &h.qual {
                     for c in columns_of(std::slice::from_ref(q)) {
-                        push_unique(&mut out, &c);
+                        push_own(&c);
                     }
                 }
                 break;
@@ -2934,7 +3001,7 @@ fn dml_child_cols(st: &PlannerState<'_>, child: &PlanNode, needed: &[BoundExpr],
             NodeKind::NestedLoop(n) => {
                 if let Some(q) = &n.qual {
                     for c in columns_of(std::slice::from_ref(q)) {
-                        push_unique(&mut out, &c);
+                        push_own(&c);
                     }
                 }
                 break;
@@ -2942,12 +3009,12 @@ fn dml_child_cols(st: &PlannerState<'_>, child: &PlanNode, needed: &[BoundExpr],
             NodeKind::MergeJoin(mj) => {
                 for k in mj.left_keys.iter().chain(&mj.right_keys) {
                     for c in columns_of(std::slice::from_ref(&k.expr)) {
-                        push_unique(&mut out, &c);
+                        push_own(&c);
                     }
                 }
                 if let Some(q) = &mj.qual {
                     for c in columns_of(std::slice::from_ref(q)) {
-                        push_unique(&mut out, &c);
+                        push_own(&c);
                     }
                 }
                 break;
@@ -2955,13 +3022,38 @@ fn dml_child_cols(st: &PlannerState<'_>, child: &PlanNode, needed: &[BoundExpr],
             NodeKind::BitmapHeapScan(s) => {
                 for q in s.recheck.iter().chain(s.filter.iter()) {
                     for c in columns_of(std::slice::from_ref(q)) {
-                        push_unique(&mut out, &c);
+                        push_own(&c);
                     }
                 }
                 break;
             }
             _ => break,
         }
+    }
+    if !ec_filter_cols.is_empty() {
+        // Place EC-derived join-equality filter columns before `tableoid` on both target and
+        // non-target scans (`returning:682`: `foo_2.f2, foo_2.f1, foo_2.tableoid, foo_2.ctid`;
+        // `foo_1.ctid, foo_1.f1, foo_1.tableoid`).
+        let insert_at = out
+            .iter()
+            .position(|c| matches!(&c.kind, ExprKind::Column(ec) if ec.levels_up == 0 && ec.attnum == crate::build_dml::TABLEOID_ATTNUM))
+            .unwrap_or(out.len());
+        out.splice(insert_at..insert_at, ec_filter_cols);
+    }
+    if !own_qual_cols.is_empty() {
+        // Insert child's own join/scan qual columns before trailing non-target `tableoid` columns
+        // so `Hash Join` / `Hash` outputs match PG 18.7 (`returning:722`: `foo_2.ctid, foo_2.f2,
+        // foo_2.tableoid`).
+        let insert_at = out
+            .iter()
+            .position(|c| {
+                matches!(&c.kind, ExprKind::Column(ec)
+                    if ec.levels_up == 0
+                        && ec.attnum == crate::build_dml::TABLEOID_ATTNUM
+                        && Some(ec.rt_index) != target_rt)
+            })
+            .unwrap_or(out.len());
+        out.splice(insert_at..insert_at, own_qual_cols);
     }
     out
 }
@@ -4174,7 +4266,11 @@ fn node_props(
             }
             let sc_cond = Scope { below: &read, ..sc_scan };
             if !s.index_cond.is_empty() {
-                let text = render_one(st, &BoundExpr::and_all(s.index_cond.clone()), sc_cond)?;
+                let mut conds = s.index_cond.clone();
+                if let Some((_, scan_rt)) = crate::explain_names::scanned_table(node) {
+                    crate::qual_order::order_index_cond(st.ctx.env, scan_rt, &mut conds, &mut []);
+                }
+                let text = render_one(st, &BoundExpr::and_all(conds), sc_cond)?;
                 props.push(prop_text("Index Cond", text));
             }
             if let Some(m) = s.method.as_ref().filter(|m| !m.order_by.is_empty()) {
@@ -5781,6 +5877,87 @@ mod tests {
         assert!(w3622.contains("Output: wcte.*, a_star.tableoid, a_star.ctid"), "w3622:\n{w3622}");
         assert!(w3622.contains("Output: a_star_1.aa, a_star_1.tableoid, a_star_1.ctid"), "w3622:\n{w3622}");
         assert!(w3622.contains("Output: wcte.*, wcte.q2"), "w3622:\n{w3622}");
+    }
+
+    #[test]
+    fn wave14_14b_dml_child_cols_places_hash_key_before_non_target_tableoid() {
+        use crate::plan::OutCol;
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+        let ctx = crate::context::PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: crate::context::PlanOptions { for_explain: true, verbose: true, ..Default::default() },
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let tref = |name: &str, alias: &str| TableRef {
+            check_as: None,
+            select_cols: Vec::new(),
+            select_acl: None,
+            oid: 100,
+            schema: "pg_temp".into(),
+            name: name.into(),
+            alias: alias.into(),
+            ncols: 4,
+            col_types: vec![TypeId::INT4, TypeId::TEXT, TypeId::INT4, TypeId::INT8],
+        };
+        let j_ctid = BoundExpr::column(0, 2, crate::planner::ROWID_ATTNUM, TypeId::TID);
+        let j_other = BoundExpr::column(0, 2, 2, TypeId::INT4);
+        let j_f2j = BoundExpr::column(0, 2, 1, TypeId::TEXT);
+        let f2_f1 = BoundExpr::column(0, 3, 1, TypeId::INT4);
+        let f2_f3 = BoundExpr::column(0, 3, 3, TypeId::INT4);
+        let f2_ctid = BoundExpr::column(0, 3, crate::planner::ROWID_ATTNUM, TypeId::TID);
+        let f2_f2 = BoundExpr::column(0, 3, 2, TypeId::TEXT);
+        let f2_oid = BoundExpr::column(0, 3, crate::build_dml::TABLEOID_ATTNUM, TypeId::OID);
+        let eq_op = pgarbor_sql::ir::OpRef {
+            op: 98,
+            proc: 67,
+            name: "=".into(),
+            volatility: pgarbor_types::catalog_data::Volatility::Immutable,
+            strict: true,
+            collation: 100,
+        };
+        let mut s_j = PlanNode::new(
+            NodeKind::SeqScan(SeqScan { table: tref("joinme", "joinme"), filter: None, with_rowid: true, system: Vec::new(), needed: vec![true, true], sample: None, tid: None }),
+            vec![OutCol { name: "f2j".into(), ty: TypeId::TEXT }, OutCol { name: "other".into(), ty: TypeId::INT4 }, OutCol { name: "ctid".into(), ty: TypeId::TID }],
+        );
+        s_j.vars = vec![j_f2j.clone(), j_other.clone(), j_ctid.clone()];
+        let mut s_f = PlanNode::new(
+            NodeKind::SeqScan(SeqScan { table: tref("foo", "foo_2"), filter: None, with_rowid: true, system: Vec::new(), needed: vec![true; 4], sample: None, tid: None }),
+            vec![
+                OutCol { name: "f1".into(), ty: TypeId::INT4 },
+                OutCol { name: "f2".into(), ty: TypeId::TEXT },
+                OutCol { name: "f3".into(), ty: TypeId::INT4 },
+                OutCol { name: "tableoid".into(), ty: TypeId::OID },
+                OutCol { name: "ctid".into(), ty: TypeId::TID },
+            ],
+        );
+        s_f.vars = vec![f2_f1.clone(), f2_f2.clone(), f2_f3.clone(), f2_oid.clone(), f2_ctid.clone()];
+        let mut hj = PlanNode::new(
+            NodeKind::HashJoin(Box::new(HashJoinNode {
+                join_type: JoinType::Inner,
+                inner_unique: false,
+                outer: s_j,
+                inner: s_f,
+                outer_keys: vec![j_f2j.clone()],
+                inner_keys: vec![f2_f2.clone()],
+                eq_ops: vec![eq_op],
+                qual: None,
+                parallel: false,
+            })),
+            Vec::new(),
+        );
+        hj.vars = vec![j_ctid.clone(), j_other.clone(), j_f2j.clone(), f2_f1.clone(), f2_f3.clone(), f2_ctid.clone(), f2_f2.clone(), f2_oid.clone()];
+        let cols = dml_child_cols(
+            &st,
+            &hj,
+            &[j_ctid.clone(), j_other.clone(), j_f2j.clone(), f2_f1.clone(), f2_f3.clone(), f2_ctid.clone(), f2_oid.clone()],
+            Some(1),
+        );
+        assert_eq!(cols, vec![j_ctid, j_other, j_f2j, f2_f1, f2_f3, f2_ctid, f2_f2, f2_oid]);
     }
 }
 
