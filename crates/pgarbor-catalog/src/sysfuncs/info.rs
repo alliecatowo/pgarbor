@@ -435,7 +435,8 @@ pub fn resolve_relation_text(env: &CatalogEnv, text: &str) -> Result<(Oid, Strin
 
 // ------------------------------------------------------------------ view / rule / serial
 
-/// `pg_get_expr(node_tree, relation [, pretty])`. An expression column holds text the scan already printed
+/// `pg_get_expr(node_tree, relation [, pretty])`. A tree is first turned back into its object's SQL text.
+/// An expression column holds text the scan already printed
 /// for this session (`crate::printer`), so only the pretty form is printed again.
 fn pg_get_expr(env: &CatalogEnv, args: &[Datum]) -> Result<Datum> {
     let (Some(text), Some(rel)) = (args.first().and_then(Datum::as_str), arg_oid(args, 1)) else {
@@ -445,6 +446,12 @@ fn pg_get_expr(env: &CatalogEnv, args: &[Datum]) -> Result<Datum> {
     if rel != 0 && snap.class_identity(rel).is_none() {
         return Ok(Datum::Null);
     }
+    // A tree read from a catalog column stands for the SQL text of the object that holds it.
+    let source = match text.starts_with('{') || text.starts_with("({") {
+        true => crate::nodetree::source_of(env, rel, text, env.io_config())?,
+        false => None,
+    };
+    let text = source.as_deref().unwrap_or(text);
     if rel != 0 {
         env.check_expr_relations(text)?;
     }

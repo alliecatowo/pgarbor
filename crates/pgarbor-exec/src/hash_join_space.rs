@@ -25,23 +25,64 @@ const LARGEST_ALLOC: usize = 0x3fff_ffff;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Size {
     allowed: usize,
+    base_allowed: usize,
     buckets: usize,
     batches: usize,
+    parallel: bool,
+    nparticipants: usize,
 }
 
 impl Size {
-    pub(crate) fn new(cx: &ExecContext, node: &HashJoinNode) -> Size {
+    pub(crate) fn new(cx: &ExecContext, node: &HashJoinNode, parallel_participants: Option<usize>) -> Size {
+        let base_allowed = hash_mem(cx);
+        if let Some(nparticipants) = parallel_participants {
+            let leader = cx.se.guc.get("parallel_leader_participation").is_none_or(|v| v == "on");
+            let workers = nparticipants.saturating_sub(usize::from(leader));
+            let mut divisor = workers as f64;
+            if leader {
+                divisor += (1.0 - 0.3 * workers as f64).max(0.0);
+            }
+            let rows_total = node.inner.est.rows * divisor.max(1.0);
+            // PG `ExecHashTableCreate` disables skew optimization for Parallel Hash and tries combined hash_mem first.
+            return Size::choose(rows_total, node.inner.est.width as usize, base_allowed, false, true, nparticipants, workers);
+        }
         // The most common values of one column can get buckets of their own.
         let skew = matches!(node.outer_keys.as_slice(), [key] if matches!(key.kind, ExprKind::InputRef(_)));
-        Size::choose(node.inner.est.rows, node.inner.est.width as usize, hash_mem(cx), skew)
+        Size::choose(node.inner.est.rows, node.inner.est.width as usize, base_allowed, skew, false, 1, 0)
     }
 
-    fn choose(rows: f64, width: usize, memory: usize, skew: bool) -> Size {
+    fn choose(
+        rows: f64,
+        width: usize,
+        base_allowed: usize,
+        skew: bool,
+        parallel: bool,
+        nparticipants: usize,
+        parallel_workers: usize,
+    ) -> Size {
+        Self::choose_inner(rows, width, base_allowed, skew, parallel, parallel, nparticipants, parallel_workers)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn choose_inner(
+        rows: f64,
+        width: usize,
+        base_allowed: usize,
+        skew: bool,
+        parallel: bool,
+        try_combined: bool,
+        nparticipants: usize,
+        parallel_workers: usize,
+    ) -> Size {
         let rows = if rows <= 0.0 { 1000.0 } else { rows };
         let tuple = TUPLE_OVERHEAD + 16 + max_align(width);
         let bytes = rows * tuple as f64;
-        let mut allowed = memory;
-        let mut table = memory;
+        let mut allowed = if try_combined {
+            base_allowed.saturating_mul(parallel_workers + 1)
+        } else {
+            base_allowed
+        };
+        let mut table = allowed;
         if skew {
             let value = tuple + 8 * 8 + 4 + 16;
             table -= table / value * 2 / 100 * value;
@@ -50,6 +91,9 @@ impl Size {
         let mut buckets = (rows.ceil().min(most as f64) as usize).max(1024).next_power_of_two();
         let mut batches = 1;
         if bytes + (buckets * BUCKET) as f64 > table as f64 {
+            if try_combined {
+                return Self::choose_inner(rows, width, base_allowed, skew, parallel, false, nparticipants, parallel_workers);
+            }
             let row = tuple + BUCKET;
             buckets = if table <= row { 1 } else { (table / row).next_power_of_two() }.min(most).next_power_of_two();
             let left = table.saturating_sub(buckets * BUCKET).max(1);
@@ -61,7 +105,7 @@ impl Size {
             allowed *= 2;
             batches /= 2;
         }
-        Size { allowed, buckets, batches }
+        Size { allowed, base_allowed, buckets, batches, parallel, nparticipants }
     }
 }
 
@@ -73,11 +117,14 @@ struct Table<'a> {
     rows: &'a [usize],
     hashes: Option<&'a [u32]>,
     allowed: usize,
+    base_allowed: usize,
     buckets: usize,
     /// Buckets for the rows there are.
     wanted: usize,
     batches: usize,
     batch: usize,
+    parallel: bool,
+    nparticipants: usize,
     grows: bool,
     /// The rows of the current batch, and those kept for later ones.
     loaded: Vec<usize>,
@@ -114,16 +161,26 @@ impl Table<'_> {
         Ok(())
     }
 
-    /// PG `ExecHashIncreaseNumBatches`.
+    /// PG `ExecHashIncreaseNumBatches` / `ExecParallelHashIncreaseNumBatches`.
     fn add_batches(&mut self) -> std::result::Result<(), NeedsHashes> {
         if !self.grows || self.batches > LARGEST_ALLOC / 16 {
             return Ok(());
         }
-        if self.allowed <= self.batches * 2 * PAGE_SIZE {
-            self.allowed *= 2;
-            return Ok(());
+        if self.parallel {
+            if self.batches == 1 {
+                // Switching from combined hash_mem to per-batch hash_mem: try 2 batches per participant.
+                self.allowed = self.base_allowed;
+                self.batches = self.nparticipants.saturating_mul(2).max(2).next_power_of_two();
+            } else {
+                self.batches *= 2;
+            }
+        } else {
+            if self.allowed <= self.batches * 2 * PAGE_SIZE {
+                self.allowed *= 2;
+                return Ok(());
+            }
+            self.batches *= 2;
         }
-        self.batches *= 2;
         self.saved.resize_with(self.batches, Vec::new);
         self.buckets = self.wanted;
         let loaded = std::mem::take(&mut self.loaded);
@@ -169,10 +226,13 @@ pub(crate) fn report(size: Size, rows: &[usize], hashes: impl FnOnce() -> Result
             rows,
             hashes,
             allowed: size.allowed,
+            base_allowed: size.base_allowed,
             buckets: size.buckets,
             wanted: size.buckets,
             batches: size.batches,
             batch: 0,
+            parallel: size.parallel,
+            nparticipants: size.nparticipants,
             grows: true,
             loaded: Vec::new(),
             saved: vec![Vec::new(); size.batches],
@@ -226,7 +286,7 @@ mod tests {
     #[test]
     fn size_follows_the_estimate() {
         let size = |rows, width, memory| {
-            let s = Size::choose(rows, width, memory, true);
+            let s = Size::choose(rows, width, memory, true, false, 1, 0);
             (s.buckets, s.batches)
         };
         assert_eq!(size(5.0, 36, 8 << 20), (1024, 1));

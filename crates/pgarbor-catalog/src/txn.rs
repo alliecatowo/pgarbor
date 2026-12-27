@@ -311,6 +311,9 @@ impl<'a> CatalogTxn<'a> {
             self.stats_changed = true;
             return Ok(());
         }
+        if kind != ObjKind::Ext {
+            self.forget_dependency_edits(oid, true)?;
+        }
         // The ACL of a relation's row type goes with the relation.
         let rowtype = match kind {
             ObjKind::Relation => self.data.relations.get(&oid).map(|r| r.rowtype),

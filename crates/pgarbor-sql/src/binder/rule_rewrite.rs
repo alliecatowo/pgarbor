@@ -909,9 +909,10 @@ impl Source {
                 insert_rows(ins, &mut sel)?;
             }
             BoundStatement::Update(upd) => {
-                sel.range_table = dml_range_table(b, &upd.range_table, upd.target_rt, rel)?;
+                let (range_table, remaining) = dml_range_table(b, &upd.range_table, upd.target_rt, rel, &upd.policies)?;
+                sel.range_table = range_table;
                 sel.from = std::iter::once(FromItem::Range(upd.target_rt)).chain(upd.from.clone()).collect();
-                sel.where_ = with_policies(rel, &upd.policies, &upd.where_);
+                sel.where_ = with_policies(rel, &remaining, &upd.where_);
                 sel.target_list = old_columns(rel, upd.target_rt);
                 let first_new = sel.target_list.len();
                 for c in &rel.columns {
@@ -940,9 +941,10 @@ impl Source {
                 }
             }
             BoundStatement::Delete(del) => {
-                sel.range_table = dml_range_table(b, &del.range_table, del.target_rt, rel)?;
+                let (range_table, remaining) = dml_range_table(b, &del.range_table, del.target_rt, rel, &del.policies)?;
+                sel.range_table = range_table;
                 sel.from = std::iter::once(FromItem::Range(del.target_rt)).chain(del.using.clone()).collect();
-                sel.where_ = with_policies(rel, &del.policies, &del.where_);
+                sel.where_ = with_policies(rel, &remaining, &del.where_);
                 sel.target_list = old_columns(rel, del.target_rt);
                 sel.target_list.extend(nulls("new"));
             }
@@ -961,7 +963,7 @@ impl Source {
         rows.ctes = ctes_of(stmt).to_vec();
         let entry = RangeEntry {
             kind: RangeKind::Subquery { query: Box::new(rows) },
-            alias: "*rule_rows*".to_string(),
+            alias: crate::ir::RULE_ROWS_ALIAS.to_string(),
             columns,
             lateral: false,
             visible: false,
@@ -1006,7 +1008,15 @@ fn old_columns(rel: &Relation, rt: u32) -> Vec<TargetEntry> {
 }
 
 /// The range table of an UPDATE / DELETE as a query reads it: a view target is expanded.
-fn dml_range_table(b: &mut Binder, rt: &[RangeEntry], target_rt: u32, rel: &Relation) -> Result<Vec<RangeEntry>> {
+/// When a `security_barrier` view with rules sits under another `security_barrier` view, PG 18.7
+/// keeps the outer barrier quals on the inner view's subquery scan (bug #17972).
+fn dml_range_table(
+    b: &mut Binder,
+    rt: &[RangeEntry],
+    target_rt: u32,
+    rel: &Relation,
+    policies: &[BoundExpr],
+) -> Result<(Vec<RangeEntry>, Vec<BoundExpr>)> {
     let mut range_table = rt.to_vec();
     let entry = (target_rt as usize)
         .checked_sub(1)
@@ -1014,11 +1024,75 @@ fn dml_range_table(b: &mut Binder, rt: &[RangeEntry], target_rt: u32, rel: &Rela
         .ok_or_else(|| PgError::internal("DML target range entry missing"))?;
     // `privileges_of` covers what the statement needs on its target; the rows read for the rules need nothing.
     entry.access = AccessNeeded { check_as: entry.access.check_as, ..AccessNeeded::default() };
+    let mut remaining = policies.to_vec();
     if rel.kind == RelKind::View {
-        let query = super::view_dml::bind_view_query(b, rel)?;
+        let mut query = super::view_dml::bind_view_query(b, rel)?;
+        if super::ddl_view::is_security_barrier(rel) && !policies.is_empty() {
+            entry.access.view = Some(rel.oid);
+            remaining = push_policies_into_view(&mut query, target_rt, &remaining)?;
+        }
         entry.kind = RangeKind::Subquery { query: Box::new(query) };
     }
-    Ok(range_table)
+    Ok((range_table, remaining))
+}
+
+/// Push outer `security_barrier` policies into a bare single-SELECT ruled `security_barrier` view
+/// when safe (no WHERE/GROUP BY/HAVING/DISTINCT/LIMIT/OFFSET/windows/aggs/SRFs and column refs map
+/// directly to non-sublink target entries). Unpushed policies stay in the returned `Vec`.
+fn push_policies_into_view(query: &mut BoundQuery, target_rt: u32, policies: &[BoundExpr]) -> Result<Vec<BoundExpr>> {
+    let can_push = query.ctes.is_empty()
+        && query.order_by.is_empty()
+        && query.limit.is_none()
+        && query.offset.is_none()
+        && !query.limit_all
+        && query.locking.is_empty();
+    let QueryBody::Select(sel) = &mut query.body else { return Ok(policies.to_vec()) };
+    let bare = can_push
+        && sel.where_.is_none()
+        && sel.having.is_none()
+        && sel.group_by.exprs.is_empty()
+        && sel.group_by.sets.is_none()
+        && matches!(sel.distinct, crate::ir::DistinctSpec::None)
+        && sel.windows.is_empty()
+        && !sel.has_aggs
+        && !sel.has_windows
+        && !sel.has_target_srfs;
+    if !bare {
+        return Ok(policies.to_vec());
+    }
+    let visible: Vec<BoundExpr> = sel.target_list.iter().filter(|t| !t.junk).map(|t| t.expr.clone()).collect();
+    let mut remaining = Vec::new();
+    for policy in policies {
+        let mut mapped = policy.clone();
+        let mut ok = true;
+        walk_expr(&mut mapped, 0, &mut |e, depth| {
+            let ExprKind::Column(c) = &e.kind else { return Ok(false) };
+            if c.levels_up != depth {
+                return Ok(false);
+            }
+            if c.rt_index != target_rt || c.attnum < 1 {
+                ok = false;
+                return Ok(true);
+            }
+            let Some(expr) = usize::try_from(c.attnum - 1).ok().and_then(|i| visible.get(i)) else {
+                ok = false;
+                return Ok(true);
+            };
+            if expr.contains_sublink() {
+                ok = false;
+                return Ok(true);
+            }
+            *e = super::scope::shift_levels(expr.clone(), depth)?;
+            Ok(true)
+        })?;
+        if ok {
+            sel.has_sublinks |= mapped.contains_sublink();
+            sel.where_ = Some(conjoin(sel.where_.take(), mapped));
+        } else {
+            remaining.push(policy.clone());
+        }
+    }
+    Ok(remaining)
 }
 
 fn column_default(target: &TargetTable, attnum: i16, ty: pgarbor_types::TypeId) -> BoundExpr {
@@ -1150,9 +1224,10 @@ fn insert_rows(ins: &BoundInsert, sel: &mut BoundSelect) -> Result<()> {
 }
 
 /// The condition of the rows a rewritten UPDATE or DELETE of `rel` changes: `where_` behind the row security
-/// conditions. Where `rel` is a view, those are of `security_barrier` views over it, and PostgreSQL 18.7 loses them.
+/// conditions. Where `rel` is a non-`security_barrier` view, those are of `security_barrier` views over it,
+/// and PostgreSQL 18.7 loses them; a `security_barrier` view keeps them (bug #17972).
 fn with_policies(rel: &Relation, policies: &[BoundExpr], where_: &Option<BoundExpr>) -> Option<BoundExpr> {
-    let policies = if rel.kind == RelKind::View { &[] } else { policies };
+    let policies = if rel.kind == RelKind::View && !super::ddl_view::is_security_barrier(rel) { &[] } else { policies };
     policies.iter().chain(where_).cloned().fold(None, |all, q| Some(conjoin(all, q)))
 }
 
@@ -1165,6 +1240,176 @@ fn conjoin(where_: Option<BoundExpr>, extra: BoundExpr) -> BoundExpr {
             collation: 0,
         },
     }
+}
+
+/// Flatten a plain single-table `DELETE -> UPDATE` rule's `*rule_rows*` subquery directly into `u`
+/// at range-table index `1`, shifting `u`'s existing range entries by `+1`. This matches PG 18.7's
+/// `rewriteHandler.c` range-table order (`base_tbl` before `base_tbl_1` in `updatable_views:3187`,
+/// `foo_1` before `foo_2` in `returning:682`) without affecting view/join sources (`returning:710`).
+fn try_flatten_update_source(
+    u: &mut crate::ir::BoundUpdate,
+    source: &Source,
+    qual0: Option<&BoundExpr>,
+    qual1: Option<&BoundExpr>,
+) -> Result<bool> {
+    if !source_reads_same_target(source, u.target.oid) {
+        return Ok(false);
+    }
+    let RangeKind::Subquery { query } = &source.entry.kind else { return Ok(false) };
+    if !query.ctes.is_empty()
+        || !query.order_by.is_empty()
+        || query.limit.is_some()
+        || query.offset.is_some()
+        || query.limit_all
+        || !query.locking.is_empty()
+    {
+        return Ok(false);
+    }
+    let QueryBody::Select(sel) = &query.body else { return Ok(false) };
+    let plain = sel.range_table.len() == 1
+        && sel.from.len() == 1
+        && matches!(sel.from.first(), Some(FromItem::Range(1)))
+        && sel.having.is_none()
+        && sel.group_by.exprs.is_empty()
+        && sel.group_by.sets.is_none()
+        && matches!(sel.distinct, crate::ir::DistinctSpec::None)
+        && sel.windows.is_empty()
+        && !sel.has_aggs
+        && !sel.has_windows
+        && !sel.has_target_srfs
+        && sel.where_.as_ref().is_none_or(|w| !w.contains_sublink());
+    if !plain {
+        return Ok(false);
+    }
+    // Only flatten when every `OLD_MARK`/`NEW_MARK` maps cleanly to a column or NULL (i.e. DELETE).
+    let mut can_map = true;
+    let mut probe = u.clone();
+    super::rule_walk::walk_update(&mut probe, 0, &mut |e, _depth| {
+        if let ExprKind::Column(c) = &e.kind
+            && (c.rt_index == OLD_MARK || c.rt_index == NEW_MARK)
+        {
+            let target_list = if c.rt_index == NEW_MARK {
+                usize::try_from(source.width).ok().and_then(|w| {
+                    usize::try_from(c.attnum).ok().and_then(|a| a.checked_sub(1)).and_then(|i| sel.target_list.get(w + i))
+                })
+            } else if c.attnum > 0 {
+                usize::try_from(c.attnum).ok().and_then(|a| a.checked_sub(1)).and_then(|i| sel.target_list.get(i))
+            } else {
+                None
+            };
+            let ok = if c.attnum < 0 && c.rt_index == OLD_MARK {
+                true
+            } else if c.attnum == 0 {
+                false
+            } else if let Some(tle) = target_list {
+                matches!(&tle.expr.kind, ExprKind::Const(pgarbor_types::Datum::Null))
+                    || matches!(&tle.expr.kind, ExprKind::Column(tc) if tc.levels_up == 0 && tc.rt_index == 1)
+            } else {
+                false
+            };
+            if !ok {
+                can_map = false;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })?;
+    if !can_map {
+        return Ok(false);
+    }
+    let old_entry = sel.range_table[0].clone();
+    let old_where = sel.where_.clone();
+    let old_targets = sel.target_list.clone();
+    let width = source.width;
+    shift_update_rt(u)?;
+    u.range_table.insert(0, old_entry);
+    u.from.push(FromItem::Range(1));
+    if let Some(w) = old_where {
+        u.where_ = Some(conjoin(u.where_.take(), w));
+    }
+    for q in [qual0, qual1].into_iter().flatten() {
+        u.where_ = Some(conjoin(u.where_.take(), q.clone()));
+    }
+    super::rule_walk::walk_update(u, 0, &mut |e, depth| {
+        if let ExprKind::Column(c) = &mut e.kind
+            && (c.rt_index == OLD_MARK || c.rt_index == NEW_MARK)
+        {
+            if c.attnum < 0 && c.rt_index == OLD_MARK {
+                c.rt_index = 1;
+                c.levels_up = depth;
+                return Ok(false);
+            }
+            let idx = if c.rt_index == NEW_MARK {
+                usize::try_from(width).ok().and_then(|w| usize::try_from(c.attnum).ok().and_then(|a| a.checked_sub(1)).map(|i| w + i))
+            } else {
+                usize::try_from(c.attnum).ok().and_then(|a| a.checked_sub(1))
+            };
+            if let Some(tle) = idx.and_then(|i| old_targets.get(i)) {
+                match &tle.expr.kind {
+                    ExprKind::Const(pgarbor_types::Datum::Null) => {
+                        *e = BoundExpr::null(e.ty);
+                        return Ok(true);
+                    }
+                    ExprKind::Column(tc) if tc.levels_up == 0 && tc.rt_index == 1 => {
+                        c.rt_index = 1;
+                        c.attnum = tc.attnum;
+                        c.levels_up = depth;
+                        return Ok(false);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(false)
+    })?;
+    Ok(true)
+}
+
+/// Whether `source` (`*rule_rows*`) reads directly from the same base table as an action's target
+/// (e.g. `DELETE FROM base_tbl` rewritten by a rule into `UPDATE base_tbl`, matching PG 18.7's alias
+/// order where the original scan precedes the action target). Returns `false` for views/subqueries.
+fn source_reads_same_target(source: &Source, target_oid: Oid) -> bool {
+    let RangeKind::Subquery { query } = &source.entry.kind else { return false };
+    let QueryBody::Select(sel) = &query.body else { return false };
+    let Some(FromItem::Range(rt)) = sel.from.first() else { return false };
+    let Some(entry) = usize::try_from(*rt).ok().and_then(|i| i.checked_sub(1)).and_then(|i| sel.range_table.get(i)) else {
+        return false;
+    };
+    matches!(&entry.kind, RangeKind::Relation { oid, pseudo: None, .. } if *oid == target_oid)
+}
+
+/// Shift every range-table index at `u`'s query level by `+1` so `*rule_rows*` can sit at index `1`.
+fn shift_update_rt(u: &mut crate::ir::BoundUpdate) -> Result<()> {
+    fn shift_from(item: &mut FromItem) -> Result<()> {
+        match item {
+            FromItem::Range(rt) => {
+                *rt = rt.checked_add(1).ok_or_else(|| unsupported("this many range entries"))?;
+            }
+            FromItem::Join(j) => {
+                shift_from(&mut j.left)?;
+                shift_from(&mut j.right)?;
+            }
+        }
+        Ok(())
+    }
+    u.target_rt = u.target_rt.checked_add(1).ok_or_else(|| unsupported("this many range entries"))?;
+    if u.old_rt != 0 {
+        u.old_rt = u.old_rt.checked_add(1).ok_or_else(|| unsupported("this many range entries"))?;
+    }
+    if u.new_rt != 0 {
+        u.new_rt = u.new_rt.checked_add(1).ok_or_else(|| unsupported("this many range entries"))?;
+    }
+    for item in &mut u.from {
+        shift_from(item)?;
+    }
+    super::rule_walk::walk_update(u, 0, &mut |e, depth| {
+        if let ExprKind::Column(c) = &mut e.kind {
+            if c.levels_up == depth && c.rt_index >= 1 {
+                c.rt_index = c.rt_index.checked_add(1).ok_or_else(|| unsupported("this many range entries"))?;
+            }
+        }
+        Ok(false)
+    })
 }
 
 /// Join an action with the affected rows, if there are any to join, and apply conditions to it.
@@ -1190,6 +1435,11 @@ fn attach(action: &mut BoundStatement, source: Option<&Source>, quals: [Option<&
         // NOTIFY runs once, whatever the rows and the condition (PG `AddQual` skips it).
         BoundStatement::Notify { .. } => return Ok(()),
         BoundStatement::Update(u) => {
+            if let Some(source) = source
+                && try_flatten_update_source(u, source, quals[0], quals[1])?
+            {
+                return Ok(());
+            }
             let rt = join(&mut u.range_table, &mut u.from)?;
             filter(&mut u.where_);
             (rt, 0)
@@ -1550,6 +1800,201 @@ fn row_version_of(action: &mut BoundStatement, mut expr: BoundExpr, which: Pseud
         }
         Ok(false)
     })?;
-    let plain = matches!(&expr.kind, ExprKind::Column(c) if c.rt_index == version_rt && c.levels_up == 0);
+    let is_update = matches!(action, BoundStatement::Update(_));
+    let plain = matches!(&expr.kind, ExprKind::Column(c) if c.levels_up == 0 && (c.rt_index == version_rt || is_update));
     Ok(if plain { expr } else { null_unless_row(expr, version_rt) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pgarbor_catalog::model::relation::ViewDef;
+    use pgarbor_catalog::model::{Persistence, ReplicaIdentity, StoredExpr};
+    use pgarbor_types::TypeId;
+
+    fn view_rel(options: Vec<String>) -> Relation {
+        Relation {
+            oid: 20001,
+            namespace: 2200,
+            name: "v1".to_string(),
+            kind: RelKind::View,
+            owner: 10,
+            persistence: Persistence::Permanent,
+            on_commit: Default::default(),
+            columns: Vec::new(),
+            filenode: 0,
+            rowtype: 20002,
+            array_type: 0,
+            array_type_name: None,
+            options,
+            acl: None,
+            replica_identity: ReplicaIdentity::Nothing,
+            row_security: false,
+            force_row_security: false,
+            view: Some(ViewDef {
+                query: StoredExpr::new("SELECT 1"),
+                check_option: None,
+                populated: true,
+            }),
+            partition_key: None,
+            partition_of: None,
+            detach_pending: false,
+            inherits: Vec::new(),
+            of_type: None,
+            access_method: 0,
+            policies: Vec::new(),
+            rules: Vec::new(),
+            foreign: None,
+            toast: None,
+            had_subclass: false,
+            had_index: false,
+            tablespace: 0,
+            system_acls: Vec::new(),
+            had_trigger: false,
+        }
+    }
+
+    #[test]
+    fn with_policies_keeps_outer_barrier_only_for_barrier_view() {
+        let policy = BoundExpr::bool_const(true);
+        let plain = view_rel(Vec::new());
+        assert!(with_policies(&plain, std::slice::from_ref(&policy), &None).is_none());
+
+        let barrier = view_rel(vec!["security_barrier=true".to_string()]);
+        assert_eq!(with_policies(&barrier, std::slice::from_ref(&policy), &None), Some(policy));
+    }
+
+    #[test]
+    fn push_policies_into_view_pushes_bare_exists_sublink() {
+        let mut sel = BoundSelect::empty();
+        sel.target_list.push(TargetEntry {
+            expr: BoundExpr::column(0, 1, 1, TypeId::INT4),
+            name: "a".to_string(),
+            junk: false,
+            origin: None,
+        });
+        let mut query = query_of(
+            QueryBody::Select(Box::new(sel)),
+            vec![OutputColumn { name: "a".to_string(), ty: TypeId::INT4, origin: None }],
+        );
+        let sub_sel = BoundSelect {
+            target_list: vec![TargetEntry {
+                expr: BoundExpr::constant(pgarbor_types::Datum::Int4(1), TypeId::INT4),
+                name: "?column?".to_string(),
+                junk: false,
+                origin: None,
+            }],
+            ..BoundSelect::empty()
+        };
+        let exists = BoundExpr::new(
+            ExprKind::SubLink(Box::new(crate::ir::SubLink {
+                kind: crate::ir::SubLinkKind::Exists,
+                test: None,
+                ops: Vec::new(),
+                eq_ops: Vec::new(),
+                subquery: std::sync::Arc::new(query_of(
+                    QueryBody::Select(Box::new(sub_sel)),
+                    vec![OutputColumn { name: "?column?".to_string(), ty: TypeId::INT4, origin: None }],
+                )),
+            })),
+            TypeId::BOOL,
+        );
+        let remaining = push_policies_into_view(&mut query, 1, std::slice::from_ref(&exists)).unwrap();
+        assert!(remaining.is_empty());
+        let QueryBody::Select(sel) = &query.body else { panic!("expected select") };
+        assert!(sel.has_sublinks);
+        assert_eq!(sel.where_, Some(exists));
+    }
+
+    #[test]
+    fn try_flatten_update_source_places_old_before_target() {
+        let mut rel_entry = RangeEntry {
+            kind: RangeKind::Relation {
+                oid: 42,
+                schema: "public".to_string(),
+                name: "base_tbl".to_string(),
+                rel_kind: RelKind::Table,
+                pseudo: None,
+                sample: None,
+                only: false,
+            },
+            alias: "base_tbl".to_string(),
+            columns: vec![RangeColumn {
+                name: "id".to_string(),
+                ty: TypeId::INT4,
+                dropped: false,
+                mark: Default::default(),
+            }],
+            lateral: false,
+            visible: true,
+            written_alias: false,
+            access: AccessNeeded::default(),
+        };
+        let mut src_sel = BoundSelect::empty();
+        src_sel.range_table = vec![rel_entry.clone()];
+        src_sel.from = vec![FromItem::Range(1)];
+        src_sel.target_list = vec![
+            output(BoundExpr::column(0, 1, 1, TypeId::INT4), "old.id".to_string()),
+            output(BoundExpr::null(TypeId::INT4), "new.id".to_string()),
+        ];
+        src_sel.where_ = Some(BoundExpr::bool_const(true));
+        let src_query = query_of(
+            QueryBody::Select(Box::new(src_sel)),
+            vec![
+                OutputColumn { name: "old.id".to_string(), ty: TypeId::INT4, origin: None },
+                OutputColumn { name: "new.id".to_string(), ty: TypeId::INT4, origin: None },
+            ],
+        );
+        let source = Source {
+            entry: RangeEntry {
+                kind: RangeKind::Subquery { query: Box::new(src_query) },
+                alias: crate::ir::RULE_ROWS_ALIAS.to_string(),
+                columns: vec![
+                    RangeColumn { name: "old.id".to_string(), ty: TypeId::INT4, dropped: false, mark: Default::default() },
+                    RangeColumn { name: "new.id".to_string(), ty: TypeId::INT4, dropped: false, mark: Default::default() },
+                ],
+                lateral: false,
+                visible: false,
+                written_alias: false,
+                access: AccessNeeded::default(),
+            },
+            width: 1,
+            dropped: vec![false],
+            set_together: Vec::new(),
+            target_rt: Some(1),
+            system: Vec::new(),
+        };
+        assert!(source_reads_same_target(&source, 42));
+        assert!(!source_reads_same_target(&source, 99));
+
+        rel_entry.visible = true;
+        let mut upd = crate::ir::BoundUpdate {
+            target: TargetTable {
+                oid: 42,
+                namespace: 2200,
+                schema: "public".to_string(),
+                name: "base_tbl".to_string(),
+                kind: RelKind::Table,
+                columns: Vec::new(),
+                checks: Vec::new(),
+                wco: Vec::new(),
+                check_as: None,
+                requires: Vec::new(),
+            },
+            target_rt: 1,
+            range_table: vec![rel_entry],
+            ctes: Vec::new(),
+            from: Vec::new(),
+            assignments: Vec::new(),
+            policies: Vec::new(),
+            where_: Some(BoundExpr::column(0, OLD_MARK, 1, TypeId::INT4)),
+            returning: Vec::new(),
+            old_rt: 0,
+            new_rt: 0,
+        };
+        assert!(try_flatten_update_source(&mut upd, &source, None, None).unwrap());
+        assert_eq!(upd.target_rt, 2);
+        assert_eq!(upd.range_table.len(), 2);
+        assert_eq!(upd.from, vec![FromItem::Range(1)]);
+    }
 }

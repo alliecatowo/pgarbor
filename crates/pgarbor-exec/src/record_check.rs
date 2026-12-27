@@ -60,6 +60,7 @@ pub(crate) struct RowLayout {
 impl RowLayout {
     /// The layout of a value of composite type `type_oid` made now; `None` for another type.
     pub(crate) fn of_type(cx: &ExecContext, type_oid: Oid) -> Option<RowLayout> {
+        let type_oid = pgarbor_types::registry::base_type(&cx.se.env, type_oid);
         let version = cx.se.env.row_version(type_oid, usize::MAX)?.version;
         let fields = cx.se.env.composite_fields(type_oid)?;
         Some(RowLayout { stamp: Stamp::new(type_oid, version)?, dropped: fields.iter().map(|f| f.dropped).collect() })
@@ -83,6 +84,10 @@ impl RowLayout {
 
     pub(crate) fn type_oid(&self) -> Oid {
         self.stamp.type_oid()
+    }
+
+    pub(crate) fn stamp(&self) -> Stamp {
+        self.stamp
     }
 
     /// Whether the two have an attribute, or a dropped one, at the same places.
@@ -121,6 +126,27 @@ pub(crate) fn without_dropped(cx: &ExecContext, ty: TypeId, value: Datum) -> Dat
     }
 }
 
+/// A field selected from what a function returns as `record` (OUT parameters) is checked against the
+/// value's own row type, which a SQL function's `ROW(..)` can make differ from the declared one.
+pub(crate) fn check_returned_field(cx: &ExecContext, record: &pgarbor_types::datum::Record, field: usize, expected: TypeId) -> Result<()> {
+    let env = &cx.se.env;
+    let Some(typmod) = record.shape() else { return Ok(()) };
+    let types = pgarbor_types::anon_record::field_types(env, TypeId::new(pgarbor_types::oids::RECORD, typmod));
+    match types.as_deref().and_then(|types| types.get(field)) {
+        Some(held) if held.oid != expected.oid && held.oid != pgarbor_types::oids::UNKNOWN => Err(wrong_type(cx, field, held.oid, expected)?),
+        _ => Ok(()),
+    }
+}
+
+fn wrong_type(cx: &ExecContext, field: usize, held: Oid, expected: TypeId) -> Result<PgError> {
+    let env = &cx.se.env;
+    Ok(PgError::new(SqlState::DATATYPE_MISMATCH, format!("attribute {} has wrong type", field + 1)).with_detail(format!(
+        "Table has type {}, but query expects {}.",
+        pgarbor_types::names::format_type(env, held, -1)?,
+        pgarbor_types::names::format_type(env, expected.oid, -1)?,
+    )))
+}
+
 /// A field selection was planned with the attribute's type of then (PG `ExecEvalFieldSelect`).
 pub(crate) fn check_field_type(cx: &ExecContext, type_oid: Oid, field: usize, expected: TypeId) -> Result<()> {
     let env = &cx.se.env;
@@ -128,15 +154,7 @@ pub(crate) fn check_field_type(cx: &ExecContext, type_oid: Oid, field: usize, ex
         return Ok(());
     };
     match fields.get(field) {
-        Some(f) if !f.dropped && f.type_id.oid != expected.oid => Err(PgError::new(
-            SqlState::DATATYPE_MISMATCH,
-            format!("attribute {} has wrong type", field + 1),
-        )
-        .with_detail(format!(
-            "Table has type {}, but query expects {}.",
-            pgarbor_types::names::format_type(env, f.type_id.oid, -1)?,
-            pgarbor_types::names::format_type(env, expected.oid, -1)?,
-        ))),
+        Some(f) if !f.dropped && f.type_id.oid != expected.oid => Err(wrong_type(cx, field, f.type_id.oid, expected)?),
         _ => Ok(()),
     }
 }

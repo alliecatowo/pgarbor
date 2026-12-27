@@ -95,6 +95,7 @@ use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::context::IoCtx;
 use pgarbor_types::{Datum, IoConfig};
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::sync::OnceLock;
 
 /// One result row, one `Datum` per column in `schema().columns` order.
@@ -157,6 +158,23 @@ pub trait VirtualRelation: Sync + Send {
 
     /// Produce the rows (module docs).
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>>;
+
+    /// Stream rows lazily through `emit`, stopping immediately when `emit` returns
+    /// `ControlFlow::Break(())`. Large system relations override this so `LIMIT` queries never
+    /// materialize every row before returning the first.
+    fn scan_stream(
+        &self,
+        ctx: &ScanContext,
+        req: &ScanRequest,
+        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
+        for row in self.scan(ctx, req)? {
+            if emit(row)?.is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
 }
 
 const PRODUCERS: &[&[&dyn VirtualRelation]] = &[
@@ -235,20 +253,52 @@ pub fn rows_produced_on_this_thread() -> u64 {
 /// column count; a mismatch is XX000 `virtual relation <name> produced a row with N columns,
 /// expected M`). Unknown OID -> XX000 `no virtual relation with OID n`.
 pub fn scan(ctx: &ScanContext, oid: Oid, req: &ScanRequest) -> Result<Vec<Row>> {
+    scan_limit(ctx, oid, req, None)
+}
+
+/// Stream rows of a system relation by OID without materializing the whole catalog. Validates
+/// each row's column count and increments [`rows_produced_on_this_thread`] only for rows emitted.
+pub fn scan_stream(
+    ctx: &ScanContext,
+    oid: Oid,
+    req: &ScanRequest,
+    emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
+) -> Result<()> {
     let rel = lookup(oid).ok_or_else(|| PgError::internal(format!("no virtual relation with OID {oid}")))?;
     let schema = rel.schema()?;
-    let rows = rel.scan(ctx, req)?;
-    PRODUCED.set(PRODUCED.get().wrapping_add(rows.len() as u64));
-    for r in &rows {
-        if r.len() != schema.columns.len() {
+    let expected = schema.columns.len();
+    let name = schema.name;
+    rel.scan_stream(ctx, req, &mut |row| {
+        PRODUCED.set(PRODUCED.get().wrapping_add(1));
+        if row.len() != expected {
             return Err(PgError::internal(format!(
-                "virtual relation {} produced a row with {} columns, expected {}",
-                schema.name,
-                r.len(),
-                schema.columns.len()
+                "virtual relation {name} produced a row with {} columns, expected {expected}",
+                row.len(),
             )));
         }
+        emit(row)
+    })
+}
+
+/// Collect at most `limit` rows of a system relation lazily (stopping generation as soon as `limit`
+/// rows have been emitted).
+pub fn scan_limit(ctx: &ScanContext, oid: Oid, req: &ScanRequest, limit: Option<usize>) -> Result<Vec<Row>> {
+    if limit == Some(0) {
+        let _ = lookup(oid).ok_or_else(|| PgError::internal(format!("no virtual relation with OID {oid}")))?;
+        return Ok(Vec::new());
     }
+    let mut rows = match limit {
+        Some(n) => Vec::with_capacity(n.min(64)),
+        None => Vec::new(),
+    };
+    scan_stream(ctx, oid, req, &mut |row| {
+        rows.push(row);
+        if limit.is_some_and(|n| rows.len() >= n) {
+            Ok(ControlFlow::Break(()))
+        } else {
+            Ok(ControlFlow::Continue(()))
+        }
+    })?;
     Ok(rows)
 }
 
@@ -282,5 +332,23 @@ mod tests {
             assert!(seen.insert(r.0), "duplicate producer for {}", r.0);
         }
         assert_eq!(seen.len(), 213);
+    }
+
+    #[test]
+    fn streaming_limit_one_produces_only_one_row() {
+        let (_, env) = crate::testing::bootstrapped().unwrap();
+        let info = crate::session::NullSessionInfo;
+        let io = pgarbor_types::IoConfig::default();
+        let ctx = ScanContext { env: &env, session: &info, io_config: &io };
+        use crate::builtin::relid;
+        for oid in [relid::PG_PROC, relid::PG_TYPE, relid::PG_CLASS, relid::PG_ATTRIBUTE, relid::PG_OPERATOR, relid::PG_CAST] {
+            let before = rows_produced_on_this_thread();
+            let first = scan_limit(&ctx, oid, &ScanRequest::all(), Some(1)).unwrap();
+            let produced = rows_produced_on_this_thread() - before;
+            assert_eq!(first.len(), 1, "oid {oid} returned {} rows", first.len());
+            assert_eq!(produced, 1, "oid {oid} materialized {produced} rows for LIMIT 1");
+            let full = scan(&ctx, oid, &ScanRequest::all()).unwrap();
+            assert_eq!(first[0], full[0], "oid {oid} streamed row differs from full scan");
+        }
     }
 }

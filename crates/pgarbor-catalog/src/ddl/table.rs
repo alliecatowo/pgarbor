@@ -411,12 +411,12 @@ impl<'a> CatalogTxn<'a> {
                 col.generated = Some(g.kind);
                 col.default = Some(ColumnDefault {
                     oid: self.new_oid()?,
-                    expr: CatalogTxn::bind_self_deps(&g.expr, table_oid),
+                    expr: crate::pending::name_row_type(CatalogTxn::bind_self_deps(&g.expr, table_oid), rowtype),
                 });
             } else if let Some(d) = c.default.as_ref().filter(|d| !d.null_const) {
                 col.default = Some(ColumnDefault {
                     oid: self.new_oid()?,
-                    expr: CatalogTxn::bind_self_deps(d, table_oid),
+                    expr: crate::pending::name_row_type(CatalogTxn::bind_self_deps(d, table_oid), rowtype),
                 });
             }
             if needs_nn {
@@ -630,6 +630,32 @@ impl<'a> CatalogTxn<'a> {
         let toast = crate::model::relation::ToastTable { table: self.new_oid()?, index: self.new_oid()?, table_filenode: 0, index_filenode: 0, name: None, index_name: None };
         self.update_relation(relation, |r| {
             r.toast = Some(toast);
+            Ok(())
+        })
+    }
+
+    /// After a table rewrite (PG `make_new_heap` / `NewRelationCreateToastTable`), remove the TOAST
+    /// table if no live non-virtual column requires one anymore.
+    pub fn drop_unneeded_toast(&mut self, relation: Oid) -> Result<()> {
+        let Some(rel) = self.data().relations.get(&relation) else { return Ok(()) };
+        let Some(toast) = rel.toast.clone() else { return Ok(()) };
+        let stores = matches!(rel.kind, RelKind::Table | RelKind::MatView);
+        if !stores {
+            return Ok(());
+        }
+        let columns: Vec<StoredColumn> = rel
+            .columns
+            .iter()
+            .filter(|c| !c.dropped && c.generated != Some(GeneratedKind::Virtual))
+            .map(|c| StoredColumn { storage: c.storage, ..StoredColumn::from(c.type_id) })
+            .collect();
+        if needs_toast_table(&self.env()?, &columns)? {
+            return Ok(());
+        }
+        self.clear_descriptions(ObjClass::Relation.classid(), toast.table)?;
+        self.clear_descriptions(ObjClass::Relation.classid(), toast.index)?;
+        self.update_relation(relation, |r| {
+            r.toast = None;
             Ok(())
         })
     }

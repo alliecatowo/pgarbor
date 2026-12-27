@@ -67,7 +67,7 @@ use pgarbor_exec::{execute_with_channel, vacuum_relation, finish_vacuum, vacuum_
 use pgarbor_plan::Plan;
 use pgarbor_sql::classify::{classify_parsed, StmtClass, StmtFamily};
 use pgarbor_sql::extra_stmt::ExtraStatement;
-use pgarbor_sql::ir::{BoundCreateTableAs, BoundDrop, CopyDirection, BoundExecute, BoundExplain, BoundStatement, BoundVacuum, CopyTarget, MaintenanceKind};
+use pgarbor_sql::ir::{BoundCreateTableAs, BoundDrop, CopyDirection, BoundExecute, BoundExplain, BoundExpr, BoundStatement, BoundVacuum, CopyTarget, ExprKind, InsertSource, MaintenanceKind, RangeEntry, RangeKind};
 use pgarbor_sql::{BindOutput, RawStatement};
 use pgarbor_types::text::encoding::UTF8;
 use pgarbor_types::{Datum, TypeId};
@@ -157,19 +157,28 @@ impl Session {
     ) -> Result<StatementOutput> {
         let shared = Arc::clone(self.handle.shared());
         let text = raw.source.text().to_string();
-        let setting = |name| self.guc.show(name).ok();
-        let identified = matches!(setting("compute_query_id").as_deref(), Some("on" | "regress"))
-            && setting("track_activities").as_deref() != Some("off");
+        if shared.interrupts.take_memory_log() {
+            self.log_memory_contexts();
+        }
+        let identified = self.identifies_queries();
         let query_id = identified.then(|| crate::query_id::query_id(&text));
         shared.update_activity(|a| {
             a.query_id = query_id;
             a.state = BackendState::Active;
-            a.query = text;
+            a.query = text.clone();
             a.query_start_us = Some(started);
             a.state_change_ms = started / 1000;
         });
 
+        let pgss = crate::pg_stat_statements::global();
+        let pgss_t0 = (pgss.is_enabled() && !text.is_empty()).then(Instant::now);
         let outcome = self.run_statement_inner(raw, params);
+        if let (Some(t0), Ok(out)) = (pgss_t0, &outcome) {
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let qid = query_id.unwrap_or_else(|| crate::query_id::query_id(&text));
+            let rows = out.result.rows().len() as i64;
+            pgss.record_exec(self.user_oid, self.database_oid, qid, true, &text, elapsed_ms, rows);
+        }
 
         shared.interrupts.end_statement();
         let finished = now_unix_ms();
@@ -185,6 +194,13 @@ impl Session {
             a.wait = None;
         });
         outcome
+    }
+
+    /// Whether `pg_stat_activity.query_id` is reported for the statements of this session.
+    fn identifies_queries(&self) -> bool {
+        let setting = |name| self.guc.show(name).ok();
+        matches!(setting("compute_query_id").as_deref(), Some("on" | "regress"))
+            && setting("track_activities").as_deref() != Some("off")
     }
 
     /// The settings a client's query string is lexed under.
@@ -246,16 +262,25 @@ impl Session {
     /// ALTER of a view wait for its readers. A wait means the statement was bound against a catalog
     /// the lock holder may have changed: bind it again.
     pub(crate) fn lock_views(&mut self, views: &[pgarbor_common::Oid]) -> Result<()> {
-        self.lock_named(views.iter().map(|view| (*view, LockMode::AccessShare)).collect())
+        match views {
+            [] => Ok(()),
+            &[view] => self.lock_named(&[(view, LockMode::AccessShare)]),
+            many => {
+                let locks: Vec<_> = many.iter().map(|&view| (view, LockMode::AccessShare)).collect();
+                self.lock_named(&locks)
+            }
+        }
     }
 
     /// Lock the relations that `bound` names, which is prepared but does not run now, as PG's analysis
     /// does. Fails like [`Session::lock_views`] if `bound` may be out of date.
     pub(crate) fn lock_prepared(&mut self, bound: &BoundStatement) -> Result<()> {
-        if self.txn.as_ref().map_or(true, |t| !t.has_snapshot()) {
+        if self.txn.as_ref().map_or(true, |t| !t.has_snapshot()) || self.env.is_none() {
             return Ok(());
         }
-        let Some(env) = self.env.clone() else { return Ok(()) };
+        if let Some(oid) = simple_dml_lock_oid(bound) {
+            return self.lock_named(&[(oid, LockMode::RowExclusive)]);
+        }
         let written = match bound {
             BoundStatement::Insert(i) => Some(i.target.oid),
             BoundStatement::Update(u) => Some(u.target.oid),
@@ -264,45 +289,54 @@ impl Session {
             BoundStatement::Query(_) => None,
             _ => return Ok(()),
         };
-        let mut locks: Vec<_> = written.map(|oid| (oid, LockMode::RowExclusive)).into_iter().collect();
-        for object in pgarbor_sql::deparse::query::statement_dependencies(&env, bound)? {
-            let relation = object.class == ObjClass::Relation && env.snapshot().relation(object.oid).is_some();
-            if relation && !locks.iter().any(|(oid, _)| *oid == object.oid) {
-                locks.push((object.oid, LockMode::AccessShare));
+        let locks = {
+            let Some(env) = self.env.as_ref() else { return Ok(()) };
+            let mut locks: Vec<_> = written.map(|oid| (oid, LockMode::RowExclusive)).into_iter().collect();
+            for object in pgarbor_sql::deparse::query::statement_dependencies(env, bound)? {
+                let relation = object.class == ObjClass::Relation && env.snapshot().relation(object.oid).is_some();
+                if relation && !locks.iter().any(|(oid, _)| *oid == object.oid) {
+                    locks.push((object.oid, LockMode::AccessShare));
+                }
             }
-        }
-        self.lock_named(locks)
+            locks
+        };
+        self.lock_named(&locks)
     }
 
-    fn lock_named(&mut self, locks: Vec<(pgarbor_common::Oid, LockMode)>) -> Result<()> {
+    fn lock_named(&mut self, locks: &[(pgarbor_common::Oid, LockMode)]) -> Result<()> {
         if locks.is_empty() || self.block == BlockState::Failed {
             return Ok(());
         }
-        let basis = self.env.as_ref().map(|env| Basis(Arc::new(env.snapshot().clone())));
-        let txn = self.live_txn()?;
         let mut waited = false;
-        for &(relation, mode) in &locks {
-            if txn.lock_relation(relation, mode, WaitPolicy::NoWait)? == AcquireResult::NotAvailable {
-                txn.lock_relation(relation, mode, WaitPolicy::Block)?;
-                waited = true;
+        let uses_stmt_snap;
+        {
+            let txn = self.live_txn()?;
+            for &(relation, mode) in locks {
+                if txn.lock_relation(relation, mode, WaitPolicy::NoWait)? == AcquireResult::NotAvailable {
+                    txn.lock_relation(relation, mode, WaitPolicy::Block)?;
+                    waited = true;
+                }
             }
+            uses_stmt_snap = txn.isolation().uses_statement_snapshot();
         }
         // A catalog change can commit before even the nonblocking grant, so
         // validate the binding after every lock has been acquired.
-        let catalog_keys = [&pgarbor_catalog::ddl_lock_key()[..], &pgarbor_catalog::shared_ddl_lock_key()[..]];
-        let current = if waited && txn.isolation().uses_statement_snapshot() {
-            txn.snapshot_matches_head(None)?
+        let catalog_keys = catalog_lock_keys();
+        let current = if waited && uses_stmt_snap {
+            self.live_txn()?.snapshot_matches_head(None)?
+        } else if self.live_txn()?.snapshot_matches_head(Some(&catalog_keys))? {
+            true
         } else {
             // Catalog changes that leave these relations alone, other sessions' own tables say, do not count.
-            txn.snapshot_matches_head(Some(&catalog_keys))? || {
-                txn.set_statement_basis(basis);
-                let kv = txn.kv("");
-                let mut concerned = false;
-                for (relation, _) in &locks {
-                    concerned = concerned || pgarbor_exec::txn::catalog_change_concerns(&kv, *relation)?;
-                }
-                !concerned
+            let basis = self.env.as_ref().map(|env| Basis(Arc::new(env.snapshot().clone())));
+            let txn = self.live_txn()?;
+            txn.set_statement_basis(basis);
+            let kv = txn.kv("");
+            let mut concerned = false;
+            for (relation, _) in locks {
+                concerned = concerned || pgarbor_exec::txn::catalog_change_concerns(&kv, *relation)?;
             }
+            !concerned
         };
         if !current {
             return Err(pgarbor_exec::error::catalog_retry());
@@ -429,6 +463,19 @@ impl Session {
         };
         let BindOutput { mut statement, param_types, notices: bind_notices, views, .. } = bound;
         notices.extend(bind_notices);
+        // What the analysis of a plannable statement shares with equal ones replaces the hash of its text.
+        if matches!(
+            statement,
+            BoundStatement::Query(_)
+                | BoundStatement::Insert(_)
+                | BoundStatement::Update(_)
+                | BoundStatement::Delete(_)
+                | BoundStatement::Merge(_)
+        ) && self.identifies_queries()
+        {
+            let query_id = Some(pgarbor_sql::jumble::query_id(&statement));
+            self.handle.shared().update_activity(|a| a.query_id = query_id);
+        }
         if let BoundStatement::Explain(explain) = &statement {
             if let Some((n, position)) = explain.options.unbound_param {
                 if n as usize > params.values.len() {
@@ -582,7 +629,15 @@ impl Session {
         // Step 5 (plannable statements) and step 6 (execute).
         // A generic plan (EXPLAIN EXECUTE under force_generic_plan) shows `$n`, not the supplied values.
         let plan_values: &[Datum] = if generic_explain.is_some() { &[] } else { &values };
+        let pgss = crate::pg_stat_statements::global();
+        let plan_t0 = pgss.is_enabled().then(Instant::now);
         let plan = self.plan_statement(&statement, &types, plan_values)?;
+        if let (Some(t0), Some(_)) = (plan_t0, plan.as_ref()) {
+            let plan_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let text = raw.source.text();
+            let qid = pgarbor_sql::jumble::query_id(&statement);
+            pgss.record_plan(self.user_oid, self.database_oid, qid, true, text, plan_ms);
+        }
         let env = self
             .env
             .clone()
@@ -631,6 +686,16 @@ impl Session {
         let (exec_result, side) = executed?;
         notices.extend(side.notices);
         self.set_rule_results(&env, rule_rows)?;
+        // Enable in-process `pg_stat_statements` collection once the extension is loaded.
+        if let BoundStatement::Ext(ext) = &statement {
+            if matches!(
+                ext.as_ref(),
+                pgarbor_catalog::ddl::ext_spec::ExtDdl::CreateExtension { name, .. }
+                    if name == "pg_stat_statements"
+            ) {
+                crate::pg_stat_statements::global().set_enabled(true);
+            }
+        }
 
         match exec_result {
             ExecResult::Empty => Ok(StatementResult::Empty),
@@ -705,15 +770,29 @@ impl Session {
             }
         }
         // The caller ends the statement's transaction as it does for any other.
-        self.ensure_txn()?;
-        if own_transactions {
-            let txn = self.live_txn()?;
-            txn.set_limits(limits);
-            txn.begin_statement()?;
+        let mut attempt = 0;
+        let queued = self.pending_notices.len();
+        loop {
+            attempt += 1;
+            self.ensure_txn()?;
+            if own_transactions || attempt > 1 {
+                let txn = self.live_txn()?;
+                txn.set_limits(limits);
+                txn.begin_statement()?;
+            }
+            let env = self.refresh_env()?;
+            match self.with_exec(command, &env, Vec::new(), Vec::new(), |cx| finish_vacuum(cx, v)) {
+                Ok(((), side)) => {
+                    notices.extend(side.notices);
+                    break;
+                }
+                Err(e) if attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) && self.read_committed() => {
+                    self.pending_notices.truncate(queued);
+                    self.end_transaction(false)?;
+                }
+                Err(e) => return Err(e),
+            }
         }
-        let env = self.refresh_env()?;
-        let ((), side) = self.with_exec(command, &env, Vec::new(), Vec::new(), |cx| finish_vacuum(cx, v))?;
-        notices.extend(side.notices);
         Ok(StatementResult::Command { tag: command.to_string() })
     }
 
@@ -938,6 +1017,91 @@ fn maintenance_command(kind: &MaintenanceKind) -> &'static str {
     }
 }
 
+fn catalog_lock_keys() -> [&'static [u8]; 2] {
+    static KEYS: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
+    let (local, shared) = KEYS.get_or_init(|| {
+        (pgarbor_catalog::ddl_lock_key(), pgarbor_catalog::shared_ddl_lock_key())
+    });
+    [local.as_slice(), shared.as_slice()]
+}
+
+fn is_single_target_rt(range_table: &[RangeEntry], target_oid: pgarbor_common::Oid) -> bool {
+    matches!(
+        range_table,
+        [RangeEntry { kind: RangeKind::Relation { oid, sample: None, .. }, .. }] if *oid == target_oid
+    )
+}
+
+/// Returns `true` when `expr` cannot produce any `ObjClass::Relation` dependency or lookup error
+/// in `pgarbor_sql::deparse::query::statement_dependencies` on a single-target range table.
+fn expr_has_no_relation_deps(expr: &BoundExpr) -> bool {
+    let mut ok = true;
+    expr.walk(&mut |node| {
+        if !ok {
+            return false;
+        }
+        match &node.kind {
+            ExprKind::SubLink(_)
+            | ExprKind::SubPlan(_)
+            | ExprKind::FieldSelect(_)
+            | ExprKind::Const(Datum::Oid(_))
+            | ExprKind::Xml(_) => {
+                ok = false;
+                false
+            }
+            ExprKind::Column(c) if c.attnum >= 1 && (c.levels_up != 0 || c.rt_index != 1) => {
+                ok = false;
+                false
+            }
+            _ => true,
+        }
+    });
+    ok
+}
+
+/// Fast path for `lock_prepared`: returns `Some(target_oid)` when a bound DML statement can only
+/// lock its single target relation with `RowExclusive` (matching `statement_dependencies` with
+/// zero `CatalogEnv` clone, zero AST dep collector allocations, and zero `Vec` allocation).
+fn simple_dml_lock_oid(bound: &BoundStatement) -> Option<pgarbor_common::Oid> {
+    match bound {
+        BoundStatement::Update(u)
+            if u.ctes.is_empty()
+                && u.from.is_empty()
+                && is_single_target_rt(&u.range_table, u.target.oid)
+                && u.assignments.iter().all(|a| expr_has_no_relation_deps(&a.value))
+                && u.where_.as_ref().is_none_or(expr_has_no_relation_deps)
+                && u.returning.iter().all(|t| expr_has_no_relation_deps(&t.expr)) =>
+        {
+            Some(u.target.oid)
+        }
+        BoundStatement::Delete(d)
+            if d.ctes.is_empty()
+                && d.using.is_empty()
+                && is_single_target_rt(&d.range_table, d.target.oid)
+                && d.where_.as_ref().is_none_or(expr_has_no_relation_deps)
+                && d.returning.iter().all(|t| expr_has_no_relation_deps(&t.expr)) =>
+        {
+            Some(d.target.oid)
+        }
+        BoundStatement::Insert(i)
+            if i.ctes.is_empty()
+                && i.on_conflict.is_none()
+                && is_single_target_rt(&i.range_table, i.target.oid)
+                && match &i.source {
+                    InsertSource::DefaultValues => true,
+                    InsertSource::Values(rows) => {
+                        rows.iter().flatten().all(expr_has_no_relation_deps)
+                    }
+                    InsertSource::Query(_) => false,
+                }
+                && i.returning.iter().all(|t| expr_has_no_relation_deps(&t.expr)) =>
+        {
+            Some(i.target.oid)
+        }
+        _ => None,
+    }
+}
+
 /// Wall-clock milliseconds since the unix epoch for `pg_stat_activity` (0 if the clock is before 1970).
 fn now_unix_us() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0)
@@ -1126,5 +1290,81 @@ mod tests {
         let tags: Vec<&str> = outs.iter().map(|o| o.result.tag()).collect();
         assert_eq!(tags, vec!["CREATE TABLE", "INSERT 0 1", "SELECT 1"]);
         assert_eq!(outs[2].result.rows().len(), 1);
+    }
+
+    #[test]
+    fn simple_dml_lock_oid_matches_single_table_dml_and_rejects_extra_deps() -> Result<()> {
+        let db = crate::database::Database::in_memory()?;
+        let mut s = db.session("main", crate::types::SessionOptions::default())?;
+        s.simple_query(
+            "CREATE TABLE lpa (id int PRIMARY KEY, b int NOT NULL);
+             CREATE TABLE lpb (id int PRIMARY KEY, b int NOT NULL);
+             CREATE VIEW lpv AS SELECT id, b FROM lpa;",
+        )?;
+        let bind_sql = |s: &mut Session, sql: &str, declared: &[TypeId]| -> Result<BoundStatement> {
+            s.ensure_txn()?;
+            s.live_txn()?.begin_statement()?;
+            s.refresh_env()?;
+            let raw = pgarbor_sql::parse_one(sql)?;
+            let out = s.bind_statement(&raw, declared)?.statement;
+            s.end_transaction(true)?;
+            Ok(out)
+        };
+        for sql in [
+            "UPDATE lpa SET b = b + 1 WHERE id = $1",
+            "INSERT INTO lpa VALUES ($1, 10)",
+            "DELETE FROM lpa WHERE id = $1",
+        ] {
+            let bound = bind_sql(&mut s, sql, &[TypeId::INT4])?;
+            assert!(simple_dml_lock_oid(&bound).is_some(), "expected fast path for: {sql}");
+        }
+        for sql in [
+            "UPDATE lpa SET b = lpb.b FROM lpb WHERE lpa.id = lpb.id",
+            "UPDATE lpa SET b = (SELECT b FROM lpb WHERE lpb.id = lpa.id) WHERE id = 1",
+            "INSERT INTO lpa SELECT id, b FROM lpb",
+            "WITH x AS (SELECT 1 AS k) DELETE FROM lpa WHERE id IN (SELECT k FROM x)",
+            "SELECT * FROM lpa",
+            "UPDATE lpa SET b = 'lpb'::regclass::oid::int WHERE id = 1",
+            "INSERT INTO lpa VALUES (1, 2) ON CONFLICT (id) DO NOTHING",
+        ] {
+            let bound = bind_sql(&mut s, sql, &[])?;
+            assert_eq!(simple_dml_lock_oid(&bound), None, "expected fallback for: {sql}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lock_prepared_fast_path_locks_target_and_rejects_stale_catalog() -> Result<()> {
+        use pgarbor_types::Datum;
+        let db = crate::database::Database::in_memory()?;
+        let mut reader = db.session("main", crate::types::SessionOptions::default())?;
+        let mut writer = db.session("main", crate::types::SessionOptions::default())?;
+        writer.simple_query("CREATE TABLE lpt (id int PRIMARY KEY, b int NOT NULL)")?;
+
+        reader.ensure_txn()?;
+        reader.live_txn()?.begin_statement()?;
+        reader.refresh_env()?;
+        let raw = pgarbor_sql::parse_one("UPDATE lpt SET b = b + 1 WHERE id = $1")?;
+        let bound = reader.bind_statement(&raw, &[TypeId::INT4])?.statement;
+        let oid = simple_dml_lock_oid(&bound).expect("fast path oid");
+        reader.lock_prepared(&bound)?;
+        let locked = reader.query(
+            "SELECT l.relation::bigint, l.mode::text FROM pg_locks l
+             WHERE l.relation = $1 AND l.mode = 'RowExclusiveLock'",
+            &[Datum::Oid(oid)],
+        )?;
+        assert_eq!(locked.rows().len(), 1);
+        reader.end_transaction(true)?;
+
+        // Stale catalog between bind and lock_prepared must still trigger catalog_retry.
+        reader.ensure_txn()?;
+        reader.live_txn()?.begin_statement()?;
+        reader.refresh_env()?;
+        let bound = reader.bind_statement(&raw, &[TypeId::INT4])?.statement;
+        writer.simple_query("ALTER TABLE lpt ADD COLUMN extra int DEFAULT 0")?;
+        let err = reader.lock_prepared(&bound).expect_err("stale catalog");
+        assert!(is_catalog_retry(&err));
+        reader.end_transaction(false)?;
+        Ok(())
     }
 }

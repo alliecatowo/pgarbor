@@ -57,6 +57,7 @@ use crate::snapshot::{CatalogSnapshot, ClassRef};
 use pgarbor_common::{Oid, Result};
 use pgarbor_types::registry::TypeInfo;
 use pgarbor_types::{io, Datum, TypeEnv, TypeId};
+use std::ops::ControlFlow;
 
 /// Producer for `pg_attribute`.
 #[derive(Clone, Copy, Debug)]
@@ -67,12 +68,31 @@ impl VirtualRelation for PgAttribute {
         relid::PG_ATTRIBUTE
     }
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        self.scan_stream(ctx, req, &mut |row| {
+            rows.push(row);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(rows)
+    }
+    fn scan_stream(
+        &self,
+        ctx: &ScanContext,
+        req: &ScanRequest,
+        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
         let schema = self.schema()?;
         let mut out = Vec::new();
         for oid in candidate_relids(ctx.env.snapshot(), req.oid_eq_on(0)) {
+            out.clear();
             push_attribute_rows(ctx, schema, oid, &mut out)?;
+            for row in out.drain(..) {
+                if emit(row)?.is_break() {
+                    return Ok(());
+                }
+            }
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -85,6 +105,19 @@ impl VirtualRelation for PgAttrdef {
         relid::PG_ATTRDEF
     }
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        self.scan_stream(ctx, req, &mut |row| {
+            rows.push(row);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(rows)
+    }
+    fn scan_stream(
+        &self,
+        ctx: &ScanContext,
+        req: &ScanRequest,
+        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
         let schema = self.schema()?;
         let snap = ctx.env.snapshot();
         let mut out = Vec::new();
@@ -92,15 +125,26 @@ impl VirtualRelation for PgAttrdef {
             Some(adrelid) => {
                 if let Some(rel) = snap.relation(adrelid) {
                     push_attrdef_rows(ctx.env, schema, rel, &mut out)?;
+                    for row in out.drain(..) {
+                        if emit(row)?.is_break() {
+                            return Ok(());
+                        }
+                    }
                 }
             }
             None => {
                 for rel in snap.user_relations() {
+                    out.clear();
                     push_attrdef_rows(ctx.env, schema, rel, &mut out)?;
+                    for row in out.drain(..) {
+                        if emit(row)?.is_break() {
+                            return Ok(());
+                        }
+                    }
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -436,8 +480,15 @@ fn push_index_rows(ctx: &ScanContext, schema: &'static SystemRel, ix: &Index, ou
         let (type_oid, typmod) =
             if stored == 0 || stored == declared.oid { (declared.oid, declared.typmod) } else { (stored, -1) };
         let info = type_meta(ctx, type_oid)?;
-        // A column key has the column's dimensions, an expression has none.
-        let ndims = key.column.and_then(|a| table.and_then(|t| t.column(a))).map_or(0, |c| c.ndims as i16);
+        // A column key has the column's dimensions and storage (PG `ConstructTupleDescriptor` /
+        // `SetIndexStorageProperties`); an expression key or type-changing opclass uses the key type's defaults.
+        let src_col = key.column.and_then(|a| table.and_then(|t| t.column(a)));
+        let ndims = src_col.map_or(0, |c| c.ndims as i16);
+        let storage = if stored == 0 || stored == declared.oid {
+            src_col.and_then(|c| c.storage).unwrap_or(info.storage)
+        } else {
+            info.storage
+        };
         out.push(attr_row(
             schema,
             AttrFields {
@@ -449,7 +500,7 @@ fn push_index_rows(ctx: &ScanContext, schema: &'static SystemRel, ix: &Index, ou
                 len: info.len,
                 byval: info.byval,
                 align: info.align,
-                storage: info.storage,
+                storage,
                 compression: 0,
                 ndims,
                 not_null: false,
@@ -519,7 +570,7 @@ fn push_attrdef_rows(env: &CatalogEnv, schema: &'static SystemRel, rel: &Relatio
             b.set("oid", d::oid(def.oid))
                 .set("adrelid", d::oid(rel.oid))
                 .set("adnum", d::int2(col.attnum))
-                .set("adbin", d::text(&env.list_stored(TextOwner::Relation(rel.oid), &def.expr)));
+                .set("adbin", d::text(&env.tree_stored(TextOwner::Relation(rel.oid), &def.expr, Some(col.type_id))));
             out.push(b.finish()?);
         }
     }

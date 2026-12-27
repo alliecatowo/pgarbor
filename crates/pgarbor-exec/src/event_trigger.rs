@@ -223,18 +223,45 @@ pub(crate) fn record_ddl(before: &CatalogEnv, outcome: &DdlOutcome) -> Result<()
     if FRAME.with(|f| f.borrow().is_none()) {
         return Ok(());
     }
+    let toast_of = |addr: &ObjectAddress| {
+        (addr.class == ObjClass::Relation && addr.sub_id == 0)
+            .then(|| before.snapshot().relation(addr.oid).and_then(|r| r.toast.clone()))
+            .flatten()
+    };
+    let mut deferred_toast = std::collections::HashSet::new();
+    for addr in &outcome.dropped {
+        if let Some(toast) = toast_of(addr) {
+            deferred_toast.insert(toast.table);
+            deferred_toast.insert(toast.index);
+        }
+    }
     let mut dropped = Vec::new();
     for addr in &outcome.dropped {
+        // TOAST tables and indexes owned by a dropped relation are emitted at that relation's slot
+        // below, after its row types and `_RETURN` rule in PG's output order.
+        if addr.class == ObjClass::Relation && addr.sub_id == 0 && deferred_toast.contains(&addr.oid) {
+            continue;
+        }
         // Objects without a PG identity in this catalog are not listed.
         if let Some((ident, temporary)) = listed_identity(before, addr, true)? {
             let original = outcome.dropped_original.contains(addr);
             let normal = outcome.dropped_normal.contains(addr);
+            let at = view_types_start(&dropped, before, addr.oid);
             // A view's `_RETURN` rule goes with it: it is no object of its own in this catalog, and
             // shares the view's OID. PG removes it ahead of the view's row types.
             if let Some(rule) = return_rule(before, addr) {
                 if let Some((ident, temporary)) = listed_identity(before, &rule, true)? {
-                    let at = view_types_start(&dropped, before, addr.oid);
                     dropped.insert(at, Listed { addr: rule, ident, original: false, normal, temporary });
+                }
+            }
+            // PG `performDeletion`: output order is relation, rowtype, array_type, [_RETURN rule],
+            // toast table, toast index. `dropped` is reversed on read, so insert toast before `at`.
+            if let Some(toast) = toast_of(addr) {
+                for oid in [toast.table, toast.index] {
+                    let taddr = ObjectAddress::relation(oid);
+                    if let Some((ident, temporary)) = listed_identity(before, &taddr, true)? {
+                        dropped.insert(at, Listed { addr: taddr, ident, original: false, normal: false, temporary });
+                    }
                 }
             }
             dropped.push(Listed { addr: *addr, ident, original, normal, temporary });

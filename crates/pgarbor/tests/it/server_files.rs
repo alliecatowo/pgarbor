@@ -4,6 +4,7 @@
 use crate::support;
 
 use pgarbor::{Database, Session};
+use pgarbor::OpenOptions;
 use pgarbor_types::Datum;
 use support::{execute, rows, session};
 
@@ -144,5 +145,59 @@ fn there_is_no_log_file_to_rotate() {
     assert_eq!(
         results[0].notices.iter().map(|n| n.message.as_str()).collect::<Vec<_>>(),
         ["rotation not possible because log collection not active"]
+    );
+}
+
+#[test]
+fn the_database_file_and_the_lock_file_are_the_data_directory() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("a.pga");
+    let db = Database::create(&path, OpenOptions::default()).expect("create");
+    std::fs::write(pgarbor::server_lock_file(&path), "1234\nsomewhere\n").expect("lock file");
+    // Another file beside them is not the server's.
+    std::fs::write(dir.path().join("other"), "x").expect("other");
+    let mut s = session(&db, "main");
+    assert_eq!(
+        rows(&mut s, "SELECT f FROM pg_ls_dir('.') AS f ORDER BY 1"),
+        vec![vec![Datum::text("a.pga")], vec![Datum::text("postmaster.pid")]]
+    );
+    assert_eq!(value(&mut s, "SELECT pg_read_file('postmaster.pid')"), Datum::text("1234\nsomewhere\n"));
+    assert_eq!(value(&mut s, "SELECT pg_read_file('postmaster.pid', 1, 2)"), Datum::text("23"));
+    assert_eq!(value(&mut s, "SELECT pg_read_file('postmaster.pid', -6, 5)"), Datum::text("where"));
+    let length = std::fs::metadata(&path).expect("metadata").len() as i64;
+    assert_eq!(
+        rows(&mut s, "SELECT size, isdir FROM pg_stat_file('a.pga')"),
+        vec![vec![Datum::Int8(length), Datum::Bool(false)]]
+    );
+    assert!(failure(&mut s, "SELECT pg_read_file('other')").starts_with("58P01 "));
+}
+
+#[test]
+fn pg_control_reads_the_database_file() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int)");
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT pg_control_version > 0, catalog_version_no, system_identifier <> 0 FROM pg_control_system()"
+        ),
+        vec![vec![Datum::Bool(true), Datum::Int4(202_506_291), Datum::Bool(true)]]
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT c.checkpoint_lsn = pg_current_wal_lsn(), c.next_oid > 't'::regclass::oid, c.redo_wal_file = pg_walfile_name(c.redo_lsn) \
+             FROM pg_control_checkpoint() AS c"
+        ),
+        vec![vec![Datum::Bool(true); 3]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT min_recovery_end_timeline, end_of_backup_record_required FROM pg_control_recovery()"),
+        vec![vec![Datum::Int4(0), Datum::Bool(false)]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT database_block_size, bytes_per_wal_segment, max_identifier_length FROM pg_control_init()"),
+        vec![vec![Datum::Int4(8192), Datum::Int4(16_777_216), Datum::Int4(64)]]
     );
 }

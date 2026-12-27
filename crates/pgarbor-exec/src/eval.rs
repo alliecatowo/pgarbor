@@ -363,6 +363,15 @@ fn eval_sql_value(ex: &mut Executor, op: SqlValueOp, ty: TypeId) -> Result<Datum
             let oid = ex.se().env.current_user();
             Ok(Datum::Text(role_name(ex, oid)?))
         }
+        SqlValueOp::LostColumn { attnum, has, expected, .. } => Err(match has {
+            None => PgError::new(SqlState::UNDEFINED_COLUMN, format!("attribute {attnum} of type record has been dropped")),
+            Some(now) => {
+                let env = &ex.se().env;
+                let name = |oid| pgarbor_types::names::format_type(env, oid, -1);
+                PgError::new(SqlState::DATATYPE_MISMATCH, format!("attribute {attnum} of type record has wrong type"))
+                    .with_detail(format!("Table has type {}, but query expects {}.", name(now)?, name(expected)?))
+            }
+        }),
         SqlValueOp::SessionUser => {
             let oid = ex.se().env.session_user();
             Ok(Datum::Text(role_name(ex, oid)?))
@@ -638,12 +647,12 @@ mod tests {
     fn grouping_reads_mask_slot() {
         // GROUPING(k0, k1) with k1 not grouped (mask bit 1 set): 0*2 + 1 = 1.
         let g = BoundExpr::new(
-            ExprKind::Grouping(Box::new(GroupingExpr { args: vec![0, 1], mask_slot: Some(0), levels_up: 0 })),
+            ExprKind::Grouping(Box::new(GroupingExpr { args: vec![0, 1], exprs: Vec::new(), mask_slot: Some(0), levels_up: 0 })),
             TypeId::INT4,
         );
         assert_eq!(run_with(&g, &[Datum::Int8(0b10)], Vec::new()).unwrap(), Datum::Int4(1));
         let unresolved = BoundExpr::new(
-            ExprKind::Grouping(Box::new(GroupingExpr { args: vec![0], mask_slot: None, levels_up: 0 })),
+            ExprKind::Grouping(Box::new(GroupingExpr { args: vec![0], exprs: Vec::new(), mask_slot: None, levels_up: 0 })),
             TypeId::INT4,
         );
         assert_eq!(run(&unresolved).unwrap_err().sqlstate.code(), "XX000");

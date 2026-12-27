@@ -107,6 +107,7 @@ pub fn builtin_with_body(env: &CatalogEnv, oid: Oid) -> Option<Function> {
     let p = builtin_proc(oid)?;
     let arg = |ty: &Oid| FuncArg { name: String::new(), type_oid: *ty, mode: ArgMode::In, default: None };
     Some(Function {
+        probin: None,
         oid,
         name: p.name.to_string(),
         namespace: p.namespace,

@@ -501,10 +501,83 @@ fn resolve_name(b: &mut Binder, qualifier: &[String], name: &str, pos: Option<u3
     } else if let Some(found) = scope::resolve_column(b, qualifier, name, pos, false)? {
         return Ok(found.expr);
     }
-    match scope::resolve_column(b, qualifier, name, pos, true)? {
-        Some(found) => Ok(found.expr),
-        None => Err(diag::undefined_column(qualifier.last().map(|q| q.as_str()), name, pos)),
+    match scope::resolve_column(b, qualifier, name, pos, true) {
+        Ok(Some(found)) => Ok(found.expr),
+        Ok(None) => Err(lateral_target_ref_error(b, qualifier, name, pos)
+            .unwrap_or_else(|| diag::undefined_column(qualifier.last().map(|q| q.as_str()), name, pos))),
+        Err(e) if e.sqlstate == SqlState::UNDEFINED_COLUMN || e.sqlstate == SqlState::UNDEFINED_TABLE => {
+            Err(lateral_target_ref_error(b, qualifier, name, pos).unwrap_or(e))
+        }
+        Err(e) => Err(e),
     }
+}
+
+/// PG `check_lateral_ref_ok` for an UPDATE/DELETE target referenced inside a `LATERAL` subquery
+/// of its own FROM/USING clause.
+fn lateral_target_ref_error(b: &Binder, qualifier: &[String], name: &str, pos: Option<u32>) -> Option<PgError> {
+    if !b.expanding_views.is_empty() || !b.expanding_policies.is_empty() {
+        return None;
+    }
+    let active = b.scratch.get(super::from::LATERAL_ACTIVE_SCOPES)?;
+    let mut active_levels: Vec<usize> = active.split(',').filter_map(|s| s.parse().ok()).collect();
+    active_levels.sort_unstable();
+    for level in active_levels.into_iter().rev() {
+        let Some(scope) = b.scopes.get(level) else { continue };
+        if !matches!(scope.kind, scope::ScopeKind::Update | scope::ScopeKind::Delete) {
+            continue;
+        }
+        for item in &scope.namespace {
+            if item.rt_index != Some(1) || !item.lateral_only || item.lateral_ok {
+                continue;
+            }
+            let Some(alias) = item.alias.as_deref() else { continue };
+            let matches_ref = match qualifier {
+                [] => {
+                    item.cols_visible
+                        && (item.columns.iter().any(|c| !c.dropped && c.name == name)
+                            || (scope::system_attnum(name).is_some()
+                                && scope
+                                    .range_table
+                                    .first()
+                                    .is_some_and(|e| matches!(e.kind, crate::ir::RangeKind::Relation { pseudo: None, .. }))))
+                }
+                [table] => item.rel_visible && alias == table.as_str(),
+                [schema, table] => {
+                    if !item.rel_visible {
+                        false
+                    } else if let Some(entry) = scope.range_table.first() {
+                        if entry.written_alias {
+                            false
+                        } else {
+                            let target_oid = item.view.map(|v| v.oid).or_else(|| entry.relation_oid());
+                            let named_oid = b.env.lookup_class(Some(schema), table).ok().flatten().and_then(|c| match c {
+                                pgarbor_catalog::snapshot::ClassRef::Relation(oid)
+                                | pgarbor_catalog::snapshot::ClassRef::Sequence(oid) => Some(oid),
+                                _ => None,
+                            });
+                            target_oid.is_some() && target_oid == named_oid
+                        }
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if matches_ref {
+                return Some(diag::with_position(
+                    PgError::new(
+                        SqlState::INVALID_COLUMN_REFERENCE,
+                        format!("invalid reference to FROM-clause entry for table \"{alias}\""),
+                    )
+                    .with_hint(format!(
+                        "There is an entry for table \"{alias}\", but it cannot be referenced from this part of the query."
+                    )),
+                    pos,
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// A sign binds tighter than `^` in PostgreSQL (`-2 ^ 2` is 4), but sqlparser reads `-(2 ^ 2)`.
@@ -1337,5 +1410,107 @@ mod tests {
         let err = crate::binder::dispatch::bind_statement(&statement, &ctx).err().expect("rejected");
         assert_eq!(err.sqlstate, SqlState::UNDEFINED_TABLE);
         assert_eq!(err.message, "missing FROM-clause entry for table \"b\"");
+    }
+
+    #[test]
+    fn update_delete_lateral_target_reference_matches_pg18() {
+        use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec};
+        use pgarbor_catalog::model::relation::Persistence;
+        use pgarbor_catalog::model::RelKind;
+        use pgarbor_types::TypeId;
+
+        let (mut kv, env) = testing::bootstrapped().expect("bootstrap catalog");
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            t.create_table(&CreateTableSpec {
+                namespace: 2200,
+                name: "xx1".to_string(),
+                owner: 10,
+                kind: RelKind::Table,
+                persistence: Persistence::Permanent,
+                columns: vec![ColumnSpec::new("x1", TypeId::INT4), ColumnSpec::new("x2", TypeId::INT4)],
+                constraints: Vec::new(),
+                options: Vec::new(),
+                if_not_exists: false,
+                inherits: Vec::new(),
+                extra: Default::default(),
+            })?;
+            t.create_table(&CreateTableSpec {
+                namespace: 2200,
+                name: "int4_tbl".to_string(),
+                owner: 10,
+                kind: RelKind::Table,
+                persistence: Persistence::Permanent,
+                columns: vec![ColumnSpec::new("f1", TypeId::INT4)],
+                constraints: Vec::new(),
+                options: Vec::new(),
+                if_not_exists: false,
+                inherits: Vec::new(),
+                extra: Default::default(),
+            })?;
+            Ok(())
+        })
+        .expect("tables created");
+
+        let ctx = BindContext {
+            env: &env,
+            session: BindSession { database: "postgres".to_string() },
+            io_config: IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+
+        for (sql, alias) in [
+            ("update xx1 set x2 = f1 from lateral (select * from int4_tbl where f1 = x1) ss", "xx1"),
+            ("update xx1 set x2 = f1 from lateral (select * from int4_tbl where f1 = xx1.x1) ss", "xx1"),
+            ("update xx1 set x2 = f1 from lateral (select * from int4_tbl where f1 = (select x1)) ss", "xx1"),
+            ("update xx1 set x2 = f1 from lateral (select * from (select x1) s) ss", "xx1"),
+            ("update xx1 as u set x2 = f1 from lateral (select * from int4_tbl where f1 = x1) ss", "u"),
+            ("delete from xx1 using lateral (select * from int4_tbl where f1 = x1) ss", "xx1"),
+            ("delete from xx1 using lateral (select * from int4_tbl where f1 = xx1.x1) ss", "xx1"),
+        ] {
+            let stmt = crate::parser::parse_one(sql).expect("parses");
+            let err = crate::binder::dispatch::bind_statement(&stmt, &ctx).expect_err("must fail");
+            assert_eq!(err.sqlstate, SqlState::INVALID_COLUMN_REFERENCE, "{sql}: {err:?}");
+            assert_eq!(
+                err.message,
+                format!("invalid reference to FROM-clause entry for table \"{alias}\""),
+                "{sql}"
+            );
+            assert_eq!(
+                err.hint.as_deref(),
+                Some(format!("There is an entry for table \"{alias}\", but it cannot be referenced from this part of the query.").as_str()),
+                "{sql}"
+            );
+            assert!(err.detail.is_none(), "{sql}: unexpected detail {:?}", err.detail);
+            assert!(err.position.is_some(), "{sql}: expected position");
+        }
+
+        // Non-LATERAL subqueries keep PG's DETAIL message instead of LATERAL's HINT.
+        let non_lat = crate::parser::parse_one("update xx1 set x2 = f1 from (select * from int4_tbl where f1 = x1) ss").expect("parses");
+        let err = crate::binder::dispatch::bind_statement(&non_lat, &ctx).expect_err("must fail");
+        assert_eq!(err.sqlstate, SqlState::UNDEFINED_COLUMN);
+        assert_eq!(err.message, "column \"x1\" does not exist");
+        assert_eq!(
+            err.detail.as_deref(),
+            Some("There is a column named \"x1\" in table \"xx1\", but it cannot be referenced from this part of the query.")
+        );
+        assert!(err.hint.is_none());
+
+        let non_lat_qual = crate::parser::parse_one("update xx1 set x2 = f1 from (select * from int4_tbl where f1 = xx1.x1) ss").expect("parses");
+        let err = crate::binder::dispatch::bind_statement(&non_lat_qual, &ctx).expect_err("must fail");
+        assert_eq!(err.sqlstate, SqlState::UNDEFINED_TABLE);
+        assert_eq!(err.message, "invalid reference to FROM-clause entry for table \"xx1\"");
+        assert_eq!(
+            err.detail.as_deref(),
+            Some("There is an entry for table \"xx1\", but it cannot be referenced from this part of the query.")
+        );
+        assert!(err.hint.is_none());
+
+        // Nested LATERAL inside non-LATERAL must NOT leak target lateral visibility.
+        let nested_non_lat = crate::parser::parse_one("update xx1 set x2 = f1 from (select * from int4_tbl, lateral (select x1) s) ss").expect("parses");
+        let err = crate::binder::dispatch::bind_statement(&nested_non_lat, &ctx).expect_err("must fail");
+        assert_eq!(err.sqlstate, SqlState::UNDEFINED_COLUMN);
+        assert_eq!(err.message, "column \"x1\" does not exist");
     }
 }

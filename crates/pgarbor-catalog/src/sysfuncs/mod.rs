@@ -33,7 +33,8 @@ pub mod index_progress;
 pub mod introspect;
 pub mod mcv;
 pub mod privs;
-pub mod server_files;
+pub mod control_data;
+mod server_files;
 pub(crate) mod server_stats;
 pub(crate) mod stats;
 pub mod session_fns;
@@ -66,6 +67,7 @@ pub fn handles(proc: &BuiltinProc) -> bool {
         || text_search::NAMES.contains(&proc.name)
         || mcv::NAMES.contains(&proc.name)
         || server_files::NAMES.contains(&proc.name)
+        || control_data::NAMES.contains(&proc.name)
         || stats::NAMES.contains(&proc.name)
         || server_stats::NAMES.contains(&proc.name)
         || index_progress::NAMES.contains(&proc.name)
@@ -100,6 +102,8 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         stats::call(ctx, proc, args)
     } else if server_files::NAMES.contains(&proc.name) {
         server_files::call(ctx, proc, args)
+    } else if control_data::NAMES.contains(&proc.name) {
+        control_data::call(ctx, proc)
     } else {
         Err(PgError::internal(format!("function {} is not a catalog function", proc.name)))
     }

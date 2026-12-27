@@ -29,9 +29,13 @@ use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::build::BuildCtx;
 use crate::hash_memory::HashMemory;
+use crate::node_agg::{
+    hash_choose_num_buckets, resolve_set_hash_procs, tuple_hash, SimpleHashOrder, DEFAULT_HASH_ENTRY_SIZE,
+};
 use crate::runtime::{Executor, Row, RowSource};
 use crate::sortutil::{compare_keys, row_key_bytes, SortKeyRt};
 use pgarbor_types::compare::{has_equality_key, not_distinct};
+use pgarbor_types::keycodec::KeyColumn;
 use pgarbor_types::text::collate::with_collation;
 
 /// The slots that form a row key, with their types (`types[i]` is the type of `slots[i]`).
@@ -90,6 +94,10 @@ struct DistinctOp {
     counter: u32,
     /// Memory of the hash table, when statistics are collected.
     memory: Option<HashMemory>,
+    /// Key columns + PG hash support procs for `simplehash` emission ordering (`union:550`).
+    key_cols: Vec<KeyColumn>,
+    hash_procs: Option<Vec<Oid>>,
+    expected: f64,
 }
 
 impl DistinctOp {
@@ -156,10 +164,41 @@ impl RowSource for DistinctOp {
             return self.fresh(ex);
         }
         if self.groups.is_none() {
-            let mut groups = VecDeque::new();
+            let mut rows = Vec::new();
+            let mut order = self.hash_procs.as_ref().map(|_| {
+                SimpleHashOrder::new(hash_choose_num_buckets(
+                    DEFAULT_HASH_ENTRY_SIZE,
+                    self.expected,
+                    crate::memory_model::hash_mem(ex.cx),
+                ))
+            });
             while let Some(row) = self.fresh(ex)? {
-                groups.push_back(row);
+                if let (Some(procs), Some(ord)) = (self.hash_procs.as_ref(), order.as_mut()) {
+                    let vals: Vec<Datum> = self
+                        .key
+                        .slots
+                        .iter()
+                        .map(|&s| row.get(s).cloned().unwrap_or(Datum::Null))
+                        .collect();
+                    match tuple_hash(ex, &self.key_cols, procs, &vals) {
+                        Ok(h) => ord.insert(h, rows.len()),
+                        Err(e) if e.sqlstate == pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED => {
+                            order = None;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                rows.push(row);
             }
+            let groups = if let Some(ord) = order {
+                let mut slots: Vec<Option<Row>> = rows.into_iter().map(Some).collect();
+                ord.emit_order()
+                    .into_iter()
+                    .filter_map(|idx| slots.get_mut(idx).and_then(Option::take))
+                    .collect()
+            } else {
+                VecDeque::from(rows)
+            };
             self.groups = Some(groups);
         }
         Ok(self.groups.as_mut().and_then(VecDeque::pop_front))
@@ -387,6 +426,17 @@ pub fn build_distinct(node: &PlanNode, n: &DistinctNode, b: &mut BuildCtx) -> Re
     let hashed = matches!(n.strategy, DistinctStrategy::Hashed);
     // The table is sized for the groups expected, which are the rows the node shows.
     let expected = node.est.rows;
+    let key_cols: Vec<KeyColumn> = types
+        .iter()
+        .enumerate()
+        .map(|(i, &ty)| KeyColumn {
+            ty,
+            desc: false,
+            nulls_first: false,
+            collation: n.collations.get(i).copied().unwrap_or(0),
+        })
+        .collect();
+    let hash_procs = if hashed { resolve_set_hash_procs(&b.cx.se.env, &key_cols) } else { None };
     let memory = if hashed && b.stats.is_some() { HashMemory::new(b.cx, &[(types.len(), expected)], &[], &[]) } else { None };
     let input = b.child(&n.input)?;
     Ok(Box::new(DistinctOp {
@@ -400,6 +450,9 @@ pub fn build_distinct(node: &PlanNode, n: &DistinctNode, b: &mut BuildCtx) -> Re
         by_comparison: None,
         counter: 0,
         memory,
+        key_cols,
+        hash_procs,
+        expected,
     }))
 }
 
@@ -513,6 +566,9 @@ mod tests {
             by_comparison: None,
             counter: 0,
             memory: None,
+            key_cols: Vec::new(),
+            hash_procs: None,
+            expected: 0.0,
         }
     }
 
@@ -621,6 +677,95 @@ mod tests {
         })?;
         assert_eq!(to_ints(&got.0), vec![1, 2]);
         assert_eq!(to_ints(&got.1), vec![1, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn nondeterministic_collation_distinct_and_setops_keep_first_row() -> Result<()> {
+        use pgarbor_catalog::ddl::ext_spec::{DefItem, DefVal, QName};
+        let (mut kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let def = |name: &str, val: &str| DefItem {
+            name: name.to_string(),
+            value: Some(DefVal::Str(val.to_string())),
+            pos: None,
+            arg_pos: None,
+        };
+        let mut coll_oid = 0;
+        let (_, env) = pgarbor_catalog::testing::run(&mut kv, &env, |t| {
+            coll_oid = t
+                .create_collation(
+                    false,
+                    &QName::new(None, "ci"),
+                    None,
+                    &[def("provider", "icu"), def("locale", "und-u-ks-level2"), def("deterministic", "false")],
+                )?
+                .expect("ci collation");
+            Ok(())
+        })?;
+        let text_rows = |xs: &[&str]| -> Vec<Row> { xs.iter().map(|s| vec![Datum::Text((*s).into())]).collect() };
+        let key_ci = || KeySpec { types: vec![TypeId::TEXT], collations: vec![coll_oid], slots: vec![0] };
+        let run = |f: &mut dyn FnMut(&mut Executor) -> Result<Vec<Row>>| -> Result<Vec<Row>> {
+            let cell = Cell::new(1u128);
+            let g = NoGuc;
+            let s = NoServices;
+            let mut txn = MemTxn::new();
+            let se = SessionEnv::new(env.clone(), IoConfig::default(), &g, &s, &cell, 0, 0);
+            let mut cx = ExecContext::new(&mut txn, se);
+            let mut rt = Runtime::default();
+            let mut ex = Executor::new(&mut rt, &mut cx);
+            f(&mut ex)
+        };
+        for hashed in [true, false] {
+            let got = run(&mut |ex| {
+                let mut op = DistinctOp {
+                    hashed,
+                    input: Box::new(VecSource { rows: text_rows(&["B", "b", ""]), pos: 0 }),
+                    key: key_ci(),
+                    seen: HashSet::new(),
+                    groups: None,
+                    last: None,
+                    emitted: None,
+                    by_comparison: None,
+                    counter: 0,
+                    memory: None,
+                    key_cols: Vec::new(),
+                    hash_procs: None,
+                    expected: 0.0,
+                };
+                drain(ex, &mut op)
+            })?;
+            assert_eq!(got, text_rows(&["B", ""]));
+        }
+        let inter = run(&mut |ex| {
+            let mut op = SetOpOp {
+                cmd: SetOpCmd::Intersect,
+                left: Box::new(VecSource { rows: text_rows(&["b", "x"]), pos: 0 }),
+                right: Box::new(VecSource { rows: text_rows(&["B"]), pos: 0 }),
+                key: key_ci(),
+                index: HashMap::new(),
+                groups: VecDeque::new(),
+                filled: false,
+                pending: 0,
+                counter: 0,
+            };
+            drain(ex, &mut op)
+        })?;
+        assert_eq!(inter, text_rows(&["b"]));
+        let exc = run(&mut |ex| {
+            let mut op = SetOpOp {
+                cmd: SetOpCmd::Except,
+                left: Box::new(VecSource { rows: text_rows(&["b", "x"]), pos: 0 }),
+                right: Box::new(VecSource { rows: text_rows(&["B"]), pos: 0 }),
+                key: key_ci(),
+                index: HashMap::new(),
+                groups: VecDeque::new(),
+                filled: false,
+                pending: 0,
+                counter: 0,
+            };
+            drain(ex, &mut op)
+        })?;
+        assert_eq!(exc, text_rows(&["x"]));
         Ok(())
     }
 }

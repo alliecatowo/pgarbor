@@ -1,0 +1,55 @@
+# syntax=docker/dockerfile:1.7
+# Drop-in replacement image for `postgres:18` backed by PGArbor's `initdb` / `postgres` front-end.
+# Supports PGDATA, PGPORT, POSTGRES_USER(_FILE), POSTGRES_PASSWORD(_FILE), POSTGRES_DB(_FILE),
+# POSTGRES_HOST_AUTH_METHOD, POSTGRES_INITDB_ARGS, /docker-entrypoint-initdb.d/*, and TLS via
+# postgresql.conf (`ssl = on`, `ssl_cert_file`, `ssl_key_file`, `ssl_ca_file`) or `-c` flags.
+
+FROM rust:1.97-slim-bookworm AS builder
+
+WORKDIR /src
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends pkg-config build-essential ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+RUN cargo build --locked --release -p pgarbor-cli --bin pgarbor
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates postgresql-client \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 999 postgres \
+    && useradd --system --gid 999 --uid 999 --home-dir /var/lib/postgresql --shell /bin/sh postgres
+
+COPY --from=builder /src/target/release/pgarbor /usr/local/bin/pgarbor
+RUN ln -s /usr/local/bin/pgarbor /usr/local/bin/postgres \
+    && ln -s /usr/local/bin/pgarbor /usr/local/bin/postmaster \
+    && ln -s /usr/local/bin/pgarbor /usr/local/bin/initdb
+
+ENV PGDATA=/var/lib/postgresql/data \
+    PGPORT=5432 \
+    POSTGRES_USER=postgres \
+    POSTGRES_DB=postgres
+
+RUN mkdir -p /docker-entrypoint-initdb.d /var/run/postgresql "$PGDATA" \
+    && chown -R postgres:postgres /docker-entrypoint-initdb.d /var/run/postgresql /var/lib/postgresql \
+    && chmod 700 "$PGDATA" \
+    && chmod 2775 /var/run/postgresql
+
+VOLUME ["/var/lib/postgresql/data"]
+
+EXPOSE 5432
+
+STOPSIGNAL SIGINT
+
+HEALTHCHECK --interval=10s --timeout=5s --start-period=10s --retries=6 \
+    CMD pg_isready -h 127.0.0.1 -p "${PGPORT:-5432}" -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-postgres}" || exit 1
+
+USER postgres
+
+ENTRYPOINT ["postgres"]
+CMD ["-c", "listen_addresses=*"]

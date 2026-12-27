@@ -231,6 +231,9 @@ fn subscript_step(b: &mut Binder, cur: TypeId, run: &[AccessExpr], pos: Option<u
     let base = registry::base_type(b.env, cur.oid);
     let fixed_length = matches!(base, oids::POINT | oids::LINE | oids::LSEG | oids::BOX);
     if !fixed_length && base != oids::JSONB && registry::element_type_of(b.env, base).is_none() {
+        if super::expr_misc::is_raw_array(b.env, base) {
+            return Err(super::expr_misc::raw_array_unsupported());
+        }
         let msg = format!("cannot subscript type {} because it does not support subscripting", b.type_name(TypeId::of(base)));
         return Err(diag::with_position(PgError::new(SqlState::DATATYPE_MISMATCH, msg), pos));
     }

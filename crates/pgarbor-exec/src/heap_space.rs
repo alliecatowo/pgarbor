@@ -37,7 +37,7 @@ use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_sql::ir::{BoundExpr, ExprKind, IndexCleanup};
 use pgarbor_types::physical::{
-    btree_pages, chunk_tuples, max_align, stored_row, stored_values, typical_width, HeapLayout, StoredColumn, FULL_CHUNK_TUPLE, LINE_POINTER,
+    btree_dedup_pages, btree_pages, chunk_tuples, max_align, stored_row, stored_values, typical_width, HeapLayout, StoredColumn, FULL_CHUNK_TUPLE, LINE_POINTER,
     PAGE_HEADER, PAGE_SIZE,
 };
 use pgarbor_types::Datum;
@@ -69,9 +69,11 @@ fn relation_key(relation: Oid) -> Vec<u8> {
     key
 }
 
-fn dead_key(table: Oid, rowid: u64) -> Vec<u8> {
-    let mut key = relation_key(table);
-    key.extend_from_slice(&rowid.to_be_bytes());
+fn dead_key_buf(table: Oid, rowid: u64) -> [u8; 20] {
+    let mut key = [0u8; 20];
+    key[..8].copy_from_slice(PREFIX);
+    key[8..12].copy_from_slice(&table.to_be_bytes());
+    key[12..20].copy_from_slice(&rowid.to_be_bytes());
     key
 }
 
@@ -82,6 +84,16 @@ pub(crate) fn record_range(relation: Oid) -> (Vec<u8>, Bound<Vec<u8>>) {
 }
 
 // ---- records ---------------------------------------------------------------------------------------
+
+fn put_number_buf(out: &mut [u8], pos: &mut usize, mut v: u64) {
+    while v >= 0x80 {
+        out[*pos] = (v & 0x7f) as u8 | 0x80;
+        *pos += 1;
+        v >>= 7;
+    }
+    out[*pos] = v as u8;
+    *pos += 1;
+}
 
 fn put_number(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
@@ -156,9 +168,13 @@ const fn chunk_space(tuple: usize) -> u64 {
 }
 
 impl DeadRow {
-    fn encode(&self) -> Vec<u8> {
+    fn encode_into<'a>(&self, out: &'a mut [u8; 100]) -> &'a [u8] {
         let Self { xid, versions, bytes, hole, stubs, entries, chunks, chunk_bytes, left, left_page } = *self;
-        encode([xid, versions, bytes, hole, stubs, entries, chunks, left, left_page, chunk_bytes])
+        let mut pos = 0usize;
+        for n in [xid, versions, bytes, hole, stubs, entries, chunks, left, left_page, chunk_bytes] {
+            put_number_buf(out, &mut pos, n);
+        }
+        &out[..pos]
     }
 
     fn decode(value: &[u8]) -> Result<DeadRow> {
@@ -284,14 +300,119 @@ fn put_or_delete(cx: &mut ExecContext, key: &[u8], value: Option<Vec<u8>>) -> Re
 
 // ---- changes ---------------------------------------------------------------------------------------
 
+/// Whether `relation` currently has any `heap_space` records (map or dead rows).
+pub(crate) fn has_any_records(ex: &mut Executor, relation: Oid) -> Result<bool> {
+    let (start, end) = record_range(relation);
+    Ok(!kv_scan_vec(&*ex.txn(), Bound::Included(start.as_slice()), end.as_ref().map(Vec::as_slice), 1)?.is_empty())
+}
+
 /// The row was deleted; `old` is its last stored image.
 pub(crate) fn deleted(ex: &mut Executor, td: &TableDesc, rowid: u64, old: &[Datum]) -> Result<()> {
-    add_version(ex, td, rowid, old, has_entries(td), 0, &|_| true)
+    let cols = stored_columns(td);
+    deleted_with_cache(ex, td, &cols, has_entries(td), true, false, rowid, old)
+}
+
+/// Fast path for bulk `DELETE`: reuses precomputed `cols`, `has_entries`, `has_toast`, and skips
+/// the per-row `DeadRow` point lookup when `assume_absent` proved no `spc:` records existed for
+/// `td.oid` at statement start.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn deleted_with_cache(
+    ex: &mut Executor,
+    td: &TableDesc,
+    cols: &[StoredColumn],
+    entry: bool,
+    has_toast: bool,
+    assume_absent: bool,
+    rowid: u64,
+    old: &[Datum],
+) -> Result<()> {
+    let (size, values) = stored_values(&ex.se().env, cols, old)?;
+    let key = dead_key_buf(td.oid, rowid);
+    let xid = ex.txn().request_xid();
+    let mut dead = if assume_absent {
+        DeadRow::default()
+    } else {
+        match ex.txn().get(&key)? {
+            Some(value) => DeadRow::decode(&value)?,
+            None => DeadRow::default(),
+        }
+    };
+    if dead.xid != xid {
+        dead.hole = dead.hole.saturating_add(dead.bytes);
+        (dead.versions, dead.bytes, dead.stubs) = (0, 0, dead.entries);
+    }
+    dead.xid = xid;
+    dead.versions += 1;
+    dead.bytes = dead.bytes.saturating_add(max_align(size) as u64);
+    dead.entries += u64::from(entry);
+    if has_toast {
+        let external = values.iter().filter_map(|v| v.as_ref().filter(|v| v.external.is_some()));
+        for chunk in external.flat_map(|v| chunk_tuples(v.size)) {
+            dead.chunks = dead.chunks.saturating_add(1);
+            dead.chunk_bytes = dead.chunk_bytes.saturating_add(chunk_space(chunk));
+        }
+    }
+    let mut buf = [0u8; 100];
+    ex.txn().put_fresh(&key, dead.encode_into(&mut buf))
 }
 
 /// Whether an index of the table has an entry for each row version.
-fn has_entries(td: &TableDesc) -> bool {
+pub(crate) fn has_entries(td: &TableDesc) -> bool {
     td.indexes.iter().chain(&td.unfinished).any(|i| i.method != IndexMethod::Brin)
+}
+
+/// Inline column-change mask (avoids heap allocation for tables with <= 64 columns).
+#[derive(Clone, Debug)]
+enum ChangedCols {
+    Mask { mask: u64, len: u8 },
+    Vec(Vec<bool>),
+}
+
+impl ChangedCols {
+    fn of(old: &[Datum], new: &[Datum]) -> Self {
+        let len = old.len().min(new.len());
+        if len <= 64 {
+            let mut mask = 0u64;
+            for (i, (a, b)) in old.iter().zip(new).enumerate() {
+                if a != b {
+                    mask |= 1u64 << i;
+                }
+            }
+            ChangedCols::Mask { mask, len: len as u8 }
+        } else {
+            ChangedCols::Vec(old.iter().zip(new).map(|(a, b)| a != b).collect())
+        }
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> Option<bool> {
+        match *self {
+            ChangedCols::Mask { mask, len } => (i < len as usize).then(|| (mask >> i) & 1 != 0),
+            ChangedCols::Vec(ref v) => v.get(i).copied(),
+        }
+    }
+}
+
+/// True when any datum in `row` can be stored out-of-line in a TOAST table.
+fn row_may_toast(row: &[Datum]) -> bool {
+    row.iter().any(|d| {
+        matches!(
+            d,
+            Datum::Text(_)
+                | Datum::Bytea(_)
+                | Datum::Json(_)
+                | Datum::Jsonb(_)
+                | Datum::Array(_)
+                | Datum::Numeric(_)
+                | Datum::Record(_)
+                | Datum::Range(_)
+                | Datum::Multirange(_)
+                | Datum::TsVector(_)
+                | Datum::TsQuery(_)
+                | Datum::Bits(_)
+                | Datum::Geo(_)
+        )
+    })
 }
 
 /// What an UPDATE makes of a row.
@@ -301,32 +422,84 @@ pub(crate) struct Update {
     entry: bool,
     /// Bytes of the new version.
     size: usize,
+    /// Bytes of the old version (cached to skip a second `stored_columns` allocation in `updated`).
+    old_size: usize,
+    /// Whether `old` contains any datum that could hold an external TOAST pointer.
+    old_may_toast: bool,
     /// Which columns get another value.
-    changed: Vec<bool>,
+    changed: ChangedCols,
 }
 
 impl Update {
     pub(crate) fn of(ex: &Executor, td: &TableDesc, old: &[Datum], new: &[Datum]) -> Result<Update> {
         // PG `HeapDetermineColumnsInfo`: a heap-only update leaves the columns of every index alone.
-        let changed: Vec<bool> = old.iter().zip(new).map(|(a, b)| a != b).collect();
-        let entry = td.indexes.iter().chain(&td.unfinished).any(|i| i.method != IndexMethod::Brin && index_changed(i, &changed));
-        let (size, _) = stored_row(&ex.cx.se.env, &stored_columns(td), new)?;
-        Ok(Update { entry, size, changed })
+        let changed = ChangedCols::of(old, new);
+        let entry = td
+            .indexes
+            .iter()
+            .chain(&td.unfinished)
+            .any(|i| i.method != IndexMethod::Brin && index_changed(i, &changed));
+        let cols = stored_columns(td);
+        let (size, _) = stored_row(&ex.cx.se.env, &cols, new)?;
+        let old_may_toast = row_may_toast(old);
+        let old_size = if old_may_toast {
+            0
+        } else {
+            let (sz, _) = stored_row(&ex.cx.se.env, &cols, old)?;
+            sz
+        };
+        Ok(Update { entry, size, old_size, old_may_toast, changed })
     }
 
-    pub(crate) fn placement(&self, old_size: u32) -> crate::rowstore::Placement {
-        crate::rowstore::Placement { heap_only: !self.entry, old_size: Some(old_size) }
+    pub(crate) fn placement(&self) -> crate::rowstore::Placement {
+        crate::rowstore::Placement { heap_only: !self.entry }
     }
 }
 
 /// The row was updated in place of `old`, whose version stays on its page.
 pub(crate) fn updated(ex: &mut Executor, td: &TableDesc, rowid: u64, old: &[Datum], update: &Update) -> Result<()> {
-    add_version(ex, td, rowid, old, update.entry, update.size, &|i| update.changed.get(i) != Some(&false))
+    let key = dead_key_buf(td.oid, rowid);
+    let xid = ex.txn().request_xid();
+    let mut dead = match ex.txn().get(&key)? {
+        Some(value) => DeadRow::decode(&value)?,
+        None => DeadRow::default(),
+    };
+    let size = if update.old_may_toast {
+        let (size, values) = stored_values(&ex.se().env, &stored_columns(td), old)?;
+        if dead.xid != xid {
+            dead.hole = dead.hole.saturating_add(dead.bytes).saturating_sub(max_align(update.size) as u64);
+            (dead.versions, dead.bytes, dead.stubs) = (0, 0, dead.entries);
+        }
+        let external = values
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| v.as_ref().filter(|v| v.external.is_some() && update.changed.get(i) != Some(false)));
+        for chunk in external.flat_map(|v| chunk_tuples(v.size)) {
+            dead.chunks = dead.chunks.saturating_add(1);
+            dead.chunk_bytes = dead.chunk_bytes.saturating_add(chunk_space(chunk));
+        }
+        size
+    } else {
+        if dead.xid != xid {
+            // Page pruning takes back the storage of versions an earlier transaction left, where the new
+            // version may fit, and keeps a line pointer for each one an index references.
+            dead.hole = dead.hole.saturating_add(dead.bytes).saturating_sub(max_align(update.size) as u64);
+            (dead.versions, dead.bytes, dead.stubs) = (0, 0, dead.entries);
+        }
+        update.old_size
+    };
+    dead.xid = xid;
+    dead.versions += 1;
+    dead.bytes = dead.bytes.saturating_add(max_align(size) as u64);
+    dead.entries += u64::from(update.entry);
+    // The row is locked, so nobody else writes this key but a VACUUM, which must not wait for us.
+    let mut buf = [0u8; 100];
+    ex.txn().put_fresh(&key, dead.encode_into(&mut buf))
 }
 
 /// Whether the index uses one of these columns: as key, in INCLUDE, in an expression or its predicate.
-fn index_changed(idx: &IndexDesc, changed: &[bool]) -> bool {
-    let column = |i: i64| usize::try_from(i).ok().and_then(|i| changed.get(i)).copied().unwrap_or(false);
+fn index_changed(idx: &IndexDesc, changed: &ChangedCols) -> bool {
+    let column = |i: i64| usize::try_from(i).ok().and_then(|i| changed.get(i)).unwrap_or(false);
     let expression = |e: &BoundExpr| e.any(&mut |e: &BoundExpr| matches!(&e.kind, ExprKind::InputRef(i) if column(i64::from(*i))));
     idx.predicate.as_ref().is_some_and(expression)
         || idx.keys.iter().chain(&idx.include).any(|k| match (&k.expr, k.column) {
@@ -338,43 +511,6 @@ fn index_changed(idx: &IndexDesc, changed: &[bool]) -> bool {
 
 pub(crate) fn stored_columns(td: &TableDesc) -> Vec<StoredColumn> {
     td.cols.iter().map(|c| StoredColumn { toast_target: td.toast_target, ..StoredColumn::from(c) }).collect()
-}
-
-/// `new_size`: bytes of the version that replaces `old` (0 = none). `left`: whether the value of this
-/// column goes with the old version; the new one shares the chunks of the others.
-fn add_version(
-    ex: &mut Executor,
-    td: &TableDesc,
-    rowid: u64,
-    old: &[Datum],
-    entry: bool,
-    new_size: usize,
-    left: &dyn Fn(usize) -> bool,
-) -> Result<()> {
-    let (size, values) = stored_values(&ex.se().env, &stored_columns(td), old)?;
-    let key = dead_key(td.oid, rowid);
-    let xid = ex.txn().request_xid();
-    let mut dead = match ex.txn().get(&key)? {
-        Some(value) => DeadRow::decode(&value)?,
-        None => DeadRow::default(),
-    };
-    if dead.xid != xid {
-        // Page pruning takes back the storage of versions an earlier transaction left, where the new
-        // version may fit, and keeps a line pointer for each one an index references.
-        dead.hole = dead.hole.saturating_add(dead.bytes).saturating_sub(max_align(new_size) as u64);
-        (dead.versions, dead.bytes, dead.stubs) = (0, 0, dead.entries);
-    }
-    dead.xid = xid;
-    dead.versions += 1;
-    dead.bytes = dead.bytes.saturating_add(max_align(size) as u64);
-    dead.entries += u64::from(entry);
-    let external = values.iter().enumerate().filter_map(|(i, v)| v.as_ref().filter(|v| v.external.is_some() && left(i)));
-    for chunk in external.flat_map(|v| chunk_tuples(v.size)) {
-        dead.chunks = dead.chunks.saturating_add(1);
-        dead.chunk_bytes = dead.chunk_bytes.saturating_add(chunk_space(chunk));
-    }
-    // The row is locked, so nobody else writes this key but a VACUUM, which must not wait for us.
-    ex.txn().put_fresh(&key, &dead.encode())
 }
 
 // ---- reading ---------------------------------------------------------------------------------------
@@ -809,6 +945,12 @@ pub(crate) fn removable_before(cx: &ExecContext, table: Oid) -> u64 {
     cx.txn.removable_before(temporary)
 }
 
+/// [`removable_before`] for the VACUUM of `table`.
+pub(crate) fn vacuum_removable_before(cx: &ExecContext, table: Oid) -> u64 {
+    let temporary = cx.se.env.snapshot().relation(table).is_some_and(|r| r.persistence == Persistence::Temp);
+    cx.txn.vacuum_removable_before(temporary)
+}
+
 /// Survey the rows of `td`, handing each with its version to `each`. Dead rows of transactions from
 /// `recent_from` on are counted apart.
 pub(crate) fn survey(
@@ -835,6 +977,8 @@ pub(crate) fn survey(
 pub(crate) enum Visibility {
     /// No VACUUM has marked a page all-visible, and there is no dead row.
     Nothing,
+    /// No VACUUM has marked a page all-visible; there may be dead rows (counted only on full scan).
+    NoneVisible,
     /// The table has not changed since VACUUM: every row with a lower id is on an all-visible page.
     Below(u64),
     /// What changed since is known from the pages of all rows.
@@ -842,8 +986,13 @@ pub(crate) enum Visibility {
 }
 
 impl Visibility {
+    /// First row id not known to be all-visible from the last VACUUM (0 if never VACUUMed).
+    pub(crate) fn visible_below(ex: &Executor, td: &TableDesc) -> u64 {
+        ex.se().env.snapshot().relation_stats(td.oid).map_or(0, |s| s.visible_below)
+    }
+
     pub(crate) fn of(ex: &mut Executor, td: &TableDesc, index: Oid) -> Result<Visibility> {
-        let below = ex.se().env.snapshot().relation_stats(td.oid).map_or(0, |s| s.visible_below);
+        let below = Self::visible_below(ex, td);
         // PostgreSQL takes no predicate lock on the visibility map.
         ex.untracked(|ex| {
             if DeadRows::new(td.oid).peek(ex.cx)?.is_none() {
@@ -855,6 +1004,20 @@ impl Visibility {
                 if kv_scan_vec(&*ex.cx.txn, Bound::Included(&first), Bound::Included(&last), 1)?.is_empty() {
                     return Ok(Visibility::Below(below));
                 }
+            } else if below == 0 {
+                // No page is all-visible, so skip surveying the whole table unless dead entries are needed.
+                return Ok(Visibility::NoneVisible);
+            }
+            let marked = ex.txn().dead_entries_marked_before(index);
+            Ok(Visibility::Surveyed(Box::new(survey(ex, td, marked, |_, _, _| {})?)))
+        })
+    }
+
+    /// Survey the table when needed to count dead index entries at the end of a full index-only scan.
+    pub(crate) fn of_for_dead(ex: &mut Executor, td: &TableDesc, index: Oid) -> Result<Visibility> {
+        ex.untracked(|ex| {
+            if DeadRows::new(td.oid).peek(ex.cx)?.is_none() {
+                return Ok(Visibility::Nothing);
             }
             let marked = ex.txn().dead_entries_marked_before(index);
             Ok(Visibility::Surveyed(Box::new(survey(ex, td, marked, |_, _, _| {})?)))
@@ -864,7 +1027,7 @@ impl Visibility {
     /// Whether row `rowid` is on an all-visible page.
     pub(crate) fn covers(&self, rowid: u64) -> bool {
         match self {
-            Visibility::Nothing => false,
+            Visibility::Nothing | Visibility::NoneVisible => false,
             Visibility::Below(below) => rowid < *below,
             Visibility::Surveyed(space) => space.is_visible(rowid),
         }
@@ -968,7 +1131,7 @@ impl HeapSpace {
     }
 
     /// Pages of index `idx`, which has `entries` entries of `key_size` bytes for the live rows.
-    pub(crate) fn index_pages(&self, cx: &ExecContext, idx: &IndexDesc, entries: u64, key_size: usize) -> Result<u32> {
+    pub(crate) fn index_pages(&self, cx: &ExecContext, idx: &IndexDesc, entries: u64, key_size: usize, groups: Option<&[u64]>) -> Result<u32> {
         let space = IndexSpace::read(cx, idx.oid)?;
         // Whether a dead row was in a partial index is not recorded.
         let dead = match (&idx.predicate, idx.method) {
@@ -980,7 +1143,11 @@ impl HeapSpace {
         } else {
             key_size
         };
-        let pages = index_pages(idx.method, entries.saturating_add(dead), key_size);
+        // The keys of dead rows are not known, so an index with dead entries counts them one by one.
+        let pages = match groups.filter(|_| dead == 0) {
+            Some(groups) => i32::try_from(btree_dedup_pages(groups.iter().copied(), key_size)).unwrap_or(i32::MAX),
+            None => index_pages(idx.method, entries.saturating_add(dead), key_size),
+        };
         Ok(space.pages.max(u32::try_from(pages).unwrap_or(0)))
     }
 }
@@ -1122,8 +1289,12 @@ impl HeapSpace {
 impl Vacuumed {
     /// Line pointers of dead rows stay.
     pub(crate) fn keeps_dead(&self) -> bool {
-        // Old snapshots reserve their own slots and bytes in UsedSlots.
         self.keep_entries
+    }
+
+    /// Dead rows of transactions from this one on stay: some snapshot may still see them.
+    pub(crate) fn recent_from(&self) -> u64 {
+        self.recent_from
     }
 
     /// Write the outcome. `indexes`: the OID of each index, its pages, and those its live entries need.
@@ -1172,11 +1343,12 @@ impl Vacuumed {
                 }
                 (true, false) => DeadRow { xid: row.xid, chunks, chunk_bytes, ..DeadRow::default() },
             };
-            let key = dead_key(self.table, rowid);
+            let key = dead_key_buf(self.table, rowid);
             if left.is_empty() {
                 cx.txn.delete(&key)?;
             } else if left != row {
-                cx.txn.put(&key, &left.encode())?;
+                let mut buf = [0u8; 100];
+                cx.txn.put(&key, left.encode_into(&mut buf))?;
             }
         }
         Ok(())
@@ -1234,5 +1406,49 @@ mod pages_tests {
         assert_eq!(pages.insert(32), 0);
         assert_eq!(pages.insert(1030), 0);
         assert_eq!(pages.used.len(), 1);
+    }
+
+    #[test]
+    fn dead_key_buf_and_encode_into_round_trip() {
+        let key = dead_key_buf(16384, 42);
+        assert_eq!(&key[..8], PREFIX);
+        assert_eq!(&key[8..12], &16384u32.to_be_bytes());
+        assert_eq!(&key[12..20], &42u64.to_be_bytes());
+
+        let row = DeadRow {
+            xid: u64::MAX,
+            versions: 3,
+            bytes: 128,
+            hole: 64,
+            stubs: 1,
+            entries: 2,
+            chunks: 4,
+            chunk_bytes: 8000,
+            left: 1,
+            left_page: 7,
+        };
+        let mut buf = [0u8; 100];
+        let encoded = row.encode_into(&mut buf);
+        assert_eq!(DeadRow::decode(encoded).expect("decode"), row);
+    }
+
+    #[test]
+    fn changed_cols_mask_and_wide_vec_agree() {
+        let old: Vec<Datum> = (0..70).map(Datum::Int4).collect();
+        let mut new = old.clone();
+        new[0] = Datum::Int4(999);
+        new[63] = Datum::Int4(999);
+        new[69] = Datum::Int4(999);
+        let wide = ChangedCols::of(&old, &new);
+        assert_eq!(wide.get(0), Some(true));
+        assert_eq!(wide.get(1), Some(false));
+        assert_eq!(wide.get(63), Some(true));
+        assert_eq!(wide.get(69), Some(true));
+        let narrow = ChangedCols::of(&old[..64], &new[..64]);
+        assert!(matches!(narrow, ChangedCols::Mask { .. }));
+        assert_eq!(narrow.get(0), Some(true));
+        assert_eq!(narrow.get(1), Some(false));
+        assert_eq!(narrow.get(63), Some(true));
+        assert_eq!(narrow.get(64), None);
     }
 }

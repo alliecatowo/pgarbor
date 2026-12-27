@@ -85,7 +85,12 @@ pub enum Outcome {
 /// Run the startup phase (module docs).
 pub fn negotiate(io: &mut ConnIo, shared: &Shared, deadline: Instant) -> WireResult<Outcome> {
     let mut saw_ssl = matches!(io.reader.stream(), crate::transport::Stream::Tls { .. });
-    if saw_ssl != (shared.config.tls == TlsPolicy::Required) {
+    let tls_ok = match shared.config.tls {
+        TlsPolicy::Required => saw_ssl,
+        TlsPolicy::Disabled => !saw_ssl,
+        TlsPolicy::Optional => true,
+    };
+    if !tls_ok {
         return Err(WireError::Closed);
     }
     let mut saw_gss = saw_ssl;
@@ -172,7 +177,10 @@ pub fn negotiate(io: &mut ConnIo, shared: &Shared, deadline: Instant) -> WireRes
                     command_line_gucs: {
                         let mut settings = shared.config.command_line_gucs.clone();
                         if let Some(rules) = &shared.config.hba {
-                            settings.push(("hba_file".into(), rules.path.clone()));
+                            settings.push((
+                                "hba_file".into(),
+                                rules.read().unwrap_or_else(|e| e.into_inner()).path.clone(),
+                            ));
                         }
                         if let Some(identity) = &shared.config.tls_identity {
                             settings.extend(identity.settings());

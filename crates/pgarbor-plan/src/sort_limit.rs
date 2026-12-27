@@ -72,10 +72,11 @@ struct Postponed {
     has_srf: bool,
 }
 
-/// PG `make_sort_input_target`: with ORDER BY, the output columns that are no sort key and no grouping key are
-/// computed after the sort, and so after DISTINCT ON has picked its rows, when they expand sets (and no key
-/// does), when they are volatile, or when they are dear and only a part of the rows is read. The projection
-/// below then holds the input columns, the keys and the other columns.
+/// PG `make_sort_input_target`: delegates target selection and ordering to
+/// [`crate::optimizer::planner::make_sort_input_target`]. With ORDER BY, output columns that are
+/// neither sort keys nor grouping keys are computed after the sort (and after DISTINCT ON has
+/// picked its rows) when they expand sets (and no key does), are volatile, or are expensive and
+/// only a part of the rows is read.
 fn postpone_targets(st: &PlannerState, projected: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> (LogicalPlan, Option<Postponed>) {
     // `DISTINCT` reads every column first.
     let on: &[usize] = match &sel.distinct {
@@ -98,49 +99,116 @@ fn postpone_targets(st: &PlannerState, projected: LogicalPlan, sel: &BoundSelect
     let computed = |i: usize, e: &BoundExpr| !is_key(i) && !e.contains_srf() && !p.input.vars.contains(e) && !e.contains_sublink();
     let volatile = |i: usize, e: &BoundExpr| computed(i, e) && crate::cte::calls_volatile(e);
     let dear = |i: usize, e: &BoundExpr| computed(i, e) && crate::qual_order::per_row(st.ctx.env, &st.subplans, e) > 10.0;
-    let some = |f: &dyn Fn(usize, &BoundExpr) -> bool| p.exprs.iter().enumerate().any(|(i, e)| f(i, e));
-    let part_read = q.limit.is_some();
-    if !(sets || some(&volatile) || (part_read && some(&dear))) {
+    // PG `select_parallel:1254`: when SRFs are postponed to a post-sort `ProjectSet`, also postpone
+    // non-key `SubLink` targets (e.g. `ARRAY(SELECT ...)`) so they run above `Sort` / `Gather Merge`
+    // rather than inside `Gather Merge`'s input target list.
+    let sublink_later = |i: usize, e: &BoundExpr| sets && !is_key(i) && !p.input.vars.contains(e) && e.contains_sublink();
+    let later = |i: usize| {
+        p.exprs
+            .get(i)
+            .is_some_and(|e| volatile(i, e) || dear(i, e) || sublink_later(i, e) || (sets && makes_set(e) && !is_key(i)))
+    };
+    // Mark sortgroupref positions: keys, grouping expressions, and columns kept below (already-materialized
+    // input vars, or non-postponed sublinks) stay in the sort input target.
+    let sortgrouprefs: Vec<bool> = p
+        .exprs
+        .iter()
+        .enumerate()
+        .map(|(i, e)| is_key(i) || p.input.vars.contains(e) || (!sets && e.contains_sublink()))
+        .collect();
+    let target = crate::optimizer::planner::make_sort_input_target(
+        st,
+        &p.exprs,
+        &sortgrouprefs,
+        sets,
+        q.limit.is_some(),
+        0.0,
+    );
+    if !target.needs_post_sort_projection {
         return (projected, None);
     }
-    let later = |i: usize| p.exprs.get(i).is_some_and(|e| volatile(i, e) || dear(i, e) || (sets && makes_set(e) && !is_key(i)));
     // The projection above takes what the one below has computed by its expression, so a volatile call that
     // is written twice would be computed once.
     let shared = |e: &BoundExpr| crate::cte::calls_volatile(e) && p.exprs.iter().enumerate().any(|(i, other)| !later(i) && other == e);
     if p.exprs.iter().enumerate().any(|(i, e)| later(i) && shared(e)) {
         return (projected, None);
     }
-    let mut lower = p.input.vars.clone();
-    let mut lower_out = vec![None; lower.len()];
-    // One lower slot per target: ORDER BY and DISTINCT ON naming the same target share its value, so a
-    // volatile key is computed once per row (PG `make_sort_input_target` keys on the sort group).
+    let mut lower: Vec<BoundExpr> = Vec::with_capacity(p.exprs.len().max(target.exprs.len()));
+    let mut lower_out: Vec<Option<crate::plan::OutCol>> = Vec::with_capacity(p.exprs.len().max(target.exprs.len()));
     let mut slot_for: HashMap<usize, usize> = HashMap::new();
-    let mut slot_of = |i: usize| {
+    let slot_of = |i: usize,
+                   lower: &mut Vec<BoundExpr>,
+                   lower_out: &mut Vec<Option<crate::plan::OutCol>>,
+                   slot_for: &mut HashMap<usize, usize>| {
         if let Some(&slot) = slot_for.get(&i) {
             return slot;
         }
-        lower.push(p.exprs[i].clone());
+        let expr = &p.exprs[i];
+        let dup_volatile = is_volatile(expr) && p.exprs.iter().filter(|other| *other == expr).count() > 1;
+        if !dup_volatile {
+            if let Some(existing) = lower.iter().position(|x| x == expr) {
+                slot_for.insert(i, existing);
+                return existing;
+            }
+        }
+        lower.push(expr.clone());
         lower_out.push(projected.out.get(i).cloned());
         let slot = lower.len() - 1;
         slot_for.insert(i, slot);
         slot
     };
-    // Volatile targets that are written alike each have their own value. The projection above tells them apart by
-    // their order, so they take their slots in the order of the targets.
-    for (i, e) in p.exprs.iter().enumerate() {
-        if !later(i) && is_volatile(e) && p.exprs.iter().filter(|other| *other == e).count() > 1 {
-            slot_of(i);
+    // Emit non-postponed expressions in PG `make_sort_input_target` order (target-list order,
+    // followed by Vars/Aggrefs/WindowFuncs pulled from postponed targets).
+    for expr in &target.exprs {
+        if let Some((i, _)) = p.exprs.iter().enumerate().find(|(i, e)| !later(*i) && *e == expr && !slot_for.contains_key(i)) {
+            slot_of(i, &mut lower, &mut lower_out, &mut slot_for);
+        } else if !p.exprs.iter().enumerate().any(|(i, e)| sublink_later(i, e) && e == expr) && !lower.contains(expr) {
+            let out_col = p.input.vars.iter().position(|v| v == expr).and_then(|k| p.input.out.get(k).cloned());
+            lower.push(expr.clone());
+            lower_out.push(out_col);
         }
     }
-    let order_by: Vec<SortKey> = q.order_by.iter().map(|k| SortKey { target_idx: slot_of(k.target_idx), ..k.clone() }).collect();
+    // Volatile targets that are written alike each have their own value; preserve any duplicates.
+    for (i, e) in p.exprs.iter().enumerate() {
+        if !later(i) && is_volatile(e) && !slot_for.contains_key(&i) {
+            slot_of(i, &mut lower, &mut lower_out, &mut slot_for);
+        }
+    }
+    let order_by: Vec<SortKey> = q
+        .order_by
+        .iter()
+        .map(|k| SortKey { target_idx: slot_of(k.target_idx, &mut lower, &mut lower_out, &mut slot_for), ..k.clone() })
+        .collect();
     let distinct = match &sel.distinct {
-        DistinctSpec::On(_) => DistinctSpec::On(on.iter().map(|&i| slot_of(i)).collect()),
+        DistinctSpec::On(_) => {
+            DistinctSpec::On(on.iter().map(|&i| slot_of(i, &mut lower, &mut lower_out, &mut slot_for)).collect())
+        }
         other => other.clone(),
     };
     for (i, e) in p.exprs.iter().enumerate() {
-        // A set that is not left for later is expanded below, in step with those of the keys.
         if !later(i) && !p.input.vars.contains(e) && !e.contains_sublink() {
-            slot_of(i);
+            slot_of(i, &mut lower, &mut lower_out, &mut slot_for);
+        } else if sublink_later(i, e) {
+            // Pull outer columns referenced inside postponed `SubLink`s so `ProjectSet` can supply them.
+            let mut cols = Vec::new();
+            let _ = pgarbor_sql::binder::rule_walk::walk_expr(&mut e.clone(), 0, &mut |n, depth| {
+                if let ExprKind::Column(c) = &n.kind {
+                    if c.levels_up == depth {
+                        let own = BoundExpr::column(0, c.rt_index, c.attnum, n.ty);
+                        if !cols.contains(&own) {
+                            cols.push(own);
+                        }
+                    }
+                }
+                Ok(false)
+            });
+            for col in cols {
+                if !lower.contains(&col) {
+                    let out_col = p.input.vars.iter().position(|v| v == &col).and_then(|k| p.input.out.get(k).cloned());
+                    lower.push(col);
+                    lower_out.push(out_col);
+                }
+            }
         }
     }
     let out: Vec<_> = lower
@@ -148,8 +216,8 @@ fn postpone_targets(st: &PlannerState, projected: LogicalPlan, sel: &BoundSelect
         .zip(lower_out)
         .map(|(e, o)| o.unwrap_or_else(|| crate::plan::OutCol { name: "?column?".into(), ty: e.type_id() }))
         .collect();
-    let below_has_srf = lower.iter().skip(p.input.vars.len()).any(makes_set);
-    let has_srf = p.exprs.iter().enumerate().any(|(i, e)| later(i) && makes_set(e));
+    let below_has_srf = lower.iter().any(|e| !p.input.vars.contains(e) && makes_set(e));
+    let has_srf = target.have_postponed_srfs || p.exprs.iter().enumerate().any(|(i, e)| later(i) && makes_set(e));
     let kept = Postponed { exprs: p.exprs.clone(), out: projected.out.clone(), order_by, distinct, has_srf };
     let below = LogicalProject { input: p.input.clone(), n_visible: lower.len(), exprs: lower.clone(), has_srf: below_has_srf };
     let plan = LogicalPlan {
@@ -448,7 +516,7 @@ pub(crate) fn distinct_paths(st: &mut PlannerState, d: &LogicalDistinct, goal: G
         }
     }
     if hashes && (st.ctx.options.enable_hashagg || out.paths.is_empty()) {
-        out.add(hashed(st, input.cheapest()?, keys.len(), groups, made));
+        out.add(hashed(st, input.cheapest()?, &exprs, keys.len(), groups, made));
     }
     Ok(out)
 }
@@ -475,8 +543,14 @@ fn unique(st: &PlannerState, input: &Path, keys: usize, groups: f64, made: Made)
     Path { rows: groups, ..path }
 }
 
-fn hashed(st: &PlannerState, input: &Path, keys: usize, groups: f64, made: Made) -> Path {
+fn hashed(st: &PlannerState, input: &Path, exprs: &[BoundExpr], keys: usize, groups: f64, made: Made) -> Path {
     let cost = input.cost.hashed(input.rows, groups, keys, 0.0).spilled(input.rows, input.width, groups, 0, st.ctx.options.hash_mem);
+    // PG `create_agg_path` (`pathnode.c:3442-3444`): add target-list evaluation cost per output row.
+    let tlist_per_row: f64 = exprs
+        .iter()
+        .map(|e| crate::qual_order::per_row(st.ctx.env, &st.subplans, e) * CPU_OPERATOR_COST)
+        .sum();
+    let cost = Cost { total: cost.total + tlist_per_row * groups, ..cost };
     let path = input.above(st, cost, move |st, input| Ok(distinct_node(st, input, DistinctStrategy::Hashed, &made)));
     let disabled = input.disabled + u32::from(!st.ctx.options.enable_hashagg);
     Path { rows: groups, disabled, order: Vec::new(), ..path }
@@ -498,7 +572,7 @@ fn union_paths(st: &mut PlannerState, d: &LogicalDistinct, union: &LogicalSetOp,
         return Ok(out);
     }
     if hashes {
-        out.add(hashed(st, &all, exprs.len(), groups, made.clone()));
+        out.add(hashed(st, &all, exprs, exprs.len(), groups, made.clone()));
     }
     if sorts {
         let sorted = crate::paths::sort(st, &all, keys.clone(), 0, 1.0, None);
@@ -700,5 +774,142 @@ mod tests {
         assert_eq!(part_below(&share(None, known(5.0)), 0.0), 0.0);
         assert_eq!(part_below(&share(None, known(5.0)), 1.0), 6.0);
         assert_eq!(part_below(&share(None, Some(RowCount::Unknown)), 0.95), 0.0);
+    }
+
+    #[test]
+    fn postpone_targets_defers_nonkey_sublink_alongside_srf() {
+        use pgarbor_catalog::testing;
+        use pgarbor_sql::ir::{FuncCallExpr, SubLink, SubLinkKind};
+        use crate::context::{PlanContext, PlanOptions};
+        use crate::logical::{LogicalScan, ScanSource};
+        use crate::plan::OutCol;
+
+        let (_kv, env) = testing::bootstrapped().expect("bootstrap");
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let two = BoundExpr::column(0, 1, 1, TypeId::INT4);
+        let tenthous = BoundExpr::column(0, 1, 2, TypeId::INT4);
+        let srf = BoundExpr::new(
+            ExprKind::FuncCall(Box::new(FuncCallExpr {
+                func: 1067,
+                name: "generate_series".into(),
+                args: vec![BoundExpr::constant(Datum::Int4(1), TypeId::INT4), two.clone()],
+                variadic: false,
+                retset: true,
+                volatility: Volatility::Immutable,
+                strict: true,
+                is_cast_call: false,
+                sql_extract: false,
+                sql_normalize: false,
+                sql_at_time_zone: false,
+                sql_at_local: false,
+                input_collation: 0,
+                packed_arg: false,
+                identity_next: false,
+                written_args: None,
+            })),
+            TypeId::INT4,
+        );
+        let sub_q = BoundQuery {
+            body: pgarbor_sql::ir::QueryBody::Select(Box::new(BoundSelect {
+                range_table: Vec::new(),
+                from: Vec::new(),
+                where_: None,
+                target_list: vec![pgarbor_sql::ir::TargetEntry {
+                    expr: BoundExpr::column(1, 1, 1, TypeId::INT4),
+                    name: "two".into(),
+                    junk: false,
+                    origin: None,
+                }],
+                group_by: pgarbor_sql::ir::GroupBy::default(),
+                having: None,
+                distinct: DistinctSpec::None,
+                windows: Vec::new(),
+                has_aggs: false,
+                has_windows: false,
+                has_target_srfs: false,
+                has_sublinks: false,
+            })),
+            ctes: Vec::new(),
+            output: Vec::new(),
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+            limit_with_ties: false,
+            limit_all: false,
+            locking: Vec::new(),
+        };
+        let arr_sub = BoundExpr::new(
+            ExprKind::SubLink(Box::new(SubLink {
+                kind: SubLinkKind::Array,
+                test: None,
+                ops: Vec::new(),
+                eq_ops: Vec::new(),
+                subquery: std::sync::Arc::new(sub_q.clone()),
+            })),
+            TypeId::of(oids::INT4_ARRAY),
+        );
+        let scan = LogicalPlan {
+            node: LogicalNode::Scan(Box::new(LogicalScan {
+                rt_index: 1,
+                source: ScanSource::Values { rows: Vec::new() },
+                quals: Vec::new(),
+                with_rowid: false,
+                system: Vec::new(),
+                policies: Vec::new(),
+                reads: None,
+            })),
+            vars: vec![two.clone(), tenthous.clone()],
+            out: vec![OutCol { name: "two".into(), ty: TypeId::INT4 }, OutCol { name: "tenthous".into(), ty: TypeId::INT4 }],
+            rels: vec![1],
+            level: 0,
+        };
+        let proj = LogicalPlan {
+            node: LogicalNode::Project(Box::new(LogicalProject {
+                input: scan,
+                exprs: vec![srf, arr_sub.clone(), tenthous.clone()],
+                n_visible: 2,
+                has_srf: true,
+            })),
+            vars: Vec::new(),
+            out: vec![
+                OutCol { name: "generate_series".into(), ty: TypeId::INT4 },
+                OutCol { name: "array".into(), ty: TypeId::of(oids::INT4_ARRAY) },
+                OutCol { name: "tenthous".into(), ty: TypeId::INT4 },
+            ],
+            rels: vec![1],
+            level: 0,
+        };
+        let sel = BoundSelect {
+            range_table: Vec::new(),
+            from: Vec::new(),
+            where_: None,
+            target_list: Vec::new(),
+            group_by: pgarbor_sql::ir::GroupBy::default(),
+            having: None,
+            distinct: DistinctSpec::None,
+            windows: Vec::new(),
+            has_aggs: false,
+            has_windows: false,
+            has_target_srfs: true,
+            has_sublinks: true,
+        };
+        let q = BoundQuery {
+            order_by: vec![SortKey { target_idx: 2, descending: false, nulls_first: false, using_op: None }],
+            ..sub_q
+        };
+        let (lower, postponed) = postpone_targets(&st, proj, &sel, &q);
+        assert!(postponed.is_some());
+        assert!(!lower.vars.iter().any(|e| e.contains_sublink()), "expected SubLink postponed out of lower: {:?}", lower.vars);
+        assert!(lower.vars.contains(&two), "expected outer column `two` pulled into lower: {:?}", lower.vars);
+        assert!(lower.vars.contains(&tenthous), "expected sort key `tenthous` in lower: {:?}", lower.vars);
     }
 }

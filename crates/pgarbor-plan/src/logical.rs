@@ -104,6 +104,8 @@ impl ScanSource {
 pub struct Policy {
     pub level: u32,
     pub qual: BoundExpr,
+    /// True once `planner::scan_conditions` has placed `qual` into `LogicalScan::quals`.
+    pub merged: bool,
 }
 
 /// A leaf scan with its pushed-down quals.
@@ -165,6 +167,7 @@ pub struct LogicalJoin {
 pub struct LogicalFilter {
     pub input: LogicalPlan,
     pub quals: Vec<BoundExpr>,
+    pub above: Option<Vec<(u32, i16)>>,
 }
 
 /// Grouping/aggregation. Output vars: `group_exprs ++ aggrefs` (and the grouping mask when `sets`).

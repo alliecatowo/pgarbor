@@ -437,6 +437,17 @@ pub(crate) fn lock_alter_table(cx: &mut ExecContext, table: Oid, commands: &[Alt
     lock_relation(cx, table, mode)?;
     // Adding a foreign key also locks the referenced table against writers.
     for cmd in commands {
+        // PG `ATExecSetRelOptions`: also lock the table's TOAST table in the same mode.
+        if matches!(cmd, AlterTableCmd::SetOptions { .. }) {
+            let env = cx.se.env.clone();
+            if let Some(toast) = env.snapshot().relation(table).and_then(|r| r.toast.as_ref()) {
+                lock_relation(cx, toast.table, mode)?;
+            }
+        }
+        // PG `ATExecClusterOn`: lock the chosen index in the same mode.
+        if let AlterTableCmd::ClusterOn { index: Some(index_oid) } = cmd {
+            lock_relation(cx, *index_oid, mode)?;
+        }
         if let AlterTableCmd::AttachPartition { child, .. } = cmd {
             lock_default_partition(cx, table)?;
             for member in cx.se.env.clone().snapshot().inheritance_tree(*child) {
@@ -465,6 +476,19 @@ pub(crate) fn lock_alter_table(cx: &mut ExecContext, table: Oid, commands: &[Alt
         let AlterTableCmd::AddConstraint(spec) = cmd else { continue };
         if let ConstraintSpecKind::ForeignKey { ref_table, .. } = &spec.kind {
             lock_relation(cx, *ref_table, LockMode::ShareRowExclusive)?;
+            // PG `transformFkeyGetPrimaryKey` / `RI_Initial_Check`: lock indexes in AccessShare.
+            let env = cx.se.env.clone();
+            let snap = env.snapshot();
+            for idx in snap.indexes_of(*ref_table) {
+                if !spec.not_valid || idx.unique {
+                    lock_relation(cx, idx.oid, LockMode::AccessShare)?;
+                }
+            }
+            if !spec.not_valid {
+                for idx in snap.indexes_of(table) {
+                    lock_relation(cx, idx.oid, LockMode::AccessShare)?;
+                }
+            }
         }
     }
     lock_validated_keys(cx, table, commands)?;
@@ -519,6 +543,14 @@ fn lock_validated_keys(cx: &mut ExecContext, table: Oid, commands: &[AlterTableC
         let found = env.snapshot().constraints_of(table).into_iter().find(|c| c.name == *name && !c.validated);
         if let Some(fk) = found.and_then(|c| c.fk.as_ref()) {
             lock_relation(cx, fk.ref_table, LockMode::RowShare)?;
+            // PG `RI_Initial_Check`: validation reads indexes of both tables in AccessShare.
+            let snap = env.snapshot();
+            for idx in snap.indexes_of(fk.ref_table) {
+                lock_relation(cx, idx.oid, LockMode::AccessShare)?;
+            }
+            for idx in snap.indexes_of(table) {
+                lock_relation(cx, idx.oid, LockMode::AccessShare)?;
+            }
         }
     }
     Ok(())

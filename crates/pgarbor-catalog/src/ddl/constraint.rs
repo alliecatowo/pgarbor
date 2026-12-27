@@ -980,7 +980,10 @@ impl<'a> CatalogTxn<'a> {
             no_inherit,
             period: false,
             fk: None,
-            check: Some(Self::bind_self_deps(expr, table)),
+            check: Some(crate::pending::name_row_type(
+                Self::bind_self_deps(expr, table),
+                self.data.relations.get(&table).map_or(0, |r| r.rowtype),
+            )),
             parent: 0,
             triggers: Vec::new(),
         };

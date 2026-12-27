@@ -5,7 +5,7 @@
 //! PREPARED`, which builds a transaction from the record and commits it as any other; the same storage
 //! transaction removes the record. A restart therefore changes nothing but who holds the memory.
 use std::ops::Bound;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pgarbor_branches::directory;
@@ -15,6 +15,7 @@ use crate::engine::Engine;
 use crate::later::StorageChange;
 use crate::locks::{LockMode, LockTag};
 use crate::rowmarks::{EndedRun, Marked, StorageKey};
+use crate::sequence::{self, SequenceStore};
 use crate::session::SessionShared;
 use crate::ssi::{KeyRange, PreparedReads};
 use crate::txn::{GuardedWrite, Txn};
@@ -61,6 +62,8 @@ struct Held {
     record: Arc<Record>,
     session: Arc<SessionShared>,
     busy: bool,
+    /// Read from the file: it was prepared before this process.
+    restored: bool,
 }
 
 #[derive(Debug, Default)]
@@ -73,19 +76,40 @@ struct Inner {
 
 /// The prepared transactions of an engine.
 #[derive(Debug, Default)]
-pub(crate) struct Prepared(Mutex<Inner>);
+pub(crate) struct Prepared {
+    inner: Mutex<Inner>,
+    has_any: std::sync::atomic::AtomicBool,
+}
 
 impl Prepared {
+    #[inline]
+    pub(crate) fn has_any(&self) -> bool {
+        self.has_any.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn has_restored(&self) -> bool {
+        if !self.has_any() {
+            return false;
+        }
+        self.lock().held.values().flatten().any(|h| h.restored)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn session(&self, id: SessionId) -> Option<Arc<SessionShared>> {
+        if !self.has_any() {
+            return None;
+        }
         let inner = self.lock();
         inner.held.values().flatten().find(|h| h.session.id == id).map(|h| Arc::clone(&h.session))
     }
 
     fn sessions(&self) -> Vec<Arc<SessionShared>> {
+        if !self.has_any() {
+            return Vec::new();
+        }
         self.lock().held.values().flatten().map(|h| Arc::clone(&h.session)).collect()
     }
 
@@ -186,19 +210,24 @@ impl Txn {
             conflicts: engine.ssi().prepared_reads(self.id),
         });
         let bytes = encode(&record)?;
-        if let Err(e) = store(&engine, &self.branch, &self.branch_name, self.generation, gid, Some(&bytes)) {
+        if let Err(e) = store(&engine, &self.branch, &self.branch_name, self.generation, Some(self.database), gid, Some(&bytes)) {
             // The rollback that follows discards what the transaction wrote.
             if let Ok(record) = decode(gid, &bytes) {
                 self.versions = record.versions;
             }
             return Err(e);
         }
+        engine.sequences().clear_session_pending(&self);
         // Durable. The stand-in takes over before this session stops running the transaction, so that no
         // snapshot sees it finished and no other transaction gets one of its locks.
         let session = engine.prepared.stand_in(self.branch, &self.branch_name, self.database);
         publish(&session, &record);
         let adopted = engine.locks().adopt_locks(Some(self.session.id), session.id, self.id, &record.locks);
-        engine.prepared.lock().held.insert(gid.to_string(), Some(Held { record, session, busy: false }));
+        {
+            let mut inner = engine.prepared.lock();
+            inner.held.insert(gid.to_string(), Some(Held { record, session, busy: false, restored: false }));
+            engine.prepared.has_any.store(true, std::sync::atomic::Ordering::Release);
+        }
         reservation.kept = true;
         self.stats.prepare(gid);
         self.finished = true;
@@ -224,13 +253,55 @@ fn now_us() -> u64 {
 }
 
 /// Write (`Some`) or remove the record of `gid` in one storage transaction.
-fn store(engine: &Engine, branch: &BranchId, name: &str, generation: u64, gid: &str, record: Option<&[u8]>) -> Result<()> {
+/// When preparing (`record` and `database` are `Some`), also flush any pending sequence ceilings
+/// for `(branch, database)` in the same write transaction so a crash before `COMMIT PREPARED`
+/// cannot reissue values already handed out.
+fn store(
+    engine: &Engine,
+    branch: &BranchId,
+    name: &str,
+    generation: u64,
+    database: Option<Oid>,
+    gid: &str,
+    record: Option<&[u8]>,
+) -> Result<()> {
     if engine.is_read_only() {
         return Err(PgError::new(SqlState(*b"25006"), "cannot write to a read-only database"));
     }
+    // Lock order: `SequenceStore.entries` BEFORE `container.begin_write()`.
+    let seq_guard = (record.is_some() && database.is_some()).then(|| engine.sequences().lock_entries());
+    let pending = match (&seq_guard, database) {
+        (Some(guard), Some(db)) => SequenceStore::pending_for(guard, branch, db, &[]),
+        _ => Vec::new(),
+    };
+    let mut seq_guard = if pending.is_empty() { None } else { seq_guard };
     let mut w = engine.container().begin_write()?;
     let dir = w.directory_root();
     let written = (|| {
+        let db_update = match (record, database) {
+            (Some(_), Some(db)) if !pending.is_empty() => {
+                let rec = directory::load_record(&w.tree(dir), branch)?
+                    .filter(|r| r.is_active() && r.generation == generation)
+                    .ok_or_else(|| crate::error::branch_changed_under_transaction(name))?;
+                let old_root = rec
+                    .database_root(db)
+                    .ok_or_else(|| crate::error::database_not_in_branch(db, name))?;
+                let mut batch = pgarbor_storage::WriteBatch::new();
+                for &(relid, st) in &pending {
+                    let key = sequence::seq_key(relid);
+                    if w.get(old_root, &key)?.is_some() {
+                        batch.put(&key, &st.encode()?);
+                    }
+                }
+                if batch.is_empty() {
+                    None
+                } else {
+                    Some((db, w.apply(old_root, &batch)?))
+                }
+            }
+            _ => None,
+        };
+        let ctx = pgarbor_branches::OpCtx { commit_seq: w.commit_seq(), now_unix_ms: now_us() / 1000 };
         let mut t = w.tree(dir);
         match record {
             Some(record) => {
@@ -238,6 +309,9 @@ fn store(engine: &Engine, branch: &BranchId, name: &str, generation: u64, gid: &
                 let found = directory::load_record(&t, branch)?;
                 if !found.is_some_and(|r| r.is_active() && r.generation == generation) {
                     return Err(crate::error::branch_changed_under_transaction(name));
+                }
+                if let Some((db, new_root)) = db_update {
+                    pgarbor_branches::ops::advance_head(&mut t, &ctx, branch, generation, db, new_root)?;
                 }
                 directory::store_prepared(&mut t, gid, record)?;
                 directory::store_next_xid(&mut t, engine.peek_next_txn_id())?;
@@ -256,6 +330,9 @@ fn store(engine: &Engine, branch: &BranchId, name: &str, generation: u64, gid: &
         }
     }
     w.commit()?;
+    if let (Some(guard), Some(db)) = (seq_guard.as_mut(), database) {
+        SequenceStore::clear_pending(guard, branch, db, &pending);
+    }
     Ok(())
 }
 
@@ -271,6 +348,32 @@ impl Engine {
     }
 
     /// The registered sessions and the stand-ins of prepared transactions: whoever may be running one.
+    pub(crate) fn running_transactions(&self) -> HashSet<TxnId> {
+        let mut running = HashSet::new();
+        self.for_each_transaction_session(|s| {
+            if let Some(txn) = s.current_txn() {
+                running.insert(txn);
+            }
+        });
+        running
+    }
+
+    /// Visit every registered session and every prepared-transaction stand-in without allocating
+    /// or sorting a `Vec<Arc<SessionShared>>`.
+    pub(crate) fn for_each_transaction_session(&self, mut f: impl FnMut(&SessionShared)) {
+        // Stand-ins first: a transaction being prepared is in one of the two lists at any time.
+        if self.prepared.has_any() {
+            let inner = self.prepared.lock();
+            for held in inner.held.values().flatten() {
+                f(&held.session);
+            }
+        }
+        let sessions = self.sessions().sessions.read().unwrap_or_else(|e| e.into_inner());
+        for session in sessions.values() {
+            f(session);
+        }
+    }
+
     pub(crate) fn transaction_sessions(&self) -> Vec<Arc<SessionShared>> {
         // Stand-ins first: a transaction being prepared is in one of the two lists at any time.
         let mut all = self.prepared.sessions();
@@ -299,6 +402,7 @@ impl Engine {
         match &done {
             Ok(()) => {
                 inner.held.remove(gid);
+                self.prepared.has_any.store(inner.held.values().any(Option::is_some), std::sync::atomic::Ordering::Release);
             }
             Err(_) => {
                 if let Some(Some(held)) = inner.held.get_mut(gid) {
@@ -313,7 +417,7 @@ impl Engine {
         let gid = &record.info.gid;
         if !commit {
             // Removed first: once the locks go, nothing may bring the transaction back.
-            store(self, &record.info.branch, "", record.generation, gid, None)?;
+            store(self, &record.info.branch, "", record.generation, None, gid, None)?;
         }
         let opts = TxnOptions { kind: TxnKind::Explicit, isolation: record.isolation, ..Default::default() };
         // The record is decoded anew: a commit changes what it is given, and may have to be tried again.
@@ -387,8 +491,10 @@ impl Engine {
             let ids = record.versions.own.iter().copied().chain([record.id.0, record.info.xid]);
             let next = ids.max().unwrap_or(0).saturating_add(1);
             self.next_txn.fetch_max(next, std::sync::atomic::Ordering::SeqCst);
-            let held = Held { record, session, busy: false };
-            self.prepared.lock().held.insert(gid, Some(held));
+            let held = Held { record, session, busy: false, restored: true };
+            let mut inner = self.prepared.lock();
+            inner.held.insert(gid, Some(held));
+            self.prepared.has_any.store(true, std::sync::atomic::Ordering::Release);
         }
         Ok(())
     }
@@ -587,7 +693,7 @@ impl<'a> In<'a> {
         Ok(StorageKey { branch: self.branch()?, database: self.u32()?, relid: self.u32()?, storage: self.u64()? })
     }
     fn runs(&mut self) -> Result<Vec<EndedRun>> {
-        self.many(|r| Ok(EndedRun { xid: r.u64()?, key: r.storage_key()?, first: r.u64()?, last: r.u64()?, footprint: None }))
+        self.many(|r| Ok(EndedRun { xid: r.u64()?, key: r.storage_key()?, first: r.u64()?, last: r.u64()? }))
     }
 }
 
@@ -779,4 +885,37 @@ fn decode(gid: &str, bytes: &[u8]) -> Result<Record> {
         next_oid,
         conflicts,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::options::{EngineOptions, SessionRequest};
+    use pgarbor_storage::MemVfs;
+    use std::path::Path;
+
+    #[test]
+    fn for_each_transaction_session_and_prepared_has_any() {
+        let opts = EngineOptions { vfs: Some(Arc::new(MemVfs::new())), ..EngineOptions::default() };
+        let engine = Engine::create(Path::new("/twophase-unit.pga"), &opts).unwrap();
+        assert!(!engine.prepared.has_any());
+        let s1 = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let s2 = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let mut seen_ids = Vec::new();
+        engine.for_each_transaction_session(|s| seen_ids.push(s.id));
+        assert_eq!(seen_ids.len(), 2);
+        assert!(seen_ids.contains(&s1.id()));
+        assert!(seen_ids.contains(&s2.id()));
+
+        let mut txn = engine.begin(&s1, &TxnOptions::default()).unwrap();
+        txn.begin_statement().unwrap();
+        let active_id = txn.id;
+        assert!(engine.running_transactions().contains(&active_id));
+        txn.prepare_two_phase("g1", 10, 4).unwrap();
+        assert!(engine.prepared.has_any());
+        assert!(engine.running_transactions().contains(&active_id));
+        engine.finish_prepared("g1", false).unwrap();
+        assert!(!engine.prepared.has_any());
+        assert!(!engine.running_transactions().contains(&active_id));
+    }
 }

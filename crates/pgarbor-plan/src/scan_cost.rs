@@ -2,12 +2,12 @@
 //! default cost constants.
 use pgarbor_catalog::index_am;
 use pgarbor_catalog::model::{Index, IndexMethod};
-use pgarbor_sql::ir::{BoundExpr, ExprKind};
+use pgarbor_sql::ir::{BoundExpr, ExprKind, SubLinkKind};
 use pgarbor_sql::predicate::implied_by;
 
 use crate::cost::{CPU_INDEX_TUPLE_COST, CPU_OPERATOR_COST, CPU_TUPLE_COST, RANDOM_PAGE_COST};
 use crate::index::IndexMatch;
-use crate::plan::{TidSearch, TidTest};
+use crate::plan::{SubPlanDef, TidSearch, TidTest};
 use crate::relstats::{clamp_rows, RelEstimate, DEFAULT_RANGE_INEQ_SEL, UNKNOWN_ARRAY_LENGTH};
 
 const SEQ_PAGE_COST: f64 = 1.0;
@@ -20,7 +20,7 @@ pub(crate) const SMALL_INDEX_PAGES: f64 = 2.0;
 /// Tuples assumed on an inner btree page, for the height of the tree.
 const FANOUT: f64 = 250.0;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Cost {
     pub startup: f64,
     pub total: f64,
@@ -134,6 +134,18 @@ pub(crate) struct IndexSearch {
     /// Share of the rows of the table that is.
     pub selectivity: f64,
     correlation: f64,
+    /// Pages of the index that are read (`numIndexPages`).
+    pub pages: f64,
+}
+
+/// What a scan that several workers share goes by (`cost_seqscan` and `cost_index` with a partial path).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Shared {
+    /// Pages of the table, and of the index, that are read. Those of the table do not count for a scan of the index only.
+    pub heap_pages: Option<f64>,
+    pub index_pages: Option<f64>,
+    /// The part of the cost that each worker has only a share of.
+    pub cpu: f64,
 }
 
 pub(crate) fn array_length(e: &BoundExpr) -> f64 {
@@ -146,6 +158,39 @@ pub(crate) fn array_length(e: &BoundExpr) -> f64 {
 
 fn row_cost<'q>(rel: &RelEstimate, quals: impl IntoIterator<Item = &'q BoundExpr>) -> f64 {
     CPU_TUPLE_COST + quals.into_iter().map(|q| rel.per_row(q)).sum::<f64>() * CPU_OPERATOR_COST
+}
+
+/// Per-row cost of evaluating non-initplan `SubPlan` nodes in `quals` (PG `cost_subplan` in `costsize.c`).
+/// `RelEstimate::per_row` calls `qual_order::per_row` without `subplans`, so scan path selection adds this
+/// separately for `SeqScan`, `IndexScan`, `Direct`, `BitmapHeapScan`, and `TidScan`.
+pub(crate) fn subplan_eval_cost<'q>(subplans: &[SubPlanDef], quals: impl IntoIterator<Item = &'q BoundExpr>) -> f64 {
+    if subplans.is_empty() {
+        return 0.0;
+    }
+    let mut total = 0.0;
+    for q in quals {
+        q.walk(&mut |n| {
+            if let ExprKind::SubPlan(sub) = &n.kind {
+                if let Some(def) = subplans.get(sub.plan_id as usize).filter(|d| !d.is_initplan) {
+                    if sub.use_hash {
+                        total += sub.ops.len() as f64 * CPU_OPERATOR_COST;
+                    } else {
+                        let run = (def.plan.est.total_cost - def.plan.est.startup_cost).max(0.0);
+                        let per_call = match sub.kind {
+                            SubLinkKind::Exists => run / clamp_rows(def.plan.est.rows),
+                            SubLinkKind::Any | SubLinkKind::All => {
+                                0.5 * run + 0.5 * def.plan.est.rows * CPU_OPERATOR_COST
+                            }
+                            _ => run,
+                        };
+                        total += def.plan.est.startup_cost + per_call;
+                    }
+                }
+            }
+            true
+        });
+    }
+    total
 }
 
 pub(crate) fn sequential(rel: &RelEstimate, quals: &[BoundExpr]) -> Cost {
@@ -173,9 +218,13 @@ pub(crate) fn tid_scan(rel: &RelEstimate, tid: &TidSearch, quals: &[BoundExpr]) 
 fn boundary(rel: &RelEstimate, idx: &Index, predicate: &[BoundExpr], m: &IndexMatch, pages: f64) -> (usize, f64) {
     let mut searches = 1.0;
     // The column whose conditions are being read, where they start, and whether one is an equality.
-    let (mut column, mut start, mut equal) = (0, 0, false);
+    let (mut column, mut start, mut equal, mut found_row_compare) = (0, 0, false, false);
     for (i, (cond, &at)) in m.conds.iter().zip(&m.columns).enumerate() {
         if at != column {
+            // PG `btcostestimate`: skip arrays cannot be added after a RowCompare input qual.
+            if found_row_compare {
+                return (i, searches);
+            }
             let before = searches;
             let mut skipped: &[BoundExpr] = &m.conds[start..i];
             if equal {
@@ -189,7 +238,7 @@ fn boundary(rel: &RelEstimate, idx: &Index, predicate: &[BoundExpr], m: &IndexMa
                     // Finding the first value takes a search too.
                     values += 1.0;
                 } else {
-                    let within: Vec<BoundExpr> = skipped.iter().chain(predicate).cloned().collect();
+                    let within = with_predicate(predicate, skipped);
                     let share = rel.conjunction(&within);
                     if share < DEFAULT_RANGE_INEQ_SEL {
                         return (i, before);
@@ -207,9 +256,13 @@ fn boundary(rel: &RelEstimate, idx: &Index, predicate: &[BoundExpr], m: &IndexMa
         }
         match &cond.kind {
             ExprKind::ScalarArrayOp(s) => {
-                equal = true;
-                searches *= array_length(&s.right).max(1.0);
+                equal |= s.op.name == "=";
+                let alen = array_length(&s.right);
+                if alen > 1.0 {
+                    searches *= alen;
+                }
             }
+            ExprKind::RowCompare(_) => found_row_compare = true,
             ExprKind::NullTest(t) => equal |= t.is_null,
             ExprKind::Op(o) => equal |= o.op.name == "=",
             _ => {}
@@ -257,7 +310,7 @@ pub(crate) fn btree_search(rel: &RelEstimate, idx: &Index, predicate: &[BoundExp
         }
         [] => 0.0,
     };
-    IndexSearch { cost: Cost { startup: descent, total }, rows, selectivity, correlation }
+    IndexSearch { cost: Cost { startup: descent, total }, rows, selectivity, correlation, pages: read }
 }
 
 /// `gistcostestimate` and `spgcostestimate`: `genericcostestimate` (the index pages of the rows found,
@@ -285,7 +338,7 @@ fn tree_search(rel: &RelEstimate, pages: f64, tuples: f64, selectivity: f64, qua
     let descent = (height + 1.0) * PAGE_CPU * CPU_OPERATOR_COST;
     startup += descent;
     total += descent;
-    IndexSearch { cost: Cost { startup, total }, rows, selectivity, correlation: 0.0 }
+    IndexSearch { cost: Cost { startup, total }, rows, selectivity, correlation: 0.0, pages: index_pages }
 }
 
 /// Search of an index of another method than btree for the rows that pass `conds` (`gincostestimate`,
@@ -311,7 +364,7 @@ pub(crate) fn method_search(
         .iter()
         .map(|c| if let ExprKind::ScalarArrayOp(s) = &c.kind { array_length(&s.right).max(1.0) } else { 1.0 })
         .product();
-    let of = |cost: Cost, selectivity: f64| IndexSearch { cost, rows: clamp_rows(rel.tuples * selectivity), selectivity, correlation: 0.0 };
+    let of = |cost: Cost, selectivity: f64| IndexSearch { cost, rows: clamp_rows(rel.tuples * selectivity), selectivity, correlation: 0.0, pages };
     match idx.method {
         IndexMethod::Brin => {
             let per_range = index_am::int_option(&idx.options, "pages_per_range", 128).max(1) as f64;
@@ -385,6 +438,24 @@ fn cached(read: f64, pages: f64, searches: f64, loops: f64) -> f64 {
     if searches * loops > 1.0 { fetched(read * loops, pages) / loops } else { read }
 }
 
+/// The shares of a sequential scan.
+pub(crate) fn shared_sequential(rel: &RelEstimate, quals: &[BoundExpr]) -> Shared {
+    Shared { heap_pages: Some(rel.pages), index_pages: None, cpu: rel.tuples * row_cost(rel, quals) }
+}
+
+/// The shares of an index scan ([`index_scan`]), which is not repeated.
+pub(crate) fn shared_index_scan<'q>(rel: &RelEstimate, search: &IndexSearch, filter: impl IntoIterator<Item = &'q BoundExpr>, only: bool) -> Shared {
+    let heap_pages = (!only).then(|| fetched(search.rows, rel.pages));
+    Shared { heap_pages, index_pages: Some(search.pages), cpu: search.rows * row_cost(rel, filter) }
+}
+
+/// The shares of a bitmap heap scan ([`bitmap_scan`]), which is not repeated.
+pub(crate) fn shared_bitmap(rel: &RelEstimate, selectivity: f64, quals: &[BoundExpr]) -> Shared {
+    let rows = clamp_rows(rel.tuples * selectivity);
+    let pages = fetched(rows, rel.pages.max(1.0));
+    Shared { heap_pages: Some(pages), index_pages: None, cpu: rows * row_cost(rel, quals) }
+}
+
 /// `cost_index`: fetching each row as its entry is read. `filter` are the conditions the index leaves over.
 /// An index-only scan (`only`) skips the pages VACUUM found to hold nothing but visible rows.
 pub(crate) fn index_scan<'q>(
@@ -419,4 +490,216 @@ pub(crate) fn bitmap_scan(rel: &RelEstimate, startup: f64, selectivity: f64, qua
         RANDOM_PAGE_COST
     };
     Cost { startup, total: startup + read * per_page + rows * row_cost(rel, quals) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::{Estimate, NodeKind, OutCol, PlanNode, SeqScan, TableRef};
+    use pgarbor_sql::ir::{ArrayExpr, OpExpr, OpRef, RowCompare, RowCompareKind, ScalarArrayOp, SubPlanRef};
+    use pgarbor_types::catalog_data::Volatility;
+    use pgarbor_types::{oids, TypeId};
+
+    fn dummy_subplan(kind: SubLinkKind, startup: f64, total: f64, rows: f64, is_initplan: bool, use_hash: bool) -> (SubPlanDef, BoundExpr) {
+        let node = PlanNode {
+            kind: NodeKind::SeqScan(SeqScan {
+                table: TableRef {
+                    check_as: None,
+                    select_cols: Vec::new(),
+                    select_acl: None,
+                    oid: 16384,
+                    schema: "public".into(),
+                    name: "t".into(),
+                    alias: "t".into(),
+                    ncols: 1,
+                    col_types: vec![TypeId::INT4],
+                },
+                filter: None,
+                with_rowid: false,
+                system: Vec::new(),
+                needed: vec![true],
+                sample: None,
+                tid: None,
+            }),
+            out: vec![OutCol { name: "a".into(), ty: TypeId::INT4 }],
+            est: Estimate { startup_cost: startup, total_cost: total, rows, width: 4 },
+            props: Vec::new(),
+            vars: Vec::new(),
+            ordering: Vec::new(),
+            level: 0,
+        };
+        let def = SubPlanDef {
+            id: 0,
+            plan_num: 0,
+            kind,
+            plan: node,
+            n_params: 0,
+            is_initplan,
+            volatility: Volatility::Immutable,
+        };
+        let expr = BoundExpr::new(
+            ExprKind::SubPlan(Box::new(SubPlanRef {
+                plan_id: 0,
+                kind,
+                test: None,
+                ops: if use_hash {
+                    vec![OpRef { op: 96, proc: 65, name: "=".into(), volatility: Volatility::Immutable, strict: true, collation: 0 }]
+                } else {
+                    Vec::new()
+                },
+                eq_ops: Vec::new(),
+                args: Vec::new(),
+                use_hash,
+            })),
+            TypeId::BOOL,
+        );
+        (def, expr)
+    }
+
+    #[test]
+    fn subplan_eval_cost_matches_pg_exists_and_skips_initplan() {
+        let (def, expr) = dummy_subplan(SubLinkKind::Exists, 0.0, 2.25, 2.0, false, false);
+        let cost = subplan_eval_cost(&[def], [&expr]);
+        assert!((cost - 1.125).abs() < 1e-12, "got {cost}");
+
+        let (init_def, init_expr) = dummy_subplan(SubLinkKind::Exists, 0.0, 2.25, 2.0, true, false);
+        assert_eq!(subplan_eval_cost(&[init_def], [&init_expr]), 0.0);
+
+        let (any_def, any_expr) = dummy_subplan(SubLinkKind::Any, 0.0, 10.0, 100.0, false, false);
+        let any_cost = subplan_eval_cost(&[any_def], [&any_expr]);
+        assert!((any_cost - (5.0 + 50.0 * CPU_OPERATOR_COST)).abs() < 1e-12, "got {any_cost}");
+
+        let (hash_def, hash_expr) = dummy_subplan(SubLinkKind::Any, 0.0, 10.0, 100.0, false, true);
+        assert!((subplan_eval_cost(&[hash_def], [&hash_expr]) - CPU_OPERATOR_COST).abs() < 1e-12);
+    }
+
+    #[test]
+    fn boundary_stops_after_row_compare_and_handles_non_eq_saop() -> pgarbor_common::Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let idx = pgarbor_catalog::model::Index {
+            oid: 20001,
+            name: "idx_ab".into(),
+            namespace: 2200,
+            table: 20000,
+            owner: 10,
+            method: IndexMethod::Btree,
+            user_am: 0,
+            keys: vec![
+                pgarbor_catalog::model::IndexKey {
+                    column: Some(1),
+                    expr: None,
+                    name: "a".into(),
+                    type_id: TypeId::INT4,
+                    collation: 0,
+                    expr_collation: 0,
+                    entry_collation: 0,
+                    opclass: 1978,
+                    opclass_options: Vec::new(),
+                    descending: false,
+                    nulls_first: false,
+                    stat_target: None,
+                },
+                pgarbor_catalog::model::IndexKey {
+                    column: Some(2),
+                    expr: None,
+                    name: "b".into(),
+                    type_id: TypeId::INT4,
+                    collation: 0,
+                    expr_collation: 0,
+                    entry_collation: 0,
+                    opclass: 1978,
+                    opclass_options: Vec::new(),
+                    descending: false,
+                    nulls_first: false,
+                    stat_target: None,
+                },
+            ],
+            n_key_columns: 2,
+            unique: false,
+            nulls_not_distinct: false,
+            primary: false,
+            exclusion: false,
+            immediate: true,
+            clustered: false,
+            valid: true,
+            state: pgarbor_catalog::model::IndexState::Ready,
+            replident: false,
+            predicate: None,
+            constraint: None,
+            options: Vec::new(),
+            persistence: pgarbor_catalog::model::relation::Persistence::Permanent,
+            parent: 0,
+            tablespace: 0,
+            filenode: 0,
+            citext_by_ctype: false,
+            checked_with: 0,
+            keys_by_opclass: true,
+        };
+        let ctx = crate::context::PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: crate::context::PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = crate::context::PlannerState::new(&ctx);
+        let rel = RelEstimate::of_catalog(
+            &st,
+            20000,
+            Box::leak(Box::new({
+                let mut s = pgarbor_catalog::model::stats::RelationStats::new(20000);
+                s.pages = 10;
+                s.tuples = 1000.0;
+                s.columns = vec![pgarbor_catalog::model::stats::ColumnStats {
+                    attnum: 1,
+                    inherited: false,
+                    null_frac: 0.0,
+                    width: 4,
+                    distinct: 5.0,
+                    slots: Vec::new(),
+                }];
+                s
+            })),
+            0.0,
+        );
+        let lt_op = OpRef { op: 97, proc: 66, name: "<".into(), volatility: Volatility::Immutable, strict: true, collation: 0 };
+        let eq_op = OpRef { op: 96, proc: 65, name: "=".into(), volatility: Volatility::Immutable, strict: true, collation: 0 };
+        let c1 = BoundExpr::column(0, 1, 1, TypeId::INT4);
+        let c2 = BoundExpr::column(0, 1, 2, TypeId::INT4);
+        let v1 = BoundExpr::constant(pgarbor_types::Datum::Int4(1), TypeId::INT4);
+        let rc = BoundExpr::new(
+            ExprKind::RowCompare(Box::new(RowCompare {
+                kind: RowCompareKind::Lt,
+                left: vec![c1.clone()],
+                right: vec![v1.clone()],
+                ops: vec![lt_op.clone()],
+                eq_ops: vec![eq_op.clone()],
+            })),
+            TypeId::BOOL,
+        );
+        let eq2 = BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op: eq_op, args: vec![c2.clone(), v1.clone()] })), TypeId::BOOL);
+        let mut m = IndexMatch::whole(&idx, &[]);
+        m.conds = vec![rc, eq2.clone()];
+        m.columns = vec![0, 1];
+        assert_eq!(boundary(&rel, &idx, &[], &m, 100.0), (1, 1.0));
+
+        // Non-equality SAOP (`< ANY`) multiplies searches by array length but does not mark column equal.
+        let arr = BoundExpr::new(
+            ExprKind::Array(Box::new(ArrayExpr { elements: vec![v1.clone(), v1.clone()], elem_type: oids::INT4, multidims: false })),
+            TypeId::INT4_ARRAY,
+        );
+        let lt_any = BoundExpr::new(
+            ExprKind::ScalarArrayOp(Box::new(ScalarArrayOp { op: lt_op, use_or: true, left: c1, right: arr })),
+            TypeId::BOOL,
+        );
+        m.conds = vec![lt_any, eq2];
+        m.columns = vec![0, 1];
+        // Since `< ANY` is not equality, col 0 is skipped using `values * sel(skipped)`:
+        // without a histogram each `<` has sel 0.5, so `< ANY (2 elems)` has sel 1 - 0.5^2 = 0.75;
+        // (5 * 0.75).round_ties_even() = 4.0, times 2 array elements = 8.0 (vs 2.0 if treated as `=`).
+        assert_eq!(boundary(&rel, &idx, &[], &m, 100.0), (2, 8.0));
+        Ok(())
+    }
 }

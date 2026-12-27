@@ -91,14 +91,16 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
     }
 
     let peer = io.peer().clone();
+    let local = io.local_addr();
+    let user = startup.user.clone();
     let options = SessionOptions {
         user: startup.user,
         database: startup.database,
         application_name: startup.application_name,
         client_addr: peer.client_addr(),
         client_port: peer.client_port().or_else(|| peer.is_unix.then_some(-1)),
-        server_addr: io.local_addr().map(|a| a.ip().to_string()),
-        server_port: io.local_addr().map(|a| i32::from(a.port())),
+        server_addr: local.map(|a| a.ip().to_string()),
+        server_port: local.map(|a| i32::from(a.port())),
         cancel_key_len: startup.cancel_key_len,
         startup_gucs: startup.startup_gucs,
         command_line_gucs: startup.command_line_gucs,
@@ -143,14 +145,14 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
     }
     let (pid, secret) = session.backend_key();
     let startup_messages = io.send(&Backend::BackendKeyData { pid, secret })
-        .and_then(|_| io.send(&Backend::ReadyForQuery(TxnStatus::Idle)))
+        .and_then(|_| io.send_ready(TxnStatus::Idle))
         .and_then(|_| io.flush());
     if let Err(error) = startup_messages {
         session.close();
         io.shutdown();
         return Err(error);
     }
-    shared.registry.set_session(conn_id, session.cancel_token(), &options.user);
+    shared.registry.set_session(conn_id, session.cancel_token(), &user);
     if let Err(error) = io.writer.end_on_terminate(session.cancel_token()) {
         session.close();
         io.shutdown();
@@ -272,5 +274,40 @@ mod duplex_e2e {
         assert_eq!(rows(&out),vec![vec![Some("42".into())]]);
         assert_eq!(out.iter().filter(|f|f.0==b'Z').count(),2);
         for tag in *b"12TDC" {assert!(out.iter().any(|f|f.0==tag));}
+    }
+    #[test]
+    fn pipelined_extended_update_error_skip_and_notify_over_wire() {
+        let mut input = startup();
+        for sql in [
+            "CREATE TABLE b11_w (id int PRIMARY KEY, b int NOT NULL)",
+            "INSERT INTO b11_w VALUES (1, 10), (2, 20)",
+            "LISTEN b11_ch",
+        ] {
+            query(&mut input, sql);
+        }
+        let mut p_body = b"\0UPDATE b11_w SET b = b + 1 WHERE id = $1\0\x00\x01".to_vec();
+        p_body.extend_from_slice(&23u32.to_be_bytes());
+        frame(&mut input, b'P', &p_body);
+        frame(&mut input, b'B', b"\0\0\0\0\0\x01\0\0\0\x011\0\0");
+        frame(&mut input, b'E', b"\0\0\0\0\0");
+        frame(&mut input, b'P', b"\0NOTIFY b11_ch, 'hi'\0\0\0");
+        frame(&mut input, b'B', b"\0\0\0\0\0\0\0\0");
+        frame(&mut input, b'E', b"\0\0\0\0\0");
+        frame(&mut input, b'S', b"");
+        // Error followed by ignored Execute before Sync.
+        frame(&mut input, b'P', b"\0SELECT 1/0\0\0\0");
+        frame(&mut input, b'B', b"\0\0\0\0\0\0\0\0");
+        frame(&mut input, b'E', b"\0\0\0\0\0");
+        frame(&mut input, b'E', b"\0\0\0\0\0");
+        frame(&mut input, b'S', b"");
+        query(&mut input, "SELECT b FROM b11_w WHERE id = 1");
+
+        let out = exchange(input);
+        assert!(
+            out.iter().any(|(t, b)| *t == b'A' && b.windows(6).any(|w| w == b"b11_ch")),
+            "notification must be delivered before ReadyForQuery on Sync"
+        );
+        assert_eq!(rows(&out), vec![vec![Some("11".into())]]);
+        assert_eq!(out.iter().filter(|(t, _)| *t == b'E').count(), 1, "only 1/0 should error");
     }
 }

@@ -158,13 +158,21 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
         // Anonymous record (`ROW(1, 'x')`): each field prints as its type in the registered shape, else
         // as its datum's natural type; fields with neither stay unsupported.
         let shape = crate::anon_record::field_types(ctx.env, ty).filter(|fields| fields.len() == vals.len());
+        // What the value was made as comes first: a function's `record` result need not be what it declares.
+        let made = vals
+            .shape()
+            .and_then(|typmod| crate::anon_record::field_types(ctx.env, TypeId::new(oids::RECORD, typmod)))
+            .filter(|fields| fields.len() == vals.len());
         let mut parts = Vec::with_capacity(vals.len());
         for (i, v) in vals.iter().enumerate() {
             if v.is_null() {
                 parts.push(None);
                 continue;
             }
-            let declared = shape.as_ref().map(|fields| fields[i]).filter(|t| t.oid != oids::UNKNOWN);
+            let known = |fields: &Option<std::sync::Arc<[TypeId]>>| {
+                fields.as_ref().map(|fields| fields[i]).filter(|t| t.oid != oids::UNKNOWN)
+            };
+            let declared = known(&made).or_else(|| known(&shape));
             let tid = declared
                 .or_else(|| natural_type(v))
                 .or_else(|| match v {
@@ -419,6 +427,9 @@ fn record_pair<'a>(a: &'a Datum, b: &'a Datum) -> Result<(&'a Record, &'a Record
 /// `ty` of a value, or the type it was made as where it is seen as `record`.
 fn own_type(ty: TypeId, value: &Record) -> TypeId {
     match record_version::own_type(ty.oid, value) {
+        oids::RECORD if ty.oid == oids::RECORD && ty.typmod < 0 => {
+            value.shape().map_or(ty, |typmod| TypeId::new(oids::RECORD, typmod))
+        }
         oid if oid == ty.oid => ty,
         oid => TypeId::of(oid),
     }
@@ -1003,31 +1014,42 @@ fn hash_record_value(ctx: &FuncCtx, ty: TypeId, vals: &Record, seed: Option<u64>
     let vals = &*record_version::readable(ctx.env, ctx.io.composite_mismatch, ty.oid, vals)?;
     let anonymous = ty.oid == oids::RECORD;
     let pairs: Vec<(TypeId, &Datum)> = if anonymous {
-        let mut out = Vec::with_capacity(vals.len());
-        for v in vals {
-            match value_type(v) {
-                Some(t) => out.push((t, v)),
-                None if v.is_null() => {
-                    return Err(PgError::new(
-                        SqlState::UNDEFINED_FUNCTION,
-                        crate::array::funcs::missing_hash_function("unknown", seed.is_some()),
-                    ))
-                }
-                None => {
-                    return Err(PgError::unimplemented(
-                        "TYP-40",
-                        format!("hash of a {} value in an anonymous record", v.variant_name()),
-                    ))
+        if let Some(types) = anon_record::field_types(ctx.env, ty).filter(|ts| ts.len() == vals.len()) {
+            types.iter().copied().zip(vals).collect()
+        } else {
+            let mut out = Vec::with_capacity(vals.len());
+            for v in vals {
+                match value_type(v) {
+                    Some(t) => out.push((t, v)),
+                    None if v.is_null() => {
+                        return Err(PgError::new(
+                            SqlState::UNDEFINED_FUNCTION,
+                            crate::array::funcs::missing_hash_function("unknown", seed.is_some()),
+                        ))
+                    }
+                    None => {
+                        return Err(PgError::unimplemented(
+                            "TYP-40",
+                            format!("hash of a {} value in an anonymous record", v.variant_name()),
+                        ))
+                    }
                 }
             }
+            out
         }
-        out
     } else {
         record_version::attributes(ctx.env, ty.oid, vals)?.into_iter().map(|(f, v)| (f.type_id, v)).collect()
     };
     let mut r32: u32 = 0;
     let mut r64: u64 = 0;
     for (tid, v) in pairs {
+        // PG `hash_record`: look up the column's hash function before checking for NULL.
+        if tid.oid == oids::UNKNOWN || crate::array::funcs::lacks_hash_opclass(tid.oid) {
+            return Err(PgError::new(
+                SqlState::UNDEFINED_FUNCTION,
+                crate::array::funcs::missing_hash_function(&names::display_name(ctx.env, tid.oid), seed.is_some()),
+            ));
+        }
         let eh: u64 = if v.is_null() { 0 } else { hash_one(ctx, tid, v, seed)? };
         match seed {
             None => {

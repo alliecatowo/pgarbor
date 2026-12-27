@@ -26,6 +26,9 @@ impl Session {
         }
         let name = file.strip_prefix("$libdir/").unwrap_or(file);
         let name = name.strip_suffix(".so").unwrap_or(name);
+        if pgarbor_catalog::native::library(file).is_some() {
+            return Ok(StatementResult::Command { tag: "LOAD".into() });
+        }
         if name == "plpgsql" {
             for warning in self.guc.reserve_prefix("plpgsql") {
                 self.pending_notices.push(warning);

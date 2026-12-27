@@ -50,7 +50,12 @@ pub const FEATURE_ROW_PLACEMENT: u64 = 1 << 32;
 /// Feature bits this build understands.
 pub const KNOWN_FEATURES: u64 =
     FEATURE_ROW_PLACEMENT | FEATURE_LONG_VALUES | FEATURE_LONG_KEYS | FEATURE_PREPARED_XACTS | FEATURE_PAGE_ROOM | FEATURE_COMPOSITE_VERSIONS
-    | FEATURE_BUILTIN_FAMILY_MEMBERS;
+    | FEATURE_BUILTIN_FAMILY_MEMBERS | FEATURE_HISTORY_RECLAIM;
+// CONTRACT
+/// Required: the file may contain commit history directory entries (`H` prefix) or sparse holes
+/// punched from unreachable pages (amendment `storage-history-reclaim`). Set by the first history
+/// write or reclaim punch; never cleared.
+pub const FEATURE_HISTORY_RECLAIM: u64 = 1 << 39;
 // CONTRACT
 /// Required: the catalog holds a stored copy of a built-in operator family (amendment
 /// `pgarbor-storage-builtin-families`), which a build that does not know it would list beside the compiled-in

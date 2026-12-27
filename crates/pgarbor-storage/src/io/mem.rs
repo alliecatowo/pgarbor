@@ -21,6 +21,7 @@ struct LockState {
 struct MemInner {
     data: RwLock<Vec<u8>>,
     locks: Mutex<LockState>,
+    punched: Mutex<Vec<(u64, u64)>>,
 }
 
 // CONTRACT
@@ -43,8 +44,16 @@ impl MemFile {
     }
     /// A standalone writable file with the given contents.
     pub fn from_bytes(bytes: Vec<u8>) -> MemFile {
-        let inner = Arc::new(MemInner { data: RwLock::new(bytes), locks: Mutex::new(LockState::default()) });
+        let inner = Arc::new(MemInner {
+            data: RwLock::new(bytes),
+            locks: Mutex::new(LockState::default()),
+            punched: Mutex::new(Vec::new()),
+        });
         MemFile { inner, writable: true, held: Mutex::new(None) }
+    }
+    /// Ranges deallocated via [`FileIo::punch_hole`], in call order.
+    pub fn punched_ranges(&self) -> Vec<(u64, u64)> {
+        self.inner.punched.lock().map(|p| p.clone()).unwrap_or_default()
     }
     /// Copy of the current contents.
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -129,6 +138,25 @@ impl FileIo for MemFile {
         self.inner.data.write().map_err(|_| poisoned())?.resize(len, 0);
         Ok(())
     }
+    fn punch_hole(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.check_writable()?;
+        if len == 0 {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "punch_hole range overflow"))?;
+        let mut d = self.inner.data.write().map_err(|_| poisoned())?;
+        let file_len = d.len() as u64;
+        if offset < file_len {
+            let start = offset as usize;
+            let stop = end.min(file_len) as usize;
+            d[start..stop].fill(0);
+        }
+        drop(d);
+        self.inner.punched.lock().map_err(|_| poisoned())?.push((offset, len));
+        Ok(())
+    }
     fn try_lock(&self, mode: LockMode) -> io::Result<()> {
         let mut held = self.held.lock().map_err(|_| poisoned())?;
         if *held == Some(mode) {
@@ -188,7 +216,11 @@ impl MemVfs {
         if let Ok(mut files) = self.files.lock() {
             files.insert(
                 path.to_path_buf(),
-                Arc::new(MemInner { data: RwLock::new(bytes), locks: Mutex::new(LockState::default()) }),
+                Arc::new(MemInner {
+                    data: RwLock::new(bytes),
+                    locks: Mutex::new(LockState::default()),
+                    punched: Mutex::new(Vec::new()),
+                }),
             );
         }
     }
@@ -270,5 +302,20 @@ mod tests {
         drop(a);
         b.try_lock(LockMode::Exclusive).unwrap();
         assert!(vfs.open(p, OpenMode::CreateNew).is_err());
+    }
+
+    #[test]
+    fn punch_hole_zeros_and_keeps_size() {
+        let f = MemFile::from_bytes(vec![0xAB; 16384]);
+        f.punch_hole(4096, 8192).unwrap();
+        assert_eq!(f.len().unwrap(), 16384);
+        assert_eq!(f.punched_ranges(), vec![(4096, 8192)]);
+        let bytes = f.to_bytes();
+        assert!(bytes[..4096].iter().all(|&b| b == 0xAB));
+        assert!(bytes[4096..12288].iter().all(|&b| b == 0));
+        assert!(bytes[12288..].iter().all(|&b| b == 0xAB));
+        // Punching past EOF does not extend the file.
+        f.punch_hole(16384, 4096).unwrap();
+        assert_eq!(f.len().unwrap(), 16384);
     }
 }

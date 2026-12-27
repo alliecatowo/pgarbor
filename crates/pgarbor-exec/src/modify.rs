@@ -72,6 +72,8 @@ struct ModifyTableOp {
     part: usize,
     /// The target is a temporary relation, writable in a read-only transaction.
     temp_target: bool,
+    /// Input is a bare unfiltered `SeqScan` on the target table (eligible for bulk `RangeDelete`).
+    is_full_table_seq_scan: bool,
     op: ModifyOp,
     target: ModifyTarget,
     input: Box<dyn RowSource>,
@@ -101,6 +103,16 @@ struct ModifyTableOp {
     merge_tuples: Option<MergeTuples>,
     /// RETURNING rows not yet handed out.
     queue: VecDeque<Row>,
+}
+
+/// Whether `ModifyTable` should pull rows one at a time instead of draining its whole input first.
+/// Data-modifying CTE `INSERT`s also stream when a read view protects them from seeing their own writes
+/// (PG `with.sql`: interleaved `INSERT`/`UPDATE` heap ordering).
+fn should_pull_input(op: ModifyOp, streaming: bool, has_view: bool, kind: RelKind) -> bool {
+    has_view
+        && matches!(kind, RelKind::Table | RelKind::PartitionedTable)
+        && (matches!(op, ModifyOp::Update | ModifyOp::Delete | ModifyOp::Merge)
+            || (op == ModifyOp::Insert && streaming))
 }
 
 /// What the statement needs besides writing its target table: reading it, and the views it came through.
@@ -188,14 +200,52 @@ fn check_publications(se: &crate::context::SessionEnv, n: &ModifyTableNode) -> R
     Ok(())
 }
 
+/// Inline dedup set for `(table, rowid)` to avoid allocating a `HashSet` on single-row PK DML.
+enum SmallSeen {
+    Inline { buf: [(pgarbor_common::Oid, u64); 4], len: usize },
+    Heap(HashSet<(pgarbor_common::Oid, u64)>),
+}
+
+impl Default for SmallSeen {
+    fn default() -> Self {
+        SmallSeen::Inline { buf: [(0, 0); 4], len: 0 }
+    }
+}
+
+impl SmallSeen {
+    fn insert(&mut self, key: (pgarbor_common::Oid, u64)) -> bool {
+        match self {
+            SmallSeen::Inline { buf, len } => {
+                if buf[..*len].contains(&key) {
+                    return false;
+                }
+                if *len < buf.len() {
+                    buf[*len] = key;
+                    *len += 1;
+                    return true;
+                }
+                let mut set = HashSet::with_capacity(8);
+                for &k in &buf[..*len] {
+                    set.insert(k);
+                }
+                set.insert(key);
+                *self = SmallSeen::Heap(set);
+                true
+            }
+            SmallSeen::Heap(set) => set.insert(key),
+        }
+    }
+}
+
 /// A statement between its first and its last input row.
 struct Progress {
     td: Rc<TableDesc>,
     events: Vec<(TriggerEvent, Vec<i16>)>,
     input_rows: std::vec::IntoIter<Row>,
     count: u64,
-    seen: HashSet<(pgarbor_common::Oid, u64)>,
+    seen: SmallSeen,
     conflict: ConflictState,
+    delete_cache: Option<dml_delete::DeleteCache>,
     ticks: u32,
     /// Set when a data-modifying CTE queued AFTER events while the input was read.
     order: Option<EventOrder>,
@@ -296,6 +346,9 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
     }
     // PG `ExecCheckXactReadOnly`: a read-only transaction may still write its temporary tables.
     let temp_target = b.cx.se.env.snapshot().relation(oid).is_some_and(|r| r.persistence == Persistence::Temp);
+    if temp_target && !b.cx.se.options.explain_only {
+        b.cx.se.guc.temp_buffers_used();
+    }
     // It asks for the rights the statement needs: a MERGE whose actions all do nothing only reads.
     let writes = n.merge.as_ref().is_none_or(|m| m.actions.iter().any(|a| !matches!(a.kind, MergePlanActionKind::DoNothing)));
     if writes && !temp_target && !b.cx.se.options.explain_only {
@@ -333,11 +386,21 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
     if n.input.width() != b.table_desc(oid)?.ncols() + 1 + policy.system.len() {
         policy.members.clear();
     }
+    let is_full_table_seq_scan = matches!(
+        &n.input.kind,
+        NodeKind::SeqScan(s)
+            if s.table.oid == oid
+                && s.with_rowid
+                && s.filter.is_none()
+                && s.tid.is_none()
+                && s.sample.is_none()
+    );
     Ok(Box::new(ModifyTableOp {
         part,
         op: n.op,
         target: n.target.clone(),
         temp_target,
+        is_full_table_seq_scan,
         input,
         rowid_slot: n.rowid_slot,
         insert: n.insert.clone(),
@@ -414,6 +477,89 @@ impl ModifyTableOp {
         })
     }
 
+    /// Attempt an O(log N) table-wide bulk DELETE via `RangeDelete` without decoding tuples or
+    /// materializing `Vec<Row>`. Returns `Ok(None)` when any precondition fails.
+    fn try_bulk_delete(&self, ex: &mut Executor, td: &TableDesc) -> Result<Option<u64>> {
+        if self.op != ModifyOp::Delete
+            || !self.is_full_table_seq_scan
+            || td.kind != RelKind::Table
+            || !self.returning.is_empty()
+            || !self.target.wco.is_empty()
+            || !td.fks_in.is_empty()
+            || !td.unfinished.is_empty()
+            || ex.cx.stmt.view.is_some()
+            || !ex.txn().can_bulk_write()
+            || td.oid == u32::MAX
+            || td.indexes.iter().any(|i| i.oid == u32::MAX)
+        {
+            return Ok(None);
+        }
+        {
+            let snap = ex.se().env.snapshot();
+            let Some(rel) = snap.relation(td.oid) else { return Ok(None) };
+            if rel.row_security
+                || rel.force_row_security
+                || snap.is_partitioned(td.oid)
+                || !snap.inheritance_children(td.oid).is_empty()
+                || !snap.partition_children(td.oid).is_empty()
+            {
+                return Ok(None);
+            }
+            if snap.triggers_of(td.oid).any(|t| {
+                t.events.contains(&TriggerEvent::Delete)
+                    && (t.row || t.old_table.is_some() || t.new_table.is_some())
+            }) {
+                return Ok(None);
+            }
+        }
+        let mut prefix_bufs: Vec<[u8; 4]> = Vec::with_capacity(1 + td.indexes.len());
+        prefix_bufs.push(td.oid.to_be_bytes());
+        for idx in &td.indexes {
+            prefix_bufs.push(idx.oid.to_be_bytes());
+        }
+        let prefix_refs: Vec<&[u8]> = prefix_bufs.iter().map(|b| &b[..]).collect();
+        if ex.txn().has_other_key_locks_with_prefixes(&prefix_refs) {
+            return Ok(None);
+        }
+        // Upgrade table lock to Exclusive (NoWait) so no concurrent writer can slip in between
+        // count_prefix_range and delete_range or modify rows covered by RangeDelete without seeing
+        // per-row locks; concurrent SELECT (AccessShare) readers remain unblocked.
+        if !ex.txn().lock_relation(td.oid, LockMode::Exclusive, WaitPolicy::NoWait)? {
+            return Ok(None);
+        }
+
+        let heap_start = td.oid.to_be_bytes();
+        let heap_end = (td.oid + 1).to_be_bytes();
+        let count = ex.txn().count_prefix_range(&heap_start, &heap_end)?;
+        if count == 0 {
+            ex.txn().unlock_relation(td.oid, LockMode::Exclusive)?;
+        } else if count < 10_000 {
+            ex.txn().unlock_relation(td.oid, LockMode::Exclusive)?;
+            return Ok(None);
+        } else {
+            ex.txn().write_xid();
+            ex.txn().delete_range(&heap_start, &heap_end)?;
+            for idx in &td.indexes {
+                let s = idx.oid.to_be_bytes();
+                let e = (idx.oid + 1).to_be_bytes();
+                ex.txn().delete_range(&s, &e)?;
+            }
+            let pos_lo = pgarbor_common::rowver::positions_key(td.oid);
+            let pos_hi = pgarbor_common::rowver::positions_key(td.oid + 1);
+            ex.txn().delete_range(&pos_lo, &pos_hi)?;
+            let gap_lo = pgarbor_common::rowver::vacated_key(td.oid, 0);
+            let gap_hi = pgarbor_common::rowver::vacated_key(td.oid + 1, 0);
+            ex.txn().delete_range(&gap_lo[..12], &gap_hi[..12])?;
+            let (spc_lo, spc_hi) = crate::heap_space::record_range(td.oid);
+            if let std::ops::Bound::Excluded(hi) = spc_hi {
+                ex.txn().delete_range(&spc_lo, &hi)?;
+            }
+            crate::stat_counts::changed(ex, td, [0, 0, count as i64]);
+            ex.cx.stmt.rows_modified += count;
+        }
+        Ok(Some(count))
+    }
+
     /// Lock the target, drain the input, apply every row and evaluate RETURNING into `queue` (module docs, steps 1-4).
     /// Lock, fire the BEFORE STATEMENT triggers and read the input. MERGE also runs here.
     fn start(&mut self, ex: &mut Executor) -> Result<()> {
@@ -432,6 +578,23 @@ impl ModifyTableOp {
             crate::triggers::before_statement_once(ex.cx, oid, *event, updated)?;
         }
 
+        if let Some(count) = self.try_bulk_delete(ex, &td)? {
+            let p = Progress {
+                td,
+                events,
+                input_rows: Vec::new().into_iter(),
+                count,
+                seen: SmallSeen::default(),
+                conflict: ConflictState::default(),
+                delete_cache: None,
+                ticks: 0,
+                order: None,
+                pull: false,
+            };
+            self.finish(ex, &p)?;
+            return Ok(());
+        }
+
         // Halloween protection: nothing is written before the whole input has been read.
         let mut input_rows: Vec<Row> = Vec::new();
         let mut ticks: u32 = 0;
@@ -441,9 +604,7 @@ impl ModifyTableOp {
         // row comes between the changes of its neighbors. A read view (there is one when functions
         // or subqueries could tell) keeps the scan from seeing those changes; without one the input
         // is read first.
-        let pull = matches!(self.op, ModifyOp::Update | ModifyOp::Delete)
-            && ex.cx.stmt.view.is_some()
-            && td.kind == pgarbor_catalog::model::RelKind::Table;
+        let pull = should_pull_input(self.op, self.streaming, ex.cx.stmt.view.is_some(), td.kind);
         if !pull {
             while let Some(row) = self.input.next(ex)? {
                 ex.tick(&mut ticks)?;
@@ -453,13 +614,49 @@ impl ModifyTableOp {
         }
         let order = (ex.cx.stmt.after.len() > queued).then(|| EventOrder { marks: marks.into_iter(), moved: 0 });
 
+        if self.op == ModifyOp::Insert
+            && !pull
+            && order.is_none()
+            && let Some(spec) = &self.insert
+            && dml_insert::can_bulk_insert(
+                ex,
+                &td,
+                spec,
+                self.returning.is_empty(),
+                self.carried.is_empty(),
+                self.target.wco.is_empty(),
+            )?
+            && let Some(count) = dml_insert::insert_rows_bulk(ex, &td, spec, &mut input_rows)?
+        {
+            let p = Progress {
+                td,
+                events,
+                input_rows: Vec::new().into_iter(),
+                count,
+                seen: SmallSeen::default(),
+                conflict: ConflictState::default(),
+                delete_cache: None,
+                ticks,
+                order: None,
+                pull: false,
+            };
+            self.finish(ex, &p)?;
+            return Ok(());
+        }
+
+        let delete_cache = if self.op == ModifyOp::Delete && td.kind == pgarbor_catalog::model::RelKind::Table {
+            Some(dml_delete::DeleteCache::new(ex, &td)?)
+        } else {
+            None
+        };
         let mut p = Progress {
             td,
             events,
             input_rows: Vec::new().into_iter(),
             count: 0,
-            seen: HashSet::new(),
+            seen: SmallSeen::default(),
             conflict: ConflictState::default(),
+            delete_cache,
             ticks,
             order,
             pull,
@@ -468,10 +665,11 @@ impl ModifyTableOp {
             let spec = self.merge.as_ref().ok_or_else(|| PgError::internal("MERGE ModifyTable without a merge spec"))?;
             let want_returning = !self.returning.is_empty();
             let mut kept: Vec<Row> = Vec::new();
-            let (done, split) = run_merge(ex, &p.td, &self.target, spec, self.rowid_slot, (&self.policy.system, &self.returning_system, self.returning_routed_system, self.returning_routed_old_system), &input_rows, want_returning, &mut kept, &mut p.ticks)?;
+            let pull_from = pull.then_some(&mut self.input);
+            let (done, split, input_count) = run_merge(ex, &p.td, &self.target, spec, self.rowid_slot, (&self.policy.system, &self.returning_system, self.returning_routed_system, self.returning_routed_old_system), input_rows, pull_from, want_returning, &mut kept, &mut p.ticks)?;
             p.count = done.iter().sum();
             let [inserted, updated, deleted] = done;
-            let skipped = (input_rows.len() as u64 + split).saturating_sub(p.count);
+            let skipped = (input_count + split).saturating_sub(p.count);
             self.merge_tuples = Some(MergeTuples { inserted, updated, deleted, skipped, split });
             self.finish(ex, &p)?;
             for row in &kept {
@@ -574,7 +772,11 @@ impl ModifyTableOp {
                         return Ok(None);
                     }
                     let deleted = if member == oid {
-                        dml_delete::delete_one(ex, &p.td, &self.policy, input_row, rowid)?.map(|r| (oid, r))
+                        match &p.delete_cache {
+                            Some(cache) => dml_delete::delete_one_cached(ex, &p.td, &self.policy, input_row, rowid, cache)?,
+                            None => dml_delete::delete_one(ex, &p.td, &self.policy, input_row, rowid)?,
+                        }
+                        .map(|r| (oid, r))
                     } else {
                         crate::dml_inherit::delete_member(ex, &p.td, &self.policy, input_row, member, rowid)?
                     };
@@ -785,17 +987,19 @@ fn run_merge(
     spec: &MergeSpec,
     rowid_slot: Option<u32>,
     (target_system, returning_system, returning_routed_system, returning_routed_old_system): (&[(u32, i16)], &[i16], bool, bool),
-    input_rows: &[Row],
+    input_rows: Vec<Row>,
+    mut pull_from: Option<&mut Box<dyn RowSource>>,
     want_returning: bool,
     kept: &mut Vec<Row>,
     ticks: &mut u32,
-) -> Result<([u64; 3], u64)> {
+) -> Result<([u64; 3], u64, u64)> {
     let ncols = td.ncols();
     let marker = spec.source_marker_slot as usize;
     let mut touched: HashSet<(pgarbor_common::Oid, u64)> = HashSet::new();
     let mut conflict = ConflictState::default();
     let mut count = [0u64; 3];
     let mut split = 0u64;
+    let mut input_count = 0u64;
     let both = [MergeMatchKind::NotMatchedBySource, MergeMatchKind::NotMatchedByTarget]
         .iter()
         .all(|kind| spec.actions.iter().any(|a| a.match_kind == *kind));
@@ -829,7 +1033,19 @@ fn run_merge(
         }
         Ok(r)
     };
-    for source_row in input_rows {
+    let mut input_iter = input_rows.into_iter();
+    loop {
+        let source_row = match pull_from.as_deref_mut() {
+            Some(src) => match src.next(ex)? {
+                Some(row) => row,
+                None => break,
+            },
+            None => match input_iter.next() {
+                Some(row) => row,
+                None => break,
+            },
+        };
+        input_count += 1;
         ex.tick(ticks)?;
         ex.rt.versions.next_change();
         // Set when EvalPlanQual restarts this input row with the latest target image.
@@ -840,7 +1056,7 @@ fn run_merge(
         // Set once a concurrent update made the target row stop joining this source row.
         let mut unjoined = false;
         'row: loop {
-            let input_row: &[Datum] = restarted.as_deref().unwrap_or(source_row);
+            let input_row: &[Datum] = restarted.as_deref().unwrap_or(&source_row);
             // A row of an inheritance child is identified by its relation as well as its rowid.
             let identity = match rowid_slot.and_then(|s| input_row.get(s as usize)) {
                 Some(marker) if view => (!marker.is_null()).then_some((td.oid, 0)),
@@ -1027,7 +1243,7 @@ kept.push(with_system(ex, ret_row(&inserted.row, &nulls, &inserted.row, input_ro
         // NOT MATCHED BY TARGET.
         if unjoined {
             split += u64::from(both);
-            let input_row = null_target(spec, rowid_slot, target_system, restarted.as_deref().unwrap_or(source_row))?;
+            let input_row = null_target(spec, rowid_slot, target_system, restarted.as_deref().unwrap_or(&source_row))?;
             for a in spec.actions.iter().filter(|a| a.match_kind == MergeMatchKind::NotMatchedByTarget) {
                 if let Some(c) = &a.condition {
                     if !eval::eval_qual(ex, c, &input_row)? {
@@ -1051,7 +1267,7 @@ kept.push(with_system(ex, ret_row(&inserted.row, &nulls, &inserted.row, &input_r
             }
         }
     }
-    Ok((count, split))
+    Ok((count, split, input_count))
 }
 
 /// What a MERGE action does with its target row after locking it (EvalPlanQual).
@@ -1336,12 +1552,46 @@ mod tests {
     }
 
     #[test]
+    fn should_pull_input_streams_cte_insert_only_with_view_on_table() {
+        assert!(should_pull_input(ModifyOp::Insert, true, true, RelKind::Table));
+        assert!(!should_pull_input(ModifyOp::Insert, false, true, RelKind::Table));
+        assert!(!should_pull_input(ModifyOp::Insert, true, false, RelKind::Table));
+        assert!(!should_pull_input(ModifyOp::Insert, true, true, RelKind::View));
+        assert!(should_pull_input(ModifyOp::Update, false, true, RelKind::Table));
+        assert!(should_pull_input(ModifyOp::Update, false, true, RelKind::PartitionedTable));
+        assert!(should_pull_input(ModifyOp::Delete, false, true, RelKind::PartitionedTable));
+        assert!(should_pull_input(ModifyOp::Merge, false, true, RelKind::PartitionedTable));
+        assert!(!should_pull_input(ModifyOp::Insert, false, true, RelKind::PartitionedTable));
+        assert!(!should_pull_input(ModifyOp::Update, false, false, RelKind::PartitionedTable));
+        assert!(should_pull_input(ModifyOp::Delete, false, true, RelKind::Table));
+        assert!(should_pull_input(ModifyOp::Merge, false, true, RelKind::Table));
+        assert!(!should_pull_input(ModifyOp::Update, true, false, RelKind::Table));
+    }
+
+    #[test]
     fn merge_restart_slot_out_of_layout_is_internal_error() {
         // EvalPlanQual writes target values into the input row by planner slot; a slot past the row's end
         // must be an internal error, never a panic.
         let mut row: Row = vec![Datum::Int8(1)];
         assert!(input_slot_mut(&mut row, 0).is_ok());
         assert!(input_slot_mut(&mut row, 3).is_err());
+    }
+
+    #[test]
+    fn small_seen_dedups_inline_and_across_heap_spill() {
+        let mut seen = SmallSeen::default();
+        assert!(seen.insert((10, 1)));
+        assert!(!seen.insert((10, 1)));
+        assert!(seen.insert((10, 2)));
+        assert!(seen.insert((10, 3)));
+        assert!(seen.insert((10, 4)));
+        assert!(matches!(seen, SmallSeen::Inline { len: 4, .. }));
+        assert!(!seen.insert((10, 3)));
+        assert!(seen.insert((10, 5)));
+        assert!(matches!(seen, SmallSeen::Heap(_)));
+        assert!(!seen.insert((10, 1)));
+        assert!(!seen.insert((10, 5)));
+        assert!(seen.insert((11, 1)));
     }
 }
 

@@ -148,6 +148,46 @@ pub fn encode_key_vec(env: &dyn TypeEnv, cols: &[KeyColumn], values: &[Datum]) -
     Ok(out)
 }
 
+/// Whether any column in `cols` is an anonymous `record` (or array of them) whose runtime values
+/// may carry different record shapes (`rowtypes.c:1036`).
+pub fn has_record_key(env: &dyn TypeEnv, cols: &[KeyColumn]) -> bool {
+    cols.iter().any(|c| matches!(registry::base_type(env, c.ty.oid), oids::RECORD | oids::RECORD_ARRAY))
+}
+
+/// Encode `values` for a hash-table key lookup when columns may hold anonymous `record` values
+/// with differing shapes (`rowtypes.c:1036`).
+///
+/// Returns `Ok(Some(bytes))` when all values encode normally, or `Ok(None)` when a record (or
+/// record array) value does not match its declared descriptor shape or field types so the caller
+/// can fall back to pairwise `compare::not_distinct` and raise PG 18.7 `42804` only when shared
+/// columns agree.
+pub fn try_encode_hash_key_vec(env: &dyn TypeEnv, cols: &[KeyColumn], values: &[Datum]) -> Result<Option<Vec<u8>>> {
+    if values.len() > cols.len() {
+        return Err(PgError::internal(format!(
+            "index key has {} values but only {} key columns",
+            values.len(),
+            cols.len()
+        )));
+    }
+    let mut out = Vec::new();
+    for (col, value) in cols.iter().zip(values.iter()) {
+        if !value.is_null() && matches!(registry::base_type(env, col.ty.oid), oids::RECORD | oids::RECORD_ARRAY) {
+            anon_record::check_shape(col.ty)?;
+            let start = out.len();
+            match encode_value(env, col, value, &mut out) {
+                Ok(()) => continue,
+                Err(e) if matches!(e.sqlstate, SqlState::FEATURE_NOT_SUPPORTED | SqlState::INTERNAL_ERROR) => {
+                    out.truncate(start);
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        encode_value(env, col, value, &mut out)?;
+    }
+    Ok(Some(out))
+}
+
 /// Append the encoding of one column value (tag + body) to `out`.
 // CONTRACT
 pub fn encode_value(env: &dyn TypeEnv, col: &KeyColumn, value: &Datum, out: &mut Vec<u8>) -> Result<()> {
@@ -880,6 +920,36 @@ mod tests {
             let err = encode_value(env(), &KeyColumn::asc(ty), &Datum::record(fields), &mut Vec::new()).unwrap_err();
             assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
         }
+    }
+
+    #[test]
+    fn hash_key_falls_back_for_mismatched_anonymous_records() {
+        let ty = anon_record::record_type(env(), [TypeId::INT4, TypeId::INT4]).unwrap();
+        let cols = [KeyColumn::asc(ty)];
+        assert!(has_record_key(env(), &cols));
+        assert!(!has_record_key(env(), &[KeyColumn::asc(TypeId::INT4)]));
+        // Matching shape encodes normally.
+        let matching = Datum::record(vec![Datum::Int4(1), Datum::Int4(2)]);
+        assert_eq!(
+            try_encode_hash_key_vec(env(), &cols, std::slice::from_ref(&matching)).unwrap(),
+            Some(encode_key_vec(env(), &cols, std::slice::from_ref(&matching)).unwrap()),
+        );
+        // Wrong column count or dissimilar field type falls back to pairwise comparison.
+        for val in [
+            Datum::record(vec![Datum::Int4(1)]),
+            Datum::record(vec![Datum::Int4(1), Datum::Int8(2)]),
+            Datum::record(vec![Datum::Int4(1), Datum::text("x")]),
+        ] {
+            assert_eq!(try_encode_hash_key_vec(env(), &cols, &[val]).unwrap(), None);
+        }
+        // Unshaped record falls back too.
+        let unshaped = [KeyColumn::asc(TypeId::RECORD)];
+        assert!(has_record_key(env(), &unshaped));
+        assert_eq!(try_encode_hash_key_vec(env(), &unshaped, &[matching]).unwrap(), None);
+        // Missing comparison function (42883) still propagates as an error.
+        let with_json = [KeyColumn::asc(anon_record::record_type(env(), [TypeId::INT4, TypeId::of(oids::JSON)]).unwrap())];
+        let err = try_encode_hash_key_vec(env(), &with_json, &[Datum::record(vec![Datum::Int4(1), Datum::Null])]).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::UNDEFINED_FUNCTION);
     }
 
     #[test]

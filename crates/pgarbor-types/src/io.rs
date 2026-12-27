@@ -103,9 +103,20 @@ fn info_for(ctx: &IoCtx, ty: TypeId) -> Result<(TypeInfo, TypeId)> {
     if crate::contrib::io_name(info.input).is_some() {
         return Ok((info, TypeId::of(crate::oids::TEXT)));
     }
+    if let Some(native) = crate::native_io::by_input(info.input) {
+        return Ok((info, TypeId::of(native.physical)));
+    }
     let physical = builtin_with_input(info.input)
         .ok_or_else(|| PgError::internal(format!("type {} has unknown input function {}", ty.oid, info.input)))?;
-    Ok((info, TypeId::of(physical.oid)))
+    if (info.len, info.byval) != (physical.len, physical.byval) {
+        return Err(PgError::unimplemented(
+            "CAT-18",
+            format!("values of a base type whose layout differs from the values of its input function \"{}\"", info.input),
+        ));
+    }
+    // The input function reads the modifier when the type takes it from that function's own type.
+    let typmod = if ctx.env.typmod_like(ty.oid) == physical.oid { ty.typmod } else { -1 };
+    Ok((info, TypeId::new(physical.oid, typmod)))
 }
 
 /// The builtin base type, not an array, whose `typinput` is `input`.
@@ -130,6 +141,13 @@ fn null_error(what: &str) -> PgError {
 /// Domain constraints (NOT NULL / CHECK) are NOT checked here: the executor checks them.
 pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
     let (info, ty) = info_for(ctx, ty)?;
+    // PG `pg_node_tree_in`: only the server makes these values.
+    if info.input == "pg_node_tree_in" {
+        return Err(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "cannot accept a value of type pg_node_tree"));
+    }
+    if let Some(native) = crate::native_io::by_input(info.input) {
+        return (native.parse)(s);
+    }
     if crate::contrib::io_name(info.input).is_some() {
         return crate::contrib::input(info.input, &info.name, s);
     }
@@ -165,6 +183,9 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
         return Err(null_error("type output"));
     }
     let (info, ty) = info_for(ctx, ty)?;
+    if let Some(native) = crate::native_io::by_input(info.input) {
+        return (native.print)(d);
+    }
     if let (Some(symbol), Datum::Text(value)) = (crate::contrib::io_name(info.input), d) {
         return crate::contrib::output(symbol, value, ctx.config);
     }

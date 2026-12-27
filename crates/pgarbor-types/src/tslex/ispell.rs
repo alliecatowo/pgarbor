@@ -2,6 +2,7 @@
 //! Reads the `ispell` affix format and the `hunspell` one (`FLAG long` and `num`, `AF` flag
 //! aliases and the compound flags); compound words are split.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use pgarbor_common::{PgError, Result, SqlState};
@@ -167,6 +168,107 @@ fn matches_at(atoms: &[Atom], chars: &[char], backwards: bool) -> bool {
     matches_at(later, chars, backwards) || takes && matches_at(atoms, rest, backwards)
 }
 
+/// PostgreSQL's `qsort` (`sort_template.h`), which is not stable.
+fn pg_qsort<T>(mut a: &mut [T], cmp: &impl Fn(&T, &T) -> Ordering) {
+    let med3 = |a: &[T], x: usize, y: usize, z: usize| {
+        if cmp(&a[x], &a[y]).is_lt() {
+            if cmp(&a[y], &a[z]).is_lt() {
+                y
+            } else if cmp(&a[x], &a[z]).is_lt() {
+                z
+            } else {
+                x
+            }
+        } else if cmp(&a[y], &a[z]).is_gt() {
+            y
+        } else if cmp(&a[x], &a[z]).is_lt() {
+            x
+        } else {
+            z
+        }
+    };
+    loop {
+        let n = a.len();
+        if n < 7 {
+            for m in 1..n {
+                let mut l = m;
+                while l > 0 && cmp(&a[l - 1], &a[l]).is_gt() {
+                    a.swap(l, l - 1);
+                    l -= 1;
+                }
+            }
+            return;
+        }
+        if a.windows(2).all(|pair| !cmp(&pair[0], &pair[1]).is_gt()) {
+            return;
+        }
+        let mut m = n / 2;
+        if n > 7 {
+            let (mut l, mut r) = (0, n - 1);
+            if n > 40 {
+                let d = n / 8;
+                l = med3(a, l, l + d, l + 2 * d);
+                m = med3(a, m - d, m, m + d);
+                r = med3(a, r - 2 * d, r - d, r);
+            }
+            m = med3(a, l, m, r);
+        }
+        a.swap(0, m);
+        // The pivot is at 0; `c` and `d` stay at or above 0 because `b` starts at 1.
+        let (mut pa, mut b, mut c, mut d) = (1, 1, n - 1, n - 1);
+        loop {
+            while b <= c {
+                let r = cmp(&a[b], &a[0]);
+                if r.is_gt() {
+                    break;
+                }
+                if r.is_eq() {
+                    a.swap(pa, b);
+                    pa += 1;
+                }
+                b += 1;
+            }
+            while b <= c {
+                let r = cmp(&a[c], &a[0]);
+                if r.is_lt() {
+                    break;
+                }
+                if r.is_eq() {
+                    a.swap(c, d);
+                    d -= 1;
+                }
+                c -= 1;
+            }
+            if b > c {
+                break;
+            }
+            a.swap(b, c);
+            b += 1;
+            c -= 1;
+        }
+        // Bring the elements equal to the pivot from both ends to the middle.
+        let head = pa.min(b - pa);
+        for i in 0..head {
+            a.swap(i, b - head + i);
+        }
+        let tail = (d - c).min(n - d - 1);
+        for i in 0..tail {
+            a.swap(b + i, n - tail + i);
+        }
+        let (less, greater) = (b - pa, d - c);
+        let (left, rest) = a.split_at_mut(less);
+        let start = rest.len() - greater;
+        let right = &mut rest[start..];
+        if less <= greater {
+            pg_qsort(left, cmp);
+            a = right;
+        } else {
+            pg_qsort(right, cmp);
+            a = left;
+        }
+    }
+}
+
 impl Ispell {
     pub(super) fn load(dict: &str, affix: &str) -> Result<Ispell> {
         let mut out = Ispell::default();
@@ -176,14 +278,24 @@ impl Ispell {
         } else {
             out.read_ispell(affix)?;
         }
+        // The order of rules that add the same string is the order of the lexemes they yield, and
+        // `NISortAffixes` leaves it to `qsort`. Ordering by length afterwards is stable.
+        pg_qsort(&mut out.affixes, &|a, b| {
+            a.suffix.cmp(&b.suffix).then_with(|| match a.suffix {
+                true => a.add.bytes().rev().cmp(b.add.bytes().rev()),
+                false => a.add.cmp(&b.add),
+            })
+        });
         out.affixes.sort_by(|a, b| a.add.chars().count().cmp(&b.add.chars().count()).then_with(|| a.add.cmp(&b.add)));
         let mut listed = Vec::new();
         for line in dict.lines() {
-            let line = line.split_whitespace().next().unwrap_or("");
-            if line.is_empty() {
+            // `NIImportDictionary`: the flags follow the first '/', the word ends at a space.
+            let (word, flags) = line.split_once('/').unwrap_or((line, ""));
+            let word = word.split(char::is_whitespace).next().unwrap_or("");
+            if word.is_empty() {
                 continue;
             }
-            let (word, flags) = line.split_once('/').unwrap_or((line, ""));
+            let flags = &flags[..flags.find(|c: char| !c.is_ascii_graphic()).unwrap_or(flags.len())];
             let flags = match &aliases {
                 Some(aliases) => resolve_alias(aliases, flags)?,
                 None => flags,

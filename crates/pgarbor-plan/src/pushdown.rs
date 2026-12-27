@@ -48,6 +48,88 @@ use crate::logical::{LogicalFilter, LogicalJoin, LogicalNode, LogicalPlan};
 use crate::plan::JoinType;
 use crate::simplify::split_conjuncts;
 
+/// Collect `(rt_index, attnum) -> expr` for non-volatile, relid-free, non-SRF expressions exported
+/// by non-nullable subquery scans (such as inlined `NOT MATERIALIZED` CTEs projecting `now()`).
+fn collect_subquery_pseudoconstants(plan: &LogicalPlan, nullable: bool, out: &mut Vec<((u32, i16), BoundExpr)>) {
+    if nullable {
+        return;
+    }
+    match &plan.node {
+        LogicalNode::Join(j) => {
+            let (ln, rn) = match j.join_type {
+                JoinType::Inner => (false, false),
+                JoinType::Left | JoinType::Semi | JoinType::Anti => (false, true),
+                JoinType::Right | JoinType::RightSemi | JoinType::RightAnti => (true, false),
+                JoinType::Full => (true, true),
+            };
+            collect_subquery_pseudoconstants(&j.left, ln, out);
+            collect_subquery_pseudoconstants(&j.right, rn, out);
+        }
+        LogicalNode::Filter(f) => collect_subquery_pseudoconstants(&f.input, false, out),
+        LogicalNode::Scan(s) => {
+            let crate::logical::ScanSource::Subquery(sub) = &s.source else { return };
+            let mut cur = sub;
+            let proj = loop {
+                match &cur.node {
+                    LogicalNode::Project(p) if !p.has_srf => break p,
+                    LogicalNode::Filter(f) => cur = &f.input,
+                    _ => return,
+                }
+            };
+            for (i, expr) in proj.exprs.iter().enumerate() {
+                if expr.is_const()
+                    || expr.contains_srf()
+                    || expr.any(&mut |x| {
+                        matches!(
+                            x.kind,
+                            ExprKind::SubLink(_) | ExprKind::SubPlan(_) | ExprKind::Aggref(_) | ExprKind::WindowFunc(_) | ExprKind::Grouping(_) | ExprKind::InputRef(_)
+                        )
+                    })
+                    || is_volatile(expr)
+                    || !expr_relids(expr).is_empty()
+                {
+                    continue;
+                }
+                if let Ok(attnum) = i16::try_from(i + 1) {
+                    out.push(((s.rt_index, attnum), expr.clone()));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn substitute_subquery_pseudoconstants(plan: &LogicalPlan, conj: &mut [BoundExpr]) -> Result<()> {
+    let mut map = Vec::new();
+    collect_subquery_pseudoconstants(plan, false, &mut map);
+    if map.is_empty() {
+        return Ok(());
+    }
+    for q in conj {
+        let has_hit = q.any(&mut |x| matches!(&x.kind, ExprKind::Column(c) if c.levels_up == 0 && map.iter().any(|(k, _)| *k == (c.rt_index, c.attnum))));
+        if !has_hit {
+            continue;
+        }
+        let taken = std::mem::replace(q, BoundExpr::bool_const(false));
+        let replaced = taken.clone().transform(&mut |n| {
+            if let ExprKind::Column(c) = &n.kind
+                && c.levels_up == 0
+                && let Some((_, expr)) = map.iter().find(|(k, _)| *k == (c.rt_index, c.attnum))
+            {
+                return Ok(expr.clone());
+            }
+            Ok(n)
+        })?;
+        // Only apply when the entire conjunct collapses to a pseudoconstant (relid-free) gate qual.
+        if expr_relids(&replaced).is_empty() && crate::gating::is_gate(&replaced) {
+            *q = replaced;
+        } else {
+            *q = taken;
+        }
+    }
+    Ok(())
+}
+
 /// Range-table indexes (sorted, unique) of the level-0 columns in `e`. Fully implemented.
 pub fn expr_relids(e: &BoundExpr) -> Vec<u32> {
     let mut cols = Vec::new();
@@ -86,18 +168,24 @@ pub fn push_down_quals(
     for q in quals {
         conj.extend(split_conjuncts(q));
     }
+    // Expand non-volatile relid-free columns from inlined non-nullable subquery scans (e.g.
+    // `NOT MATERIALIZED` CTEs projecting `now()`, `subselect:2833`) so pseudoconstant join quals
+    // like `now() = now()` become gating `Result (One-Time Filter: ...)` plans instead of joins.
+    substitute_subquery_pseudoconstants(&plan, &mut conj)?;
     // Constant propagation: equalities that hold for every output row (WHERE conjuncts and the ON
     // conditions of inner joins that are not under a null-extended side) imply new WHERE conjuncts.
     let mut sources = conj.clone();
     collect_implied_sources(&plan, false, &mut sources);
-    let derived = derive_constant_quals(st, &sources)?;
+    let secured = st.row_secured || has_policies(&plan);
+    let single_scan = matches!(&plan.node, LogicalNode::Scan(s) if !st.is_inherit_scan(plan.level, s.rt_index));
+    let derived = derive_constant_quals_inner(st, &sources, secured, single_scan)?;
     // Over one table the contradiction is all that is left to test. Above more, and above a table with partitions or
     // children, the conditions stay: pruning leaves those out unplanned.
-    if matches!(&plan.node, LogicalNode::Scan(s) if !st.is_inherit_scan(plan.level, s.rt_index)) && derived.iter().any(BoundExpr::is_false_const) {
+    if single_scan && derived.iter().any(BoundExpr::is_false_const) {
         conj = derived;
     } else {
         conj.extend(derived);
-        drop_implied_equalities(st.ctx.env, &mut conj);
+        drop_implied_equalities(st.ctx.env, secured, &mut conj);
     }
 
     // Constant quals (and quals referencing relations outside this tree) stay at the top.
@@ -126,6 +214,15 @@ pub fn push_down_quals(
 
 /// Derive implied constant quals from equalities (module docs); returns the extra quals only.
 pub fn derive_constant_quals(st: &mut PlannerState, quals: &[BoundExpr]) -> Result<Vec<BoundExpr>> {
+    derive_constant_quals_inner(st, quals, st.row_secured, true)
+}
+
+fn derive_constant_quals_inner(
+    st: &mut PlannerState,
+    quals: &[BoundExpr],
+    secured: bool,
+    allow_cross_type: bool,
+) -> Result<Vec<BoundExpr>> {
     let env = st.ctx.env;
     let mut flat: Vec<&BoundExpr> = Vec::new();
     for q in quals {
@@ -144,10 +241,16 @@ pub fn derive_constant_quals(st: &mut PlannerState, quals: &[BoundExpr]) -> Resu
         if o.op.name != "=" || !o.op.strict || o.op.collation != 0 || o.args.len() != 2 || is_volatile(q) {
             continue;
         }
+        // Under RLS, PG `process_equivalence` rejects non-leakproof clauses from equivalence classes.
+        if secured && !crate::qual_order::leakproof(env, q) {
+            continue;
+        }
         let a = &o.args[0];
         let b = &o.args[1];
         // Operands of two types are linked only by an equality that a user added to a btree family.
-        if a.ty.oid != b.ty.oid && added_equality_family(env, o.op.op).is_none() {
+        // Over joins, leave cross-type propagation to `optimizer/equivclass.rs` so premature derived
+        // equalities are not duplicated if the equivalence class later breaks.
+        if a.ty.oid != b.ty.oid && (!allow_cross_type || added_equality_family(env, o.op.op).is_none()) {
             continue;
         }
         match (plain_column(a), plain_column(b)) {
@@ -201,7 +304,7 @@ pub fn derive_constant_quals(st: &mut PlannerState, quals: &[BoundExpr]) -> Resu
                 make_eq(op.clone(), col, cexpr.clone())
             } else {
                 // PG `select_equality_operator`: the family's equality for the two types, if it has one.
-                let Some(cand) = family_equality(env, op.op, col, cexpr.clone()) else { continue };
+                let Some(cand) = family_equality(env, op.op, col, cexpr.clone(), secured) else { continue };
                 cand
             };
             if flat.iter().any(|&q| is_same_eq(q, &cand))
@@ -215,6 +318,16 @@ pub fn derive_constant_quals(st: &mut PlannerState, quals: &[BoundExpr]) -> Resu
     Ok(out)
 }
 
+/// Does any scan in `plan` carry row-level security policies?
+fn has_policies(plan: &LogicalPlan) -> bool {
+    match &plan.node {
+        LogicalNode::Scan(s) => !s.policies.is_empty(),
+        LogicalNode::Filter(f) => has_policies(&f.input),
+        LogicalNode::Join(j) => has_policies(&j.left) || has_policies(&j.right),
+        _ => false,
+    }
+}
+
 /// The btree family that has `op` as an equality, if a user added `op` to it.
 fn added_equality_family(env: &CatalogEnv, op: Oid) -> Option<Oid> {
     let btree = pgarbor_catalog::model::IndexMethod::Btree.am_oid();
@@ -222,19 +335,28 @@ fn added_equality_family(env: &CatalogEnv, op: Oid) -> Option<Oid> {
 }
 
 /// `left = right` by the equality that the btree family of the equality `like` has for their types.
-fn family_equality(env: &CatalogEnv, like: Oid, left: BoundExpr, right: BoundExpr) -> Option<BoundExpr> {
+fn family_equality(env: &CatalogEnv, like: Oid, left: BoundExpr, right: BoundExpr, secured: bool) -> Option<BoundExpr> {
     let btree = pgarbor_catalog::model::IndexMethod::Btree.am_oid();
     let family = *env.families_of(like, btree, 3).first()?;
     let types = (left.ty.oid, right.ty.oid);
     let member = env.family_operators(family).into_iter().find(|m| m.purpose == b's' && m.strategy == 3 && (m.lefttype, m.righttype) == types)?;
-    crate::joins::classes::operation(env, member.operator, 0, left, right)
+    if secured && !crate::qual_order::operator_leakproof(env, member.operator) {
+        return None;
+    }
+    crate::optimizer::equivclass::operation(env, member.operator, 0, left, right)
 }
 
 /// Remove `a = b` among conjuncts that already compare `a` and `b` with the same constant, which leaves nothing for
 /// it to decide (PG generates no join clause from an equivalence class that holds a constant).
-fn drop_implied_equalities(env: &CatalogEnv, conj: &mut Vec<BoundExpr>) {
+fn drop_implied_equalities(env: &CatalogEnv, secured: bool, conj: &mut Vec<BoundExpr>) {
     let equality = |q: &BoundExpr| match &q.kind {
-        ExprKind::Op(o) if o.op.name == "=" && o.op.strict && o.op.collation == 0 && o.args.len() == 2 => {
+        ExprKind::Op(o)
+            if o.op.name == "="
+                && o.op.strict
+                && o.op.collation == 0
+                && o.args.len() == 2
+                && (!secured || crate::qual_order::leakproof(env, q)) =>
+        {
             Some((o.args[0].clone(), o.args[1].clone(), o.op.clone()))
         }
         _ => None,
@@ -383,9 +505,9 @@ pub(crate) fn reduce_outer_joins(st: &PlannerState, plan: &mut LogicalPlan, ctx:
             // only matched against the condition loses nothing but partners, so it holds for that side too.
             // A side whose every row is kept is not filtered by it.
             let (for_left, for_right) = match j.join_type {
-                JoinType::Inner | JoinType::Semi => (true, true),
+                JoinType::Inner | JoinType::Semi | JoinType::RightSemi => (true, true),
                 JoinType::Left | JoinType::Anti => (false, true),
-                JoinType::Right => (true, false),
+                JoinType::Right | JoinType::RightAnti => (true, false),
                 JoinType::Full => (false, false),
             };
             let mark = ctx.len();
@@ -430,7 +552,7 @@ pub(crate) fn distribute(plan: LogicalPlan, quals: Vec<BoundExpr>) -> Result<Log
             (LogicalNode::Scan(s), keep)
         }
         LogicalNode::Filter(f) => {
-            let LogicalFilter { input, quals: fq } = *f;
+            let LogicalFilter { input, quals: fq, .. } = *f;
             let joinish = matches!(
                 input.node,
                 LogicalNode::Scan(_) | LogicalNode::Join(_) | LogicalNode::Filter(_)
@@ -450,13 +572,67 @@ pub(crate) fn distribute(plan: LogicalPlan, quals: Vec<BoundExpr>) -> Result<Log
             }
             let input = distribute(input, down)?;
             (
-                LogicalNode::Filter(Box::new(LogicalFilter { input, quals: fq })),
+                LogicalNode::Filter(Box::new(LogicalFilter { input, quals: fq, above: None })),
                 keep,
             )
         }
         LogicalNode::Join(j) => {
             let (j, keep) = distribute_join(*j, quals)?;
             (LogicalNode::Join(Box::new(j)), keep)
+        }
+        LogicalNode::Project(mut p) => {
+            // `build::compute_group_keys` places a `Project` over the scan/join below `Aggregate`;
+            // push safe non-volatile quals through it so they run as scan/join filters (matching
+            // PG 18.7, e.g. `subselect:1883` evaluating stable `tattle` in both Filter and Output).
+            let joinish = !p.has_srf
+                && matches!(
+                    p.input.node,
+                    LogicalNode::Scan(_) | LogicalNode::Join(_) | LogicalNode::Filter(_) | LogicalNode::Project(_)
+                );
+            let mut down: Vec<BoundExpr> = Vec::new();
+            let mut keep: Vec<BoundExpr> = Vec::new();
+            if joinish {
+                for q in quals {
+                    let can_push = !is_volatile(&q)
+                        && !q.contains_srf()
+                        && !q.any(&mut |x| {
+                            matches!(
+                                x.kind,
+                                ExprKind::SubLink(_)
+                                    | ExprKind::SubPlan(_)
+                                    | ExprKind::Aggref(_)
+                                    | ExprKind::WindowFunc(_)
+                                    | ExprKind::Grouping(_)
+                                    | ExprKind::InputRef(_)
+                            )
+                        })
+                        && {
+                            let ids = expr_relids(&q);
+                            !ids.is_empty() && subset(&ids, &p.input.rels)
+                        }
+                        && {
+                            let mut cols = Vec::new();
+                            q.collect_columns(0, &mut cols);
+                            cols.into_iter().all(|c| {
+                                c.levels_up != 0
+                                    || p.input.vars.iter().any(|v| {
+                                        matches!(&v.kind, ExprKind::Column(vc) if vc.levels_up == 0 && vc.rt_index == c.rt_index && vc.attnum == c.attnum)
+                                    })
+                            })
+                        };
+                    if can_push {
+                        down.push(q);
+                    } else {
+                        keep.push(q);
+                    }
+                }
+            } else {
+                keep = quals;
+            }
+            if !down.is_empty() {
+                p.input = distribute(p.input, down)?;
+            }
+            (LogicalNode::Project(p), keep)
         }
         other => (other, quals),
     };
@@ -509,12 +685,27 @@ fn distribute_join(j: LogicalJoin, quals: Vec<BoundExpr>) -> Result<(LogicalJoin
             }
             for q in own {
                 match pushable_ids(&q) {
-                    Some(ids) if subset(&ids, &rrels) => to_right.push(q),
+                    Some(ids) if subset(&ids, &rrels) => {
+                        // Do not prematurely push an outer LEFT JOIN's ON qual referencing only the
+                        // left side of a nested LEFT JOIN (`t1 LJ (t2 LJ t3 ON P23) ON P12`,
+                        // `join:2561`) so `optimizer/initsplan.rs` can still apply outer-join
+                        // identity 3 when `P23` is strict on `t2`.
+                        let delay_for_oj3 = join_type == JoinType::Left
+                            && matches!(&right.node, LogicalNode::Join(rj)
+                                if rj.join_type == JoinType::Left
+                                    && subset(&ids, &rj.left.rels)
+                                    && rj.quals.iter().any(|rq| not_true(rq, &rj.left.rels)));
+                        if delay_for_oj3 {
+                            keep.push(q);
+                        } else {
+                            to_right.push(q);
+                        }
+                    }
                     _ => keep.push(q),
                 }
             }
         }
-        JoinType::Right => {
+        JoinType::Right | JoinType::RightSemi | JoinType::RightAnti => {
             for q in quals {
                 match pushable_ids(&q) {
                     Some(ids) if subset(&ids, &rrels) => to_right.push(q),
@@ -564,6 +755,7 @@ fn wrap_residual(plan: LogicalPlan, residual: Vec<BoundExpr>) -> LogicalPlan {
         node: LogicalNode::Filter(Box::new(LogicalFilter {
             input: plan,
             quals: residual,
+            above: None,
         })),
         vars,
         out,
@@ -602,7 +794,7 @@ fn collect_implied_sources(p: &LogicalPlan, nullable: bool, out: &mut Vec<BoundE
             let (ln, rn) = match j.join_type {
                 JoinType::Inner => (nullable, nullable),
                 JoinType::Left | JoinType::Semi | JoinType::Anti => (nullable, true),
-                JoinType::Right => (true, nullable),
+                JoinType::Right | JoinType::RightSemi | JoinType::RightAnti => (true, nullable),
                 JoinType::Full => (true, true),
             };
             collect_implied_sources(&j.left, ln, out);
@@ -1075,5 +1267,218 @@ mod tests {
 
         let not = BoundExpr::not(bin("=", col(2, 3), int(1)));
         assert!(is_strict_for_rels(&not, &rels).unwrap_or(false));
+    }
+
+    #[test]
+    fn derive_constant_quals_respects_rls_leakproof() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let non_leakproof_eq = OpRef {
+            op: FIRST_NORMAL_OID + 1,
+            proc: FIRST_NORMAL_OID + 1,
+            name: "=".to_string(),
+            volatility: Volatility::Immutable,
+            strict: true,
+            collation: 0,
+        };
+        let join_eq = bin("=", col(1, 1), col(2, 1));
+        let const_eq = bin_with(non_leakproof_eq, col(1, 1), int(43));
+
+        // Without RLS, the non-leakproof equality propagates across the join equality.
+        let mut st_open = PlannerState::new(&ctx);
+        let derived_open = derive_constant_quals(&mut st_open, &[join_eq.clone(), const_eq.clone()])?;
+        assert!(derived_open.iter().any(|q| matches!(&q.kind, ExprKind::Op(o) if o.args[0] == col(2, 1) && o.args[1] == int(43))));
+
+        // With `st.row_secured = true`, the non-leakproof clause is excluded.
+        let mut st_rls = PlannerState::new(&ctx);
+        st_rls.row_secured = true;
+        let derived_rls = derive_constant_quals(&mut st_rls, &[join_eq.clone(), const_eq.clone()])?;
+        assert!(derived_rls.is_empty());
+
+        // Policies on a scan inside `plan` also suppress non-leakproof propagation even if `st.row_secured` is false.
+        let mut plan = t_join_u(JoinType::Inner);
+        if let LogicalNode::Join(j) = &mut plan.node {
+            if let LogicalNode::Scan(s) = &mut j.right.node {
+                s.policies.push(crate::logical::Policy {
+                    level: 0,
+                    qual: bin("<", col(2, 2), int(5)),
+                    merged: false,
+                });
+            }
+        }
+        let mut st_scan_rls = PlannerState::new(&ctx);
+        let out = push_down_quals(&mut st_scan_rls, plan, vec![const_eq])?;
+        let j = join_of(&out);
+        assert!(scan_quals(&j.right).is_empty());
+        assert!(j.quals.contains(&join_eq));
+        Ok(())
+    }
+
+    #[test]
+    fn left_join_on_qual_over_nested_left_join_delays_for_oj_identity_3() -> Result<()> {
+        // t1 LJ (t2 LJ t3 ON t2.f1 > 0) ON t2.f1 > 1: keep t2.f1 > 1 on the outer LEFT JOIN so
+        // `optimizer/initsplan.rs` can commute via outer-join identity 3 (`join:2561`).
+        let p23 = bin(">", col(2, 1), int(0));
+        let p12 = bin(">", col(2, 1), int(1));
+        let inner = join(JoinType::Left, scan(2), scan(3), vec![p23.clone()]);
+        let outer = join(JoinType::Left, scan(1), inner, vec![p12.clone()]);
+        let out = run_push(outer, Vec::new())?;
+        let j = join_of(&out);
+        assert_eq!(j.join_type, JoinType::Left);
+        assert!(j.quals.contains(&p12), "expected outer ON qual kept for OJ identity 3: {:?}", j.quals);
+        let inner_j = join_of(&j.right);
+        assert!(scan_quals(&inner_j.left).is_empty(), "t2 must not receive t2.f1 > 1 prematurely");
+        Ok(())
+    }
+
+    #[test]
+    fn distribute_pushes_safe_qual_through_project_for_subselect_1883() -> Result<()> {
+        // `build::compute_group_keys` wraps the scan in a `LogicalProject`; safe non-volatile quals
+        // must push through into the scan so stable calls run in both Filter and Output.
+        let s = scan(1);
+        let stable_call = BoundExpr::new(
+            ExprKind::FuncCall(Box::new(pgarbor_sql::ir::FuncCallExpr {
+                func: FIRST_NORMAL_OID + 1,
+                name: "tattle".into(),
+                args: vec![int(3), col(1, 2)],
+                variadic: false,
+                retset: false,
+                volatility: Volatility::Stable,
+                strict: false,
+                is_cast_call: false,
+                sql_extract: false,
+                sql_normalize: false,
+                sql_at_time_zone: false,
+                sql_at_local: false,
+                input_collation: 0,
+                packed_arg: false,
+                identity_next: false,
+                written_args: None,
+            })),
+            TypeId::BOOL,
+        );
+        let volatile_call = BoundExpr::new(
+            ExprKind::FuncCall(Box::new(pgarbor_sql::ir::FuncCallExpr {
+                func: FIRST_NORMAL_OID + 2,
+                name: "tattle_v".into(),
+                args: vec![int(3), col(1, 2)],
+                variadic: false,
+                retset: false,
+                volatility: Volatility::Volatile,
+                strict: false,
+                is_cast_call: false,
+                sql_extract: false,
+                sql_normalize: false,
+                sql_at_time_zone: false,
+                sql_at_local: false,
+                input_collation: 0,
+                packed_arg: false,
+                identity_next: false,
+                written_args: None,
+            })),
+            TypeId::BOOL,
+        );
+        let proj = LogicalPlan {
+            node: LogicalNode::Project(Box::new(crate::logical::LogicalProject {
+                input: s,
+                exprs: vec![stable_call.clone(), col(1, 1), col(1, 2)],
+                n_visible: 3,
+                has_srf: false,
+            })),
+            vars: vec![stable_call.clone(), col(1, 1), col(1, 2)],
+            out: vec![
+                OutCol { name: "v".into(), ty: TypeId::BOOL },
+                OutCol { name: "c1".into(), ty: TypeId::INT4 },
+                OutCol { name: "c2".into(), ty: TypeId::INT4 },
+            ],
+            rels: vec![1],
+            level: 0,
+        };
+        let out = run_push(proj, vec![stable_call.clone(), volatile_call.clone()])?;
+        let LogicalNode::Filter(f) = &out.node else {
+            return Err(pgarbor_common::PgError::internal("expected volatile qual kept above Project"));
+        };
+        assert_eq!(f.quals, vec![volatile_call]);
+        let LogicalNode::Project(p) = &f.input.node else {
+            return Err(pgarbor_common::PgError::internal("expected Project under Filter"));
+        };
+        assert_eq!(scan_quals(&p.input), vec![stable_call]);
+        Ok(())
+    }
+
+    #[test]
+    fn push_down_expands_subquery_pseudoconstant_join_qual() -> Result<()> {
+        let now_call = BoundExpr::new(
+            ExprKind::FuncCall(Box::new(pgarbor_sql::ir::FuncCallExpr {
+                func: 1299,
+                name: "now".into(),
+                args: Vec::new(),
+                variadic: false,
+                retset: false,
+                volatility: Volatility::Stable,
+                strict: false,
+                is_cast_call: false,
+                sql_extract: false,
+                sql_normalize: false,
+                sql_at_time_zone: false,
+                sql_at_local: false,
+                input_collation: 0,
+                packed_arg: false,
+                identity_next: false,
+                written_args: None,
+            })),
+            TypeId::TIMESTAMPTZ,
+        );
+        let sub_scan = |rt: u32| {
+            let inner = scan(1);
+            let proj = LogicalPlan {
+                node: LogicalNode::Project(Box::new(crate::logical::LogicalProject {
+                    input: inner,
+                    exprs: vec![col(1, 1), now_call.clone()],
+                    n_visible: 2,
+                    has_srf: false,
+                })),
+                vars: vec![col(1, 1), now_call.clone()],
+                out: vec![OutCol { name: "f1".into(), ty: TypeId::INT4 }, OutCol { name: "n".into(), ty: TypeId::TIMESTAMPTZ }],
+                rels: vec![1],
+                level: rt,
+            };
+            LogicalPlan {
+                node: LogicalNode::Scan(Box::new(LogicalScan {
+                    rt_index: rt,
+                    source: ScanSource::Subquery(proj),
+                    quals: Vec::new(),
+                    with_rowid: false,
+                    system: Vec::new(),
+                    policies: Vec::new(),
+                    reads: None,
+                })),
+                vars: vec![col(rt, 1), BoundExpr::column(0, rt, 2, TypeId::TIMESTAMPTZ)],
+                out: vec![OutCol { name: "f1".into(), ty: TypeId::INT4 }, OutCol { name: "n".into(), ty: TypeId::TIMESTAMPTZ }],
+                rels: vec![rt],
+                level: 0,
+            }
+        };
+        let plan = join(JoinType::Inner, sub_scan(1), sub_scan(2), Vec::new());
+        let eq = bin(
+            "=",
+            BoundExpr::column(0, 1, 2, TypeId::TIMESTAMPTZ),
+            BoundExpr::column(0, 2, 2, TypeId::TIMESTAMPTZ),
+        );
+        let out = run_push(plan, vec![eq])?;
+        let LogicalNode::Filter(f) = &out.node else {
+            return Err(pgarbor_common::PgError::internal("expected top gate Filter for now() = now()"));
+        };
+        assert_eq!(f.quals, vec![bin("=", now_call.clone(), now_call)]);
+        assert!(join_of(&f.input).quals.is_empty());
+        Ok(())
     }
 }

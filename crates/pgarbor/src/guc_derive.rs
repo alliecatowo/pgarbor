@@ -149,6 +149,13 @@ pub fn replica_role(g: &GucTable) -> Result<bool> {
     Ok(g.show("session_replication_role")? == "replica")
 }
 
+/// `restrict_nonsystem_relation_kind`: views, foreign tables.
+pub fn restricted_kinds(g: &GucTable) -> Result<(bool, bool)> {
+    let value = g.show("restrict_nonsystem_relation_kind")?.to_ascii_lowercase();
+    let named = |kind: &str| value.split(',').any(|item| item.trim().trim_matches('"') == kind);
+    Ok((named("view"), named("foreign-table")))
+}
+
 /// `check_function_bodies`.
 pub fn check_function_bodies(g: &GucTable) -> Result<bool> {
     bool_setting(g, "check_function_bodies")

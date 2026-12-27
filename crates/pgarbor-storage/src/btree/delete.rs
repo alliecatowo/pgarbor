@@ -1,15 +1,16 @@
 //! Copy-on-write delete with rebalancing (STORE-08). Lease STO-09 (sonnet).
 use crate::btree::node::{
-    decode_node, node_capacity, underflow_threshold, write_node, InternalEntry, InternalNode, LeafEntry, LeafNode,
-    InternalView, LeafValue, LeafValueRef, LeafView, Node, leaf_splice, INTERNAL_HEADER_LEN, LEAF_HEADER_LEN,
+    decode_node, leaf_spans, leaf_splice, node_capacity, span_key, span_value, underflow_threshold,
+    write_node, InternalEntry, InternalNode, InternalView, LeafEntry, LeafNode, LeafSpan,
+    LeafValue, LeafValueRef, LeafView, Node, INTERNAL_CELL_OVERHEAD, INTERNAL_HEADER_LEN,
+    LEAF_CELL_OVERHEAD, LEAF_HEADER_LEN, OVERFLOW_REF_LEN, SLOT_LEN, VTAG_OVERFLOW,
 };
 use crate::btree::overflow::release_overflow;
-use crate::format::consts::PageKind;
-use crate::btree::read::RangeIter;
 use crate::error;
-use crate::pager::{PageSink, PageSource};
+use crate::format::consts::PageKind;
+use crate::pager::PageSink;
 use pgarbor_common::{PageId, PgError, Result};
-use std::ops::Bound;
+use std::ops::{Bound, Range};
 
 // CONTRACT
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,101 +54,150 @@ pub struct RangeDeleteResult {
 /// Errors: structural corruption → XX001 (checks as in `read::get`).
 /// Example: tree {a,b,c}; delete(b"b") → existed; get(b"b") == None; delete(b"zz") → !existed.
 pub fn delete(sink: &mut dyn PageSink, root: PageId, key: &[u8]) -> Result<DeleteResult> {
-    let (root, removed) = delete_sorted(sink, root, &[key])?;
+    if root.is_none() {
+        return Ok(DeleteResult { root, existed: false });
+    }
+    let mut removed = 0u64;
+    let out = del_single_rec(sink, root, key, None, 0, &mut removed)?;
+    let root = match out {
+        None => root,
+        Some(Deleted::Written(id)) => id,
+        Some(Deleted::Rewrite(Node::Leaf(l))) if l.entries.is_empty() => {
+            sink.release_page(root)?;
+            PageId::NONE
+        }
+        Some(Deleted::Rewrite(Node::Internal(n))) if n.entries.is_empty() => {
+            sink.release_page(root)?;
+            n.first_child
+        }
+        Some(Deleted::Rewrite(node)) => write_node(sink, root, &node)?,
+    };
     Ok(DeleteResult { root, existed: removed > 0 })
 }
 
-/// Delete strictly ascending `keys`, returning the new root and how many of them existed. One
-/// descent takes every key that falls in the same leaf, so each leaf is changed, and rebalanced,
-/// once for all of them.
-pub(crate) fn delete_sorted(sink: &mut dyn PageSink, mut root: PageId, keys: &[&[u8]]) -> Result<(PageId, u64)> {
-    let (mut done, mut removed) = (0, 0u64);
-    while done < keys.len() && !root.is_none() {
-        let mut tally = Tally { consumed: 0, removed: 0 };
-        let out = del_rec(sink, root, &keys[done..], None, None, 0, &mut tally)?;
-        // Every descent consumes at least the key it followed.
-        done += tally.consumed.max(1);
-        removed += tally.removed;
-        root = match out {
-            None => root,
-            Some(Deleted::Written(id)) => id,
-            Some(Deleted::Rewrite(Node::Leaf(l))) if l.entries.is_empty() => {
-                sink.release_page(root)?;
-                PageId::NONE
-            }
-            Some(Deleted::Rewrite(Node::Internal(n))) if n.entries.is_empty() => {
-                // The only remaining child was already written by the rebalance step.
-                sink.release_page(root)?;
-                n.first_child
-            }
-            Some(Deleted::Rewrite(node)) => write_node(sink, root, &node)?,
-        };
+/// Sort `keys` in place (duplicates are skipped during matching), then delete them in a single
+/// batched pass over the tree so each affected leaf and subtree is rewritten and rebalanced once.
+pub fn delete_batch(sink: &mut dyn PageSink, root: PageId, keys: &mut [&[u8]]) -> Result<(PageId, u64)> {
+    if root.is_none() || keys.is_empty() {
+        return Ok((root, 0));
     }
+    keys.sort_unstable();
+    delete_sorted(sink, root, keys)
+}
+
+/// Delete strictly ascending `keys` in a single recursive walk over the tree, rewriting and
+/// rebalancing each affected leaf and subtree once. Returns the new root and how many keys existed.
+pub(crate) fn delete_sorted(sink: &mut dyn PageSink, root: PageId, keys: &[&[u8]]) -> Result<(PageId, u64)> {
+    if root.is_none() || keys.is_empty() {
+        return Ok((root, 0));
+    }
+    if keys.len() == 1 {
+        let r = delete(sink, root, keys[0])?;
+        return Ok((r.root, u64::from(r.existed)));
+    }
+    let mut removed = 0u64;
+    let Some(out) = del_batch_rec(sink, root, Vec::new(), None, keys, 0, &mut removed)? else {
+        return Ok((root, 0));
+    };
+    let root = finalize_root(sink, out)?;
     Ok((root, removed))
 }
 
+fn empty_range(lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
+    match (lower, upper) {
+        (Bound::Included(a), Bound::Included(b)) => a > b,
+        (Bound::Included(a), Bound::Excluded(b))
+        | (Bound::Excluded(a), Bound::Included(b))
+        | (Bound::Excluded(a), Bound::Excluded(b)) => a >= b,
+        _ => false,
+    }
+}
+
 // CONTRACT
-/// Delete every key within the bounds (DROP TABLE / TRUNCATE of a relation prefix). Correct v1
-/// algorithm: loop { collect up to 1024 keys from `RangeIter::new(sink, root, cursor, upper)`;
-/// if none, stop; `delete` each; cursor = Excluded(last collected key) }. (A subtree-dropping fast
-/// path is a permitted later optimization.) Returns new root and count.
+/// Delete every key within the bounds (DROP TABLE / TRUNCATE of a relation prefix).
+/// Uses a single-pass subtree-dropping walk: any subtree whose routing bounds fall strictly
+/// inside `(lower, upper)` is counted, its overflow chains released, and its pages released
+/// without decoding or rewriting intermediate nodes; partially overlapping leaves and internal
+/// nodes are rewritten and rebalanced once per affected subtree. Returns new root and count.
 pub fn delete_range(
     sink: &mut dyn PageSink,
     root: PageId,
     lower: Bound<&[u8]>,
     upper: Bound<&[u8]>,
 ) -> Result<RangeDeleteResult> {
-    const BATCH: usize = 1024;
-    let mut root = root;
-    let mut deleted: u64 = 0;
-    let mut cursor: Bound<Vec<u8>> = match lower {
-        Bound::Included(k) => Bound::Included(k.to_vec()),
-        Bound::Excluded(k) => Bound::Excluded(k.to_vec()),
-        Bound::Unbounded => Bound::Unbounded,
-    };
-    loop {
-        if root.is_none() {
-            break;
-        }
-        let mut keys: Vec<Vec<u8>> = Vec::new();
-        {
-            let src: &dyn PageSource = &*sink;
-            let lo: Bound<&[u8]> = match &cursor {
-                Bound::Included(k) => Bound::Included(k.as_slice()),
-                Bound::Excluded(k) => Bound::Excluded(k.as_slice()),
-                Bound::Unbounded => Bound::Unbounded,
-            };
-            let iter = RangeIter::new(src, root, lo, upper)?;
-            for item in iter.take(BATCH) {
-                keys.push(item?.0);
-            }
-        }
-        let last = match keys.last() {
-            Some(k) => k.clone(),
-            None => break,
-        };
-        let batch: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
-        let (next, removed) = delete_sorted(sink, root, &batch)?;
-        root = next;
-        deleted += removed;
-        cursor = Bound::Excluded(last);
+    if root.is_none() || empty_range(lower, upper) {
+        return Ok(RangeDeleteResult { root, deleted: 0 });
     }
-    Ok(RangeDeleteResult { root, deleted })
+    let mut removed = 0u64;
+    let Some(out) = del_range_rec(sink, root, Vec::new(), None, None, lower, upper, 0, &mut removed)? else {
+        return Ok(RangeDeleteResult { root, deleted: 0 });
+    };
+    let root = finalize_root(sink, out)?;
+    Ok(RangeDeleteResult { root, deleted: removed })
 }
 
-/// What deleting from one subtree left to do in its parent.
+/// What deleting from one subtree left to do in its parent (single-key path).
 enum Deleted {
-    /// The subtree's node is written, under this id.
     Written(PageId),
-    /// The node is changed and not written yet: the parent writes or rebalances it.
     Rewrite(Node),
 }
 
-/// How far one descent got through the keys it was given.
-struct Tally {
-    /// Leading keys that belong to the leaf reached, present or not.
-    consumed: usize,
-    removed: u64,
+/// A node and the smallest key that routes to it.
+type Piece = (Vec<u8>, PageId);
+
+/// Batched/range delete result for one node.
+enum DelOutcome {
+    /// Subtree is completely empty; pages in `Vec<PageId>` still need `release_page`.
+    Empty(Vec<PageId>),
+    /// Subtree was rewritten in place (or via CoW) and is already >= underflow threshold.
+    Written(PageId),
+    /// Subtree is small (below underflow threshold) or collapsed in level and awaits rebalancing.
+    Small(DelContent),
+}
+
+struct DelContent {
+    lower: Vec<u8>,
+    cells: DelCells,
+    old: Vec<PageId>,
+}
+
+enum DelCells {
+    /// Compacted raw leaf payload (avoids decoding surviving entries unless rebalancing).
+    RawLeaf(PageId, Vec<u8>),
+    Leaf(Vec<LeafEntry>),
+    Internal(u16, Vec<Piece>),
+}
+
+impl DelContent {
+    fn level(&self) -> u16 {
+        match &self.cells {
+            DelCells::RawLeaf(_, _) | DelCells::Leaf(_) => 0,
+            DelCells::Internal(level, _) => *level,
+        }
+    }
+
+    fn is_small(&self, page_size: u32) -> bool {
+        let len = match &self.cells {
+            DelCells::RawLeaf(_, payload) => payload.len(),
+            DelCells::Leaf(entries) => {
+                LEAF_HEADER_LEN + entries.iter().map(LeafEntry::encoded_len).sum::<usize>()
+            }
+            DelCells::Internal(_, children) if children.len() < 2 => return true,
+            DelCells::Internal(_, children) => {
+                INTERNAL_HEADER_LEN + children.iter().skip(1).map(separator_len).sum::<usize>()
+            }
+        };
+        len < underflow_threshold(page_size)
+    }
+}
+
+enum DelSlot {
+    Kept(Piece),
+    Changed(DelContent),
+}
+
+fn separator_len(piece: &Piece) -> usize {
+    SLOT_LEN + INTERNAL_CELL_OVERHEAD + piece.0.len()
 }
 
 /// Maximum descent depth before declaring a cycle (same bound as `read::get`).
@@ -168,34 +218,31 @@ fn is_underflow(n: &Node, ps: u32) -> bool {
     }
 }
 
-fn del_rec(
+/// Fast single-key recursive delete preserving zero-copy `leaf_splice` rewriting.
+fn del_single_rec(
     sink: &mut dyn PageSink,
     page: PageId,
-    keys: &[&[u8]],
-    limit: Option<&[u8]>,
+    key: &[u8],
     expect_level: Option<u16>,
     depth: usize,
-    tally: &mut Tally,
+    removed: &mut u64,
 ) -> Result<Option<Deleted>> {
-    let Some(&key) = keys.first() else { return Ok(None) };
     if depth > MAX_DEPTH {
         return Err(error::invalid_page(page, "b-tree too deep, possible cycle"));
     }
     let check_level = |got: u16| match expect_level {
-        Some(e) if got != e => Err(error::invalid_page(page, format!("b-tree node has level {got}, expected {e}"))),
+        Some(e) if got != e => {
+            Err(error::invalid_page(page, format!("b-tree node has level {got}, expected {e}")))
+        }
         _ => Ok(()),
     };
     let pg = sink.read_page(page)?;
     let thr = underflow_threshold(sink.page_size());
     if pg.kind != PageKind::Internal {
-        // The keys below `limit`, the separator above this leaf, are all its own.
-        let own = keys.partition_point(|k| limit.is_none_or(|l| *k < l)).max(1);
-        tally.consumed = own;
-        if own == 1 && pg.kind == PageKind::Leaf && expect_level.is_none_or(|e| e == 0) {
+        if pg.kind == PageKind::Leaf && expect_level.is_none_or(|e| e == 0) {
             let view = LeafView::parse(pg.id, &pg.payload)?;
             let Ok(i) = view.search(key) else { return Ok(None) };
             let cap = node_capacity(sink.page_size());
-            // A leaf that stays full enough is changed on the page bytes.
             if let Some(payload) = leaf_splice(&pg.payload, view.spans(), i, true, None, cap)
                 && view.len() > 1
                 && payload.len() >= thr
@@ -204,45 +251,34 @@ fn del_rec(
                     release_overflow(sink, first, len)?;
                 }
                 drop(pg);
-                tally.removed = 1;
+                *removed = 1;
                 return Ok(Some(Deleted::Written(sink.cow_write(page, PageKind::Leaf, payload)?)));
             }
         }
         let mut node = decode_node(&pg)?;
         check_level(node_level(&node))?;
-        let Node::Leaf(l) = &mut node else { return Err(error::invalid_page(page, "expected a b-tree leaf")) };
-        let mut wanted = keys[..own].iter().peekable();
-        let mut gone: Vec<LeafValue> = Vec::new();
-        let mut kept = Vec::with_capacity(l.entries.len());
-        for e in std::mem::take(&mut l.entries) {
-            while wanted.next_if(|k| **k < e.key.as_slice()).is_some() {}
-            if wanted.next_if(|k| **k == e.key.as_slice()).is_some() {
-                gone.push(e.value);
-            } else {
-                kept.push(e);
-            }
-        }
-        if gone.is_empty() {
-            return Ok(None);
-        }
-        l.entries = kept;
-        tally.removed = gone.len() as u64;
-        for value in gone {
-            if let LeafValue::Overflow { first, len } = value {
-                release_overflow(sink, first, len)?;
-            }
+        let Node::Leaf(l) = &mut node else {
+            return Err(error::invalid_page(page, "expected a b-tree leaf"));
+        };
+        let Ok(idx) = l.search(key) else { return Ok(None) };
+        let gone = l.entries.remove(idx);
+        *removed = 1;
+        if let LeafValue::Overflow { first, len } = gone.value {
+            release_overflow(sink, first, len)?;
         }
         return Ok(Some(Deleted::Rewrite(node)));
     }
-    // Most deletes leave the internal nodes as they are, so they are searched in place and only
-    // decoded (every separator copied) when one of them underflows or must be rebalanced.
     let view = InternalView::parse(pg.id, &pg.payload)?;
     check_level(view.level())?;
     let i = view.child_index(key);
     let cp = view.child(i);
-    let child_level = view.level().checked_sub(1).ok_or_else(|| error::invalid_page(page, "internal node with level 0"))?;
-    let below = if i < view.len() { Some(view.key(i)) } else { limit };
-    let Some(out) = del_rec(sink, cp, keys, below, Some(child_level), depth + 1, tally)? else { return Ok(None) };
+    let child_level = view
+        .level()
+        .checked_sub(1)
+        .ok_or_else(|| error::invalid_page(page, "internal node with level 0"))?;
+    let Some(out) = del_single_rec(sink, cp, key, Some(child_level), depth + 1, removed)? else {
+        return Ok(None);
+    };
     let (written, child) = match out {
         Deleted::Written(id) => (Some(id), None),
         Deleted::Rewrite(child) if is_underflow(&child, sink.page_size()) => (None, Some(child)),
@@ -261,9 +297,674 @@ fn del_rec(
     match (written, child) {
         (Some(nid), _) => n.set_child(i, nid),
         (None, Some(child)) => rebalance(sink, &mut n, i, cp, child)?,
-        (None, None) => return Err(PgError::internal("b-tree delete: child neither written nor returned")),
+        (None, None) => {
+            return Err(PgError::internal("b-tree delete: child neither written nor returned"));
+        }
     }
     Ok(Some(Deleted::Rewrite(Node::Internal(n))))
+}
+
+/// Compact a validated leaf payload retaining only the indices in `kept`, zero `LeafEntry` clones.
+fn compact_leaf_payload(payload: &[u8], spans: &[LeafSpan], kept: &[usize]) -> Result<Vec<u8>> {
+    let nkeys = u16::try_from(kept.len())
+        .map_err(|_| PgError::internal(format!("leaf node has {} entries", kept.len())))?;
+    let slots_end = LEAF_HEADER_LEN + kept.len() * SLOT_LEN;
+    let mut total = slots_end;
+    for &i in kept {
+        let s = &spans[i];
+        let vbytes = if s.vtag == VTAG_OVERFLOW { OVERFLOW_REF_LEN } else { s.vlen as usize };
+        total += LEAF_CELL_OVERHEAD + s.key_len as usize + vbytes;
+    }
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&nkeys.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.resize(slots_end, 0);
+    for (slot_idx, &i) in kept.iter().enumerate() {
+        let s = &spans[i];
+        let cell_at = out.len();
+        let off = u16::try_from(cell_at)
+            .map_err(|_| PgError::internal(format!("leaf cell offset {cell_at} exceeds u16")))?;
+        let slot = LEAF_HEADER_LEN + slot_idx * SLOT_LEN;
+        out[slot..slot + SLOT_LEN].copy_from_slice(&off.to_le_bytes());
+        let cell_start = s.key_start as usize - LEAF_CELL_OVERHEAD;
+        let vbytes = if s.vtag == VTAG_OVERFLOW { OVERFLOW_REF_LEN } else { s.vlen as usize };
+        let cell_end = s.val_start as usize + vbytes;
+        out.extend_from_slice(&payload[cell_start..cell_end]);
+    }
+    debug_assert_eq!(out.len(), total);
+    Ok(out)
+}
+
+fn release_span_overflow(sink: &mut dyn PageSink, payload: &[u8], span: &LeafSpan) -> Result<()> {
+    if let LeafValueRef::Overflow { first, len } = span_value(payload, span) {
+        release_overflow(sink, first, len)?;
+    }
+    Ok(())
+}
+
+/// Apply sorted delete keys to a single leaf using zero-copy span filtering.
+fn del_leaf_batch(
+    sink: &mut dyn PageSink,
+    page: PageId,
+    payload: &[u8],
+    lower: Vec<u8>,
+    keys: &[&[u8]],
+    removed: &mut u64,
+) -> Result<Option<DelOutcome>> {
+    let spans = leaf_spans(page, payload)?;
+    let n = spans.len();
+    if n == 0 {
+        return Ok(None);
+    }
+    let first_key = span_key(payload, &spans[0]);
+    let last_key = span_key(payload, &spans[n - 1]);
+    // Skip quickly if all keys fall strictly outside this leaf's span.
+    if keys.last().is_some_and(|k| *k < first_key) || keys.first().is_some_and(|k| *k > last_key) {
+        return Ok(None);
+    }
+    let mut kept = Vec::with_capacity(n);
+    let mut gone_overflow: Vec<(PageId, u32)> = Vec::new();
+    let mut deleted = 0u64;
+    let mut j = keys.partition_point(|k| *k < first_key);
+    for (i, span) in spans.iter().enumerate() {
+        let entry_key = span_key(payload, span);
+        while j < keys.len() && keys[j] < entry_key {
+            j += 1;
+        }
+        if j < keys.len() && keys[j] == entry_key {
+            deleted += 1;
+            if let LeafValueRef::Overflow { first, len } = span_value(payload, span) {
+                gone_overflow.push((first, len));
+            }
+            j += 1;
+        } else {
+            kept.push(i);
+        }
+    }
+    if deleted == 0 {
+        return Ok(None);
+    }
+    for (first, len) in gone_overflow {
+        release_overflow(sink, first, len)?;
+    }
+    *removed += deleted;
+    if kept.is_empty() {
+        return Ok(Some(DelOutcome::Empty(vec![page])));
+    }
+    let new_payload = compact_leaf_payload(payload, &spans, &kept)?;
+    if new_payload.len() >= underflow_threshold(sink.page_size()) {
+        let nid = sink.cow_write(page, PageKind::Leaf, new_payload)?;
+        return Ok(Some(DelOutcome::Written(nid)));
+    }
+    Ok(Some(DelOutcome::Small(DelContent {
+        lower,
+        cells: DelCells::RawLeaf(page, new_payload),
+        old: vec![page],
+    })))
+}
+
+/// Single-pass recursive delete for strictly ascending `keys`: every affected internal node and
+/// leaf is read, rewritten, and rebalanced at most once.
+fn del_batch_rec(
+    sink: &mut dyn PageSink,
+    page: PageId,
+    lower: Vec<u8>,
+    expect_level: Option<u16>,
+    mut keys: &[&[u8]],
+    depth: usize,
+    removed: &mut u64,
+) -> Result<Option<DelOutcome>> {
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    if depth > MAX_DEPTH {
+        return Err(error::invalid_page(page, "b-tree too deep, possible cycle"));
+    }
+    let pg = sink.read_page(page)?;
+    if pg.kind != PageKind::Internal {
+        if pg.kind != PageKind::Leaf {
+            return Err(error::invalid_page(page, "expected a b-tree leaf"));
+        }
+        if expect_level.is_some_and(|e| e != 0) {
+            return Err(error::invalid_page(page, format!("b-tree node has level 0, expected {:?}", expect_level)));
+        }
+        return del_leaf_batch(sink, page, &pg.payload, lower, keys, removed);
+    }
+    let view = InternalView::parse(pg.id, &pg.payload)?;
+    let level = view.level();
+    if expect_level.is_some_and(|e| e != level) {
+        return Err(error::invalid_page(
+            page,
+            format!("b-tree node has level {level}, expected {:?}", expect_level),
+        ));
+    }
+    let child_level = level
+        .checked_sub(1)
+        .ok_or_else(|| error::invalid_page(page, "internal node with level 0"))?;
+    let count = view.num_children();
+    let mut slots: Vec<DelSlot> = Vec::with_capacity(count);
+    let mut changed = false;
+    for i in 0..count {
+        let child_id = view.child(i);
+        let child_lower = if i == 0 { lower.clone() } else { view.key(i - 1).to_vec() };
+        let here = if i + 1 < count {
+            let sep = view.key(i);
+            keys.partition_point(|k| *k < sep)
+        } else {
+            keys.len()
+        };
+        let (mine, rest) = keys.split_at(here);
+        keys = rest;
+        let out = if mine.is_empty() {
+            None
+        } else {
+            del_batch_rec(sink, child_id, child_lower.clone(), Some(child_level), mine, depth + 1, removed)?
+        };
+        match out {
+            None => slots.push(DelSlot::Kept((child_lower, child_id))),
+            Some(DelOutcome::Written(nid)) => {
+                if nid != child_id {
+                    changed = true;
+                }
+                slots.push(DelSlot::Kept((child_lower, nid)));
+            }
+            Some(DelOutcome::Empty(old_pages)) => {
+                changed = true;
+                for old_id in old_pages {
+                    sink.release_page(old_id)?;
+                }
+            }
+            Some(DelOutcome::Small(content)) => {
+                changed = true;
+                slots.push(DelSlot::Changed(content));
+            }
+        }
+        if changed {
+            join_small_del(sink, &mut slots, child_level)?;
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    finish_internal_slots(sink, page, level, lower, slots)
+}
+
+fn finish_internal_slots(
+    sink: &mut dyn PageSink,
+    page: PageId,
+    level: u16,
+    lower: Vec<u8>,
+    mut slots: Vec<DelSlot>,
+) -> Result<Option<DelOutcome>> {
+    if slots.is_empty() {
+        return Ok(Some(DelOutcome::Empty(vec![page])));
+    }
+    if slots.len() == 1 {
+        let mut only = match slots.pop() {
+            Some(DelSlot::Changed(c)) => c,
+            Some(DelSlot::Kept(piece)) => open_del_piece(sink, piece)?,
+            None => return Err(error::corrupt("b-tree node lost its children")),
+        };
+        only.old.push(page);
+        only.lower = lower;
+        return Ok(Some(DelOutcome::Small(only)));
+    }
+    let mut pieces = Vec::with_capacity(slots.len());
+    for slot in slots {
+        match slot {
+            DelSlot::Kept(piece) => pieces.push(piece),
+            DelSlot::Changed(content) => pieces.append(&mut write_del_content(sink, content)?),
+        }
+    }
+    if pieces.len() == 1 {
+        let mut only = open_del_piece(sink, pieces.remove(0))?;
+        only.old.push(page);
+        only.lower = lower;
+        return Ok(Some(DelOutcome::Small(only)));
+    }
+    let content = DelContent { lower, cells: DelCells::Internal(level, pieces), old: vec![page] };
+    if content.is_small(sink.page_size()) {
+        return Ok(Some(DelOutcome::Small(content)));
+    }
+    let written = write_del_content(sink, content)?;
+    if written.len() == 1 {
+        return Ok(Some(DelOutcome::Written(written[0].1)));
+    }
+    let next_level = level.checked_add(1).ok_or_else(|| error::corrupt("b-tree level overflow"))?;
+    Ok(Some(DelOutcome::Small(DelContent {
+        lower: Vec::new(),
+        cells: DelCells::Internal(next_level, written),
+        old: Vec::new(),
+    })))
+}
+
+fn finalize_root(sink: &mut dyn PageSink, out: DelOutcome) -> Result<PageId> {
+    let mut content = match out {
+        DelOutcome::Empty(old) => {
+            for p in old {
+                sink.release_page(p)?;
+            }
+            return Ok(PageId::NONE);
+        }
+        DelOutcome::Written(id) => return Ok(id),
+        DelOutcome::Small(c) => c,
+    };
+    for _ in 0..MAX_DEPTH {
+        if let DelCells::Internal(_, children) = &content.cells
+            && let [(_, child)] = children.as_slice()
+        {
+            let child = *child;
+            for p in content.old {
+                sink.release_page(p)?;
+            }
+            content = open_del_piece(sink, (Vec::new(), child))?;
+            if let DelCells::Internal(_, children) = &content.cells
+                && children.len() < 2
+            {
+                continue;
+            }
+            return Ok(child);
+        }
+        let level = content.level();
+        let mut pieces = write_del_content(sink, content)?;
+        if pieces.len() <= 1 {
+            return Ok(pieces.pop().map_or(PageId::NONE, |p| p.1));
+        }
+        let next_level = level.checked_add(1).ok_or_else(|| error::corrupt("b-tree level overflow"))?;
+        content = DelContent {
+            lower: Vec::new(),
+            cells: DelCells::Internal(next_level, pieces),
+            old: Vec::new(),
+        };
+    }
+    Err(error::corrupt("b-tree too deep, possible cycle"))
+}
+
+fn open_del_piece(sink: &mut dyn PageSink, (lower, page): Piece) -> Result<DelContent> {
+    let pg = sink.read_page(page)?;
+    let node = decode_node(&pg)?;
+    let cells = match node {
+        Node::Leaf(leaf) => DelCells::Leaf(leaf.entries),
+        Node::Internal(n) => {
+            let mut children = Vec::with_capacity(n.entries.len() + 1);
+            children.push((Vec::new(), n.first_child));
+            children.extend(n.entries.into_iter().map(|e| (e.key, e.child)));
+            DelCells::Internal(n.level, children)
+        }
+    };
+    Ok(DelContent { lower, cells, old: vec![page] })
+}
+
+fn decode_raw_leaf(content: &mut DelContent) -> Result<()> {
+    if let DelCells::RawLeaf(id, payload) = &content.cells {
+        let entries = LeafView::parse(*id, payload)?.to_owned_node().entries;
+        content.cells = DelCells::Leaf(entries);
+    }
+    Ok(())
+}
+
+fn join_small_del(sink: &mut dyn PageSink, slots: &mut Vec<DelSlot>, level: u16) -> Result<()> {
+    let ps = sink.page_size();
+    let is_small = |slot: &DelSlot| match slot {
+        DelSlot::Kept(_) => false,
+        DelSlot::Changed(c) => c.level() < level || c.is_small(ps),
+    };
+    while let [.., a, b] = slots.as_slice()
+        && (is_small(a) || is_small(b))
+    {
+        let (Some(b), Some(a)) = (slots.pop(), slots.pop()) else { break };
+        let mut open_slot = |slot: DelSlot| match slot {
+            DelSlot::Kept(piece) => open_del_piece(sink, piece),
+            DelSlot::Changed(content) => Ok(content),
+        };
+        let (a, b) = (open_slot(a)?, open_slot(b)?);
+        slots.push(DelSlot::Changed(join_del(sink, a, b)?));
+    }
+    Ok(())
+}
+
+fn join_del(sink: &mut dyn PageSink, mut a: DelContent, mut b: DelContent) -> Result<DelContent> {
+    let missing = || error::corrupt("b-tree internal node without children");
+    let (la, lb) = (a.level(), b.level());
+    if la > lb {
+        let DelCells::Internal(_, children) = &mut a.cells else { return Err(missing()) };
+        let mut last = children.pop().ok_or_else(missing)?;
+        if children.is_empty() {
+            last.0.clone_from(&a.lower);
+        }
+        let below = open_del_piece(sink, last)?;
+        let joined = join_del(sink, below, b)?;
+        children.append(&mut write_del_content(sink, joined)?);
+        return Ok(a);
+    }
+    if lb > la {
+        let DelCells::Internal(_, children) = &mut b.cells else { return Err(missing()) };
+        if children.is_empty() {
+            return Err(missing());
+        }
+        let mut first = children.remove(0);
+        first.0.clone_from(&b.lower);
+        let below = open_del_piece(sink, first)?;
+        let joined = join_del(sink, a, below)?;
+        b.lower.clone_from(&joined.lower);
+        let mut pieces = write_del_content(sink, joined)?;
+        pieces.append(children);
+        *children = pieces;
+        return Ok(b);
+    }
+    decode_raw_leaf(&mut a)?;
+    decode_raw_leaf(&mut b)?;
+    match (&mut a.cells, b.cells) {
+        (DelCells::Leaf(x), DelCells::Leaf(mut y)) => x.append(&mut y),
+        (DelCells::Internal(_, x), DelCells::Internal(_, mut y)) => {
+            if let Some(first) = y.first_mut() {
+                first.0 = b.lower;
+            }
+            x.append(&mut y);
+        }
+        _ => return Err(missing()),
+    }
+    a.old.append(&mut b.old);
+    Ok(a)
+}
+
+fn write_del_content(sink: &mut dyn PageSink, content: DelContent) -> Result<Vec<Piece>> {
+    let ps = sink.page_size();
+    let DelContent { mut lower, cells, mut old } = content;
+    old.reverse();
+    let mut pieces = Vec::new();
+    match cells {
+        DelCells::RawLeaf(_, payload) => {
+            let page = old.pop().unwrap_or(PageId::NONE);
+            let id = if page.is_none() {
+                sink.write_new(PageKind::Leaf, payload)?
+            } else {
+                sink.cow_write(page, PageKind::Leaf, payload)?
+            };
+            pieces.push((std::mem::take(&mut lower), id));
+        }
+        DelCells::Leaf(entries) => {
+            let sizes: Vec<usize> = entries.iter().map(LeafEntry::encoded_len).collect();
+            let runs = cut_runs(&sizes, LEAF_HEADER_LEN, ps, 0);
+            let mut rest = entries.into_iter();
+            for (i, run) in runs.into_iter().enumerate() {
+                let entries: Vec<LeafEntry> = rest.by_ref().take(run.len()).collect();
+                if i > 0 {
+                    lower = entries.first().map(|e| e.key.clone()).unwrap_or_default();
+                }
+                let page = old.pop().unwrap_or(PageId::NONE);
+                let id = write_node(sink, page, &Node::Leaf(LeafNode { entries }))?;
+                pieces.push((std::mem::take(&mut lower), id));
+            }
+        }
+        DelCells::Internal(level, children) => {
+            let sizes: Vec<usize> = children.iter().skip(1).map(separator_len).collect();
+            let runs = cut_runs(&sizes, INTERNAL_HEADER_LEN, ps, 1);
+            let mut rest = children.into_iter();
+            for (i, run) in runs.into_iter().enumerate() {
+                let Some((key, first_child)) = rest.next() else { break };
+                if i > 0 {
+                    lower = key;
+                }
+                let entries = rest
+                    .by_ref()
+                    .take(run.len())
+                    .map(|(key, child)| InternalEntry { key, child })
+                    .collect();
+                let page = old.pop().unwrap_or(PageId::NONE);
+                let id = write_node(sink, page, &Node::Internal(InternalNode { level, first_child, entries }))?;
+                pieces.push((std::mem::take(&mut lower), id));
+            }
+        }
+    }
+    for page in old {
+        sink.release_page(page)?;
+    }
+    Ok(pieces)
+}
+
+fn cut_runs(sizes: &[usize], header: usize, page_size: u32, skip: usize) -> Vec<Range<usize>> {
+    let cap = node_capacity(page_size);
+    let n = sizes.len();
+    let total: usize = sizes.iter().sum();
+    if header + total <= cap {
+        if n == 0 && skip == 0 {
+            return Vec::new();
+        }
+        return vec![0..n];
+    }
+    let full = cap * crate::btree::bulk::BULK_FILL_PERCENT / 100;
+    let target = header + total.div_ceil(total.div_ceil(full - header).max(2));
+    let least = 1 + skip;
+    let mut runs: Vec<Range<usize>> = Vec::new();
+    let mut start = 0;
+    while start < n {
+        let (mut end, mut size) = (start, header);
+        while end < n && size + sizes[end] <= cap && (end < start + least || size < target) {
+            size += sizes[end];
+            end += 1;
+        }
+        if skip == 1 && end + 1 == n && end > start + 1 {
+            end -= 1;
+        }
+        end = end.max(start + 1);
+        runs.push(start..end);
+        start = end + skip;
+    }
+    if let [.., before, last] = runs.as_slice()
+        && header + sizes[last.clone()].iter().sum::<usize>() < underflow_threshold(page_size)
+    {
+        let (from, to) = (before.start, last.end);
+        if let Some(at) = pick_split(&sizes[from..to], header, cap, skip, &|_| true) {
+            let len = runs.len();
+            runs[len - 2] = from..from + at;
+            runs[len - 1] = from + at + skip..to;
+        }
+    }
+    runs
+}
+
+/// Returns `true` when key range `[node_lo, node_hi)` lies completely inside `(lower, upper)`.
+fn fully_covered(
+    node_lo: Option<&[u8]>,
+    node_hi: Option<&[u8]>,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+) -> bool {
+    let lo_ok = match (lower, node_lo) {
+        (Bound::Unbounded, _) => true,
+        (Bound::Included(l), Some(nlo)) => nlo >= l,
+        (Bound::Excluded(l), Some(nlo)) => nlo > l,
+        (_, None) => false,
+    };
+    let hi_ok = match (upper, node_hi) {
+        (Bound::Unbounded, _) => true,
+        (Bound::Included(u), Some(nhi)) | (Bound::Excluded(u), Some(nhi)) => nhi <= u,
+        (_, None) => false,
+    };
+    lo_ok && hi_ok
+}
+
+/// Returns `true` when key range `[node_lo, node_hi)` cannot contain any key in `(lower, upper)`.
+fn range_disjoint(
+    node_lo: Option<&[u8]>,
+    node_hi: Option<&[u8]>,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+) -> bool {
+    let below = match (lower, node_hi) {
+        (Bound::Included(l), Some(nhi)) | (Bound::Excluded(l), Some(nhi)) => nhi <= l,
+        _ => false,
+    };
+    let above = match (upper, node_lo) {
+        (Bound::Included(u), Some(nlo)) => nlo > u,
+        (Bound::Excluded(u), Some(nlo)) => nlo >= u,
+        _ => false,
+    };
+    below || above
+}
+
+fn in_bounds(key: &[u8], lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
+    let lo_ok = match lower {
+        Bound::Unbounded => true,
+        Bound::Included(l) => key >= l,
+        Bound::Excluded(l) => key > l,
+    };
+    let hi_ok = match upper {
+        Bound::Unbounded => true,
+        Bound::Included(u) => key <= u,
+        Bound::Excluded(u) => key < u,
+    };
+    lo_ok && hi_ok
+}
+
+/// Drop an entire subtree whose keys are all inside the delete range, counting entries and
+/// releasing overflow chains and pages without decoding or rewriting intermediate nodes.
+fn drop_subtree(sink: &mut dyn PageSink, page: PageId, depth: usize, removed: &mut u64) -> Result<()> {
+    if depth > MAX_DEPTH {
+        return Err(error::invalid_page(page, "b-tree too deep, possible cycle"));
+    }
+    let pg = sink.read_page(page)?;
+    match pg.kind {
+        PageKind::Leaf => {
+            let spans = leaf_spans(page, &pg.payload)?;
+            *removed += spans.len() as u64;
+            let mut overflow = Vec::new();
+            for s in &spans {
+                if let LeafValueRef::Overflow { first, len } = span_value(&pg.payload, s) {
+                    overflow.push((first, len));
+                }
+            }
+            drop(pg);
+            for (first, len) in overflow {
+                release_overflow(sink, first, len)?;
+            }
+            sink.release_page(page)
+        }
+        PageKind::Internal => {
+            let view = InternalView::parse(page, &pg.payload)?;
+            let children: Vec<PageId> = (0..view.num_children()).map(|i| view.child(i)).collect();
+            drop(pg);
+            for child in children {
+                drop_subtree(sink, child, depth + 1, removed)?;
+            }
+            sink.release_page(page)
+        }
+        _ => Err(error::invalid_page(page, "expected a b-tree node")),
+    }
+}
+
+/// Single-pass subtree-dropping recursive range delete.
+#[allow(clippy::too_many_arguments)]
+fn del_range_rec(
+    sink: &mut dyn PageSink,
+    page: PageId,
+    lower_key: Vec<u8>,
+    node_lo: Option<&[u8]>,
+    node_hi: Option<&[u8]>,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+    depth: usize,
+    removed: &mut u64,
+) -> Result<Option<DelOutcome>> {
+    if range_disjoint(node_lo, node_hi, lower, upper) {
+        return Ok(None);
+    }
+    if fully_covered(node_lo, node_hi, lower, upper) {
+        drop_subtree(sink, page, depth, removed)?;
+        return Ok(Some(DelOutcome::Empty(Vec::new())));
+    }
+    if depth > MAX_DEPTH {
+        return Err(error::invalid_page(page, "b-tree too deep, possible cycle"));
+    }
+    let pg = sink.read_page(page)?;
+    if pg.kind != PageKind::Internal {
+        if pg.kind != PageKind::Leaf {
+            return Err(error::invalid_page(page, "expected a b-tree leaf"));
+        }
+        let spans = leaf_spans(page, &pg.payload)?;
+        if spans.is_empty() {
+            return Ok(None);
+        }
+        let mut kept = Vec::with_capacity(spans.len());
+        let mut deleted = 0u64;
+        for (i, s) in spans.iter().enumerate() {
+            let k = span_key(&pg.payload, s);
+            if in_bounds(k, lower, upper) {
+                deleted += 1;
+            } else {
+                kept.push(i);
+            }
+        }
+        if deleted == 0 {
+            return Ok(None);
+        }
+        for s in &spans {
+            if in_bounds(span_key(&pg.payload, s), lower, upper) {
+                release_span_overflow(sink, &pg.payload, s)?;
+            }
+        }
+        *removed += deleted;
+        if kept.is_empty() {
+            return Ok(Some(DelOutcome::Empty(vec![page])));
+        }
+        let new_payload = compact_leaf_payload(&pg.payload, &spans, &kept)?;
+        if new_payload.len() >= underflow_threshold(sink.page_size()) {
+            let nid = sink.cow_write(page, PageKind::Leaf, new_payload)?;
+            return Ok(Some(DelOutcome::Written(nid)));
+        }
+        return Ok(Some(DelOutcome::Small(DelContent {
+            lower: lower_key,
+            cells: DelCells::RawLeaf(page, new_payload),
+            old: vec![page],
+        })));
+    }
+    let view = InternalView::parse(page, &pg.payload)?;
+    let level = view.level();
+    let child_level = level
+        .checked_sub(1)
+        .ok_or_else(|| error::invalid_page(page, "internal node with level 0"))?;
+    let count = view.num_children();
+    let mut slots: Vec<DelSlot> = Vec::with_capacity(count);
+    let mut changed = false;
+    for i in 0..count {
+        let child_id = view.child(i);
+        let clo = if i == 0 { node_lo } else { Some(view.key(i - 1)) };
+        let chi = if i + 1 < count { Some(view.key(i)) } else { node_hi };
+        let child_lower = if i == 0 { lower_key.clone() } else { view.key(i - 1).to_vec() };
+        let out = if range_disjoint(clo, chi, lower, upper) {
+            None
+        } else {
+            let _ = child_level;
+            del_range_rec(sink, child_id, child_lower.clone(), clo, chi, lower, upper, depth + 1, removed)?
+        };
+        match out {
+            None => slots.push(DelSlot::Kept((child_lower, child_id))),
+            Some(DelOutcome::Written(nid)) => {
+                if nid != child_id {
+                    changed = true;
+                }
+                slots.push(DelSlot::Kept((child_lower, nid)));
+            }
+            Some(DelOutcome::Empty(old_pages)) => {
+                changed = true;
+                for old_id in old_pages {
+                    sink.release_page(old_id)?;
+                }
+            }
+            Some(DelOutcome::Small(content)) => {
+                changed = true;
+                slots.push(DelSlot::Changed(content));
+            }
+        }
+        if changed {
+            join_small_del(sink, &mut slots, child_level)?;
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    finish_internal_slots(sink, page, level, lower_key, slots)
 }
 
 /// Pick the split index. Entries have encoded sizes `sizes`; `skip` is 0 for leaves (the entry at
@@ -416,7 +1117,8 @@ mod tests {
     use super::*;
     use crate::btree::insert::put;
     use crate::btree::node::{InternalView, LeafView};
-    use crate::btree::read::get;
+    use crate::btree::read::{get, RangeIter};
+    use crate::pager::PageSource;
     use crate::format::consts::PageKind;
     use crate::format::page::{Page, PageRef};
     use pgarbor_common::CommitSeq;
@@ -700,5 +1402,37 @@ mod tests {
         let all = delete_range(&mut s, r.root, Bound::Unbounded, Bound::Unbounded).unwrap();
         assert_eq!(all.deleted, 1000);
         assert!(all.root.is_none());
+    }
+
+    #[test]
+    fn batched_delete_200k_rewrites_each_leaf_once() {
+        let mut s = MemSink::new();
+        let data: Vec<(Vec<u8>, Vec<u8>)> = (0..200_000u32)
+            .map(|i| (i.to_be_bytes().to_vec(), i.to_le_bytes().to_vec()))
+            .collect();
+        let mut it = data.iter().map(|(k, v)| Ok((k.clone(), v.clone())));
+        let root = crate::btree::bulk::build_from_sorted(&mut s, &mut it).unwrap();
+        s.commit();
+        // Delete 199,990 keys in unsorted order with duplicates; verify 10 survivors.
+        let mut to_del: Vec<Vec<u8>> = (0..200_000u32)
+            .filter(|i| i % 20_000 != 0)
+            .map(|i| i.to_be_bytes().to_vec())
+            .collect();
+        to_del.reverse();
+        let mut refs: Vec<&[u8]> = to_del.iter().map(Vec::as_slice).collect();
+        let writes_before = s.writes;
+        let (after, removed) = delete_batch(&mut s, root, &mut refs).unwrap();
+        let writes_used = s.writes - writes_before;
+        assert_eq!(removed, 199_990);
+        assert!(writes_used < 60, "expected single-pass batched delete, used {writes_used} writes");
+        let left: Vec<_> = RangeIter::new(&s, after, Bound::Unbounded, Bound::Unbounded)
+            .unwrap()
+            .map(|p| p.unwrap().0)
+            .collect();
+        let expected: Vec<_> = (0..200_000u32)
+            .filter(|i| i % 20_000 == 0)
+            .map(|i| i.to_be_bytes().to_vec())
+            .collect();
+        assert_eq!(left, expected);
     }
 }

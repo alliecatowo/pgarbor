@@ -82,6 +82,7 @@ pub const EXEC_OWNED: &[&str] = &[
     "pg_event_trigger_table_rewrite_reason",
     "pg_notification_queue_usage",
     "pg_cancel_backend",
+    "pg_log_backend_memory_contexts",
     "pg_reload_conf",
     "pg_rotate_logfile",
     "pg_terminate_backend",
@@ -124,6 +125,7 @@ pub fn handles(proc: &BuiltinProc) -> bool {
         || index_method::functions::NAMES.contains(&proc.name)
         || crate::event_trigger::LISTING_FNS.contains(&proc.name)
         || pgarbor_types::func::WAL_POSITION_PROCS.contains(&proc.name)
+        || pgarbor_types::func::REPLICATION_ORIGIN_PROCS.contains(&proc.name)
         || matches!(proc.prosrc, "xid_age" | "mxid_age")
 }
 
@@ -145,6 +147,9 @@ pub fn call(ex: &mut Executor, proc: &BuiltinProc, args: &[Datum], arg_types: &[
             // No multixact is ever created, so the next one is still the first.
             id_age(FIRST_MULTIXACT_ID, xid, FIRST_MULTIXACT_ID)
         }));
+    }
+    if pgarbor_types::func::REPLICATION_ORIGIN_PROCS.contains(&proc.name) {
+        return crate::replication_origin::call(ex, proc.name, args);
     }
     if crate::xml_map::handles(proc.name) {
         return crate::xml_map::call(ex, proc, args);
@@ -652,6 +657,20 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
                 ));
             }
             Ok(Datum::Bool(signalled))
+        }
+        "pg_log_backend_memory_contexts" => {
+            let pid = i32::try_from(int_arg(args, 0)?).map_err(|_| bad_arg(0))?;
+            let se = ex.se();
+            let found = if pid == se.services.backend_pid() {
+                crate::memory_contexts::log(se.services, se.guc, pid);
+                true
+            } else {
+                se.services.request_memory_log(pid)
+            };
+            if !found {
+                se.notice(crate::error::warning(SqlState::WARNING, format!("PID {pid} is not a PostgreSQL server process")));
+            }
+            Ok(Datum::Bool(found))
         }
         "pg_trigger_depth" => Ok(Datum::Int4(crate::plpgsql::trigger_depth())),
         "pg_export_snapshot" => Ok(Datum::Text(ex.txn().export_snapshot()?)),

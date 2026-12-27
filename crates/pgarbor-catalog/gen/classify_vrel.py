@@ -33,7 +33,7 @@ PRODUCERS = {
     "shmem": ["pg_shmem_allocations_numa"],
     "pg_views": ["pg_tables", "pg_views", "pg_matviews", "pg_indexes", "pg_sequences"],
     "runtime": ["pg_settings", "pg_stat_activity", "pg_locks", "pg_prepared_statements", "pg_prepared_xacts",
-                "pg_cursors",
+                "pg_cursors", "pg_hba_file_rules",
                 "pg_stat_ssl", "pg_stat_gssapi", "pg_timezone_names", "pg_timezone_abbrevs", "pg_backend_memory_contexts_NOT"],
     "stats": ["pg_stat_all_tables", "pg_stat_user_tables", "pg_stat_sys_tables", "pg_stat_all_indexes",
               "pg_stat_user_indexes", "pg_stat_sys_indexes", "pg_statio_all_tables", "pg_statio_user_tables",
@@ -61,6 +61,9 @@ IS_PRODUCERS = {
 
 # --- relations that are correctly EMPTY because PGArbor has no such objects (reason shown in docs)
 EMPTY = {
+    ("pg_catalog", "pg_aios"): "every I/O is synchronous, so none is ever in flight",
+    ("pg_catalog", "pg_backend_memory_contexts"): "memory is not allocated in contexts",
+    ("pg_catalog", "pg_shmem_allocations"): "there is no shared memory segment",
     ("pg_catalog", "pg_default_acl"): "ALTER DEFAULT PRIVILEGES is unsupported (binder 0A000), so no default ACL rows can exist",
     ("pg_catalog", "pg_largeobject"): "large objects are unsupported",
     ("pg_catalog", "pg_largeobject_metadata"): "large objects are unsupported",
@@ -71,7 +74,6 @@ EMPTY = {
     ("pg_catalog", "pg_subscription_rel"): "logical replication is unsupported",
     ("pg_catalog", "pg_transform"): "transforms are unsupported",
     ("pg_catalog", "pg_file_settings"): "there is no configuration file",
-    ("pg_catalog", "pg_hba_file_rules"): "there is no pg_hba.conf",
     ("pg_catalog", "pg_ident_file_mappings"): "there is no pg_ident.conf",
     ("pg_catalog", "pg_replication_origin_status"): "replication is unsupported",
     ("pg_catalog", "pg_replication_slots"): "replication is unsupported",
@@ -98,9 +100,6 @@ UNSUPPORTED = {
     ("pg_catalog", "pg_ts_dict"): "text search is unsupported",
     ("pg_catalog", "pg_ts_parser"): "text search is unsupported",
     ("pg_catalog", "pg_ts_template"): "text search is unsupported",
-    ("pg_catalog", "pg_aios"): "asynchronous I/O is not implemented",
-    ("pg_catalog", "pg_backend_memory_contexts"): "memory contexts are not tracked",
-    ("pg_catalog", "pg_shmem_allocations"): "shared memory is not used",
     ("information_schema", "sql_features"): "static SQL feature table not materialized",
     ("information_schema", "sql_implementation_info"): "static table not materialized",
     ("information_schema", "sql_parts"): "static table not materialized",

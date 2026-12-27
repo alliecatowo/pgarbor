@@ -1066,7 +1066,8 @@ pub(crate) fn build_checking(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc,
     crate::ctas::with_restricted_search_path(cx, owner, true, |cx| {
         let mut ex = Executor::new(rt, cx);
         let (entries, key_size) = build_index_in(&mut ex, td, idx, check)?;
-        Ok(BuiltIndex { index: idx.oid, method: idx.method, entries, key_size })
+        let dedup_pages = crate::relsize::dedup_build_pages(&mut ex, idx, key_size)?;
+        Ok(BuiltIndex { index: idx.oid, method: idx.method, entries, key_size, dedup_pages })
     })
 }
 
@@ -1098,10 +1099,14 @@ fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, check: boo
         Some(u) => Bound::Excluded(u.as_slice()),
         None => Bound::Unbounded,
     };
-    // Entries of this index already present (REINDEX) need plain puts; a fresh index can use
-    // put_fresh because the duplicate check below guarantees every key is written once.
+    // Entries of this index already present (REINDEX) need plain puts; a fresh index can use the
+    // sorted bulk builder because duplicate checking guarantees every key is written once.
     let existing = kv_scan_vec(&*ex.txn(), Bound::Included(&prefix[..]), upper_bound, 1)?;
     let fresh = existing.is_empty();
+    if fresh {
+        let stats = crate::index_build::build_sorted_btree_index(ex, td, idx, true, check)?;
+        return Ok((stats.entries, stats.avg_key_width));
+    }
 
     let mut cursor = HeapCursor::new(td.oid);
     // The row that first had each unique key: PostgreSQL's error shows its values, which under a

@@ -347,13 +347,26 @@ struct PrefixBounds {
     exact: bool,
 }
 
+/// PG `collate_is_c`: the C and POSIX collations, and every collation of the builtin provider (which
+/// compares code points), as the database's own may be.
+fn collates_as_c(env: &CatalogEnv, collation: Oid) -> bool {
+    if C_COLLATIONS.contains(&collation) {
+        return true;
+    }
+    if collation == pgarbor_types::oids::DEFAULT_COLLATION {
+        let database = env.snapshot().database(env.database());
+        return database.is_some_and(|d| d.locale_provider == b'b' || (d.locale_provider == b'c' && matches!(d.collate.as_str(), "C" | "POSIX")));
+    }
+    env.collation_info(collation).is_some_and(|c| c.provider == b'b')
+}
+
 /// Only a pattern operator class or the C collation orders strings by their prefixes.
 fn prefix_bounds(env: &CatalogEnv, quals: &[BoundExpr], key: &IndexKey, key_of: &KeyOf<'_>) -> Vec<PrefixBounds> {
     let deterministic = |c: Oid| env.collation_info(c).is_some_and(|c| c.deterministic);
     // Under a nondeterministic key collation only a pattern without wildcards says anything: what it matches
     // is equal to it.
     let merging = key.entry_collation != 0 && !deterministic(key.entry_collation);
-    if !merging && !PATTERN_OPCLASSES.contains(&key.opclass) && !C_COLLATIONS.contains(&key.collation) {
+    if !merging && !PATTERN_OPCLASSES.contains(&key.opclass) && !collates_as_c(env, key.collation) {
         return Vec::new();
     }
     // A `bpchar` class is another family than text's: it answers only patterns of a `bpchar` operand.
@@ -500,14 +513,37 @@ fn scan_column(e: &BoundExpr, rt: u32) -> Option<(i16, TypeId)> {
 /// sub-plans and no aggregate-like nodes. Stable and immutable expressions, parameters, outer
 /// references and the results of init-plans (run once per execution) pass.
 pub(crate) fn value_ok(e: &BoundExpr, rt: u32, allow_other_rels: bool) -> bool {
-    // An init-plan's output is a parameter to the scan, whatever its sub-query calls.
+    // An init-plan's output, an uncorrelated subplan whose test references no disallowed local
+    // column, or a subplan correlated only to outer/parameterized relations (`levels_up > 0`,
+    // `MARK_LEVEL`, or another rel when `allow_other_rels`) is invariant across all rows of `rt`
+    // (PG `indxpath.c:match_clause_to_indexcol`).
+    let ok_subplan = |sp: &pgarbor_sql::ir::SubPlanRef| {
+        let test_ok = sp.test.as_deref().is_none_or(|t| value_ok(t, rt, allow_other_rels));
+        if !test_ok {
+            return false;
+        }
+        if sp.args.is_empty() {
+            return matches!(sp.kind, SubLinkKind::Scalar | SubLinkKind::Array)
+                || sp.test.as_deref().is_none_or(|t| {
+                    !t.any(&mut |x| {
+                        matches!(&x.kind, ExprKind::Column(c) if c.levels_up == 0 && (!allow_other_rels || c.rt_index == rt))
+                    })
+                });
+        }
+        // Require every arg to be valid for this scan AND at least one arg to reference an outer
+        // rel or runtime parameter (so a constant-arg placeholder subplan stays rejected).
+        sp.args.iter().all(|a| value_ok(a, rt, allow_other_rels))
+            && sp.args.iter().any(|a| {
+                a.any(&mut |x| match &x.kind {
+                    ExprKind::Column(c) => c.levels_up > 0 || (allow_other_rels && c.rt_index != rt),
+                    ExprKind::Param(_) => true,
+                    _ => false,
+                })
+            })
+    };
     let params = e.clone().transform(&mut |n: BoundExpr| -> Result<BoundExpr> {
         Ok(match &n.kind {
-            ExprKind::SubPlan(sp)
-                if matches!(sp.kind, SubLinkKind::Scalar | SubLinkKind::Array) && sp.args.is_empty() =>
-            {
-                BoundExpr::null(n.ty)
-            }
+            ExprKind::SubPlan(sp) if ok_subplan(sp) => BoundExpr::null(n.ty),
             _ => n,
         })
     });
@@ -652,7 +688,10 @@ fn classify(
             let text_like = |oid| matches!(oid, oids::TEXT | oids::VARCHAR);
             // Integers of another width are searched for as values of the key type, if they are known now.
             let resized = is_integer(elem_type) && is_integer(key_ty.oid) && matches!(s.right.kind, ExprKind::Const(_));
-            let comparable = elem_type == key_ty.oid || resized || (text_like(elem_type) && text_like(key_ty.oid));
+            // `name_ops` includes `name = text` (opfamily 1994); accept constant text arrays whose elements
+            // can be filtered to <= 63 bytes in `resized_array` so executor casts never truncate into false matches.
+            let name_text = key_ty.oid == oids::NAME && text_like(elem_type) && matches!(s.right.kind, ExprKind::Const(_));
+            let comparable = elem_type == key_ty.oid || resized || name_text || (text_like(elem_type) && text_like(key_ty.oid));
             if !comparable || !value_ok(&s.right, rt, allow_other_rels) {
                 return None;
             }
@@ -755,7 +794,29 @@ fn is_integer(oid: Oid) -> bool {
 /// row equals. Any other array is returned as it is.
 fn resized_array(env: &CatalogEnv, value: &BoundExpr, key: Oid) -> Option<BoundExpr> {
     let ExprKind::Const(Datum::Array(a)) = &value.kind else { return Some(value.clone()) };
-    if !is_integer(key) || element_type_of(env, value.ty.oid)? == key {
+    let elem = element_type_of(env, value.ty.oid)?;
+    // A `text` longer than NAMEDATALEN - 1 (63 bytes) cannot equal any `name`; drop it so `assign_cast`
+    // in the executor cannot truncate it into a false match.
+    if key == oids::NAME && matches!(elem, oids::TEXT | oids::VARCHAR) {
+        if a.items.iter().all(|d| matches!(d, Datum::Null) || matches!(d, Datum::Text(s) if s.len() <= 63)) {
+            return Some(value.clone());
+        }
+        let items: Vec<Datum> = a
+            .items
+            .iter()
+            .map(|d| match d {
+                Datum::Null => Some(Some(Datum::Null)),
+                Datum::Text(s) if s.len() <= 63 => Some(Some(d.clone())),
+                Datum::Text(_) => Some(None),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect();
+        return Some(BoundExpr::constant(Datum::Array(Box::new(construct(elem, items, false).ok()?)), value.ty));
+    }
+    if !is_integer(key) || elem == key {
         return Some(value.clone());
     }
     let resize = |d: &Datum| {
@@ -796,6 +857,12 @@ pub(crate) fn coerce_value(env: &CatalogEnv, value: &BoundExpr, key_ty: TypeId) 
     }
     // The class of `name` compares it with text as well, and both are stored alike.
     if key_ty.oid == oids::NAME && matches!(from.oid, oids::TEXT | oids::VARCHAR) {
+        return Some(value.clone());
+    }
+    // `record_ops` compares values of any two composite types using each datum's own descriptor.
+    if env.type_info(from.oid).is_some_and(|t| t.is_composite())
+        && env.type_info(key_ty.oid).is_some_and(|t| t.is_composite())
+    {
         return Some(value.clone());
     }
     let fam = family(from.oid)?;
@@ -1297,6 +1364,23 @@ fn index_ordering(
 }
 
 /// Type of attribute slot `i` (0-based) of a table reference.
+/// PG `fix_indexqual_operand`: strip binary-compatible implicit relabeling from an index key operand
+/// so `Index Cond` prints `(b = '12345'::text)` instead of `((b)::text = '12345'::text)`.
+fn fix_indexqual_operand(mut cond: BoundExpr) -> BoundExpr {
+    if let ExprKind::Op(ref mut o) = cond.kind
+        && o.args.len() == 2
+        && o.op.op < FIRST_NORMAL_OID
+    {
+        while matches!(&o.args[0].kind, ExprKind::Cast(c) if c.form == CoercionForm::Implicit && matches!(c.plan.steps.as_slice(), [CastStep::Relabel])) {
+            let prev = std::mem::replace(&mut o.args[0], BoundExpr::bool_const(false));
+            if let ExprKind::Cast(c) = prev.kind {
+                o.args[0] = c.arg;
+            }
+        }
+    }
+    cond
+}
+
 fn col_type(table: &TableRef, i: usize) -> TypeId {
     table.col_types.get(i).copied().unwrap_or(TypeId::of(0))
 }
@@ -1335,7 +1419,7 @@ fn virtual_names(oid: Oid, ncols: usize) -> Result<Vec<String>> {
     Ok(names)
 }
 
-fn estimate(rows: f64, total_cost: f64, width: u32) -> Estimate {
+pub(crate) fn estimate(rows: f64, total_cost: f64, width: u32) -> Estimate {
     Estimate { startup_cost: 0.0, total_cost, rows: rows.max(1.0), width }
 }
 
@@ -1391,6 +1475,57 @@ fn seq_scan_node(st: &PlannerState, scan: &LogicalScan, table: &TableRef, out: V
         }
     };
     n.est = estimate(rows, total, width);
+    Ok(n)
+}
+
+/// Scan node for `TABLESAMPLE`, costed per PG 18.7 `cost_samplescan` (`costsize.c:370`) with
+/// `system_samplescangetsamplesize` (`system.c:88`) and `bernoulli_samplescangetsamplesize`
+/// (`bernoulli.c:86`).
+fn sample_scan_node(
+    st: &PlannerState,
+    scan: &LogicalScan,
+    table: &TableRef,
+    sample: &pgarbor_sql::ir::TableSample,
+    out: Vec<OutCol>,
+    vars: Vec<BoundExpr>,
+    base: f64,
+) -> Result<PlanNode> {
+    let mut n = seq_scan_node(st, scan, table, out, vars, base)?;
+    let rel = RelEstimate::of(st, table.oid)?;
+    let (rel_pages, rel_tuples) = match &rel {
+        Some(r) => (r.pages, r.tuples),
+        None => ((base * f64::from(n.est.width) / 8192.0).max(1.0), base),
+    };
+    let samplefract = match sample.method {
+        pgarbor_sql::ir::SampleMethod::System | pgarbor_sql::ir::SampleMethod::Bernoulli => {
+            match strip_relabel(&sample.percent).kind {
+                ExprKind::Const(Datum::Float4(v)) if v.is_finite() && (0.0..=100.0).contains(&v) => f64::from(v) / 100.0,
+                ExprKind::Const(Datum::Float8(v)) if v.is_finite() && (0.0..=100.0).contains(&v) => v / 100.0,
+                _ => 0.1,
+            }
+        }
+        pgarbor_sql::ir::SampleMethod::SystemRows | pgarbor_sql::ir::SampleMethod::SystemTime => 0.1,
+    };
+    let is_bernoulli = sample.method == pgarbor_sql::ir::SampleMethod::Bernoulli;
+    // PG: SYSTEM assumes random block access (`NextSampleBlock != NULL`); BERNOULLI scans all pages sequentially.
+    let spc_page_cost = if is_bernoulli { SEQ_PAGE_COST } else { RANDOM_PAGE_COST };
+    let sample_pages = if is_bernoulli {
+        rel_pages
+    } else {
+        crate::relstats::clamp_rows(rel_pages * samplefract)
+    };
+    let sample_tuples = crate::relstats::clamp_rows(rel_tuples * samplefract);
+    let qual_per_tuple = match &rel {
+        Some(r) => scan.quals.iter().map(|q| r.per_row(q)).sum::<f64>() * cost::CPU_OPERATOR_COST,
+        None => scan.quals.len() as f64 * cost::CPU_OPERATOR_COST,
+    } + scan_cost::subplan_eval_cost(&st.subplans, &scan.quals);
+    let sel = match &rel {
+        Some(r) => r.conjunction(&scan.quals),
+        None => scan.quals.iter().fold(1.0, |acc, q| acc * cost::sel_of(q)),
+    };
+    let rows = crate::relstats::clamp_rows(sample_tuples * sel);
+    let total = spc_page_cost * sample_pages + sample_tuples * (CPU_TUPLE_COST + qual_per_tuple);
+    n.est = estimate(rows, total, n.est.width);
     Ok(n)
 }
 
@@ -1452,7 +1587,7 @@ fn index_scan_node(
     let index = index_ref(idx);
     let rows = index_rows(base, m.as_ref()).max(1.0);
     let (bounds, index_cond, tested, remaining) = match m {
-        Some(m) => (m.bounds, m.conds, m.tested, m.remaining),
+        Some(m) => (m.bounds, m.conds.into_iter().map(fix_indexqual_operand).collect(), m.tested, m.remaining),
         None => (IndexBounds::default(), Vec::new(), Vec::new(), scan.quals.clone()),
     };
     let node = IndexScan {
@@ -1740,10 +1875,102 @@ enum Way<'c> {
     Tid(TidSearch),
 }
 
+/// Order bitmap candidates with parameterized join paths before unparameterized restriction paths,
+/// matching PG 18.7 `indxpath.c:406` (`this_path_set = list_concat(join_paths, bitindexpaths)`),
+/// so `BitmapAnd` preserves join-index-first order when cost and selectivity tie.
+fn bitmap_candidates<'c>(all: &[Candidate<'c>], has_wanted_keys: bool) -> Vec<Candidate<'c>> {
+    let is_param = |c: &Candidate<'_>| {
+        c.m.as_ref().is_some_and(|m| {
+            m.conds.iter().any(|q| {
+                q.any(&mut |e| matches!(&e.kind, ExprKind::Column(col) if col.levels_up == crate::join::MARK_LEVEL))
+            })
+        })
+    };
+    let mut out: Vec<Candidate<'c>> = all.iter().filter(|c| is_param(c)).cloned().collect();
+    out.extend(all.iter().filter(|c| !is_param(c)).cloned());
+    // `bitmap_paths::Path::of_index` skips whole-index bitmaps when `ordering` is non-empty.
+    // Bitmap scans produce no order, so clear irrelevant index ordering when ordering was requested
+    // and this candidate does not satisfy it (e.g. `matest2_pkey` in PG 18.7 `inherit.sql`
+    // `min(1 - id)`), or when there are no scan quals (e.g. `rescan_bhs` in `join.sql:11483`),
+    // while keeping ordering when filtered fallback passes may carry an unpassed plain-column
+    // `ORDER BY` (e.g. `pg_proc` in `btree_index.sql:529`).
+    for c in &mut out {
+        if has_wanted_keys && !c.ordered {
+            c.ordering.clear();
+        }
+    }
+    out
+}
+
+/// Whether `expr` is an `OR` qual whose every arm is represented in `uses` (including arms merged into
+/// a grouped sub-`OR` by `bitmap_paths::grouped_arms`), collecting the matched entries of `uses`.
+fn or_covered(expr: &BoundExpr, uses: &[BoundExpr], quals: &[BoundExpr]) -> Option<Vec<BoundExpr>> {
+    let ExprKind::Bool(b) = &expr.kind else { return None };
+    if b.op != BoolOp::Or || b.args.is_empty() {
+        return None;
+    }
+    let mut matched = Vec::new();
+    for arm in &b.args {
+        if let Some(u) = uses.iter().find(|u| *u == arm) {
+            matched.push(u.clone());
+            continue;
+        }
+        if let Some(sub) = or_covered(arm, uses, quals) {
+            matched.extend(sub);
+            continue;
+        }
+        let mut found = false;
+        for u in uses {
+            if let ExprKind::Bool(ub) = &u.kind
+                && ub.op == BoolOp::Or
+                && ub.args.contains(arm)
+            {
+                matched.push(u.clone());
+                found = true;
+                break;
+            }
+        }
+        if found {
+            continue;
+        }
+        let conjuncts = split_conjuncts(arm.clone());
+        let conj_hits: Vec<BoundExpr> = conjuncts.into_iter().filter(|c| uses.contains(c)).collect();
+        if conj_hits.is_empty() {
+            return None;
+        }
+        matched.extend(conj_hits);
+    }
+    // Require at least one matched item not already standing as a top-level qual so unrelated
+    // top-level equalities cannot masquerade as a BitmapOr covering a separate OR clause.
+    matched.iter().any(|u| !quals.contains(u)).then_some(matched)
+}
+
+/// Map `Path::uses()` arm conditions back to any top-level `OR` quals in `quals` that they satisfy,
+/// so `optimizer::indxpath::get_join_index_paths` recognizes parameterized `BitmapOr` join paths.
+fn bitmap_by(quals: &[BoundExpr], uses: Vec<BoundExpr>) -> Vec<BoundExpr> {
+    let mut out = uses.clone();
+    let mut replaced = Vec::new();
+    for q in quals {
+        if out.contains(q) {
+            continue;
+        }
+        if let Some(hits) = or_covered(q, &uses, quals) {
+            replaced.extend(hits);
+            out.push(q.clone());
+        }
+    }
+    if !replaced.is_empty() {
+        out.retain(|u| quals.contains(u) || !replaced.contains(u));
+    }
+    out
+}
+
 /// The cheapest way to read the table for what is `wanted` of its rows, `None` if there is none.
+#[allow(clippy::too_many_arguments)]
 fn best_way<'c>(
     env: &CatalogEnv,
     options: &PlanOptions,
+    subplans: &[crate::plan::SubPlanDef],
     scan: &LogicalScan,
     wanted: &Wanted,
     rel: &RelEstimate,
@@ -1757,31 +1984,47 @@ fn best_way<'c>(
     let mut best: Option<(u32, Cost, Way<'c>)> = None;
     let mut offer = |on: bool, cost: Cost, ordered: bool, way: Way<'c>| {
         let disabled = u32::from(!on);
-        let wins = |(old_disabled, old, _): &(u32, Cost, Way<'c>)| match wanted.first {
-            // Only the part up to the first row counts.
-            true => disabled.cmp(old_disabled).then(cost.part(1.0 / rows).total_cmp(&old.part(1.0 / rows))).is_lt(),
-            false => paths::replaces((disabled, cost), (*old_disabled, *old)),
+        let wins = |(old_disabled, old, _): &(u32, Cost, Way<'c>)| {
+            if wanted.first {
+                // Only the part up to the first row counts.
+                disabled.cmp(old_disabled).then(cost.part(1.0 / rows).total_cmp(&old.part(1.0 / rows))).is_lt()
+            } else if let Some(frac) = wanted.fraction {
+                let share = (frac / rows).clamp(0.0, 1.0);
+                disabled.cmp(old_disabled).then(cost.part(share).total_cmp(&old.part(share))).is_lt()
+            } else {
+                paths::replaces((disabled, cost), (*old_disabled, *old))
+            }
         };
         if (ordered || !wanted.first) && best.as_ref().is_none_or(wins) {
             best = Some((disabled, cost, way));
         }
     };
+    let all_sub = scan_cost::subplan_eval_cost(subplans, quals);
     for tid in tids {
-        offer(options.enable_tidscan, scan_cost::tid_scan(rel, &tid, quals), false, Way::Tid(tid));
+        let mut cost = scan_cost::tid_scan(rel, &tid, quals);
+        let tid_rows = if tid.is_range() { rel.tuples * rel.conjunction(&tid.conds) } else { tid.tests.len() as f64 };
+        cost.total += tid_rows * all_sub;
+        offer(options.enable_tidscan, cost, false, Way::Tid(tid));
     }
-    if wanted.loops.is_none() {
-        offer(options.enable_seqscan, scan_cost::sequential(rel, quals), false, Way::Seq);
-    }
+    let mut cost = scan_cost::sequential(rel, quals);
+    cost.total += rel.tuples * all_sub;
+    offer(options.enable_seqscan, cost, false, Way::Seq);
     for (i, c) in all.iter().enumerate() {
         let search = scan_cost::btree_search(rel, c.idx, &c.predicate, c.m.as_ref());
-        let cost = scan_cost::index_scan(rel, &search, c.left(env, quals), c.only.is_some());
+        let mut cost = scan_cost::index_scan(rel, &search, c.left(env, quals), c.only.is_some());
+        cost.total += search.rows * scan_cost::subplan_eval_cost(subplans, c.left(env, quals));
         offer(options.enable_indexscan, cost, c.ordered, Way::Index(i));
     }
     for (i, (d, only)) in direct.iter().enumerate() {
-        offer(options.enable_indexscan, direct_cost(rel, d, only.is_some()), !d.search.order_by.is_empty(), Way::Direct(i));
+        let search = scan_cost::method_search(rel, d.index, &d.predicate, &d.conds, d.search.order_by.len());
+        let mut cost = scan_cost::index_scan(rel, &search, &d.left, only.is_some());
+        cost.total += search.rows * scan_cost::subplan_eval_cost(subplans, &d.left);
+        offer(options.enable_indexscan, cost, !d.search.order_by.is_empty(), Way::Direct(i));
     }
     if let Some(path) = bitmap {
-        offer(options.enable_bitmapscan, path.heap_cost(rel, quals), false, Way::Bitmap(path));
+        let mut cost = path.heap_cost(rel, quals);
+        cost.total += crate::relstats::clamp_rows(rel.tuples * path.selectivity()) * all_sub;
+        offer(options.enable_bitmapscan, cost, false, Way::Bitmap(path));
     }
     best.map(|(_, _, way)| way)
 }
@@ -1814,6 +2057,8 @@ pub(crate) struct Choice {
     pub by: Vec<BoundExpr>,
     /// It reads less than the table: there are conditions, a partial index, or everything is in the index.
     pub narrows: bool,
+    /// Set if workers can share it.
+    pub shared: Option<scan_cost::Shared>,
 }
 
 /// Every way to read the table of `scan`; a scan with one of them as `Wanted::pick` takes it. `names` are sort keys that an index may have as expressions. With `loops`, the
@@ -1844,39 +2089,60 @@ fn choices_of<'c>(
     }
     let zero = Cost::default();
     let mut out = Vec::new();
-    let plain = |pick, on: bool, cost| Choice { pick, disabled: u32::from(!on), cost, order: Vec::new(), by: Vec::new(), narrows: false };
+    let plain = |pick, on: bool, cost| Choice { pick, disabled: u32::from(!on), cost, order: Vec::new(), by: Vec::new(), narrows: false, shared: None };
     let (seq, by_index, by_bitmap, by_tid) = {
         let o = &st.ctx.options;
         (o.enable_seqscan, o.enable_indexscan, o.enable_bitmapscan, o.enable_tidscan)
     };
+    let all_sub = scan_cost::subplan_eval_cost(&st.subplans, quals);
     for (i, tid) in tids(st, scan, loops.is_some()).iter().enumerate() {
-        let cost = rel.as_ref().map_or(zero, |r| scan_cost::tid_scan(r, tid, quals));
+        let cost = rel.as_ref().map_or(zero, |r| {
+            let mut c = scan_cost::tid_scan(r, tid, quals);
+            let tid_rows = if tid.is_range() { r.tuples * r.conjunction(&tid.conds) } else { tid.tests.len() as f64 };
+            c.total += tid_rows * all_sub;
+            c
+        });
         out.push(Choice { by: tid.conds.clone(), narrows: true, ..plain(Pick::Tid(i), by_tid, cost) });
     }
     if out.iter().any(|c| c.by.iter().any(|q| q.any(&mut |e| matches!(e.kind, ExprKind::CurrentOf(_))))) {
         return Ok(out);
     }
-    out.push(plain(Pick::Seq, seq, rel.as_ref().map_or(zero, |r| scan_cost::sequential(r, quals))));
+    let shared = rel.as_ref().map(|r| scan_cost::shared_sequential(r, quals));
+    let seq_cost = rel.as_ref().map_or(zero, |r| {
+        let mut c = scan_cost::sequential(r, quals);
+        c.total += r.tuples * all_sub;
+        c
+    });
+    out.push(Choice { shared, ..plain(Pick::Seq, seq, seq_cost) });
     let Some(rel) = rel else { return Ok(out) };
     let all = candidates(st, scan, table, &wanted)?;
     for c in &all {
         let search = scan_cost::btree_search(&rel, c.idx, &c.predicate, c.m.as_ref());
-        let cost = scan_cost::index_scan(&rel, &search, c.left(st.ctx.env, quals), c.only.is_some());
+        let mut cost = scan_cost::index_scan(&rel, &search, c.left(st.ctx.env, quals), c.only.is_some());
+        cost.total += search.rows * scan_cost::subplan_eval_cost(&st.subplans, c.left(st.ctx.env, quals));
         let by = c.m.iter().flat_map(|m| m.matched.iter().map(|q| q.qual.clone())).collect();
         let narrows = c.m.is_some() || c.only.is_some() || !c.predicate.is_empty();
-        out.push(Choice { order: c.ordering.clone(), by, narrows, ..plain(Pick::Index(c.idx.oid, c.dir), by_index, cost) });
+        let shared = loops.is_none().then(|| scan_cost::shared_index_scan(&rel, &search, c.left(st.ctx.env, quals), c.only.is_some()));
+        out.push(Choice { order: c.ordering.clone(), by, narrows, shared, ..plain(Pick::Index(c.idx.oid, c.dir), by_index, cost) });
     }
     // Hash, GiST and SP-GiST indexes, read one row at a time.
     for (i, d) in direct_scans(st, scan, table, &wanted)?.iter().enumerate() {
         let only = index_only(st, scan, d.index, &d.predicate).is_some();
         let by = scan.quals.iter().filter(|q| !d.left.contains(q)).cloned().collect();
         let order = if d.search.order_by.is_empty() { Vec::new() } else { names.to_vec() };
-        out.push(Choice { order, by, narrows: true, ..plain(Pick::Direct(i), by_index, direct_cost(&rel, d, only)) });
+        let search = scan_cost::method_search(&rel, d.index, &d.predicate, &d.conds, d.search.order_by.len());
+        let mut cost = scan_cost::index_scan(&rel, &search, &d.left, only);
+        cost.total += search.rows * scan_cost::subplan_eval_cost(&st.subplans, &d.left);
+        out.push(Choice { order, by, narrows: true, ..plain(Pick::Direct(i), by_index, cost) });
     }
     let columns: Vec<BoundExpr> = (0..table.ncols as usize).map(|i| BoundExpr::column(0, scan.rt_index, (i + 1) as i16, col_type(table, i))).collect();
-    if let Some(path) = bitmap_paths::best(st, scan, table, &columns, &rel, &all)? {
-        let cost = path.heap_cost(&rel, quals);
-        out.push(Choice { by: path.uses(), narrows: true, ..plain(Pick::Bitmap, by_bitmap, cost) });
+    let b_all = bitmap_candidates(&all, !wanted.keys.is_empty() || quals.is_empty());
+    if let Some(path) = bitmap_paths::best(st, scan, table, &columns, &rel, &b_all)? {
+        let mut cost = path.heap_cost(&rel, quals);
+        cost.total += crate::relstats::clamp_rows(rel.tuples * path.selectivity()) * all_sub;
+        let shared = loops.is_none().then(|| scan_cost::shared_bitmap(&rel, path.selectivity(), quals));
+        let by = bitmap_by(quals, path.uses());
+        out.push(Choice { by, narrows: true, shared, ..plain(Pick::Bitmap, by_bitmap, cost) });
     }
     Ok(out)
 }
@@ -1927,8 +2193,11 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<
     if only_index && (is_virtual || matches!(scan.source, ScanSource::Sample { .. })) {
         return Ok(None);
     }
-    if matches!(scan.source, ScanSource::Sample { .. }) {
-        return seq_scan_node(st, scan, table, out, vars, base).map(Some);
+    if let ScanSource::Sample { sample, .. } = &scan.source {
+        return sample_scan_node(st, scan, table, sample, out, vars, base).map(Some);
+    }
+    if let Some(n) = crate::foreign::scan_node(st, scan, table, &out, &vars, base) {
+        return Ok(Some(n));
     }
 
     if is_virtual {
@@ -1969,11 +2238,12 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<
     }
     let way = match &rel {
         Some(rel) => {
-            let mut bitmap = || bitmap_paths::best(st, scan, table, &vars, rel, &all);
+            let b_all = bitmap_candidates(&all, !wanted.keys.is_empty() || quals.is_empty());
+            let mut bitmap = || bitmap_paths::best(st, scan, table, &vars, rel, &b_all);
             match &wanted.pick {
                 None => {
                     let bitmap = bitmap()?;
-                    best_way(st.ctx.env, options, scan, wanted, rel, &all, &direct, bitmap, tids)
+                    best_way(st.ctx.env, options, &st.subplans, scan, wanted, rel, &all, &direct, bitmap, tids)
                 }
                 Some(Pick::Seq) => Some(Way::Seq),
                 Some(Pick::Index(oid, dir)) => all.iter().position(|c| c.idx.oid == *oid && c.dir == *dir).map(Way::Index),
@@ -2044,18 +2314,20 @@ fn catalog_index_scan(
     let i = match &wanted.pick {
         // The search over paths has chosen.
         Some(Pick::Bitmap) => {
-            let bitmap = bitmap_paths::best(st, scan, table, vars, &rel, &all)?;
+            let b_all = bitmap_candidates(&all, !wanted.keys.is_empty() || scan.quals.is_empty());
+            let bitmap = bitmap_paths::best(st, scan, table, vars, &rel, &b_all)?;
             return Ok(bitmap.map(|path| path.heap_scan(st, scan, table, out.to_vec(), vars.to_vec(), &rel)));
         }
         Some(Pick::Index(oid, dir)) => all.iter().position(|c| c.idx.oid == *oid && c.dir == *dir).unwrap_or(all.len()),
         Some(_) => return Ok(None),
         None => {
             all.retain(|c| c.ordered && !wanted.keys.is_empty() || c.m.as_ref().is_some_and(IndexMatch::narrows));
-            let bitmap = bitmap_paths::best(st, scan, table, vars, &rel, &all)?;
+            let b_all = bitmap_candidates(&all, !wanted.keys.is_empty() || scan.quals.is_empty());
+            let bitmap = bitmap_paths::best(st, scan, table, vars, &rel, &b_all)?;
             if all.is_empty() && bitmap.is_none() {
                 return Ok(None);
             }
-            match best_way(st.ctx.env, &st.ctx.options, scan, wanted, &rel, &all, &[], bitmap, Vec::new()) {
+            match best_way(st.ctx.env, &st.ctx.options, &st.subplans, scan, wanted, &rel, &all, &[], bitmap, Vec::new()) {
                 Some(Way::Index(i)) => i,
                 Some(Way::Bitmap(path)) => return Ok(Some(path.heap_scan(st, scan, table, out.to_vec(), vars.to_vec(), &rel))),
                 _ => return Ok(None),
@@ -2389,6 +2661,35 @@ mod tests {
         };
         assert!(value_ok(&sub(Vec::new()), 1, false));
         assert!(!value_ok(&sub(vec![int4(1)]), 1, false));
+        assert!(!value_ok(&sub(vec![col(1, TypeId::INT4)]), 1, false));
+        let outer_col = BoundExpr::column(crate::join::MARK_LEVEL, 2, 1, TypeId::INT4);
+        assert!(value_ok(&sub(vec![outer_col.clone()]), 1, false));
+        // Outer-parameterized EXISTS subplan (partition_prune:2076).
+        let exists = BoundExpr::new(
+            ExprKind::SubPlan(Box::new(pgarbor_sql::ir::SubPlanRef {
+                plan_id: 0,
+                kind: SubLinkKind::Exists,
+                test: None,
+                ops: Vec::new(),
+                eq_ops: Vec::new(),
+                args: vec![outer_col],
+                use_hash: false,
+            })),
+            TypeId::BOOL,
+        );
+        assert!(value_ok(&exists, 1, false));
+    }
+
+    #[test]
+    fn bitmap_by_maps_or_arms_back_to_parent_or_qual() {
+        let a = op("=", col(2, TypeId::INT4), int4(1));
+        let b = op("=", col(3, TypeId::INT4), int4(2));
+        let or_q = BoundExpr::new(ExprKind::Bool(Box::new(BoolExpr { op: BoolOp::Or, args: vec![a.clone(), b.clone()] })), TypeId::BOOL);
+        let c = op("=", col(1, TypeId::INT4), int4(3));
+        assert_eq!(bitmap_by(&[or_q.clone(), c.clone()], vec![a.clone(), b.clone()]), vec![or_q.clone()]);
+        assert_eq!(bitmap_by(&[or_q.clone(), c.clone()], vec![a.clone(), b.clone(), c.clone()]), vec![c.clone(), or_q.clone()]);
+        // Unrelated top-level quals do not claim an OR qual.
+        assert_eq!(bitmap_by(&[a.clone(), b.clone(), or_q], vec![a.clone(), b.clone()]), vec![a, b]);
     }
 
     #[test]
@@ -2492,6 +2793,178 @@ mod tests {
         let scan = table_scan(tbl, vec![op("=", col(1, TypeId::INT4), int4(5))]);
         let node = choose_scan(&mut st, &scan, &Wanted::default())?;
         assert!(matches!(node.kind, NodeKind::SeqScan(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn sample_scan_costs_system_and_bernoulli() -> Result<()> {
+        use pgarbor_catalog::model::stats::RelationStats;
+        use pgarbor_sql::ir::{SampleMethod, TableSample};
+
+        let (mut kv, env, tbl) = fixture()?;
+        let mut stats = RelationStats::new(tbl);
+        stats.pages = 10;
+        stats.tuples = 100.0;
+        let (_r, env) = testing::run(&mut kv, &env, |t| t.update_stats(tbl, |s| *s = stats))?;
+        let ctx = ctx_for(&env, PlanOptions::default());
+        let mut st = PlannerState::new(&ctx);
+        let base_scan = table_scan(tbl, Vec::new());
+        let ScanSource::Table { table, .. } = base_scan.source.clone() else {
+            return Err(PgError::internal("expected table scan"));
+        };
+        let mk_sample = |method: SampleMethod, pct: f32| {
+            let sample = TableSample {
+                method,
+                percent: BoundExpr::constant(Datum::Float4(pct), TypeId::FLOAT4),
+                repeatable: None,
+            };
+            let scan = LogicalScan {
+                source: ScanSource::Sample { table: table.clone(), sample: Box::new(sample.clone()) },
+                ..base_scan.clone()
+            };
+            (scan, sample)
+        };
+        let (sys_scan, sys_sample) = mk_sample(SampleMethod::System, 10.0);
+        let sys = sample_scan_node(&st, &sys_scan, &table, &sys_sample, Vec::new(), Vec::new(), 100.0)?;
+        // PG 18.7 `cost_samplescan` for SYSTEM 10% on 10 pages / 100 rows:
+        // random_page_cost(4.0) * 1 page + cpu_tuple_cost(0.01) * 10 rows = 4.10.
+        assert!((sys.est.total_cost - 4.10).abs() < 1e-6, "got {}", sys.est.total_cost);
+        assert!((sys.est.rows - 10.0).abs() < 1e-6, "got {}", sys.est.rows);
+
+        let (bern_scan, bern_sample) = mk_sample(SampleMethod::Bernoulli, 10.0);
+        let bern = sample_scan_node(&st, &bern_scan, &table, &bern_sample, Vec::new(), Vec::new(), 100.0)?;
+        // PG 18.7 `cost_samplescan` for BERNOULLI 10% on 10 pages / 100 rows:
+        // seq_page_cost(1.0) * 10 pages + cpu_tuple_cost(0.01) * 10 rows = 10.10.
+        assert!((bern.est.total_cost - 10.10).abs() < 1e-6, "got {}", bern.est.total_cost);
+        assert!((bern.est.rows - 10.0).abs() < 1e-6, "got {}", bern.est.rows);
+
+        // Also check `choose` routes `ScanSource::Sample` through `sample_scan_node` and clamps pages/rows to 1.
+        let (tiny_scan, _) = mk_sample(SampleMethod::System, 0.0);
+        let tiny = choose_scan(&mut st, &tiny_scan, &Wanted::default())?;
+        assert!((tiny.est.total_cost - 4.01).abs() < 1e-6, "got {}", tiny.est.total_cost);
+        assert!((tiny.est.rows - 1.0).abs() < 1e-6, "got {}", tiny.est.rows);
+        Ok(())
+    }
+
+    #[test]
+    fn bitmap_candidates_clears_ordering_on_non_ordered() -> Result<()> {
+        let (_kv, env, tbl) = fixture()?;
+        let id = index_oid(&env, tbl, "t_pkey").ok_or_else(|| PgError::internal("missing t_pkey"))?;
+        let idx = env.snapshot().index(id).ok_or_else(|| PgError::internal("missing index"))?;
+        let key = SortKeySpec { expr: col(1, TypeId::INT4), descending: false, nulls_first: false, collation: 0, using_op: None };
+        let c = Candidate {
+            idx,
+            predicate: Vec::new(),
+            m: None,
+            only: None,
+            ordering: vec![key.clone()],
+            dir: ScanDirection::Forward,
+            ordered: false,
+        };
+        let ordered_c = Candidate { ordered: true, ..c.clone() };
+        let out_wanted = bitmap_candidates(&[c.clone(), ordered_c.clone()], true);
+        assert!(out_wanted[0].ordering.is_empty());
+        assert_eq!(out_wanted[1].ordering, vec![key.clone()]);
+        let out_unordered = bitmap_candidates(&[c, ordered_c], false);
+        assert_eq!(out_unordered[0].ordering, vec![key.clone()]);
+        assert_eq!(out_unordered[1].ordering, vec![key]);
+        Ok(())
+    }
+
+    #[test]
+    fn best_way_offers_seq_scan_when_loops_is_some() -> Result<()> {
+        let (_kv, env, tbl) = fixture()?;
+        let options = PlanOptions { enable_indexscan: false, enable_bitmapscan: false, ..PlanOptions::default() };
+        let ctx = ctx_for(&env, options);
+        let st = PlannerState::new(&ctx);
+        let rel = RelEstimate::of(&st, tbl)?.ok_or_else(|| PgError::internal("missing rel estimate"))?;
+        let scan = table_scan(tbl, Vec::new());
+        let wanted = Wanted { loops: Some(5.0), ..Wanted::default() };
+        let way = best_way(st.ctx.env, &st.ctx.options, &st.subplans, &scan, &wanted, &rel, &[], &[], None, Vec::new());
+        assert!(matches!(way, Some(Way::Seq)));
+        Ok(())
+    }
+
+    #[test]
+    fn empty_quals_allows_whole_index_bitmap_when_seq_and_index_disabled() -> Result<()> {
+        let (_kv, env, tbl) = fixture()?;
+        let options = PlanOptions { enable_seqscan: false, enable_indexscan: false, ..PlanOptions::default() };
+        let ctx = ctx_for(&env, options);
+        let mut st = PlannerState::new(&ctx);
+        let mut scan = table_scan(tbl, Vec::new());
+        scan.reads = Some(crate::logical::ScanReads { columns: vec![1], ..Default::default() });
+        let ScanSource::Table { table, .. } = scan.source.clone() else {
+            return Err(PgError::internal("expected table scan"));
+        };
+        let list = choices(&mut st, &scan, &table, &[], None)?;
+        let bitmap = list.iter().find(|c| matches!(c.pick, Pick::Bitmap));
+        assert!(bitmap.is_some_and(|c| c.disabled == 0), "expected enabled whole-index bitmap choice, got {list:?}");
+        // Non-empty quals with empty wanted keys keep ordering so filtered catalog scans with
+        // unpassed plain-column ORDER BY (`btree_index:529`) do not emit a whole-index bitmap.
+        let filtered = LogicalScan { quals: vec![op("<>", col(1, TypeId::INT4), int4(1))], ..scan };
+        let filtered_list = choices(&mut st, &filtered, &table, &[], None)?;
+        assert!(
+            filtered_list.iter().all(|c| !matches!(c.pick, Pick::Bitmap)),
+            "unexpected whole-index bitmap for filtered scan with empty wanted keys: {filtered_list:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn name_any_text_array_classifies_const_and_filters_overlong_elements() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let col_name = BoundExpr::column(0, 1, 1, TypeId::of(oids::NAME));
+        let op_name_eq_text = OpRef {
+            op: 254,
+            proc: 247,
+            name: "=".to_string(),
+            volatility: Volatility::Immutable,
+            strict: true,
+            collation: 0,
+        };
+        let mk_any = |right: BoundExpr| {
+            BoundExpr::new(
+                ExprKind::ScalarArrayOp(Box::new(ScalarArrayOp {
+                    op: op_name_eq_text.clone(),
+                    use_or: true,
+                    left: col_name.clone(),
+                    right,
+                })),
+                TypeId::BOOL,
+            )
+        };
+        let key_of = |e: &BoundExpr| scan_column(e, 1).map(|(a, ty)| (KeyIdentity::Column(a), ty));
+
+        // Constant text[] is classified for `name` key (`subselect:3194`).
+        let ok_arr = construct(oids::TEXT, vec![Datum::Text("RFAAAA".into()), Datum::Text("VJAAAA".into())], false)
+            .map_err(|e| PgError::internal(e.to_string()))?;
+        let ok_const = BoundExpr::constant(Datum::Array(Box::new(ok_arr)), TypeId::of(oids::TEXT_ARRAY));
+        let info = classify(&env, &mk_any(ok_const.clone()), 1, 0, false, &key_of);
+        assert_eq!(info.as_ref().and_then(|q| q.cmp), Some(Cmp::AnyEq));
+        let kept = resized_array(&env, &ok_const, oids::NAME).ok_or_else(|| PgError::internal("missing array"))?;
+        assert_eq!(kept, ok_const);
+
+        // Overlong (>63-byte) elements are dropped so executor casts cannot truncate into false matches.
+        let overlong = "a".repeat(64);
+        let mixed_arr = construct(oids::TEXT, vec![Datum::Text(overlong), Datum::Text("ok".into()), Datum::Null], false)
+            .map_err(|e| PgError::internal(e.to_string()))?;
+        let mixed_const = BoundExpr::constant(Datum::Array(Box::new(mixed_arr)), TypeId::of(oids::TEXT_ARRAY));
+        let filtered = resized_array(&env, &mixed_const, oids::NAME).ok_or_else(|| PgError::internal("missing filtered"))?;
+        let ExprKind::Const(Datum::Array(arr)) = filtered.kind else {
+            return Err(PgError::internal("expected constant array"));
+        };
+        assert_eq!(arr.items, vec![Datum::Text("ok".into()), Datum::Null]);
+
+        // Non-constant text[] is rejected to avoid truncation hazard at runtime.
+        let non_const = BoundExpr::new(
+            ExprKind::Array(Box::new(ArrayExpr {
+                elements: vec![BoundExpr::constant(Datum::Text("RFAAAA".into()), TypeId::TEXT)],
+                elem_type: oids::TEXT,
+                multidims: false,
+            })),
+            TypeId::of(oids::TEXT_ARRAY),
+        );
+        assert!(classify(&env, &mk_any(non_const), 1, 0, false, &key_of).is_none());
         Ok(())
     }
 }

@@ -33,7 +33,7 @@ pub(crate) fn first_column(value: &BoundExpr) -> Option<ColumnId> {
 pub(crate) fn alias_slots(item: &FromItem, rt: &[RangeEntry]) -> Vec<Vec<ColumnId>> {
     let listed = |c: &RangeColumn| match c.mark {
         ColumnMark::DroppedSince => true,
-        ColumnMark::Newer => false,
+        ColumnMark::Newer | ColumnMark::Gone => false,
         _ => !c.dropped,
     };
     let cols: Vec<Vec<String>> = rt

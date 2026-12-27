@@ -43,7 +43,7 @@ use sqlparser::ast::{CreateTableOptions, CreateView, Expr, ObjectName, Query, Se
 use super::context::Binder;
 use super::rights::require_maintain;
 use super::select::bind_subselect;
-use crate::deparse::query::{deparse_viewdef, query_casts, query_xml_names, view_dependencies};
+use crate::deparse::query::{deparse_stored_viewdef, deparse_viewdef, query_casts, query_xml_names, view_dependencies};
 use crate::deparse::DeparseOptions;
 use crate::diag;
 use crate::ir::{BoundCreateView, BoundQuery, BoundStatement, DistinctSpec, ExprKind, FromItem, QueryBody, RangeKind};
@@ -255,7 +255,8 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
     }
 
     let names: Vec<String> = bq.output.iter().map(|c| c.name.clone()).collect();
-    let sql = cycle_values_as_constants(deparse_viewdef(b.env, &bq, &names, DeparseOptions::default(), &pgarbor_types::IoConfig::default())?);
+    let (sql, generated_aliases) = deparse_stored_viewdef(b.env, &bq, &names, DeparseOptions::default(), &pgarbor_types::IoConfig::default())?;
+    let sql = cycle_values_as_constants(sql);
     let sql = nesting::readable(sql, parse)?;
 
     super::type_usage::require_in_query(b.env, &bq, &b.views)?;
@@ -287,6 +288,7 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
         owner: b.env.current_user(),
         columns,
         query: StoredExpr {
+            generated_aliases,
             xml_names: query_xml_names(b.env, &bq)?,
             shapes,
             ..StoredExpr::new(sql).with_deps(deps).with_casts(query_casts(b.env, &bq)?)

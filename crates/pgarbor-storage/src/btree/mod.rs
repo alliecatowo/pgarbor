@@ -18,5 +18,5 @@ pub use bulk::{apply_batch, build_from_sorted};
 pub use delete::{delete, delete_range, DeleteResult, RangeDeleteResult};
 pub use insert::{put, PutResult};
 pub use node::{max_inline_value, max_key_len};
-pub use long_key::{max_stored_key_len, KeyIter};
-pub use read::{get, RangeIter};
+pub use long_key::{max_stored_key_len, KeyIter, RevKeyIter};
+pub use read::{get, RangeIter, RevIter};

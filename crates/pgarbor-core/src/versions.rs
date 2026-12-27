@@ -131,14 +131,14 @@ impl TxnVersions {
 }
 
 /// Add `n` (a slot or a row id) to `runs`.
-fn extend(runs: &mut Vec<EndedRun>, xid: u64, key: StorageKey, n: u64, footprint: Option<(u32, u64)>) {
-    if let Some(run) = runs.last_mut().filter(|r| r.xid == xid && r.key == key && r.footprint == footprint) {
+fn extend(runs: &mut Vec<EndedRun>, xid: u64, key: StorageKey, n: u64) {
+    if let Some(run) = runs.last_mut().filter(|r| r.xid == xid && r.key == key) {
         if run.last.checked_add(1) == Some(n) {
             run.last = n;
             return;
         }
     }
-    runs.push(EndedRun { xid, key, first: n, last: n, footprint });
+    runs.push(EndedRun { xid, key, first: n, last: n });
 }
 
 /// Row ids and slots of new rows: the first ones fill slots VACUUM freed, which places them before rows
@@ -240,18 +240,20 @@ impl Txn {
     pub fn alloc_slot_near(&mut self, relid: RelId, page: Range<u64>, size: u32, reserve: u32) -> Result<u64> {
         if !self.versions.storages.contains_key(&relid) {
             let block = pgarbor_common::page::block_of(page.start);
-            let (mut slot, mut freed, mut due) = alloc::place_on_page(self, relid, block, size, reserve, None)?;
-            // PG `heap_page_prune_opt` gives up on a page that is pinned elsewhere.
-            if due && self.versions.pinned.contains(&(relid, block)) {
-                (slot, freed, _) = alloc::place_on_page(self, relid, block, size, reserve, Some(0))?;
-                due = false;
-            }
+            // PG `heap_page_prune_opt` gives up on a page that is pinned elsewhere; pass horizon 0
+            // immediately so pinned pages do not acquire the table lock twice.
+            let initial_horizon = self.versions.pinned.contains(&(relid, block)).then_some(0);
+            let (mut slot, mut freed, due) =
+                alloc::place_on_page_or_append(self, relid, block, size, reserve, initial_horizon)?;
             if due {
                 let horizon = self.removable_before(false);
-                (slot, freed, _) = alloc::place_on_page(self, relid, block, size, reserve, Some(horizon))?;
+                (slot, freed, _) =
+                    alloc::place_on_page_or_append(self, relid, block, size, reserve, Some(horizon))?;
             }
-            self.stats.pruned(relid, freed.len());
-            self.forget_reused(relid, freed.into_iter());
+            if !freed.is_empty() {
+                self.stats.pruned(relid, freed.len());
+                self.forget_reused(relid, freed.into_iter());
+            }
             if let Some(slot) = slot {
                 self.versions.moved.insert(relid);
                 return Ok(slot);
@@ -332,16 +334,10 @@ impl Txn {
     /// (`ForNoKeyUpdate` if the replacement has the same key). Returns the `xmax` a replacement is
     /// written with.
     pub fn end_version(&mut self, relid: RelId, v: &RowHeader, cid: u32, mode: LockMode) -> u64 {
-        self.end_sized_version(relid, v, cid, mode, None)
-    }
-
-    /// As `end_version`, recording the size of the old tuple for concurrent VACUUM.
-    pub fn end_sized_version(&mut self, relid: RelId, v: &RowHeader, cid: u32, mode: LockMode, bytes: Option<u32>) -> u64 {
         let xid = self.write_xid();
         let key = self.storage_key(relid);
         let cid = if self.versions.own.contains(&v.xmin) { self.versions.combo(v.cid, cid) } else { cid };
-        let footprint = bytes.map(|size| (size, if v.root == v.slot { 0 } else { v.root }));
-        extend(&mut self.versions.ended, xid, key, v.slot, footprint);
+        extend(&mut self.versions.ended, xid, key, v.slot);
         if v.root != v.slot {
             self.versions.heap_only.insert((relid, v.slot));
         }
@@ -360,7 +356,7 @@ impl Txn {
         if self.version_replaced(relid, old).is_some_and(|r| !r.key_kept) {
             let xid = self.write_xid();
             let key = self.storage_key(relid);
-            extend(&mut self.versions.rekeyed, xid, key, rowid, None);
+            extend(&mut self.versions.rekeyed, xid, key, rowid);
         }
     }
 
@@ -375,7 +371,7 @@ impl Txn {
     pub fn move_row_away(&mut self, relid: RelId, rowid: u64) {
         let xid = self.write_xid();
         let key = self.storage_key(relid);
-        extend(&mut self.versions.moved_away, xid, key, rowid, None);
+        extend(&mut self.versions.moved_away, xid, key, rowid);
     }
 
     /// Whether a transaction that this one overlapped committed the move of row `rowid` to another partition.
@@ -466,6 +462,7 @@ impl Txn {
     /// The transaction ended, `seq` tells with which commit: other transactions stop seeing it as a holder of
     /// rows. Idempotent.
     pub(crate) fn finish_versions(&mut self, seq: Option<CommitSeq>) {
+        self.versions_finished = true;
         let committed = seq.is_some();
         let versions = std::mem::take(&mut self.versions);
         let marks = self.engine.row_marks();
@@ -476,24 +473,44 @@ impl Txn {
             }
         }
         if !versions.own.is_empty() {
-            let own: Vec<u64> = versions.own.into_iter().collect();
             let horizon = self.engine.peek_next_txn_id();
             if let Some(seq) = seq {
-                marks.rows_moved(horizon, versions.moved_away);
-                marks.rows_rekeyed(horizon, seq, versions.rekeyed);
+                if !versions.moved_away.is_empty() {
+                    marks.rows_moved(horizon, versions.moved_away);
+                }
+                if !versions.rekeyed.is_empty() {
+                    marks.rows_rekeyed(horizon, seq, versions.rekeyed);
+                }
             }
-            if committed {
+            if committed && !versions.ended.is_empty() {
                 self.record_dead(&versions.ended, &versions.heap_only);
             }
-            marks.finish(&own, horizon, if committed { versions.ended } else { Vec::new() });
+            let ended = if committed { versions.ended } else { Vec::new() };
+            // Avoid heap allocation on the dominant single-xid transaction path.
+            if versions.own.len() == 1 {
+                if let Some(&only) = versions.own.iter().next() {
+                    marks.finish(&[only], horizon, ended);
+                }
+            } else {
+                let own: Vec<u64> = versions.own.into_iter().collect();
+                marks.finish(&own, horizon, ended);
+            }
         }
+        // Check lock-free atomics first and compute `oldest` outside all RowMarks locks so
+        // SessionRegistry contention never happens inside row-mark critical sections.
         marks.prune(|| {
             // Read first: an importer is listed before the exporter it copies is dropped.
             let imported = self.engine.exported.horizon().unwrap_or(u64::MAX);
-            let sessions = self.engine.transaction_sessions();
-            let others = sessions.iter().filter(|s| s.id != self.session.id);
-            let oldest = others.filter_map(|s| s.activity().txn).map(|x| x.0).fold(imported, u64::min);
-            oldest.min(self.engine.exported.horizon().unwrap_or(u64::MAX))
+            let mut oldest = imported;
+            let own_id = self.session.id;
+            self.engine.for_each_transaction_session(|s| {
+                if s.id != own_id
+                    && let Some(x) = s.current_txn()
+                {
+                    oldest = oldest.min(x.0);
+                }
+            });
+            oldest
         });
     }
 }

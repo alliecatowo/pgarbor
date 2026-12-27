@@ -27,6 +27,7 @@
 //! The "must not end with escape character" error is raised only when matching actually reaches the
 //! trailing escape: `'x' LIKE 'a\'` is simply false, `'ab\' LIKE 'ab\'` errors (oracle-verified).
 use super::collate::{refuse_nondeterministic, TextOrder};
+use super::encoding::{announced_length, decode_raw_bytes, has_raw_bytes, invalid_character, UTF8};
 use super::funcs::simple_lower;
 use super::locale::Ctype;
 use crate::catalog_data::BuiltinProc;
@@ -377,12 +378,102 @@ fn bytes_pair(args: &[Datum]) -> Result<(&[u8], &[u8])> {
     Ok((bytes_arg(arg(args, 0)?)?, bytes_arg(arg(args, 1)?)?))
 }
 
+/// Port of `MatchText` over raw UTF-8 bytes (matches bytes literally, advances by `pg_mblen_with_len`
+/// on `_` and `%` so truncated multibyte sequences error with 22021).
+fn match_raw_utf8(t: &[u8], p: &[u8], depth: u32) -> Result<Matched> {
+    if p == b"%" {
+        return Ok(Matched::True);
+    }
+    if depth > MAX_MATCH_DEPTH {
+        return Err(stack_depth_error());
+    }
+    let step = |buf: &[u8], idx: usize| -> Result<usize> {
+        let rest = &buf[idx..];
+        let l = announced_length(UTF8, rest);
+        if l > rest.len() {
+            return Err(invalid_character(UTF8, rest));
+        }
+        Ok(l)
+    };
+    let mut ti = 0usize;
+    let mut pi = 0usize;
+    while ti < t.len() && pi < p.len() {
+        let pc = p[pi];
+        if pc == b'%' {
+            pi += 1;
+            while pi < p.len() {
+                if p[pi] == b'%' {
+                    pi += 1;
+                } else if p[pi] == b'_' {
+                    if ti >= t.len() {
+                        return Ok(Matched::Abort);
+                    }
+                    ti += step(t, ti)?;
+                    pi += 1;
+                } else {
+                    break;
+                }
+            }
+            if pi >= p.len() {
+                return Ok(Matched::True);
+            }
+            let firstpat = if p[pi] == b'\\' {
+                if p.len() - pi < 2 {
+                    return Err(escape_end_error());
+                }
+                p[pi + 1]
+            } else {
+                p[pi]
+            };
+            while ti < t.len() {
+                if t[ti] == firstpat {
+                    let m = match_raw_utf8(&t[ti..], &p[pi..], depth + 1)?;
+                    if m != Matched::False {
+                        return Ok(m);
+                    }
+                }
+                ti += step(t, ti)?;
+            }
+            return Ok(Matched::Abort);
+        } else if pc == b'_' {
+            ti += step(t, ti)?;
+            pi += 1;
+            continue;
+        } else if pc == b'\\' {
+            pi += 1;
+            if pi >= p.len() {
+                return Err(escape_end_error());
+            }
+            if p[pi] != t[ti] {
+                return Ok(Matched::False);
+            }
+            ti += 1;
+            pi += 1;
+            continue;
+        } else if pc != t[ti] {
+            return Ok(Matched::False);
+        }
+        ti += 1;
+        pi += 1;
+    }
+    if ti < t.len() {
+        return Ok(Matched::False);
+    }
+    while pi < p.len() && p[pi] == b'%' {
+        pi += 1;
+    }
+    Ok(if pi >= p.len() { Matched::True } else { Matched::Abort })
+}
+
 /// `s LIKE p` under the input collation.
 fn collated_like(args: &[Datum], ctx: &FuncCtx) -> Result<bool> {
     let (s, p) = text_pair(args)?;
     match ctx.env.text_order() {
         TextOrder::Icu(c) if !c.deterministic => c.like(s, p),
         TextOrder::Indeterminate => Err(indeterminate_for("LIKE")),
+        _ if ctx.env.database_text().encoding == UTF8 && (has_raw_bytes(s) || has_raw_bytes(p)) => {
+            Ok(match_raw_utf8(&decode_raw_bytes(s), &decode_raw_bytes(p), 0)? == Matched::True)
+        }
         _ => like(s, p),
     }
 }
@@ -394,10 +485,19 @@ fn collated_ilike(args: &[Datum], ctx: &FuncCtx) -> Result<bool> {
     match ctx.env.text_order() {
         TextOrder::Icu(c) => like(&c.lower(s)?, &c.lower(p)?),
         TextOrder::Indeterminate => Err(indeterminate_for("ILIKE")),
-        TextOrder::CodePoint | TextOrder::Bytes(_) => match ctx.ctype() {
-            Ctype::Unicode => ilike(s, p),
-            ctype => like(&ctype.lower(s), &ctype.lower(p)),
-        },
+        TextOrder::CodePoint | TextOrder::Bytes(_) => {
+            if ctx.env.database_text().encoding == UTF8 && (has_raw_bytes(s) || has_raw_bytes(p)) {
+                let mut ts = decode_raw_bytes(s).into_owned();
+                let mut ps = decode_raw_bytes(p).into_owned();
+                ts.make_ascii_lowercase();
+                ps.make_ascii_lowercase();
+                return Ok(match_raw_utf8(&ts, &ps, 0)? == Matched::True);
+            }
+            match ctx.ctype() {
+                Ctype::Unicode => ilike(s, p),
+                ctype => like(&ctype.lower(s), &ctype.lower(p)),
+            }
+        }
     }
 }
 

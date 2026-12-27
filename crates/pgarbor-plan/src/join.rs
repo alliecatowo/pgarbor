@@ -122,7 +122,7 @@ pub fn order_join_tree(st: &mut PlannerState, items: Vec<LogicalPlan>, quals: Ve
 
     // The join search orders the items itself and, like PostgreSQL, takes them as written.
     let mut seen = Vec::new();
-    if all.iter().all(|p| crate::joins::is_known(p, p.level, &mut seen)) {
+    if all.iter().all(|p| crate::optimizer::is_known(p, p.level, &mut seen)) {
         let mut parts = all.into_iter();
         let mut cur = take_first(&mut parts)?;
         for p in parts {
@@ -271,14 +271,34 @@ pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin, fraction: f64) -> Resul
     // PG `select_mergejoin_clauses` disregards constant clauses, so `FULL JOIN .. ON TRUE` or `ON FALSE` is a join
     // without keys: a hash join with one bucket does it.
     let full = j.join_type == JoinType::Full;
-    // An equality of two types (`date = timestamp`) is no key here. PG merges or hashes on it, so the join runs, with
-    // the equality as a join condition of the one bucket. A merge join takes no other kind of condition beside it.
-    let mergeable = |q: &BoundExpr| match two_types(q, &j.left.rels, &j.right.rels) {
-        Some(op) => op.can_merge,
-        None => matches!(q.kind, ExprKind::Const(_)),
+    // An equality of two types (`date = timestamp`) or a user-defined merge/hash operator is no key here. PG merges or
+    // hashes on it, so the join runs with the equality as a join condition of the one bucket. A clause with the inner
+    // operand on the left requires a valid commutator (PG `joinpath.c:2371-2373, 2671-2676`).
+    let full_dir_ok = |swapped: bool| {
+        if !full || !keys.is_empty() {
+            return true;
+        }
+        let mut all_merge = true;
+        let mut any_hash = false;
+        for q in &residual {
+            match two_types_in(st, q, &j.left.rels, &j.right.rels) {
+                Some(op) => {
+                    let outer_is_left = op.left_is_first != swapped;
+                    if !outer_is_left && !op.has_commutator {
+                        all_merge = false;
+                        continue;
+                    }
+                    all_merge &= op.can_merge;
+                    any_hash |= op.can_hash;
+                }
+                None => all_merge &= matches!(q.kind, ExprKind::Const(_)),
+            }
+        }
+        all_merge || any_hash
     };
-    let hashable = |q: &BoundExpr| two_types(q, &j.left.rels, &j.right.rels).is_some_and(|op| op.can_hash);
-    if full && keys.is_empty() && !residual.iter().all(mergeable) && !residual.iter().any(hashable) {
+    let forward_ok = full_dir_ok(false);
+    let reverse_ok = full_dir_ok(true);
+    if full && keys.is_empty() && !forward_ok && !reverse_ok {
         return Err(full_join_error());
     }
     let left = planner::plan_logical(st, &left_side)?;
@@ -308,7 +328,8 @@ pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin, fraction: f64) -> Resul
             (JoinType::Semi | JoinType::Anti, true) => continue,
             (jt, _) => jt,
         };
-        join_ways(st, seen, outer, inner, &quals, &residual, swapped, &mut offer)?;
+        let allow_keyless_full = if swapped { !forward_ok && reverse_ok } else { forward_ok };
+        join_ways(st, seen, outer, inner, &quals, &residual, swapped, allow_keyless_full, &mut offer)?;
     }
     let Some(way) = best else { return Err(PgError::internal("no way to join two inputs")) };
 
@@ -380,6 +401,7 @@ fn join_ways(
     quals: &[BoundExpr],
     residual: &[BoundExpr],
     swapped: bool,
+    allow_keyless_full: bool,
     offer: &mut dyn FnMut(JoinWay),
 ) -> Result<()> {
     let options = &st.ctx.options;
@@ -473,8 +495,9 @@ fn join_ways(
         }
     }
 
-    // Hash joins.
-    if (nkeys > 0 && hashable(st, inner.keys)?) || (nkeys == 0 && join == JoinType::Full) {
+    // Hash joins. For keyless FULL JOIN, keep the syntactic left side as outer so unmatched row order matches PG 18.7
+    // `Merge Full Join` (swapping only when a non-commutable operator requires the reversed side on the left).
+    if (nkeys > 0 && hashable(st, inner.keys)?) || (nkeys == 0 && join == JoinType::Full && allow_keyless_full) {
         let (buckets, batches) = hash_table(i.rows, i.width, hash_mem);
         let keys: Vec<Option<&BoundExpr>> = inner.keys.iter().map(Some).collect();
         let (mut bucket, joint) = join_size::joint_bucket(st, inner.plan.level, &keys, |rt| crate::narrow::scan_of(inner.plan, rt))?;
@@ -723,15 +746,36 @@ fn equi_candidate(st: &PlannerState, q: &BoundExpr, left_rels: &[u32], right_rel
     Ok(Some(EquiKey { left: left.clone(), right: right.clone(), op: op.op.clone() }))
 }
 
-/// The operator of `q` if it equates a value of one input with a value of another type of the other one and can merge
-/// or hash.
-pub(crate) fn two_types(q: &BoundExpr, left_rels: &[u32], right_rels: &[u32]) -> Option<&'static BuiltinOperator> {
-    let op = equality_of_two_types(q)?;
+struct TwoTypeOp {
+    can_merge: bool,
+    can_hash: bool,
+    has_commutator: bool,
+    /// `true` when the left operand of `=` reads `left_rels` and the right operand reads `right_rels`.
+    left_is_first: bool,
+}
+
+/// Look up an equality operator (builtin or user-defined) spanning `left_rels` and `right_rels` that can merge or hash.
+fn two_types_in(st: &PlannerState, q: &BoundExpr, left_rels: &[u32], right_rels: &[u32]) -> Option<TwoTypeOp> {
     let ExprKind::Op(o) = &q.kind else { return None };
     let [a, b] = o.args.as_slice() else { return None };
+    let op = st.ctx.env.operator_info(o.op.op)?;
+    if op.name != "=" || (!op.can_merge && !op.can_hash) {
+        return None;
+    }
     let (ra, rb) = (expr_relids(a), expr_relids(b));
-    let split = within(&ra, left_rels) && within(&rb, right_rels) || within(&ra, right_rels) && within(&rb, left_rels);
-    split.then_some(op)
+    let left_is_first = if within(&ra, left_rels) && within(&rb, right_rels) {
+        true
+    } else if within(&ra, right_rels) && within(&rb, left_rels) {
+        false
+    } else {
+        return None;
+    };
+    Some(TwoTypeOp {
+        can_merge: op.can_merge,
+        can_hash: op.can_hash,
+        has_commutator: op.commutator != 0,
+        left_is_first,
+    })
 }
 
 /// The operator of `q` if it is an equality of two types that can merge or hash.
@@ -783,13 +827,14 @@ fn join_estimate(shape: &str, outer: &PlanNode, inner: &PlanNode, jt: JoinType, 
 }
 
 /// Output layout of a physical join: `outer ++ inner` (Semi/Anti: outer only).
-pub(crate) fn join_layout(outer: &PlanNode, inner: &PlanNode, semi: bool) -> (Vec<BoundExpr>, Vec<OutCol>) {
-    let mut vars = outer.vars.clone();
-    let mut out = outer.out.clone();
-    if !semi {
-        vars.extend(inner.vars.iter().cloned());
-        out.extend(inner.out.iter().cloned());
-    }
+pub(crate) fn join_layout(outer: &PlanNode, inner: &PlanNode, how: JoinType) -> (Vec<BoundExpr>, Vec<OutCol>) {
+    let kept: &[&PlanNode] = match how {
+        JoinType::Semi | JoinType::Anti => &[outer],
+        JoinType::RightSemi | JoinType::RightAnti => &[inner],
+        JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => &[outer, inner],
+    };
+    let vars = kept.iter().flat_map(|side| side.vars.iter().cloned()).collect();
+    let out = kept.iter().flat_map(|side| side.out.iter().cloned()).collect();
     (vars, out)
 }
 
@@ -885,7 +930,7 @@ fn build_nested_loop(
     nother: usize,
 ) -> Result<PlanNode> {
     let est = join_estimate("nestloop", &outer, &inner, jt, nkeys, nother)?;
-    let (vars, out) = join_layout(&outer, &inner, is_semi(jt));
+    let (vars, out) = join_layout(&outer, &inner, jt);
     let ordering = outer.ordering.clone();
     let kind = NodeKind::NestedLoop(Box::new(NestedLoopNode { join_type: jt, inner_unique: false, outer, inner, qual, inner_params }));
     let mut node = st.new_node(kind, out);
@@ -914,7 +959,7 @@ fn plan_merge_join(
     let left_keys: Vec<MergeKey> = lkeys.iter().map(merge_key).collect();
     let right_keys: Vec<MergeKey> = rkeys.iter().map(merge_key).collect();
     let est = join_estimate("mergejoin", &left, &right, join_type, lkeys.len(), nother)?;
-    let (vars, out) = join_layout(&left, &right, is_semi(join_type));
+    let (vars, out) = join_layout(&left, &right, join_type);
     let ordering: Vec<SortKeySpec> = if matches!(join_type, JoinType::Right | JoinType::Full) {
         Vec::new()
     } else {
@@ -940,8 +985,8 @@ fn plan_hash_join(
     let nother = residual.len();
     let qual = crate::qual_order::filter(st, residual);
     let est = join_estimate("hashjoin", &outer, &inner, join_type, keys.len(), nother)?;
-    let (vars, out) = join_layout(&outer, &inner, is_semi(join_type));
-    let kind = NodeKind::HashJoin(Box::new(HashJoinNode { join_type, inner_unique: false, outer, inner, outer_keys, inner_keys, eq_ops, qual }));
+    let (vars, out) = join_layout(&outer, &inner, join_type);
+    let kind = NodeKind::HashJoin(Box::new(HashJoinNode { join_type, inner_unique: false, outer, inner, outer_keys, inner_keys, eq_ops, qual, parallel: false }));
     let mut node = st.new_node(kind, out);
     node.vars = vars;
     // PostgreSQL gives the rows of a hash join no order: with several batches they have none.
@@ -1137,6 +1182,235 @@ pub(crate) fn rewrite_lateral_tree(
     Ok(())
 }
 
+/// Rewrite outer column references and matching compound outer expressions (e.g. EC expressions
+/// projected from a `HashAggregate` whose base columns are not individually exported) in a
+/// nested-loop inner subtree into `OuterRef`, returning the deduplicated parameter list.
+pub(crate) fn rewrite_nestloop_params(
+    st: &PlannerState,
+    node: &mut PlanNode,
+    loops: u32,
+    owner: u32,
+    rels: &[u32],
+    outer_exprs: &[BoundExpr],
+    params: &mut Vec<(BoundExpr, TypeId)>,
+) -> Result<()> {
+    let level = node.level;
+    {
+        let mut rewrite = |x: BoundExpr| -> Result<(BoundExpr, bool)> {
+            if !outer_exprs.is_empty()
+                && level == owner
+                && outer_exprs.iter().any(|cand| cand == &x)
+            {
+                let ty = x.ty;
+                let index = match params.iter().position(|(p, _)| *p == x) {
+                    Some(i) => i,
+                    None => {
+                        params.push((x, ty));
+                        params.len() - 1
+                    }
+                };
+                return Ok((BoundExpr::new(ExprKind::OuterRef(OuterRef { levels_up: loops, index: index as u32 }), ty), false));
+            }
+            match &x.kind {
+                ExprKind::Column(c)
+                    if (c.levels_up >= MARK_LEVEL || st.level_above(level, c.levels_up) == Some(owner))
+                        && rels.contains(&c.rt_index) =>
+                {
+                    let ty = x.ty;
+                    let local = BoundExpr::new(ExprKind::Column(ColumnRef { levels_up: 0, ..*c }), ty);
+                    let index = match params.iter().position(|(p, _)| *p == local) {
+                        Some(i) => i,
+                        None => {
+                            params.push((local, ty));
+                            params.len() - 1
+                        }
+                    };
+                    Ok((BoundExpr::new(ExprKind::OuterRef(OuterRef { levels_up: loops, index: index as u32 }), ty), false))
+                }
+                _ => Ok((x, true)),
+            }
+        };
+        for v in &mut node.vars {
+            let old = std::mem::replace(v, BoundExpr::bool_const(false));
+            *v = old.transform_down(&mut rewrite)?;
+        }
+        map_kind_exprs_down(&mut node.kind, &mut rewrite)?;
+    }
+    for (c, loops) in node.children_mut_in_loops(loops) {
+        rewrite_nestloop_params(st, c, loops, owner, rels, outer_exprs, params)?;
+    }
+    Ok(())
+}
+
+/// Top-down mirror of [`map_kind_exprs`] so compound outer expressions match before descending into their columns.
+fn map_kind_exprs_down(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<(BoundExpr, bool)>) -> Result<()> {
+    let apply = |e: &mut BoundExpr, f: &mut dyn FnMut(BoundExpr) -> Result<(BoundExpr, bool)>| -> Result<()> {
+        let old = std::mem::replace(e, BoundExpr::bool_const(false));
+        *e = old.transform_down(&mut *f)?;
+        Ok(())
+    };
+    let apply_opt = |e: &mut Option<BoundExpr>, f: &mut dyn FnMut(BoundExpr) -> Result<(BoundExpr, bool)>| -> Result<()> {
+        if let Some(x) = e.as_mut() {
+            apply(x, f)?;
+        }
+        Ok(())
+    };
+    let apply_list = |v: &mut [BoundExpr], f: &mut dyn FnMut(BoundExpr) -> Result<(BoundExpr, bool)>| -> Result<()> {
+        for x in v.iter_mut() {
+            apply(x, f)?;
+        }
+        Ok(())
+    };
+    let apply_sort_keys = |v: &mut [SortKeySpec], f: &mut dyn FnMut(BoundExpr) -> Result<(BoundExpr, bool)>| -> Result<()> {
+        for k in v.iter_mut() {
+            apply(&mut k.expr, f)?;
+        }
+        Ok(())
+    };
+    let apply_range = |r: &mut Option<RangeEnd>, f: &mut dyn FnMut(BoundExpr) -> Result<(BoundExpr, bool)>| -> Result<()> {
+        if let Some(r) = r.as_mut() {
+            apply(&mut r.value, f)?;
+        }
+        Ok(())
+    };
+    match kind {
+        NodeKind::Gather(_) => {}
+        NodeKind::Result(n) => {
+            apply_list(&mut n.exprs, f)?;
+            apply_opt(&mut n.one_time_filter, f)?;
+        }
+        NodeKind::SeqScan(n) => {
+            for e in n.sample.iter_mut().flat_map(|s| s.exprs_mut()) {
+                apply(e, f)?;
+            }
+            if let Some(tid) = &mut n.tid {
+                for v in tid.values_mut() {
+                    apply(v, f)?;
+                }
+                apply_list(&mut tid.conds, f)?;
+            }
+            apply_opt(&mut n.filter, f)?;
+        }
+        NodeKind::IndexScan(n) => {
+            for k in n.bounds.eq.iter_mut() {
+                match k {
+                    KeyEq::Value(e) | KeyEq::AnyOf(e) => apply(e, f)?,
+                    KeyEq::IsNull => {}
+                }
+            }
+            apply_range(&mut n.bounds.lower, f)?;
+            apply_range(&mut n.bounds.upper, f)?;
+            if let Some(m) = &mut n.method {
+                for value in m.values_mut() {
+                    apply(value, f)?;
+                }
+                apply_list(&mut m.order_by, f)?;
+            }
+            apply_list(&mut n.index_cond, f)?;
+            apply_opt(&mut n.filter, f)?;
+        }
+        NodeKind::BitmapHeapScan(n) => {
+            apply_list(&mut n.recheck, f)?;
+            apply_opt(&mut n.filter, f)?;
+        }
+        NodeKind::BitmapIndexScan(n) => {
+            let bounds = n.bounds.iter_mut().flat_map(|b| b.values_mut());
+            for value in n.probes.iter_mut().filter_map(|p| p.test.value_mut()).chain(bounds) {
+                apply(value, f)?;
+            }
+            apply_list(&mut n.index_cond, f)?;
+        }
+        NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
+        NodeKind::ForeignScan(n) => apply_opt(&mut n.filter, f)?,
+        NodeKind::VirtualScan(n) => {
+            for (_, e) in n.eq_filters.iter_mut() {
+                apply(e, f)?;
+            }
+            apply_opt(&mut n.filter, f)?;
+        }
+        NodeKind::ValuesScan(n) => {
+            for row in n.rows.iter_mut() {
+                apply_list(row, f)?;
+            }
+            apply_opt(&mut n.filter, f)?;
+        }
+        NodeKind::FunctionScan(n) => {
+            for fi in n.funcs.iter_mut() {
+                apply(&mut fi.expr, f)?;
+            }
+            apply_opt(&mut n.filter, f)?;
+        }
+        NodeKind::CteScan(n) => apply_opt(&mut n.filter, f)?,
+        NodeKind::WorkTableScan(n) => apply_opt(&mut n.filter, f)?,
+        NodeKind::TransitionScan(n) => apply_opt(&mut n.filter, f)?,
+        NodeKind::Filter(n) => apply(&mut n.predicate, f)?,
+        NodeKind::Project(n) => apply_list(&mut n.exprs, f)?,
+        NodeKind::ProjectSet(n) => apply_list(&mut n.exprs, f)?,
+        NodeKind::BindCtes(n) => {
+            for bind in &mut n.binds {
+                apply_list(&mut bind.params, f)?;
+            }
+        }
+        NodeKind::NestedLoop(n) => {
+            apply_opt(&mut n.qual, f)?;
+            apply_list(&mut n.inner_params, f)?;
+        }
+        NodeKind::HashJoin(n) => {
+            apply_list(&mut n.outer_keys, f)?;
+            apply_list(&mut n.inner_keys, f)?;
+            apply_opt(&mut n.qual, f)?;
+        }
+        NodeKind::MergeJoin(n) => {
+            for k in n.left_keys.iter_mut() {
+                apply(&mut k.expr, f)?;
+            }
+            for k in n.right_keys.iter_mut() {
+                apply(&mut k.expr, f)?;
+            }
+            apply_opt(&mut n.qual, f)?;
+        }
+        NodeKind::Aggregate(n) => {
+            apply_list(&mut n.group_keys, f)?;
+            for a in n.aggs.iter_mut() {
+                apply_list(&mut a.args, f)?;
+                apply_list(&mut a.direct_args, f)?;
+                apply_opt(&mut a.filter, f)?;
+                apply_sort_keys(&mut a.order_by, f)?;
+            }
+            apply_opt(&mut n.having, f)?;
+        }
+        NodeKind::WindowAgg(n) => {
+            apply_list(&mut n.partition_by, f)?;
+            apply_sort_keys(&mut n.order_by, f)?;
+            for w in n.funcs.iter_mut() {
+                apply_list(&mut w.args, f)?;
+                apply_opt(&mut w.filter, f)?;
+            }
+            apply_opt(&mut n.run_condition, f)?;
+            apply_opt(&mut n.filter, f)?;
+        }
+        NodeKind::Sort(n) => apply_sort_keys(&mut n.keys, f)?,
+        NodeKind::Limit(n) => {
+            apply_opt(&mut n.count, f)?;
+            apply_opt(&mut n.offset, f)?;
+            apply_sort_keys(&mut n.ties_keys, f)?;
+        }
+        NodeKind::Memoize(n) => apply_list(&mut n.keys, f)?,
+        NodeKind::Distinct(_)
+        | NodeKind::SetOp(_)
+        | NodeKind::Materialize(_)
+        | NodeKind::LockRows(_)
+        | NodeKind::ModifyTable(_) => {}
+        NodeKind::Append(n) => {
+            apply_sort_keys(&mut n.merge, f)?;
+            if let Some(prune) = &mut n.prune {
+                prune.each_expr_mut(&mut |e| apply(e, f))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Rewrite one outer column reference of a LATERAL right side into `OuterRef`, registering it as a
 /// parameter (deduplicated by column).
 fn lateral_rewrite(x: BoundExpr, loops: u32, left_rels: &[u32], params: &mut Vec<(ColumnRef, TypeId)>) -> BoundExpr {
@@ -1264,6 +1538,7 @@ fn map_kind_exprs(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<Bo
             map_list(&mut n.index_cond, f)?;
         }
         NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
+        NodeKind::ForeignScan(n) => map_opt(&mut n.filter, f)?,
         NodeKind::VirtualScan(n) => {
             for (_, e) in n.eq_filters.iter_mut() {
                 map_in_place(e, f)?;
@@ -1504,6 +1779,141 @@ mod tests {
     }
 
     #[test]
+    fn keyless_full_join_on_false_keeps_syntactic_order() -> Result<()> {
+        let (env, oids) = testing::with_tables(&[
+            ("small_r", &[("a", INT4)]),
+            ("big_l", &[("a", INT4)]),
+        ])?;
+        use pgarbor_catalog::model::stats::RowsWritten;
+        let big = oids[1];
+        let written = move |t: Oid| {
+            let rows = if t == big { 10_000 } else { 2 };
+            Ok(Some(RowsWritten { rows, versions: rows }))
+        };
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: Some(Box::new(written)),
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        let j = LogicalJoin {
+            join_type: JoinType::Full,
+            left: table_plan(1, oids[1], 1),
+            right: table_plan(2, oids[0], 1),
+            quals: vec![BoundExpr::bool_const(false)],
+            lateral: false,
+            above: None,
+            from_list: None,
+        };
+        let node = plan_join(&mut st, &j, 0.0)?;
+        match &node.kind {
+            NodeKind::HashJoin(h) => {
+                assert_eq!(h.join_type, JoinType::Full);
+                assert!(h.outer_keys.is_empty());
+                assert!(h.inner_keys.is_empty());
+                assert_eq!(h.outer.vars, vec![col(1, 1)]);
+                assert_eq!(h.inner.vars, vec![col(2, 1)]);
+            }
+            other => return Err(PgError::internal(format!("expected keyless HashJoin, got {other:?}"))),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn full_join_with_non_commutable_user_operator_swaps_to_valid_side() -> Result<()> {
+        use pgarbor_catalog::ddl::ext_spec::{DefItem, DefVal, QName};
+        use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec};
+        use pgarbor_catalog::model::{Persistence, RelKind};
+        use pgarbor_types::names::TypeName;
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mk_table = |name: &str, col_name: &str| CreateTableSpec {
+            namespace: 2200,
+            name: name.to_string(),
+            owner: 10,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new(col_name, TypeId::of(INT4))],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: Default::default(),
+        };
+        let (_, env) = testing::run(&mut kv, &env, |t| t.create_table(&mk_table("t1", "b")).map(|_| ()))?;
+        let (_, env) = testing::run(&mut kv, &env, |t| t.create_table(&mk_table("t2", "a")).map(|_| ()))?;
+        let int4_tn = TypeName {
+            schema: None,
+            name: "int4".to_string(),
+            quoted: false,
+            typmods: Vec::new(),
+            deferred_typmod: None,
+            array_dims: 0,
+            interval_range: None,
+        };
+        let def = |name: &str, value: Option<DefVal>| DefItem { name: name.to_string(), value, pos: None, arg_pos: None };
+        let op_name = QName { schema: Some("public".to_string()), name: "=".to_string() };
+        let defs = vec![
+            def("procedure", Some(DefVal::Oper(QName { schema: Some("pg_catalog".to_string()), name: "int4eq".to_string() }))),
+            def("leftarg", Some(DefVal::Type { tn: int4_tn.clone(), setof: false, qname: None })),
+            def("rightarg", Some(DefVal::Type { tn: int4_tn, setof: false, qname: None })),
+            def("merges", None),
+        ];
+        let mut op_oid = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            op_oid = t.create_operator(&op_name, &defs)?;
+            Ok(())
+        })?;
+        let t1_oid = env.snapshot().user_relations().find(|r| r.name == "t1").map(|r| r.oid)
+            .ok_or_else(|| PgError::internal("missing t1"))?;
+        let t2_oid = env.snapshot().user_relations().find(|r| r.name == "t2").map(|r| r.oid)
+            .ok_or_else(|| PgError::internal("missing t2"))?;
+
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions { enable_hashjoin: false, enable_mergejoin: true, ..PlanOptions::default() },
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        // `t2.a = t1.b` has `t2` on the left of a non-commutable user merge operator.
+        // Distinct type OIDs keep it out of `extract_equi_keys` so `two_types_in` handles it.
+        let mut left = table_plan(1, t1_oid, 1);
+        let mut t1_col = col(1, 1);
+        t1_col.ty = TypeId::of(pgarbor_common::FIRST_NORMAL_OID + 40);
+        left.vars = vec![t1_col.clone()];
+        let j = LogicalJoin {
+            join_type: JoinType::Full,
+            left,
+            right: table_plan(2, t2_oid, 1),
+            quals: vec![binop("=", op_oid, col(2, 1), t1_col)],
+            lateral: false,
+            above: None,
+            from_list: None,
+        };
+        let node = plan_join(&mut st, &j, 0.0)?;
+        // Must NOT return 0A000; must swap so t2 (rt 2) is outer and Project restores t1 ++ t2 order.
+        match &node.kind {
+            NodeKind::Project(p) => match &p.input.kind {
+                NodeKind::HashJoin(h) => {
+                    assert_eq!(h.join_type, JoinType::Full);
+                    assert_eq!(h.outer.vars, vec![col(2, 1)]);
+                }
+                other => return Err(PgError::internal(format!("expected HashJoin under Project, got {other:?}"))),
+            },
+            other => return Err(PgError::internal(format!("expected Project restoring left++right order, got {other:?}"))),
+        }
+        Ok(())
+    }
+
+    #[test]
     fn lateral_rewrite_deduplicates_outer_columns() {
         let left_rels = [1u32];
         let mut params: Vec<(ColumnRef, TypeId)> = Vec::new();
@@ -1515,6 +1925,56 @@ mod tests {
         assert_eq!(b.kind, ExprKind::OuterRef(OuterRef { levels_up: 0, index: 0 }));
         // Columns of the right side are left alone.
         assert_eq!(c, col(2, 1));
+    }
+
+    #[test]
+    fn rewrite_nestloop_params_keeps_compound_outer_expr_intact() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let compound = binop("+", 551, col(2, 1), col(2, 2));
+        let mut node = PlanNode::new(
+            NodeKind::SeqScan(crate::plan::SeqScan {
+                table: TableRef {
+                    oid: 1,
+                    schema: "public".to_string(),
+                    name: "p1".to_string(),
+                    alias: "p1".to_string(),
+                    ncols: 1,
+                    col_types: vec![TypeId::INT4],
+                    check_as: None,
+                    select_cols: Vec::new(),
+                    select_acl: None,
+                },
+                filter: Some(binop("=", INT4_EQ, col(3, 1), compound.clone())),
+                with_rowid: false,
+                system: Vec::new(),
+                needed: vec![true],
+                sample: None,
+                tid: None,
+            }),
+            vec![crate::plan::OutCol { name: "a".to_string(), ty: TypeId::INT4 }],
+        );
+        let mut params = Vec::new();
+        rewrite_nestloop_params(&st, &mut node, 0, 0, &[1, 2], std::slice::from_ref(&compound), &mut params)?;
+        assert_eq!(params.len(), 1);
+        assert_eq!(params[0].0, compound);
+        let NodeKind::SeqScan(scan) = node.kind else {
+            return Err(PgError::internal("expected SeqScan"));
+        };
+        let Some(ExprKind::Op(eq)) = scan.filter.map(|e| e.kind) else {
+            return Err(PgError::internal("expected Op filter"));
+        };
+        assert_eq!(eq.args[1].kind, ExprKind::OuterRef(OuterRef { levels_up: 0, index: 0 }));
+        Ok(())
     }
 
     #[test]

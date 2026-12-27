@@ -15,7 +15,7 @@ type Levels<'a> = Vec<&'a [RangeEntry]>;
 /// The fields of `value`, an expression of the query being bound.
 pub(super) fn fields_of(b: &Binder<'_>, value: &BoundExpr) -> Option<Fields> {
     let levels: Levels<'_> = b.scopes.iter().map(|s| &s.range_table[..]).collect();
-    expand(b, &levels, value)
+    expand(b, &levels, value).or_else(|| super::cte_search::depth_record_fields(b, &levels, value))
 }
 
 /// The fields of each `record` output column of a WITH query, by column position.

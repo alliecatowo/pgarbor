@@ -17,6 +17,10 @@ use pgarbor_plan::plan::{JoinType, NodeKind, PlanNode};
 use pgarbor_sql::ir::{BoundExpr, ExprKind, OpRef};
 use pgarbor_types::{compare, Datum, TypeId};
 
+use pgarbor_types::composite::{Record, Stamp};
+use pgarbor_types::context::RowTypeVersion;
+use pgarbor_types::{record_version, TypeEnv};
+
 use crate::build::BuildCtx;
 use crate::eval::{eval, eval_opt_qual, eval_qual};
 use crate::runtime::{Executor, Row, RowSource};
@@ -37,8 +41,18 @@ pub enum Recheck {
     Join(Box<Join>),
     /// Any other source: PostgreSQL takes the row it had (`ROW_MARK_COPY`).
     Kept,
+    /// Kept rows of functions that return composite types, with the version each type had when the statement began.
+    /// PostgreSQL stores the whole-row value it formed then, which the type's definition must still be able to read.
+    KeptRows { types: Vec<Oid>, opened: RefCell<Opened> },
     /// Rows of the table are not in the output row, so the plan cannot run again.
     Unknown,
+}
+
+/// What held when the statement was opened: the version of each row type, and the table locks taken.
+#[derive(Debug, Default)]
+pub struct Opened {
+    versions: Vec<(Oid, RowTypeVersion)>,
+    locks: u64,
 }
 
 /// Where the output of a projection has a slot of its input.
@@ -125,8 +139,8 @@ impl Recheck {
                 let made_anew = matches!(input, Recheck::Result { .. });
                 let lost = |slot: usize| !made_anew && from.get(slot).is_none_or(Option::is_none);
                 // A condition on a column that did not come up cannot be tested again.
-                if matches!(input, Recheck::Kept) || (0..from.len()).any(|slot| lost(slot) && input.tests(slot)) {
-                    return Recheck::Kept;
+                if matches!(input, Recheck::Kept | Recheck::KeptRows { .. }) || (0..from.len()).any(|slot| lost(slot) && input.tests(slot)) {
+                    return if matches!(input, Recheck::KeptRows { .. }) { input } else { Recheck::Kept };
                 }
                 let reads_lost = |e: &BoundExpr| e.any(&mut |x| matches!(&x.kind, ExprKind::InputRef(i) if lost(*i as usize)));
                 let exprs = p.exprs.iter().map(|e| (!reads_lost(e)).then(|| e.clone())).collect();
@@ -150,6 +164,10 @@ impl Recheck {
                 let keys = sides.map(|(o, i)| JoinKey { outer: o.expr.clone(), inner: i.expr.clone(), op: None });
                 join(n.join_type, &n.left, &n.right, None, keys.collect(), &n.qual)
             }
+            NodeKind::FunctionScan(scan) => Recheck::KeptRows {
+                types: scan.funcs.iter().map(|f| f.expr.ty.oid).collect(),
+                opened: RefCell::default(),
+            },
             _ => Recheck::Kept,
         }
     }
@@ -193,8 +211,8 @@ impl Recheck {
                     })
             }
             Recheck::Join(join) => join.tests(slot, &reads),
-            Recheck::Kept => true,
-            Recheck::Result { .. } | Recheck::Unknown => false,
+            Recheck::Kept | Recheck::KeptRows { .. } => true,
+            Recheck::Result { .. } | Recheck::KeptRows { .. } | Recheck::Unknown => false,
         }
     }
 
@@ -212,7 +230,7 @@ impl Recheck {
                 Some(inner) => join.inner.reaches(inner),
                 None => join.outer.reaches(slot),
             },
-            Recheck::Result { .. } | Recheck::Kept | Recheck::Unknown => false,
+            Recheck::Result { .. } | Recheck::Kept | Recheck::KeptRows { .. } | Recheck::Unknown => false,
         }
     }
 
@@ -254,6 +272,14 @@ impl Recheck {
                 join.outer.open(b)?;
                 join.inner.open(b)
             }
+            Recheck::KeptRows { types, opened } => {
+                let env = &b.cx.se.env;
+                *opened.borrow_mut() = Opened {
+                    versions: types.iter().filter_map(|ty| Some((*ty, env.row_version(*ty, usize::MAX)?))).collect(),
+                    locks: b.cx.txn.relation_locks_taken(),
+                };
+                Ok(())
+            }
             Recheck::Scan { .. } | Recheck::Result { .. } | Recheck::Kept | Recheck::Unknown => Ok(()),
         }
     }
@@ -262,6 +288,27 @@ impl Recheck {
     pub(crate) fn run(&self, ex: &mut Executor, row: &[Datum], was: &[Datum]) -> Result<Option<Row>> {
         match self {
             Recheck::Kept => Ok(Some(row.to_vec())),
+            Recheck::KeptRows { opened, .. } => {
+                let opened = opened.borrow();
+                if opened.versions.is_empty() {
+                    return Ok(Some(row.to_vec()));
+                }
+                // PostgreSQL builds the slot's descriptor at the first recheck from what it then knows: the
+                // statement's own definitions, and what others committed only if a table lock was taken since,
+                // which makes it read their changes.
+                let env = if ex.cx.txn.relation_locks_taken() == opened.locks {
+                    ex.cx.se.env.clone()
+                } else {
+                    ex.cx.se.env.with_snapshot(crate::utility::latest_catalog(ex.cx)?)
+                };
+                let io = ex.cx.se.io_ctx();
+                for (ty, was) in &opened.versions {
+                    // A value as the statement formed it, to be judged as any stored one is (`heap_datum_check`).
+                    let formed = Record::with_stamp(vec![Datum::Null; was.natts], Stamp::new(*ty, was.version));
+                    record_version::check_fields(&env, io.config.composite_mismatch, *ty, &formed)?;
+                }
+                Ok(Some(row.to_vec()))
+            }
             Recheck::Unknown => {
                 Err(PgError::new(SqlState::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"))
             }
@@ -354,10 +401,20 @@ fn distinct(node: &PlanNode) -> bool {
     }
 }
 
+/// Whether a join node guarantees at most one inner row per outer row.
+fn is_inner_unique(node: &PlanNode) -> bool {
+    match &unwrapped(node).kind {
+        NodeKind::NestedLoop(n) => n.inner_unique,
+        NodeKind::HashJoin(n) => n.inner_unique,
+        NodeKind::MergeJoin(n) => n.inner_unique,
+        _ => false,
+    }
+}
+
 impl Join {
     /// Whether running the join again reads its output slot `slot` as it was.
-    /// A side that was made to hold each row once, and whose columns the rows above do not keep, is found again as
-    /// the inner side of a semijoin is.
+    /// A side that was made to hold each row once (or proven `inner_unique` by the planner), and
+    /// whose columns the rows above do not keep, is found again as the inner side of a semijoin is.
     fn look_up_lost(&mut self, node: &PlanNode, start: usize, from: &[Option<Place>]) {
         let (outer, inner) = match (&unwrapped(node).kind, unwrapped(node).children().as_slice()) {
             (NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_), [outer, inner]) => (*outer, *inner),
@@ -374,7 +431,7 @@ impl Join {
             return;
         }
         let lost = |mut slots: std::ops::Range<usize>| slots.all(|slot| from.get(slot).is_none_or(Option::is_none));
-        let (side, flipped) = if distinct(inner) && lost(middle..middle + inner.width()) {
+        let (side, flipped) = if (distinct(inner) || is_inner_unique(node)) && lost(middle..middle + inner.width()) {
             (inner, false)
         } else if distinct(outer) && lost(start..middle) {
             (outer, true)
@@ -561,5 +618,107 @@ impl Join {
             }
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pgarbor_plan::plan::{HashJoinNode, OutCol, ProjectNode, SeqScan, TableRef};
+
+    fn scan_node(name: &str, oid: Oid, with_rowid: bool) -> PlanNode {
+        let mut out = vec![OutCol { name: "a".to_string(), ty: TypeId::INT4 }];
+        if with_rowid {
+            out.push(OutCol { name: "ctid".to_string(), ty: TypeId::TID });
+        }
+        PlanNode {
+            kind: NodeKind::SeqScan(SeqScan {
+                table: TableRef {
+                    check_as: None,
+                    select_cols: Vec::new(),
+                    select_acl: None,
+                    oid,
+                    schema: "public".to_string(),
+                    name: name.to_string(),
+                    alias: name.to_string(),
+                    ncols: 1,
+                    col_types: vec![TypeId::INT4],
+                },
+                filter: None,
+                with_rowid,
+                system: Vec::new(),
+                needed: vec![true],
+                sample: None,
+                tid: None,
+            }),
+            out,
+            est: Default::default(),
+            vars: Vec::new(),
+            ordering: Vec::new(),
+            props: Vec::new(),
+            level: 0,
+        }
+    }
+
+    #[test]
+    fn hash_join_inner_unique_uses_lookup_for_lost_inner_side() {
+        let outer = scan_node("t", 16400, true);
+        let inner = scan_node("s", 16401, false);
+        let eq = pgarbor_sql::ir::OpRef {
+            op: 96,
+            proc: 65,
+            name: "=".to_string(),
+            volatility: pgarbor_types::catalog_data::Volatility::Immutable,
+            strict: true,
+            collation: 0,
+        };
+        let mk_join = |inner_unique: bool| PlanNode {
+            kind: NodeKind::HashJoin(Box::new(HashJoinNode {
+                join_type: JoinType::Inner,
+                inner_unique,
+                outer: outer.clone(),
+                inner: inner.clone(),
+                outer_keys: vec![BoundExpr::input_ref(0, TypeId::INT4)],
+                inner_keys: vec![BoundExpr::input_ref(0, TypeId::INT4)],
+                eq_ops: vec![eq.clone()],
+                qual: None,
+                parallel: false,
+            })),
+            out: vec![
+                OutCol { name: "a".to_string(), ty: TypeId::INT4 },
+                OutCol { name: "ctid".to_string(), ty: TypeId::TID },
+                OutCol { name: "a".to_string(), ty: TypeId::INT4 },
+            ],
+            est: Default::default(),
+            vars: Vec::new(),
+            ordering: Vec::new(),
+            props: Vec::new(),
+            level: 0,
+        };
+        let wrap = |input: PlanNode| PlanNode {
+            kind: NodeKind::Project(Box::new(ProjectNode::new(
+                input,
+                vec![BoundExpr::input_ref(0, TypeId::INT4), BoundExpr::input_ref(1, TypeId::TID)],
+            ))),
+            out: vec![
+                OutCol { name: "a".to_string(), ty: TypeId::INT4 },
+                OutCol { name: "ctid".to_string(), ty: TypeId::TID },
+            ],
+            est: Default::default(),
+            vars: Vec::new(),
+            ordering: Vec::new(),
+            props: Vec::new(),
+            level: 0,
+        };
+
+        let unique_recheck = Recheck::of_join(&wrap(mk_join(true)), 1);
+        assert!(matches!(
+            unique_recheck,
+            Some(Recheck::Project { ref input, .. })
+                if matches!(input.as_ref(), Recheck::Join(j) if j.lookup.as_ref().is_some_and(|l| !l.outer))
+        ));
+
+        // Without `inner_unique`, a lost non-distinct inner side cannot be looked up safely.
+        assert!(Recheck::of_join(&wrap(mk_join(false)), 1).is_none());
     }
 }

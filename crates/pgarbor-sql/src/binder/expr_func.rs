@@ -357,8 +357,8 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
     }
 
     // Step 5: kind dispatch.
-    if variadic_kw && matches!(resolved.kind, ProcKind::Aggregate | ProcKind::Window) {
-        return Err(PgError::unimplemented("SQL-12", format!("VARIADIC call of aggregate or window function {qdisp}")));
+    if variadic_kw && (matches!(resolved.kind, ProcKind::Window) || f.over.is_some()) {
+        return Err(PgError::unimplemented("SQL-12", format!("VARIADIC call of window function {qdisp}")));
     }
     match resolved.kind {
         ProcKind::Procedure => {
@@ -801,6 +801,7 @@ pub fn bind_sql_value_function(b: &mut Binder, op: SqlValueOp, precision: Option
         | SqlValueOp::User
         | SqlValueOp::CurrentCatalog
         | SqlValueOp::CurrentSchema => (oids::NAME, None),
+        SqlValueOp::LostColumn { expected, .. } => (expected, None),
     };
     let typmod = match (precision, prec_kind) {
         (Some(p), Some((kind, istz))) => anytime_typmod(b, kind, istz, p, pos)?,

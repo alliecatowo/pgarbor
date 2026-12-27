@@ -578,14 +578,12 @@ pub fn key_method(key: &PartitionKey) -> IndexMethod {
 const PATTERN_COMPARE: [Oid; 2] = [2166, 2180];
 
 /// Whether partitions can be told apart by `opclass`. A hash class needs its extended hash function, which is called for
-/// every row. A btree class must order its keys the way partition bounds are compared: with the comparison of the default
-/// class of the type, or of the type the class takes where the column is binary-coercible to it (`oid_ops` on `int4`).
-pub fn supports_opclass(env: &CatalogEnv, ty: Oid, opclass: Oid, method: IndexMethod) -> bool {
+/// every row. A btree class needs its order comparison function (PG `RelationBuildPartitionKey`).
+pub fn supports_opclass(env: &CatalogEnv, _ty: Oid, opclass: Oid, method: IndexMethod) -> bool {
     if method == IndexMethod::Hash {
         return index_am::support_proc(env, opclass, HASH_EXTENDED_PROC).is_some();
     }
-    let Some(proc) = index_am::support_proc(env, opclass, 1) else { return false };
-    PATTERN_COMPARE.contains(&proc) || default_compare(env, ty, method) == Some(proc) || input_order(env, ty, opclass).is_some()
+    index_am::support_proc(env, opclass, 1).is_some()
 }
 
 /// The comparison of the default btree class of `ty`.
@@ -601,6 +599,37 @@ fn input_order(env: &CatalogEnv, ty: Oid, opclass: Oid) -> Option<Oid> {
     (default_compare(env, ty, method) != Some(proc) && default_compare(env, input, method) == Some(proc)).then_some(input)
 }
 
+/// Return `(by_type, cmp_proc)` for a btree partition key item: `cmp_proc` is `0` when built-in `cmp_datums` on
+/// `by_type` matches `opclass`, otherwise the operator class's support function 1 OID (PG `RelationBuildPartitionKey`).
+fn custom_cmp_proc(env: &CatalogEnv, ty: Oid, opclass: Oid) -> (TypeId, Oid) {
+    let Some(proc) = index_am::support_proc(env, opclass, 1) else {
+        return (TypeId::of(ty), 0);
+    };
+    if let Some(input) = input_order(env, ty, opclass) {
+        return (TypeId::of(input), 0);
+    }
+    if PATTERN_COMPARE.contains(&proc) || default_compare(env, ty, IndexMethod::Btree) == Some(proc) {
+        return (TypeId::of(ty), 0);
+    }
+    let input = index_am::opclass_input_type(env, opclass)
+        .filter(|i| !pgarbor_types::registry::is_polymorphic(*i) && *i != oids::RECORD)
+        .unwrap_or(ty);
+    (TypeId::of(input), proc)
+}
+
+/// Callback invoked to evaluate a non-default btree operator class comparison function
+/// `(proc_oid, collation_oid, arg_type, left, right) -> Ordering` (PG `FunctionCall2Coll(&partsupfunc[i], ...)`).
+pub type CmpFn<'a> = dyn FnMut(Oid, Oid, TypeId, &Datum, &Datum) -> Result<Ordering> + 'a;
+
+/// Default comparator callback used when no executor callback is provided.
+/// Refuses non-default operator class comparison functions instead of falling back to built-in order.
+pub fn no_custom_cmp(_proc: Oid, _collation: Oid, _ty: TypeId, _a: &Datum, _b: &Datum) -> Result<Ordering> {
+    Err(PgError::unimplemented(
+        "SQL-30",
+        "partition bound validation with a user-defined operator class comparison function",
+    ))
+}
+
 /// How the values of one key item are ordered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeyOrder {
@@ -609,6 +638,9 @@ pub struct KeyOrder {
     /// The type whose comparison orders them.
     pub by: TypeId,
     pub collation: Oid,
+    /// Support function 1 of the operator class when it differs from the built-in default comparison of `by`
+    /// (`0` when built-in `cmp_datums` on `by` matches the operator class).
+    pub cmp_proc: Oid,
 }
 
 /// `value` as a value of `ty`, a type that its own is binary-coercible to.
@@ -654,8 +686,12 @@ pub fn key_items(env: &CatalogEnv, rel: &Relation) -> Vec<KeyItem> {
 pub fn key_orders(env: &CatalogEnv, rel: &Relation) -> Vec<KeyOrder> {
     let btree = rel.partition_key.as_ref().is_some_and(|key| key_method(key) == IndexMethod::Btree);
     let order = |item: &KeyItem| {
-        let by = input_order(env, item.ty.oid, item.opclass).filter(|_| btree).map_or(item.ty, TypeId::of);
-        KeyOrder { ty: item.ty, by, collation: placement_collation(env, rel, item.collation) }
+        let (by, cmp_proc) = if btree {
+            custom_cmp_proc(env, item.ty.oid, item.opclass)
+        } else {
+            (item.ty, 0)
+        };
+        KeyOrder { ty: item.ty, by, collation: placement_collation(env, rel, item.collation), cmp_proc }
     };
     key_items(env, rel).iter().map(order).collect()
 }
@@ -1051,8 +1087,8 @@ fn partition_terms(env: &CatalogEnv, parent: Oid, child: Oid, asked: Oid, detach
                     }
                     let mut failed = None;
                     values.sort_by(|a, b| {
-                        let by = input_order(env, k.ty.oid, k.opclass).map_or(k.ty, TypeId::of);
-                        cmp_key(env, &[KeyOrder { ty: k.ty, by, collation: k.collation }], 0, &a.0, &b.0).unwrap_or_else(|e| {
+                        let (by, cmp_proc) = custom_cmp_proc(env, k.ty.oid, k.opclass);
+                        cmp_key(env, &[KeyOrder { ty: k.ty, by, collation: k.collation, cmp_proc }], 0, &a.0, &b.0).unwrap_or_else(|e| {
                             failed = Some(e);
                             Ordering::Equal
                         })
@@ -1108,10 +1144,29 @@ pub fn all_partitions_of(snap: &CatalogSnapshot, parent: Oid) -> Result<Vec<(Oid
 // Comparisons
 // ---------------------------------------------------------------------------------------------
 
-/// `a` against `b` as values of key item `i`, in the order of its collation.
+/// `a` against `b` as values of key item `i`, in the order of its collation (PG `FunctionCall2Coll`).
 pub fn cmp_key(env: &dyn TypeEnv, keys: &[KeyOrder], i: usize, a: &Datum, b: &Datum) -> Result<Ordering> {
-    let text = KeyOrder { ty: TypeId::TEXT, by: TypeId::TEXT, collation: 0 };
+    cmp_key_with(env, keys, i, a, b, &mut no_custom_cmp)
+}
+
+/// [`cmp_key`] using `cmp` when the key item has a non-default operator class comparison function.
+/// PG `FunctionCall2Coll(&partsupfunc[i], partcollation[i], a, b)`.
+pub fn cmp_key_with(
+    env: &dyn TypeEnv,
+    keys: &[KeyOrder],
+    i: usize,
+    a: &Datum,
+    b: &Datum,
+    cmp: &mut CmpFn<'_>,
+) -> Result<Ordering> {
+    let text = KeyOrder { ty: TypeId::TEXT, by: TypeId::TEXT, collation: 0, cmp_proc: 0 };
     let key = keys.get(i).copied().unwrap_or(text);
+    if key.cmp_proc != 0 {
+        if key.by == key.ty {
+            return cmp(key.cmp_proc, key.collation, key.by, a, b);
+        }
+        return cmp(key.cmp_proc, key.collation, key.by, &read_as(a, key.by), &read_as(b, key.by));
+    }
     if key.by == key.ty {
         return with_collation(env, key.collation, |env| cmp_datums(env, key.by, a, b));
     }
@@ -1123,15 +1178,21 @@ fn key_types_only(keys: &[KeyOrder]) -> Vec<TypeId> {
 }
 
 /// Compare a range bound value list with a key tuple's prefix: `bound` vs `key` (PG
-/// `partition_rbound_datum_cmp`, sign reversed: this returns the ordering of the BOUND).
-fn cmp_bound_key(env: &dyn TypeEnv, keys: &[KeyOrder], bound: &[RangeDatum], key: &[Datum]) -> Result<Ordering> {
+/// `partition_rbound_datum_cmp`).
+fn cmp_bound_key_with(
+    env: &dyn TypeEnv,
+    keys: &[KeyOrder],
+    bound: &[RangeDatum],
+    key: &[Datum],
+    cmp: &mut CmpFn<'_>,
+) -> Result<Ordering> {
     for (i, b) in bound.iter().enumerate() {
         let o = match b {
             RangeDatum::MinValue => Ordering::Less,
             RangeDatum::MaxValue => Ordering::Greater,
             RangeDatum::Value(v) => {
                 let k = key.get(i).cloned().unwrap_or(Datum::Null);
-                cmp_key(env, keys, i, v, &k)?
+                cmp_key_with(env, keys, i, v, &k, cmp)?
             }
         };
         if o != Ordering::Equal {
@@ -1143,6 +1204,17 @@ fn cmp_bound_key(env: &dyn TypeEnv, keys: &[KeyOrder], bound: &[RangeDatum], key
 
 /// Compare two range bound value lists (MINVALUE < any value < MAXVALUE).
 pub fn cmp_bounds(env: &dyn TypeEnv, keys: &[KeyOrder], a: &[RangeDatum], b: &[RangeDatum]) -> Result<Ordering> {
+    cmp_bounds_with(env, keys, a, b, &mut no_custom_cmp)
+}
+
+/// [`cmp_bounds`] using `cmp` for non-default operator class comparison functions (PG `partition_rbound_cmp`).
+pub fn cmp_bounds_with(
+    env: &dyn TypeEnv,
+    keys: &[KeyOrder],
+    a: &[RangeDatum],
+    b: &[RangeDatum],
+    cmp: &mut CmpFn<'_>,
+) -> Result<Ordering> {
     for i in 0..a.len().max(b.len()) {
         let rank = |d: Option<&RangeDatum>| match d {
             Some(RangeDatum::MinValue) => 0,
@@ -1152,7 +1224,7 @@ pub fn cmp_bounds(env: &dyn TypeEnv, keys: &[KeyOrder], a: &[RangeDatum], b: &[R
         let (x, y) = (a.get(i), b.get(i));
         let o = match (x, y) {
             (Some(RangeDatum::Value(p)), Some(RangeDatum::Value(q))) => {
-                cmp_key(env, keys, i, p, q)?
+                cmp_key_with(env, keys, i, p, q, cmp)?
             }
             _ => rank(x).cmp(&rank(y)),
         };
@@ -1176,6 +1248,18 @@ pub fn bound_accepts(
     key: &[Datum],
     row_hash: &mut dyn FnMut() -> Result<u64>,
 ) -> Result<bool> {
+    bound_accepts_with(env, keys, bound, key, row_hash, &mut no_custom_cmp)
+}
+
+/// [`bound_accepts`] using `cmp` for non-default operator class comparison functions.
+pub fn bound_accepts_with(
+    env: &dyn TypeEnv,
+    keys: &[KeyOrder],
+    bound: &ResolvedBound,
+    key: &[Datum],
+    row_hash: &mut dyn FnMut() -> Result<u64>,
+    cmp: &mut CmpFn<'_>,
+) -> Result<bool> {
     match bound {
         ResolvedBound::Default => Ok(false),
         ResolvedBound::List(vals) => {
@@ -1184,7 +1268,7 @@ pub fn bound_accepts(
                 if v.is_null() != k.is_null() {
                     continue;
                 }
-                if k.is_null() || cmp_key(env, keys, 0, v, &k)? == Ordering::Equal {
+                if k.is_null() || cmp_key_with(env, keys, 0, v, &k, cmp)? == Ordering::Equal {
                     return Ok(true);
                 }
             }
@@ -1194,8 +1278,8 @@ pub fn bound_accepts(
             if key.iter().any(|d| d.is_null()) {
                 return Ok(false);
             }
-            Ok(cmp_bound_key(env, keys, lower, key)? != Ordering::Greater
-                && cmp_bound_key(env, keys, upper, key)? == Ordering::Greater)
+            Ok(cmp_bound_key_with(env, keys, lower, key, cmp)? != Ordering::Greater
+                && cmp_bound_key_with(env, keys, upper, key, cmp)? == Ordering::Greater)
         }
         ResolvedBound::Hash { modulus, remainder } => {
             let h = row_hash()?;
@@ -1284,6 +1368,20 @@ pub fn check_new_partition_bound(
     existing: &[(String, ResolvedBound)],
     pos: &BoundPositions,
 ) -> Result<()> {
+    check_new_partition_bound_with(env, keys, new_name, new_bound, existing, pos, &mut no_custom_cmp)
+}
+
+/// [`check_new_partition_bound`] using `cmp` for non-default operator class comparison functions
+/// (PG `check_new_partition_bound`).
+pub fn check_new_partition_bound_with(
+    env: &dyn TypeEnv,
+    keys: &[KeyOrder],
+    new_name: &str,
+    new_bound: &ResolvedBound,
+    existing: &[(String, ResolvedBound)],
+    pos: &BoundPositions,
+    cmp: &mut CmpFn<'_>,
+) -> Result<()> {
     let overlap = |other: &str, at: Option<u32>| {
         let e = PgError::new(
             SqlState::INVALID_OBJECT_DEFINITION,
@@ -1314,7 +1412,7 @@ pub fn check_new_partition_bound(
                         for o in other {
                             let same = match (v.is_null(), o.is_null()) {
                                 (true, true) => true,
-                                (false, false) => cmp_key(env, keys, 0, v, o)? == Ordering::Equal,
+                                (false, false) => cmp_key_with(env, keys, 0, v, o, cmp)? == Ordering::Equal,
                                 _ => false,
                             };
                             if same {
@@ -1326,7 +1424,7 @@ pub fn check_new_partition_bound(
             }
         }
         ResolvedBound::Range { lower, upper } => {
-            if let Some(i) = first_difference_gt(env, keys, lower, upper)? {
+            if let Some(i) = first_difference_gt_with(env, keys, lower, upper, cmp)? {
                 let e = PgError::new(
                     SqlState::INVALID_OBJECT_DEFINITION,
                     format!("empty range bound specified for partition \"{new_name}\""),
@@ -1346,14 +1444,16 @@ pub fn check_new_partition_bound(
             let mut next: Option<(&String, &Vec<RangeDatum>)> = None;
             for (name, b) in existing {
                 if let ResolvedBound::Range { lower: l2, upper: u2 } = b {
-                    if cmp_bounds(env, keys, l2, lower)? != Ordering::Greater && cmp_bounds(env, keys, lower, u2)? == Ordering::Less {
+                    if cmp_bounds_with(env, keys, l2, lower, cmp)? != Ordering::Greater
+                        && cmp_bounds_with(env, keys, lower, u2, cmp)? == Ordering::Less
+                    {
                         containing = Some(name);
                         break;
                     }
-                    if cmp_bounds(env, keys, l2, lower)? == Ordering::Greater {
+                    if cmp_bounds_with(env, keys, l2, lower, cmp)? == Ordering::Greater {
                         let better = match next {
                             None => true,
-                            Some((_, nl)) => cmp_bounds(env, keys, l2, nl)? == Ordering::Less,
+                            Some((_, nl)) => cmp_bounds_with(env, keys, l2, nl, cmp)? == Ordering::Less,
                         };
                         if better {
                             next = Some((name, l2));
@@ -1362,15 +1462,16 @@ pub fn check_new_partition_bound(
                 }
             }
             if let Some(name) = containing {
-                let at = match diff_index(env, keys, lower, existing_lower(existing, name))? {
+                // PG reports the key where the last comparison of its search of all bounds differed.
+                let at = match last_probe_with(env, keys, existing, lower, cmp)? {
                     Some(i) => pos.lower.get(i).copied().flatten(),
                     None => pos.lower.first().copied().flatten(),
                 };
                 return Err(overlap(name, at));
             }
             if let Some((name, nl)) = next {
-                if cmp_bounds(env, keys, nl, upper)? == Ordering::Less {
-                    let at = match diff_index(env, keys, upper, nl)? {
+                if cmp_bounds_with(env, keys, nl, upper, cmp)? == Ordering::Less {
+                    let at = match diff_index_with(env, keys, upper, nl, cmp)? {
                         Some(i) => pos.upper.get(i).copied().flatten(),
                         None => pos.upper.first().copied().flatten(),
                     };
@@ -1439,21 +1540,62 @@ pub fn check_new_partition_bound(
     Ok(())
 }
 
-fn existing_lower<'a>(existing: &'a [(String, ResolvedBound)], name: &str) -> &'a [RangeDatum] {
-    for (n, b) in existing {
-        if n == name {
-            if let ResolvedBound::Range { lower, .. } = b {
-                return lower;
+/// Index of the first column where `a` and `b` differ (None when equal).
+/// The first key item at which `probe` differs from the last bound that PG's `partition_range_bsearch` compares it with.
+fn last_probe_with(
+    env: &dyn TypeEnv,
+    keys: &[KeyOrder],
+    existing: &[(String, ResolvedBound)],
+    probe: &[RangeDatum],
+    cmp: &mut CmpFn<'_>,
+) -> Result<Option<usize>> {
+    // Each distinct bound, and whether it ends a partition: PG `boundinfo->datums` and `indexes`.
+    let mut bounds: Vec<(&[RangeDatum], bool)> = Vec::new();
+    for (_, bound) in existing {
+        let ResolvedBound::Range { lower, upper } = bound else { continue };
+        for (end, is_upper) in [(lower, false), (upper, true)] {
+            let mut at = 0;
+            let mut seen = false;
+            while let Some((other, ends)) = bounds.get_mut(at) {
+                match cmp_bounds_with(env, keys, other, end, cmp)? {
+                    Ordering::Less => at += 1,
+                    order => {
+                        seen = order == Ordering::Equal;
+                        *ends |= seen && is_upper;
+                        break;
+                    }
+                }
+            }
+            if !seen {
+                bounds.insert(at, (end, is_upper));
             }
         }
     }
-    &[]
+    let (mut low, mut high, mut last) = (0, bounds.len(), None);
+    while low < high {
+        let middle = (low + high - 1) / 2;
+        let Some((bound, ends)) = bounds.get(middle) else { break };
+        last = diff_index_with(env, keys, bound, probe, cmp)?;
+        match cmp_bounds_with(env, keys, bound, probe, cmp)? {
+            Ordering::Less => low = middle + 1,
+            // The probe is a lower bound: it sorts after an upper bound of the same values.
+            Ordering::Equal if *ends => low = middle + 1,
+            Ordering::Equal => break,
+            Ordering::Greater => high = middle,
+        }
+    }
+    Ok(last)
 }
 
-/// Index of the first column where `a` and `b` differ (None when equal).
-fn diff_index(env: &dyn TypeEnv, keys: &[KeyOrder], a: &[RangeDatum], b: &[RangeDatum]) -> Result<Option<usize>> {
+fn diff_index_with(
+    env: &dyn TypeEnv,
+    keys: &[KeyOrder],
+    a: &[RangeDatum],
+    b: &[RangeDatum],
+    cmp: &mut CmpFn<'_>,
+) -> Result<Option<usize>> {
     for i in 0..a.len().min(b.len()) {
-        if cmp_bounds(env, keys.get(i..).unwrap_or_default(), &a[i..=i], &b[i..=i])? != Ordering::Equal {
+        if cmp_bounds_with(env, keys.get(i..).unwrap_or_default(), &a[i..=i], &b[i..=i], cmp)? != Ordering::Equal {
             return Ok(Some(i));
         }
     }
@@ -1462,11 +1604,17 @@ fn diff_index(env: &dyn TypeEnv, keys: &[KeyOrder], a: &[RangeDatum], b: &[Range
 
 /// For an empty range check: the column index where `lower >= upper` is decided, `None` when
 /// lower < upper.
-fn first_difference_gt(env: &dyn TypeEnv, keys: &[KeyOrder], lower: &[RangeDatum], upper: &[RangeDatum]) -> Result<Option<usize>> {
-    if cmp_bounds(env, keys, lower, upper)? == Ordering::Less {
+fn first_difference_gt_with(
+    env: &dyn TypeEnv,
+    keys: &[KeyOrder],
+    lower: &[RangeDatum],
+    upper: &[RangeDatum],
+    cmp: &mut CmpFn<'_>,
+) -> Result<Option<usize>> {
+    if cmp_bounds_with(env, keys, lower, upper, cmp)? == Ordering::Less {
         return Ok(None);
     }
-    Ok(Some(diff_index(env, keys, lower, upper)?.unwrap_or(0)))
+    Ok(Some(diff_index_with(env, keys, lower, upper, cmp)?.unwrap_or(0)))
 }
 
 /// `(1, MAXVALUE)` style text of a resolved range bound (error details).
@@ -1531,6 +1679,17 @@ mod tests {
 /// (NULL-only partitions after), hash by (modulus, remainder), DEFAULT last. Unparsable bounds
 /// keep OID order.
 pub fn order_partitions(snap: &CatalogSnapshot, parent: &Relation, children: Vec<Oid>) -> Vec<Oid> {
+    order_partitions_with(snap, parent, children, &mut no_custom_cmp)
+}
+
+/// [`order_partitions`] using `cmp` for non-default operator class comparison functions.
+/// If a comparison fails (e.g., no executor callback for a user-defined opclass), falls back to OID order.
+pub fn order_partitions_with(
+    snap: &CatalogSnapshot,
+    parent: &Relation,
+    children: Vec<Oid>,
+    cmp: &mut CmpFn<'_>,
+) -> Vec<Oid> {
     let env = crate::env::CatalogEnv::with_default_path(snap.clone());
     let keys = key_orders(&env, parent);
     let types = key_types_only(&keys);
@@ -1546,7 +1705,7 @@ pub fn order_partitions(snap: &CatalogSnapshot, parent: &Relation, children: Vec
         ResolvedBound::List(v) if v.iter().all(|d| d.is_null()) => 2,
         _ => 1,
     };
-    let first = |b: &ResolvedBound| -> Option<Datum> {
+    let mut first = |b: &ResolvedBound| -> Option<Datum> {
         match b {
             ResolvedBound::List(v) => {
                 let mut best: Option<Datum> = None;
@@ -1554,7 +1713,7 @@ pub fn order_partitions(snap: &CatalogSnapshot, parent: &Relation, children: Vec
                     let better = match &best {
                         None => true,
                         Some(cur) => {
-                            cmp_key(&env, &keys, 0, d, cur).ok() == Some(Ordering::Less)
+                            cmp_key_with(&env, &keys, 0, d, cur, cmp).ok() == Some(Ordering::Less)
                         }
                     };
                     if better {
@@ -1566,18 +1725,24 @@ pub fn order_partitions(snap: &CatalogSnapshot, parent: &Relation, children: Vec
             _ => None,
         }
     };
-    items.sort_by(|(ao, a), (bo, b)| {
+    let firsts: Vec<Option<Datum>> = items.iter().map(|(_, b)| first(b)).collect();
+    let mut indexed: Vec<(usize, Oid, ResolvedBound)> = items
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (o, b))| (idx, o, b))
+        .collect();
+    indexed.sort_by(|(ai, ao, a), (bi, bo, b)| {
         let r = rank(a).cmp(&rank(b));
         if r != Ordering::Equal {
             return r;
         }
         let o = match (a, b) {
             (ResolvedBound::Range { lower: la, .. }, ResolvedBound::Range { lower: lb, .. }) => {
-                cmp_bounds(&env, &keys, la, lb).unwrap_or(Ordering::Equal)
+                cmp_bounds_with(&env, &keys, la, lb, cmp).unwrap_or(Ordering::Equal)
             }
-            (ResolvedBound::List(_), ResolvedBound::List(_)) => match (first(a), first(b)) {
+            (ResolvedBound::List(_), ResolvedBound::List(_)) => match (firsts.get(*ai).and_then(Option::as_ref), firsts.get(*bi).and_then(Option::as_ref)) {
                 (Some(x), Some(y)) => {
-                    cmp_key(&env, &keys, 0, &x, &y).unwrap_or(Ordering::Equal)
+                    cmp_key_with(&env, &keys, 0, x, y, cmp).unwrap_or(Ordering::Equal)
                 }
                 _ => Ordering::Equal,
             },
@@ -1588,5 +1753,5 @@ pub fn order_partitions(snap: &CatalogSnapshot, parent: &Relation, children: Vec
         };
         o.then(ao.cmp(bo))
     });
-    items.into_iter().map(|(o, _)| o).collect()
+    indexed.into_iter().map(|(_, o, _)| o).collect()
 }

@@ -1,0 +1,133 @@
+//! `postmaster.pid` (PostgreSQL `utils/init/miscinit.c`, `CreateLockFile` and `AddToDataDirLockFile`).
+//!
+//! A database is one file, so its lock file is `<db>.postmaster.pid` beside it; the server's sessions read
+//! it as `postmaster.pid`. Lines: pid, data directory, start time (epoch seconds), port, first socket
+//! directory, listen address, shared memory key (empty: there is no shared memory segment), status.
+//! `serve` writes it before it listens and removes it at a clean stop. The database file's own lock is what
+//! keeps a second server out; this file is stale when its process is gone.
+use crate::ctx::CliError;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn path(db: &Path) -> PathBuf {
+    pgarbor::server_lock_file(db)
+}
+
+pub struct PidFile {
+    path: PathBuf,
+    data_dir: String,
+    started: u64,
+}
+
+/// What the lines of the file say besides the process and the directory.
+#[derive(Default)]
+pub struct Listening<'a> {
+    pub port: u16,
+    pub socket_dir: Option<&'a str>,
+    pub host: &'a str,
+}
+
+impl PidFile {
+    /// Take the lock file, replacing a stale one. An error is PostgreSQL's refusal to start.
+    pub fn create(db: &Path, listening: &Listening<'_>) -> Result<PidFile, CliError> {
+        let path = path(db);
+        match std::fs::read_to_string(&path) {
+            Ok(old) => check_stale(&path, &old)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(CliError::refused(format!("could not open lock file \"{}\": {e}", path.display()))),
+        }
+        let data_dir = std::fs::canonicalize(db)
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.display().to_string()))
+            .unwrap_or_default();
+        let started = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let file = PidFile { path, data_dir, started };
+        file.write(listening, "starting")?;
+        Ok(file)
+    }
+
+    /// Rewrite the file with what the server now listens on.
+    pub fn ready(&self, listening: &Listening<'_>) -> Result<(), CliError> {
+        self.write(listening, "ready   ")
+    }
+
+    fn write(&self, l: &Listening<'_>, status: &str) -> Result<(), CliError> {
+        let text = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n\n{status}\n",
+            std::process::id(),
+            self.data_dir,
+            self.started,
+            l.port,
+            l.socket_dir.unwrap_or(""),
+            l.host,
+        );
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options
+            .open(&self.path)
+            .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()))
+            .map_err(|e| CliError::refused(format!("could not write lock file \"{}\": {e}", self.path.display())))
+    }
+
+    pub fn remove(self) -> Result<(), CliError> {
+        match std::fs::remove_file(&self.path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(CliError::refused(format!("could not remove lock file \"{}\": {e}", self.path.display())))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// `CreateLockFile` on an existing file: it may be replaced unless it names another live process.
+fn check_stale(path: &Path, old: &str) -> Result<(), CliError> {
+    let shown = path.display();
+    if old.is_empty() {
+        return Err(CliError::refused(format!(
+            "lock file \"{shown}\" is empty\nHINT:  Either another server is starting, or the lock file is the remnant of a previous server startup crash."
+        )));
+    }
+    let pid = old.lines().next().and_then(|l| l.trim().parse::<i64>().ok()).map(i64::unsigned_abs);
+    let Some(pid) = pid.and_then(|p| u32::try_from(p).ok()).filter(|p| *p != 0) else {
+        return Err(CliError::refused(format!("bogus data in lock file \"{shown}\"")));
+    };
+    #[cfg(unix)]
+    let parent = std::os::unix::process::parent_id();
+    #[cfg(not(unix))]
+    let parent = 0;
+    // A process of another user cannot be signalled, and cannot be this database's server.
+    if pid != std::process::id() && pid != parent && crate::signals::send_signal(pid, 0) {
+        return Err(CliError::refused(format!(
+            "lock file \"{shown}\" already exists\nHINT:  Is another postmaster (PID {pid}) running?"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stale_lock_file_is_replaced_and_a_live_one_refused() {
+        let dir = tempfile::tempdir().expect("dir");
+        let db = dir.path().join("a.pga");
+        let here = Listening { port: 5, socket_dir: None, host: "127.0.0.1" };
+        std::fs::write(path(&db), "999999999\n").expect("stale");
+        let file = PidFile::create(&db, &here).expect("stale is replaced");
+        file.ready(&here).expect("ready");
+        let text = std::fs::read_to_string(path(&db)).expect("read");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 8);
+        assert_eq!((lines[0], lines[3], lines[7]), (std::process::id().to_string().as_str(), "5", "ready   "));
+        file.remove().expect("removed");
+        assert!(!path(&db).exists());
+        for bad in ["", "x\n"] {
+            std::fs::write(path(&db), bad).expect("write");
+            assert!(PidFile::create(&db, &here).is_err(), "{bad:?}");
+        }
+    }
+}

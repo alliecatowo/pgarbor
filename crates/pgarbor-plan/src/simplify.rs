@@ -45,7 +45,7 @@ use pgarbor_sql::ir::{
 };
 use pgarbor_types::array::subscript::{self, Subscript};
 use pgarbor_types::cast::{apply_cast, CastPlan, CastStep};
-use pgarbor_catalog::model::Function;
+use pgarbor_catalog::model::{FuncKind, FuncVolatility, Function};
 use pgarbor_types::catalog_data::{builtin_operator, builtin_proc, procs_with_prosrc, Volatility};
 
 /// `pg_language.oid` of `internal`.
@@ -54,7 +54,7 @@ use pgarbor_types::compare::cmp_datums;
 use pgarbor_types::context::{FuncCtx, TestSession};
 use pgarbor_types::func::{self, FuncHandle, FuncImpl};
 use pgarbor_types::text::collate::with_collation;
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::{Datum, TypeEnv, TypeId};
 
 use pgarbor_sql::binder::rule_walk::walk_expr;
 use crate::context::{PlanContext, PlannerState};
@@ -92,6 +92,16 @@ pub fn simplify_expr(st: &mut PlannerState, mut e: BoundExpr) -> Result<BoundExp
 /// TRUE conjuncts; a constant FALSE/NULL conjunct collapses the list to the single `false` constant
 /// (callers then emit a `Result` with one-time filter false).
 pub fn simplify_quals(st: &mut PlannerState, quals: Vec<BoundExpr>) -> Result<Vec<BoundExpr>> {
+    simplify_quals_inner(st, quals, false)
+}
+
+/// Like [`simplify_quals`], for outer-join `ON` clauses where PG preserves `NULL::boolean`
+/// instead of folding it to `false` (matching `Join Filter: NULL::boolean`).
+pub fn simplify_join_quals(st: &mut PlannerState, quals: Vec<BoundExpr>) -> Result<Vec<BoundExpr>> {
+    simplify_quals_inner(st, quals, true)
+}
+
+fn simplify_quals_inner(st: &mut PlannerState, quals: Vec<BoundExpr>, keep_null: bool) -> Result<Vec<BoundExpr>> {
     let mut out: Vec<BoundExpr> = Vec::with_capacity(quals.len());
     for q in quals {
         for c in split_conjuncts(q) {
@@ -100,7 +110,7 @@ pub fn simplify_quals(st: &mut PlannerState, quals: Vec<BoundExpr>) -> Result<Ve
                 if part.is_true_const() {
                     continue;
                 }
-                if part.is_false_const() || part.is_null_const() {
+                if part.is_false_const() || (!keep_null && part.is_null_const()) {
                     return Ok(vec![BoundExpr::bool_const(false)]);
                 }
                 match without_unmet_arms(part) {
@@ -202,6 +212,7 @@ fn simp_node(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Resul
         kind @ ExprKind::SqlJson(_) => simp_json(ctx, BoundExpr { kind, ty, collation }, case_val),
         kind => {
             let e = BoundExpr { kind, ty, collation }.map_children(&mut |c| simp(ctx, c, case_val))?;
+            let e = uncheck_dummy_domain(ctx, e);
             if let Some(d) = try_fold(ctx, &e)? {
                 return Ok(BoundExpr::constant(d, ty));
             }
@@ -390,13 +401,25 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
             if f.retset || f.variadic || f.volatility != Volatility::Immutable || reads_time_zone(f.func) {
                 return Ok(None);
             }
-            fold_call(ctx, f.func, f.input_collation, &f.args, e.ty)
+            if let Some(d) = fold_call(ctx, f.func, f.input_collation, &f.args, e.ty)? {
+                return Ok(Some(d));
+            }
+            if f.func >= pgarbor_common::FIRST_NORMAL_OID {
+                return Ok(fold_plpgsql_call(ctx, f.func, f.input_collation, f.strict, &f.args, e.ty));
+            }
+            Ok(None)
         }
         ExprKind::Op(o) => {
             if o.op.volatility != Volatility::Immutable {
                 return Ok(None);
             }
-            fold_call(ctx, o.op.proc, o.op.collation, &o.args, e.ty)
+            if let Some(d) = fold_call(ctx, o.op.proc, o.op.collation, &o.args, e.ty)? {
+                return Ok(Some(d));
+            }
+            if o.op.proc >= pgarbor_common::FIRST_NORMAL_OID {
+                return Ok(fold_plpgsql_call(ctx, o.op.proc, o.op.collation, o.op.strict, &o.args, e.ty));
+            }
+            Ok(None)
         }
         ExprKind::DistinctFrom(d) => {
             if d.eq.volatility != Volatility::Immutable || d.eq.collation != 0 {
@@ -459,7 +482,7 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
                 Some(v) => v,
                 None => return Ok(None),
             };
-            if !cast_foldable(&c.plan) || element_rights_withdrawn(ctx, &c.plan) {
+            if !cast_foldable_in(ctx, &c.plan) || element_rights_withdrawn(ctx, &c.plan) {
                 return Ok(None);
             }
             with_ctx(ctx, &[c.arg.ty], e.ty, |fc| apply_cast(&c.plan, v.clone(), fc)).map(Some)
@@ -478,7 +501,7 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
             Ok(Some(Datum::Array(Box::new(arr))))
         }
         ExprKind::Row(r) => {
-            let stamped = |values| Datum::Record(pgarbor_types::record_version::planned(ctx.env, e.ty.oid, r.version, values));
+            let stamped = |values| Datum::Record(pgarbor_types::record_version::planned(ctx.env, e.ty, r.version, values));
             Ok(const_values(&r.args).map(stamped))
         }
         ExprKind::FieldSelect(f) => match f.arg.as_const() {
@@ -593,6 +616,42 @@ pub(crate) fn fold_call(
         with_collation(fc.env, collation, |env| h.call(&vals, &FuncCtx { env, collation, ..*fc }))
     })
     .map(Some)
+}
+
+/// Fold a call of an immutable, non-SRF PL/pgSQL function via the host-installed callback
+/// (`context::try_eval_plpgsql`). Returns `None` cleanly when no callback is installed,
+/// arguments are not all constants, metadata disqualifies folding, or execution errors.
+fn fold_plpgsql_call(
+    ctx: &PlanContext,
+    proc: Oid,
+    collation: Oid,
+    strict: bool,
+    args: &[BoundExpr],
+    result_ty: TypeId,
+) -> Option<Datum> {
+    if collation == pgarbor_types::oids::INDETERMINATE_COLLATION || result_ty.oid == pgarbor_types::oids::RECORD {
+        return None;
+    }
+    let f = ctx.env.snapshot().function(proc)?;
+    if f.language != pgarbor_catalog::builtin::LANG_PLPGSQL
+        || f.kind != FuncKind::Function
+        || f.retset
+        || f.volatility != FuncVolatility::Immutable
+        || f.security_definer
+        || f.acl.is_some()
+        || !f.config.is_empty()
+    {
+        return None;
+    }
+    let vals = const_values(args)?;
+    if strict && vals.iter().any(Datum::is_null) {
+        ctx.functions.note_folded(proc);
+        return Some(Datum::Null);
+    }
+    let arg_types: Vec<TypeId> = args.iter().map(|a| a.ty).collect();
+    let out = crate::context::try_eval_plpgsql(proc, &vals, &arg_types, result_ty, collation)?;
+    ctx.functions.note_folded(proc);
+    Some(out)
 }
 
 /// `x op ANY/ALL (array)` with constant operands (PG `ExecEvalScalarArrayOp` semantics).
@@ -737,6 +796,27 @@ fn cast_foldable(plan: &CastPlan) -> bool {
     plan.steps.iter().all(step_foldable)
 }
 
+fn cast_foldable_in(ctx: &PlanContext, plan: &CastPlan) -> bool {
+    plan.steps.iter().all(|step| match step {
+        CastStep::RecordCoerce { .. } if ctx.env.rowtype_inherits(plan.from.oid, plan.to.oid) => {
+            let (Some(from_fields), Some(to_fields)) = (
+                ctx.env.composite_fields(plan.from.oid),
+                ctx.env.composite_fields(plan.to.oid),
+            ) else {
+                return false;
+            };
+            to_fields.iter().filter(|tf| !tf.dropped).all(|tf| {
+                from_fields
+                    .iter()
+                    .find(|sf| !sf.dropped && sf.name == tf.name)
+                    .and_then(|sf| pgarbor_types::cast::plan_cast(ctx.env, sf.type_id, tf.type_id, plan.context).ok())
+                    .is_some_and(|fp| cast_foldable_in(ctx, &fp))
+            })
+        }
+        other => step_foldable(other),
+    })
+}
+
 fn step_foldable(step: &CastStep) -> bool {
     match step {
         CastStep::Relabel | CastStep::Typmod { .. } => true,
@@ -754,9 +834,11 @@ fn step_foldable(step: &CastStep) -> bool {
                 && !(from.oid == TypeId::INTERVAL.oid && is_text_like(to.oid))
                 && !(is_text_like(from.oid) && to.oid == TypeId::INTERVAL.oid)
                 && from.oid != TypeId::BYTEA.oid
-                // `record_out` is STABLE (as are the outputs of most other user-defined types):
+                // `record_in` and `record_out` are STABLE (as are the I/O functions of most other user-defined types):
                 // a composite constant is read with the definition its type has at run time.
                 && !((from.oid == TypeId::RECORD.oid || from.oid >= 10000) && is_text_like(to.oid))
+                && !((is_text_like(from.oid) || from.oid == pgarbor_types::oids::CSTRING)
+                    && (to.oid == TypeId::RECORD.oid || to.oid >= 10000))
                 // `array_in` and `array_out` are STABLE.
                 && !is_array(from.oid)
                 && !is_array(to.oid)
@@ -809,9 +891,31 @@ fn rewrite(e: BoundExpr) -> BoundExpr {
             }
         }
         ExprKind::Cast(c) => rewrite_cast(*c, ty),
+        ExprKind::NullTest(test) => split_row_test(*test, ty),
+        ExprKind::FieldSelect(f) => simplify_field_select(*f, ty, collation),
         ExprKind::Op(o) => truth_comparison(*o).unwrap_or_else(|o| BoundExpr { kind: ExprKind::Op(Box::new(o)), ty, collation }),
         kind => BoundExpr { kind, ty, collation },
     }
+}
+
+/// Extract the selected field directly from a `Row(...)` constructor when no sibling field is
+/// volatile or contains a subplan (matching PG `eval_const_expressions` / `ROW(a, b).b -> b`).
+fn simplify_field_select(f: pgarbor_sql::ir::FieldSelect, ty: TypeId, collation: Oid) -> BoundExpr {
+    if let ExprKind::Row(row) = &f.arg.kind
+        && !row.explicit_cast
+        && row.version.is_none()
+        && let Some(idx) = usize::try_from(f.field).ok().and_then(|n| n.checked_sub(1))
+        && idx < row.args.len()
+        && row.args[idx].ty.oid == ty.oid
+        && row.args.iter().enumerate().all(|(i, a)| {
+            i == idx
+                || (a.volatility() == Volatility::Immutable
+                    && !a.any(&mut |x| matches!(x.kind, ExprKind::SubLink(_) | ExprKind::SubPlan(_))))
+        })
+    {
+        return row.args[idx].clone();
+    }
+    BoundExpr { kind: ExprKind::FieldSelect(Box::new(f)), ty, collation }
 }
 
 /// `x = true`, `x <> false` as `x`, and `x = false`, `x <> true` as `NOT x` (PG `simplify_boolean_equality`).
@@ -842,6 +946,32 @@ const BOOL_EQUAL: Oid = 91;
 const BOOL_NOT_EQUAL: Oid = 85;
 
 /// AND (`is_and`) or OR of `args`: flatten same-operator children, absorb constants.
+/// A test of a `ROW(..)` for NULL is one test of each field (PG `eval_const_expressions_mutator`, `T_NullTest`): a
+/// constant field answers at once or drops out, and the others are tested as values, not as rows.
+fn split_row_test(test: NullTest, ty: TypeId) -> BoundExpr {
+    let NullTest { arg, is_null, row_semantics } = test;
+    match arg.kind {
+        ExprKind::Row(row) if row_semantics => {
+            let mut tests = Vec::with_capacity(row.args.len());
+            for field in row.args {
+                match field.as_const() {
+                    Some(d) if d.is_null() != is_null => return BoundExpr::constant(Datum::Bool(false), ty),
+                    Some(_) => {}
+                    None => {
+                        let test = NullTest { arg: field, is_null, row_semantics: false };
+                        tests.push(BoundExpr { kind: ExprKind::NullTest(Box::new(test)), ty, collation: 0 });
+                    }
+                }
+            }
+            simplify_bool(tests, ty, true)
+        }
+        kind => {
+            let arg = BoundExpr { kind, ty: arg.ty, collation: arg.collation };
+            BoundExpr { kind: ExprKind::NullTest(Box::new(NullTest { arg, is_null, row_semantics })), ty, collation: 0 }
+        }
+    }
+}
+
 fn simplify_bool(args: Vec<BoundExpr>, ty: TypeId, is_and: bool) -> BoundExpr {
     let mut out: Vec<BoundExpr> = Vec::with_capacity(args.len());
     let mut have_null = false;
@@ -1005,6 +1135,57 @@ fn negated_op(op: &OpRef, left: Oid, right: Option<Oid>) -> Option<OpRef> {
         strict: p.strict,
         collation: op.collation,
     })
+}
+
+/// PG `eval_const_expressions_mutator` (`T_CoerceToDomain`): replace a constraint-free domain
+/// coercion with a plain `Relabel` cast so stacked no-op casts collapse in `rewrite_cast`
+/// (e.g. `((f1)::information_schema.sql_identifier)::name` -> `f1`).
+///
+/// Array/composite literals carrying domain elements also use `CoerceToDomain` with a non-domain
+/// type OID; those must be preserved because `is_constrained_domain` only inspects `TypeDef::Domain`.
+fn is_dummy_domain(snap: &pgarbor_catalog::CatalogSnapshot, mut oid: Oid) -> bool {
+    for step in 0..64 {
+        match snap.type_obj(oid).map(|t| &t.def) {
+            Some(pgarbor_catalog::model::TypeDef::Domain { base, not_null, .. }) => {
+                if *not_null || !snap.domain_constraints(oid).is_empty() {
+                    return false;
+                }
+                oid = base.oid;
+            }
+            Some(_) => return step > 0,
+            None => {
+                // Builtin constraint-free `information_schema` domains (PG `information_schema.sql`):
+                // `character_data` (13310), `sql_identifier` (13312), `time_stamp` (13318).
+                // `cardinal_number` (13307) and `yes_or_no` (13320) carry CHECK constraints.
+                return if matches!(oid, 13310 | 13312 | 13318) {
+                    snap.domain_constraints(oid).is_empty()
+                } else {
+                    step > 0 && !matches!(oid, 13307 | 13320)
+                };
+            }
+        }
+    }
+    false
+}
+
+fn uncheck_dummy_domain(ctx: &PlanContext, e: BoundExpr) -> BoundExpr {
+    let BoundExpr { kind, ty, collation } = e;
+    match kind {
+        ExprKind::CoerceToDomain(c) => {
+            let snap = ctx.env.snapshot();
+            if c.domain == ty.oid && is_dummy_domain(snap, c.domain) {
+                let plan = CastPlan {
+                    from: c.arg.ty,
+                    to: ty,
+                    context: pgarbor_types::cast::CastContext::Explicit,
+                    steps: vec![CastStep::Relabel],
+                };
+                return BoundExpr { kind: ExprKind::Cast(Box::new(CastExpr { arg: c.arg, plan, form: c.form })), ty, collation };
+            }
+            BoundExpr { kind: ExprKind::CoerceToDomain(c), ty, collation }
+        }
+        other => BoundExpr { kind: other, ty, collation },
+    }
 }
 
 /// Cast cleanup for a node whose children are already simplified: identity casts disappear and a
@@ -1377,5 +1558,197 @@ mod tests {
         assert_eq!(split_conjuncts(all), vec![a.clone(), b, c]);
         assert_eq!(make_and(Vec::new()), None);
         assert_eq!(make_and(vec![a.clone()]), Some(a));
+    }
+
+    #[test]
+    fn simplify_join_quals_preserves_null_boolean() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        let null_bool = BoundExpr::null(TypeId::BOOL);
+        assert_eq!(simplify_quals(&mut st, vec![null_bool.clone()])?, vec![BoundExpr::bool_const(false)]);
+        assert_eq!(simplify_join_quals(&mut st, vec![null_bool.clone()])?, vec![null_bool.clone()]);
+        // An explicit false still collapses outer-join quals to false.
+        assert_eq!(
+            simplify_join_quals(&mut st, vec![null_bool, BoundExpr::bool_const(false)])?,
+            vec![BoundExpr::bool_const(false)],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dummy_domain_cast_collapses_while_constrained_builtin_stays() -> Result<()> {
+        use pgarbor_sql::ir::{CoerceToDomain, CoercionForm};
+        let (_kv, env) = testing::bootstrapped()?;
+        // ((f1)::information_schema.sql_identifier)::name -> f1
+        let sql_ident = TypeId::of(13312);
+        let f1 = col(1, TypeId::NAME);
+        let to_dom = BoundExpr::new(
+            ExprKind::CoerceToDomain(Box::new(CoerceToDomain {
+                arg: f1.clone(),
+                domain: sql_ident.oid,
+                form: CoercionForm::Explicit,
+                pos: None,
+            })),
+            sql_ident,
+        );
+        let back_to_name = BoundExpr::new(
+            ExprKind::Cast(Box::new(CastExpr {
+                arg: to_dom,
+                plan: CastPlan { from: sql_ident, to: TypeId::NAME, context: CastContext::Implicit, steps: vec![CastStep::Relabel] },
+                form: CoercionForm::Implicit,
+            })),
+            TypeId::NAME,
+        );
+        assert_eq!(simplify_with(&env, back_to_name, None)?, f1);
+
+        // ((c1)::information_schema.cardinal_number)::int4 must stay wrapped (has CHECK >= 0).
+        let card = TypeId::of(13307);
+        let c1 = col(2, TypeId::INT4);
+        let to_card = BoundExpr::new(
+            ExprKind::CoerceToDomain(Box::new(CoerceToDomain {
+                arg: c1,
+                domain: card.oid,
+                form: CoercionForm::Explicit,
+                pos: None,
+            })),
+            card,
+        );
+        let back_to_int = BoundExpr::new(
+            ExprKind::Cast(Box::new(CastExpr {
+                arg: to_card,
+                plan: CastPlan { from: card, to: TypeId::INT4, context: CastContext::Implicit, steps: vec![CastStep::Relabel] },
+                form: CoercionForm::Implicit,
+            })),
+            TypeId::INT4,
+        );
+        let kept = simplify_with(&env, back_to_int, None)?;
+        assert!(matches!(kept.kind, ExprKind::Cast(ref c) if matches!(c.arg.kind, ExprKind::CoerceToDomain(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn plpgsql_fold_respects_volatility_strict_acl_errors_and_reentrancy() -> Result<()> {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let make_env = |volatility: FuncVolatility, strict: bool, secdef: bool, has_config: bool| -> Result<(CatalogEnv, Oid)> {
+            let (mut kv, env) = testing::bootstrapped()?;
+            let mut oid = 0;
+            let f = Function {
+                oid: 0,
+                name: "f_pl".into(),
+                namespace: 2200,
+                owner: 10,
+                language: pgarbor_catalog::builtin::LANG_PLPGSQL,
+                kind: FuncKind::Function,
+                volatility,
+                strict,
+                leakproof: false,
+                security_definer: secdef,
+                parallel: b's',
+                ret: TypeId::INT4.oid,
+                retset: false,
+                cost: 100.0,
+                rows: 0.0,
+                args: vec![pgarbor_catalog::model::FuncArg {
+                    name: "i".into(),
+                    type_oid: TypeId::INT4.oid,
+                    mode: pgarbor_catalog::model::ArgMode::In,
+                    default: None,
+                }],
+                support: 0,
+                config: if has_config { vec!["search_path=public".into()] } else { Vec::new() },
+                body: "BEGIN RETURN i; END;".into(),
+                probin: None,
+                sql_body: None,
+                extensions: Vec::new(),
+                acl: None,
+                depends_on: Vec::new(),
+            };
+            let (_, env) = testing::run(&mut kv, &env, |t| {
+                oid = t.create_function(&f, false)?;
+                Ok(())
+            })?;
+            Ok((env, oid))
+        };
+
+        let call_expr = |oid: Oid, vol: Volatility, strict: bool, arg: BoundExpr| {
+            BoundExpr::new(
+                ExprKind::FuncCall(Box::new(FuncCallExpr {
+                    func: oid,
+                    name: "f_pl".into(),
+                    args: vec![arg],
+                    variadic: false,
+                    retset: false,
+                    volatility: vol,
+                    strict,
+                    is_cast_call: false,
+                    sql_extract: false,
+                    sql_normalize: false,
+                    sql_at_time_zone: false,
+                    sql_at_local: false,
+                    identity_next: false,
+                    input_collation: 0,
+                    packed_arg: false,
+                    written_args: None,
+                })),
+                TypeId::INT4,
+            )
+        };
+
+        let (env, oid) = make_env(FuncVolatility::Immutable, true, false, false)?;
+        let calls = Rc::new(Cell::new(0usize));
+        let calls_cb = Rc::clone(&calls);
+        let guard = crate::context::install_plpgsql_evaluator(Rc::new(move |f_oid, args, _, _, _| {
+            calls_cb.set(calls_cb.get() + 1);
+            assert_eq!(f_oid, oid);
+            // Re-entrant lookup must return None instead of recursing.
+            assert_eq!(crate::context::try_eval_plpgsql(f_oid, args, &[TypeId::INT4], TypeId::INT4, 0), None);
+            args.first().cloned()
+        }));
+
+        // Immutable with constant arg folds via callback.
+        assert_eq!(simplify_with(&env, call_expr(oid, Volatility::Immutable, true, int(7)), None)?, int(7));
+        assert_eq!(calls.get(), 1);
+        // Strict NULL constant folds without invoking callback.
+        let null_call = call_expr(oid, Volatility::Immutable, true, BoundExpr::null(TypeId::INT4));
+        assert_eq!(simplify_with(&env, null_call, None)?, BoundExpr::null(TypeId::INT4));
+        assert_eq!(calls.get(), 1);
+        // Non-constant arg does not invoke callback.
+        let col_call = call_expr(oid, Volatility::Immutable, true, col(1, TypeId::INT4));
+        assert_eq!(simplify_with(&env, col_call.clone(), None)?, col_call);
+        assert_eq!(calls.get(), 1);
+
+        // Callback returning None (e.g. error) keeps FuncCall cleanly.
+        let guard_err = crate::context::install_plpgsql_evaluator(Rc::new(|_, _, _, _, _| None));
+        let imm_call = call_expr(oid, Volatility::Immutable, true, int(9));
+        assert_eq!(simplify_with(&env, imm_call.clone(), None)?, imm_call);
+        // Drop outer guard before inner guard: out-of-order drop keeps stack intact.
+        drop(guard);
+        assert_eq!(simplify_with(&env, imm_call.clone(), None)?, imm_call);
+        drop(guard_err);
+
+        // Stable / security_definer / config functions do not invoke callback.
+        let guard2 = crate::context::install_plpgsql_evaluator(Rc::new(|_, _, _, _, _| Some(int(99).as_const().unwrap().clone())));
+        let (env_s, oid_s) = make_env(FuncVolatility::Stable, true, false, false)?;
+        let sc = call_expr(oid_s, Volatility::Stable, true, int(1));
+        assert_eq!(simplify_with(&env_s, sc.clone(), None)?, sc);
+        let (env_sd, oid_sd) = make_env(FuncVolatility::Immutable, true, true, false)?;
+        let sdc = call_expr(oid_sd, Volatility::Immutable, true, int(1));
+        assert_eq!(simplify_with(&env_sd, sdc.clone(), None)?, sdc);
+        let (env_cfg, oid_cfg) = make_env(FuncVolatility::Immutable, true, false, true)?;
+        let cfgc = call_expr(oid_cfg, Volatility::Immutable, true, int(1));
+        assert_eq!(simplify_with(&env_cfg, cfgc.clone(), None)?, cfgc);
+        drop(guard2);
+        Ok(())
     }
 }

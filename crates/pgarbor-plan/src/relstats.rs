@@ -14,8 +14,11 @@ use pgarbor_catalog::{CatalogEnv, Index};
 use pgarbor_catalog::Relation;
 use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::{BoolTestKind, BoolOp, BoundExpr, ExprKind, OpExpr, ScalarArrayOp};
-use pgarbor_types::physical::{rows_of_width, rows_per_page, typical_width};
-use pgarbor_types::{tid, Datum};
+use pgarbor_types::context::{FuncCtx, IoConfig, TestSession};
+use pgarbor_types::func;
+use pgarbor_types::physical::{rows_of_width, rows_per_page_with_fillfactor, typical_width};
+use pgarbor_types::text::collate::with_collation;
+use pgarbor_types::{tid, Datum, TypeId};
 
 use crate::context::PlannerState;
 use crate::cost;
@@ -108,7 +111,12 @@ impl<'a> RelEstimate<'a> {
         let Some(rel) = env.snapshot().relation(table).filter(|r| r.kind.has_storage()) else { return Ok(None) };
         let stats = env.snapshot().relation_stats(table).map(|s| &**s);
         let written = st.ctx.rows_written.as_ref().map_or(Ok(None), |of| of(table))?;
-        let per_page = f64::from(rows_per_page(env, rel.columns.iter().filter(|c| c.is_visible()).map(|c| c.type_id)));
+        let fillfactor = rel.options.iter().find_map(|o| o.strip_prefix("fillfactor=")?.parse::<u32>().ok()).unwrap_or(100);
+        let per_page = f64::from(rows_per_page_with_fillfactor(
+            env,
+            rel.columns.iter().filter(|c| c.is_visible()).map(|c| c.type_id),
+            fillfactor,
+        ));
         let counted = stats.filter(|s| s.tuples >= 0.0);
         let (pages, tuples, entries) = match (counted, written) {
             (Some(s), Some(now)) => grown(s, now, per_page),
@@ -294,6 +302,9 @@ impl<'a> RelEstimate<'a> {
     }
 
     fn clause(&self, e: &BoundExpr) -> f64 {
+        if let Some(operator) = crate::planner_support::as_operator(self.env, e) {
+            return self.clause(&operator);
+        }
         let sel = match &e.kind {
             ExprKind::Bool(b) => match (b.op, b.args.as_slice()) {
                 (BoolOp::And, args) => self.conjunction(args),
@@ -496,6 +507,9 @@ impl<'a> RelEstimate<'a> {
 
     fn comparison(&self, e: &BoundExpr) -> f64 {
         let Some(t) = column_test(self.env, e) else {
+            if let Some(sel) = self.pattern_selectivity(e) {
+                return sel;
+            }
             // Not a column against a value: a user's estimator then has its default to give.
             return match &e.kind {
                 ExprKind::Op(o) if o.op.op >= pgarbor_common::FIRST_NORMAL_OID && o.args.len() == 2 => {
@@ -521,6 +535,107 @@ impl<'a> RelEstimate<'a> {
             }
             _ => self.ordered(&t).unwrap_or(DEFAULT_INEQ_SEL),
         }
+    }
+
+    /// Selectivity of built-in regex (`~`, `!~`, `~*`, `!~*`) and LIKE (`~~`, `!~~`, `~~*`, `!~~*`)
+    /// operators against a constant pattern (PG `like_support.c` `patternsel` / `regex_selectivity` /
+    /// `like_selectivity`). Uses column MCV/histogram only when `may_call` grants stats access.
+    fn pattern_selectivity(&self, e: &BoundExpr) -> Option<f64> {
+        let ExprKind::Op(o) = &e.kind else { return None };
+        if o.op.op >= pgarbor_common::FIRST_NORMAL_OID || o.op.collation == pgarbor_types::oids::INDETERMINATE_COLLATION {
+            return None;
+        }
+        let [l, r] = o.args.as_slice() else { return None };
+        let ExprKind::Column(c) = &strip_relabel(l).kind else { return None };
+        let (is_regex, negated) = match o.op.name.as_str() {
+            "~" | "~*" => (true, false),
+            "!~" | "!~*" => (true, true),
+            "~~" | "~~*" => (false, false),
+            "!~~" | "!~~*" => (false, true),
+            _ => return None,
+        };
+        let patt_datum = self.value(r)?;
+        if patt_datum.is_null() {
+            return Some(0.0);
+        }
+        let patt = patt_datum.as_str()?;
+        let fallback = || {
+            let base = if is_regex {
+                regex_selectivity(patt.as_bytes(), 0)
+            } else {
+                like_selectivity(patt.as_bytes())
+            };
+            if negated { (1.0 - base).clamp(0.0, 1.0) } else { base }
+        };
+        if !self.may_call(c.attnum, o.op.proc) {
+            return Some(fallback());
+        }
+        let Some(stats) = self.column(c.attnum) else {
+            return Some(fallback());
+        };
+        let Ok(handle) = func::implementation(o.op.proc) else {
+            return Some(fallback());
+        };
+        let io = IoConfig::default();
+        let session = TestSession::default();
+        let arg_types = [strip_relabel(l).ty, strip_relabel(r).ty];
+        let fc = FuncCtx { env: self.env, io: &io, session: &session, arg_types: &arg_types, result_type: TypeId::BOOL, collation: o.op.collation };
+        let eval_match = |val: &Datum| -> Option<bool> {
+            let res = with_collation(fc.env, o.op.collation, |env| {
+                handle.call(&[val.clone(), patt_datum.clone()], &FuncCtx { env, ..fc })
+            }).ok()?;
+            match res {
+                Datum::Bool(b) => Some(b),
+                _ => None,
+            }
+        };
+        let null_frac = f64::from(stats.null_frac);
+        let (mut common, mut matching) = (0.0, 0.0);
+        if let Some(mcv) = stats.slot(KIND_MCV) {
+            for (v, f) in mcv.values.iter().zip(&mcv.numbers) {
+                let f = f64::from(*f);
+                common += f;
+                if eval_match(v)? {
+                    matching += f;
+                }
+            }
+        }
+        let rest = (1.0 - null_frac - common).max(0.0);
+        let rest_sel = match stats.slot(KIND_HISTOGRAM) {
+            Some(h) if h.values.len() > 1 => {
+                let mut hits = 0usize;
+                let mut evaluated = true;
+                for v in &h.values {
+                    match eval_match(v) {
+                        Some(true) => hits += 1,
+                        Some(false) => {}
+                        None => {
+                            evaluated = false;
+                            break;
+                        }
+                    }
+                }
+                if evaluated {
+                    hits as f64 / h.values.len() as f64
+                } else {
+                    let base = if is_regex {
+                        regex_selectivity(patt.as_bytes(), 0)
+                    } else {
+                        like_selectivity(patt.as_bytes())
+                    };
+                    if negated { (1.0 - base).clamp(0.0, 1.0) } else { base }
+                }
+            }
+            _ => {
+                let base = if is_regex {
+                    regex_selectivity(patt.as_bytes(), 0)
+                } else {
+                    like_selectivity(patt.as_bytes())
+                };
+                if negated { (1.0 - base).clamp(0.0, 1.0) } else { base }
+            }
+        };
+        Some((matching + rest * rest_sel).clamp(0.0, 1.0))
     }
 
     /// Whether `proc` may be shown values from the statistics of `attnum`.
@@ -659,7 +774,13 @@ impl<'a> RelEstimate<'a> {
         let common: f64 = mcv.numbers.iter().map(|f| f64::from(*f)).sum();
         let others = (distinct - mcv.numbers.len() as f64).max(1.0);
         let least = mcv.numbers.last().map_or(1.0, |f| f64::from(*f));
-        ((present - common).max(0.0) / others).min(least)
+        let non_mcv = (present - common).max(0.0) / others;
+        // Avoid f32 MCV-frequency rounding pushing a uniform non-MCV estimate just below
+        // `present / distinct` (e.g., 100 entries of 10/1700 rounded up in f32 on prtx2_2).
+        let avg = present / distinct;
+        let eps = 0.5 * f64::from(f32::EPSILON) * common / others;
+        let non_mcv = if non_mcv < avg && avg - non_mcv <= eps { avg } else { non_mcv };
+        non_mcv.min(least)
     }
 
     /// Share of the rows whose column compares as `op` (`<`, `<=`, `>`, `>=`) with the constant `value`.
@@ -703,7 +824,8 @@ impl<'a> RelEstimate<'a> {
         }
         let rest = (1.0 - f64::from(stats.null_frac) - common).max(0.0);
         let known = stats.slot(KIND_MCV).map_or(0, |m| m.values.len()) as f64;
-        let one = 1.0 / (self.distinct(t.attnum) - known).max(1.0);
+        let other = self.distinct(t.attnum) - known;
+        let one = if other > 1.0 { 1.0 / other } else { 0.0 };
         let share = match stats.slot(KIND_HISTOGRAM) {
             // In another order than the operator's, the values of the histogram that pass are counted.
             Some(h) if h.values.len() > 1 && !t.sorted => {
@@ -715,9 +837,10 @@ impl<'a> RelEstimate<'a> {
                 (passing as f64 / h.values.len() as f64).clamp(cutoff, 1.0 - cutoff)
             }
             Some(h) if h.values.len() > 1 => {
-                let below = share_up_to(&h.values, value, one)?;
+                let (below, inside) = share_up_to(&h.values, value, one)?;
                 // `below` counts the rows equal to the value, which `<` and `>=` treat the other way.
-                let below = if greater == or_equal { (below - one).max(0.0) } else { below };
+                // Values strictly outside the histogram bounds do not adjust by `one` (PG `selfuncs.c`).
+                let below = if inside && greater == or_equal { (below - one).max(0.0) } else { below };
                 let share = if greater { 1.0 - below } else { below };
                 let cutoff = 0.01 / (h.values.len() - 1) as f64;
                 share.clamp(cutoff, 1.0 - cutoff)
@@ -834,8 +957,137 @@ pub(crate) fn order(a: &Datum, b: &Datum) -> Option<Ordering> {
     }
 }
 
-/// Share of the histogram's rows with a value up to and including `value`; `one` is the share of one value.
-fn share_up_to(bounds: &[Datum], value: &Datum, one: f64) -> Option<f64> {
+/// Constants from PG `src/backend/utils/adt/like_support.c`.
+const FIXED_CHAR_SEL: f64 = 0.20;
+const CHAR_RANGE_SEL: f64 = 0.25;
+const ANY_CHAR_SEL: f64 = 0.9;
+const FULL_WILDCARD_SEL: f64 = 5.0;
+const PARTIAL_WILDCARD_SEL: f64 = 2.0;
+
+fn like_selectivity(patt: &[u8]) -> f64 {
+    let mut sel = 1.0_f64;
+    let mut pos = 0usize;
+    while pos < patt.len() && matches!(patt[pos], b'%' | b'_') {
+        pos += 1;
+    }
+    while pos < patt.len() {
+        match patt[pos] {
+            b'%' => sel *= FULL_WILDCARD_SEL,
+            b'_' => sel *= ANY_CHAR_SEL,
+            b'\\' => {
+                pos += 1;
+                if pos >= patt.len() {
+                    break;
+                }
+                sel *= FIXED_CHAR_SEL;
+            }
+            _ => sel *= FIXED_CHAR_SEL,
+        }
+        pos += 1;
+    }
+    sel.clamp(0.0, 1.0)
+}
+
+fn regex_selectivity_sub(patt: &[u8], depth: usize) -> f64 {
+    if depth > 64 {
+        return 1.0;
+    }
+    let mut sel = 1.0_f64;
+    let mut paren_depth = 0usize;
+    let mut paren_pos = 0usize;
+    let mut pos = 0usize;
+    while pos < patt.len() {
+        match patt[pos] {
+            b'(' => {
+                if paren_depth == 0 {
+                    paren_pos = pos;
+                }
+                paren_depth += 1;
+            }
+            b')' if paren_depth > 0 => {
+                paren_depth -= 1;
+                if paren_depth == 0 {
+                    sel *= regex_selectivity_sub(&patt[paren_pos + 1..pos], depth + 1);
+                }
+            }
+            b'|' if paren_depth == 0 => {
+                sel += regex_selectivity_sub(&patt[pos + 1..], depth + 1);
+                break;
+            }
+            b'[' => {
+                let mut negclass = false;
+                pos += 1;
+                if pos < patt.len() && patt[pos] == b'^' {
+                    negclass = true;
+                    pos += 1;
+                }
+                if pos < patt.len() && patt[pos] == b']' {
+                    pos += 1;
+                }
+                while pos < patt.len() && patt[pos] != b']' {
+                    pos += 1;
+                }
+                if paren_depth == 0 {
+                    sel *= if negclass { 1.0 - CHAR_RANGE_SEL } else { CHAR_RANGE_SEL };
+                }
+            }
+            b'.' => {
+                if paren_depth == 0 {
+                    sel *= ANY_CHAR_SEL;
+                }
+            }
+            b'*' | b'?' | b'+' => {
+                if paren_depth == 0 {
+                    sel *= PARTIAL_WILDCARD_SEL;
+                }
+            }
+            b'{' => {
+                while pos < patt.len() && patt[pos] != b'}' {
+                    pos += 1;
+                }
+                if paren_depth == 0 {
+                    sel *= PARTIAL_WILDCARD_SEL;
+                }
+            }
+            b'\\' => {
+                pos += 1;
+                if pos >= patt.len() {
+                    break;
+                }
+                if paren_depth == 0 {
+                    sel *= FIXED_CHAR_SEL;
+                }
+            }
+            _ => {
+                if paren_depth == 0 {
+                    sel *= FIXED_CHAR_SEL;
+                }
+            }
+        }
+        pos += 1;
+    }
+    sel.min(1.0)
+}
+
+fn regex_selectivity(patt: &[u8], fixed_prefix_len: usize) -> f64 {
+    let has_end_anchor = !patt.is_empty() && patt[patt.len() - 1] == b'$' && (patt.len() == 1 || patt[patt.len() - 2] != b'\\');
+    let mut sel = if has_end_anchor {
+        regex_selectivity_sub(&patt[..patt.len() - 1], 0)
+    } else {
+        regex_selectivity_sub(patt, 0) * FULL_WILDCARD_SEL
+    };
+    if fixed_prefix_len > 0 {
+        let prefix_sel = FIXED_CHAR_SEL.powi(fixed_prefix_len.min(i32::MAX as usize) as i32);
+        if prefix_sel > 0.0 {
+            sel /= prefix_sel;
+        }
+    }
+    sel.clamp(0.0, 1.0)
+}
+
+/// Share of the histogram's rows with a value up to and including `value`, and whether `value`
+/// lies within `[bounds[0], bounds[last]]`; `one` is the share of one value.
+fn share_up_to(bounds: &[Datum], value: &Datum, one: f64) -> Option<(f64, bool)> {
     let bins = (bounds.len() - 1) as f64;
     let mut below = 0;
     for b in bounds {
@@ -845,16 +1097,195 @@ fn share_up_to(bounds: &[Datum], value: &Datum, one: f64) -> Option<f64> {
         below += 1;
     }
     if below == 0 {
-        return Some(0.0);
+        return Some((0.0, false));
     }
     if below == bounds.len() {
-        return Some(1.0);
+        let at_upper = order(&bounds[bounds.len() - 1], value)? == Ordering::Equal;
+        return Some((1.0, at_upper));
     }
-    let within = match (scalar(&bounds[below - 1]), scalar(&bounds[below]), scalar(value)) {
-        (Some(lo), Some(hi), Some(v)) if hi > lo => ((v - lo) / (hi - lo)).clamp(0.0, 1.0),
-        _ => 0.5,
+    let within = if order(&bounds[below - 1], value)? == Ordering::Equal {
+        0.0
+    } else {
+        match (scalar(&bounds[below - 1]), scalar(&bounds[below]), scalar(value)) {
+            (Some(lo), Some(hi), Some(v)) if hi > lo => ((v - lo) / (hi - lo)).clamp(0.0, 1.0),
+            _ => 0.5,
+        }
     };
     let share = ((below - 1) as f64 + within) / bins;
     // The lowest bound itself is a row of the first bin.
-    Some(if below == 1 { share + one * (1.0 - within) } else { share })
+    Some((if below == 1 { share + one * (1.0 - within) } else { share }, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pgarbor_catalog::model::stats::{ColumnStats, RelationStats, StatSlot};
+    use pgarbor_types::TypeId;
+
+    fn hist_estimate<'a>(
+        env: &'a CatalogEnv,
+        table: Oid,
+        stats: &'a RelationStats,
+    ) -> RelEstimate<'a> {
+        RelEstimate {
+            loops: 1.0,
+            env,
+            params: None,
+            inherited: false,
+            table,
+            pages: 1.0,
+            tuples: 100.0,
+            visible: 0.0,
+            entries: None,
+            stats: Some(stats),
+            extended: extended::Extended::load(&crate::context::PlanContext {
+                env,
+                param_types: Vec::new(),
+                param_values: None,
+                options: crate::context::PlanOptions::default(),
+                rows_written: None,
+                notices: Default::default(),
+                functions: Default::default(),
+            }, table, Some(stats), false),
+            readers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn inequality_histogram_out_of_range_and_single_distinct_match_pg() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let oid = 50001;
+        let mut stats = RelationStats::new(oid);
+        stats.pages = 1;
+        stats.tuples = 100.0;
+        stats.columns = vec![ColumnStats {
+            attnum: 1,
+            inherited: false,
+            null_frac: 0.0,
+            width: 4,
+            distinct: 2.0,
+            slots: vec![StatSlot {
+                kind: KIND_HISTOGRAM,
+                op: 0,
+                collation: 0,
+                numbers: Vec::new(),
+                value_type: 0,
+                values: vec![Datum::Int4(10), Datum::Int4(20)],
+            }],
+        }];
+        let est = hist_estimate(&env, oid, &stats);
+        let v100 = BoundExpr::constant(Datum::Int4(100), TypeId::INT4);
+        let v20 = BoundExpr::constant(Datum::Int4(20), TypeId::INT4);
+        let v10 = BoundExpr::constant(Datum::Int4(10), TypeId::INT4);
+        let v1 = BoundExpr::constant(Datum::Int4(1), TypeId::INT4);
+        // Strictly above upper bound: must clamp to cutoff (0.01) / 1-cutoff (0.99), never subtract `one` (0.5).
+        assert!((est.compared(1, ">=", &v100).unwrap() - 0.01).abs() < 1e-12);
+        assert!((est.compared(1, ">", &v100).unwrap() - 0.01).abs() < 1e-12);
+        assert!((est.compared(1, "<", &v100).unwrap() - 0.99).abs() < 1e-12);
+        assert!((est.compared(1, "<=", &v100).unwrap() - 0.99).abs() < 1e-12);
+        // Strictly below lower bound.
+        assert!((est.compared(1, "<", &v1).unwrap() - 0.01).abs() < 1e-12);
+        assert!((est.compared(1, "<=", &v1).unwrap() - 0.01).abs() < 1e-12);
+        assert!((est.compared(1, ">", &v1).unwrap() - 0.99).abs() < 1e-12);
+        assert!((est.compared(1, ">=", &v1).unwrap() - 0.99).abs() < 1e-12);
+        // Exactly at bounds adjusts by `one = 0.5`.
+        assert!((est.compared(1, ">=", &v20).unwrap() - 0.5).abs() < 1e-12);
+        assert!((est.compared(1, "<", &v20).unwrap() - 0.5).abs() < 1e-12);
+        assert!((est.compared(1, "<=", &v10).unwrap() - 0.5).abs() < 1e-12);
+        assert!((est.compared(1, ">", &v10).unwrap() - 0.5).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn share_up_to_non_scalar_exact_lower_bound() {
+        let bounds = [Datum::text("alpha"), Datum::text("zeta")];
+        assert_eq!(share_up_to(&bounds, &Datum::text("alpha"), 0.25), Some((0.25, true)));
+        assert_eq!(share_up_to(&bounds, &Datum::text("zeta"), 0.25), Some((1.0, true)));
+        assert_eq!(share_up_to(&bounds, &Datum::text("zzz"), 0.25), Some((1.0, false)));
+        assert_eq!(share_up_to(&bounds, &Datum::text("aaa"), 0.25), Some((0.0, false)));
+    }
+
+    #[test]
+    fn regex_and_like_default_selectivity_match_pg() {
+        // 'a1$' has 2 fixed chars and trailing $, giving 0.20 * 0.20 = 0.04 (inherit.out:3687).
+        assert!((regex_selectivity(b"a1$", 0) - 0.04).abs() < 1e-12);
+        // Without trailing $, PG multiplies by FULL_WILDCARD_SEL (5.0).
+        assert!((regex_selectivity(b"a1", 0) - 0.20).abs() < 1e-12);
+        // Alternation sums branch selectivities, clamped to 1.0.
+        assert!((regex_selectivity(b"ab|cd$", 0) - 0.08).abs() < 1e-12);
+        // Character class and negation.
+        assert!((regex_selectivity(b"[0-9]$", 0) - 0.25).abs() < 1e-12);
+        assert!((regex_selectivity(b"[^0-9]$", 0) - 0.75).abs() < 1e-12);
+        // Escaped dollar is a literal fixed char, no end anchor.
+        assert!((regex_selectivity(b"a\\$", 0) - 0.20).abs() < 1e-12);
+        // LIKE selectivity skips leading wildcards.
+        assert!((like_selectivity(b"%a1") - 0.04).abs() < 1e-12);
+        assert!((like_selectivity(b"%") - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn equal_uniform_mcv_f32_rounding_ties_with_non_const() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let oid = 50002;
+        let mut stats = RelationStats::new(oid);
+        stats.pages = 10;
+        stats.tuples = 1700.0;
+        let f0 = 10.0_f32 / 1700.0_f32;
+        stats.columns = vec![ColumnStats {
+            attnum: 1,
+            inherited: false,
+            null_frac: 0.0,
+            width: 4,
+            distinct: 170.0,
+            slots: vec![StatSlot {
+                kind: KIND_MCV,
+                op: 0,
+                collation: 0,
+                numbers: vec![f0; 100],
+                value_type: 0,
+                values: (1..=100).map(Datum::Int4).collect(),
+            }],
+        }];
+        let mut est = hist_estimate(&env, oid, &stats);
+        est.tuples = 1700.0;
+        est.pages = 10.0;
+        let non_const = est.equal(1, None);
+        let non_mcv_const = est.equal(1, Some(&Datum::Int4(999)));
+        assert_eq!(non_const, 1.0 / 170.0);
+        assert_eq!(non_mcv_const, non_const, "non_mcv_const={non_mcv_const} non_const={non_const}");
+        Ok(())
+    }
+
+    #[test]
+    fn equal_skewed_mcv_is_not_snapped_to_avg() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let oid = 50003;
+        let mut stats = RelationStats::new(oid);
+        stats.pages = 10;
+        stats.tuples = 1700.0;
+        let f0 = 11.0_f32 / 1700.0_f32;
+        stats.columns = vec![ColumnStats {
+            attnum: 1,
+            inherited: false,
+            null_frac: 0.0,
+            width: 4,
+            distinct: 170.0,
+            slots: vec![StatSlot {
+                kind: KIND_MCV,
+                op: 0,
+                collation: 0,
+                numbers: vec![f0; 100],
+                value_type: 0,
+                values: (1..=100).map(Datum::Int4).collect(),
+            }],
+        }];
+        let mut est = hist_estimate(&env, oid, &stats);
+        est.tuples = 1700.0;
+        est.pages = 10.0;
+        let non_const = est.equal(1, None);
+        let non_mcv_const = est.equal(1, Some(&Datum::Int4(999)));
+        assert_eq!(non_const, 1.0 / 170.0);
+        assert!(non_mcv_const < non_const, "expected skewed non-MCV {non_mcv_const} < avg {non_const}");
+        Ok(())
+    }
 }

@@ -82,6 +82,10 @@ use crate::window;
 /// Relations with an OID below this bound are virtual catalog relations (PG `FirstNormalObjectId`).
 const FIRST_NORMAL_OID: u32 = 16384;
 
+/// Scratch key set while expanding a DML target triggered view so its base tables carry
+/// `ROW_MARK_REFERENCE` `ctid` (and `tableoid` when inherited), matching PG 18.7 (`returning:787`).
+const DML_VIEW_ROWMARKS: &str = "dml_view_rowmarks";
+
 /// Internal planner error (a state that the binder should have prevented).
 fn internal(message: impl Into<String>) -> PgError {
     PgError::new(SqlState::INTERNAL_ERROR, message)
@@ -95,18 +99,45 @@ pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan>
         q
     } else {
         locked = row_marks::spread(st, q)?;
+        if let QueryBody::Select(sel) = &locked.body {
+            // `build_select_block` enters the next query level right after this.
+            let level = st.range_names.len() as u32;
+            let marked = |rt: &u32| locked.locking.iter().any(|clause| clause.of.contains(rt));
+            st.copied_scans.extend(row_marks::ranges(&sel.from).into_iter().filter(|rt| !marked(rt)).map(|rt| (level, rt)));
+        }
         &locked
     };
     let pulled;
     let q = match &q.body {
-        // Row locks and row identities go by the entries of the range table as they were written.
-        QueryBody::Select(sel) if q.locking.is_empty() => match pull_up::pull_up_subqueries(st, sel)? {
-            Some(sel) => {
-                pulled = BoundQuery { body: QueryBody::Select(Box::new(sel)), ..q.clone() };
-                &pulled
+        // Row locks and row identities go by the entries of the range table as they were written,
+        // except table-less subqueries (PG pulls them up and evaluates their outputs as constants).
+        QueryBody::Select(sel) if q.locking.is_empty() => {
+            let sublinked = semijoin::pull_up_subquery_sublinks(st, sel)?;
+            let sel = sublinked.as_ref().unwrap_or(sel);
+            match pull_up::pull_up_subqueries(st, sel)? {
+                Some(sel) => {
+                    pulled = BoundQuery { body: QueryBody::Select(Box::new(sel)), ..q.clone() };
+                    &pulled
+                }
+                None => match sublinked {
+                    Some(sel) => {
+                        pulled = BoundQuery { body: QueryBody::Select(Box::new(sel)), ..q.clone() };
+                        &pulled
+                    }
+                    None => q,
+                },
             }
-            None => q,
-        },
+        }
+        QueryBody::Select(sel) => {
+            let locked_rts: Vec<u32> = q.locking.iter().flat_map(|c| c.of.iter().copied()).collect();
+            match pull_up::pull_up_tableless_subqueries(st, sel, &locked_rts)? {
+                Some(sel) => {
+                    pulled = BoundQuery { body: QueryBody::Select(Box::new(sel)), ..q.clone() };
+                    &pulled
+                }
+                None => q,
+            }
+        }
         _ => q,
     };
     // The binder opens a CTE frame only for query levels that have a WITH clause, so
@@ -152,6 +183,8 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     let sel = with_forms.as_ref().unwrap_or(sel);
     let listed = crate::values_any::convert_select(st, sel)?;
     let sel = listed.as_ref().unwrap_or(sel);
+    let inlined_funcs = inline_simple_range_funcs(st, sel, q)?;
+    let sel = inlined_funcs.as_ref().unwrap_or(sel);
     let (without, pulled) = match semijoin::pull_up(st, sel)? {
         Some((sel, pulled)) => (Some(sel), pulled),
         None => (None, Vec::new()),
@@ -166,20 +199,59 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         note_tables(st, &sel.range_table);
     }
     let mut pulled = pulled;
-    let single = match q.locking.is_empty() {
-        true => crate::self_join::remove_self_joins(st, sel, &mut pulled)?,
-        false => None,
-    };
+    let single = crate::self_join::remove_self_joins(st, sel, &mut pulled, &q.locking)?;
     let sel = single.as_ref().unwrap_or(sel);
+    let rewritten_q;
+    let q = if single.is_some() && !q.locking.is_empty() {
+        let live = row_marks::ranges(&sel.from);
+        let locking = q
+            .locking
+            .iter()
+            .filter_map(|c| {
+                let of: Vec<u32> = c.of.iter().copied().filter(|rt| live.contains(rt)).collect();
+                (!of.is_empty()).then(|| pgarbor_sql::ir::LockingClause { of, ..c.clone() })
+            })
+            .collect();
+        rewritten_q = BoundQuery { locking, ..q.clone() };
+        &rewritten_q
+    } else {
+        q
+    };
     crate::placeholder::register(st, &sel.range_table)?;
-    let extras = if pulled.is_empty() {
+    let dml_view_rowmarks = st.scratch.remove(DML_VIEW_ROWMARKS).is_some();
+    let mut extras = if pulled.is_empty() {
         select_extras(sel)?
     } else {
         let (mut from, mut quals) = (sel.from.clone(), sel.where_.iter().cloned().collect());
         pulled.iter().for_each(|p| p.collect(&mut from, &mut quals));
         select_extras(&BoundSelect { from, where_: semijoin::conjunction(quals), ..sel.clone() })?
     };
-    let extras = ScanExtras { rowid: rowid_range_indexes(sel, q), columns_known: true, class_locks: locked_class_indexes(sel, q), ..extras };
+    let mut rowid = rowid_range_indexes(sel, q);
+    if dml_view_rowmarks {
+        let snap = st.ctx.env.snapshot();
+        for rt in row_marks::ranges(&sel.from) {
+            let Ok(entry) = entry_at(&sel.range_table, rt) else { continue };
+            let RangeKind::Relation { oid, only, pseudo: None, .. } = &entry.kind else { continue };
+            if *oid < FIRST_NORMAL_OID {
+                continue;
+            }
+            let Some(rel) = snap.relation(*oid) else { continue };
+            if !matches!(rel.kind, RelKind::Table | RelKind::PartitionedTable) {
+                continue;
+            }
+            if !rowid.contains(&rt) {
+                rowid.push(rt);
+            }
+            let inherited = !only
+                && (rel.kind == RelKind::PartitionedTable
+                    || rel.had_subclass
+                    || !snap.inheritance_children(*oid).is_empty());
+            if inherited && !extras.identity.contains(&(rt, -6)) {
+                extras.identity.push((rt, -6));
+            }
+        }
+    }
+    let extras = ScanExtras { rowid, columns_known: true, class_locks: locked_class_indexes(sel, q), ..extras };
     let mut gates = Vec::new();
     let mut plan = build_from_clause(st, sel, &extras)?;
     add_table_identity(&mut plan, &extras.identity, false);
@@ -218,7 +290,7 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         let mut simplified = simplify_select_exprs(st, sel)?;
         let lifted = if sel.has_aggs { agg::lift_outer_aggregates(st, &mut simplified)? } else { Vec::new() };
         if grouped {
-            plan = compute_group_keys(plan, &simplified);
+            plan = compute_group_keys(st, plan, &simplified);
             agg::name_fixed_keys(st, &mut simplified)?;
         }
         let sel = &simplified;
@@ -483,7 +555,7 @@ pub(crate) fn add_table_identity(plan: &mut LogicalPlan, refs: &[(u32, i16)], nu
                 }
                 return;
             }
-            if refs.iter().any(|&(r, _)| r == rt) {
+            if refs.iter().any(|&(r, att)| r == rt && (nullable || att == -6)) {
                 plan.vars.push(BoundExpr::column(0, rt, -6, TypeId::OID));
                 plan.out.push(OutCol { name: "tableoid".into(), ty: TypeId::OID });
             }
@@ -543,6 +615,7 @@ fn simplify_select_exprs(st: &mut PlannerState, sel: &BoundSelect) -> Result<Bou
     let changed: Vec<(BoundExpr, BoundExpr)> = grouped.into_iter().filter(|(written, folded)| written != folded).collect();
     let marker = |i: usize, ty| BoundExpr::column(1, 0, crate::index::unread_attnum(i16::try_from(i + 2).unwrap_or(i16::MAX)), ty);
     let fold = |st: &mut PlannerState, mut e: BoundExpr| -> Result<BoundExpr> {
+        expand_values_whole_row_null_tests(&out.range_table, &mut e);
         if !changed.iter().any(|(written, _)| e != *written && e.any(&mut |x| x == written)) {
             return simplify::simplify_expr(st, e);
         }
@@ -580,6 +653,235 @@ fn simplify_select_exprs(st: &mut PlannerState, sel: &BoundSelect) -> Result<Bou
     Ok(out)
 }
 
+/// Expand whole-row references to `FROM (VALUES ...)` inside `IS [NOT] NULL` into `ROW(...)`
+/// so `simplify::split_row_test` breaks them into per-field tests matching PG 18.7 (bug #14235).
+fn expand_values_whole_row_null_tests(range_table: &[RangeEntry], e: &mut BoundExpr) {
+    if let ExprKind::NullTest(nt) = &mut e.kind {
+        if nt.row_semantics
+            && let ExprKind::Column(c) = &nt.arg.kind
+            && c.levels_up == 0
+            && c.attnum == 0
+            && let Some(entry) = c.rt_index.checked_sub(1).and_then(|i| range_table.get(i as usize))
+            && matches!(entry.kind, RangeKind::Values { .. })
+            && !entry.columns.is_empty()
+        {
+            let args: Vec<BoundExpr> = (1i16..)
+                .zip(&entry.columns)
+                .map(|(attnum, col)| BoundExpr::column(0, c.rt_index, attnum, col.ty))
+                .collect();
+            let names: Vec<String> = entry.columns.iter().map(|col| col.name.clone()).collect();
+            let row = pgarbor_sql::ir::RowExpr { args, names, explicit_cast: false, join_alias: None, version: None };
+            nt.arg = BoundExpr::new(ExprKind::Row(Box::new(row)), nt.arg.ty);
+        }
+    }
+    e.for_each_child_mut(&mut |child| expand_values_whole_row_null_tests(range_table, child));
+}
+
+/// Simplify `FieldSelect(Column(0, rt, 0), field)` directly to `Column(0, rt, field)` when `field`
+/// is a live attribute of the composite type (matching PG's handling of inlined SQL functions).
+fn collapse_whole_row_field(env: &pgarbor_catalog::CatalogEnv, expr: BoundExpr) -> BoundExpr {
+    match &expr.kind {
+        ExprKind::FieldSelect(fs)
+            if fs.field > 0
+                && matches!(&fs.arg.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum == 0)
+                && pgarbor_types::TypeEnv::composite_fields(env, fs.arg.ty.oid).is_some_and(|fields| {
+                    usize::try_from(fs.field - 1).ok().is_some_and(|idx| idx < fields.len() && !fields[idx].dropped)
+                }) =>
+        {
+            let ExprKind::Column(c) = &fs.arg.kind else { return expr };
+            BoundExpr::column(c.levels_up, c.rt_index, fs.field, expr.ty).collated(expr.collation)
+        }
+        _ => expr,
+    }
+}
+
+/// Pull up comma-joined SQL SRFs in FROM whose inlined body is a plain FROM-less single-row SELECT
+/// without OFFSET/LIMIT/WHERE/SRFs/sublinks/volatile calls (e.g. `extractq2_2_opt(int8_tbl)` ->
+/// `int8_tbl.q2` directly on `Seq Scan on public.int8_tbl`).
+fn inline_simple_range_funcs(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) -> Result<Option<BoundSelect>> {
+    if sel.from.len() < 2 || !q.locking.is_empty() || sel.group_by.sets.is_some() {
+        return Ok(None);
+    }
+    let mut out: Option<BoundSelect> = None;
+    let mut idx = 0usize;
+    while idx < out.as_ref().unwrap_or(sel).from.len() {
+        let cur = out.as_ref().unwrap_or(sel);
+        if cur.from.len() < 2 {
+            break;
+        }
+        let FromItem::Range(rt) = cur.from[idx] else {
+            idx += 1;
+            continue;
+        };
+        let Some(entry) = (rt as usize).checked_sub(1).and_then(|i| cur.range_table.get(i)) else {
+            idx += 1;
+            continue;
+        };
+        let RangeKind::Function { funcs, with_ordinality: false } = &entry.kind else {
+            idx += 1;
+            continue;
+        };
+        if funcs.len() != 1 || entry.access.view.is_some() {
+            idx += 1;
+            continue;
+        }
+        let saved_notices = st.ctx.notices.borrow().len();
+        let saved_used = st.ctx.functions.used.borrow().len();
+        let saved_dep_funcs = st.dep_functions.len();
+        let saved_dep_rels = st.dep_relations.len();
+        let saved_unscanned = st.unscanned.len();
+        let saved_view_access = st.view_access.len();
+        let saved_stat_readers = st.stat_readers.len();
+        let saved_depends_on_role = st.depends_on_role;
+        let inlined = crate::inline::plan_range_function(st, funcs)?;
+        let Some(plan) = inlined else {
+            idx += 1;
+            continue;
+        };
+        let rollback = |st: &mut PlannerState| {
+            st.ctx.notices.borrow_mut().truncate(saved_notices);
+            st.ctx.functions.used.borrow_mut().truncate(saved_used);
+            st.dep_functions.truncate(saved_dep_funcs);
+            st.dep_relations.truncate(saved_dep_rels);
+            st.unscanned.truncate(saved_unscanned);
+            st.view_access.truncate(saved_view_access);
+            st.stat_readers.truncate(saved_stat_readers);
+            st.depends_on_role = saved_depends_on_role;
+        };
+        let Some(mut exprs) = simple_inlined_outputs(st.ctx.env, &plan, &entry.columns) else {
+            rollback(st);
+            idx += 1;
+            continue;
+        };
+        // Ensure every referenced level-0 range entry still exists in `cur.from` (and is not `rt`).
+        let mut live_rts = Vec::new();
+        for (pos, item) in cur.from.iter().enumerate() {
+            if pos != idx {
+                semijoin::ranges_of(item, &mut live_rts);
+            }
+        }
+        let mut valid_refs = true;
+        for e in &mut exprs {
+            walk_expr(e, 0, &mut |x, depth| {
+                if let ExprKind::Column(c) = &x.kind {
+                    if c.levels_up == depth && (c.rt_index == rt || !live_rts.contains(&c.rt_index)) {
+                        valid_refs = false;
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })?;
+        }
+        // Refuse pull-up if any whole-row/system column or out-of-range attribute of `rt` is referenced.
+        let mut bad_use = false;
+        let mut probe = cur.clone();
+        walk_select(&mut probe, 0, &mut |x, depth| {
+            if let ExprKind::Column(c) = &x.kind
+                && c.levels_up == depth
+                && c.rt_index == rt
+                && (c.attnum <= 0 || c.attnum as usize > exprs.len())
+            {
+                bad_use = true;
+                return Ok(true);
+            }
+            Ok(false)
+        })?;
+        if !valid_refs || bad_use {
+            rollback(st);
+            idx += 1;
+            continue;
+        }
+        let next = out.get_or_insert_with(|| sel.clone());
+        next.from.remove(idx);
+        walk_select(next, 0, &mut |x, depth| {
+            let ExprKind::Column(c) = &x.kind else { return Ok(false) };
+            if c.levels_up != depth || c.rt_index != rt {
+                return Ok(false);
+            }
+            let Some(rep) = usize::try_from(c.attnum - 1).ok().and_then(|i| exprs.get(i)) else {
+                return Ok(false);
+            };
+            *x = shift_levels_up(rep.clone(), depth)?;
+            Ok(true)
+        })?;
+    }
+    Ok(out)
+}
+
+/// Shift level-relative column references in `expr` outward by `by` query levels.
+fn shift_levels_up(mut expr: BoundExpr, by: u32) -> Result<BoundExpr> {
+    if by == 0 {
+        return Ok(expr);
+    }
+    walk_expr(&mut expr, 0, &mut |e, depth| {
+        if let ExprKind::Column(c) = &mut e.kind && c.levels_up >= depth {
+            c.levels_up += by;
+        }
+        Ok(false)
+    })?;
+    Ok(expr)
+}
+
+/// Extract simplified outer-level expressions from an inlined range-function plan when it is a
+/// plain FROM-less single-row `LogicalProject` over `ScanSource::OneRow`.
+fn simple_inlined_outputs(
+    env: &pgarbor_catalog::CatalogEnv,
+    plan: &LogicalPlan,
+    columns: &[pgarbor_sql::ir::RangeColumn],
+) -> Option<Vec<BoundExpr>> {
+    let LogicalNode::Project(p) = &plan.node else { return None };
+    if p.has_srf || p.n_visible != columns.len() || p.exprs.len() != columns.len() || !p.input.rels.is_empty() {
+        return None;
+    }
+    let LogicalNode::Scan(s) = &p.input.node else { return None };
+    if !matches!(s.source, ScanSource::OneRow) || !s.quals.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(columns.len());
+    for (raw, col) in p.exprs.iter().zip(columns) {
+        if raw.volatility() == Volatility::Volatile
+            || raw.contains_srf()
+            || raw.any(&mut |e| {
+                matches!(
+                    e.kind,
+                    ExprKind::SubLink(_)
+                        | ExprKind::SubPlan(_)
+                        | ExprKind::Aggref(_)
+                        | ExprKind::WindowFunc(_)
+                        | ExprKind::Grouping(_)
+                        | ExprKind::OuterRef(_)
+                )
+            })
+        {
+            return None;
+        }
+        let mut shifted = raw.clone();
+        let mut ok = true;
+        walk_expr(&mut shifted, 0, &mut |e, depth| {
+            if let ExprKind::Column(c) = &mut e.kind {
+                if c.levels_up == depth {
+                    ok = false;
+                    return Ok(true);
+                }
+                if c.levels_up > depth {
+                    c.levels_up -= 1;
+                }
+            }
+            Ok(false)
+        })
+        .ok()?;
+        if !ok {
+            return None;
+        }
+        let collapsed = collapse_whole_row_field(env, shifted);
+        if collapsed.ty.oid != col.ty.oid || (col.ty.typmod >= 0 && collapsed.ty.typmod != col.ty.typmod) {
+            return None;
+        }
+        out.push(collapsed);
+    }
+    Some(out)
+}
+
 /// Leaf scan for range entry `rt_index` (1-based) of `sel.range_table`.
 pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index: u32, extras: &ScanExtras) -> Result<LogicalScan> {
     let entry = entry_at(entries, rt_index)?;
@@ -603,6 +905,14 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
             let env = st.ctx.env;
             // A sequence (`SELECT * FROM seq`) is a one-row virtual relation: last_value, log_cnt, is_called.
             if env.snapshot().relation(*oid).is_none() && env.snapshot().sequence(*oid).is_some() {
+                if entry.access.select || !entry.access.select_cols.is_empty() {
+                    st.unscanned.push(pgarbor_sql::ir::RulePrivilege {
+                        table: *oid,
+                        mode: pgarbor_catalog::model::acl_mode::SELECT,
+                        columns: entry.access.select_cols.clone(),
+                        check_as: entry.access.check_as,
+                    });
+                }
                 return Ok(LogicalScan {
                     rt_index,
                     source: ScanSource::Table {
@@ -635,7 +945,9 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 let only = matches!(&entry.kind, RangeKind::Relation { only: true, .. });
                 // A partitioned table stores nothing itself, so without a partition nothing is scanned.
                 let partitioned = rel.kind == RelKind::PartitionedTable;
-                if !only && (partitioned || env.inheritance_members(*oid).len() > 1) {
+                // PG `has_subclass`: `rte->inh` follows `relhassubclass`, which outlives the last child until
+                // ANALYZE; `expand_inherited_rtentry` then makes the table a child of itself.
+                if !only && (partitioned || rel.had_subclass || env.inheritance_members(*oid).len() > 1) {
                     let key = (st.current_level(), rt_index);
                     if !st.inherit_scans.contains(&key) {
                         st.inherit_scans.push(key);
@@ -650,6 +962,14 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
             let reader = crate::relstats::StatReader { table: *oid, check_as: entry.access.check_as, secured: has_policies, root: None };
             if !st.stat_readers.contains(&reader) {
                 st.stat_readers.push(reader);
+            }
+            if entry.access.select || !entry.access.select_cols.is_empty() {
+                st.unscanned.push(pgarbor_sql::ir::RulePrivilege {
+                    table: *oid,
+                    mode: pgarbor_catalog::model::acl_mode::SELECT,
+                    columns: entry.access.select_cols.clone(),
+                    check_as: entry.access.check_as,
+                });
             }
             ScanSource::Table {
                 table: TableRef {
@@ -673,14 +993,42 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
         RangeKind::Subquery { query } => {
             if let Some(view) = entry.access.view {
                 let (select_cols, check_as) = (entry.access.select_cols.clone(), entry.access.check_as);
+                // PG checks the view before the underlying relations it expands to.
+                st.unscanned.push(pgarbor_sql::ir::RulePrivilege {
+                    table: view,
+                    mode: pgarbor_catalog::model::acl_mode::SELECT,
+                    columns: select_cols.clone(),
+                    check_as,
+                });
                 st.view_access.push(crate::plan::ViewAccess { view, select_cols, check_as });
             }
             if !entry.access.rls_wrapper && row_marks::is_barrier(st, entry.access.view) {
                 let level = st.current_level();
                 st.barrier_scans.insert((level, rt_index));
             }
-            let read = if extras.columns_known { without_unread_outputs(query, &extras.columns_of(rt_index)) } else { None };
-            let mut plan = build_query(st, read.as_ref().unwrap_or(query))?;
+            let read = if extras.columns_known {
+                without_unread_outputs(query, &extras.columns_of(rt_index), entry.lateral && entries.len() >= 2)
+            } else {
+                None
+            };
+            let is_dml_view_target = st.changed_scan == Some((st.current_level(), rt_index));
+            let saved_vm = if is_dml_view_target {
+                st.scratch.insert(DML_VIEW_ROWMARKS, 1)
+            } else {
+                None
+            };
+            let built = build_query(st, read.as_ref().unwrap_or(query));
+            if is_dml_view_target {
+                match saved_vm {
+                    Some(v) => {
+                        st.scratch.insert(DML_VIEW_ROWMARKS, v);
+                    }
+                    None => {
+                        st.scratch.remove(DML_VIEW_ROWMARKS);
+                    }
+                }
+            }
+            let mut plan = built?;
             if let LogicalNode::Project(project) = &mut plan.node
                 && let LogicalNode::LockRows(lock) = &mut project.input.node
             {
@@ -707,8 +1055,12 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                         st.dep_functions.push(oid);
                     }
                 }
+                let expr = crate::simplify::simplify_node(st.ctx, f.expr.clone())?;
+                // PG simplifies `t.col` inside an inlined scalar function in FROM (e.g. `extractq2(int8_tbl)`)
+                // directly to `int8_tbl.q2` instead of `(int8_tbl.*).q2`.
+                let expr = collapse_whole_row_field(st.ctx.env, expr);
                 items.push(FunctionItem {
-                    expr: f.expr.clone(),
+                    expr,
                     columns: f.columns.iter().map(|c| c.ty).collect(),
                     names: f.columns.iter().map(|c| c.name.clone()).collect(),
                 });
@@ -773,19 +1125,49 @@ fn result_outputs(query: &BoundQuery) -> Option<Vec<Option<BoundExpr>>> {
     Some(visible.map(|t| Some(t.expr.clone()).filter(|e| !reads_a_column(e))).collect())
 }
 
+/// Whether `query` is a simple table-less SELECT (optional LIMIT/OFFSET, no joins/WHERE/GROUP/HAVING/ORDER/DISTINCT/SRFs/sublinks).
+fn is_simple_tableless_query(query: &BoundQuery) -> bool {
+    let QueryBody::Select(sel) = &query.body else { return false };
+    sel.range_table.is_empty()
+        && sel.where_.is_none()
+        && sel.having.is_none()
+        && sel.distinct == DistinctSpec::None
+        && sel.group_by.exprs.is_empty()
+        && sel.group_by.sets.is_none()
+        && !(sel.has_aggs || sel.has_windows || sel.has_target_srfs || sel.has_sublinks)
+        && query.order_by.is_empty()
+        && query.ctes.is_empty()
+        && query.locking.is_empty()
+}
+
+/// Whether `e` references a column of an enclosing query level.
+fn reads_outer_col(e: &BoundExpr) -> bool {
+    e.any(&mut |x| matches!(&x.kind, ExprKind::Column(c) if c.levels_up > 0))
+}
+
 /// The sub-query with NULL in place of the outputs the query around it does not read, so nothing computes them (PG
 /// `remove_unused_subquery_outputs`). `read` are the attribute numbers it reads. `None` if there are none to replace.
-fn without_unread_outputs(query: &BoundQuery, read: &[i16]) -> Option<BoundQuery> {
+///
+/// When `defer_lateral` is true and `query` is a simple table-less SELECT, unread outputs that reference an outer
+/// column are left intact so `prepjointree::settle_entries` records lateral ordering dependencies before replacing
+/// them with NULL (matching PG `extract_lateral_references` running before `remove_unused_subquery_outputs`).
+fn without_unread_outputs(query: &BoundQuery, read: &[i16], defer_lateral: bool) -> Option<BoundQuery> {
     let QueryBody::Select(sel) = &query.body else { return None };
     if sel.distinct != DistinctSpec::None || read.contains(&0) {
         return None;
     }
+    let defer_outer = defer_lateral && is_simple_tableless_query(query);
     let by_position = |i: usize| query.order_by.iter().any(|k| k.target_idx == i) || sel.group_by.exprs.contains(&i);
     let visible = sel.target_list.iter().enumerate().filter(|(_, t)| !t.junk);
     let unread: Vec<usize> = visible
         .zip(1i16..)
         .filter(|((i, t), attnum)| {
-            !read.contains(attnum) && !by_position(*i) && !t.expr.is_const() && !t.expr.contains_srf() && !crate::cte::calls_volatile(&t.expr)
+            !read.contains(attnum)
+                && !by_position(*i)
+                && !matches!(&t.expr.kind, ExprKind::Const(Datum::Null))
+                && !t.expr.contains_srf()
+                && !crate::cte::calls_volatile(&t.expr)
+                && !(defer_outer && reads_outer_col(&t.expr))
         })
         .map(|((i, _), _)| i)
         .collect();
@@ -858,10 +1240,6 @@ pub fn build_from_item(st: &mut PlannerState, entries: &[RangeEntry], item: &Fro
             let left = build_from_item(st, entries, &join_item.left, extras)?;
             let right = build_from_item(st, entries, &join_item.right, extras)?;
             let lateral = item_is_lateral(entries, &join_item.right);
-            let quals = match &join_item.quals {
-                Some(on) => simplify::simplify_quals(st, simplify::split_conjuncts(on.clone()))?,
-                None => Vec::new(),
-            };
             let join_type = match join_item.kind {
                 JoinKind::Inner => JoinType::Inner,
                 JoinKind::Left => JoinType::Left,
@@ -869,6 +1247,13 @@ pub fn build_from_item(st: &mut PlannerState, entries: &[RangeEntry], item: &Fro
                 JoinKind::Full => JoinType::Full,
                 JoinKind::Semi => JoinType::Semi,
                 JoinKind::Anti => JoinType::Anti,
+            };
+            let quals = match &join_item.quals {
+                Some(on) if matches!(join_type, JoinType::Left | JoinType::Right | JoinType::Full | JoinType::Anti) => {
+                    simplify::simplify_join_quals(st, simplify::split_conjuncts(on.clone()))?
+                }
+                Some(on) => simplify::simplify_quals(st, simplify::split_conjuncts(on.clone()))?,
+                None => Vec::new(),
             };
             let (right, quals) = if matches!(join_type, JoinType::Semi | JoinType::Anti) { with_own_quals(st, right, quals)? } else { (right, quals) };
             let mut plan = make_join(st, left, right, join_type, quals, lateral);
@@ -950,6 +1335,11 @@ fn note_merged(st: &mut PlannerState, q: &BoundQuery) -> Result<()> {
 }
 
 fn build_select_block(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) -> Result<LogicalPlan> {
+    let pushed = push_order_by_into_union_all(sel, q);
+    let (sel, q) = match &pushed {
+        Some((s, qq)) => (s, qq),
+        None => (sel, q),
+    };
     let names = range_names(&sel.range_table);
     in_level(st, names, |st| {
         note_tables(st, &sel.range_table);
@@ -958,6 +1348,191 @@ fn build_select_block(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) 
         let plan = sort_limit::build_sort_limit_distinct(st, projected, Some(sel), q)?;
         finish_output(st, plan, q)
     })
+}
+
+/// Push computed `ORDER BY` expressions over a simple `UNION ALL` subquery down into each leaf
+/// branch as a resjunk column so `setop`/`append` can plan `Merge Append` (e.g. `inherit:1793`:
+/// `SELECT 1 - id AS c FROM (SELECT id FROM matest3 t1 UNION ALL SELECT id * 2 FROM matest3 t2) ss ORDER BY c`).
+fn push_order_by_into_union_all(sel: &BoundSelect, q: &BoundQuery) -> Option<(BoundSelect, BoundQuery)> {
+    if q.order_by.is_empty()
+        || !q.locking.is_empty()
+        || sel.where_.is_some()
+        || sel.having.is_some()
+        || !sel.group_by.exprs.is_empty()
+        || sel.group_by.sets.is_some()
+        || sel.has_aggs
+        || sel.has_windows
+        || sel.has_target_srfs
+        || sel.distinct != DistinctSpec::None
+        || sel.from.len() != 1
+        || !matches!(sel.from.first(), Some(FromItem::Range(1)))
+    {
+        return None;
+    }
+    let entry = sel.range_table.first()?;
+    let RangeKind::Subquery { query: sub_q } = &entry.kind else {
+        return None;
+    };
+    if !sub_q.ctes.is_empty()
+        || !sub_q.order_by.is_empty()
+        || sub_q.limit.is_some()
+        || sub_q.offset.is_some()
+        || !sub_q.locking.is_empty()
+        || !matches!(&sub_q.body, QueryBody::SetOp(b) if b.op == pgarbor_sql::ir::SetOpKind::Union && b.all)
+    {
+        return None;
+    }
+    fn pure_expr(e: &BoundExpr) -> bool {
+        !e.contains_sublink()
+            && !crate::cte::expr_volatile(e)
+            && !e.contains_srf()
+            && !e.any(&mut |x| matches!(&x.kind, ExprKind::Aggref(_) | ExprKind::WindowFunc(_) | ExprKind::SubPlan(_)))
+    }
+    fn check_union_branches(q: &BoundQuery, width: usize) -> bool {
+        if !q.ctes.is_empty() || !q.order_by.is_empty() || q.limit.is_some() || q.offset.is_some() || !q.locking.is_empty() {
+            return false;
+        }
+        match &q.body {
+            QueryBody::SetOp(b) if b.op == pgarbor_sql::ir::SetOpKind::Union && b.all => {
+                check_union_branches(&b.left, width) && check_union_branches(&b.right, width)
+            }
+            QueryBody::Select(s) => {
+                s.distinct == DistinctSpec::None
+                    && s.group_by.exprs.is_empty()
+                    && s.group_by.sets.is_none()
+                    && s.having.is_none()
+                    && !s.has_aggs
+                    && !s.has_windows
+                    && !s.has_target_srfs
+                    && !s.has_sublinks
+                    && s.target_list.iter().filter(|t| !t.junk).count() == width
+                    && s.target_list.iter().filter(|t| !t.junk).all(|t| pure_expr(&t.expr))
+            }
+            _ => false,
+        }
+    }
+    let width = sub_q.output.len();
+    if width == 0 || !check_union_branches(sub_q, width) {
+        return None;
+    }
+    let mut to_push: Vec<(usize, BoundExpr)> = Vec::new();
+    for key in &q.order_by {
+        if key.using_op.is_some() {
+            return None;
+        }
+        let target = sel.target_list.get(key.target_idx)?;
+        let bare = strip_relabel(&target.expr);
+        if matches!(&bare.kind, ExprKind::Column(_) | ExprKind::Const(_)) {
+            continue;
+        }
+        if !pure_expr(&target.expr) {
+            continue;
+        }
+        let only_sub = !target.expr.any(&mut |x| match &x.kind {
+            ExprKind::Column(c) => {
+                c.levels_up != 0
+                    || c.rt_index != 1
+                    || usize::try_from(c.attnum).ok().is_none_or(|n| n == 0 || n > width)
+            }
+            _ => false,
+        });
+        if only_sub && !to_push.iter().any(|(_, e)| e == &target.expr) {
+            to_push.push((key.target_idx, target.expr.clone()));
+        }
+    }
+    if to_push.is_empty() {
+        return None;
+    }
+    fn append_to_union(q: &mut BoundQuery, pushed: &[BoundExpr]) -> bool {
+        match &mut q.body {
+            QueryBody::SetOp(b) => {
+                if !append_to_union(&mut b.left, pushed) || !append_to_union(&mut b.right, pushed) {
+                    return false;
+                }
+                for e in pushed {
+                    b.types.push(e.ty);
+                    if !b.collations.is_empty() {
+                        b.collations.push(e.collation);
+                    }
+                    q.output.push(pgarbor_sql::ir::OutputColumn {
+                        name: "?column?".to_string(),
+                        ty: e.ty,
+                        origin: None,
+                    });
+                }
+                true
+            }
+            QueryBody::Select(s) => {
+                let visible: Vec<BoundExpr> = s.target_list.iter().filter(|t| !t.junk).map(|t| t.expr.clone()).collect();
+                let mut extra = Vec::with_capacity(pushed.len());
+                for e in pushed {
+                    let mapped = e.clone().transform(&mut |x: BoundExpr| match &x.kind {
+                        ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1 => {
+                            let idx = usize::try_from(c.attnum - 1).map_err(|_| internal("union push col"))?;
+                            let rep = visible.get(idx).cloned().ok_or_else(|| internal("union push oob"))?;
+                            Ok(if x.collation != 0 { rep.collated(x.collation) } else { rep })
+                        }
+                        _ => Ok(x),
+                    });
+                    let Ok(mapped) = mapped else { return false };
+                    extra.push(pgarbor_sql::ir::TargetEntry {
+                        expr: mapped,
+                        name: "?column?".to_string(),
+                        junk: false,
+                        origin: None,
+                    });
+                }
+                // Insert before any trailing junk entries so visible count matches SetOp width.
+                let first_junk = s.target_list.iter().position(|t| t.junk).unwrap_or(s.target_list.len());
+                s.target_list.splice(first_junk..first_junk, extra);
+                for e in pushed {
+                    q.output.push(pgarbor_sql::ir::OutputColumn {
+                        name: "?column?".to_string(),
+                        ty: e.ty,
+                        origin: None,
+                    });
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+    let pushed_exprs: Vec<BoundExpr> = to_push.iter().map(|(_, e)| e.clone()).collect();
+    let mut new_sub = (**sub_q).clone();
+    if !append_to_union(&mut new_sub, &pushed_exprs) {
+        return None;
+    }
+    let mut new_sel = sel.clone();
+    let mut new_q = q.clone();
+    let RangeKind::Subquery { query } = &mut new_sel.range_table[0].kind else {
+        return None;
+    };
+    *query = Box::new(new_sub);
+    let mut next_attnum = width as i16 + 1;
+    let mut remap_idx: Vec<(usize, usize)> = Vec::with_capacity(to_push.len());
+    for (orig_idx, expr) in to_push {
+        new_sel.range_table[0].columns.push(pgarbor_sql::ir::RangeColumn {
+            name: "?column?".to_string(),
+            ty: expr.ty,
+            dropped: false,
+            mark: Default::default(),
+        });
+        let junk_idx = new_sel.target_list.len();
+        new_sel.target_list.push(pgarbor_sql::ir::TargetEntry {
+            expr: BoundExpr::column(0, 1, next_attnum, expr.ty).collated(expr.collation),
+            name: "?column?".to_string(),
+            junk: true,
+            origin: None,
+        });
+        remap_idx.push((orig_idx, junk_idx));
+        next_attnum += 1;
+    }
+    for key in &mut new_q.order_by {
+        if let Some((_, junk_idx)) = remap_idx.iter().find(|(orig, _)| *orig == key.target_idx) {
+            key.target_idx = *junk_idx;
+        }
+    }
+    Some((new_sel, new_q))
 }
 
 fn build_values_block(st: &mut PlannerState, bv: &BoundValues, q: &BoundQuery) -> Result<LogicalPlan> {
@@ -1104,13 +1679,39 @@ fn merged_lists(st: &mut PlannerState, entries: &[RangeEntry], mut items: Vec<Lo
     Ok(items)
 }
 
-/// A set-returning function in a grouping key (`SELECT unnest(tags), count(*) .. GROUP BY 1`) runs
-/// below the aggregate, and a sub-select in one is evaluated there once per row: a projection appends the
-/// keys to the input row, and the aggregate then finds each key there by structural equality.
-fn compute_group_keys(input: LogicalPlan, sel: &BoundSelect) -> LogicalPlan {
-    let entries = sel.group_by.exprs.iter().filter_map(|&idx| sel.target_list.get(idx));
-    let keys = entries.map(|entry| &entry.expr).filter(|e| e.contains_srf() || e.contains_sublink());
-    append_columns(input, keys.cloned().collect())
+/// The rows the aggregate takes (PG `make_group_input_target`): where a grouping key has to be computed, a projection below
+/// it returns the keys first, in the order of the target list, and then the columns the other expressions read. The
+/// aggregate finds each key there by structural equality. A set-returning function or a sub-select in a key runs there,
+/// once per row.
+fn compute_group_keys(st: &PlannerState, input: LogicalPlan, sel: &BoundSelect) -> LogicalPlan {
+    let mut order = sel.group_by.exprs.clone();
+    order.sort_unstable();
+    let keys: Vec<BoundExpr> = order.iter().filter_map(|&idx| sel.target_list.get(idx)).map(|entry| entry.expr.clone()).collect();
+    let level = st.current_level();
+    let computed = |e: &BoundExpr| match &e.kind {
+        ExprKind::Column(c) => c.levels_up == 0 && st.computed.contains_key(&(level, c.rt_index)),
+        ExprKind::Const(_) => false,
+        _ => true,
+    };
+    // An expression over values of merged sub-queries is computed where those are ([`crate::placeholder`]).
+    let over_values = |e: &BoundExpr| {
+        !matches!(e.kind, ExprKind::Column(_))
+            && e.any(&mut |x| matches!(&x.kind, ExprKind::Column(c) if c.levels_up == 0 && st.computed.contains_key(&(level, c.rt_index))))
+    };
+    if keys.iter().any(over_values) {
+        let added = keys.into_iter().filter(|e| e.contains_srf() || e.contains_sublink());
+        return append_columns(input, added.collect());
+    }
+    if !keys.iter().any(computed) {
+        return input;
+    }
+    let mut exprs: Vec<BoundExpr> = Vec::with_capacity(keys.len() + input.vars.len());
+    for e in keys.into_iter().chain(input.vars.iter().cloned()) {
+        if !matches!(e.kind, ExprKind::Const(_)) && !exprs.contains(&e) {
+            exprs.push(e);
+        }
+    }
+    projection(input, exprs)
 }
 
 /// `input` with the expressions `added` that it does not compute already as further columns.
@@ -1124,10 +1725,19 @@ pub(crate) fn append_columns(input: LogicalPlan, added: Vec<BoundExpr>) -> Logic
     if exprs.len() == input.vars.len() {
         return input;
     }
-    let added = exprs.iter().skip(input.vars.len());
-    let has_srf = added.clone().any(|e| crate::srf_cost::makes_set(e, &input.vars));
-    let mut out = input.out.clone();
-    out.extend(added.map(|e| OutCol { name: "?column?".into(), ty: e.ty }));
+    projection(input, exprs)
+}
+
+/// `input` returning `exprs`.
+fn projection(input: LogicalPlan, exprs: Vec<BoundExpr>) -> LogicalPlan {
+    let has_srf = exprs.iter().any(|e| crate::srf_cost::makes_set(e, &input.vars));
+    let out = exprs
+        .iter()
+        .map(|e| match input.vars.iter().position(|v| v == e).and_then(|i| input.out.get(i)) {
+            Some(col) => col.clone(),
+            None => OutCol { name: "?column?".into(), ty: e.ty },
+        })
+        .collect();
     let (rels, level, n_visible) = (input.rels.clone(), input.level, exprs.len());
     LogicalPlan {
         node: LogicalNode::Project(Box::new(LogicalProject { input, exprs: exprs.clone(), n_visible, has_srf })),
@@ -1143,7 +1753,9 @@ fn project_targets(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelect)
     let mut exprs: Vec<BoundExpr> = Vec::with_capacity(sel.target_list.len());
     let mut out: Vec<OutCol> = Vec::with_capacity(sel.target_list.len());
     for target in &sel.target_list {
-        let expr = simplify::simplify_expr(st, target.expr.clone())?;
+        let mut raw = target.expr.clone();
+        expand_values_whole_row_null_tests(&sel.range_table, &mut raw);
+        let expr = simplify::simplify_expr(st, raw)?;
         out.push(OutCol {
             name: target.name.clone(),
             ty: expr.type_id(),
@@ -1191,14 +1803,22 @@ fn project_targets(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelect)
 pub(crate) const PG_CLASS: u32 = 1259;
 
 /// Range-table indexes that must carry a row-id slot: the tables among the entries that the locking clauses name
-/// ([`row_marks::spread`]).
+/// ([`row_marks::spread`]), plus non-locked base tables referenced in the same query (`ROW_MARK_REFERENCE` for EPQ).
 fn rowid_range_indexes(sel: &BoundSelect, q: &BoundQuery) -> Vec<u32> {
     let is_table = |rt: &u32| {
         entry_at(&sel.range_table, *rt).is_ok_and(|e| {
             matches!(e.kind, RangeKind::Relation { oid, .. } if oid != PG_CLASS) || e.access.rls_wrapper
         })
     };
-    q.locking.iter().flat_map(|clause| clause.of.iter().copied()).filter(is_table).collect()
+    let mut out: Vec<u32> = q.locking.iter().flat_map(|clause| clause.of.iter().copied()).filter(is_table).collect();
+    if !q.locking.is_empty() {
+        for rt in row_marks::ranges(&sel.from) {
+            if !out.contains(&rt) && is_table(&rt) {
+                out.push(rt);
+            }
+        }
+    }
+    out
 }
 
 /// Range-table indexes of the `pg_class` entries that the locking clauses name.
@@ -1257,7 +1877,7 @@ pub(crate) fn range_names(entries: &[RangeEntry]) -> Vec<(String, Vec<String>)> 
         .map(|e| {
             // PostgreSQL reads `(VALUES ...) v(x)` through a subquery whose own range entry is
             // `"*VALUES*"(column1, ...)`, and EXPLAIN shows the columns of that inner entry.
-            if matches!(e.kind, RangeKind::Values { .. }) {
+            if matches!(e.kind, RangeKind::Values { .. }) && e.alias != "*MERGE ACTION*" {
                 let columns: Vec<String> = (1..=e.columns.len()).map(|n| format!("column{n}")).collect();
                 return ("*VALUES*".to_string(), columns);
             }
@@ -1637,6 +2257,144 @@ mod tests {
             other => panic!("unexpected node: {other:?}"),
         }
         Ok(())
+    }
+
+    #[test]
+    fn shift_levels_up_adjusts_only_outer_refs() -> Result<()> {
+        let expr = BoundExpr::column(0, 1, 2, TypeId::INT8);
+        assert_eq!(shift_levels_up(expr.clone(), 0)?, expr);
+        assert_eq!(shift_levels_up(expr.clone(), 2)?, BoundExpr::column(2, 1, 2, TypeId::INT8));
+        Ok(())
+    }
+
+    #[test]
+    fn collapse_whole_row_field_reads_live_composite_attribute() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        // Resolve pg_type (relation OID 1247) rowtype so we test a real composite type.
+        let rowtype = env.snapshot().relation(1247).expect("pg_type exists").rowtype;
+        let whole = BoundExpr::column(0, 1, 0, TypeId::of(rowtype));
+        let sel = BoundExpr::new(
+            ExprKind::FieldSelect(Box::new(pgarbor_sql::ir::FieldSelect {
+                arg: whole,
+                field: 1,
+                field_name: "oid".to_string(),
+            })),
+            TypeId::OID,
+        );
+        let collapsed = collapse_whole_row_field(&env, sel);
+        assert_eq!(collapsed, BoundExpr::column(0, 1, 1, TypeId::OID));
+        Ok(())
+    }
+
+    #[test]
+    fn push_order_by_into_union_all_appends_resjunk_sort_key() -> Result<()> {
+        let (mut kv, mut env) = testing::bootstrapped()?;
+        for ddl in ["create table u1 (id int)", "create table u2 (id int)"] {
+            let raw = pgarbor_sql::parse_one(ddl)?;
+            let bctx = pgarbor_sql::BindContext {
+                env: &env,
+                session: pgarbor_sql::BindSession { database: "postgres".into() },
+                io_config: pgarbor_types::IoConfig::default(),
+                statement_timestamp: 0,
+                declared_params: Vec::new(),
+                transform_null_equals: false,
+            };
+            let bound = pgarbor_sql::bind(&raw, &bctx)?;
+            let (_, next) = testing::run(&mut kv, &env, |t| match &bound.statement {
+                pgarbor_sql::ir::BoundStatement::CreateTable(s) => t.create_table(s).map(|_| ()),
+                _ => Ok(()),
+            })?;
+            env = next;
+        }
+        let sql = "select 1 - id as c from (select id from u1 t1 union all select id * 2 from u2 t2) ss order by c";
+        let raw = pgarbor_sql::parse_one(sql)?;
+        let bctx = pgarbor_sql::BindContext {
+            env: &env,
+            session: pgarbor_sql::BindSession { database: "postgres".into() },
+            io_config: pgarbor_types::IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let bound = pgarbor_sql::bind(&raw, &bctx)?;
+        let pgarbor_sql::ir::BoundStatement::Query(q) = bound.statement else {
+            panic!("expected query");
+        };
+        let QueryBody::Select(sel) = &q.body else {
+            panic!("expected select");
+        };
+        let (pushed_sel, pushed_q) = push_order_by_into_union_all(sel, &q).expect("should push order by");
+        assert_eq!(pushed_sel.target_list.len(), 2);
+        assert!(pushed_sel.target_list[1].junk);
+        assert_eq!(pushed_q.order_by[0].target_idx, 1);
+        let RangeKind::Subquery { query: sub_q } = &pushed_sel.range_table[0].kind else {
+            panic!("expected subquery");
+        };
+        assert_eq!(sub_q.output.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn without_unread_outputs_replaces_consts_and_defers_lateral_outer_refs() {
+        let make_sel = |exprs: Vec<BoundExpr>| BoundQuery {
+            ctes: Vec::new(),
+            body: QueryBody::Select(Box::new(BoundSelect {
+                range_table: Vec::new(),
+                from: Vec::new(),
+                where_: None,
+                group_by: pgarbor_sql::ir::GroupBy::default(),
+                having: None,
+                windows: Vec::new(),
+                distinct: DistinctSpec::None,
+                target_list: exprs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, expr)| pgarbor_sql::ir::TargetEntry {
+                        expr,
+                        name: format!("c{}", i + 1),
+                        junk: false,
+                        origin: None,
+                    })
+                    .collect(),
+                has_aggs: false,
+                has_windows: false,
+                has_target_srfs: false,
+                has_sublinks: false,
+            })),
+            output: Vec::new(),
+            order_by: Vec::new(),
+            limit: Some(BoundExpr::constant(Datum::Int8(1), TypeId::INT8)),
+            offset: None,
+            limit_with_ties: false,
+            limit_all: false,
+            locking: Vec::new(),
+        };
+
+        // Constant non-NULL output is replaced with NULL (join:4843).
+        let q_const = make_sel(vec![BoundExpr::constant(Datum::Int4(1), TypeId::INT4)]);
+        let rewritten = without_unread_outputs(&q_const, &[], true).expect("const replaced");
+        let QueryBody::Select(sel) = &rewritten.body else { unreachable!() };
+        assert_eq!(sel.target_list[0].expr, BoundExpr::null(TypeId::INT4));
+
+        // Already-NULL output is a no-op.
+        let q_null = make_sel(vec![BoundExpr::null(TypeId::INT4)]);
+        assert!(without_unread_outputs(&q_null, &[], true).is_none());
+
+        // Outer-column output in a simple table-less lateral subquery is deferred (join:4800).
+        let q_outer = make_sel(vec![
+            BoundExpr::column(1, 1, 1, TypeId::INT4),
+            BoundExpr::constant(Datum::Int4(7), TypeId::INT4),
+        ]);
+        let deferred = without_unread_outputs(&q_outer, &[], true).expect("const replaced, outer deferred");
+        let QueryBody::Select(sel) = &deferred.body else { unreachable!() };
+        assert_eq!(sel.target_list[0].expr, BoundExpr::column(1, 1, 1, TypeId::INT4));
+        assert_eq!(sel.target_list[1].expr, BoundExpr::null(TypeId::INT4));
+
+        // When defer_lateral is false, the outer column is replaced immediately.
+        let eager = without_unread_outputs(&q_outer, &[], false).expect("both replaced");
+        let QueryBody::Select(sel) = &eager.body else { unreachable!() };
+        assert_eq!(sel.target_list[0].expr, BoundExpr::null(TypeId::INT4));
+        assert_eq!(sel.target_list[1].expr, BoundExpr::null(TypeId::INT4));
     }
 }
 

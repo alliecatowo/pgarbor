@@ -387,6 +387,16 @@ struct RegrCount {
 }
 
 impl AggState for RegrCount {
+    fn partial(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn combine(&mut self, other: &dyn std::any::Any, _ctx: &FuncCtx) -> Result<()> {
+        let other = super::same::<Self>(other)?;
+        self.n += other.n;
+        Ok(())
+    }
+
     fn transition(&mut self, args: &[Datum], _ctx: &FuncCtx) -> Result<()> {
         if args.len() != 2 {
             return Err(PgError::internal("regr_count expects two arguments"));

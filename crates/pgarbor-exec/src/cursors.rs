@@ -830,6 +830,26 @@ pub fn listed(session: SessionKey) -> Vec<CursorRow> {
     REGISTRY.with(|r| r.borrow().iter().filter(|((s, _), _)| *s == session).map(|(_, p)| row(p)).collect())
 }
 
+/// Active in-memory sort tuple buffers held by open cursors of `session`:
+/// `(cursor_name, total_bytes, total_nblocks, free_bytes)`.
+pub fn active_sort_memory(session: SessionKey) -> Vec<(String, u64, u64, u64)> {
+    let mut out = Vec::new();
+    REGISTRY.with(|r| {
+        for ((s, _), p) in r.borrow().iter().filter(|((s, _), _)| *s == session) {
+            if let Ok(src) = p.source.try_borrow() {
+                if let Source::Query(q) = &*src {
+                    let mut bufs = Vec::new();
+                    q.stream.root.sort_memory(&mut bufs);
+                    for (total, blocks, free) in bufs {
+                        out.push((p.name.clone(), total, blocks, free));
+                    }
+                }
+            }
+        }
+    });
+    out
+}
+
 /// Next `<unnamed portal N>` name of this session.
 pub fn unnamed_name(session: SessionKey, txn_id: u64) -> String {
     loop {

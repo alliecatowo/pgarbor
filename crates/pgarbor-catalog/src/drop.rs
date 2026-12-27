@@ -257,8 +257,9 @@ impl<'a> Planner<'a> {
                     if stack_present_add_flags(&other, 0, stack) {
                         continue;
                     }
-                    // Not recursing from the owner: delete the owner instead.
-                    self.find(other, F_REVERSE, stack)?;
+                    // Not recursing from the owner: delete the owner instead. A row type that goes with
+                    // its extension takes its composite type along.
+                    self.find(other, F_REVERSE | (objflags & F_EXTENSION), stack)?;
                     if !present_add_flags(&object, objflags, &mut self.list) {
                         return Err(PgError::internal(format!(
                             "deletion of owning object {} failed to delete {}",
@@ -703,6 +704,9 @@ impl<'a> CatalogTxn<'a> {
                 self.forget_relation_stats(toast.table)?;
                 self.clear_descriptions(class_oid::PG_CLASS, toast.table)?;
                 self.clear_descriptions(class_oid::PG_CLASS, toast.index)?;
+                // PG `performDeletion`: dropping a table drops its TOAST table and index internally.
+                self.record_dropped_as(ObjectAddress::relation(toast.index), false, false);
+                self.record_dropped_as(ObjectAddress::relation(toast.table), false, false);
             }
             if matches!(kind, RelKind::Table | RelKind::MatView) {
                 self.follow_up(FollowUp::DropRelationData { relation: oid });
@@ -745,6 +749,7 @@ impl<'a> CatalogTxn<'a> {
                     .ok_or_else(|| errors::cache_lookup_failed("type", c.type_id.oid))
             })
             .transpose()?;
+        self.record_lost_column(rel, attnum)?;
         self.update_relation(rel, |r| {
             let relid = r.oid;
             let Some(c) = col_mut(r, attnum) else {

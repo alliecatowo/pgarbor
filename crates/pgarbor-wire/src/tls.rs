@@ -170,10 +170,25 @@ impl ServerConfig {
         self.configure_tls(cert, key, minimum, Some(ClientTrust { policy: ClientMode::PerRule, ca, crl }))
     }
 
+    /// Enable optional TLS on TCP listeners (`ssl = on` in `postgresql.conf` / `--ssl-cert` + `--ssl-key`).
+    /// Plaintext TCP connections continue to be accepted unless an HBA rule requires `hostssl`.
+    pub fn enable_optional_tls(
+        &mut self, cert: &Path, key: &Path, minimum: &str, ca: Option<&Path>,
+    ) -> Result<()> {
+        let trust = ca.map(|ca| ClientTrust { policy: ClientMode::PerRule, ca, crl: None });
+        self.configure_tls_with_policy(TlsPolicy::Optional, cert, key, minimum, trust)
+    }
+
     fn configure_tls(
         &mut self, cert: &Path, key: &Path, minimum: &str, client: Option<ClientTrust<'_>>,
     ) -> Result<()> {
-        self.tls = TlsPolicy::Required;
+        self.configure_tls_with_policy(TlsPolicy::Required, cert, key, minimum, client)
+    }
+
+    fn configure_tls_with_policy(
+        &mut self, policy: TlsPolicy, cert: &Path, key: &Path, minimum: &str, client: Option<ClientTrust<'_>>,
+    ) -> Result<()> {
+        self.tls = policy;
         self.tls_identity = None;
         let versions = match minimum {
             "TLSv1.3" => &[&rustls::version::TLS13][..],
@@ -357,11 +372,61 @@ impl Write for Handshake {
 
 pub(crate) fn accept(stream: Stream, config: &ServerConfig, deadline: Instant) -> io::Result<Stream> {
     if config.tls == TlsPolicy::Disabled { return Ok(stream); }
+    if config.tls == TlsPolicy::Optional && !matches!(stream, Stream::Tcp(_)) {
+        return Ok(stream);
+    }
     let (Stream::Tcp(socket), Some(identity)) = (stream, &config.tls_identity) else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
     let mut transport = Handshake { socket, deadline };
     transport.socket.set_read_timeout(Some(transport.remaining()?))?;
+    if config.tls == TlsPolicy::Optional {
+        let mut head = [0u8; 8];
+        let n = transport.socket.peek(&mut head)?;
+        if n == 0 { return Err(io::ErrorKind::UnexpectedEof.into()); }
+        let direct = head[0] == 0x16;
+        let upgraded = if direct {
+            true
+        } else if n == 8 && head[..4] == 8u32.to_be_bytes() {
+            let code = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
+            if code == SSL_REQUEST_CODE {
+                let _ = transport.request()?;
+                transport.write_all(b"S")?;
+                true
+            } else if code == GSSENC_REQUEST_CODE {
+                let _ = transport.request()?;
+                transport.write_all(b"N")?;
+                let mut next = [0u8; 8];
+                let m = transport.socket.peek(&mut next)?;
+                if m == 0 { return Err(io::ErrorKind::UnexpectedEof.into()); }
+                if next[0] == 0x16 {
+                    true
+                } else if m == 8 && next[..4] == 8u32.to_be_bytes()
+                    && u32::from_be_bytes([next[4], next[5], next[6], next[7]]) == SSL_REQUEST_CODE
+                {
+                    let _ = transport.request()?;
+                    transport.write_all(b"S")?;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !upgraded {
+            return Ok(Stream::Tcp(transport.socket));
+        }
+        let mut session = rustls::ServerConnection::new(identity.config.clone()).map_err(io::Error::other)?;
+        session.complete_io(&mut transport)?;
+        if session.is_handshaking() || (direct && session.alpn_protocol() != Some(b"postgresql")) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        transport.socket.set_write_timeout(Some(transport.remaining()?))?;
+        return Ok(Stream::Tls { socket: transport.socket, state: Arc::new(Mutex::new(session)) });
+    }
     let mut first = [0];
     if transport.socket.peek(&mut first)? == 0 { return Err(io::ErrorKind::UnexpectedEof.into()); }
     let direct = first[0] == 0x16;

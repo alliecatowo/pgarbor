@@ -175,6 +175,12 @@ pub(crate) fn note_compiled_name(cx: &ExecContext, func: Oid) -> Result<()> {
 /// Call the user function that validates the options of a foreign object. No options are an empty array;
 /// the result is ignored.
 pub(crate) fn validate_options(cx: &mut ExecContext, check: &pgarbor_catalog::ddl::foreign::OptionCheck) -> Result<()> {
+    let symbol = pgarbor_catalog::ddl::foreign::c_symbol(cx.se.env.snapshot(), check.validator).map(str::to_string);
+    if let Some(symbol) = symbol {
+        if crate::fdw::validate_options(cx, &symbol, check)? {
+            return Ok(());
+        }
+    }
     let f = lookup(cx, check.validator)?;
     let null_is_void = f.ret == pgarbor_types::oids::VOID && f.language != pgarbor_catalog::builtin::LANG_SQL;
     let ret = TypeId::of(f.ret);
@@ -224,7 +230,12 @@ pub(crate) fn call_checked_function(
             Some(LanguageEngine::Internal) => {
                 crate::internal_fn::call(cx, &f, &args, &arg_types, result_type, want_set, collation)
             }
-            Some(LanguageEngine::C) => crate::internal_fn::call_extension(cx, &f, &args, want_set, collation),
+            Some(LanguageEngine::C) => match &f.probin {
+                Some(file) if pgarbor_catalog::native::bundled(file).is_none() => {
+                    crate::native::call(cx, file, &f.body, &args, &arg_types, result_type, want_set, collation)
+                }
+                _ => crate::internal_fn::call_extension(cx, &f, &args, want_set, collation),
+            },
             Some(LanguageEngine::Unknown) | None => {
                 Err(PgError::unimplemented("EXE-06", format!("functions in language with OID {}", f.language)))
             }
@@ -440,6 +451,7 @@ pub fn result_fields(cx: &ExecContext, f: &Function, result_type: TypeId, arg_ty
 
 /// Live (non-dropped) fields of a named composite type; `None` when `oid` is not composite.
 pub fn composite_fields(cx: &ExecContext, oid: Oid) -> Option<Vec<(String, TypeId)>> {
+    let oid = pgarbor_types::registry::base_type(&cx.se.env, oid);
     let info = cx.se.env.type_info(oid)?;
     if !info.is_composite() {
         return None;
@@ -568,6 +580,8 @@ pub fn call_sql_function(
     // A SQL-standard body was analyzed when the function was created, so the caller's collation is not its own.
     let collation = if f.sql_body.is_some() { 0 } else { collation };
     let hook: Rc<dyn PlVarHook> = Rc::new(SqlFnHook { fname: f.name.clone(), names, types: arg_types.to_vec(), collation });
+    let initial_fields = (result_type.oid != oids::RECORD).then(|| result_fields(cx, f, result_type, arg_types)).flatten();
+    let initial_layout = crate::record_check::RowLayout::of_type(cx, result_type.oid);
     let n = stmts.len();
     let mut inline = false;
     let mut last: Option<spi::SpiResult> = None;
@@ -586,15 +600,87 @@ pub fn call_sql_function(
                 let using: Vec<(Datum, TypeId)> = args.iter().cloned().zip(arg_types.iter().copied()).collect();
                 return crate::cursor_commands::run(cx, &command, &raw.text, Rc::clone(&hook), &using).map_err(&in_statement);
             }
+            let cache_key = f.sql_body.is_none().then(|| {
+                let mut body_hash = DefaultHasher::new();
+                f.body.hash(&mut body_hash);
+                let key = crate::context::PlStatementKey {
+                    function: f.oid,
+                    body: body_hash.finish(),
+                    arg_types: arg_types.to_vec(),
+                    trigger: 0,
+                    site: i,
+                    text: raw.text.clone(),
+                };
+                let path = cx.se.env.path();
+                let search_path = (path.effective_for_relations.clone(), path.creation_namespace);
+                (key, search_path)
+            });
+            let cache_plan = !early_analysis && (arg_types.is_empty() || !const_args);
+            let cached_plan = if cache_plan {
+                cache_key.as_ref().and_then(|(key, sp)| {
+                    cx.se.services.plsql_plan(key, sp, cx.se.env.snapshot())
+                })
+            } else {
+                None
+            };
+            if let Some((_transform, plan)) = cached_plan {
+                let ptypes = arg_types;
+                let empty_stmt = pgarbor_sql::ir::BoundStatement::Query(Box::new(pgarbor_sql::ir::BoundQuery {
+                    ctes: Vec::new(),
+                    body: QueryBody::Select(Box::new(pgarbor_sql::ir::BoundSelect::empty())),
+                    order_by: Vec::new(),
+                    limit: None,
+                    offset: None,
+                    limit_with_ties: false,
+                    limit_all: false,
+                    locking: Vec::new(),
+                    output: Vec::new(),
+                }));
+                return spi::execute_bound(cx, &empty_stmt, Some(&plan), ptypes, args)
+                    .map_err(|e| sql_fn_context(e, f, i + 1, Some(&raw.text)));
+            }
             let bound = {
                 // A SQL-standard body was analyzed when the function was created: it keeps the objects it
                 // named then, whatever the caller's search_path.
                 let _stored = f.sql_body.as_ref().map(|body| {
                     (cx.se.env.enter_stored(&body.sql, &body.depends_on), cx.se.env.enter_stored_casts(&body))
                 });
-                let transform = spi::transform_null_equals(cx);
-                spi::analyze(cx, raw, arg_types, Some(Rc::clone(&hook)), transform).map_err(analysis)?
+                let cached_transform = cache_key.as_ref().and_then(|(key, sp)| {
+                    cx.se.services.plpgsql_analysis(key, sp, cx.se.env.snapshot())
+                });
+                let transform = cached_transform.unwrap_or_else(|| spi::transform_null_equals(cx));
+                let bound = spi::analyze(cx, raw, arg_types, Some(Rc::clone(&hook)), transform).map_err(analysis)?;
+                if cached_transform.is_none() {
+                    if let Some((key, search_path)) = cache_key.clone() {
+                        let mut deps = pgarbor_catalog::invalidation::PlanDeps {
+                            relations: bound.views.clone(),
+                            uses_search_path: true,
+                            ..pgarbor_catalog::invalidation::PlanDeps::default()
+                        };
+                        if let Ok(objects) = pgarbor_sql::deparse::query::statement_dependencies(&cx.se.env, &bound.statement) {
+                            for obj in objects {
+                                match obj.class {
+                                    pgarbor_catalog::model::ObjClass::Relation => deps.relations.push(obj.oid),
+                                    pgarbor_catalog::model::ObjClass::Type => deps.types.push(obj.oid),
+                                    pgarbor_catalog::model::ObjClass::Proc => deps.functions.push(obj.oid),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        cx.se.services.plpgsql_analyzed(
+                            key,
+                            crate::context::PlAnalysis {
+                                search_path,
+                                transform_null_equals: transform,
+                                snapshot: cx.se.env.snapshot().clone(),
+                                deps,
+                            },
+                        );
+                    }
+                }
+                (bound, cache_key, transform)
             };
+            let (bound, cache_key, transform) = bound;
             spi::lock_views(cx, &bound)?;
             check_sql_statement(f, &bound.statement).map_err(in_statement)?;
             inline = early_analysis && inlinable_value(f, &bound.statement, Purpose::Inline).is_some();
@@ -602,6 +688,22 @@ pub fn call_sql_function(
             let folded_args = (inline && const_args).then_some(args);
             let plan = spi::plan_custom(cx, &bound.statement, &ptypes, folded_args)
                 .map_err(|e| if inline { analysis(e) } else { in_statement(e) })?;
+            if !inline && (arg_types.is_empty() || !const_args) && bound.param_types.is_empty() {
+                if let (Some(p), Some((key, search_path))) = (&plan, cache_key) {
+                    let mut deps = p.deps.clone();
+                    deps.uses_search_path = true;
+                    cx.se.services.plsql_planned(
+                        key,
+                        crate::context::PlSqlCachedPlan {
+                            search_path,
+                            transform_null_equals: transform,
+                            snapshot: cx.se.env.snapshot().clone(),
+                            deps,
+                            plan: p.clone(),
+                        },
+                    );
+                }
+            }
             spi::execute_bound(cx, &bound.statement, plan.as_ref(), &ptypes, args).map_err(|e| {
                 if inline {
                     e
@@ -633,7 +735,7 @@ pub fn call_sql_function(
     if !last.returns_rows {
         return Err(final_stmt_mismatch());
     }
-    let fields = result_fields(cx, f, result_type, arg_types);
+    let fields = initial_fields.or_else(|| result_fields(cx, f, result_type, arg_types));
     let col_types: Vec<TypeId> = last.columns.iter().map(|c| c.type_id).collect();
     // A scan of the function gives the columns it expects.
     let as_returned = record_desc.is_some();
@@ -653,7 +755,17 @@ pub fn call_sql_function(
     let mut out = Vec::new();
     let take = if f.retset || want_set { last.rows.len() } else { last.rows.len().min(1) };
     for row in last.rows.into_iter().take(take) {
-        let shaped = shape_result_row(cx, f, row, &col_types, result_type, fields.as_deref(), inline, as_returned);
+        let shaped = shape_result_row(
+            cx,
+            f,
+            row,
+            &col_types,
+            result_type,
+            fields.as_deref(),
+            initial_layout.as_ref(),
+            inline,
+            as_returned,
+        );
         out.push(shaped.map_err(|e| {
             // A shape mismatch is found where PG checks the body: while inlining it, else in the statement.
             if e.sqlstate.code() != "42P13" || e.context.is_some() {
@@ -715,6 +827,7 @@ fn shape_result_row(
     col_types: &[TypeId],
     result_type: TypeId,
     fields: Option<&[(String, TypeId)]>,
+    initial_layout: Option<&crate::record_check::RowLayout>,
     inline: bool,
     as_returned: bool,
 ) -> Result<Datum> {
@@ -758,7 +871,8 @@ fn shape_result_row(
             // A single column that is, or converts by assignment to, the declared type is the result itself.
             let t = col_types.first().copied().unwrap_or(TypeId::UNKNOWN);
             if row.len() == 1 && result_type.oid != oids::RECORD {
-                if t.oid == result_type.oid || t.oid == oids::RECORD {
+                // A ROW(..) for a type of several columns is converted field by field below.
+                if t.oid == result_type.oid || (t.oid == oids::RECORD && fields.len() == 1) {
                     return Ok(row.pop().unwrap_or(Datum::Null));
                 }
                 if cx.se.env.user_cast(t.oid, result_type.oid).is_some_and(|c| c.context <= CastContext::Assignment) {
@@ -768,8 +882,8 @@ fn shape_result_row(
             }
             // A ROW(...) final column keeps its field types in its typmod: each field converts to the
             // declared field by assignment, as PG coerces a ROW to the composite it is returned as. A `record`
-            // result (OUT parameters) read in FROM is returned as it is: the scan checks its fields' types.
-            if row.len() == 1 && fields.len() != 1 && t.oid == oids::RECORD && !(as_returned && result_type.oid == oids::RECORD) {
+            // result (OUT parameters) is returned as it is: whoever reads a field checks its type.
+            if row.len() == 1 && fields.len() != 1 && t.oid == oids::RECORD && result_type.oid != oids::RECORD {
                 let shape = pgarbor_types::anon_record::field_types(&cx.se.env, t);
                 if let (Datum::Record(inner), Some(src)) = (&row[0], shape) {
                     if inner.len() == fields.len() && src.len() == fields.len() {
@@ -777,7 +891,10 @@ fn shape_result_row(
                         for ((v, src_t), (_, ft)) in inner.clone().into_iter().zip(src.iter()).zip(fields.iter()) {
                             vals.push(coerce_value(cx, v, *src_t, *ft)?);
                         }
-                        return Ok(crate::record_check::new_row(cx, result_type.oid, vals));
+                        return Ok(match initial_layout {
+                            Some(layout) => layout.outer_value(&pgarbor_types::datum::Record::with_stamp(vals, None)),
+                            None => crate::record_check::new_row(cx, result_type.oid, vals),
+                        });
                     }
                 }
             }
@@ -804,7 +921,10 @@ fn shape_result_row(
             for ((v, (_, ft)), ct) in row.into_iter().zip(fields.iter()).zip(col_types.iter()) {
                 vals.push(coerce_value(cx, v, *ct, *ft)?);
             }
-            Ok(crate::record_check::new_row(cx, result_type.oid, vals))
+            Ok(match initial_layout {
+                Some(layout) => layout.outer_value(&pgarbor_types::datum::Record::with_stamp(vals, None)),
+                None => crate::record_check::new_row(cx, result_type.oid, vals),
+            })
         }
     }
 }

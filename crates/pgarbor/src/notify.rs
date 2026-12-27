@@ -14,6 +14,7 @@
 //! * channel names are identifiers (case folded by the binder); payload max 7999 bytes (PG:
 //!   `payload string too long`, 22023).
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pgarbor_common::{PgError, Result, SqlState};
@@ -39,6 +40,10 @@ struct Mailbox {
 #[derive(Default)]
 pub struct NotifyHub {
     boxes: Mutex<HashMap<i32, Mailbox>>,
+    /// True whenever at least one mailbox listens on at least one channel.
+    has_listeners: AtomicBool,
+    /// True whenever at least one mailbox has at least one queued notification.
+    has_pending: AtomicBool,
 }
 
 impl std::fmt::Debug for NotifyHub {
@@ -69,38 +74,63 @@ impl NotifyHub {
     }
 
     pub fn unregister(&self, pid: i32) {
-        self.lock().remove(&pid);
+        let mut g = self.lock();
+        if let Some(removed) = g.remove(&pid) {
+            if !removed.channels.is_empty() && !g.values().any(|b| !b.channels.is_empty()) {
+                self.has_listeners.store(false, Ordering::Release);
+            }
+            if !removed.queue.is_empty() && !g.values().any(|b| !b.queue.is_empty()) {
+                self.has_pending.store(false, Ordering::Release);
+            }
+        }
     }
 
     pub fn listen(&self, pid: i32, channel: &str) {
-        if let Some(b) = self.lock().get_mut(&pid) {
+        let mut g = self.lock();
+        if let Some(b) = g.get_mut(&pid) {
             if !b.channels.iter().any(|c| c == channel) {
                 b.channels.push(channel.to_string());
+                self.has_listeners.store(true, Ordering::Release);
             }
         }
     }
 
     /// `None` = `UNLISTEN *`.
     pub fn unlisten(&self, pid: i32, channel: Option<&str>) {
-        if let Some(b) = self.lock().get_mut(&pid) {
-            match channel {
-                Some(c) => b.channels.retain(|listened| listened != c),
-                None => b.channels.clear(),
+        let mut g = self.lock();
+        let became_empty = match g.get_mut(&pid) {
+            Some(b) => {
+                match channel {
+                    Some(c) => b.channels.retain(|listened| listened != c),
+                    None => b.channels.clear(),
+                }
+                b.channels.is_empty()
             }
+            None => false,
+        };
+        if became_empty && !g.values().any(|b| !b.channels.is_empty()) {
+            self.has_listeners.store(false, Ordering::Release);
         }
     }
 
     /// Channels `pid` listens on, in the order of the LISTEN commands (`pg_listening_channels()`).
     pub fn listening(&self, pid: i32) -> Vec<String> {
+        if !self.has_listeners.load(Ordering::Acquire) {
+            return Vec::new();
+        }
         self.lock().get(&pid).map(|b| b.channels.clone()).unwrap_or_default()
     }
 
     /// Deliver a committed notification to every listener of `channel` in the sender's scope.
     pub fn post(&self, from_pid: i32, channel: &str, payload: &str) {
+        if !self.has_listeners.load(Ordering::Acquire) {
+            return;
+        }
         let mut wake: Vec<Waker> = Vec::new();
         {
             let mut g = self.lock();
             let Some(scope) = g.get(&from_pid).map(|b| b.scope) else { return };
+            let mut delivered = false;
             for b in g.values_mut() {
                 if b.scope == scope && b.channels.iter().any(|c| c == channel) {
                     b.queue.push_back(Notification {
@@ -108,10 +138,14 @@ impl NotifyHub {
                         payload: payload.to_string(),
                         pid: from_pid,
                     });
+                    delivered = true;
                     if let Some(w) = &b.waker {
                         wake.push(Arc::clone(w));
                     }
                 }
+            }
+            if delivered {
+                self.has_pending.store(true, Ordering::Release);
             }
         }
         for w in wake {
@@ -122,6 +156,9 @@ impl NotifyHub {
     /// The part of PostgreSQL's notification queue in use: the whole pages the slowest listener has
     /// yet to read, of `max_notify_queue_pages` (its default).
     pub fn queue_usage(&self) -> f64 {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return 0.0;
+        }
         let entry = |n: &Notification| (16 + n.channel.len() + n.payload.len() + 2).next_multiple_of(4);
         let backlog = self.lock().values().map(|b| b.queue.iter().map(entry).sum::<usize>()).max().unwrap_or(0);
         (backlog / 8192) as f64 / 1_048_576.0
@@ -129,10 +166,18 @@ impl NotifyHub {
 
     /// Drain `pid`'s mailbox.
     pub fn take(&self, pid: i32) -> Vec<Notification> {
-        match self.lock().get_mut(&pid) {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut g = self.lock();
+        let out: Vec<Notification> = match g.get_mut(&pid) {
             Some(b) => b.queue.drain(..).collect(),
             None => Vec::new(),
+        };
+        if !out.is_empty() && !g.values().any(|b| !b.queue.is_empty()) {
+            self.has_pending.store(false, Ordering::Release);
         }
+        out
     }
 }
 
@@ -219,6 +264,13 @@ impl ListenState {
     /// the queued notifications.
     pub fn at_commit(&mut self, hub: &NotifyHub, pid: i32) {
         self.levels.clear();
+        if self.ops.is_empty() && self.notifies.is_empty() {
+            return;
+        }
+        if self.ops.is_empty() && !hub.has_listeners.load(Ordering::Acquire) {
+            self.notifies.clear();
+            return;
+        }
         for op in self.ops.drain(..) {
             match op {
                 ListenOp::Listen(c) => {
@@ -303,5 +355,36 @@ mod tests {
         let mut st = ListenState::default();
         assert!(st.queue_notify("", "x").is_err());
         assert!(st.queue_notify("c", &"x".repeat(8000)).is_err());
+    }
+
+    #[test]
+    fn fast_path_flags_track_listeners_and_pending() {
+        let hub = NotifyHub::new();
+        let scope = (BranchId([9; 16]), 5);
+        hub.register(1, scope, None);
+        hub.register(2, scope, None);
+        assert!(!hub.has_listeners.load(Ordering::Acquire));
+        assert!(!hub.has_pending.load(Ordering::Acquire));
+        assert!(hub.take(1).is_empty());
+        assert!(hub.listening(1).is_empty());
+        assert_eq!(hub.queue_usage(), 0.0);
+
+        let mut st = ListenState::default();
+        st.queue_notify("ch", "dropped").unwrap();
+        st.at_commit(&hub, 1);
+        assert!(!hub.has_pending.load(Ordering::Acquire));
+
+        hub.listen(1, "ch");
+        hub.listen(2, "ch");
+        assert!(hub.has_listeners.load(Ordering::Acquire));
+        hub.post(1, "ch", "hello");
+        assert!(hub.has_pending.load(Ordering::Acquire));
+        assert_eq!(hub.take(1).len(), 1);
+        assert!(hub.has_pending.load(Ordering::Acquire));
+        hub.unregister(2);
+        assert!(!hub.has_pending.load(Ordering::Acquire));
+        assert!(hub.has_listeners.load(Ordering::Acquire));
+        hub.unlisten(1, None);
+        assert!(!hub.has_listeners.load(Ordering::Acquire));
     }
 }

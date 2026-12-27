@@ -185,10 +185,17 @@ fn io_row(row: &(&str, &str, &str, &str), counts: IoCounts, reset: Datum) -> Vec
             counts.syncs.saturating_sub(counts.wal_syncs),
         ),
         "wal" => (0, 0, counts.wal_records, counts.wal_bytes, 0, 0, 0, 0, counts.wal_syncs),
-        "temp relation" => {
-            let bytes = counts.read_bytes.checked_div(counts.reads + counts.local_reads).unwrap_or(0) * counts.local_reads;
-            (counts.local_reads, bytes, 0, 0, 0, 0, counts.local_hits, 0, 0)
-        }
+        "temp relation" => (
+            counts.local_reads,
+            counts.local_read_bytes,
+            counts.local_writes,
+            counts.local_write_bytes,
+            counts.local_extends,
+            counts.local_extend_bytes,
+            counts.local_hits,
+            counts.local_evictions,
+            0,
+        ),
         _ => (0, 0, 0, 0, 0, 0, 0, 0, 0),
     };
     let counted = |at: usize, value: Datum| if ops.as_bytes().get(at) == Some(&b'-') { Datum::Null } else { value };
@@ -295,6 +302,8 @@ pub(crate) fn database_value(db: &DbStats, name: &str) -> Option<Datum> {
         "tuples_updated" => Datum::Int8(db.tuples_updated),
         "tuples_deleted" => Datum::Int8(db.tuples_deleted),
         "deadlocks" => Datum::Int8(db.deadlocks),
+        "parallel_workers_to_launch" => Datum::Int8(db.parallel_workers_to_launch),
+        "parallel_workers_launched" => Datum::Int8(db.parallel_workers_launched),
         "sessions" => Datum::Int8(db.sessions),
         "session_time" => millis(db.session_us),
         "active_time" => millis(db.active_us),
@@ -304,8 +313,7 @@ pub(crate) fn database_value(db: &DbStats, name: &str) -> Option<Datum> {
         "blk_read_time" | "blk_write_time" => millis(0),
         "conflict_tablespace" | "conflict_lock" | "conflict_snapshot" | "conflict_bufferpin"
         | "conflict_startup_deadlock" | "conflict_logicalslot" | "conflict_all" | "temp_files" | "temp_bytes"
-        | "checksum_failures" | "sessions_abandoned" | "sessions_fatal" | "sessions_killed"
-        | "parallel_workers_to_launch" | "parallel_workers_launched" => Datum::Int8(0),
+        | "checksum_failures" | "sessions_abandoned" | "sessions_fatal" | "sessions_killed" => Datum::Int8(0),
         _ => return None,
     })
 }

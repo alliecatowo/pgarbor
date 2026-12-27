@@ -2,6 +2,7 @@
 //! `compute_scalar_stats`, `compute_distinct_stats`, `compute_trivial_stats`, and
 //! `array_typanalyze.c`).
 use std::cmp::Ordering;
+use pgarbor_types::keycodec::{encode_key_vec, KeyColumn};
 
 use pgarbor_catalog::ddl::statistics::{default_operators, SortOperators};
 use pgarbor_catalog::model::stats::*;
@@ -134,12 +135,24 @@ fn scalar(
         out.distinct = -(1.0 - sample.null_frac) as f32;
         return Ok(());
     }
-    // Stable, so equal values keep their table order.
-    try_sort_by(&mut sorted, |a, b| cmp_datums(env, spec.ty, a.0, b.0))?;
+    // Stable, so equal values keep their table order. A nondeterministic collation calls different strings equal
+    // (PG compares under `attcollation`): their sort keys tell, one for each value in table order.
+    let merges = env.collation_info(spec.collation).is_some_and(|c| !c.builtin && !c.deterministic);
+    let keys = if merges {
+        let key = [KeyColumn { collation: spec.collation, ..KeyColumn::asc(spec.ty) }];
+        sorted.iter().map(|v| encode_key_vec(env, &key, std::slice::from_ref(v.0))).collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    let order = |a: (&Datum, usize), b: (&Datum, usize)| match (keys.get(a.1), keys.get(b.1)) {
+        (Some(a), Some(b)) => Ok(a.cmp(b)),
+        _ => cmp_datums(env, spec.ty, a.0, b.0),
+    };
+    try_sort_by(&mut sorted, |a, b| order(*a, *b))?;
     let mut groups: Vec<Counted> = Vec::new();
     for i in 0..sorted.len() {
         match groups.last_mut() {
-            Some(g) if cmp_datums(env, spec.ty, sorted[i - 1].0, sorted[i].0)? == Ordering::Equal => g.count += 1,
+            Some(g) if order(sorted[i - 1], sorted[i])? == Ordering::Equal => g.count += 1,
             _ => groups.push(Counted { first: i, count: 1 }),
         }
     }

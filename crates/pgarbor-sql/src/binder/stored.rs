@@ -192,18 +192,20 @@ fn relation_range(rel: &Relation) -> (RangeKind, Vec<RangeColumn>) {
 /// a table expression scope, which is where the generation expressions themselves are bound.
 pub fn virtual_generation_exprs(b: &mut Binder, rel_oid: Oid, rt_index: u32) -> Result<Vec<(usize, BoundExpr)>> {
     let env = b.env;
-    let virtual_cols: Vec<(usize, String, TypeId, StoredExpr)> = match env.snapshot().relation(rel_oid) {
+    let virtual_cols: Vec<(usize, String, TypeId, Oid, StoredExpr)> = match env.snapshot().relation(rel_oid) {
         Some(rel) => rel
             .columns
             .iter()
             .enumerate()
             .filter(|(_, c)| !c.dropped && c.generated == Some(GeneratedKind::Virtual))
-            .filter_map(|(slot, c)| c.default.as_ref().map(|d| (slot, c.name.clone(), c.type_id, d.expr.clone())))
+            .filter_map(|(slot, c)| {
+                c.default.as_ref().map(|d| (slot, c.name.clone(), c.type_id, c.collation, d.expr.clone()))
+            })
             .collect(),
         None => return Ok(Vec::new()),
     };
     let mut out = Vec::with_capacity(virtual_cols.len());
-    for (slot, name, ty, stored) in virtual_cols {
+    for (slot, name, ty, col_coll, stored) in virtual_cols {
         let coerced = bind_stored_default(b, &stored, rel_oid, ExprCtx::generated(), &name, ty)?;
         let relocated = coerced.transform(&mut |mut e: BoundExpr| -> Result<BoundExpr> {
             if let ExprKind::Column(c) = &mut e.kind {
@@ -213,6 +215,21 @@ pub fn virtual_generation_exprs(b: &mut Binder, rel_oid: Oid, rt_index: u32) -> 
             }
             Ok(e)
         })?;
+        // PG: a reference to a virtual generated column carries the column's declared collation,
+        // not that of its generation expression (e.g. `c text COLLATE "C" GENERATED ALWAYS AS (b COLLATE ci)`).
+        let relocated = if col_coll != 0 && relocated.collation != col_coll {
+            let inner = match relocated.kind {
+                ExprKind::Collate(c) => c.arg,
+                _ => relocated,
+            };
+            BoundExpr::new(
+                ExprKind::Collate(Box::new(crate::ir::CollateExpr { arg: inner, collation: col_coll })),
+                ty,
+            )
+            .collated(col_coll)
+        } else {
+            relocated
+        };
         out.push((slot, relocated));
     }
     Ok(out)
@@ -338,7 +355,7 @@ pub(crate) fn store_expr_as(
     // same expression stored for two tables is still equal (a partition's index and its parent's).
     let types: Vec<ObjectAddress> = depends_on.iter().filter(|d| d.class != ObjClass::Relation).copied().collect();
     let shapes = b.env.shapes_of(&types);
-    Ok(StoredExpr { sql, bound: None, depends_on, casts, xml_names: xml_name_record(&xml)?, shapes, null_const: false })
+    Ok(StoredExpr { sql, bound: None, depends_on, casts, xml_names: xml_name_record(&xml)?, shapes, generated_aliases: Vec::new(), null_const: false })
 }
 
 /// Add the conversions `plan` makes that a later CREATE or DROP CAST could change: those without a

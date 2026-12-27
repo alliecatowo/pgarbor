@@ -20,23 +20,26 @@ struct Call {
 fn decode(body: &[u8]) -> Result<Call> {
     let mut r = MsgReader::new(body);
     let function = r.read_u32()?;
-    let count = |r: &mut MsgReader<'_>| -> Result<usize> {
-        usize::try_from(r.read_i16()?)
-            .map_err(|_| PgError::new(SqlState::PROTOCOL_VIOLATION, "invalid message format"))
-    };
-    let formats = count(&mut r)?;
+    // PG `fastpath.c`: `pq_getmsgint(msgBuf, 2)` reads unsigned 16-bit counts.
+    let formats = usize::from(r.read_i16()? as u16);
+    if formats > r.remaining() / 2 {
+        return Err(PgError::new(SqlState::PROTOCOL_VIOLATION, "insufficient data left in message"));
+    }
     let mut arg_formats = Vec::new();
     for _ in 0..formats {
         arg_formats.push(FormatCode::from_i16(r.read_i16()?)?);
     }
-    let arguments = count(&mut r)?;
+    let arguments = usize::from(r.read_i16()? as u16);
+    if arguments > r.remaining() / 4 {
+        return Err(PgError::new(SqlState::PROTOCOL_VIOLATION, "insufficient data left in message"));
+    }
     let mut args = Vec::new();
     for _ in 0..arguments {
         args.push(match r.read_i32()? {
             -1 => None,
             length => {
                 let length = usize::try_from(length).map_err(|_| {
-                    PgError::new(SqlState::PROTOCOL_VIOLATION, "invalid argument size in function call message")
+                    PgError::new(SqlState::PROTOCOL_VIOLATION, format!("invalid argument size {length} in function call message"))
                 })?;
                 Some(r.take(length)?.to_vec())
             }
@@ -65,4 +68,32 @@ pub(crate) fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, body: &[u8
         Err(err) => result_encode::send_error_cycle(&mut io, &mut ctx.reporter, &[], &err, &[])?,
     }
     result_encode::finish_cycle(&mut io, &mut ctx.reporter, session.txn_status())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negative_argument_size_reports_pg_wording_with_value() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&1397u32.to_be_bytes());
+        body.extend_from_slice(&0u16.to_be_bytes());
+        body.extend_from_slice(&1u16.to_be_bytes());
+        body.extend_from_slice(&(-5i32).to_be_bytes());
+        body.extend_from_slice(&0u16.to_be_bytes());
+        let err = decode(&body).err().expect("negative argsize");
+        assert_eq!(err.sqlstate.code(), "08P01");
+        assert_eq!(err.message, "invalid argument size -5 in function call message");
+    }
+
+    #[test]
+    fn oversized_unsigned_counts_do_not_spin_or_overallocate() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&1397u32.to_be_bytes());
+        body.extend_from_slice(&40_000u16.to_be_bytes());
+        let err = decode(&body).err().expect("truncated format array");
+        assert_eq!(err.sqlstate.code(), "08P01");
+        assert_eq!(err.message, "insufficient data left in message");
+    }
 }

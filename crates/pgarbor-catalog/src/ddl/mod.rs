@@ -40,6 +40,7 @@
 //! - Created objects are recorded with `CatalogTxn::record_created`.
 pub mod alter_column;
 pub mod alter_table;
+pub mod catalog_dml;
 pub mod base_type;
 pub mod comment;
 pub mod seclabel;

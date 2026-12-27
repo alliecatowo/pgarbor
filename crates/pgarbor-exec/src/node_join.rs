@@ -57,7 +57,7 @@ pub fn build_nested_loop(node: &PlanNode, n: &NestedLoopNode, b: &mut BuildCtx) 
 fn check_join_type(join_type: JoinType) -> Result<()> {
     match join_type {
         JoinType::Inner | JoinType::Left | JoinType::Semi | JoinType::Anti => Ok(()),
-        JoinType::Right | JoinType::Full => Err(unsupported_join(join_type)),
+        JoinType::Right | JoinType::Full | JoinType::RightSemi | JoinType::RightAnti => Err(unsupported_join(join_type)),
     }
 }
 
@@ -70,6 +70,8 @@ fn unsupported_join(join_type: JoinType) -> PgError {
         JoinType::Full => "full",
         JoinType::Semi => "semi",
         JoinType::Anti => "anti",
+        JoinType::RightSemi => "right semi",
+        JoinType::RightAnti => "right anti",
     };
     PgError::internal(format!("nested loop does not support {name} joins"))
 }
@@ -216,7 +218,7 @@ impl NestLoop {
                             // A match disqualifies the outer row: abandon the inner scan.
                             self.outer_row = None;
                         }
-                        JoinType::Right | JoinType::Full => return Err(unsupported_join(self.join_type)),
+                        JoinType::Right | JoinType::Full | JoinType::RightSemi | JoinType::RightAnti => return Err(unsupported_join(self.join_type)),
                     }
                 }
                 None => {
@@ -236,7 +238,7 @@ impl NestLoop {
                                 Some(o.clone())
                             }
                         }
-                        JoinType::Right | JoinType::Full => return Err(unsupported_join(self.join_type)),
+                        JoinType::Right | JoinType::Full | JoinType::RightSemi | JoinType::RightAnti => return Err(unsupported_join(self.join_type)),
                     };
                     self.outer_row = None;
                     if let Some(r) = emit {

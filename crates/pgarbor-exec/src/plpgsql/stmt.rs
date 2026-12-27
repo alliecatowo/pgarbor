@@ -276,6 +276,10 @@ impl Interp {
 
     pub fn exec_stmts(&mut self, cx: &mut ExecContext, stmts: &[PlStmt]) -> Result<Flow> {
         pgarbor_common::stack::check()?;
+        // A loop over no statements runs none that would look (exec_stmts, pl_exec.c).
+        if stmts.is_empty() {
+            cx.check_interrupts()?;
+        }
         for s in stmts {
             let f = self.exec_stmt(cx, s)?;
             if f != Flow::Normal {
@@ -1075,7 +1079,7 @@ impl Interp {
                 }
                 let mismatch = if var.is_some() { "wrong record type supplied in RETURN NEXT" } else { RETURNED_RECORD_MISMATCH };
                 let fields = var.and_then(|i| self.var(i)).and_then(|v| v.rec_fields);
-                let v = self.coerce_result(cx, v, t, fields, mismatch)?;
+                let v = self.coerce_result(cx, v, t, fields, mismatch, true)?;
                 self.ret_rows.push(v);
             }
         }
@@ -1100,14 +1104,26 @@ impl Interp {
         t: TypeId,
         var_fields: Option<Vec<(String, TypeId)>>,
         mismatch: &str,
+        check_version: bool,
     ) -> Result<Datum> {
-        let v = crate::record_check::readable(cx, t.oid, v)?;
         let rt = self.ret_type;
         if rt.oid == oids::VOID {
             return Ok(Datum::Null);
         }
         // A domain over a composite type takes a row as its base type does, then checks it.
         let base = base_type(&cx.se.env, rt.oid);
+        // PG scalar `RETURN` returns a datum of the exact declared composite type without deforming/re-stamping it,
+        // so an outdated datum fails in the caller rather than under "while casting return value".
+        // `RETURN NEXT` (`pl_exec.c:exec_stmt_return_next`) deconstructs the datum into the tuplestore immediately,
+        // so version mismatches raise 22P07 at the `RETURN NEXT` statement.
+        if !check_version && t.oid == rt.oid && rt.oid == base && plfunc::composite_fields(cx, base).is_some() {
+            if let Datum::Record(r) = &v {
+                if r.stamp().is_some_and(|s| s.type_oid() == base) {
+                    return Ok(v);
+                }
+            }
+        }
+        let v = crate::record_check::readable(cx, t.oid, v)?;
         if let Some(fields) = plfunc::composite_fields(cx, base) {
             let row = match crate::record_check::live_values(cx, t.oid, v) {
                 Datum::Null => Datum::Null,
@@ -1440,7 +1456,7 @@ impl Interp {
         let (v, t) = self.retval.take().unwrap_or((Datum::Null, TypeId::UNKNOWN));
         let _ = (f, arg_types);
         let fields = self.retval_fields.take();
-        match self.coerce_result(cx, v, t, fields, RETURNED_RECORD_MISMATCH) {
+        match self.coerce_result(cx, v, t, fields, RETURNED_RECORD_MISMATCH, false) {
             Ok(v) => Ok(CallOutput::Scalar(v)),
             Err(e) => Err(e.with_context_line(format!("PL/pgSQL function {} while casting return value to function's return type", self.sig))),
         }

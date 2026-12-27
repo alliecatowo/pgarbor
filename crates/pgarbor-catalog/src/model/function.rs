@@ -124,6 +124,9 @@ pub struct Function {
     pub support: Oid,
     /// `prosrc`: the body text (for `AS $$...$$`).
     pub body: String,
+    /// `probin`: the file of a `LANGUAGE c` function that CREATE FUNCTION made; `body` is its symbol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probin: Option<String>,
     /// `prosqlbody` (SQL-standard `BEGIN ATOMIC ... END` / `RETURN expr` bodies), deparsed text.
     #[serde(default)]
     pub sql_body: Option<StoredExpr>,

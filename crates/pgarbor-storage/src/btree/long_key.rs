@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 use super::bulk::{self, build_from_sorted};
 use super::node::max_key_len;
-use super::read::{self, RangeIter};
+use super::read::{self, RangeIter, RevIter};
 use super::{delete as raw_delete, insert, DeleteResult, PutResult, RangeDeleteResult};
 use crate::batch::WriteBatch;
 use crate::error;
@@ -370,6 +370,164 @@ impl Iterator for KeyIter<'_> {
     }
 }
 
+/// The pairs of a tree within bounds, in descending order of their whole keys.
+pub struct RevKeyIter<'a> {
+    src: &'a dyn PageSource,
+    root: PageId,
+    page_size: u32,
+    shared: usize,
+    /// The pairs outside a group of keys that share their first `shared` bytes.
+    pairs: RevIter<'a>,
+    /// The group being read.
+    group: Option<RevGroup<'a>>,
+    lower: Bound<Vec<u8>>,
+    upper: Bound<Vec<u8>>,
+    /// Where `pairs` begins (lower bound).
+    start: Bound<Vec<u8>>,
+}
+
+/// The pairs of one group that are still to come, in descending order.
+struct RevGroup<'a> {
+    /// Over the stored pairs of the group; the stand-ins among them are passed over.
+    ordinary: RevIter<'a>,
+    /// The next ordinary pair.
+    next: Option<Pair>,
+    /// The whole keys of the long ones, last (largest) one first.
+    long: Vec<Vec<u8>>,
+}
+
+impl<'a> RevKeyIter<'a> {
+    pub fn new(src: &'a dyn PageSource, root: PageId, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<RevKeyIter<'a>> {
+        let page_size = src.page_size();
+        let shared = shared_len(page_size);
+        let owned = |bound: Bound<&[u8]>| bound.map(<[u8]>::to_vec);
+        // Bounds that reach into the digest: read the whole group they fall into.
+        let start = match lower {
+            Bound::Included(b) | Bound::Excluded(b) if b.len() >= shared => Bound::Included(b[..shared].to_vec()),
+            other => owned(other),
+        };
+        let past_storage;
+        let end = match upper {
+            Bound::Included(b) | Bound::Excluded(b) if b.len() >= shared => {
+                match prefix_upper_bound(&b[..shared]) {
+                    Some(past) => {
+                        past_storage = past;
+                        Bound::Excluded(past_storage.as_slice())
+                    }
+                    None => Bound::Unbounded,
+                }
+            }
+            other => other,
+        };
+        let pairs = RevIter::new(src, root, borrowed(&start), end)?;
+        Ok(RevKeyIter { src, root, page_size, shared, pairs, group: None, lower: owned(lower), upper: owned(upper), start })
+    }
+
+    fn after_lower(&self, key: &[u8]) -> bool {
+        match &self.lower {
+            Bound::Included(b) => key >= b.as_slice(),
+            Bound::Excluded(b) => key > b.as_slice(),
+            Bound::Unbounded => true,
+        }
+    }
+
+    fn before_upper(&self, key: &[u8]) -> bool {
+        match &self.upper {
+            Bound::Included(b) => key <= b.as_slice(),
+            Bound::Excluded(b) => key < b.as_slice(),
+            Bound::Unbounded => true,
+        }
+    }
+
+    /// Start on the group of the keys that begin with `start`, and move `pairs` strictly below it.
+    fn enter(&mut self, start: &[u8]) -> Result<()> {
+        let page_size = self.page_size;
+        let past = prefix_upper_bound(start);
+        let group_end = past.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+        let mut long = Vec::new();
+        let mut all = RevIter::new(self.src, self.root, Bound::Included(start), group_end)?;
+        while let Some(found) = all.advance_loading(&|key| is_long(page_size, key))? {
+            if is_long(page_size, &found.0) {
+                let (key, _) = whole_pair(page_size, found)?;
+                if self.after_lower(&key) && self.before_upper(&key) {
+                    long.push(key);
+                }
+            }
+        }
+        long.sort_unstable();
+        // Ordinary keys are stored as they are, so bounds that stay ordinary narrow the group scan directly.
+        let from = match &self.lower {
+            Bound::Included(b) | Bound::Excluded(b) if !is_long(page_size, b) && b.as_slice() > start => borrowed(&self.lower),
+            _ => Bound::Included(start),
+        };
+        let to = match &self.upper {
+            Bound::Included(b) | Bound::Excluded(b) if !is_long(page_size, b) && b.as_slice().starts_with(start) => borrowed(&self.upper),
+            _ => group_end,
+        };
+        let ordinary = RevIter::new(self.src, self.root, from, to)?;
+        match &self.start {
+            Bound::Included(s) | Bound::Excluded(s) if s.as_slice() >= start => self.pairs.done = true,
+            _ => self.pairs = RevIter::new(self.src, self.root, borrowed(&self.start), Bound::Excluded(start))?,
+        }
+        let mut group = RevGroup { ordinary, next: None, long };
+        group.next = self.ordinary(&mut group.ordinary)?;
+        self.group = Some(group);
+        Ok(())
+    }
+
+    /// The next ordinary pair of a group within the bounds, in descending order.
+    fn ordinary(&self, group: &mut RevIter<'a>) -> Result<Option<Pair>> {
+        let page_size = self.page_size;
+        while let Some(pair) = group.advance_loading(&|key| !is_long(page_size, key))? {
+            if is_long(page_size, &pair.0) || !self.before_upper(&pair.0) {
+                continue;
+            }
+            return Ok(self.after_lower(&pair.0).then_some(pair));
+        }
+        Ok(None)
+    }
+
+    /// The next pair of `group`, in descending order of the whole keys.
+    fn merge(&self, group: &mut RevGroup<'a>) -> Result<Option<Pair>> {
+        let long_first = match (group.long.last(), &group.next) {
+            (Some(long), Some((key, _))) => long > key,
+            (long, _) => long.is_some(),
+        };
+        if long_first {
+            let Some(key) = group.long.pop() else { return Ok(None) };
+            let value = get(self.src, self.root, &key)?.ok_or_else(|| error::corrupt("invalid entry of a long key"))?;
+            return Ok(Some((key, value)));
+        }
+        let Some(pair) = group.next.take() else { return Ok(None) };
+        group.next = self.ordinary(&mut group.ordinary)?;
+        Ok(Some(pair))
+    }
+
+    fn fill(&mut self) -> Result<Option<Pair>> {
+        loop {
+            if let Some(mut group) = self.group.take() {
+                if let Some(pair) = self.merge(&mut group)? {
+                    self.group = Some(group);
+                    return Ok(Some(pair));
+                }
+            }
+            let shared = self.shared;
+            let Some(found) = self.pairs.advance_loading(&|key| key.len() < shared)? else { return Ok(None) };
+            if found.0.len() < shared {
+                return Ok(Some(found));
+            }
+            self.enter(&found.0[..shared])?;
+        }
+    }
+}
+
+impl Iterator for RevKeyIter<'_> {
+    type Item = Result<Pair>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.fill().transpose()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,18 +556,32 @@ mod tests {
         KeyIter::new(sink, root, lower, upper).expect("scan").collect::<Result<_>>().expect("pairs")
     }
 
+    fn scan_rev(sink: &MemSink, root: PageId, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Vec<Pair> {
+        RevKeyIter::new(sink, root, lower, upper).expect("scan_rev").collect::<Result<_>>().expect("pairs")
+    }
+
     fn check(sink: &MemSink, root: PageId, model: &BTreeMap<Vec<u8>, Vec<u8>>) {
         let all = |(k, v): (&Vec<u8>, &Vec<u8>)| (k.clone(), v.clone());
-        assert_eq!(scan(sink, root, Bound::Unbounded, Bound::Unbounded), model.iter().map(all).collect::<Vec<_>>());
+        let expected_all: Vec<Pair> = model.iter().map(all).collect();
+        let expected_all_rev: Vec<Pair> = model.iter().rev().map(all).collect();
+        assert_eq!(scan(sink, root, Bound::Unbounded, Bound::Unbounded), expected_all);
+        assert_eq!(scan_rev(sink, root, Bound::Unbounded, Bound::Unbounded), expected_all_rev);
         for low in keys().iter().step_by(5) {
             assert_eq!(get(sink, root, low).expect("get"), model.get(low).cloned());
             for high in keys().iter().step_by(7).filter(|high| *high > low) {
                 for (lower, upper) in [
                     (Bound::Included(low.as_slice()), Bound::Excluded(high.as_slice())),
                     (Bound::Excluded(low.as_slice()), Bound::Included(high.as_slice())),
+                    (Bound::Included(high.as_slice()), Bound::Included(low.as_slice())),
                 ] {
-                    let expected: Vec<Pair> = model.range::<[u8], _>((lower, upper)).map(all).collect();
+                    let expected: Vec<Pair> = match (lower, upper) {
+                        (Bound::Included(a) | Bound::Excluded(a), Bound::Included(b) | Bound::Excluded(b)) if a > b => Vec::new(),
+                        _ => model.range::<[u8], _>((lower, upper)).map(all).collect(),
+                    };
+                    let mut expected_rev = expected.clone();
+                    expected_rev.reverse();
                     assert!(scan(sink, root, lower, upper) == expected, "{} to {} bytes", low.len(), high.len());
+                    assert!(scan_rev(sink, root, lower, upper) == expected_rev, "rev {} to {} bytes", low.len(), high.len());
                 }
             }
         }
@@ -490,6 +662,24 @@ mod tests {
         let counted = Counted(&sink, Default::default());
         let first = KeyIter::new(&counted, root, Bound::Unbounded, Bound::Unbounded).expect("scan").next();
         assert!(first.expect("a pair").expect("read").0 == key(0));
+        // One value takes 17 pages, all of them 1700.
+        let read = counted.1.into_inner();
+        assert!(read < 300, "{read} pages read");
+    }
+
+    #[test]
+    fn the_last_pair_of_a_group_does_not_load_the_values_of_the_others() {
+        let mut sink = MemSink::new(PS);
+        let mut root = PageId::NONE;
+        let mut long = false;
+        let key = |i: u8| [vec![1; shared_len(PS)], vec![i]].concat();
+        for i in 0..100 {
+            root = put(&mut sink, root, &key(i), &vec![i; 65_536], &mut long).expect("put").root;
+        }
+        assert!(!long);
+        let counted = Counted(&sink, Default::default());
+        let last = RevKeyIter::new(&counted, root, Bound::Unbounded, Bound::Unbounded).expect("scan_rev").next();
+        assert!(last.expect("a pair").expect("read").0 == key(99));
         // One value takes 17 pages, all of them 1700.
         let read = counted.1.into_inner();
         assert!(read < 300, "{read} pages read");

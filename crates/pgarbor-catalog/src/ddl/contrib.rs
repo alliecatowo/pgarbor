@@ -15,10 +15,11 @@ use crate::builtin;
 use crate::model::*;
 use crate::naming;
 use crate::txn::CatalogTxn;
+use super::spec::{ColumnSpec, CreateCompositeSpec};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::array::Array;
 use pgarbor_types::names::TypeName;
-use pgarbor_types::{oids, Datum};
+use pgarbor_types::{oids, Datum, TypeId};
 
 const LEASE: &str = "CAT-EXT-05";
 
@@ -40,6 +41,8 @@ pub(crate) struct FunctionSpec {
     name: &'static str,
     /// (type name, parameter name, `pg_proc.proargmodes` letter).
     args: &'static [(&'static str, &'static str, u8)],
+    /// SQL default expressions aligned to the trailing IN/INOUT/VARIADIC parameters.
+    defaults: &'static [&'static str],
     ret: &'static str,
     retset: bool,
     symbol: &'static str,
@@ -61,7 +64,23 @@ pub(crate) const fn f(
     strict: bool,
     parallel: u8,
 ) -> FunctionSpec {
-    FunctionSpec { name, args, ret, retset, symbol, internal, volatility, strict, parallel }
+    FunctionSpec { name, args, defaults: &[], ret, retset, symbol, internal, volatility, strict, parallel }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) const fn f_defaults(
+    name: &'static str,
+    args: &'static [(&'static str, &'static str, u8)],
+    defaults: &'static [&'static str],
+    ret: &'static str,
+    retset: bool,
+    symbol: &'static str,
+    internal: bool,
+    volatility: u8,
+    strict: bool,
+    parallel: u8,
+) -> FunctionSpec {
+    FunctionSpec { name, args, defaults, ret, retset, symbol, internal, volatility, strict, parallel }
 }
 
 #[derive(PartialEq)]
@@ -164,6 +183,8 @@ pub(crate) struct Control {
     /// Statements run through the SQL layer after the objects of `scripts` exist: functions with SQL
     /// bodies and what is built on them.
     pub sql: &'static [&'static str],
+    /// Row types made before the functions of `scripts`: name, then (column, type).
+    pub composites: &'static [(&'static str, &'static [(&'static str, &'static str)])],
 }
 
 impl Control {
@@ -206,6 +227,7 @@ const NOTHING: Control = Control {
     requires: &[],
     scripts: &[],
     sql: &[],
+    composites: &[],
 };
 
 pub(crate) static CONTROLS: &[Control] = &[
@@ -240,6 +262,32 @@ pub(crate) static CONTROLS: &[Control] = &[
         ..NOTHING
     },
     Control {
+        name: "dict_int",
+        versions: &["1.0"],
+        comment: "text search dictionary template for integers",
+        scripts: scripts::dict_int::SCRIPTS,
+        sql: super::contrib_sql::DICT_INT,
+        ..NOTHING
+    },
+    Control {
+        name: "dict_xsyn",
+        versions: &["1.0"],
+        comment: "text search dictionary template for extended synonym processing",
+        scripts: scripts::dict_xsyn::SCRIPTS,
+        trusted: false,
+        sql: super::contrib_sql::DICT_XSYN,
+        ..NOTHING
+    },
+    Control {
+        name: "dblink",
+        versions: &["1.2"],
+        comment: "connect to other PostgreSQL databases from within a database",
+        trusted: false,
+        scripts: scripts::dblink::SCRIPTS,
+        sql: super::contrib_sql::DBLINK,
+        ..NOTHING
+    },
+    Control {
         name: "earthdistance",
         versions: &["1.1", "1.2"],
         comment: "calculate great-circle distances on the surface of the Earth",
@@ -247,6 +295,22 @@ pub(crate) static CONTROLS: &[Control] = &[
         requires: &["cube"],
         scripts: scripts::earthdistance::SCRIPTS,
         sql: super::contrib_sql::EARTHDISTANCE,
+        ..NOTHING
+    },
+    Control {
+        name: "file_fdw",
+        versions: &["1.0"],
+        comment: "foreign-data wrapper for flat file access",
+        trusted: false,
+        scripts: scripts::file_fdw::SCRIPTS,
+        sql: &["CREATE FOREIGN DATA WRAPPER file_fdw HANDLER file_fdw_handler VALIDATOR file_fdw_validator"],
+        ..NOTHING
+    },
+    Control {
+        name: "fuzzystrmatch",
+        versions: &["1.1", "1.2"],
+        comment: "determine similarities and distance between strings",
+        scripts: scripts::fuzzystrmatch::SCRIPTS,
         ..NOTHING
     },
     Control {
@@ -279,11 +343,155 @@ pub(crate) static CONTROLS: &[Control] = &[
         ..NOTHING
     },
     Control {
+        name: "pgcrypto",
+        versions: &["1.3", "1.4"],
+        comment: "cryptographic functions",
+        scripts: scripts::pgcrypto::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
         name: "plpgsql",
         versions: &["1.0"],
         comment: "PL/pgSQL procedural language",
         relocatable: false,
         schema: Some("pg_catalog"),
+        ..NOTHING
+    },
+    Control {
+        name: "tablefunc",
+        versions: &["1.0"],
+        comment: "functions that manipulate whole tables, including crosstab",
+        scripts: scripts::tablefunc::SCRIPTS,
+        composites: &[
+            ("tablefunc_crosstab_2", &[("row_name", "text"), ("category_1", "text"), ("category_2", "text")]),
+            ("tablefunc_crosstab_3", &[("row_name", "text"), ("category_1", "text"), ("category_2", "text"), ("category_3", "text")]),
+            ("tablefunc_crosstab_4", &[("row_name", "text"), ("category_1", "text"), ("category_2", "text"), ("category_3", "text"), ("category_4", "text")]),
+        ],
+        ..NOTHING
+    },
+    Control {
+        name: "unaccent",
+        versions: &["1.1"],
+        comment: "text search dictionary that removes accents",
+        scripts: scripts::unaccent::SCRIPTS,
+        sql: super::contrib_sql::UNACCENT,
+        ..NOTHING
+    },
+    Control {
+        name: "autoinc",
+        versions: &["1.0"],
+        comment: "functions for autoincrementing fields",
+        trusted: false,
+        scripts: scripts::autoinc::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
+        name: "insert_username",
+        versions: &["1.0"],
+        comment: "functions for tracking who changed a table",
+        trusted: false,
+        scripts: scripts::insert_username::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
+        name: "lo",
+        versions: &["1.2"],
+        comment: "Large Object maintenance",
+        scripts: scripts::lo::SCRIPTS,
+        sql: super::contrib_sql::LO,
+        ..NOTHING
+    },
+    Control {
+        name: "moddatetime",
+        versions: &["1.0"],
+        comment: "functions for tracking last modification time",
+        trusted: false,
+        scripts: scripts::moddatetime::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
+        name: "refint",
+        versions: &["1.0"],
+        comment: "functions for implementing referential integrity (obsolete)",
+        trusted: false,
+        scripts: scripts::refint::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
+        name: "tcn",
+        versions: &["1.0"],
+        comment: "Triggered change notifications",
+        scripts: scripts::tcn::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
+        name: "isn",
+        versions: &["1.1", "1.2", "1.3"],
+        comment: "data types for international product numbering standards",
+        scripts: scripts::isn::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
+        name: "seg",
+        versions: &["1.1", "1.2", "1.3", "1.4"],
+        comment: "data type for representing line segments or floating-point intervals",
+        scripts: scripts::seg::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
+        name: "tsm_system_rows",
+        versions: &["1.0"],
+        comment: "TABLESAMPLE method which accepts number of rows as a limit",
+        scripts: scripts::tsm_system_rows::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
+        name: "tsm_system_time",
+        versions: &["1.0"],
+        comment: "TABLESAMPLE method which accepts time in milliseconds as a limit",
+        scripts: scripts::tsm_system_time::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
+        name: "pg_stat_statements",
+        versions: &["1.12"],
+        comment: "track planning and execution statistics of all SQL statements executed",
+        trusted: false,
+        scripts: scripts::pg_stat_statements::SCRIPTS,
+        sql: super::contrib_sql::PG_STAT_STATEMENTS,
+        ..NOTHING
+    },
+    Control {
+        name: "bloom",
+        versions: &["1.0"],
+        comment: "bloom access method - signature file based index",
+        trusted: false,
+        scripts: scripts::bloom::SCRIPTS,
+        sql: scripts::bloom::SQL,
+        ..NOTHING
+    },
+    Control {
+        name: "intagg",
+        versions: &["1.1"],
+        comment: "integer aggregator and enumerator (obsolete)",
+        scripts: scripts::intagg::SCRIPTS,
+        sql: scripts::intagg::SQL,
+        ..NOTHING
+    },
+    Control {
+        name: "postgres_fdw",
+        versions: &["1.0", "1.1", "1.2"],
+        comment: "foreign-data wrapper for remote PostgreSQL servers",
+        trusted: false,
+        scripts: scripts::postgres_fdw::SCRIPTS,
+        sql: scripts::postgres_fdw::SQL,
+        ..NOTHING
+    },
+    Control {
+        name: "uuid-ossp",
+        versions: &["1.1"],
+        comment: "generate universally unique identifiers (UUIDs)",
+        scripts: scripts::uuid_ossp::SCRIPTS,
         ..NOTHING
     },
     Control {
@@ -400,6 +608,10 @@ pub struct ExtensionPlan {
 }
 
 impl ExtensionPlan {
+    pub fn name(&self) -> &'static str {
+        self.control.name
+    }
+
     pub fn is_update(&self) -> bool {
         self.from.is_some()
     }
@@ -660,7 +872,14 @@ impl<'a> CatalogTxn<'a> {
             auto_dependents: Vec::new(),
             requires,
         }))?;
+        self.comment_extension(oid, control.comment)?;
         Ok(control.sql)
+    }
+
+    /// PG `CreateExtensionInternal` comments the extension with the `comment` of its control file.
+    fn comment_extension(&mut self, oid: Oid, comment: &str) -> Result<()> {
+        let key = DescriptionKey { objoid: oid, classoid: ObjClass::Extension.classid(), objsubid: 0 };
+        self.set_description(key, Some(comment))
     }
 
     /// Make the functions and types that exist now but not in `before` members of the planned
@@ -673,7 +892,19 @@ impl<'a> CatalogTxn<'a> {
             let array = (t.array_type != 0).then_some(t.array_type);
             std::iter::once(*o).chain(array).map(ObjectAddress::type_)
         });
-        let created: Vec<ObjectAddress> = functions.chain(types).collect();
+        let dictionaries = snap.data().ext.iter().filter_map(|(o, object)| {
+            let class = match object {
+                ExtObject::TsDict(_) => ObjClass::TsDictionary,
+                ExtObject::TsTemplate(_) => ObjClass::TsTemplate,
+                _ => return None,
+            };
+            (!before.data().ext.contains_key(o)).then(|| ObjectAddress::new(class, *o))
+        });
+        let wrappers = snap
+            .foreign_wrappers()
+            .filter(|w| before.foreign_wrapper(w.oid).is_none())
+            .map(|w| ObjectAddress::new(ObjClass::ForeignDataWrapper, w.oid));
+        let created: Vec<ObjectAddress> = functions.chain(types).chain(dictionaries).chain(wrappers).collect();
         let mut extension = snap
             .user_extensions()
             .find(|e| e.name == plan.control.name)
@@ -710,15 +941,39 @@ impl<'a> CatalogTxn<'a> {
             members: Vec::new(),
             auto_dependents: Vec::new(),
             requires: Vec::new(),
-        }))
+        }))?;
+        self.comment_extension(builtin::EXTENSION_PLPGSQL, plan.control.comment)
     }
 
     /// Run the object lists of `control`'s version in schema `namespace` and return the members.
     fn install_objects(&mut self, control: &Control, version: usize, namespace: Oid) -> Result<Vec<ObjectAddress>> {
         let mut x = self.installing(control, namespace)?;
         let all = control.contents(version);
+        for (name, columns) in control.composites {
+            self.install_composite(&mut x, name, columns)?;
+        }
         self.install_contents(&mut x, &all, &all)?;
         Ok(x.members)
+    }
+
+    fn install_composite(&mut self, x: &mut Installing, name: &'static str, columns: &[(&str, &str)]) -> Result<()> {
+        let mut attributes = Vec::with_capacity(columns.len());
+        for (column, ty) in columns {
+            attributes.push(ColumnSpec::new(*column, TypeId::of(self.script_type(x, ty)?)));
+        }
+        let owner = self.current_user();
+        let spec = CreateCompositeSpec { namespace: x.namespace, name: name.to_string(), owner, attributes };
+        // It answers with the OID of the relation, not of the type.
+        self.create_composite(&spec)?;
+        x.own.push((name, 0));
+        let env = self.env()?;
+        let oid = super::ext_operator::resolve_tn(&env, &x.type_name(name))?;
+        let array = pgarbor_types::registry::array_type_of(&env, oid);
+        if let Some(own) = x.own.last_mut() {
+            own.1 = oid;
+        }
+        x.members.extend(std::iter::once(oid).chain(array).map(ObjectAddress::type_));
+        Ok(())
     }
 
     fn installing(&mut self, control: &Control, namespace: Oid) -> Result<Installing> {
@@ -943,7 +1198,20 @@ impl<'a> CatalogTxn<'a> {
             };
             args.push(FuncArg { name: name.to_string(), type_oid: self.script_type(x, ty)?, mode, default: None });
         }
+        if !spec.defaults.is_empty() {
+            let in_indices: Vec<usize> = args
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| matches!(a.mode, ArgMode::In | ArgMode::InOut | ArgMode::Variadic))
+                .map(|(i, _)| i)
+                .collect();
+            let start = in_indices.len().saturating_sub(spec.defaults.len());
+            for (idx, sql) in in_indices[start..].iter().zip(spec.defaults.iter()) {
+                args[*idx].default = Some(StoredExpr { sql: (*sql).to_string(), ..StoredExpr::default() });
+            }
+        }
         let function = Function {
+            probin: None,
             oid: 0,
             name: spec.name.to_string(),
             namespace: x.namespace,
@@ -999,6 +1267,10 @@ impl<'a> CatalogTxn<'a> {
         let [input, output, receive, send] = ids;
         let [input_symbol, output_symbol, receive_symbol, send_symbol] = symbols;
         let base = BaseTypeDef {
+            typmod_in: 0,
+            typmod_out: 0,
+            analyze: 0,
+            subscript: 0,
             input,
             output,
             receive,

@@ -285,6 +285,7 @@ fn grouping_mode(node: &PlanNode) -> GroupingMode {
         NodeKind::LockRows(n) => grouping_mode(&n.input),
         NodeKind::BindCtes(n) => grouping_mode(&n.input),
         NodeKind::WindowAgg(n) => grouping_mode(&n.input),
+        NodeKind::Gather(n) => grouping_mode(&n.input),
         _ => GroupingMode::Absent,
     }
 }
@@ -300,12 +301,32 @@ fn mode_of(vars: &[BoundExpr], mode: GroupingMode) -> GroupingMode {
 // ---------------------------------------------------------------------------------------------
 
 /// Translate one expression: every subtree equal to a source var becomes `InputRef`, top-down
-/// (PG `search_indexed_tlist_for_non_var` / `fix_join_expr`).
+/// (PG `search_indexed_tlist_for_non_var` / `fix_join_expr`), then collapse redundant
+/// `CASE WHEN (x IS NOT DISTINCT FROM NULL) THEN NULL ELSE x END` wrappers bottom-up.
 fn translate(e: BoundExpr, ctx: &Ctx<'_>) -> Result<BoundExpr> {
-    e.transform_down(&mut |n| translate_step(n, ctx))
+    let translated = e.transform_down(&mut |n| translate_step(n, ctx))?;
+    translated.transform(&mut |n| Ok(unwrap_redundant_null_case(n)))
+}
+
+/// Collapse `CASE WHEN (x IS NOT DISTINCT FROM NULL) THEN NULL ELSE x END` (with scalar,
+/// non-row-semantics null test and matching type) to `x`, since both branches yield `x`.
+fn unwrap_redundant_null_case(node: BoundExpr) -> BoundExpr {
+    let ExprKind::Case(case) = &node.kind else { return node };
+    if case.arg.is_some() || case.arms.len() != 1 {
+        return node;
+    }
+    let Some(default) = case.default.as_deref() else { return node };
+    let arm = &case.arms[0];
+    let is_null_result = matches!(&arm.result.kind, ExprKind::Const(Datum::Null));
+    let ExprKind::NullTest(nt) = &arm.cond.kind else { return node };
+    if is_null_result && nt.is_null && !nt.row_semantics && default.ty == node.ty && nt.arg == *default {
+        return default.clone();
+    }
+    node
 }
 
 fn translate_step(node: BoundExpr, ctx: &Ctx<'_>) -> Result<(BoundExpr, bool)> {
+    let node = unwrap_redundant_null_case(node);
     if let Some(slot) = ctx.lookup(&node) {
         let ty = node.ty;
         return Ok((BoundExpr::new(ExprKind::InputRef(slot), ty), false));
@@ -318,7 +339,8 @@ fn translate_step(node: BoundExpr, ctx: &Ctx<'_>) -> Result<(BoundExpr, bool)> {
         }
         ExprKind::Grouping(g) => {
             let args = g.args.clone();
-            return Ok((grouping_expr(args, ctx)?, false));
+            let exprs = g.exprs.clone();
+            return Ok((grouping_expr(args, exprs, ctx)?, false));
         }
         ExprKind::SetToDefault { .. } => {
             return Err(PgError::new(SqlState::SYNTAX_ERROR, "DEFAULT is not allowed in this context"));
@@ -433,12 +455,12 @@ fn system_column_name(attnum: i16) -> &'static str {
 }
 
 /// `GROUPING(args)` evaluated over an aggregate's output (PG `set_upper_references`, `Grouping`).
-fn grouping_expr(args: Vec<usize>, ctx: &Ctx<'_>) -> Result<BoundExpr> {
+fn grouping_expr(args: Vec<usize>, exprs: Vec<BoundExpr>, ctx: &Ctx<'_>) -> Result<BoundExpr> {
     match ctx.grouping {
         GroupingMode::Absent => Err(PgError::internal("GROUPING is not allowed in this context")),
         GroupingMode::Zero => Ok(BoundExpr::constant(Datum::Int4(0), TypeId::INT4)),
         GroupingMode::Slot(slot) => Ok(BoundExpr::new(
-            ExprKind::Grouping(Box::new(GroupingExpr { args, mask_slot: Some(slot), levels_up: 0 })),
+            ExprKind::Grouping(Box::new(GroupingExpr { args, exprs, mask_slot: Some(slot), levels_up: 0 })),
             TypeId::INT4,
         )),
     }
@@ -475,7 +497,11 @@ fn frame_bound_mut(b: &mut FrameBound, f: &mut ExprFn<'_>) -> Result<()> {
 /// evaluated over. Children nodes are not entered.
 pub(crate) fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Result<()> {
     match kind {
-        NodeKind::Gather(_) => {}
+        NodeKind::Gather(n) => {
+            for k in n.merge.iter_mut() {
+                f(&mut k.expr, Scope::Own)?;
+            }
+        }
         NodeKind::Result(n) => {
             each_vec(&mut n.exprs, Scope::NoRow, f)?;
             each_opt(&mut n.one_time_filter, Scope::NoRow, f)?;
@@ -526,6 +552,7 @@ pub(crate) fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Resu
             each_vec(&mut n.index_cond, Scope::Own, f)?;
         }
         NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
+        NodeKind::ForeignScan(n) => each_opt(&mut n.filter, Scope::Own, f)?,
         NodeKind::VirtualScan(n) => {
             for (_, e) in n.eq_filters.iter_mut() {
                 f(e, Scope::NoRow)?;
@@ -727,7 +754,9 @@ pub(crate) fn note_function_deps(plan: &mut Plan) {
 /// Read-only mirror of [`for_each_expr_mut`] used by `verify_executable`.
 pub(crate) fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>) {
     match kind {
-        NodeKind::Gather(_) => {}
+        NodeKind::Gather(n) => {
+            out.extend(n.merge.iter().map(|k| &k.expr));
+        }
         NodeKind::Result(n) => {
             out.extend(n.exprs.iter());
             out.extend(n.one_time_filter.iter());
@@ -764,6 +793,7 @@ pub(crate) fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>
             out.extend(n.index_cond.iter());
         }
         NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
+        NodeKind::ForeignScan(n) => out.extend(n.filter.iter()),
         NodeKind::VirtualScan(n) => {
             for (_, e) in &n.eq_filters {
                 out.push(e);
@@ -957,8 +987,16 @@ pub(crate) fn ensure_out(node: &mut PlanNode) -> Result<()> {
 
 /// Translate every expression of `node` (against its children's `vars`), then recurse into the
 /// children, drop identity projections among them and clear the planner scratch fields.
-fn combines_partitions(kind: &NodeKind) -> bool {
-    matches!(kind, NodeKind::Aggregate(n) if n.split == AggSplit::Final && matches!(n.input.kind, NodeKind::Append(_)))
+fn combines_states(kind: &NodeKind) -> bool {
+    let input = match kind {
+        NodeKind::Aggregate(n) if n.split == AggSplit::Final => &n.input.kind,
+        _ => return false,
+    };
+    let source = match input {
+        NodeKind::Sort(s) if s.limit.is_none() => &s.input.kind,
+        other => other,
+    };
+    matches!(source, NodeKind::Append(_) | NodeKind::Gather(_))
 }
 
 fn fix_node(node: &mut PlanNode) -> Result<()> {
@@ -974,6 +1012,7 @@ fn fix_node(node: &mut PlanNode) -> Result<()> {
         NodeKind::IndexScan(s) => Some(scan_info(&s.table, &node.out)),
         NodeKind::BitmapHeapScan(s) => Some(scan_info(&s.table, &node.out)),
         NodeKind::BitmapIndexScan(s) => Some(scan_info(&s.table, &[])),
+        NodeKind::ForeignScan(s) => Some(scan_info(&s.table, &node.out)),
         NodeKind::VirtualScan(s) => Some(scan_info(&s.table, &node.out)),
         NodeKind::TransitionScan(s) => Some(ScanInfo {
             oid: s.table.relation,
@@ -1027,9 +1066,9 @@ fn fix_node(node: &mut PlanNode) -> Result<()> {
             *e = translate(taken, scopes.get(scope))?;
             Ok(())
         };
-        // A final step over the partitions of a partitionwise aggregation computes nothing from their rows: its
-        // keys and calls are those of the parts, which are resolved below.
-        if combines_partitions(&node.kind) {
+        // A final step over partitions or gathered partial states computes nothing from their rows: its
+        // keys and calls are those of the partial step below, which are resolved below.
+        if combines_states(&node.kind) {
             if let NodeKind::Aggregate(n) = &mut node.kind {
                 n.group_keys.clear();
                 n.aggs.clear();
@@ -1056,12 +1095,37 @@ fn fix_node(node: &mut PlanNode) -> Result<()> {
     for child in node.children_mut() {
         elide_identity_project(child);
     }
-    if combines_partitions(&node.kind) {
+    if combines_states(&node.kind) {
         if let NodeKind::Aggregate(n) = &mut node.kind {
-            if let NodeKind::Append(append) = &n.input.kind {
-                if let Some(NodeKind::Aggregate(part)) = append.children.first().map(|c| &c.kind) {
-                    n.group_keys.clone_from(&part.group_keys);
-                    n.aggs.clone_from(&part.aggs);
+            let source = match &mut n.input.kind {
+                NodeKind::Sort(s) if s.limit.is_none() => &mut s.input.kind,
+                other => other,
+            };
+            let part = match source {
+                NodeKind::Append(append) => append.children.first().and_then(|c| match &c.kind {
+                    NodeKind::Aggregate(p) => Some(p),
+                    _ => None,
+                }),
+                NodeKind::Gather(gather) => match &gather.input.kind {
+                    NodeKind::Aggregate(p) => Some(p),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(part) = part {
+                let part_keys = part.group_keys.clone();
+                let part_aggs = part.aggs.clone();
+                n.group_keys = part_keys.clone();
+                n.aggs = part_aggs;
+                // node_agg.rs matches GatherNode::merge against Final's group_keys by expr equality.
+                if let NodeKind::Gather(gather) = source {
+                    for spec in &mut gather.merge {
+                        if let ExprKind::InputRef(slot) = spec.expr.kind {
+                            if let Some(key) = part_keys.get(slot as usize) {
+                                spec.expr = key.clone();
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1228,7 +1292,6 @@ mod tests {
                 star: false,
                 variadic: false,
                 levels_up: 0,
-                json: None,
             })),
             TypeId::INT8,
         )
@@ -1336,7 +1399,7 @@ mod tests {
         );
         agg.vars = vec![col(1, 1), agg_expr.clone()];
         let grouping = BoundExpr::new(
-            ExprKind::Grouping(Box::new(GroupingExpr { args: vec![0], mask_slot: None, levels_up: 0 })),
+            ExprKind::Grouping(Box::new(GroupingExpr { args: vec![0], exprs: Vec::new(), mask_slot: None, levels_up: 0 })),
             TypeId::INT4,
         );
         let root = project(agg, vec![agg_expr.clone(), grouping], outs(2));
@@ -1348,7 +1411,7 @@ mod tests {
         assert_eq!(p.exprs[0].kind, ExprKind::InputRef(1));
         assert_eq!(
             p.exprs[1].kind,
-            ExprKind::Grouping(Box::new(GroupingExpr { args: vec![0], mask_slot: Some(2), levels_up: 0 }))
+            ExprKind::Grouping(Box::new(GroupingExpr { args: vec![0], exprs: Vec::new(), mask_slot: Some(2), levels_up: 0 }))
         );
         let NodeKind::Aggregate(a) = &p.input.kind else {
             panic!("input is not an aggregate");
@@ -1388,7 +1451,6 @@ mod tests {
                 distinct: false,
                 filter: None,
                 ignore_nulls: false,
-                json: None,
                 window: 0,
             })),
             TypeId::INT8,
@@ -1462,6 +1524,7 @@ mod tests {
         let mut plan = plan_of(filter);
         plan.subplans.push(SubPlanDef {
             id: 0,
+            plan_num: 0,
             kind: SubLinkKind::Exists,
             plan: sub_scan,
             n_params: 1,
@@ -1501,5 +1564,380 @@ mod tests {
     fn verify_rejects_leftover_column() {
         let plan = plan_of(project(scan(1, 2), vec![col(1, 1)], outs(1)));
         assert!(verify_executable(&plan).is_err());
+    }
+
+    #[test]
+    fn native_gather_merge_rewrites_merge_keys() {
+        let mut s = scan(1, 2);
+        let vars = s.vars.clone();
+        let out = s.out.clone();
+        let merge = vec![crate::plan::SortKeySpec {
+            expr: col(1, 2),
+            descending: false,
+            nulls_first: false,
+            collation: 0,
+            using_op: None,
+        }];
+        let mut g = PlanNode::new(
+            NodeKind::Gather(Box::new(crate::plan::GatherNode {
+                input: s,
+                workers: 2,
+                single_copy: false,
+                merge,
+                hidden: false,
+                serial: Vec::new(),
+                append_aware: false,
+            })),
+            out,
+        );
+        g.vars = vars;
+        let mut plan = plan_of(g);
+        finalize(&mut plan).expect("finalize");
+        let NodeKind::Gather(gn) = &plan.root.kind else {
+            panic!("root is not a gather");
+        };
+        assert_eq!(gn.merge[0].expr.kind, ExprKind::InputRef(1));
+        assert!(verify_executable(&plan).is_ok());
+    }
+
+    #[test]
+    fn native_final_over_gather_merge_partial_aligns_merge_keys() {
+        let s = scan(1, 2);
+        let agg_expr = count_expr(col(1, 2));
+        let mut partial = PlanNode::new(
+            NodeKind::Aggregate(Box::new(AggregateNode {
+                split: AggSplit::Partial,
+                strategy: AggStrategy::Sorted,
+                input: s,
+                group_keys: vec![col(1, 2)],
+                aggs: vec![AggCall {
+                    agg: 2147,
+                    name: "count".to_string(),
+                    args: vec![col(1, 2)],
+                    direct_args: Vec::new(),
+                    distinct: false,
+                    filter: None,
+                    order_by: Vec::new(),
+                    star: false,
+                    result_type: TypeId::INT8,
+                    arg_types: vec![TypeId::INT4],
+                }],
+                grouping_sets: None,
+                rollups: Vec::new(),
+                dependent: Vec::new(),
+                key_order: Vec::new(),
+                expected_groups: vec![1.0],
+                having: None,
+            })),
+            outs(2),
+        );
+        partial.vars = vec![col(1, 2), agg_expr.clone()];
+        let mut gathered = PlanNode::new(
+            NodeKind::Gather(Box::new(crate::plan::GatherNode {
+                input: partial,
+                workers: 2,
+                single_copy: false,
+                merge: vec![crate::plan::SortKeySpec {
+                    expr: col(1, 2),
+                    descending: false,
+                    nulls_first: false,
+                    collation: 0,
+                    using_op: None,
+                }],
+                hidden: false,
+                serial: Vec::new(),
+                append_aware: false,
+            })),
+            outs(2),
+        );
+        gathered.vars = vec![col(1, 2), agg_expr.clone()];
+        let mut final_agg = PlanNode::new(
+            NodeKind::Aggregate(Box::new(AggregateNode {
+                split: AggSplit::Final,
+                strategy: AggStrategy::Hashed,
+                input: gathered,
+                group_keys: vec![col(1, 2)],
+                aggs: Vec::new(),
+                grouping_sets: None,
+                rollups: Vec::new(),
+                dependent: Vec::new(),
+                key_order: Vec::new(),
+                expected_groups: vec![1.0],
+                having: Some(agg_expr.clone()),
+            })),
+            outs(2),
+        );
+        final_agg.vars = vec![col(1, 2), agg_expr];
+        let mut plan = plan_of(final_agg);
+        finalize(&mut plan).expect("finalize");
+        let NodeKind::Aggregate(fa) = &plan.root.kind else {
+            panic!("root is not final aggregate");
+        };
+        assert_eq!(fa.split, AggSplit::Final);
+        assert_eq!(fa.group_keys[0].kind, ExprKind::InputRef(1));
+        assert_eq!(fa.having.as_ref().map(|h| h.kind.clone()), Some(ExprKind::InputRef(1)));
+        let NodeKind::Gather(gn) = &fa.input.kind else {
+            panic!("final input is not gather");
+        };
+        assert_eq!(gn.merge[0].expr.kind, ExprKind::InputRef(1));
+        assert!(verify_executable(&plan).is_ok());
+    }
+
+    #[test]
+    fn final_agg_over_sort_append_and_sort_gather_resolves_vars() {
+        let agg_expr = BoundExpr::new(
+            ExprKind::Aggref(Box::new(Aggref {
+                agg: 2147,
+                name: "count".to_string(),
+                args: Vec::new(),
+                direct_args: Vec::new(),
+                kind: pgarbor_types::catalog_data::AggKind::Normal,
+                distinct: false,
+                filter: None,
+                order_by: Vec::new(),
+                star: true,
+                variadic: false,
+                levels_up: 0,
+            })),
+            TypeId::INT8,
+        );
+        let make_partial = || {
+            let mut s = scan(1, 2);
+            let mut partial = PlanNode::new(
+                NodeKind::Aggregate(Box::new(AggregateNode {
+                    split: AggSplit::Partial,
+                    strategy: AggStrategy::Hashed,
+                    input: std::mem::replace(&mut s, PlanNode::new(NodeKind::Append(AppendNode::default()), Vec::new())),
+                    group_keys: vec![col(1, 2)],
+                    aggs: vec![AggCall {
+                        agg: 2147,
+                        name: "count".to_string(),
+                        args: Vec::new(),
+                        direct_args: Vec::new(),
+                        distinct: false,
+                        filter: None,
+                        order_by: Vec::new(),
+                        star: true,
+                        result_type: TypeId::INT8,
+                        arg_types: Vec::new(),
+                    }],
+                    grouping_sets: None,
+                    rollups: Vec::new(),
+                    dependent: Vec::new(),
+                    key_order: Vec::new(),
+                    expected_groups: vec![1.0],
+                    having: None,
+                })),
+                outs(2),
+            );
+            partial.vars = vec![col(1, 2), agg_expr.clone()];
+            partial
+        };
+        let sort_key = crate::plan::SortKeySpec {
+            expr: col(1, 2),
+            descending: false,
+            nulls_first: false,
+            collation: 0,
+            using_op: None,
+        };
+
+        // Case 1: Finalize GroupAggregate -> Sort -> Append -> Partial HashAggregate
+        let mut append = PlanNode::new(
+            NodeKind::Append(AppendNode { children: vec![make_partial(), make_partial()], ..AppendNode::default() }),
+            outs(2),
+        );
+        append.vars = vec![col(1, 2), agg_expr.clone()];
+        let mut sorted = PlanNode::new(
+            NodeKind::Sort(Box::new(crate::plan::SortNode {
+                input: append,
+                keys: vec![sort_key.clone()],
+                limit: None,
+                presorted: 0,
+            })),
+            outs(2),
+        );
+        sorted.vars = vec![col(1, 2), agg_expr.clone()];
+        let mut final_agg = PlanNode::new(
+            NodeKind::Aggregate(Box::new(AggregateNode {
+                split: AggSplit::Final,
+                strategy: AggStrategy::Sorted,
+                input: sorted,
+                group_keys: vec![col(1, 2)],
+                aggs: Vec::new(),
+                grouping_sets: None,
+                rollups: Vec::new(),
+                dependent: Vec::new(),
+                key_order: Vec::new(),
+                expected_groups: vec![1.0],
+                having: Some(agg_expr.clone()),
+            })),
+            outs(2),
+        );
+        final_agg.vars = vec![col(1, 2), agg_expr.clone()];
+        let mut plan = plan_of(final_agg);
+        finalize(&mut plan).expect("finalize sort->append");
+        let NodeKind::Aggregate(fa) = &plan.root.kind else {
+            panic!("root is not final aggregate");
+        };
+        assert_eq!(fa.group_keys[0].kind, ExprKind::InputRef(1));
+        assert_eq!(fa.aggs.len(), 1);
+        assert_eq!(fa.having.as_ref().map(|h| h.kind.clone()), Some(ExprKind::InputRef(1)));
+        let NodeKind::Sort(sn) = &fa.input.kind else {
+            panic!("final input is not sort");
+        };
+        assert_eq!(sn.keys[0].expr.kind, ExprKind::InputRef(0));
+        assert!(matches!(sn.input.kind, NodeKind::Append(_)));
+        assert!(verify_executable(&plan).is_ok());
+
+        // Case 2: Finalize GroupAggregate -> Sort -> Gather -> Partial HashAggregate
+        let mut gathered = PlanNode::new(
+            NodeKind::Gather(Box::new(crate::plan::GatherNode {
+                input: make_partial(),
+                workers: 2,
+                single_copy: false,
+                merge: vec![sort_key.clone()],
+                hidden: false,
+                serial: Vec::new(),
+                append_aware: false,
+            })),
+            outs(2),
+        );
+        gathered.vars = vec![col(1, 2), agg_expr.clone()];
+        let mut sorted_g = PlanNode::new(
+            NodeKind::Sort(Box::new(crate::plan::SortNode {
+                input: gathered,
+                keys: vec![sort_key],
+                limit: None,
+                presorted: 0,
+            })),
+            outs(2),
+        );
+        sorted_g.vars = vec![col(1, 2), agg_expr.clone()];
+        let mut final_agg_g = PlanNode::new(
+            NodeKind::Aggregate(Box::new(AggregateNode {
+                split: AggSplit::Final,
+                strategy: AggStrategy::Sorted,
+                input: sorted_g,
+                group_keys: vec![col(1, 2)],
+                aggs: Vec::new(),
+                grouping_sets: None,
+                rollups: Vec::new(),
+                dependent: Vec::new(),
+                key_order: Vec::new(),
+                expected_groups: vec![1.0],
+                having: Some(agg_expr.clone()),
+            })),
+            outs(2),
+        );
+        final_agg_g.vars = vec![col(1, 2), agg_expr];
+        let mut plan_g = plan_of(final_agg_g);
+        finalize(&mut plan_g).expect("finalize sort->gather");
+        let NodeKind::Aggregate(fa) = &plan_g.root.kind else {
+            panic!("root is not final aggregate");
+        };
+        assert_eq!(fa.group_keys[0].kind, ExprKind::InputRef(1));
+        assert_eq!(fa.aggs.len(), 1);
+        let NodeKind::Sort(sn) = &fa.input.kind else {
+            panic!("final input is not sort");
+        };
+        assert_eq!(sn.keys[0].expr.kind, ExprKind::InputRef(0));
+        let NodeKind::Gather(gn) = &sn.input.kind else {
+            panic!("sort input is not gather");
+        };
+        assert_eq!(gn.merge[0].expr.kind, ExprKind::InputRef(1));
+        assert!(verify_executable(&plan_g).is_ok());
+    }
+
+    #[test]
+    fn unwrap_redundant_null_case_collapses_scalar_identity_only() {
+        let mk_case = |nt_arg: BoundExpr, row_semantics: bool, default: BoundExpr, node_ty: TypeId| {
+            BoundExpr::new(
+                ExprKind::Case(Box::new(CaseExpr {
+                    arg: None,
+                    arms: vec![CaseArm {
+                        cond: BoundExpr::new(
+                            ExprKind::NullTest(Box::new(NullTest { arg: nt_arg, is_null: true, row_semantics })),
+                            TypeId::BOOL,
+                        ),
+                        result: BoundExpr::null(node_ty),
+                    }],
+                    default: Some(Box::new(default)),
+                })),
+                node_ty,
+            )
+        };
+        let x = BoundExpr::input_ref(0, TypeId::RECORD);
+        let y = BoundExpr::input_ref(1, TypeId::RECORD);
+
+        // Matching scalar non-row-semantics identity collapses to `x`.
+        assert_eq!(unwrap_redundant_null_case(mk_case(x.clone(), false, x.clone(), TypeId::RECORD)), x);
+        // `row_semantics: true` must stay wrapped.
+        let row_sem = mk_case(x.clone(), true, x.clone(), TypeId::RECORD);
+        assert_eq!(unwrap_redundant_null_case(row_sem.clone()), row_sem);
+        // Non-matching default (e.g., tableoid test around ROW(...)) must stay wrapped.
+        let diff_def = mk_case(x.clone(), false, y, TypeId::RECORD);
+        assert_eq!(unwrap_redundant_null_case(diff_def.clone()), diff_def);
+        // Mismatched node type vs default type must stay wrapped.
+        let diff_ty = mk_case(x.clone(), false, x, TypeId::TEXT);
+        assert_eq!(unwrap_redundant_null_case(diff_ty.clone()), diff_ty);
+    }
+
+    #[test]
+    fn grouping_expr_preserves_exprs_through_finalize() {
+        let s = scan(1, 2);
+        let agg_expr = count_expr(col(1, 2));
+        let mut agg = PlanNode::new(
+            NodeKind::Aggregate(Box::new(AggregateNode {
+                strategy: AggStrategy::Hashed,
+                split: Default::default(),
+                input: s,
+                group_keys: vec![col(1, 1)],
+                aggs: vec![AggCall {
+                    agg: 2108,
+                    name: "sum".into(),
+                    args: vec![col(1, 2)],
+                    direct_args: Vec::new(),
+                    distinct: false,
+                    filter: None,
+                    order_by: Vec::new(),
+                    star: false,
+                    result_type: TypeId::INT8,
+                    arg_types: vec![TypeId::INT4],
+                }],
+                grouping_sets: Some(vec![vec![0], vec![]]),
+                rollups: Vec::new(),
+                dependent: Vec::new(),
+                key_order: Vec::new(),
+                expected_groups: vec![1.0],
+                having: None,
+            })),
+            outs(3),
+        );
+        agg.vars = vec![col(1, 1), agg_expr];
+        let carried = vec![BoundExpr::constant(Datum::Int4(42), TypeId::INT4)];
+        let grouping = BoundExpr::new(
+            ExprKind::Grouping(Box::new(GroupingExpr {
+                args: vec![0],
+                exprs: carried.clone(),
+                mask_slot: None,
+                levels_up: 0,
+            })),
+            TypeId::INT4,
+        );
+        let root = project(agg, vec![grouping], outs(1));
+        let mut plan = plan_of(root);
+        finalize(&mut plan).expect("finalize");
+        let NodeKind::Project(p) = &plan.root.kind else {
+            panic!("root is not a project");
+        };
+        assert_eq!(
+            p.exprs[0].kind,
+            ExprKind::Grouping(Box::new(GroupingExpr {
+                args: vec![0],
+                exprs: carried,
+                mask_slot: Some(2),
+                levels_up: 0,
+            }))
+        );
     }
 }

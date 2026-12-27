@@ -20,17 +20,20 @@
 //!
 //! ## Accept loop ([`accept_loop`])
 //! One thread per listener. Loop until `shared.is_stopping()`:
-//! * non-blocking `accept()`; `WouldBlock` -> `sleep(50 ms)` (signals and `shutdown` are observed at
-//!   this granularity; a blocking accept is not used because SA_RESTART signal handlers would never
-//!   interrupt it); `Interrupted` -> retry; other errors (e.g. EMFILE) -> sleep 100 ms and continue.
+//! * non-blocking `accept()`; `WouldBlock` -> OS `poll(POLLIN, 50 ms)` on Unix (1 ms sleep
+//!   fallback on non-Unix) so incoming connections wake in microseconds while idle CPU stays 0%
+//!   and signals/`shutdown` are observed within 50 ms (a blocking accept is not used because
+//!   SA_RESTART signal handlers would never interrupt it); `Interrupted` -> retry; other errors
+//!   (e.g. EMFILE) -> sleep 100 ms and continue.
 //! * on success: set the accepted socket BLOCKING again (`set_nonblocking(false)`), build a
 //!   `Stream`, apply `tcp_nodelay`, take a `shared.threads` permit - none available: drop the socket
 //!   immediately (flood protection) - else `thread::Builder::new().name("pgarbor-conn-N")
 //!   .spawn(move || connection::serve_connection(..))`. A spawn failure drops the stream.
 //!   On exit remove the Unix socket file (only the one this listener created).
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -63,6 +66,121 @@ impl BoundListener {
         {
             None
         }
+    }
+}
+
+/// Thread-safe TCP port allocator over an inclusive range (`--branch-ports 5433-5532`),
+/// keeping branch-id -> port mappings stable across reconnects and restarts.
+#[derive(Debug)]
+pub struct BranchPortAllocator {
+    start: u16,
+    end: u16,
+    recorded: Mutex<BTreeMap<String, u16>>,
+}
+
+impl BranchPortAllocator {
+    pub fn new(start: u16, end: u16) -> Result<Self> {
+        if start == 0 || start > end {
+            return Err(PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                format!("invalid branch port range \"{start}-{end}\": expected 1 <= start <= end"),
+            ));
+        }
+        Ok(BranchPortAllocator { start, end, recorded: Mutex::new(BTreeMap::new()) })
+    }
+
+    pub fn parse_range(spec: &str) -> Result<Self> {
+        let trimmed = spec.trim();
+        let (a, b) = trimmed.split_once('-').ok_or_else(|| {
+            PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                format!("invalid branch port range \"{spec}\": expected START-END"),
+            )
+        })?;
+        let start = a.trim().parse::<u16>().map_err(|_| {
+            PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                format!("invalid branch port range \"{spec}\": bad start port \"{a}\""),
+            )
+        })?;
+        let end = b.trim().parse::<u16>().map_err(|_| {
+            PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                format!("invalid branch port range \"{spec}\": bad end port \"{b}\""),
+            )
+        })?;
+        Self::new(start, end)
+    }
+
+    /// Seed the allocator with previously recorded `branch_id -> port` assignments.
+    pub fn with_recorded(self, recorded: BTreeMap<String, u16>) -> Self {
+        *self.recorded.lock().unwrap_or_else(|e| e.into_inner()) = recorded;
+        self
+    }
+
+    pub fn range(&self) -> (u16, u16) {
+        (self.start, self.end)
+    }
+
+    pub fn port_for(&self, branch_id: &str) -> Option<u16> {
+        self.recorded.lock().unwrap_or_else(|e| e.into_inner()).get(branch_id).copied()
+    }
+
+    pub fn recorded_ports(&self) -> BTreeMap<String, u16> {
+        self.recorded.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn bind_tcp(host: &str, port: u16) -> Result<(TcpListener, SocketAddr)> {
+        let bind_host = if host.eq_ignore_ascii_case("localhost") { "127.0.0.1" } else { host };
+        let bind_host = bind_host.trim_start_matches('[').trim_end_matches(']');
+        TcpListener::bind((bind_host, port))
+            .and_then(|listener| {
+                let addr = listener.local_addr()?;
+                listener.set_nonblocking(true)?;
+                Ok((listener, addr))
+            })
+            .map_err(|e| {
+                let msg = if e.kind() == std::io::ErrorKind::AddrInUse {
+                    format!("could not bind {host}:{port}: address in use")
+                } else {
+                    format!("could not bind {host}:{port}: {e}")
+                };
+                PgError::new(SqlState::IO_ERROR, msg)
+            })
+    }
+
+    /// Bind a non-blocking TCP listener for `branch_id`. Reuses its recorded port when present
+    /// (failing explicitly if that recorded port is occupied instead of silently moving it);
+    /// otherwise selects and records the lowest free port in `[start, end]`.
+    pub fn allocate_and_bind(&self, branch_id: &str, host: &str) -> Result<(TcpListener, SocketAddr)> {
+        let mut map = self.recorded.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&port) = map.get(branch_id) {
+            if port >= self.start && port <= self.end {
+                return Self::bind_tcp(host, port);
+            }
+        }
+        let used: BTreeSet<u16> = map.values().copied().collect();
+        for port in self.start..=self.end {
+            if used.contains(&port) {
+                continue;
+            }
+            match Self::bind_tcp(host, port) {
+                Ok((listener, addr)) => {
+                    map.insert(branch_id.to_string(), port);
+                    return Ok((listener, addr));
+                }
+                Err(e) if e.message.contains("address in use") => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(PgError::new(
+            SqlState(*b"53400"),
+            format!("no available port in branch port range {}-{}", self.start, self.end),
+        ))
+    }
+
+    pub fn release(&self, branch_id: &str) -> Option<u16> {
+        self.recorded.lock().unwrap_or_else(|e| e.into_inner()).remove(branch_id)
     }
 }
 
@@ -158,17 +276,43 @@ pub fn accept_loop(shared: Arc<Shared>, listener: BoundListener) -> Result<()> {
     accept_with_cleanup(shared, listener, cleanup)
 }
 
+const ACCEPT_POLL_MS: i32 = 50;
+
+#[cfg(unix)]
+fn wait_readable(fd: std::os::unix::io::RawFd, timeout_ms: i32) {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is a single initialized stack `pollfd` valid for the duration of `poll`.
+    unsafe {
+        let _ = libc::poll(&mut pfd, 1, timeout_ms);
+    }
+}
+
+#[cfg(not(unix))]
+fn wait_readable_fallback() {
+    thread::sleep(Duration::from_millis(1));
+}
+
 pub(crate) fn accept_with_cleanup(
     shared: Arc<Shared>,
     listener: BoundListener,
     _cleanup: Option<SocketCleanup>,
 ) -> Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::io::AsRawFd;
+
     while !shared.is_stopping() {
         let accepted = if let Some((tcp, _)) = listener.tcp.as_ref() {
             match tcp.accept() {
                 Ok((stream, _)) => Some(crate::transport::Stream::Tcp(stream)),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(50));
+                    #[cfg(unix)]
+                    wait_readable(tcp.as_raw_fd(), ACCEPT_POLL_MS);
+                    #[cfg(not(unix))]
+                    wait_readable_fallback();
                     None
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => None,
@@ -180,7 +324,10 @@ pub(crate) fn accept_with_cleanup(
                 match listener.unix.as_ref().map(|(sock, _)| sock.accept()) {
                     Some(Ok((stream, _))) => Some(crate::transport::Stream::Unix(stream)),
                     Some(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(50)); None
+                        if let Some((sock, _)) = listener.unix.as_ref() {
+                            wait_readable(sock.as_raw_fd(), ACCEPT_POLL_MS);
+                        }
+                        None
                     }
                     Some(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => None,
                     Some(Err(_)) => { thread::sleep(Duration::from_millis(100)); None }
@@ -314,6 +461,22 @@ mod tests {
         assert!(error.message.contains("address in use"));
     }
 
+    #[test]
+    fn branch_port_allocator_assigns_stable_ports_and_exhausts_cleanly() {
+        let probe = TcpListener::bind(("127.0.0.1", 0)).expect("probe");
+        let p = probe.local_addr().expect("addr").port();
+        drop(probe);
+        let alloc = BranchPortAllocator::new(p, p).expect("range");
+        let (l1, a1) = alloc.allocate_and_bind("branch-a", "127.0.0.1").expect("bind a");
+        assert_eq!(a1.port(), p);
+        assert_eq!(alloc.port_for("branch-a"), Some(p));
+        let err = alloc.allocate_and_bind("branch-b", "127.0.0.1").err().expect("exhausted");
+        assert_eq!(err.sqlstate.code(), "53400");
+        drop(l1);
+        let (_l2, a2) = alloc.allocate_and_bind("branch-a", "127.0.0.1").expect("rebind a");
+        assert_eq!(a2.port(), p);
+    }
+
     #[cfg(unix)]
     #[test]
     fn unix_port_zero_uses_first_tcp_port_even_when_listed_first() {
@@ -409,5 +572,56 @@ mod tests {
         let listeners = bind_all(&cfg).expect("stale socket is replaced");
         assert!(path.exists());
         drop(listeners);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tcp_accept_wakes_promptly_and_stops_within_poll_timeout() {
+        let db = pgarbor::Database::in_memory().expect("database");
+        let cfg = ServerConfig::loopback("main").with_tcp("127.0.0.1", 0);
+        let listeners = bind_all(&cfg).expect("bind");
+        let addr = listeners[0].tcp_addr().expect("tcp addr");
+        let listener = listeners.into_iter().next().expect("listener");
+        let shared = Shared::new(db, cfg);
+        let shared_bg = Arc::clone(&shared);
+        let handle = thread::spawn(move || accept_loop(shared_bg, listener));
+        // Let the accept loop enter `poll()`.
+        thread::sleep(Duration::from_millis(15));
+        let start = std::time::Instant::now();
+        let mut client = std::net::TcpStream::connect(addr).expect("connect");
+        use std::io::Write;
+        // Send Terminate ('X', len=4) so serve_connection finishes quickly.
+        client.write_all(&[b'X', 0, 0, 0, 4]).expect("write");
+        drop(client);
+        let connect_ms = start.elapsed().as_millis();
+        assert!(connect_ms < 25, "expected prompt poll wake, connect took {connect_ms}ms");
+        let stop_start = std::time::Instant::now();
+        shared.request_stop();
+        handle.join().expect("join").expect("accept_loop ok");
+        let stop_ms = stop_start.elapsed().as_millis();
+        assert!(stop_ms <= 200, "expected shutdown <= 200ms, got {stop_ms}ms");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_accept_wakes_promptly() {
+        let fixture = tempfile::tempdir_in("/tmp").expect("create socket fixture");
+        let db = pgarbor::Database::in_memory().expect("database");
+        let cfg = ServerConfig::loopback("main").with_unix(fixture.path(), 65432);
+        let listeners = bind_all(&cfg).expect("bind");
+        let listener = listeners.into_iter().find(|l| l.unix_path().is_some()).expect("unix listener");
+        let path = listener.unix_path().expect("unix path");
+        let shared = Shared::new(db, cfg);
+        let shared_bg = Arc::clone(&shared);
+        let handle = thread::spawn(move || accept_loop(shared_bg, listener));
+        thread::sleep(Duration::from_millis(15));
+        let start = std::time::Instant::now();
+        let mut client = std::os::unix::net::UnixStream::connect(&path).expect("unix connect");
+        use std::io::Write;
+        client.write_all(&[b'X', 0, 0, 0, 4]).expect("write");
+        drop(client);
+        assert!(start.elapsed() < Duration::from_millis(25), "unix connect waited too long");
+        shared.request_stop();
+        handle.join().expect("join").expect("accept_loop ok");
     }
 }

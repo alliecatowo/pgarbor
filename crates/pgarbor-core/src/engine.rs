@@ -68,6 +68,132 @@ use std::sync::Arc;
 /// (amendment pgarbor-common-row-versions).
 pub const FIRST_TXN_ID: u64 = 3;
 
+/// Background checkpointer wakeup interval for flushing deferred commits.
+#[cfg(not(target_arch = "wasm32"))]
+const CHECKPOINTER_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Reserved backend PID for the real background checkpointer thread (distinct from
+/// autovacuum launcher at `FIRST_PID - 1` and client backends starting at `FIRST_PID`).
+#[cfg(not(target_arch = "wasm32"))]
+const CHECKPOINTER_PID: i32 = crate::session::FIRST_PID - 2;
+
+/// Real background checkpointer thread state owned by [`Engine`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct Checkpointer {
+    running: AtomicBool,
+    start_ms: AtomicU64,
+    wake: Arc<AtomicBool>,
+    stop: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Checkpointer {
+    fn new() -> Self {
+        Self {
+            running: AtomicBool::new(false),
+            start_ms: AtomicU64::new(0),
+            wake: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+            thread: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn start(&self, container: Container) {
+        if container.is_read_only() || container.host_path().is_none() {
+            return;
+        }
+        let mut handle = self.thread.lock().unwrap_or_else(|e| e.into_inner());
+        if handle.is_some() {
+            return;
+        }
+        let stop = Arc::clone(&self.stop);
+        let wake = Arc::clone(&self.wake);
+        let waker_stop = Arc::clone(&self.stop);
+        let waker_flag = Arc::clone(&self.wake);
+        container.set_flush_waker(Arc::new(move || {
+            waker_flag.store(true, Ordering::Release);
+            let (lock, cv) = &*waker_stop;
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            cv.notify_one();
+        }));
+        let started_ms = now_unix_ms();
+        let spawned = std::thread::Builder::new()
+            .name("pgarbor-checkpointer".into())
+            .spawn(move || {
+                loop {
+                    let (lock, cv) = &*stop;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if *guard {
+                        break;
+                    }
+                    if !wake.swap(false, Ordering::AcqRel) {
+                        let (next_guard, _) = cv
+                            .wait_timeout(guard, CHECKPOINTER_INTERVAL)
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = next_guard;
+                        if *guard {
+                            break;
+                        }
+                        wake.store(false, Ordering::Release);
+                    }
+                    drop(guard);
+                    if container.is_poisoned() {
+                        break;
+                    }
+                    if container.has_pending_durable() {
+                        let _ = container.flush_durable();
+                    }
+                }
+            });
+        if let Ok(t) = spawned {
+            self.start_ms.store(started_ms, Ordering::Release);
+            self.running.store(true, Ordering::Release);
+            *handle = Some(t);
+        }
+    }
+
+    fn stop(&self) {
+        let (lock, cv) = &*self.stop;
+        {
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if *stopped {
+                return;
+            }
+            *stopped = true;
+        }
+        cv.notify_all();
+        self.running.store(false, Ordering::Release);
+        let handle = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(t) = handle.filter(|t| t.thread().id() != std::thread::current().id()) {
+            let _ = t.join();
+        }
+    }
+
+    fn info(&self) -> Option<(i32, u64)> {
+        self.running
+            .load(Ordering::Acquire)
+            .then(|| (CHECKPOINTER_PID, self.start_ms.load(Ordering::Acquire)))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug)]
+struct Checkpointer;
+
+#[cfg(target_arch = "wasm32")]
+impl Checkpointer {
+    fn new() -> Self {
+        Self
+    }
+    fn start(&self, _container: Container) {}
+    fn stop(&self) {}
+    fn info(&self) -> Option<(i32, u64)> {
+        None
+    }
+}
+
 // CONTRACT
 /// A matched (storage snapshot, branch record, database tree) triple — see module docs.
 #[derive(Clone, Debug)]
@@ -77,6 +203,8 @@ pub struct BranchHead {
     pub tree: TreeSnapshot,
     /// Tree of the shared rows ([`crate::shared_keys`]); None when `tree` itself holds them.
     pub shared: Option<TreeSnapshot>,
+    /// Atomic root-carrying pin keeping this head's `PageId` roots alive under reclaim (C1).
+    pub pin: Option<Arc<pgarbor_storage::gc::RootPinGuard>>,
 }
 
 /// The committed rows of the database as of the head, the cluster-wide ones included.
@@ -87,6 +215,10 @@ impl pgarbor_common::KvRead for BranchHead {
 
     fn scan<'a>(&'a self, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>) -> Result<pgarbor_common::KvIter<'a>> {
         crate::txn::base_scan(&self.tree, self.shared.as_ref(), lower, upper)
+    }
+
+    fn scan_rev<'a>(&'a self, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>) -> Result<pgarbor_common::KvIter<'a>> {
+        crate::txn::base_scan_rev(&self.tree, self.shared.as_ref(), lower, upper)
     }
 }
 
@@ -129,7 +261,28 @@ pub struct Engine {
     /// See [`Engine::oldest_xid`].
     oldest_xid: u64,
     pub(crate) aborted: crate::aborted::AbortedXids,
+    pub(crate) group_commit: crate::group_commit::GroupCommit,
+    pub(crate) reclaim: pgarbor_storage::gc::ReclaimCoordinator,
+    /// True once `FEATURE_HISTORY_RECLAIM` is observed or any history/reclaim operation starts.
+    /// While false, `reclaim_punch` refuses to punch holes, so `branch_head()` avoids the global
+    /// `reclaim.gate` mutex, per-call `fstat()`, and `RootPinGuard` allocation.
+    has_history_reclaim: AtomicBool,
+    /// Per-session `synchronous_commit` mode (defaults to `On` when absent).
+    has_session_sync_override: AtomicBool,
+    session_sync_commit: std::sync::RwLock<std::collections::HashMap<SessionId, crate::durability::SynchronousCommit>>,
+    /// Single-entry cache of the last loaded `BranchRecord` keyed by `(CommitSeq, BranchId)`.
+    /// Populated via `try_write` so concurrent readers never block each other.
+    branch_cache: std::sync::RwLock<Option<(pgarbor_common::CommitSeq, BranchRecord)>>,
+    /// Last `Server::checkpoints` value that triggered `container.flush_durable()`.
+    last_flushed_checkpoint: AtomicU64,
+    checkpointer: Checkpointer,
     pub(crate) closed: AtomicBool,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.checkpointer.stop();
+    }
 }
 
 // CONTRACT: compile-time proof of the sharing model.
@@ -144,6 +297,8 @@ impl Engine {
     /// by tests).
     pub fn from_parts(container: Container, branches: BranchManager, options: EngineOptions) -> Engine {
         let path = container.path().to_path_buf();
+        let has_history_reclaim =
+            (container.superblock().feature_flags & pgarbor_storage::format::FEATURE_HISTORY_RECLAIM) != 0;
         Engine {
             container,
             branches,
@@ -167,6 +322,14 @@ impl Engine {
             oldest_xid: FIRST_TXN_ID,
             aborted: crate::aborted::AbortedXids::new(),
             prepared: Default::default(),
+            group_commit: crate::group_commit::GroupCommit::new(),
+            reclaim: pgarbor_storage::gc::ReclaimCoordinator::new(),
+            has_history_reclaim: AtomicBool::new(has_history_reclaim),
+            has_session_sync_override: AtomicBool::new(false),
+            session_sync_commit: std::sync::RwLock::new(std::collections::HashMap::new()),
+            branch_cache: std::sync::RwLock::new(None),
+            last_flushed_checkpoint: AtomicU64::new(0),
+            checkpointer: Checkpointer::new(),
             closed: AtomicBool::new(false),
         }
     }
@@ -194,7 +357,9 @@ impl Engine {
         let mut engine = Engine::from_parts(container, branches, options.clone());
         engine.next_txn = AtomicU64::new(FRESH_NEXT_XID);
         engine.oldest_xid = FRESH_OLDEST_XID;
-        Ok(Arc::new(engine))
+        let engine = Arc::new(engine);
+        engine.checkpointer.start(engine.container.clone());
+        Ok(engine)
     }
 
     fn vfs_of(options: &EngineOptions) -> Arc<dyn Vfs> {
@@ -225,25 +390,101 @@ impl Engine {
         };
         let container = Container::open_with(vfs, path, &oopts)?;
         let branches = BranchManager::open(container.clone())?;
+        // C6: if a recorded file identity differs on a writable open (e.g. after a live `cp`),
+        // run a full verification before serving writes.
+        if !options.read_only {
+            let snap = container.snapshot();
+            let recorded = directory::file_identity(&snap.directory())?.map(|r| r.identity());
+            let current = snap.pager().file().identity().ok();
+            drop(snap);
+            if pgarbor_storage::gc::check_file_identity_change(recorded, current) {
+                let doc = branches.verify(pgarbor_storage::VerifyLevel::Full)?;
+                if let Some(first) = doc.errors().next() {
+                    return Err(PgError::corruption(format!(
+                        "database file \"{}\" failed verification after identity change: {}",
+                        path.display(),
+                        first.message
+                    )));
+                }
+            }
+        }
         let next_xid = directory::next_xid(&container.snapshot().directory())?;
         let mut engine = Engine::from_parts(container, branches, options.clone());
         engine.next_txn = AtomicU64::new(next_xid.unwrap_or(FIRST_TXN_ID).max(FIRST_TXN_ID));
         engine.oldest_xid = directory::oldest_xid(&engine.container.snapshot().directory())?.unwrap_or(FIRST_TXN_ID);
         engine.restore_prepared()?;
-        Ok(Arc::new(engine))
+        let engine = Arc::new(engine);
+        engine.checkpointer.start(engine.container.clone());
+        Ok(engine)
     }
 
-    /// Clean shutdown: refuse new sessions (`closed = true`), `sequences.flush_all(self)` (skipped
-    /// for read-only engines). Does not wait for sessions; dropping the last `Arc` releases the file.
+    /// Clean shutdown: refuse new sessions (`closed = true`), stop the background checkpointer,
+    /// `sequences.flush_all(self)` (skipped for read-only engines), and flush any deferred
+    /// superblock commits. Does not wait for sessions; dropping the last `Arc` releases the file.
     pub fn close(&self) -> Result<()> {
         // Idempotent: only the first call flushes.
         if self.closed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        self.checkpointer.stop();
         if self.is_read_only() {
             return Ok(());
         }
-        self.sequences.flush_all(self)
+        let seq_res = self.sequences.flush_all(self);
+        let dur_res = self.container.flush_durable();
+        seq_res?;
+        dur_res
+    }
+
+    /// Real background checkpointer `(pid, start_unix_ms)` while running (file-backed writable
+    /// containers on non-wasm32 targets only).
+    pub fn checkpointer_info(&self) -> Option<(i32, u64)> {
+        self.checkpointer.info()
+    }
+
+    /// Current session-level `synchronous_commit` setting (defaults to `On`).
+    pub fn session_synchronous_commit(&self, id: SessionId) -> crate::durability::SynchronousCommit {
+        if !self.has_session_sync_override.load(Ordering::Acquire) {
+            return crate::durability::SynchronousCommit::On;
+        }
+        self.session_sync_commit
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .copied()
+            .unwrap_or(crate::durability::SynchronousCommit::On)
+    }
+
+    /// Update the session-level `synchronous_commit` setting.
+    pub fn set_session_synchronous_commit(&self, id: SessionId, mode: crate::durability::SynchronousCommit) {
+        let mut map = self.session_sync_commit.write().unwrap_or_else(|e| e.into_inner());
+        if mode == crate::durability::SynchronousCommit::On {
+            map.remove(&id);
+        } else {
+            map.insert(id, mode);
+        }
+        self.has_session_sync_override.store(!map.is_empty(), Ordering::Release);
+    }
+
+    /// Remove any tracked `synchronous_commit` override when a session ends.
+    pub fn clear_session_synchronous_commit(&self, id: SessionId) {
+        if !self.has_session_sync_override.load(Ordering::Acquire) {
+            return;
+        }
+        let mut map = self.session_sync_commit.write().unwrap_or_else(|e| e.into_inner());
+        map.remove(&id);
+        self.has_session_sync_override.store(!map.is_empty(), Ordering::Release);
+    }
+
+    /// Flush deferred commits if a `CHECKPOINT` statement incremented `stats.server().checkpoints`.
+    pub fn flush_checkpoint_if_needed(&self) -> Result<()> {
+        let cur = self.stats.server().checkpoints() as u64;
+        let last = self.last_flushed_checkpoint.load(Ordering::Acquire);
+        if cur != last {
+            self.container.flush_durable()?;
+            self.last_flushed_checkpoint.store(cur, Ordering::Release);
+        }
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {
@@ -326,27 +567,109 @@ impl Engine {
         self.next_txn.load(Ordering::SeqCst)
     }
 
-    /// Latest committed head of one database of a branch (module docs).
-    pub fn branch_head(&self, branch: &BranchId, database: Oid) -> Result<BranchHead> {
-        // ONE snapshot for the directory record and the data tree (pairing rule).
-        let snapshot = self.container.snapshot();
+    fn load_branch_record_cached(&self, snapshot: &Snapshot, branch: &BranchId) -> Result<BranchRecord> {
+        let seq = snapshot.commit_seq();
+        if let Some((cached_seq, rec)) = self.branch_cache.read().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && *cached_seq == seq
+            && rec.id == *branch
+        {
+            return Ok(rec.clone());
+        }
         let dir = snapshot.directory();
         let record = match directory::load_record(&dir, branch)? {
             Some(r) => r,
             None => return Err(pgarbor_branches::error::branch_id_not_found(branch)),
         };
+        if let Ok(mut slot) = self.branch_cache.try_write() {
+            let replace = slot.as_ref().is_none_or(|(cached_seq, _)| seq >= *cached_seq);
+            if replace {
+                *slot = Some((seq, record.clone()));
+            }
+        }
+        Ok(record)
+    }
+
+    /// Branch metadata `(name, generation)` for `Txn::prepare` without opening database `TreeSnapshot`s.
+    pub(crate) fn branch_info(&self, branch: &BranchId, database: Oid) -> Result<(String, u64)> {
+        let snapshot = self.container.snapshot();
+        let record = self.load_branch_record_cached(&snapshot, branch)?;
         if !record.is_active() {
             return Err(pgarbor_branches::error::branch_deleted(&record.name, &record.id));
         }
-        let root = record
-            .database_root(database)
-            .ok_or_else(|| error::database_not_in_branch(database, &record.name))?;
-        let tree = snapshot.tree(root)?;
-        let shared = match record.database_root(SHARED_DATABASE_OID) {
-            Some(shared_root) if database != SHARED_DATABASE_OID => Some(snapshot.tree(shared_root)?),
-            _ => None,
+        if record.database_root(database).is_none() {
+            return Err(error::database_not_in_branch(database, &record.name));
+        }
+        Ok((record.name, record.generation))
+    }
+
+    /// Latest committed head of one database of a branch (module docs).
+    /// When `FEATURE_HISTORY_RECLAIM` is active (or any reclaim operation has started), atomically
+    /// reads the snapshot and pins its `PageId` roots under
+    /// [`pgarbor_storage::gc::ReclaimCoordinator`] (C1). While hole punching is impossible,
+    /// skips the global `reclaim.gate` mutex, `fstat()`, and root-pin allocation.
+    pub fn branch_head(&self, branch: &BranchId, database: Oid) -> Result<BranchHead> {
+        if !self.has_history_reclaim.load(Ordering::Acquire) {
+            let snapshot = self.container.snapshot();
+            return self.branch_head_on(snapshot, branch, database);
+        }
+        self.branch_head_pinned(branch, database)
+    }
+
+    /// [`Engine::branch_head`] reusing an already-acquired `Snapshot` when reclaim pinning is inactive.
+    pub(crate) fn branch_head_on(&self, snapshot: Snapshot, branch: &BranchId, database: Oid) -> Result<BranchHead> {
+        if !self.has_history_reclaim.load(Ordering::Acquire) {
+            let has_flag = (snapshot.superblock().feature_flags
+                & pgarbor_storage::format::FEATURE_HISTORY_RECLAIM)
+                != 0;
+            if has_flag {
+                self.has_history_reclaim.store(true, Ordering::Release);
+            } else {
+                let record = self.load_branch_record_cached(&snapshot, branch)?;
+                if !record.is_active() {
+                    return Err(pgarbor_branches::error::branch_deleted(&record.name, &record.id));
+                }
+                let root = record
+                    .database_root(database)
+                    .ok_or_else(|| error::database_not_in_branch(database, &record.name))?;
+                let tree = snapshot.tree(root)?;
+                let shared = match record.database_root(SHARED_DATABASE_OID) {
+                    Some(shared_root) if database != SHARED_DATABASE_OID => Some(snapshot.tree(shared_root)?),
+                    _ => None,
+                };
+                if !self.has_history_reclaim.load(Ordering::Acquire) {
+                    return Ok(BranchHead { snapshot, record, tree, shared, pin: None });
+                }
+            }
+        }
+        self.branch_head_pinned(branch, database)
+    }
+
+    fn branch_head_pinned(&self, branch: &BranchId, database: Oid) -> Result<BranchHead> {
+        let extract = |snapshot: &Snapshot| -> Result<(BranchRecord, TreeSnapshot, Option<TreeSnapshot>)> {
+            let dir = snapshot.directory();
+            let record = match directory::load_record(&dir, branch)? {
+                Some(r) => r,
+                None => return Err(pgarbor_branches::error::branch_id_not_found(branch)),
+            };
+            if !record.is_active() {
+                return Err(pgarbor_branches::error::branch_deleted(&record.name, &record.id));
+            }
+            let root = record
+                .database_root(database)
+                .ok_or_else(|| error::database_not_in_branch(database, &record.name))?;
+            let tree = snapshot.tree(root)?;
+            let shared = match record.database_root(SHARED_DATABASE_OID) {
+                Some(shared_root) if database != SHARED_DATABASE_OID => Some(snapshot.tree(shared_root)?),
+                _ => None,
+            };
+            Ok((record, tree, shared))
         };
-        Ok(BranchHead { snapshot, record, tree, shared })
+        let (snapshot, pin, (record, tree, shared)) = self.reclaim.read_and_pin(&self.container, |snapshot| {
+            let (record, tree, shared) = extract(snapshot)?;
+            let roots = record.database_root_ids();
+            Ok((roots, (record, tree, shared)))
+        })?;
+        Ok(BranchHead { snapshot, record, tree, shared, pin: Some(Arc::new(pin)) })
     }
 
     /// Bind a new session: closed engine → FATAL 57P01 `terminating connection due to
@@ -569,9 +892,203 @@ impl Engine {
         self.branches.purge_deleted(filter)
     }
 
-    /// Compact the file (module docs).
+    /// Compact the file (module docs). Excludes concurrent reclaim passes and invalidates any
+    /// staged reclaim candidate set.
     pub fn compact(&self, opts: &CompactOptions) -> Result<CompactReport> {
-        self.branches.compact(opts)
+        let _maint = self.reclaim.lock_maintenance();
+        self.reclaim.clear_candidates();
+        let report = self.branches.compact(opts)?;
+        // Bump page generation and update recorded identity only when identity tracking is active.
+        let existing = directory::file_identity(&self.container.snapshot().directory())?;
+        if let Some(mut ident) = existing {
+            ident.page_generation = ident.page_generation.saturating_add(1);
+            if let Ok((dev, ino)) = self.container.snapshot().pager().file().identity() {
+                ident.dev = dev;
+                ident.ino = ino;
+            }
+            let _ = self.branches.write(|dir, _| directory::store_file_identity(dir, &ident));
+        }
+        Ok(report)
+    }
+
+    /// Coordinator for atomic root-carrying pins and online mark-and-sweep reclaim (C1/C5/C6).
+    pub fn reclaim_coordinator(&self) -> &pgarbor_storage::gc::ReclaimCoordinator {
+        &self.reclaim
+    }
+
+    /// Probe whether the underlying filesystem supports hole punching without touching live data.
+    pub fn supports_punch_hole(&self) -> bool {
+        pgarbor_storage::gc::probe_punch_hole(&self.container)
+    }
+
+    /// Record the current file's `(dev, ino)` identity and page generation in directory metadata.
+    pub fn record_file_identity(&self) -> Result<history::FileIdentityRecord> {
+        let snap = self.container.snapshot();
+        let (dev, ino) = snap
+            .pager()
+            .file()
+            .identity()
+            .map_err(|e| pgarbor_storage::error::read_failed(self.container.path(), &e))?;
+        let existing = directory::file_identity(&snap.directory())?;
+        drop(snap);
+        let rec = history::FileIdentityRecord {
+            dev,
+            ino,
+            page_generation: existing.map_or(1, |r| r.page_generation.max(1)),
+        };
+        self.branches.write(|dir, _| directory::store_file_identity(dir, &rec))?;
+        Ok(rec)
+    }
+
+    /// Atomically snapshot a branch's current head into the `(branch, commit_seq)` history index,
+    /// marking the file with `FEATURE_HISTORY_RECLAIM`.
+    pub fn record_history_entry(&self, branch: &BranchId, clock_us: u64) -> Result<history::HistoryEntry> {
+        self.has_history_reclaim.store(true, Ordering::Release);
+        let mut w = self.container.begin_write()?;
+        let commit_seq = w.commit_seq();
+        let dir = w.directory_root();
+        let (entry, new_dir) = {
+            let mut t = w.tree(dir);
+            let rec = directory::load_record(&t, branch)?
+                .ok_or_else(|| pgarbor_branches::error::branch_id_not_found(branch))?;
+            if !rec.is_active() {
+                return Err(pgarbor_branches::error::branch_deleted(&rec.name, &rec.id));
+            }
+            let entry = history::record_history_commit(
+                &mut t,
+                &rec.id,
+                commit_seq,
+                clock_us,
+                rec.data_root,
+                &rec.extra_databases,
+            )?;
+            (entry, t.root())
+        };
+        w.require_feature(pgarbor_storage::format::FEATURE_HISTORY_RECLAIM);
+        w.set_directory_root(new_dir);
+        w.commit()?;
+        Ok(entry)
+    }
+
+    /// Create a branch at a historical timestamp or LSN under the writer lock (so concurrent
+    /// history trimming cannot race between lookup and branch creation).
+    pub fn create_branch_at(
+        &self,
+        name: &str,
+        source_branch: &BranchRef,
+        target: &history::HistoryTarget,
+        opts: &CreateOptions,
+    ) -> Result<(BranchRecord, history::HistoryEntry)> {
+        self.has_history_reclaim.store(true, Ordering::Release);
+        let mut w = self.container.begin_write()?;
+        let ctx = OpCtx { commit_seq: w.commit_seq(), now_unix_ms: now_unix_ms() };
+        let dir = w.directory_root();
+        let (res, new_dir) = {
+            let mut t = w.tree(dir);
+            let res = history::create_branch_at(&mut t, &ctx, name, source_branch, target, opts)?;
+            (res, t.root())
+        };
+        w.require_feature(pgarbor_storage::format::FEATURE_HISTORY_RECLAIM);
+        w.set_directory_root(new_dir);
+        w.commit()?;
+        Ok(res)
+    }
+
+    /// Reset a branch to a historical timestamp or LSN under the writer lock, keeping the old
+    /// head when `opts.recovery_snapshot` is set.
+    pub fn reset_branch_at(
+        &self,
+        branch: &BranchRef,
+        target: &history::HistoryTarget,
+        opts: &ResetOptions,
+        admin: &BranchAdminOptions,
+        clock_us: u64,
+    ) -> Result<(ResetReport, history::HistoryEntry)> {
+        self.has_history_reclaim.store(true, Ordering::Release);
+        let rec = self.branches.get(branch)?;
+        let others = self.check_branch_idle(&rec, admin)?;
+        let by_id = BranchRef::Id(rec.id);
+        let mut seqs = self.sequences.lock_entries();
+        let mut w = self.container.begin_write()?;
+        let ctx = OpCtx { commit_seq: w.commit_seq(), now_unix_ms: now_unix_ms() };
+        let dir = w.directory_root();
+        let (res, new_dir) = {
+            let mut t = w.tree(dir);
+            let res = history::reset_at(&mut t, &ctx, &by_id, target, opts, clock_us)?;
+            (res, t.root())
+        };
+        w.require_feature(pgarbor_storage::format::FEATURE_HISTORY_RECLAIM);
+        w.set_directory_root(new_dir);
+        w.commit()?;
+        self.terminate_sessions(&others);
+        self.forget_branch_caches(&mut seqs, &rec.id);
+        Ok(res)
+    }
+
+    /// Apply retention policy (`history_window` 24h, `history_size` 1 GiB, strict 10-min floor).
+    pub fn trim_history(
+        &self,
+        policy: &history::HistoryPolicy,
+        now_us: u64,
+        estimated_history_bytes: u64,
+        disk_pressure: bool,
+    ) -> Result<history::TrimHistoryReport> {
+        let (rep, _) = self.branches.write(|dir, _| {
+            history::trim_history(dir, policy, now_us, estimated_history_bytes, disk_pressure)
+        })?;
+        Ok(rep)
+    }
+
+    /// Emergency `history purge --before T` (bypasses the 10-minute floor with a warning).
+    pub fn purge_history_before(
+        &self,
+        branch: Option<&BranchId>,
+        before_time_us: u64,
+        now_us: u64,
+    ) -> Result<history::PurgeHistoryReport> {
+        let (rep, _) = self.branches.write(|dir, _| {
+            history::purge_history_before(dir, branch, before_time_us, now_us)
+        })?;
+        Ok(rep)
+    }
+
+    /// Run mark-and-sweep reclaim in report-only mode and verify candidates against `doctor`.
+    pub fn reclaim_report(&self, now_us: u64) -> Result<pgarbor_storage::gc::ReclaimReport> {
+        self.has_history_reclaim.store(true, Ordering::Release);
+        let page_generation = directory::file_identity(&self.container.snapshot().directory())?
+            .map_or(0, |r| r.page_generation);
+        let cfg = pgarbor_storage::gc::ReclaimConfig {
+            mode: pgarbor_storage::gc::ReclaimMode::ReportOnly,
+            page_generation,
+            ..Default::default()
+        };
+        pgarbor_storage::gc::reclaim_run(
+            &self.container,
+            &pgarbor_branches::BranchRootResolver,
+            &self.reclaim,
+            &cfg,
+            now_us,
+        )
+    }
+
+    /// Run mark-and-sweep reclaim in punch mode (enforces 10-min grace, file identity, page
+    /// generation, `FEATURE_HISTORY_RECLAIM`, and mutual exclusion with `compact`).
+    pub fn reclaim_punch(&self, now_us: u64) -> Result<pgarbor_storage::gc::ReclaimReport> {
+        self.has_history_reclaim.store(true, Ordering::Release);
+        let page_generation = directory::file_identity(&self.container.snapshot().directory())?
+            .map_or(0, |r| r.page_generation);
+        let cfg = pgarbor_storage::gc::ReclaimConfig {
+            mode: pgarbor_storage::gc::ReclaimMode::Punch,
+            page_generation,
+            ..Default::default()
+        };
+        pgarbor_storage::gc::reclaim_run(
+            &self.container,
+            &pgarbor_branches::BranchRootResolver,
+            &self.reclaim,
+            &cfg,
+            now_us,
+        )
     }
 
     /// `pg_cancel_backend(pid)`: request cancel + wake; false when no such session.
@@ -584,6 +1101,19 @@ impl Engine {
             }
             None => Ok(false),
         }
+    }
+
+    /// Whether a session with this id is open.
+    pub fn has_session(&self, pid: SessionId) -> bool {
+        self.sessions.get(pid).is_some()
+    }
+
+    /// `pg_log_backend_memory_contexts(pid)`; false when no such session or live auxiliary process.
+    pub fn request_memory_log(&self, pid: SessionId) -> bool {
+        if self.sessions.get(pid).inspect(|s| s.interrupts.request_memory_log()).is_some() {
+            return true;
+        }
+        self.checkpointer.info().is_some_and(|(cp_pid, _)| cp_pid == pid.0)
     }
 
     /// `pg_terminate_backend(pid)`: request terminate + wake; false when no such session.
@@ -931,5 +1461,56 @@ mod tests {
         assert_eq!(s.interrupts().check().unwrap_err().sqlstate.code(), "57014");
         assert!(e.terminate_backend(s.id()).unwrap());
         assert_eq!(s.interrupts().check().unwrap_err().sqlstate.code(), "57P01");
+    }
+
+    #[test]
+    fn request_memory_log_handles_sessions_and_unknown_pids() {
+        let e = engine();
+        let s = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+        assert!(e.request_memory_log(s.id()));
+        assert!(!e.request_memory_log(SessionId(424242)));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // In-memory engine does not spawn a checkpointer thread.
+            assert!(e.checkpointer_info().is_none());
+            assert!(!e.request_memory_log(SessionId(CHECKPOINTER_PID)));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn request_memory_log_accepts_live_checkpointer_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cp.pga");
+        let e = Engine::create(&path, &EngineOptions { sync: SyncMode::Off, ..Default::default() }).unwrap();
+        let (cp_pid, _) = e.checkpointer_info().expect("file-backed engine runs checkpointer");
+        assert_eq!(cp_pid, CHECKPOINTER_PID);
+        assert!(e.request_memory_log(SessionId(cp_pid)));
+        assert!(!e.request_memory_log(SessionId(cp_pid - 10)));
+        e.close().unwrap();
+        assert!(!e.request_memory_log(SessionId(cp_pid)));
+    }
+
+    #[test]
+    fn branch_cache_and_session_sync_override_stay_exact() {
+        let e = engine();
+        let main = e.branches().get(&BranchRef::name("main")).unwrap();
+        assert_eq!(e.branch_info(&main.id, DB).unwrap(), (main.name.clone(), main.generation));
+        // Second call hits branch_cache on the same CommitSeq.
+        let h1 = e.branch_head(&main.id, DB).unwrap();
+        let h2 = e.branch_head(&main.id, DB).unwrap();
+        assert_eq!(h1.record.id, h2.record.id);
+        assert_eq!(h1.record.generation, h2.record.generation);
+
+        let s = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+        assert_eq!(e.session_synchronous_commit(s.id()), crate::durability::SynchronousCommit::On);
+        assert!(!e.has_session_sync_override.load(Ordering::Acquire));
+        e.set_session_synchronous_commit(s.id(), crate::durability::SynchronousCommit::Off);
+        assert!(e.has_session_sync_override.load(Ordering::Acquire));
+        assert_eq!(e.session_synchronous_commit(s.id()), crate::durability::SynchronousCommit::Off);
+        e.clear_session_synchronous_commit(s.id());
+        assert!(!e.has_session_sync_override.load(Ordering::Acquire));
+        assert_eq!(e.session_synchronous_commit(s.id()), crate::durability::SynchronousCommit::On);
+        assert!(e.flush_checkpoint_if_needed().is_ok());
     }
 }

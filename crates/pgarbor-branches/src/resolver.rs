@@ -5,6 +5,7 @@
 //! `ExportBuilder::copy_directory` and `gc::collect_roots`. A wrong resolver silently destroys
 //! branch data during compaction, so this file is small, total and heavily tested.
 use crate::error;
+use crate::history::{HistoryEntry, HISTORY_PREFIX};
 use crate::keys::{classify, DirKey};
 use crate::record::BranchRecord;
 use pgarbor_common::{BranchId, PageId, PgError, Result};
@@ -44,6 +45,13 @@ impl RootResolver for BranchRootResolver {
     /// that order. A `B` key whose record id differs from the key id → XX001 (same message as
     /// `directory`). `N`, `M` and unknown keys embed nothing (`Ok(())`).
     fn roots(&self, key: &[u8], value: &[u8], out: &mut Vec<NamedRoot>) -> Result<()> {
+        if key.first() == Some(&HISTORY_PREFIX) {
+            let entry = HistoryEntry::decode_key_value(key, value)?;
+            for (label, root) in entry.live_roots() {
+                out.push(NamedRoot { label, root });
+            }
+            return Ok(());
+        }
         if let DirKey::Branch(key_id) = classify(key) {
             let record = decode_checked(&key_id, value)?;
             for (label, root) in record.live_roots() {
@@ -56,7 +64,9 @@ impl RootResolver for BranchRootResolver {
     /// For `B` keys: decode, replace `data_root`, every `extra_databases[i].root`, every
     /// `snapshots[i].root` and every root of a retained fork point that is not NONE with `map(root)` — but ONLY for records whose roots are
     /// live (Active, or Deleted with `roots_retained`); a dropped tombstone embeds no roots →
-    /// `Ok(None)` (copied unchanged). Re-encode and return `Some(bytes)`. Other keys → `Ok(None)`.
+    /// `Ok(None)` (copied unchanged). Re-encode and return `Some(bytes)`. For `H` keys: decode,
+    /// remap `data_root` and every `extra_databases[i].root` in the same order as `roots()`, and
+    /// re-encode. Other keys → `Ok(None)`.
     /// `map` must be called exactly once per live non-NONE root, in `live_roots()` order (the
     /// copier memoizes, so shared roots map to the same new id).
     fn remap(
@@ -65,6 +75,14 @@ impl RootResolver for BranchRootResolver {
         value: &[u8],
         map: &mut dyn FnMut(PageId) -> Result<PageId>,
     ) -> Result<Option<Vec<u8>>> {
+        if key.first() == Some(&HISTORY_PREFIX) {
+            let mut entry = HistoryEntry::decode_key_value(key, value)?;
+            remap_root(&mut entry.data_root, map)?;
+            for d in entry.extra_databases.iter_mut() {
+                remap_root(&mut d.root, map)?;
+            }
+            return entry.encode_value().map(Some);
+        }
         let key_id = match classify(key) {
             DirKey::Branch(id) => id,
             _ => return Ok(None),
@@ -87,6 +105,10 @@ impl RootResolver for BranchRootResolver {
             }
         }
         record.encode().map(Some)
+    }
+
+    fn is_history_key(&self, key: &[u8]) -> bool {
+        key.first() == Some(&HISTORY_PREFIX)
     }
 }
 
@@ -246,5 +268,46 @@ mod tests {
         let e = roots_of(&branch_key(&key_id), &v).unwrap_err();
         assert_eq!(e.sqlstate.code(), "XX001");
         assert!(e.message.contains(&format!("branch record {key_id} has id {rec_id}")));
+    }
+
+    #[test]
+    fn history_roots_are_resolved_and_remapped() {
+        let bid = BranchId([0xAB; 16]);
+        let entry = HistoryEntry {
+            branch: bid,
+            commit_seq: CommitSeq(12),
+            time_us: 1_700_000_000_000_000,
+            data_root: PageId(41),
+            extra_databases: vec![
+                DatabaseRoot { db_oid: 16384, root: PageId(42) },
+                DatabaseRoot { db_oid: 16385, root: PageId::NONE },
+            ],
+        };
+        let key = entry.key();
+        let val = entry.encode_value().unwrap();
+        assert!(BranchRootResolver.is_history_key(&key));
+        assert!(!BranchRootResolver.is_history_key(&branch_key(&bid)));
+        let roots = roots_of(&key, &val).unwrap();
+        assert_eq!(roots.len(), 2);
+        assert_eq!(roots[0].root, PageId(41));
+        assert_eq!(roots[1].root, PageId(42));
+        assert!(roots[0].label.starts_with("history "));
+
+        let mut calls = Vec::new();
+        let remapped = BranchRootResolver
+            .remap(&key, &val, &mut |p| {
+                calls.push(p);
+                Ok(PageId(p.0 + 1000))
+            })
+            .unwrap()
+            .expect("history entry remapped");
+        assert_eq!(calls, vec![PageId(41), PageId(42)]);
+        let decoded = HistoryEntry::decode_key_value(&key, &remapped).unwrap();
+        assert_eq!(decoded.data_root, PageId(1041));
+        assert_eq!(decoded.extra_databases[0].root, PageId(1042));
+        assert_eq!(decoded.extra_databases[1].root, PageId::NONE);
+
+        // Corrupt history entry fails closed with XX001.
+        assert_eq!(roots_of(&key, b"bad").unwrap_err().sqlstate.code(), "XX001");
     }
 }

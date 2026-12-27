@@ -1,0 +1,2 @@
+# Every branch adds test modules at the end of this list: keep both sides.
+crates/pgarbor/tests/it/main.rs merge=union

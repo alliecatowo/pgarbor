@@ -55,19 +55,19 @@ impl RowBuilder {
     }
 }
 
-/// The stored expression of a `pg_node_tree` column as text, printed for the scanning session.
+/// A `pg_node_tree` column holding one expression.
 pub fn opt_expr(env: &CatalogEnv, owner: TextOwner<'_>, stored: Option<&StoredExpr>) -> Datum {
-    stored.map_or(Datum::Null, |e| Datum::Text(env.list_stored(owner, e).into_owned()))
+    stored.map_or(Datum::Null, |e| Datum::Text(env.tree_stored(owner, e, None)))
 }
 
-/// A list of expressions in one `pg_node_tree` column, as `pg_get_expr` prints it; NULL when empty.
+/// A list of expressions in one `pg_node_tree` column; NULL when empty.
 pub fn expr_list<'s>(
     env: &CatalogEnv,
     owner: TextOwner<'_>,
     exprs: impl IntoIterator<Item = &'s StoredExpr>,
 ) -> Datum {
-    let shown: Vec<_> = exprs.into_iter().map(|e| env.list_stored(owner, e)).collect();
-    if shown.is_empty() { Datum::Null } else { Datum::Text(shown.join(", ")) }
+    let items: Vec<_> = exprs.into_iter().map(|e| (owner, e, None)).collect();
+    if items.is_empty() { Datum::Null } else { Datum::Text(env.tree_list(&items).0) }
 }
 
 /// Datum constructors (`d::text("x")`).
@@ -138,20 +138,16 @@ pub mod d {
     pub fn char_array(v: &[u8]) -> Datum {
         Datum::Array(Box::new(Array::from_vec(oids::CHAR, v.iter().map(|c| Datum::Char(*c)).collect())))
     }
-    /// `int2vector` (lower bound 0; empty -> no dims).
+    /// `int2vector` (1-D, lower bound 0 even when empty, matching PG `buildint2vector`).
     pub fn int2vector(v: &[i16]) -> Datum {
         let mut a = Array::from_vec(oids::INT2, v.iter().map(|x| Datum::Int2(*x)).collect());
-        if !v.is_empty() {
-            a.dims = vec![(v.len() as i32, 0)];
-        }
+        a.dims = vec![(v.len() as i32, 0)];
         Datum::Array(Box::new(a))
     }
-    /// `oidvector` (lower bound 0; empty -> no dims).
+    /// `oidvector` (1-D, lower bound 0 even when empty, matching PG `buildoidvector`).
     pub fn oidvector(v: &[Oid]) -> Datum {
         let mut a = Array::from_vec(oids::OID, v.iter().map(|o| Datum::Oid(*o)).collect());
-        if !v.is_empty() {
-            a.dims = vec![(v.len() as i32, 0)];
-        }
+        a.dims = vec![(v.len() as i32, 0)];
         Datum::Array(Box::new(a))
     }
     /// `aclitem[]`; `None` -> NULL (default privileges).

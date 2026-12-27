@@ -13,8 +13,9 @@
 //! * `Plain`: no keys; consumes all input; ALWAYS emits exactly one row (aggregates over an empty
 //!   input finalize their empty state: `count` 0, `sum` NULL, ...), subject to `having`.
 //! * `Hashed`: `HashMap` from the group key bytes (`keycodec::encode_key_vec` with `KeyColumn::asc(ty)`
-//!   for every group key; NULLs form one group) to group state; output in first-appearance order
-//!   (deterministic). Consume all input first, then emit lazily.
+//!   for every group key; NULLs form one group) to group state; when `AggSplit::Simple` and every
+//!   group key has a PostgreSQL hash operator class (and no record key), emission order mirrors
+//!   PG 18.7 `TupleHashTable` (`simplehash.h` + `murmurhash32`). Consume all input first, then emit lazily.
 //! * `Sorted`: input is sorted by the keys; consecutive rows with `compare::not_distinct` keys form a
 //!   group; emit a group as soon as the next key differs (streaming). Empty input -> no rows (unless
 //!   keyless).
@@ -49,6 +50,7 @@
 //! Memory: all groups are held in memory (no spilling in v1). Call `ex.check_interrupts()` at least
 //! every 1024 input rows.
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use pgarbor_catalog::model::{FuncKind, Function};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -63,16 +65,306 @@ use pgarbor_types::context::IoCtx;
 use pgarbor_types::{io, registry};
 use crate::window_funcs::WinFrame;
 use pgarbor_types::compare;
-use pgarbor_types::keycodec::{encode_key_vec, KeyColumn};
+use pgarbor_types::keycodec::{has_record_key, try_encode_hash_key_vec, KeyColumn};
 use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::build::BuildCtx;
 use crate::context::ExecContext;
 use crate::eval::{eval, eval_exprs, eval_opt_qual, eval_qual};
 use crate::hash_memory::HashMemory;
-use crate::eval_call::{call_collated, resolve_support_handle, with_collated_ctx};
-use crate::runtime::{Executor, Row, RowSource};
+use crate::eval_call::{call_collated, call_support_proc, resolve_support_handle, with_collated_ctx};
+use crate::memory_model::hash_mem;
+use crate::runtime::{Executor, Instrumented, Row, RowSource};
 use crate::sortutil::{sort_pairs, SortKeyRt};
+use crate::spill::{
+    estimate_group_bytes, hash_agg_mem_limit, hash_bytes_u32, hash_choose_num_partitions, HashSpillStats,
+    SpillBatchReader, SpillBatchWriter, SpillDiskUsage,
+};
+
+/// Conservative default hash entry size estimate when no measured average exists yet.
+pub(crate) const DEFAULT_HASH_ENTRY_SIZE: f64 = 64.0;
+
+// PG 18.7 `src/include/lib/simplehash.h` constants for `TupleHashTable` ordering.
+const SH_FILLFACTOR: f64 = 0.9;
+const SH_GROW_MAX_DIB: u32 = 25;
+const SH_GROW_MAX_MOVE: u32 = 150;
+const SH_GROW_MIN_FILLFACTOR: f64 = 0.1;
+
+/// PG 18.7 `murmurhash32` (`src/include/common/hashfn.h`).
+pub(crate) fn murmurhash32(mut h: u32) -> u32 {
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xc2b2_ae35);
+    h ^= h >> 16;
+    h
+}
+
+/// PG 18.7 `hash_choose_num_buckets` (`src/backend/executor/nodeAgg.c:2058`).
+pub(crate) fn hash_choose_num_buckets(hashentrysize: f64, ngroups: f64, memory: usize) -> usize {
+    let max_nbuckets = ((memory as f64 / hashentrysize) as usize) >> 1;
+    let want = (ngroups.max(1.0) as usize).min(max_nbuckets);
+    want.max(1)
+}
+
+#[derive(Clone, Copy)]
+struct SimpleHashSlot {
+    hash: u32,
+    group: usize,
+}
+
+/// Mirrors PG 18.7 `simplehash.h` slot placement and backward iteration order so `HashAggregate`
+/// outputs groups in the exact order PG 18.7 `ScanTupleHashTable` produces.
+pub(crate) struct SimpleHashOrder {
+    initial_buckets: usize,
+    slots: Vec<Option<SimpleHashSlot>>,
+    members: usize,
+    grow_threshold: usize,
+}
+
+impl SimpleHashOrder {
+    pub(crate) fn new(nbuckets: usize) -> Self {
+        let initial_buckets = nbuckets.max(1);
+        let size = ((initial_buckets as f64 / SH_FILLFACTOR) as usize).max(2).next_power_of_two();
+        let grow_threshold = (size as f64 * SH_FILLFACTOR) as usize;
+        Self { initial_buckets, slots: vec![None; size], members: 0, grow_threshold }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        let size = ((self.initial_buckets as f64 / SH_FILLFACTOR) as usize).max(2).next_power_of_two();
+        self.slots.clear();
+        self.slots.resize(size, None);
+        self.members = 0;
+        self.grow_threshold = (size as f64 * SH_FILLFACTOR) as usize;
+    }
+
+    pub(crate) fn insert(&mut self, hash: u32, group: usize) {
+        loop {
+            if self.members >= self.grow_threshold {
+                let next = self.slots.len().saturating_mul(2);
+                self.grow(next);
+            }
+            let size = self.slots.len();
+            let mask = size - 1;
+            let mut curelem = (hash as usize) & mask;
+            let mut insertdist: u32 = 0;
+            let mut restart = false;
+
+            loop {
+                let Some(existing) = self.slots[curelem] else {
+                    self.slots[curelem] = Some(SimpleHashSlot { hash, group });
+                    self.members += 1;
+                    return;
+                };
+                let curdist = (curelem.wrapping_sub((existing.hash as usize) & mask) & mask) as u32;
+                if insertdist > curdist {
+                    let mut emptyelem = curelem;
+                    let mut emptydist: u32 = 0;
+                    loop {
+                        emptyelem = (emptyelem + 1) & mask;
+                        if self.slots[emptyelem].is_none() {
+                            break;
+                        }
+                        emptydist = emptydist.saturating_add(1);
+                        if emptydist > SH_GROW_MAX_MOVE
+                            && (self.members as f64 / size as f64) >= SH_GROW_MIN_FILLFACTOR
+                        {
+                            self.grow_threshold = 0;
+                            restart = true;
+                            break;
+                        }
+                    }
+                    if restart {
+                        break;
+                    }
+                    let mut moveelem = emptyelem;
+                    while moveelem != curelem {
+                        let prevelem = moveelem.wrapping_sub(1) & mask;
+                        self.slots[moveelem] = self.slots[prevelem];
+                        moveelem = prevelem;
+                    }
+                    self.slots[curelem] = Some(SimpleHashSlot { hash, group });
+                    self.members += 1;
+                    return;
+                }
+                curelem = (curelem + 1) & mask;
+                insertdist = insertdist.saturating_add(1);
+                if insertdist > SH_GROW_MAX_DIB
+                    && (self.members as f64 / size as f64) >= SH_GROW_MIN_FILLFACTOR
+                {
+                    self.grow_threshold = 0;
+                    restart = true;
+                    break;
+                }
+            }
+            if !restart {
+                return;
+            }
+        }
+    }
+
+    fn grow(&mut self, new_size: usize) {
+        let old = std::mem::replace(&mut self.slots, vec![None; new_size]);
+        let old_size = old.len();
+        let start = old.iter().position(Option::is_none).unwrap_or(0);
+        let mask = new_size - 1;
+        for step in 1..=old_size {
+            let idx = (start + step) & (old_size - 1);
+            let Some(slot) = old[idx] else { continue };
+            let mut curelem = (slot.hash as usize) & mask;
+            let mut insertdist: u32 = 0;
+            let mut pending = slot;
+            loop {
+                let Some(existing) = self.slots[curelem] else {
+                    self.slots[curelem] = Some(pending);
+                    break;
+                };
+                let curdist = (curelem.wrapping_sub((existing.hash as usize) & mask) & mask) as u32;
+                if insertdist > curdist {
+                    self.slots[curelem] = Some(pending);
+                    pending = existing;
+                    insertdist = curdist;
+                }
+                curelem = (curelem + 1) & mask;
+                insertdist = insertdist.saturating_add(1);
+            }
+        }
+        self.grow_threshold = (new_size as f64 * SH_FILLFACTOR) as usize;
+    }
+
+    /// PG `SH_START_ITERATE` + `SH_ITERATE`: start at the first empty bucket and walk backwards.
+    pub(crate) fn emit_order(&self) -> Vec<usize> {
+        let size = self.slots.len();
+        let mask = size - 1;
+        let Some(start) = self.slots.iter().position(Option::is_none) else {
+            return self.slots.iter().filter_map(|s| s.map(|e| e.group)).collect();
+        };
+        let mut out = Vec::with_capacity(self.members);
+        let mut cur = start.wrapping_sub(1) & mask;
+        while cur != start {
+            if let Some(slot) = self.slots[cur] {
+                out.push(slot.group);
+            }
+            cur = cur.wrapping_sub(1) & mask;
+        }
+        out
+    }
+}
+
+/// Resolve the PG hash opclass support proc (`HASHSTANDARD_PROC = 1`) for every key column of a set.
+pub(crate) fn resolve_set_hash_procs(env: &pgarbor_catalog::CatalogEnv, key_cols: &[KeyColumn]) -> Option<Vec<Oid>> {
+    use pgarbor_catalog::index_am::{support_proc, type_opclass};
+    use pgarbor_catalog::model::IndexMethod;
+    if key_cols.is_empty() || has_record_key(env, key_cols) {
+        return None;
+    }
+    key_cols
+        .iter()
+        .map(|col| {
+            let base_oid = pgarbor_types::registry::base_type(env, col.ty.oid);
+            let opclass = type_opclass(env, base_oid, IndexMethod::Hash.am_oid())?;
+            support_proc(env, opclass, 1)
+        })
+        .collect()
+}
+
+/// PG 18.7 `ExecBuildHash32FromAttrs` + `TupleHashTableHash_internal`.
+pub(crate) fn tuple_hash(ex: &mut Executor, key_cols: &[KeyColumn], hash_procs: &[Oid], vals: &[Datum]) -> Result<u32> {
+    let mut acc: u32 = 0;
+    for (i, ((col, &proc), val)) in key_cols.iter().zip(hash_procs).zip(vals).enumerate() {
+        if i > 0 {
+            acc = acc.rotate_left(1);
+        }
+        if !val.is_null() {
+            let base_oid = pgarbor_types::registry::base_type(&ex.se().env, col.ty.oid);
+            let base_ty = if base_oid == col.ty.oid { col.ty } else { TypeId::of(base_oid) };
+            let res = call_support_proc(ex, proc, std::slice::from_ref(val), &[base_ty], TypeId::INT4, col.collation)?;
+            let h = match res {
+                Datum::Int4(v) => v as u32,
+                _ => return Err(PgError::internal("hash support function did not return integer")),
+            };
+            acc = if i == 0 { h } else { acc ^ h };
+        }
+    }
+    Ok(murmurhash32(acc))
+}
+
+/// One active spilled partition set for a grouping set (PG `HashAggSpill`).
+struct HashAggSpill {
+    partitions: Vec<Option<SpillBatchWriter>>,
+    counts: Vec<u64>,
+    shift: u32,
+    mask: u32,
+    used_bits: u32,
+}
+
+impl HashAggSpill {
+    /// PG `hashagg_spill_init`: allocate partition slots and bit mask for the next hash slice.
+    fn init(used_bits: u32, input_groups: f64, hash_entry_size: f64, hash_mem_limit: usize) -> (Self, usize) {
+        let (npartitions, partition_bits) =
+            hash_choose_num_partitions(input_groups, hash_entry_size, used_bits, hash_mem_limit);
+        let next_used = used_bits.saturating_add(partition_bits);
+        let shift = 32u32.saturating_sub(next_used);
+        let mask = if shift < 32 {
+            ((npartitions as u32).wrapping_sub(1)) << shift
+        } else {
+            0
+        };
+        let mem_limit = hash_agg_mem_limit(hash_mem_limit, npartitions);
+        let spill = Self {
+            partitions: (0..npartitions).map(|_| None).collect(),
+            counts: vec![0; npartitions],
+            shift,
+            mask,
+            used_bits: next_used,
+        };
+        (spill, mem_limit)
+    }
+
+    /// PG `hashagg_spill_tuple`: write `row` and `hash` to the partition selected by `hash`.
+    fn spill_tuple(&mut self, disk: &SpillDiskUsage, hash: u32, row: &[Datum]) -> Result<()> {
+        let partition = if self.shift < 32 {
+            ((hash & self.mask) >> self.shift) as usize
+        } else {
+            0
+        };
+        let writer = match &mut self.partitions[partition] {
+            Some(w) => w,
+            None => {
+                let w = SpillBatchWriter::create(disk.clone())?;
+                self.partitions[partition] = Some(w);
+                match &mut self.partitions[partition] {
+                    Some(w) => w,
+                    None => return Err(PgError::internal("missing spill partition writer")),
+                }
+            }
+        };
+        writer.push(hash, row)?;
+        self.counts[partition] += 1;
+        Ok(())
+    }
+
+    /// PG `hashagg_spill_finish`: convert non-empty partitions into `SpillBatch` work items.
+    fn finish(self, setno: usize, batches: &mut Vec<SpillBatch>, stats: &mut HashSpillStats) -> Result<()> {
+        for (i, writer) in self.partitions.into_iter().enumerate() {
+            if let Some(w) = writer {
+                if self.counts[i] > 0 {
+                    let reader = w.finish()?;
+                    batches.push(SpillBatch { setno, used_bits: self.used_bits, reader });
+                    stats.batches += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One queued batch of spilled tuples to refill into the hash table (PG `HashAggBatch`).
+struct SpillBatch {
+    setno: usize,
+    used_bits: u32,
+    reader: SpillBatchReader,
+}
 
 /// Grouping masks are `int8` bit sets: at most this many group keys can be told apart.
 const MAX_MASK_KEYS: usize = 63;
@@ -113,6 +405,8 @@ struct AggCallRt {
     /// Input collation.
     collation: Oid,
     distinct_cols: Vec<KeyColumn>,
+    /// Whether `distinct_cols` contains a record (or record array) whose shape may vary across rows.
+    has_record_distinct: bool,
     /// Earlier call of the same node whose transition state this call shares (PG `find_compatible_aggref`):
     /// this call is not fed, and at finalization it takes that call's transition value.
     share_from: Option<usize>,
@@ -122,6 +416,8 @@ struct AggCallRt {
 struct SetDef {
     members: Vec<usize>,
     key_cols: Vec<KeyColumn>,
+    /// PG hash support procs (`HASHSTANDARD_PROC = 1`) for `key_cols`, when all columns have one.
+    hash_procs: Option<Vec<Oid>>,
     mask: i64,
     /// Input columns that are keys outside this set: they are NULL where a direct argument reads them.
     nulled: Vec<usize>,
@@ -132,6 +428,11 @@ struct AggInstance {
     state: GroupState,
     /// DISTINCT: encoded argument tuples already fed to `state`.
     seen: HashSet<Vec<u8>>,
+    /// DISTINCT: seen argument tuples when `has_record_distinct` is true, so anonymous records
+    /// with differing shapes can be compared pairwise via `compare::not_distinct` (`rowtypes.c:1036`).
+    seen_rows: Option<Vec<Vec<Datum>>>,
+    /// DISTINCT: true once an argument tuple fell back to pairwise comparison (`seen_rows`).
+    has_unkeyed_seen: bool,
     /// ORDER BY inside the aggregate: rows waiting to be sorted and fed at finalization.
     buf: Vec<SortItem>,
     /// The group's first input row, kept for direct arguments; empty without them.
@@ -154,9 +455,11 @@ pub(crate) struct CatalogCall {
     ordered_set: bool,
     initial: Datum,
     transition: SupportFunction,
+    combine_fn: Option<SupportFunction>,
     final_fn: Option<SupportFunction>,
     state_type: TypeId,
     transition_types: Vec<TypeId>,
+    combine_types: Vec<TypeId>,
     final_types: Vec<TypeId>,
     /// Input collation, which every support function is called with.
     collation: Oid,
@@ -257,10 +560,16 @@ impl CatalogCall {
             None => Datum::Null,
         };
         let transition = SupportFunction::resolve(cx, transfn, function.owner)?;
+        let combine_fn = if !moving && def.combinefn != 0 {
+            Some(SupportFunction::resolve(cx, def.combinefn, function.owner)?)
+        } else {
+            None
+        };
         let final_fn = if finalfn == 0 { None } else { Some(SupportFunction::resolve(cx, finalfn, function.owner)?) };
         let inverse = if moving { Some(SupportFunction::resolve(cx, def.minvtransfn, function.owner)?) } else { None };
         let mut transition_types = vec![state_type];
         transition_types.extend_from_slice(arg_types);
+        let combine_types = vec![state_type, state_type];
         // The final function receives the state, the direct arguments of an ordered-set
         // aggregate and, with FINALFUNC_EXTRA, a NULL placeholder per aggregated argument.
         let mut final_types = vec![state_type];
@@ -268,7 +577,7 @@ impl CatalogCall {
         if finalextra {
             final_types.extend_from_slice(arg_types);
         }
-        Ok(Self { ordered_set: def.kind != b'n', inverse, result_type, initial, transition, final_fn, state_type, transition_types, final_types, collation })
+        Ok(Self { ordered_set: def.kind != b'n', inverse, result_type, initial, transition, combine_fn, final_fn, state_type, transition_types, combine_types, final_types, collation })
     }
 }
 
@@ -455,7 +764,14 @@ struct Group {
 #[derive(Default)]
 struct SetTable {
     index: HashMap<Vec<u8>, usize>,
+    /// Group indices whose key contained an anonymous `record` that could not be encoded by its
+    /// declared descriptor (`keycodec::try_encode_hash_key_vec` returned `None`).
+    unkeyed: Vec<usize>,
     groups: Vec<Group>,
+    /// Tracks PG 18.7 `simplehash` slot order for emission.
+    slot_order: Option<SimpleHashOrder>,
+    /// Materialized emission order for `slot_order` when draining the set.
+    emit_order: Option<Vec<usize>>,
 }
 
 /// The aggregation operator (module docs).
@@ -491,6 +807,12 @@ struct AggregateOp {
     place: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     /// The final step of a sorted aggregation: the group keys its groups come out ordered by.
     merge: Vec<(usize, SortKeyRt)>,
+    /// Shared disk usage tracker for spilled hash aggregation batches.
+    spill_disk: SpillDiskUsage,
+    /// LIFO stack of spilled batches awaiting refill (PG `hash_batches`).
+    spill_batches: Vec<SpillBatch>,
+    /// Spilled batch count, peak disk KiB, and peak memory bytes.
+    spill_stats: HashSpillStats,
 }
 
 /// The states one participant of a partial aggregation ended up with.
@@ -517,12 +839,17 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
     };
     let mut sets = Vec::with_capacity(set_lists.len());
     for members in &set_lists {
-        sets.push(make_set(members, &n.group_keys)?);
+        let mut set = make_set(members, &n.group_keys)?;
+        if n.split == AggSplit::Simple && matches!(n.strategy, AggStrategy::Hashed) {
+            set.hash_procs = resolve_set_hash_procs(&b.cx.se.env, &set.key_cols);
+        }
+        sets.push(set);
     }
     let sorted_mode = n.split == AggSplit::Simple && !grouping && matches!(n.strategy, AggStrategy::Sorted) && nkeys > 0;
     let mut calls = Vec::with_capacity(n.aggs.len());
     for call in &n.aggs {
         let mut rt = build_call(call);
+        rt.has_record_distinct = has_record_key(&b.cx.se.env, &rt.distinct_cols);
         if let Some(builtin) = builtin_equivalent(b.cx, call.agg)? {
             rt.call.agg = builtin;
         } else if builtin_aggregate(call.agg).is_none() {
@@ -536,6 +863,18 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
             rt.catalog = Some(catalog);
         } else {
             crate::perm::require_builtin_privilege(&b.cx.se, call.agg)?;
+        }
+        // PG 18.7 `aggpresorted`: if the input is already sorted on a DISTINCT aggregate's
+        // sort keys, feed unique rows directly during input consumption rather than buffering
+        // and sorting them at finalization (preserves transition-function notice order).
+        if rt.call.distinct
+            && rt.call.order_by.is_empty()
+            && !rt.sorts_by_operator()
+            && !rt.sort_keys.is_empty()
+            && input_presorted_by(n, &rt.sort_keys)
+        {
+            rt.order_exprs.clear();
+            rt.sort_keys.clear();
         }
         calls.push(rt);
     }
@@ -561,17 +900,30 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
     };
     let place = b.participant.as_ref().map(|p| std::sync::Arc::clone(&p.place));
     let mut merge = Vec::new();
-    let merged_by = match &n.input.kind {
-        NodeKind::Gather(g) => g.merge.as_slice(),
-        NodeKind::Append(append) => append.merge.as_slice(),
+    let (source_node, sort_keys) = match &n.input.kind {
+        NodeKind::Sort(s)
+            if n.split == AggSplit::Final
+                && s.limit.is_none()
+                && matches!(s.input.kind, NodeKind::Append(_) | NodeKind::Gather(_)) =>
+        {
+            (&s.input, Some(s.keys.as_slice()))
+        }
+        _ => (&n.input, None),
+    };
+    let merged_by = match (sort_keys, &source_node.kind) {
+        (Some(keys), _) => keys,
+        (None, NodeKind::Gather(g)) => g.merge.as_slice(),
+        (None, NodeKind::Append(append)) => append.merge.as_slice(),
         _ => &[],
     };
     if n.split == AggSplit::Final {
-        // Append's keys are read off the rows of a part, which start with its group keys; the group keys here are the
-        // part's own, read off the rows below it. Gather's are written as the group keys are.
+        // Append's keys and a Sort sitting between Finalize and Append/Gather are read off the rows of a part,
+        // which start with its group keys; the group keys here are the part's own, read off the rows below it.
+        // Gather's are written as the group keys are.
         for spec in merged_by {
-            let at = match (&n.input.kind, &spec.expr.kind) {
-                (NodeKind::Append(_), ExprKind::InputRef(slot)) => Some(*slot as usize).filter(|at| *at < nkeys),
+            let at = match (sort_keys.is_some(), &source_node.kind, &spec.expr.kind) {
+                (true, _, ExprKind::InputRef(slot))
+                | (false, NodeKind::Append(_), ExprKind::InputRef(slot)) => Some(*slot as usize).filter(|at| *at < nkeys),
                 _ => n.group_keys.iter().position(|k| *k == spec.expr),
             };
             if let Some(at) = at {
@@ -579,8 +931,30 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
             }
         }
     }
-    let input = b.child(&n.input)?;
-    let tables: Vec<SetTable> = (0..sets.len()).map(|_| SetTable::default()).collect();
+    let input = if sort_keys.is_some() {
+        let sort_idx = b.number();
+        let stats = b.stats.as_ref().map(Rc::clone);
+        let inner = b.child(source_node)?;
+        match stats {
+            Some(stats) => Box::new(Instrumented::new(Box::new(PassPartialSort { inner }), sort_idx, stats)),
+            None => inner,
+        }
+    } else {
+        b.child(&n.input)?
+    };
+    let hash_mem_limit = hash_mem(b.cx).max(64 << 10);
+    let tables: Vec<SetTable> = sets
+        .iter()
+        .enumerate()
+        .map(|(i, set)| {
+            let slot_order = set.hash_procs.as_ref().map(|_| {
+                let ngroups = n.expected_groups.get(i).copied().unwrap_or(1.0);
+                let nbuckets = hash_choose_num_buckets(DEFAULT_HASH_ENTRY_SIZE, ngroups, hash_mem_limit);
+                SimpleHashOrder::new(nbuckets)
+            });
+            SetTable { slot_order, ..SetTable::default() }
+        })
+        .collect();
     Ok(Box::new(AggregateOp {
         input,
         rollups: n.rollups.clone(),
@@ -604,6 +978,9 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
         split: n.split,
         place,
         merge,
+        spill_disk: SpillDiskUsage::new(),
+        spill_batches: Vec::new(),
+        spill_stats: HashSpillStats { batches: 1, ..HashSpillStats::default() },
     }))
 }
 
@@ -645,7 +1022,13 @@ fn drop_repeats(ex: &mut Executor, c: &AggCallRt, sorted: Vec<(Vec<Datum>, Vec<D
         let repeat = match kept.last() {
             Some(prev) => {
                 crate::sortutil::compare_keys(ex, &c.sort_keys, &prev.0, &item.0)? == std::cmp::Ordering::Equal
-                    && encode_key_vec(&ex.se().env, &c.distinct_cols, &prev.1)? == encode_key_vec(&ex.se().env, &c.distinct_cols, &item.1)?
+                    && match (
+                        try_encode_hash_key_vec(&ex.se().env, &c.distinct_cols, &prev.1)?,
+                        try_encode_hash_key_vec(&ex.se().env, &c.distinct_cols, &item.1)?,
+                    ) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => record_keys_match(&ex.se().env, &c.distinct_cols, &prev.1, &item.1)?,
+                    }
             }
             None => false,
         };
@@ -654,6 +1037,42 @@ fn drop_repeats(ex: &mut Executor, c: &AggCallRt, sorted: Vec<(Vec<Datum>, Vec<D
         }
     }
     Ok(kept)
+}
+
+/// Whether `n.input` already delivers rows ordered by `n.group_keys` (when `Sorted`) followed by
+/// `sort_keys` as a prefix of an explicit `Sort` node's keys.
+fn input_presorted_by(n: &AggregateNode, sort_keys: &[SortKeyRt]) -> bool {
+    if n.split != AggSplit::Simple || n.grouping_sets.is_some() || matches!(n.strategy, AggStrategy::Hashed) {
+        return false;
+    }
+    let NodeKind::Sort(sort) = &n.input.kind else {
+        return false;
+    };
+    let prefix = n.group_keys.len();
+    if prefix > 0 {
+        if !matches!(n.strategy, AggStrategy::Sorted) || sort.keys.len() < prefix {
+            return false;
+        }
+        if !n.group_keys.iter().zip(&sort.keys[..prefix]).all(|(g, s)| {
+            s.expr == *g && s.using_op.is_none() && s.expr.collation == g.collation
+        }) {
+            return false;
+        }
+    }
+    let Some(rest) = sort.keys.get(prefix..) else {
+        return false;
+    };
+    if rest.len() < sort_keys.len() {
+        return false;
+    }
+    sort_keys.iter().zip(rest).all(|(want, have)| {
+        want.using_op.is_none()
+            && have.using_op.is_none()
+            && want.expr == have.expr
+            && want.descending == have.descending
+            && want.nulls_first == have.nulls_first
+            && want.collation == have.expr.collation
+    })
 }
 
 /// Static information of one aggregate call.
@@ -693,6 +1112,7 @@ fn build_call(c: &AggCall) -> AggCallRt {
             _ => c.args.iter().chain(c.order_by.iter().map(|o| &o.expr)).map(|e| e.collation).find(|c| *c != 0).unwrap_or(0),
         },
         distinct_cols: c.args.iter().map(|a| KeyColumn::asc(a.ty).collated(a.collation)).collect(),
+        has_record_distinct: false,
         share_from: None,
     }
 }
@@ -756,7 +1176,7 @@ fn make_set(members: &[usize], keys: &[BoundExpr]) -> Result<SetDef> {
     };
     let kept: Vec<usize> = members.iter().filter_map(|&k| keys.get(k).and_then(column)).collect();
     let nulled = keys.iter().filter_map(column).filter(|slot| !kept.contains(slot)).collect();
-    Ok(SetDef { members: members.to_vec(), key_cols, mask: mask as i64, nulled })
+    Ok(SetDef { members: members.to_vec(), key_cols, hash_procs: None, mask: mask as i64, nulled })
 }
 
 /// Fresh states for every aggregate call of a new group. Direct arguments are evaluated only at
@@ -772,7 +1192,8 @@ fn new_instances(ex: &mut Executor, calls: &[AggCallRt], row: &[Datum]) -> Resul
             GroupState::Deferred
         };
         let direct_row = if c.call.direct_args.is_empty() { Vec::new() } else { row.to_vec() };
-        out.push(AggInstance { state, seen: HashSet::new(), buf: Vec::new(), direct_row });
+        let seen_rows = c.has_record_distinct.then(Vec::new);
+        out.push(AggInstance { state, seen: HashSet::new(), seen_rows, has_unkeyed_seen: false, buf: Vec::new(), direct_row });
     }
     Ok(out)
 }
@@ -853,8 +1274,7 @@ fn feed_row(
         // A sort key with its own operator can tell apart values that `=` does not (`USING *<` against `<`), so
         // the repeats of such a call are found after the sort (`drop_repeats`), not as the rows come.
         if c.call.distinct && !c.sorts_by_operator() {
-            let key = encode_key_vec(&ex.se().env, &c.distinct_cols, &args)?;
-            if !inst.seen.insert(key) {
+            if !insert_distinct(&ex.se().env, c, inst, &args)? {
                 continue;
             }
         }
@@ -948,6 +1368,80 @@ fn emit_group(
     }
 }
 
+/// Record `args` in `inst`'s DISTINCT set. Returns `true` if `args` was not seen before.
+/// When a `record` column carries differing anonymous shapes, compares pairwise via
+/// `compare::not_distinct` so PG 18.7 `42804` fires iff shared columns agree (`rowtypes.c:1036`).
+fn insert_distinct(
+    env: &dyn pgarbor_types::TypeEnv,
+    c: &AggCallRt,
+    inst: &mut AggInstance,
+    args: &[Datum],
+) -> Result<bool> {
+    let key = try_encode_hash_key_vec(env, &c.distinct_cols, args)?;
+    match key {
+        Some(bytes) => {
+            if inst.has_unkeyed_seen {
+                if let Some(rows) = &inst.seen_rows {
+                    for prev in rows {
+                        if record_keys_match(env, &c.distinct_cols, prev, args)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            if !inst.seen.insert(bytes) {
+                return Ok(false);
+            }
+            if let Some(rows) = &mut inst.seen_rows {
+                rows.push(args.to_vec());
+            }
+            Ok(true)
+        }
+        None => {
+            let rows = inst.seen_rows.get_or_insert_with(Vec::new);
+            for prev in rows.iter() {
+                if record_keys_match(env, &c.distinct_cols, prev, args)? {
+                    return Ok(false);
+                }
+            }
+            inst.has_unkeyed_seen = true;
+            rows.push(args.to_vec());
+            Ok(true)
+        }
+    }
+}
+
+/// Look up `member_vals` in `table`, falling back to pairwise `compare::not_distinct` when
+/// anonymous `record` shapes differ (`rowtypes.c:1036`).
+fn lookup_group(
+    env: &dyn pgarbor_types::TypeEnv,
+    set: &SetDef,
+    table: &SetTable,
+    member_vals: &[Datum],
+) -> Result<(Option<usize>, Option<Vec<u8>>)> {
+    let key = try_encode_hash_key_vec(env, &set.key_cols, member_vals)?;
+    match key {
+        Some(bytes) => {
+            for &gi in &table.unkeyed {
+                let existing: Vec<Datum> = set.members.iter().map(|&k| table.groups[gi].keys[k].clone()).collect();
+                if record_keys_match(env, &set.key_cols, &existing, member_vals)? {
+                    return Ok((Some(gi), Some(bytes)));
+                }
+            }
+            Ok((table.index.get(&bytes).copied(), Some(bytes)))
+        }
+        None => {
+            for (gi, group) in table.groups.iter().enumerate() {
+                let existing: Vec<Datum> = set.members.iter().map(|&k| group.keys[k].clone()).collect();
+                if record_keys_match(env, &set.key_cols, &existing, member_vals)? {
+                    return Ok((Some(gi), None));
+                }
+            }
+            Ok((None, None))
+        }
+    }
+}
+
 /// Find the group of `kv`'s member keys in `table`, creating it (from `row`) when absent.
 fn find_or_create(
     ex: &mut Executor,
@@ -958,8 +1452,8 @@ fn find_or_create(
     row: &[Datum],
 ) -> Result<usize> {
     let member_vals: Vec<Datum> = set.members.iter().map(|&k| kv[k].clone()).collect();
-    let bytes = encode_key_vec(&ex.se().env, &set.key_cols, &member_vals)?;
-    if let Some(&gi) = table.index.get(&bytes) {
+    let (found, bytes) = lookup_group(&ex.se().env, set, table, &member_vals)?;
+    if let Some(gi) = found {
         return Ok(gi);
     }
     let mut keys = vec![Datum::Null; kv.len()];
@@ -969,8 +1463,31 @@ fn find_or_create(
     let insts = new_instances(ex, calls, row)?;
     table.groups.push(Group { place: 0, keys, insts });
     let gi = table.groups.len() - 1;
-    table.index.insert(bytes, gi);
+    match bytes {
+        Some(bytes) => {
+            table.index.insert(bytes, gi);
+        }
+        None => table.unkeyed.push(gi),
+    }
     Ok(gi)
+}
+
+/// `IS NOT DISTINCT FROM` over key columns when comparing anonymous records with differing shapes:
+/// uses `TypeId::RECORD` for `record` columns so `compare::record_cmp` compares shared columns by
+/// runtime type and raises PG 18.7 `42804` iff shared columns agree (`rowtypes.c:1036`).
+fn record_keys_match(env: &dyn pgarbor_types::TypeEnv, cols: &[KeyColumn], a: &[Datum], b: &[Datum]) -> Result<bool> {
+    for ((col, x), y) in cols.iter().zip(a.iter()).zip(b.iter()) {
+        let base = pgarbor_types::registry::base_type(env, col.ty.oid);
+        let ty = match base {
+            oids::RECORD => TypeId::RECORD,
+            oids::RECORD_ARRAY => TypeId::of(oids::RECORD_ARRAY),
+            _ => col.ty,
+        };
+        if !with_collation(env, col.collation, |env| compare::not_distinct(env, ty, x, y))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// `IS NOT DISTINCT FROM` over all group keys (streaming mode group boundaries).
@@ -994,17 +1511,48 @@ impl AggregateOp {
         for group in groups {
             ex.tick(&mut self.ticks)?;
             let member_vals: Vec<Datum> = set.members.iter().map(|&k| group.keys[k].clone()).collect();
-            let bytes = encode_key_vec(&ex.se().env, &set.key_cols, &member_vals)?;
-            match table.index.get(&bytes) {
+            let (found, bytes) = lookup_group(&ex.se().env, set, table, &member_vals)?;
+            match found {
                 None => {
-                    table.index.insert(bytes, table.groups.len());
+                    let gi = table.groups.len();
+                    match bytes {
+                        Some(bytes) => {
+                            table.index.insert(bytes, gi);
+                        }
+                        None => table.unkeyed.push(gi),
+                    }
                     table.groups.push(group);
                 }
-                Some(&at) => {
+                Some(at) => {
                     for ((c, into), from) in self.calls.iter().zip(&mut table.groups[at].insts).zip(group.insts) {
-                        if let (GroupState::Builtin(a), GroupState::Builtin(b)) = (&mut into.state, &from.state) {
-                            let partial = b.partial().ok_or_else(|| PgError::internal("this aggregate state cannot be combined"))?;
-                            with_collated_ctx(&*ex.cx, c.collation, &c.call.arg_types, c.call.result_type, |fc| a.combine(partial, fc))?;
+                        match (&mut into.state, &from.state) {
+                            (GroupState::Builtin(a), GroupState::Builtin(b)) => {
+                                let partial = b.partial().ok_or_else(|| PgError::internal("this aggregate state cannot be combined"))?;
+                                with_collated_ctx(&*ex.cx, c.collation, &c.call.arg_types, c.call.result_type, |fc| a.combine(partial, fc))?;
+                            }
+                            (
+                                GroupState::Catalog { value: dst, no_transition_value: dst_empty },
+                                GroupState::Catalog { value: src, no_transition_value: src_empty },
+                            ) => {
+                                let catalog = c.catalog.as_ref().ok_or_else(|| PgError::internal("missing aggregate definition"))?;
+                                let combine = catalog.combine_fn.as_ref().ok_or_else(|| PgError::internal("this aggregate state cannot be combined"))?;
+                                if combine.strict {
+                                    if src.is_null() {
+                                        continue;
+                                    }
+                                    if *dst_empty {
+                                        *dst = src.clone();
+                                        *dst_empty = *src_empty;
+                                        continue;
+                                    }
+                                    if dst.is_null() {
+                                        continue;
+                                    }
+                                }
+                                *dst = combine.call(ex, vec![dst.clone(), src.clone()], &catalog.combine_types, catalog.state_type, catalog.collation)?;
+                                *dst_empty = false;
+                            }
+                            _ => return Err(PgError::internal("combining unlike aggregate states")),
                         }
                     }
                 }
@@ -1022,10 +1570,51 @@ impl AggregateOp {
         Ok(())
     }
 
+    /// Summary of spilled hash aggregation batches and temporary disk usage.
+    #[cfg(test)]
+    pub(crate) fn spill_stats(&self) -> HashSpillStats {
+        self.spill_stats
+    }
+
+    fn total_hashed_groups(&self) -> usize {
+        self.sets
+            .iter()
+            .zip(&self.tables)
+            .filter(|(s, _)| !s.members.is_empty())
+            .map(|(_, t)| t.groups.len())
+            .sum()
+    }
+
+    /// Track a newly created group in `self.memory` (when EXPLAIN ANALYZE stats are collected).
+    fn track_new_group(&mut self, cx: &ExecContext, hashed_idx: usize, set_idx: usize, group_keys: &[Datum]) {
+        if self.memory.is_some() {
+            let members = &self.sets[set_idx].members;
+            let types: Vec<TypeId> = members.iter().map(|m| self.key_types[*m].0).collect();
+            let keys: Vec<Datum> = members.iter().map(|m| group_keys[*m].clone()).collect();
+            let sized = self.memory.as_mut().and_then(|m| m.add_group(cx, hashed_idx, &types, &keys));
+            if sized.is_none() {
+                self.memory = None;
+            }
+        }
+    }
+
+    /// PG `agg_fill_hash_table`: consume the input into per-set hash tables, spilling new groups to
+    /// partitioned temporary batch files when memory exceeds `hash_mem_limit`.
     fn consume(&mut self, ex: &mut Executor) -> Result<()> {
         if self.split == AggSplit::Final {
             self.combine(ex)?;
         }
+        let allow_spill = self.split == AggSplit::Simple
+            && cfg!(not(target_arch = "wasm32"))
+            && self.sets.iter().all(|s| !has_record_key(&ex.se().env, &s.key_cols));
+        let hash_mem_limit = hash_mem(ex.cx).max(64 << 10);
+        let init_parts = hash_choose_num_partitions(1000.0, DEFAULT_HASH_ENTRY_SIZE, 0, hash_mem_limit).0;
+        let mut mem_limit = hash_agg_mem_limit(hash_mem_limit, init_parts);
+        let mut est_bytes: usize = 0;
+        let mut peak_mem: usize = 0;
+        let mut spill_mode = false;
+        let mut spills: Vec<Option<HashAggSpill>> = (0..self.sets.len()).map(|_| None).collect();
+
         loop {
             let next = if self.split == AggSplit::Final { None } else { self.input.next(ex)? };
             let Some(row) = next else { break };
@@ -1033,30 +1622,97 @@ impl AggregateOp {
             let kv = eval_exprs(ex, &self.keys, &row)?;
             let mut hashed = 0;
             for si in 0..self.sets.len() {
-                let known = self.tables[si].groups.len();
-                let gi = find_or_create(ex, &self.calls, &self.sets[si], &mut self.tables[si], &kv, &row)?;
-                let group = &mut self.tables[si].groups[gi];
-                if gi == known {
-                    group.place = self.place.as_ref().map_or(0, |p| p.load(std::sync::atomic::Ordering::Relaxed));
-                }
                 if self.sets[si].members.is_empty() {
-                    feed_row(ex, &self.calls, &mut group.insts, &row, None)?;
+                    let gi = find_or_create(ex, &self.calls, &self.sets[si], &mut self.tables[si], &kv, &row)?;
+                    feed_row(ex, &self.calls, &mut self.tables[si].groups[gi].insts, &row, None)?;
                     continue;
                 }
-                if gi == known && self.memory.is_some() {
-                    let members = &self.sets[si].members;
-                    let types: Vec<TypeId> = members.iter().map(|m| self.key_types[*m].0).collect();
-                    let keys: Vec<Datum> = members.iter().map(|m| group.keys[*m].clone()).collect();
-                    let sized = self.memory.as_mut().and_then(|m| m.add_group(ex.cx, hashed, &types, &keys));
-                    if sized.is_none() {
-                        self.memory = None;
-                    }
+                let member_vals: Vec<Datum> = self.sets[si].members.iter().map(|&k| kv[k].clone()).collect();
+                let (found, key_bytes) = lookup_group(&ex.se().env, &self.sets[si], &self.tables[si], &member_vals)?;
+                if let Some(gi) = found {
+                    let memory = self.memory.as_mut().map(|m| (m, hashed, gi));
+                    feed_row(ex, &self.calls, &mut self.tables[si].groups[gi].insts, &row, memory)?;
+                    hashed += 1;
+                    continue;
                 }
+                // PG `hash_agg_check_limits` + `hash_agg_enter_spill_mode`: only spill once at least
+                // one group resides in memory so every pass is guaranteed to make progress.
+                if allow_spill && !spill_mode && self.total_hashed_groups() > 0 && est_bytes > mem_limit {
+                    spill_mode = true;
+                    let mut new_limit = mem_limit;
+                    for sj in 0..self.sets.len() {
+                        if !self.sets[sj].members.is_empty() {
+                            let est_groups = (self.tables[sj].groups.len().max(64)) as f64;
+                            let entry_size = if self.tables[sj].groups.is_empty() {
+                                DEFAULT_HASH_ENTRY_SIZE
+                            } else {
+                                (est_bytes as f64 / self.total_hashed_groups().max(1) as f64).max(DEFAULT_HASH_ENTRY_SIZE)
+                            };
+                            let (spill, lim) = HashAggSpill::init(0, est_groups, entry_size, hash_mem_limit);
+                            spills[sj] = Some(spill);
+                            new_limit = lim;
+                        }
+                    }
+                    mem_limit = new_limit;
+                }
+                if spill_mode {
+                    if let (Some(spill), Some(bytes)) = (spills[si].as_mut(), key_bytes.as_deref()) {
+                        let hash = hash_bytes_u32(bytes);
+                        spill.spill_tuple(&self.spill_disk, hash, &row)?;
+                    }
+                    hashed += 1;
+                    continue;
+                }
+                // Insert new group in memory.
+                let mut keys = vec![Datum::Null; kv.len()];
+                for &k in &self.sets[si].members {
+                    keys[k] = kv[k].clone();
+                }
+                let insts = new_instances(ex, &self.calls, &row)?;
+                let place = self.place.as_ref().map_or(0, |p| p.load(std::sync::atomic::Ordering::Relaxed));
+                let gi = self.tables[si].groups.len();
+                self.tables[si].groups.push(Group { place, keys, insts });
+                match key_bytes {
+                    Some(bytes) => {
+                        self.tables[si].index.insert(bytes, gi);
+                        if self.tables[si].slot_order.is_some()
+                            && let Some(procs) = self.sets[si].hash_procs.as_deref()
+                        {
+                            match tuple_hash(ex, &self.sets[si].key_cols, procs, &member_vals) {
+                                Ok(h) => {
+                                    if let Some(order) = self.tables[si].slot_order.as_mut() {
+                                        order.insert(h, gi);
+                                    }
+                                }
+                                Err(e) if e.sqlstate == pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED => {
+                                    self.tables[si].slot_order = None;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }
+                    None => self.tables[si].unkeyed.push(gi),
+                }
+                est_bytes = est_bytes.saturating_add(estimate_group_bytes(&member_vals, self.calls.len()));
+                peak_mem = peak_mem.max(est_bytes);
+                let group_keys = self.tables[si].groups[gi].keys.clone();
+                self.track_new_group(ex.cx, hashed, si, &group_keys);
                 let memory = self.memory.as_mut().map(|m| (m, hashed, gi));
-                feed_row(ex, &self.calls, &mut group.insts, &row, memory)?;
+                feed_row(ex, &self.calls, &mut self.tables[si].groups[gi].insts, &row, memory)?;
                 hashed += 1;
             }
         }
+        // PG `hashagg_finish_initial_spills`.
+        if spill_mode {
+            self.spill_stats.spilled = true;
+            for (si, spill) in spills.into_iter().enumerate() {
+                if let Some(s) = spill {
+                    s.finish(si, &mut self.spill_batches, &mut self.spill_stats)?;
+                }
+            }
+        }
+        self.spill_stats.peak_memory_bytes = self.spill_stats.peak_memory_bytes.max(peak_mem);
+        self.spill_stats.disk_kilobytes = self.spill_stats.disk_kilobytes.max(self.spill_disk.peak_block_kilobytes());
         // An empty grouping set always yields its one group, even for empty input.
         let nulls = vec![Datum::Null; self.keys.len()];
         let empty: Row = Vec::new();
@@ -1068,28 +1724,152 @@ impl AggregateOp {
         Ok(())
     }
 
-    /// Hashed mode: emit the groups set by set, each set in first-appearance order.
+    /// PG `agg_refill_hash_table`: pop the next spilled batch and refill its hash table,
+    /// recursively spilling to finer hash-bit partitions if it still exceeds `hash_mem_limit`.
+    fn refill_hash_table(&mut self, ex: &mut Executor) -> Result<bool> {
+        let Some(mut batch) = self.spill_batches.pop() else {
+            return Ok(false);
+        };
+        for table in &mut self.tables {
+            table.index.clear();
+            table.unkeyed.clear();
+            table.groups.clear();
+            if let Some(order) = table.slot_order.as_mut() {
+                order.clear();
+            }
+            table.emit_order = None;
+        }
+        if let Some(m) = self.memory.as_mut() {
+            m.clear();
+        }
+        let hash_mem_limit = hash_mem(ex.cx).max(64 << 10);
+        let init_parts = hash_choose_num_partitions(1000.0, DEFAULT_HASH_ENTRY_SIZE, batch.used_bits, hash_mem_limit).0;
+        let mut mem_limit = hash_agg_mem_limit(hash_mem_limit, init_parts);
+        let mut est_bytes: usize = 0;
+        let mut peak_mem: usize = 0;
+        let mut spill_mode = false;
+        let mut child_spill: Option<HashAggSpill> = None;
+        let can_split = batch.used_bits < 32;
+        let si = batch.setno;
+        let hashed_idx = self.sets[..si].iter().filter(|s| !s.members.is_empty()).count();
+
+        while let Some((hash, row)) = batch.reader.next()? {
+            ex.tick(&mut self.ticks)?;
+            let kv = eval_exprs(ex, &self.keys, &row)?;
+            let member_vals: Vec<Datum> = self.sets[si].members.iter().map(|&k| kv[k].clone()).collect();
+            let (found, key_bytes) = lookup_group(&ex.se().env, &self.sets[si], &self.tables[si], &member_vals)?;
+            if let Some(gi) = found {
+                let memory = self.memory.as_mut().map(|m| (m, hashed_idx, gi));
+                feed_row(ex, &self.calls, &mut self.tables[si].groups[gi].insts, &row, memory)?;
+                continue;
+            }
+            if !spill_mode && can_split && !self.tables[si].groups.is_empty() && est_bytes > mem_limit {
+                spill_mode = true;
+                let entry_size = (est_bytes as f64 / self.tables[si].groups.len().max(1) as f64).max(DEFAULT_HASH_ENTRY_SIZE);
+                let (s, new_limit) = HashAggSpill::init(
+                    batch.used_bits,
+                    self.tables[si].groups.len() as f64,
+                    entry_size,
+                    hash_mem_limit,
+                );
+                child_spill = Some(s);
+                mem_limit = new_limit;
+            }
+            if spill_mode {
+                if let Some(s) = child_spill.as_mut() {
+                    s.spill_tuple(&self.spill_disk, hash, &row)?;
+                }
+                continue;
+            }
+            let mut keys = vec![Datum::Null; kv.len()];
+            for &k in &self.sets[si].members {
+                keys[k] = kv[k].clone();
+            }
+            let insts = new_instances(ex, &self.calls, &row)?;
+            let gi = self.tables[si].groups.len();
+            self.tables[si].groups.push(Group { place: 0, keys, insts });
+            match key_bytes {
+                Some(bytes) => {
+                    self.tables[si].index.insert(bytes, gi);
+                    if self.tables[si].slot_order.is_some()
+                        && let Some(procs) = self.sets[si].hash_procs.as_deref()
+                    {
+                        match tuple_hash(ex, &self.sets[si].key_cols, procs, &member_vals) {
+                            Ok(h) => {
+                                if let Some(order) = self.tables[si].slot_order.as_mut() {
+                                    order.insert(h, gi);
+                                }
+                            }
+                            Err(e) if e.sqlstate == pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED => {
+                                self.tables[si].slot_order = None;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                None => self.tables[si].unkeyed.push(gi),
+            }
+            est_bytes = est_bytes.saturating_add(estimate_group_bytes(&member_vals, self.calls.len()));
+            peak_mem = peak_mem.max(est_bytes);
+            let group_keys = self.tables[si].groups[gi].keys.clone();
+            self.track_new_group(ex.cx, hashed_idx, si, &group_keys);
+            let memory = self.memory.as_mut().map(|m| (m, hashed_idx, gi));
+            feed_row(ex, &self.calls, &mut self.tables[si].groups[gi].insts, &row, memory)?;
+        }
+        // Explicitly drop the finished batch reader to reclaim its temp file before processing children.
+        drop(batch.reader);
+        if let Some(s) = child_spill {
+            s.finish(si, &mut self.spill_batches, &mut self.spill_stats)?;
+        }
+        self.spill_stats.peak_memory_bytes = self.spill_stats.peak_memory_bytes.max(peak_mem);
+        self.spill_stats.disk_kilobytes = self.spill_stats.disk_kilobytes.max(self.spill_disk.peak_block_kilobytes());
+        self.emit_set = si;
+        self.emit_idx = 0;
+        Ok(true)
+    }
+
+    /// Hashed mode (PG `agg_retrieve_hash_table`): emit in-memory groups, then refill from spilled batches.
     fn next_hashed(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         if !self.consumed {
             self.consume(ex)?;
             self.consumed = true;
         }
-        while self.emit_set < self.sets.len() {
-            let si = self.emit_set;
-            let gi = self.emit_idx;
-            if gi >= self.tables[si].groups.len() {
-                self.emit_set += 1;
-                self.emit_idx = 0;
-                continue;
+        loop {
+            while self.emit_set < self.sets.len() {
+                let si = self.emit_set;
+                if self.emit_idx == 0 && self.tables[si].emit_order.is_none() {
+                    self.tables[si].emit_order = self.tables[si].slot_order.as_ref().map(SimpleHashOrder::emit_order);
+                }
+                let pos = self.emit_idx;
+                let gi = match &self.tables[si].emit_order {
+                    Some(order) => match order.get(pos) {
+                        Some(&g) => g,
+                        None => {
+                            self.emit_set += 1;
+                            self.emit_idx = 0;
+                            continue;
+                        }
+                    },
+                    None => {
+                        if pos >= self.tables[si].groups.len() {
+                            self.emit_set += 1;
+                            self.emit_idx = 0;
+                            continue;
+                        }
+                        pos
+                    }
+                };
+                self.emit_idx += 1;
+                let group = &mut self.tables[si].groups[gi];
+                if let Some(out) = emit_group(ex, &self.calls, &self.sets[si], self.grouping, group, &self.having)? {
+                    return Ok(Some(out));
+                }
+                self.removed += 1;
             }
-            self.emit_idx += 1;
-            let group = &mut self.tables[si].groups[gi];
-            if let Some(out) = emit_group(ex, &self.calls, &self.sets[si], self.grouping, group, &self.having)? {
-                return Ok(Some(out));
+            if !self.refill_hash_table(ex)? {
+                return Ok(None);
             }
-            self.removed += 1;
         }
-        Ok(None)
     }
 
     /// Streaming mode (`Sorted` input): a group ends when the next row's keys differ.
@@ -1135,6 +1915,27 @@ impl AggregateOp {
     }
 }
 
+/// Pass-through wrapper for a `Sort` node positioned between `Finalize GroupAggregate` and an
+/// `Append` or `Gather` yielding partial aggregate states. `AggregateOp::combine` sorts the
+/// combined groups by `merge`, while keeping the `Sort` node's stats slot aligned.
+struct PassPartialSort {
+    inner: Box<dyn RowSource>,
+}
+
+impl RowSource for PassPartialSort {
+    fn take_partial(&mut self, ex: &mut Executor) -> Result<Option<Vec<PartialGroups>>> {
+        self.inner.take_partial(ex)
+    }
+
+    fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        self.inner.next(ex)
+    }
+
+    fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
+        self.inner.rescan(ex, params)
+    }
+}
+
 impl RowSource for AggregateOp {
     fn take_partial(&mut self, ex: &mut Executor) -> Result<Option<Vec<PartialGroups>>> {
         if self.split != AggSplit::Partial {
@@ -1163,9 +1964,17 @@ impl RowSource for AggregateOp {
         self.consumed = false;
         for table in self.tables.iter_mut() {
             table.index.clear();
+            table.unkeyed.clear();
             table.groups.clear();
+            if let Some(order) = table.slot_order.as_mut() {
+                order.clear();
+            }
+            table.emit_order = None;
         }
         self.queue.clear();
+        self.spill_batches.clear();
+        self.spill_disk = SpillDiskUsage::new();
+        self.spill_stats = HashSpillStats { batches: 1, ..HashSpillStats::default() };
         self.emit_set = 0;
         self.emit_idx = 0;
         self.input_done = false;
@@ -1178,7 +1987,13 @@ impl RowSource for AggregateOp {
     }
 
     fn scan_counters(&self) -> ScanCounters {
-        ScanCounters { hash_kilobytes: self.memory.as_ref().and_then(HashMemory::kilobytes), ..ScanCounters::default() }
+        let spilled = self.spill_stats.spilled;
+        ScanCounters {
+            hash_kilobytes: self.memory.as_ref().and_then(HashMemory::kilobytes),
+            hash_batches: spilled.then_some(self.spill_stats.batches),
+            hash_disk_kilobytes: spilled.then_some(self.spill_stats.disk_kilobytes),
+            ..ScanCounters::default()
+        }
     }
 }
 
@@ -1298,6 +2113,9 @@ mod tests {
             split: Default::default(),
             place: None,
             merge: Vec::new(),
+            spill_disk: SpillDiskUsage::new(),
+            spill_batches: Vec::new(),
+            spill_stats: HashSpillStats { batches: 1, ..HashSpillStats::default() },
         })
     }
 
@@ -1482,5 +2300,359 @@ mod tests {
         op.having = Some(BoundExpr::bool_const(false));
         let rows = with_executor(|ex| drain(&mut op, ex)).expect("run");
         assert!(rows.is_empty());
+    }
+
+    struct WorkMemGuc(&'static str);
+
+    impl crate::context::GucAccess for WorkMemGuc {
+        fn get(&self, name: &str) -> Option<String> {
+            if name.eq_ignore_ascii_case("work_mem") { Some(self.0.to_string()) } else { None }
+        }
+        fn set(&self, name: &str, value: &str, is_local: bool) -> Result<String> {
+            NoGuc.set(name, value, is_local)
+        }
+        fn check_setting(&self, name: &str, value: &str) -> Result<()> {
+            NoGuc.check_setting(name, value)
+        }
+        fn check_reset(&self, name: &str) -> Result<()> {
+            NoGuc.check_reset(name)
+        }
+        fn check_parameter_name(&self, name: &str) -> Result<()> {
+            NoGuc.check_parameter_name(name)
+        }
+        fn settings(&self) -> Result<Vec<pgarbor_catalog::session::SettingRow>> {
+            NoGuc.settings()
+        }
+    }
+
+    fn with_work_mem<T>(work_mem: &'static str, f: impl FnOnce(&mut Executor) -> Result<T>) -> Result<T> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let guc = WorkMemGuc(work_mem);
+        let services = NoServices;
+        let rng = Cell::new(12345u128);
+        let se = SessionEnv::new(env, pgarbor_types::IoConfig::default(), &guc, &services, &rng, 0, 0);
+        let mut txn = MemTxn::new();
+        let mut cx = ExecContext::new(&mut txn, se);
+        let mut rt = Runtime::default();
+        let mut ex = Executor::new(&mut rt, &mut cx);
+        f(&mut ex)
+    }
+
+    #[test]
+    fn hashed_agg_spills_to_disk_and_matches_in_memory() {
+        let input: Vec<Row> = (1..=6000i32)
+            .map(|i| vec![Datum::Int4((i * 7919) % 3000), Datum::Int4(i)])
+            .collect();
+
+        let in_mem_rows = with_work_mem("16MB", |ex| {
+            let mut op = operator(
+                input.clone(),
+                vec![BoundExpr::input_ref(0, int4())],
+                vec![count_star(), sum_int4(1)],
+                None,
+                false,
+            )?;
+            let out = drain(&mut op, ex)?;
+            assert!(!op.spill_stats().spilled);
+            assert_eq!(op.spill_stats().batches, 1);
+            assert_eq!(op.spill_stats().disk_kilobytes, 0);
+            Ok(out)
+        })
+        .expect("in-memory hash agg");
+
+        let (spilled_rows, stats) = with_work_mem("64kB", |ex| {
+            let mut op = operator(
+                input,
+                vec![BoundExpr::input_ref(0, int4())],
+                vec![count_star(), sum_int4(1)],
+                None,
+                false,
+            )?;
+            let out = drain(&mut op, ex)?;
+            assert_eq!(op.spill_disk.current_bytes(), 0);
+            Ok((out, op.spill_stats()))
+        })
+        .expect("spilled hash agg");
+
+        assert!(stats.spilled);
+        assert!(stats.batches > 1);
+        assert!(stats.disk_kilobytes > 0);
+        assert_eq!(spilled_rows.len(), 3000);
+
+        let key = |r: &Row| match r[0] {
+            Datum::Int4(v) => v,
+            _ => -1,
+        };
+        let mut a = in_mem_rows;
+        let mut b = spilled_rows;
+        a.sort_by_key(key);
+        b.sort_by_key(key);
+        assert_eq!(b, a);
+    }
+
+    #[test]
+    fn final_agg_over_sort_append_combines_in_sorted_order_and_keeps_stats_slots() {
+        use pgarbor_plan::plan::{AppendNode, OutCol, SortNode, ValuesScan};
+        let make_part = |values: Vec<Vec<i32>>| {
+            let rows: Vec<Vec<BoundExpr>> = values
+                .into_iter()
+                .map(|r| vec![BoundExpr::constant(Datum::Int4(r[0]), int4()), BoundExpr::constant(Datum::Int4(r[1]), int4())])
+                .collect();
+            let vscan = PlanNode::new(
+                NodeKind::ValuesScan(ValuesScan::new(rows, None)),
+                vec![OutCol { name: "k".into(), ty: int4() }, OutCol { name: "v".into(), ty: int4() }],
+            );
+            PlanNode::new(
+                NodeKind::Aggregate(Box::new(AggregateNode {
+                    split: AggSplit::Partial,
+                    strategy: AggStrategy::Hashed,
+                    input: vscan,
+                    group_keys: vec![BoundExpr::input_ref(0, int4())],
+                    aggs: vec![sum_int4(1)],
+                    grouping_sets: None,
+                    expected_groups: vec![2.0],
+                    rollups: Vec::new(),
+                    dependent: Vec::new(),
+                    key_order: Vec::new(),
+                    having: None,
+                })),
+                vec![OutCol { name: "k".into(), ty: int4() }, OutCol { name: "sum".into(), ty: int8() }],
+            )
+        };
+        let append = PlanNode::new(
+            NodeKind::Append(AppendNode {
+                children: vec![make_part(vec![vec![3, 10], vec![1, 5]]), make_part(vec![vec![2, 7], vec![1, 4]])],
+                ..AppendNode::default()
+            }),
+            vec![OutCol { name: "k".into(), ty: int4() }, OutCol { name: "sum".into(), ty: int8() }],
+        );
+        let sort = PlanNode::new(
+            NodeKind::Sort(Box::new(SortNode {
+                input: append,
+                keys: vec![SortKeySpec { expr: BoundExpr::input_ref(0, int4()), descending: false, nulls_first: false, collation: 0, using_op: None }],
+                limit: None,
+                presorted: 0,
+            })),
+            vec![OutCol { name: "k".into(), ty: int4() }, OutCol { name: "sum".into(), ty: int8() }],
+        );
+        let final_node = AggregateNode {
+            split: AggSplit::Final,
+            strategy: AggStrategy::Sorted,
+            input: sort,
+            group_keys: vec![BoundExpr::input_ref(0, int4())],
+            aggs: vec![sum_int4(1)],
+            grouping_sets: None,
+            expected_groups: vec![3.0],
+            rollups: Vec::new(),
+            dependent: Vec::new(),
+            key_order: Vec::new(),
+            having: None,
+        };
+        let final_node = PlanNode::new(
+            NodeKind::Aggregate(Box::new(final_node)),
+            vec![OutCol { name: "k".into(), ty: int4() }, OutCol { name: "sum".into(), ty: int8() }],
+        );
+        let plan = pgarbor_plan::plan::Plan {
+            kind: pgarbor_plan::plan::PlanKind::Select,
+            root: final_node.clone(),
+            subplans: Vec::new(),
+            ctes: Vec::new(),
+            output: Vec::new(),
+            param_types: Vec::new(),
+            view_access: Vec::new(),
+            depends_on_role: false,
+            deps: Default::default(),
+            unscanned: Vec::new(),
+            partitioned: Vec::new(),
+            catalog_version: Default::default(),
+        };
+        let NodeKind::Aggregate(final_agg) = &final_node.kind else {
+            panic!("expected aggregate");
+        };
+        with_executor(|ex| {
+            let stats = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut b = BuildCtx::new(&plan, ex.cx);
+            b.stats = Some(std::rc::Rc::clone(&stats));
+            let _root_idx = b.number();
+            let mut op = build_aggregate(&final_node, final_agg, &mut b)?;
+            // Final (0), Sort (1), Append (2), Partial1 (3), Values1 (4), Partial2 (5), Values2 (6)
+            assert_eq!(stats.borrow().len(), 7);
+            let mut out = Vec::new();
+            while let Some(row) = op.next(ex)? {
+                out.push(row);
+            }
+            assert_eq!(
+                out,
+                vec![
+                    vec![Datum::Int4(1), Datum::Int8(9)],
+                    vec![Datum::Int4(2), Datum::Int8(7)],
+                    vec![Datum::Int4(3), Datum::Int8(10)],
+                ]
+            );
+            assert_eq!(stats.borrow()[1].loops, 1);
+            assert_eq!(stats.borrow()[1].rows, 4.0);
+            Ok(())
+        })
+        .expect("final agg over sort->append");
+    }
+
+    #[test]
+    fn input_presorted_by_matches_plain_sort_prefix_only() {
+        use pgarbor_plan::plan::{OutCol, SortNode, ValuesScan};
+        let sort_child = |keys: Vec<SortKeySpec>| {
+            let vscan = PlanNode::new(
+                NodeKind::ValuesScan(ValuesScan::new(Vec::new(), None)),
+                vec![OutCol { name: "a".into(), ty: int4() }],
+            );
+            PlanNode::new(
+                NodeKind::Sort(Box::new(SortNode { input: vscan, keys, limit: None, presorted: 0 })),
+                vec![OutCol { name: "a".into(), ty: int4() }],
+            )
+        };
+        let asc_spec = SortKeySpec { expr: BoundExpr::input_ref(0, int4()), descending: false, nulls_first: false, collation: 0, using_op: None };
+        let desc_spec = SortKeySpec { descending: true, nulls_first: true, ..asc_spec.clone() };
+        let rt_asc = vec![SortKeyRt::from_spec(&asc_spec)];
+
+        let make_node = |strategy: AggStrategy, input: PlanNode, group_keys: Vec<BoundExpr>| AggregateNode {
+            strategy,
+            input,
+            group_keys,
+            aggs: Vec::new(),
+            grouping_sets: None,
+            expected_groups: vec![1.0],
+            having: None,
+            split: AggSplit::Simple,
+            rollups: Vec::new(),
+            dependent: Vec::new(),
+            key_order: Vec::new(),
+        };
+
+        assert!(input_presorted_by(&make_node(AggStrategy::Plain, sort_child(vec![asc_spec.clone()]), Vec::new()), &rt_asc));
+        assert!(!input_presorted_by(&make_node(AggStrategy::Plain, sort_child(vec![desc_spec]), Vec::new()), &rt_asc));
+        assert!(!input_presorted_by(&make_node(AggStrategy::Hashed, sort_child(vec![asc_spec.clone()]), Vec::new()), &rt_asc));
+        assert!(input_presorted_by(
+            &make_node(
+                AggStrategy::Sorted,
+                sort_child(vec![SortKeySpec { expr: BoundExpr::input_ref(1, int4()), ..asc_spec.clone() }, asc_spec]),
+                vec![BoundExpr::input_ref(1, int4())],
+            ),
+            &rt_asc
+        ));
+    }
+
+    #[test]
+    fn simplehash_order_matches_pg187_hash_array_union_vectors() {
+        // PG 18.7 hash_array() values for array[1,2..9].
+        let hashes: [u32; 8] = [
+            2_207_167_025, // {1,2}
+            1_044_587_730, // {1,3}
+            61_604_966,    // {1,4}
+            4_037_384_887, // {1,5}
+            1_638_713_387, // {1,6}
+            93_888_826,    // {1,7}
+            3_320_049_471, // {1,8}
+            2_745_060_633, // {1,9}
+        ];
+        let run = |count: usize, est_rows: f64| -> Vec<usize> {
+            let nbuckets = hash_choose_num_buckets(DEFAULT_HASH_ENTRY_SIZE, est_rows, 4 << 20);
+            let mut order = SimpleHashOrder::new(nbuckets);
+            for (gi, &h) in hashes.iter().take(count).enumerate() {
+                order.insert(murmurhash32(h), gi);
+            }
+            order.emit_order()
+        };
+        // union.out:550 — 4 estimated input rows, 3 distinct arrays ({1,4}, {1,2}, {1,3})
+        assert_eq!(run(3, 4.0), vec![2, 0, 1]);
+        // 5 estimated rows -> size=8: {1,2}, {1,4}, {1,3}
+        assert_eq!(run(3, 5.0), vec![0, 2, 1]);
+        // 4 distinct, 5 estimated -> {1,2}, {1,4}, {1,5}, {1,3}
+        assert_eq!(run(4, 5.0), vec![0, 2, 3, 1]);
+        // 5 distinct, 6 estimated -> {1,2}, {1,6}, {1,4}, {1,5}, {1,3}
+        assert_eq!(run(5, 6.0), vec![0, 4, 2, 3, 1]);
+        // 8 distinct, 8 estimated -> grows 8->16 on the 8th insert: {1,9},{1,2},{1,6},{1,8},{1,4},{1,5},{1,3},{1,7}
+        assert_eq!(run(8, 8.0), vec![7, 0, 4, 6, 2, 3, 1, 5]);
+    }
+
+    #[test]
+    fn simplehash_order_clear_resets_to_initial_capacity() {
+        let mut order = SimpleHashOrder::new(4);
+        assert_eq!(order.slots.len(), 4);
+        for gi in 0..8 {
+            order.insert(murmurhash32(gi as u32), gi);
+        }
+        assert!(order.slots.len() > 4);
+        order.clear();
+        assert_eq!(order.members, 0);
+        assert_eq!(order.slots.len(), 4);
+        assert!(order.emit_order().is_empty());
+    }
+
+    #[test]
+    fn nondeterministic_collation_groups_merge_and_keep_first_representative() -> Result<()> {
+        use pgarbor_catalog::ddl::ext_spec::{DefItem, DefVal, QName};
+        let (mut kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let def = |name: &str, val: &str| DefItem {
+            name: name.to_string(),
+            value: Some(DefVal::Str(val.to_string())),
+            pos: None,
+            arg_pos: None,
+        };
+        let mut coll_oid = 0;
+        let (_, env) = pgarbor_catalog::testing::run(&mut kv, &env, |t| {
+            coll_oid = t
+                .create_collation(
+                    false,
+                    &QName::new(None, "ci"),
+                    None,
+                    &[def("provider", "icu"), def("locale", "und-u-ks-level2"), def("deterministic", "false")],
+                )?
+                .expect("ci collation");
+            Ok(())
+        })?;
+        let key_expr = BoundExpr { collation: coll_oid, ..BoundExpr::input_ref(0, text()) };
+        for (input, want_rep, sorted) in [
+            (
+                vec![
+                    vec![Datum::Text("b".into()), Datum::Int4(1)],
+                    vec![Datum::Text("B".into()), Datum::Int4(2)],
+                    vec![Datum::Text("".into()), Datum::Int4(3)],
+                ],
+                "b",
+                false,
+            ),
+            (
+                vec![
+                    vec![Datum::Text("B".into()), Datum::Int4(2)],
+                    vec![Datum::Text("b".into()), Datum::Int4(1)],
+                    vec![Datum::Text("".into()), Datum::Int4(3)],
+                ],
+                "B",
+                false,
+            ),
+            (
+                vec![
+                    vec![Datum::Text("B".into()), Datum::Int4(2)],
+                    vec![Datum::Text("b".into()), Datum::Int4(1)],
+                    vec![Datum::Text("".into()), Datum::Int4(3)],
+                ],
+                "B",
+                true,
+            ),
+        ] {
+            let mut op = operator(input, vec![key_expr.clone()], vec![count_star(), sum_int4(1)], None, sorted)?;
+            let guc = NoGuc;
+            let services = NoServices;
+            let rng = Cell::new(12345u128);
+            let se = SessionEnv::new(env.clone(), pgarbor_types::IoConfig::default(), &guc, &services, &rng, 0, 0);
+            let mut txn = MemTxn::new();
+            let mut cx = ExecContext::new(&mut txn, se);
+            let mut rt = Runtime::default();
+            let mut ex = Executor::new(&mut rt, &mut cx);
+            let rows = drain(&mut op, &mut ex)?;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0], vec![Datum::Text(want_rep.into()), Datum::Int8(2), Datum::Int8(3)]);
+            assert_eq!(rows[1], vec![Datum::Text("".into()), Datum::Int8(1), Datum::Int8(3)]);
+        }
+        Ok(())
     }
 }

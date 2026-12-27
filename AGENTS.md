@@ -1,5 +1,6 @@
 # PGArbor: agent handoff
 
+Start with [`docs/HANDOFF.md`](docs/HANDOFF.md): goal, state, architecture, open work and how to work.
 Read `README.md`, `contracts/ARCHITECTURE.md`, and `contracts/crates/<crate>.md` for the crate you touch.
 Current numbers and lanes are in `docs/PARITY.md`. Open work lives in Taskwarrior:
 `task project:pgarbor list` (modify tasks by UUID; never put secrets in tasks).

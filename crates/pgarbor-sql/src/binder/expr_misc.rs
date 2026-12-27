@@ -350,8 +350,9 @@ pub fn bind_composite_row_literal(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -
         };
         args.push(arg);
     }
+    let ty = record_type(b.env, args.iter().map(|a| a.ty))?;
     let names: Vec<String> = (1..=args.len()).map(|i| format!("f{i}")).collect();
-    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None, version: None })), TypeId::of(oids::RECORD)))
+    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None, version: None })), ty))
 }
 
 /// [`bind_composite_row_literal`] under a cast to the composite type `target`. An unknown literal is
@@ -383,7 +384,10 @@ pub fn bind_row_literal_as(b: &mut Binder, elems: &[Expr], target: TypeId, ec: E
         };
         args.push(arg);
     }
-    Ok(row_keep_unknown(args))
+    let ty = record_type(b.env, args.iter().map(|a| a.ty))?;
+    let mut row = row_keep_unknown(args);
+    row.ty = ty;
+    Ok(row)
 }
 
 /// A `ROW` constructor over already bound arguments. As in PostgreSQL an unknown literal stays
@@ -1025,6 +1029,15 @@ pub(super) fn bind_jsonb_assign_subscripts(
     Ok(items)
 }
 
+/// Whether `ty` is a user type declared with ELEMENT, which PostgreSQL subscripts as raw memory.
+pub(super) fn is_raw_array(env: &dyn TypeEnv, ty: Oid) -> bool {
+    ty >= pgarbor_common::FIRST_NORMAL_OID && env.type_info(ty).is_some_and(|t| t.typtype == b'b' && t.elem != 0 && t.input != "array_in")
+}
+
+pub(super) fn raw_array_unsupported() -> PgError {
+    PgError::unimplemented("CAT-18", "subscripting a user type declared with ELEMENT")
+}
+
 /// A run of consecutive `[..]` accesses applied to `cur` (PG groups them into one SubscriptingRef).
 pub(super) fn bind_subscripts(b: &mut Binder, cur: BoundArg, chain: &[AccessExpr], ec: ExprCtx) -> Result<BoundArg> {
     let pos = cur.pos;
@@ -1043,6 +1056,7 @@ pub(super) fn bind_subscripts(b: &mut Binder, cur: BoundArg, chain: &[AccessExpr
     };
     let elem = match fixed_length.or_else(|| registry::element_type_of(env, base)) {
         Some(elem) => elem,
+        None if is_raw_array(env, base) => return Err(raw_array_unsupported()),
         None => {
             let msg = format!(
                 "cannot subscript type {} because it does not support subscripting",

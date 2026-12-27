@@ -2,7 +2,7 @@
 //! This tests embedded SQL semantics; it does not test PostgreSQL wire framing or client behavior.
 use std::collections::HashMap;
 use std::cell::RefCell;
-use std::io::{self, Read};
+use std::io::{self, BufRead, Read, Write};
 use std::rc::Rc;
 use pgarbor::{CopyChannel, CopyDirection, Database, FormatCode, OpenOptions, Session, SessionOptions, StatementResult};
 use pgarbor_common::{PgError, Result, SqlState};
@@ -128,6 +128,35 @@ fn run(req: Value) -> Result<Value> {
     Ok(json!({"case_id":req["id"],"endpoint":"target","setup":setup,"steps":steps}))
 }
 fn main() {
+    if std::env::args().any(|a| a == "--batch") {
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        let mut out = stdout.lock();
+        for line in stdin.lock().lines() {
+            let line = match line {
+                Ok(l) => l,
+                Err(e) => {
+                    let _ = writeln!(out, "{}", json!({"bridge_error": e.to_string()}));
+                    let _ = out.flush();
+                    break;
+                }
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let response = match serde_json::from_str(&line) {
+                Ok(req) => match run(req) {
+                    Ok(t) => json!({"transcript": t}),
+                    Err(e) => json!({"bridge_error": error(&e)}),
+                },
+                Err(e) => json!({"bridge_error": e.to_string()}),
+            };
+            if writeln!(out, "{response}").is_err() || out.flush().is_err() {
+                break;
+            }
+        }
+        return;
+    }
     let mut input=String::new();
     let response=match io::stdin().take(16*1024*1024).read_to_string(&mut input) {
         Ok(_)=> match serde_json::from_str(&input) {Ok(req)=>match run(req) {Ok(t)=>json!({"transcript":t}),Err(e)=>json!({"bridge_error":error(&e)})},Err(e)=>json!({"bridge_error":e.to_string()})},

@@ -22,6 +22,13 @@ pub(crate) fn rebuild_old_keys(db: &Database, session: &Session) -> Result<()> {
     if db.inner.engine.is_read_only() {
         return Ok(());
     }
+    let fast_key = (BranchRef::id(session.handle.branch()), session.database_oid);
+    {
+        let seen = db.inner.rebuilt_keys.lock().map_err(|_| PgError::internal("index rebuild lock is poisoned"))?;
+        if seen.contains(&fast_key) {
+            return Ok(());
+        }
+    }
     let (id, snapshot) = read_catalog_in(db, &session.branch_name(), session.database_oid)?;
     let branch = BranchRef::id(id);
     let key = (branch.clone(), session.database_oid);

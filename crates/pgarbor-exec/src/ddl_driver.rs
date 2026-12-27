@@ -293,7 +293,8 @@ pub fn run_ddl<T>(
         cx.notice(n.clone());
     }
     for f in &res.outcome.follow_ups {
-        if let FollowUp::DropRelationData { relation } = f {
+        // A sequence is dropped as a relation too (PG `heap_drop_with_catalog`).
+        if let FollowUp::DropRelationData { relation } | FollowUp::DropSequenceState { sequence: relation } = f {
             check_not_in_use(cx, env.snapshot(), *relation, "DROP TABLE")?;
         }
     }

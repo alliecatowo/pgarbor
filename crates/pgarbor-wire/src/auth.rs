@@ -151,9 +151,13 @@ pub fn authenticate(
     startup: &StartupInfo,
     deadline: std::time::Instant,
 ) -> WireResult<()> {
-    let (policy, client) = if let Some(rules) = &shared.config.hba {
+    let (policy, client) = if let Some(hba_lock) = &shared.config.hba {
         let encrypted = matches!(io.reader.stream(), crate::transport::Stream::Tls { .. });
-        match rules.select(io.peer(), encrypted, &startup.database, &startup.user) {
+        let selected = hba_lock
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .select(io.peer(), encrypted, &startup.database, &startup.user);
+        match selected {
             Ok(selected) => selected,
             Err(error) => return send_fatal(io, error),
         }

@@ -571,4 +571,39 @@ mod tests {
         assert_eq!(b.alloc_page().unwrap(), c);
         assert!(b.write_page(PageId(99), PageKind::Leaf, vec![]).is_err());
     }
+
+    #[test]
+    fn export_excludes_old_unreached_marker_bytes() {
+        let vfs = Arc::new(MemVfs::new());
+        let src_path = Path::new("/x/src.pga");
+        let dest = Path::new("/x/exported.pga");
+        let marker = b"PGARBOR_OLD_SECRET_MARKER_9F8E7D6C";
+        let copts = crate::container::options::CreateOptions { sync: SyncMode::Off, ..Default::default() };
+        let c = Container::create_with(vfs.clone(), src_path, &copts).unwrap();
+        {
+            let mut w = c.begin_write().unwrap();
+            let dir = w.directory_root();
+            let nd = w.put(dir, b"secret", marker).unwrap().root;
+            w.set_directory_root(nd);
+            w.commit().unwrap();
+        }
+        // Overwrite the key so the old page containing `marker` is unreachable garbage in `src`.
+        {
+            let mut w = c.begin_write().unwrap();
+            let dir = w.directory_root();
+            let nd = w.put(dir, b"secret", b"redacted").unwrap().root;
+            w.set_directory_root(nd);
+            w.commit().unwrap();
+        }
+        let src_bytes = vfs.read_bytes(src_path).unwrap();
+        assert!(src_bytes.windows(marker.len()).any(|w| w == marker));
+
+        let snap = c.snapshot();
+        let mut b = ExportBuilder::create(vfs.clone(), dest, &opts()).unwrap();
+        let new_dir = b.copy_directory(&snap, snap.directory_root(), &crate::roots::NoNestedRoots).unwrap();
+        b.finish(new_dir).unwrap();
+
+        let out_bytes = vfs.read_bytes(dest).unwrap();
+        assert!(!out_bytes.windows(marker.len()).any(|w| w == marker));
+    }
 }

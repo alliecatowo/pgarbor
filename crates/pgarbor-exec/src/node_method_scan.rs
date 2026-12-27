@@ -256,6 +256,11 @@ impl MethodScanSource {
     /// Count the visit to row `rowid` that an index-only scan makes in PostgreSQL.
     fn note_visit(&mut self, ex: &mut Executor, rowid: u64) -> Result<()> {
         if self.only && ex.cx.se.options.collect_stats {
+            // Rows at or above visible_below are never all-visible; avoid a full table survey.
+            if rowid >= Visibility::visible_below(ex, &self.td) {
+                self.heap_fetches += 1;
+                return Ok(());
+            }
             let visibility = match self.visibility.take() {
                 Some(v) => v,
                 None => Visibility::of(ex, &self.td, self.td.indexes.get(self.index).map_or(0, |i| i.oid))?,

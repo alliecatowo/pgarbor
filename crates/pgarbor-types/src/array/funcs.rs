@@ -1329,21 +1329,11 @@ fn generate_subscripts_fn(args: &[Datum], _ctx: &FuncCtx) -> Result<SetIter> {
     }
 }
 
-/// `_pg_expandarray(anyarray)`: `SELECT ($1)[s], s FROM generate_series(array_lower($1,1), array_upper($1,1))`.
+/// `_pg_expandarray(anyarray)`: `SELECT * FROM unnest($1) WITH ORDINALITY`, so every element of
+/// every dimension, counted from 1 whatever the array's lower bound.
 fn pg_expandarray_fn(args: &[Datum], _ctx: &FuncCtx) -> Result<SetIter> {
     let a = array_arg(arg(args, 0)?)?;
-    let nd = a.dims.len();
-    if nd == 0 {
-        return Ok(Box::new(std::iter::empty::<Result<Datum>>()));
-    }
-    let (len, lb) = a.dims[0];
-    let mut out = Vec::with_capacity(len.max(0) as usize);
-    for k in 0..len.max(0) as usize {
-        // `($1)[s]` with one subscript on a multi-dimensional array is NULL (fewer subscripts than dims).
-        let x = if nd == 1 { a.items.get(k).cloned().unwrap_or(Datum::Null) } else { Datum::Null };
-        let s = lb as i64 + k as i64;
-        out.push(Datum::record(vec![x, Datum::Int4(s as i32)]));
-    }
+    let out = a.items.iter().zip(1i32..).map(|(x, n)| Datum::record(vec![x.clone(), Datum::Int4(n)])).collect();
     Ok(rows(out))
 }
 
@@ -1709,5 +1699,19 @@ mod tests {
                 Datum::Int8(6_922_519_457_807_929_278)
             );
         }
+    }
+
+    #[test]
+    fn hash_array_int4_matches_pg187_oracle() {
+        run(&[TypeId::of(oids::INT4_ARRAY)], |ctx| {
+            let cases = [
+                (ints(&[1, 2]), -2_087_800_271),
+                (ints(&[1, 3]), 1_044_587_730),
+                (ints(&[1, 4]), 61_604_966),
+            ];
+            for (arr, want) in cases {
+                assert_eq!(hash_array_fn(&[arr], ctx).unwrap(), Datum::Int4(want));
+            }
+        });
     }
 }

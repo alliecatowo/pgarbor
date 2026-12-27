@@ -94,7 +94,11 @@ fn flag_label(arg: &Arg) -> String {
     }
     let mut label = parts.join(", ");
     if takes_value(arg) {
-        let name = arg.get_id().as_str().to_uppercase();
+        let name = arg
+            .get_value_names()
+            .and_then(|names| names.first())
+            .map(|n| n.as_str().to_string())
+            .unwrap_or_else(|| arg.get_id().as_str().to_uppercase());
         let _ = write!(label, " \\fI{}\\fR", esc_line(&name));
     }
     label
@@ -219,5 +223,16 @@ mod tests {
         for page in pages() {
             assert!(page.text.contains(".SH EXAMPLES\n.nf\npgarbor "), "{} has no EXAMPLES section", page.file);
         }
+    }
+
+    #[test]
+    fn top_level_and_shell_pages_carry_sections_and_value_names() {
+        let all = pages();
+        let top = all.iter().find(|p| p.file == "pgarbor.1").expect("pgarbor.1");
+        for section in [".TH PGARBOR 1", ".SH NAME", ".SH SYNOPSIS", ".SH OPTIONS", ".SH COMMANDS"] {
+            assert!(top.text.contains(section), "missing {section} in pgarbor.1");
+        }
+        let exec = all.iter().find(|p| p.file == "pgarbor-exec.1").expect("pgarbor-exec.1");
+        assert!(exec.text.contains("\\fIFILE\\fR"), "expected FILE value name in pgarbor-exec.1");
     }
 }

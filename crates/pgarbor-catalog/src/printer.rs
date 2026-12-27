@@ -6,6 +6,7 @@
 //! [`CatalogEnv::print_stored`]: the text is bound with the names its recorded
 //! dependencies give it and printed again for this environment. Binding takes the SQL layer, which the engine
 //! installs as a [`DefinitionPrinter`] ([`CatalogEnv::with_printer`]).
+use pgarbor_types::{Datum, TypeId};
 use std::borrow::Cow;
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -55,6 +56,15 @@ impl PrintStyle {
 /// Binds stored text and prints it with the names `env` needs. Implemented by the SQL layer.
 // CONTRACT
 pub trait DefinitionPrinter: Debug + Send + Sync {
+    /// `stored` as PostgreSQL writes its `pg_node_tree`; `target` is the type the value is converted to
+    /// when it is used (a column default, the default of a domain or of a parameter).
+    fn node_tree(&self, _env: &CatalogEnv, _owner: TextOwner<'_>, _stored: &StoredExpr, _target: Option<TypeId>) -> Result<String> {
+        Err(no_printer())
+    }
+    /// The `{CONST ...}` node of `value`, with the collation `collation` (0: the type's own).
+    fn const_node(&self, _env: &CatalogEnv, _value: &Datum, _ty: TypeId, _collation: Oid) -> Result<String> {
+        Err(no_printer())
+    }
     fn print(&self, env: &CatalogEnv, owner: TextOwner<'_>, stored: &StoredExpr, style: PrintStyle) -> Result<String>;
     /// `text`, an expression over relation `rel` (0 for none) that was printed for `env`, in another style.
     fn restyle(&self, env: &CatalogEnv, rel: Oid, text: &str, style: PrintStyle) -> Result<String>;
@@ -92,6 +102,30 @@ impl CatalogEnv {
             None if style.pretty => Err(no_printer()),
             _ => Ok(Cow::Borrowed(&stored.sql)),
         }
+    }
+
+    /// The value of a `pg_node_tree` column holding `stored`. An expression the tree writer does not cover
+    /// shows as its SQL text.
+    pub fn tree_stored(&self, owner: TextOwner<'_>, stored: &StoredExpr, target: Option<TypeId>) -> String {
+        let tree = self.printer.as_ref().and_then(|p| p.node_tree(self, owner, stored, target).ok());
+        tree.unwrap_or_else(|| self.list_stored(owner, stored).into_owned())
+    }
+
+    /// A `pg_node_tree` column holding a list, and the text `pg_get_expr` shows for it. SQL text for
+    /// both when one of the expressions is not covered.
+    pub fn tree_list(&self, items: &[(TextOwner<'_>, &StoredExpr, Option<TypeId>)]) -> (String, String) {
+        let shown: Vec<_> = items.iter().map(|(o, e, _)| self.list_stored(*o, e)).collect();
+        let shown = shown.join(", ");
+        let trees: Option<Vec<String>> = items
+            .iter()
+            .map(|(o, e, t)| self.printer.as_ref()?.node_tree(self, *o, e, *t).ok())
+            .collect();
+        let tree = trees.map_or_else(|| shown.clone(), |t| format!("({})", t.join(" ")));
+        (tree, shown)
+    }
+
+    pub fn const_node(&self, value: &Datum, ty: TypeId, collation: Oid) -> Option<String> {
+        self.printer.as_ref()?.const_node(self, value, ty, collation).ok()
     }
 
     /// `stored` as a catalog scan lists it ([`CatalogEnv::for_listing`]).

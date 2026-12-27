@@ -41,7 +41,14 @@ pub(crate) fn check_restricted_types(snapshot: &CatalogSnapshot, created: &[Obje
         }
     }
     for object in created.iter().filter(|o| o.class == ObjClass::Type) {
-        let found = snapshot.type_obj(object.oid).is_some_and(|t| !matches!(t.def, TypeDef::Shell) && temporary(t.namespace));
+        // The multirange of a range type may be named into another schema than its range.
+        let found = snapshot.type_obj(object.oid).is_some_and(|t| match &t.def {
+            TypeDef::Shell => false,
+            TypeDef::Range(range) => {
+                temporary(t.namespace) || snapshot.type_obj(range.multirange).is_some_and(|m| temporary(m.namespace))
+            }
+            _ => temporary(t.namespace),
+        });
         if found {
             return refuse("a type in a temporary schema");
         }

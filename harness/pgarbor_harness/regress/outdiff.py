@@ -22,6 +22,10 @@ with a single candidate.
 from __future__ import annotations
 
 import difflib
+import os
+import shutil
+import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Sequence
@@ -95,6 +99,62 @@ def _diff_text(
     return changed, "".join(out)
 
 
+_DIFF_BIN = shutil.which("diff") or "/usr/bin/diff"
+_FAST_DIFF_MIN_LINES = 500
+
+
+def _diff_text_fast(
+    expected_bytes: bytes,
+    results_bytes: bytes,
+    expected_name: str,
+    results_name: str,
+) -> Optional[tuple[int, str]]:
+    """Myers O(ND) unified diff (-U3) using system ``diff`` for large files.
+
+    Normalizes the first two header lines to match ``difflib.unified_diff`` and counts
+    changed +/- lines identically. Returns None if system ``diff`` is unavailable or fails.
+    """
+    if not os.path.isfile(_DIFF_BIN) or not os.access(_DIFF_BIN, os.X_OK):
+        return None
+    exp_path = ""
+    res_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(delete=False) as fe, tempfile.NamedTemporaryFile(delete=False) as fr:
+            exp_path = fe.name
+            res_path = fr.name
+            fe.write(expected_bytes)
+            fr.write(results_bytes)
+        proc = subprocess.run(
+            [_DIFF_BIN, "-u", exp_path, res_path],
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+        if proc.returncode not in (0, 1):
+            return None
+        raw = proc.stdout.decode("utf-8", errors="surrogateescape")
+        if not raw:
+            return 0, ""
+        lines = _split_lines(raw)
+        if len(lines) >= 2:
+            lines[0] = f"--- {expected_name}\n"
+            lines[1] = f"+++ {results_name}\n"
+        changed = 0
+        for index, line in enumerate(lines):
+            if index >= 2 and line[:1] in ("+", "-"):
+                changed += 1
+        return changed, "".join(lines)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        for p in (exp_path, res_path):
+            if p:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+
+
 def compare_output(results: Path, candidates: Sequence[Path]) -> OutDiff:
     """Apply the algorithm above. No candidates -> OutDiff(False, None, None, -1,
     "no expected output") ; missing results file -> same with "no results file"."""
@@ -109,22 +169,34 @@ def compare_output(results: Path, candidates: Sequence[Path]) -> OutDiff:
     results_bytes = strip_trailing_cr(results_path.read_bytes())
 
     # Byte-exact (after CR stripping) identity with any candidate passes; earliest wins.
+    candidate_bytes: list[tuple[Path, bytes]] = []
     for candidate in existing:
-        if strip_trailing_cr(candidate.read_bytes()) == results_bytes:
+        cb = strip_trailing_cr(candidate.read_bytes())
+        if cb == results_bytes:
             return OutDiff(True, candidate, None, 0, "")
+        candidate_bytes.append((candidate, cb))
 
-    results_lines = _split_lines(_decode(results_bytes))
+    results_line_count = results_bytes.count(b"\n")
+    results_lines: Optional[list[str]] = None
     best: Optional[Path] = None
     best_count = -1
     best_text = ""
-    for candidate in existing:
-        count, text = _diff_text(
-            _load_lines(candidate),
-            results_lines,
-            str(candidate),
-            str(results_path),
-            _CONTEXT_LINES,
-        )
+    for candidate, cb in candidate_bytes:
+        fast: Optional[tuple[int, str]] = None
+        if max(results_line_count, cb.count(b"\n")) >= _FAST_DIFF_MIN_LINES:
+            fast = _diff_text_fast(cb, results_bytes, str(candidate), str(results_path))
+        if fast is not None:
+            count, text = fast
+        else:
+            if results_lines is None:
+                results_lines = _split_lines(_decode(results_bytes))
+            count, text = _diff_text(
+                _split_lines(_decode(cb)),
+                results_lines,
+                str(candidate),
+                str(results_path),
+                _CONTEXT_LINES,
+            )
         # Strict '<' keeps the earliest candidate on ties.
         if best is None or count < best_count:
             best = candidate

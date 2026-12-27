@@ -23,7 +23,7 @@
 //!      skip-until-Sync. Fatal framing errors propagate.
 //! 4. **Dispatch** (`msg`):
 //!    * while `ctx.skipping_until_sync` (an extended-protocol error happened): ignore EVERYTHING except
-//!      `Sync` (PG `ignore_till_sync`, including Query, Flush and Terminate; the client's EOF ends it);
+//!      `Sync` and `Terminate` (PG 18.7 `tcop/postgres.c`: `PqMsg_Terminate` clears `ignore_till_sync`);
 //!    * `Query(sql)` -> `simple_query::handle`; extended messages `Parse/Bind/Describe/Execute/Close/Sync/
 //!      Flush` -> `extended::handle`;
 //!    * `Terminate` -> return Ok;
@@ -113,7 +113,13 @@ pub fn parse_pg_duration_ms(value: &str) -> pgarbor_common::Result<u64> {
 enum Action { Ignore, Sync, Query, Extended, Terminate, FunctionCall, Password }
 
 fn classify(msg: &Frontend, skipping: bool) -> Action {
-    if skipping { return if matches!(msg, Frontend::Sync) { Action::Sync } else { Action::Ignore }; }
+    if skipping {
+        return match msg {
+            Frontend::Sync => Action::Sync,
+            Frontend::Terminate => Action::Terminate,
+            _ => Action::Ignore,
+        };
+    }
     match msg {
         Frontend::Query(_) => Action::Query,
         Frontend::Parse { .. } | Frontend::Bind { .. } | Frontend::Describe { .. }
@@ -137,6 +143,7 @@ fn send_fatal(io: &mut ConnIo, reporter: &mut ParamReporter, error: &PgError) ->
 /// The command loop (module docs).
 pub fn run(ctx: &mut SessionCtx<'_>, session: &mut Session) -> WireResult<()> {
     let mut idle_since = Instant::now();
+    let mut partial_timeout = false;
     loop {
         if ctx.shared.is_stopping() {
             let error = PgError::new(SqlState::ADMIN_SHUTDOWN, "terminating connection due to administrator command")
@@ -146,18 +153,25 @@ pub fn run(ctx: &mut SessionCtx<'_>, session: &mut Session) -> WireResult<()> {
             return Ok(());
         }
 
-        if !ctx.skipping_until_sync && session.txn_status() == TxnStatus::Idle {
-            let mut io = ctx.io.borrow_mut();
-            notify_out::deliver(&mut io, session)?;
-        }
-
         let polled = {
             let mut io = ctx.io.borrow_mut();
-            io.poll(Some(notify_out::poll_interval(ctx.shared, session)))
+            let has_buffered = io.has_buffered_input();
+            // Skip mid-pipeline notification checks/flushes and NotifyHub locks while pipelined
+            // frames are already buffered; Sync queues notifications before ReadyForQuery.
+            if !has_buffered && !ctx.skipping_until_sync && session.txn_status() == TxnStatus::Idle {
+                notify_out::deliver(&mut io, session)?;
+            }
+            let timeout = if has_buffered && !partial_timeout {
+                ctx.shared.config.idle_poll.max(Duration::from_millis(1))
+            } else {
+                notify_out::poll_interval(ctx.shared, session)
+            };
+            io.poll(Some(timeout))
         };
         match polled {
             Ok(Polled::Eof) => return Ok(()),
             Ok(Polled::TimedOut) => {
+                partial_timeout = true;
                 let status = session.txn_status();
                 let (setting, state, message) = if status != TxnStatus::Idle {
                     ("idle_in_transaction_session_timeout", SqlState(*b"25P03"), "terminating connection due to idle-in-transaction timeout")
@@ -193,6 +207,7 @@ pub fn run(ctx: &mut SessionCtx<'_>, session: &mut Session) -> WireResult<()> {
             }
             Err(e) => return Err(e),
             Ok(Polled::Ready(msg)) => {
+                partial_timeout = false;
                 idle_since = Instant::now();
                 match classify(&msg, ctx.skipping_until_sync) {
                     Action::Ignore => continue,
@@ -212,10 +227,8 @@ pub fn run(ctx: &mut SessionCtx<'_>, session: &mut Session) -> WireResult<()> {
                         return Ok(());
                     }
                 }
-                if !ctx.skipping_until_sync && session.txn_status() == TxnStatus::Idle {
-                    let mut io = ctx.io.borrow_mut();
-                    notify_out::deliver(&mut io, session)?;
-                }
+                // Notifications queued during Query/Sync are already sent before ReadyForQuery,
+                // and any that arrive afterwards are delivered at the top of the next iteration.
             }
         }
     }
@@ -249,7 +262,63 @@ mod tests {
         ];
         for (msg, expected) in cases {
             assert_eq!(classify(&msg, false), expected);
-            assert_eq!(classify(&msg, true), if matches!(msg, Frontend::Sync) { Action::Sync } else { Action::Ignore });
+            let skip_expected = match expected {
+                Action::Sync => Action::Sync,
+                Action::Terminate => Action::Terminate,
+                _ => Action::Ignore,
+            };
+            assert_eq!(classify(&msg, true), skip_expected);
         }
+    }
+
+    #[test]
+    fn pipelined_parse_bind_execute_sync_flushes_once_at_sync() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Arc;
+
+        fn push_frame(buf: &mut Vec<u8>, tag: u8, body: &[u8]) {
+            buf.push(tag);
+            buf.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+            buf.extend_from_slice(body);
+        }
+
+        let db = pgarbor::Database::in_memory().expect("db");
+        let shared = Arc::new(crate::shared::Shared::new(db, crate::ServerConfig::loopback("main")));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+        let (server, _) = listener.accept().expect("accept");
+        let mut io = ConnIo::new(crate::transport::Stream::Tcp(server), 1, &shared.config).expect("io");
+        let mut session = shared.db.session_on(&shared.config.branch_ref(), pgarbor::SessionOptions::default()).expect("session");
+        io.codec = session.text_codec().expect("codec");
+        let initial = session.startup_param_status().expect("startup params");
+        let shared_io = Rc::new(RefCell::new(io));
+        let mut ctx = SessionCtx::new(Rc::clone(&shared_io), &shared, &initial);
+
+        let mut burst = Vec::new();
+        push_frame(&mut burst, b'P', b"\0SELECT 1\0\0\0");
+        push_frame(&mut burst, b'B', b"\0\0\0\0\0\0\0\0");
+        push_frame(&mut burst, b'E', b"\0\0\0\0\0");
+        push_frame(&mut burst, b'S', b"");
+        push_frame(&mut burst, b'X', b"");
+        client.write_all(&burst).expect("write burst");
+
+        run(&mut ctx, &mut session).expect("run");
+        drop(ctx);
+        drop(shared_io);
+
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).expect("read");
+        // ParseComplete('1'), BindComplete('2'), DataRow('D'), CommandComplete('C'), ReadyForQuery('Z')
+        let mut tags = Vec::new();
+        let mut pos = 0;
+        while pos < resp.len() {
+            tags.push(resp[pos]);
+            let len = u32::from_be_bytes(resp[pos + 1..pos + 5].try_into().expect("len")) as usize;
+            pos += 1 + len;
+        }
+        assert_eq!(tags, vec![b'1', b'2', b'D', b'C', b'Z']);
     }
 }

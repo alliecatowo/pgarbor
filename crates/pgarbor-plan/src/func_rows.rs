@@ -30,6 +30,15 @@ pub(crate) fn estimate(env: &CatalogEnv, call: &FuncCallExpr) -> f64 {
 
 /// The answer of support function `support` for a call with `args`.
 fn supported_rows(env: &CatalogEnv, support: Oid, args: &[BoundExpr]) -> Option<f64> {
+    if crate::planner_support::is_test_support(env, support) {
+        // `SupportRequestRows`: the first two arguments, when both are constants; a step is ignored.
+        return match args {
+            [BoundExpr { kind: ExprKind::Const(Datum::Int4(from)), .. }, BoundExpr { kind: ExprKind::Const(Datum::Int4(to)), .. }, ..] => {
+                Some(f64::from(*to) - f64::from(*from) + 1.0)
+            }
+            _ => None,
+        };
+    }
     match env.internal_symbol(support).filter(|_| support != 0)? {
         "generate_series_int4_support" | "generate_series_int8_support" => series(args, |v| match v {
             Datum::Int4(n) => Some(f64::from(*n)),

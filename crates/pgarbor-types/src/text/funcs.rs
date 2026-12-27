@@ -54,7 +54,11 @@ use crate::func::{FuncImpl, ScalarFn};
 use crate::io;
 use crate::oids;
 use crate::text::collate::{nondeterministic, refuse_nondeterministic, TextOrder};
-use crate::text::encoding::{server_bytes, server_length, server_text, unicode_to_server, UTF8};
+use crate::text::encoding::{
+    announced_length, decode_raw_bytes, encode_raw_bytes, has_raw_bytes, invalid_character,
+    mbcharcliplen_chars, mbstrlen_with_len, server_bytes, server_length, server_text,
+    unicode_to_server, UTF8,
+};
 use crate::text::io::{bpchar_trimmed, truncate_name};
 use super::size_limit::MAX_ALLOC_SIZE;
 use pgarbor_common::{PgError, Result, SqlState};
@@ -319,11 +323,15 @@ fn cmp_args(a: &[Datum], ctx: &FuncCtx, how: Compare) -> Result<i32> {
     if matches!(how, Compare::Bpchar | Compare::BpcharPattern) {
         (x, y) = (bpchar_trimmed(x), bpchar_trimmed(y));
     }
+    let encoding = ctx.env.database_text().encoding;
     match ctx.env.text_order() {
         TextOrder::Icu(_) | TextOrder::Indeterminate if matches!(how, Compare::Text | Compare::Bpchar) => {
             Ok(ctx.env.text_order().compare(x, y)? as i32)
         }
-        TextOrder::Bytes(encoding) => Ok(str_cmp(&server_bytes(encoding, x), &server_bytes(encoding, y))),
+        TextOrder::Bytes(enc) => Ok(str_cmp(&server_bytes(enc, x), &server_bytes(enc, y))),
+        _ if encoding == UTF8 && (has_raw_bytes(x) || has_raw_bytes(y)) => {
+            Ok(str_cmp(&decode_raw_bytes(x), &decode_raw_bytes(y)))
+        }
         _ => Ok(str_cmp(x.as_bytes(), y.as_bytes())),
     }
 }
@@ -555,22 +563,42 @@ pub(crate) fn check_value_size(len: usize) -> Result<()> {
     Err(PgError::internal(format!("invalid memory alloc request size {}", len.saturating_add(HEADER))))
 }
 
-fn textcat(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    let x = text_arg(a, 0)?;
-    let y = text_arg(a, 1)?;
-    check_value_size(x.len() + y.len())?;
+fn concat_text(encoding: i32, x: &str, y: &str) -> Result<String> {
+    if encoding == UTF8 && (has_raw_bytes(x) || has_raw_bytes(y)) {
+        let bx = decode_raw_bytes(x);
+        let by = decode_raw_bytes(y);
+        check_value_size(bx.len().saturating_add(by.len()))?;
+        let mut out = Vec::with_capacity(bx.len() + by.len());
+        out.extend_from_slice(&bx);
+        out.extend_from_slice(&by);
+        return Ok(encode_raw_bytes(&out));
+    }
+    check_value_size(x.len().saturating_add(y.len()))?;
     let mut s = String::with_capacity(x.len() + y.len());
     s.push_str(x);
     s.push_str(y);
-    Ok(Datum::Text(s))
+    Ok(s)
 }
 
-fn textlen(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Int4(char_count_i32(text_arg(a, 0)?)?))
+fn char_len_i32(ctx: &FuncCtx, s: &str) -> Result<i32> {
+    if ctx.env.database_text().encoding == UTF8 && has_raw_bytes(s) {
+        return i32::try_from(mbstrlen_with_len(UTF8, &decode_raw_bytes(s))?).map_err(|_| int4_overflow());
+    }
+    char_count_i32(s)
 }
 
-fn bpcharlen(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Int4(char_count_i32(bpchar_trimmed(text_arg(a, 0)?))?))
+fn textcat(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let x = text_arg(a, 0)?;
+    let y = text_arg(a, 1)?;
+    Ok(Datum::Text(concat_text(ctx.env.database_text().encoding, x, y)?))
+}
+
+fn textlen(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    Ok(Datum::Int4(char_len_i32(ctx, text_arg(a, 0)?)?))
+}
+
+fn bpcharlen(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    Ok(Datum::Int4(char_len_i32(ctx, bpchar_trimmed(text_arg(a, 0)?))?))
 }
 
 fn textoctetlen(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
@@ -605,21 +633,71 @@ fn substring_impl(s: &str, start: i64, length: Option<i64>) -> Result<String> {
     }
 }
 
-fn text_substr(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+/// PG `text_substring` with raw UTF-8 byte handling (stops at NUL, raises 22021 on incomplete
+/// multibyte characters within the requested slice).
+fn substring_raw(encoding: i32, s: &str, start: i64, length: Option<i64>) -> Result<String> {
+    if encoding != UTF8 || !has_raw_bytes(s) {
+        return substring_impl(s, start, length);
+    }
+    let raw = decode_raw_bytes(s);
+    let s1 = start.max(1);
+    let (slice_strlen, e1) = match length {
+        None => {
+            let sl = mbstrlen_with_len(UTF8, &raw)? as i64;
+            (sl, 1 + sl)
+        }
+        Some(l) if l < 0 => return Err(negative_substring()),
+        Some(l) => match (i32::try_from(start), i32::try_from(l)) {
+            (Ok(s32), Ok(l32)) => match s32.checked_add(l32) {
+                None => {
+                    let sl = mbstrlen_with_len(UTF8, &raw)? as i64;
+                    (sl, 1 + sl)
+                }
+                Some(e) if e <= 1 => return Ok(String::new()),
+                Some(e) => {
+                    let sl = mbcharcliplen_chars(UTF8, &raw, (e - 1) as usize)? as i64;
+                    (sl, (s1 + (e as i64 - s1)).min(1 + sl))
+                }
+            },
+            _ => {
+                let e = start.saturating_add(l);
+                if e <= 1 {
+                    return Ok(String::new());
+                }
+                let sl = mbcharcliplen_chars(UTF8, &raw, (e - 1) as usize)? as i64;
+                (sl, e.min(1 + sl))
+            }
+        },
+    };
+    if s1 > slice_strlen {
+        return Ok(String::new());
+    }
+    let mut pos = 0usize;
+    for _ in 0..(s1 - 1) {
+        pos = (pos + announced_length(UTF8, &raw[pos..])).min(raw.len());
+    }
+    let byte_start = pos;
+    for _ in s1..e1 {
+        pos = (pos + announced_length(UTF8, &raw[pos..])).min(raw.len());
+    }
+    Ok(encode_raw_bytes(&raw[byte_start..pos]))
+}
+
+fn text_substr(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let s = text_arg(a, 0)?;
     let start = int4_arg(a, 1)? as i64;
     let len = int4_arg(a, 2)? as i64;
-    Ok(Datum::Text(substring_impl(s, start, Some(len))?))
+    Ok(Datum::Text(substring_raw(ctx.env.database_text().encoding, s, start, Some(len))?))
 }
 
-fn text_substr_no_len(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn text_substr_no_len(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let s = text_arg(a, 0)?;
     let start = int4_arg(a, 1)? as i64;
-    Ok(Datum::Text(substring_impl(s, start, None)?))
+    Ok(Datum::Text(substring_raw(ctx.env.database_text().encoding, s, start, None)?))
 }
 
 /// PG `text_overlay`: `substring(s, 1, sp - 1) || placing || substring(s, sp + sl)`.
-fn overlay_impl(s: &str, placing: &str, sp: i32, sl: i32) -> Result<Datum> {
+fn overlay_impl(encoding: i32, s: &str, placing: &str, sp: i32, sl: i32) -> Result<Datum> {
     if sp <= 0 {
         return Err(negative_substring());
     }
@@ -627,29 +705,26 @@ fn overlay_impl(s: &str, placing: &str, sp: i32, sl: i32) -> Result<Datum> {
     if end > i32::MAX as i64 || end < i32::MIN as i64 {
         return Err(int4_overflow());
     }
-    let head = substring_impl(s, 1, Some(sp as i64 - 1))?;
-    let tail = substring_impl(s, end, None)?;
-    let mut out = String::with_capacity(head.len() + placing.len() + tail.len());
-    out.push_str(&head);
-    out.push_str(placing);
-    out.push_str(&tail);
-    Ok(Datum::Text(out))
+    let head = substring_raw(encoding, s, 1, Some(sp as i64 - 1))?;
+    let tail = substring_raw(encoding, s, end, None)?;
+    let joined = concat_text(encoding, &head, placing)?;
+    Ok(Datum::Text(concat_text(encoding, &joined, &tail)?))
 }
 
-fn textoverlay(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn textoverlay(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let s = text_arg(a, 0)?;
     let placing = text_arg(a, 1)?;
     let sp = int4_arg(a, 2)?;
     let sl = int4_arg(a, 3)?;
-    overlay_impl(s, placing, sp, sl)
+    overlay_impl(ctx.env.database_text().encoding, s, placing, sp, sl)
 }
 
-fn textoverlay_no_len(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn textoverlay_no_len(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let s = text_arg(a, 0)?;
     let placing = text_arg(a, 1)?;
     let sp = int4_arg(a, 2)?;
-    let sl = char_count_i32(placing)?;
-    overlay_impl(s, placing, sp, sl)
+    let sl = char_len_i32(ctx, placing)?;
+    overlay_impl(ctx.env.database_text().encoding, s, placing, sp, sl)
 }
 
 /// 1-based character position of `needle` in `s`, 0 if absent, 1 for an empty needle.
@@ -922,14 +997,52 @@ fn translate(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     Ok(Datum::Text(out))
 }
 
-fn text_reverse(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Text(text_arg(a, 0)?.chars().rev().collect()))
+fn text_reverse(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let s = text_arg(a, 0)?;
+    if ctx.env.database_text().encoding == UTF8 && has_raw_bytes(s) {
+        let raw = decode_raw_bytes(s);
+        let mut out = vec![0u8; raw.len()];
+        let mut p = 0;
+        let mut dst = raw.len();
+        while p < raw.len() {
+            let rest = &raw[p..];
+            let sz = announced_length(UTF8, rest);
+            if sz > rest.len() {
+                return Err(invalid_character(UTF8, rest));
+            }
+            dst -= sz;
+            out[dst..dst + sz].copy_from_slice(&rest[..sz]);
+            p += sz;
+        }
+        return Ok(Datum::Text(encode_raw_bytes(&out)));
+    }
+    Ok(Datum::Text(s.chars().rev().collect()))
 }
 
 /// `left(s, n)`: first n characters; a negative n keeps all but the last |n|.
-fn text_left(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn text_left(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let s = text_arg(a, 0)?;
     let n = int4_arg(a, 1)? as i64;
+    if ctx.env.database_text().encoding == UTF8 && has_raw_bytes(s) {
+        let raw = decode_raw_bytes(s);
+        let keep = if n < 0 {
+            (mbstrlen_with_len(UTF8, &raw)? as i64 + n).max(0) as usize
+        } else {
+            n as usize
+        };
+        let mut pos = 0usize;
+        for _ in 0..keep {
+            if pos >= raw.len() || raw[pos] == 0 {
+                break;
+            }
+            let sz = announced_length(UTF8, &raw[pos..]);
+            if pos + sz > raw.len() {
+                return Err(invalid_character(UTF8, &raw[pos..]));
+            }
+            pos += sz;
+        }
+        return Ok(Datum::Text(encode_raw_bytes(&raw[..pos])));
+    }
     let keep: usize = if n < 0 {
         let c = s.chars().count() as i64 + n;
         if c < 0 {
@@ -944,9 +1057,30 @@ fn text_left(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 }
 
 /// `right(s, n)`: last n characters; a negative n drops the first |n|.
-fn text_right(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn text_right(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let s = text_arg(a, 0)?;
     let n = int4_arg(a, 1)? as i64;
+    if ctx.env.database_text().encoding == UTF8 && has_raw_bytes(s) {
+        let raw = decode_raw_bytes(s);
+        let skip = if n < 0 {
+            (-n) as usize
+        } else {
+            let len = mbstrlen_with_len(UTF8, &raw)? as i64;
+            (len - n).max(0) as usize
+        };
+        let mut pos = 0usize;
+        for _ in 0..skip {
+            if pos >= raw.len() || raw[pos] == 0 {
+                break;
+            }
+            let sz = announced_length(UTF8, &raw[pos..]);
+            if pos + sz > raw.len() {
+                return Err(invalid_character(UTF8, &raw[pos..]));
+            }
+            pos += sz;
+        }
+        return Ok(Datum::Text(encode_raw_bytes(&raw[pos..])));
+    }
     let skip: usize = if n < 0 {
         // The negation is done in 64 bits, so the smallest int4 skips every character (18.7).
         (-n) as usize
@@ -962,11 +1096,47 @@ fn text_right(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 }
 
 fn ascii(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
-    let first = text_arg(a, 0)?.chars().next();
+    let s = text_arg(a, 0)?;
     if ctx.env.database_text().encoding != UTF8 {
+        let first = s.chars().next();
         let byte = first.and_then(|c| ctx.server_bytes(c.encode_utf8(&mut [0; 4])).first().copied());
         return Ok(Datum::Int4(byte.unwrap_or(0).into()));
     }
+    if has_raw_bytes(s) {
+        let raw = decode_raw_bytes(s);
+        let Some(&lead) = raw.first() else {
+            return Ok(Datum::Int4(0));
+        };
+        if lead <= 127 {
+            return Ok(Datum::Int4(i32::from(lead)));
+        }
+        let invalid_utf8 = || {
+            PgError::new(
+                SqlState::CHARACTER_NOT_IN_REPERTOIRE,
+                "invalid byte sequence for encoding \"UTF8\"",
+            )
+        };
+        let (mut result, tbytes) = if lead >= 0xF0 {
+            (i32::from(lead & 0x07), 3)
+        } else if lead >= 0xE0 {
+            (i32::from(lead & 0x0F), 2)
+        } else if lead > 0xC0 {
+            (i32::from(lead & 0x1F), 1)
+        } else {
+            return Err(invalid_utf8());
+        };
+        if tbytes >= raw.len() {
+            return Err(invalid_utf8());
+        }
+        for &cont in &raw[1..=tbytes] {
+            if cont & 0xC0 != 0x80 {
+                return Err(invalid_utf8());
+            }
+            result = (result << 6) + i32::from(cont & 0x3F);
+        }
+        return Ok(Datum::Int4(result));
+    }
+    let first = s.chars().next();
     Ok(Datum::Int4(first.map(|c| c as i32).unwrap_or(0)))
 }
 
@@ -1146,16 +1316,14 @@ fn cast_to_text(ctx: &FuncCtx, ty: TypeId, d: &Datum) -> Result<String> {
 fn textanycat(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let head = text_arg(a, 0)?;
     let tail = cast_to_text(ctx, ctx.arg_type(1), datum_arg(a, 1)?)?;
-    check_value_size(head.len() + tail.len())?;
-    Ok(Datum::Text(format!("{head}{tail}")))
+    Ok(Datum::Text(concat_text(ctx.env.database_text().encoding, head, &tail)?))
 }
 
 /// SQL-language `anytextcat` (oid 2004): `anynonarray || text`.
 fn anytextcat(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let head = cast_to_text(ctx, ctx.arg_type(0), datum_arg(a, 0)?)?;
     let tail = text_arg(a, 1)?;
-    check_value_size(head.len() + tail.len())?;
-    Ok(Datum::Text(format!("{head}{tail}")))
+    Ok(Datum::Text(concat_text(ctx.env.database_text().encoding, &head, tail)?))
 }
 
 #[cfg(test)]
@@ -1319,6 +1487,56 @@ mod tests {
     #[test]
     fn hash_fixture() {
         assert_eq!(call(400, &[t("abc")], &[]).unwrap(), i(-785388649));
+    }
+
+    #[test]
+    fn raw_byte_utf8_string_functions_match_pg18() {
+        let enc = encode_raw_bytes;
+        let good = Datum::Text(enc(b"caf\xc3\xa9"));
+        let trunc = Datum::Text(enc(b"caf\xc3"));
+        let with_nul = Datum::Text(enc(b"caf\xc3\xa9\x00dcba"));
+        let trunc_nul = Datum::Text(enc(b"caf\xc3\x00dcba"));
+        // concat merges adjacent bytes canonically
+        assert_eq!(call(1258, &[t("caf"), Datum::Text(enc(b"\xc3"))], &[]).unwrap(), trunc);
+        assert_eq!(call(1258, &[Datum::Text(enc(b"\xc3")), Datum::Text(enc(b"\xa9"))], &[]).unwrap(), t("é"));
+        // length (oid 1317 = textlen), octet_length (oid 1374 = textoctetlen)
+        assert_eq!(call(1317, &[good.clone()], &[]).unwrap(), i(4));
+        assert_eq!(call(1317, &[trunc.clone()], &[]).unwrap_err().message, "invalid byte sequence for encoding \"UTF8\": 0xc3");
+        assert_eq!(call(1317, &[with_nul.clone()], &[]).unwrap(), i(4));
+        assert_eq!(call(1317, &[trunc_nul.clone()], &[]).unwrap(), i(8));
+        assert_eq!(call(1374, &[trunc.clone()], &[]).unwrap(), i(4));
+        assert_eq!(call(1374, &[with_nul.clone()], &[]).unwrap(), i(10));
+        assert_eq!(call(1374, &[trunc_nul.clone()], &[]).unwrap(), i(9));
+        // substr (oid 877)
+        assert_eq!(call(877, &[trunc.clone(), i(1), i(3)], &[]).unwrap(), t("caf"));
+        assert_eq!(call(877, &[trunc.clone(), i(1), i(4)], &[]).unwrap_err().message, "invalid byte sequence for encoding \"UTF8\": 0xc3");
+        assert_eq!(call(877, &[with_nul.clone(), i(5), i(1)], &[]).unwrap(), t(""));
+        assert_eq!(call(877, &[trunc_nul.clone(), i(4), i(1)], &[]).unwrap(), Datum::Text(enc(b"\xc3\x00")));
+        assert_eq!(call(877, &[trunc_nul.clone(), i(5), i(1)], &[]).unwrap(), t("d"));
+        // reverse (oid 3062)
+        assert_eq!(call(3062, &[good], &[]).unwrap(), t("éfac"));
+        assert_eq!(call(3062, &[trunc], &[]).unwrap_err().message, "invalid byte sequence for encoding \"UTF8\": 0xc3");
+        assert_eq!(call(3062, &[with_nul.clone()], &[]).unwrap(), Datum::Text(enc(b"abcd\x00\xc3\xa9fac")));
+        let rev2 = call(3062, &[call(3062, &[with_nul.clone()], &[]).unwrap()], &[]).unwrap();
+        assert_eq!(rev2, with_nul);
+        assert_eq!(call(3062, &[trunc_nul], &[]).unwrap(), Datum::Text(enc(b"abcd\xc3\x00fac")));
+        // ascii (oid 1620)
+        for bad in [
+            &b"\xc3"[..], b"\xe2", b"\xe2\x82", b"\xf0", b"\xf0\x9f", b"\xf0\x9f\x98", b"\xc3\xff", b"\x80",
+        ] {
+            let e = call(1620, &[Datum::Text(enc(bad))], &[]).unwrap_err();
+            assert_eq!(e.sqlstate, SqlState::CHARACTER_NOT_IN_REPERTOIRE);
+            assert_eq!(e.message, "invalid byte sequence for encoding \"UTF8\"");
+        }
+        // toast slice case: incomplete char diagnosed iff inside requested substring
+        let mut toast = "…".repeat(4000).into_bytes();
+        toast.extend_from_slice(b"\xe2\x80");
+        let toast_d = Datum::Text(enc(&toast));
+        assert_eq!(call(877, &[toast_d.clone(), i(4000), i(1)], &[]).unwrap(), t("…"));
+        assert_eq!(
+            call(877, &[toast_d, i(4001), i(1)], &[]).unwrap_err().message,
+            "invalid byte sequence for encoding \"UTF8\": 0xe2 0x80"
+        );
     }
 }
 

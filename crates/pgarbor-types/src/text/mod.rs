@@ -9,6 +9,8 @@ pub mod icu_rules;
 mod tailoring;
 pub mod format;
 pub mod encoding;
+mod encoding_cjk_data;
+mod encoding_conv;
 mod encoding_data;
 mod encoding_mb;
 mod encoding_mb_data;

@@ -213,7 +213,9 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
             let lateral_here = *lateral && lateral_ok;
             if lateral_here {
                 let outer = std::mem::replace(&mut b.scope_mut()?.in_from_subquery, true);
+                let prev_lateral = push_lateral_active_scope(b)?;
                 let result = bind_derived(b, subquery, true, alias.as_ref());
+                restore_lateral_active_scope(b, prev_lateral);
                 b.scope_mut()?.in_from_subquery = outer;
                 return result;
             }
@@ -244,9 +246,10 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
             }
             let base = b.scope()?.namespace.len();
             let outer = b.scope()?.alias_floor;
-            if alias.is_some() {
-                b.scope_mut()?.alias_floor = base;
-            }
+            // PG `parse_clause.c`: conflicts with items outside the parenthesized join are checked
+            // after the join subtree finishes binding, so a LATERAL reference inside sees ambiguity
+            // (42P09) instead of failing eagerly with duplicate alias (42712).
+            b.scope_mut()?.alias_floor = base;
             let item = bind_joined(b, table_with_joins, lateral_ok);
             b.scope_mut()?.alias_floor = outer;
             let mut item = item?;
@@ -255,6 +258,8 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
                 if let FromItem::Join(j) = &mut item {
                     j.alias = Some(named);
                 }
+            } else {
+                check_namespace_conflicts(b.scope()?, outer, base)?;
             }
             Ok(item)
         }
@@ -287,12 +292,7 @@ pub fn relation_range_entry(b: &Binder, rel: &Relation, alias: Option<&str>, onl
     let columns = rel
         .columns
         .iter()
-        .map(|c| RangeColumn {
-            name: c.name.clone(),
-            ty: c.type_id.clone(),
-            dropped: c.dropped,
-            mark: column_mark(shape.as_ref(), c.attnum, c.dropped),
-        })
+        .map(|c| stored_column(shape.as_ref(), c.attnum, &c.name, c.type_id.clone(), c.dropped))
         .collect();
     Ok(RangeEntry {
         kind: RangeKind::Relation {
@@ -323,13 +323,20 @@ fn composite_columns(b: &Binder, rowtype: Oid, fields: &[CompositeField]) -> Vec
     let shape = shape.map(|s| RelShape { natts: s.function_natts.unwrap_or(s.natts), ..s });
     (1i16..)
         .zip(fields)
-        .map(|(attnum, f)| RangeColumn {
-            name: f.name.clone(),
-            ty: f.type_id,
-            dropped: f.dropped,
-            mark: column_mark(shape.as_ref(), attnum, f.dropped),
-        })
+        .map(|(attnum, f)| stored_column(shape.as_ref(), attnum, &f.name, f.type_id, f.dropped))
         .collect()
+}
+
+/// The range column of attribute `attnum`, as the stored text being bound sees it.
+fn stored_column(shape: Option<&RelShape>, attnum: i16, name: &str, ty: TypeId, dropped: bool) -> RangeColumn {
+    let lost = shape.and_then(|s| s.lost.iter().find(|l| l.attnum == attnum));
+    match lost {
+        Some(l) if dropped => RangeColumn { name: l.name.clone(), ty: TypeId::of(l.type_id), dropped: false, mark: ColumnMark::Gone },
+        Some(l) if l.type_id != ty.oid => {
+            RangeColumn { name: name.to_string(), ty: TypeId::of(l.type_id), dropped: false, mark: ColumnMark::Retyped(ty.oid) }
+        }
+        _ => RangeColumn { name: name.to_string(), ty, dropped, mark: column_mark(shape, attnum, dropped) },
+    }
 }
 
 /// What column `attnum` of a relation with the recorded columns `shape` is to the stored text.
@@ -354,7 +361,7 @@ pub fn apply_column_aliases(b: &mut Binder, entry: &mut RangeEntry, alias: &Tabl
     }
     let takes_alias = |c: &RangeColumn| match c.mark {
         ColumnMark::DroppedSince => true,
-        ColumnMark::Newer => false,
+        ColumnMark::Newer | ColumnMark::Gone => false,
         _ => !c.dropped,
     };
     let available = entry.columns.iter().filter(|c| takes_alias(c)).count();
@@ -368,7 +375,9 @@ pub fn apply_column_aliases(b: &mut Binder, entry: &mut RangeEntry, alias: &Tabl
             Some(n) if col.dropped => drop(n),
             Some(n) => {
                 col.name = n;
-                col.mark = ColumnMark::Aliased;
+                if col.mark == ColumnMark::Plain {
+                    col.mark = ColumnMark::Aliased;
+                }
             }
             None => break,
         }
@@ -409,6 +418,67 @@ fn check_database(b: &Binder, qn: &QualName) -> Result<()> {
     if let Some(cat) = qn.catalog.as_deref() {
         if cat != b.ctx.session.database.as_str() {
             return Err(diag::cross_database_relation(&format!("{}.{}", cat, qn.display()), qn.pos));
+        }
+    }
+    Ok(())
+}
+
+/// Scratch key tracking enclosing scope indices currently binding a `LATERAL` derived table.
+pub(super) const LATERAL_ACTIVE_SCOPES: &str = "lateral_active_scopes";
+
+fn push_lateral_active_scope(b: &mut Binder) -> Result<Option<String>> {
+    let level = b.scopes.len().checked_sub(1).ok_or_else(|| PgError::internal("binder: no open query scope"))?;
+    let prev = b.scratch.get(LATERAL_ACTIVE_SCOPES).cloned();
+    let next = match &prev {
+        Some(existing) if !existing.is_empty() => format!("{existing},{level}"),
+        _ => level.to_string(),
+    };
+    b.scratch.insert(LATERAL_ACTIVE_SCOPES, next);
+    Ok(prev)
+}
+
+fn restore_lateral_active_scope(b: &mut Binder, prev: Option<String>) {
+    match prev {
+        Some(value) => {
+            b.scratch.insert(LATERAL_ACTIVE_SCOPES, value);
+        }
+        None => {
+            b.scratch.remove(LATERAL_ACTIVE_SCOPES);
+        }
+    }
+}
+
+/// PG `checkNameSpaceConflicts(pstate, namespace[outer..base], namespace[base..])` for an unaliased
+/// parenthesized join once its subtree has finished binding.
+fn check_namespace_conflicts(scope: &scope::QueryScope, outer: usize, base: usize) -> Result<()> {
+    let plain_rel = |item: &scope::NsItem| -> Option<Oid> {
+        let idx = (item.rt_index? as usize).checked_sub(1)?;
+        let entry = scope.range_table.get(idx)?;
+        if entry.written_alias || matches!(entry.kind, RangeKind::Relation { pseudo: Some(_), .. }) {
+            return None;
+        }
+        match item.view {
+            Some(view) => Some(view.oid),
+            None => entry.relation_oid(),
+        }
+    };
+    let lhs = scope.namespace.get(outer..base).unwrap_or(&[]);
+    let rhs = scope.namespace.get(base..).unwrap_or(&[]);
+    for ns1 in lhs {
+        if !ns1.rel_visible {
+            continue;
+        }
+        let Some(alias1) = ns1.alias.as_deref() else { continue };
+        let rel1 = plain_rel(ns1);
+        for ns2 in rhs {
+            if !ns2.rel_visible || ns2.alias.as_deref() != Some(alias1) {
+                continue;
+            }
+            let rel2 = plain_rel(ns2);
+            if rel1.is_some() && rel2.is_some() && rel1 != rel2 {
+                continue;
+            }
+            return Err(diag::duplicate_alias(alias1, None));
         }
     }
     Ok(())
@@ -526,7 +596,7 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
                 columns,
                 lateral: false,
                 visible: true,
-                written_alias: false,
+                written_alias: alias.is_some(),
                 access: AccessNeeded { check_as: b.check_as, ..select_access() },
             };
             if let Some(a) = alias {
@@ -577,7 +647,7 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
         b.inherited.push(rel.oid);
     }
     let mut entry = relation_range_entry(b, rel, alias_name.as_deref(), only)?;
-    entry.written_alias = alias.is_some();
+    entry.written_alias = alias.is_some() && !alias_name.as_deref().is_some_and(|a| b.env.stored_alias_is_generated(a));
     if let Some(a) = alias {
         apply_column_aliases(b, &mut entry, a)?;
     }
@@ -654,6 +724,10 @@ pub(super) fn bind_view_query(b: &mut Binder, rel: &Relation, pos: Option<u32>) 
         if !b.deps.contains(&dep) {
             b.deps.push(dep);
         }
+    }
+    // Only a statement that would run the view is refused, not one that stores a reference to it.
+    if !b.storing_definition {
+        b.env.check_view_access(rel.oid, &rel.name)?;
     }
     if !b.views.contains(&rel.oid) {
         b.views.push(rel.oid);
@@ -1165,14 +1239,58 @@ fn bind_tablesample(b: &mut Binder, item: &FromItem, rel_pos: Option<u32>, claus
     let names = &clause.method.name.0[1..];
     let method_pos = names.first().and_then(|p| p.as_ident()).and_then(|i| b.pos(&ObjectName(vec![ObjectNamePart::Identifier(i.clone())])));
     let parts: Vec<String> = names.iter().filter_map(|p| p.as_ident()).map(|i| b.ident(i)).collect();
-    let method = match parts.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["bernoulli"] | ["pg_catalog", "bernoulli"] => SampleMethod::Bernoulli,
-        ["system"] | ["pg_catalog", "system"] => SampleMethod::System,
-        _ => {
-            return Err(at(
-                PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablesample method {} does not exist", parts.join("."))),
-                method_pos,
-            ))
+    let (method, arg_type) = match parts.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["bernoulli"] | ["pg_catalog", "bernoulli"] => (SampleMethod::Bernoulli, TypeId::of(oids::FLOAT4)),
+        ["system"] | ["pg_catalog", "system"] => (SampleMethod::System, TypeId::of(oids::FLOAT4)),
+        other => {
+            // Check installed `tsm_system_rows` / `tsm_system_time` extension handlers.
+            let (target_schema, target_name) = match other {
+                [name] => (None, *name),
+                [schema, name] => (Some(*schema), *name),
+                _ => {
+                    return Err(at(
+                        PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablesample method {} does not exist", parts.join("."))),
+                        method_pos,
+                    ));
+                }
+            };
+            let snap = b.env.snapshot();
+            let handler_sym = b.env.path().effective_for_relations.iter().find_map(|ns_oid| {
+                let ns_match = match target_schema {
+                    Some(s) => snap.namespace(*ns_oid).is_some_and(|n| n.name == s),
+                    None => true,
+                };
+                if !ns_match {
+                    return None;
+                }
+                snap.functions_in_namespace(*ns_oid, target_name).into_iter().find_map(|f| {
+                    if matches!(f.body.as_str(), "tsm_system_rows_handler" | "tsm_system_time_handler") {
+                        Some(f.body.as_str())
+                    } else {
+                        None
+                    }
+                })
+            });
+            let Some(sym) = handler_sym else {
+                return Err(at(
+                    PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablesample method {} does not exist", parts.join("."))),
+                    method_pos,
+                ));
+            };
+            if clause.repeatable.is_some() {
+                return Err(at(
+                    PgError::new(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        format!("tablesample method {} does not support REPEATABLE", parts.join(".")),
+                    ),
+                    method_pos,
+                ));
+            }
+            if sym == "tsm_system_rows_handler" {
+                (SampleMethod::SystemRows, TypeId::of(oids::INT8))
+            } else {
+                (SampleMethod::SystemTime, TypeId::of(oids::FLOAT8))
+            }
         }
     };
     let args = sample_args(clause.method)?;
@@ -1201,7 +1319,7 @@ fn bind_tablesample(b: &mut Binder, item: &FromItem, rel_pos: Option<u32>, claus
     );
     let bound = (|| {
         let arg = expr::bind_arg(b, percent, ExprCtx::function_in_from())?;
-        let percent = coerce::coerce_to_specific(b, &arg, TypeId::of(oids::FLOAT4), "TABLESAMPLE")?;
+        let percent = coerce::coerce_to_specific(b, &arg, arg_type, "TABLESAMPLE")?;
         let repeatable = match seed {
             Some(e) => {
                 let arg = expr::bind_arg(b, e, ExprCtx::function_in_from())?;
@@ -1451,9 +1569,21 @@ fn bind_rows_from(
 /// types are resolved from the call's actual argument types; unnamed outputs are `columnN`.
 pub(super) fn function_out_columns(b: &Binder, func_oid: Option<Oid>, call: &BoundExpr) -> Vec<(String, Oid)> {
     let Some(oid) = func_oid else { return Vec::new() };
+    let actual: Vec<Oid> = match &call.kind {
+        ExprKind::FuncCall(fc) => fc.args.iter().map(|a| a.ty.oid).collect(),
+        _ => Vec::new(),
+    };
+    let resolved = |ty: Oid, declared_in: &[Oid]| {
+        if pgarbor_types::registry::is_polymorphic(ty) && actual.len() == declared_in.len() {
+            if let Ok(t) = pgarbor_types::resolve::polymorphic::enforce_generic_type_consistency(b.env, &actual, declared_in, ty) {
+                return t.1;
+            }
+        }
+        ty
+    };
     if oid < 16384 {
         return builtin_proc(oid)
-            .map(|p| p.out_columns().into_iter().map(|(n, t)| (n.to_string(), t)).collect())
+            .map(|p| p.out_columns().into_iter().map(|(n, t)| (n.to_string(), resolved(t, p.arg_types))).collect())
             .unwrap_or_default();
     }
     let Some(f) = b.env.snapshot().function(oid) else { return Vec::new() };
@@ -1468,19 +1598,10 @@ pub(super) fn function_out_columns(b: &Binder, func_oid: Option<Oid>, call: &Bou
         return Vec::new();
     }
     let declared_in: Vec<Oid> = f.in_arg_types();
-    let actual: Vec<Oid> = match &call.kind {
-        ExprKind::FuncCall(fc) => fc.args.iter().map(|a| a.ty.oid).collect(),
-        _ => Vec::new(),
-    };
     outs.iter()
         .enumerate()
         .map(|(i, (_, a))| {
-            let mut ty = a.type_oid;
-            if pgarbor_types::registry::is_polymorphic(ty) && actual.len() == declared_in.len() {
-                if let Ok(t) = pgarbor_types::resolve::polymorphic::enforce_generic_type_consistency(b.env, &actual, &declared_in, ty) {
-                    ty = t.1;
-                }
-            }
+            let ty = resolved(a.type_oid, &declared_in);
             let name = if a.name.is_empty() { format!("column{}", i + 1) } else { a.name.clone() };
             (name, ty)
         })
@@ -1796,5 +1917,32 @@ mod tests {
         assert_eq!(entry.columns.len(), 1);
         assert_eq!(entry.columns[0].name, "g");
         assert_eq!(entry.columns[0].ty, TypeId::of(oids::INT4));
+    }
+
+    #[test]
+    fn nested_join_defers_outer_alias_conflict_for_lateral_ambiguity() {
+        let (_kv, env) = testing::bootstrapped().expect("bootstrap");
+        let ctx = ctx_for(&env);
+
+        for sql in [
+            "SELECT * FROM pg_catalog.pg_class x CROSS JOIN (pg_catalog.pg_type x CROSS JOIN LATERAL (SELECT x.oid) ss)",
+            "SELECT * FROM pg_catalog.pg_class x, (pg_catalog.pg_type x CROSS JOIN LATERAL (SELECT x.oid) ss)",
+        ] {
+            let raw = crate::parser::parse_one(sql).expect("parse");
+            let err = crate::binder::bind(&raw, &ctx).expect_err("ambiguous x");
+            assert_eq!(err.sqlstate.code(), "42P09", "{sql}: {err:?}");
+            assert_eq!(err.message, "table reference \"x\" is ambiguous", "{sql}");
+            assert!(err.position.is_some(), "{sql}: expected position");
+        }
+
+        for sql in [
+            "SELECT * FROM pg_catalog.pg_class x CROSS JOIN (pg_catalog.pg_type x CROSS JOIN pg_catalog.pg_proc y)",
+            "SELECT * FROM pg_catalog.pg_class x, (pg_catalog.pg_type x CROSS JOIN pg_catalog.pg_proc y)",
+        ] {
+            let raw = crate::parser::parse_one(sql).expect("parse");
+            let err = crate::binder::bind(&raw, &ctx).expect_err("duplicate x");
+            assert_eq!(err.sqlstate, SqlState::DUPLICATE_ALIAS, "{sql}: {err:?}");
+            assert_eq!(err.message, "table name \"x\" specified more than once", "{sql}");
+        }
     }
 }

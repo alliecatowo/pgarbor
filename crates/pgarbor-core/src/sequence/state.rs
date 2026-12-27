@@ -37,7 +37,7 @@
 //! - Persisted image when logging: `{last_value: value after advancing over all `fetch` values,
 //!   log_cnt: 0, is_called: true}` — what a crash recovers to (values skip, never repeat).
 use crate::error;
-use pgarbor_common::{Oid, PgError, RelId, Result, SqlState};
+use pgarbor_common::{Oid, PgError, RelId, Result, SqlState, TxnId};
 use std::collections::HashMap;
 
 /// PG SEQ_LOG_VALS.
@@ -264,6 +264,8 @@ pub struct SessionSequences {
     pub cached: HashMap<(Oid, RelId), std::collections::VecDeque<i64>>,
     /// (database oid, seq relid) → the sequence's revocation count when `cached` was reserved.
     pub cached_at: HashMap<(Oid, RelId), u64>,
+    /// Transaction that last advanced a persistent sequence while its durability ceiling was pending.
+    pub(crate) pending_txn: Option<TxnId>,
 }
 
 #[cfg(test)]

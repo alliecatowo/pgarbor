@@ -25,7 +25,7 @@ use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_sql::ir::{BoundExpr, BoundVacuum, IndexCleanup};
-use pgarbor_types::physical::{stored_row, value_size};
+use pgarbor_types::physical::{btree_dedup_pages, stored_row, value_size};
 use pgarbor_types::{Datum, TypeEnv, TypeId};
 
 use self::column::{column_stats, ColumnSpec};
@@ -37,7 +37,7 @@ use crate::index_method::{self, brin, compared};
 use crate::rowstore::HeapCursor;
 use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::{self, IndexDesc, TableDesc};
-use crate::{error, eval, perm, ExecResult};
+use crate::{error, eval, perm, relsize, ExecResult};
 
 /// One relation to process.
 pub struct VacuumWork {
@@ -279,7 +279,10 @@ fn read_rows(
     mut used: Option<&mut UsedSlots>,
 ) -> Result<HeapSpace> {
     sampler.tables += 1;
-    let removable_before = heap_space::removable_before(ex.cx, td.oid);
+    let removable_before = match used {
+        Some(_) => heap_space::vacuum_removable_before(ex.cx, td.oid),
+        None => heap_space::removable_before(ex.cx, td.oid),
+    };
     heap_space::survey(ex, td, removable_before, |version, row, size| {
         if let Some(used) = &mut used {
             used.add(version, size);
@@ -532,10 +535,15 @@ fn is_plain(idx: &IndexDesc) -> bool {
 type IndexSize = (Oid, u32, u32);
 
 /// The size of `idx` with `entries` entries of `key_size` bytes for the live rows of `own`.
-fn index_size(cx: &ExecContext, own: &Rows, idx: &IndexDesc, entries: usize, key_size: usize) -> Result<IndexSize> {
-    let needed = u32::try_from(index_pages(idx.method, entries as u64, key_size)).unwrap_or(0);
+fn index_size(
+    cx: &ExecContext, own: &Rows, idx: &IndexDesc, entries: usize, key_size: usize, groups: Option<&[u64]>,
+) -> Result<IndexSize> {
+    let needed = match groups {
+        Some(groups) => btree_dedup_pages(groups.iter().copied(), key_size),
+        None => u32::try_from(index_pages(idx.method, entries as u64, key_size)).unwrap_or(0),
+    };
     let pages = match &own.space {
-        Some(space) => space.index_pages(cx, idx, entries as u64, key_size)?,
+        Some(space) => space.index_pages(cx, idx, entries as u64, key_size, groups)?,
         None => needed,
     };
     Ok((idx.oid, pages, needed))
@@ -611,7 +619,19 @@ fn index_stats(
             }
             key_size += widths / kept.len().max(1);
         }
-        let size = index_size(cx, own, idx, entries, key_size)?;
+        let groups = (relsize::deduplicates(&cx.se.env, idx)
+            && idx.keys.iter().all(|k| k.expr.is_none())
+            && kept.len() == entries
+            && !kept.is_empty())
+        .then(|| {
+            let mut map: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+            for r in &kept {
+                *map.entry(relsize::key_hash(&cx.se.env, idx, r, None)?).or_default() += 1;
+            }
+            Ok::<Vec<u64>, PgError>(map.into_values().collect())
+        })
+        .transpose()?;
+        let size = index_size(cx, own, idx, entries, key_size, groups.as_deref())?;
         sizes.push(size);
         out.push(IndexStats {
             index: idx.oid,
@@ -649,7 +669,7 @@ fn stored_index_stats(cx: &ExecContext, table: Oid, own: &Rows, idx: &IndexDesc)
             };
             entries += 1;
         }
-        (index_size(cx, own, idx, entries, bytes / entries.max(1))?, entries as f32)
+        (index_size(cx, own, idx, entries, bytes / entries.max(1), None)?, entries as f32)
     };
     let pages = i32::try_from(size.1).unwrap_or(i32::MAX);
     Ok((IndexStats { index: idx.oid, pages, tuples, columns: Vec::new() }, size))
@@ -697,8 +717,18 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
     let shown = work.toast.unwrap_or(oid);
     let snap = cx.se.env.snapshot().clone();
     let wait = if v.skip_locked { WaitPolicy::SkipLocked } else { WaitPolicy::Block };
-    // VACUUM FULL rewrites the table (PG `vacuum_rel`); everything else runs alongside readers and writers.
-    let mode = if v.vacuum && v.full { LockMode::AccessExclusive } else { LockMode::ShareUpdateExclusive };
+    // VACUUM FULL rewrites the table (PG `vacuum_rel`); virtual system catalogs (oid < FIRST_NORMAL_OID,
+    // which builtin_relation reports as RelKind::Table) are never rewritten and must not take
+    // AccessExclusiveLock (which deadlocks with concurrent catalog readers in DDL sessions).
+    let mode = if v.vacuum
+        && v.full
+        && oid >= pgarbor_common::FIRST_NORMAL_OID
+        && snap.relation(oid).is_some_and(|r| matches!(r.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable))
+    {
+        LockMode::AccessExclusive
+    } else {
+        LockMode::ShareUpdateExclusive
+    };
     if !cx.txn.lock_relation(oid, mode, wait)? {
         let name = snap.class_identity(shown).map(|(_, name, _)| name).unwrap_or_default();
         if !v.skip_locked {
@@ -724,6 +754,9 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
         return Ok(());
     }
     if kind == RelKind::ForeignTable && !v.vacuum {
+        if pgarbor_catalog::ddl::foreign::table_handler(&snap, oid).is_some() {
+            return Err(PgError::unimplemented("FDW-1", "ANALYZE of a foreign table"));
+        }
         return Err(pgarbor_catalog::ddl::foreign::no_access(&snap, oid));
     }
     let table = snap.relation(oid).filter(|r| matches!(r.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable));
@@ -846,6 +879,7 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
     if (v.analyze || v.process_main)
         && cx.se.env.snapshot().has_stale_class_flags(oid)
         && cx.txn.try_lock_ddl(false)?
+        && !cx.txn.catalog_moved_on()?
     {
         crate::ddl_driver::run_ddl(cx, move |d| d.clear_sticky_flags(oid))?;
     }
@@ -1058,7 +1092,7 @@ fn collect(
                     stats.all_visible = i32::try_from(outcome.all_visible).unwrap_or(i32::MAX);
                     stats.visible_below = space.visible_after_vacuum();
                 }
-                let free = used.take().map(|used| used.free(outcome.keeps_dead()));
+                let free = used.take().map(|used| used.free(outcome.keeps_dead(), outcome.recent_from()));
                 change = SpaceChange::Vacuumed(outcome, index_sizes, free);
             }
         }

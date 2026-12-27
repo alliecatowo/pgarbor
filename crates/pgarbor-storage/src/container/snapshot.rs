@@ -8,7 +8,7 @@
 //!
 //! [`TreeSnapshot`] = snapshot + one tree root; it implements `pgarbor_common::KvRead` and is what
 //! pgarbor-core uses as a transaction's read snapshot of a branch.
-use crate::btree::long_key::{get, KeyIter};
+use crate::btree::long_key::{get, KeyIter, RevKeyIter};
 use crate::container::pins::PinGuard;
 use crate::error;
 use crate::format::page::PageRef;
@@ -119,5 +119,8 @@ impl KvRead for TreeSnapshot {
     }
     fn scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
         Ok(Box::new(KeyIter::new(&self.snap, self.root, lower, upper)?))
+    }
+    fn scan_rev<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
+        Ok(Box::new(RevKeyIter::new(&self.snap, self.root, lower, upper)?))
     }
 }

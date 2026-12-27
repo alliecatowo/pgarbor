@@ -193,13 +193,12 @@ mod tests {
 
     #[test]
     fn validation_rejects_policy_conflicts_and_missing_verifiers() {
-        let mut config = crate::ServerConfig::loopback("main");
-        config.hba = Some(rules("host all all all reject"));
+        let mut config = crate::ServerConfig::loopback("main").with_hba(rules("host all all all reject"));
         assert!(config.validate().is_ok());
         config.auth = AuthPolicy::Trust;
         assert!(config.validate().is_err());
         config.auth = AuthPolicy::Auto;
-        config.hba = Some(rules("hostssl all all all cert"));
+        config = config.with_hba(rules("hostssl all all all cert"));
         assert!(config.validate().is_err());
     }
 

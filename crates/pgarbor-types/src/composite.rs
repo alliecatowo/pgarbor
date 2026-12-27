@@ -33,6 +33,8 @@ impl Stamp {
 #[derive(Clone, Debug, Default)]
 pub struct Record {
     fields: Vec<Datum>,
+    /// Under `record`'s own OID, the version is the typmod of the anonymous row type the value was made
+    /// as. That lives as long as the value does in memory and is never stored.
     stamp: Option<Stamp>,
 }
 
@@ -42,7 +44,18 @@ impl Record {
         Record { fields, stamp }
     }
     pub fn stamp(&self) -> Option<Stamp> {
-        self.stamp
+        self.stamp.filter(|stamp| stamp.type_oid() != crate::oids::RECORD)
+    }
+    /// The value as one of the anonymous row type with this typmod.
+    pub fn with_shape(mut self, typmod: i32) -> Record {
+        let shape = NonZeroU32::new(crate::oids::RECORD).zip(u64::try_from(typmod).ok());
+        self.stamp = shape.map(|(type_oid, version)| Stamp { type_oid, version });
+        self
+    }
+    /// The typmod of the anonymous row type the value says it has.
+    pub fn shape(&self) -> Option<i32> {
+        let shape = self.stamp.filter(|stamp| stamp.type_oid() == crate::oids::RECORD)?;
+        i32::try_from(shape.version).ok()
     }
     pub fn into_fields(self) -> Vec<Datum> {
         self.fields

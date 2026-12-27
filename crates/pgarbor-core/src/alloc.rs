@@ -25,25 +25,149 @@ use crate::shared_keys::SHARED_DATABASE_OID;
 use crate::txn::Txn;
 use pgarbor_common::page;
 use pgarbor_common::page::PageFill;
-use pgarbor_common::{BranchId, KvRead, Oid, PgError, RelId, Result, SpaceId, SqlState, FIRST_NORMAL_OID};
+use pgarbor_common::{BranchId, KvRead, Oid, PgError, RelId, Result, SpaceId, SqlState, FIRST_NORMAL_OID, TxnId};
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::{Bound, Range};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+
+const ROW_SHARDS: usize = 32;
+const ENDED_SHARDS: usize = 16;
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct PendingEndedShard {
+    has_any: AtomicBool,
+    items: Mutex<Vec<(u64, u64, bool)>>,
+}
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct RowShard(RwLock<HashMap<TableKey, Arc<TableEntry>>>);
+
+/// Per-table row counter state with lock-free mirrors for commit-time slot-counter checks
+/// and sharded deferred ended-version queues so commit-time `versions_ended` never contends
+/// with `place_on_page` on the main `counters` mutex.
+#[derive(Debug)]
+struct TableEntry {
+    /// Mirrors `RowCounters::saved` (`0` = `None`).
+    saved_slot: AtomicU64,
+    /// Mirrors `RowCounters::slot`.
+    current_slot: AtomicU64,
+    /// Mirrors `!RowCounters::gaps.is_empty()`.
+    has_gaps: AtomicBool,
+    /// Commit-time ended versions `(slot, xid, heap_only)` sharded by `block_of(slot) & (ENDED_SHARDS - 1)`.
+    /// Lock order: `counters` -> `pending_ended[s]`.
+    pending_ended: Box<[PendingEndedShard; ENDED_SHARDS]>,
+    counters: Mutex<RowCounters>,
+}
+
+impl TableEntry {
+    fn new(counters: RowCounters) -> TableEntry {
+        let saved = counters.saved.unwrap_or(0);
+        let slot = counters.slot;
+        let has_gaps = !counters.gaps.is_empty();
+        TableEntry {
+            saved_slot: AtomicU64::new(saved),
+            current_slot: AtomicU64::new(slot),
+            has_gaps: AtomicBool::new(has_gaps),
+            pending_ended: Box::new(std::array::from_fn(|_| PendingEndedShard::default())),
+            counters: Mutex::new(counters),
+        }
+    }
+
+    fn drain_pending_shard(&self, block: u64, space: &mut PageSpace) {
+        let shard = &self.pending_ended[(block as usize) & (ENDED_SHARDS - 1)];
+        if !shard.has_any.load(Ordering::Acquire) {
+            return;
+        }
+        let mut items = shard.items.lock().unwrap_or_else(|e| e.into_inner());
+        for (slot, xid, heap_only) in items.drain(..) {
+            space.ended(slot, xid, heap_only);
+        }
+        shard.has_any.store(false, Ordering::Release);
+    }
+
+    fn drain_all_pending(&self, space: &mut PageSpace) {
+        for shard in self.pending_ended.iter() {
+            if !shard.has_any.load(Ordering::Acquire) {
+                continue;
+            }
+            let mut items = shard.items.lock().unwrap_or_else(|e| e.into_inner());
+            for (slot, xid, heap_only) in items.drain(..) {
+                space.ended(slot, xid, heap_only);
+            }
+            shard.has_any.store(false, Ordering::Release);
+        }
+    }
+
+    fn clear_all_pending(&self) {
+        for shard in self.pending_ended.iter() {
+            if !shard.has_any.load(Ordering::Acquire) {
+                continue;
+            }
+            let mut items = shard.items.lock().unwrap_or_else(|e| e.into_inner());
+            items.clear();
+            shard.has_any.store(false, Ordering::Release);
+        }
+    }
+
+    fn sync_from(&self, c: &RowCounters) {
+        let saved = c.saved.unwrap_or(0);
+        if self.saved_slot.load(Ordering::Relaxed) != saved {
+            self.saved_slot.store(saved, Ordering::Release);
+        }
+        if self.current_slot.load(Ordering::Relaxed) != c.slot {
+            self.current_slot.store(c.slot, Ordering::Release);
+        }
+        let has_gaps = !c.gaps.is_empty();
+        if self.has_gaps.load(Ordering::Relaxed) != has_gaps {
+            self.has_gaps.store(has_gaps, Ordering::Release);
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, RowCounters> {
+        self.counters.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn row_shard_index(table: &TableKey) -> usize {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&table.0.0[..8]);
+    let h = u64::from_le_bytes(b)
+        ^ ((u64::from(table.1)) << 32)
+        ^ u64::from(table.2);
+    let mixed = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((mixed >> 59) as usize) & (ROW_SHARDS - 1)
+}
 
 // CONTRACT
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct IdAllocator {
-    /// (branch, database, relid) → next row id and slot to hand out.
-    pub(crate) rows: Mutex<HashMap<TableKey, RowCounters>>,
+    /// (branch, database, relid) → next row id and slot to hand out, sharded per table key.
+    shards: Box<[RowShard; ROW_SHARDS]>,
     /// (branch, database) → next OID to hand out.
     pub(crate) oids: Mutex<HashMap<(BranchId, Oid), Oid>>,
     /// Last storage id handed out ([`crate::rowmarks::StorageKey`]).
     storages: AtomicU64,
+    /// Fast-path guard so `storage_of` skips `installed` mutex when no table has been rewritten.
+    has_installed: AtomicBool,
     /// (branch, database, relid) → storage that holds the table's rows, if not the first. Apart from
     /// `rows`: a table gets new storage whether or not its counters were read from the tree.
     installed: Mutex<HashMap<TableKey, u64>>,
+}
+
+impl Default for IdAllocator {
+    fn default() -> IdAllocator {
+        IdAllocator {
+            shards: Box::new(std::array::from_fn(|_| RowShard::default())),
+            oids: Mutex::default(),
+            storages: AtomicU64::new(0),
+            has_installed: AtomicBool::new(false),
+            installed: Mutex::default(),
+        }
+    }
 }
 
 pub(crate) type TableKey = (BranchId, Oid, RelId);
@@ -64,7 +188,16 @@ pub(crate) struct RowCounters {
     gaps: Vec<Range<u64>>,
     /// Fill of the page of the last slot.
     fill: PageFill,
+    /// The slots versions of running transactions got, and their bytes: nobody else reads these versions, so
+    /// VACUUM learns from here that the slots are taken. Those of ended transactions go now and then.
+    taken: HashMap<TxnId, Vec<Taken>>,
+    /// Smallest `(len, wanted)` for which `PageSpace::take` recently returned `None`, invalidated
+    /// whenever pruning frees slots, a page with room is listed, or VACUUM replaces `space`.
+    failed_take: Option<(u32, u32)>,
 }
+
+/// Neighbouring slots on one page, and the bytes of the versions in them.
+pub(crate) type Taken = (Range<u64>, u32);
 
 /// Where the next insert looks first (PostgreSQL's `rd_targblock`).
 #[derive(Clone, Copy, Debug, Default)]
@@ -83,13 +216,23 @@ impl IdAllocator {
 
     /// Forget every counter of `branch` (after reset/delete/restore).
     pub fn forget_branch(&self, branch: &BranchId) {
-        self.tables().retain(|k, _| k.0 != *branch);
-        self.installed().retain(|k, _| k.0 != *branch);
+        for shard in self.shards.iter() {
+            shard.0.write().unwrap_or_else(|e| e.into_inner()).retain(|k, _| k.0 != *branch);
+        }
+        {
+            let mut installed = self.installed();
+            installed.retain(|k, _| k.0 != *branch);
+            self.has_installed.store(!installed.is_empty(), Ordering::Release);
+        }
         self.oids.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| k.0 != *branch);
     }
 
-    fn tables(&self) -> MutexGuard<'_, HashMap<TableKey, RowCounters>> {
-        self.rows.lock().unwrap_or_else(|e| e.into_inner())
+    fn shard(&self, table: &TableKey) -> &RowShard {
+        &self.shards[row_shard_index(table)]
+    }
+
+    fn get_entry(&self, table: &TableKey) -> Option<Arc<TableEntry>> {
+        self.shard(table).0.read().unwrap_or_else(|e| e.into_inner()).get(table).cloned()
     }
 
     fn installed(&self) -> MutexGuard<'_, HashMap<TableKey, u64>> {
@@ -97,6 +240,9 @@ impl IdAllocator {
     }
 
     pub(crate) fn storage_of(&self, table: &TableKey) -> u64 {
+        if !self.has_installed.load(Ordering::Acquire) {
+            return 0;
+        }
         self.installed().get(table).copied().unwrap_or(0)
     }
 
@@ -106,36 +252,91 @@ impl IdAllocator {
 
     /// The table's next slot, unless the stored counter covers it.
     pub(crate) fn unsaved_slots(&self, table: &TableKey) -> Option<u64> {
-        self.tables().get(table).filter(|c| c.saved.is_none_or(|s| s < c.slot)).map(|c| c.slot)
+        let map = self.shard(table).0.read().unwrap_or_else(|e| e.into_inner());
+        let entry = map.get(table)?;
+        let saved = entry.saved_slot.load(Ordering::Acquire);
+        let slot = entry.current_slot.load(Ordering::Acquire);
+        (saved == 0 || saved < slot).then_some(slot)
     }
 
-    /// Replace the table's free slots, if its counters are in use. Returns the old ones.
-    pub(crate) fn set_page_space(&self, table: &TableKey, space: PageSpace) -> PageSpace {
-        match self.tables().get_mut(table) {
-            Some(c) => {
-                // The page at the end is filled by the counter, which takes over what VACUUM found there.
-                c.fill = PageFill::default();
-                c.target = Target::default();
-                std::mem::replace(&mut c.space, space)
+    /// [`RowCounters::vacuum_begins`] and the slot the next version gets, at least `next`.
+    pub(crate) fn vacuum_begins(
+        &self,
+        table: &TableKey,
+        next: u64,
+        running: impl FnOnce() -> HashSet<TxnId>,
+    ) -> (u64, PageSpace, Vec<Taken>) {
+        match self.get_entry(table) {
+            Some(entry) => {
+                let mut c = entry.lock();
+                entry.drain_all_pending(&mut c.space);
+                let (space, taken) = c.vacuum_begins(&running());
+                (next.max(c.slot), space, taken)
             }
-            None => PageSpace::default(),
+            None => (next, PageSpace::default(), Vec::new()),
+        }
+    }
+
+    /// Replace the table's free slots with those VACUUM found below slot `end`, if its counters are in use.
+    pub(crate) fn set_page_space(&self, table: &TableKey, mut space: PageSpace, end: u64) {
+        if let Some(entry) = self.get_entry(table) {
+            let mut c = entry.lock();
+            // Versions written since VACUUM looked have slots from `end` on.
+            space.appended_since(end, c.slot);
+            // The page at the end is filled by the counter, which takes over what VACUUM found there.
+            c.fill = PageFill::default();
+            c.target = Target::default();
+            c.space = space;
+            c.failed_take = None;
         }
     }
 
     /// Versions ended by a committed transaction: `(slot, transaction, heap-only)`.
+    /// Appended to block-sharded queues so commits never contend on `TableEntry::counters`.
     pub(crate) fn versions_ended(&self, table: &TableKey, ended: impl Iterator<Item = (u64, u64, bool)>) {
-        if let Some(c) = self.tables().get_mut(table) {
-            ended.for_each(|(slot, xid, heap_only)| c.space.ended(slot, xid, heap_only));
+        let Some(entry) = self.get_entry(table) else { return };
+        let mut last_idx: Option<usize> = None;
+        let mut guard: Option<(&PendingEndedShard, MutexGuard<'_, Vec<(u64, u64, bool)>>)> = None;
+        for (slot, xid, heap_only) in ended {
+            let idx = (page::block_of(slot) as usize) & (ENDED_SHARDS - 1);
+            if last_idx != Some(idx) {
+                if let Some((prev_shard, prev_items)) = guard.take() {
+                    if !prev_items.is_empty() {
+                        prev_shard.has_any.store(true, Ordering::Release);
+                    }
+                    drop(prev_items);
+                }
+                let shard = &entry.pending_ended[idx];
+                guard = Some((shard, shard.items.lock().unwrap_or_else(|e| e.into_inner())));
+                last_idx = Some(idx);
+            }
+            if let Some((_, items)) = guard.as_mut() {
+                items.push((slot, xid, heap_only));
+            }
+        }
+        if let Some((prev_shard, prev_items)) = guard.take() {
+            if !prev_items.is_empty() {
+                prev_shard.has_any.store(true, Ordering::Release);
+            }
         }
     }
 
     pub(crate) fn take_gaps(&self, table: &TableKey) -> Vec<Range<u64>> {
-        self.tables().get_mut(table).map(|c| std::mem::take(&mut c.gaps)).unwrap_or_default()
+        let Some(entry) = self.get_entry(table) else { return Vec::new() };
+        if !entry.has_gaps.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut c = entry.lock();
+        let gaps = std::mem::take(&mut c.gaps);
+        entry.has_gaps.store(false, Ordering::Release);
+        gaps
     }
 
     pub(crate) fn slots_saved(&self, table: &TableKey, next: u64) {
-        if let Some(c) = self.tables().get_mut(table) {
+        if let Some(entry) = self.get_entry(table) {
+            let mut c = entry.lock();
             c.saved = Some(next);
+            entry.sync_from(&c);
         }
     }
 
@@ -143,14 +344,21 @@ impl IdAllocator {
     /// storage it replaces.
     pub(crate) fn install_storage(&self, table: &TableKey, id: u64, slot: u64) -> u64 {
         // Counters not read yet are read from the tree on first use.
-        if let Some(c) = self.tables().get_mut(table) {
+        if let Some(entry) = self.get_entry(table) {
+            let mut c = entry.lock();
+            entry.clear_all_pending();
             c.slot = slot;
             c.saved = None;
             c.fill = PageFill::default();
             c.space = PageSpace::default();
             c.target = Target::default();
+            c.failed_take = None;
+            entry.sync_from(&c);
         }
-        self.installed().insert(*table, id).unwrap_or(0)
+        let mut installed = self.installed();
+        let old = installed.insert(*table, id).unwrap_or(0);
+        self.has_installed.store(true, Ordering::Release);
+        old
     }
 }
 
@@ -159,9 +367,15 @@ impl IdAllocator {
 impl IdAllocator {
     /// `(table, next row id, next slot)` of the tables of one database whose counters are loaded.
     pub(crate) fn counters(&self, branch: BranchId, database: Oid) -> Vec<(RelId, u64, u64)> {
-        let tables = self.tables();
-        let of = tables.iter().filter(|(k, _)| k.0 == branch && k.1 == database);
-        of.map(|(k, c)| (k.2, c.rowid, c.slot)).collect()
+        let mut out = Vec::new();
+        for shard in self.shards.iter() {
+            let map = shard.0.read().unwrap_or_else(|e| e.into_inner());
+            for (k, entry) in map.iter().filter(|(k, _)| k.0 == branch && k.1 == database) {
+                let c = entry.lock();
+                out.push((k.2, c.rowid, c.slot));
+            }
+        }
+        out
     }
 
     pub(crate) fn next_oid_of(&self, branch: BranchId, database: Oid) -> Option<Oid> {
@@ -171,25 +385,44 @@ impl IdAllocator {
     /// Never hand out again what a prepared transaction of an earlier run may have used: its rows are not
     /// in the tree the counters are otherwise read from.
     pub(crate) fn reserve_counters(&self, head: &dyn KvRead, table: TableKey, rowid: u64, slot: u64) -> Result<()> {
-        let relid = table.2;
-        let mut tables = self.tables();
-        let c = match tables.entry(table) {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => {
-                let stored = match max_rowid(head, relid)? {
-                    None => 1,
-                    Some(m) => m.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?,
-                };
-                let saved = head.get(&pgarbor_common::rowver::slot_counter_key(relid))?.map(|v| decode_slots(&v)).transpose()?;
-                e.insert(RowCounters { rowid: stored, slot: saved.unwrap_or(stored), saved, space: PageSpace::default(), target: Target::default(), gaps: Vec::new(), fill: PageFill::default() })
-            }
-        };
+        let entry = self.get_or_seed_entry(table, || {
+            let relid = table.2;
+            let stored = match max_rowid(head, relid)? {
+                None => 1,
+                Some(m) => m.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?,
+            };
+            let saved = head.get(&pgarbor_common::rowver::slot_counter_key(relid))?.map(|v| decode_slots(&v)).transpose()?;
+            Ok(RowCounters { rowid: stored, slot: saved.unwrap_or(stored), saved, space: PageSpace::default(), target: Target::default(), gaps: Vec::new(), fill: PageFill::default(), taken: HashMap::new(), failed_take: None })
+        })?;
+        let mut c = entry.lock();
         c.rowid = c.rowid.max(rowid);
         c.slot = c.slot.max(slot);
         c.fill = PageFill::default();
         // Freed slots may be among those it took; they are found again by the next VACUUM.
         c.space = PageSpace::default();
+        c.failed_take = None;
+        entry.sync_from(&c);
         Ok(())
+    }
+
+    fn get_or_seed_entry(
+        &self,
+        table: TableKey,
+        seed: impl FnOnce() -> Result<RowCounters>,
+    ) -> Result<Arc<TableEntry>> {
+        if let Some(entry) = self.get_entry(&table) {
+            return Ok(entry);
+        }
+        // Hold the shard write lock while seeding so two sessions never seed the same counter twice.
+        let mut map = self.shard(&table).0.write().unwrap_or_else(|e| e.into_inner());
+        match map.entry(table) {
+            Entry::Occupied(e) => Ok(Arc::clone(e.get())),
+            Entry::Vacant(e) => {
+                let entry = Arc::new(TableEntry::new(seed()?));
+                e.insert(Arc::clone(&entry));
+                Ok(entry)
+            }
+        }
     }
 
     pub(crate) fn reserve_oid(&self, branch: BranchId, database: Oid, next: Oid) {
@@ -258,6 +491,27 @@ impl RowCounters {
         }
     }
 
+    fn note(&mut self, txn: TxnId, slot: u64, size: u32) {
+        let len = size.next_multiple_of(8);
+        let runs = self.taken.entry(txn).or_default();
+        match runs.last_mut() {
+            Some((run, bytes)) if run.end == slot && page::block_of(run.start) == page::block_of(slot) => {
+                run.end += 1;
+                *bytes = bytes.saturating_add(len);
+            }
+            _ => runs.push((slot..slot.saturating_add(1), len)),
+        }
+    }
+
+    /// Before VACUUM looks for empty slots: hand over the space, and tell which slots the transactions in
+    /// `running` got. Both at once, so that every later version gets `next` or a later slot.
+    pub(crate) fn vacuum_begins(&mut self, running: &HashSet<TxnId>) -> (PageSpace, Vec<Taken>) {
+        self.taken.retain(|txn, _| running.contains(txn));
+        self.failed_take = None;
+        let taken = self.taken.values().flatten().cloned().collect();
+        (std::mem::take(&mut self.space), taken)
+    }
+
     /// A slot the counter has not handed out, as PG `RelationGetBufferForTuple` picks its page: the one the
     /// last row went to while it has room, then a page listed with room, then the end of the table.
     fn place(&mut self, relid: RelId, size: u32, reserve: u32) -> Result<(u64, bool)> {
@@ -274,12 +528,25 @@ impl RowCounters {
             // PG `RecordAndGetPageWithFreeSpace`: the page left behind is listed with what it has.
             if let Some((last, free)) = self.last_page().zip(self.fill.free()) {
                 self.space.left(last, free, page::offset_of(self.slot - 1) + 1, true);
+                if self.failed_take.is_some_and(|(_, fw)| free.saturating_add(page::LINE_POINTER) >= fw) {
+                    self.failed_take = None;
+                }
             }
             if !self.space.lists_pages() {
                 return None;
             }
+            if self.failed_take.is_some_and(|(fl, fw)| len >= fl && wanted >= fw) {
+                return None;
+            }
             self.sync_last();
-            self.space.take(len, wanted)
+            let found = self.space.take(len, wanted);
+            if found.is_none() {
+                self.failed_take = Some(match self.failed_take {
+                    Some((fl, fw)) => (fl.min(len), fw.min(wanted)),
+                    None => (len, wanted),
+                });
+            }
+            found
         });
         if let Some(slot) = slot {
             self.target = Target::Page(page::block_of(slot));
@@ -313,7 +580,11 @@ impl RowCounters {
         // PG prunes a page with less free than the fill factor keeps, or a tenth of the page.
         let due = self.space.due(block, reserve.max(8192 / 10).max(len + page::LINE_POINTER));
         if due && let Some(horizon) = horizon {
+            let free_before = self.space.free(block);
             let offsets = self.space.prune(block, horizon, len);
+            if !offsets.is_empty() || self.space.free(block) > free_before {
+                self.failed_take = None;
+            }
             freed.extend(offsets.into_iter().map(|offset| page::slot_at(block, offset)));
             if self.last_page() == Some(block) {
                 self.fill = PageFill::of(self.space.free(block));
@@ -352,6 +623,7 @@ pub(crate) fn place_rows(
                     // A slot VACUUM freed places the row before rows with lower row ids. Every slot of a
                     // listed page is recorded: a restart learns from the records what has been filled.
                     let rowid = if slot < end { c.rowid } else { c.rowid.max(slot) };
+                    c.note(txn.id, slot, *size);
                     (slot, rowid, listed || slot < end)
                 }
             };
@@ -363,11 +635,17 @@ pub(crate) fn place_rows(
 }
 
 pub(crate) fn place_slot(txn: &Txn, relid: RelId, size: u32, reserve: u32) -> Result<u64> {
-    with_counters(txn, relid, |c| Ok(c.place(relid, size, reserve)?.0))
+    with_counters(txn, relid, |c| {
+        let slot = c.place(relid, size, reserve)?.0;
+        c.note(txn.id, slot, size);
+        Ok(slot)
+    })
 }
 
 /// A slot on page `block` of `relid` for an update of a row there, and the slots whose line pointers pruning
 /// freed. The flag asks to call again with a horizon: nothing was taken, the page is due to be pruned.
+/// When `append_if_full` is true and no slot fits on `block` (and pruning is not pending), allocates a new
+/// slot via `place` under the same table lock to avoid a second lock acquisition.
 pub(crate) fn place_on_page(
     txn: &Txn,
     relid: RelId,
@@ -376,32 +654,107 @@ pub(crate) fn place_on_page(
     reserve: u32,
     horizon: Option<u64>,
 ) -> Result<(Option<u64>, Vec<u64>, bool)> {
-    with_counters(txn, relid, |c| {
+    place_on_page_inner(txn, relid, block, size, reserve, horizon, false)
+}
+
+pub(crate) fn place_on_page_or_append(
+    txn: &Txn,
+    relid: RelId,
+    block: u64,
+    size: u32,
+    reserve: u32,
+    horizon: Option<u64>,
+) -> Result<(Option<u64>, Vec<u64>, bool)> {
+    place_on_page_inner(txn, relid, block, size, reserve, horizon, true)
+}
+
+fn place_on_page_inner(
+    txn: &Txn,
+    relid: RelId,
+    block: u64,
+    size: u32,
+    reserve: u32,
+    horizon: Option<u64>,
+    append_if_full: bool,
+) -> Result<(Option<u64>, Vec<u64>, bool)> {
+    let engine = txn.engine();
+    let key = (txn.branch(), txn.database(), relid);
+    let entry = get_or_seed_table_entry(engine, key, relid)?;
+    let (taken, should_prune) = {
+        let mut c = entry.lock();
+        let before = c.taken.len();
+        let len = size.next_multiple_of(8);
+        let least = reserve.max(8192 / 10).max(len + page::LINE_POINTER);
+        if c.last_page() == Some(block) {
+            c.sync_last();
+        }
+        if c.space.free(block) < least {
+            entry.drain_pending_shard(block, &mut c.space);
+        }
         let mut freed = Vec::new();
-        let (slot, due) = c.place_on(block, size, reserve, horizon, &mut freed);
-        Ok((slot, freed, due))
+        let (mut slot, due) = c.place_on(block, size, reserve, horizon, &mut freed);
+        if slot.is_none() && !due && append_if_full {
+            match c.place(relid, size, reserve) {
+                Ok((new_slot, _)) => slot = Some(new_slot),
+                Err(e) => {
+                    entry.sync_from(&c);
+                    return Err(e);
+                }
+            }
+        }
+        if let Some(slot) = slot {
+            c.note(txn.id, slot, size);
+        }
+        entry.sync_from(&c);
+        let prune = c.taken.len() > before && c.taken.len() >= 64 && c.taken.len().is_power_of_two();
+        (Ok((slot, freed, due)), prune)
+    };
+    if should_prune {
+        let snapshot_next = engine.peek_next_txn_id();
+        let running = engine.running_transactions();
+        let mut c = entry.lock();
+        c.taken.retain(|txn, _| txn.0 >= snapshot_next || running.contains(txn));
+    }
+    taken
+}
+
+fn get_or_seed_table_entry(
+    engine: &crate::engine::Engine,
+    key: TableKey,
+    relid: RelId,
+) -> Result<Arc<TableEntry>> {
+    engine.ids().get_or_seed_entry(key, || {
+        let head = engine.branch_head(&key.0, key.1)?;
+        let rowid = match max_rowid(&head.tree, relid)? {
+            None => 1,
+            Some(m) => m.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?,
+        };
+        let saved = head.tree.get(&pgarbor_common::rowver::slot_counter_key(relid))?.map(|v| decode_slots(&v)).transpose()?;
+        let free = PageSpace::load(&head.tree, relid, saved.unwrap_or(rowid))?;
+        Ok(RowCounters { rowid, slot: saved.unwrap_or(rowid), saved, space: free, target: Target::default(), gaps: Vec::new(), fill: PageFill::default(), taken: HashMap::new(), failed_take: None })
     })
 }
 
 fn with_counters<T>(txn: &Txn, relid: RelId, take: impl FnOnce(&mut RowCounters) -> Result<T>) -> Result<T> {
     let engine = txn.engine();
     let key = (txn.branch(), txn.database(), relid);
-    // The mutex is held while seeding so two sessions never seed the same counter twice.
-    let mut map = engine.ids().tables();
-    let c = match map.entry(key) {
-        Entry::Occupied(e) => e.into_mut(),
-        Entry::Vacant(e) => {
-            let head = engine.branch_head(&key.0, key.1)?;
-            let rowid = match max_rowid(&head.tree, relid)? {
-                None => 1,
-                Some(m) => m.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?,
-            };
-            let saved = head.tree.get(&pgarbor_common::rowver::slot_counter_key(relid))?.map(|v| decode_slots(&v)).transpose()?;
-            let free = PageSpace::load(&head.tree, relid, saved.unwrap_or(rowid))?;
-            e.insert(RowCounters { rowid, slot: saved.unwrap_or(rowid), saved, space: free, target: Target::default(), gaps: Vec::new(), fill: PageFill::default() })
-        }
+    let entry = get_or_seed_table_entry(engine, key, relid)?;
+    let (taken, should_prune) = {
+        let mut c = entry.lock();
+        let before = c.taken.len();
+        let taken = take(&mut c);
+        entry.sync_from(&c);
+        // Tables that are not vacuumed forget ended transactions here; run session scan outside the lock.
+        let prune = c.taken.len() > before && c.taken.len() >= 64 && c.taken.len().is_power_of_two();
+        (taken, prune)
     };
-    take(c)
+    if should_prune {
+        let snapshot_next = engine.peek_next_txn_id();
+        let running = engine.running_transactions();
+        let mut c = entry.lock();
+        c.taken.retain(|txn, _| txn.0 >= snapshot_next || running.contains(txn));
+    }
+    taken
 }
 
 /// Up to `n` free slots of the table in `within`, the first ones.
@@ -416,6 +769,26 @@ pub(crate) fn exhausted_rowids(relid: RelId) -> PgError {
     )
 }
 
+/// Where the OID counter of a branch starts: above everything its databases hold.
+fn first_oid(engine: &crate::engine::Engine, branch: BranchId, database: Oid, seed: &dyn Fn(&dyn KvRead) -> Result<Oid>) -> Result<Oid> {
+            let head = engine.branch_head(&branch, database)?;
+            let mut next = seed(&head.tree)?.max(FIRST_NORMAL_OID).max(first_free_relid(&head.tree)?);
+            for database in &head.record.extra_databases {
+                let tree = head.snapshot.tree(database.root)?;
+                next = next.max(seed(&tree)?).max(first_free_relid(&tree)?);
+            }
+            Ok(next)
+}
+
+/// The OID [`next_oid`] would hand out next; nothing is allocated.
+pub fn peek_next_oid(txn: &Txn, seed: &dyn Fn(&dyn KvRead) -> Result<Oid>) -> Result<Oid> {
+    let engine = txn.engine();
+    match engine.ids().next_oid_of(txn.branch(), SHARED_DATABASE_OID) {
+        Some(next) => Ok(next),
+        None => first_oid(engine, txn.branch(), SHARED_DATABASE_OID, seed),
+    }
+}
+
 /// Next OID for the txn's branch. As in PostgreSQL there is one counter for all databases, so a
 /// shared object never takes the OID of a local one. `seed` is called once per branch per process,
 /// on the latest head tree of every database, and must return the smallest OID not used by any
@@ -427,15 +800,7 @@ pub fn next_oid(txn: &Txn, seed: &dyn Fn(&dyn KvRead) -> Result<Oid>) -> Result<
     let mut map = ids.oids.lock().unwrap_or_else(|e| e.into_inner());
     let cur = match map.get(&key) {
         Some(v) => *v,
-        None => {
-            let head = engine.branch_head(&key.0, key.1)?;
-            let mut next = seed(&head.tree)?.max(FIRST_NORMAL_OID).max(first_free_relid(&head.tree)?);
-            for database in &head.record.extra_databases {
-                let tree = head.snapshot.tree(database.root)?;
-                next = next.max(seed(&tree)?).max(first_free_relid(&tree)?);
-            }
-            next
-        }
+        None => first_oid(engine, key.0, key.1, seed)?,
     };
     if cur == Oid::MAX {
         return Err(PgError::new(
@@ -584,12 +949,92 @@ mod tests {
         let a = IdAllocator::new();
         let b1 = BranchId([1; 16]);
         let b2 = BranchId([2; 16]);
-        let counters = |rowid| RowCounters { rowid, slot: rowid, saved: None, space: PageSpace::default(), target: Target::default(), gaps: Vec::new(), fill: PageFill::default() };
-        a.tables().insert((b1, 1, 16384), counters(7));
-        a.tables().insert((b2, 1, 16384), counters(9));
+        let counters = |rowid| RowCounters { rowid, slot: rowid, saved: None, space: PageSpace::default(), target: Target::default(), gaps: Vec::new(), taken: HashMap::new(), fill: PageFill::default(), failed_take: None };
+        let k1 = (b1, 1, 16384);
+        let k2 = (b2, 1, 16384);
+        a.shard(&k1).0.write().unwrap().insert(k1, Arc::new(TableEntry::new(counters(7))));
+        a.shard(&k2).0.write().unwrap().insert(k2, Arc::new(TableEntry::new(counters(9))));
+        a.install_storage(&k1, 10, 7);
+        assert_eq!(a.storage_of(&k1), 10);
         a.oids.lock().unwrap().insert((b1, 1), 20000);
         a.forget_branch(&b1);
-        assert_eq!(a.tables().len(), 1);
+        let total: usize = a.shards.iter().map(|s| s.0.read().unwrap().len()).sum();
+        assert_eq!(total, 1);
+        assert_eq!(a.storage_of(&k1), 0);
+        assert!(!a.has_installed.load(Ordering::Acquire));
         assert!(a.oids.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn lock_free_slot_and_gap_mirrors_stay_in_sync() {
+        let a = IdAllocator::new();
+        let key = (BranchId([3; 16]), 5, 16384);
+        assert_eq!(a.storage_of(&key), 0);
+        assert_eq!(a.unsaved_slots(&key), None);
+        assert!(a.take_gaps(&key).is_empty());
+
+        let c = RowCounters {
+            rowid: 5,
+            slot: 10,
+            saved: None,
+            space: PageSpace::default(),
+            target: Target::default(),
+            gaps: vec![2..4],
+            taken: HashMap::new(),
+            fill: PageFill::default(),
+            failed_take: None,
+        };
+        a.shard(&key).0.write().unwrap().insert(key, Arc::new(TableEntry::new(c)));
+        assert_eq!(a.unsaved_slots(&key), Some(10));
+        assert_eq!(a.take_gaps(&key), vec![2..4]);
+        assert!(a.take_gaps(&key).is_empty());
+
+        a.slots_saved(&key, 100);
+        assert_eq!(a.unsaved_slots(&key), None);
+        a.install_storage(&key, 42, 12);
+        assert_eq!(a.storage_of(&key), 42);
+        assert_eq!(a.unsaved_slots(&key), Some(12));
+    }
+
+    #[test]
+    fn sharded_pending_ended_drains_per_block_and_on_vacuum() {
+        let a = IdAllocator::new();
+        let key = (BranchId([4; 16]), 5, 16384);
+        let c = RowCounters {
+            rowid: 5,
+            slot: 10,
+            saved: None,
+            space: PageSpace::default(),
+            target: Target::default(),
+            gaps: Vec::new(),
+            taken: HashMap::new(),
+            fill: PageFill::default(),
+            failed_take: None,
+        };
+        let entry = Arc::new(TableEntry::new(c));
+        a.shard(&key).0.write().unwrap().insert(key, Arc::clone(&entry));
+
+        let slot_b0 = page::slot_at(0, 1);
+        let slot_b16 = page::slot_at(ENDED_SHARDS as u64, 2);
+        let slot_b3 = page::slot_at(3, 1);
+        a.versions_ended(&key, [(slot_b0, 10, true), (slot_b16, 11, false), (slot_b3, 12, true)].into_iter());
+
+        {
+            let mut c = entry.lock();
+            entry.drain_pending_shard(0, &mut c.space);
+            // Whole shard 0 drains (blocks 0 and 16); shard 3 remains queued until vacuum_begins.
+            assert!(c.space.due(0, 8192));
+            assert!(c.space.due(ENDED_SHARDS as u64, 8192));
+            assert!(!c.space.due(3, 8192));
+        }
+        // vacuum_begins drains remaining shard (block 3).
+        let (_, space, _) = a.vacuum_begins(&key, 10, HashSet::new);
+        assert!(space.due(ENDED_SHARDS as u64, 8192));
+        assert!(space.due(3, 8192));
+        // install_storage clears any subsequently queued entries.
+        a.versions_ended(&key, [(slot_b0, 13, true)].into_iter());
+        a.install_storage(&key, 9, 1);
+        let (_, space_after, _) = a.vacuum_begins(&key, 1, HashSet::new);
+        assert!(!space_after.due(0, 8192));
     }
 }

@@ -13,7 +13,7 @@ pub const SHARED_CLASSES: [Oid; 7] = [1213, 1260, 1261, 1262, 6000, 6100, 6243];
 
 /// Kind bytes (space 1) of the shared object rows: tablespace, role, database, membership,
 /// parameter privileges, subscription. Sorted.
-pub const SHARED_KINDS: [u8; 6] = [b'T', b'a', b'd', b'm', b'p', b'u'];
+pub const SHARED_KINDS: [u8; 7] = [b'T', b'a', b'd', b'm', b'o', b'p', b'u'];
 pub const DESCRIPTION_KIND: u8 = b'D';
 pub const SECLABEL_KIND: u8 = b'L';
 

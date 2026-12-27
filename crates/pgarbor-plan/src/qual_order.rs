@@ -191,7 +191,7 @@ pub(crate) fn policies(st: &mut PlannerState, levels: Vec<BoundExpr>) -> Result<
     let mut out = Vec::new();
     for (level, qual) in (0..).zip(levels) {
         let quals = simplify_quals(st, split_conjuncts(qual))?;
-        out.extend(quals.into_iter().map(|qual| Policy { level, qual }));
+        out.extend(quals.into_iter().map(|qual| Policy { level, qual, merged: false }));
     }
     Ok(out)
 }
@@ -199,4 +199,118 @@ pub(crate) fn policies(st: &mut PlannerState, levels: Vec<BoundExpr>) -> Result<
 /// The filter of a node that is no scan with row security.
 pub(crate) fn filter(st: &PlannerState, quals: Vec<BoundExpr>) -> Option<BoundExpr> {
     make_and(in_order(st, &[], quals))
+}
+
+/// Move parameterized join equalities (`Op` with a mergeable btree equality referencing `OuterRef`
+/// or another relation `rt_index != scan_rt`, without `SubPlan`) ahead of `IS NOT NULL` tests on
+/// the same operand in an `IndexScan`'s `index_cond`, updating `tested` indices accordingly. This
+/// matches PG 18.7 `indxpath.c` (`partition_join:777`: `Index Cond: ((a = t4_1.a) AND (a IS NOT NULL))`)
+/// without altering `Seq Scan` `Filter:` ordering (`memoize:184`).
+pub(crate) fn order_index_cond(
+    env: &CatalogEnv,
+    scan_rt: u32,
+    index_cond: &mut Vec<BoundExpr>,
+    tested: &mut [usize],
+) {
+    if index_cond.len() < 2 {
+        return;
+    }
+    let param_eq_scan_arg = |e: &BoundExpr| -> Option<BoundExpr> {
+        let ExprKind::Op(o) = &e.kind else { return None };
+        if o.args.len() != 2
+            || !env.operator_info(o.op.op).is_some_and(|info| info.can_merge)
+            || !pgarbor_catalog::index_am::btree_strategy(o.op.op).is_none_or(|s| s == 3)
+            || e.any(&mut |x| matches!(x.kind, ExprKind::SubPlan(_)))
+        {
+            return None;
+        }
+        let refs_outer = |x: &BoundExpr| {
+            x.any(&mut |n| {
+                matches!(&n.kind, ExprKind::OuterRef(_))
+                    || matches!(&n.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index != scan_rt)
+            })
+        };
+        if !refs_outer(&o.args[0]) && refs_outer(&o.args[1]) {
+            Some(o.args[0].clone())
+        } else if refs_outer(&o.args[0]) && !refs_outer(&o.args[1]) {
+            Some(o.args[1].clone())
+        } else {
+            None
+        }
+    };
+    let mut order: Vec<usize> = (0..index_cond.len()).collect();
+    let mut changed = false;
+    let mut i = 0;
+    while i < order.len() {
+        let Some(target_arg) = param_eq_scan_arg(&index_cond[order[i]]) else {
+            i += 1;
+            continue;
+        };
+        if let Some(nn_pos) = (0..i).find(|&j| {
+            matches!(&index_cond[order[j]].kind, ExprKind::NullTest(nt) if !nt.is_null && !nt.row_semantics && nt.arg == target_arg)
+        }) {
+            let moved = order.remove(i);
+            order.insert(nn_pos, moved);
+            changed = true;
+        }
+        i += 1;
+    }
+    if !changed {
+        return;
+    }
+    let mut new_pos = vec![0usize; index_cond.len()];
+    for (pos, &old_idx) in order.iter().enumerate() {
+        new_pos[old_idx] = pos;
+    }
+    let old = std::mem::take(index_cond);
+    *index_cond = order.into_iter().map(|idx| old[idx].clone()).collect();
+    for t in tested.iter_mut() {
+        if let Some(&mapped) = new_pos.get(*t) {
+            *t = mapped;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::order_index_cond;
+    use pgarbor_catalog::testing;
+    use pgarbor_sql::ir::{BoundExpr, ExprKind, NullTest, OpExpr, OpRef, OuterRef};
+    use pgarbor_types::TypeId;
+
+    #[test]
+    fn order_index_cond_puts_param_join_eq_before_not_null_and_remaps_tested() {
+        let (_kv, env) = testing::bootstrapped().expect("bootstrapped");
+        let col_a = BoundExpr::column(0, 1, 1, TypeId::INT4);
+        let col_c = BoundExpr::column(0, 1, 3, TypeId::INT4);
+        let eq_op = OpRef {
+            op: 96,
+            proc: 65,
+            name: "=".into(),
+            volatility: pgarbor_types::catalog_data::Volatility::Immutable,
+            strict: true,
+            collation: 0,
+        };
+        let is_not_null = BoundExpr::new(
+            ExprKind::NullTest(Box::new(NullTest { arg: col_a.clone(), is_null: false, row_semantics: false })),
+            TypeId::BOOL,
+        );
+        let param_eq = BoundExpr::new(
+            ExprKind::Op(Box::new(OpExpr {
+                op: eq_op.clone(),
+                args: vec![col_a.clone(), BoundExpr::new(ExprKind::OuterRef(OuterRef { levels_up: 0, index: 0 }), TypeId::INT4)],
+            })),
+            TypeId::BOOL,
+        );
+        let lead_eq = BoundExpr::new(
+            ExprKind::Op(Box::new(OpExpr { op: eq_op, args: vec![col_c, BoundExpr::constant(pgarbor_types::Datum::Int4(1), TypeId::INT4)] })),
+            TypeId::BOOL,
+        );
+
+        let mut conds = vec![lead_eq.clone(), is_not_null.clone(), param_eq.clone()];
+        let mut tested = vec![1usize, 2usize];
+        order_index_cond(&env, 1, &mut conds, &mut tested);
+        assert_eq!(conds, vec![lead_eq, param_eq, is_not_null]);
+        assert_eq!(tested, vec![2, 1]);
+    }
 }

@@ -128,6 +128,68 @@ impl Default for PlanOptions {
 /// What was written to a table so far. `None` for a table nobody counts.
 pub type RowsWrittenFn<'a> = Box<dyn Fn(Oid) -> Result<Option<RowsWritten>> + 'a>;
 
+/// Plan-time evaluator for immutable, non-SRF PL/pgSQL functions with all-constant arguments.
+/// Returns `None` cleanly on error or when the function cannot be folded at plan time.
+pub type EvalPlpgsqlFn = std::rc::Rc<dyn Fn(Oid, &[Datum], &[TypeId], TypeId, Oid) -> Option<Datum>>;
+
+thread_local! {
+    static PLPGSQL_EVAL_STACK: std::cell::RefCell<Vec<(u64, EvalPlpgsqlFn)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PLPGSQL_EVAL_NEXT_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+    static PLPGSQL_EVALUATING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// RAII registration removing the scoped [`EvalPlpgsqlFn`] when dropped (safe across out-of-order drops).
+pub struct PlpgsqlEvalGuard {
+    id: u64,
+}
+
+impl Drop for PlpgsqlEvalGuard {
+    fn drop(&mut self) {
+        PLPGSQL_EVAL_STACK.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if let Some(pos) = stack.iter().rposition(|(id, _)| *id == self.id) {
+                stack.remove(pos);
+            }
+        });
+    }
+}
+
+/// Install a thread-local PL/pgSQL evaluator for the lifetime of the returned guard.
+/// Kept off `PlanContext` fields so existing `PlanContext { .. }` constructors remain unchanged.
+pub fn install_plpgsql_evaluator(eval: EvalPlpgsqlFn) -> PlpgsqlEvalGuard {
+    let id = PLPGSQL_EVAL_NEXT_ID.with(|next| {
+        let id = next.get();
+        next.set(id.wrapping_add(1).max(1));
+        id
+    });
+    PLPGSQL_EVAL_STACK.with(|stack| stack.borrow_mut().push((id, eval)));
+    PlpgsqlEvalGuard { id }
+}
+
+/// Invoke the active plan-time PL/pgSQL evaluator, returning `None` if none is installed,
+/// if already inside a plan-time PL/pgSQL call (re-entrancy guard), or if evaluation fails.
+pub(crate) fn try_eval_plpgsql(
+    func: Oid,
+    args: &[Datum],
+    arg_types: &[TypeId],
+    result_ty: TypeId,
+    collation: Oid,
+) -> Option<Datum> {
+    if PLPGSQL_EVALUATING.with(|flag| flag.get()) {
+        return None;
+    }
+    let eval = PLPGSQL_EVAL_STACK.with(|stack| stack.borrow().last().map(|(_, f)| std::rc::Rc::clone(f)))?;
+    struct ResetEvaluating;
+    impl Drop for ResetEvaluating {
+        fn drop(&mut self) {
+            PLPGSQL_EVALUATING.with(|flag| flag.set(false));
+        }
+    }
+    PLPGSQL_EVALUATING.with(|flag| flag.set(true));
+    let _reset = ResetEvaluating;
+    eval(func, args, arg_types, result_ty, collation)
+}
+
 /// The table sizes one plan was made with, so that the same plan can be made again.
 #[derive(Debug, Default)]
 pub struct PlannedSizes(std::cell::RefCell<HashMap<Oid, Option<RowsWritten>>>);
@@ -179,13 +241,32 @@ pub struct CteScope {
     pub parent_level: Option<u32>,
 }
 
+/// What a `Gather` has to know of the plan below it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Below {
+    /// Places among the driving scans of the node built last of those that one participant reads as a whole.
+    pub serial: Vec<usize>,
+    pub append_aware: bool,
+}
+
 /// Mutable state threaded through the planner modules for one statement.
 pub struct PlannerState<'a> {
     pub ctx: &'a PlanContext<'a>,
+    /// The statement may use workers (PG `parallelModeOK`).
+    pub(crate) parallel_mode_ok: bool,
+    /// Guard preventing `createplan::no_rows` from re-entering `optimizer::paths`.
+    pub(crate) in_no_rows: bool,
+    /// Of the node that a path built last.
+    pub(crate) below: Below,
     /// FROM lists met so far (`LogicalJoin::from_list`).
     pub(crate) from_lists: u32,
     /// Sub-plans created so far (index = `plan_id`).
     pub subplans: Vec<SubPlanDef>,
+    /// Inlined `ANY`/`ALL` test expressions for EXPLAIN, keyed by `plan_id` (with `Param(0)` standing
+    /// for `(plan).col1`). Stored here rather than on `SubPlanDef` to avoid widening its literal shape.
+    pub subplan_tests: HashMap<u32, BoundExpr>,
+    /// Next 0-based PG `glob->subplans` sequence number (shared between sub-plans and materialized CTEs).
+    pub next_plan_num: u32,
     /// CTEs planned so far (index = `cte_id`).
     pub ctes: Vec<CteDef>,
     /// What the initplans of the query level being planned cost (`initplans::charged`).
@@ -196,6 +277,13 @@ pub struct PlannerState<'a> {
     pub converted: Vec<(u32, BoundExpr, BoundExpr)>,
     /// Sub-links planned before their node is made, so that a path can be costed with them: level, as written, planned.
     pub(crate) preplanned: Vec<(u32, BoundExpr, BoundExpr)>,
+    /// Preplanned `GROUPING(...)` argument expressions `(level, nested, written_arg, planned_arg)` allocated
+    /// before `compute_keys` so `GROUPING`'s own sub-plans get PG's earlier `SubPlan N` numbers
+    /// without being stolen by grouping keys. `nested` distinguishes `GROUPING(...)` inside a
+    /// compound expression (e.g. `CASE WHEN GROUPING(...) = 0`) from a top-level target entry.
+    pub(crate) grouping_subplans: Vec<(u32, bool, BoundExpr, BoundExpr)>,
+    /// True while processing sub-links inside `GroupingExpr::exprs` so they never collide with `preplanned`.
+    pub(crate) in_grouping: bool,
     /// Set while a row comparison with a sub-select is planned: the sub-plan its fields read, once one of them
     /// has been planned.
     pub(crate) row_shared: Option<Option<(std::sync::Arc<pgarbor_sql::ir::BoundQuery>, pgarbor_sql::ir::SubPlanRef)>>,
@@ -219,6 +307,9 @@ pub struct PlannerState<'a> {
     pub grouped_values: Vec<BoundExpr>,
     /// Grouping expressions that read columns until a sub-query pulled up made them constant.
     pub pulled_grouping_keys: Vec<BoundExpr>,
+    /// Sub-selects that a column of a pulled-up sub-query stood for. PG looks for a window's run condition before
+    /// that pull-up, where it still reads the column.
+    pub pulled_sublinks: Vec<BoundExpr>,
     /// Who scans each table, for who may see its statistics.
     pub stat_readers: Vec<crate::relstats::StatReader>,
     /// See `Plan::depends_on_role`.
@@ -252,6 +343,9 @@ pub struct PlannerState<'a> {
     pub(crate) fixed_values: Vec<(pgarbor_sql::ir::BoundExpr, pgarbor_sql::ir::BoundExpr)>,
     /// The grouping keys of each query level, which EXPLAIN shows as the arguments of `GROUPING`.
     pub group_keys: std::collections::HashMap<u32, Vec<pgarbor_sql::ir::BoundExpr>>,
+    /// Functionally dependent output columns appended to `group_exprs` for grouping sets
+    /// (PG carries them outside `groupingSets`; EXPLAIN omits them from `Hash Key` / `Group Key`).
+    pub dependent_group_keys: std::collections::HashMap<u32, Vec<usize>>,
     /// Level ids of the query blocks currently being built (innermost last).
     pub level_stack: Vec<u32>,
     /// Level id stamped on nodes created by [`PlannerState::new_node`]; `planner::plan_logical` sets it to
@@ -272,6 +366,9 @@ pub struct PlannerState<'a> {
     bounds: HashMap<Oid, std::rc::Rc<crate::partprune::PartitionBounds>>,
     /// For EXPLAIN: see `explain_names::stand_ins`, for the node that is shown next.
     pub(crate) stand_ins: HashMap<(u32, u32), u32>,
+    /// For EXPLAIN: the range entries, by query level, that no scan of the plan reads because a dummy relation took their
+    /// place. Their columns have no table name (PG `select_rtable_names_for_explain` with `ExplainPreScanNode`).
+    pub(crate) unshown: std::collections::HashSet<(u32, u32)>,
     /// By query level and range entry: the columns the query names, in that order. Only for EXPLAIN VERBOSE.
     pub named_columns: std::collections::HashMap<(u32, u32), Vec<i16>>,
     /// Some table of the statement has row security conditions (PG `qual_security_level > 0`): the
@@ -284,6 +381,8 @@ pub struct PlannerState<'a> {
     pub(crate) setop_inputs: std::collections::HashMap<u32, bool>,
     /// `(level, rt_index)` of the views whose conditions must not mix with those of the query around them.
     pub barrier_scans: std::collections::HashSet<(u32, u32)>,
+    /// Range entries of locking queries whose rows are copied (see `SubqueryScan::copied`).
+    pub copied_scans: std::collections::HashSet<(u32, u32)>,
     /// What the columns of the sub-selects in FROM are called that EXPLAIN shows no node for.
     pub(crate) scan_terms: crate::explain_scan::ScanTerms,
     /// By query level of a data-modifying statement: how its rows of more than one version are laid out. Only for EXPLAIN.
@@ -305,14 +404,21 @@ impl<'a> PlannerState<'a> {
     pub fn new(ctx: &'a PlanContext<'a>) -> PlannerState<'a> {
         PlannerState {
             from_lists: 0,
+            parallel_mode_ok: false,
+            in_no_rows: false,
+            below: Below::default(),
             ctx,
             subplans: Vec::new(),
+            subplan_tests: HashMap::new(),
+            next_plan_num: 0,
             initplan_cost: 0.0,
             recursion_seeds: Default::default(),
             ctes: Vec::new(),
             cte_binds: Vec::new(),
             converted: Vec::new(),
             preplanned: Vec::new(),
+            grouping_subplans: Vec::new(),
+            in_grouping: false,
             row_shared: None,
             planning_ahead: false,
             wanted: None,
@@ -324,6 +430,7 @@ impl<'a> PlannerState<'a> {
             view_access: Vec::new(),
             grouped_values: Vec::new(),
             pulled_grouping_keys: Vec::new(),
+            pulled_sublinks: Vec::new(),
             stat_readers: Vec::new(),
             unscanned: Vec::new(),
             depends_on_role: false,
@@ -341,6 +448,7 @@ impl<'a> PlannerState<'a> {
             fixed_keys: Vec::new(),
             fixed_values: Vec::new(),
             group_keys: Default::default(),
+            dependent_group_keys: Default::default(),
             level_stack: Vec::new(),
             cur_level: 0,
             scratch: HashMap::new(),
@@ -349,11 +457,13 @@ impl<'a> PlannerState<'a> {
             partitioned_scans: Default::default(),
             bounds: HashMap::new(),
             stand_ins: HashMap::new(),
+            unshown: Default::default(),
             named_columns: Default::default(),
             row_secured: false,
             merged_levels: Default::default(),
             setop_inputs: Default::default(),
             barrier_scans: Default::default(),
+            copied_scans: Default::default(),
             scan_terms: Default::default(),
             dml_rows: Default::default(),
             changed_scan: None,
@@ -441,6 +551,11 @@ impl<'a> PlannerState<'a> {
     pub fn note_relation(&mut self, oid: Oid) -> pgarbor_common::Result<()> {
         let snap = self.ctx.env.snapshot();
         if snap.relation(oid).is_some_and(|r| r.kind == pgarbor_catalog::model::RelKind::ForeignTable) {
+            self.ctx.env.check_foreign_table_access(oid)?;
+            if pgarbor_catalog::ddl::foreign::table_handler(snap, oid).is_some() {
+                self.note_dependency(oid);
+                return Ok(());
+            }
             return Err(pgarbor_catalog::ddl::foreign::no_access(snap, oid));
         }
         self.note_dependency(oid);

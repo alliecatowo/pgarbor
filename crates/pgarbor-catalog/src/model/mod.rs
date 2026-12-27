@@ -29,12 +29,12 @@ pub mod stats;
 pub mod types;
 
 pub use common::{
-    acl_mode, class_oid, Acl, AclItem, DepType, DescriptionKey, DropBehavior, SecLabelKey, ObjClass, ObjectAddress, StoredCast, StoredExpr, RelShape,
+    acl_mode, class_oid, Acl, AclItem, DepType, DescriptionKey, DropBehavior, SecLabelKey, ObjClass, ObjectAddress, StoredCast, StoredExpr, LostColumn, RelShape,
     ACL_ALL_RIGHTS_STR,
 };
 pub use ext::{
     BuiltinNamed,
-    AccessMethod, AggregateDef, AmOpEntry, AmProcEntry, BuiltinObjectAcl, BuiltinRelationAcl, BuiltinRoutineAcl, BuiltinSchemaAcl, CastDef, Collation, Conversion, ExtObject, Extension, Language, OpClass,
+    AccessMethod, AggregateDef, AmOpEntry, AmProcEntry, BuiltinObjectAcl, BuiltinRelationAcl, DependEdits, DependRow, SharedDependRow, BuiltinRoutineAcl, BuiltinSchemaAcl, CastDef, Collation, Conversion, ExtObject, Extension, Language, OpClass,
     OpFamily,
     ForeignDataWrapper, ForeignServer, GenericOptions, Operator, Transform, TypeAcl, UserMapping,
 };
@@ -42,7 +42,7 @@ pub use constraint::{Constraint, ConstraintKind, FkAction, FkMatch, ForeignKey};
 pub use function::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function};
 pub use index::{Index, IndexKey, IndexMethod, IndexState};
 pub use namespace::{Database, Namespace, Role, RoleMembership, Tablespace};
-pub use object::{CatalogObject, ObjKind, ParameterAcl, Trigger, TriggerEnabled, TriggerEvent, TriggerTiming};
+pub use object::{CatalogObject, ObjKind, ParameterAcl, ReplicationOrigin, Trigger, TriggerEnabled, TriggerEvent, TriggerTiming};
 pub use relation::{SYSTEM_COLUMNS, ForeignTable, ToastTable,
     Column, ColumnDefault, GeneratedKind, Identity, IdentityKind, PartitionKey, Persistence, Policy, RelKind, Relation,
     ReplicaIdentity, Rule, ViewDef,

@@ -127,6 +127,9 @@ class FakeSession:
         return StepOutput(results=[StatementResult(kind="command", command_tag="OK")])
 
     def run_exec_params(self, sql, params, types, fmts, rfmt):
+        if "set_config" in sql:
+            World.log.append((self.name, "application_name " + params[0]))
+            return StepOutput(results=[rows(["set_config"], [[params[0]]])])
         if World.nofunc:
             return StepOutput(results=[StatementResult(
                 kind="error", error=ErrorInfo("ERROR", "42883", "function does not exist"))])
@@ -388,3 +391,24 @@ def test_suite_spec_parse_error_is_harness_error(tmp_path, monkeypatch):
 @pytest.mark.oracle
 def test_live_deadlock_simple_and_read_write_unique():
     pytest.skip("live oracle run is driven centrally (needs PG18 container and Target)")
+
+
+def test_unused_steps_are_reported_first_in_name_order(fake):
+    spec = mkspec([("s1", [("z", "SELECT 1"), ("a", "SELECT 2"), ("b", "SELECT 3")])], [[P("a")]])
+    out, _ = tester.run_spec(spec, EP)
+    assert out.startswith("unused step name: b\nunused step name: z\nParsed test spec")
+    assert ("s1", "application_name isolation/t/s1") in fake.log
+
+
+def test_error_made_by_libpq_prints_its_text_and_a_blank_line():
+    e = ErrorInfo("", "", "server closed the connection unexpectedly\n\tmore")
+    assert tester._error_line(e) == "server closed the connection unexpectedly\n\tmore\n\n"
+
+
+def test_notices_of_a_blocked_step_print_before_it_is_reported_waiting(fake, monkeypatch):
+    queue = [Notice("NOTICE", "00000", "early")]
+    monkeypatch.setattr(FakeSession, "take_notices",
+                        lambda self: [queue.pop()] if queue and self.waiting else [], raising=False)
+    spec = mkspec([("s1", [("l", "LOCK t")]), ("s2", [("u", "UNLOCK t")])], [[P("l"), P("u")]])
+    out, _ = tester.run_spec(spec, EP)
+    assert out.index("s1: NOTICE:  early\n") < out.index("step l: LOCK t <waiting ...>")

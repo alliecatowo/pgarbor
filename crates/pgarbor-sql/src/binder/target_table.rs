@@ -122,6 +122,14 @@ pub fn open_target_table(
 
     // System catalogs open like tables: the executor checks the privilege and applies or rejects the
     // change (`catalog_update`). COPY has no such path, and system views are read-only here.
+    // PG lets a superuser COPY into a catalog, which is not done here; anyone else lacks the privilege.
+    if rel.is_virtual() && kind == DmlKind::Copy && rel.kind == RelKind::Table {
+        let graph = pgarbor_catalog::acl::RoleGraph::build(env.snapshot(), env.database())?;
+        return Err(match graph.is_superuser(env.current_user()) {
+            true => PgError::unimplemented("CAT-35", format!("COPY into system catalog \"{}\"", rel.name)),
+            false => pgarbor_catalog::errors::permission_denied_for("table", &rel.name),
+        });
+    }
     if rel.is_virtual() && (kind == DmlKind::Copy || !matches!(rel.kind, RelKind::Table | RelKind::Toast)) {
         return Err(reject(
             SqlState::INSUFFICIENT_PRIVILEGE,
@@ -164,7 +172,16 @@ pub fn open_target_table(
         }
         RelKind::ForeignTable => {
             // Without the wrapper's callbacks PostgreSQL's planner cannot open the table at all.
-            return Err(pgarbor_catalog::ddl::foreign::no_access(b.env.snapshot(), rel.oid));
+            if pgarbor_catalog::ddl::foreign::table_handler(b.env.snapshot(), rel.oid).is_none() {
+                return Err(pgarbor_catalog::ddl::foreign::no_access(b.env.snapshot(), rel.oid));
+            }
+            // PG `CheckValidResultRel`: the handler has nothing to write with.
+            let verb = match kind {
+                DmlKind::Update => "update",
+                DmlKind::Delete => "delete from",
+                DmlKind::Insert | DmlKind::Copy => "insert into",
+            };
+            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot {verb} foreign table \"{}\"", rel.name)));
         }
         RelKind::Toast => {
             return Err(reject(SqlState::WRONG_OBJECT_TYPE, format!("cannot change TOAST relation \"{}\"", rel.name), None));
@@ -266,6 +283,7 @@ pub fn build_target_table(b: &mut Binder, rel: &Relation, bind_defaults: bool) -
 /// access flags for `kind`).
 pub fn target_range_entry(b: &mut Binder, rel: &Relation, alias: Option<&str>, kind: DmlKind) -> Result<RangeEntry> {
     let mut entry = relation_range_entry(b, rel, alias, false)?;
+    entry.written_alias = alias.is_some();
     entry.visible = true;
     // A DML target is not read unless an expression references it; PG checks SELECT per column
     // reference, not for the whole target.
@@ -364,6 +382,7 @@ pub fn type_default_of(snap: &pgarbor_catalog::CatalogSnapshot, ty: Oid) -> Opti
     match &obj.def {
         TypeDef::Domain { default: Some(d), .. } => Some(d.clone()),
         TypeDef::Base(base) => base.default.as_deref().map(|text| StoredExpr {
+            generated_aliases: Vec::new(),
             sql: format!("'{}'", text.replace('\'', "''")),
             bound: None,
             depends_on: Vec::new(),

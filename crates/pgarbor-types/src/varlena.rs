@@ -51,7 +51,7 @@ impl Compression {
     /// too little (`toast_compress_datum`).
     pub fn compress(self, raw: &[u8]) -> Option<Vec<u8>> {
         let (method, data) = match self {
-            Compression::Pglz => (0, pglz(raw)?),
+            Compression::Pglz => (0, pglz_compress(raw, false)?),
             Compression::Lz4 => (1, lz4(raw)),
         };
         let length = u32::try_from(raw.len()).ok().filter(|n| n >> 30 == 0)?;
@@ -300,11 +300,11 @@ fn child(entry: u32, i: usize, end: &mut u32, entries: usize, out: &mut [u8]) {
 
 /// PostgreSQL's own compression with its default strategy (`pg_lzcompress.c`): input from 32 bytes, at
 /// least 25 % saved, and a first match within 1 kB of output. `None` when it gives up.
-fn pglz(data: &[u8]) -> Option<Vec<u8>> {
+pub fn pglz_compress(data: &[u8], always: bool) -> Option<Vec<u8>> {
     const HISTORY: usize = 4096;
     const MAX_OFFSET: usize = 0x0FFF;
     const MAX_MATCH: usize = 273;
-    if data.len() < 32 {
+    if data.len() < 32 && !always {
         return None;
     }
     let buckets = match data.len() {
@@ -322,14 +322,16 @@ fn pglz(data: &[u8]) -> Option<Vec<u8>> {
     // The positions with the same hash, newest first. Those out of reach of an offset are never followed.
     let mut heads: Vec<Option<usize>> = vec![None; buckets];
     let mut earlier: Vec<Option<usize>> = vec![None; HISTORY];
-    let limit = data.len().saturating_mul(3) / 4;
+    // `PGLZ_strategy_always` asks for no saving and no early match, and loses interest more slowly.
+    let limit = if always { data.len() } else { data.len().saturating_mul(3) / 4 };
+    let (first_match_by, drop) = if always { (usize::MAX, 6) } else { (1024, 10) };
     let mut out: Vec<u8> = Vec::with_capacity(limit.min(1 << 20));
     // Each control byte tells for the 8 items after it which are matches.
     let (mut control, mut items) = (0, 0u32);
     let mut found_match = false;
     let mut at = 0;
     while at < data.len() {
-        if out.len() >= limit || (!found_match && out.len() >= 1024) {
+        if out.len() >= limit || (!found_match && out.len() >= first_match_by) {
             return None;
         }
         let (mut best, mut offset, mut good_match) = (0, 0, 128);
@@ -347,7 +349,7 @@ fn pglz(data: &[u8]) -> Option<Vec<u8>> {
                 if best >= good_match {
                     break;
                 }
-                good_match -= good_match / 10;
+                good_match -= good_match * drop / 100;
             }
         }
         if items % 8 == 0 {
@@ -377,6 +379,43 @@ fn pglz(data: &[u8]) -> Option<Vec<u8>> {
         at += length;
     }
     (out.len() < limit).then_some(out)
+}
+
+/// PG `pglz_decompress`: at most `size` bytes. `None` for corrupt input, and with `complete` also when the
+/// input does not give exactly `size` bytes.
+pub fn pglz_decompress(data: &[u8], size: usize, complete: bool) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut at = 0;
+    while at < data.len() && out.len() < size {
+        let mut control = data[at];
+        at += 1;
+        for _ in 0..8 {
+            if at >= data.len() || out.len() >= size {
+                break;
+            }
+            if control & 1 != 0 {
+                let (first, second) = (*data.get(at)?, *data.get(at + 1)?);
+                at += 2;
+                let mut length = usize::from(first & 0x0f) + 3;
+                let offset = usize::from(first & 0xf0) << 4 | usize::from(second);
+                if length == 18 {
+                    length += usize::from(*data.get(at)?);
+                    at += 1;
+                }
+                if offset == 0 || offset > out.len() {
+                    return None;
+                }
+                for _ in 0..length.min(size - out.len()) {
+                    out.push(out[out.len() - offset]);
+                }
+            } else {
+                out.push(data[at]);
+                at += 1;
+            }
+            control >>= 1;
+        }
+    }
+    (!complete || (out.len() == size && at == data.len())).then_some(out)
 }
 
 /// One block of the LZ4 format, as `LZ4_compress_default` writes it on a 64-bit platform.

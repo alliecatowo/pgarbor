@@ -191,6 +191,25 @@ const RECOVERY_PROCS: &[&str] = &[
 pub const WAL_POSITION_PROCS: &[&str] =
     &["pg_current_wal_lsn", "pg_current_wal_insert_lsn", "pg_current_wal_flush_lsn"];
 
+/// What the database file says about itself (`utils/misc/pg_controldata.c`).
+pub const CONTROL_DATA_PROCS: &[&str] =
+    &["pg_control_system", "pg_control_checkpoint", "pg_control_recovery", "pg_control_init"];
+
+/// Replication origins (`replication/logical/origin.c`); the executor implements them.
+pub const REPLICATION_ORIGIN_PROCS: &[&str] = &[
+    "pg_replication_origin_create",
+    "pg_replication_origin_drop",
+    "pg_replication_origin_oid",
+    "pg_replication_origin_session_setup",
+    "pg_replication_origin_session_reset",
+    "pg_replication_origin_session_is_setup",
+    "pg_replication_origin_session_progress",
+    "pg_replication_origin_xact_setup",
+    "pg_replication_origin_xact_reset",
+    "pg_replication_origin_advance",
+    "pg_replication_origin_progress",
+];
+
 /// The functions over the server's data and log directories; `pgarbor_catalog::sysfuncs::server_files`
 /// implements them.
 pub const SERVER_FILE_PROCS: &[&str] = &[
@@ -247,7 +266,7 @@ const BACKEND_STATUS_PROCS: &[&str] = &[
 ];
 
 /// Server signalling functions that `ImplModule` leaves unsupported and the executor implements.
-const SIGNAL_PROCS: &[&str] = &["pg_rotate_logfile"];
+const SIGNAL_PROCS: &[&str] = &["pg_rotate_logfile", "pg_log_backend_memory_contexts"];
 
 /// The statistics import functions write the catalog, so the executor implements them.
 const STATS_IMPORT_PROCS: &[&str] =
@@ -337,9 +356,11 @@ fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
             .or_else(|| XML_MAPPING_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| RECOVERY_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| WAL_POSITION_PROCS.contains(&p.name).then_some(FuncImpl::External))
+            .or_else(|| CONTROL_DATA_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| SERVER_FILE_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| BACKEND_STATUS_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| SIGNAL_PROCS.contains(&p.name).then_some(FuncImpl::External))
+            .or_else(|| REPLICATION_ORIGIN_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| STATS_IMPORT_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| LARGE_OBJECT_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| TRIGGER_PROCS.contains(&p.name).then_some(FuncImpl::External))

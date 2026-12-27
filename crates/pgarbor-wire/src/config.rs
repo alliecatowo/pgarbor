@@ -14,6 +14,7 @@
 //! Plain TCP is the default. ServerConfig::require_tls loads a mandatory TLS identity.
 //! Non-loopback binds still require explicit permission and password or certificate authentication.
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use pgarbor::BranchRef;
@@ -77,6 +78,8 @@ pub enum TlsPolicy {
     /// Answer SSLRequest/GSSENCRequest with `N`.
     #[default]
     Disabled,
+    /// Upgrade TCP connections when `SSLRequest` (or direct TLS) is sent; also allow plaintext.
+    Optional,
     /// Reject plaintext, including unencrypted cancellation.
     Required,
 }
@@ -93,7 +96,7 @@ pub struct ServerConfig {
     pub listen: Vec<ListenAddr>,
     pub auth: AuthPolicy,
     /// When present, all connections require a matching rule, including local peers.
-    pub hba: Option<crate::hba::Rules>,
+    pub hba: Option<Arc<RwLock<crate::hba::Rules>>>,
     pub tls: TlsPolicy,
     pub tls_identity: Option<crate::tls::Identity>,
     /// Maximum simultaneously established sessions (PG `max_connections`). Further connections get
@@ -153,6 +156,25 @@ impl ServerConfig {
         self
     }
 
+    /// Install an ordered HBA rule set (replaces `auth` policy for connection checks).
+    pub fn with_hba(mut self, rules: crate::hba::Rules) -> ServerConfig {
+        self.hba = Some(Arc::new(RwLock::new(rules)));
+        self
+    }
+
+    /// Atomically replace the active HBA rule set (used on `SIGHUP` live reload).
+    pub fn reload_hba(&self, rules: crate::hba::Rules) -> Result<()> {
+        let Some(slot) = &self.hba else {
+            return Err(PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "cannot reload pg_hba.conf: no HBA configuration is attached",
+            ));
+        };
+        let mut guard = slot.write().unwrap_or_else(|e| e.into_inner());
+        *guard = rules;
+        Ok(())
+    }
+
     /// What connections are bound to: the identity when known, else the name.
     pub fn branch_ref(&self) -> BranchRef {
         match self.branch_id {
@@ -188,15 +210,22 @@ impl ServerConfig {
         if self.max_connections == 0 {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "max_connections must be positive"));
         }
-        if (self.tls == TlsPolicy::Required) != self.tls_identity.is_some() {
+        if matches!(self.tls, TlsPolicy::Required | TlsPolicy::Optional) != self.tls_identity.is_some() {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "configure TLS with require_tls"));
         }
+        let hba_needs_ca = self
+            .hba
+            .as_ref()
+            .is_some_and(|rules| rules.read().unwrap_or_else(|e| e.into_inner()).needs_client_ca());
         let client = self.tls_identity.as_ref().and_then(|identity| identity.client_policy());
         let per_rule = self.tls_identity.as_ref().is_some_and(|identity| identity.per_rule());
         if self.hba.is_some() && (self.auth != AuthPolicy::Auto || client.is_some()) {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "hba_file conflicts with a listener-wide authentication policy"));
         }
-        if self.hba.as_ref().is_some_and(|rules| rules.needs_client_ca()) != per_rule {
+        if hba_needs_ca && !per_rule {
+            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "hba_file certificate rules require TLS and a per-rule client CA"));
+        }
+        if self.tls == TlsPolicy::Required && hba_needs_ca != per_rule {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "hba_file certificate rules require TLS and a per-rule client CA"));
         }
         if self.auth == AuthPolicy::Cert && client != Some(crate::tls::ClientCert::VerifyFull) {

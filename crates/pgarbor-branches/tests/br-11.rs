@@ -50,7 +50,8 @@ fn opts() -> DetachOptions {
 #[test]
 fn mem_auto_falls_back_to_copy() {
     let (_vfs, m) = mem_manager();
-    let r = detach_branch(m.container(), &BranchRef::name("feature"), Path::new("/db/out.pga"), &opts()).unwrap();
+    let o = DetachOptions { strategy: DetachStrategy::Auto, ..opts() };
+    let r = detach_branch(m.container(), &BranchRef::name("feature"), Path::new("/db/out.pga"), &o).unwrap();
     assert_eq!(r.strategy_used, StrategyUsed::Copy);
     assert!(r.fallback_reason.is_some());
     assert_eq!(r.garbage_pages, 0);
@@ -87,7 +88,7 @@ fn os_auto_reflink_or_copy() {
     let src_uuid = m.container().db_uuid();
 
     let dest = dir.path().join("out.pga");
-    let o = DetachOptions { os_filesystem: true, target_name: "solo".to_string(), ..opts() };
+    let o = DetachOptions { os_filesystem: true, strategy: DetachStrategy::Auto, target_name: "solo".to_string(), ..opts() };
     let r = detach_branch(m.container(), &BranchRef::name("main"), &dest, &o).unwrap();
     assert!(r.verified);
     assert_ne!(r.new_db_uuid, src_uuid);

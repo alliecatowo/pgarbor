@@ -4,17 +4,17 @@ use std::cmp::Ordering;
 
 use pgarbor_catalog::model::stats::{KIND_HISTOGRAM, KIND_MCV};
 use pgarbor_common::Result;
-use pgarbor_sql::ir::{BoundExpr, ColumnRef, ExprKind};
+use pgarbor_sql::ir::{BoolOp, BoundExpr, ColumnRef, ExprKind};
 use pgarbor_sql::predicate::strip_relabel;
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::text::collate::TextCollation;
+use pgarbor_types::{Datum, TypeEnv, TypeId};
 
 use crate::context::PlannerState;
 use crate::cost;
 use crate::join_cost::Span;
 use crate::logical::{LogicalNode, LogicalPlan, LogicalScan, ScanSource};
-use crate::plan::TableRef;
 use crate::narrow::scan_of;
-use crate::plan::JoinType;
+use crate::plan::{CteBodyPlan, JoinType, NodeKind, PlanNode, TableRef};
 use crate::pushdown::is_volatile;
 use crate::relstats::{clamp_rows, order, RelEstimate};
 
@@ -85,23 +85,44 @@ fn local_column(e: &BoundExpr) -> Option<ColumnRef> {
     }
 }
 
+enum SubqueryOutput<'a> {
+    /// Output slot is proven unique by a single-column `DISTINCT` / `DISTINCT ON` or `GROUP BY` (PG `selfuncs.c:5907-5925`).
+    Unique,
+    /// Output slot passes through an expression of `input`; caller may look up underlying base-column stats.
+    Expr(&'a BoundExpr, &'a LogicalPlan),
+}
+
 /// The expression behind output `slot` of a sub-query, and the FROM part it reads (`examine_simple_variable`).
-fn output_of(plan: &LogicalPlan, slot: usize) -> Option<(&BoundExpr, &LogicalPlan, bool)> {
+/// Matches PG 18.7 `selfuncs.c:5880-5925`: stop at `DISTINCT`, `GROUP BY`, and set operations instead of
+/// falling through to base-table unique indexes.
+fn output_of(plan: &LogicalPlan, slot: usize) -> Option<SubqueryOutput<'_>> {
     match &plan.node {
         LogicalNode::Project(p) => {
             let e = p.exprs.get(slot)?;
-            // A projection that only takes the junk away.
-            match p.input.vars.iter().position(|v| v == e).filter(|_| matches!(p.input.node, LogicalNode::Project(_) | LogicalNode::Sort(_) | LogicalNode::Limit(_) | LogicalNode::Distinct(_))) {
-                Some(below) => output_of(&p.input, below),
-                None => Some((e, &p.input, false)),
+            match &p.input.node {
+                LogicalNode::Project(_) | LogicalNode::Sort(_) | LogicalNode::Limit(_) | LogicalNode::Distinct(_) => {
+                    let below = p.input.vars.iter().position(|v| v == e)?;
+                    output_of(&p.input, below)
+                }
+                LogicalNode::Aggregate(a) => {
+                    let unique = a.grouping_sets.is_none() && matches!(a.group_exprs.as_slice(), [only] if only == e);
+                    unique.then_some(SubqueryOutput::Unique)
+                }
+                LogicalNode::SetOp(_) => None,
+                _ => Some(SubqueryOutput::Expr(e, &p.input)),
             }
         }
         LogicalNode::Sort(s) => output_of(&s.input, slot),
         LogicalNode::Limit(l) => output_of(&l.input, slot),
         LogicalNode::Distinct(d) => {
-            let (e, input, unique) = output_of(&d.input, slot)?;
-            Some((e, input, unique || matches!(d.key_slots.as_slice(), [only] if *only as usize == slot)))
+            matches!(d.key_slots.as_slice(), [only] if *only as usize == slot).then_some(SubqueryOutput::Unique)
         }
+        LogicalNode::Aggregate(a) => {
+            let e = plan.vars.get(slot)?;
+            let unique = a.grouping_sets.is_none() && matches!(a.group_exprs.as_slice(), [only] if only == e);
+            unique.then_some(SubqueryOutput::Unique)
+        }
+        LogicalNode::SetOp(_) => None,
         _ => None,
     }
 }
@@ -121,6 +142,58 @@ fn from_part(plan: &LogicalPlan) -> &LogicalPlan {
     }
 }
 
+fn cte_source_values<'a>(st: &PlannerState<'a>, node: &PlanNode, slot: usize, rows: f64) -> Result<Option<Values<'a>>> {
+    pgarbor_common::stack::check()?;
+    match &node.kind {
+        NodeKind::Project(p) => {
+            let Some(e) = p.exprs.get(slot) else { return Ok(None) };
+            if let ExprKind::InputRef(i) = e.kind {
+                return cte_source_values(st, &p.input, i as usize, rows);
+            }
+            if let Some(below) = p.input.vars.iter().position(|v| v == e) {
+                return cte_source_values(st, &p.input, below, rows);
+            }
+            if let Some(c) = local_column(e) {
+                if let Some(below) = p.input.vars.iter().position(|v| local_column(v) == Some(c)) {
+                    return cte_source_values(st, &p.input, below, rows);
+                }
+            }
+            Ok(None)
+        }
+        NodeKind::Sort(s) => cte_source_values(st, &s.input, slot, rows),
+        NodeKind::Limit(l) => cte_source_values(st, &l.input, slot, rows),
+        NodeKind::Materialize(m) => cte_source_values(st, &m.input, slot, rows),
+        NodeKind::BindCtes(b) => cte_source_values(st, &b.input, slot, rows),
+        NodeKind::Filter(f) => cte_source_values(st, &f.input, slot, rows),
+        NodeKind::Distinct(d) => {
+            let found = cte_source_values(st, &d.input, slot, rows)?;
+            if matches!(d.key_slots.as_slice(), [only] if *only as usize == slot) {
+                return Ok(Some(match found {
+                    Some(v) => Values { unique: true, ..v },
+                    None => Values { column: None, tuples: node.est.rows, rows, unique: true },
+                }));
+            }
+            Ok(found)
+        }
+        NodeKind::CteScan(c) => {
+            let Some(cte) = st.ctes.get(c.cte_id as usize) else { return Ok(None) };
+            let CteBodyPlan::Query(body) = &cte.body else { return Ok(None) };
+            cte_source_values(st, body, slot, rows)
+        }
+        NodeKind::SeqScan(s) => scan_node_values(st, node, s.table.oid, slot, rows),
+        NodeKind::IndexScan(s) => scan_node_values(st, node, s.table.oid, slot, rows),
+        NodeKind::BitmapHeapScan(s) => scan_node_values(st, node, s.table.oid, slot, rows),
+        _ => Ok(None),
+    }
+}
+
+fn scan_node_values<'a>(st: &PlannerState<'a>, node: &PlanNode, table_oid: pgarbor_common::Oid, slot: usize, rows: f64) -> Result<Option<Values<'a>>> {
+    let Some(e) = node.vars.get(slot) else { return Ok(None) };
+    let Some(c) = local_column(e) else { return Ok(None) };
+    let Some(rel) = RelEstimate::of(st, table_oid)? else { return Ok(None) };
+    Ok(Some(Values { tuples: rel.tuples, rows, unique: false, column: Some((rel, c.attnum)) }))
+}
+
 pub(crate) fn values_of_scan<'a>(st: &PlannerState<'a>, level: u32, scan: &LogicalScan, attnum: i16) -> Result<Values<'a>> {
     let rows = cost::estimate_scan_rows(st, scan)?;
     if let Some(rel) = tree_of(st, level, scan)? {
@@ -137,19 +210,32 @@ pub(crate) fn values_of_scan<'a>(st: &PlannerState<'a>, level: u32, scan: &Logic
             return Ok(Values { tuples, rows, unique: false, column: Some((rel, attnum)) });
         }
     }
-    if let ScanSource::Subquery(child) = &scan.source {
-        let slot = usize::try_from(i32::from(attnum) - 1).unwrap_or(usize::MAX);
-        if let Some((e, input, unique)) = output_of(child, slot) {
-            if unique {
-                return Ok(Values { column: None, tuples, rows, unique });
-            }
-            let input = from_part(input);
-            if let Some(c) = local_column(e) {
-                if let Some(below) = scan_of(input, c.rt_index) {
-                    pgarbor_common::stack::check()?;
-                    return Ok(Values { rows, ..values_of_scan(st, input.level, below, c.attnum)? });
+    if let ScanSource::Cte { cte_id } = &scan.source {
+        if let Some(cte) = st.ctes.get(*cte_id as usize) {
+            if let CteBodyPlan::Query(body) = &cte.body {
+                let slot = usize::try_from(i32::from(attnum) - 1).unwrap_or(usize::MAX);
+                if let Some(v) = cte_source_values(st, body, slot, rows)? {
+                    return Ok(v);
                 }
             }
+        }
+    }
+    if let ScanSource::Subquery(child) = &scan.source {
+        let slot = usize::try_from(i32::from(attnum) - 1).unwrap_or(usize::MAX);
+        match output_of(child, slot) {
+            Some(SubqueryOutput::Unique) => {
+                return Ok(Values { column: None, tuples, rows, unique: true });
+            }
+            Some(SubqueryOutput::Expr(e, input)) => {
+                let input = from_part(input);
+                if let Some(c) = local_column(e) {
+                    if let Some(below) = scan_of(input, c.rt_index) {
+                        pgarbor_common::stack::check()?;
+                        return Ok(Values { rows, ..values_of_scan(st, input.level, below, c.attnum)? });
+                    }
+                }
+            }
+            None => {}
         }
     }
     Ok(Values { column: None, tuples, rows, unique: false })
@@ -161,12 +247,32 @@ fn values<'a>(st: &PlannerState<'a>, side: &LogicalPlan, e: &BoundExpr, side_row
             return values_of_scan(st, side.level, scan, c.attnum);
         }
     }
+    // PG `examine_variable`: consult expression-index `pg_statistic` when all columns belong to one scan.
+    let mut found = Vec::new();
+    e.collect_columns(0, &mut found);
+    if let Some(rt) = found.first().map(|c| c.rt_index).filter(|rt| found.iter().all(|c| c.rt_index == *rt)) {
+        if let Some(scan) = scan_of(side, rt) {
+            if let Some(id) = stored_of(st, side.level, Some(scan))?.and_then(|rel| rel.expression_id(e)) {
+                return values_of_scan(st, side.level, scan, id);
+            }
+        }
+    }
     Ok(Values { column: None, tuples: side_rows, rows: side_rows, unique: false })
 }
 
 /// Selectivity of `a = b` for a join of the sides they belong to. `semi` asks for the share of `a`'s rows with a partner
 /// among the `inner_rows` rows of `b`'s side instead.
-pub(crate) fn equal(a: &Values<'_>, b: &Values<'_>, semi: Option<f64>) -> f64 {
+pub(crate) fn equal(a: &Values<'_>, b: &Values<'_>, semi: Option<f64>, collation: Option<&TextCollation>) -> f64 {
+    let raw = equal_inner(a, b, semi, collation);
+    // PG 18.7 `eqjoinsel` (`selfuncs.c:2421`): semi/anti output cannot exceed the corresponding inner join estimate
+    // (`N1 * Ssemi <= N1 * N2 * Sinner`, so `Ssemi <= N2 * Sinner`).
+    match semi {
+        Some(inner_rows) => raw.min(inner_rows * equal_inner(a, b, None, collation)),
+        None => raw,
+    }
+}
+
+fn equal_inner(a: &Values<'_>, b: &Values<'_>, semi: Option<f64>, collation: Option<&TextCollation>) -> f64 {
     let ((n1, guess1), (mut n2, mut guess2)) = (a.distinct(), b.distinct());
     let (nulls1, nulls2) = (a.nulls(), b.nulls());
     if let Some(inner_rows) = semi {
@@ -190,8 +296,12 @@ pub(crate) fn equal(a: &Values<'_>, b: &Values<'_>, semi: Option<f64>) -> f64 {
     let v2 = if semi.is_some() { &v2[..v2.len().min(n2 as usize)] } else { v2 };
     let mut taken = vec![false; v2.len()];
     let (mut product, mut match1, mut match2, mut matches) = (0.0, 0.0, 0.0, 0.0);
+    let same_datum = |x: &Datum, y: &Datum| match (collation, x.as_str(), y.as_str()) {
+        (Some(c), Some(a), Some(b)) => c.compare(a, b) == Ordering::Equal,
+        _ => order(x, y) == Some(Ordering::Equal),
+    };
     for (x, fx) in v1.iter().zip(f1) {
-        if let Some(j) = (0..v2.len()).find(|&j| !taken[j] && order(x, &v2[j]) == Some(Ordering::Equal)) {
+        if let Some(j) = (0..v2.len()).find(|&j| !taken[j] && same_datum(x, &v2[j])) {
             taken[j] = true;
             product += f64::from(*fx) * f64::from(f2[j]);
             match1 += f64::from(*fx);
@@ -226,14 +336,61 @@ pub(crate) fn equal(a: &Values<'_>, b: &Values<'_>, semi: Option<f64>) -> f64 {
     of(un1, other1, un2, other2, n2, f2.len() as f64).min(of(un2, other2, un1, other1, n1, f1.len() as f64))
 }
 
+/// Selectivity of a single-relation qual using base-table or partitioned statistics when available.
+fn side_selectivity(st: &PlannerState<'_>, q: &BoundExpr, side: &LogicalPlan, rt: u32) -> Result<Option<f64>> {
+    let Some(scan) = scan_of(side, rt) else { return Ok(None) };
+    if let Some(rel) = stored_of(st, side.level, Some(scan))? {
+        return Ok(Some(rel.conjunction(std::slice::from_ref(q))));
+    }
+    if let ScanSource::Table { table, is_virtual: false } = &scan.source {
+        let tuples = cost::table_rows(st, scan)?;
+        if let Some(rel) = RelEstimate::of_partitioned(st, table.oid, tuples) {
+            return Ok(Some(rel.conjunction(std::slice::from_ref(q))));
+        }
+    }
+    Ok(None)
+}
+
 /// Selectivity of the join condition `q` (`clause_selectivity`).
 fn condition(st: &PlannerState<'_>, q: &BoundExpr, sides: (&LogicalPlan, &LogicalPlan), rows: (f64, f64), semi: bool) -> Result<f64> {
-    let ExprKind::Op(o) = &q.kind else { return cost::selectivity(q) };
-    let ([a, b], true) = (o.args.as_slice(), matches!(o.op.name.as_str(), "=" | "<>")) else { return cost::selectivity(q) };
+    pgarbor_common::stack::check()?;
+    let rewritten = crate::planner_support::as_operator(st.ctx.env, q);
+    let q = rewritten.as_ref().unwrap_or(q);
+    match &q.kind {
+        ExprKind::Const(Datum::Bool(true)) => return Ok(1.0),
+        ExprKind::Const(_) => return Ok(0.0),
+        ExprKind::Bool(b) => {
+            let mut shares = Vec::with_capacity(b.args.len());
+            for a in &b.args {
+                shares.push(condition(st, a, sides, rows, semi)?);
+            }
+            return Ok(match b.op {
+                BoolOp::And => shares.iter().product::<f64>(),
+                BoolOp::Or => shares.iter().fold(0.0, |all, s| all + s - all * s),
+                BoolOp::Not => 1.0 - shares.first().copied().unwrap_or(0.5),
+            }
+            .clamp(0.0, 1.0));
+        }
+        _ => {}
+    }
     let within = |e: &BoundExpr, side: &LogicalPlan| {
         let rels = crate::pushdown::expr_relids(e);
         !rels.is_empty() && rels.iter().all(|r| side.rels.contains(r))
     };
+    let rels = crate::pushdown::expr_relids(q);
+    if let [only] = rels.as_slice() {
+        if sides.0.rels.contains(only) {
+            if let Some(sel) = side_selectivity(st, q, sides.0, *only)? {
+                return Ok(sel.clamp(0.0, 1.0));
+            }
+        } else if sides.1.rels.contains(only) {
+            if let Some(sel) = side_selectivity(st, q, sides.1, *only)? {
+                return Ok(sel.clamp(0.0, 1.0));
+            }
+        }
+    }
+    let ExprKind::Op(o) = &q.kind else { return cost::selectivity(q) };
+    let ([a, b], true) = (o.args.as_slice(), matches!(o.op.name.as_str(), "=" | "<>")) else { return cost::selectivity(q) };
     let (a, b) = if within(a, sides.0) && within(b, sides.1) {
         (a, b)
     } else if within(b, sides.0) && within(a, sides.1) {
@@ -242,7 +399,12 @@ fn condition(st: &PlannerState<'_>, q: &BoundExpr, sides: (&LogicalPlan, &Logica
         return cost::selectivity(q);
     };
     let (a, b) = (values(st, sides.0, a, rows.0)?, values(st, sides.1, b, rows.1)?);
-    let same = equal(&a, &b, semi.then_some(rows.1)).clamp(0.0, 1.0);
+    let collation = if o.op.collation != 0 && o.op.collation != pgarbor_types::oids::INDETERMINATE_COLLATION {
+        st.ctx.env.open_collation(o.op.collation)?
+    } else {
+        None
+    };
+    let same = equal(&a, &b, semi.then_some(rows.1), collation.as_deref()).clamp(0.0, 1.0);
     if o.op.name == "=" {
         return Ok(same);
     }
@@ -272,6 +434,8 @@ pub(crate) fn join_rows(st: &PlannerState<'_>, join: JoinType, quals: &[BoundExp
         JoinType::Full => (l * r * pairs(false)?).max(l).max(r),
         JoinType::Semi => l * pairs(true)?,
         JoinType::Anti => l * (1.0 - pairs(true)?),
+        JoinType::RightSemi => r * selectivity(st, quals, (sides.1, sides.0), (r, l), true)?,
+        JoinType::RightAnti => r * (1.0 - selectivity(st, quals, (sides.1, sides.0), (r, l), true)?),
     }))
 }
 
@@ -376,9 +540,9 @@ pub(crate) fn spans_of(join: JoinType, (left, right): (&Values<'_>, &Values<'_>)
 }
 
 /// The estimate of the stored table that entry `rt` of `input` scans, if it scans one.
-fn stored_of<'a>(st: &PlannerState<'a>, input: &LogicalPlan, rt: u32) -> Result<Option<RelEstimate<'a>>> {
-    let Some(scan) = scan_of(input, rt) else { return Ok(None) };
-    if let Some(rel) = tree_of(st, input.level, scan)? {
+fn stored_of<'a>(st: &PlannerState<'a>, level: u32, scan: Option<&LogicalScan>) -> Result<Option<RelEstimate<'a>>> {
+    let Some(scan) = scan else { return Ok(None) };
+    if let Some(rel) = tree_of(st, level, scan)? {
         return Ok(Some(rel));
     }
     estimated_table(scan).map_or(Ok(None), |table| RelEstimate::of(st, table.oid))
@@ -404,13 +568,40 @@ fn tree_of<'a>(st: &PlannerState<'a>, level: u32, scan: &LogicalScan) -> Result<
 
 /// Groups that `rows` rows of `input` form on `exprs` (`estimate_num_groups`), and whether that is a guess.
 pub(crate) fn groups(st: &PlannerState<'_>, input: &LogicalPlan, exprs: &[BoundExpr], rows: f64) -> Result<(f64, bool)> {
+    let input = from_part(input);
+    let single_rel_rows = (input.rels.len() == 1).then_some(rows);
+    groups_among_with_rows(st, input.level, &|rt| scan_of(input, rt), exprs, rows, single_rel_rows)
+}
+
+/// The scan of range entry `rt` in the FROM clause of `input`.
+pub(crate) fn scan_in(input: &LogicalPlan, rt: u32) -> Option<&LogicalScan> {
+    scan_of(from_part(input), rt)
+}
+
+/// The share of the most common value.
+pub(crate) fn most_common(key: &Values<'_>) -> f64 {
+    key.common().and_then(|(_, f)| f.first()).map_or(0.0, |f| f64::from(*f))
+}
+
+/// [`groups`] of the rows of the scans at query level `level` that `find` gives by their range entries.
+pub(crate) fn groups_among<'p>(st: &PlannerState<'_>, level: u32, find: &dyn Fn(u32) -> Option<&'p LogicalScan>, exprs: &[BoundExpr], rows: f64) -> Result<(f64, bool)> {
+    groups_among_with_rows(st, level, find, exprs, rows, None)
+}
+
+fn groups_among_with_rows<'p>(
+    st: &PlannerState<'_>,
+    level: u32,
+    find: &dyn Fn(u32) -> Option<&'p LogicalScan>,
+    exprs: &[BoundExpr],
+    rows: f64,
+    single_rel_rows: Option<f64>,
+) -> Result<(f64, bool)> {
     let rows = clamp_rows(rows);
     if exprs.is_empty() {
         return Ok((1.0, false));
     }
     let mut total = 1.0;
     let mut guess = false;
-    let input = from_part(input);
     let mut columns: Vec<ColumnRef> = Vec::new();
     let add = |columns: &mut Vec<ColumnRef>, c: ColumnRef| {
         if !columns.iter().any(|o| (o.rt_index, o.attnum) == (c.rt_index, c.attnum)) {
@@ -429,7 +620,7 @@ pub(crate) fn groups(st: &PlannerState<'_>, input: &LogicalPlan, exprs: &[BoundE
         }
         // An expression that statistics were made over is one value of its own.
         if let Some(rt) = found.first().map(|c| c.rt_index).filter(|rt| found.iter().all(|c| c.rt_index == *rt)) {
-            if let Some(id) = stored_of(st, input, rt)?.and_then(|rel| rel.expression_id(e)) {
+            if let Some(id) = stored_of(st, level, find(rt))?.and_then(|rel| rel.expression_id(e)) {
                 add(&mut columns, ColumnRef { levels_up: 0, rt_index: rt, attnum: id, pos: 0 });
                 continue;
             }
@@ -442,11 +633,11 @@ pub(crate) fn groups(st: &PlannerState<'_>, input: &LogicalPlan, exprs: &[BoundE
     for rt in rels {
         let of_rel: Vec<i16> = columns.iter().filter(|c| c.rt_index == rt).map(|c| c.attnum).collect();
         let (mut tuples, mut left) = (rows, rows);
-        let factors = match (scan_of(input, rt), stored_of(st, input, rt)?) {
+        let factors = match (find(rt), stored_of(st, level, find(rt))?) {
             (Some(scan), Some(rel)) => {
                 for attnum in &of_rel {
-                    let v = values_of_scan(st, input.level, scan, *attnum)?;
-                    (tuples, left) = (v.tuples, v.rows);
+                    let v = values_of_scan(st, level, scan, *attnum)?;
+                    (tuples, left) = (v.tuples, single_rel_rows.map_or(v.rows, |r| r.min(v.tuples)));
                     guess |= v.distinct().1;
                 }
                 rel.distinct_factors(&of_rel)
@@ -454,8 +645,8 @@ pub(crate) fn groups(st: &PlannerState<'_>, input: &LogicalPlan, exprs: &[BoundE
             (Some(scan), None) => {
                 let mut factors = Vec::new();
                 for attnum in &of_rel {
-                    let v = values_of_scan(st, input.level, scan, *attnum)?;
-                    (tuples, left) = (v.tuples, v.rows);
+                    let v = values_of_scan(st, level, scan, *attnum)?;
+                    (tuples, left) = (v.tuples, single_rel_rows.map_or(v.rows, |r| r.min(v.tuples)));
                     let (n, guessed) = v.distinct();
                     guess |= guessed;
                     factors.push(n);
@@ -479,4 +670,372 @@ pub(crate) fn groups(st: &PlannerState<'_>, input: &LogicalPlan, exprs: &[BoundE
         }
     }
     Ok((total.ceil().min(rows).max(1.0), guess))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec};
+    use pgarbor_catalog::model::relation::{Persistence, RelKind};
+    use pgarbor_catalog::model::stats::{ColumnStats, RelationStats, StatSlot};
+    use pgarbor_catalog::model::CatalogObject;
+    use pgarbor_catalog::persist;
+    use pgarbor_catalog::snapshot::CatalogSnapshot;
+    use pgarbor_catalog::testing;
+    use pgarbor_sql::ir::{BoolExpr, OpExpr, OpRef};
+    use pgarbor_types::catalog_data::Volatility;
+
+    use crate::context::{PlanContext, PlanOptions};
+    use crate::plan::{CteDef, Estimate, ProjectNode, SeqScan};
+
+    fn table_with_stats(
+        kv: &mut pgarbor_common::MemKv,
+        env: &pgarbor_catalog::CatalogEnv,
+        name: &str,
+        cols: &[(&str, TypeId)],
+        make_stats: impl FnOnce(pgarbor_common::Oid) -> RelationStats,
+    ) -> Result<(pgarbor_common::Oid, pgarbor_catalog::CatalogEnv)> {
+        let mut oid = 0;
+        let spec = CreateTableSpec {
+            namespace: 2200,
+            name: name.to_string(),
+            owner: 10,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: cols.iter().map(|(c, ty)| ColumnSpec::new(*c, *ty)).collect(),
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: Default::default(),
+        };
+        let (_, _) = testing::run(kv, env, |t| {
+            if let Some(created) = t.create_table(&spec)? {
+                oid = created.table;
+            }
+            Ok(())
+        })?;
+        let stats = make_stats(oid);
+        persist::put_object_version(kv, &CatalogObject::Stats(Arc::new(stats)), None)?;
+        let next = env.with_snapshot(CatalogSnapshot::load(kv)?);
+        Ok((oid, next))
+    }
+
+    fn scan_plan(rt: u32, oid: u32, name: &str, ncols: usize, quals: Vec<BoundExpr>) -> LogicalPlan {
+        let table = TableRef {
+            oid,
+            schema: "public".to_string(),
+            name: name.to_string(),
+            alias: name.to_string(),
+            ncols: ncols as u32,
+            col_types: vec![TypeId::INT4; ncols],
+            check_as: None,
+            select_cols: Vec::new(),
+            select_acl: None,
+        };
+        LogicalPlan {
+            node: LogicalNode::Scan(Box::new(LogicalScan {
+                rt_index: rt,
+                source: ScanSource::Table { table, is_virtual: false },
+                quals,
+                with_rowid: false,
+                system: Vec::new(),
+                policies: Vec::new(),
+                reads: None,
+            })),
+            vars: (1..=ncols as i16).map(|a| BoundExpr::column(0, rt, a, TypeId::INT4)).collect(),
+            out: Vec::new(),
+            rels: vec![rt],
+            level: 0,
+        }
+    }
+
+    fn op_expr(name: &str, l: BoundExpr, r: BoundExpr) -> BoundExpr {
+        let op = OpRef { op: 0, proc: 0, name: name.to_string(), volatility: Volatility::Immutable, strict: true, collation: 0 };
+        BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op, args: vec![l, r] })), TypeId::BOOL)
+    }
+
+    #[test]
+    fn or_join_qual_uses_side_histograms() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let (oid1, env) = table_with_stats(&mut kv, &env, "a", &[("x", TypeId::INT4)], |relation| RelationStats {
+            relation,
+            pages: 1,
+            tuples: 150.0,
+            columns: vec![ColumnStats {
+                attnum: 1,
+                inherited: false,
+                null_frac: 0.0,
+                width: 4,
+                distinct: 15.0,
+                slots: vec![StatSlot {
+                    kind: KIND_HISTOGRAM,
+                    op: 0,
+                    collation: 0,
+                    numbers: Vec::new(),
+                    value_type: 0,
+                    values: (0..=15).map(|i| Datum::Int4(i * 2)).collect(),
+                }],
+            }],
+            ..RelationStats::default()
+        })?;
+        let (oid2, env) = table_with_stats(&mut kv, &env, "b", &[("y", TypeId::INT4)], |relation| RelationStats {
+            relation,
+            pages: 1,
+            tuples: 100.0,
+            columns: vec![ColumnStats {
+                attnum: 1,
+                inherited: false,
+                null_frac: 0.0,
+                width: 4,
+                distinct: 10.0,
+                slots: vec![StatSlot {
+                    kind: KIND_HISTOGRAM,
+                    op: 0,
+                    collation: 0,
+                    numbers: Vec::new(),
+                    value_type: 0,
+                    values: (0..=10).map(|i| Datum::Int4(i * 3)).collect(),
+                }],
+            }],
+            ..RelationStats::default()
+        })?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let left = scan_plan(1, oid1, "a", 1, Vec::new());
+        let right = scan_plan(2, oid2, "b", 1, Vec::new());
+        let qual = BoundExpr::new(
+            ExprKind::Bool(Box::new(BoolExpr {
+                op: BoolOp::Or,
+                args: vec![
+                    op_expr(">", BoundExpr::column(0, 1, 1, TypeId::INT4), BoundExpr::constant(Datum::Int4(5), TypeId::INT4)),
+                    op_expr("<", BoundExpr::column(0, 2, 1, TypeId::INT4), BoundExpr::constant(Datum::Int4(20), TypeId::INT4)),
+                ],
+            })),
+            TypeId::BOOL,
+        );
+        let sel = selectivity(&st, &[qual], (&left, &right), (100.0, 60.0), false)?;
+        assert!(sel > 0.90 && sel < 0.97, "expected ~0.94 from histograms, got {sel}");
+        Ok(())
+    }
+
+    #[test]
+    fn unanalyzed_small_table_keeps_five_groups_with_self_equality() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let (oid, env) = table_with_stats(
+            &mut kv,
+            &env,
+            "int8_tbl",
+            &[("q1", TypeId::INT8), ("q2", TypeId::INT8)],
+            |relation| RelationStats { relation, pages: 1, tuples: 5.0, ..RelationStats::default() },
+        )?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let q2 = BoundExpr::column(0, 1, 2, TypeId::INT8);
+        let scan = scan_plan(1, oid, "int8_tbl", 2, vec![op_expr("=", q2.clone(), q2.clone())]);
+        let (n, _) = groups(&st, &scan, &[BoundExpr::column(0, 1, 1, TypeId::INT8), q2], 5.0)?;
+        assert_eq!(n, 5.0);
+        Ok(())
+    }
+
+    #[test]
+    fn materialized_cte_scan_inherits_column_distinct_estimate() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let (oid, env) = table_with_stats(&mut kv, &env, "tenk1", &[("unique1", TypeId::INT4)], |relation| RelationStats {
+            relation,
+            pages: 50,
+            tuples: 10000.0,
+            columns: vec![ColumnStats { attnum: 1, inherited: false, null_frac: 0.0, width: 4, distinct: -1.0, slots: Vec::new() }],
+            ..RelationStats::default()
+        })?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        let mut scan_node = PlanNode::new(
+            NodeKind::SeqScan(SeqScan {
+                table: TableRef {
+                    oid,
+                    schema: "public".to_string(),
+                    name: "tenk1".to_string(),
+                    alias: "b".to_string(),
+                    ncols: 1,
+                    col_types: vec![TypeId::INT4],
+                    check_as: None,
+                    select_cols: Vec::new(),
+                    select_acl: None,
+                },
+                filter: None,
+                with_rowid: false,
+                system: Vec::new(),
+                needed: vec![true],
+                sample: None,
+                tid: None,
+            }),
+            vec![crate::plan::OutCol { name: "unique1".to_string(), ty: TypeId::INT4 }],
+        );
+        scan_node.vars = vec![BoundExpr::column(0, 1, 1, TypeId::INT4)];
+        scan_node.est = Estimate { rows: 10000.0, width: 4, ..Estimate::default() };
+        let mut proj = PlanNode::new(
+            NodeKind::Project(Box::new(ProjectNode::new(scan_node, vec![BoundExpr::column(0, 1, 1, TypeId::INT4)]))),
+            vec![crate::plan::OutCol { name: "unique1".to_string(), ty: TypeId::INT4 }],
+        );
+        proj.vars = vec![BoundExpr::column(0, 1, 1, TypeId::INT4)];
+        proj.est = Estimate { rows: 10000.0, width: 4, ..Estimate::default() };
+        st.ctes.push(CteDef {
+            id: 0,
+            name: "x".to_string(),
+            body: CteBodyPlan::Query(proj),
+            columns: vec![crate::plan::OutCol { name: "unique1".to_string(), ty: TypeId::INT4 }],
+            materialize: true,
+        });
+        let cte_scan = LogicalPlan {
+            node: LogicalNode::Scan(Box::new(LogicalScan {
+                rt_index: 1,
+                source: ScanSource::Cte { cte_id: 0 },
+                quals: Vec::new(),
+                with_rowid: false,
+                system: Vec::new(),
+                policies: Vec::new(),
+                reads: None,
+            })),
+            vars: vec![BoundExpr::column(0, 1, 1, TypeId::INT4)],
+            out: Vec::new(),
+            rels: vec![1],
+            level: 0,
+        };
+        let (n, guess) = groups(&st, &cte_scan, &[BoundExpr::column(0, 1, 1, TypeId::INT4)], 10000.0)?;
+        assert_eq!(n, 10000.0);
+        assert!(!guess);
+        Ok(())
+    }
+
+    #[test]
+    fn semi_join_equal_clamps_by_inner_join_bound() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let (oid_l, env) = table_with_stats(&mut kv, &env, "p2_p3", &[("b", TypeId::INT4)], |relation| RelationStats {
+            relation,
+            pages: 1,
+            tuples: 33.0,
+            columns: vec![ColumnStats { attnum: 1, inherited: false, null_frac: 0.0, width: 4, distinct: -1.0, slots: Vec::new() }],
+            ..RelationStats::default()
+        })?;
+        let (oid_r, env) = table_with_stats(&mut kv, &env, "p1e_p3", &[("x", TypeId::INT4)], |relation| RelationStats {
+            relation,
+            pages: 1,
+            tuples: 50.0,
+            columns: vec![ColumnStats { attnum: 1, inherited: false, null_frac: 0.0, width: 4, distinct: -1.0, slots: Vec::new() }],
+            ..RelationStats::default()
+        })?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let left = scan_plan(1, oid_l, "p2_p3", 1, Vec::new());
+        let right = scan_plan(2, oid_r, "p1e_p3", 1, Vec::new());
+        let lv = values(&st, &left, &BoundExpr::column(0, 1, 1, TypeId::INT4), 33.0)?;
+        let rv = values(&st, &right, &BoundExpr::column(0, 2, 1, TypeId::INT4), 2.0)?;
+        // PG 18.7 `selfuncs.c:2421`: `min(2/33, 2 * 1/50) = 0.04`, giving `33 * 0.04 = 1.32` -> `rows=1`.
+        let sel = equal(&lv, &rv, Some(2.0), None);
+        assert!((sel - 0.04).abs() < 1e-9, "expected 0.04, got {sel}");
+        assert_eq!(clamp_rows(33.0 * sel), 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn output_of_stops_at_multi_col_group_or_distinct_and_marks_single_distinct_unique() -> Result<()> {
+        use crate::logical::{LogicalAggregate, LogicalDistinct, LogicalProject};
+
+        let id = BoundExpr::column(0, 1, 1, TypeId::INT4);
+        let c_id = BoundExpr::column(0, 1, 2, TypeId::INT4);
+        let scan = scan_plan(1, 16384, "b", 2, Vec::new());
+
+        // `GROUP BY b.id, b.c_id` (join:7355): stops at Aggregate instead of exposing base PK stats.
+        let agg = LogicalPlan {
+            node: LogicalNode::Aggregate(Box::new(LogicalAggregate {
+                input: scan.clone(),
+                group_exprs: vec![id.clone(), c_id.clone()],
+                grouping_sets: None,
+                aggrefs: Vec::new(),
+                having: Vec::new(),
+            })),
+            vars: vec![id.clone(), c_id.clone()],
+            out: Vec::new(),
+            rels: vec![1],
+            level: 0,
+        };
+        let proj_agg = LogicalPlan {
+            node: LogicalNode::Project(Box::new(LogicalProject {
+                input: agg,
+                exprs: vec![id.clone(), c_id.clone()],
+                n_visible: 2,
+                has_srf: false,
+            })),
+            vars: vec![id.clone(), c_id.clone()],
+            out: Vec::new(),
+            rels: vec![1],
+            level: 0,
+        };
+        assert!(output_of(&proj_agg, 0).is_none());
+
+        // `DISTINCT b.id, b.c_id` (join:7370): stops at Distinct instead of exposing base PK stats.
+        let distinct_multi = LogicalPlan {
+            node: LogicalNode::Distinct(Box::new(LogicalDistinct {
+                input: scan.clone(),
+                key_slots: vec![0, 1],
+                on: false,
+            })),
+            vars: vec![id.clone(), c_id.clone()],
+            out: Vec::new(),
+            rels: vec![1],
+            level: 0,
+        };
+        assert!(output_of(&distinct_multi, 0).is_none());
+
+        // `DISTINCT ON (id)` directly over a Scan (join:7391): unique even without a Project below Distinct.
+        let distinct_one = LogicalPlan {
+            node: LogicalNode::Distinct(Box::new(LogicalDistinct {
+                input: scan,
+                key_slots: vec![0],
+                on: true,
+            })),
+            vars: vec![id.clone(), c_id],
+            out: Vec::new(),
+            rels: vec![1],
+            level: 0,
+        };
+        assert!(matches!(output_of(&distinct_one, 0), Some(SubqueryOutput::Unique)));
+        assert!(output_of(&distinct_one, 1).is_none());
+        Ok(())
+    }
 }

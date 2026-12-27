@@ -10,6 +10,9 @@ repository.workspace = true
 name = "pgarbor"
 path = "src/main.rs"
 
+[features]
+regress-library = ["pgarbor/regress-library"]
+
 [dependencies]
 pgarbor-common = { workspace = true }
 pgarbor-storage = { workspace = true }

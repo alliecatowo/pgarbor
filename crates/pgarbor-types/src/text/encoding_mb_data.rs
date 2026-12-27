@@ -1,151 +1,110 @@
-//! Multibyte conversion tables for the East Asian encodings, recorded from PostgreSQL 18.6 `convert()`.
+//! The conversion tables of the multibyte encodings, from PostgreSQL's map files.
 //!
-//! The tables are `encoding_mb_data.bin`, written by `gen/gen_mb_tables.py` from the output of `gen/mb_probe.sql`
-//! (the format is described there). Each encoding is decoded on its first use, so a program that never converts
-//! pays nothing for them.
+//! The tables are `encoding_mb_data.bin`, written by `gen/gen_mb_tables.py` (which describes the layout). Each
+//! encoding is decoded on its first use, so a program that never converts pays nothing for them.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 static BLOB: &[u8] = include_bytes!("encoding_mb_data.bin");
 
-const MAGIC: &[u8] = b"PGMB";
-const VERSION: u8 = 1;
-const HEADER_LEN: usize = 6;
-const ENTRY_LEN: usize = 9;
-/// The most encodings the blob may hold; the generator writes nine.
-const MAX_TABLES: usize = 16;
+const MAGIC: &[u8] = b"PGMB\x02";
+const ENTRY_LEN: usize = 5;
+/// One past the highest encoding number.
+const ENCODINGS: usize = 42;
 
-/// The conversion tables of one encoding, each sorted by its first element and unique in it.
+/// The conversion tables of one encoding, each sorted by what is looked up and unique in it.
 pub(super) struct Tables {
-    /// Client bytes as a big-endian number, then the code point.
+    /// (code, code point)
     pub(super) to_unicode: Vec<(u32, u32)>,
-    /// Code point, then the client bytes PostgreSQL chooses for it.
+    /// (code point, code)
     pub(super) from_unicode: Vec<(u32, u32)>,
+    /// (code, code point, code point): codes that stand for two characters.
+    pub(super) to_pairs: Vec<(u32, u32, u32)>,
+    /// (code point, code point, code): two characters that have one code.
+    pub(super) from_pairs: Vec<(u32, u32, u32)>,
 }
 
-static CELLS: [OnceLock<Option<Tables>>; MAX_TABLES] = [const { OnceLock::new() }; MAX_TABLES];
-
-/// Whether the blob has tables for `encoding`.
-pub(super) fn has_table(encoding: i32) -> bool {
-    locate(encoding).is_some()
-}
+static CELLS: [OnceLock<Option<Tables>>; ENCODINGS] = [const { OnceLock::new() }; ENCODINGS];
 
 /// The tables of `encoding`, decoded on first use; `None` when there are none.
 pub(super) fn tables(encoding: i32) -> Option<&'static Tables> {
-    let (index, payload) = locate(encoding)?;
-    CELLS.get(index)?.get_or_init(|| decode(payload)).as_ref()
+    let index = usize::try_from(encoding).ok()?;
+    CELLS.get(index)?.get_or_init(|| decode(payload(encoding)?)).as_ref()
 }
 
-/// The index in the directory and the payload of `encoding`.
-fn locate(encoding: i32) -> Option<(usize, &'static [u8])> {
-    let header = BLOB.get(..HEADER_LEN)?;
-    if header.get(..MAGIC.len())? != MAGIC || *header.get(MAGIC.len())? != VERSION {
-        return None;
-    }
-    let count = usize::from(*header.get(MAGIC.len() + 1)?);
-    if count > MAX_TABLES {
-        return None;
-    }
-    for index in 0..count {
-        let start = HEADER_LEN + index * ENTRY_LEN;
-        let entry = BLOB.get(start..start + ENTRY_LEN)?;
+/// The part of the blob that belongs to `encoding`.
+fn payload(encoding: i32) -> Option<&'static [u8]> {
+    let mut reader = Reader(BLOB.strip_prefix(MAGIC)?);
+    let count = usize::from(reader.take::<1>()?[0]);
+    let directory = reader.0.get(..count * ENTRY_LEN)?;
+    let mut at = count * ENTRY_LEN;
+    for entry in directory.chunks_exact(ENTRY_LEN) {
+        let length = usize::try_from(Reader(entry.get(1..)?).u32()?).ok()?;
+        let end = at.checked_add(length)?;
         if i32::from(*entry.first()?) == encoding {
-            let offset = usize::try_from(le_u32(entry.get(1..5)?)?).ok()?;
-            let len = usize::try_from(le_u32(entry.get(5..9)?)?).ok()?;
-            return Some((index, BLOB.get(offset..offset.checked_add(len)?)?));
+            return reader.0.get(at..end);
         }
+        at = end;
     }
     None
 }
 
-fn le_u32(bytes: &[u8]) -> Option<u32> {
-    Some(u32::from_le_bytes(bytes.try_into().ok()?))
-}
-
-/// Decodes one payload: the forward runs, the upsert runs of the inverse, then its removals.
-fn decode(payload: &[u8]) -> Option<Tables> {
-    let mut reader = Reader { bytes: payload, at: 0 };
-    let forward = reader.runs()?;
-    let upserts = reader.runs()?;
-    let mut removals = Vec::new();
-    let mut code = 0u64;
-    for _ in 0..reader.varint()? {
-        code = code.checked_add(reader.varint()?)?;
-        removals.push(u32::try_from(code).ok()?);
-    }
-    if reader.at != payload.len() {
-        return None;
-    }
-
-    let mut to_unicode = Vec::new();
-    expand(&forward, &mut to_unicode)?;
-    // The unicode-to-client direction is the smallest client key for each code point, then the exceptions.
-    let mut inverse = BTreeMap::new();
-    for &(key, code) in &to_unicode {
-        inverse.entry(code).or_insert(key);
-    }
-    let mut changed = Vec::new();
-    expand(&upserts, &mut changed)?;
-    for (code, key) in changed {
-        inverse.insert(code, key);
-    }
-    for code in removals {
-        inverse.remove(&code);
-    }
-    Some(Tables { to_unicode, from_unicode: inverse.into_iter().collect() })
-}
-
-/// Appends the pairs of `runs` (first, second, length) in order.
-fn expand(runs: &[(u32, u32, u32)], out: &mut Vec<(u32, u32)>) -> Option<()> {
-    for &(first, second, length) in runs {
-        for i in 0..length {
-            out.push((first.checked_add(i)?, second.checked_add(i)?));
-        }
-    }
-    Some(())
-}
-
-/// Reads the LEB128 varints of a payload.
-struct Reader<'a> {
-    bytes: &'a [u8],
-    at: usize,
-}
+/// Reads little-endian numbers off the front of a slice.
+struct Reader<'a>(&'a [u8]);
 
 impl Reader<'_> {
-    fn varint(&mut self) -> Option<u64> {
-        let mut value = 0u64;
-        for shift in (0..64).step_by(7) {
-            let byte = *self.bytes.get(self.at)?;
-            self.at += 1;
-            value |= u64::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                return Some(value);
-            }
-        }
-        None
+    fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let (head, rest) = self.0.split_first_chunk::<N>()?;
+        self.0 = rest;
+        Some(*head)
     }
 
-    /// The runs (first, second, length): each starts after the end of the previous run, and the second
-    /// element is a zigzag gap.
-    fn runs(&mut self) -> Option<Vec<(u32, u32, u32)>> {
-        let count = self.varint()?;
-        let mut out = Vec::new();
-        let (mut next_first, mut next_second) = (0u64, 0i64);
-        for _ in 0..count {
-            let first = next_first.checked_add(self.varint()?)?;
-            let second = next_second.checked_add(unzigzag(self.varint()?))?;
-            let length = self.varint()?.checked_add(1)?;
-            out.push((u32::try_from(first).ok()?, u32::try_from(second).ok()?, u32::try_from(length).ok()?));
-            next_first = first.checked_add(length)?;
-            next_second = second.checked_add(i64::try_from(length).ok()?)?;
-        }
-        Some(out)
+    fn u16(&mut self) -> Option<u16> {
+        self.take().map(u16::from_le_bytes)
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        self.take().map(u32::from_le_bytes)
+    }
+
+    fn list<T>(&mut self, item: impl Fn(&mut Self) -> Option<T>) -> Option<Vec<T>> {
+        (0..self.u32()?).map(|_| item(self)).collect()
     }
 }
 
-fn unzigzag(n: u64) -> i64 {
-    ((n >> 1) as i64) ^ -((n & 1) as i64)
+fn decode(payload: &[u8]) -> Option<Tables> {
+    let mut reader = Reader(payload);
+    let mut to_unicode = Vec::new();
+    for _ in 0..reader.u32()? {
+        let first = reader.u32()?;
+        for i in 0..reader.u16()? {
+            let point = reader.u16()?;
+            if point != 0 {
+                to_unicode.push((first.checked_add(u32::from(i))?, u32::from(point)));
+            }
+        }
+    }
+    to_unicode.extend(reader.list(|r| Some((r.u32()?, r.u32()?)))?);
+    to_unicode.sort_unstable();
+    let dropped = reader.list(Reader::u32)?;
+    let changed = reader.list(|r| Some((r.u32()?, r.u32()?)))?;
+    let triple = |r: &mut Reader| Some((r.u32()?, r.u32()?, r.u32()?));
+    let to_pairs = reader.list(triple)?;
+    let from_pairs = reader.list(triple)?;
+    if !reader.0.is_empty() {
+        return None;
+    }
+    // From Unicode: the lowest code of each code point, then what PostgreSQL's map says otherwise.
+    let mut inverse = BTreeMap::new();
+    for &(code, point) in &to_unicode {
+        inverse.entry(point).or_insert(code);
+    }
+    for point in dropped {
+        inverse.remove(&point);
+    }
+    inverse.extend(changed);
+    Some(Tables { to_unicode, from_unicode: inverse.into_iter().collect(), to_pairs, from_pairs })
 }
 
 #[cfg(test)]
@@ -154,22 +113,14 @@ mod tests {
 
     #[test]
     fn every_encoding_decodes_to_sorted_unique_tables() {
-        for encoding in [1, 2, 3, 4, 35, 36, 37, 38, 40] {
+        for encoding in [1, 2, 3, 4, 5, 35, 36, 37, 38, 39, 40, 41] {
             let found = tables(encoding);
-            assert!(found.is_some_and(|t| !t.to_unicode.is_empty() && !t.from_unicode.is_empty()));
+            assert!(found.is_some_and(|t| !t.to_unicode.is_empty() && !t.from_unicode.is_empty()), "{encoding}");
             let Some(found) = found else { continue };
             assert!(found.to_unicode.windows(2).all(|w| w[0].0 < w[1].0));
             assert!(found.from_unicode.windows(2).all(|w| w[0].0 < w[1].0));
+            assert_eq!(found.to_pairs.len(), found.from_pairs.len());
         }
-        assert!(!has_table(5));
-        assert!(tables(5).is_none());
-    }
-
-    #[test]
-    fn zigzag_round_trips_signed_gaps() {
-        for gap in [0i64, 1, -1, 2, -2, 1000, -1000, 1 << 40, -(1 << 40)] {
-            let encoded = if gap >= 0 { (gap as u64) << 1 } else { (((-gap) as u64) << 1) - 1 };
-            assert_eq!(unzigzag(encoded), gap);
-        }
+        assert!(tables(6).is_none() && tables(-1).is_none() && tables(99).is_none());
     }
 }

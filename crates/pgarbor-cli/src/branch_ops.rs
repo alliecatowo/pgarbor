@@ -70,7 +70,7 @@ fn dispatch(ctx: &mut Ctx, db: &Database, path: &str, op: &BranchOp) -> CliResul
     let flag = DbFlag::default;
     match op {
         BranchOp::Create { name, from, snapshot, copy_snapshots } => basic::create_on(ctx, db, &BranchCreateArgs {
-            name: name.clone(), from: from.clone(), snapshot: snapshot.clone(), copy_snapshots: *copy_snapshots, db: flag(),
+            name: name.clone(), from: from.clone(), snapshot: snapshot.clone(), copy_snapshots: *copy_snapshots, at: None, open_to_roles: false, db: flag(),
         }),
         BranchOp::List { all, space, tree } => {
             basic::list_on(ctx, db, path, &BranchListArgs { all: *all, space: *space, tree: *tree, db: flag() })

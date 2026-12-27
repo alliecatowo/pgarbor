@@ -50,7 +50,12 @@ fn has_subquery(plan: &LogicalPlan) -> bool {
         LogicalNode::Join(j) => in_quals(&j.quals) || has_subquery(&j.left) || has_subquery(&j.right),
         LogicalNode::Filter(f) => in_quals(&f.quals) || has_subquery(&f.input),
         // A scan's own condition may hold a sub-query that reads another relation: that shows only when it is planned.
-        LogicalNode::Scan(scan) => scan.quals.iter().any(|q| reads_others(q, scan.rt_index)),
+        LogicalNode::Scan(scan) => scan
+            .policies
+            .iter()
+            .map(|p| &p.qual)
+            .chain(&scan.quals)
+            .any(|q| reads_others(q, scan.rt_index)),
         _ => false,
     }
 }
@@ -66,6 +71,38 @@ fn reads_others(q: &BoundExpr, rt: u32) -> bool {
         Ok(false)
     });
     others || walked.is_err()
+}
+
+/// Process uncorrelated `SubLink`s inside `expr` so that any `InitPlan`s they produce stay attached
+/// to `st.subplans` even when the owning scan/relation is eliminated (matching PG `subselect.c`
+/// running before outer-join removal and self-join elimination).
+pub(crate) fn preserve_uncorrelated_sublinks(st: &mut PlannerState, expr: &BoundExpr) -> Result<()> {
+    if !expr.contains_sublink() {
+        return Ok(());
+    }
+    let mut found = Vec::new();
+    let mut cloned = expr.clone();
+    walk_expr(&mut cloned, 0, &mut |e, depth| {
+        if let ExprKind::SubLink(sl) = &e.kind {
+            let mut inner = sl.subquery.as_ref().clone();
+            let mut outer = false;
+            let _ = pgarbor_sql::binder::rule_walk::walk_query(&mut inner, depth + 1, &mut |x, d| {
+                if matches!(&x.kind, ExprKind::Column(c) if c.levels_up >= d) {
+                    outer = true;
+                }
+                Ok(false)
+            });
+            if !outer {
+                found.push(e.clone());
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    })?;
+    for sub in found {
+        let _ = crate::subplan::process_sublinks(st, sub)?;
+    }
+    Ok(())
 }
 
 fn remove_one(st: &mut PlannerState, plan: &mut LogicalPlan) -> Result<bool> {
@@ -107,6 +144,11 @@ fn remove_one(st: &mut PlannerState, plan: &mut LogicalPlan) -> Result<bool> {
                     st.unscanned.push(RulePrivilege { table: oid, mode: acl_mode::SELECT, columns, check_as: table.check_as });
                 }
                 st.note_relation(table.oid)?;
+            }
+            // PG `subselect.c` processes uncorrelated SubLinks in RLS securityQuals into InitPlans
+            // before outer-join removal drops the relation; preserve them on the query plan.
+            for p in &scan.policies {
+                preserve_uncorrelated_sublinks(st, &p.qual)?;
             }
             kept.clone()
         }

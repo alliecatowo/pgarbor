@@ -75,7 +75,9 @@ use pgarbor_types::text::format::quote_identifier;
 use pgarbor_types::{io, names, oids, registry, Datum, IoConfig, IoCtx, TypeId};
 
 use super::DeparseCtx;
-use crate::ir::{DistinctSpec, QueryBody, RangeKind, WindowFunc,
+use crate::ir::{
+    ColumnRef,
+    JsonAgg,DistinctSpec, QueryBody, RangeKind, WindowFunc,
     Aggref, BoolExpr, BoolOp, BoolTestKind, BoundExpr, BoundQuery, CaseExpr, CastExpr, CoercionForm, ExprKind,
     FuncCallExpr, OpExpr, OpRef, RowCompareKind, SortExpr, SqlValueOp, SubLink, SubLinkKind, SubPlanRef,
 };
@@ -378,6 +380,12 @@ pub(super) fn own_paren(ctx: &DeparseCtx, paren: char, out: &mut String) {
 /// A sort, group or partition key that is not a plain column (PG `get_rule_sortgroupclause`): whatever
 /// does not bring its own parentheses gets them.
 pub(super) fn sort_key(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<()> {
+    if !matches!(e.kind, ExprKind::Column(_) | ExprKind::Const(_)) {
+        if let Some(name) = ctx.namer.merged_column(e) {
+            out.push_str(&name);
+            return Ok(());
+        }
+    }
     let parens = match &e.kind {
         ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::OuterRef(_) | ExprKind::Const(_) => false,
         ExprKind::Cast(c) if !ctx.opts.pretty_paren => matches!(c.plan.steps.first(), Some(CastStep::Func { .. })),
@@ -717,9 +725,30 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             Ok(())
         }
         ExprKind::Cast(c) => match c.form {
-            CoercionForm::Implicit => operand(ctx, &c.arg, Parent::Other, false, out),
+            CoercionForm::Implicit => {
+                // PG `EXPLAIN` displays `ConvertRowtypeExpr` (implicit `RecordCoerce` to a parent table's row type).
+                if ctx.opts.explain
+                    && c.arg.ty.oid != e.ty.oid
+                    && e.ty.oid != oids::RECORD
+                    && matches!(c.plan.steps.as_slice(), [CastStep::RecordCoerce { .. }])
+                {
+                    coercion(ctx, &c.arg, e.ty, false, out)
+                } else {
+                    operand(ctx, &c.arg, Parent::Other, false, out)
+                }
+            }
             CoercionForm::Explicit | CoercionForm::ExplicitCall => {
-                coercion(ctx, &c.arg, e.ty, is_two_step(c, e.ty), out)
+                // PG folds `textout(const)` to `cstring` before `record_in` in `CoerceViaIO`.
+                if ctx.opts.explain
+                    && matches!(c.arg.kind, ExprKind::Const(Datum::Text(_)))
+                    && matches!(c.plan.steps.as_slice(), [CastStep::ViaIo { from, to }] if from.oid == oids::TEXT && ctx.env.type_info(to.oid).is_some_and(|t| t.is_composite()))
+                {
+                    let mut arg = c.arg.clone();
+                    arg.ty = TypeId::of(oids::CSTRING);
+                    coercion(ctx, &arg, e.ty, false, out)
+                } else {
+                    coercion(ctx, &c.arg, e.ty, is_two_step(c, e.ty), out)
+                }
             }
         },
         ExprKind::CoerceToDomain(c) => match c.form {
@@ -793,8 +822,10 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
                 if p.kind == SubLinkKind::Row {
                     require_explain(ctx)?;
                     ctx.namer.subplan(p.plan_id).ok_or_else(|| PgError::internal("could not deparse subplan"))?;
-                    let what = if p.args.is_empty() { "InitPlan" } else { "SubPlan" };
-                    out.push_str(&format!("({what} {}).col{}", p.plan_id + 1, f.field));
+                    let num = ctx.namer.subplan_number(p.plan_id);
+                    let initplan = ctx.namer.subplan_is_initplan(p.plan_id).unwrap_or(p.args.is_empty());
+                    let what = if initplan { "InitPlan" } else { "SubPlan" };
+                    out.push_str(&format!("({what} {num}).col{}", f.field));
                     return Ok(());
                 }
             }
@@ -808,6 +839,10 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             }
             out.push('.');
             // The composite type can be a table's, whose column may have been renamed since binding.
+            if ctx.opts.explain && ctx.namer.dummy_record_fields() && f.arg.ty.oid == oids::RECORD {
+                out.push_str(&format!("f{}", f.field));
+                return Ok(());
+            }
             let table = ctx.env.type_info(registry::base_type(ctx.env, f.arg.ty.oid)).map(|t| t.relid);
             let column = table
                 .and_then(|oid| ctx.catalog.snapshot().relation(oid))
@@ -889,15 +924,29 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
         }
         ExprKind::SubLink(s) => sublink_expr(ctx, s, out),
         ExprKind::SubPlan(p) => subplan_expr(ctx, p, out),
-        ExprKind::Aggref(a) => agg_expr(ctx, a, out),
+        ExprKind::Aggref(a) => agg_expr(ctx, a, None, out),
         ExprKind::WindowFunc(w) => match ctx.namer.window_call(e) {
             Some(text) => {
                 out.push_str(&text);
                 Ok(())
             }
-            None => window_expr(ctx, w, out),
+            None => window_expr(ctx, w, None, out),
         },
         ExprKind::Grouping(g) => {
+            let own_has_subplan = !g.exprs.is_empty()
+                && g.exprs.len() == g.args.len()
+                && g.exprs.iter().any(|x| x.any(&mut |part| matches!(part.kind, ExprKind::SubPlan(_))));
+            if own_has_subplan {
+                out.push_str("GROUPING(");
+                for (i, arg) in g.exprs.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    expr(ctx, arg, out)?;
+                }
+                out.push(')');
+                return Ok(());
+            }
             let key = |&index: &usize| match g.levels_up {
                 0 => ctx.namer.grouping_key(index).or_else(|| super::query::grouping_key(index, 0)),
                 up => super::query::grouping_key(index, up),
@@ -907,6 +956,28 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             out.push_str(&format!("GROUPING({})", keys.join(", ")));
             Ok(())
         }
+        ExprKind::SqlValue(SqlValueOp::LostColumn { rt_index, levels_up, attnum, has, .. }) => match has {
+            // PG `ruleutils.c` `get_variable`: view/rule deparsing emits "?dropped?column?" for a lost column,
+            // while EXPLAIN uses the plan range table's column name (falling back only if no name exists).
+            None if !ctx.opts.explain => {
+                out.push_str("\"?dropped?column?\"");
+                Ok(())
+            }
+            _ => {
+                let column = ColumnRef { rt_index: *rt_index, levels_up: *levels_up, attnum: *attnum, pos: 0 };
+                match ctx.namer.column(&column) {
+                    Some(name) => {
+                        out.push_str(&name);
+                        Ok(())
+                    }
+                    None if has.is_none() => {
+                        out.push_str("\"?dropped?column?\"");
+                        Ok(())
+                    }
+                    None => push_named(out, None),
+                }
+            }
+        },
         ExprKind::SqlValue(op) => {
             let typmod = e.ty.typmod;
             let text = match op {
@@ -925,6 +996,7 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
                 SqlValueOp::User => "USER".to_string(),
                 SqlValueOp::CurrentCatalog => "CURRENT_CATALOG".to_string(),
                 SqlValueOp::CurrentSchema => "CURRENT_SCHEMA".to_string(),
+                SqlValueOp::LostColumn { .. } => return Err(PgError::internal("lost column printed as a value")),
             };
             out.push_str(&text);
             Ok(())
@@ -1254,10 +1326,10 @@ fn row_comparison_sublink(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Re
 fn subplan_expr(ctx: &DeparseCtx, p: &SubPlanRef, out: &mut String) -> Result<()> {
     require_explain(ctx)?;
     ctx.namer.subplan(p.plan_id).ok_or_else(|| PgError::internal("could not deparse subplan"))?;
-    let number = p.plan_id + 1;
+    let number = ctx.namer.subplan_number(p.plan_id);
     let tested = matches!(p.kind, SubLinkKind::Any | SubLinkKind::All);
-    // A sub-query with one result that reads nothing of the query around it runs once, as an init plan.
-    let initplan = !tested && p.args.is_empty();
+    // A sub-query with one result that takes no parameter from its immediate owner level runs as an init plan.
+    let initplan = !tested && ctx.namer.subplan_is_initplan(p.plan_id).unwrap_or_else(|| p.args.is_empty());
     let plan = format!("{}SubPlan {number}", if p.use_hash { "hashed " } else { "" });
     // A row comparison shows what it compares (PG `ROWCOMPARE_SUBLINK`).
     if let (SubLinkKind::Row, Some(compared)) = (p.kind, &p.test) {
@@ -1267,6 +1339,39 @@ fn subplan_expr(ctx: &DeparseCtx, p: &SubPlanRef, out: &mut String) -> Result<()
         return Ok(());
     }
     if tested {
+        if let Some(inlined) = ctx.namer.subplan_test(p.plan_id) {
+            struct TestParamNamer<'a> {
+                inner: &'a dyn super::ColumnNamer,
+                col: String,
+            }
+            impl super::ColumnNamer for TestParamNamer<'_> {
+                fn column(&self, col: &ColumnRef) -> Option<String> { self.inner.column(col) }
+                fn outer_column(&self, col: &ColumnRef) -> Option<String> { self.inner.outer_column(col) }
+                fn column_name(&self, col: &ColumnRef) -> Option<String> { self.inner.column_name(col) }
+                fn refnames(&self) -> Vec<String> { self.inner.refnames() }
+                fn join_refname(&self, alias: &str) -> Option<String> { self.inner.join_refname(alias) }
+                fn merged_size(&self) -> usize { self.inner.merged_size() }
+                fn merged_column(&self, e: &BoundExpr) -> Option<String> { self.inner.merged_column(e) }
+                fn input_ref(&self, index: u32) -> Option<String> { self.inner.input_ref(index) }
+                fn window_call(&self, call: &BoundExpr) -> Option<String> { self.inner.window_call(call) }
+                fn grouping_key(&self, index: usize) -> Option<String> { self.inner.grouping_key(index) }
+                fn outer_ref(&self, outer: &crate::ir::OuterRef) -> Option<String> { self.inner.outer_ref(outer) }
+                fn subplan(&self, plan_id: u32) -> Option<String> { self.inner.subplan(plan_id) }
+                fn subplan_number(&self, plan_id: u32) -> u32 { self.inner.subplan_number(plan_id) }
+                fn subplan_is_initplan(&self, plan_id: u32) -> Option<bool> { self.inner.subplan_is_initplan(plan_id) }
+                fn subplan_test(&self, plan_id: u32) -> Option<&BoundExpr> { self.inner.subplan_test(plan_id) }
+                fn dummy_record_fields(&self) -> bool { self.inner.dummy_record_fields() }
+                fn param(&self, n: u32, qualified: bool) -> Option<String> {
+                    if n == 0 { Some(self.col.clone()) } else { self.inner.param(n, qualified) }
+                }
+            }
+            let namer = TestParamNamer { inner: ctx.namer, col: format!("({plan}).col1") };
+            let test_ctx = DeparseCtx { env: ctx.env, catalog: ctx.catalog, namer: &namer, opts: ctx.opts, io: ctx.io };
+            out.push_str(if p.kind == SubLinkKind::Any { "(ANY " } else { "(ALL " });
+            expr(&test_ctx, inlined, out)?;
+            out.push(')');
+            return Ok(());
+        }
         let test = p.test.as_deref().ok_or_else(|| PgError::internal("ANY/ALL subplan without a test"))?;
         let left: Vec<&BoundExpr> = match &test.kind {
             ExprKind::Row(row) if p.ops.len() > 1 => row.args.iter().collect(),
@@ -1307,10 +1412,25 @@ fn subplan_expr(ctx: &DeparseCtx, p: &SubPlanRef, out: &mut String) -> Result<()
     Ok(())
 }
 
-fn window_expr(ctx: &DeparseCtx, w: &WindowFunc, out: &mut String) -> Result<()> {
-    let over = super::query::window_over(w.window)
+/// `JSON_ARRAYAGG` and `JSON_OBJECTAGG` around `call`, which is written from its arguments even where a node below computes
+/// it (PG `get_json_agg_constructor`, `get_json_agg_constructor_expr`).
+pub(super) fn json_aggregate(ctx: &DeparseCtx, json: JsonAgg, call: &BoundExpr, out: &mut String) -> Result<()> {
+    match &call.kind {
+        ExprKind::Aggref(a) => agg_expr(ctx, a, Some(json), out),
+        ExprKind::WindowFunc(w) => window_expr(ctx, w, Some((json, call)), out),
+        _ => expr(ctx, call, out),
+    }
+}
+
+fn window_expr(ctx: &DeparseCtx, w: &WindowFunc, json: Option<(JsonAgg, &BoundExpr)>, out: &mut String) -> Result<()> {
+    // A plan names the window where it shows the call: the constructor around it takes the name from there.
+    let planned = json.and_then(|(_, call)| ctx.namer.merged_column(call).or_else(|| ctx.namer.window_call(call)));
+    let planned = planned.as_deref().and_then(|text| text.rsplit_once(" OVER ")).map(|(_, name)| name.trim_end_matches(')').to_string());
+    let over = planned
+        .or_else(|| super::query::window_over(w.window))
         .ok_or_else(|| PgError::unimplemented("SQL-43", "window function deparse outside its query"))?;
-    match w.json {
+    let json = json.map(|(json, _)| json);
+    match json {
         Some(json) => out.push_str(if json.object { "JSON_OBJECTAGG" } else { "JSON_ARRAYAGG" }),
         None => out.push_str(&function_display_name(ctx, w.func, &w.name, &w.args, false)?),
     }
@@ -1321,7 +1441,7 @@ fn window_expr(ctx: &DeparseCtx, w: &WindowFunc, out: &mut String) -> Result<()>
         if w.distinct {
             out.push_str("DISTINCT ");
         }
-        match (w.json, w.args.as_slice()) {
+        match (json, w.args.as_slice()) {
             (Some(json), [key, value]) if json.object => {
                 expr(ctx, key, out)?;
                 out.push_str(" : ");
@@ -1330,7 +1450,7 @@ fn window_expr(ctx: &DeparseCtx, w: &WindowFunc, out: &mut String) -> Result<()>
             _ => push_args(ctx, &w.args, false, out)?,
         }
     }
-    if let Some(json) = w.json {
+    if let Some(json) = json {
         super::json::aggregate_clauses(ctx, json, out)?;
     }
     out.push(')');
@@ -1344,8 +1464,8 @@ fn window_expr(ctx: &DeparseCtx, w: &WindowFunc, out: &mut String) -> Result<()>
     Ok(())
 }
 
-fn agg_expr(ctx: &DeparseCtx, a: &Aggref, out: &mut String) -> Result<()> {
-    if let Some(json) = a.json {
+fn agg_expr(ctx: &DeparseCtx, a: &Aggref, json: Option<JsonAgg>, out: &mut String) -> Result<()> {
+    if let Some(json) = json {
         out.push_str(if json.object { "JSON_OBJECTAGG(" } else { "JSON_ARRAYAGG(" });
     } else {
         out.push_str(&function_display_name(ctx, a.agg, &a.name, &a.args, a.variadic)?);
@@ -1359,7 +1479,7 @@ fn agg_expr(ctx: &DeparseCtx, a: &Aggref, out: &mut String) -> Result<()> {
                 if a.distinct {
                     out.push_str("DISTINCT ");
                 }
-                match (a.json, a.args.as_slice()) {
+                match (json, a.args.as_slice()) {
                     (Some(json), [key, value]) if json.object => {
                         expr(ctx, key, out)?;
                         out.push_str(" : ");
@@ -1372,7 +1492,7 @@ fn agg_expr(ctx: &DeparseCtx, a: &Aggref, out: &mut String) -> Result<()> {
                     sort_list(ctx, &a.order_by, out)?;
                 }
             }
-            if let Some(json) = a.json {
+            if let Some(json) = json {
                 super::json::aggregate_clauses(ctx, json, out)?;
             }
             out.push(')');
@@ -1745,7 +1865,6 @@ mod tests {
                     star: true,
                     variadic: false,
                     levels_up: 0,
-                    json: None,
                 })),
                 TypeId::INT8,
             );
@@ -1775,5 +1894,114 @@ mod tests {
             crate::parser::parse_expr_text(&text)?;
             Ok(())
         })
+    }
+
+    #[test]
+    fn wave11_11d_subplan_test_grouping_and_record_coerce() -> Result<()> {
+        use crate::ir::{GroupingExpr, SubLinkKind, SubPlanRef};
+        struct TestNamer {
+            inlined: BoundExpr,
+        }
+        impl crate::deparse::ColumnNamer for TestNamer {
+            fn column(&self, col: &ColumnRef) -> Option<String> {
+                (col.levels_up == 0 && col.rt_index == 1 && col.attnum == 1).then(|| "q1".to_string())
+            }
+            fn input_ref(&self, _index: u32) -> Option<String> {
+                None
+            }
+            fn outer_ref(&self, _outer: &crate::ir::OuterRef) -> Option<String> {
+                None
+            }
+            fn subplan(&self, plan_id: u32) -> Option<String> {
+                (plan_id == 0).then(|| "SubPlan 1".to_string())
+            }
+            fn subplan_number(&self, plan_id: u32) -> u32 {
+                plan_id + 1
+            }
+            fn subplan_test(&self, plan_id: u32) -> Option<&BoundExpr> {
+                (plan_id == 0).then_some(&self.inlined)
+            }
+        }
+        let (_kv, env) = testing::bootstrapped()?;
+        let col = BoundExpr::column(0, 1, 1, TypeId::INT8);
+        let p0 = BoundExpr::param(0, TypeId::TEXT);
+        let eq_op = op(98, "=");
+        let eq_lr = BoundExpr::new(
+            ExprKind::Op(Box::new(OpExpr { op: eq_op.clone(), args: vec![col.clone(), p0.clone()] })),
+            TypeId::BOOL,
+        );
+        let eq_rl = BoundExpr::new(
+            ExprKind::Op(Box::new(OpExpr { op: eq_op, args: vec![p0, col.clone()] })),
+            TypeId::BOOL,
+        );
+        let multi = BoundExpr::new(
+            ExprKind::Bool(Box::new(BoolExpr { op: BoolOp::And, args: vec![eq_lr, eq_rl.clone()] })),
+            TypeId::BOOL,
+        );
+        let namer_multi = TestNamer { inlined: multi };
+        let explain_opts = DeparseOptions { explain: true, ..DeparseOptions::default() };
+        let io = pgarbor_types::IoConfig::default();
+        let ctx_multi = DeparseCtx { env: &env, catalog: &env, namer: &namer_multi, opts: explain_opts, io: &io };
+        let sp_hash = BoundExpr::new(
+            ExprKind::SubPlan(Box::new(SubPlanRef {
+                plan_id: 0,
+                kind: SubLinkKind::Any,
+                test: None,
+                ops: Vec::new(),
+                eq_ops: Vec::new(),
+                args: Vec::new(),
+                use_hash: true,
+            })),
+            TypeId::BOOL,
+        );
+        assert_eq!(
+            deparse_expr(&ctx_multi, &sp_hash)?,
+            "(ANY ((q1 = (hashed SubPlan 1).col1) AND ((hashed SubPlan 1).col1 = q1)))"
+        );
+
+        let namer_flip = TestNamer { inlined: eq_rl };
+        let ctx_flip = DeparseCtx { env: &env, catalog: &env, namer: &namer_flip, opts: explain_opts, io: &io };
+        let sp_all = BoundExpr::new(
+            ExprKind::SubPlan(Box::new(SubPlanRef {
+                plan_id: 0,
+                kind: SubLinkKind::All,
+                test: None,
+                ops: Vec::new(),
+                eq_ops: Vec::new(),
+                args: Vec::new(),
+                use_hash: false,
+            })),
+            TypeId::BOOL,
+        );
+        assert_eq!(deparse_expr(&ctx_flip, &sp_all)?, "(ALL ((SubPlan 1).col1 = q1))");
+
+        let grp = BoundExpr::new(
+            ExprKind::Grouping(Box::new(GroupingExpr {
+                args: vec![0],
+                exprs: vec![sp_all],
+                mask_slot: Some(1),
+                levels_up: 0,
+            })),
+            TypeId::INT4,
+        );
+        assert_eq!(deparse_expr(&ctx_flip, &grp)?, "GROUPING((ALL ((SubPlan 1).col1 = q1)))");
+
+        let coerce = BoundExpr::new(
+            ExprKind::Cast(Box::new(CastExpr {
+                arg: col,
+                plan: CastPlan {
+                    from: TypeId::INT8,
+                    to: TypeId::TEXT,
+                    context: CastContext::Implicit,
+                    steps: vec![CastStep::RecordCoerce { to: TypeId::TEXT }],
+                },
+                form: CoercionForm::Implicit,
+            })),
+            TypeId::TEXT,
+        );
+        assert_eq!(deparse_expr(&ctx_flip, &coerce)?, "(q1)::text");
+        let non_explain_ctx = DeparseCtx { env: &env, catalog: &env, namer: &namer_flip, opts: DeparseOptions::default(), io: &io };
+        assert_eq!(deparse_expr(&non_explain_ctx, &coerce)?, "q1");
+        Ok(())
     }
 }

@@ -355,10 +355,23 @@ pub struct StoredExpr {
     /// pgarbor-catalog-stored-shapes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shapes: Vec<RelShape>,
+    /// The range table aliases in the text that the printer made up (`t_1` for a second `t`). PG stores
+    /// no such alias: it makes them up on every read, from the names of then. Empty for text written
+    /// before this was recorded (amendment pgarbor-catalog-generated-aliases).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generated_aliases: Vec<String>,
     /// DDL-time only: the bound expression is a bare NULL constant. PG makes no pg_attrdef row for
     /// such a column default (`AddRelationNewConstraints`).
     #[serde(skip)]
     pub null_const: bool,
+}
+
+/// A column as it was when a stored text that reads it was written.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LostColumn {
+    pub attnum: i16,
+    pub name: String,
+    pub type_id: Oid,
 }
 
 /// The columns of one relation as a stored text saw them (see `StoredExpr::shapes`).
@@ -374,6 +387,10 @@ pub struct RelShape {
     /// has since raised `natts`: the text's alias lists for functions stay as wide as they were.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function_natts: Option<i16>,
+    /// Columns that the text reads and that were dropped or given another type while it still did: only
+    /// possible after the `pg_depend` rows that forbid it were deleted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost: Vec<LostColumn>,
 }
 
 /// One conversion used by a stored expression (see `StoredExpr::casts`).
@@ -392,7 +409,7 @@ pub struct StoredCast {
 impl StoredExpr {
     /// An expression without dependencies (constants).
     pub fn new(sql: impl Into<String>) -> StoredExpr {
-        StoredExpr { sql: sql.into(), bound: None, depends_on: Vec::new(), casts: Vec::new(), xml_names: Vec::new(), shapes: Vec::new(), null_const: false }
+        StoredExpr { sql: sql.into(), bound: None, depends_on: Vec::new(), casts: Vec::new(), xml_names: Vec::new(), shapes: Vec::new(), generated_aliases: Vec::new(), null_const: false }
     }
     /// Same expression with a dependency list.
     pub fn with_deps(mut self, deps: Vec<ObjectAddress>) -> StoredExpr {

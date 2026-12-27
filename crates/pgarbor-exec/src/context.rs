@@ -51,6 +51,12 @@ pub trait GucAccess {
         Ok(Vec::new())
     }
     /// The seed of a `SET seed` not yet applied to the session PRNG.
+    /// What the parameters' values take, as (bytes, allocations).
+    fn held_memory(&self) -> (u64, u64) {
+        (0, 0)
+    }
+    /// A temporary table is being accessed: `temp_buffers` cannot change from here on.
+    fn temp_buffers_used(&self) {}
     fn take_seed(&self) -> Option<f64> {
         None
     }
@@ -66,6 +72,10 @@ pub trait GucAccess {
     /// setting stack say no.
     fn set_outlives_local(&self, _name: &str) -> bool {
         false
+    }
+    /// `RESET name`, or `SET [LOCAL] name TO DEFAULT`.
+    fn reset_to_default(&self, _name: &str, _is_local: bool) -> Result<()> {
+        Err(PgError::internal("settings can only be reset in a session"))
     }
     /// The value `RESET name` brings back, when the adapter keeps one.
     fn reset_value(&self, _name: &str) -> Option<String> {
@@ -242,6 +252,16 @@ pub struct PlAnalysis {
     pub deps: pgarbor_catalog::invalidation::PlanDeps,
 }
 
+/// A cached SQL-function statement plan (PG 18 caches SQL function plans across calls).
+#[derive(Clone, Debug)]
+pub struct PlSqlCachedPlan {
+    pub search_path: PlSearchPath,
+    pub transform_null_equals: bool,
+    pub snapshot: pgarbor_catalog::CatalogSnapshot,
+    pub deps: pgarbor_catalog::invalidation::PlanDeps,
+    pub plan: pgarbor_plan::Plan,
+}
+
 /// What a function needs of a prepared statement to run it.
 #[derive(Clone, Debug)]
 pub struct SessionPrepared {
@@ -283,6 +303,12 @@ pub trait EngineServices {
     }
     /// Remember a successful analysis, for [`Self::plpgsql_analysis`].
     fn plpgsql_analyzed(&self, _key: PlStatementKey, _analysis: PlAnalysis) {}
+    /// A cached plan for a non-inlined SQL function statement.
+    fn plsql_plan(&self, _key: &PlStatementKey, _search_path: &PlSearchPath, _snapshot: &pgarbor_catalog::CatalogSnapshot) -> Option<(bool, pgarbor_plan::Plan)> {
+        None
+    }
+    /// Remember a compiled SQL function statement plan, for [`Self::plsql_plan`].
+    fn plsql_planned(&self, _key: PlStatementKey, _entry: PlSqlCachedPlan) {}
     /// `CREATE OR REPLACE FUNCTION` rewrote this routine: PG compiles it again even when nothing
     /// in it changed, so its analyses are forgotten.
     fn forget_plpgsql_analyses(&self, _function: Oid) {}
@@ -346,6 +372,18 @@ pub trait EngineServices {
     }
     fn safe_snapshot_blocking_pids(&self, _pid: i32) -> Vec<i32> {
         Vec::new()
+    }
+    fn replication_origins(&self) -> Option<&dyn crate::replication_origin::ReplicationOrigins> {
+        None
+    }
+    /// The memory the session holds for prepared statements and cursors.
+    fn held_memory(&self) -> Vec<pgarbor_catalog::session::MemoryContext> {
+        Vec::new()
+    }
+    fn server_log(&self, _message: &str) {}
+    /// Ask the backend `pid` to log its memory contexts; false when there is none.
+    fn request_memory_log(&self, _pid: i32) -> bool {
+        false
     }
     /// Host path of the database file, whose directory is the data directory of server-side file names;
     /// `None` without a host file (amendment exec-large-object-files).
@@ -508,6 +546,11 @@ impl<'a> SessionEnv<'a> {
     /// Queue a NOTICE/WARNING for the client.
     pub fn notice(&self, n: PgError) {
         self.collect_type_warnings();
+        // PG `errstart` decides by the setting in force where the message is raised: a function's own
+        // `SET client_min_messages` hides it, whatever the statement's setting is when it is sent.
+        if !reaches_client(n.severity, self.guc.get("client_min_messages").as_deref().unwrap_or("notice")) {
+            return;
+        }
         self.notices.borrow_mut().push(n);
     }
 
@@ -619,6 +662,9 @@ pub struct StmtState {
     pub sent_ahead: Rc<crate::restart::SentAhead>,
     /// The catalog last read because other sessions had changed it (`spi::follow_catalog`).
     pub followed_catalog: Option<pgarbor_catalog::CatalogSnapshot>,
+    /// Bumped whenever a relation lock accepts invalidations from another session so
+    /// `spi::in_own_snapshot` keeps the newer catalog snapshot (PG `AcceptInvalidationMessages`).
+    pub(crate) inval_epoch: u64,
     /// The running query reads a catalog older than the transaction's (`CREATE TABLE AS` hides its destination
     /// from its own query), so a command run from inside it takes the transaction's one first.
     pub catalog_behind: bool,

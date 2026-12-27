@@ -50,8 +50,8 @@ pub(crate) fn make(agg: &BuiltinAggregate, spec: &AggSpec, ctx: &FuncCtx) -> Res
     let arg1 = spec.arg_types.get(1).copied().unwrap_or(TypeId::UNKNOWN);
     let state: Box<dyn AggState> = match agg.oid {
         // string_agg(text, text) / string_agg(bytea, bytea)
-        3538 => Box::new(StringAgg { buf: None, skipped: 0 }),
-        3545 => Box::new(ByteaAgg { buf: None }),
+        3538 => Box::new(StringAgg { buf: None, first_delim: String::new() }),
+        3545 => Box::new(ByteaAgg { buf: None, first_delim: Vec::new() }),
         // array_agg(anynonarray) / array_agg(anyarray)
         2335 => Box::new(ArrayAgg { nested: false, elem: arg0.oid, count: 0, inner_dims: Vec::new(), items: Vec::new() }),
         4053 => {
@@ -192,11 +192,35 @@ fn key_text(d: &Datum, ty: TypeId, ctx: &FuncCtx) -> Result<String> {
 
 struct StringAgg {
     buf: Option<String>,
-    /// Length of the first row's delimiter, which is not part of the result.
-    skipped: usize,
+    /// First row's delimiter (mirrors PG `string_agg_transfn`'s leading bytes before `cursor`).
+    first_delim: String,
 }
 
 impl AggState for StringAgg {
+    fn partial(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn combine(&mut self, other: &dyn std::any::Any, _ctx: &FuncCtx) -> Result<()> {
+        let other = super::same::<Self>(other)?;
+        let Some(other_buf) = &other.buf else {
+            return Ok(());
+        };
+        match &mut self.buf {
+            None => {
+                self.first_delim = other.first_delim.clone();
+                self.buf = Some(other_buf.clone());
+            }
+            Some(buf) => {
+                let extra = other.first_delim.len() + other_buf.len();
+                crate::text::format::check_room(self.first_delim.len() + buf.len(), extra)?;
+                buf.push_str(&other.first_delim);
+                buf.push_str(other_buf);
+            }
+        }
+        Ok(())
+    }
+
     fn transition(&mut self, args: &[Datum], _ctx: &FuncCtx) -> Result<()> {
         let value = match arg(args, 0)? {
             Datum::Null => return Ok(()),
@@ -211,15 +235,15 @@ impl AggState for StringAgg {
         let next = match self.buf.take() {
             Some(mut buf) => {
                 // PG `string_agg_transfn` keeps the first row's delimiter in its buffer, and counts it.
-                crate::text::format::check_room(self.skipped + buf.len(), delim.len())?;
+                crate::text::format::check_room(self.first_delim.len() + buf.len(), delim.len())?;
                 buf.push_str(delim);
-                crate::text::format::check_room(self.skipped + buf.len(), value.len())?;
+                crate::text::format::check_room(self.first_delim.len() + buf.len(), value.len())?;
                 buf.push_str(value);
                 buf
             }
             None => {
-                self.skipped = delim.len();
-                crate::text::format::check_room(self.skipped, value.len())?;
+                crate::text::format::check_room(delim.len(), value.len())?;
+                self.first_delim = delim.to_string();
                 value.clone()
             }
         };
@@ -237,9 +261,32 @@ impl AggState for StringAgg {
 
 struct ByteaAgg {
     buf: Option<Vec<u8>>,
+    first_delim: Vec<u8>,
 }
 
 impl AggState for ByteaAgg {
+    fn partial(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn combine(&mut self, other: &dyn std::any::Any, _ctx: &FuncCtx) -> Result<()> {
+        let other = super::same::<Self>(other)?;
+        let Some(other_buf) = &other.buf else {
+            return Ok(());
+        };
+        match &mut self.buf {
+            None => {
+                self.first_delim = other.first_delim.clone();
+                self.buf = Some(other_buf.clone());
+            }
+            Some(buf) => {
+                buf.extend_from_slice(&other.first_delim);
+                buf.extend_from_slice(other_buf);
+            }
+        }
+        Ok(())
+    }
+
     fn transition(&mut self, args: &[Datum], _ctx: &FuncCtx) -> Result<()> {
         let value = match arg(args, 0)? {
             Datum::Null => return Ok(()),
@@ -258,7 +305,10 @@ impl AggState for ByteaAgg {
                 buf.extend_from_slice(value);
                 buf
             }
-            None => value.clone(),
+            None => {
+                self.first_delim = delim.to_vec();
+                value.clone()
+            }
         };
         self.buf = Some(next);
         Ok(())
@@ -288,6 +338,32 @@ struct ArrayAgg {
 }
 
 impl AggState for ArrayAgg {
+    fn partial(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn combine(&mut self, other: &dyn std::any::Any, _ctx: &FuncCtx) -> Result<()> {
+        let other = super::same::<Self>(other)?;
+        if other.count == 0 {
+            return Ok(());
+        }
+        if self.count == 0 {
+            self.inner_dims = other.inner_dims.clone();
+            self.items = other.items.clone();
+            self.count = other.count;
+            return Ok(());
+        }
+        if self.nested && other.inner_dims != self.inner_dims {
+            return Err(PgError::new(
+                SqlState::ARRAY_SUBSCRIPT_ERROR,
+                "cannot accumulate arrays of different dimensionality",
+            ));
+        }
+        self.items.extend(other.items.iter().cloned());
+        self.count += other.count;
+        Ok(())
+    }
+
     fn transition(&mut self, args: &[Datum], _ctx: &FuncCtx) -> Result<()> {
         let v = arg(args, 0)?;
         if !self.nested {

@@ -58,11 +58,7 @@ use pgarbor_catalog::model::{GeneratedKind, IdentityKind};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::stored::spell_out_row;
 use pgarbor_sql::ir::{
-    CaseArm, CaseExpr, NullTest, RowExpr,
-    AssignTarget, Assignment, BoundCreateTableAs, BoundCte, BoundDelete, BoundExpr, BoundInsert, BoundQuery, BoundStatement, BoundUpdate,
-    ColumnRef, ConflictAction, ExprKind, FieldSelect, FromItem, InsertSource, Overriding, RangeEntry, RangeKind, SubLink, SubLinkKind, TargetColumn,
-    TargetEntry, TargetTable,
-    WcoKind, WCO_SYSTEM_COLUMNS,
+    CaseArm, CaseExpr, NullTest, RowExpr, AssignTarget, Assignment, BoundCreateTableAs, BoundCte, BoundDelete, BoundExpr, BoundInsert, BoundQuery, BoundStatement, BoundUpdate, ColumnRef, ConflictAction, ExprKind, FieldSelect, FromItem, InsertSource, Overriding, RangeEntry, RangeKind, SubLink, SubLinkKind, TargetColumn, TargetEntry, TargetTable, WcoKind, WCO_SYSTEM_COLUMNS, BoundSelect,
 };
 use pgarbor_types::{Datum, TypeId};
 
@@ -108,12 +104,162 @@ pub fn plan_insert(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNode>
 
 /// UPDATE.
 pub fn plan_update(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNode> {
-    with_ctes(st, &upd.ctes, |st| in_level(st, &upd.range_table, |st| plan_update_inner(st, upd)))
+    with_ctes(st, &upd.ctes, |st| {
+        let pulled = pull_up_update(st, upd)?;
+        let upd = pulled.as_ref().unwrap_or(upd);
+        in_level(st, &upd.range_table, |st| {
+            crate::placeholder::register(st, &upd.range_table)?;
+            plan_update_inner(st, upd)
+        })
+    })
 }
 
 /// DELETE.
 pub fn plan_delete(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNode> {
-    with_ctes(st, &del.ctes, |st| in_level(st, &del.range_table, |st| plan_delete_inner(st, del)))
+    with_ctes(st, &del.ctes, |st| {
+        let pulled = pull_up_delete(st, del)?;
+        let del = pulled.as_ref().unwrap_or(del);
+        in_level(st, &del.range_table, |st| {
+            crate::placeholder::register(st, &del.range_table)?;
+            plan_delete_inner(st, del)
+        })
+    })
+}
+
+/// The simple sub-queries of `FROM` / `USING` become part of the statement (PG `pull_up_subqueries`, which treats them as
+/// those of a `SELECT`; the result relation is not in the join tree it walks). `exprs` are the other expressions of the
+/// statement, which `perform_pullup_replace_vars` rewrites with the conditions.
+fn pull_up_sources(
+    st: &mut PlannerState,
+    entries: &mut Vec<RangeEntry>,
+    from: &mut Vec<FromItem>,
+    where_: &mut Option<BoundExpr>,
+    exprs: Vec<&mut BoundExpr>,
+) -> Result<bool> {
+    if from.is_empty() {
+        return Ok(false);
+    }
+    let mut sel = BoundSelect::empty();
+    sel.range_table = entries.clone();
+    sel.from = from.clone();
+    sel.where_ = where_.clone();
+    sel.target_list =
+        exprs.iter().map(|e| TargetEntry { expr: (**e).clone(), name: String::new(), junk: false, origin: None }).collect();
+    let Some(out) = crate::pull_up::pull_up_subqueries(st, &sel)? else { return Ok(false) };
+    // The input of UPDATE and DELETE computes no value below an outer join (PG `PlaceHolderVar`): such a sub-query stays.
+    if out.range_table.iter().any(|e| matches!(&e.kind, RangeKind::Computed { exprs, .. } if !exprs.is_empty())) {
+        return Ok(false);
+    }
+    for (e, t) in exprs.into_iter().zip(out.target_list) {
+        *e = t.expr;
+    }
+    (*entries, *from, *where_) = (out.range_table, out.from, out.where_);
+    Ok(true)
+}
+
+fn is_plain_same_target_rule_rows(entries: &[RangeEntry], from: &[FromItem], target_oid: Oid) -> bool {
+    let [FromItem::Range(rt)] = from else { return false };
+    let Some(entry) = usize::try_from(*rt).ok().and_then(|i| i.checked_sub(1)).and_then(|i| entries.get(i)) else {
+        return false;
+    };
+    if entry.alias != pgarbor_sql::ir::RULE_ROWS_ALIAS {
+        return false;
+    }
+    let RangeKind::Subquery { query } = &entry.kind else { return false };
+    let pgarbor_sql::ir::QueryBody::Select(sel) = &query.body else { return false };
+    let [FromItem::Range(srt)] = sel.from.as_slice() else { return false };
+    let Some(sub) = usize::try_from(*srt).ok().and_then(|i| i.checked_sub(1)).and_then(|i| sel.range_table.get(i)) else {
+        return false;
+    };
+    matches!(&sub.kind, RangeKind::Relation { oid, pseudo: None, .. } if *oid == target_oid)
+}
+
+/// Swap two 1-based range-table indices `a` and `b` at the top query level of `u` (used when
+/// pulling up a `DELETE -> UPDATE` rule's `*rule_rows*` source on the same table so the original
+/// scan precedes the rule action target, matching PG 18.7 `returning:682`).
+fn swap_update_rts(u: &mut BoundUpdate, a: u32, b: u32) -> Result<()> {
+    if a == b || a == 0 || b == 0 {
+        return Ok(());
+    }
+    let (ia, ib) = ((a - 1) as usize, (b - 1) as usize);
+    if ia >= u.range_table.len() || ib >= u.range_table.len() {
+        return Ok(());
+    }
+    let swap = |rt: u32| if rt == a { b } else if rt == b { a } else { rt };
+    u.range_table.swap(ia, ib);
+    u.target_rt = swap(u.target_rt);
+    if u.old_rt != 0 {
+        u.old_rt = swap(u.old_rt);
+    }
+    if u.new_rt != 0 {
+        u.new_rt = swap(u.new_rt);
+    }
+    fn swap_from(item: &mut FromItem, swap: &dyn Fn(u32) -> u32) {
+        match item {
+            FromItem::Range(rt) => *rt = swap(*rt),
+            FromItem::Join(j) => {
+                swap_from(&mut j.left, swap);
+                swap_from(&mut j.right, swap);
+            }
+        }
+    }
+    for item in &mut u.from {
+        swap_from(item, &swap);
+    }
+    let rewrite = |e: &mut BoundExpr| -> Result<()> {
+        pgarbor_sql::binder::rule_walk::walk_expr(e, 0, &mut |x, depth| {
+            if let ExprKind::Column(c) = &mut x.kind
+                && c.levels_up == depth
+            {
+                c.rt_index = swap(c.rt_index);
+            }
+            Ok(false)
+        })
+    };
+    if let Some(w) = &mut u.where_ {
+        rewrite(w)?;
+    }
+    for a in &mut u.assignments {
+        rewrite(&mut a.value)?;
+    }
+    for t in &mut u.returning {
+        rewrite(&mut t.expr)?;
+    }
+    for p in &mut u.policies {
+        rewrite(p)?;
+    }
+    Ok(())
+}
+
+fn pull_up_update(st: &mut PlannerState, upd: &BoundUpdate) -> Result<Option<BoundUpdate>> {
+    if upd.from.is_empty() {
+        return Ok(None);
+    }
+    let rule_same_target = is_plain_same_target_rule_rows(&upd.range_table, &upd.from, upd.target.oid);
+    let mut out = upd.clone();
+    let exprs = out.assignments.iter_mut().map(|a| &mut a.value).chain(out.returning.iter_mut().map(|t| &mut t.expr)).collect();
+    let pulled = pull_up_sources(st, &mut out.range_table, &mut out.from, &mut out.where_, exprs)?;
+    if !pulled {
+        return Ok(None);
+    }
+    if rule_same_target
+        && let [FromItem::Range(old_rt)] = out.from.as_slice()
+        && *old_rt > out.target_rt
+    {
+        let (target_rt, old_rt) = (out.target_rt, *old_rt);
+        swap_update_rts(&mut out, target_rt, old_rt)?;
+    }
+    Ok(Some(out))
+}
+
+fn pull_up_delete(st: &mut PlannerState, del: &BoundDelete) -> Result<Option<BoundDelete>> {
+    if del.using.is_empty() {
+        return Ok(None);
+    }
+    let mut out = del.clone();
+    let exprs = out.returning.iter_mut().map(|t| &mut t.expr).collect();
+    let pulled = pull_up_sources(st, &mut out.range_table, &mut out.using, &mut out.where_, exprs)?;
+    Ok(pulled.then_some(out))
 }
 
 /// CREATE TABLE AS source query.
@@ -140,10 +286,8 @@ pub fn plan_create_table_as(st: &mut PlannerState, ctas: &BoundCreateTableAs) ->
 
 /// Range-table names of a DML statement, registered as one query level (EXPLAIN names).
 fn level_names(entries: &[RangeEntry]) -> Vec<(String, Vec<String>)> {
-    entries
-        .iter()
-        .map(|e| (e.alias.clone(), e.columns.iter().map(|c| c.name.clone()).collect()))
-        .collect()
+    // Reuse `build::range_names` so `(VALUES ...) AS v(...)` keeps `"*VALUES*"(column1, ...)`.
+    build::range_names(entries)
 }
 
 /// Run `f` inside a fresh query level built from the statement's range table.
@@ -761,7 +905,71 @@ pub(crate) fn lower_returning(
 
 /// System columns that the `read` expressions of an UPDATE or DELETE take from its input, those of its
 /// RETURNING list only for FROM items: of the target it returns the changed row.
+/// Mark base tables in `from` (excluding views, virtual catalogs, and subqueries) with PG's
+/// `ROW_MARK_REFERENCE` `ctid`, and mark inherited target / `from` base tables with `tableoid`
+/// when `from` is non-empty (matching PG 18.7 `returning:679,710`).
+fn note_from_identities(
+    st: &PlannerState,
+    entries: &[RangeEntry],
+    target_rt: u32,
+    from: &[FromItem],
+    extras: &mut build::ScanExtras,
+) {
+    if from.is_empty() {
+        return;
+    }
+    let snap = st.ctx.env.snapshot();
+    let mut note_rt = |rt: u32, is_target: bool| {
+        let Some(entry) = (rt as usize).checked_sub(1).and_then(|i| entries.get(i)) else {
+            return;
+        };
+        let RangeKind::Relation { oid, only, pseudo: None, .. } = &entry.kind else {
+            return;
+        };
+        if *oid < pgarbor_common::FIRST_NORMAL_OID {
+            return;
+        }
+        let Some(rel) = snap.relation(*oid) else {
+            return;
+        };
+        if !matches!(
+            rel.kind,
+            pgarbor_catalog::model::RelKind::Table | pgarbor_catalog::model::RelKind::PartitionedTable
+        ) {
+            return;
+        }
+        if !is_target && !extras.rowid.contains(&rt) {
+            extras.rowid.push(rt);
+        }
+        let inherited = !only
+            && (rel.kind == pgarbor_catalog::model::RelKind::PartitionedTable
+                || rel.had_subclass
+                || !snap.inheritance_children(*oid).is_empty());
+        if inherited && !extras.identity.contains(&(rt, TABLEOID_ATTNUM)) {
+            extras.identity.push((rt, TABLEOID_ATTNUM));
+        }
+    };
+    note_rt(target_rt, true);
+    fn walk(from: &[FromItem], f: &mut impl FnMut(u32)) {
+        for item in from {
+            match item {
+                FromItem::Range(rt) => f(*rt),
+                FromItem::Join(j) => {
+                    walk(std::slice::from_ref(&j.left), f);
+                    walk(std::slice::from_ref(&j.right), f);
+                }
+            }
+        }
+    }
+    walk(from, &mut |rt| {
+        if rt != target_rt {
+            note_rt(rt, false);
+        }
+    });
+}
+
 fn input_extras(
+    st: &PlannerState,
     entries: &[RangeEntry],
     target_rt: u32,
     from: &[FromItem],
@@ -776,6 +984,7 @@ fn input_extras(
     // The target's row is always there: only its `tableoid` takes a slot.
     extras.identity.retain(|r| *r != (target_rt, 0));
     extras.rowid.push(target_rt);
+    note_from_identities(st, entries, target_rt, from, &mut extras);
     Ok(extras)
 }
 
@@ -817,7 +1026,24 @@ fn dml_input(
     let (rowid_var, rowid_col) = planner::rowid_slot(target_rt);
     let rowid = if no_rowid { BoundExpr::null(TypeId::TID) } else { rowid_var };
     let quals = match where_ {
-        Some(w) => simplify::simplify_quals(st, simplify::split_conjuncts(w.clone()))?,
+        Some(w) => {
+            // A DML target table is never null-extended in its own WHERE clause, so
+            // `tableoid IS NULL` (emitted by `virtual_whole_row`) is always false.
+            let w = if is_triggered_view(entries, target_rt) {
+                w.clone()
+            } else {
+                w.clone().transform(&mut |e: BoundExpr| {
+                    if let ExprKind::NullTest(nt) = &e.kind
+                        && !nt.row_semantics
+                        && matches!(&nt.arg.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == target_rt && c.attnum == TABLEOID_ATTNUM)
+                    {
+                        return Ok(BoundExpr::constant(Datum::Bool(!nt.is_null), TypeId::BOOL));
+                    }
+                    Ok(e)
+                })?
+            };
+            simplify::simplify_quals(st, simplify::split_conjuncts(w))?
+        }
         None => Vec::new(),
     };
     if from.is_empty() {
@@ -826,10 +1052,22 @@ fn dml_input(
         let lp = build::join_pulled(st, lp, &joins.sel, &joins.pulled, extras)?;
         let mut node = planner::plan_logical(st, &lp)?;
         if no_rowid {
+            let mut extra_rowmarks: Vec<BoundExpr> = Vec::new();
+            if is_triggered_view(entries, target_rt) {
+                propagate_view_rowmarks(&mut node, &mut extra_rowmarks);
+            }
             expected.push(rowid);
             out.push(rowid_col);
+            for v in &extra_rowmarks {
+                expected.push(v.clone());
+                let name = match &v.kind {
+                    ExprKind::Column(c) if c.attnum == TABLEOID_ATTNUM => "tableoid",
+                    _ => "ctid",
+                };
+                out.push(OutCol { name: name.to_string(), ty: v.ty });
+            }
             node = project_input(st, node, expected, out);
-            return Ok((node, Vec::new()));
+            return Ok((node, extra_rowmarks));
         }
         let after = expected.split_off(ncols);
         expected.push(rowid);
@@ -876,6 +1114,16 @@ fn dml_input(
     let lp = pushdown::push_down_quals(st, joined, quals)?;
     let lp = build::join_pulled(st, lp, &joins.sel, &joins.pulled, extras)?;
     let node = planner::plan_logical(st, &lp)?;
+    // Keep non-target FROM base tables' rowid slots (`ROW_MARK_REFERENCE`) alive across `project_input`
+    // so `narrow` does not drop them before EXPLAIN / EPQ.
+    for &rt in &extras.rowid {
+        if rt != target_rt {
+            let (var, _) = planner::rowid_slot(rt);
+            if node.vars.contains(&var) && !from_vars.contains(&var) {
+                from_vars.push(var);
+            }
+        }
+    }
     // The join planner may put the FROM side first: restore the layout.
     let mut expected = target_vars;
     expected.push(rowid);
@@ -890,6 +1138,57 @@ fn dml_input(
         return Ok((project_input(st, node, expected, out), from_vars));
     }
     Ok((node, from_vars))
+}
+
+/// For an `UPDATE`/`DELETE` on an INSTEAD OF triggered view, find `ROW_MARK_REFERENCE` `ctid`
+/// and inherited `tableoid` columns exposed by the inner join inside the view subquery and wire
+/// them up through any wrapping `Project` nodes so `narrow::cut_plan` preserves them on the join
+/// and base-table scans (matching PG 18.7 `returning:787`).
+fn propagate_view_rowmarks(node: &mut PlanNode, out: &mut Vec<BoundExpr>) {
+    fn collect_and_wire(n: &mut PlanNode, out: &mut Vec<BoundExpr>) {
+        match &mut n.kind {
+            NodeKind::Project(p) => {
+                collect_and_wire(&mut p.input, out);
+                for col in out.iter() {
+                    if !n.vars.contains(col) {
+                        if let Some(slot) = p.input.vars.iter().position(|v| v == col) {
+                            let name = match &col.kind {
+                                ExprKind::Column(c) if c.attnum == TABLEOID_ATTNUM => "tableoid",
+                                _ => "ctid",
+                            };
+                            p.exprs.push(BoundExpr::input_ref(slot as u32, col.ty));
+                            n.vars.push(col.clone());
+                            n.out.push(OutCol { name: name.to_string(), ty: col.ty });
+                        }
+                    }
+                }
+            }
+            NodeKind::BindCtes(b) => collect_and_wire(&mut b.input, out),
+            NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) => {
+                let mut found: Vec<BoundExpr> = n
+                    .vars
+                    .iter()
+                    .filter(|v| {
+                        matches!(&v.kind, ExprKind::Column(c)
+                            if c.levels_up == 0
+                                && (c.attnum == planner::ROWID_ATTNUM || c.attnum == TABLEOID_ATTNUM))
+                    })
+                    .cloned()
+                    .collect();
+                found.sort_by_key(|v| match &v.kind {
+                    ExprKind::Column(c) => (c.attnum == TABLEOID_ATTNUM, c.rt_index),
+                    _ => (true, u32::MAX),
+                });
+                for col in found {
+                    if !out.contains(&col) {
+                        out.push(col);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    collect_and_wire(node, out);
 }
 
 /// The system columns of the target among `vars`, the input slots from `first` on.
@@ -915,6 +1214,17 @@ fn project_input(st: &mut PlannerState, input: PlanNode, exprs: Vec<BoundExpr>, 
 // ---------------------------------------------------------------------------------------------
 // INSERT
 // ---------------------------------------------------------------------------------------------
+
+/// PG `CheckValidResultRel` for the members of the target that the plan reads: a foreign one is a result
+/// relation whose handler cannot write. Pruned members are not opened.
+fn refuse_foreign_members(st: &PlannerState, target: Oid, node: &PlanNode, verb: &str) -> Result<()> {
+    if let NodeKind::ForeignScan(scan) = &node.kind {
+        if st.ctx.env.inheritance_members(target).contains(&scan.table.oid) {
+            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot {verb} foreign table \"{}\"", scan.table.name)));
+        }
+    }
+    node.children().into_iter().try_for_each(|child| refuse_foreign_members(st, target, child, verb))
+}
 
 fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNode> {
     let target = &ins.target;
@@ -1144,6 +1454,43 @@ fn query_input(st: &mut PlannerState, q: &BoundQuery, ins: &BoundInsert, kept: &
 // UPDATE / DELETE
 // ---------------------------------------------------------------------------------------------
 
+/// Record columns that appear in a top-level join equality (`target.col = from.col`) in `where_`
+/// so `explain.rs` keeps them in `Seq Scan` `Output:` even after equivalence-class simplification
+/// replaces the join qual with constant filters (matching PG 18.7 `returning:682`).
+pub(crate) const DML_EC_JOIN_LEVEL: &str = "dml_ec_join_level";
+pub(crate) const DML_EC_JOIN_TARGET_COLS: &str = "dml_ec_join_target_cols";
+pub(crate) const DML_EC_JOIN_FROM_COLS: &str = "dml_ec_join_from_cols";
+
+fn note_dml_ec_join_cols(st: &mut PlannerState, where_: Option<&BoundExpr>, target_rt: u32) {
+    let Some(w) = where_ else { return };
+    let mut target_mask: u64 = 0;
+    let mut from_mask: u64 = 0;
+    for q in simplify::split_conjuncts(w.clone()) {
+        let ExprKind::Op(o) = &q.kind else { continue };
+        if o.args.len() != 2 || o.op.name != "=" {
+            continue;
+        }
+        let (ExprKind::Column(l), ExprKind::Column(r)) = (&o.args[0].kind, &o.args[1].kind) else {
+            continue;
+        };
+        if l.levels_up != 0 || r.levels_up != 0 || l.rt_index == r.rt_index || l.attnum <= 0 || r.attnum <= 0 {
+            continue;
+        }
+        if l.rt_index == target_rt && l.attnum < 64 && r.attnum < 64 {
+            target_mask |= 1u64 << l.attnum;
+            from_mask |= 1u64 << r.attnum;
+        } else if r.rt_index == target_rt && l.attnum < 64 && r.attnum < 64 {
+            target_mask |= 1u64 << r.attnum;
+            from_mask |= 1u64 << l.attnum;
+        }
+    }
+    if target_mask != 0 || from_mask != 0 {
+        st.scratch.insert(DML_EC_JOIN_LEVEL, i64::from(st.current_level()));
+        st.scratch.insert(DML_EC_JOIN_TARGET_COLS, target_mask as i64);
+        st.scratch.insert(DML_EC_JOIN_FROM_COLS, from_mask as i64);
+    }
+}
+
 fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNode> {
     let target = &upd.target;
     let ncols = target.columns.len() as u32;
@@ -1154,9 +1501,16 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
     let read: Vec<&BoundExpr> = upd.policies.iter().chain(&upd.where_).chain(upd.assignments.iter().map(|a| &a.value))
         .chain(carried_reads.iter().map(|(_, e)| e))
         .collect();
-    let extras = input_extras(&upd.range_table, upd.target_rt, &upd.from, &read, &upd.returning)?;
+    let extras = input_extras(st, &upd.range_table, upd.target_rt, &upd.from, &read, &upd.returning)?;
+    note_dml_ec_join_cols(st, upd.where_.as_ref(), upd.target_rt);
     st.changed_scan = Some((st.current_level(), upd.target_rt));
-    let (mut input, from_vars) = dml_input(st, &upd.range_table, upd.target_rt, &upd.from, &upd.policies, upd.where_.as_ref(), &extras)?;
+    let res = dml_input(st, &upd.range_table, upd.target_rt, &upd.from, &upd.policies, upd.where_.as_ref(), &extras);
+    st.changed_scan = None;
+    let (mut input, from_vars) = res?;
+    // A constant false WHERE excludes every member, and none is opened.
+    if !upd.where_.as_ref().is_some_and(BoundExpr::is_false_const) {
+        refuse_foreign_members(st, target.oid, &input, "update")?;
+    }
 
     let mut assignments = Vec::new();
     for a in &upd.assignments {
@@ -1199,14 +1553,23 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
         update: Some(UpdateSpec { assignments: assign_out, generated, carried }),
         returning,
         returning_extra_from: Some(ncols + 1),
-        target_system: target_system(&from_vars, ncols + 1, upd.target_rt),
+        target_system: if is_triggered_view(&upd.range_table, upd.target_rt) {
+            Vec::new()
+        } else {
+            target_system(&from_vars, ncols + 1, upd.target_rt)
+        },
         returning_system: system,
         returning_versions: upd.old_rt != 0 || upd.new_rt != 0,
         returning_routed_system: reads_routed_system(st, upd.target.oid, &upd.returning, &[upd.target_rt, upd.new_rt])?,
         returning_routed_old_system: reads_routed_system(st, upd.target.oid, &upd.returning, &[upd.old_rt])?,
         merge: None,
     };
-    Ok(st.new_node(NodeKind::ModifyTable(Box::new(node)), out))
+    let input_rows = node.input.est.rows;
+    let mut root = st.new_node(NodeKind::ModifyTable(Box::new(node)), out);
+    if input_rows == 0.0 {
+        root.est.rows = 0.0;
+    }
+    Ok(root)
 }
 
 /// For `SET column = other_column`: the method the value has now, if the target declares another.
@@ -1227,9 +1590,15 @@ fn plan_delete_inner(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNod
     st.note_relation(target.oid)?;
 
     let read: Vec<&BoundExpr> = del.policies.iter().chain(&del.where_).collect();
-    let extras = input_extras(&del.range_table, del.target_rt, &del.using, &read, &del.returning)?;
+    let extras = input_extras(st, &del.range_table, del.target_rt, &del.using, &read, &del.returning)?;
     st.changed_scan = Some((st.current_level(), del.target_rt));
-    let (mut input, from_vars) = dml_input(st, &del.range_table, del.target_rt, &del.using, &del.policies, del.where_.as_ref(), &extras)?;
+    let res = dml_input(st, &del.range_table, del.target_rt, &del.using, &del.policies, del.where_.as_ref(), &extras);
+    st.changed_scan = None;
+    let (mut input, from_vars) = res?;
+    // A constant false WHERE excludes every member, and none is opened.
+    if !del.where_.as_ref().is_some_and(BoundExpr::is_false_const) {
+        refuse_foreign_members(st, target.oid, &input, "delete from")?;
+    }
 
     let system = returning_system(&del.returning, &[del.target_rt, del.old_rt, del.new_rt])?;
     let level = st.current_level();
@@ -1255,14 +1624,23 @@ fn plan_delete_inner(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNod
         update: None,
         returning,
         returning_extra_from: Some(ncols + 1),
-        target_system: target_system(&from_vars, ncols + 1, del.target_rt),
+        target_system: if is_triggered_view(&del.range_table, del.target_rt) {
+            Vec::new()
+        } else {
+            target_system(&from_vars, ncols + 1, del.target_rt)
+        },
         returning_system: system,
         returning_versions: del.old_rt != 0 || del.new_rt != 0,
         returning_routed_system: false,
         returning_routed_old_system: false,
         merge: None,
     };
-    Ok(st.new_node(NodeKind::ModifyTable(Box::new(node)), out))
+    let input_rows = node.input.est.rows;
+    let mut root = st.new_node(NodeKind::ModifyTable(Box::new(node)), out);
+    if input_rows == 0.0 {
+        root.est.rows = 0.0;
+    }
+    Ok(root)
 }
 
 #[cfg(test)]
@@ -1360,5 +1738,197 @@ mod tests {
         assert_eq!(conflict_slot(&colref(1, 2), 2, 3, &[]).unwrap(), 1);
         assert_eq!(conflict_slot(&colref(2, 2), 2, 3, &[]).unwrap(), 4);
         assert!(conflict_slot(&colref(3, 1), 2, 3, &[]).is_err());
+    }
+
+    #[test]
+    fn level_names_keeps_values_alias_as_star_values() {
+        let entry = RangeEntry {
+            kind: RangeKind::Values {
+                values: pgarbor_sql::ir::BoundValues {
+                    rows: vec![vec![BoundExpr::null(TypeId::TEXT)]],
+                    types: vec![TypeId::TEXT],
+                },
+            },
+            alias: "v".to_string(),
+            columns: vec![pgarbor_sql::ir::RangeColumn {
+                name: "person".to_string(),
+                ty: TypeId::TEXT,
+                dropped: false,
+                mark: Default::default(),
+            }],
+            lateral: false,
+            visible: true,
+            written_alias: true,
+            access: pgarbor_sql::ir::AccessNeeded::default(),
+        };
+        assert_eq!(level_names(&[entry]), vec![("*VALUES*".to_string(), vec!["column1".to_string()])]);
+    }
+
+    #[test]
+    fn from_base_tables_carry_rowid_and_inherited_tableoid() -> Result<()> {
+        use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec};
+        use pgarbor_catalog::model::Persistence;
+
+        let (mut kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let mk_table = |name: &str, inherits: Vec<Oid>| CreateTableSpec {
+            namespace: 2200,
+            name: name.to_string(),
+            owner: 10,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("a", int4())],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits,
+            extra: Default::default(),
+        };
+        let (_, env) = pgarbor_catalog::testing::run(&mut kv, &env, |t| {
+            t.create_table(&mk_table("parent_t", vec![])).map(|_| ())
+        })?;
+        let parent_oid = env
+            .snapshot()
+            .user_relations()
+            .find(|r| r.name == "parent_t")
+            .map(|r| r.oid)
+            .ok_or_else(|| PgError::internal("missing parent_t"))?;
+        let (_, env) = pgarbor_catalog::testing::run(&mut kv, &env, |t| t.create_table(&mk_table("child_t", vec![parent_oid])).map(|_| ()))?;
+        let (_, env) = pgarbor_catalog::testing::run(&mut kv, &env, |t| t.create_table(&mk_table("plain_t", vec![])).map(|_| ()))?;
+        let oid_of = |name: &str| {
+            env.snapshot()
+                .user_relations()
+                .find(|r| r.name == name)
+                .map(|r| r.oid)
+                .ok_or_else(|| PgError::internal(format!("missing {name}")))
+        };
+        let parent_oid = oid_of("parent_t")?;
+        let plain_oid = oid_of("plain_t")?;
+        let rel_entry = |oid: Oid, name: &str, alias: &str| RangeEntry {
+            kind: RangeKind::Relation {
+                oid,
+                schema: "public".to_string(),
+                name: name.to_string(),
+                rel_kind: RelKind::Table,
+                only: false,
+                pseudo: None,
+                sample: None,
+            },
+            alias: alias.to_string(),
+            columns: Vec::new(),
+            lateral: false,
+            visible: true,
+            written_alias: false,
+            access: pgarbor_sql::ir::AccessNeeded::default(),
+        };
+        let entries = vec![
+            rel_entry(parent_oid, "parent_t", "p1"),
+            rel_entry(parent_oid, "parent_t", "p2"),
+            rel_entry(plain_oid, "plain_t", "j1"),
+        ];
+        let ctx = crate::context::PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: crate::context::PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let extras = input_extras(&st, &entries, 1, &[FromItem::Range(2), FromItem::Range(3)], &[], &[])?;
+        assert!(extras.rowid.contains(&1));
+        assert!(extras.rowid.contains(&2));
+        assert!(extras.rowid.contains(&3));
+        assert!(extras.identity.contains(&(1, TABLEOID_ATTNUM)));
+        assert!(extras.identity.contains(&(2, TABLEOID_ATTNUM)));
+        assert!(!extras.identity.contains(&(3, TABLEOID_ATTNUM)));
+        Ok(())
+    }
+
+    #[test]
+    fn propagate_view_rowmarks_wires_join_ctid_and_tableoid_through_project() {
+        let f1 = BoundExpr::column(0, 1, 1, int4());
+        let foo_oid = BoundExpr::column(0, 1, TABLEOID_ATTNUM, TypeId::OID);
+        let foo_ctid = BoundExpr::column(0, 1, planner::ROWID_ATTNUM, TypeId::TID);
+        let j_other = BoundExpr::column(0, 2, 2, int4());
+        let j_ctid = BoundExpr::column(0, 2, planner::ROWID_ATTNUM, TypeId::TID);
+        let mut hj = PlanNode::new(
+            NodeKind::HashJoin(Box::new(crate::plan::HashJoinNode {
+                join_type: JoinType::Inner,
+                inner_unique: false,
+                outer: PlanNode::new(NodeKind::ValuesScan(ValuesScan::new(Vec::new(), None)), Vec::new()),
+                inner: PlanNode::new(NodeKind::ValuesScan(ValuesScan::new(Vec::new(), None)), Vec::new()),
+                outer_keys: Vec::new(),
+                inner_keys: Vec::new(),
+                eq_ops: Vec::new(),
+                qual: None,
+                parallel: false,
+            })),
+            Vec::new(),
+        );
+        hj.vars = vec![j_other.clone(), j_ctid.clone(), f1.clone(), foo_ctid.clone(), foo_oid.clone()];
+        let mut proj = PlanNode::new(
+            NodeKind::Project(Box::new(ProjectNode::new(
+                hj,
+                vec![BoundExpr::input_ref(2, int4()), BoundExpr::input_ref(0, int4())],
+            ))),
+            vec![OutCol { name: "f1".into(), ty: int4() }, OutCol { name: "other".into(), ty: int4() }],
+        );
+        proj.vars = vec![f1, j_other];
+        let mut rowmarks = Vec::new();
+        propagate_view_rowmarks(&mut proj, &mut rowmarks);
+        assert_eq!(rowmarks, vec![foo_ctid, j_ctid, foo_oid]);
+        assert_eq!(proj.vars.len(), 5);
+        assert_eq!(proj.out.len(), 5);
+    }
+
+    #[test]
+    fn wave14_14b_swap_update_rts_swaps_target_and_old() {
+        let e1 = pgarbor_sql::ir::RangeEntry {
+            kind: RangeKind::Relation {
+                oid: 42,
+                schema: "pg_temp".into(),
+                name: "foo".into(),
+                rel_kind: RelKind::Table,
+                pseudo: None,
+                sample: None,
+                only: false,
+            },
+            alias: "foo_target".into(),
+            columns: Vec::new(),
+            lateral: false,
+            visible: true,
+            written_alias: false,
+            access: Default::default(),
+        };
+        let mut e2 = e1.clone();
+        e2.alias = "foo_old".into();
+        let mut upd = BoundUpdate {
+            target: table(vec![col(1, "f1", None)]),
+            target_rt: 1,
+            range_table: vec![e1, e2],
+            ctes: Vec::new(),
+            from: vec![FromItem::Range(2)],
+            assignments: Vec::new(),
+            policies: Vec::new(),
+            where_: Some(BoundExpr::column(0, 1, 1, int4())),
+            returning: vec![TargetEntry {
+                expr: BoundExpr::column(0, 2, 1, int4()),
+                name: "old_f1".into(),
+                junk: false,
+                origin: None,
+            }],
+            old_rt: 2,
+            new_rt: 1,
+        };
+        swap_update_rts(&mut upd, 1, 2).unwrap();
+        assert_eq!(upd.target_rt, 2);
+        assert_eq!(upd.old_rt, 1);
+        assert_eq!(upd.new_rt, 2);
+        assert_eq!(upd.from, vec![FromItem::Range(1)]);
+        assert_eq!(upd.range_table[0].alias, "foo_old");
+        assert_eq!(upd.range_table[1].alias, "foo_target");
+        assert_eq!(upd.where_, Some(BoundExpr::column(0, 2, 1, int4())));
+        assert_eq!(upd.returning[0].expr, BoundExpr::column(0, 1, 1, int4()));
     }
 }

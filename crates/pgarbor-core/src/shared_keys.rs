@@ -94,6 +94,26 @@ pub(crate) fn scan<'a>(
     Ok(Box::new(Union { a: local.peekable(), b: shared.peekable() }))
 }
 
+/// Descending ordered scan of one database's view: the non-shared keys of `local` merged with the
+/// shared keys of `shared`.
+pub(crate) fn scan_rev<'a>(
+    local: &'a TreeSnapshot,
+    shared: &'a TreeSnapshot,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+) -> Result<KvIter<'a>> {
+    let local = local.scan_rev(lower, upper)?.filter(|r| !matches!(r, Ok((k, _)) if is_shared_key(k)));
+    let mut parts: Vec<KvIter<'a>> = Vec::new();
+    for (low, high) in shared_ranges().into_iter().rev() {
+        if let Some((lo, hi)) = clip(lower, upper, &low, &high) {
+            parts.push(shared.scan_rev(lo, hi)?);
+        }
+    }
+    let local: KvIter<'a> = Box::new(local);
+    let shared: KvIter<'a> = Box::new(parts.into_iter().flatten());
+    Ok(Box::new(UnionRev { a: local.peekable(), b: shared.peekable() }))
+}
+
 /// Ordered union of two scans with disjoint keys.
 struct Union<'a> {
     a: Peekable<KvIter<'a>>,
@@ -106,6 +126,26 @@ impl Iterator for Union<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         let take_a = match (self.a.peek(), self.b.peek()) {
             (Some(Ok((a, _))), Some(Ok((b, _)))) => a < b,
+            (Some(Err(_)), _) => true,
+            (_, Some(Err(_))) => false,
+            (a, _) => a.is_some(),
+        };
+        if take_a { self.a.next() } else { self.b.next() }
+    }
+}
+
+/// Descending ordered union of two scans with disjoint keys.
+struct UnionRev<'a> {
+    a: Peekable<KvIter<'a>>,
+    b: Peekable<KvIter<'a>>,
+}
+
+impl Iterator for UnionRev<'_> {
+    type Item = Result<(Vec<u8>, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let take_a = match (self.a.peek(), self.b.peek()) {
+            (Some(Ok((a, _))), Some(Ok((b, _)))) => a > b,
             (Some(Err(_)), _) => true,
             (_, Some(Err(_))) => false,
             (a, _) => a.is_some(),

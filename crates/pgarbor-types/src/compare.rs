@@ -527,6 +527,13 @@ fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &crate::datum::Record, y: &crat
                 return Ok(o);
             }
         }
+        // PG `record_cmp`: report column count mismatch when all shared columns agree.
+        if px.len() != py.len() {
+            return Err(PgError::new(
+                SqlState::DATATYPE_MISMATCH,
+                "cannot compare record types with different numbers of columns",
+            ));
+        }
         return Ok(Ordering::Equal);
     }
     for (column, (a, b)) in x.iter().zip(y.iter()).enumerate() {

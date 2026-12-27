@@ -115,7 +115,19 @@ pub fn bind_copy(b: &mut Binder, stmt: &CopyStmt) -> Result<BoundStatement> {
         }
     };
 
-    let options = CopyOptions {
+    let options = copy_options(resolved, forces);
+    Ok(BoundStatement::Copy(Box::new(BoundCopy {
+        direction: if stmt.is_from { CopyDirection::From } else { CopyDirection::To },
+        target,
+        endpoint: copy_endpoint(&stmt.target, stmt.is_from),
+        options,
+        where_,
+        requires,
+    })))
+}
+
+fn copy_options(resolved: ResolvedOptions, forces: ForceColumns) -> CopyOptions {
+    CopyOptions {
         format: resolved.format,
         delimiter: resolved.delimiter,
         null_string: resolved.null_string,
@@ -134,15 +146,22 @@ pub fn bind_copy(b: &mut Binder, stmt: &CopyStmt) -> Result<BoundStatement> {
         on_error_ignore: resolved.on_error_ignore,
         log_verbosity: resolved.log_verbosity,
         reject_limit: resolved.reject_limit,
-    };
-    Ok(BoundStatement::Copy(Box::new(BoundCopy {
-        direction: if stmt.is_from { CopyDirection::From } else { CopyDirection::To },
-        target,
-        endpoint: copy_endpoint(&stmt.target, stmt.is_from),
-        options,
-        where_,
-        requires,
-    })))
+    }
+}
+
+/// `ProcessCopyOptions` and `BeginCopyFrom` for options that a foreign-data wrapper keeps. `columns` are
+/// `(attnum, name, dropped, generated)`; the second result is the columns the input holds.
+pub fn foreign_copy(
+    options: &[CopyOptionAst],
+    columns: &[(i16, &str, bool, bool)],
+    relation: &str,
+) -> Result<(CopyOptions, Vec<i16>)> {
+    let resolved = resolve_options(options, true)?;
+    let specs: Vec<ColSpec<'_>> =
+        columns.iter().map(|&(attnum, name, dropped, generated)| ColSpec { attnum, name, dropped, generated }).collect();
+    let attnums = copy_attnums(&specs, Some(relation), None)?;
+    let forces = resolve_forces(&specs, Some(relation), &attnums, &resolved)?;
+    Ok((copy_options(resolved, forces), attnums))
 }
 
 type BoundSource = (CopyTarget, ResolvedOptions, ForceColumns, Option<BoundExpr>);

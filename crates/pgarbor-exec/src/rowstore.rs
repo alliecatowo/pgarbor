@@ -173,6 +173,25 @@ pub fn insert_heap(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<u
     Ok(rowid)
 }
 
+/// Insert a NEW row using an already-allocated `(rowid, slot, moved)` tuple from `alloc_rows`.
+pub(crate) fn insert_heap_allocated(
+    ex: &mut Executor,
+    td: &TableDesc,
+    row: &[Datum],
+    rowid: u64,
+    slot: u64,
+    moved: bool,
+) -> Result<()> {
+    let tuple = encode_for_storage(ex, td, row)?;
+    let values = toast::long_values(ex, td, row, tuple.len(), None, &[])?;
+    let cid = ex.output_command()?;
+    let header = RowHeader { moved, ..RowHeader::new(ex.txn().write_xid(), cid, slot) };
+    ex.txn().put_fresh(&row_key(td.oid, rowid), &stored(&header, rowid, &values, &tuple))?;
+    row_order::place(ex.cx, td.oid, rowid, &header)?;
+    ex.rt.versions.wrote(td.oid, rowid, header);
+    Ok(())
+}
+
 /// Insert many rows with ONE `alloc_rowids(n)` call (COPY, INSERT..SELECT). Returns the rowids.
 pub fn insert_heap_batch(ex: &mut Executor, td: &TableDesc, rows: &[Vec<Datum>]) -> Result<Vec<u64>> {
     if rows.is_empty() {
@@ -279,8 +298,8 @@ pub(crate) fn check_not_self_modified(ex: &Executor, relid: Oid, rowid: u64, cha
 /// Replace a row by a new version (UPDATE keeps the rowid, the version gets its own slot). Plain `put`
 /// (takes the key lock if not yet held).
 pub fn write_row(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -> Result<()> {
-    let anywhere = Placement { heap_only: false, old_size: None };
-    write_row_locked(ex, td, rowid, row, LockMode::ForUpdate, anywhere, &[])
+    let anywhere = Placement { heap_only: false };
+    write_row_locked(ex, td, rowid, row, LockMode::ForUpdate, anywhere, &[], None, false)
 }
 
 /// Where an UPDATE may put the new version.
@@ -288,7 +307,6 @@ pub fn write_row(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -
 pub(crate) struct Placement {
     /// No index needs an entry for it if it is on the page of the old one.
     pub heap_only: bool,
-    pub old_size: Option<u32>,
 }
 
 impl Placement {
@@ -300,7 +318,11 @@ impl Placement {
 }
 
 /// Store a row using the mode selected by the current UPDATE: `ForNoKeyUpdate` if the key stays, which the
-/// replaced version tells others.
+/// replaced version tells others. When the caller already locked `rowid` and read its header, pass
+/// `known_header` to skip the redundant `current_version` lookup; pass `lock_held = true` only when
+/// the caller already holds a lock on `row_key(td.oid, rowid)` at least as strong as `mode` and no
+/// nested command can have modified the row since locking.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_row_locked(
     ex: &mut Executor,
     td: &TableDesc,
@@ -309,9 +331,14 @@ pub(crate) fn write_row_locked(
     mode: LockMode,
     placement: Placement,
     computed: &[i16],
+    known_header: Option<RowHeader>,
+    lock_held: bool,
 ) -> Result<()> {
     let tuple = encode_for_storage(ex, td, row)?;
-    let old = current_version(ex, td.oid, rowid)?;
+    let old = match known_header {
+        Some(header) => Some(header),
+        None => current_version(ex, td.oid, rowid)?,
+    };
     let key = row_key(td.oid, rowid);
     let values = toast::long_values(ex, td, row, tuple.len(), Some(&key), computed)?;
     let cid = ex.output_command()?;
@@ -343,13 +370,21 @@ pub(crate) fn write_row_locked(
         }
     }
     // Both writes take the same lock: a plain `put` would raise a no-key-update lock.
-    let put = |ex: &mut Executor, value: &[u8]| match mode {
-        LockMode::ForNoKeyUpdate => ex.txn().put_no_key_update(&key, value),
-        _ => ex.txn().put(&key, value),
+    // When the caller already holds a lock at least as strong as `mode`, `put_fresh` skips the
+    // redundant `lock_key` (and its fresh-head B+tree comparison on concurrent commits).
+    let put = |ex: &mut Executor, value: &[u8]| {
+        if lock_held {
+            ex.txn().put_fresh(&key, value)
+        } else {
+            match mode {
+                LockMode::ForNoKeyUpdate => ex.txn().put_no_key_update(&key, value),
+                _ => ex.txn().put(&key, value),
+            }
+        }
     };
     put(ex, &stored(&header, rowid, &values, &tuple))?;
     // Now that this transaction holds the row, tell others that the old version ends.
-    header.xmax = ex.txn().end_sized_version(td.oid, &old, cid, mode, placement.old_size);
+    header.xmax = ex.txn().end_version(td.oid, &old, cid, mode);
     ex.txn().note_replaced(td.oid, rowid, &old);
     if header.xmax != 0 {
         put(ex, &stored(&header, rowid, &values, &tuple))?;
@@ -478,17 +513,51 @@ fn placed_slot(ex: &mut Executor, td: &TableDesc, size: u32) -> Result<u64> {
 
 /// Delete a row's heap key. Returns whether it existed in the transaction view.
 pub fn delete_heap(ex: &mut Executor, relid: Oid, rowid: u64) -> Result<bool> {
-    delete_sized_heap(ex, relid, rowid, None)
-}
-
-pub(crate) fn delete_sized_heap(ex: &mut Executor, relid: Oid, rowid: u64, size: Option<u32>) -> Result<bool> {
     let old = current_version(ex, relid, rowid)?;
     let cid = ex.output_command()?;
-    toast::lock_for_dropped(ex, relid, &row_key(relid, rowid), 0)?;
-    let existed = ex.txn().delete(&row_key(relid, rowid))?;
+    let key = row_key(relid, rowid);
+    toast::lock_for_dropped(ex, relid, &key, 0)?;
+    let existed = ex.txn().delete(&key)?;
     if let Some(old) = old {
         row_order::leave(ex.cx, relid, &old)?;
-        ex.txn().end_sized_version(relid, &old, cid, LockMode::ForUpdate, size);
+        ex.txn().end_version(relid, &old, cid, LockMode::ForUpdate);
+        ex.rt.versions.ended(relid, old);
+    }
+    Ok(existed)
+}
+
+/// Fast heap delete when the caller already locked `rowid` (`ForUpdate`) and optionally captured
+/// its `RowHeader` from `lock_row_with_header`. Skips redundant `current_version`, TOAST lookup
+/// (when `!has_toast`), and existence-read/re-lock (when `known_header.is_some()`).
+pub(crate) fn delete_heap_fast(
+    ex: &mut Executor,
+    relid: Oid,
+    rowid: u64,
+    known_header: Option<RowHeader>,
+    has_toast: bool,
+) -> Result<bool> {
+    let key = row_key(relid, rowid);
+    let cid = ex.output_command()?;
+    let (old, existed) = match known_header {
+        Some(header) => {
+            if has_toast {
+                toast::lock_for_dropped(ex, relid, &key, 0)?;
+            }
+            ex.txn().delete_fresh(&key)?;
+            (Some(header), true)
+        }
+        None => {
+            let old = current_version(ex, relid, rowid)?;
+            if has_toast {
+                toast::lock_for_dropped(ex, relid, &key, 0)?;
+            }
+            let existed = ex.txn().delete(&key)?;
+            (old, existed)
+        }
+    };
+    if let Some(old) = old {
+        row_order::leave(ex.cx, relid, &old)?;
+        ex.txn().end_version(relid, &old, cid, LockMode::ForUpdate);
         ex.rt.versions.ended(relid, old);
     }
     Ok(existed)
@@ -524,11 +593,23 @@ pub enum RowLock {
 /// concurrent change surfaces as the 40001 error of `lock_and_read_latest`. For UPDATE and DELETE;
 /// see [`lock_row_for_select`].
 pub fn lock_row(ex: &mut Executor, td: &TableDesc, rowid: u64, mode: LockMode, policy: WaitPolicy) -> Result<RowLock> {
+    Ok(lock_row_with_header(ex, td, rowid, mode, policy)?.0)
+}
+
+/// Like [`lock_row`], also returning the decoded [`RowHeader`] for `Current`/`Changed` rows so
+/// callers (`DELETE`) avoid a redundant `current_version` lookup.
+pub(crate) fn lock_row_with_header(
+    ex: &mut Executor,
+    td: &TableDesc,
+    rowid: u64,
+    mode: LockMode,
+    policy: WaitPolicy,
+) -> Result<(RowLock, Option<RowHeader>)> {
     let read = ex
         .txn()
         .lock_and_read_latest(&row_key(td.oid, rowid), mode, policy)
         .map_err(|e| moved_is_updated(ex, td.oid, rowid, e))?;
-    classify(ex, td, rowid, read)
+    classify_with_header(ex, td, rowid, read)
 }
 
 /// [`lock_row`] for a SELECT with a locking clause and the queries of foreign keys, which PG runs as such
@@ -542,21 +623,21 @@ pub fn lock_row_for_select(ex: &mut Executor, td: &TableDesc, rowid: u64, mode: 
     if matches!(read, LatestRead::Locked { changed: true, .. }) && !ex.txn().isolation().uses_statement_snapshot() {
         return Err(pgarbor_core::error::serialization_concurrent_update());
     }
-    classify(ex, td, rowid, read)
+    Ok(classify_with_header(ex, td, rowid, read)?.0)
 }
 
-fn classify(ex: &mut Executor, td: &TableDesc, rowid: u64, read: LatestRead) -> Result<RowLock> {
+fn classify_with_header(ex: &mut Executor, td: &TableDesc, rowid: u64, read: LatestRead) -> Result<(RowLock, Option<RowHeader>)> {
     match read {
-        LatestRead::NotAvailable => Ok(RowLock::NotAvailable),
-        LatestRead::Locked { value: None, .. } => Ok(RowLock::Gone),
+        LatestRead::NotAvailable => Ok((RowLock::NotAvailable, None)),
+        LatestRead::Locked { value: None, .. } => Ok((RowLock::Gone, None)),
         LatestRead::Locked { value: Some(bytes), changed } => {
             let (header, tuple) = RowHeader::split(rowid, &bytes)?;
             let row = decode_tuple(td, &header, tuple, None)?;
             ex.rt.versions.locked(td.oid, rowid, header);
             if changed {
-                Ok(RowLock::Changed(row))
+                Ok((RowLock::Changed(row), Some(header)))
             } else {
-                Ok(RowLock::Current(row))
+                Ok((RowLock::Current(row), Some(header)))
             }
         }
     }
@@ -705,6 +786,13 @@ fn delete_keys_of(ex: &mut Executor, relid: Oid) -> Result<u64> {
     };
     crate::heap_space::forget(ex.cx, relid, true)?;
     row_order::forget(ex.cx, relid, true)?;
+    if let Some(next_bytes) = &next
+        && ex.txn().can_bulk_write()
+    {
+        let deleted = ex.txn().count_prefix_range(&prefix, next_bytes)?;
+        ex.txn().delete_range(&prefix, next_bytes)?;
+        return Ok(deleted);
+    }
     let mut last: Option<Vec<u8>> = None;
     let mut deleted: u64 = 0;
     loop {

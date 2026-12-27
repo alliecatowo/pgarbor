@@ -690,6 +690,7 @@ fn input_error(ctx: &CatalogCallCtx, value: &str, type_name: &str) -> Result<Opt
     match io::input(&io_ctx, ty, value) {
         Ok(_) => Ok(None),
         Err(err) if (is_hard_error(&err) && !is_soft_tsquery_limit(ty, &err)) || is_hard_name_error(ty, &err) => Err(err),
+        Err(err) if pgarbor_types::native_io::reports_hard(&err) => Err(err),
         Err(err) => Ok(Some(err)),
     }
 }

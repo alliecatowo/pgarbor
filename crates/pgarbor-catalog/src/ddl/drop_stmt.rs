@@ -230,7 +230,8 @@ fn accepts_relation(kind: DropKind, actual: RelKind) -> bool {
 pub fn require_drop_relation(env: &CatalogEnv, oid: Oid, name: &str) -> Result<()> {
     crate::ownership::require_drop(env, &ObjectAddress::relation(oid), Written::as_named(name))?;
     let (namespace, _, _) = env.snapshot().class_identity(oid).ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
-    if namespace == PG_CATALOG_NAMESPACE || namespace == INFORMATION_SCHEMA_NAMESPACE {
+    // PG `IsSystemClass` goes by the OID: a user's relation moved into a system schema can still be dropped.
+    if oid < FIRST_NORMAL_OID && (namespace == PG_CATALOG_NAMESPACE || namespace == INFORMATION_SCHEMA_NAMESPACE) {
         return Err(errors::system_catalog_permission("pg_class"));
     }
     Ok(())

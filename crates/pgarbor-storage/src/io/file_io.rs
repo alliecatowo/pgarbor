@@ -42,9 +42,24 @@ pub trait FileIo: Send + Sync + fmt::Debug {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize>;
     fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<usize>;
     fn sync_data(&self) -> io::Result<()>;
+    /// Ordering barrier ensuring all previously written bytes are flushed to the device and
+    /// ordered strictly before any subsequent writes, without requiring a full volatile-cache
+    /// flush. Callers writing dependent metadata (such as a superblock slot) MUST still run
+    /// [`FileIo::sync_data`] afterward before acknowledging durability.
+    /// Defaults to [`FileIo::sync_data`].
+    fn sync_barrier(&self) -> io::Result<()> {
+        self.sync_data()
+    }
     fn sync_all(&self) -> io::Result<()>;
     fn len(&self) -> io::Result<u64>;
     fn set_len(&self, len: u64) -> io::Result<()>;
+    /// Deallocate filesystem blocks covering `[offset, offset + len)` while preserving logical
+    /// file length (`F_PUNCHHOLE` on macOS/APFS, `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)`
+    /// on Linux). Punched ranges read back as zeros. Implementations without support return
+    /// `io::ErrorKind::Unsupported`.
+    fn punch_hole(&self, _offset: u64, _len: u64) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "hole punching unsupported"))
+    }
     fn try_lock(&self, mode: LockMode) -> io::Result<()>;
     fn unlock(&self) -> io::Result<()>;
 

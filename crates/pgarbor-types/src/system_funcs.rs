@@ -395,11 +395,123 @@ fn column_size_sql(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     match value {
         Datum::Text(text) => return varlena(ctx.server_bytes(text).len()),
         Datum::Bytea(bytes) => return varlena(bytes.len()),
+        Datum::Record(fields) => return Ok(Datum::Int4(record_column_size(ctx, ctx.arg_type(0), fields)? as i32)),
         _ => {}
     }
     let mut buf = Vec::new();
     tuple::encode_value(value, &mut buf)?;
     Ok(Datum::Int4(buf.len() as i32))
+}
+
+/// PG `heap_compute_data_size_ext` + `HeapTupleHeader` size (`t_hoff`): computes the physical
+/// byte size of a composite or anonymous `record` datum.
+fn record_column_size(ctx: &FuncCtx, ty: crate::TypeId, fields: &[Datum]) -> Result<usize> {
+    const TUPLE_HEADER_BASE: usize = 23; // offsetof(HeapTupleHeaderData, t_bits)
+    const MAX_SHORT_DATA: usize = 126; // VARATT_CAN_MAKE_SHORT limit
+    let bitmap = if fields.iter().any(Datum::is_null) { fields.len().div_ceil(8) } else { 0 };
+    let header = crate::physical::max_align(TUPLE_HEADER_BASE + bitmap);
+
+    // Resolve field types from composite descriptor, anonymous record descriptor, or runtime values.
+    let mut base = ty.oid;
+    while let Some(info) = ctx.env.type_info(base).filter(|i| i.basetype != 0) {
+        base = info.basetype;
+    }
+    let declared: Option<Vec<crate::TypeId>> = if base == oids::RECORD {
+        crate::anon_record::field_types(ctx.env, ty).map(|ts| ts.to_vec())
+    } else {
+        ctx.env.composite_fields(base).map(|fs| fs.iter().map(|f| f.type_id).collect())
+    };
+
+    let mut data_len = 0usize;
+    for (i, field) in fields.iter().enumerate() {
+        if field.is_null() {
+            continue;
+        }
+        let fty = declared
+            .as_ref()
+            .and_then(|ts| ts.get(i).copied())
+            .filter(|t| t.oid != oids::UNKNOWN)
+            .unwrap_or_else(|| infer_field_type(field));
+        let info = ctx.env.type_info(fty.oid);
+        let align = match info.as_ref().map(|t| t.align).unwrap_or(b'i') {
+            b'c' => 1,
+            b's' => 2,
+            b'd' => 8,
+            _ => 4,
+        };
+        let storage = info.as_ref().map(|t| t.storage).unwrap_or(b'x');
+        let (size, packed) = match field {
+            Datum::Record(inner) => {
+                let total = record_column_size(ctx, fty, inner)?;
+                let payload = total.saturating_sub(4);
+                if payload <= MAX_SHORT_DATA && storage != b'p' {
+                    (1 + payload, true)
+                } else {
+                    (total, false)
+                }
+            }
+            Datum::Text(text) if info.as_ref().is_none_or(|t| t.len == -1) => {
+                let payload = ctx.server_bytes(text).len();
+                if payload <= MAX_SHORT_DATA && storage != b'p' {
+                    (1 + payload, true)
+                } else {
+                    (4 + payload, false)
+                }
+            }
+            Datum::Bytea(bytes) => {
+                let payload = bytes.len();
+                if payload <= MAX_SHORT_DATA && storage != b'p' {
+                    (1 + payload, true)
+                } else {
+                    (4 + payload, false)
+                }
+            }
+            Datum::Geo(geo) if info.as_ref().is_none_or(|t| t.len > 0) => (geo.datum_size(), false),
+            _ => match crate::physical::stored_size(ctx.env, fty.oid, field) {
+                Ok(s) => {
+                    let is_varlena = info.as_ref().is_some_and(|t| t.len == -1);
+                    let packed = is_varlena && s <= MAX_SHORT_DATA + 1 && storage != b'p';
+                    (s, packed)
+                }
+                Err(_) => {
+                    let mut buf = Vec::new();
+                    tuple::encode_value(field, &mut buf)?;
+                    (buf.len(), false)
+                }
+            },
+        };
+        data_len = if packed { data_len } else { crate::physical::align_up(data_len, align) } + size;
+    }
+    Ok(header + data_len)
+}
+
+/// Infer a datum's PostgreSQL type when a record lacks a declared field type (e.g. `unknown` literal).
+fn infer_field_type(d: &Datum) -> crate::TypeId {
+    let oid = match d {
+        Datum::Bool(_) => oids::BOOL,
+        Datum::Char(_) => oids::CHAR,
+        Datum::Int2(_) => oids::INT2,
+        Datum::Int4(_) => oids::INT4,
+        Datum::Int8(_) => oids::INT8,
+        Datum::Float4(_) => oids::FLOAT4,
+        Datum::Float8(_) => oids::FLOAT8,
+        Datum::Text(_) => oids::TEXT,
+        Datum::Bytea(_) => oids::BYTEA,
+        Datum::Oid(_) => oids::OID,
+        Datum::Date(_) => oids::DATE,
+        Datum::Time(_) => oids::TIME,
+        Datum::Timestamp(_) => oids::TIMESTAMP,
+        Datum::TimestampTz(_) => oids::TIMESTAMPTZ,
+        Datum::Interval(_) => oids::INTERVAL,
+        Datum::Uuid(_) => oids::UUID,
+        Datum::Numeric(_) => oids::NUMERIC,
+        Datum::Json(_) => oids::JSON,
+        Datum::Jsonb(_) => oids::JSONB,
+        Datum::Record(_) => oids::RECORD,
+        Datum::Array(a) => a.elem,
+        _ => oids::TEXT,
+    };
+    crate::TypeId::of(oid)
 }
 
 /// `pg_column_compression(any)`: PGArbor never compresses values out of line, so NULL.

@@ -7,6 +7,7 @@ use pgarbor_common::{PgError, Result, SqlState};
 
 use super::files;
 use super::ispell::Ispell;
+use super::contrib::{IntDict, Unaccent, Xsyn};
 use super::thesaurus::Thesaurus;
 use crate::text::locale::Ctype;
 
@@ -23,11 +24,13 @@ pub struct Lexeme {
     pub prefix: bool,
     /// This lexeme starts at the position after the previous one.
     pub add_position: bool,
+    /// A filtering dictionary's answer: the dictionaries after it see this text instead.
+    pub filter: bool,
 }
 
 impl Lexeme {
     pub(super) fn new(text: impl Into<String>) -> Self {
-        Lexeme { text: text.into(), variant: 0, prefix: false, add_position: false }
+        Lexeme { text: text.into(), variant: 0, prefix: false, add_position: false, filter: false }
     }
 }
 
@@ -46,7 +49,7 @@ pub struct DictOption {
 }
 
 impl DictOption {
-    fn string(&self) -> Result<&str> {
+    pub(super) fn string(&self) -> Result<&str> {
         match &self.value {
             Some(OptionValue::Text(s) | OptionValue::Number(s)) => Ok(s),
             None => Err(requires(&self.name, "parameter")),
@@ -54,7 +57,7 @@ impl DictOption {
     }
 
     /// `defGetBoolean`.
-    fn boolean(&self) -> Result<bool> {
+    pub(super) fn boolean(&self) -> Result<bool> {
         match &self.value {
             None => Ok(true),
             Some(OptionValue::Number(n)) if n == "0" => Ok(false),
@@ -70,11 +73,11 @@ fn requires(name: &str, what: &str) -> PgError {
     PgError::new(SqlState::SYNTAX_ERROR, format!("{name} requires a {what}"))
 }
 
-fn invalid(message: impl Into<String>) -> PgError {
+pub(super) fn invalid(message: impl Into<String>) -> PgError {
     PgError::new(SqlState::INVALID_PARAMETER_VALUE, message)
 }
 
-fn once<T>(slot: &mut Option<T>, label: &str, value: impl FnOnce() -> Result<T>) -> Result<()> {
+pub(super) fn once<T>(slot: &mut Option<T>, label: &str, value: impl FnOnce() -> Result<T>) -> Result<()> {
     if slot.is_some() {
         return Err(invalid(format!("multiple {label} parameters")));
     }
@@ -161,6 +164,31 @@ pub enum Template {
     Ispell,
     Thesaurus,
     Snowball,
+    Unaccent,
+    Intdict,
+    Xsyn,
+}
+
+impl Template {
+    /// The template an extension's `lexize` function implements.
+    pub fn of_extension_symbol(symbol: &str) -> Option<Template> {
+        match symbol {
+            "unaccent_lexize" => Some(Template::Unaccent),
+            "dintdict_lexize" => Some(Template::Intdict),
+            "dxsyn_lexize" => Some(Template::Xsyn),
+            _ => None,
+        }
+    }
+
+    /// The name of the `init` function that goes with it.
+    pub fn extension_init(self) -> Option<&'static str> {
+        match self {
+            Template::Unaccent => Some("unaccent_init"),
+            Template::Intdict => Some("dintdict_init"),
+            Template::Xsyn => Some("dxsyn_init"),
+            _ => None,
+        }
+    }
 }
 
 /// Lower case as the builtin `C.UTF-8` locale maps it (one character to one character).
@@ -292,6 +320,9 @@ pub enum Dictionary {
     Synonym { words: BTreeMap<String, (String, bool)>, case_sensitive: bool },
     Ispell { ispell: Box<Ispell>, stop: BTreeSet<String> },
     Thesaurus(Box<Thesaurus>),
+    Unaccent(Box<Unaccent>),
+    Intdict(IntDict),
+    Xsyn(Box<Xsyn>),
 }
 
 impl Dictionary {
@@ -304,6 +335,9 @@ impl Dictionary {
         subdictionary: &dyn Fn(&str) -> Result<Dictionary>,
     ) -> Result<Dictionary> {
         match template {
+            Template::Unaccent => Ok(Dictionary::Unaccent(Box::new(Unaccent::build(options)?))),
+            Template::Intdict => Ok(Dictionary::Intdict(IntDict::build(options)?)),
+            Template::Xsyn => Ok(Dictionary::Xsyn(Box::new(Xsyn::build(options)?))),
             Template::Simple => {
                 let (mut stop, mut accept) = (None, None);
                 for option in options {
@@ -437,6 +471,11 @@ impl Dictionary {
                 Some(found)
             }
             Dictionary::Thesaurus(thesaurus) => thesaurus.lexize(ctype, token),
+            Dictionary::Unaccent(rules) => {
+                rules.replace(token).map(|text| vec![Lexeme { filter: true, ..Lexeme::new(text) }])
+            }
+            Dictionary::Intdict(dict) => dict.lexize(token),
+            Dictionary::Xsyn(dict) => dict.lexize(token),
         }
     }
 }

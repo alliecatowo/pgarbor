@@ -456,7 +456,25 @@ pub fn eval_func_call(ex: &mut Executor, f: &FuncCallExpr, result_type: TypeId, 
             None => {}
         }
     }
-    invoke_collated(ex, &handle, f.strict, &args, &arg_types, result_type, f.input_collation)
+    let out = invoke_collated(ex, &handle, f.strict, &args, &arg_types, result_type, f.input_collation)?;
+    if matches!(handle.proc.name, "json_populate_record" | "jsonb_populate_record") {
+        let site = f as *const FuncCallExpr as usize;
+        let cached = ex.rt.populate_layouts.get(&site).cloned();
+        if let Some(layout) = cached {
+            if let Datum::Record(r) = out {
+                if r.stamp().is_some_and(|s| s.type_oid() == layout.type_oid() && s.version != layout.stamp().version) {
+                    return Ok(Datum::Record(pgarbor_types::composite::Record::with_stamp(
+                        r.into_fields(),
+                        Some(layout.stamp()),
+                    )));
+                }
+                return Ok(Datum::Record(r));
+            }
+        } else if let Some(layout) = crate::record_check::RowLayout::of_type(ex.cx, result_type.oid) {
+            ex.rt.populate_layouts.insert(site, layout);
+        }
+    }
+    Ok(out)
 }
 
 /// Evaluate an `Op` expression node over `row`.

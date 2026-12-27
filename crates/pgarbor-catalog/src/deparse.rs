@@ -1281,8 +1281,8 @@ pub fn functiondef(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
         _ => {
             buf.push_str("AS ");
             if f.language == builtin::LANG_C {
-                if let Some(module) = crate::ddl::contrib::module_of(&f.body) {
-                    buf.push_str(&format!("'{module}', "));
+                if let Some(module) = f.probin.clone().or_else(|| crate::ddl::contrib::module_of(&f.body)) {
+                    buf.push_str(&format!("'{}', ", module.replace('\'', "''")));
                 }
             }
             let mut dq = String::from(if isfunction { "$function" } else { "$procedure" });
@@ -1512,6 +1512,7 @@ mod tests {
         let mut data = crate::data::CatalogData::default();
         data.insert(CatalogObject::Namespace(Namespace { oid: 50000, name: "zz_cat".into(), owner: 10, acl: None }));
         data.insert(CatalogObject::Function(Function {
+            probin: None,
             oid: 50001,
             name: "f".into(),
             namespace: 50000,
@@ -1537,6 +1538,7 @@ mod tests {
             support: 0,
         }));
         data.insert(CatalogObject::Function(Function {
+            probin: None,
             oid: 50002,
             name: "pr".into(),
             namespace: 50000,
@@ -1664,6 +1666,7 @@ mod tests {
 
     fn trigger_fn_fixture(oid: Oid) -> Function {
         Function {
+            probin: None,
             oid,
             name: "f".into(),
             namespace: 2200,

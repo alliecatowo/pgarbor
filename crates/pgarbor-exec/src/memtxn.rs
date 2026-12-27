@@ -76,6 +76,9 @@ impl KvRead for MemTxn {
     fn scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
         self.kv.scan(lower, upper)
     }
+    fn scan_rev<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
+        self.kv.scan_rev(lower, upper)
+    }
 }
 
 impl KvWrite for MemTxn {

@@ -1124,10 +1124,10 @@ fn cmd_add_column(
         };
         return Err(syntax_at(kw));
     }
-    // IF NOT EXISTS skips an existing column before looking at its default and constraints (PG
-    // `ATExecAddColumn`), which may well name that very column.
+    // Existing column: skip binding its default/constraints so 42701 is deferred past CheckTableNotInUse (55006),
+    // and IF NOT EXISTS skips them before evaluating expressions that may name that column (PG `ATExecAddColumn`).
     let mut bare;
-    let cd = if if_not_exists && ev.find(&b.ident(&cd.name)).is_some() {
+    let cd = if ev.find(&b.ident(&cd.name)).is_some() {
         bare = cd.clone();
         bare.options.clear();
         &bare
@@ -1140,9 +1140,7 @@ fn cmd_add_column(
     spec.fdw_options = super::ddl_ext::option_changes(b, &options);
     let name = spec.name.clone();
     let exists = ev.find(&name).is_some();
-    if exists && !if_not_exists {
-        return Err(errors::column_already_exists(&name, &ev.rel_name));
-    }
+    // Defer duplicate-column error (42701) until after exec_alter_table runs CheckTableNotInUse (55006).
     let entry = EvCol {
         name: name.clone(),
         type_id: spec.type_id,
@@ -1631,6 +1629,18 @@ fn cmd_alter_column(
             }
             let new_ty = cmd_alter_column_type(b, ev, idx, &col, data_type, using.as_ref(), out)?;
             ev.cols[idx].type_id = new_ty;
+            // PG prepares each inheritor after its parent, and says of the same place what is wrong there.
+            let snap = b.env.snapshot();
+            let keyed = snap.inheritance_tree(ev.oid).into_iter().skip(1).filter_map(|t| snap.relation(t)).find(|r| {
+                let column = r.column_by_name(&col);
+                column.is_some_and(|c| pgarbor_catalog::ddl::alter_table::in_partition_key(r, c.attnum))
+            });
+            if let Some(child) = keyed {
+                return Err(diag::with_position(
+                    pgarbor_catalog::errors::column_in_partition_key("alter", &col, &child.name),
+                    b.pos_span(column.span),
+                ));
+            }
         }
         AlterColumnOperation::AddGenerated {
             generated_as,

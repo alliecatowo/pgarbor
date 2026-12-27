@@ -343,7 +343,7 @@ pub(super) fn bind_qualified_star(
                     }
                 }
                 Some(schema) => {
-                    if namespace_has_qualified(b, &schema, &q.name) {
+                    if scope::find_rel_item(b, Some(&schema), &q.name, pos)?.is_some() {
                         return scope::expand_star(b, Some(&q), pos);
                     }
                     let qualifier = vec![schema];
@@ -375,17 +375,6 @@ fn resolve_star_root(b: &mut Binder, qualifier: &[String], name: &str, pos: Opti
         });
     }
     Ok(scope::resolve_column(b, qualifier, name, pos, false)?.map(|f| f.expr))
-}
-
-/// Is `schema.table` a visible relation item of the innermost FROM namespace?
-fn namespace_has_qualified(b: &Binder, schema: &str, table: &str) -> bool {
-    match b.scopes.last() {
-        Some(s) => s
-            .namespace
-            .iter()
-            .any(|ns| ns.rel_visible && ns.alias.as_deref() == Some(table) && ns.schema.as_deref() == Some(schema)),
-        None => false,
-    }
 }
 
 // ---------------------------------------------------------------------------------------------

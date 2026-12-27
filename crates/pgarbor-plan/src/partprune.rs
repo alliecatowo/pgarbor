@@ -151,6 +151,29 @@ impl PruneTree {
         }
     }
 
+    /// The tree for the children of a node of which `at` gives the place for each one numbered here, and whether that child
+    /// stands for several of them. One without a place is not read.
+    pub(crate) fn placed(&self, at: &dyn Fn(usize) -> Option<(usize, bool)>) -> PruneTree {
+        let mut members = Vec::with_capacity(self.members.len());
+        for (place, member) in &self.members {
+            let member = match member {
+                PruneMember::Child(i) => at(*i).map(|(to, _)| PruneMember::Child(to)),
+                PruneMember::Below(tree) => {
+                    let mut read = Vec::new();
+                    tree.children(&mut read);
+                    let to: BTreeSet<(usize, bool)> = read.iter().filter_map(|i| at(*i)).collect();
+                    match (to.len(), to.first()) {
+                        (0, _) => None,
+                        (1, Some((to, true))) => Some(PruneMember::Child(*to)),
+                        _ => Some(PruneMember::Below(Box::new(tree.placed(at)))),
+                    }
+                }
+            };
+            members.extend(member.map(|m| (*place, m)));
+        }
+        PruneTree { bounds: self.bounds.clone(), start: self.start.clone(), scan: self.scan.clone(), members }
+    }
+
     /// Change the number of every child.
     pub(crate) fn renumber(&mut self, to: &dyn Fn(usize) -> usize) {
         for (_, member) in &mut self.members {
@@ -277,8 +300,8 @@ impl PruneStep {
 pub trait PruneCalls {
     /// The value of `e`, or `None` when it cannot be known yet (a stable function of a parameter, at planning time).
     fn value(&mut self, e: &BoundExpr) -> Result<Option<Datum>>;
-    /// Call support function `proc`, which takes no NULL.
-    fn call(&mut self, proc: Oid, collation: Oid, args: [(Datum, TypeId); 2], result: TypeId) -> Result<Datum>;
+    /// Call support function `proc`, which takes no NULL. Returns `Ok(None)` when it cannot be evaluated yet.
+    fn call(&mut self, proc: Oid, collation: Oid, args: [(Datum, TypeId); 2], result: TypeId) -> Result<Option<Datum>>;
     /// Whether a value was unknown in this pass, so that the start steps have to stay for the executor.
     fn left_unknown(&self) -> bool {
         false
@@ -293,6 +316,8 @@ enum Bounds {
     /// owner is that of the keys above all bounds: none.
     Range { bounds: Vec<Vec<RangeDatum>>, owners: Vec<Option<usize>> },
     Hash(HashBounds),
+    /// Keys use a non-default operator class comparison function that cannot be sorted in the planner.
+    Custom(Vec<ResolvedBound>),
 }
 
 /// The bounds of all partitions of a table (PG `PartitionBoundInfo`).
@@ -370,70 +395,88 @@ impl PartitionBounds {
         let default = resolved.iter().position(|b| matches!(b, ResolvedBound::Default));
         let mut null = None;
         let strategy = rel.partition_key.as_ref().map_or(b'r', |key| key.strategy);
-        let bounds = match strategy {
-            b'l' => {
-                let mut values: Vec<(Datum, usize)> = Vec::new();
+        let bounds = if keys.iter().any(|k| k.cmp_proc != 0) {
+            if strategy == b'l' {
                 for (i, bound) in resolved.iter().enumerate() {
-                    let ResolvedBound::List(list) = bound else { continue };
-                    for v in list {
-                        if v.is_null() {
+                    if let ResolvedBound::List(list) = bound {
+                        if list.iter().any(Datum::is_null) {
                             null = Some(i);
-                        } else {
-                            values.push((v.clone(), i));
                         }
                     }
                 }
-                sort(&mut values, |a, b| partition::cmp_key(env, &keys, 0, &a.0, &b.0))?;
-                Bounds::List(values)
             }
-            b'h' => {
-                let modulus = |b: &ResolvedBound| match b {
-                    ResolvedBound::Hash { modulus, remainder } => {
-                        Some((usize::try_from(*modulus).ok().filter(|m| *m > 0)?, usize::try_from(*remainder).ok()?))
-                    }
-                    _ => None,
-                };
-                let mut hash = HashBounds::default();
-                for (i, bound) in resolved.iter().enumerate() {
-                    let Some((modulus, remainder)) = modulus(bound) else { continue };
-                    hash.add(modulus, remainder, i);
-                }
-                Bounds::Hash(hash)
-            }
-            _ => {
-                let mut ends: Vec<(Vec<RangeDatum>, Option<usize>)> = Vec::new();
-                for (i, bound) in resolved.iter().enumerate() {
-                    let ResolvedBound::Range { lower, upper } = bound else { continue };
-                    ends.push((lower.clone(), None));
-                    ends.push((upper.clone(), Some(i)));
-                }
-                // Where one partition ends and the next begins, the end comes first and stands for both.
-                sort(&mut ends, |a, b| Ok(partition::cmp_bounds(env, &keys, &a.0, &b.0)?.then(b.1.is_some().cmp(&a.1.is_some()))))?;
-                let (mut bounds, mut owners): (Vec<Vec<RangeDatum>>, Vec<Option<usize>>) = (Vec::new(), Vec::new());
-                for (bound, owner) in ends {
-                    if let Some(last) = bounds.last() {
-                        if partition::cmp_bounds(env, &keys, last, &bound)? == Ordering::Equal {
-                            continue;
+            Bounds::Custom(resolved)
+        } else {
+            match strategy {
+                b'l' => {
+                    let mut values: Vec<(Datum, usize)> = Vec::new();
+                    for (i, bound) in resolved.iter().enumerate() {
+                        let ResolvedBound::List(list) = bound else { continue };
+                        for v in list {
+                            if v.is_null() {
+                                null = Some(i);
+                            } else {
+                                values.push((v.clone(), i));
+                            }
                         }
                     }
-                    bounds.push(bound);
-                    owners.push(owner);
+                    sort(&mut values, |a, b| partition::cmp_key(env, &keys, 0, &a.0, &b.0))?;
+                    Bounds::List(values)
                 }
-                owners.push(None);
-                Bounds::Range { bounds, owners }
+                b'h' => {
+                    let modulus = |b: &ResolvedBound| match b {
+                        ResolvedBound::Hash { modulus, remainder } => {
+                            Some((usize::try_from(*modulus).ok().filter(|m| *m > 0)?, usize::try_from(*remainder).ok()?))
+                        }
+                        _ => None,
+                    };
+                    let mut hash = HashBounds::default();
+                    for (i, bound) in resolved.iter().enumerate() {
+                        let Some((modulus, remainder)) = modulus(bound) else { continue };
+                        hash.add(modulus, remainder, i);
+                    }
+                    Bounds::Hash(hash)
+                }
+                _ => {
+                    let mut ends: Vec<(Vec<RangeDatum>, Option<usize>)> = Vec::new();
+                    for (i, bound) in resolved.iter().enumerate() {
+                        let ResolvedBound::Range { lower, upper } = bound else { continue };
+                        ends.push((lower.clone(), None));
+                        ends.push((upper.clone(), Some(i)));
+                    }
+                    // Where one partition ends and the next begins, the end comes first and stands for both.
+                    sort(&mut ends, |a, b| Ok(partition::cmp_bounds(env, &keys, &a.0, &b.0)?.then(b.1.is_some().cmp(&a.1.is_some()))))?;
+                    let (mut bounds, mut owners): (Vec<Vec<RangeDatum>>, Vec<Option<usize>>) = (Vec::new(), Vec::new());
+                    for (bound, owner) in ends {
+                        if let Some(last) = bounds.last() {
+                            if partition::cmp_bounds(env, &keys, last, &bound)? == Ordering::Equal {
+                                continue;
+                            }
+                        }
+                        bounds.push(bound);
+                        owners.push(owner);
+                    }
+                    owners.push(None);
+                    Bounds::Range { bounds, owners }
+                }
             }
         };
         Ok(PartitionBounds { parts, default, null, keys, bounds })
     }
 
+    /// Whether any key item uses a non-default operator class comparison function.
+    pub(crate) fn has_custom_cmp(&self) -> bool {
+        self.keys.iter().any(|k| k.cmp_proc != 0) || matches!(self.bounds, Bounds::Custom(_))
+    }
+
     /// Whether all keys of one of the partitions `live` come before those of the next one (PG `partitions_are_ordered`).
     pub(crate) fn in_order(&self, live: &[usize]) -> bool {
-        if self.default.is_some_and(|d| live.contains(&d)) {
+        if self.has_custom_cmp() || self.default.is_some_and(|d| live.contains(&d)) {
             return false;
         }
         match &self.bounds {
             Bounds::Range { .. } => true,
-            Bounds::Hash(_) => false,
+            Bounds::Hash(_) | Bounds::Custom(_) => false,
             Bounds::List(values) => {
                 // A partition with a value behind one of a later partition, or with NULL and other values.
                 let mut last = 0;
@@ -447,9 +490,9 @@ impl PartitionBounds {
         }
     }
 
-    /// Whether every key is ordered as its type orders it: an `oid_ops` key over `int4` is not.
+    /// Whether every key is ordered as its type orders it: an `oid_ops` key over `int4`, or a custom opclass, is not.
     pub(crate) fn by_type(&self) -> bool {
-        self.keys.iter().all(|k| k.by == k.ty)
+        self.keys.iter().all(|k| k.by == k.ty && k.cmp_proc == 0)
     }
 
     /// The collation that each column of the key places rows by.
@@ -459,18 +502,14 @@ impl PartitionBounds {
 
     /// The partitions, by their place in `parts`, that `steps` leave.
     pub fn matching(&self, env: &CatalogEnv, steps: &[PruneStep], calls: &mut dyn PruneCalls) -> Result<BTreeSet<usize>> {
+        if self.has_custom_cmp() {
+            return Ok((0..self.parts.len()).collect());
+        }
         let mut results: Vec<Found> = Vec::with_capacity(steps.len());
         for step in steps {
             let found = match step {
                 PruneStep::Compare { strategy, values, nulls } => self.compare(env, *strategy, values, nulls, calls)?,
-                PruneStep::Combine { of, .. } if of.is_empty() => {
-                    Found {
-                        at: (0..self.len()).collect(),
-                        every: matches!(self.bounds, Bounds::Hash(_)),
-                        null: self.null.is_some(),
-                        default: self.default.is_some(),
-                    }
-                }
+                PruneStep::Combine { of, .. } if of.is_empty() => self.all_found(),
                 PruneStep::Combine { any, of } => {
                     let mut found = of.iter().map(|i| results.get(*i).ok_or_else(|| PgError::internal("invalid pruning step reference")));
                     let mut all = found.next().transpose()?.cloned().unwrap_or_default();
@@ -512,6 +551,7 @@ impl PartitionBounds {
                     owner
                 }
                 Bounds::Hash(hash) => hash.owner(i),
+                Bounds::Custom(_) => None,
             };
             out.extend(owner);
         }
@@ -520,11 +560,20 @@ impl PartitionBounds {
         Ok(out)
     }
 
+    fn all_found(&self) -> Found {
+        Found {
+            at: (0..self.len()).collect(),
+            every: matches!(self.bounds, Bounds::Hash(_) | Bounds::Custom(_)),
+            null: self.null.is_some(),
+            default: self.default.is_some(),
+        }
+    }
+
     fn len(&self) -> usize {
         match &self.bounds {
             Bounds::List(values) => values.len(),
             Bounds::Range { owners, .. } => owners.len(),
-            Bounds::Hash(_) => 0,
+            Bounds::Hash(_) | Bounds::Custom(_) => 0,
         }
     }
 
@@ -533,12 +582,7 @@ impl PartitionBounds {
         for v in values {
             // A value that is not known yet keeps every partition: the executor prunes once it is.
             let Some(value) = calls.value(&v.expr)? else {
-                return Ok(Found {
-                    at: (0..self.len()).collect(),
-                    every: matches!(self.bounds, Bounds::Hash(_)),
-                    null: self.null.is_some(),
-                    default: self.default.is_some(),
-                });
+                return Ok(self.all_found());
             };
             // Every operator here is strict.
             if value.is_null() {
@@ -551,6 +595,7 @@ impl PartitionBounds {
             Bounds::Hash(hash) => self.with_hash(hash, &lookup, nulls, calls),
             Bounds::List(list) => self.in_list(env, list, &lookup, !nulls.is_empty(), calls),
             Bounds::Range { bounds, owners } => self.in_ranges(env, bounds, owners, &lookup, !nulls.is_empty(), calls),
+            Bounds::Custom(_) => Ok(self.all_found()),
         }
     }
 
@@ -563,7 +608,10 @@ impl PartitionBounds {
         for ((_, key), (value, ty, proc)) in columns.zip(lookup.values) {
             let collation = &key.collation;
             let seed = Datum::Int8(partition::HASH_PARTITION_SEED as i64);
-            let Datum::Int8(h) = calls.call(*proc, *collation, [(value.clone(), *ty), (seed, TypeId::INT8)], TypeId::INT8)? else {
+            let Some(hashed) = calls.call(*proc, *collation, [(value.clone(), *ty), (seed, TypeId::INT8)], TypeId::INT8)? else {
+                return Ok(Found { every: true, ..Found::default() });
+            };
+            let Datum::Int8(h) = hashed else {
                 return Err(PgError::internal("extended hash function did not return bigint"));
             };
             hash = partition::hash_combine64(hash, h as u64);
@@ -572,14 +620,18 @@ impl PartitionBounds {
     }
 
     /// `bound`, a value of key column `i`, against the value to look for.
-    fn against(&self, env: &CatalogEnv, i: usize, bound: &Datum, value: &(Datum, TypeId, Oid), calls: &mut dyn PruneCalls) -> Result<Ordering> {
+    /// Returns `Ok(None)` when the comparison support function cannot be evaluated yet.
+    fn against(&self, env: &CatalogEnv, i: usize, bound: &Datum, value: &(Datum, TypeId, Oid), calls: &mut dyn PruneCalls) -> Result<Option<Ordering>> {
         let (value, ty, proc) = value;
         if *proc == 0 {
-            return partition::cmp_key(env, &self.keys, i, bound, value);
+            return partition::cmp_key(env, &self.keys, i, bound, value).map(Some);
         }
         let (key, collation) = self.keys.get(i).map_or((TypeId::TEXT, 0), |k| (k.by, k.collation));
-        match calls.call(*proc, collation, [(bound.clone(), key), (value.clone(), *ty)], TypeId::INT4)? {
-            Datum::Int4(n) => Ok(n.cmp(&0)),
+        let Some(result) = calls.call(*proc, collation, [(bound.clone(), key), (value.clone(), *ty)], TypeId::INT4)? else {
+            return Ok(None);
+        };
+        match result {
+            Datum::Int4(n) => Ok(Some(n.cmp(&0))),
             _ => Err(PgError::internal("comparison function did not return integer")),
         }
     }
@@ -595,7 +647,9 @@ impl PartitionBounds {
         let Some(value) = lookup.values.first() else {
             return Ok(Found { at: (0..list.len()).collect(), default, ..Found::default() });
         };
-        let (last, same) = last_not_above(list.len(), |i| self.against(env, 0, &list[i].0, value, calls))?;
+        let Some((last, same)) = last_not_above(list.len(), |i| self.against(env, 0, &list[i].0, value, calls))? else {
+            return Ok(self.all_found());
+        };
         let at: BTreeSet<usize> = match lookup.strategy {
             None => {
                 let mut at: BTreeSet<usize> = (0..list.len()).collect();
@@ -643,39 +697,52 @@ impl PartitionBounds {
             return Ok(Found { at: (first..=last).collect(), default, ..Found::default() });
         }
         let partial = values.len() < self.keys.len();
-        let mut cmp = |i: usize| -> Result<Ordering> {
+        let mut cmp = |i: usize| -> Result<Option<Ordering>> {
             for (n, value) in values.iter().enumerate() {
                 let o = match bounds[i].get(n) {
                     Some(RangeDatum::MinValue) => Ordering::Less,
                     Some(RangeDatum::MaxValue) | None => Ordering::Greater,
-                    Some(RangeDatum::Value(bound)) => self.against(env, n, bound, value, calls)?,
+                    Some(RangeDatum::Value(bound)) => match self.against(env, n, bound, value, calls)? {
+                        Some(o) => o,
+                        None => return Ok(None),
+                    },
                 };
                 if o != Ordering::Equal {
-                    return Ok(o);
+                    return Ok(Some(o));
                 }
             }
-            Ok(Ordering::Equal)
+            Ok(Some(Ordering::Equal))
         };
-        let (at, same) = last_not_above(bounds.len(), &mut cmp)?;
+        let Some((at, same)) = last_not_above(bounds.len(), &mut cmp)? else {
+            return Ok(self.all_found());
+        };
         // With values for the first columns only, several bounds in a row may begin with them. `at` is one of these.
         // Walks over the bounds that begin with the values, one way, and returns the last one reached.
-        let mut walk = |from: usize, up: bool| -> Result<usize> {
+        let mut walk = |from: usize, up: bool| -> Result<Option<usize>> {
             let mut i = from;
             loop {
                 let next = if up { Some(i + 1).filter(|n| *n < bounds.len()) } else { i.checked_sub(1) };
                 match next {
-                    Some(n) if cmp(n)? == Ordering::Equal => i = n,
-                    _ => break,
+                    Some(n) => match cmp(n)? {
+                        Some(Ordering::Equal) => i = n,
+                        Some(_) => break,
+                        None => return Ok(None),
+                    },
+                    None => break,
                 }
             }
-            Ok(i)
+            Ok(Some(i))
         };
         match (lookup.strategy, at) {
             (Some(EQUAL), Some(i)) if same && partial => {
-                let (low, high) = (walk(i, false)?, walk(i, true)?);
+                let (Some(low), Some(high)) = (walk(i, false)?, walk(i, true)?) else {
+                    return Ok(self.all_found());
+                };
                 // The keys below the first of these bounds do not begin with the values if it is the least such key.
                 let least = matches!(bounds[low].get(values.len()), Some(RangeDatum::MinValue));
-                let at = (low + usize::from(least)..=high + 1).collect();
+                // PG `get_matching_range_bounds`: mirror image for (prefix, MAXVALUE); no row with this prefix sorts above it.
+                let most = matches!(bounds[high].get(values.len()), Some(RangeDatum::MaxValue));
+                let at = (low + usize::from(least)..=high + usize::from(!most)).collect();
                 return Ok(Found { at, default, ..Found::default() });
             }
             (Some(EQUAL), at) => {
@@ -683,15 +750,24 @@ impl PartitionBounds {
             }
             // The least bound that begins with the values is the upper bound of the partition that may hold them, even
             // when it is exactly (prefix, MINVALUE) (PostgreSQL `get_matching_range_bounds`, BTGreaterEqualStrategyNumber).
-            (Some(GREATER_EQUAL), Some(i)) if same && partial => first = walk(i, false)?,
-            (Some(GREATER), Some(i)) if same && partial => first = walk(i, true)? + 1,
+            (Some(GREATER_EQUAL), Some(i)) if same && partial => {
+                let Some(low) = walk(i, false)? else { return Ok(self.all_found()) };
+                first = low;
+            }
+            (Some(GREATER), Some(i)) if same && partial => {
+                let Some(high) = walk(i, true)? else { return Ok(self.all_found()) };
+                first = high + 1;
+            }
             (Some(GREATER | GREATER_EQUAL), at) => first = at.map_or(0, |i| i + 1),
             (Some(LESS_EQUAL), Some(i)) if same && partial => {
-                let high = walk(i, true)?;
+                let Some(high) = walk(i, true)? else { return Ok(self.all_found()) };
                 // A bound that is exactly (prefix, MAXVALUE) leaves nothing above it that begins with the values.
                 last = if matches!(bounds[high].get(values.len()), Some(RangeDatum::MaxValue)) { high } else { high + 1 };
             }
-            (Some(LESS), Some(i)) if same && partial => last = walk(i, false)?,
+            (Some(LESS), Some(i)) if same && partial => {
+                let Some(low) = walk(i, false)? else { return Ok(self.all_found()) };
+                last = low;
+            }
             (Some(LESS), Some(i)) if same => last = i,
             (Some(LESS | LESS_EQUAL), at) => last = at.map_or(0, |i| i + 1),
             _ => return Err(PgError::internal("invalid strategy number for range partitions")),
@@ -711,19 +787,20 @@ impl PartitionBounds {
 }
 
 /// The last of `n` bounds in ascending order that is not above the value looked for, and whether it is equal to it.
-/// `cmp` tells the order of a bound against the value.
-fn last_not_above(n: usize, mut cmp: impl FnMut(usize) -> Result<Ordering>) -> Result<(Option<usize>, bool)> {
+/// `cmp` tells the order of a bound against the value. Returns `Ok(None)` if a comparison cannot be evaluated yet.
+fn last_not_above(n: usize, mut cmp: impl FnMut(usize) -> Result<Option<Ordering>>) -> Result<Option<(Option<usize>, bool)>> {
     // `low` bounds are not above the value, those from `high` on are.
     let (mut low, mut high) = (0, n);
     while low < high {
         let middle = (low + high - 1) / 2;
-        match cmp(middle)? {
-            Ordering::Equal => return Ok((Some(middle), true)),
+        let Some(ord) = cmp(middle)? else { return Ok(None) };
+        match ord {
+            Ordering::Equal => return Ok(Some((Some(middle), true))),
             Ordering::Less => low = middle + 1,
             Ordering::Greater => high = middle,
         }
     }
-    Ok((low.checked_sub(1), false))
+    Ok(Some((low.checked_sub(1), false)))
 }
 
 /// Sort by a comparison that can fail.

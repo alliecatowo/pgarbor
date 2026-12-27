@@ -82,19 +82,41 @@ impl Analyzer {
         let Some((first, chain)) = tokens.first().and_then(|t| Some((t, self.chain(t)?))) else {
             return (1, None);
         };
-        for dictionary in chain {
+        // What a filtering dictionary made of the word, for the dictionaries after it.
+        let mut filtered: Option<String> = None;
+        for (at, dictionary) in chain.iter().enumerate() {
             if let Dictionary::Thesaurus(thesaurus) = dictionary.as_ref() {
                 let words = tokens
                     .iter()
                     .take_while(|t| self.chain(t).is_some_and(|c| c.iter().any(|d| Arc::ptr_eq(d, dictionary))))
-                    .map(|t| t.text);
-                if let Some((used, found)) = thesaurus.longest(self.ctype, words) {
+                    .map(|t| self.filtered(&chain[..at], t.text));
+                let words: Vec<String> = words.collect();
+                if let Some((used, found)) = thesaurus.longest(self.ctype, words.iter().map(String::as_str)) {
                     return (used, Some(found));
                 }
-            } else if let Some(found) = dictionary.lexize(self.ctype, first.text) {
-                return (1, Some(found));
+            } else if let Some(mut found) = dictionary.lexize(self.ctype, filtered.as_deref().unwrap_or(first.text)) {
+                match found.pop() {
+                    Some(last) if last.filter => filtered = Some(last.text),
+                    last => {
+                        found.extend(last);
+                        return (1, Some(found));
+                    }
+                }
             }
         }
         (1, None)
+    }
+
+    /// `word` as the filtering dictionaries of `before` leave it.
+    fn filtered(&self, before: &[Arc<Dictionary>], word: &str) -> String {
+        let mut word = word.to_string();
+        for dictionary in before {
+            if matches!(dictionary.as_ref(), Dictionary::Unaccent(_)) {
+                if let Some(found) = dictionary.lexize(self.ctype, &word).and_then(|mut l| l.pop()) {
+                    word = found.text;
+                }
+            }
+        }
+        word
     }
 }

@@ -342,7 +342,7 @@ fn fold_part(ex: &mut Executor, e: &BoundExpr, case_bound: bool) -> Result<()> {
 
 /// Whether `e` depends on a row, or is not folded by PG at all, given whether `CaseTestValue` is a constant.
 /// A domain coercion is never folded (`CoerceToDomain`: its checks run at execution).
-fn varies(e: &BoundExpr, case_bound: bool) -> bool {
+pub(crate) fn varies(e: &BoundExpr, case_bound: bool) -> bool {
     e.volatility() != Volatility::Immutable
         || e.any(&mut |n| match &n.kind {
             ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::Param(_) | ExprKind::SubLink(_) | ExprKind::CoerceToDomain(_) => true,
@@ -494,6 +494,19 @@ pub fn exec_create_function(cx: &mut ExecContext, f: &BoundCreateFunction) -> Re
     .map_err(|e| reference_lost_wait(cx, &function_references(&f.function), e))?;
     if f.or_replace {
         cx.se.services.forget_plpgsql_analyses(made);
+    }
+    // PG `fmgr_c_validator`: the file and the symbol must be there, whatever check_function_bodies says.
+    if let Some(file) = &function.probin {
+        match pgarbor_catalog::native::bundled(file) {
+            Some(symbols) if !symbols.contains(&function.body.as_str()) => {
+                let message = format!("could not find function \"{}\" in file \"{file}\"", function.body);
+                return Err(PgError::new(SqlState::UNDEFINED_FUNCTION, message));
+            }
+            Some(_) => {}
+            None => {
+                crate::native::function(file, &function.body)?;
+            }
+        }
     }
     if let Some(validator) = f.validator {
         crate::plfunc::validate_function(cx, validator, made)?;
@@ -708,17 +721,74 @@ pub fn exec_comment(cx: &mut ExecContext, addr: &ObjectAddress, text: Option<&st
     if let Some(relation) = crate::rel_locks::owning_relation(cx.se.env.snapshot(), addr) {
         crate::rel_locks::lock_relation(cx, relation, pgarbor_core::locks::LockMode::ShareUpdateExclusive)?;
     }
-    ddl_command(cx, "COMMENT", |ddl| ddl.comment_on(addr, text))
+    let shared_change = if matches!(
+        addr.class,
+        pgarbor_catalog::model::ObjClass::Role
+            | pgarbor_catalog::model::ObjClass::Database
+            | pgarbor_catalog::model::ObjClass::Tablespace
+    ) {
+        let key = pgarbor_catalog::txn::CatalogTxn::description_key_for(addr);
+        let existed = key.as_ref().is_some_and(|k| cx.se.env.snapshot().description(k).is_some());
+        let clearing = text.is_none_or(str::is_empty);
+        match (existed, clearing) {
+            (false, false) => Some([1i64, 0, 0]),
+            (true, false) => Some([0, 1, 0]),
+            (true, true) => Some([0, 0, 1]),
+            (false, true) => None,
+        }
+    } else {
+        None
+    };
+    let out = ddl_command(cx, "COMMENT", |ddl| ddl.comment_on(addr, text))?;
+    if let Some([ins, upd, del]) = shared_change {
+        let (_, subxact) = cx.txn.writer_id();
+        if let Some(stats) = cx.txn.stats() {
+            stats.changed(subxact, pgarbor_catalog::builtin::relid::PG_SHDESCRIPTION, ins, upd, del);
+        }
+    }
+    Ok(out)
+}
+
+/// PG `ExecGrant_Relation`: when a target relation vanished from `pg_class` while GRANT/REVOKE
+/// waited, report `cache lookup failed for relation <oid>` instead of retrying into 42P01.
+fn grant_lost_wait(cx: &ExecContext, targets: &[Oid], err: PgError) -> PgError {
+    if !is_catalog_retry(&err) || targets.is_empty() {
+        return err;
+    }
+    let latest = match pgarbor_catalog::persist::load_data(&LatestCatalog { txn: &*cx.txn }) {
+        Ok(data) => data,
+        Err(e) => return e,
+    };
+    let seen = cx.se.env.snapshot().data();
+    for &oid in targets {
+        let existed =
+            seen.relations.contains_key(&oid) || seen.sequences.contains_key(&oid) || seen.indexes.contains_key(&oid);
+        let exists = latest.relations.contains_key(&oid)
+            || latest.sequences.contains_key(&oid)
+            || latest.indexes.contains_key(&oid);
+        if existed && !exists {
+            return pgarbor_catalog::errors::cache_lookup_failed("relation", oid);
+        }
+    }
+    err
 }
 
 pub fn exec_grant(cx: &mut ExecContext, specs: &[GrantSpec], revoke: bool) -> Result<ExecResult> {
     let tag = if revoke { "REVOKE" } else { "GRANT" };
-    for spec in specs {
-        if let pgarbor_catalog::ddl::spec::GrantTarget::Object(address) = &spec.target
-            && address.class == pgarbor_catalog::model::ObjClass::Relation
-        {
-            crate::rel_locks::lock_relation(cx, address.oid, pgarbor_core::locks::LockMode::AccessShare)?;
-        }
+    let targets: Vec<Oid> = specs
+        .iter()
+        .filter_map(|spec| match &spec.target {
+            pgarbor_catalog::ddl::spec::GrantTarget::Object(address)
+                if address.class == pgarbor_catalog::model::ObjClass::Relation =>
+            {
+                Some(address.oid)
+            }
+            _ => None,
+        })
+        .collect();
+    for &oid in &targets {
+        crate::rel_locks::lock_relation(cx, oid, pgarbor_core::locks::LockMode::AccessShare)
+            .map_err(|e| grant_lost_wait(cx, &targets, e))?;
     }
     ddl_command(cx, tag, |ddl| {
         for spec in specs {
@@ -726,6 +796,7 @@ pub fn exec_grant(cx: &mut ExecContext, specs: &[GrantSpec], revoke: bool) -> Re
         }
         Ok(())
     })
+    .map_err(|e| grant_lost_wait(cx, &targets, e))
 }
 
 /// `GRANT` / `REVOKE .. ON PARAMETER ..`. Every name of a GRANT is checked before the roles and privileges;
@@ -800,6 +871,15 @@ pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, co
         crate::rel_locks::lock_queried(cx, &query.depends_on, true)?;
     }
     crate::after::check_not_in_use(cx, cx.se.env.snapshot(), view, "REFRESH MATERIALIZED VIEW")?;
+    let folded_usable = if concurrently {
+        let owner = env.snapshot().relation(view).map_or_else(|| env.current_user(), |r| r.owner);
+        crate::ctas::with_restricted_search_path(cx, owner, true, |cx| {
+            crate::ctas::has_usable_matview_index(cx, view)
+        })
+        .unwrap_or(false)
+    } else {
+        false
+    };
     let (_, outcome) = run_ddl(cx, |ddl| {
         if concurrently {
             // PG (`ExecRefreshMatView`): not-populated is checked first, then the option conflict (42601),
@@ -814,7 +894,15 @@ pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, co
                     ));
                 }
             }
-            ddl.check_refresh_concurrently(view)?;
+            ddl.check_refresh_concurrently_with(view, |ix| {
+                pgarbor_catalog::ddl::view::is_usable_unique_index(ix)
+                    || (folded_usable
+                        && ix.unique
+                        && ix.immediate
+                        && ix.valid
+                        && !ix.keys.is_empty()
+                        && ix.keys.iter().all(|k| matches!(k.column, Some(a) if a > 0)))
+            })?;
         }
         ddl.refresh_matview(view, with_data)
     })?;
@@ -942,7 +1030,7 @@ mod tests {
 
 pub(crate) fn validate_trigger_function(f: &pgarbor_catalog::model::Function) -> Result<()> {
     if f.kind != FuncKind::Function || f.ret != pgarbor_types::oids::TRIGGER
-        || f.language != crate::plfunc::LANG_PLPGSQL || f.retset || !f.args.is_empty()
+        || !(f.language == crate::plfunc::LANG_PLPGSQL || f.probin.is_some() || crate::contrib_triggers::is_contrib(f)) || f.retset || !f.args.is_empty()
     {
         return Err(PgError::unimplemented("EXE-35", "trigger function variant"));
     }

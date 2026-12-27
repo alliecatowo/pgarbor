@@ -9,7 +9,7 @@
 //! |---|---|
 //! | [`crate::pull_up`] | decides at each reference between the expression and the name ([`Origins`]) |
 //! | [`add_to`] | makes the entry one of the members of the smallest part of the `FROM` clause that has all it is made of |
-//! | [`crate::joins`] | computes it where its columns meet, and lets outer joins make it NULL (`joins/computed.rs`) |
+//! | [`crate::optimizer`] | computes it where its columns meet, and lets outer joins make it NULL (`optimizer/placeholder.rs`) |
 //! | [`in_projections`] | the same for a `FROM` clause that is not planned there |
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -184,7 +184,7 @@ pub(crate) fn spread(st: &PlannerState, level: u32, e: BoundExpr, keep: &dyn Fn(
     })
 }
 
-/// `plan`, a `FROM` clause that [`crate::joins`] does not plan, with a projection that computes the values of merged
+/// `plan`, a `FROM` clause that [`crate::optimizer`] does not plan, with a projection that computes the values of merged
 /// sub-queries wherever all their columns are first there. `None` if there are none.
 pub(crate) fn in_projections(st: &mut PlannerState, plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
     pgarbor_common::stack::check()?;

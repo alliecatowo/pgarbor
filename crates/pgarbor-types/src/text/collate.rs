@@ -321,6 +321,9 @@ struct CollatedEnv<'a> {
 }
 
 impl TypeEnv for CollatedEnv<'_> {
+    fn typmod_like(&self, oid: Oid) -> Oid {
+        self.env.typmod_like(oid)
+    }
     fn text_order(&self) -> TextOrder<'_> {
         match &self.collation {
             Some(c) => TextOrder::Icu(c),

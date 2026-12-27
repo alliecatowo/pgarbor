@@ -648,6 +648,7 @@ impl<'a> CatalogTxn<'a> {
             None => self.new_oid()?,
         };
         let func = Function {
+            probin: None,
             oid,
             name: name.name.clone(),
             namespace: ns,

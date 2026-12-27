@@ -109,7 +109,9 @@ pub fn detach_branch(container: &Container, branch: &BranchRef, dest: &Path, opt
     if opts.strategy == DetachStrategy::Copy {
         return export::export_branch(container, branch, dest, opts);
     }
-    let pre = if !opts.os_filesystem {
+    let pre = if !opts.include_statistics {
+        Some("copy export is used to exclude planner statistics samples".to_string())
+    } else if !opts.os_filesystem {
         Some("the database is not on the operating system file system".to_string())
     } else if !reflink::platform_has_reflink() {
         Some("reflink cloning is not available on this platform".to_string())
@@ -141,6 +143,9 @@ pub fn reflink_detach(
     dest: &Path,
     opts: &DetachOptions,
 ) -> Result<std::result::Result<DetachReport, String>> {
+    if !opts.include_statistics {
+        return Ok(Err("reflink cloning cannot drop planner statistics samples".to_string()));
+    }
     if !opts.os_filesystem {
         return Ok(Err("the database is not on the operating system file system".to_string()));
     }

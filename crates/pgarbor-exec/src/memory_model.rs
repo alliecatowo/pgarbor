@@ -1,6 +1,6 @@
 //! Sizes of PostgreSQL's memory contexts, for the memory `EXPLAIN ANALYZE` reports. They are computed from the rows, as
 //! page counts are from PostgreSQL's page layout; they say nothing about the memory PGArbor takes.
-use pgarbor_types::physical::{max_align, tuple_size};
+use pgarbor_types::physical::{max_align, raw_tuple_size, tuple_size};
 use pgarbor_types::{Datum, TypeId};
 
 use crate::context::ExecContext;
@@ -26,6 +26,11 @@ pub(crate) fn generation_chunk(size: usize) -> usize {
 /// record: what depends on it is not shown then.
 pub(crate) fn minimal_tuple(cx: &ExecContext, types: &[TypeId], row: &[Datum]) -> Option<usize> {
     tuple_size(&cx.se.env, types, row.get(..types.len())?).ok().map(|n| n.saturating_sub(HEADER_DIFFERENCE))
+}
+
+/// `t_len` of a detoasted, uncompressed in-memory `MinimalTuple` (used by hash join accounting).
+pub(crate) fn raw_minimal_tuple(cx: &ExecContext, types: &[TypeId], row: &[Datum]) -> Option<usize> {
+    raw_tuple_size(&cx.se.env, types, row.get(..types.len())?).ok().map(|n| n.saturating_sub(HEADER_DIFFERENCE))
 }
 
 /// `work_mem` in bytes.

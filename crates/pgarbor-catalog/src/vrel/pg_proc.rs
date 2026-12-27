@@ -48,7 +48,6 @@
 //! lanispl, lanpltrusted, lanplcallfoid, laninline, lanvalidator, lanacl` (NULL).
 use pgarbor_types::catalog_data::estimators::{aggregate_sort_operator, operator_selectivity};
 use crate::env::CatalogEnv;
-use crate::vrel::rowbuild::expr_list;
 use crate::printer::TextOwner;
 use super::pg_type::regproc_oid;
 use super::rowbuild::{d, RowBuilder};
@@ -61,6 +60,8 @@ use pgarbor_types::catalog_data::{
     self, AggKind, BuiltinAggregate, BuiltinCast, BuiltinOperator, BuiltinProc, CastContext, CastMethod, OprKind,
 };
 use pgarbor_types::{registry, Datum};
+use std::ops::ControlFlow;
+use std::sync::OnceLock;
 
 /// `proowner` / `oprowner` / `lanowner` of every builtin object (the bootstrap superuser).
 const BOOTSTRAP_SUPERUSER: Oid = 10;
@@ -76,17 +77,31 @@ impl VirtualRelation for PgProc {
         relid::PG_PROC
     }
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        self.scan_stream(ctx, req, &mut |row| {
+            rows.push(row);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(rows)
+    }
+    fn scan_stream(
+        &self,
+        ctx: &ScanContext,
+        req: &ScanRequest,
+        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
         let schema = self.schema()?;
         let oid = req.oid_eq_on(0);
         let name = text_filter(req, 1);
         let nsp = req.oid_eq_on(2);
         let snap = ctx.env.snapshot();
-        let mut rows = Vec::new();
         for p in by_oid(catalog_data::PROCS, oid, |p| p.oid) {
             if name.map_or(false, |n| p.name != n) || nsp.map_or(false, |n| p.namespace != n) || snap.builtin_dropped(p.oid) {
                 continue;
             }
-            rows.push(builtin_proc_row(schema, p, snap)?);
+            if emit(builtin_proc_row(schema, p, snap)?)?.is_break() {
+                return Ok(());
+            }
         }
         let users: Vec<&Function> = match oid {
             Some(o) => snap.function(o).into_iter().collect(),
@@ -96,9 +111,11 @@ impl VirtualRelation for PgProc {
             if name.map_or(false, |n| f.name != n) || nsp.map_or(false, |n| f.namespace != n) {
                 continue;
             }
-            rows.push(user_proc_row(ctx.env, schema, f)?);
+            if emit(user_proc_row(ctx.env, schema, f)?)?.is_break() {
+                return Ok(());
+            }
         }
-        Ok(rows)
+        Ok(())
     }
 }
 
@@ -110,15 +127,33 @@ impl VirtualRelation for PgAggregate {
     fn oid(&self) -> Oid {
         relid::PG_AGGREGATE
     }
-    fn scan(&self, _ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        self.scan_stream(ctx, req, &mut |row| {
+            rows.push(row);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(rows)
+    }
+    fn scan_stream(
+        &self,
+        ctx: &ScanContext,
+        req: &ScanRequest,
+        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
         let schema = self.schema()?;
         let oid = req.oid_eq_on(0);
-        let mut rows = Vec::new();
         for a in by_oid(catalog_data::AGGREGATES, oid, |a| a.oid) {
-            rows.push(aggregate_row(schema, a)?);
+            if emit(aggregate_row(schema, a)?)?.is_break() {
+                return Ok(());
+            }
         }
-        rows.extend(super::pg_ext::aggregate_user_rows(_ctx, schema, req)?);
-        Ok(rows)
+        for row in super::pg_ext::aggregate_user_rows(ctx, schema, req)? {
+            if emit(row)?.is_break() {
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -130,19 +165,37 @@ impl VirtualRelation for PgOperator {
     fn oid(&self) -> Oid {
         relid::PG_OPERATOR
     }
-    fn scan(&self, _ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        self.scan_stream(ctx, req, &mut |row| {
+            rows.push(row);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(rows)
+    }
+    fn scan_stream(
+        &self,
+        ctx: &ScanContext,
+        req: &ScanRequest,
+        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
         let schema = self.schema()?;
         let oid = req.oid_eq_on(0);
         let name = text_filter(req, 1);
-        let mut rows = Vec::new();
         for o in by_oid(catalog_data::OPERATORS, oid, |o| o.oid) {
             if name.map_or(false, |n| o.name != n) {
                 continue;
             }
-            rows.push(operator_row(schema, o)?);
+            if emit(operator_row(schema, o)?)?.is_break() {
+                return Ok(());
+            }
         }
-        rows.extend(super::pg_ext::operator_user_rows(_ctx, schema, req)?);
-        Ok(rows)
+        for row in super::pg_ext::operator_user_rows(ctx, schema, req)? {
+            if emit(row)?.is_break() {
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -154,20 +207,38 @@ impl VirtualRelation for PgCast {
     fn oid(&self) -> Oid {
         relid::PG_CAST
     }
-    fn scan(&self, _ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        self.scan_stream(ctx, req, &mut |row| {
+            rows.push(row);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(rows)
+    }
+    fn scan_stream(
+        &self,
+        ctx: &ScanContext,
+        req: &ScanRequest,
+        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
         let schema = self.schema()?;
         let oid = req.oid_eq_on(0);
         let source = req.oid_eq_on(1);
         let target = req.oid_eq_on(2);
-        let mut rows = Vec::new();
         for c in by_oid(catalog_data::CASTS, oid, |c| c.oid) {
             if source.map_or(false, |s| c.source != s) || target.map_or(false, |t| c.target != t) {
                 continue;
             }
-            rows.push(cast_row(schema, c)?);
+            if emit(cast_row(schema, c)?)?.is_break() {
+                return Ok(());
+            }
         }
-        rows.extend(super::pg_ext::cast_user_rows(_ctx, schema, req)?);
-        Ok(rows)
+        for row in super::pg_ext::cast_user_rows(ctx, schema, req)? {
+            if emit(row)?.is_break() {
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -325,8 +396,93 @@ fn user_variadic_elem(env: &CatalogEnv, f: &Function) -> Oid {
 
 // ---------------------------------------------------------------- row builders
 
+/// Cached column positions for `pg_proc` so row construction avoids 30 linear name scans per row.
+struct PgProcCols {
+    len: usize,
+    oid: usize,
+    proname: usize,
+    pronamespace: usize,
+    proowner: usize,
+    prolang: usize,
+    procost: usize,
+    prorows: usize,
+    provariadic: usize,
+    prosupport: usize,
+    prokind: usize,
+    prosecdef: usize,
+    proleakproof: usize,
+    proisstrict: usize,
+    proretset: usize,
+    provolatile: usize,
+    proparallel: usize,
+    pronargs: usize,
+    pronargdefaults: usize,
+    prorettype: usize,
+    proargtypes: usize,
+    proallargtypes: usize,
+    proargmodes: usize,
+    proargnames: usize,
+    proargdefaults: usize,
+    protrftypes: usize,
+    prosrc: usize,
+    probin: usize,
+    prosqlbody: usize,
+    proconfig: usize,
+    proacl: usize,
+}
+
+impl PgProcCols {
+    fn get(schema: &'static SystemRel) -> Result<&'static PgProcCols> {
+        static COLS: OnceLock<Result<PgProcCols>> = OnceLock::new();
+        let res = COLS.get_or_init(|| {
+            let col = |name: &str| {
+                schema
+                    .columns
+                    .iter()
+                    .position(|c| c.name == name)
+                    .ok_or_else(|| pgarbor_common::PgError::internal(format!("pg_proc has no column \"{name}\"")))
+            };
+            Ok(PgProcCols {
+                len: schema.columns.len(),
+                oid: col("oid")?,
+                proname: col("proname")?,
+                pronamespace: col("pronamespace")?,
+                proowner: col("proowner")?,
+                prolang: col("prolang")?,
+                procost: col("procost")?,
+                prorows: col("prorows")?,
+                provariadic: col("provariadic")?,
+                prosupport: col("prosupport")?,
+                prokind: col("prokind")?,
+                prosecdef: col("prosecdef")?,
+                proleakproof: col("proleakproof")?,
+                proisstrict: col("proisstrict")?,
+                proretset: col("proretset")?,
+                provolatile: col("provolatile")?,
+                proparallel: col("proparallel")?,
+                pronargs: col("pronargs")?,
+                pronargdefaults: col("pronargdefaults")?,
+                prorettype: col("prorettype")?,
+                proargtypes: col("proargtypes")?,
+                proallargtypes: col("proallargtypes")?,
+                proargmodes: col("proargmodes")?,
+                proargnames: col("proargnames")?,
+                proargdefaults: col("proargdefaults")?,
+                protrftypes: col("protrftypes")?,
+                prosrc: col("prosrc")?,
+                probin: col("probin")?,
+                prosqlbody: col("prosqlbody")?,
+                proconfig: col("proconfig")?,
+                proacl: col("proacl")?,
+            })
+        });
+        res.as_ref().map_err(Clone::clone)
+    }
+}
+
 /// One `pg_proc` row for a builtin procedure (module docs, `pg_proc`).
 fn builtin_proc_row(schema: &'static SystemRel, p: &BuiltinProc, snap: &CatalogSnapshot) -> Result<Row> {
+    let cols = PgProcCols::get(schema)?;
     let is_sql = p.lang == LANG_SQL;
     let procost = catalog_data::builtin_cost(p.oid);
     let prorows = catalog_data::builtin_rows(p.oid, p.retset);
@@ -336,44 +492,43 @@ fn builtin_proc_row(schema: &'static SystemRel, p: &BuiltinProc, snap: &CatalogS
         _ => p.prosrc,
     };
     let acl = snap.builtin_routine_acl(p.oid);
-    let mut b = RowBuilder::new(schema);
-    b.set("oid", d::oid(p.oid))
-        .set("proname", d::name(p.name))
-        .set("pronamespace", d::oid(p.namespace))
-        .set("proowner", d::oid(BOOTSTRAP_SUPERUSER))
-        .set("prolang", d::oid(p.lang))
-        .set("procost", d::float4(procost))
-        .set("prorows", d::float4(prorows))
-        .set("provariadic", d::oid(p.variadic))
-        .set("prosupport", d::oid(proc_support::builtin(p.oid)))
-        .set("prokind", d::char_(p.kind.as_char() as u8))
-        .set("prosecdef", d::bool_(false))
-        .set("proleakproof", d::bool_(catalog_data::builtin_leakproof(p.oid)))
-        .set("proisstrict", d::bool_(p.strict))
-        .set("proretset", d::bool_(p.retset))
-        .set("provolatile", d::char_(p.volatility.as_char() as u8))
-        .set("proparallel", d::char_(pgarbor_types::catalog_data::builtin_parallel(p.oid)))
-        .set("pronargs", d::int2(p.nargs as i16))
-        .set("pronargdefaults", d::int2(p.ndefaults as i16))
-        .set("prorettype", d::oid(p.ret))
-        .set("proargtypes", d::oidvector(p.arg_types))
-        .set("proallargtypes", opt_oid_array(p.all_arg_types))
-        .set("proargmodes", opt_char_array(p.arg_modes))
-        .set("proargnames", opt_names(p.arg_names))
-        .set(
-            "proargdefaults",
-            if p.arg_defaults.is_empty() { Datum::Null } else { d::text(p.arg_defaults) },
-        )
-        .set("protrftypes", Datum::Null)
-        .set("prosrc", d::text(prosrc))
-        .set(
-            "probin",
-            if builtin::PLPGSQL_HANDLERS.contains(&p.oid) { d::text("$libdir/plpgsql") } else { builtin_probin(p.oid).map_or(Datum::Null, |s| d::text(&s)) },
-        )
-        .set("prosqlbody", Datum::Null)
-        .set("proconfig", Datum::Null)
-        .set("proacl", d::acl_array(acl.as_ref()));
-    b.finish()
+    let probin = if builtin::PLPGSQL_HANDLERS.contains(&p.oid) {
+        d::text("$libdir/plpgsql")
+    } else {
+        builtin_probin(p.oid).map_or(Datum::Null, d::text)
+    };
+    let mut row = vec![Datum::Null; cols.len];
+    row[cols.oid] = d::oid(p.oid);
+    row[cols.proname] = d::name(p.name);
+    row[cols.pronamespace] = d::oid(p.namespace);
+    row[cols.proowner] = d::oid(BOOTSTRAP_SUPERUSER);
+    row[cols.prolang] = d::oid(p.lang);
+    row[cols.procost] = d::float4(procost);
+    row[cols.prorows] = d::float4(prorows);
+    row[cols.provariadic] = d::oid(p.variadic);
+    row[cols.prosupport] = d::oid(proc_support::builtin(p.oid));
+    row[cols.prokind] = d::char_(p.kind.as_char() as u8);
+    row[cols.prosecdef] = d::bool_(false);
+    row[cols.proleakproof] = d::bool_(catalog_data::builtin_leakproof(p.oid));
+    row[cols.proisstrict] = d::bool_(p.strict);
+    row[cols.proretset] = d::bool_(p.retset);
+    row[cols.provolatile] = d::char_(p.volatility.as_char() as u8);
+    row[cols.proparallel] = d::char_(pgarbor_types::catalog_data::builtin_parallel(p.oid));
+    row[cols.pronargs] = d::int2(p.nargs as i16);
+    row[cols.pronargdefaults] = d::int2(p.ndefaults as i16);
+    row[cols.prorettype] = d::oid(p.ret);
+    row[cols.proargtypes] = d::oidvector(p.arg_types);
+    row[cols.proallargtypes] = opt_oid_array(p.all_arg_types);
+    row[cols.proargmodes] = opt_char_array(p.arg_modes);
+    row[cols.proargnames] = opt_names(p.arg_names);
+    row[cols.proargdefaults] = if p.arg_defaults.is_empty() { Datum::Null } else { d::text(p.arg_defaults) };
+    row[cols.protrftypes] = Datum::Null;
+    row[cols.prosrc] = d::text(prosrc);
+    row[cols.probin] = probin;
+    row[cols.prosqlbody] = Datum::Null;
+    row[cols.proconfig] = Datum::Null;
+    row[cols.proacl] = d::acl_array(acl.as_ref());
+    Ok(row)
 }
 
 /// One `pg_proc` row for a user-defined function (module docs, `pg_proc`).
@@ -389,16 +544,13 @@ fn transform_types(env: &CatalogEnv, f: &Function) -> Datum {
 }
 
 fn user_proc_row(env: &CatalogEnv, schema: &'static SystemRel, f: &Function) -> Result<Row> {
+    let cols = PgProcCols::get(schema)?;
     let in_types = f.in_arg_types();
     let all_types: Vec<Oid> = f.args.iter().map(|a| a.type_oid).collect();
     let modes: Vec<u8> = f.args.iter().map(|a| a.mode.as_char()).collect();
     let names: Vec<String> = f.args.iter().map(|a| a.name.clone()).collect();
-    let shown: Vec<_> = f
-        .args
-        .iter()
-        .filter_map(|a| Some(env.list_stored(TextOwner::Argument(a.type_oid), a.default.as_ref()?)))
-        .collect();
-    let defaults = if shown.is_empty() { Datum::Null } else { d::text(&shown.join(", ")) };
+    let items = crate::nodetree::argument_defaults(f);
+    let defaults = if items.is_empty() { Datum::Null } else { d::text(&env.tree_list(&items).0) };
     // PG fills proallargtypes/proargmodes only when some argument is not IN; proargnames whenever
     // any argument is named.
     let (allargtypes, argmodes) = if f.all_in() {
@@ -412,42 +564,41 @@ fn user_proc_row(env: &CatalogEnv, schema: &'static SystemRel, f: &Function) -> 
         Some(e) => d::text(&env.list_stored(TextOwner::Routine(f), e)),
         None => Datum::Null,
     };
-    let module = (f.language == builtin::LANG_C).then(|| crate::ddl::contrib::module_of(&f.body)).flatten();
-    let mut b = RowBuilder::new(schema);
-    b.set("oid", d::oid(f.oid))
-        .set("proname", d::name(&f.name))
-        .set("pronamespace", d::oid(f.namespace))
-        .set("proowner", d::oid(f.owner))
-        .set("prolang", d::oid(f.language))
-        .set("procost", d::float4(f.cost))
-        .set("prorows", d::float4(f.rows))
-        .set("provariadic", d::oid(user_variadic_elem(env, f)))
-        .set("prosupport", d::oid(f.support))
-        .set("prokind", d::char_(f.kind.to_types().as_char() as u8))
-        .set("prosecdef", d::bool_(f.security_definer))
-        .set("proleakproof", d::bool_(f.leakproof))
-        .set("proisstrict", d::bool_(f.strict))
-        .set("proretset", d::bool_(f.retset))
-        .set("provolatile", d::char_(f.volatility.to_types().as_char() as u8))
-        .set("proparallel", d::char_(f.parallel))
-        .set("pronargs", d::int2(in_types.len() as i16))
-        .set("pronargdefaults", d::int2(f.n_defaults() as i16))
-        .set("prorettype", d::oid(f.ret))
-        .set("proargtypes", d::oidvector(&in_types))
-        .set("proallargtypes", allargtypes)
-        .set("proargmodes", argmodes)
-        .set("proargnames", argnames)
-        .set(
-            "proargdefaults",
-            defaults,
-        )
-        .set("protrftypes", transform_types(env, f))
-        .set("prosrc", d::text(&f.body))
-        .set("probin", module.as_deref().map_or(Datum::Null, d::text))
-        .set("prosqlbody", sqlbody)
-        .set("proconfig", config)
-        .set("proacl", d::acl_array(f.acl.as_ref()));
-    b.finish()
+    let module = f.probin.clone().or_else(|| {
+        (f.language == builtin::LANG_C).then(|| crate::ddl::contrib::module_of(&f.body)).flatten()
+    });
+    let mut row = vec![Datum::Null; cols.len];
+    row[cols.oid] = d::oid(f.oid);
+    row[cols.proname] = d::name(&f.name);
+    row[cols.pronamespace] = d::oid(f.namespace);
+    row[cols.proowner] = d::oid(f.owner);
+    row[cols.prolang] = d::oid(f.language);
+    row[cols.procost] = d::float4(f.cost);
+    row[cols.prorows] = d::float4(f.rows);
+    row[cols.provariadic] = d::oid(user_variadic_elem(env, f));
+    row[cols.prosupport] = d::oid(f.support);
+    row[cols.prokind] = d::char_(f.kind.to_types().as_char() as u8);
+    row[cols.prosecdef] = d::bool_(f.security_definer);
+    row[cols.proleakproof] = d::bool_(f.leakproof);
+    row[cols.proisstrict] = d::bool_(f.strict);
+    row[cols.proretset] = d::bool_(f.retset);
+    row[cols.provolatile] = d::char_(f.volatility.to_types().as_char() as u8);
+    row[cols.proparallel] = d::char_(f.parallel);
+    row[cols.pronargs] = d::int2(in_types.len() as i16);
+    row[cols.pronargdefaults] = d::int2(f.n_defaults() as i16);
+    row[cols.prorettype] = d::oid(f.ret);
+    row[cols.proargtypes] = d::oidvector(&in_types);
+    row[cols.proallargtypes] = allargtypes;
+    row[cols.proargmodes] = argmodes;
+    row[cols.proargnames] = argnames;
+    row[cols.proargdefaults] = defaults;
+    row[cols.protrftypes] = transform_types(env, f);
+    row[cols.prosrc] = d::text(&f.body);
+    row[cols.probin] = module.as_deref().map_or(Datum::Null, d::text);
+    row[cols.prosqlbody] = sqlbody;
+    row[cols.proconfig] = config;
+    row[cols.proacl] = d::acl_array(f.acl.as_ref());
+    Ok(row)
 }
 
 /// One `pg_aggregate` row (module docs, `pg_aggregate`).
@@ -464,7 +615,7 @@ fn aggregate_row(schema: &'static SystemRel, a: &BuiltinAggregate) -> Result<Row
         .set("aggmtransfn", d::oid(0))
         .set("aggminvtransfn", d::oid(0))
         .set("aggmfinalfn", d::oid(0))
-        .set("aggfinalextra", d::bool_(false))
+        .set("aggfinalextra", d::bool_(aggregate_final_extra(a.oid)))
         .set("aggmfinalextra", d::bool_(false))
         .set("aggfinalmodify", d::char_(b'r'))
         .set("aggmfinalmodify", d::char_(b'r'))
@@ -476,6 +627,25 @@ fn aggregate_row(schema: &'static SystemRel, a: &BuiltinAggregate) -> Result<Row
         .set("agginitval", d::opt_text(a.initval))
         .set("aggminitval", Datum::Null);
     b.finish()
+}
+
+/// Whether a builtin aggregate passes all input arguments to its finalfn (`pg_aggregate.aggfinalextra`).
+/// Matches PG 18.7 `src/include/catalog/pg_aggregate.dat`.
+fn aggregate_final_extra(oid: Oid) -> bool {
+    matches!(
+        oid,
+        2335 // array_agg(anynonarray)
+            | 3972 // percentile_disc(float8, anyelement)
+            | 3978 // percentile_disc(_float8, anyelement)
+            | 3984 // mode()
+            | 3986 // rank(any)
+            | 3988 // percent_rank(any)
+            | 3990 // cume_dist(any)
+            | 3992 // dense_rank(any)
+            | 4053 // array_agg(anyarray)
+            | 4301 // range_agg(anyrange)
+            | 6227 // range_agg(anymultirange)
+    )
 }
 
 /// One `pg_operator` row (module docs, `pg_operator`).
@@ -559,6 +729,7 @@ mod tests {
 
     fn user_fn(oid: Oid, name: &str, args: Vec<FuncArg>) -> Function {
         Function {
+            probin: None,
             oid,
             name: name.to_string(),
             namespace: 2200,
@@ -672,12 +843,32 @@ mod tests {
         let env = env_with(Vec::new());
         assert_eq!(scan(&PgLanguage, &env, Vec::new()).len(), 4);
     }
+
+    #[test]
+    fn pg_proc_builtin_probin_is_sorted_and_stream_stops_at_one() {
+        let table = pgarbor_types::catalog_data::BUILTIN_PROBIN;
+        assert!(table.windows(2).all(|w| w[0].0 < w[1].0));
+        assert_eq!(builtin_probin(13644), Some("$libdir/plpgsql"));
+        assert_eq!(builtin_probin(1), None);
+        let env = env_with(Vec::new());
+        let io = IoConfig::default();
+        let ctx = ScanContext { env: &env, session: &NullSessionInfo, io_config: &io };
+        let mut count = 0usize;
+        PgProc
+            .scan_stream(&ctx, &ScanRequest::all(), &mut |_| {
+                count += 1;
+                Ok(ControlFlow::Break(()))
+            })
+            .expect("stream");
+        assert_eq!(count, 1);
+    }
 }
 
 /// `probin` of a built-in C function (PostgreSQL's catalog data), None for other procs.
-fn builtin_probin(oid: Oid) -> Option<String> {
-    pgarbor_types::catalog_data::BUILTIN_PROBIN
-        .iter()
-        .find(|(o, _)| *o == oid)
-        .map(|(_, probin)| (*probin).to_string())
+fn builtin_probin(oid: Oid) -> Option<&'static str> {
+    let table = pgarbor_types::catalog_data::BUILTIN_PROBIN;
+    table
+        .binary_search_by_key(&oid, |(o, _)| *o)
+        .ok()
+        .map(|i| table[i].1)
 }

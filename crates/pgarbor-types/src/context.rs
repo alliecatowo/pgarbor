@@ -77,6 +77,12 @@ pub enum RegKind {
 /// pgarbor-catalog's snapshot (builtins + user types). All methods must be cheap and pure.
 // CONTRACT
 pub trait TypeEnv {
+    /// The type whose modifiers `oid` takes and prints: itself, unless it is a user base type that was
+    /// declared with another type's `typmod_in` and `typmod_out`.
+    fn typmod_like(&self, oid: Oid) -> Oid {
+        oid
+    }
+
     /// How text values compare. A new method of this trait must also be forwarded by
     /// `text::collate::CollatedEnv`, the implementation that answers otherwise.
     fn text_order(&self) -> crate::text::collate::TextOrder<'_> {

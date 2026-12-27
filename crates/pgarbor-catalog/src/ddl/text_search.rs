@@ -312,7 +312,7 @@ impl CatalogEnv {
                 ));
             }
         }
-        let key = format!("{template} {options:?}");
+        let key = format!("{kind:?} {options:?}");
         let ctype = TypeEnv::database_text(self).ctype;
         if let Some(found) = CACHE.lock().ok().and_then(|cache| cache.as_ref()?.get(&key).cloned()) {
             return Ok(found);
@@ -452,11 +452,23 @@ impl CatalogEnv {
         let template = self.ts_template_by_oid(oid).ok_or_else(|| {
             PgError::new(SqlState::INTERNAL_ERROR, format!("cache lookup failed for text search template {oid}"))
         })?;
-        TEMPLATES
-            .iter()
-            .find(|t| t.4 == template.lexize)
-            .map(|t| t.2)
+        self.ts_lexize_template(template.lexize)
+            .map(|(kind, _)| kind)
             .ok_or_else(|| PgError::internal("unknown text search lexize function"))
+    }
+
+    /// The template that `lexize` implements and the `init` function it goes with: a built-in one, or
+    /// one of an extension.
+    fn ts_lexize_template(&self, lexize: Oid) -> Option<(Template, Oid)> {
+        if let Some(found) = TEMPLATES.iter().find(|t| t.4 == lexize) {
+            return Some((found.2, found.3));
+        }
+        let function = self.snapshot().function(lexize).filter(|f| f.language == crate::builtin::LANG_C)?;
+        let kind = Template::of_extension_symbol(&function.body)?;
+        let init = self.snapshot().data().functions.values().find(|f| {
+            f.language == crate::builtin::LANG_C && f.namespace == function.namespace && Some(f.body.as_str()) == kind.extension_init()
+        });
+        Some((kind, init.map_or(0, |f| f.oid)))
     }
 
     /// Whether the parser is one this engine runs: the built-in word parser, under any name.
@@ -986,8 +998,8 @@ impl CatalogTxn<'_> {
         // Only the functions of the built-in parser and dictionaries can be run.
         let oid = match functions[..] {
             [init, lexize] => {
-                let known = TEMPLATES.iter().find(|t| t.4 == lexize);
-                if !known.is_some_and(|t| init == 0 || init == t.3) {
+                let known = env.ts_lexize_template(lexize);
+                if !known.is_some_and(|(_, its)| init == 0 || init == its) {
                     return Err(PgError::unimplemented("CAT-EXT-TS", "text search templates with other functions"));
                 }
                 let oid = self.new_oid()?;

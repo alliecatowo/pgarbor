@@ -97,7 +97,7 @@ impl Key {
 /// The partitions of `rel`, range entry `rt`, that can have rows passing `quals`: places in `bounds.parts`.
 pub(crate) fn matching(st: &mut PlannerState, rel: &Relation, rt: u32, bounds: &PartitionBounds, quals: &[BoundExpr]) -> Result<BTreeSet<usize>> {
     let all = || (0..bounds.parts.len()).collect();
-    if quals.is_empty() || bounds.parts.is_empty() || !st.ctx.options.enable_partition_pruning {
+    if quals.is_empty() || bounds.parts.is_empty() || !st.ctx.options.enable_partition_pruning || bounds.has_custom_cmp() {
         return Ok(all());
     }
     let Some(steps) = generate(st, rel, rt, bounds, quals, When::Planning)? else { return Ok(BTreeSet::new()) };
@@ -119,7 +119,7 @@ pub(crate) struct RunTimeSteps {
 
 /// The steps by which the executor can leave out partitions of `rel` that [`matching`] had to keep, if there are any.
 pub(crate) fn run_time(st: &mut PlannerState, rel: &Relation, rt: u32, bounds: &PartitionBounds, quals: &[BoundExpr]) -> Result<Option<RunTimeSteps>> {
-    if quals.is_empty() || bounds.parts.is_empty() || !st.ctx.options.enable_partition_pruning {
+    if quals.is_empty() || bounds.parts.is_empty() || !st.ctx.options.enable_partition_pruning || bounds.has_custom_cmp() {
         return Ok(Some(RunTimeSteps::default()));
     }
     let Some(at_start) = generate(st, rel, rt, bounds, quals, When::Start)? else { return Ok(None) };
@@ -670,8 +670,11 @@ impl PruneCalls for Parameters<'_, '_> {
         Ok(value)
     }
 
-    fn call(&mut self, proc: Oid, collation: Oid, args: [(Datum, TypeId); 2], result: TypeId) -> Result<Datum> {
-        Constants { ctx: self.ctx, unknown: false }.call(proc, collation, args, result)
+    fn call(&mut self, proc: Oid, collation: Oid, args: [(Datum, TypeId); 2], result: TypeId) -> Result<Option<Datum>> {
+        let mut constants = Constants { ctx: self.ctx, unknown: false };
+        let value = constants.call(proc, collation, args, result)?;
+        self.unknown |= constants.unknown;
+        Ok(value)
     }
 
     fn left_unknown(&self) -> bool {
@@ -708,16 +711,16 @@ impl PruneCalls for Constants<'_, '_> {
         strip(e).as_const().cloned().map(Some).ok_or_else(|| PgError::internal("a value to prune partitions with is not constant"))
     }
 
-    fn call(&mut self, proc: Oid, collation: Oid, args: [(Datum, TypeId); 2], result: TypeId) -> Result<Datum> {
+    fn call(&mut self, proc: Oid, collation: Oid, args: [(Datum, TypeId); 2], result: TypeId) -> Result<Option<Datum>> {
         let value = if proc < FIRST_NORMAL_OID {
             let args: Vec<BoundExpr> = args.into_iter().map(|(d, ty)| BoundExpr::constant(d, ty)).collect();
             fold_call(self.ctx, proc, collation, &args, result)?
         } else {
             simplify_node(self.ctx, support_call(self.ctx.env, proc, collation, args, result))?.as_const().cloned()
         };
-        Ok(value.unwrap_or_else(|| {
+        if value.is_none() {
             self.unknown = true;
-            if result.oid == TypeId::INT8.oid { Datum::Int8(0) } else { Datum::Int4(0) }
-        }))
+        }
+        Ok(value)
     }
 }

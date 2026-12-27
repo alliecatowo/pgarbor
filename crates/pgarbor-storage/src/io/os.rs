@@ -112,6 +112,51 @@ impl FileIo for OsFile {
         self.file.sync_data()
     }
 
+    fn sync_barrier(&self) -> io::Result<()> {
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos"
+        ))]
+        {
+            use std::os::unix::io::AsRawFd;
+            // Apple `fcntl(F_BARRIERFSYNC)` (man 2 fcntl) calls fsync(2) and issues a hardware
+            // write barrier so prior page writes are ordered strictly before the subsequent
+            // superblock write, while deferring the volatile-cache flush to the final
+            // `sync_data()` (`F_FULLFSYNC`) after the superblock write.
+            loop {
+                // SAFETY: valid open fd; F_BARRIERFSYNC ignores arg.
+                let rc = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_BARRIERFSYNC, 0) };
+                if rc != -1 {
+                    return Ok(());
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL | libc::ENOTTY)
+                ) {
+                    return self.sync_data();
+                }
+                return Err(err);
+            }
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos"
+        )))]
+        {
+            self.sync_data()
+        }
+    }
+
     fn sync_all(&self) -> io::Result<()> {
         self.file.sync_all()
     }
@@ -123,6 +168,57 @@ impl FileIo for OsFile {
     fn set_len(&self, len: u64) -> io::Result<()> {
         self.check_writable()?;
         self.file.set_len(len)
+    }
+
+    fn punch_hole(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.check_writable()?;
+        if len == 0 {
+            return Ok(());
+        }
+        let _end = offset
+            .checked_add(len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "punch_hole range overflow"))?;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::io::AsRawFd;
+            let fp_offset = libc::off_t::try_from(offset)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "punch_hole offset out of range"))?;
+            let fp_length = libc::off_t::try_from(len)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "punch_hole length out of range"))?;
+            let mut arg = libc::fpunchhole_t { fp_flags: 0, reserved: 0, fp_offset, fp_length };
+            // SAFETY: valid open fd and initialized fpunchhole_t pointer for the duration of fcntl.
+            let rc = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_PUNCHHOLE, &mut arg) };
+            if rc == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use std::os::unix::io::AsRawFd;
+            let off = libc::off_t::try_from(offset)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "punch_hole offset out of range"))?;
+            let length = libc::off_t::try_from(len)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "punch_hole length out of range"))?;
+            // SAFETY: valid open fd; FALLOC_FL_KEEP_SIZE preserves logical file size.
+            let rc = unsafe {
+                libc::fallocate(
+                    self.file.as_raw_fd(),
+                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    off,
+                    length,
+                )
+            };
+            if rc == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+        {
+            let _ = (offset, len);
+            Err(io::Error::new(io::ErrorKind::Unsupported, "hole punching unsupported on this platform"))
+        }
     }
 
     fn try_lock(&self, mode: LockMode) -> io::Result<()> {
@@ -215,6 +311,48 @@ impl Vfs for OsVfs {
             // KNOWN GAP: Windows has no portable directory fsync; NTFS journals metadata.
             let _ = dir;
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_sync_barrier_succeeds_after_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("barrier.bin");
+        let f = OsFile::open(&path, OpenMode::CreateNew).unwrap();
+        f.write_all_at(8192, &[0xAB; 8192]).unwrap();
+        f.sync_barrier().unwrap();
+        f.write_all_at(0, &[0xCD; 4096]).unwrap();
+        f.sync_data().unwrap();
+        let mut head = [0u8; 4];
+        f.read_exact_at(0, &mut head).unwrap();
+        assert_eq!(head, [0xCD; 4]);
+    }
+
+    #[test]
+    fn os_punch_hole_keeps_size_and_zeros_when_supported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("punch.bin");
+        let f = OsFile::open(&path, OpenMode::CreateNew).unwrap();
+        let buf = vec![0xCDu8; 32768];
+        f.write_all_at(0, &buf).unwrap();
+        f.sync_all().unwrap();
+        match f.punch_hole(8192, 16384) {
+            Ok(()) => {
+                assert_eq!(f.len().unwrap(), 32768);
+                let mut check = vec![0xFFu8; 16384];
+                f.read_exact_at(8192, &mut check).unwrap();
+                assert!(check.iter().all(|&b| b == 0));
+                let mut head = [0u8; 16];
+                f.read_exact_at(0, &mut head).unwrap();
+                assert!(head.iter().all(|&b| b == 0xCD));
+            }
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
+            Err(e) => panic!("unexpected punch_hole error: {e}"),
         }
     }
 }

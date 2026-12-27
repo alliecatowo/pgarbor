@@ -116,5 +116,6 @@ pub fn combinable(name: &str) -> bool {
         name,
         "count" | "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "every" | "bit_and" | "bit_or" | "bit_xor"
             | "stddev" | "stddev_pop" | "stddev_samp" | "variance" | "var_pop" | "var_samp"
+            | "regr_count" | "string_agg" | "array_agg"
     )
 }
