@@ -358,6 +358,22 @@ The JSON lists one-based tenant and binding positions in configuration order. Ke
 
 This check cannot prove complete delivery, payment or entitlement. A missed change that later reversed can still produce a match. Never grant service or collect money from this report.
 
+### Check the latest sandbox invoice
+
+With the same operator setup, run `mise run platform reconcile-invoices` or `mise run stack reconcile-invoices`. This repeats subscription reconciliation and [expands the latest invoice](https://docs.stripe.com/api/subscriptions/retrieve) on each scoped lookup. The Stripe CLI requests API version `2026-12-16.endive`. No account-wide listing or write is needed.
+
+Use a full-price Builder or Team subscription with a single recurring item. After a simulated failed renewal, save the report privately. Repeat after a successful retry and compare the period, invoice status and attempt count. Period boundaries are Unix seconds. The report omits invoice links and provider identifiers. Check the exact invoice identity in the sandbox before drawing conclusions across runs.
+
+| Additional result | Operator action |
+| --- | --- |
+| `no_invoice` | Confirm the test subscription has generated an invoice. |
+| `invalid_invoice` | Check the expanded invoice, customer, test mode and subscription association. |
+| `review_invoice` | Check the billing reason, currency, item, price, period and line count. Handle prorations manually. |
+| `invoice_amount_mismatch` | Compare the expected USD cents to the line, subtotal, total, amount due and remaining balance. Investigate credits, tax and discounts. |
+| `invoice_unsettled` | Review the payment attempt and retry schedule. A void or uncollectible invoice needs operator review. |
+
+Exit zero requires every subscription to match and its latest invoice to show the full catalog amount paid for the current item period. A canceled subscription can still have a paid invoice. Keep entitlement decisions separate. Check refunds, disputes, out-of-band payments, earlier invoices and provider settlement independently before closing a month.
+
 ### Monthly usage
 
 An organization owner can open **Teams → Monthly usage** for this month or last month. Project activity covers **only enabled teams they currently belong to** in the active organization. Membership changes affect historical visibility. Refresh after exporting a file. **Usage JSON** saves the displayed snapshot locally with organization, team and project identifiers. Treat names and usage as private.

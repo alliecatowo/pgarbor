@@ -180,17 +180,21 @@ export async function exerciseBilling(request, origin, other, config, admin) {
     writeFileSync(
       cli,
       `#!/bin/sh
-[ "$*" = "subscriptions retrieve sub_pgarborTest --color off" ] || exit 2
+[ "$*" = "subscriptions retrieve sub_pgarborTest --color off" ] ||
+[ "$*" = "subscriptions retrieve sub_pgarborTest --color off --expand latest_invoice --stripe-version 2026-12-16.endive" ] || exit 2
 [ -z "$PGARBOR_TENANTS$STRIPE_API_KEY" ] || exit 3
 cat "$HOME/reply"
 `,
       { mode: 0o700 },
     );
-    const run = (value, code) => {
+    const run = (value, code, invoices = false) => {
       writeFileSync(join(dir, "reply"), value);
       const child = spawnSync(
         process.execPath,
-        ["scripts/sandbox-reconcile.mjs"],
+        [
+          "scripts/sandbox-reconcile.mjs",
+          ...(invoices ? ["reconcile-invoices"] : []),
+        ],
         {
           env: {
             HOME: dir,
@@ -214,10 +218,124 @@ cat "$HOME/reply"
       const result = JSON.parse(child.stdout);
       assert.equal(result.ok, code === 0);
       assert.equal(result.checks.length, 1);
-      return result.checks[0].result;
+      return invoices ? result.checks[0] : result.checks[0].result;
     };
     assert.equal(run(JSON.stringify(canceled), 0), "match");
     assert.equal(run(JSON.stringify(subscription), 1), "drift");
+    const period = { start: now - 31536000, end: now };
+    const item = {
+      id: "si_test",
+      quantity: 1,
+      price: { ...price, id: "price_test" },
+      current_period_start: period.start,
+      current_period_end: period.end,
+    };
+    const source = {
+      subscription: binding.subscription,
+      subscription_item: item.id,
+      proration: false,
+      invoice_item: null,
+    };
+    const line = {
+      object: "line_item",
+      livemode: false,
+      amount: 29000,
+      currency: "usd",
+      quantity: 1,
+      period,
+      parent: {
+        type: "subscription_item_details",
+        subscription_item_details: source,
+      },
+      pricing: {
+        type: "price_details",
+        price_details: { price: item.price.id, product: price.product },
+      },
+    };
+    const invoice = {
+      object: "invoice",
+      livemode: false,
+      customer: binding.customer,
+      parent: {
+        type: "subscription_details",
+        subscription_details: { subscription: binding.subscription },
+      },
+      billing_reason: "subscription_cycle",
+      currency: "usd",
+      lines: { has_more: false, data: [line] },
+      status: "paid",
+      attempt_count: 2,
+      amount_paid: 29000,
+      amount_due: 29000,
+      amount_remaining: 0,
+      subtotal: 29000,
+      total: 29000,
+      starting_balance: 0,
+      ending_balance: 0,
+      pre_payment_credit_notes_amount: 0,
+      post_payment_credit_notes_amount: 0,
+      hosted_invoice_url: "do-not-trust",
+    };
+    const check = (latest_invoice, code = 1) =>
+      run(
+        JSON.stringify({
+          ...canceled,
+          items: { has_more: false, data: [item] },
+          latest_invoice,
+        }),
+        code,
+        true,
+      );
+    const paid = check(invoice, 0);
+    assert.equal(paid.result, "match");
+    assert.deepEqual(paid.invoice, {
+      status: "paid",
+      attempts: 2,
+      expectedCents: 29000,
+      ...period,
+    });
+    assert.equal(check(null).result, "no_invoice");
+    for (const patch of [
+      { livemode: true },
+      { customer: "cus_other" },
+      { parent: null },
+    ])
+      assert.equal(check({ ...invoice, ...patch }).result, "invalid_invoice");
+    for (const patch of [
+      { total: 1 },
+      { post_payment_credit_notes_amount: 1 },
+      { amount_remaining: 1 },
+    ])
+      assert.equal(
+        check({ ...invoice, ...patch }).result,
+        "invoice_amount_mismatch",
+      );
+    for (const status of ["open", "uncollectible", "void"])
+      assert.equal(
+        check({ ...invoice, status, amount_paid: 0, amount_remaining: 29000 })
+          .result,
+        "invoice_unsettled",
+      );
+    for (const data of [
+      [line, line],
+      [{ ...line, period: { ...period, start: 1 } }],
+      [
+        {
+          ...line,
+          parent: {
+            ...line.parent,
+            subscription_item_details: { ...source, proration: true },
+          },
+        },
+      ],
+    ])
+      assert.equal(
+        check({ ...invoice, lines: { has_more: false, data } }).result,
+        "review_invoice",
+      );
+    console.log(
+      "Sandbox invoice amounts, period, retries, unsettled states and customer isolation passed",
+    );
     assert.equal(run("do-not-trust", 1), "lookup_failed");
   } finally {
     rmSync(dir, { recursive: true, force: true });

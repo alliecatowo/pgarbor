@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { invoiceCheck } from "./sandbox-invoice.mjs";
 import { execFileSync } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
 import { pathToFileURL } from "node:url";
@@ -8,12 +9,26 @@ import { scope, subscriptionState } from "../lib/sandbox-events.ts";
 
 // Never enumerate a shared account. Use the signed-in test profile only.
 // Keep database credentials, webhook secrets, CLI output and errors private.
-function retrieve(id) {
+function retrieve(id, invoices) {
   const { HOME, PATH } = process.env;
   return JSON.parse(
     execFileSync(
       "stripe",
-      ["subscriptions", "retrieve", id, "--color", "off"],
+      [
+        "subscriptions",
+        "retrieve",
+        id,
+        "--color",
+        "off",
+        ...(invoices
+          ? [
+              "--expand",
+              "latest_invoice",
+              "--stripe-version",
+              "2026-12-16.endive",
+            ]
+          : []),
+      ],
       {
         env: { HOME, PATH },
         stdio: ["ignore", "pipe", "pipe"],
@@ -38,14 +53,20 @@ async function latest(db, binding) {
   return rows;
 }
 
-export async function compareBinding(db, binding, read = retrieve) {
+export async function compareBinding(
+  db,
+  binding,
+  read = retrieve,
+  invoices = false,
+) {
   const rows = await latest(db, binding);
   if (!rows.length) return { result: "no_event" };
   if (rows.length !== 1) return { result: "ambiguous" };
   const local = rows[0];
-  let remote;
+  let remote, subscription;
   try {
-    remote = subscriptionState(await read(binding.subscription), binding);
+    subscription = await read(binding.subscription, invoices);
+    remote = subscriptionState(subscription, binding);
   } catch {
     return { result: "lookup_failed" };
   }
@@ -57,12 +78,15 @@ export async function compareBinding(db, binding, read = retrieve) {
   );
   return {
     result: differences.length ? "drift" : "match",
+    ...(invoices && !differences.length
+      ? invoiceCheck(subscription, remote)
+      : {}),
     eventCreated: local.created_at,
     differences,
   };
 }
 
-export async function reconcile(tenants, read = retrieve) {
+export async function reconcile(tenants, read = retrieve, invoices = false) {
   const checks = [];
   let tenantIndex = 0;
   for (const tenant of tenants.values()) {
@@ -72,7 +96,7 @@ export async function reconcile(tenants, read = retrieve) {
     const db = controlPool(tenant);
     try {
       for (const [i, binding] of tenant.sandbox.bindings.entries()) {
-        const check = await compareBinding(db, binding, read);
+        const check = await compareBinding(db, binding, read, invoices);
         checks.push({ tenant: tenantIndex, binding: i + 1, ...check });
       }
     } finally {
@@ -87,8 +111,8 @@ export async function reconcile(tenants, read = retrieve) {
   };
 }
 
-export async function report(tenants) {
-  const result = await reconcile(tenants);
+export async function report(tenants, invoices = false) {
+  const result = await reconcile(tenants, retrieve, invoices);
   console.log(JSON.stringify(result));
   if (!result.ok) process.exitCode = 1;
 }
@@ -97,8 +121,9 @@ if (
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
   try {
-    if (process.argv.length !== 2) throw Error();
-    await report(directoryForHosts(process.env.PGARBOR_TENANTS));
+    const invoices = process.argv[2] === "reconcile-invoices";
+    if (process.argv.length !== (invoices ? 3 : 2)) throw Error();
+    await report(directoryForHosts(process.env.PGARBOR_TENANTS), invoices);
   } catch {
     console.error(
       "Cannot reconcile sandbox subscriptions. Check tenant bindings, sandbox configuration and migration 018.",
