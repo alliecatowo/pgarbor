@@ -41,7 +41,11 @@ Anyone with the URL can read the SQL, including comments and literal values. Rem
 
 ## Take the database offline
 
-Choose **Files → Save .pga copy**. The file contains every branch, including historical data. It leaves out editor text and query history. Keep it private. Choose **Files → Open a trusted .pga file** and **Replace workspace** to reopen it on main. [Verify a branch with the CLI](/docs/platform/).
+Choose **Files → Save .pga copy**. The file contains every branch, including historical data. It leaves out editor text and query history. Keep it private.
+
+Choose **Files → Open a trusted .pga file**. The playground checks a separate copy in your browser. Use **Open branch** to preview public tables and snapshots on main or another branch. **Cancel check** stops a slow check. Close the dialog to keep your current session.
+
+**Replace workspace** opens the selected branch and clears this tab’s editor and history. The preview checks that the branch opens. For a full file check, run `pgarbor verify path/to/copy.pga`. [Verify a branch with the CLI](/docs/platform/).
 
 
 ## Limits

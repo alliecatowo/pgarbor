@@ -701,7 +701,9 @@ export async function check({
       mimeType: "application/octet-stream",
       buffer: await readFile(path),
     });
-    await page.getByRole("button", { name: "Replace workspace" }).click();
+    await page
+      .getByRole("button", { name: "Replace workspace" })
+      .click({ timeout: 35000 });
     await expect(
       page.getByRole("heading", { name: "orchard.pga" }),
     ).toBeVisible({ timeout: 20000 });
