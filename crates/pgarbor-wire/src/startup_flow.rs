@@ -11,8 +11,8 @@
 //!    `canceling authentication due to timeout`; `Eof` -> `Ok(Outcome::Dropped)` (port scanners,
 //!    health checks; silent).
 //! 2. `parse_startup_packet`. Errors are FATAL `08P01` and are sent before closing.
-//! 3. `SslRequest` / `GssEncRequest`: `io.write_ssl_answer(tls::encryption_answer(policy))` (always
-//!    `N`), then loop for the next packet. At most one SSLRequest and one GSSENCRequest are accepted;
+//! 3. `SslRequest` / `GssEncRequest`: when encryption is disabled, decline with
+//!    `N`, then loop for the next packet. At most one SSLRequest and one GSSENCRequest are accepted;
 //!    a repeat of either -> FATAL `08P01` `invalid startup packet layout`.
 //! 4. `Cancel{pid, secret}`: `cancel::handle(&shared.db, pid, &secret)`, return
 //!    `Outcome::CancelHandled` (caller closes, sends nothing).
@@ -51,7 +51,7 @@ use crate::framing::Polled;
 use crate::options_parse;
 use crate::shared::Shared;
 use crate::startup_packet::{parse_startup_packet, StartupPacket};
-use crate::tls;
+use crate::config::TlsPolicy;
 
 /// Everything learned from the startup packet.
 // CONTRACT
@@ -84,8 +84,16 @@ pub enum Outcome {
 
 /// Run the startup phase (module docs).
 pub fn negotiate(io: &mut ConnIo, shared: &Shared, deadline: Instant) -> WireResult<Outcome> {
-    let mut saw_ssl = false;
-    let mut saw_gss = false;
+    let mut saw_ssl = matches!(io.reader.stream(), crate::transport::Stream::Tls { .. });
+    let tls_ok = match shared.config.tls {
+        TlsPolicy::Required => saw_ssl,
+        TlsPolicy::Disabled => !saw_ssl,
+        TlsPolicy::Optional => true,
+    };
+    if !tls_ok {
+        return Err(WireError::Closed);
+    }
+    let mut saw_gss = saw_ssl;
 
     for _ in 0..3 {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -106,48 +114,11 @@ pub fn negotiate(io: &mut ConnIo, shared: &Shared, deadline: Instant) -> WireRes
 
         match packet {
             StartupPacket::SslRequest => {
-                if saw_ssl || io.reader.stream().is_tls() {
+                if saw_ssl {
                     return send_fatal(io, layout_error());
                 }
                 saw_ssl = true;
-                let answer = tls::encryption_answer_for(&shared.config, io.peer().is_unix);
-                io.write_ssl_answer(answer)?;
-                if answer == b'S' {
-                    if io.has_buffered_input() {
-                        return send_fatal(
-                            io,
-                            PgError::new(
-                                SqlState::PROTOCOL_VIOLATION,
-                                "received unencrypted data after SSL request",
-                            ),
-                        );
-                    }
-                    let Some(tls_cfg) = shared.config.tls_config.as_ref() else {
-                        return send_fatal(
-                            io,
-                            PgError::new(SqlState::INTERNAL_ERROR, "TLS config missing after SSL accept"),
-                        );
-                    };
-                    let raw = io.reader.stream().try_clone()?;
-                    let tcp = match raw {
-                        crate::transport::Stream::Tcp(tcp) => tcp,
-                        _ => {
-                            return send_fatal(
-                                io,
-                                PgError::new(SqlState::PROTOCOL_VIOLATION, "TLS requires a TCP connection"),
-                            );
-                        }
-                    };
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        return send_fatal(io, authentication_timeout());
-                    }
-                    let tls_stream = tls_cfg.accept(tcp, Some(remaining))?;
-                    let shared_reader = crate::transport::Stream::shared_tls(tls_stream)?;
-                    let shared_writer = shared_reader.try_clone()?;
-                    io.reader = crate::framing::FrameReader::new(shared_reader, shared.config.max_frame_bytes);
-                    io.writer = crate::framing::FrameWriter::new(shared_writer);
-                }
+                io.write_ssl_answer(b'N')?;
             }
             StartupPacket::GssEncRequest => {
                 if saw_gss {
@@ -161,18 +132,6 @@ pub fn negotiate(io: &mut ConnIo, shared: &Shared, deadline: Instant) -> WireRes
                 return Ok(Outcome::CancelHandled);
             }
             StartupPacket::Startup { major, minor, params } => {
-                if shared.config.tls == crate::config::TlsPolicy::Required
-                    && !io.peer().is_unix
-                    && !io.reader.stream().is_tls()
-                {
-                    return send_fatal(
-                        io,
-                        PgError::new(
-                            SqlState::INVALID_AUTHORIZATION_SPECIFICATION,
-                            "SSL connection is required",
-                        ),
-                    );
-                }
                 if major != 3 {
                     return send_fatal(io, PgError::new(
                         SqlState::FEATURE_NOT_SUPPORTED,
@@ -215,7 +174,19 @@ pub fn negotiate(io: &mut ConnIo, shared: &Shared, deadline: Instant) -> WireRes
                     application_name: last("application_name").unwrap_or("").to_owned(),
                     minor: effective_minor,
                     startup_gucs,
-                    command_line_gucs: shared.config.command_line_gucs.clone(),
+                    command_line_gucs: {
+                        let mut settings = shared.config.command_line_gucs.clone();
+                        if let Some(rules) = &shared.config.hba {
+                            settings.push((
+                                "hba_file".into(),
+                                rules.read().unwrap_or_else(|e| e.into_inner()).path.clone(),
+                            ));
+                        }
+                        if let Some(identity) = &shared.config.tls_identity {
+                            settings.extend(identity.settings());
+                        }
+                        settings
+                    },
                     cancel_key_len: if effective_minor == 0 { CANCEL_KEY_LEN_3_0 } else { CANCEL_KEY_LEN_3_2 },
                 }));
             }

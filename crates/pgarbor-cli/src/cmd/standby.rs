@@ -58,6 +58,7 @@ pub fn run(ctx: &mut Ctx, args: &StandbyArgs) -> CliResult<Exit> {
     cfg.read_port = args.port;
     cfg.auth = match args.auth {
         AuthArg::Auto => pgarbor_wire::AuthPolicy::Auto,
+        AuthArg::Cert => pgarbor_wire::AuthPolicy::Cert,
         AuthArg::Trust => pgarbor_wire::AuthPolicy::Trust,
         AuthArg::Password => pgarbor_wire::AuthPolicy::Password,
         AuthArg::Md5 => pgarbor_wire::AuthPolicy::Md5,

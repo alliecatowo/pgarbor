@@ -20,6 +20,7 @@ if [[ "$suite" != rust ]]; then
   node plugins/pgarbor/test.mjs
   (cd bindings/go && go test ./...)
   mise run platform check
+  mise run wire-tls
   cd cloud
   uv run --locked python -m unittest discover -v
 fi

@@ -1,12 +1,13 @@
 //! Integration tests for wave 6H: truthful `pg_stat_ssl` and `pg_stat_get_activity` SSL columns.
-use pgarbor::{Database, SessionOptions, SslSessionInfo};
+use pgarbor::{BranchRef, Database, SessionOptions};
+use pgarbor_common::serverstats::TlsStats;
 
 #[test]
 fn pg_stat_ssl_reports_plaintext_and_active_tls_sessions_truthfully() {
     let db = Database::in_memory().expect("in-memory db");
 
     let mut plain = db
-        .session("main", SessionOptions::default())
+        .session("main", SessionOptions { client_port: Some(54322), ..SessionOptions::default() })
         .expect("plaintext session");
     let plain_out = plain
         .simple_query(
@@ -20,18 +21,20 @@ fn pg_stat_ssl_reports_plaintext_and_active_tls_sessions_truthfully() {
         assert!(col.is_null(), "expected NULL for plaintext SSL detail column, got {col:?}");
     }
 
-    let tls_opts = SessionOptions {
-        ssl: Some(SslSessionInfo {
-            version: "TLSv1.3".to_string(),
-            cipher: "TLS_AES_256_GCM_SHA384".to_string(),
-            bits: 256,
-            client_dn: Some("/CN=alice".to_string()),
-            client_serial: Some("123456789".to_string()),
-            issuer_dn: Some("/CN=pgarbor-test-ca".to_string()),
-        }),
-        ..SessionOptions::default()
-    };
-    let mut tls = db.session("main", tls_opts).expect("tls session");
+    let mut tls = db
+        .session_on_tls(
+            &BranchRef::name("main"),
+            SessionOptions { client_port: Some(54321), ..SessionOptions::default() },
+            TlsStats {
+                version: "TLSv1.3",
+                cipher: "TLS_AES_256_GCM_SHA384",
+                bits: 256,
+                client_dn: Some("/CN=alice".to_string()),
+                client_serial: Some("123456789".to_string()),
+                issuer_dn: Some("/CN=pgarbor-test-ca".to_string()),
+            },
+        )
+        .expect("tls session");
     let tls_out = tls
         .simple_query(
             "SELECT ssl, version, cipher, bits, client_dn, client_serial::text, issuer_dn \

@@ -211,6 +211,318 @@
         },
         "overrides": []
       }
+    },
+    {
+      "title": "SQL runs · 15 min",
+      "id": 7,
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgarbor"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 14,
+        "w": 4,
+        "h": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "pgarbor_sql_runs",
+          "legendFormat": "SQL runs · 15 min",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "title": "Failed SQL runs · 15 min",
+      "id": 8,
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgarbor"
+      },
+      "gridPos": {
+        "x": 4,
+        "y": 14,
+        "w": 5,
+        "h": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "pgarbor_sql_failures",
+          "legendFormat": "Failed SQL runs · 15 min",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "orange"
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "title": "SQL disconnects · 15 min",
+      "id": 11,
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgarbor"
+      },
+      "gridPos": {
+        "x": 9,
+        "y": 14,
+        "w": 5,
+        "h": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "pgarbor_sql_disconnects",
+          "legendFormat": "SQL disconnects · 15 min",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "light-blue"
+          }
+        },
+        "overrides": []
+      },
+      "description": "Client connections lost before the response. Includes stop requests, closed tabs and network interruptions."
+    },
+    {
+      "title": "Missing outcomes > 2 min · 15 min",
+      "id": 9,
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgarbor"
+      },
+      "gridPos": {
+        "x": 14,
+        "y": 14,
+        "w": 5,
+        "h": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "pgarbor_sql_unpaired",
+          "legendFormat": "Missing outcomes > 2 min · 15 min",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "red"
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "title": "SQL elapsed p95 · 15 min",
+      "id": 10,
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgarbor"
+      },
+      "gridPos": {
+        "x": 19,
+        "y": 14,
+        "w": 5,
+        "h": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "pgarbor_sql_p95_ms",
+          "legendFormat": "SQL elapsed p95 · 15 min",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "purple"
+          }
+        },
+        "overrides": []
+      },
+      "description": "Elapsed time of paired runs, including failures. Zero when no timings are available."
+    },
+    {
+      "title": "Statement errors · 15 min",
+      "id": 12,
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgarbor"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 19,
+        "w": 6,
+        "h": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "pgarbor_sql_statement",
+          "legendFormat": "Statement errors · 15 min",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          }
+        },
+        "overrides": []
+      },
+      "description": "SQL or engine errors returned as a statement result."
+    },
+    {
+      "title": "Runner busy · 15 min",
+      "id": 13,
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgarbor"
+      },
+      "gridPos": {
+        "x": 6,
+        "y": 19,
+        "w": 6,
+        "h": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "pgarbor_sql_busy",
+          "legendFormat": "Runner busy · 15 min",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "yellow"
+          }
+        },
+        "overrides": []
+      },
+      "description": "Admitted requests that encountered an occupied runner."
+    },
+    {
+      "title": "Stopped runs · 15 min",
+      "id": 14,
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgarbor"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 19,
+        "w": 6,
+        "h": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "pgarbor_sql_stopped",
+          "legendFormat": "Stopped runs · 15 min",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "orange"
+          }
+        },
+        "overrides": []
+      },
+      "description": "Runner reported an execution failure, including time or output limits."
+    },
+    {
+      "title": "Runner unavailable · 15 min",
+      "id": 15,
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgarbor"
+      },
+      "gridPos": {
+        "x": 18,
+        "y": 19,
+        "w": 6,
+        "h": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "pgarbor_sql_unavailable",
+          "legendFormat": "Runner unavailable · 15 min",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "red"
+          }
+        },
+        "overrides": []
+      },
+      "description": "No usable response from the runner, including transport errors."
     }
   ]
 }

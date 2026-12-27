@@ -121,9 +121,12 @@ fn success_response(host: &str, port: u16, on_demand: bool) -> serde_json::Value
 
 /// Add the branch's current name to a `listen` reply.
 #[cfg(unix)]
-fn named(mut response: serde_json::Value, branch: &str) -> serde_json::Value {
+fn named(mut response: serde_json::Value, branch: &str, tls: pgarbor_wire::TlsPolicy) -> serde_json::Value {
     if let Some(object) = response.as_object_mut() {
         object.insert("branch".into(), branch.into());
+        if tls == pgarbor_wire::TlsPolicy::Required {
+            object.insert("tls_required".into(), true.into());
+        }
     }
     response
 }
@@ -512,7 +515,7 @@ fn serve_connection(
             };
             if bound.id == state.cfg.primary_branch_id {
                 let response = success_response(&state.cfg.primary_host, state.cfg.primary_port, false);
-                let _ = writeln!(stream, "{}", named(response, &bound.name));
+                let _ = writeln!(stream, "{}", named(response, &bound.name, state.cfg.template.tls));
                 let _ = stream.flush();
                 return;
             }
@@ -556,7 +559,7 @@ fn serve_connection(
         && response.get("on_demand").and_then(serde_json::Value::as_bool) == Some(true)
         && response.get("ok").and_then(serde_json::Value::as_bool) == Some(true);
     let response = match &lease_branch {
-        Some(bound) => named(response, &bound.name),
+        Some(bound) => named(response, &bound.name, state.cfg.template.tls),
         None => response,
     };
     let _ = writeln!(stream, "{response}");

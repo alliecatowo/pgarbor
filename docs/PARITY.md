@@ -68,13 +68,13 @@ The files that still differ are listed in issue #188 and in [HANDOFF.md](HANDOFF
 | 2026-12-25 | `e54c867a6` (Wave 3) | 5,826 / 5,837 (macOS) | 9 | 6,614 / 6,614 pass |
 | 2026-12-25 | `029548278` (Wave 4) | 5,826 / 5,837 (macOS) | 9 | 6,720 / 6,720 pass |
 | 2026-12-25 | `2f1a54e47` (Wave 5) | 5,826 / 5,837 (macOS) | 9 | **6,754 / 6,754 pass** (6 skipped) |
+| 2026-12-25 | [`eb489a2ed` Linux CI](https://github.com/alliecatowo/pgarbor/actions/runs/51782262760) | 5,827 / 5,837 | 10 | see linked run |
+| 2026-12-25 | `eb489a2ed` macOS arm64 | 5,826 / 5,837 | 11 | corpus only |
+| 2026-12-27 | `c12fa5be0` (Wave 14) | 5,826 / 5,837 (macOS) | 9 | **7,345 / 7,345 pass** (7 skipped); PG 18.7 regress **229 / 235** (822 lines), isolation **130 / 130** |
 
 Complete parity (100%) is not reached yet.
 
-Of the 5,837 cases, 5,828 pass, through the embedded API or over the wire against a server (those with several
-sessions, protocol steps or a restart). The other 9 are quarantined as invalid as recorded and do not run: each needs
-something that one scratch database on the reference server does not have, and the `quarantine` entry in its file says
-what. They count as open.
+Nine quarantined cases do not run. They count as open. The Linux run also reports a last-digit difference for gamma in `doc-functions-math.special-functions-erf-gamma`. The macOS run differs on erf and erfc in that case and on tan in `doc-functions-math.trig-radian-and-hyperbolic`. Both runs used the same revision. [Explore the report](https://pgarbor.vercel.app/compatibility) or regenerate from a clean checkout with `mise run compatibility`. No expected output is rewritten.
 
 ## How work lands
 

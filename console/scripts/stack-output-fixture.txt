@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+// Copied into the temporary stack check build only.
+export async function POST(): Promise<Response> {
+  console.log("private_output_fixture stdout");
+  throw Error("SELECT private_output_fixture\nprivate_output_fixture multiline");
+}

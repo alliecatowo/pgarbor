@@ -9,6 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { Pool } from "pg";
 import { betterAuth } from "better-auth";
 import { setup } from "./runtime-roles.mjs";
+import { canRegister } from "../lib/admission.ts";
 import { directory } from "../lib/directory.mjs";
 import { projects } from "../lib/projects.ts";
 import { checkFixture } from "./fixtures.mjs";
@@ -17,6 +18,9 @@ import { checkReviews } from "./reviews.mjs";
 import { checkAttempts, checkLedger } from "./ledger-check.mjs";
 import { checkActivity } from "./activity-check.mjs";
 import { checkSlots } from "./capacity.mjs";
+import { limitHistory } from "../lib/limit-history.ts";
+import { checkRunnerOutcomes } from "./runner-outcomes.mjs";
+import { runLimits } from "./run-limits.mjs";
 import { checkUsage } from "./usage.mjs";
 import { usage } from "../lib/usage.ts";
 import { tasks } from "../worker/provision.mjs";
@@ -161,6 +165,25 @@ try {
     body: { name: "Research", organizationId },
     headers,
   });
+  const recipient = { email: "pending@example.org", emailVerified: true };
+  const invitation = await api.createInvitation({
+    headers,
+    body: { organizationId, email: recipient.email, role: "member" },
+  });
+  const admitted = (person) => canRegister(new Set(), person, web);
+  assert.equal(await admitted(recipient), true);
+  assert.equal(await admitted({ ...recipient, emailVerified: false }), false);
+  assert.equal(
+    await admitted({ ...recipient, email: "else@example.org" }),
+    false,
+  );
+  await pool.query(
+    'UPDATE invitation SET "expiresAt" = CURRENT_TIMESTAMP WHERE id = $1',
+    [invitation.id],
+  );
+  assert.equal(await admitted(recipient), false);
+  await pool.query("DELETE FROM invitation WHERE id = $1", [invitation.id]);
+  console.log("Verified recipient and invitation expiry passed");
   const actor = { userId, organizationId };
   const call = (data, id, scope = team.id) =>
     projects(
@@ -217,13 +240,77 @@ try {
     ).rows.map((r) => r.action),
     ["capacity", "enabled", "released", "enabled", "released", "capacity"],
   );
+  const windowMode = (mode) =>
+    exec(
+      process.execPath,
+      ["scripts/control.mjs", "organization", organizationId, mode],
+      {
+        env: {
+          PATH: process.env.PATH,
+          PGARBOR_MIGRATION_URL: urls.pgarbor_owner,
+        },
+        encoding: "utf8",
+        stdio: "pipe",
+      },
+    );
   const item = { name: "Harvest", template: "orchard" };
   const pending = await call(item);
   assert.equal(pending.status, 202);
   const { id } = await pending.json();
   assert.equal((await call(item)).status, 409);
   assert.equal((await call(null, id)).status, 404);
+  assert.match(windowMode("export-only"), /access export-only/);
+  assert.match(windowMode("export-only"), /access export-only/);
+  assert.equal(
+    (await call({ name: "Blocked", template: "blank" }, null, other.id)).status,
+    409,
+  );
+  // Previously admitted work can finish.
   worker("once");
+  assert.equal((await list())[0].status, "ready");
+  assert.match(windowMode("active"), /access active/);
+  assert.deepEqual(
+    (
+      await pool.query(
+        "SELECT mode FROM pga_access_events WHERE organization=$1 ORDER BY id",
+        [organizationId],
+      )
+    ).rows.map((row) => row.mode),
+    ["export-only", "active"],
+  );
+  const operator = await pool.connect();
+  try {
+    await operator.query("BEGIN");
+    await operator.query(
+      "SELECT FROM public.organization WHERE id=$1 FOR UPDATE",
+      [organizationId],
+    );
+    await operator.query(
+      "INSERT INTO public.pga_export_windows(organization) VALUES ($1)",
+      [organizationId],
+    );
+    const waiting = call({ name: "Racing", template: "blank" });
+    let blocked = false;
+    for (let i = 0; i < 100; i++) {
+      const state = await operator.query(
+        "SELECT FROM pg_locks WHERE NOT granted AND locktype='transactionid' AND transactionid=pg_current_xact_id()::xid",
+      );
+      if (state.rowCount) {
+        blocked = true;
+        break;
+      }
+      await delay(20);
+    }
+    await operator.query("COMMIT");
+    assert.equal((await waiting).status, 409);
+    assert.ok(blocked);
+  } finally {
+    operator.release(true);
+  }
+  windowMode("active");
+  console.log(
+    "Organization access history, queued work and admission race passed",
+  );
   assert.equal((await list())[0].status, "ready");
   await tasks(pool).provision({ id }, {});
   assert.equal(
@@ -271,7 +358,19 @@ try {
   const clone = await (await call(copy)).json();
   await checkAttempts(urls.pgarbor_worker, clone.id);
   worker("once");
-  const download = await call(null, clone.id);
+  const download = await runLimits({
+    pool,
+    web,
+    origin,
+    team,
+    actor,
+    sam,
+    id,
+    clone,
+    dir,
+    call,
+    windowMode,
+  });
   assert.equal(download.status, 200);
   const path = join(dir, "restored.pga");
   await writeFile(path, new Uint8Array(await download.arrayBuffer()));
@@ -289,6 +388,9 @@ try {
   );
   await checkUsage({ pool, actor, sam, id, clone, team, other });
   const checkRevocation = await checkFixture({
+    sam,
+    other,
+    windowMode,
     pool: web,
     team,
     actor,
@@ -300,7 +402,7 @@ try {
   const { events } = await (await call()).json();
   assert.equal(events.filter((e) => e.github_run).length, 2);
   assert.ok(events.every((e) => !("actor" in e)));
-  await checkReviews({ web, pool, team, actor, sam, id, clone });
+  await checkReviews({ web, pool, team, actor, sam, id, clone, windowMode });
   await checkGitHubApp({ web, pool, team, other, actor, id, worker });
   const revokedActivity = await checkActivity({
     web,
@@ -325,6 +427,18 @@ try {
     body: { organizationId, teamId: team.id, userId },
   });
   assert.equal((await call(null, id)).status, 404);
+  assert.equal(
+    (
+      await limitHistory(
+        web,
+        team.id,
+        actor,
+        new Request(origin + "?through=14"),
+        origin,
+      )
+    ).status,
+    404,
+  );
   await checkRevocation();
   await revokedActivity();
   assert.deepEqual((await usage(pool, actor, "current")).lines, []);
@@ -411,6 +525,14 @@ try {
       { action: "ready", generation: 2 },
     ],
   );
+  await checkRunnerOutcomes({
+    web,
+    team: team.id,
+    actor,
+    project: retryId,
+    origin,
+    dir,
+  });
   await revoke();
   console.log(
     "Full quota, concurrent retry, stale delivery, revocation and generation history passed",
@@ -443,6 +565,11 @@ try {
   console.log(
     "Provision, restart, copy, CLI export, quota, membership and revocation passed",
   );
+} catch (error) {
+  // Next installs an uncaught exception handler. Preserve CI failure even
+  // when that handler logs the error and lets the process finish normally.
+  process.exitCode = 1;
+  throw error;
 } finally {
   try {
     await web?.end();

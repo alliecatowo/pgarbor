@@ -12,6 +12,12 @@ weight = 12
 3. Choose **Compare**, keep **main** as the reference, select **shows** and press **Compare rows**. Each changed row appears twice, once for the old price and once for the new price.
 4. Choose **Examples → Sales by stage** and run it. Canopy now projects 81,550. Switch to **main** and run the same calculation to see the original 72,675.
 
+## Preserve a version
+
+Choose **Branches → New snapshot** to name the current committed state of the `postgres` database. After another change, choose **Restore as branch** beside that snapshot and give the recovered branch a new name. Both versions remain available for comparison. [Try a complete recovery with ticket prices](/docs/team-sql/).
+
+Snapshots live inside the database. Download a copy before refreshing the tab.
+
 ## Explore your own data
 
 Choose a table in **Examples** to load a query, or paste the SQL below. **Run SQL** runs the whole editor. Cmd/Ctrl + Enter runs the highlighted text, or everything when nothing is selected. **Activity** lets you reopen an earlier query. Check the active branch before running it.
@@ -27,9 +33,19 @@ ORDER BY sold DESC;
 
 **New branch** creates a named copy-on-write branch from your current branch and switches to it. Switching and comparing open fresh sessions. Commit or roll back first. Row comparisons require matching columns and types and at most 500 rows per table. A changed row appears as a removal and an addition. Duplicate counts matter and row order does not.
 
+## Share a query
+
+Choose **Open in playground** above to review the genre query, then **Load into editor** and **Run SQL**. To share your own example, choose **Share SQL** beside the copy icon and review the entire editor before choosing **Copy link**.
+
+Anyone with the URL can read the SQL, including comments and literal values. Remove sensitive information first. The link holds up to 4,096 UTF-8 bytes in the URL fragment. It includes no database file, results or branch history. Open it in a new tab to start from the original festival data. Include any setup statements your example needs.
+
 ## Take the database offline
 
-Choose **Files → Save .pga copy**. The file contains every branch, including historical data. It leaves out editor text and query history. Keep it private. Choose **Files → Open a trusted .pga file** and **Replace workspace** to reopen it on main. [Verify a branch with the CLI](/docs/platform/).
+Choose **Files → Save .pga copy**. The file contains every branch, including historical data. It leaves out editor text and query history. Keep it private.
+
+Choose **Files → Open a trusted .pga file**. The playground checks a separate copy in your browser. Use **Open branch** to preview public tables and snapshots on main or another branch. **Cancel check** stops a slow check. Close the dialog to keep your current session.
+
+**Replace workspace** opens the selected branch and clears this tab’s editor and history. The preview checks that the branch opens. For a full file check, run `pgarbor verify path/to/copy.pga`. [Verify a branch with the CLI](/docs/platform/).
 
 
 ## Limits

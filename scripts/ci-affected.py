@@ -209,7 +209,7 @@ def compute_affected(
             or path.startswith("plugins/pgarbor/")
             or path.startswith("site/content/docs/")
             or path in ("site/static/engine.js", "site/static/festival.js")
-            or path in (".mise/tasks/platform", ".mise/tasks/stack")
+            or path in (".mise/tasks/platform", ".mise/tasks/stack", ".mise/tasks/wire-tls")
         ):
             run_platform = True
         elif path.startswith("dashboard/"):

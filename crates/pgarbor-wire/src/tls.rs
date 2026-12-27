@@ -1,478 +1,449 @@
-//! TLS encryption for PostgreSQL v3 connections (WIRE-13, updated by `contracts/amendments/wire-tls.md`).
-//!
-//! * When TLS is configured (`ServerConfig::tls_config` is `Some`), TCP `SSLRequest` (`80877103`)
-//!   is answered with `b'S'` and upgraded in place via `rustls::ServerConnection`.
-//! * When TLS is not configured (or on Unix-domain sockets), `SSLRequest` is answered with `b'N'`,
-//!   matching PostgreSQL 18.7 (`backend_startup.c`).
-//! * `GSSENCRequest` (`80877104`) is always answered with `b'N'` (GSSAPI encryption is not supported).
-//! * Optional client-certificate verification is enabled when `ssl_ca_file` is provided: clients
-//!   may omit a certificate unless `require_client_cert` is set, while any presented certificate is
-//!   verified against the configured CA roots.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+//! Mandatory TCP encryption. The registry holds a raw shutdown handle, but the frame
+//! reader and writer share one TLS session. Never feed pre-handshake bytes to framing.
 use std::fs::File;
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-use pgarbor_common::{PgError, Result, Severity, SqlState};
-use rustls::crypto::ring::default_provider;
-use rustls::pki_types::CertificateDer;
-use rustls::server::WebPkiClientVerifier;
-use rustls::{CipherSuite, ProtocolVersion, RootCertStore, ServerConnection, StreamOwned};
+use pgarbor_common::{PgError, Result, SqlState};
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, pem::PemObject};
 
 use crate::config::{ServerConfig, TlsPolicy};
-use crate::error::{WireError, WireResult};
+use crate::consts::{GSSENC_REQUEST_CODE, SSL_REQUEST_CODE};
+use crate::transport::Stream;
 
-/// Negotiated TLS connection metadata reported by `pg_stat_ssl` and `pg_stat_get_activity`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TlsConnectionInfo {
-    pub version: String,
-    pub cipher: String,
-    pub bits: i32,
-    pub client_dn: Option<String>,
-    pub client_serial: Option<String>,
-    pub issuer_dn: Option<String>,
+/// All configured client certificate policies require a trusted TLS client chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientCert {
+    /// Require a trusted chain in addition to password authentication.
+    VerifyCa,
+    /// Also require the leaf's unique subject CN to equal the database role.
+    VerifyFull,
 }
 
-impl TlsConnectionInfo {
-    /// Extract protocol version, cipher suite, key strength, and optional verified client
-    /// certificate identity from a completed `rustls::ServerConnection`.
-    pub fn from_server_connection(conn: &ServerConnection) -> Option<TlsConnectionInfo> {
-        let version = match conn.protocol_version()? {
-            ProtocolVersion::TLSv1_3 => "TLSv1.3".to_string(),
-            ProtocolVersion::TLSv1_2 => "TLSv1.2".to_string(),
-            other => format!("{other:?}"),
-        };
-        let (cipher, bits) = match conn.negotiated_cipher_suite() {
-            Some(suite) => {
-                let s = suite.suite();
-                (cipher_name(s), cipher_bits(s))
-            }
-            None => ("UNKNOWN".to_string(), 0),
-        };
-        let (client_dn, client_serial, issuer_dn) = match conn.peer_certificates().and_then(|c| c.first()) {
-            Some(cert) => parse_client_cert_fields(cert.as_ref()),
-            None => (None, None, None),
-        };
-        Some(TlsConnectionInfo { version, cipher, bits, client_dn, client_serial, issuer_dn })
-    }
+#[derive(Clone, Copy)]
+enum ClientMode {
+    Listener(ClientCert),
+    PerRule,
 }
 
-/// Loaded server TLS configuration backed by `rustls` (ring provider, TLS 1.2 and TLS 1.3).
 #[derive(Clone)]
-pub struct TlsConfig {
-    pub cert_file: PathBuf,
-    pub key_file: PathBuf,
-    pub ca_file: Option<PathBuf>,
-    pub require_client_cert: bool,
-    server_config: Arc<rustls::ServerConfig>,
+pub struct Identity {
+    config: Arc<rustls::ServerConfig>,
+    endpoint: Option<Vec<u8>>,
+    cert: String,
+    key: String,
+    minimum: String,
+    client: Option<(ClientMode, String)>,
+    crl: Option<String>,
 }
 
-impl std::fmt::Debug for TlsConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TlsConfig")
-            .field("cert_file", &self.cert_file)
-            .field("key_file", &self.key_file)
-            .field("ca_file", &self.ca_file)
-            .field("require_client_cert", &self.require_client_cert)
-            .finish_non_exhaustive()
-    }
-}
-
-impl TlsConfig {
-    /// Load PEM certificate chain, private key, and optional client CA bundle from disk.
-    pub fn from_files(
-        cert_file: impl Into<PathBuf>,
-        key_file: impl Into<PathBuf>,
-        ca_file: Option<PathBuf>,
-        require_client_cert: bool,
-    ) -> Result<TlsConfig> {
-        let cert_file = cert_file.into();
-        let key_file = key_file.into();
-        let cert_bytes = read_pem_file(&cert_file, "SSL certificate file")?;
-        let key_bytes = read_pem_file(&key_file, "SSL private key file")?;
-        let ca_bytes = match &ca_file {
-            Some(path) => Some(read_pem_file(path, "SSL CA certificate file")?),
-            None => None,
-        };
-        Self::from_pem_inner(cert_file, key_file, ca_file, require_client_cert, &cert_bytes, &key_bytes, ca_bytes.as_deref())
-    }
-
-    /// Build a `TlsConfig` directly from in-memory PEM slices (useful for tests).
-    pub fn from_pem_bytes(
-        cert_pem: &[u8],
-        key_pem: &[u8],
-        ca_pem: Option<&[u8]>,
-        require_client_cert: bool,
-    ) -> Result<TlsConfig> {
-        Self::from_pem_inner(
-            PathBuf::from("<memory:cert>"),
-            PathBuf::from("<memory:key>"),
-            ca_pem.map(|_| PathBuf::from("<memory:ca>")),
-            require_client_cert,
-            cert_pem,
-            key_pem,
-            ca_pem,
-        )
-    }
-
-    fn from_pem_inner(
-        cert_file: PathBuf,
-        key_file: PathBuf,
-        ca_file: Option<PathBuf>,
-        require_client_cert: bool,
-        cert_pem: &[u8],
-        key_pem: &[u8],
-        ca_pem: Option<&[u8]>,
-    ) -> Result<TlsConfig> {
-        let certs = parse_cert_chain(cert_pem, &cert_file)?;
-        if certs.is_empty() {
-            return Err(config_error(format!(
-                "SSL certificate file \"{}\" contains no certificates",
-                cert_file.display()
-            )));
-        }
-        let mut key_reader = BufReader::new(key_pem);
-        let key = rustls_pemfile::private_key(&mut key_reader)
-            .map_err(|e| config_error(format!("could not load SSL private key file \"{}\": {e}", key_file.display())))?
-            .ok_or_else(|| {
-                config_error(format!("SSL private key file \"{}\" contains no private key", key_file.display()))
-            })?;
-
-        let provider = Arc::new(default_provider());
-        let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| config_error(format!("could not configure TLS protocol versions: {e}")))?;
-
-        let server_config = match ca_pem {
-            Some(bytes) => {
-                let ca_display = ca_file.as_deref().unwrap_or_else(|| Path::new("<memory:ca>"));
-                let ca_certs = parse_cert_chain(bytes, ca_display)?;
-                if ca_certs.is_empty() {
-                    return Err(config_error(format!(
-                        "SSL CA certificate file \"{}\" contains no certificates",
-                        ca_display.display()
-                    )));
-                }
-                let mut roots = RootCertStore::empty();
-                for cert in ca_certs {
-                    roots.add(cert).map_err(|e| {
-                        config_error(format!(
-                            "could not add CA certificate from \"{}\": {e}",
-                            ca_display.display()
-                        ))
-                    })?;
-                }
-                let mut verifier_builder = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
-                if !require_client_cert {
-                    verifier_builder = verifier_builder.allow_unauthenticated();
-                }
-                let verifier = verifier_builder.build().map_err(|e| {
-                    config_error(format!(
-                        "could not build SSL client certificate verifier from \"{}\": {e}",
-                        ca_display.display()
-                    ))
-                })?;
-                builder
-                    .with_client_cert_verifier(verifier)
-                    .with_single_cert(certs, key)
-                    .map_err(|e| config_error(format!("invalid SSL certificate/key pair: {e}")))?
-            }
-            None => {
-                if require_client_cert {
-                    return Err(config_error(
-                        "requiring client certificates needs ssl_ca_file to be configured".to_string(),
-                    ));
-                }
-                builder
-                    .with_no_client_auth()
-                    .with_single_cert(certs, key)
-                    .map_err(|e| config_error(format!("invalid SSL certificate/key pair: {e}")))?
-            }
-        };
-
-        Ok(TlsConfig {
-            cert_file,
-            key_file,
-            ca_file,
-            require_client_cert,
-            server_config: Arc::new(server_config),
-        })
-    }
-
-    pub fn server_config(&self) -> Arc<rustls::ServerConfig> {
-        Arc::clone(&self.server_config)
-    }
-
-    /// Perform the server-side TLS handshake over `tcp`, respecting `timeout` if given.
-    pub fn accept(
-        &self,
-        mut tcp: TcpStream,
-        timeout: Option<Duration>,
-    ) -> WireResult<StreamOwned<ServerConnection, TcpStream>> {
-        let mut conn = ServerConnection::new(self.server_config())
-            .map_err(|e| WireError::fatal(connection_failure(format!("could not initialize TLS connection: {e}"))))?;
-        let deadline = timeout.map(|d| Instant::now() + d);
-        while conn.is_handshaking() {
-            let step_timeout = match deadline {
-                Some(dl) => {
-                    let rem = dl.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        return Err(WireError::fatal(PgError::new(
-                            SqlState::QUERY_CANCELED,
-                            "canceling authentication due to timeout",
-                        )));
-                    }
-                    Some(rem)
-                }
-                None => None,
-            };
-            tcp.set_read_timeout(step_timeout)?;
-            tcp.set_write_timeout(step_timeout)?;
-            match conn.complete_io(&mut tcp) {
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
-                        return Err(WireError::fatal(PgError::new(
-                            SqlState::QUERY_CANCELED,
-                            "canceling authentication due to timeout",
-                        )));
-                    }
-                }
-                Err(e) => {
-                    return Err(WireError::fatal(connection_failure(format!("could not accept SSL connection: {e}"))));
-                }
-            }
-        }
-        tcp.set_read_timeout(None)?;
-        tcp.set_write_timeout(None)?;
-        Ok(StreamOwned::new(conn, tcp))
-    }
-}
-
-/// The one-byte answer to `SSLRequest` under `policy`.
-pub fn encryption_answer(policy: TlsPolicy) -> u8 {
-    match policy {
-        TlsPolicy::Disabled => b'N',
-        TlsPolicy::Optional | TlsPolicy::Required => b'S',
-    }
-}
-
-/// The one-byte answer to `SSLRequest` for a concrete listener configuration and socket kind.
-/// Unix-domain sockets never negotiate TLS (matching PostgreSQL 18.7).
-pub fn encryption_answer_for(cfg: &ServerConfig, is_unix: bool) -> u8 {
-    if is_unix || cfg.tls_config.is_none() || cfg.tls == TlsPolicy::Disabled {
-        b'N'
-    } else {
-        b'S'
-    }
-}
-
-fn read_pem_file(path: &Path, label: &str) -> Result<Vec<u8>> {
-    use std::io::Read;
-    let file = File::open(path)
-        .map_err(|e| config_error(format!("could not open {label} \"{}\": {e}", path.display())))?;
-    let reader = BufReader::new(file);
-    let mut buf = Vec::new();
-    // Cap PEM input at 16 MiB to avoid unbounded allocations on misconfigured paths.
-    const MAX_PEM_BYTES: u64 = 16 * 1024 * 1024;
-    reader
-        .take(MAX_PEM_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| config_error(format!("could not read {label} \"{}\": {e}", path.display())))?;
-    if buf.len() as u64 > MAX_PEM_BYTES {
-        return Err(config_error(format!("{label} \"{}\" exceeds 16 MiB limit", path.display())));
-    }
-    Ok(buf)
-}
-
-fn parse_cert_chain(pem: &[u8], path: &Path) -> Result<Vec<CertificateDer<'static>>> {
-    let mut reader = BufReader::new(pem);
-    let mut out = Vec::new();
-    for item in rustls_pemfile::certs(&mut reader) {
-        let cert = item.map_err(|e| {
-            config_error(format!("could not parse SSL certificate in \"{}\": {e}", path.display()))
-        })?;
-        out.push(cert);
-    }
-    Ok(out)
-}
-
-fn config_error(message: String) -> PgError {
-    PgError::new(SqlState::CONFIG_FILE_ERROR, message)
-}
-
-fn connection_failure(message: String) -> PgError {
-    PgError::new(SqlState(*b"08006"), message).with_severity(Severity::Fatal)
-}
-
-fn cipher_name(suite: CipherSuite) -> String {
-    match suite {
-        CipherSuite::TLS13_AES_256_GCM_SHA384 => "TLS_AES_256_GCM_SHA384".to_string(),
-        CipherSuite::TLS13_AES_128_GCM_SHA256 => "TLS_AES_128_GCM_SHA256".to_string(),
-        CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => "TLS_CHACHA20_POLY1305_SHA256".to_string(),
-        other => other.as_str().map(str::to_string).unwrap_or_else(|| format!("{other:?}")),
-    }
-}
-
-fn cipher_bits(suite: CipherSuite) -> i32 {
-    let name = suite.as_str().unwrap_or("");
-    if name.contains("256") || name.contains("CHACHA20") {
-        256
-    } else if name.contains("128") {
-        128
-    } else {
-        0
-    }
-}
-
-/// Extract `(subject_dn, serial_decimal, issuer_dn)` from a DER-encoded X.509 certificate.
-/// Uses bounded slice parsing with zero panics; returns `None` for any field that fails to parse.
-fn parse_client_cert_fields(der: &[u8]) -> (Option<String>, Option<String>, Option<String>) {
-    let Some((0x30, cert_body, _)) = read_tlv(der) else {
-        return (None, None, None);
-    };
-    let Some((0x30, mut tbs, _)) = read_tlv(cert_body) else {
-        return (None, None, None);
-    };
-    // Optional explicit [0] version.
-    if let Some((0xa0, _, rest)) = read_tlv(tbs) {
-        tbs = rest;
-    }
-    // serialNumber INTEGER.
-    let Some((0x02, serial_bytes, rest)) = read_tlv(tbs) else {
-        return (None, None, None);
-    };
-    let serial = format_unsigned_be_decimal(serial_bytes);
-    // signature AlgorithmIdentifier.
-    let Some((0x30, _, rest)) = read_tlv(rest) else {
-        return (None, serial, None);
-    };
-    // issuer Name.
-    let Some((0x30, issuer_body, rest)) = read_tlv(rest) else {
-        return (None, serial, None);
-    };
-    let issuer_dn = format_x509_name(issuer_body);
-    // validity Validity.
-    let Some((0x30, _, rest)) = read_tlv(rest) else {
-        return (None, serial, issuer_dn);
-    };
-    // subject Name.
-    let Some((0x30, subject_body, _)) = read_tlv(rest) else {
-        return (None, serial, issuer_dn);
-    };
-    let subject_dn = format_x509_name(subject_body);
-    (subject_dn, serial, issuer_dn)
-}
-
-fn read_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-    let &tag = input.first()?;
-    let &len_byte = input.get(1)?;
-    let (len, hdr_len) = if len_byte < 0x80 {
-        (usize::from(len_byte), 2usize)
-    } else {
-        let count = usize::from(len_byte & 0x7f);
-        if count == 0 || count > std::mem::size_of::<usize>() {
-            return None;
-        }
-        let len_bytes = input.get(2..2 + count)?;
-        let mut val = 0usize;
-        for &b in len_bytes {
-            val = val.checked_shl(8)?.checked_add(usize::from(b))?;
-        }
-        (val, 2 + count)
-    };
-    let end = hdr_len.checked_add(len)?;
-    let body = input.get(hdr_len..end)?;
-    let rest = input.get(end..)?;
-    Some((tag, body, rest))
-}
-
-fn format_unsigned_be_decimal(bytes: &[u8]) -> Option<String> {
-    if bytes.is_empty() {
+// RFC 5929 §4. Hash the complete DER leaf using its signature digest.
+// A single configured chain is shared by every handshake for this identity.
+// Never guess a digest for an unsupported certificate signature.
+fn server_endpoint(leaf: &CertificateDer<'_>) -> Option<Vec<u8>> {
+    use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
+    use x509_parser::{oid_registry::*, signature_algorithm::SignatureAlgorithm};
+    let der = leaf.as_ref();
+    let ([], cert) = x509_parser::parse_x509_certificate(der).ok()? else { return None };
+    let alg = &cert.signature_algorithm;
+    let oid = &alg.algorithm;
+    if oid == &OID_PKCS1_RSASSAPSS {
+        let SignatureAlgorithm::RSASSA_PSS(params) = SignatureAlgorithm::try_from(alg).ok()? else { return None };
+        let hash = params.hash_algorithm_oid();
+        if hash == &OID_NIST_HASH_SHA384 { return Some(Sha384::digest(der).to_vec()); }
+        if hash == &OID_NIST_HASH_SHA512 { return Some(Sha512::digest(der).to_vec()); }
+        if hash == &OID_NIST_HASH_SHA256 || hash == &OID_HASH_SHA1 { return Some(Sha256::digest(der).to_vec()); }
         return None;
     }
-    let trimmed = bytes.iter().position(|&b| b != 0).map_or(&bytes[bytes.len() - 1..], |i| &bytes[i..]);
-    let mut digits = vec![0u8];
-    for &byte in trimmed {
-        let mut carry = u32::from(byte);
-        for d in &mut digits {
-            let v = u32::from(*d) * 256 + carry;
-            *d = (v % 10) as u8;
-            carry = v / 10;
-        }
-        while carry > 0 {
-            digits.push((carry % 10) as u8);
-            carry /= 10;
-        }
+    if oid == &OID_PKCS1_SHA384WITHRSA || oid == &OID_SIG_ECDSA_WITH_SHA384 {
+        Some(Sha384::digest(der).to_vec())
+    } else if oid == &OID_PKCS1_SHA512WITHRSA || oid == &OID_SIG_ECDSA_WITH_SHA512 {
+        Some(Sha512::digest(der).to_vec())
+    } else if oid == &OID_PKCS1_SHA224WITHRSA || oid == &OID_SIG_ECDSA_WITH_SHA224 {
+        Some(Sha224::digest(der).to_vec())
+    } else if oid == &OID_PKCS1_SHA256WITHRSA || oid == &OID_SIG_ECDSA_WITH_SHA256
+        || oid == &OID_PKCS1_SHA1WITHRSA || oid == &OID_PKCS1_MD5WITHRSAENC || oid == &OID_SHA1_WITH_RSA {
+        Some(Sha256::digest(der).to_vec())
+    } else {
+        None
     }
-    let s: String = digits.into_iter().rev().map(|d| (b'0' + d) as char).collect();
-    Some(s)
 }
 
-fn format_x509_name(mut body: &[u8]) -> Option<String> {
-    let mut parts = Vec::new();
-    while !body.is_empty() {
-        let (0x31, mut rdn, rest) = read_tlv(body)? else {
-            return None;
+impl Identity {
+    pub(crate) fn channel_binding(&self, stream: &Stream) -> Option<&[u8]> {
+        if !matches!(stream, Stream::Tls { .. }) { return None; }
+        self.endpoint.as_deref()
+    }
+
+    pub(crate) fn client_policy(&self) -> Option<ClientCert> {
+        match &self.client {
+            Some((ClientMode::Listener(policy), _)) => Some(*policy),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn per_rule(&self) -> bool {
+        matches!(self.client, Some((ClientMode::PerRule, _)))
+    }
+
+    pub(crate) fn settings(&self) -> [(String, String); 7] {
+        [
+            ("ssl".into(), "on".into()),
+            ("ssl_cert_file".into(), self.cert.clone()),
+            ("ssl_key_file".into(), self.key.clone()),
+            ("ssl_min_protocol_version".into(), self.minimum.clone()),
+            ("ssl_ca_file".into(), self.client.as_ref().map(|(_, path)| path.clone()).unwrap_or_default()),
+            ("ssl_crl_file".into(), self.crl.clone().unwrap_or_default()),
+            ("ssl_library".into(), "rustls".into()),
+        ]
+    }
+}
+
+impl std::fmt::Debug for Identity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TLS server identity")
+    }
+}
+
+fn invalid(message: &str) -> PgError {
+    PgError::new(SqlState::INVALID_PARAMETER_VALUE, message)
+}
+
+struct ClientTrust<'a> {
+    policy: ClientMode,
+    ca: &'a Path,
+    crl: Option<&'a Path>,
+}
+
+// Accept one current list per issuer. Overlapping lists could make verification
+// depend on file order. rustls checks signatures and chain coverage at handshake.
+fn revocation_lists(path: &Path) -> Result<Vec<CertificateRevocationListDer<'static>>> {
+    let mut lists = Vec::new();
+    let mut issuers = std::collections::HashSet::new();
+    let now = x509_parser::time::ASN1Time::now();
+    for item in CertificateRevocationListDer::pem_file_iter(path).map_err(|_| invalid("cannot open ssl_crl_file"))? {
+        let der = item.map_err(|_| invalid("invalid PEM in ssl_crl_file"))?;
+        let Ok(([], list)) = x509_parser::parse_x509_crl(der.as_ref()) else {
+            return Err(invalid("invalid revocation list in ssl_crl_file"));
         };
-        body = rest;
-        while !rdn.is_empty() {
-            let (0x30, atv, rdn_rest) = read_tlv(rdn)? else {
-                return None;
-            };
-            rdn = rdn_rest;
-            let (0x06, oid_bytes, val_tlv) = read_tlv(atv)? else {
-                return None;
-            };
-            let (val_tag, val_bytes, _) = read_tlv(val_tlv)?;
-            let attr = match oid_bytes {
-                [0x55, 0x04, 0x03] => "CN",
-                [0x55, 0x04, 0x06] => "C",
-                [0x55, 0x04, 0x07] => "L",
-                [0x55, 0x04, 0x08] => "ST",
-                [0x55, 0x04, 0x0a] => "O",
-                [0x55, 0x04, 0x0b] => "OU",
-                [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x01] => "emailAddress",
-                _ => continue,
-            };
-            let value = match val_tag {
-                // UTF8String, PrintableString, IA5String, TeletexString, NumericString.
-                0x0c | 0x13 | 0x16 | 0x14 | 0x12 => std::str::from_utf8(val_bytes).ok()?.to_string(),
-                _ => continue,
-            };
-            parts.push(format!("/{attr}={value}"));
+        if list.last_update() > now || list.next_update().is_none_or(|end| end <= now) {
+            return Err(invalid("ssl_crl_file requires current lists with a future nextUpdate"));
         }
+        if !issuers.insert(list.issuer().as_raw().to_vec()) {
+            return Err(invalid("duplicate issuer in ssl_crl_file"));
+        }
+        lists.push(der);
     }
-    (!parts.is_empty()).then(|| parts.concat())
+    if lists.is_empty() { return Err(invalid("ssl_crl_file requires at least one PEM revocation list")); }
+    Ok(lists)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn encryption_answer_reflects_policy_and_unix_sockets() {
-        assert_eq!(encryption_answer(TlsPolicy::Disabled), b'N');
-        assert_eq!(encryption_answer(TlsPolicy::Optional), b'S');
-        assert_eq!(encryption_answer(TlsPolicy::Required), b'S');
-
-        let cfg = ServerConfig::loopback("main");
-        assert_eq!(encryption_answer_for(&cfg, false), b'N');
-        assert_eq!(encryption_answer_for(&cfg, true), b'N');
+impl ServerConfig {
+    /// Load and check PEM material once, before any listener starts.
+    pub fn require_tls(&mut self, cert: &Path, key: &Path, minimum: &str) -> Result<()> {
+        self.configure_tls(cert, key, minimum, None)
     }
 
-    #[test]
-    fn decimal_serial_conversion_handles_large_values() {
-        assert_eq!(format_unsigned_be_decimal(&[0x00]).as_deref(), Some("0"));
-        assert_eq!(format_unsigned_be_decimal(&[0x00, 0x2a]).as_deref(), Some("42"));
-        assert_eq!(format_unsigned_be_decimal(&[0x01, 0x00]).as_deref(), Some("256"));
-        assert_eq!(
-            format_unsigned_be_decimal(&[0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]).as_deref(),
-            Some("18446744073709551616")
-        );
-        assert_eq!(format_unsigned_be_decimal(&[]), None);
+    /// Require a client certificate signed by one of the supplied trust anchors.
+    pub fn require_mutual_tls(
+        &mut self, cert: &Path, key: &Path, minimum: &str, ca: &Path, policy: ClientCert,
+    ) -> Result<()> {
+        self.configure_tls(cert, key, minimum, Some(ClientTrust { policy: ClientMode::Listener(policy), ca, crl: None }))
     }
+
+    /// Require a current signed revocation list for every issuer in the client chain.
+    pub fn require_mutual_tls_with_crl(
+        &mut self, cert: &Path, key: &Path, minimum: &str, ca: &Path, policy: ClientCert, crl: &Path,
+    ) -> Result<()> {
+        self.configure_tls(cert, key, minimum, Some(ClientTrust { policy: ClientMode::Listener(policy), ca, crl: Some(crl) }))
+    }
+
+    /// Request a certificate at TLS negotiation. HBA selects whether it is
+    /// mandatory after the client supplies its startup database and role.
+    pub fn require_hba_tls(
+        &mut self, cert: &Path, key: &Path, minimum: &str, ca: &Path, crl: Option<&Path>,
+    ) -> Result<()> {
+        self.configure_tls(cert, key, minimum, Some(ClientTrust { policy: ClientMode::PerRule, ca, crl }))
+    }
+
+    /// Enable optional TLS on TCP listeners (`ssl = on` in `postgresql.conf` / `--ssl-cert` + `--ssl-key`).
+    /// Plaintext TCP connections continue to be accepted unless an HBA rule requires `hostssl`.
+    pub fn enable_optional_tls(
+        &mut self, cert: &Path, key: &Path, minimum: &str, ca: Option<&Path>,
+    ) -> Result<()> {
+        let trust = ca.map(|ca| ClientTrust { policy: ClientMode::PerRule, ca, crl: None });
+        self.configure_tls_with_policy(TlsPolicy::Optional, cert, key, minimum, trust)
+    }
+
+    fn configure_tls(
+        &mut self, cert: &Path, key: &Path, minimum: &str, client: Option<ClientTrust<'_>>,
+    ) -> Result<()> {
+        self.configure_tls_with_policy(TlsPolicy::Required, cert, key, minimum, client)
+    }
+
+    fn configure_tls_with_policy(
+        &mut self, policy: TlsPolicy, cert: &Path, key: &Path, minimum: &str, client: Option<ClientTrust<'_>>,
+    ) -> Result<()> {
+        self.tls = policy;
+        self.tls_identity = None;
+        let versions = match minimum {
+            "TLSv1.3" => &[&rustls::version::TLS13][..],
+            "TLSv1.2" => rustls::DEFAULT_VERSIONS,
+            _ => return Err(invalid("ssl_min_protocol_version must be TLSv1.2 or TLSv1.3")),
+        };
+        let chain = CertificateDer::pem_file_iter(cert)
+            .map_err(|_| invalid("cannot open ssl_cert_file"))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| invalid("invalid PEM in ssl_cert_file"))?;
+        let file = File::open(key).map_err(|_| invalid("cannot open ssl_key_file"))?;
+        let meta = file.metadata().map_err(|_| invalid("cannot inspect ssl_key_file"))?;
+        if !meta.is_file() {
+            return Err(invalid("ssl_key_file must be a regular file"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err(invalid("ssl_key_file must be private (chmod 600)"));
+            }
+        }
+        let private_key = PrivateKeyDer::from_pem_reader(BufReader::new(file))
+            .map_err(|_| invalid("expected an unencrypted PEM key in ssl_key_file"))?;
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(versions)
+            .map_err(|_| invalid("unsupported TLS version"))?;
+        let crl = client.as_ref().and_then(|trust| trust.crl);
+        let builder = if let Some(trust) = &client {
+            let mut roots = rustls::RootCertStore::empty();
+            for item in CertificateDer::pem_file_iter(trust.ca).map_err(|_| invalid("cannot open ssl_ca_file"))? {
+                let anchor = item.map_err(|_| invalid("invalid PEM in ssl_ca_file"))?;
+                roots.add(anchor).map_err(|_| invalid("invalid certificate in ssl_ca_file"))?;
+            }
+            if roots.is_empty() { return Err(invalid("ssl_ca_file must contain trusted client CA certificates")); }
+            let mut verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
+            if matches!(trust.policy, ClientMode::PerRule) {
+                verifier = verifier.allow_unauthenticated();
+            }
+            if let Some(path) = crl {
+                verifier = verifier.with_crls(revocation_lists(path)?).enforce_revocation_expiration();
+            }
+            let verifier = verifier.build().map_err(|_| invalid("unsupported revocation list in ssl_crl_file"))?;
+            builder.with_client_cert_verifier(verifier)
+        } else {
+            builder.with_no_client_auth()
+        };
+        let endpoint = chain.first().and_then(server_endpoint);
+        let mut config = builder.with_single_cert(chain, private_key)
+            .map_err(|_| invalid("invalid TLS certificate chain or mismatched private key"))?;
+        if crl.is_some() {
+            // Resumed sessions could outlive the list used for the original handshake.
+            config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+            config.send_tls13_tickets = 0;
+        }
+        config.alpn_protocols = vec![b"postgresql".to_vec()];
+        self.tls_identity = Some(Identity {
+            endpoint,
+            config: Arc::new(config),
+            cert: cert.to_string_lossy().into_owned(),
+            key: key.to_string_lossy().into_owned(),
+            minimum: minimum.to_owned(),
+            client: client.map(|trust| (trust.policy, trust.ca.to_string_lossy().into_owned())),
+            crl: crl.map(|path| path.to_string_lossy().into_owned()),
+        });
+        Ok(())
+    }
+}
+
+// PostgreSQL reports OpenSSL cipher names and symmetric key sizes.
+fn cipher_stats(suite: rustls::CipherSuite) -> Result<(&'static str, i32)> {
+    use rustls::CipherSuite::*;
+    Ok(match suite {
+        TLS13_AES_128_GCM_SHA256 => ("TLS_AES_128_GCM_SHA256", 128),
+        TLS13_AES_256_GCM_SHA384 => ("TLS_AES_256_GCM_SHA384", 256),
+        TLS13_CHACHA20_POLY1305_SHA256 => ("TLS_CHACHA20_POLY1305_SHA256", 256),
+        TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 => ("ECDHE-RSA-AES128-GCM-SHA256", 128),
+        TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 => ("ECDHE-RSA-AES256-GCM-SHA384", 256),
+        TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 => ("ECDHE-RSA-CHACHA20-POLY1305", 256),
+        TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 => ("ECDHE-ECDSA-AES128-GCM-SHA256", 128),
+        TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 => ("ECDHE-ECDSA-AES256-GCM-SHA384", 256),
+        TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 => ("ECDHE-ECDSA-CHACHA20-POLY1305", 256),
+        _ => return Err(PgError::unimplemented("WIRE-17", "TLS cipher statistics")),
+    })
+}
+
+fn display_dn(name: &x509_parser::x509::X509Name<'_>) -> Option<String> {
+    use x509_parser::objects::{oid2abbrev, oid_registry};
+    let mut text = String::new();
+    for attr in name.iter_attributes() {
+        let Ok(label) = oid2abbrev(attr.attr_type(), oid_registry()) else { continue };
+        let Ok(value) = attr.as_str() else { continue };
+        text.push('/');
+        text.push_str(label);
+        text.push('=');
+        for c in value.chars() {
+            if c.is_control() { text.extend(c.escape_default()); } else { text.push(c); }
+        }
+        if text.len() >= 63 {
+            text.truncate(text.floor_char_boundary(63));
+            break;
+        }
+    }
+    (!text.is_empty()).then_some(text)
+}
+
+/// Capture once after authentication. Catalog scans never lock the TLS connection.
+pub(crate) fn session_stats(stream: &Stream) -> Result<Option<pgarbor_common::serverstats::TlsStats>> {
+    use pgarbor_common::serverstats::TlsStats;
+    let Stream::Tls { state, .. } = stream else { return Ok(None) };
+    let session = state.lock().map_err(|_| PgError::internal("TLS session unavailable"))?;
+    let version = match session.protocol_version() {
+        Some(rustls::ProtocolVersion::TLSv1_2) => "TLSv1.2",
+        Some(rustls::ProtocolVersion::TLSv1_3) => "TLSv1.3",
+        _ => return Err(PgError::internal("missing negotiated TLS version")),
+    };
+    let suite = session.negotiated_cipher_suite().ok_or_else(|| PgError::internal("missing negotiated TLS cipher"))?;
+    let (cipher, bits) = cipher_stats(suite.suite())?;
+    let mut stats = TlsStats { version, cipher, bits, client_dn: None, client_serial: None, issuer_dn: None };
+    if let Some(leaf) = session.peer_certificates().and_then(|chain| chain.first()) {
+        let Ok(([], cert)) = x509_parser::parse_x509_certificate(leaf.as_ref()) else {
+            return Err(PgError::internal("cannot read verified client certificate"));
+        };
+        stats.client_dn = display_dn(cert.subject());
+        stats.issuer_dn = display_dn(cert.issuer());
+        stats.client_serial = Some(cert.serial.to_string());
+    }
+    Ok(Some(stats))
+}
+
+// rustls has already checked the chain, client purpose and proof of possession.
+// Read only the verified leaf. Never use a subject string, issuer or SAN as a fallback.
+pub(crate) fn permits_role(stream: &Stream, policy: ClientCert, role: &str) -> bool {
+    let Stream::Tls { state, .. } = stream else { return false };
+    let Ok(session) = state.lock() else { return false };
+    let Some(leaf) = session.peer_certificates().and_then(|chain| chain.first()) else { return false };
+    if policy == ClientCert::VerifyCa { return true; }
+    let Ok(([], certificate)) = x509_parser::parse_x509_certificate(leaf.as_ref()) else { return false };
+    let mut names = certificate.subject().iter_common_name();
+    let Some(name) = names.next().and_then(|cn| cn.as_str().ok()) else { return false };
+    !name.is_empty() && names.next().is_none() && name == role
+}
+
+// Recompute the remaining startup budget before each blocking syscall, including
+// reads within rustls complete_io. An incomplete handshake cannot extend it.
+struct Handshake {
+    socket: TcpStream,
+    deadline: Instant,
+}
+
+impl Handshake {
+    fn remaining(&self) -> io::Result<std::time::Duration> {
+        self.deadline.checked_duration_since(Instant::now())
+            .filter(|t| !t.is_zero()).ok_or(io::ErrorKind::TimedOut.into())
+    }
+
+    fn request(&mut self) -> io::Result<u32> {
+        let mut packet = [0; 8];
+        self.read_exact(&mut packet)?;
+        if packet[..4] != 8u32.to_be_bytes() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]))
+    }
+}
+
+impl Read for Handshake {
+    fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+        self.socket.set_read_timeout(Some(self.remaining()?))?;
+        self.socket.read(data)
+    }
+}
+impl Write for Handshake {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.socket.set_write_timeout(Some(self.remaining()?))?;
+        self.socket.write(data)
+    }
+    fn flush(&mut self) -> io::Result<()> { self.socket.flush() }
+}
+
+pub(crate) fn accept(stream: Stream, config: &ServerConfig, deadline: Instant) -> io::Result<Stream> {
+    if config.tls == TlsPolicy::Disabled { return Ok(stream); }
+    if config.tls == TlsPolicy::Optional && !matches!(stream, Stream::Tcp(_)) {
+        return Ok(stream);
+    }
+    let (Stream::Tcp(socket), Some(identity)) = (stream, &config.tls_identity) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let mut transport = Handshake { socket, deadline };
+    transport.socket.set_read_timeout(Some(transport.remaining()?))?;
+    if config.tls == TlsPolicy::Optional {
+        let mut head = [0u8; 8];
+        let n = transport.socket.peek(&mut head)?;
+        if n == 0 { return Err(io::ErrorKind::UnexpectedEof.into()); }
+        let direct = head[0] == 0x16;
+        let upgraded = if direct {
+            true
+        } else if n == 8 && head[..4] == 8u32.to_be_bytes() {
+            let code = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
+            if code == SSL_REQUEST_CODE {
+                let _ = transport.request()?;
+                transport.write_all(b"S")?;
+                true
+            } else if code == GSSENC_REQUEST_CODE {
+                let _ = transport.request()?;
+                transport.write_all(b"N")?;
+                let mut next = [0u8; 8];
+                let m = transport.socket.peek(&mut next)?;
+                if m == 0 { return Err(io::ErrorKind::UnexpectedEof.into()); }
+                if next[0] == 0x16 {
+                    true
+                } else if m == 8 && next[..4] == 8u32.to_be_bytes()
+                    && u32::from_be_bytes([next[4], next[5], next[6], next[7]]) == SSL_REQUEST_CODE
+                {
+                    let _ = transport.request()?;
+                    transport.write_all(b"S")?;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !upgraded {
+            return Ok(Stream::Tcp(transport.socket));
+        }
+        let mut session = rustls::ServerConnection::new(identity.config.clone()).map_err(io::Error::other)?;
+        session.complete_io(&mut transport)?;
+        if session.is_handshaking() || (direct && session.alpn_protocol() != Some(b"postgresql")) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        transport.socket.set_write_timeout(Some(transport.remaining()?))?;
+        return Ok(Stream::Tls { socket: transport.socket, state: Arc::new(Mutex::new(session)) });
+    }
+    let mut first = [0];
+    if transport.socket.peek(&mut first)? == 0 { return Err(io::ErrorKind::UnexpectedEof.into()); }
+    let direct = first[0] == 0x16;
+    if !direct {
+        let mut request = transport.request()?;
+        if request == GSSENC_REQUEST_CODE {
+            transport.write_all(b"N")?;
+            request = transport.request()?;
+        }
+        if request != SSL_REQUEST_CODE { return Err(io::ErrorKind::InvalidData.into()); }
+        transport.write_all(b"S")?;
+    }
+    let mut session = rustls::ServerConnection::new(identity.config.clone()).map_err(io::Error::other)?;
+    session.complete_io(&mut transport)?;
+    if session.is_handshaking() || (direct && session.alpn_protocol() != Some(b"postgresql")) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    transport.socket.set_write_timeout(Some(transport.remaining()?))?;
+    Ok(Stream::Tls { socket: transport.socket, state: Arc::new(Mutex::new(session)) })
 }

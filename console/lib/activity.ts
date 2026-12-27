@@ -13,9 +13,25 @@ const categories = {
     "retry",
     "ready",
   ],
-  queries: ["query-started", "query-finished", "query-failed"],
+  queries: [
+    "query-started",
+    "query-finished",
+    "query-failed",
+    "query-disconnected",
+  ],
+  outcomes: ["query-finished", "query-failed", "query-disconnected"],
+  successes: ["query-finished"],
+  timed: ["query-finished"],
+  sqlFailures: ["query-failed"],
+  statement: ["query-failed"],
+  busy: ["query-failed"],
+  stopped: ["query-failed"],
+  unavailable: ["query-failed"],
+  unknown: ["query-failed"],
+  disconnects: ["query-disconnected"],
   failures: ["attempt-error", "failed", "query-failed"],
   exports: ["export"],
+  access: ["fixture-paused", "fixture-resumed"],
   reviews: [
     "review-created",
     "review-stale",
@@ -27,6 +43,7 @@ const uuid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
 const headers = { "Cache-Control": "private, no-store", Vary: "Cookie" };
 const unavailable = (status: number) => new Response(null, { status, headers });
 export type ActivityEvent = {
+  failure: "statement" | "busy" | "stopped" | "unavailable" | null;
   id: string;
   project: string;
   name: string;
@@ -92,14 +109,18 @@ export async function activity(
       );
     const { rows } = await db.query<ActivityEvent>(
       `
-      SELECT e.event_id AS id,e.project,p.name,e.action,e.at,
-        coalesce(e.attempt_ms,e.ready_ms) AS ms, e.payload_bytes AS bytes,
+      SELECT e.event_id AS id,e.project,p.name,e.action,e.at,e.query_failure AS failure,
+        coalesce(CASE WHEN e.query_ms<=2147483647 THEN e.query_ms::int END,e.attempt_ms,e.ready_ms) AS ms, e.payload_bytes AS bytes,
         e.generation,e.reconstructed,
         CASE WHEN e.actor ~ '^github:[0-9]+:[0-9]+:[0-9]+$' THEN split_part(e.actor,':',3) END AS run
       FROM public.pga_events e JOIN public.pga_projects p ON p.team=e.team AND p.id=e.project
       WHERE e.team=$1 AND e.organization_id=$2
         AND ($3::uuid IS NULL OR e.project=$3)
         AND ($4::text[] IS NULL OR e.action=ANY($4))
+        AND CASE WHEN $8::text='timed' THEN e.query_ms IS NOT NULL
+                 WHEN $8='unknown' THEN e.query_failure IS NULL
+                 WHEN $8 IN ('statement','busy','stopped','unavailable') THEN e.query_failure=$8
+                 ELSE true END
         AND ($5::date IS NULL OR (e.at >= ($5::date::timestamp AT TIME ZONE 'UTC')
           AND e.at < (($5::date+1)::timestamp AT TIME ZONE 'UTC')))
         AND ($6::text IS NULL OR (e.actor ~ '^github:[0-9]+:[0-9]+:[0-9]+$' AND split_part(e.actor,':',3)=$6))
@@ -115,6 +136,7 @@ export async function activity(
         day,
         run,
         before,
+        category,
       ],
     );
     const result: HistoryPage = {

@@ -4,15 +4,30 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pgarbor::Database;
-use pgarbor_wire::config::{
-    HbaAddrPattern, HbaAuthMethod, HbaConfig, HbaConnType, HbaDbPattern, HbaRule, HbaUserPattern,
-};
-use pgarbor_wire::tls::TlsConfig;
+use pgarbor_wire::hba::Rules;
+use pgarbor_wire::tls::ClientCert;
 use pgarbor_wire::{Server, ServerConfig, TlsPolicy};
 use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, SanType};
-use rustls::crypto::ring::default_provider;
+use rustls::crypto::aws_lc_rs::default_provider;
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+
+fn write_pem_files(certs: &TestCerts) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cert_path = dir.path().join("server.crt");
+    let key_path = dir.path().join("server.key");
+    let ca_path = dir.path().join("ca.crt");
+    std::fs::write(&cert_path, &certs.server_cert_pem).expect("write cert");
+    std::fs::write(&key_path, &certs.server_key_pem).expect("write key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).expect("chmod key");
+    }
+    std::fs::write(&ca_path, &certs.ca_pem).expect("write ca");
+    (dir, cert_path, key_path, ca_path)
+}
 
 struct TestCerts {
     ca_pem: String,
@@ -76,17 +91,13 @@ fn generate_certs() -> TestCerts {
 }
 
 fn load_certs(pem: &str) -> Vec<CertificateDer<'static>> {
-    let mut r = std::io::Cursor::new(pem.as_bytes());
-    rustls_pemfile::certs(&mut r)
+    CertificateDer::pem_slice_iter(pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .expect("parse certs")
 }
 
 fn load_key(pem: &str) -> PrivateKeyDer<'static> {
-    let mut r = std::io::Cursor::new(pem.as_bytes());
-    rustls_pemfile::private_key(&mut r)
-        .expect("parse key")
-        .expect("missing key")
+    PrivateKeyDer::from_pem_slice(pem.as_bytes()).expect("parse key")
 }
 
 fn client_config(ca_pem: &str, client_pair: Option<(&str, &str)>) -> Arc<ClientConfig> {
@@ -146,7 +157,9 @@ fn startup_packet(user: &str, db: &str) -> Vec<u8> {
 
 fn read_frame(s: &mut impl Read) -> (u8, Vec<u8>) {
     let mut hdr = [0u8; 5];
-    s.read_exact(&mut hdr).expect("frame header");
+    if let Err(e) = s.read_exact(&mut hdr) {
+        panic!("frame header failed: {e:?}");
+    }
     let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
     let mut body = vec![0u8; len - 4];
     s.read_exact(&mut body).expect("frame body");
@@ -218,16 +231,12 @@ fn error_code(body: &[u8]) -> Option<String> {
 #[test]
 fn tls_handshake_query_and_pg_stat_ssl_with_and_without_client_cert() {
     let certs = generate_certs();
-    let tls_cfg = TlsConfig::from_pem_bytes(
-        certs.server_cert_pem.as_bytes(),
-        certs.server_key_pem.as_bytes(),
-        Some(certs.ca_pem.as_bytes()),
-        false,
-    )
-    .expect("tls cfg");
+    let (_dir, cert_path, key_path, ca_path) = write_pem_files(&certs);
 
     let db = Database::in_memory().expect("db");
-    let cfg = ServerConfig::loopback("main").with_tls(tls_cfg, false);
+    let mut cfg = ServerConfig::loopback("main");
+    cfg.enable_optional_tls(&cert_path, &key_path, "TLSv1.2", Some(&ca_path))
+        .expect("tls cfg");
     let server = Server::start(db, cfg).expect("server");
     let addr = server.tcp_addr().expect("addr");
 
@@ -320,64 +329,33 @@ fn tls_handshake_query_and_pg_stat_ssl_with_and_without_client_cert() {
 #[test]
 fn tls_required_and_hba_hostssl_hostnossl_rules() {
     let certs = generate_certs();
-    let tls_cfg = TlsConfig::from_pem_bytes(
-        certs.server_cert_pem.as_bytes(),
-        certs.server_key_pem.as_bytes(),
-        None,
-        false,
-    )
-    .expect("tls cfg");
+    let (dir, cert_path, key_path, _ca_path) = write_pem_files(&certs);
 
-    // ServerConfig::Required rejects plaintext TCP startup with 28000.
+    // ServerConfig::Required refuses plaintext TCP connections at TLS negotiation.
     let db = Database::in_memory().expect("db");
-    let req_server = Server::start(db, ServerConfig::loopback("main").with_tls(tls_cfg.clone(), true)).expect("server");
+    let mut req_cfg = ServerConfig::loopback("main");
+    req_cfg.require_tls(&cert_path, &key_path, "TLSv1.2").expect("require tls");
+    let req_server = Server::start(db, req_cfg).expect("server");
     let req_addr = req_server.tcp_addr().expect("addr");
     let mut plain = TcpStream::connect(req_addr).expect("plain");
     plain.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
     plain.write_all(&startup_packet("postgres", "postgres")).expect("startup");
-    let (_, err_body) = read_until_ready_or_error(&mut plain).expect_err("plaintext must fail");
-    assert_eq!(error_code(&err_body).as_deref(), Some("28000"));
+    let mut probe = [0u8; 5];
+    assert!(matches!(plain.read(&mut probe), Ok(0) | Err(_)), "plaintext must fail under Required");
     req_server.shutdown().expect("shutdown");
 
-    // pg_hba.conf hostssl accepts TLS and rejects plaintext when no hostnossl rule matches.
-    let hba = HbaConfig::new(vec![
-        HbaRule {
-            rule_number: 1,
-            file_name: "pg_hba.conf".into(),
-            line_number: 1,
-            conn_type: HbaConnType::HostSsl,
-            databases: vec![HbaDbPattern::All],
-            users: vec![HbaUserPattern::All],
-            address: Some(HbaAddrPattern::All),
-            raw_address: Some("0.0.0.0/0".into()),
-            raw_netmask: None,
-            auth_method: HbaAuthMethod::Trust,
-            options: Vec::new(),
-            error: None,
-        },
-        HbaRule {
-            rule_number: 2,
-            file_name: "pg_hba.conf".into(),
-            line_number: 2,
-            conn_type: HbaConnType::HostNoSsl,
-            databases: vec![HbaDbPattern::All],
-            users: vec![HbaUserPattern::All],
-            address: Some(HbaAddrPattern::All),
-            raw_address: Some("0.0.0.0/0".into()),
-            raw_netmask: None,
-            auth_method: HbaAuthMethod::Reject,
-            options: Vec::new(),
-            error: None,
-        },
-    ]);
-    let db2 = Database::in_memory().expect("db2");
-    let hba_server = Server::start(
-        db2,
-        ServerConfig::loopback("main")
-            .with_tls(tls_cfg, false)
-            .with_hba(hba),
+    // pg_hba.conf hostssl accepts TLS and rejects plaintext when hostnossl is rejected.
+    let hba_path = dir.path().join("pg_hba.conf");
+    std::fs::write(
+        &hba_path,
+        "hostssl all all all trust\nhostnossl all all all reject\n",
     )
-    .expect("hba server");
+    .expect("write hba");
+    let hba = Rules::load(&hba_path).expect("load hba");
+    let db2 = Database::in_memory().expect("db2");
+    let mut hba_cfg = ServerConfig::loopback("main").with_hba(hba);
+    hba_cfg.enable_optional_tls(&cert_path, &key_path, "TLSv1.2", None).expect("opt tls");
+    let hba_server = Server::start(db2, hba_cfg).expect("hba server");
     let hba_addr = hba_server.tcp_addr().expect("addr");
 
     let mut plain2 = TcpStream::connect(hba_addr).expect("plain2");
@@ -401,15 +379,11 @@ fn tls_validation_and_mitm_buffer_check() {
     assert_eq!(cfg.validate().unwrap_err().sqlstate.code(), "22023");
 
     let certs = generate_certs();
-    let tls_cfg = TlsConfig::from_pem_bytes(
-        certs.server_cert_pem.as_bytes(),
-        certs.server_key_pem.as_bytes(),
-        None,
-        false,
-    )
-    .expect("tls cfg");
+    let (_dir, cert_path, key_path, _ca_path) = write_pem_files(&certs);
     let db = Database::in_memory().expect("db");
-    let server = Server::start(db, ServerConfig::loopback("main").with_tls(tls_cfg, false)).expect("server");
+    let mut srv_cfg = ServerConfig::loopback("main");
+    srv_cfg.enable_optional_tls(&cert_path, &key_path, "TLSv1.2", None).expect("opt tls");
+    let server = Server::start(db, srv_cfg).expect("server");
     let addr = server.tcp_addr().expect("addr");
 
     // Pipeline trailing unencrypted bytes right after SSLRequest (MITM injection attempt).
@@ -423,9 +397,12 @@ fn tls_validation_and_mitm_buffer_check() {
     let mut ans = [0u8; 1];
     tcp.read_exact(&mut ans).expect("ssl answer");
     assert_eq!(ans, [b'S']);
-    let (tag, body) = read_frame(&mut tcp);
-    assert_eq!(tag, b'E');
-    assert_eq!(error_code(&body).as_deref(), Some("08P01"));
+    // Server runs rustls handshake directly on the socket, so injected plaintext gets a TLS alert or EOF/error.
+    let mut reply = [0u8; 32];
+    match tcp.read(&mut reply) {
+        Ok(0) | Err(_) => {}
+        Ok(n) => assert_eq!(reply[0], 0x15, "expected TLS alert for injected plaintext, got {:?}", &reply[..n]),
+    }
 
     server.shutdown().expect("shutdown");
 }
@@ -433,15 +410,14 @@ fn tls_validation_and_mitm_buffer_check() {
 #[test]
 fn tls_require_client_cert_rejects_missing_cert() {
     let certs = generate_certs();
-    let tls_cfg = TlsConfig::from_pem_bytes(
-        certs.server_cert_pem.as_bytes(),
-        certs.server_key_pem.as_bytes(),
-        Some(certs.ca_pem.as_bytes()),
-        true,
-    )
-    .expect("tls cfg");
+    let (_dir, cert_path, key_path, ca_path) = write_pem_files(&certs);
     let db = Database::in_memory().expect("db");
-    let server = Server::start(db, ServerConfig::loopback("main").with_tls(tls_cfg, true)).expect("server");
+    let mut srv_cfg = ServerConfig::loopback("main");
+    srv_cfg.auth = pgarbor_wire::AuthPolicy::Cert;
+    srv_cfg
+        .require_mutual_tls(&cert_path, &key_path, "TLSv1.2", &ca_path, ClientCert::VerifyFull)
+        .expect("mtls");
+    let server = Server::start(db, srv_cfg).expect("server");
     let addr = server.tcp_addr().expect("addr");
 
     let mut tcp = TcpStream::connect(addr).expect("tcp");

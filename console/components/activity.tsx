@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
+import { outcomeLabels } from "@/lib/sql-outcomes";
 import TeamTrends from "./trends";
 import { useState } from "react";
 import useSWR, { SWRConfig } from "swr";
@@ -29,6 +30,7 @@ import type { Project } from "./projects";
 const titles: Record<string, string> = {
   "query-started": "Server SQL requested",
   "query-finished": "Server SQL finished",
+  "query-disconnected": "SQL client disconnected",
   "query-failed": "Server SQL failed",
   queued: "Build queued",
   retry: "Retry queued",
@@ -37,6 +39,8 @@ const titles: Record<string, string> = {
   "attempt-error": "Worker attempt failed",
   "attempt-built": "Worker finished building",
   export: "Export prepared",
+  "fixture-paused": "CI downloads paused",
+  "fixture-resumed": "CI downloads resumed",
   "review-created": "Review created",
   "review-retired": "Review retired",
   "review-expired": "Review expired",
@@ -53,6 +57,13 @@ function savePage(events: ActivityEvent[]) {
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 5000);
 }
+const explanations = {
+  statement: "Statement error · Check SQL and engine support.",
+  busy: "Runner busy · Wait before retrying.",
+  stopped: "Run stopped · Check time and output limits with the operator.",
+  unavailable:
+    "Runner unavailable · Ask the operator to check connectivity and responses.",
+};
 function Row({ event: e }: { event: ActivityEvent }) {
   const failed =
     e.action === "query-failed" ||
@@ -96,6 +107,7 @@ function Row({ event: e }: { event: ActivityEvent }) {
           </time>
         </div>
         <div className="break-words">{e.name}</div>
+        {e.failure && <p className="my-1 text-xs">{explanations[e.failure]}</p>}
         <div className="flex flex-wrap gap-x-3 text-xs text-muted-foreground tabular-nums">
           {e.generation > 0 && <span>Retry {e.generation}</span>}
           {e.ms !== null && <span>{e.ms.toLocaleString()} ms</span>}
@@ -168,9 +180,16 @@ function Timeline({
             <option value="all">All events</option>
             <option value="builds">Builds</option>
             <option value="queries">Server SQL</option>
+            {Object.entries(outcomeLabels).map(([key, label]) => (
+              <option key={key} value={key}>
+                {label}
+              </option>
+            ))}
+            <option value="timed">Timed SQL successes</option>
             <option value="failures">Failures</option>
             <option value="reviews">PR reviews</option>
             <option value="exports">Exports</option>
+            <option value="access">CI access</option>
           </select>
         </label>
         <label className="min-w-0">

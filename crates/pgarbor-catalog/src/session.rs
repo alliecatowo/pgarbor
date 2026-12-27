@@ -69,17 +69,6 @@ pub struct CopyProgressRow {
     pub tuples_skipped: u64,
 }
 
-/// TLS metadata for an active session (`pg_stat_ssl` / `pg_stat_get_activity`).
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct SslInfo {
-    pub version: String,
-    pub cipher: String,
-    pub bits: i32,
-    pub client_dn: Option<String>,
-    pub client_serial: Option<String>,
-    pub issuer_dn: Option<String>,
-}
-
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct ActivityRow {
@@ -100,6 +89,7 @@ pub struct ActivityRow {
     /// The address this session was reached on (None = embedded or Unix socket).
     pub server_addr: Option<String>,
     pub server_port: Option<i32>,
+    pub tls: Option<pgarbor_common::serverstats::TlsStats>,
     pub backend_start: Option<i64>,
     pub xact_start: Option<i64>,
     pub query_start: Option<i64>,
@@ -113,8 +103,6 @@ pub struct ActivityRow {
     pub query: String,
     /// `client backend` for sessions.
     pub backend_type: String,
-    /// Negotiated TLS parameters for this backend (`None` for plaintext/Unix/embedded).
-    pub ssl: Option<SslInfo>,
 }
 
 /// One `pg_locks` row.

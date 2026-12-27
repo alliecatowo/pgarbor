@@ -1,4 +1,5 @@
 "use client";
+import { FixtureAccess, type FixtureState } from "./fixture-access";
 import { BackupCoverage } from "./backup-coverage";
 import type { Coverage } from "@/lib/coverage";
 import ServerSql from "./server-sql";
@@ -35,10 +36,13 @@ export type Project = {
   generation: number;
   bytes: number | null;
   seconds: number;
+  ci?: FixtureState;
 };
 export type ProjectList = {
   projects: Project[];
   manage: boolean;
+  exportOnly?: boolean;
+  stackPaused?: boolean;
   serverSql?: boolean;
   coverage?: Coverage;
   activation?: { enabled: boolean; slots: number; used: number };
@@ -67,7 +71,9 @@ export default function Projects({
     },
     {
       refreshInterval: (d) =>
-        d?.projects.some((p) => p.status === "queued") ? 3000 : 30000,
+        !d?.stackPaused && d?.projects.some((p) => p.status === "queued")
+          ? 3000
+          : 30000,
       shouldRetryOnError: false,
     },
   );
@@ -165,6 +171,16 @@ export default function Projects({
   if (!data) return <p>Loading team projects…</p>;
   const activation = data.activation;
   if (activation && !activation.enabled) {
+    if (data.exportOnly)
+      return (
+        <div className="my-3 flex flex-wrap items-center gap-3 text-sm">
+          Team activation is paused during export-only mode.
+          <Button size="sm" variant="outline" onClick={() => mutate()}>
+            <RefreshCw />
+            Refresh capacity
+          </Button>
+        </div>
+      );
     const available = activation.used < activation.slots;
     return (
       <div className="mt-4 rounded-xl border bg-muted/25 p-4">
@@ -233,7 +249,7 @@ export default function Projects({
         >
           <RefreshCw className={isValidating ? "animate-spin" : ""} />
         </Button>
-        {data.manage && (
+        {data.manage && !data.exportOnly && (
           <Button disabled={full} onClick={() => setCreate("new")}>
             <Plus />
             New project
@@ -244,7 +260,7 @@ export default function Projects({
         Private pilot · Verified .pga snapshots for offline development. The
         browser sandbox runs separately.
       </p>
-      {activation && (
+      {activation && !data.exportOnly && (
         <div className="mb-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
           <Badge variant="outline">
             {activation.used} / {activation.slots} team slots
@@ -288,10 +304,31 @@ export default function Projects({
           ))}
         </dl>
       )}
-      {data.manage && data.coverage && (
-        <BackupCoverage report={data.coverage} ready={ready} />
+      {data.exportOnly && (
+        <div
+          role="status"
+          className="mb-3 rounded-lg border bg-muted/50 p-3 text-sm"
+        >
+          <strong>Export-only mode</strong>
+          <p>
+            {data.stackPaused
+              ? "Project builds and server SQL are paused for this stack."
+              : "New builds and server SQL are paused for this organization. Accepted work can finish."}{" "}
+            {data.manage
+              ? "Download a ready snapshot or open it in your browser to keep working locally."
+              : "Ask a team owner or administrator for an export."}
+          </p>
+        </div>
       )}
-      {delayed && (
+      {data.manage && data.coverage && (
+        <BackupCoverage
+          report={data.coverage}
+          ready={ready}
+          team={team}
+          organization={org}
+        />
+      )}
+      {delayed && !data.exportOnly && (
         <p
           role="status"
           className="mb-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-900"
@@ -321,7 +358,7 @@ export default function Projects({
           </Badge>
           {p.status === "failed" && (
             <div className="flex flex-wrap gap-2 items-center">
-              {data.manage && p.generation < 2 ? (
+              {data.manage && !data.exportOnly && p.generation < 2 ? (
                 <>
                   <small>
                     Check worker access first. Uses the same project slot.
@@ -345,7 +382,9 @@ export default function Projects({
           {p.status === "ready" && data.manage && (
             <>
               <div className="grow" />
-              {data.serverSql && <ServerSql team={team} project={p} />}
+              {data.serverSql && (
+                <ServerSql team={team} project={p} org={org} user={user} />
+              )}
               <a
                 className={buttonVariants()}
                 href={`/#snapshot=${encodeURIComponent(team)}/${p.id}`}
@@ -354,36 +393,24 @@ export default function Projects({
               >
                 Open in SQL <ArrowUpRight />
               </a>
-              <Button
-                variant="outline"
-                disabled={full}
-                onClick={() => setCreate(p)}
-              >
-                <Copy />
-                Copy
-              </Button>
-              {p.template !== "copy" && (
+              {!data.exportOnly && (
                 <Button
                   variant="outline"
-                  onClick={async () => {
-                    try {
-                      await navigator.clipboard.writeText(
-                        window.location.origin +
-                          "/api/teams/" +
-                          encodeURIComponent(team) +
-                          "/fixtures/" +
-                          p.id,
-                      );
-                      toast.success(
-                        "Endpoint copied. Your operator must approve the GitHub workflow.",
-                      );
-                    } catch {
-                      toast.error("Clipboard unavailable");
-                    }
-                  }}
+                  disabled={full}
+                  onClick={() => setCreate(p)}
                 >
-                  Copy CI URL
+                  <Copy />
+                  Copy
                 </Button>
+              )}
+              {!data.exportOnly && p.ci && (
+                <FixtureAccess
+                  id={p.id}
+                  name={p.name}
+                  team={team}
+                  ci={p.ci}
+                  refresh={() => mutate()}
+                />
               )}
               <a href={url + "?download=" + p.id} download>
                 <Download />
@@ -394,7 +421,7 @@ export default function Projects({
         </div>
       ))}
       <ActivityLog projects={data.projects} team={team} user={user} org={org} />
-      {data.manage && (
+      {data.manage && !data.exportOnly && (
         <Reviews
           team={team}
           user={user}
@@ -403,7 +430,7 @@ export default function Projects({
         />
       )}
       <Dialog
-        open={!!create}
+        open={!!create && !data.exportOnly}
         onOpenChange={(v) => {
           if (!v && !saving) setCreate(null);
         }}

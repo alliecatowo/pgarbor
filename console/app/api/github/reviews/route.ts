@@ -7,6 +7,7 @@ export async function POST(request: Request) {
   const tenant = tenantFor(request.headers.get("host"));
   if (
     !tenant ||
+    tenant.settings.PGARBOR_EXPORT_ONLY === "1" ||
     !tenant.settings.PGARBOR_REVIEW_REPOS ||
     !tenant.settings.PGARBOR_REVIEW_WEBHOOK_SECRET
   )

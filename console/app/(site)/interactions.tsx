@@ -103,10 +103,11 @@ export function SearchDocs() {
     </Dialog>
   );
 }
-export function Snippet({ text }: { text: string }) {
+export function Snippet({ text, demo }: { text: string; demo?: string }) {
   const [label, setLabel] = useState("Copy");
   return (
     <div className="snippet">
+      {demo && <a href={demo}>Open in playground</a>}
       <pre>
         <code>{text}</code>
       </pre>

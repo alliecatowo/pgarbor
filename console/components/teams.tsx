@@ -13,9 +13,17 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
-import { Users, LogOut, Building2, Plus, ArrowRight } from "lucide-react";
+import {
+  Users,
+  LogOut,
+  Building2,
+  Plus,
+  ArrowRight,
+  ExternalLink,
+} from "lucide-react";
 import { useState } from "react";
 import Projects from "./projects";
+import Sessions from "./sessions";
 import Usage from "./usage";
 import useSWR, { useSWRConfig } from "swr";
 export default function Teams({
@@ -24,15 +32,29 @@ export default function Teams({
   retry,
 }: {
   pilot: boolean;
-  provider: "github" | "workforce";
+  provider: "github" | "workforce" | "vercel";
   retry: boolean;
 }) {
-  const label = provider === "github" ? "GitHub" : "your organization";
+  const label = {
+    github: "GitHub",
+    vercel: "Vercel",
+    workforce: "your organization",
+  }[provider];
   const { mutate } = useSWRConfig();
   const session = client.useSession();
   const orgs = client.useListOrganizations();
   const active = client.useActiveOrganization();
   const user = session.data?.user.id;
+  const access = useSWR(
+    session.isPending ? null : ["directory-access", user ?? null],
+    async (): Promise<{ invitationOnly: boolean; canCreate: boolean }> => {
+      const result = await fetch("/api/directory/access", {
+        cache: "no-store",
+      });
+      if (!result.ok) throw Error("Directory access unavailable");
+      return result.json();
+    },
+  );
   const teams = useSWR(
     user && active.data?.id ? ["teams", user, active.data.id] : null,
     async ([, , id]) => {
@@ -55,6 +77,41 @@ export default function Teams({
   const role = active.data?.members.find((m) => m.userId === user)?.role;
   const admin = role === "owner" || role === "admin";
   const [busy, setBusy] = useState(false);
+  const [waiting, setWaiting] = useState(false);
+
+  async function signIn(separate: boolean) {
+    // Open during the click so the browser can authorize the new tab.
+    const tab = separate ? window.open("about:blank", "_blank") : null;
+    if (separate && !tab) {
+      toast.error("Allow a new tab for this site or sign in here.");
+      return;
+    }
+    setBusy(true);
+    try {
+      if (tab) {
+        tab.opener = null;
+        tab.document.title = "PGArbor · Signing in";
+        tab.document.body.textContent = "Opening sign-in…";
+      }
+      const result = await client.signIn.social({
+        provider,
+        callbackURL: "/console?teams=open",
+        errorCallbackURL: "/console?teams=retry",
+        disableRedirect: separate,
+      });
+      if (result.error || !result.data?.url) throw Error();
+      if (tab) {
+        if (tab.closed) return;
+        tab.location.replace(result.data.url);
+        setWaiting(true);
+      }
+    } catch {
+      tab?.close();
+      toast.error("Could not open sign-in. Try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
   async function submit(
     work?: () => Promise<{ error: { message?: string } | null }>,
   ) {
@@ -103,6 +160,13 @@ export default function Teams({
           {pilot &&
             "Open shared database snapshots and review changes with your teammates."}
         </p>
+        {access.data?.invitationOnly && (
+          <p className="mb-4 text-sm">
+            New accounts need an invitation or approval to create an
+            organization. Sign in with the verified email your administrator
+            used.
+          </p>
+        )}
         {retry && (
           <p
             className="mb-4 rounded-lg bg-amber-50 p-3 text-sm text-amber-950"
@@ -124,58 +188,67 @@ export default function Teams({
           </DialogTrigger>
           <DialogContent>
             <DialogHeader>
-              <DialogTitle>Leave this sandbox?</DialogTitle>
+              <DialogTitle>Keep your work open?</DialogTitle>
               <DialogDescription>
-                Signing in will clear your queries, branches and edits in this
-                tab. To keep this session, open the console in a new tab and
-                sign in there.
+                Open a new tab to keep this sandbox running. Signing in here
+                clears your queries, branches and unsaved edits.
               </DialogDescription>
             </DialogHeader>
             <div className="flex flex-wrap justify-end gap-2">
-              <DialogClose render={<Button variant="outline" />}>
-                Stay here
-              </DialogClose>
               <Button
                 disabled={busy}
-                onClick={async () => {
-                  setBusy(true);
-                  try {
-                    const result = await client.signIn.social({
-                      provider,
-                      callbackURL: "/?teams=open",
-                      errorCallbackURL: "/?teams=retry",
-                    });
-                    if (result.error) toast.error("Sign-in unavailable");
-                  } catch {
-                    toast.error("Could not reach the sign-in service");
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
+                variant="outline"
+                onClick={() => signIn(false)}
               >
                 Leave and sign in
               </Button>
+              <DialogClose
+                render={<Button disabled={busy} onClick={() => signIn(true)} />}
+              >
+                <ExternalLink /> Sign in separately
+              </DialogClose>
             </div>
           </DialogContent>
         </Dialog>
-        <p className="mt-4 text-xs text-muted-foreground">
-          Save a local copy before leaving this tab.
-        </p>
+        {waiting && (
+          <div
+            className="mt-4 flex flex-wrap items-center gap-2 text-sm"
+            role="status"
+          >
+            Finish in the new tab, then return here.
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={async () => {
+                await session.refetch();
+                await submit();
+              }}
+            >
+              Check sign-in
+            </Button>
+          </div>
+        )}
       </section>
     );
   return (
     <div className="space-y-5">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0 break-all">
           <p className="text-xs text-muted-foreground">
             {window.location.host}
           </p>
           <span>{session.data.user.email}</span>
         </div>
-        <Button variant="outline" onClick={() => client.signOut()}>
-          <LogOut />
-          Sign out
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          <Sessions
+            key={session.data.session.id}
+            sessionId={session.data.session.id}
+          />
+          <Button variant="outline" onClick={() => client.signOut()}>
+            <LogOut />
+            Sign out
+          </Button>
+        </div>
       </div>
       {user && (
         <Inbox
@@ -206,33 +279,49 @@ export default function Teams({
             </Button>
           ))}
         </div>
-        <form
-          className="flex flex-wrap gap-3 mt-4 [&_input]:flex-1 [&_input]:min-w-36"
-          action={async (f) => {
-            const name = String(f.get("name")).trim();
-            await submit(() =>
-              client.organization.create({
-                name,
-                slug:
-                  name.toLowerCase().replace(/[^a-z0-9]+/g, "-") +
-                  "-" +
-                  crypto.randomUUID().slice(0, 8),
-              }),
-            );
-          }}
-        >
-          <Input
-            name="name"
-            aria-label="Organization name"
-            required
-            placeholder="Organization name"
-            maxLength={60}
-          />
-          <Button type="submit" disabled={busy}>
-            <Plus />
-            Create
+        {access.error ? (
+          <Button
+            variant="outline"
+            className="mt-4"
+            onClick={() => access.mutate()}
+          >
+            Retry access check
           </Button>
-        </form>
+        ) : access.data?.canCreate ? (
+          <form
+            className="flex flex-wrap gap-3 mt-4 [&_input]:flex-1 [&_input]:min-w-36"
+            action={async (f) => {
+              const name = String(f.get("name")).trim();
+              await submit(() =>
+                client.organization.create({
+                  name,
+                  slug:
+                    name.toLowerCase().replace(/[^a-z0-9]+/g, "-") +
+                    "-" +
+                    crypto.randomUUID().slice(0, 8),
+                }),
+              );
+            }}
+          >
+            <Input
+              name="name"
+              aria-label="Organization name"
+              required
+              placeholder="Organization name"
+              maxLength={60}
+            />
+            <Button type="submit" disabled={busy}>
+              <Plus />
+              Create
+            </Button>
+          </form>
+        ) : access.data && !orgs.data?.length ? (
+          <p className="mt-3 text-sm text-muted-foreground">
+            Accept an invitation above to join an organization. If you’re
+            missing one, ask your administrator to invite your verified email
+            address.
+          </p>
+        ) : null}
       </section>
       {active.data && user && org && (
         <People

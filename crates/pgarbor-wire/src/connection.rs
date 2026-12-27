@@ -53,8 +53,9 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         Err(error) => return Err(WireError::Io(error)),
     };
     let _registry_guard = shared.registry.register(conn_id, socket);
-    let mut io = ConnIo::new(stream, conn_id, &shared.config)?;
     let deadline = Instant::now() + shared.config.startup_timeout;
+    let stream = crate::tls::accept(stream, &shared.config, deadline)?;
+    let mut io = ConnIo::new(stream, conn_id, &shared.config)?;
     let startup = match crate::startup_flow::negotiate(&mut io, shared, deadline) {
         Ok(crate::startup_flow::Outcome::Proceed(info)) => info,
         Ok(crate::startup_flow::Outcome::CancelHandled | crate::startup_flow::Outcome::Dropped) => {
@@ -89,32 +90,28 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         return Err(error);
     }
 
-    let client_addr = io.peer().client_addr();
-    let client_port = io.peer().client_port();
+    let peer = io.peer().clone();
     let local = io.local_addr();
     let user = startup.user.clone();
     let options = SessionOptions {
         user: startup.user,
         database: startup.database,
         application_name: startup.application_name,
-        client_addr,
-        client_port,
+        client_addr: peer.client_addr(),
+        client_port: peer.client_port().or_else(|| peer.is_unix.then_some(-1)),
         server_addr: local.map(|a| a.ip().to_string()),
         server_port: local.map(|a| i32::from(a.port())),
         cancel_key_len: startup.cancel_key_len,
         startup_gucs: startup.startup_gucs,
         command_line_gucs: startup.command_line_gucs,
         converts_text: true,
-        ssl: io.reader.stream().tls_info().map(|t| pgarbor::SslSessionInfo {
-            version: t.version,
-            cipher: t.cipher,
-            bits: t.bits,
-            client_dn: t.client_dn,
-            client_serial: t.client_serial,
-            issuer_dn: t.issuer_dn,
-        }),
     };
-    let mut session = match shared.db.session_on(&shared.config.branch_ref(), options) {
+    let branch = shared.config.branch_ref();
+    let opened = crate::tls::session_stats(io.reader.stream()).and_then(|tls| match tls {
+        Some(stats) => shared.db.session_on_tls(&branch, options.clone(), stats),
+        None => shared.db.session_on(&branch, options.clone()),
+    });
+    let mut session = match opened {
         Ok(session) => session,
         Err(error) => {
             send_fatal(&mut io, error);

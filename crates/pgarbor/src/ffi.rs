@@ -542,6 +542,54 @@ pub fn branch_create(db: Handle, name: &str, from: &str) -> std::result::Result<
     })
 }
 
+/// Live branches and named snapshots from a single committed directory view.
+// CONTRACT
+pub fn branch_directory_json(db: Handle) -> std::result::Result<String, FfiError> {
+    guard(|| -> Outcome<String> {
+        let records = get_database(db)?.engine().branches().list(false)?;
+        let names: HashMap<_, _> = records.iter().map(|r| (r.id, r.name.as_str())).collect();
+        let mut out = String::from("[");
+        for (i, rec) in records.iter().enumerate() {
+            if i != 0 { out.push(','); }
+            out.push_str(r#"{"name":"#);
+            write_json_string(&mut out, &rec.name);
+            out.push_str(r#","from":"#);
+            let parent = rec.parent.and_then(|id| names.get(&id).copied()).unwrap_or("");
+            write_json_string(&mut out, parent);
+            out.push_str(r#","snapshots":["#);
+            for (j, snap) in rec.snapshots.iter().enumerate() {
+                if j != 0 { out.push(','); }
+                out.push_str(r#"{"label":"#);
+                write_json_string(&mut out, &snap.label);
+                out.push_str(r#","sequence":"#);
+                write_json_string(&mut out, &snap.created_seq.0.to_string());
+                out.push('}');
+            }
+            out.push_str("]}");
+        }
+        out.push(']');
+        Ok(out)
+    })
+}
+
+/// Pin the committed postgres root on a live branch.
+// CONTRACT
+pub fn snapshot_create(db: Handle, branch: &str, label: &str) -> std::result::Result<(), FfiError> {
+    guard(|| -> Outcome<()> {
+        get_database(db)?.create_snapshot(branch, label)?;
+        Ok(())
+    })
+}
+
+/// Recover into a new branch without moving the source head.
+// CONTRACT
+pub fn branch_from_snapshot(db: Handle, name: &str, branch: &str, label: &str) -> std::result::Result<(), FfiError> {
+    guard(|| -> Outcome<()> {
+        get_database(db)?.create_branch_from_snapshot(name, branch, label)?;
+        Ok(())
+    })
+}
+
 /// Names of the live (not deleted) branches.
 // CONTRACT
 pub fn branch_list(db: Handle) -> std::result::Result<Vec<String>, FfiError> {

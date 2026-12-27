@@ -232,9 +232,15 @@ pub(crate) fn leave(cx: &mut ExecContext, relid: Oid, version: &RowHeader) -> Re
         cx.txn.delete_fresh(&position_key(relid, version.slot))?;
     }
     // The id of the whole transaction, as in the record of the row (`heap_space`): VACUUM keeps the place of
-    // the version while some snapshot does not see that transaction.
+    // the version while some snapshot does not see that transaction. A heap-only update also needs its root
+    // line pointer kept until every snapshot that can still see this version has ended.
     let xid = cx.txn.request_xid();
-    cx.txn.put_fresh(&vacated_key(relid, version.slot), &vacated_value(xid))
+    let value = vacated_value(xid);
+    cx.txn.put_fresh(&vacated_key(relid, version.slot), &value)?;
+    if version.root != version.slot {
+        cx.txn.put_fresh(&vacated_key(relid, version.root), &value)?;
+    }
+    Ok(())
 }
 
 /// Forget the places of all rows of `relid`, whose storage is replaced.

@@ -18,10 +18,23 @@ const files = [
   "009-tenant",
   "010-team-capacity",
   "011-retry",
+  "012-organization-access",
+  "013-query-ledger",
+  "014-fixture-access",
+  "015-query-disconnects",
+  "016-team-run-limits",
+  "017-sql-failure-reasons",
+  "018-sandbox-events",
 ];
 async function control(mode) {
-  if (!["plan", "apply", "verify", "bind", "capacity"].includes(mode))
-    throw new SetupError("Use plan, apply, verify, bind or capacity");
+  if (
+    !["plan", "apply", "verify", "bind", "capacity", "organization"].includes(
+      mode,
+    )
+  )
+    throw new SetupError(
+      "Use plan, apply, verify, bind, capacity or organization",
+    );
   const connectionString = process.env.PGARBOR_MIGRATION_URL;
   if (!connectionString) throw new SetupError("Set PGARBOR_MIGRATION_URL");
   const url = new URL(connectionString);
@@ -88,7 +101,7 @@ async function control(mode) {
         });
       }
       if (
-        ["verify", "bind", "capacity"].includes(mode) &&
+        ["verify", "bind", "capacity", "organization"].includes(mode) &&
         identity.trim() !== ";"
       )
         throw new SetupError("Better Auth migrations pending");
@@ -102,6 +115,31 @@ async function control(mode) {
       const {
         rows: [checks],
       } = await client.query(`SELECT
+ has_table_privilege('pgarbor_web','public.pga_sandbox_events','SELECT')
+ AND has_column_privilege('pgarbor_web','public.pga_sandbox_events','event_id','INSERT')
+ AND NOT has_column_privilege('pgarbor_web','public.pga_sandbox_events','received_at','INSERT')
+ AND NOT has_any_column_privilege('pgarbor_worker','public.pga_sandbox_events','SELECT,INSERT')
+ AND NOT EXISTS (SELECT FROM unnest(ARRAY['pgarbor_web','pgarbor_worker']) r(name)
+   WHERE has_any_column_privilege(r.name,'public.pga_sandbox_events','UPDATE')
+   OR has_table_privilege(r.name,'public.pga_sandbox_events','DELETE,TRUNCATE')) AS sandbox,
+ has_table_privilege('pgarbor_web','public.pga_run_limits','SELECT')
+ AND has_column_privilege('pgarbor_web','public.pga_run_limits','monthly','INSERT')
+ AND NOT has_column_privilege('pgarbor_web','public.pga_run_limits','at','INSERT')
+ AND NOT has_any_column_privilege('pgarbor_worker','public.pga_run_limits','SELECT,INSERT')
+ AND NOT EXISTS (SELECT FROM unnest(ARRAY['pgarbor_web','pgarbor_worker']) r(name)
+   WHERE has_any_column_privilege(r.name,'public.pga_run_limits','UPDATE')
+      OR has_table_privilege(r.name,'public.pga_run_limits','DELETE,TRUNCATE')) AS run_limits,
+ has_column_privilege('pgarbor_web','public.pga_events','fixture_revision','INSERT')
+ AND NOT has_column_privilege('pgarbor_worker','public.pga_events','fixture_revision','INSERT')
+ AND EXISTS (SELECT FROM pg_index WHERE indexrelid='public.pga_fixture_revision'::regclass AND indisunique AND indisvalid)
+ AND EXISTS (SELECT FROM pg_trigger WHERE tgrelid='public.pga_events'::regclass
+   AND tgname='pga_fixture_transition' AND tgenabled IN ('O','A')) AS fixture_access,
+ has_table_privilege('pgarbor_web','public.pga_export_windows','SELECT')
+ AND NOT EXISTS (SELECT FROM unnest(ARRAY['pgarbor_web','pgarbor_worker']) r(name)
+   WHERE has_any_column_privilege(r.name,'public.pga_access_events','SELECT,INSERT,UPDATE')
+      OR has_any_column_privilege(r.name,'public.pga_export_windows','INSERT,UPDATE')
+      OR has_table_privilege(r.name,'public.pga_export_windows','DELETE,TRUNCATE')
+      OR has_table_privilege(r.name,'public.pga_access_events','DELETE,TRUNCATE')) AS windows,
  (SELECT max(id)=20 FROM graphile_worker.migrations)
  AND has_table_privilege('pgarbor_worker','graphile_worker._private_jobs','UPDATE')
  AND has_table_privilege('pgarbor_worker','graphile_worker._private_known_crontabs','INSERT') AS queue,
@@ -128,6 +166,15 @@ async function control(mode) {
  EXISTS (SELECT FROM pg_trigger WHERE tgrelid='public.pga_events'::regclass
          AND tgname='pga_attribute_event' AND tgenabled IN ('O','A')
          AND tgfoid='public.pga_attribute_event()'::regprocedure)
+ AND EXISTS (SELECT FROM pg_trigger WHERE tgrelid='public.pga_events'::regclass
+   AND tgname='pga_check_query' AND tgfoid='public.pga_check_query_v2()'::regprocedure AND tgenabled IN ('O','A'))
+ AND to_regclass('public.pga_query_outcome') IS NOT NULL
+ AND EXISTS (SELECT FROM pg_constraint WHERE conrelid='public.pga_events'::regclass AND conname='pga_failure_kind' AND convalidated)
+ AND has_column_privilege('pgarbor_web','public.pga_events','query_failure','INSERT')
+ AND NOT has_column_privilege('pgarbor_worker','public.pga_events','query_failure','INSERT')
+ AND has_column_privilege('pgarbor_web','public.pga_events','query_start','INSERT')
+ AND has_column_privilege('pgarbor_web','public.pga_events','query_ms','INSERT')
+ AND NOT has_column_privilege('pgarbor_worker','public.pga_events','query_ms','INSERT')
  AND has_column_privilege('pgarbor_worker','public.pga_events','attempt_ms','INSERT')
  AND NOT has_column_privilege('pgarbor_web','public.pga_events','attempt_ms','INSERT')
  AND NOT EXISTS (SELECT FROM unnest(ARRAY['pgarbor_web','pgarbor_worker']) AS r(name)
@@ -165,6 +212,59 @@ async function control(mode) {
         throw new SetupError(
           "Unexpected runtime permissions or schema in " + failures.join(", "),
         );
+      if (mode === "organization" || mode === "capacity") {
+        const [org, action] = process.argv.slice(3);
+        if (
+          mode === "organization" &&
+          (process.argv.length !== 5 ||
+            !org ||
+            !["active", "export-only", "status"].includes(action))
+        )
+          throw new SetupError(
+            "Use organization <organization ID> <active|export-only|status>",
+          );
+        await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+        await client.query("SET LOCAL lock_timeout = '10s'");
+        // Wait for in-flight admission transactions, then read a fresh snapshot.
+        if (
+          !(
+            await client.query(
+              "SELECT FROM public.organization WHERE id=$1 FOR UPDATE",
+              [org],
+            )
+          ).rowCount
+        )
+          throw new SetupError("Unknown organization");
+        const paused = !!(
+          await client.query(
+            "SELECT FROM public.pga_export_windows WHERE organization=$1",
+            [org],
+          )
+        ).rowCount;
+        if (mode === "capacity" && paused)
+          throw new SetupError("Organization is in export-only mode");
+        if (mode === "organization") {
+          const requested =
+            action === "status" ? paused : action === "export-only";
+          if (requested !== paused) {
+            await client.query(
+              requested
+                ? "INSERT INTO public.pga_export_windows(organization) VALUES ($1)"
+                : "DELETE FROM public.pga_export_windows WHERE organization=$1",
+              [org],
+            );
+            await client.query(
+              "INSERT INTO public.pga_access_events(organization,mode) VALUES ($1,$2)",
+              [org, action],
+            );
+          }
+          await client.query("COMMIT");
+          console.log(
+            "Organization project access " +
+              (requested ? "export-only" : "active"),
+          );
+        }
+      }
       if (mode === "capacity") {
         const [organization, slots] = process.argv.slice(3);
         if (
@@ -175,7 +275,6 @@ async function control(mode) {
           throw new SetupError(
             "Use capacity <organization ID> <0-5 team slots>",
           );
-        await client.query("BEGIN");
         await client.query(
           "INSERT INTO public.pga_capacity(organization,slots) VALUES ($1,0) ON CONFLICT DO NOTHING",
           [organization],

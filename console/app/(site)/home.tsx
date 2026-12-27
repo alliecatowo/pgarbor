@@ -53,7 +53,10 @@ export default async function Home() {
             </Link>
           </div>
           <p className="byline">
-            Rust engine · PostgreSQL 18 compatibility in progress
+            Rust engine ·{" "}
+            <Link href="/compatibility" className="underline">
+              PostgreSQL 18.7 test results
+            </Link>
           </p>
         </div>
         <Image

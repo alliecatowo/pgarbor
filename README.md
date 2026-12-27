@@ -20,7 +20,7 @@ One file · Copy-on-write branches · Written in Rust · PostgreSQL 18.7 compati
 PGArbor is an embedded relational database. Put your app's data in a `.pga` file, fork a branch for a migration or a coding agent, then inspect exactly what changed. Branches share unchanged storage pages. You can run the whole workflow offline.
 
 > [!IMPORTANT]
-> **Pre-alpha.** Use disposable data. SQL behavior can differ from PostgreSQL and the wire server has no TLS. Keep it on loopback. Check [release assets](https://github.com/alliecatowo/pgarbor/releases) or build from source.
+> **Pre-alpha.** Use disposable data. SQL behavior can differ from PostgreSQL. Keep the listener on loopback and [enable TLS](https://pgarbor.vercel.app/docs/cli#require-tls) when testing encrypted connections. Check [release assets](https://github.com/alliecatowo/pgarbor/releases) or build from source.
 
 ## Try it in one minute
 
@@ -56,7 +56,7 @@ Run `pgarbor dashboard start` in a trusted directory of disposable databases. [S
 
 One API change, one UI change, one database snapshot. In the [private Next.js pilot](console/#team-project-pilot), an organization owner enables projects for a team. The team can then pin both pull requests to a verified file. Reviewers can inspect the proposed SQL on a private copy and take the database offline.
 
-[Run SQL on the private server](console/STACK.md#run-sql-on-the-private-server) · [Walk through a review](https://pgarbor.vercel.app/docs/platform/#review-two-pull-requests-together) · [Set up workplace sign-in](console/#workplace-sign-in-with-openid-connect) · [Connect GitHub Actions](.github/actions/fixture/) · [Monitor the worker](console/#monitor-the-private-pilot)
+[Run SQL on the private server](console/STACK.md#run-sql-on-the-private-server) · [Walk through a review](https://pgarbor.vercel.app/docs/platform/#review-two-pull-requests-together) · [Set up workplace sign-in](console/#workplace-sign-in-with-openid-connect) · [Connect GitHub Actions](.github/actions/fixture/) · [Monitor the worker](console/#monitor-the-private-pilot) · [Track backup and restore deadlines](console/STACK.md#monitor-backups-and-restore-drills)
 
 The public console runs in your browser. Team sharing requires a private deployment. Managed subscriptions are coming soon.
 
@@ -160,7 +160,7 @@ python3 -m http.server -d demo/web 8000            # then open http://localhost:
 
 ## How compatibility is verified
 
-The [December 24 run](docs/PARITY.md) at `1ab57f7d6` passed **5,828 of 5,837** recorded cases. Nine quarantined cases remain open. PostgreSQL’s own regression and isolation suites measure additional behavior. See the tracker for those results.
+[Explore 5,837 recorded cases](https://pgarbor.vercel.app/compatibility). The December 25 runs passed **5,827 on Linux** and **5,826 on macOS arm64**. Nine cases were quarantined. The other differences involve floating-point math. The [parity tracker](docs/PARITY.md) lists revisions and PostgreSQL’s own regression and isolation results.
 
 Container commands used by the parity harness and `scripts/cloud-setup.sh` select the same
 provider policy: `PGARBOR_CONTAINER_RUNTIME` explicitly selects `docker`, `podman`, or a

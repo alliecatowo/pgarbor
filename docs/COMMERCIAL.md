@@ -24,6 +24,8 @@ USD per workspace. **Coming soon**. No card collection, paid signup or current h
 | Team | $29 / $290 | 5 members, 5 projects, 15 previews, 80 compute hours, 5 GB storage, 5 GB outbound, 7-day retention | PR automation, branch access, audit trail, spending caps and restore drills |
 | Commercial | Quote after discovery | Separate software rights and optional managed support | Negotiate redistribution, deployment, support and procurement needs explicitly |
 
+The private pilot already lets owners [cap monthly server runs](../console/STACK.md#monthly-server-run-limits) across one team’s projects. That count cannot establish a compute-hour or dollar ceiling. Measure build and SQL duration separately and reconcile other teams, storage and exports before offering a paid spend cap.
+
 Monthly allowance reset applies to annual plans too. Meter active worker time and measured physical storage, including space retained by deleted branches. Define a compute hour against a fixed worker size before a pilot. Never multiply shared storage by logical branch count. Warn at 80%, stop additional provisioning at 100%, preserve an export window, and require a human upgrade decision. Do not promise free perpetual cloud storage.
 
 ## Will it make money?
@@ -41,7 +43,7 @@ At 70% Builder and 30% Team, all monthly, weighted contribution is $13.16. At $5
 
 ### Archive costs and credits
 
-For [R2 recovery checks](../console/STACK.md#use-cloudflare-r2-for-the-archive), record retained ciphertext bytes over time, uploads, read-backs, restore reads and failed retries. Allocate the full [provider cost](https://developers.cloudflare.com/r2/pricing/) to the plan and include recovery-host compute and operator time. Track promotional credits separately in cash forecasts after checking program eligibility, balance and expiration. Require the margin targets to hold after credits expire.
+For [R2 recovery checks](../console/STACK.md#use-cloudflare-r2-for-the-archive), record retained ciphertext bytes over time, uploads, read-backs, restore reads and failed retries. Allocate the full [provider cost](https://developers.cloudflare.com/r2/pricing/) to the plan and include recovery-host compute and operator time. Track promotional credits separately in cash forecasts after checking program eligibility, balance and expiration. Record applied Cloudflare credits in the [monthly operator report](../console/README.md#compare-a-month-against-provider-costs). [Reconcile the cohort](../console/README.md#reconcile-a-cloudflare-statement) to the statement by resource category and applied credit before accepting a monthly margin report. Both margin tests use the full cost so they still apply after credits expire.
 
 ## License boundary
 
@@ -52,6 +54,8 @@ Preserve prior [MIT](../LICENSE-MIT) and [Apache](../LICENSE-APACHE) grants and 
 ## Reconcile the pilot
 
 The Next.js console compares these allowances in **Teams**. To update prices, change [the catalog](../cloud/plans.json), run `cd console && mise exec -- node scripts/catalog.mjs --generate`, review the public fields and reconcile the sandbox and marketing page. The platform build checks for drift in the generated console catalog. The calculator sends no inputs to Stripe.
+
+The [private Stripe sandbox receiver](../console/README.md#stripe-sandbox-subscription-events) shows a test timeline for explicitly paired organizations and subscriptions. Validate event delivery, duplicates and cancellations against the sandbox. [Compare the latest signed state with each configured test subscription](../console/README.md#reconcile-stripe-sandbox-subscriptions) and investigate missing or ambiguous history. Before accepting money, reconcile current subscription and invoice state independently, handle payment retries and refunds, and demonstrate that stale events cannot re-enable a suspended account. Test events have no effect on entitlements.
 
 Use [monthly usage](../console/README.md#monthly-usage) to check prepared export bytes, file storage over time and successful build durations. Reconcile each project ID with the worker log and an independent download. The report only covers currently visible teams. Never use it to charge a customer.
 

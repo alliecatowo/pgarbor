@@ -1,18 +1,18 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "pgarbor",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "author": {
     "name": "PGArbor"
   },
-  "description": "Inspect local database branches, query disposable data and rehearse migrations.",
+  "description": "Compare keyed rows and schemas across local branches, query disposable fixtures and preview changes with the CLI.",
   "extensions": {
     "com.openai": {
       "interface": {
         "displayName": "PGArbor",
         "developerName": "PGArbor",
         "shortDescription": "Explore database branches",
-        "longDescription": "Inspect local database branches, query disposable data and rehearse migrations.",
+        "longDescription": "Compare keyed rows and schemas across local branches, query disposable fixtures and preview changes with the CLI.",
         "category": "Developer Tools",
         "capabilities": [
           "Interactive"

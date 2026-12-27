@@ -25,7 +25,7 @@
 //!    c. Locked and no usable serve info (or `--no-reuse`): exit 4 with the open error's hint.
 //! 4. URL: `postgres://{user}@{host}:{port}/{database}?sslmode=disable` (`Server::url` for owned
 //!    listeners; the same format built by hand for leases; `--user`/`--database` percent-encoded). All
-//!    major drivers (libpq, node-pg, sqlx, Prisma) accept `sslmode=disable`; the server has no TLS.
+//!    major drivers (libpq, node-pg, sqlx, Prisma) accept `sslmode=disable`; a TLS lease uses `verify-full`.
 //! 5. **Spawn**: `std::process::Command::new(&command[0]).args(&command[1..])`, inherit stdin/stdout/
 //!    stderr, `env(env_name, url)`, plus `PGARBOR_BRANCH=<branch>` and `PGARBOR_URL=<url>`. Spawn error:
 //!    `NotFound` -> exit 127 `command not found: <cmd>`; `PermissionDenied` -> exit 126; others exit 1.
@@ -108,7 +108,8 @@ pub fn run(ctx: &mut Ctx, args: &BranchExecArgs) -> CliResult<Exit> {
         Err(open_err) => return Err(open_err),
     }
 
-    let url = url_for(&args.user, host.as_str(), port, &args.database);
+    let tls = cleanup.lease.as_ref().is_some_and(|lease| lease.tls_required);
+    let url = url_for(&args.user, host.as_str(), port, &args.database, tls);
     if ctx.verbose > 0 { ctx.debug(&format!("running command with branch {branch} at {url}")); }
     let program = args.command.first().ok_or_else(|| CliError::usage("branch exec requires a command"))?;
     let mut command = Command::new(program);
@@ -170,7 +171,7 @@ fn wait_child(child: &mut Child) -> std::io::Result<std::process::ExitStatus> {
     }
 }
 
-fn url_for(user: &str, host: &str, port: u16, database: &str) -> String {
+fn url_for(user: &str, host: &str, port: u16, database: &str, tls: bool) -> String {
     fn encode(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
         for b in s.bytes() {
@@ -180,7 +181,8 @@ fn url_for(user: &str, host: &str, port: u16, database: &str) -> String {
         out
     }
     let host = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_string() };
-    format!("postgres://{}@{}:{port}/{}?sslmode=disable", encode(user), host, encode(database))
+    let mode = if tls { "verify-full" } else { "disable" };
+    format!("postgres://{}@{}:{port}/{}?sslmode={mode}", encode(user), host, encode(database))
 }
 
 #[cfg(test)]
@@ -188,7 +190,7 @@ mod tests {
     use super::url_for;
     #[test]
     fn url_components_are_percent_encoded() {
-        assert_eq!(url_for("a b", "127.0.0.1", 5432, "d/b"), "postgres://a%20b@127.0.0.1:5432/d%2Fb?sslmode=disable");
-        assert_eq!(url_for("u", "::1", 1, "db"), "postgres://u@[::1]:1/db?sslmode=disable");
+        assert_eq!(url_for("a b", "127.0.0.1", 5432, "d/b", false), "postgres://a%20b@127.0.0.1:5432/d%2Fb?sslmode=disable");
+        assert_eq!(url_for("u", "::1", 1, "db", false), "postgres://u@[::1]:1/db?sslmode=disable");
     }
 }

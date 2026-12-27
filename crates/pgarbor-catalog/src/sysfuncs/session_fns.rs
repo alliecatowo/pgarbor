@@ -175,7 +175,7 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
             Ok(match proc.name {
                 "inet_client_addr" => host_inet(row.client_addr.as_deref()),
                 "inet_server_addr" => host_inet(row.server_addr.as_deref()),
-                "inet_client_port" => row.client_port.map_or(Datum::Null, Datum::Int4),
+                "inet_client_port" => row.client_port.filter(|port| *port >= 0).map_or(Datum::Null, Datum::Int4),
                 _ => row.server_port.map_or(Datum::Null, Datum::Int4),
             })
         }
@@ -490,7 +490,7 @@ fn prepared_record(p: PreparedStatementRow) -> Datum {
 
 /// One `pg_stat_get_activity` value, chosen by the proc's OUT column name, so each record follows
 /// the generated proc signature. Columns PGArbor has no source for are NULL (`client_addr`: no inet
-/// Datum yet; GSSAPI details, since GSSAPI is not implemented).
+/// Datum yet; GSSAPI details).
 fn activity_column(row: &ActivityRow, name: &str) -> Datum {
     match name {
         "pid" => Datum::Int4(row.pid),
@@ -510,18 +510,6 @@ fn activity_column(row: &ActivityRow, name: &str) -> Datum {
         "backend_xid" => opt_xid(row.backend_xid),
         "backend_xmin" => opt_xid(row.backend_xmin),
         "backend_type" => Datum::Text(row.backend_type.clone()),
-        "ssl" => Datum::Bool(row.ssl.is_some()),
-        "sslversion" => row.ssl.as_ref().map_or(Datum::Null, |s| Datum::Text(s.version.clone())),
-        "sslcipher" => row.ssl.as_ref().map_or(Datum::Null, |s| Datum::Text(s.cipher.clone())),
-        "sslbits" => row.ssl.as_ref().map_or(Datum::Null, |s| Datum::Int4(s.bits)),
-        "ssl_client_dn" => opt_text(row.ssl.as_ref().and_then(|s| s.client_dn.clone())),
-        "ssl_client_serial" => row
-            .ssl
-            .as_ref()
-            .and_then(|s| s.client_serial.as_deref())
-            .and_then(|text| pgarbor_types::numeric::io::parse_numeric(text).ok())
-            .map_or(Datum::Null, Datum::Numeric),
-        "ssl_issuer_dn" => opt_text(row.ssl.as_ref().and_then(|s| s.issuer_dn.clone())),
         "gss_auth" | "gss_enc" | "gss_delegation" => Datum::Bool(false),
         "leader_pid" => opt_i32(row.leader_pid),
         "query_id" => opt_i64(row.query_id),
@@ -537,12 +525,15 @@ fn activity_records(ctx: &CatalogCallCtx, proc: &BuiltinProc, pid_filter: Option
     let owners = activity.iter().map(|row| row.usesysid);
     let visible = may_read_stats(ctx.env.snapshot(), ctx.env.database(), ctx.env.current_user(), owners)?;
     for (row, visible) in activity.iter().zip(visible) {
-        let column = |name| match name {
-            "query" if !visible => Datum::text(HIDDEN_QUERY),
-            name if !visible && PRIVATE_ACTIVITY.contains(&name) => Datum::Null,
-            name => activity_column(row, name),
+        let column = |name: &str| -> Result<Datum> {
+            Ok(match name {
+                "query" if !visible => Datum::text(HIDDEN_QUERY),
+                name if !visible && PRIVATE_ACTIVITY.contains(&name) => Datum::Null,
+                name if name.starts_with("ssl") => crate::vrel::runtime::ssl_column(row, name)?,
+                name => activity_column(row, name),
+            })
         };
-        out.push(Datum::Record(columns.iter().map(|&(name, _)| column(name)).collect()));
+        out.push(Datum::Record(columns.iter().map(|&(name, _)| column(name)).collect::<Result<_>>()?));
     }
     Ok(out)
 }

@@ -22,6 +22,7 @@ export async function checkGitHubApp({
   const secret = randomBytes(32).toString("hex");
   const rules = JSON.parse(config(team.id, actor.organizationId));
   rules[0].installation_id = "51";
+  rules[0].migration_paths = ["db/app.sql"];
   const env = {
     PGARBOR_REVIEW_REPOS: JSON.stringify(rules),
     PGARBOR_REVIEW_APP_ID: "87",
@@ -37,6 +38,10 @@ export async function checkGitHubApp({
   try {
     const origin = "https://example.org";
     const token = randomUUID();
+    const fileToken = randomUUID();
+    let fileReads = 0,
+      wider = false;
+    const migration = "SELECT 567 AS example;";
     let state = "open",
       sha = "a".repeat(40),
       issued = 0,
@@ -54,18 +59,33 @@ export async function checkGitHubApp({
           algorithms: ["RS256"],
         });
         assert.equal(String(payload.iss), "87");
+        const file = !!JSON.parse(init.body).permissions.contents;
+        const permissions = file
+          ? { contents: "read" }
+          : { pull_requests: "read" };
         assert.deepEqual(JSON.parse(init.body), {
           repository_ids: [1],
-          permissions: { pull_requests: "read" },
+          permissions,
         });
         issued++;
         return Response.json({
-          token,
-          permissions: { pull_requests: "read" },
+          token: file ? fileToken : token,
+          permissions:
+            file && wider ? { ...permissions, issues: "write" } : permissions,
           repositories: [{ id: wrongScope ? 2 : 1 }],
           expires_at: new Date(Date.now() + 3600000).toISOString(),
           repository_selection: "selected",
         });
+      }
+      if (url.includes("/contents/")) {
+        assert.equal(
+          url,
+          "https://api.github.com/repos/studio/api/contents/db/app.sql?ref=" +
+            sha,
+        );
+        assert.equal(auth, "Bearer " + fileToken);
+        fileReads++;
+        return new Response(migration);
       }
       if (url.includes("/studio/ui/")) assert.equal(auth, null);
       else assert.equal(auth, "Bearer " + token);
@@ -134,7 +154,19 @@ export async function checkGitHubApp({
     wrongScope = true;
     assert.equal((await call(create)).status, 503);
     wrongScope = false;
-    const first = await link();
+    wider = true;
+    const pinned = {
+      ...create,
+      migration,
+      migrationSource: "studio/api#42:db/app.sql",
+    };
+    assert.equal((await call(pinned)).status, 503);
+    assert.equal(fileReads, 0);
+    wider = false;
+    const firstResponse = await call(pinned);
+    assert.equal(firstResponse.status, 201);
+    assert.equal(fileReads, 1);
+    const first = (await firstResponse.json()).id;
     assert.equal((await call({ action: "open", id: first })).status, 200);
     const list = await (await call()).text();
     assert.ok(!list.includes("installation_id") && !list.includes(token));

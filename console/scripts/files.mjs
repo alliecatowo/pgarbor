@@ -71,21 +71,52 @@ try {
         timeout: 60000,
       });
     }
-    const open = async (file) => {
+    const choose = async (file) => {
       await page.locator('input[type="file"]').setInputFiles(file);
+    };
+    const confirm = async () => {
+      await expect(button("Replace workspace")).toBeEnabled({ timeout: 35000 });
       await click("Replace workspace");
     };
     await click("Files");
-    await open({
+    await choose({
       name: "broken.pga",
       mimeType: "application/octet-stream",
       buffer: Buffer.from([1, 2, 3]),
     });
-    await expect(page.getByText(/Your workspace is unchanged/)).toBeVisible();
+    await expect(page.getByText(/Your workspace is unchanged/)).toBeVisible({
+      timeout: 35000,
+    });
     await page.keyboard.press("Escape");
     await expect(page.getByText("Velvet Circuit").first()).toBeVisible();
     await click("Files");
-    await open(source);
+    await page.route(
+      "**/runtime/engine.js",
+      (route) =>
+        route.fulfill({
+          contentType: "application/javascript",
+          body: "self.onmessage=()=>{}",
+        }),
+      { times: 1 },
+    );
+    const stalled = page.waitForResponse("**/runtime/engine.js");
+    await choose(source);
+    await stalled;
+    await click("Cancel check");
+    await expect(button("Replace workspace")).toHaveCount(0);
+    await click("Retry check");
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByText(/Public tables .*tickets/)).toBeVisible({
+      timeout: 35000,
+    });
+    expect(
+      await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth),
+    ).toBe(true);
+    await page.keyboard.press("Escape");
+    await expect(page.getByText("Velvet Circuit").first()).toBeVisible();
+    await click("Files");
+    await choose(source);
+    await confirm();
     await expect(
       page.getByRole("heading", { name: "portable.pga" }),
     ).toBeVisible({ timeout: 20000 });
@@ -122,12 +153,23 @@ try {
     }
     expect(Buffer.compare(original, await readFile(source))).toBe(0);
     await click("Files");
-    await open(copy);
+    await choose(source);
+    await expect(button("Replace workspace")).toBeEnabled({ timeout: 35000 });
+    await choose(copy);
+    const picker = page.getByLabel("Open branch", { exact: true });
+    await expect(picker).toHaveValue("main", { timeout: 35000 });
+    if (width === 320) {
+      await picker.selectOption("review");
+      await expect(picker).toHaveValue("review", { timeout: 35000 });
+    }
+    await confirm();
     await expect(
       page.getByRole("heading", { name: "saved-" + width + ".pga" }),
     ).toBeVisible({ timeout: 20000 });
-    await click("Branches");
-    await click("Switch");
+    if (width === 1370) {
+      await click("Branches");
+      await click("Switch");
+    }
     await expect(
       page.getByRole("button", { name: "review", exact: true }),
     ).toBeVisible();
