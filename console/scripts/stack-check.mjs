@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "pg";
 import { chromium, expect } from "@playwright/test";
+import { sandboxFixture } from "./sandbox-check.mjs";
 import { checkArchive } from "./stack-archive-check.mjs";
 import { ledger } from "./ledger.mjs";
 import { keycloak } from "./keycloak.mjs";
@@ -196,6 +197,30 @@ try {
     process.execPath,
     [script, "capacity", id.split(" · ")[1], "1"],
     { env, stdio: "inherit" },
+  );
+  // This new organization has no event. The operator must not get a green report
+  // or contact Stripe for an unverified mapping.
+  const sandboxFile = file("stripe-sandbox.json");
+  await writeFile(sandboxFile, sandboxFixture(id.split(" · ")[1]), {
+    mode: 0o600,
+  });
+  try {
+    const check = spawnSync(process.execPath, [script, "reconcile-sandbox"], {
+      env: { ...env, HOME: dir },
+      encoding: "utf8",
+      timeout: 15000,
+    });
+    expect(check.status).toBe(1);
+    const result = JSON.parse(check.stdout);
+    expect(result.ok).toBe(false);
+    expect(result.checks).toEqual([
+      { tenant: 1, binding: 1, result: "no_event" },
+    ]);
+  } finally {
+    await rm(sandboxFile);
+  }
+  console.log(
+    "Private stack sandbox check rejected missing subscription history",
   );
   await click("Refresh capacity");
   await click("Enable projects");
