@@ -7,6 +7,7 @@ import useSWR from "swr";
 import { Download, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import type { SandboxEvent } from "@/lib/sandbox-events";
 import type { Statement } from "@/lib/usage";
 
 const month = new Intl.DateTimeFormat("en-US", {
@@ -15,7 +16,10 @@ const month = new Intl.DateTimeFormat("en-US", {
   timeZone: "UTC",
 });
 const bytes = (n: bigint) => n.toLocaleString("en-US") + " B";
-function save(report: Statement) {
+type View = Statement & { sandbox?: SandboxEvent[] | null };
+function save(view: View) {
+  const report = { ...view };
+  delete report.sandbox;
   const a = document.createElement("a");
   a.href = URL.createObjectURL(
     new Blob([JSON.stringify(report, null, 2)], { type: "application/json" }),
@@ -33,7 +37,7 @@ export const usageKey = (org: string, user: string, period = "current") =>
 export default function Usage({ org, user }: { org: string; user: string }) {
   const [period, setPeriod] = useState("current");
   const key = usageKey(org, user, period);
-  const { data, error, isValidating, mutate } = useSWR<Statement | null>(
+  const { data, error, isValidating, mutate } = useSWR<View | null>(
     key,
     async () => {
       const res = await fetch(key[0], { cache: "no-store" });
@@ -93,6 +97,57 @@ export default function Usage({ org, user }: { org: string; user: string }) {
             to
             <small>Cutoff {data.end.slice(0, 19).replace("T", " ")} UTC</small>
           </p>
+          {data.sandbox !== undefined && (
+            <section
+              aria-label="Test subscriptions"
+              className="my-4 rounded-lg border p-3 text-xs"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-semibold">Subscription events</h3>
+                <Badge variant="outline">Stripe sandbox</Badge>
+              </div>
+              <p className="my-2 text-muted-foreground">
+                Last 10 test events across all months, newest first. Delivery
+                can be delayed. These events never change access or create
+                charges.
+              </p>
+              {data.sandbox === null ? (
+                <p role="alert">
+                  Event history unavailable. Refresh usage to retry.
+                </p>
+              ) : !data.sandbox.length ? (
+                <p>Waiting for the first verified event.</p>
+              ) : (
+                <ol className="divide-y">
+                  {data.sandbox.map((event, i) => (
+                    <li
+                      key={i}
+                      className="flex flex-wrap items-center justify-between gap-2 py-2"
+                    >
+                      <div>
+                        <b className="capitalize">
+                          {event.plan} ·{" "}
+                          {event.term === "year" ? "Annual" : "Monthly"}
+                        </b>
+                        <div>
+                          {event.action} · {event.status.replaceAll("_", " ")}
+                          {event.ending && event.status !== "canceled"
+                            ? " · Cancels at period end"
+                            : ""}
+                        </div>
+                      </div>
+                      <time
+                        className="tabular-nums text-muted-foreground"
+                        dateTime={event.created}
+                      >
+                        {event.created.slice(0, 19).replace("T", " ")} UTC
+                      </time>
+                    </li>
+                  ))}
+                </ol>
+              )}
+            </section>
+          )}
           <TeamCaps
             key={org + ":" + user + ":" + data.start}
             statement={data}

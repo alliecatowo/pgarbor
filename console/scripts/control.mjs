@@ -24,6 +24,7 @@ const files = [
   "015-query-disconnects",
   "016-team-run-limits",
   "017-sql-failure-reasons",
+  "018-sandbox-events",
 ];
 async function control(mode) {
   if (
@@ -114,6 +115,13 @@ async function control(mode) {
       const {
         rows: [checks],
       } = await client.query(`SELECT
+ has_table_privilege('pgarbor_web','public.pga_sandbox_events','SELECT')
+ AND has_column_privilege('pgarbor_web','public.pga_sandbox_events','event_id','INSERT')
+ AND NOT has_column_privilege('pgarbor_web','public.pga_sandbox_events','received_at','INSERT')
+ AND NOT has_any_column_privilege('pgarbor_worker','public.pga_sandbox_events','SELECT,INSERT')
+ AND NOT EXISTS (SELECT FROM unnest(ARRAY['pgarbor_web','pgarbor_worker']) r(name)
+   WHERE has_any_column_privilege(r.name,'public.pga_sandbox_events','UPDATE')
+   OR has_table_privilege(r.name,'public.pga_sandbox_events','DELETE,TRUNCATE')) AS sandbox,
  has_table_privilege('pgarbor_web','public.pga_run_limits','SELECT')
  AND has_column_privilege('pgarbor_web','public.pga_run_limits','monthly','INSERT')
  AND NOT has_column_privilege('pgarbor_web','public.pga_run_limits','at','INSERT')
