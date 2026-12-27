@@ -6,10 +6,11 @@ if [[ "${1:-}" == sentry-test ]]; then
   env -u PGARBOR_SENTRY_DSN -u PGARBOR_TENANTS pnpm install --frozen-lockfile
   exec node scripts/sentry-test.mjs
 fi
-if [[ "${1:-}" == reconcile-sandbox ]]; then
+if [[ "${1:-}" == reconcile-sandbox || "${1:-}" == reconcile-invoices ]]; then
   [[ $# == 1 ]] || exit 2
   cd console
   env -u PGARBOR_TENANTS pnpm install --frozen-lockfile >&2
+  if [[ "$1" == reconcile-invoices ]]; then exec node scripts/sandbox-reconcile.mjs "$1"; fi
   exec node scripts/sandbox-reconcile.mjs
 fi
 if [[ "${1:-}" == tenants ]]; then
@@ -128,7 +129,7 @@ if [[ "${1:-}" == worker || "${1:-}" == projects ]]; then
   fi
   exec node worker/start.mjs start
 fi
-case "${1:-dev}" in dev|build|check) ;; *) echo "Usage: mise run platform [dev|build|check|sentry-test|ledger|database|tenants|reconcile-sandbox|operator|worker|projects|monitor|archive-canary|backup|restore|restore-check|restore-drill|restore-report|recover-project]" >&2; exit 2;; esac
+case "${1:-dev}" in dev|build|check) ;; *) echo "Usage: mise run platform [dev|build|check|sentry-test|ledger|database|tenants|reconcile-sandbox|reconcile-invoices|operator|worker|projects|monitor|archive-canary|backup|restore|restore-check|restore-drill|restore-report|recover-project]" >&2; exit 2;; esac
 env -u PGARBOR_TENANTS mise run wasm
 cd console
 env -u PGARBOR_TENANTS pnpm install --frozen-lockfile

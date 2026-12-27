@@ -205,17 +205,19 @@ try {
     mode: 0o600,
   });
   try {
-    const check = spawnSync(process.execPath, [script, "reconcile-sandbox"], {
-      env: { ...env, HOME: dir },
-      encoding: "utf8",
-      timeout: 15000,
-    });
-    expect(check.status).toBe(1);
-    const result = JSON.parse(check.stdout);
-    expect(result.ok).toBe(false);
-    expect(result.checks).toEqual([
-      { tenant: 1, binding: 1, result: "no_event" },
-    ]);
+    for (const command of ["reconcile-sandbox", "reconcile-invoices"]) {
+      const check = spawnSync(process.execPath, [script, command], {
+        env: { ...env, HOME: dir },
+        encoding: "utf8",
+        timeout: 15000,
+      });
+      expect(check.status).toBe(1);
+      const result = JSON.parse(check.stdout);
+      expect(result.ok).toBe(false);
+      expect(result.checks).toEqual([
+        { tenant: 1, binding: 1, result: "no_event" },
+      ]);
+    }
   } finally {
     await rm(sandboxFile);
   }
