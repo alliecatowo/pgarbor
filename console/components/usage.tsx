@@ -149,14 +149,14 @@ export default function Usage({ org, user }: { org: string; user: string }) {
             </section>
           )}
           <TeamCaps
-            key={org + ":" + user + ":" + data.start}
+            key={"caps:" + org + ":" + user + ":" + data.start}
             statement={data}
             user={user}
             refresh={() => mutate()}
           />
           {sql.runs > 0 && (
             <ServerUsage
-              key={org + ":" + user + ":" + data.start}
+              key={"sql:" + org + ":" + user + ":" + data.start}
               lines={lines}
               total={sql}
             />

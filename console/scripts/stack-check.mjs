@@ -361,7 +361,12 @@ try {
       },
     ]);
     expect(statement.canEditLimits).toBe(true);
-    await caps.locator("summary").first().click();
+    await expect(caps).toHaveCount(1);
+    const teamRow = caps.locator(":scope > details");
+    await expect(teamRow).toHaveCount(1);
+    await expect(teamRow.locator("summary")).toContainText("5 runs");
+    await teamRow.locator("summary").click();
+    await expect(teamRow).toHaveJSProperty("open", true);
     await expect(caps.getByText("#4 · 5 → No cap")).toBeVisible();
     await expect(caps.getByText(/^Actor ID ·/)).toHaveCount(4);
     const actorId = (
