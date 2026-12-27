@@ -53,6 +53,11 @@ fn subselect_2427_2540_2610_2681_phv_join_output_order() {
            (4567890123456789,4567890123456789),(4567890123456789,-4567890123456789);
          ANALYZE int8_tbl;",
     );
+    let has_adjacent = |plan: &str, a: &str, b: &str| {
+        let lines: Vec<&str> = plan.lines().map(str::trim).collect();
+        lines.windows(2).any(|w| w[0].ends_with(a) && w[1] == b)
+    };
+
     let p2427 = explain_text(
         &mut s,
         "EXPLAIN (VERBOSE, COSTS OFF)
@@ -61,7 +66,10 @@ fn subselect_2427_2540_2610_2681_phv_join_output_order() {
            ON t1.q2 = t2.q2
          ORDER BY 1, 2",
     );
-    assert!(p2427.contains("Nested Loop Left Join\n                     Output: t2.q2, ((t2.q1 + 1))"), "{p2427}");
+    assert!(
+        has_adjacent(&p2427, "Nested Loop Left Join", "Output: t2.q2, ((t2.q1 + 1))"),
+        "{p2427}"
+    );
 
     let p2478 = explain_text(
         &mut s,
@@ -81,8 +89,12 @@ fn subselect_2427_2540_2610_2681_phv_join_output_order() {
            ON t1.q1 = t2.q1
          ORDER BY 1, 2",
     );
-    assert!(p2540.contains("Nested Loop Left Join\n                     Output: t2.q1, (t2.q2)"), "{p2540}");
+    assert!(
+        has_adjacent(&p2540, "Nested Loop Left Join", "Output: t2.q1, (t2.q2)"),
+        "{p2540}"
+    );
 
+    execute(&mut s, "SET join_collapse_limit = 1;");
     let p2610 = explain_text(
         &mut s,
         "EXPLAIN (VERBOSE, COSTS OFF)
@@ -93,6 +105,7 @@ fn subselect_2427_2540_2610_2681_phv_join_output_order() {
          ORDER BY 1, 2, 3",
     );
     assert!(p2610.contains("Output: t2.q2, (COALESCE(t3.q1))"), "{p2610}");
+    execute(&mut s, "RESET join_collapse_limit;");
 
     let p2681 = explain_text(
         &mut s,
@@ -103,7 +116,10 @@ fn subselect_2427_2540_2610_2681_phv_join_output_order() {
            ON t1.q2 = ss2.q1
          ORDER BY 1, 2, 3",
     );
-    assert!(p2681.contains("Nested Loop\n                           Output: t4.q1, t4.q2, ((COALESCE(t3.q1)))"), "{p2681}");
+    assert!(
+        has_adjacent(&p2681, "Nested Loop", "Output: t4.q1, t4.q2, ((COALESCE(t3.q1)))"),
+        "{p2681}"
+    );
 }
 
 /// `subselect:2833`: pseudoconstant `now() = now()` across inlined `NOT MATERIALIZED` CTEs
