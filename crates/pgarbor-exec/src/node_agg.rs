@@ -2586,4 +2586,73 @@ mod tests {
         assert_eq!(order.slots.len(), 4);
         assert!(order.emit_order().is_empty());
     }
+
+    #[test]
+    fn nondeterministic_collation_groups_merge_and_keep_first_representative() -> Result<()> {
+        use pgarbor_catalog::ddl::ext_spec::{DefItem, DefVal, QName};
+        let (mut kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let def = |name: &str, val: &str| DefItem {
+            name: name.to_string(),
+            value: Some(DefVal::Str(val.to_string())),
+            pos: None,
+            arg_pos: None,
+        };
+        let mut coll_oid = 0;
+        let (_, env) = pgarbor_catalog::testing::run(&mut kv, &env, |t| {
+            coll_oid = t
+                .create_collation(
+                    false,
+                    &QName::new(None, "ci"),
+                    None,
+                    &[def("provider", "icu"), def("locale", "und-u-ks-level2"), def("deterministic", "false")],
+                )?
+                .expect("ci collation");
+            Ok(())
+        })?;
+        let key_expr = BoundExpr { collation: coll_oid, ..BoundExpr::input_ref(0, text()) };
+        for (input, want_rep, sorted) in [
+            (
+                vec![
+                    vec![Datum::Text("b".into()), Datum::Int4(1)],
+                    vec![Datum::Text("B".into()), Datum::Int4(2)],
+                    vec![Datum::Text("".into()), Datum::Int4(3)],
+                ],
+                "b",
+                false,
+            ),
+            (
+                vec![
+                    vec![Datum::Text("B".into()), Datum::Int4(2)],
+                    vec![Datum::Text("b".into()), Datum::Int4(1)],
+                    vec![Datum::Text("".into()), Datum::Int4(3)],
+                ],
+                "B",
+                false,
+            ),
+            (
+                vec![
+                    vec![Datum::Text("B".into()), Datum::Int4(2)],
+                    vec![Datum::Text("b".into()), Datum::Int4(1)],
+                    vec![Datum::Text("".into()), Datum::Int4(3)],
+                ],
+                "B",
+                true,
+            ),
+        ] {
+            let mut op = operator(input, vec![key_expr.clone()], vec![count_star(), sum_int4(1)], None, sorted)?;
+            let guc = NoGuc;
+            let services = NoServices;
+            let rng = Cell::new(12345u128);
+            let se = SessionEnv::new(env.clone(), pgarbor_types::IoConfig::default(), &guc, &services, &rng, 0, 0);
+            let mut txn = MemTxn::new();
+            let mut cx = ExecContext::new(&mut txn, se);
+            let mut rt = Runtime::default();
+            let mut ex = Executor::new(&mut rt, &mut cx);
+            let rows = drain(&mut op, &mut ex)?;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0], vec![Datum::Text(want_rep.into()), Datum::Int8(2), Datum::Int8(3)]);
+            assert_eq!(rows[1], vec![Datum::Text("".into()), Datum::Int8(1), Datum::Int8(3)]);
+        }
+        Ok(())
+    }
 }

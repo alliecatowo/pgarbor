@@ -213,4 +213,66 @@ mod tests {
         assert_eq!(fields[0].type_oid, 23);
         assert_eq!(fields[0].format, 0);
     }
+
+    #[test]
+    fn row_fields_broadcast_single_and_apply_per_column_formats() {
+        let col = |name: &str, type_oid: u32| ColumnInfo {
+            record_shape: -1,
+            name: name.to_string(),
+            type_oid,
+            type_mod: -1,
+            type_len: 4,
+            table_oid: 0,
+            column_attnum: 0,
+        };
+        let cols = vec![col("a", 23), col("b", 25), col("c", 16)];
+        let empty: Vec<i16> = row_fields(&cols, &[]).into_iter().map(|f| f.format).collect();
+        let single_bin: Vec<i16> = row_fields(&cols, &[FormatCode::Binary]).into_iter().map(|f| f.format).collect();
+        let mixed: Vec<i16> = row_fields(&cols, &[FormatCode::Text, FormatCode::Binary, FormatCode::Text])
+            .into_iter()
+            .map(|f| f.format)
+            .collect();
+        assert_eq!(empty, vec![0, 0, 0]);
+        assert_eq!(single_bin, vec![1, 1, 1]);
+        assert_eq!(mixed, vec![0, 1, 0]);
+    }
+
+    #[test]
+    fn error_cycle_and_finish_cycle_emit_notices_error_status_ready_in_order() {
+        use std::io::Read;
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Duration;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+        let (server, _) = listener.accept().expect("accept");
+        let cfg = crate::config::ServerConfig::loopback("main");
+        let mut io = ConnIo::new(crate::transport::Stream::Tcp(server), 1, &cfg).expect("conn_io");
+        let mut reporter = ParamReporter::new(&[("application_name".into(), "init".into())]);
+        let notice = PgError::new(pgarbor_common::SqlState::SUCCESSFUL_COMPLETION, "heads up")
+            .with_severity(pgarbor_common::Severity::Notice);
+        let err = PgError::new(pgarbor_common::SqlState::DIVISION_BY_ZERO, "division by zero");
+        send_error_cycle(
+            &mut io,
+            &mut reporter,
+            &[notice],
+            &err,
+            &[("application_name".into(), "next".into())],
+        )
+        .expect("send error cycle");
+        finish_cycle(&mut io, &mut reporter, TxnStatus::Idle).expect("finish cycle");
+        drop(io);
+
+        let mut buf = Vec::new();
+        client.read_to_end(&mut buf).expect("read");
+        let mut pos = 0;
+        let mut tags = Vec::new();
+        while pos < buf.len() {
+            tags.push(buf[pos]);
+            let len = u32::from_be_bytes([buf[pos + 1], buf[pos + 2], buf[pos + 3], buf[pos + 4]]) as usize;
+            pos += 1 + len;
+        }
+        assert_eq!(tags, vec![b'N', b'E', b'S', b'Z']);
+    }
 }
