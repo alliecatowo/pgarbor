@@ -28,7 +28,7 @@ pgarbor exec pgarbor-copy.pga -b main -c 'SELECT price FROM shows WHERE id = 1'
 pgarbor exec pgarbor-copy.pga -b ticket-price -c 'SELECT price FROM shows WHERE id = 1'
 ```
 
-Expect 20 on main and 25 on ticket-price after one update. To continue, open **Files**, choose the saved file and select **Replace workspace**. The console checks the file in a new browser worker and opens main. Switch branches to return to your change. You can also open a verified project download from the private pilot.
+Expect 20 on main and 25 on ticket-price after one update. To continue, open **Files**, choose the saved file and select **ticket-price** under **Open branch**. Check the table list and select **Replace workspace** to return directly to your change. You can also open a verified project download from the private pilot.
 
 Use trusted development files up to 16 MiB with a main branch and the default postgres login and database. The console works on a local copy. It leaves the original alone. A saved file includes all branches, roles, snapshots and potentially old data. Keep it private. SQL editor text and query history stay behind.
 
