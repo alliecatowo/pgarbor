@@ -335,6 +335,29 @@ The control database stores the event ID, organization ID, a digest of the bindi
 
 Run `mise run platform projects browser` for signed local fixtures, retries, role changes, isolation, mobile display and export checks. This test never contacts Stripe.
 
+### Reconcile Stripe sandbox subscriptions
+
+Run this read-only check on a trusted operator host after enabling [subscription events](#stripe-sandbox-subscription-events). Use the same configuration revision as the running receiver. Sign the mise-managed Stripe CLI into the intended sandbox with its default profile. The command passes only `HOME` and `PATH` to Stripe and never forwards the tenant configuration, webhook secrets or API key environment variables. Run `mise run pricing` to check the catalog first.
+
+- For a managed directory, set `PGARBOR_TENANTS`, run `mise run platform tenants`, then run `mise run platform reconcile-sandbox`.
+- For the private stack, leave the stack running. Use the same stack home and database port, then run `mise run stack reconcile-sandbox` from another shell.
+
+For each configured binding with an unambiguous event, the command [retrieves just that subscription](https://docs.stripe.com/api/subscriptions/retrieve). It verifies the customer and subscription IDs and runs the same test-mode and catalog checks as the receiver. The report compares the plan, term, status and cancellation-at-period-end flag. It reads the event state again after the lookup. It never creates subscriptions or changes access.
+
+The JSON lists one-based tenant and binding positions in configuration order. Keep the report with the configuration revision so those positions remain meaningful. Exit zero requires at least one check and a match for every configured binding. Database or configuration failures can stop the check without a report.
+
+| Result | Operator action |
+| --- | --- |
+| `match` | The four fields agreed at the check. Review invoices and payment state separately. |
+| `no_event` | Verify the mapping and resend a matching signed sandbox event. |
+| `ambiguous` | Conflicting snapshots share the newest timestamp. Inspect Stripe directly. Receipt order cannot establish which state came last. |
+| `changed_during_check` | Repeat after delivery settles. |
+| `lookup_failed` | Check CLI sign-in, sandbox selection and connectivity. |
+| `invalid_subscription` | Check the customer, subscription, test mode, quantity and active price against the catalog. |
+| `drift` | Inspect the named fields in `differences`, review missing deliveries and resend the relevant event. |
+
+This check cannot prove complete delivery, payment or entitlement. A missed change that later reversed can still produce a match. Never grant service or collect money from this report.
+
 ### Monthly usage
 
 An organization owner can open **Teams → Monthly usage** for this month or last month. Project activity covers **only enabled teams they currently belong to** in the active organization. Membership changes affect historical visibility. Refresh after exporting a file. **Usage JSON** saves the displayed snapshot locally with organization, team and project identifiers. Treat names and usage as private.
