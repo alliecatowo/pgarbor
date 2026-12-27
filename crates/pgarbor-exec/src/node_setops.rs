@@ -679,4 +679,93 @@ mod tests {
         assert_eq!(to_ints(&got.1), vec![1, 2]);
         Ok(())
     }
+
+    #[test]
+    fn nondeterministic_collation_distinct_and_setops_keep_first_row() -> Result<()> {
+        use pgarbor_catalog::ddl::ext_spec::{DefItem, DefVal, QName};
+        let (mut kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let def = |name: &str, val: &str| DefItem {
+            name: name.to_string(),
+            value: Some(DefVal::Str(val.to_string())),
+            pos: None,
+            arg_pos: None,
+        };
+        let mut coll_oid = 0;
+        let (_, env) = pgarbor_catalog::testing::run(&mut kv, &env, |t| {
+            coll_oid = t
+                .create_collation(
+                    false,
+                    &QName::new(None, "ci"),
+                    None,
+                    &[def("provider", "icu"), def("locale", "und-u-ks-level2"), def("deterministic", "false")],
+                )?
+                .expect("ci collation");
+            Ok(())
+        })?;
+        let text_rows = |xs: &[&str]| -> Vec<Row> { xs.iter().map(|s| vec![Datum::Text((*s).into())]).collect() };
+        let key_ci = || KeySpec { types: vec![TypeId::TEXT], collations: vec![coll_oid], slots: vec![0] };
+        let run = |f: &mut dyn FnMut(&mut Executor) -> Result<Vec<Row>>| -> Result<Vec<Row>> {
+            let cell = Cell::new(1u128);
+            let g = NoGuc;
+            let s = NoServices;
+            let mut txn = MemTxn::new();
+            let se = SessionEnv::new(env.clone(), IoConfig::default(), &g, &s, &cell, 0, 0);
+            let mut cx = ExecContext::new(&mut txn, se);
+            let mut rt = Runtime::default();
+            let mut ex = Executor::new(&mut rt, &mut cx);
+            f(&mut ex)
+        };
+        for hashed in [true, false] {
+            let got = run(&mut |ex| {
+                let mut op = DistinctOp {
+                    hashed,
+                    input: Box::new(VecSource { rows: text_rows(&["B", "b", ""]), pos: 0 }),
+                    key: key_ci(),
+                    seen: HashSet::new(),
+                    groups: None,
+                    last: None,
+                    emitted: None,
+                    by_comparison: None,
+                    counter: 0,
+                    memory: None,
+                    key_cols: Vec::new(),
+                    hash_procs: None,
+                    expected: 0.0,
+                };
+                drain(ex, &mut op)
+            })?;
+            assert_eq!(got, text_rows(&["B", ""]));
+        }
+        let inter = run(&mut |ex| {
+            let mut op = SetOpOp {
+                cmd: SetOpCmd::Intersect,
+                left: Box::new(VecSource { rows: text_rows(&["b", "x"]), pos: 0 }),
+                right: Box::new(VecSource { rows: text_rows(&["B"]), pos: 0 }),
+                key: key_ci(),
+                index: HashMap::new(),
+                groups: VecDeque::new(),
+                filled: false,
+                pending: 0,
+                counter: 0,
+            };
+            drain(ex, &mut op)
+        })?;
+        assert_eq!(inter, text_rows(&["b"]));
+        let exc = run(&mut |ex| {
+            let mut op = SetOpOp {
+                cmd: SetOpCmd::Except,
+                left: Box::new(VecSource { rows: text_rows(&["b", "x"]), pos: 0 }),
+                right: Box::new(VecSource { rows: text_rows(&["B"]), pos: 0 }),
+                key: key_ci(),
+                index: HashMap::new(),
+                groups: VecDeque::new(),
+                filled: false,
+                pending: 0,
+                counter: 0,
+            };
+            drain(ex, &mut op)
+        })?;
+        assert_eq!(exc, text_rows(&["x"]));
+        Ok(())
+    }
 }

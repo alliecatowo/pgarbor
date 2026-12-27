@@ -308,15 +308,10 @@ impl<'c> WriteTxn<'c> {
         if self.dirty.is_empty() {
             return Ok(());
         }
-        let ps = self.pager.page_size();
-        let mut images: Vec<(PageId, Vec<u8>)> = Vec::with_capacity(self.dirty.len());
-        for (id, page) in self.dirty.iter() {
-            images.push((PageId(*id), encode_page(ps, page)?));
-        }
-        self.pager.write_pages(&mut images)?;
+        self.pager.write_dirty_pages(&self.dirty)?;
         // Only after the write succeeded do the pages change state.
-        for (id, _) in images.iter() {
-            self.spilled.insert(id.0);
+        for &id in self.dirty.keys() {
+            self.spilled.insert(id);
         }
         self.dirty.clear();
         self.dirty_bytes = 0;
@@ -349,24 +344,21 @@ impl<'c> WriteTxn<'c> {
         let page_count = self.base.page_count.max(highest);
         let ps = self.pager.page_size();
 
-        // Step 2: encode this txn's still-dirty pages, acquire `slot_sync` (lock order:
-        // `writer -> slot_sync -> write_mu`), and write them together with ALL pending deferred
-        // and in-flight pages. Failure does not poison and leaves unwritten pages readable.
-        let mut images: Vec<(PageId, Vec<u8>)> = Vec::with_capacity(self.dirty.len());
-        for (id, page) in self.dirty.iter() {
-            images.push((PageId(*id), encode_page(ps, page)?));
-        }
+        // Step 2: acquire `slot_sync` (lock order: `writer -> slot_sync -> write_mu`), and write
+        // this txn's still-dirty pages directly into coalesced run buffers together with ALL
+        // pending deferred and in-flight pages. Failure does not poison and leaves unwritten pages
+        // readable.
         let dur = self.inner.slot_sync.lock().unwrap_or_else(|e| e.into_inner());
         self.inner.check_writable()?;
         self.inner.flush_requested.store(false, Ordering::Release);
-        self.pager.flush_deferred_with(&mut images)?;
-        drop(images);
+        self.pager.flush_deferred_with_dirty(&self.dirty)?;
 
-        // Step 3: make all pages (this txn's and any earlier deferred commits') durable before the
-        // superblock can reference them.
+        // Step 3: order all pages (this txn's and any earlier deferred commits') strictly before
+        // the superblock write. Uses `F_BARRIERFSYNC` on Apple platforms (`sync_data()` elsewhere)
+        // followed by a full `sync_data()` (`F_FULLFSYNC`) in Step 5 after the superblock write.
         if self.inner.syncing()
-            && let Err(e) = self.pager.sync_data() {
-                self.inner.poison(format!("fsync after page writes failed: {}", e.message));
+            && let Err(e) = self.pager.sync_barrier() {
+                self.inner.poison(format!("fsync before superblock write failed: {}", e.message));
                 return Err(e);
             }
 

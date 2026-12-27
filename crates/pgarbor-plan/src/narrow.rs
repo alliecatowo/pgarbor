@@ -343,10 +343,13 @@ impl Cutter<'_, '_> {
                     _ => None,
                 };
                 let apart = matches!(&node.kind, NodeKind::Project(n) if n.scan.as_ref().is_some_and(|scan| !scan.merged));
-                let kept = match boundary.filter(|_| mode == Mode::Small) {
+                let mut kept = match boundary.filter(|_| mode == Mode::Small) {
                     Some(entry) => kept_targets(exprs, &self.in_named_order(entry, &node.vars, need)),
                     None => kept_targets(exprs, need),
                 };
+                if matches!(node.kind, NodeKind::ProjectSet(_)) && mode == Mode::Projects && !shows_junk {
+                    reorder_split_srfs(exprs, &mut kept);
+                }
                 let exprs = pick(exprs, &kept);
                 let (input, slot) = match &mut node.kind {
                     NodeKind::Project(n) => (&mut n.input, &mut n.exprs),
@@ -576,7 +579,18 @@ impl Cutter<'_, '_> {
     fn in_shown_order(&self, node: &PlanNode, need: &[usize], slots: Vec<usize>) -> (Vec<usize>, Vec<usize>) {
         let mut both: Vec<(usize, usize)> = need.iter().copied().zip(slots).collect();
         match &node.kind {
-            NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) => {}
+            NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) => {
+                // PG appends PlaceHolderVars (`RangeKind::Computed`) after plain Vars in join
+                // targetlists (`subselect:2427, 2540, 2610, 2681`), while keeping `need` order
+                // among plain Vars (`subselect:2276, 2478`, `join:11392`).
+                let is_phv = |slot: usize| {
+                    matches!(
+                        node.vars.get(slot).map(|e| &e.kind),
+                        Some(ExprKind::Column(c)) if c.levels_up == 0 && self.st.computed.contains_key(&(node.level, c.rt_index))
+                    )
+                };
+                both.sort_by_key(|b| is_phv(b.1));
+            }
             NodeKind::SeqScan(_)
             | NodeKind::IndexScan(_)
             | NodeKind::BitmapHeapScan(_)
@@ -676,6 +690,21 @@ fn drops_junk_of_project_set(node: &PlanNode) -> bool {
         && node.level == p.input.level
         && p.exprs.len() < p.input.width()
         && p.exprs.iter().enumerate().all(|(i, e)| matches!(&e.kind, ExprKind::InputRef(slot) if *slot as usize == i))
+}
+
+/// Match PG `split_pathtarget_at_srfs` (`subselect:1572`): when `planner::project_inner_srfs`
+/// appended set-returning calls after pass-through `InputRef`s, place the SRFs first.
+fn reorder_split_srfs(exprs: &[BoundExpr], kept: &mut [usize]) {
+    let is_srf = |i: usize| matches!(exprs.get(i).map(|e| &e.kind), Some(ExprKind::FuncCall(f)) if f.retset);
+    let is_ref = |i: usize| matches!(exprs.get(i).map(|e| &e.kind), Some(ExprKind::InputRef(_)));
+    if !kept.iter().all(|&i| is_ref(i) || is_srf(i)) {
+        return;
+    }
+    let Some(first_srf) = kept.iter().position(|&i| is_srf(i)) else { return };
+    if first_srf == 0 || !kept[first_srf..].iter().all(|&i| is_srf(i)) {
+        return;
+    }
+    kept.rotate_left(first_srf);
 }
 
 /// The targets that stay: those read, then those evaluated for their effects or for the rows they make.
@@ -1222,6 +1251,140 @@ mod tests {
             };
             assert_eq!(proj.input.vars.len(), 3);
             assert_eq!(outer_hj.outer.vars, vec![t2_q2, t2_q1]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn project_set_reorders_split_inner_srfs_first() -> Result<()> {
+        with_state(|st| {
+            let f1 = BoundExpr::column(0, 1, 1, TypeId::INT4);
+            let srf = BoundExpr::new(
+                ExprKind::FuncCall(Box::new(pgarbor_sql::ir::FuncCallExpr {
+                    func: 1067,
+                    name: "generate_series".into(),
+                    args: vec![
+                        BoundExpr::constant(Datum::Int4(1), TypeId::INT4),
+                        BoundExpr::constant(Datum::Int4(50), TypeId::INT4),
+                    ],
+                    variadic: false,
+                    retset: true,
+                    volatility: Volatility::Immutable,
+                    strict: true,
+                    is_cast_call: false,
+                    sql_extract: false,
+                    sql_normalize: false,
+                    sql_at_time_zone: false,
+                    sql_at_local: false,
+                    identity_next: false,
+                    input_collation: 0,
+                    packed_arg: false,
+                    written_args: None,
+                })),
+                TypeId::INT4,
+            );
+            let mut input = PlanNode::new(
+                NodeKind::ValuesScan(ValuesScan::new(vec![vec![BoundExpr::constant(Datum::Int4(1), TypeId::INT4)]], None)),
+                vec![OutCol { name: "f1".into(), ty: TypeId::INT4 }],
+            );
+            input.vars = vec![f1.clone()];
+            let mut ps = PlanNode::new(
+                NodeKind::ProjectSet(Box::new(ProjectSetNode {
+                    input,
+                    exprs: vec![BoundExpr::input_ref(0, TypeId::INT4), srf.clone()],
+                })),
+                vec![OutCol { name: "f1".into(), ty: TypeId::INT4 }, OutCol { name: "?column?".into(), ty: TypeId::INT4 }],
+            );
+            ps.vars = vec![f1.clone(), srf.clone()];
+            let mut top = PlanNode::new(
+                NodeKind::Project(Box::new(ProjectNode::new(
+                    ps,
+                    vec![BoundExpr::input_ref(0, TypeId::INT4), BoundExpr::input_ref(1, TypeId::INT4)],
+                ))),
+                vec![OutCol { name: "f1".into(), ty: TypeId::INT4 }, OutCol { name: "g".into(), ty: TypeId::INT4 }],
+            );
+            top.vars = vec![f1.clone(), srf.clone()];
+            cut_plan(st, &mut top)?;
+            let NodeKind::Project(p) = &top.kind else { return Err(PgError::internal("expected Project")) };
+            let NodeKind::ProjectSet(ps) = &p.input.kind else { return Err(PgError::internal("expected ProjectSet")) };
+            assert_eq!(p.input.vars, vec![srf, f1]);
+            assert_eq!(p.exprs, vec![BoundExpr::input_ref(1, TypeId::INT4), BoundExpr::input_ref(0, TypeId::INT4)]);
+            assert_eq!(ps.exprs.len(), 2);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn cut_join_places_computed_phvs_after_plain_vars() -> Result<()> {
+        use crate::plan::HashJoinNode;
+        use std::rc::Rc;
+
+        with_state(|st| {
+            let t2_q1 = BoundExpr::column(0, 2, 1, TypeId::INT8);
+            let t2_q2 = BoundExpr::column(0, 2, 2, TypeId::INT8);
+            let phv = BoundExpr::column(0, 4, 1, TypeId::INT8);
+            let t1_q2 = BoundExpr::column(0, 1, 2, TypeId::INT8);
+            st.computed.insert(
+                (0, 4),
+                Rc::new(crate::placeholder::Computed { exprs: vec![(1, t2_q1.clone())], members: vec![3] }),
+            );
+            let make_scan = |cols: Vec<(BoundExpr, &str)>| {
+                let vars: Vec<BoundExpr> = cols.iter().map(|(e, _)| e.clone()).collect();
+                let out: Vec<OutCol> = cols.into_iter().map(|(_, n)| OutCol { name: n.into(), ty: TypeId::INT8 }).collect();
+                let mut n = PlanNode::new(NodeKind::ValuesScan(ValuesScan::new(Vec::new(), None)), out);
+                n.vars = vars;
+                n
+            };
+            let eq = OpRef_eq();
+            let mut inner_j = PlanNode::new(
+                NodeKind::HashJoin(Box::new(HashJoinNode {
+                    inner_unique: false,
+                    join_type: JoinType::Left,
+                    outer: make_scan(vec![(t2_q1.clone(), "q1"), (t2_q2.clone(), "q2")]),
+                    inner: make_scan(vec![(phv.clone(), "x")]),
+                    outer_keys: vec![t2_q1],
+                    inner_keys: vec![BoundExpr::column(0, 3, 2, TypeId::INT8)],
+                    eq_ops: vec![eq.clone()],
+                    qual: None,
+                    parallel: false,
+                })),
+                vec![
+                    OutCol { name: "q1".into(), ty: TypeId::INT8 },
+                    OutCol { name: "q2".into(), ty: TypeId::INT8 },
+                    OutCol { name: "x".into(), ty: TypeId::INT8 },
+                ],
+            );
+            inner_j.vars = vec![BoundExpr::column(0, 2, 1, TypeId::INT8), t2_q2.clone(), phv.clone()];
+            let mut outer_j = PlanNode::new(
+                NodeKind::HashJoin(Box::new(HashJoinNode {
+                    inner_unique: false,
+                    join_type: JoinType::Right,
+                    outer: inner_j,
+                    inner: make_scan(vec![(t1_q2.clone(), "q2")]),
+                    outer_keys: vec![t2_q2.clone()],
+                    inner_keys: vec![t1_q2.clone()],
+                    eq_ops: vec![eq],
+                    qual: None,
+                    parallel: false,
+                })),
+                vec![
+                    OutCol { name: "q1".into(), ty: TypeId::INT8 },
+                    OutCol { name: "q2".into(), ty: TypeId::INT8 },
+                    OutCol { name: "x".into(), ty: TypeId::INT8 },
+                    OutCol { name: "q2".into(), ty: TypeId::INT8 },
+                ],
+            );
+            outer_j.vars = vec![BoundExpr::column(0, 2, 1, TypeId::INT8), t2_q2.clone(), phv.clone(), t1_q2];
+            let mut cutter = Cutter { st, columns: HashMap::new() };
+            let _ = cutter.cut(&mut outer_j, &[3, 2], Mode::Small)?;
+            let outer_node = match &outer_j.kind {
+                NodeKind::Project(p) => &p.input,
+                _ => &outer_j,
+            };
+            let NodeKind::HashJoin(ohj) = &outer_node.kind else {
+                return Err(PgError::internal("expected outer HashJoin"));
+            };
+            assert_eq!(ohj.outer.vars, vec![t2_q2, phv], "plain Var must precede Computed PHV");
             Ok(())
         })
     }

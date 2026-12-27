@@ -1221,6 +1221,21 @@ impl Problem {
         }
         self.note_sources();
         self.note_lateral();
+        // Replace unread outer-column outputs deferred by `build::without_unread_outputs`
+        // now that `reads` and `needed` reflect all lateral references (PG `remove_unused_subquery_outputs`).
+        for id in self.base.iter() {
+            let is_simple_tableless = self
+                .entry(id)
+                .and_then(Entry::scan)
+                .is_some_and(|s| matches!(&s.source, ScanSource::Subquery(sub) if is_simple_tableless_logical(sub)));
+            if !is_simple_tableless || self.needed.contains_key(&(id, 0)) {
+                continue;
+            }
+            let needed = &self.needed;
+            if let Some(node) = self.entries.get_mut(id as usize).and_then(Option::as_mut).and_then(|e| e.node.as_mut()) {
+                null_unread_in_tableless(node, id, needed);
+            }
+        }
         Ok(())
     }
 
@@ -1245,6 +1260,84 @@ impl Problem {
                 self.note_needed(&BoundExpr::column(0, id, attnum, TypeId::of(0)), above());
             }
         }
+    }
+}
+
+fn is_simple_tableless_logical(mut lp: &LogicalPlan) -> bool {
+    if let LogicalNode::Limit(l) = &lp.node {
+        lp = &l.input;
+    }
+    if let LogicalNode::Project(p) = &lp.node {
+        lp = &p.input;
+    }
+    matches!(&lp.node, LogicalNode::Scan(s) if matches!(s.source, ScanSource::OneRow) && s.quals.is_empty())
+}
+
+fn reads_outer_col(e: &BoundExpr) -> bool {
+    e.any(&mut |x| matches!(&x.kind, ExprKind::Column(c) if c.levels_up > 0))
+}
+
+fn null_unread_exprs(
+    exprs: &mut [BoundExpr],
+    vars: &mut [BoundExpr],
+    id: u32,
+    needed: &std::collections::HashMap<(u32, i16), Relids>,
+) -> Vec<(usize, BoundExpr)> {
+    let mut nulled = Vec::new();
+    for (i, e) in exprs.iter_mut().enumerate() {
+        let attnum = (i + 1) as i16;
+        if !needed.contains_key(&(id, attnum))
+            && !matches!(&e.kind, ExprKind::Const(pgarbor_types::Datum::Null))
+            && !e.contains_srf()
+            && !crate::cte::calls_volatile(e)
+            && reads_outer_col(e)
+        {
+            let null_expr = BoundExpr::null(e.ty);
+            *e = null_expr.clone();
+            if let Some(v) = vars.get_mut(i) {
+                *v = null_expr.clone();
+            }
+            nulled.push((i, null_expr));
+        }
+    }
+    nulled
+}
+
+fn null_unread_in_tableless(
+    node: &mut PlanNode,
+    id: u32,
+    needed: &std::collections::HashMap<(u32, i16), Relids>,
+) -> Vec<(usize, BoundExpr)> {
+    match &mut node.kind {
+        crate::plan::NodeKind::Project(p) if p.scan.is_some() => {
+            let nulled = null_unread_in_tableless(&mut p.input, id, needed);
+            for (i, null_expr) in &nulled {
+                if let Some(e) = p.exprs.get_mut(*i) && !matches!(e.kind, ExprKind::InputRef(_)) {
+                    *e = null_expr.clone();
+                }
+            }
+            nulled
+        }
+        crate::plan::NodeKind::Limit(l) => {
+            let nulled = null_unread_in_tableless(&mut l.input, id, needed);
+            for (i, null_expr) in &nulled {
+                if let Some(v) = node.vars.get_mut(*i) {
+                    *v = null_expr.clone();
+                }
+            }
+            nulled
+        }
+        crate::plan::NodeKind::Project(p) => {
+            let is_one_row = matches!(&p.input.kind, crate::plan::NodeKind::Result(r) if r.one_time_filter.is_none() && r.exprs.is_empty());
+            if !is_one_row {
+                return Vec::new();
+            }
+            null_unread_exprs(&mut p.exprs, &mut node.vars, id, needed)
+        }
+        crate::plan::NodeKind::Result(r) if r.one_time_filter.is_none() && !r.exprs.is_empty() => {
+            null_unread_exprs(&mut r.exprs, &mut node.vars, id, needed)
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -2329,5 +2422,44 @@ mod tests {
             other => panic!("unexpected tree: {other:?}"),
         }
         Ok(())
+    }
+
+    #[test]
+    fn null_unread_in_tableless_replaces_deferred_outer_col_and_keeps_needed() {
+        use crate::plan::{LimitNode, NodeKind, OutCol, ProjectNode, ResultNode};
+        let outer1 = BoundExpr::column(1, 1, 1, TypeId::INT4);
+        let outer2 = BoundExpr::column(1, 1, 2, TypeId::INT8);
+        let one_row = PlanNode::new(
+            NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: None, unscanned: Vec::new() }),
+            Vec::new(),
+        );
+        let out = vec![
+            OutCol { name: "a".into(), ty: TypeId::INT4 },
+            OutCol { name: "b".into(), ty: TypeId::INT8 },
+        ];
+        let mut proj = PlanNode::new(
+            NodeKind::Project(Box::new(ProjectNode::new(one_row, vec![outer1.clone(), outer2.clone()]))),
+            out.clone(),
+        );
+        proj.vars = vec![outer1.clone(), outer2.clone()];
+        let mut limit = PlanNode::new(
+            NodeKind::Limit(Box::new(LimitNode {
+                input: proj,
+                count: Some(BoundExpr::constant(Datum::Int8(1), TypeId::INT8)),
+                offset: None,
+                with_ties: false,
+                ties_keys: Vec::new(),
+            })),
+            out,
+        );
+        limit.vars = vec![outer1.clone(), outer2.clone()];
+        let mut needed = std::collections::HashMap::new();
+        needed.insert((2u32, 2i16), Relids::one(3));
+        let nulled = null_unread_in_tableless(&mut limit, 2, &needed);
+        assert_eq!(nulled, vec![(0, BoundExpr::null(TypeId::INT4))]);
+        assert_eq!(limit.vars, vec![BoundExpr::null(TypeId::INT4), outer2.clone()]);
+        let NodeKind::Limit(l) = &limit.kind else { unreachable!() };
+        let NodeKind::Project(p) = &l.input.kind else { unreachable!() };
+        assert_eq!(p.exprs, vec![BoundExpr::null(TypeId::INT4), outer2]);
     }
 }

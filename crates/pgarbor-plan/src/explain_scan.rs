@@ -153,7 +153,6 @@ fn has_outer_lateral(node: &PlanNode) -> bool {
                 }
                 cur = &f.input;
             }
-            NodeKind::SeqScan(s) => return s.filter.as_ref().is_some_and(is_outer),
             _ => return false,
         }
     }
@@ -373,5 +372,47 @@ mod tests {
         mark_shown(&names, &mut node, false, None, None).expect("mark_shown");
         let NodeKind::Project(p) = &node.kind else { unreachable!() };
         assert_eq!(p.shown, Some(ShownProject::Subquery { alias: "t2".to_string() }));
+    }
+
+    #[test]
+    fn mark_shown_drops_subquery_scan_over_seq_scan_with_outer_filter() {
+        use crate::plan::{OutCol, SeqScan, TableRef};
+        let names = vec![vec![("s".to_string(), vec!["q1".to_string()])]];
+        let outer_col = BoundExpr::column(1, 2, 1, TypeId::INT8);
+        let own_col = BoundExpr::column(0, 1, 1, TypeId::INT8);
+        let table = TableRef {
+            oid: 16384,
+            schema: "public".into(),
+            name: "int8_tbl".into(),
+            alias: "t3".into(),
+            ncols: 1,
+            col_types: vec![TypeId::INT8],
+            check_as: None,
+            select_cols: Vec::new(),
+            select_acl: None,
+        };
+        let mut scan = PlanNode::new(
+            NodeKind::SeqScan(SeqScan {
+                table,
+                filter: Some(outer_col),
+                with_rowid: false,
+                system: Vec::new(),
+                needed: vec![true],
+                sample: None,
+                tid: None,
+            }),
+            vec![OutCol { name: "q1".into(), ty: TypeId::INT8 }],
+        );
+        scan.vars = vec![own_col.clone()];
+        let mut proj = ProjectNode::new(scan, vec![BoundExpr::input_ref(0, TypeId::INT8)]);
+        proj.scan = Some(Box::new(SubqueryScan { level: 0, rt_index: 1, width: 1, merged: false, whole: true, copied: false }));
+        let mut node = PlanNode::new(
+            NodeKind::Project(Box::new(proj)),
+            vec![OutCol { name: "q1".into(), ty: TypeId::INT8 }],
+        );
+        node.vars = vec![own_col];
+        mark_shown(&names, &mut node, false, None, None).expect("mark_shown");
+        let NodeKind::Project(p) = &node.kind else { unreachable!() };
+        assert_eq!(p.shown, None);
     }
 }

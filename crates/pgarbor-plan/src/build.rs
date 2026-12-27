@@ -1006,7 +1006,11 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 let level = st.current_level();
                 st.barrier_scans.insert((level, rt_index));
             }
-            let read = if extras.columns_known { without_unread_outputs(query, &extras.columns_of(rt_index)) } else { None };
+            let read = if extras.columns_known {
+                without_unread_outputs(query, &extras.columns_of(rt_index), entry.lateral && entries.len() >= 2)
+            } else {
+                None
+            };
             let is_dml_view_target = st.changed_scan == Some((st.current_level(), rt_index));
             let saved_vm = if is_dml_view_target {
                 st.scratch.insert(DML_VIEW_ROWMARKS, 1)
@@ -1121,19 +1125,49 @@ fn result_outputs(query: &BoundQuery) -> Option<Vec<Option<BoundExpr>>> {
     Some(visible.map(|t| Some(t.expr.clone()).filter(|e| !reads_a_column(e))).collect())
 }
 
+/// Whether `query` is a simple table-less SELECT (optional LIMIT/OFFSET, no joins/WHERE/GROUP/HAVING/ORDER/DISTINCT/SRFs/sublinks).
+fn is_simple_tableless_query(query: &BoundQuery) -> bool {
+    let QueryBody::Select(sel) = &query.body else { return false };
+    sel.range_table.is_empty()
+        && sel.where_.is_none()
+        && sel.having.is_none()
+        && sel.distinct == DistinctSpec::None
+        && sel.group_by.exprs.is_empty()
+        && sel.group_by.sets.is_none()
+        && !(sel.has_aggs || sel.has_windows || sel.has_target_srfs || sel.has_sublinks)
+        && query.order_by.is_empty()
+        && query.ctes.is_empty()
+        && query.locking.is_empty()
+}
+
+/// Whether `e` references a column of an enclosing query level.
+fn reads_outer_col(e: &BoundExpr) -> bool {
+    e.any(&mut |x| matches!(&x.kind, ExprKind::Column(c) if c.levels_up > 0))
+}
+
 /// The sub-query with NULL in place of the outputs the query around it does not read, so nothing computes them (PG
 /// `remove_unused_subquery_outputs`). `read` are the attribute numbers it reads. `None` if there are none to replace.
-fn without_unread_outputs(query: &BoundQuery, read: &[i16]) -> Option<BoundQuery> {
+///
+/// When `defer_lateral` is true and `query` is a simple table-less SELECT, unread outputs that reference an outer
+/// column are left intact so `prepjointree::settle_entries` records lateral ordering dependencies before replacing
+/// them with NULL (matching PG `extract_lateral_references` running before `remove_unused_subquery_outputs`).
+fn without_unread_outputs(query: &BoundQuery, read: &[i16], defer_lateral: bool) -> Option<BoundQuery> {
     let QueryBody::Select(sel) = &query.body else { return None };
     if sel.distinct != DistinctSpec::None || read.contains(&0) {
         return None;
     }
+    let defer_outer = defer_lateral && is_simple_tableless_query(query);
     let by_position = |i: usize| query.order_by.iter().any(|k| k.target_idx == i) || sel.group_by.exprs.contains(&i);
     let visible = sel.target_list.iter().enumerate().filter(|(_, t)| !t.junk);
     let unread: Vec<usize> = visible
         .zip(1i16..)
         .filter(|((i, t), attnum)| {
-            !read.contains(attnum) && !by_position(*i) && !t.expr.is_const() && !t.expr.contains_srf() && !crate::cte::calls_volatile(&t.expr)
+            !read.contains(attnum)
+                && !by_position(*i)
+                && !matches!(&t.expr.kind, ExprKind::Const(Datum::Null))
+                && !t.expr.contains_srf()
+                && !crate::cte::calls_volatile(&t.expr)
+                && !(defer_outer && reads_outer_col(&t.expr))
         })
         .map(|((i, _), _)| i)
         .collect();
@@ -2298,6 +2332,69 @@ mod tests {
         };
         assert_eq!(sub_q.output.len(), 2);
         Ok(())
+    }
+
+    #[test]
+    fn without_unread_outputs_replaces_consts_and_defers_lateral_outer_refs() {
+        let make_sel = |exprs: Vec<BoundExpr>| BoundQuery {
+            ctes: Vec::new(),
+            body: QueryBody::Select(Box::new(BoundSelect {
+                range_table: Vec::new(),
+                from: Vec::new(),
+                where_: None,
+                group_by: pgarbor_sql::ir::GroupBy::default(),
+                having: None,
+                windows: Vec::new(),
+                distinct: DistinctSpec::None,
+                target_list: exprs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, expr)| pgarbor_sql::ir::TargetEntry {
+                        expr,
+                        name: format!("c{}", i + 1),
+                        junk: false,
+                        origin: None,
+                    })
+                    .collect(),
+                has_aggs: false,
+                has_windows: false,
+                has_target_srfs: false,
+                has_sublinks: false,
+            })),
+            output: Vec::new(),
+            order_by: Vec::new(),
+            limit: Some(BoundExpr::constant(Datum::Int8(1), TypeId::INT8)),
+            offset: None,
+            limit_with_ties: false,
+            limit_all: false,
+            locking: Vec::new(),
+        };
+
+        // Constant non-NULL output is replaced with NULL (join:4843).
+        let q_const = make_sel(vec![BoundExpr::constant(Datum::Int4(1), TypeId::INT4)]);
+        let rewritten = without_unread_outputs(&q_const, &[], true).expect("const replaced");
+        let QueryBody::Select(sel) = &rewritten.body else { unreachable!() };
+        assert_eq!(sel.target_list[0].expr, BoundExpr::null(TypeId::INT4));
+
+        // Already-NULL output is a no-op.
+        let q_null = make_sel(vec![BoundExpr::null(TypeId::INT4)]);
+        assert!(without_unread_outputs(&q_null, &[], true).is_none());
+
+        // Outer-column output in a simple table-less lateral subquery is deferred (join:4800).
+        let q_outer = make_sel(vec![
+            BoundExpr::column(1, 1, 1, TypeId::INT4),
+            BoundExpr::constant(Datum::Int4(7), TypeId::INT4),
+        ]);
+        let deferred = without_unread_outputs(&q_outer, &[], true).expect("const replaced, outer deferred");
+        let QueryBody::Select(sel) = &deferred.body else { unreachable!() };
+        assert_eq!(sel.target_list[0].expr, BoundExpr::column(1, 1, 1, TypeId::INT4));
+        assert_eq!(sel.target_list[1].expr, BoundExpr::null(TypeId::INT4));
+
+        // When defer_lateral is false, the outer column is replaced immediately.
+        let eager = without_unread_outputs(&q_outer, &[], false).expect("both replaced");
+        let QueryBody::Select(sel) = &eager.body else { unreachable!() };
+        assert_eq!(sel.target_list[0].expr, BoundExpr::null(TypeId::INT4));
+        assert_eq!(sel.target_list[1].expr, BoundExpr::null(TypeId::INT4));
     }
 }
 

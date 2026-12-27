@@ -85,23 +85,44 @@ fn local_column(e: &BoundExpr) -> Option<ColumnRef> {
     }
 }
 
+enum SubqueryOutput<'a> {
+    /// Output slot is proven unique by a single-column `DISTINCT` / `DISTINCT ON` or `GROUP BY` (PG `selfuncs.c:5907-5925`).
+    Unique,
+    /// Output slot passes through an expression of `input`; caller may look up underlying base-column stats.
+    Expr(&'a BoundExpr, &'a LogicalPlan),
+}
+
 /// The expression behind output `slot` of a sub-query, and the FROM part it reads (`examine_simple_variable`).
-fn output_of(plan: &LogicalPlan, slot: usize) -> Option<(&BoundExpr, &LogicalPlan, bool)> {
+/// Matches PG 18.7 `selfuncs.c:5880-5925`: stop at `DISTINCT`, `GROUP BY`, and set operations instead of
+/// falling through to base-table unique indexes.
+fn output_of(plan: &LogicalPlan, slot: usize) -> Option<SubqueryOutput<'_>> {
     match &plan.node {
         LogicalNode::Project(p) => {
             let e = p.exprs.get(slot)?;
-            // A projection that only takes the junk away.
-            match p.input.vars.iter().position(|v| v == e).filter(|_| matches!(p.input.node, LogicalNode::Project(_) | LogicalNode::Sort(_) | LogicalNode::Limit(_) | LogicalNode::Distinct(_))) {
-                Some(below) => output_of(&p.input, below),
-                None => Some((e, &p.input, false)),
+            match &p.input.node {
+                LogicalNode::Project(_) | LogicalNode::Sort(_) | LogicalNode::Limit(_) | LogicalNode::Distinct(_) => {
+                    let below = p.input.vars.iter().position(|v| v == e)?;
+                    output_of(&p.input, below)
+                }
+                LogicalNode::Aggregate(a) => {
+                    let unique = a.grouping_sets.is_none() && matches!(a.group_exprs.as_slice(), [only] if only == e);
+                    unique.then_some(SubqueryOutput::Unique)
+                }
+                LogicalNode::SetOp(_) => None,
+                _ => Some(SubqueryOutput::Expr(e, &p.input)),
             }
         }
         LogicalNode::Sort(s) => output_of(&s.input, slot),
         LogicalNode::Limit(l) => output_of(&l.input, slot),
         LogicalNode::Distinct(d) => {
-            let (e, input, unique) = output_of(&d.input, slot)?;
-            Some((e, input, unique || matches!(d.key_slots.as_slice(), [only] if *only as usize == slot)))
+            matches!(d.key_slots.as_slice(), [only] if *only as usize == slot).then_some(SubqueryOutput::Unique)
         }
+        LogicalNode::Aggregate(a) => {
+            let e = plan.vars.get(slot)?;
+            let unique = a.grouping_sets.is_none() && matches!(a.group_exprs.as_slice(), [only] if only == e);
+            unique.then_some(SubqueryOutput::Unique)
+        }
+        LogicalNode::SetOp(_) => None,
         _ => None,
     }
 }
@@ -201,17 +222,20 @@ pub(crate) fn values_of_scan<'a>(st: &PlannerState<'a>, level: u32, scan: &Logic
     }
     if let ScanSource::Subquery(child) = &scan.source {
         let slot = usize::try_from(i32::from(attnum) - 1).unwrap_or(usize::MAX);
-        if let Some((e, input, unique)) = output_of(child, slot) {
-            if unique {
-                return Ok(Values { column: None, tuples, rows, unique });
+        match output_of(child, slot) {
+            Some(SubqueryOutput::Unique) => {
+                return Ok(Values { column: None, tuples, rows, unique: true });
             }
-            let input = from_part(input);
-            if let Some(c) = local_column(e) {
-                if let Some(below) = scan_of(input, c.rt_index) {
-                    pgarbor_common::stack::check()?;
-                    return Ok(Values { rows, ..values_of_scan(st, input.level, below, c.attnum)? });
+            Some(SubqueryOutput::Expr(e, input)) => {
+                let input = from_part(input);
+                if let Some(c) = local_column(e) {
+                    if let Some(below) = scan_of(input, c.rt_index) {
+                        pgarbor_common::stack::check()?;
+                        return Ok(Values { rows, ..values_of_scan(st, input.level, below, c.attnum)? });
+                    }
                 }
             }
+            None => {}
         }
     }
     Ok(Values { column: None, tuples, rows, unique: false })
@@ -945,6 +969,73 @@ mod tests {
         let sel = equal(&lv, &rv, Some(2.0), None);
         assert!((sel - 0.04).abs() < 1e-9, "expected 0.04, got {sel}");
         assert_eq!(clamp_rows(33.0 * sel), 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn output_of_stops_at_multi_col_group_or_distinct_and_marks_single_distinct_unique() -> Result<()> {
+        use crate::logical::{LogicalAggregate, LogicalDistinct, LogicalProject};
+
+        let id = BoundExpr::column(0, 1, 1, TypeId::INT4);
+        let c_id = BoundExpr::column(0, 1, 2, TypeId::INT4);
+        let scan = scan_plan(1, 16384, "b", 2, Vec::new());
+
+        // `GROUP BY b.id, b.c_id` (join:7355): stops at Aggregate instead of exposing base PK stats.
+        let agg = LogicalPlan {
+            node: LogicalNode::Aggregate(Box::new(LogicalAggregate {
+                input: scan.clone(),
+                group_exprs: vec![id.clone(), c_id.clone()],
+                grouping_sets: None,
+                aggrefs: Vec::new(),
+                having: Vec::new(),
+            })),
+            vars: vec![id.clone(), c_id.clone()],
+            out: Vec::new(),
+            rels: vec![1],
+            level: 0,
+        };
+        let proj_agg = LogicalPlan {
+            node: LogicalNode::Project(Box::new(LogicalProject {
+                input: agg,
+                exprs: vec![id.clone(), c_id.clone()],
+                n_visible: 2,
+                has_srf: false,
+            })),
+            vars: vec![id.clone(), c_id.clone()],
+            out: Vec::new(),
+            rels: vec![1],
+            level: 0,
+        };
+        assert!(output_of(&proj_agg, 0).is_none());
+
+        // `DISTINCT b.id, b.c_id` (join:7370): stops at Distinct instead of exposing base PK stats.
+        let distinct_multi = LogicalPlan {
+            node: LogicalNode::Distinct(Box::new(LogicalDistinct {
+                input: scan.clone(),
+                key_slots: vec![0, 1],
+                on: false,
+            })),
+            vars: vec![id.clone(), c_id.clone()],
+            out: Vec::new(),
+            rels: vec![1],
+            level: 0,
+        };
+        assert!(output_of(&distinct_multi, 0).is_none());
+
+        // `DISTINCT ON (id)` directly over a Scan (join:7391): unique even without a Project below Distinct.
+        let distinct_one = LogicalPlan {
+            node: LogicalNode::Distinct(Box::new(LogicalDistinct {
+                input: scan,
+                key_slots: vec![0],
+                on: true,
+            })),
+            vars: vec![id.clone(), c_id],
+            out: Vec::new(),
+            rels: vec![1],
+            level: 0,
+        };
+        assert!(matches!(output_of(&distinct_one, 0), Some(SubqueryOutput::Unique)));
+        assert!(output_of(&distinct_one, 1).is_none());
         Ok(())
     }
 }

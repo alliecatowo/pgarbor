@@ -48,6 +48,88 @@ use crate::logical::{LogicalFilter, LogicalJoin, LogicalNode, LogicalPlan};
 use crate::plan::JoinType;
 use crate::simplify::split_conjuncts;
 
+/// Collect `(rt_index, attnum) -> expr` for non-volatile, relid-free, non-SRF expressions exported
+/// by non-nullable subquery scans (such as inlined `NOT MATERIALIZED` CTEs projecting `now()`).
+fn collect_subquery_pseudoconstants(plan: &LogicalPlan, nullable: bool, out: &mut Vec<((u32, i16), BoundExpr)>) {
+    if nullable {
+        return;
+    }
+    match &plan.node {
+        LogicalNode::Join(j) => {
+            let (ln, rn) = match j.join_type {
+                JoinType::Inner => (false, false),
+                JoinType::Left | JoinType::Semi | JoinType::Anti => (false, true),
+                JoinType::Right | JoinType::RightSemi | JoinType::RightAnti => (true, false),
+                JoinType::Full => (true, true),
+            };
+            collect_subquery_pseudoconstants(&j.left, ln, out);
+            collect_subquery_pseudoconstants(&j.right, rn, out);
+        }
+        LogicalNode::Filter(f) => collect_subquery_pseudoconstants(&f.input, false, out),
+        LogicalNode::Scan(s) => {
+            let crate::logical::ScanSource::Subquery(sub) = &s.source else { return };
+            let mut cur = sub;
+            let proj = loop {
+                match &cur.node {
+                    LogicalNode::Project(p) if !p.has_srf => break p,
+                    LogicalNode::Filter(f) => cur = &f.input,
+                    _ => return,
+                }
+            };
+            for (i, expr) in proj.exprs.iter().enumerate() {
+                if expr.is_const()
+                    || expr.contains_srf()
+                    || expr.any(&mut |x| {
+                        matches!(
+                            x.kind,
+                            ExprKind::SubLink(_) | ExprKind::SubPlan(_) | ExprKind::Aggref(_) | ExprKind::WindowFunc(_) | ExprKind::Grouping(_) | ExprKind::InputRef(_)
+                        )
+                    })
+                    || is_volatile(expr)
+                    || !expr_relids(expr).is_empty()
+                {
+                    continue;
+                }
+                if let Ok(attnum) = i16::try_from(i + 1) {
+                    out.push(((s.rt_index, attnum), expr.clone()));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn substitute_subquery_pseudoconstants(plan: &LogicalPlan, conj: &mut [BoundExpr]) -> Result<()> {
+    let mut map = Vec::new();
+    collect_subquery_pseudoconstants(plan, false, &mut map);
+    if map.is_empty() {
+        return Ok(());
+    }
+    for q in conj {
+        let has_hit = q.any(&mut |x| matches!(&x.kind, ExprKind::Column(c) if c.levels_up == 0 && map.iter().any(|(k, _)| *k == (c.rt_index, c.attnum))));
+        if !has_hit {
+            continue;
+        }
+        let taken = std::mem::replace(q, BoundExpr::bool_const(false));
+        let replaced = taken.clone().transform(&mut |n| {
+            if let ExprKind::Column(c) = &n.kind
+                && c.levels_up == 0
+                && let Some((_, expr)) = map.iter().find(|(k, _)| *k == (c.rt_index, c.attnum))
+            {
+                return Ok(expr.clone());
+            }
+            Ok(n)
+        })?;
+        // Only apply when the entire conjunct collapses to a pseudoconstant (relid-free) gate qual.
+        if expr_relids(&replaced).is_empty() && crate::gating::is_gate(&replaced) {
+            *q = replaced;
+        } else {
+            *q = taken;
+        }
+    }
+    Ok(())
+}
+
 /// Range-table indexes (sorted, unique) of the level-0 columns in `e`. Fully implemented.
 pub fn expr_relids(e: &BoundExpr) -> Vec<u32> {
     let mut cols = Vec::new();
@@ -86,6 +168,10 @@ pub fn push_down_quals(
     for q in quals {
         conj.extend(split_conjuncts(q));
     }
+    // Expand non-volatile relid-free columns from inlined non-nullable subquery scans (e.g.
+    // `NOT MATERIALIZED` CTEs projecting `now()`, `subselect:2833`) so pseudoconstant join quals
+    // like `now() = now()` become gating `Result (One-Time Filter: ...)` plans instead of joins.
+    substitute_subquery_pseudoconstants(&plan, &mut conj)?;
     // Constant propagation: equalities that hold for every output row (WHERE conjuncts and the ON
     // conditions of inner joins that are not under a null-extended side) imply new WHERE conjuncts.
     let mut sources = conj.clone();
@@ -1325,6 +1411,74 @@ mod tests {
             return Err(pgarbor_common::PgError::internal("expected Project under Filter"));
         };
         assert_eq!(scan_quals(&p.input), vec![stable_call]);
+        Ok(())
+    }
+
+    #[test]
+    fn push_down_expands_subquery_pseudoconstant_join_qual() -> Result<()> {
+        let now_call = BoundExpr::new(
+            ExprKind::FuncCall(Box::new(pgarbor_sql::ir::FuncCallExpr {
+                func: 1299,
+                name: "now".into(),
+                args: Vec::new(),
+                variadic: false,
+                retset: false,
+                volatility: Volatility::Stable,
+                strict: false,
+                is_cast_call: false,
+                sql_extract: false,
+                sql_normalize: false,
+                sql_at_time_zone: false,
+                sql_at_local: false,
+                input_collation: 0,
+                packed_arg: false,
+                identity_next: false,
+                written_args: None,
+            })),
+            TypeId::TIMESTAMPTZ,
+        );
+        let sub_scan = |rt: u32| {
+            let inner = scan(1);
+            let proj = LogicalPlan {
+                node: LogicalNode::Project(Box::new(crate::logical::LogicalProject {
+                    input: inner,
+                    exprs: vec![col(1, 1), now_call.clone()],
+                    n_visible: 2,
+                    has_srf: false,
+                })),
+                vars: vec![col(1, 1), now_call.clone()],
+                out: vec![OutCol { name: "f1".into(), ty: TypeId::INT4 }, OutCol { name: "n".into(), ty: TypeId::TIMESTAMPTZ }],
+                rels: vec![1],
+                level: rt,
+            };
+            LogicalPlan {
+                node: LogicalNode::Scan(Box::new(LogicalScan {
+                    rt_index: rt,
+                    source: ScanSource::Subquery(proj),
+                    quals: Vec::new(),
+                    with_rowid: false,
+                    system: Vec::new(),
+                    policies: Vec::new(),
+                    reads: None,
+                })),
+                vars: vec![col(rt, 1), BoundExpr::column(0, rt, 2, TypeId::TIMESTAMPTZ)],
+                out: vec![OutCol { name: "f1".into(), ty: TypeId::INT4 }, OutCol { name: "n".into(), ty: TypeId::TIMESTAMPTZ }],
+                rels: vec![rt],
+                level: 0,
+            }
+        };
+        let plan = join(JoinType::Inner, sub_scan(1), sub_scan(2), Vec::new());
+        let eq = bin(
+            "=",
+            BoundExpr::column(0, 1, 2, TypeId::TIMESTAMPTZ),
+            BoundExpr::column(0, 2, 2, TypeId::TIMESTAMPTZ),
+        );
+        let out = run_push(plan, vec![eq])?;
+        let LogicalNode::Filter(f) = &out.node else {
+            return Err(pgarbor_common::PgError::internal("expected top gate Filter for now() = now()"));
+        };
+        assert_eq!(f.quals, vec![bin("=", now_call.clone(), now_call)]);
+        assert!(join_of(&f.input).quals.is_empty());
         Ok(())
     }
 }

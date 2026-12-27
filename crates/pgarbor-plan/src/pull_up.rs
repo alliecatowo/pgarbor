@@ -555,6 +555,7 @@ fn merge(sel: &mut BoundSelect, part: Part, place: &Place, keep_one_row: bool) -
     let mut members = members_of(&sub.from);
     let entry = sel.range_table.get_mut(rt as usize - 1).ok_or_else(|| PgError::internal("FROM item without a range table entry"))?;
     let names: Vec<String> = entry.columns.iter().map(|c| c.name.clone()).collect();
+    let was_lateral = entry.lateral;
     entry.kind = RangeKind::Computed { exprs: Vec::new(), members: members.clone() };
     entry.lateral = false;
     let by_name = named(sel, rt, &outputs, &members);
@@ -609,8 +610,20 @@ fn merge(sel: &mut BoundSelect, part: Part, place: &Place, keep_one_row: bool) -
         members.push(one_row(sel));
         sub.from = members.iter().map(|r| FromItem::Range(*r)).collect();
     }
-    if place.full && !conditions.is_empty() {
-        // A full join takes no conditions on one of its sides, a join below it does.
+    let lateral_outer_qual = was_lateral
+        && conditions.iter().any(|c| {
+            let mut outside = false;
+            let _ = walk_expr(&mut c.clone(), 0, &mut |e, depth| {
+                outside |= matches!(&e.kind, ExprKind::Column(col) if col.levels_up == depth && !members.contains(&col.rt_index));
+                Ok(false)
+            });
+            outside
+        });
+    if (place.full || lateral_outer_qual) && !conditions.is_empty() {
+        // Keep conditions attached to the pulled-up subtree (PG `prepjointree.c:1634-1638`):
+        // a full join takes no side conditions, and a lateral subquery's quals referencing
+        // an outer relation must not migrate to outer WHERE and wrongly reduce an outer join
+        // to an INNER JOIN (`join:5659`).
         let row = one_row(sel);
         let quals = conjunction(std::mem::take(&mut conditions));
         sub.from = sub.from.into_iter().reduce(|left, right| join(left, right, None)).map(|item| join(item, FromItem::Range(row), quals)).into_iter().collect();
@@ -627,7 +640,9 @@ fn merge(sel: &mut BoundSelect, part: Part, place: &Place, keep_one_row: bool) -
             && *r == rt
         {
             from.append(items);
-            quals.append(conditions);
+            // Prepend pulled-up subquery quals to match PG `pull_up_simple_subquery` (`join:9226, 9240`).
+            conditions.append(&mut quals);
+            quals = std::mem::take(conditions);
             new = None;
             continue;
         }
@@ -680,7 +695,8 @@ pub(crate) fn put(item: FromItem, rt: u32, new: &mut Option<(Vec<FromItem>, Vec<
     match item {
         FromItem::Range(r) if r == rt => {
             let (items, mut conditions) = new.take()?;
-            above.append(&mut conditions);
+            conditions.append(above);
+            *above = conditions;
             items.into_iter().reduce(|left, right| join(left, right, None))
         }
         FromItem::Range(_) => Some(item),
@@ -691,14 +707,28 @@ pub(crate) fn put(item: FromItem, rt: u32, new: &mut Option<(Vec<FromItem>, Vec<
             let right = put(right, rt, new, &mut of_right);
             let mut own: Vec<BoundExpr> = quals.map(split_conjuncts).unwrap_or_default();
             // An outer or anti join keeps the rows of one side that match nothing, so that side is tested above it.
-            if matches!(kind, JoinKind::Left | JoinKind::Anti) { above.append(&mut of_left) } else { own.append(&mut of_left) }
-            if kind == JoinKind::Right { above.append(&mut of_right) } else { own.append(&mut of_right) }
+            // Prepend pulled-up child quals before own/above quals to match PG (`join:9226, 9240`).
+            if matches!(kind, JoinKind::Left | JoinKind::Anti) {
+                of_left.append(above);
+                *above = of_left;
+            } else {
+                of_left.append(&mut own);
+                own = of_left;
+            }
+            if kind == JoinKind::Right {
+                of_right.append(above);
+                *above = of_right;
+            } else {
+                of_right.append(&mut own);
+                own = of_right;
+            }
             match (left, right) {
                 (Some(left), Some(right)) => {
                     Some(FromItem::Join(Box::new(JoinItem { kind, left, right, quals: conjunction(own), using, using_alias, alias })))
                 }
                 (left, right) => {
-                    above.append(&mut own);
+                    own.append(above);
+                    *above = own;
                     left.or(right)
                 }
             }
@@ -1135,5 +1165,175 @@ mod tests {
         }
         let res_left = named(&sel_left, 5, &[phv_col], &[5]);
         assert!(res_left.nulled[0], "ss2 nulled by an outer join not nulling t3 must re-wrap ss1");
+    }
+
+    #[test]
+    fn merge_and_put_prepend_pulled_up_subquery_quals() -> Result<()> {
+        let rel = RangeKind::Relation {
+            oid: 16384,
+            schema: "public".into(),
+            name: "sl".into(),
+            rel_kind: RelKind::Table,
+            only: false,
+            pseudo: None,
+            sample: None,
+        };
+        let entry = |alias: &str, kind: RangeKind| RangeEntry {
+            alias: alias.into(),
+            written_alias: false,
+            visible: true,
+            kind,
+            columns: vec![col_meta("a", TypeId::INT4), col_meta("c", TypeId::INT4)],
+            lateral: false,
+            access: AccessNeeded::default(),
+        };
+        let not_null = |rt: u32, attnum: i16| {
+            BoundExpr::new(
+                ExprKind::NullTest(Box::new(pgarbor_sql::ir::NullTest {
+                    arg: BoundExpr::column(0, rt, attnum, TypeId::INT4),
+                    is_null: false,
+                    row_semantics: false,
+                })),
+                TypeId::BOOL,
+            )
+        };
+        let mut above = vec![not_null(2, 1)];
+        let mut new = Some((vec![FromItem::Range(3)], vec![not_null(3, 2)]));
+        let out = put(FromItem::Range(1), 1, &mut new, &mut above);
+        assert_eq!(out, Some(FromItem::Range(3)));
+        assert_eq!(above, vec![not_null(3, 2), not_null(2, 1)], "put() must prepend child quals");
+
+        let mut sub = BoundSelect::empty();
+        sub.range_table = vec![entry("sl", rel.clone())];
+        sub.from = vec![FromItem::Range(1)];
+        sub.where_ = Some(not_null(1, 2));
+        sub.target_list = vec![
+            TargetEntry { expr: BoundExpr::column(0, 1, 1, TypeId::INT4), name: "a".into(), junk: false, origin: None },
+            TargetEntry { expr: BoundExpr::column(0, 1, 2, TypeId::INT4), name: "c".into(), junk: false, origin: None },
+        ];
+        let mut sel = BoundSelect::empty();
+        sel.range_table = vec![
+            entry(
+                "s",
+                RangeKind::Subquery {
+                    query: Box::new(BoundQuery {
+                        ctes: Vec::new(),
+                        body: QueryBody::Select(Box::new(sub)),
+                        output: Vec::new(),
+                        order_by: Vec::new(),
+                        limit: None,
+                        offset: None,
+                        limit_with_ties: false,
+                        limit_all: false,
+                        locking: Vec::new(),
+                    }),
+                },
+            ),
+            entry("t", rel),
+        ];
+        sel.from = vec![FromItem::Range(1), FromItem::Range(2)];
+        sel.where_ = Some(not_null(2, 1));
+        sel.target_list = vec![TargetEntry {
+            expr: BoundExpr::column(0, 1, 1, TypeId::INT4),
+            name: "a".into(),
+            junk: false,
+            origin: None,
+        }];
+        with_state(|st| {
+            let pulled = pull_up_subqueries(st, &sel)?.ok_or_else(|| PgError::internal("expected pull-up"))?;
+            let conj = split_conjuncts(pulled.where_.ok_or_else(|| PgError::internal("missing WHERE"))?);
+            assert_eq!(conj, vec![not_null(3, 2), not_null(2, 1)], "merge() must prepend subquery quals");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn merge_keeps_lateral_outer_qual_inside_pulled_up_subtree() -> Result<()> {
+        let rel = RangeKind::Relation {
+            oid: 16384,
+            schema: "public".into(),
+            name: "int8_tbl".into(),
+            rel_kind: RelKind::Table,
+            only: false,
+            pseudo: None,
+            sample: None,
+        };
+        let entry = |alias: &str, kind: RangeKind, lateral: bool| RangeEntry {
+            alias: alias.into(),
+            written_alias: false,
+            visible: true,
+            kind,
+            columns: vec![col_meta("q1", TypeId::INT8), col_meta("q2", TypeId::INT8)],
+            lateral,
+            access: AccessNeeded::default(),
+        };
+        let eq_op = pgarbor_sql::ir::OpRef {
+            op: 410,
+            proc: 467,
+            name: "=".into(),
+            volatility: pgarbor_types::catalog_data::Volatility::Immutable,
+            strict: true,
+            collation: 0,
+        };
+        let mut sub = BoundSelect::empty();
+        sub.range_table = vec![entry("t3", rel.clone(), false)];
+        sub.from = vec![FromItem::Range(1)];
+        sub.where_ = Some(BoundExpr::new(
+            ExprKind::Op(Box::new(pgarbor_sql::ir::OpExpr {
+                op: eq_op,
+                args: vec![BoundExpr::column(1, 2, 1, TypeId::INT8), BoundExpr::column(1, 2, 2, TypeId::INT8)],
+            })),
+            TypeId::BOOL,
+        ));
+        sub.target_list = vec![
+            TargetEntry { expr: BoundExpr::column(0, 1, 1, TypeId::INT8), name: "q1".into(), junk: false, origin: None },
+            TargetEntry { expr: BoundExpr::column(0, 1, 2, TypeId::INT8), name: "q2".into(), junk: false, origin: None },
+        ];
+        let mut sel = BoundSelect::empty();
+        sel.range_table = vec![
+            entry("t1", rel.clone(), false),
+            entry("t2", rel, false),
+            entry(
+                "ss",
+                RangeKind::Subquery {
+                    query: Box::new(BoundQuery {
+                        ctes: Vec::new(),
+                        body: QueryBody::Select(Box::new(sub)),
+                        output: Vec::new(),
+                        order_by: Vec::new(),
+                        limit: None,
+                        offset: None,
+                        limit_with_ties: false,
+                        limit_all: false,
+                        locking: Vec::new(),
+                    }),
+                },
+                true,
+            ),
+        ];
+        sel.from = vec![
+            FromItem::Join(Box::new(JoinItem {
+                kind: JoinKind::Left,
+                left: FromItem::Range(1),
+                right: FromItem::Range(2),
+                quals: None,
+                using: Vec::new(),
+                using_alias: None,
+                alias: None,
+            })),
+            FromItem::Range(3),
+        ];
+        sel.target_list = vec![TargetEntry {
+            expr: BoundExpr::column(0, 1, 1, TypeId::INT8),
+            name: "q1".into(),
+            junk: false,
+            origin: None,
+        }];
+        with_state(|st| {
+            let pulled = pull_up_subqueries(st, &sel)?.ok_or_else(|| PgError::internal("expected lateral pull-up"))?;
+            assert!(pulled.where_.is_none(), "lateral qual must stay in pulled-up subtree, not outer WHERE");
+            assert!(matches!(&pulled.from[1], FromItem::Join(j) if j.kind == JoinKind::Inner && j.quals.is_some()));
+            Ok(())
+        })
     }
 }
