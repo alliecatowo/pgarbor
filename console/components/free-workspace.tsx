@@ -20,6 +20,7 @@ import { CloudPreviews, type Preview } from "./cloud-previews";
 import CloudSql, { execute } from "./cloud-sql";
 import Console from "./console";
 import { GithubAccess } from "./github-access";
+import TokenAccess from "./token-access";
 import CloudBackup from "./cloud-backup";
 import { digest } from "./review-origin";
 import CloudUsage from "./cloud-usage";
@@ -461,6 +462,13 @@ export default function FreeWorkspace() {
                 >
                   Cloud SQL
                 </Button>
+                <TokenAccess
+                  key={"sql-" + user.owner}
+                  app
+                  owner={user.owner}
+                  revision={saved.revision}
+                  disabled={busy}
+                />
                 <CloudPreviews
                   owner={user.owner}
                   revision={saved.revision}

@@ -2,20 +2,30 @@
 "use client";
 import { useState } from "react";
 import Link from "next/link";
-import { Radio, Copy, RefreshCw } from "lucide-react";
+import { KeyRound, Radio, Copy, RefreshCw } from "lucide-react";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 
-type Key = { id: string; expires: number; last_read: number | null };
-const path = "/api/free/metrics/access";
+type Key = {
+  writable?: number;
+  id: string;
+  expires: number;
+  last_read: number | null;
+};
+
 const date = (time: number) => new Date(time * 1000).toLocaleString();
-export default function MetricsAccess({
+export default function TokenAccess({
   owner,
   revision,
+  app = false,
+  disabled = false,
 }: {
+  app?: boolean;
+  disabled?: boolean;
   owner: string;
   revision: number;
 }) {
+  const path = app ? "/api/free/sql/access" : "/api/free/metrics/access";
   const [open, toggle] = useState(false);
   const [keys, set] = useState<Key[]>();
   const [issued, show] = useState<{ id: string; token: string }>();
@@ -47,7 +57,7 @@ export default function MetricsAccess({
               ? "Confirm your PGArbor password. If you joined through GitHub, set a password in Account security."
               : res.status === 409
                 ? "Reopen Projects to check the current save and token limit."
-                : "Could not update monitoring. Refresh or sign in again.",
+                : "Could not update tokens. Refresh or sign in again.",
         );
       if (method === "DELETE") {
         const id = (body as { id: string }).id;
@@ -75,7 +85,7 @@ export default function MetricsAccess({
           variant="ghost"
           size="sm"
           aria-expanded={open}
-          disabled={busy}
+          disabled={busy || disabled}
           onClick={() => {
             show(undefined);
             set(undefined);
@@ -83,8 +93,17 @@ export default function MetricsAccess({
             if (!open) void sync();
           }}
         >
-          <Radio />
-          Connect monitoring
+          {app ? (
+            <>
+              <KeyRound />
+              Connect an app
+            </>
+          ) : (
+            <>
+              <Radio />
+              Connect monitoring
+            </>
+          )}
         </Button>
         {open && (
           <Button
@@ -92,7 +111,7 @@ export default function MetricsAccess({
             size="icon"
             variant="outline"
             className="ml-auto"
-            disabled={busy}
+            disabled={busy || disabled}
             onClick={() => void sync()}
           >
             <RefreshCw />
@@ -101,29 +120,43 @@ export default function MetricsAccess({
       </div>
       {open && (
         <div className="mt-2 grid min-w-0 gap-3">
-          <p>
-            Send project health and account usage to Prometheus, Grafana or
-            OpenTelemetry. Tokens last 30 days. Keep two during rotation.
-          </p>
+          {app ? (
+            <p>
+              Server-side SQL for trusted apps. Tokens last 24 hours and cover
+              every branch, including future saves. Each request uses your daily
+              allowance. Keep tokens out of browser code.
+            </p>
+          ) : (
+            <p>
+              Send project health and account usage to Prometheus, Grafana or
+              OpenTelemetry. Tokens last 30 days. Keep two during rotation.
+            </p>
+          )}
           <div className="rounded-lg bg-muted p-3 break-all text-xs">
             <code className="select-all">
-              https://pgarbor.vercel.app/api/free/metrics
+              https://pgarbor.vercel.app/api/free/{app ? "sql" : "metrics"}
             </code>
           </div>
           <Link
             className="underline"
-            href="/docs/platform/#connect-monitoring"
+            href={
+              app
+                ? "/docs/platform/#connect-an-app"
+                : "/docs/platform/#connect-monitoring"
+            }
             target="_blank"
             rel="noopener noreferrer"
           >
-            Scrape configuration, dashboard and alerts ↗
+            {app
+              ? "SQL API examples and limits ↗"
+              : "Scrape configuration, dashboard and alerts ↗"}
           </Link>
           {error && (
             <p role="alert" className="text-red-700">
               {error}
             </p>
           )}
-          {busy && <small role="status">Updating monitoring…</small>}
+          {busy && <small role="status">Updating tokens…</small>}
           {keys?.map((k) => (
             <div
               key={k.id}
@@ -131,23 +164,33 @@ export default function MetricsAccess({
             >
               <div className="grid gap-1">
                 <b>Token {k.id.slice(0, 8)}</b>
+                {app && (
+                  <small>
+                    {k.writable ? "Can save changes" : "Discard changes"}
+                  </small>
+                )}
                 <small>Expires {date(k.expires)}</small>
                 <small>
                   {k.last_read
-                    ? "Last scrape " + date(k.last_read)
-                    : "No scrapes yet"}
+                    ? (app ? "Last request " : "Last scrape ") +
+                      date(k.last_read)
+                    : app
+                      ? "No requests yet"
+                      : "No scrapes yet"}
                 </small>
               </div>
               <Button
                 size="sm"
                 variant="outline"
-                disabled={busy}
+                disabled={busy || disabled}
                 onClick={() => {
                   if (
                     confirm(
                       "Revoke token " +
                         k.id.slice(0, 8) +
-                        "? Collectors using it will stop receiving metrics.",
+                        (app
+                          ? "? Apps using it will lose access."
+                          : "? Collectors using it will stop receiving metrics."),
                     )
                   )
                     void sync("DELETE", { id: k.id });
@@ -161,11 +204,11 @@ export default function MetricsAccess({
             <div className="grid min-w-0 gap-2 rounded-lg border border-amber-300 bg-amber-50 p-3">
               <strong>Save token {issued.id.slice(0, 8)} now</strong>
               <small>
-                Store this value in your collector’s secret file. Closing this
-                panel hides it permanently.
+                Store this value in a private secret file. Closing this panel
+                hides it permanently.
               </small>
               <Input
-                aria-label="New metrics token"
+                aria-label={app ? "New SQL token" : "New metrics token"}
                 readOnly
                 autoComplete="off"
                 type="password"
@@ -201,24 +244,32 @@ export default function MetricsAccess({
               className="flex flex-wrap gap-2"
               onSubmit={(event) => {
                 event.preventDefault();
-                const password = new FormData(event.currentTarget).get(
-                  "password",
-                );
+                const form = new FormData(event.currentTarget);
+                const password = form.get("password");
                 event.currentTarget.reset();
-                void sync("POST", { password });
+                void sync(
+                  "POST",
+                  app ? { password, writable: form.has("save") } : { password },
+                );
               }}
             >
+              {app && (
+                <label className="w-full">
+                  <input type="checkbox" name="save" /> Allow saves on all
+                  branches, including destructive changes
+                </label>
+              )}
               <Input
                 type="password"
                 name="password"
                 autoComplete="current-password"
                 className="min-w-32 flex-1"
-                aria-label="Monitoring password"
+                aria-label={app ? "SQL token password" : "Monitoring password"}
                 placeholder="PGArbor password"
                 required
               />
-              <Button type="submit" disabled={busy}>
-                Create metrics token
+              <Button type="submit" disabled={busy || disabled}>
+                {app ? "Create SQL token" : "Create metrics token"}
               </Button>
             </form>
           ) : (

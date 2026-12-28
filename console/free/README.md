@@ -163,3 +163,9 @@ Exit 2 means invalid input. Exit 1 reports an open period, missing dates, missin
 ### Drill recovery after project deletion
 
 With the local gateway, SQL Worker and site running on localhost (site port 8149), run `mise run cloud-recovery`. The test uses the built browser WASM package and Chrome. Pass `https://pgarbor.vercel.app` explicitly to test the live pilot. Each run creates a temporary account, exports a two-branch database, checks its snapshot count, deletes the project and tests a competing creation before restoring from the download. It queries distinct values on both branches and requests account deletion in cleanup. Verify deletion returned 200. The elapsed time includes negative tests and two Cloud SQL requests. This measures one user-driven recovery exercise. It provides no guarantee of automatic recovery or provider continuity.
+
+### Server-side SQL tokens
+
+Apply migration 0018 before deploying the gateway, then publish the Next app. The owner manages two 24-hour keys through `/api/free/sql/access`. SQL and metrics credentials have separate prefixes, tables and permissions. The app route accepts bearer credentials only, binds requests to the project, shares the owner's daily budget and checks for a valid grant again before returning compute results and in the guarded write. Activity records the nonsecret key ID and branch. Treat every grant as project-wide data access. Revoke keys before restoring sensitive content.
+
+Run `mise run cloud-recovery http://localhost:8149 --app` to exercise both modes with a disposable project. Substitute the public origin only when checking the live deployment. Wait a minute after other signup drills to allow the signup rate limit to reset.

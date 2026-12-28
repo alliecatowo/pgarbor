@@ -177,3 +177,4 @@ console.log(
 );
 await import("./usage-check.mjs");
 await import("./hosted-shadow-check.mjs");
+await import("./sql-token-check.mjs");

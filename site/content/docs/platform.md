@@ -77,6 +77,73 @@ Branch creation, snapshot creation and recovery each save the project immediatel
 
 Each account has 120 Cloud SQL requests per UTC day. Opening the editor loads the branch list and consumes one request. Failed executions also count. The browser editor remains available after the cap. Each batch has a 500 ms CPU budget, 8,192 characters of SQL and up to 16 statement results. The engine returns at most 100 rows per result and rejects large responses before saving. Keep the saved file under 1 MiB. This preview has no persistent Postgres network endpoint.
 
+### Connect an app
+
+Run a batch of SQL from a trusted backend against your saved project. Each HTTPS request opens an independent copy of the selected branch. You can try migrations and inspect results without changing the save. For a GitHub Actions job, use [workflow identity](#connect-github-actions) instead of storing a token.
+
+1. In [Projects](/console), open **Connect an app**. Leave **Allow saves** unchecked. Confirm your PGArbor password and choose **Create SQL token**. If you joined through GitHub, first add a password in **Account security**.
+2. Copy the token into your server’s secret store as `PGARBOR_SQL_TOKEN`. Keep it out of browser bundles, logs and repositories. **A token can query every branch and future save** in this project. Choosing a branch selects where SQL runs. It does not restrict access to that branch.
+3. Try this in a Node.js module with the token in the environment. The example uses static SQL. Parameter binding is unavailable. Never interpolate untrusted data into SQL.
+
+```js
+const token = process.env.PGARBOR_SQL_TOKEN
+if (!token) throw new Error("Missing PGARBOR_SQL_TOKEN")
+async function query(batch) {
+  const response = await fetch("https://pgarbor.vercel.app/api/free/sql", {
+    method: "POST",
+    headers: {
+      Authorization: "Bearer " + token,
+      "Content-Type": "application/json"
+    },
+    redirect: "error",
+    body: JSON.stringify(batch)
+  })
+  if (!response.ok) throw new Error("Cloud SQL HTTP " + response.status)
+  return response.json()
+}
+const result = await query({ branch: "main", sql: "SELECT 42 AS answer" })
+console.log(result.results[0].rows, result.revision, result.remaining)
+```
+
+For Python with the same environment variable, use a server-side HTTP client such as Requests.
+
+```python
+import os, requests
+
+response = requests.post(
+    "https://pgarbor.vercel.app/api/free/sql",
+    headers={"Authorization": "Bearer " + os.environ["PGARBOR_SQL_TOKEN"]},
+    json={"branch": "main", "sql": "SELECT 42 AS answer"},
+    allow_redirects=False, timeout=20,
+)
+response.raise_for_status()
+print(response.json()["results"][0]["rows"])
+```
+
+**Save a change.** Only issue a save-enabled token to an app you trust to change or drop every table. Make a [backup](#restore-from-a-downloaded-backup) first. Run this once with the Node helper on a disposable project. The revision applies to the whole file.
+
+```js
+const { revision } = await query({ sql: "SELECT 1" })
+const saved = await query({
+  revision, save: true, branch: "main",
+  sql: "CREATE TABLE app_check (id int); INSERT INTO app_check VALUES (1); SELECT * FROM app_check"
+})
+console.log(saved.revision, saved.results.at(-1).rows)
+```
+
+The default branch is `main`. Without `save: true`, changes are discarded even if the SQL commits. Saves require the latest numeric revision. Each admitted batch consumes one of the owner's 120 daily requests under project usage. Limit batches to 8,192 characters and 16 statements. Finish transactions within the request. Each result includes up to 100 rows and a `total` count. Large results can fail before truncation.
+
+| HTTP status | What to do |
+|---|---|
+| 400, 413, 415 | Check JSON fields, revision, size and content type. |
+| 401, 403 | Check expiry, revocation and save permissions. Send no browser origin, cookies or URL parameters. |
+| 409 | Read the latest save and reconcile the change. A competing write or access change can invalidate a request. |
+| 422 | Inspect the SQL error and branch name. |
+| 429 | Check the remaining daily budget or slow down requests. |
+| 5xx or timeout | Verify the latest data and **Activity** before retrying a write. |
+
+Tokens expire after 24 hours. Keep up to two during rotation. **Activity** identifies the token by its short ID and shows the branch and outcome. Choose **Revoke** to stop further access. Restoring a save keeps the tokens active. Deleting the project removes them.
+
 ### Database previews
 
 Try a migration on a private copy of your last cloud save. Each preview includes every saved branch and snapshot. A preview has its own 1 MiB limit. Only the owner can save or download it. The owner can invite a [team reviewer](#review-a-preview) to query a specific revision. A link selects the copy after sign-in and grants no permissions.

@@ -2,7 +2,7 @@
 "use client";
 import { useState } from "react";
 import { Activity, RefreshCw, Download } from "lucide-react";
-import MetricsAccess from "./metrics-access";
+import TokenAccess from "./token-access";
 import { Button } from "./ui/button";
 import {
   Dialog,
@@ -35,7 +35,8 @@ type Event = {
   team?: string;
   branch?: string;
   started: number;
-  source: "console" | "github";
+  source: "console" | "github" | "api";
+  client?: string;
   operation: keyof typeof labels;
   outcome: keyof typeof outcomes;
   elapsed: number | null;
@@ -248,6 +249,11 @@ export default function CloudActivity({
                   >
                     <div>
                       <b>
+                        {e.source === "api" && (
+                          <span>
+                            API · {e.client?.slice(0, 8)} / {e.branch} ·{" "}
+                          </span>
+                        )}
                         {e.source === "github" ? "GitHub Actions · " : ""}
                         {labels[e.operation]}
                       </b>
@@ -307,7 +313,7 @@ export default function CloudActivity({
               </p>
             </>
           )}
-          {open && <MetricsAccess owner={owner} revision={revision} />}
+          {open && <TokenAccess owner={owner} revision={revision} />}
           <div className="flex flex-wrap justify-end gap-2">
             <Button variant="outline" onClick={refresh} disabled={busy}>
               <RefreshCw />

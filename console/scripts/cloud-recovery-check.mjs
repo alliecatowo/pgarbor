@@ -62,81 +62,87 @@ try {
   const page = await ctx.newPage();
   page.setDefaultTimeout(15000);
   page.on("dialog", (d) => d.accept());
-  const workspace = "/api/free/workspace";
-  let uploads = 0;
-  page.on("request", (r) => {
-    if (r.method() === "PUT" && r.url().endsWith(workspace)) uploads++;
-  });
-  await page.goto("/console");
-  const click = (text) => page.getByText(text, { exact: true }).click();
-  await click("Back up & verify");
-  const pending = page.waitForEvent("download");
-  await click("Download cloud backup");
-  const download = await pending;
-  const data = readFileSync(await download.path());
-  const input = page.getByLabel("Check a trusted .pga locally");
-  const check = (buffer) =>
-    input.setInputFiles({
-      name: "backup.pga",
-      mimeType: "application/octet-stream",
-      buffer,
+  if (process.argv.includes("--app")) {
+    await page.goto("/console");
+    const { checkApp } = await import("./cloud-app-check.mjs");
+    await checkApp({ page, api, headers, password, baseURL });
+  } else {
+    const workspace = "/api/free/workspace";
+    let uploads = 0;
+    page.on("request", (r) => {
+      if (r.method() === "PUT" && r.url().endsWith(workspace)) uploads++;
     });
-  await check(data);
-  await expect(page.getByText("Matches this cloud save")).toBeVisible();
-  await expect(page.getByText(/1 public table · 1 snapshot$/)).toBeVisible();
-  await expect(page.getByText("review", { exact: true })).toBeVisible();
-  await click("Delete cloud copy");
-  const start = Date.now();
-  await click("Restore from backup");
-  await check(Buffer.from("invalid"));
-  await expect(page.getByText(/Could not open every branch/)).toBeVisible();
-  await check(Buffer.alloc(1048577));
-  await expect(page.getByText(/Choose a nonempty/)).toBeVisible();
-  await check(data);
-  await expect(page.getByText("Ready to restore")).toBeVisible();
-  expect(uploads).toBe(0);
-  expect(
-    await page.evaluate(() => document.documentElement.scrollWidth),
-  ).toBeLessThanOrEqual(320);
-  const raced = await api.put(workspace, {
-    headers: { ...headers, "x-revision": "0", "x-project-name": "Other tab" },
-    data,
-  });
-  expect(raced.status()).toBe(204);
-  await click("Upload and restore");
-  await expect(page.getByText(/Project or session changed/)).toBeVisible();
-  expect((await (await api.get("/api/free/me")).json()).project.name).toBe(
-    "Other tab",
-  );
-  expect(
-    (
-      await api.delete(workspace, {
-        headers: { ...headers, "x-revision": raced.headers()["x-revision"] },
-      })
-    ).status(),
-  ).toBe(204);
-  await click("Upload and restore");
-  await expect(
-    page.getByText("Restored and verified against your backup."),
-  ).toBeVisible();
-  const { project } = await (await api.get("/api/free/me")).json();
-  expect(project.name).toBe("Recovered");
-  expect(project.revision).not.toBe(Number(headers["x-revision"]));
-  for (const [branch, value] of [
-    ["main", "41"],
-    ["review", "42"],
-  ]) {
-    const result = await api.post(workspace + "/query", {
-      headers: { ...headers, "x-revision": String(project.revision) },
-      data: { branch, sql: "SELECT id FROM cloud_test", save: false },
+    await page.goto("/console");
+    const click = (text) => page.getByText(text, { exact: true }).click();
+    await click("Back up & verify");
+    const pending = page.waitForEvent("download");
+    await click("Download cloud backup");
+    const download = await pending;
+    const data = readFileSync(await download.path());
+    const input = page.getByLabel("Check a trusted .pga locally");
+    const check = (buffer) =>
+      input.setInputFiles({
+        name: "backup.pga",
+        mimeType: "application/octet-stream",
+        buffer,
+      });
+    await check(data);
+    await expect(page.getByText("Matches this cloud save")).toBeVisible();
+    await expect(page.getByText(/1 public table · 1 snapshot$/)).toBeVisible();
+    await expect(page.getByText("review", { exact: true })).toBeVisible();
+    await click("Delete cloud copy");
+    const start = Date.now();
+    await click("Restore from backup");
+    await check(Buffer.from("invalid"));
+    await expect(page.getByText(/Could not open every branch/)).toBeVisible();
+    await check(Buffer.alloc(1048577));
+    await expect(page.getByText(/Choose a nonempty/)).toBeVisible();
+    await check(data);
+    await expect(page.getByText("Ready to restore")).toBeVisible();
+    expect(uploads).toBe(0);
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+    ).toBeLessThanOrEqual(320);
+    const raced = await api.put(workspace, {
+      headers: { ...headers, "x-revision": "0", "x-project-name": "Other tab" },
+      data,
     });
-    expect((await result.json()).results[0].rows).toEqual([[value]]);
+    expect(raced.status()).toBe(204);
+    await click("Upload and restore");
+    await expect(page.getByText(/Project or session changed/)).toBeVisible();
+    expect((await (await api.get("/api/free/me")).json()).project.name).toBe(
+      "Other tab",
+    );
+    expect(
+      (
+        await api.delete(workspace, {
+          headers: { ...headers, "x-revision": raced.headers()["x-revision"] },
+        })
+      ).status(),
+    ).toBe(204);
+    await click("Upload and restore");
+    await expect(
+      page.getByText("Restored and verified against your backup."),
+    ).toBeVisible();
+    const { project } = await (await api.get("/api/free/me")).json();
+    expect(project.name).toBe("Recovered");
+    expect(project.revision).not.toBe(Number(headers["x-revision"]));
+    for (const [branch, value] of [
+      ["main", "41"],
+      ["review", "42"],
+    ]) {
+      const result = await api.post(workspace + "/query", {
+        headers: { ...headers, "x-revision": String(project.revision) },
+        data: { branch, sql: "SELECT id FROM cloud_test", save: false },
+      });
+      expect((await result.json()).results[0].rows).toEqual([[value]]);
+    }
+    console.log(
+      "Verified mobile download, invalid files, concurrent create, deletion and branch data recovery in",
+      Date.now() - start,
+      "ms",
+    );
   }
-  console.log(
-    "Verified mobile download, invalid files, concurrent create, deletion and branch data recovery in",
-    Date.now() - start,
-    "ms",
-  );
 } finally {
   try {
     for (const ctx of clients) {
