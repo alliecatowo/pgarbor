@@ -72,8 +72,7 @@ fn concurrent_sync_off_and_on_pk_updates_survive_reopen_and_checkpoint() {
 
 #[test]
 fn diagnostics_and_two_phase_visibility_with_lock_free_session_iter() {
-    let db = Database::in_memory().expect("db");
-    let mut s1 = session(&db, "main");
+    let (db, mut s1) = crate::support::open_main();
     let mut s2 = session(&db, "main");
     execute(&mut s1, "CREATE TABLE w13a_t (id int PRIMARY KEY, v int NOT NULL)");
     execute(&mut s1, "INSERT INTO w13a_t VALUES (1, 10), (2, 20), (3, 30)");
@@ -98,8 +97,7 @@ fn diagnostics_and_two_phase_visibility_with_lock_free_session_iter() {
 
 #[test]
 fn extended_updates_and_small_seen_spill_keep_exact_results() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE w13a_ext (id int PRIMARY KEY, b int NOT NULL)");
     execute(&mut s, "INSERT INTO w13a_ext SELECT g, 0 FROM generate_series(1, 20) g");
 

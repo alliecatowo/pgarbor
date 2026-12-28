@@ -1,10 +1,8 @@
 //! Transaction control inside procedures and DO blocks.
-use pgarbor::{Database, SessionOptions};
 
 #[test]
 fn commit_is_refused_inside_exception_blocks_and_transaction_blocks() {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let in_handler = "DO $$ BEGIN BEGIN COMMIT; EXCEPTION WHEN division_by_zero THEN NULL; END; END $$";
     let err = s.simple_query(in_handler).expect_err("subtransaction is active");
     assert_eq!(err.sqlstate.code(), "2D000");
@@ -16,8 +14,7 @@ fn commit_is_refused_inside_exception_blocks_and_transaction_blocks() {
 
 #[test]
 fn commit_is_refused_in_a_query_loop_that_changes_data() {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE t (a int)").expect("table");
     s.simple_query("INSERT INTO t VALUES (1)").expect("row");
     for query in [
@@ -38,8 +35,7 @@ fn commit_is_refused_in_a_query_loop_that_changes_data() {
 
 #[test]
 fn set_transaction_runs_after_commit_until_the_first_query() {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("DO $$ BEGIN COMMIT; SET TRANSACTION ISOLATION LEVEL serializable; END $$")
         .expect("no query has run");
     let late = "DO $$ DECLARE n int; BEGIN COMMIT; SELECT count(*) INTO n FROM pg_class; \
@@ -50,8 +46,7 @@ fn set_transaction_runs_after_commit_until_the_first_query() {
 
 #[test]
 fn commit_is_refused_in_a_loop_over_a_data_changing_with_query() {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE t (a int)").expect("table");
     let block = "DO $$ DECLARE r record; BEGIN FOR r IN WITH d AS (INSERT INTO t VALUES (1) RETURNING a) \
                  SELECT * FROM d LOOP COMMIT; END LOOP; END $$";
@@ -61,8 +56,7 @@ fn commit_is_refused_in_a_loop_over_a_data_changing_with_query() {
 
 #[test]
 fn dynamic_execute_runs_nested_call_and_do_atomically() {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE t (a int)").expect("table");
     s.simple_query("CREATE PROCEDURE child() LANGUAGE plpgsql AS 'BEGIN INSERT INTO t VALUES (2); COMMIT; END'")
         .expect("child");
@@ -82,8 +76,7 @@ fn dynamic_execute_runs_nested_call_and_do_atomically() {
 
 #[test]
 fn a_transaction_boundary_ends_the_local_role_and_search_path_of_a_procedure() {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE ROLE limited").expect("role");
     s.simple_query("CREATE TABLE secret (a int)").expect("table");
     s.simple_query("CREATE SCHEMA other").expect("schema");
@@ -114,8 +107,7 @@ fn a_transaction_boundary_ends_the_local_role_and_search_path_of_a_procedure() {
 /// (PG `HoldPinnedPortals`), and `WHERE CURRENT OF` it no longer names a row.
 #[test]
 fn a_bound_cursor_loop_keeps_its_cursor_across_commit_and_rollback() {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE t (a int)",
         "INSERT INTO t VALUES (1), (2), (3)",
@@ -147,8 +139,7 @@ fn a_bound_cursor_loop_keeps_its_cursor_across_commit_and_rollback() {
 
 #[test]
 fn a_loop_body_cannot_close_the_cursor_it_reads() {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE t (a int)").expect("table");
     // Refused at once, also when the loop is left before it would read again.
     let block = "DO $do$ DECLARE c CURSOR FOR SELECT 1; BEGIN FOR r IN c LOOP CLOSE c; EXIT; END LOOP; END $do$";

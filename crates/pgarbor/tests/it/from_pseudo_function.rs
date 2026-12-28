@@ -1,13 +1,12 @@
 //! A function in FROM whose result type is a pseudo-type or a scalar, with and without a column
 //! definition list. Messages and SQLSTATEs are PostgreSQL 18.6's (oracle).
 
-use pgarbor::{Database, SessionOptions, StatementResult};
+use pgarbor::StatementResult;
 use pgarbor_common::PgError;
 use pgarbor_types::Datum;
 
 fn run(sql: &str) -> Result<Vec<Vec<Datum>>, PgError> {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let out = s.simple_query(sql)?;
     match &out[0].result {
         StatementResult::Rows { rows, .. } => Ok(rows.clone()),

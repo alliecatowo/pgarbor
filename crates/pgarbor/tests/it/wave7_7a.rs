@@ -3,10 +3,9 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_common::SqlState;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 fn exec_err(s: &mut pgarbor::Session, sql: &str) -> pgarbor_common::PgError {
     s.simple_query(sql).expect_err(&format!("expected error for: {sql}"))
@@ -14,8 +13,7 @@ fn exec_err(s: &mut pgarbor::Session, sql: &str) -> pgarbor_common::PgError {
 
 #[test]
 fn bulk_serial_inserts_preserve_values_order_and_log_cnt() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (id serial PRIMARY KEY, val int NOT NULL, label text)");
     execute(
         &mut s,
@@ -51,8 +49,7 @@ fn bulk_serial_inserts_preserve_values_order_and_log_cnt() {
 
 #[test]
 fn bulk_serial_fixed_width_and_error_fallbacks() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE f (id serial PRIMARY KEY, v int NOT NULL)");
     execute(&mut s, "INSERT INTO f (v) SELECT generate_series(1, 5000)");
     assert_eq!(
@@ -84,8 +81,7 @@ fn bulk_serial_fixed_width_and_error_fallbacks() {
 
 #[test]
 fn add_primary_key_int4_int8_oid_and_stats_parity() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
 
     // INT4 unsorted with default autovacuum (fuses heap count + ValidateNotNull).
     execute(&mut s, "CREATE TABLE p4 (a int, b text)");
@@ -123,8 +119,7 @@ fn add_primary_key_int4_int8_oid_and_stats_parity() {
 
 #[test]
 fn add_primary_key_error_priority_and_validate_not_null_raw() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
 
     // Duplicate + NULL on the same column: 23505 wins over 23502.
     execute(&mut s, "CREATE TABLE e1 (a int)");

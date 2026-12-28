@@ -1,18 +1,13 @@
 //! The TOAST tables of the system catalogs, and what REINDEX does with TOAST tables. Recorded from
 //! PostgreSQL 18.6.
 use crate::support;
-use pgarbor::{Database, Session};
 use support::*;
 
-fn refused(s: &mut Session, sql: &str) -> (String, String) {
-    let e = s.simple_query(sql).expect_err(sql);
-    (e.sqlstate.code().to_string(), e.message.clone())
-}
+use crate::support::error_pair as refused;
 
 #[test]
 fn catalogs_have_toast_tables() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let toast = "SELECT t.oid::text || ' ' || t.relname || ' ' || t.relisshared || ' ' || t.reltablespace || ' ' || i.indexrelid
          || ' ' || i.indexrelid::regclass FROM pg_class c JOIN pg_class t ON t.oid = c.reltoastrelid
          JOIN pg_index i ON i.indrelid = t.oid WHERE c.oid IN (1255, 1262) ORDER BY 1";
@@ -27,8 +22,7 @@ fn catalogs_have_toast_tables() {
 
 #[test]
 fn reindex_refuses_system_relations() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("SET allow_in_place_tablespaces = on").expect("setting");
     s.simple_query("CREATE TABLESPACE ts LOCATION ''").expect("tablespace");
     execute(&mut s, "CREATE TABLE long_values(id int PRIMARY KEY, t text)");
@@ -55,8 +49,7 @@ fn reindex_refuses_system_relations() {
 
 #[test]
 fn reindex_table_replaces_the_toast_index() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE long_values(id int PRIMARY KEY, t text)");
     let index = "SELECT i.oid::text || ' ' || i.relfilenode FROM pg_class c JOIN pg_index x ON x.indrelid = c.reltoastrelid
          JOIN pg_class i ON i.oid = x.indexrelid WHERE c.relname = 'long_values'";

@@ -2,12 +2,10 @@
 //! (PG `PortalDefineQuery`, `PortalDrop`). A locking SELECT in a non-volatile function is named by its lock.
 //! Recorded from PostgreSQL 18.7 (portals_inflight).
 use crate::support::*;
-use pgarbor::Database;
 
 #[test]
 fn a_cursor_that_is_being_opened_cannot_be_closed_by_its_own_query() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     // A partitioned table evaluates its WHERE clause when the cursor starts, before any row is read.
     execute(&mut s, "CREATE TABLE cl_p (a int) PARTITION BY RANGE (a)");
     execute(&mut s, "CREATE TABLE cl_p1 PARTITION OF cl_p FOR VALUES FROM (0) TO (10)");
@@ -26,8 +24,7 @@ fn a_cursor_that_is_being_opened_cannot_be_closed_by_its_own_query() {
 
 #[test]
 fn a_locking_select_opened_by_a_non_volatile_function_is_named_by_its_lock() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE cl_t (a int)");
     execute(
         &mut s,
@@ -44,8 +41,7 @@ fn a_locking_select_opened_by_a_non_volatile_function_is_named_by_its_lock() {
 /// PG makes the portal between the analysis of the query and its planning.
 #[test]
 fn an_open_that_fails_analysis_takes_no_unnamed_portal_number() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for (name, query) in [("f", "SELECT nosuch FROM nowhere"), ("g", "SELECT 1/0 FROM generate_series(1, 1)")] {
         execute(
             &mut s,

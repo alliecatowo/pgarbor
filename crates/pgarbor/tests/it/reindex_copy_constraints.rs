@@ -19,8 +19,7 @@ fn duplicate_under_b_alone(s: &mut Session) {
 
 #[test]
 fn set_constraints_immediate_leaves_the_index_copy_of_another_constraint_alone() {
-    let db = Database::in_memory().unwrap();
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     let mut old = session(&db, "main");
     execute(&mut a, "CREATE TABLE t(a int, b int, CONSTRAINT a UNIQUE(a) DEFERRABLE, CONSTRAINT b UNIQUE(b) DEFERRABLE)");
     execute(&mut a, "CREATE TABLE other(x int)");

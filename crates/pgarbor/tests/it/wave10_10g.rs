@@ -4,25 +4,14 @@
 
 use crate::support;
 
-use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
-fn explain_lines(s: &mut Session, sql: &str) -> Vec<String> {
-    rows(s, sql)
-        .into_iter()
-        .flatten()
-        .map(|d| match d {
-            Datum::Text(t) => t,
-            other => format!("{other:?}"),
-        })
-        .collect()
-}
+use crate::support::explain_lines_lossy as explain_lines;
 
 #[test]
 fn inlined_any_subplan_hashes_when_param_is_on_rhs() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE int8_tbl (q1 int8, q2 int8);
@@ -109,8 +98,7 @@ fn inlined_any_subplan_hashes_when_param_is_on_rhs() {
 
 #[test]
 fn cte_for_update_elides_subquery_scan_without_pushing_row_marks() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE subselect_tbl (f1 int, f2 int, f3 float8);

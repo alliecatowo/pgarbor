@@ -1,12 +1,11 @@
 //! USAGE on a schema decides which names a role can resolve (expectations taken from PG 18.6).
-use crate::support::{execute, rows, session};
+use crate::support::{execute, rows};
 use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
 
 /// Schema `s` holds one object of each kind, all granted to PUBLIC; role `d` has no USAGE on it.
 fn setup() -> (Database, Session) {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE d",
         "CREATE SCHEMA s",
@@ -29,21 +28,13 @@ fn setup() -> (Database, Session) {
     (db, s)
 }
 
-fn error(s: &mut Session, sql: &str) -> (String, String) {
-    let e = s.simple_query(sql).expect_err(sql);
-    (e.sqlstate.code().to_string(), e.message.clone())
-}
+use crate::support::error_pair as error;
 
 fn denied(s: &mut Session, sql: &str) {
     assert_eq!(error(s, sql), ("42501".into(), "permission denied for schema s".into()), "{sql}");
 }
 
-fn text(s: &mut Session, sql: &str) -> String {
-    match &rows(s, sql)[0][0] {
-        Datum::Text(t) => t.clone(),
-        other => panic!("expected text for {sql}: {other:?}"),
-    }
-}
+use crate::support::text_cell as text;
 
 #[test]
 fn unqualified_names_skip_a_schema_without_usage() {
@@ -275,8 +266,7 @@ fn creating_without_usage_works_only_for_a_plain_table() {
 
 #[test]
 fn select_from_a_view_needs_select_on_the_view_itself() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE r",
         "CREATE TABLE b(a int, b int)",
@@ -303,8 +293,7 @@ fn select_from_a_view_needs_select_on_the_view_itself() {
 // A scan the planner proves empty still needs its privileges.
 
 fn column_grant_setup() -> (Database, Session) {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE r",
         "GRANT USAGE ON SCHEMA public TO r",

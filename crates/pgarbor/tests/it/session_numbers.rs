@@ -1,6 +1,6 @@
 //! Session numbers: the names of temporary schemas and `pg_stat_get_backend_*`.
 
-use pgarbor::{Database, Session, SessionOptions};
+use pgarbor::{Session, SessionOptions};
 
 fn text(s: &mut Session, sql: &str) -> String {
     let results = s.simple_query(sql).expect("query");
@@ -9,8 +9,7 @@ fn text(s: &mut Session, sql: &str) -> String {
 
 #[test]
 fn temporary_schemas_are_named_after_session_numbers() {
-    let db = Database::in_memory().expect("create");
-    let mut a = db.session("main", SessionOptions::default()).expect("session");
+    let (db, mut a) = crate::support::open_main();
     let mut b = db.session("main", SessionOptions::default()).expect("session");
     let check = "DO $$ BEGIN
         IF (SELECT count(*) FROM pg_stat_get_backend_idset() n WHERE pg_stat_get_backend_pid(n) = pg_backend_pid()
@@ -34,8 +33,7 @@ fn temporary_schemas_are_named_after_session_numbers() {
 
 #[test]
 fn a_session_belongs_to_the_role_that_logged_in_not_to_its_name() {
-    let db = Database::in_memory().expect("create");
-    let mut admin = db.session("main", SessionOptions::default()).expect("session");
+    let (db, mut admin) = crate::support::open_main();
     let login = |user: &str| {
         let options = SessionOptions { user: user.into(), ..SessionOptions::default() };
         db.session("main", options).expect("session")

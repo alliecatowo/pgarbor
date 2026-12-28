@@ -6,9 +6,7 @@ use pgarbor::{Database, OpenOptions};
 use pgarbor_types::Datum;
 use support::{execute, rows, session};
 
-fn text(s: &str) -> Datum {
-    Datum::Text(s.into())
-}
+use crate::support::text_datum as text;
 
 const LIST: &str = "SELECT name, parent, fork_point IS NULL, size_bytes > 0, is_default, created IS NOT NULL \
                     FROM pgarbor_branches()";
@@ -26,8 +24,7 @@ fn row(name: &str, parent: Option<&str>, default: bool) -> Vec<Datum> {
 
 #[test]
 fn sessions_see_their_branch_and_every_active_one() {
-    let db = Database::in_memory().expect("create");
-    let mut main = session(&db, "main");
+    let (db, mut main) = crate::support::open_main();
     assert_eq!(rows(&mut main, LIST), vec![row("main", None, true)]);
 
     db.create_branch("dev", "main").expect("branch");

@@ -1,13 +1,11 @@
 //! A hashed sub-plan belongs to the node whose condition reads it, also below a `Limit` (PostgreSQL 18.7).
 
 use crate::support::{execute, rows};
-use pgarbor::Database;
 use pgarbor_types::Datum;
 
 #[test]
 fn a_hashed_sub_plan_stays_with_its_scan() {
-    let db = Database::in_memory().expect("create");
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE s1(a int)");
     execute(&mut s, "CREATE TABLE s2(x int)");
     let lines = rows(&mut s, "EXPLAIN (COSTS OFF) SELECT (SELECT a FROM s1 WHERE a IN (SELECT x FROM s2) OR a = 1 LIMIT 1) FROM s2");
@@ -31,8 +29,7 @@ fn a_hashed_sub_plan_stays_with_its_scan() {
 
 #[test]
 fn a_generic_plan_lists_the_partition_left_after_pruning() {
-    let db = Database::in_memory().expect("create");
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p(a int) PARTITION BY LIST (a)");
     execute(&mut s, "CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1)");
     execute(&mut s, "CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2)");

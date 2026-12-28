@@ -3,11 +3,10 @@
 
 use pgarbor::{Database, PortalStatus, Session, TxnStatus};
 use pgarbor_types::Datum;
-use crate::support::{execute, rows, session};
+use crate::support::{execute, rows};
 
 fn setup() -> (Database, Session) {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE p(id int PRIMARY KEY);
@@ -24,9 +23,7 @@ fn setup() -> (Database, Session) {
     (db, s)
 }
 
-fn code(s: &mut Session, sql: &str) -> String {
-    s.simple_query(sql).expect_err(sql).sqlstate.code().to_string()
-}
+use crate::support::error_code as code;
 
 fn ints(s: &mut Session, sql: &str) -> Vec<i32> {
     rows(s, sql)
@@ -76,8 +73,7 @@ fn referential_actions_run_once_for_a_cte() {
 
 #[test]
 fn a_deferrable_key_is_rechecked() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int PRIMARY KEY DEFERRABLE, b int); INSERT INTO t VALUES (3,0),(4,0),(5,0)");
     let sql = "WITH x AS (UPDATE t SET a = 3 WHERE a < 5 RETURNING *) SELECT count(*) FROM x";
     assert_eq!(code(&mut s, sql), "23505");
@@ -172,8 +168,7 @@ fn unread_modifying_ctes_run_after_the_statement_last_first() {
 
 #[test]
 fn after_triggers_of_a_cte_fire_once() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE t(id int);
@@ -208,8 +203,7 @@ fn after_triggers_of_a_cte_fire_once() {
 
 #[test]
 fn a_modifying_cte_changes_one_row_per_read() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE log(n serial, w text)",
         "CREATE TABLE t(a int)",

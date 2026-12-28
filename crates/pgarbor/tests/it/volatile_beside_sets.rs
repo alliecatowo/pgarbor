@@ -1,6 +1,5 @@
 //! Volatile targets beside set-returning ones. Expectations taken from PostgreSQL 18.6.
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
 fn ints(s: &mut pgarbor::Session, sql: &str) -> Vec<Vec<i64>> {
@@ -22,8 +21,7 @@ fn from_ten(s: &mut pgarbor::Session, sql: &str) -> (Vec<Vec<i64>>, i64) {
 
 #[test]
 fn a_volatile_target_runs_for_every_row_of_the_sets_and_once_at_their_end() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE SEQUENCE sq");
     let from = "FROM (VALUES (1), (2)) v(a)";
     let got = from_ten(&mut s, &format!("SELECT generate_series(1,2), nextval('sq') {from}"));
@@ -42,8 +40,7 @@ fn a_volatile_target_runs_for_every_row_of_the_sets_and_once_at_their_end() {
 
 #[test]
 fn a_volatile_target_waits_for_a_sort_by_a_set() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE SEQUENCE sq");
     execute(&mut s, "CREATE TABLE t (a int)");
     execute(&mut s, "INSERT INTO t VALUES (1), (2), (3), (4)");

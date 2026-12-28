@@ -1,16 +1,8 @@
 //! Tables with row security seen from the statement and from their policies. Results are those of PostgreSQL 18.6.
-use crate::support::{execute, rows, session};
+use crate::support::{execute, session};
 use pgarbor::{Database, Session};
-use pgarbor_types::Datum;
 
-fn text(s: &mut Session, query: &str) -> String {
-    let rows = rows(s, query);
-    let words = rows.iter().map(|row| match row.as_slice() {
-        [Datum::Text(word)] => word.as_str(),
-        other => panic!("expected one text column from {query}: {other:?}"),
-    });
-    words.collect::<Vec<_>>().join(" ")
-}
+use crate::support::text_col_words as text;
 
 /// `c.t` with the given policy, in a session of a role that it applies to.
 fn secured(db: &Database, policy: &str) -> Session {

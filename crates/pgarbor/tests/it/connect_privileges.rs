@@ -5,7 +5,7 @@
 use crate::support;
 
 use pgarbor::{Database, SessionOptions};
-use support::{execute, session};
+use support::execute;
 
 /// `(sqlstate, message, detail)` of a refused connection, or `None` when it connects.
 fn refusal(db: &Database, user: &str, database: &str) -> Option<(String, String, Option<String>)> {
@@ -18,8 +18,7 @@ fn refusal(db: &Database, user: &str, database: &str) -> Option<(String, String,
 
 #[test]
 fn connect_needs_connect_privilege_and_an_open_database() {
-    let db = Database::in_memory().expect("create");
-    let mut main = session(&db, "main");
+    let (db, mut main) = crate::support::open_main();
     execute(&mut main, "CREATE ROLE r1 LOGIN; CREATE ROLE su SUPERUSER LOGIN");
     execute(&mut main, "CREATE DATABASE d1");
     execute(&mut main, "REVOKE CONNECT ON DATABASE d1 FROM PUBLIC");

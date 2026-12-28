@@ -4,8 +4,7 @@ use crate::support::{seen, session};
 use pgarbor::Database;
 
 fn check(setup: &str, cases: &[(&str, &str)]) {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(setup).expect("setup");
     for (sql, expected) in cases {
         assert_eq!(seen(&mut s, sql), *expected, "{sql}");

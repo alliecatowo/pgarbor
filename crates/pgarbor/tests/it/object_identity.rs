@@ -1,6 +1,6 @@
 //! `pg_identify_object` of the classes around operators and access methods. Expected values come from
 //! PostgreSQL 18.6.
-use pgarbor::{Database, Session, SessionOptions, StatementResult};
+use pgarbor::{Session, StatementResult};
 
 const OBJECTS: &str = r#"
     CREATE SCHEMA "My S";
@@ -15,8 +15,7 @@ const OBJECTS: &str = r#"
         AS OPERATOR 1 =, FUNCTION 1 hashint4(int4);"#;
 
 fn session() -> Session {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(OBJECTS).expect("objects");
     s
 }

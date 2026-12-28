@@ -2,13 +2,11 @@
 //! SubscriptingRef print.
 
 use crate::support::{execute, rows};
-use pgarbor::Database;
 use pgarbor_types::Datum;
 
 #[test]
 fn field_and_element_assignments_in_the_target_list() {
-    let db = Database::in_memory().expect("create");
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE c AS (r float8, i float8)");
     execute(&mut s, "CREATE TABLE one (d1 c)");
     execute(&mut s, "CREATE TABLE many (d1 c[])");

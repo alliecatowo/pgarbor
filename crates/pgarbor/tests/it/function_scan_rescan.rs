@@ -3,14 +3,12 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn a_volatile_filter_runs_on_every_pass_over_the_function_rows() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE SEQUENCE s; CREATE SEQUENCE f; SET enable_material = off");
     let row = |a: i32, g: Option<i64>| vec![Datum::Int4(a), g.map_or(Datum::Null, Datum::Int8)];
     // The functions are volatile too: they run once, the filter on each of the three passes.

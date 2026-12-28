@@ -4,20 +4,11 @@
 //! 3. `equivclass:233,304,340,369` (plus `210` guard):
 //!    - avoids redundant parameterized EC join qual when the inner rel already has a constant qual from the same EC;
 //!    - flattens nested projected `UNION ALL` into a single 3-branch `Merge Append` over expression indexes.
-use crate::support::{execute, rows, session};
-use pgarbor::{Database, Session};
+use crate::support::{execute, rows};
+use pgarbor::Session;
 use pgarbor_types::Datum;
 
-fn explain(s: &mut Session, sql: &str) -> String {
-    rows(s, sql)
-        .into_iter()
-        .map(|r| match &r[0] {
-            Datum::Text(t) => t.clone(),
-            other => format!("{other:?}"),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::explain_first_col_text as explain;
 
 fn ints(s: &mut Session, sql: &str) -> Vec<i32> {
     rows(s, sql)
@@ -74,8 +65,7 @@ fn setup_equivclass(s: &mut Session) {
 
 #[test]
 fn with_forward_ref_cte_interleaves_insert_and_update_order() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE y (a int); INSERT INTO y SELECT generate_series(11, 21)");
     let got_cte = ints(
         &mut s,
@@ -103,8 +93,7 @@ fn with_forward_ref_cte_interleaves_insert_and_update_order() {
 
 #[test]
 fn merge_right_join_emits_trailing_null_right_keys_last() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE j1_tbl (i integer, j integer, t text); \
@@ -134,8 +123,7 @@ fn merge_right_join_emits_trailing_null_right_keys_last() {
 
 #[test]
 fn equivclass_broken_const_and_flattened_merge_append() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     setup_equivclass(&mut s);
 
     // equivclass:210 guard: inner rel has no const qual from the broken EC, so keep parameterized Index Cond.

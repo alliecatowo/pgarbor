@@ -4,8 +4,8 @@
 
 use crate::support;
 
-use pgarbor::{Database, MemChannel, Session};
-use support::{execute, session};
+use pgarbor::{MemChannel, Session};
+use support::execute;
 
 /// Run `COPY t FROM STDIN` with `input` and return the context of the error it raises.
 fn copy_context(s: &mut Session, sql: &str, input: &str) -> Option<String> {
@@ -18,8 +18,7 @@ fn copy_context(s: &mut Session, sql: &str, input: &str) -> Option<String> {
 
 #[test]
 fn index_conflict_context_names_the_line_only_in_single_row_inserts() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE plain (id int PRIMARY KEY, v text)");
     execute(&mut s, "CREATE SEQUENCE sq");
     execute(&mut s, "CREATE TABLE seqd (id int PRIMARY KEY, v text, n int DEFAULT nextval('sq'))");

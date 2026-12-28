@@ -5,15 +5,13 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, seen, session};
+use support::{execute, seen};
 
 const CONDITIONAL: &str = "0A000 conditional UNION/INTERSECT/EXCEPT statements are not implemented";
 
 #[test]
 fn a_set_operation_action_is_refused_under_a_condition_and_left_out_of_the_join_otherwise() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE st (a int)");
     execute(&mut s, "INSERT INTO st VALUES (1), (2), (3)");
     execute(&mut s, "CREATE RULE s_also AS ON DELETE TO st DO ALSO (SELECT 1 UNION SELECT 2)");
@@ -28,8 +26,7 @@ fn a_set_operation_action_is_refused_under_a_condition_and_left_out_of_the_join_
 
 #[test]
 fn a_set_operation_action_that_refers_to_old_is_refused_when_created() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE st (a int)");
     assert_eq!(
         seen(&mut s, "CREATE RULE s_also_ref AS ON DELETE TO st DO ALSO (SELECT OLD.a UNION SELECT 9)"),
@@ -39,8 +36,7 @@ fn a_set_operation_action_that_refers_to_old_is_refused_when_created() {
 
 #[test]
 fn an_insert_set_operation_action_runs_once_for_a_single_row() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE SEQUENCE sq2");
     execute(&mut s, "CREATE TABLE t (a int)");
     execute(&mut s, "CREATE RULE r_ins AS ON INSERT TO t DO ALSO (SELECT nextval('sq2') UNION SELECT 2)");
@@ -53,8 +49,7 @@ fn an_insert_set_operation_action_runs_once_for_a_single_row() {
 
 #[test]
 fn a_stored_rule_action_may_repeat_a_column_until_it_runs() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE dpt AS (x int, y int)");
     execute(&mut s, "CREATE TABLE dtab (id int, a dpt)");
     execute(&mut s, "INSERT INTO dtab VALUES (1, ROW(0, 0)::dpt)");

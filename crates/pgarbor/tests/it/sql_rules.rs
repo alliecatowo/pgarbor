@@ -1,13 +1,12 @@
 //! Rewrite rules beyond the recorded cases: rule-taking views, renames, and views over views.
 use crate::support;
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn a_view_with_instead_rules_writes_through_them() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE q (id int PRIMARY KEY, v int)");
     execute(&mut s, "CREATE VIEW vq AS SELECT * FROM q");
     execute(&mut s, "CREATE RULE i AS ON INSERT TO vq DO INSTEAD INSERT INTO q VALUES (new.id, new.v)");
@@ -25,8 +24,7 @@ fn a_view_with_instead_rules_writes_through_them() {
 
 #[test]
 fn rules_and_atomic_bodies_follow_renames() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int)");
     execute(&mut s, "CREATE TABLE log (a int)");
     execute(&mut s, "CREATE RULE r AS ON INSERT TO t DO ALSO INSERT INTO log VALUES (new.a)");
@@ -54,8 +52,7 @@ fn rules_and_atomic_bodies_follow_renames() {
 
 #[test]
 fn a_view_over_a_view_keeps_referring_to_it() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE VIEW a AS SELECT 1 AS x");
     execute(&mut s, "CREATE VIEW b AS SELECT * FROM a");
     execute(&mut s, "CREATE OR REPLACE VIEW a AS SELECT 2 AS x");
@@ -64,8 +61,7 @@ fn a_view_over_a_view_keeps_referring_to_it() {
 
 #[test]
 fn also_rules_fire_beside_automatic_view_updates() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (id int, v int DEFAULT 7)");
     execute(&mut s, "CREATE TABLE log (op int, o int, n int)");
     execute(&mut s, "CREATE VIEW w AS SELECT id AS k, v AS x FROM t WHERE id > 0");
@@ -90,8 +86,7 @@ fn also_rules_fire_beside_automatic_view_updates() {
 
 #[test]
 fn other_rules_stop_a_view_from_updating_itself() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int)");
     execute(&mut s, "CREATE VIEW v AS SELECT a FROM t");
     execute(&mut s, "CREATE RULE r AS ON INSERT TO v WHERE NEW.a > 0 DO INSTEAD INSERT INTO t VALUES (NEW.a)");
@@ -108,8 +103,7 @@ fn other_rules_stop_a_view_from_updating_itself() {
 
 #[test]
 fn network_and_money_columns_can_be_hash_and_brin_indexed() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE n (i inet, c cidr, m macaddr, e macaddr8, p money)");
     for (col, value) in [("i", "10.0.0.1"), ("c", "10.0.0.0/8"), ("m", "08:00:2b:01:02:03"), ("e", "08:00:2b:01:02:03:04:05"), ("p", "1.50")] {
         // money has only a btree operator class, as in PostgreSQL.
@@ -123,8 +117,7 @@ fn network_and_money_columns_can_be_hash_and_brin_indexed() {
 
 #[test]
 fn prepared_statements_are_rewritten_by_rules() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int)");
     execute(&mut s, "CREATE TABLE log (a int)");
     // Prepared before the rule exists: EXECUTE must see it too.
@@ -150,8 +143,7 @@ fn prepared_statements_are_rewritten_by_rules() {
 
 #[test]
 fn rule_actions_use_the_owners_privileges_and_the_statement_the_invokers() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE bob",
         "CREATE TABLE secret (a int)",
@@ -194,8 +186,7 @@ fn rule_actions_use_the_owners_privileges_and_the_statement_the_invokers() {
 
 #[test]
 fn a_rule_action_reaches_stored_text_with_unqualified_names() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE SEQUENCE myseq");
     execute(&mut s, "CREATE FUNCTION myf() RETURNS int LANGUAGE sql AS 'SELECT 7'");
     execute(&mut s, "CREATE TYPE color AS ENUM ('red', 'blue')");
@@ -220,8 +211,7 @@ fn a_rule_action_reaches_stored_text_with_unqualified_names() {
 
 #[test]
 fn json_table_puts_nested_columns_after_the_levels_own() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE out (id text, a text, e text, b text, c text)");
     execute(
         &mut s,
@@ -253,8 +243,7 @@ fn json_table_puts_nested_columns_after_the_levels_own() {
 
 #[test]
 fn a_rule_action_reaches_domain_generated_and_argument_default_text() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE FUNCTION myf() RETURNS int LANGUAGE sql AS 'SELECT 7'");
     execute(&mut s, "CREATE FUNCTION plus(x int, y int DEFAULT myf()) RETURNS int LANGUAGE sql AS 'SELECT x + y'");
     execute(&mut s, "CREATE DOMAIN small AS int CHECK (VALUE < myf())");
@@ -272,8 +261,7 @@ fn a_rule_action_reaches_domain_generated_and_argument_default_text() {
 
 #[test]
 fn ddl_that_postgres_refuses_is_refused() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let code = |s: &mut pgarbor::Session, sql: &str| s.simple_query(sql).expect_err(sql).sqlstate.code().to_string();
     execute(&mut s, "CREATE TYPE pt AS (x int, y text)");
     execute(&mut s, "CREATE TABLE pts (p pt)");
@@ -291,8 +279,7 @@ fn ddl_that_postgres_refuses_is_refused() {
 
 #[test]
 fn an_update_rule_alone_blocks_on_conflict() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (id int PRIMARY KEY, v int)");
     execute(&mut s, "INSERT INTO t VALUES (1, 1)");
     execute(&mut s, "CREATE RULE r AS ON UPDATE TO t DO INSTEAD NOTHING");
@@ -304,8 +291,7 @@ fn an_update_rule_alone_blocks_on_conflict() {
 
 #[test]
 fn a_rule_action_may_be_a_table_command() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE src (a int)");
     execute(&mut s, "CREATE RULE r AS ON INSERT TO src DO ALSO TABLE src");
 }
@@ -321,8 +307,7 @@ fn text(value: &str) -> Vec<Vec<Datum>> {
 
 #[test]
 fn also_rules_fire_on_every_view_of_a_chain() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int PRIMARY KEY, b int DEFAULT 7)");
     execute(&mut s, "CREATE TABLE log (n serial, who text, o int, nw int)");
     execute(&mut s, "CREATE VIEW v1 AS SELECT a, b FROM t WHERE a < 100");
@@ -367,8 +352,7 @@ fn also_rules_fire_on_every_view_of_a_chain() {
 
 #[test]
 fn rules_of_a_view_underneath_replace_the_statement() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int PRIMARY KEY, b int DEFAULT 7)");
     execute(&mut s, "CREATE TABLE log (n serial, who text, o int, nw int)");
     execute(&mut s, "CREATE VIEW w1 AS SELECT a, b FROM t");
@@ -422,8 +406,7 @@ fn rules_of_a_view_underneath_replace_the_statement() {
 
 #[test]
 fn rules_read_the_values_of_a_multiple_column_assignment() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE m (a int, b int)");
     execute(&mut s, "CREATE VIEW mv AS SELECT a, b FROM m");
     execute(&mut s, "CREATE TABLE ml (x int, y int)");
@@ -453,8 +436,7 @@ fn rules_read_the_values_of_a_multiple_column_assignment() {
 
 #[test]
 fn update_to_default_through_a_view_uses_the_default_of_the_view() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE g (a int, b int DEFAULT 7, c int GENERATED ALWAYS AS (a * 2) STORED)");
     execute(&mut s, "CREATE VIEW g1 AS SELECT * FROM g");
     let int = Datum::Int4;
@@ -468,8 +450,7 @@ fn update_to_default_through_a_view_uses_the_default_of_the_view() {
 
 #[test]
 fn explain_shows_every_query_the_rules_produce() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int, b int)");
     execute(&mut s, "CREATE TABLE l (x int)");
     execute(&mut s, "CREATE VIEW v AS SELECT a, b FROM t");
@@ -493,8 +474,7 @@ fn explain_shows_every_query_the_rules_produce() {
 
 #[test]
 fn pretty_rule_text_qualifies_a_shadowed_table() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE SCHEMA s1",
         "CREATE SCHEMA s2",
@@ -512,8 +492,7 @@ fn pretty_rule_text_qualifies_a_shadowed_table() {
 
 #[test]
 fn a_rule_action_may_use_the_whole_old_or_new_row() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int, b text)");
     execute(&mut s, "CREATE TABLE lg (x text)");
     execute(&mut s, "CREATE RULE r AS ON UPDATE TO t WHERE old.* IS DISTINCT FROM new.* DO ALSO INSERT INTO lg VALUES (old::text || new::text)");
@@ -525,8 +504,7 @@ fn a_rule_action_may_use_the_whole_old_or_new_row() {
 
 #[test]
 fn search_and_cycle_work_in_a_view_and_with_a_wildcard_self_reference() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE VIEW v AS WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT t.n + 1 FROM t WHERE n < 3) \
@@ -549,8 +527,7 @@ fn search_and_cycle_work_in_a_view_and_with_a_wildcard_self_reference() {
 
 #[test]
 fn a_view_keeps_the_cycle_mark_values_of_their_common_type() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE VIEW v AS WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT t.n + 1 FROM t WHERE n < 3) \
@@ -564,8 +541,7 @@ fn a_view_keeps_the_cycle_mark_values_of_their_common_type() {
 
 #[test]
 fn a_case_nested_in_an_expression_breaks_its_lines_in_a_view_definition() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE VIEW c AS SELECT coalesce(CASE WHEN 1 > 0 THEN 1 END, 2) AS x");
     let def = rows(&mut s, "SELECT pg_get_viewdef('c', true)");
     let Some(Datum::Text(def)) = def.first().and_then(|r| r.first()) else { panic!("no definition") };
@@ -574,8 +550,7 @@ fn a_case_nested_in_an_expression_breaks_its_lines_in_a_view_definition() {
 
 #[test]
 fn a_rule_keeps_returning_aliases_that_nothing_reads() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int)");
     execute(&mut s, "CREATE VIEW v AS SELECT a FROM t");
     execute(&mut s, "CREATE RULE r AS ON INSERT TO v DO INSTEAD INSERT INTO t VALUES (new.a) RETURNING WITH (OLD AS o, NEW AS n) a");
@@ -586,8 +561,7 @@ fn a_rule_keeps_returning_aliases_that_nothing_reads() {
 
 #[test]
 fn backslash_quote_off_refuses_an_escaped_quote() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SET backslash_quote = off");
     let e = s.simple_query("SELECT E'a\\'b'").unwrap_err();
     assert_eq!(e.message, "unsafe use of \\' in a string literal");
@@ -595,8 +569,7 @@ fn backslash_quote_off_refuses_an_escaped_quote() {
 
 #[test]
 fn a_schema_qualified_call_in_from_is_not_the_special_form() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE SCHEMA s");
     execute(&mut s, "CREATE FUNCTION s.substring(text, int) RETURNS text LANGUAGE sql AS $$ SELECT 'mine' $$");
     assert_eq!(rows(&mut s, "SELECT * FROM s.substring('abc', 2)"), [[Datum::Text("mine".into())]]);
@@ -604,8 +577,7 @@ fn a_schema_qualified_call_in_from_is_not_the_special_form() {
 
 #[test]
 fn explain_of_a_catalog_update_runs_in_a_read_only_transaction() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "BEGIN READ ONLY");
     assert_eq!(rows(&mut s, "EXPLAIN (COSTS OFF) UPDATE pg_collation SET collversion = NULL").len(), 2);
     execute(&mut s, "ROLLBACK");
@@ -614,8 +586,7 @@ fn explain_of_a_catalog_update_runs_in_a_read_only_transaction() {
 /// Results from PostgreSQL 18.6.
 #[test]
 fn backslash_quote_off_covers_every_continuation() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SET backslash_quote = off");
     let e = s.simple_query("SELECT E'a'\n'\\''").unwrap_err();
     assert_eq!((e.message.as_str(), e.position), ("unsafe use of \\' in a string literal", Some(8)));
@@ -623,8 +594,7 @@ fn backslash_quote_off_covers_every_continuation() {
 
 #[test]
 fn a_schema_with_a_moved_builtin_operator_class_is_not_dropped() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE SCHEMA s");
     execute(&mut s, "ALTER OPERATOR CLASS pg_catalog.int4_ops USING btree SET SCHEMA s");
     execute(&mut s, "ALTER OPERATOR FAMILY pg_catalog.integer_ops USING btree SET SCHEMA s");
@@ -639,8 +609,7 @@ fn a_schema_with_a_moved_builtin_operator_class_is_not_dropped() {
 
 #[test]
 fn a_wildcard_self_reference_uses_its_column_aliases() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let sql = "WITH RECURSIVE t(n, m) AS (SELECT 1, 2 UNION ALL SELECT r.* FROM t AS r(n, renamed) WHERE n < 0) \
                SEARCH DEPTH FIRST BY n SET seq SELECT n, m FROM t";
     assert_eq!(rows(&mut s, sql), [[Datum::Int4(1), Datum::Int4(2)]]);
@@ -649,8 +618,7 @@ fn a_wildcard_self_reference_uses_its_column_aliases() {
 /// Results from PostgreSQL 18.6.
 #[test]
 fn continued_escape_strings_are_decoded_as_one() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let text = Datum::Text("é".into());
     assert_eq!(rows(&mut s, "SELECT E'\\xC3'\n'\\xA9', E'\\303'\n''\n'\\251'"), [[text.clone(), text]]);
     let e = s.simple_query("SELECT E'\\xC3'\n'x'").unwrap_err();
@@ -663,8 +631,7 @@ fn continued_escape_strings_are_decoded_as_one() {
 /// PostgreSQL 18.6: a view reads the columns of a sequence, so the sequence is not dropped under it.
 #[test]
 fn a_sequence_read_by_a_view_is_dropped_only_with_it() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE SEQUENCE seq");
     execute(&mut s, "CREATE VIEW v1 AS SELECT * FROM seq");
     execute(&mut s, "CREATE VIEW v2 AS SELECT last_value FROM seq");
@@ -678,8 +645,7 @@ fn a_sequence_read_by_a_view_is_dropped_only_with_it() {
 /// What a materialized view's query reads belongs to its rule, its access method to the view itself.
 #[test]
 fn a_materialized_view_depends_on_its_access_method_itself() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ACCESS METHOD heap2 TYPE TABLE HANDLER heap_tableam_handler");
     execute(&mut s, "CREATE TABLE base (a int)");
     execute(&mut s, "CREATE MATERIALIZED VIEW mv USING heap2 AS SELECT a FROM base");

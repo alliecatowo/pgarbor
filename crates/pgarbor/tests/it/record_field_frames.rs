@@ -2,18 +2,9 @@
 //! own WITH clause is open. The row shape comes from the WITH frame the reference was bound under, not
 //! from the innermost frame at the point of use. Values are PostgreSQL 18.6's (oracle).
 
-use pgarbor::{Database, SessionOptions, StatementResult};
 use pgarbor_types::Datum;
 
-fn rows(sql: &str) -> Vec<Vec<Datum>> {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
-    let out = s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-    match &out[0].result {
-        StatementResult::Rows { rows, .. } => rows.clone(),
-        other => panic!("expected rows: {other:?}"),
-    }
-}
+use crate::support::rows_in_memory as rows;
 
 #[test]
 fn field_of_outer_cte_under_an_inner_with_of_the_same_shape_is_read() {

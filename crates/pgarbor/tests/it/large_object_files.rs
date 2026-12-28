@@ -3,14 +3,11 @@
 
 use crate::support;
 
-use pgarbor::{Database, OpenOptions, Session};
+use pgarbor::{Database, OpenOptions};
 use pgarbor_types::Datum;
 use support::{execute, rows, session};
 
-fn failure(s: &mut Session, sql: &str) -> String {
-    let e = s.simple_query(sql).expect_err(sql);
-    format!("{} {}", e.sqlstate.code(), e.message)
-}
+use crate::support::error_text as failure;
 
 #[test]
 fn relative_names_start_beside_the_database_file() {
@@ -40,8 +37,7 @@ fn relative_names_start_beside_the_database_file() {
 
 #[test]
 fn a_database_in_memory_has_an_empty_data_directory() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SELECT lo_from_bytea(9100, 'abc')");
     for name in ["nope", "", "a/b"] {
         let expected = format!("58P01 could not open server file \"{name}\": No such file or directory");

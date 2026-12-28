@@ -5,25 +5,13 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::execute;
 
-fn explain_lines(s: &mut pgarbor::Session, sql: &str) -> Vec<String> {
-    rows(s, sql)
-        .into_iter()
-        .flatten()
-        .map(|d| match d {
-            Datum::Text(t) => t,
-            other => format!("{other:?}"),
-        })
-        .collect()
-}
+use crate::support::explain_lines_lossy as explain_lines;
 
 #[test]
 fn self_join_eliminates_expression_unique_index_and_pseudoconstants() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE sj (a int UNIQUE, b int, c int);
@@ -70,8 +58,7 @@ fn self_join_eliminates_expression_unique_index_and_pseudoconstants() {
 
 #[test]
 fn self_join_eliminates_equal_row_marks_only() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE sj_lock (a int UNIQUE, b int);
@@ -102,8 +89,7 @@ fn self_join_eliminates_equal_row_marks_only() {
 
 #[test]
 fn user_defined_sql_operator_is_inlined_in_where() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE op_t (a bigint, b text);
@@ -124,8 +110,7 @@ fn user_defined_sql_operator_is_inlined_in_where() {
 
 #[test]
 fn outer_join_on_null_preserves_null_boolean_filter() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE oj_a (f1 int);
@@ -144,8 +129,7 @@ fn outer_join_on_null_preserves_null_boolean_filter() {
 
 #[test]
 fn inherit_regex_default_selectivity_without_expr_index_stats() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE permtest_parent (a int, b text, c text) PARTITION BY LIST (a);

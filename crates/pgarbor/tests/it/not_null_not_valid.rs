@@ -1,13 +1,11 @@
 //! PG 18 `NOT NULL ... NOT VALID` table constraints. Expected behaviour taken from PostgreSQL 18.
 
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
 #[test]
 fn not_valid_not_null_is_enforced_for_new_rows_until_validated() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (x int)");
     execute(&mut s, "INSERT INTO t VALUES (NULL)");
     execute(&mut s, "ALTER TABLE t ADD CONSTRAINT n NOT NULL x NOT VALID");
@@ -24,8 +22,7 @@ fn not_valid_not_null_is_enforced_for_new_rows_until_validated() {
 
 #[test]
 fn a_partitioned_table_answers_null_tests_from_its_own_constraint() {
-    let db = pgarbor::Database::in_memory().expect("create");
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "create table ntp (a int, b int) partition by list (b)",
         "create table ntc partition of ntp for values in (1)",
@@ -47,8 +44,7 @@ fn a_partitioned_table_answers_null_tests_from_its_own_constraint() {
 
 #[test]
 fn on_conflict_reads_a_constant_array_to_prove_an_index_predicate() {
-    let db = pgarbor::Database::in_memory().expect("create");
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     crate::support::execute(&mut s, "create table oca (a int, b int)");
     crate::support::execute(&mut s, "create unique index on oca (a) where b > 0");
     for predicate in ["b in (1, null)", "b = any('{1,2}')", "b = any('{}'::int[])"] {
@@ -62,8 +58,7 @@ fn on_conflict_reads_a_constant_array_to_prove_an_index_predicate() {
 
 #[test]
 fn a_duplicate_key_is_reported_before_a_null_in_a_table_not_rewritten() {
-    let db = pgarbor::Database::in_memory().expect("create");
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     crate::support::execute(&mut s, "create table dup_null (a int, b int)");
     crate::support::execute(&mut s, "insert into dup_null values (null, 1), (1, 1), (1, 2)");
     for (sql, error) in [

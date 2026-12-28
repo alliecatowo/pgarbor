@@ -3,13 +3,11 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, seen, session};
+use support::{execute, seen};
 
 #[test]
 fn relations_of_one_name_are_told_apart_by_their_schema() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for statement in [
         "CREATE TABLE t (n int, m int)",
         "INSERT INTO t VALUES (1,2),(2,3),(3,1)",

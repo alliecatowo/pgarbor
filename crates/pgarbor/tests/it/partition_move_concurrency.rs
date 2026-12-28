@@ -104,8 +104,7 @@ fn a_changed_row_of_a_partition_is_tested_again() {
 
 #[test]
 fn a_changed_row_of_an_inheritance_tree_is_tested_again() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE par(a int, v int)");
     execute(&mut s, "CREATE TABLE kid(x int) INHERITS (par)");
     execute(&mut s, "INSERT INTO par VALUES (1, 1)");
@@ -122,8 +121,7 @@ fn a_changed_row_of_an_inheritance_tree_is_tested_again() {
 /// that the function's handler could see.
 #[test]
 fn truncate_in_an_exception_block_waits_for_other_ddl() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     // The index entries are forgotten in the catalog, so this TRUNCATE has to wait for its lock.
     execute(&mut s, "CREATE TABLE t(a int)");
     execute(&mut s, "CREATE INDEX ON t (a)");
@@ -147,8 +145,7 @@ fn truncate_in_an_exception_block_waits_for_other_ddl() {
 /// in PostgreSQL.
 #[test]
 fn truncate_of_a_plain_table_does_not_wait_for_other_ddl() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int)");
     execute(&mut s, "INSERT INTO t VALUES (1), (2)");
     execute(&mut s, "BEGIN");
@@ -165,8 +162,7 @@ fn truncate_of_a_plain_table_does_not_wait_for_other_ddl() {
 /// what the other session created stays there for everyone.
 #[test]
 fn a_function_that_changes_the_catalog_keeps_the_tables_of_others() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE FUNCTION make_mine() RETURNS text LANGUAGE plpgsql AS $$ \

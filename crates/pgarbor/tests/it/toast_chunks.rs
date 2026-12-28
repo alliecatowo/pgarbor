@@ -2,9 +2,9 @@
 
 use crate::support;
 
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 /// The rows of a query of one text column.
 fn text(s: &mut Session, sql: &str) -> Vec<String> {
@@ -47,8 +47,7 @@ fn stored(s: &mut Session) {
 
 #[test]
 fn chunks_hold_the_bytes_postgresql_stores() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     stored(&mut s);
     let toast = toast(&mut s, "st");
     let values = format!(
@@ -83,8 +82,7 @@ fn chunks_hold_the_bytes_postgresql_stores() {
 
 #[test]
 fn functions_tell_how_a_column_is_stored() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     stored(&mut s);
     let methods = "SELECT concat_ws(' ', id, coalesce(pg_column_compression(p), '-'), coalesce(pg_column_compression(l), '-'), \
          coalesce(pg_column_compression(e), '-'), coalesce(pg_column_compression(m), '-')) FROM st ORDER BY id";
@@ -114,8 +112,7 @@ fn functions_tell_how_a_column_is_stored() {
 
 #[test]
 fn an_unchanged_value_keeps_its_chunks() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     stored(&mut s);
     let id = "SELECT pg_column_toast_chunk_id(p)::text FROM st WHERE e IS NOT NULL AND length(e) > 5";
     let first = text(&mut s, id);
@@ -141,8 +138,7 @@ fn an_unchanged_value_keeps_its_chunks() {
 /// A page has room for as many chunks as fit, not for four.
 #[test]
 fn short_chunks_share_pages() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE big (id int, a text STORAGE EXTERNAL)");
     execute(&mut s, "INSERT INTO big SELECT g, repeat('x', 2100) FROM generate_series(1, 100) g");
     let toast = "(SELECT reltoastrelid FROM pg_class WHERE relname = 'big')";
@@ -156,8 +152,7 @@ fn short_chunks_share_pages() {
 /// after a ROLLBACK. PostgreSQL 18.6 keeps `a` external: its pointer is unchanged and its one chunk stays.
 #[test]
 fn an_unchanged_external_value_stays_external_when_the_row_shrinks() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE ext (id int PRIMARY KEY, a text STORAGE EXTERNAL, b text STORAGE EXTERNAL)");
     execute(&mut s, "INSERT INTO ext VALUES (1, repeat('a', 1500), repeat('b', 1300))");
     let toast = toast(&mut s, "ext");

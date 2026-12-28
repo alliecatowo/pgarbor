@@ -1,12 +1,10 @@
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, session};
+use support::execute;
 
 #[test]
 fn explain_and_database_size_check_privileges() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE t (a int); CREATE VIEW v AS SELECT a FROM t; CREATE ROLE nobody; \

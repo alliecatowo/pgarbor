@@ -3,8 +3,7 @@ use pgarbor::{Database, Session, SessionOptions};
 use std::time::Duration;
 
 fn pair(action: &str) -> (Database, Session, Session) {
-    let db = Database::in_memory().expect("database");
-    let mut a = db.session("main", SessionOptions::default()).expect("session a");
+    let (db, mut a) = crate::support::open_main();
     let b = db.session("main", SessionOptions::default()).expect("session b");
     let setup = format!(
         "CREATE TABLE p(id int primary key); CREATE TABLE c(r int REFERENCES p ON DELETE {action}); \
@@ -14,9 +13,7 @@ fn pair(action: &str) -> (Database, Session, Session) {
     (db, a, b)
 }
 
-fn state(s: &mut Session, sql: &str) -> Option<String> {
-    s.simple_query(sql).err().map(|e| e.sqlstate.code().to_string())
-}
+use crate::support::error_opt_code as state;
 
 /// `b` deletes the parent while `a` holds an uncommitted child of it.
 fn delete_while_child_is_inserted(action: &str, expected: Option<&str>) {
@@ -62,8 +59,7 @@ fn repeatable_read_delete_sees_later_children() {
 /// committed after the transaction's snapshot counts (isolation/fk-snapshot).
 #[test]
 fn repeatable_read_insert_sees_a_later_partitioned_parent() {
-    let db = Database::in_memory().expect("database");
-    let mut a = db.session("main", SessionOptions::default()).expect("session a");
+    let (db, mut a) = crate::support::open_main();
     let mut b = db.session("main", SessionOptions::default()).expect("session b");
     let setup = "CREATE TABLE p(id int primary key) PARTITION BY LIST (id); \
                  CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1); CREATE TABLE c(r int REFERENCES p)";
@@ -76,8 +72,7 @@ fn repeatable_read_insert_sees_a_later_partitioned_parent() {
 /// The key a partition gets by ATTACH is validated over the rows it has, under the constraint's name.
 #[test]
 fn attach_partition_validates_the_cloned_key() {
-    let db = Database::in_memory().expect("database");
-    let mut a = db.session("main", SessionOptions::default()).expect("session a");
+    let (_db, mut a) = crate::support::open_main();
     let setup = "CREATE TABLE p(id int primary key); \
                  CREATE TABLE c(r int REFERENCES p) PARTITION BY LIST (r); \
                  CREATE TABLE c1(r int); INSERT INTO c1 VALUES (1)";

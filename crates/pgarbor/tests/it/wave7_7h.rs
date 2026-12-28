@@ -4,25 +4,14 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
-fn explain_lines(s: &mut pgarbor::Session, sql: &str) -> Vec<String> {
-    rows(s, sql)
-        .into_iter()
-        .flatten()
-        .map(|d| match d {
-            Datum::Text(t) => t,
-            other => format!("{other:?}"),
-        })
-        .collect()
-}
+use crate::support::explain_lines_lossy as explain_lines;
 
 #[test]
 fn partition_join_disjoint_range_mergejoin_scansel_picks_hash_join() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "SET enable_partitionwise_join = on;
@@ -65,8 +54,7 @@ fn partition_join_disjoint_range_mergejoin_scansel_picks_hash_join() {
 
 #[test]
 fn partition_join_null_partition_not_paired_on_inner_join() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "SET enable_partitionwise_join = on;
@@ -105,8 +93,7 @@ fn partition_join_null_partition_not_paired_on_inner_join() {
 
 #[test]
 fn partition_join_default_partition_trails_non_default() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "SET enable_partitionwise_join = on;
@@ -141,8 +128,7 @@ fn partition_join_default_partition_trails_non_default() {
 
 #[test]
 fn partition_join_fractional_merge_append_and_append() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "SET enable_partitionwise_join = on;
@@ -184,8 +170,7 @@ fn partition_join_fractional_merge_append_and_append() {
 
 #[test]
 fn partition_prune_lateral_planned_node_not_parallel_safe() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "SET parallel_setup_cost = 0;
@@ -217,8 +202,7 @@ fn partition_prune_lateral_planned_node_not_parallel_safe() {
 
 #[test]
 fn join_semi_single_rel_qual_prunes_partition() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "SET enable_partitionwise_join = on;

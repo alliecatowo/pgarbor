@@ -12,16 +12,7 @@ use crate::support::{execute, rows, session};
 use pgarbor::{Database, OpenOptions};
 use pgarbor_types::Datum;
 
-fn plan_text(s: &mut pgarbor::Session, sql: &str) -> String {
-    rows(s, sql)
-        .into_iter()
-        .map(|r| match r.first() {
-            Some(Datum::Text(t)) => t.clone(),
-            other => format!("{other:?}"),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::explain_first_col_text as plan_text;
 
 #[test]
 fn plpgsql_immutable_constant_folding_and_guards() {

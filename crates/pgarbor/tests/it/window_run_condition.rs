@@ -1,7 +1,7 @@
 //! Window run conditions, set-returning grouping keys and operators (expected values from PostgreSQL 18.6).
 use crate::support;
-use pgarbor::{Database, Session};
-use support::{execute, rows, session};
+use pgarbor::Session;
+use support::{execute, rows};
 
 fn same(s: &mut Session, query: &str, expected: &str) {
     let actual = format!("SELECT string_agg(q::text, ' ') FROM ({query}) q");
@@ -11,8 +11,7 @@ fn same(s: &mut Session, query: &str, expected: &str) {
 
 #[test]
 fn a_run_condition_ends_the_scan() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     // The eighth row would divide by zero; nothing after the third is read.
     same(
@@ -44,8 +43,7 @@ fn a_run_condition_ends_the_scan() {
 
 #[test]
 fn sets_as_grouping_keys_and_operators() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     same(s, "SELECT unnest('{1,1,3}'::int[]) u, count(*) FROM (VALUES (1)) v(a) GROUP BY 1 ORDER BY 1", "(1,2) (3,1)");
     execute(s, "CREATE OPERATOR |@| (PROCEDURE = unnest, RIGHTARG = anyarray)");
@@ -54,8 +52,7 @@ fn sets_as_grouping_keys_and_operators() {
 
 #[test]
 fn run_conditions_with_distinct_on_outer_columns_and_sub_selects() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE g(g int, x int)");
     execute(s, "INSERT INTO g SELECT i % 2, i FROM generate_series(1, 6) i");

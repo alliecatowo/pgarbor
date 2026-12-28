@@ -1,8 +1,7 @@
 //! LIKE, ILIKE, SIMILAR TO and regular expressions with a nondeterministic collation in a `COLLATE`
 //! clause. Expected values were taken from PostgreSQL 18.
 
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
 const COLLATIONS: &str = "
@@ -11,8 +10,7 @@ const COLLATIONS: &str = "
 
 #[test]
 fn like_honors_the_collation() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, COLLATIONS);
     execute(&mut s, "CREATE TABLE t(a text, v varchar(5), n name); INSERT INTO t VALUES ('AbC', 'AbC', 'AbC'), (NULL, 'x', 'x')");
     let (yes, no) = (Datum::Bool(true), Datum::Bool(false));
@@ -34,8 +32,7 @@ fn like_honors_the_collation() {
 
 #[test]
 fn other_matching_is_rejected() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, COLLATIONS);
     for (sql, message) in [
         ("SELECT 'AbC' SIMILAR TO 'abc' COLLATE ci", "nondeterministic collations are not supported for regular expressions"),
@@ -52,8 +49,7 @@ fn other_matching_is_rejected() {
 
 #[test]
 fn an_equality_under_another_collation_does_not_make_a_column_constant() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, COLLATIONS);
     execute(&mut s, "CREATE TABLE t(x text); INSERT INTO t VALUES ('a'), ('A'), ('b')");
     let text = |v: &str| Datum::Text(v.into());

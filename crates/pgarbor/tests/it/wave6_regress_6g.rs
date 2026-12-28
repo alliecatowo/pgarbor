@@ -3,25 +3,14 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
-fn explain_lines(s: &mut pgarbor::Session, sql: &str) -> Vec<String> {
-    rows(s, sql)
-        .into_iter()
-        .flatten()
-        .map(|d| match d {
-            Datum::Text(t) => t,
-            other => format!("{other:?}"),
-        })
-        .collect()
-}
+use crate::support::explain_lines_lossy as explain_lines;
 
 #[test]
 fn using_alias_duplicate_suppresses_error_position() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE j1 (i int); CREATE TABLE j2 (i int);");
     let err = s
         .simple_query("SELECT * FROM j1 a1 JOIN j2 a2 USING (i) AS a1")
@@ -33,8 +22,7 @@ fn using_alias_duplicate_suppresses_error_position() {
 
 #[test]
 fn partition_prune_keeps_distinct_explicit_non_icu_collations() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE coll_pruning_multi (a text)
@@ -64,8 +52,7 @@ fn partition_prune_keeps_distinct_explicit_non_icu_collations() {
 
 #[test]
 fn partition_aggregate_dummy_result_unqualified_group_key_and_no_redundant_merge_append() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "SET enable_partitionwise_aggregate TO true;
@@ -98,8 +85,7 @@ fn partition_aggregate_dummy_result_unqualified_group_key_and_no_redundant_merge
 
 #[test]
 fn partition_join_dummy_side_avoids_per_partition_dummy_joins() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "SET enable_partitionwise_join TO true;
@@ -133,8 +119,7 @@ fn partition_join_dummy_side_avoids_per_partition_dummy_joins() {
 
 #[test]
 fn subselect_lateral_values_in_pulls_up_to_semi_join() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE vsem (unique1 int, unique2 int, ten int);
@@ -156,8 +141,7 @@ fn subselect_lateral_values_in_pulls_up_to_semi_join() {
 
 #[test]
 fn join_keeps_result_rte_referenced_by_nested_placeholder() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let sql = "SELECT s1.x
                FROM (VALUES (1)) AS v(x),
                     LATERAL (SELECT v.x + 1, 2) AS s1(x, y)
@@ -173,8 +157,7 @@ fn join_keeps_result_rte_referenced_by_nested_placeholder() {
 
 #[test]
 fn explain_skips_dead_correlated_subplans_from_discarded_paths() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE int8_tbl (q1 int8, q2 int8);
@@ -213,8 +196,7 @@ fn explain_skips_dead_correlated_subplans_from_discarded_paths() {
 
 #[test]
 fn explain_on_conflict_do_update_attaches_correlated_subplan() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE insertconflicttest (key int4, fruit text);
@@ -239,8 +221,7 @@ fn explain_on_conflict_do_update_attaches_correlated_subplan() {
 
 #[test]
 fn partitionwise_join_skips_whole_row_reference_above_join() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "SET enable_partitionwise_join TO on;

@@ -8,20 +8,10 @@
 //!   multi-column `GROUP BY` / `DISTINCT` and `Sort -> Hash Left Join` for single-column
 //!   `DISTINCT ON` with SRF.
 
-use crate::support::{execute, rows, seen, session};
+use crate::support::{execute, seen, session};
 use pgarbor::{Database, OpenOptions};
-use pgarbor_types::Datum;
 
-fn explain_lines(s: &mut pgarbor::Session, sql: &str) -> String {
-    rows(s, sql)
-        .into_iter()
-        .map(|r| match &r[0] {
-            Datum::Text(t) => t.clone(),
-            other => format!("{other:?}"),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::explain_first_col_text as explain_lines;
 
 #[test]
 fn subselect_name_any_text_array_uses_bitmap_index_scan_and_rejects_overlong() {
@@ -127,8 +117,7 @@ fn join_subquery_distinct_and_group_by_match_pg187_plans() {
 /// single-column `GROUP BY` subquery reports its analyzed distinct count (1000, not the 200 cap).
 #[test]
 fn stats_ext_3563_grouped_subquery_unique_join_rows() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE grouping_unique (x integer);

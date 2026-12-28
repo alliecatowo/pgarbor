@@ -1,16 +1,12 @@
 //! Partition bounds, partition creation and message rules. Results and positions from PostgreSQL 18.7.
 
-use crate::support::{execute, rows, session};
-use pgarbor::{Database, Session};
+use crate::support::{execute, rows};
 
-fn error(s: &mut Session, sql: &str) -> pgarbor::PgError {
-    s.simple_query(sql).err().unwrap_or_else(|| panic!("{sql}: no error"))
-}
+use crate::support::error_pg as error;
 
 #[test]
 fn partition_bounds() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE c (a text) PARTITION BY RANGE (a COLLATE \"C\");
         CREATE TABLE c1 PARTITION OF c FOR VALUES FROM ('a' COLLATE \"C\") TO ('g')");
     execute(&mut s, "CREATE TABLE r (a int, b int) PARTITION BY RANGE (a, b);
@@ -27,8 +23,7 @@ fn partition_bounds() {
 
 #[test]
 fn partition_of_a_table_in_use_and_function_message_level() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p (a int) PARTITION BY LIST (a);
         CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS
           $$ BEGIN EXECUTE 'CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1)'; RETURN NULL; END $$;
@@ -43,8 +38,7 @@ fn partition_of_a_table_in_use_and_function_message_level() {
 
 #[test]
 fn views_of_things_the_engine_has_none_of_are_empty() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for view in ["pg_aios", "pg_shmem_allocations"] {
         assert!(rows(&mut s, &format!("SELECT * FROM {view}")).is_empty());
     }

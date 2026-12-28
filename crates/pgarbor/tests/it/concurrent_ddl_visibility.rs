@@ -3,7 +3,7 @@
 
 use crate::support;
 
-use pgarbor::{Database, Session, SessionOptions};
+use pgarbor::Database;
 use pgarbor_types::Datum;
 use support::{execute, rows};
 
@@ -13,9 +13,7 @@ fn open() -> (tempfile::TempDir, Database) {
     (dir, db)
 }
 
-fn session(db: &Database) -> Session {
-    db.session("main", SessionOptions::default()).expect("session")
-}
+use crate::support::main_session as session;
 
 #[test]
 fn set_role_finds_a_role_another_session_has_just_created() {

@@ -2,13 +2,11 @@
 //! sub-select's `HAVING` (PostgreSQL 18.7, `make_pathkeys_for_sortclauses_extended`, `subquery_push_qual`).
 
 use crate::support::{execute, rows};
-use pgarbor::Database;
 use pgarbor_types::Datum;
 
 #[test]
 fn the_constant_key_leaves_and_the_volatile_condition_goes_down() {
-    let db = Database::in_memory().expect("create");
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (owner text, s int)");
     execute(&mut s, "CREATE FUNCTION f(text) RETURNS bool LANGUAGE plpgsql AS 'begin return true; end'");
     let plan = rows(

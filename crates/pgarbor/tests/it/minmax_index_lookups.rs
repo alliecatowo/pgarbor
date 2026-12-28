@@ -1,7 +1,7 @@
 //! `MIN` and `MAX` read the first row of an index also with a condition on the column and inside a correlated
 //! sub-query. Expected values come from PostgreSQL 18.7.
-use crate::support::{execute, session};
-use pgarbor::{Database, Session, StatementResult};
+use crate::support::execute;
+use pgarbor::{Session, StatementResult};
 
 fn lines(s: &mut Session, sql: &str) -> Vec<String> {
     let out = s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {} {}", e.sqlstate.code(), e.message));
@@ -13,8 +13,7 @@ fn lines(s: &mut Session, sql: &str) -> Vec<String> {
 
 #[test]
 fn an_index_answers_min_and_max_with_conditions() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE t (a int);
@@ -42,8 +41,7 @@ fn an_index_answers_min_and_max_with_conditions() {
 /// keys above name the init plan.
 #[test]
 fn lookups_over_a_partial_index_and_of_a_constant() {
-    let db = pgarbor::Database::in_memory().unwrap();
-    let mut s = db.session("main", pgarbor::SessionOptions::default()).unwrap();
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE pm (f1 int, f2 int)").unwrap();
     s.simple_query("CREATE INDEX pmi ON pm (f1) WHERE f1 IS NOT NULL").unwrap();
     s.simple_query("INSERT INTO pm SELECT i, i FROM generate_series(1, 1000) i").unwrap();

@@ -1,11 +1,10 @@
 //! `pg_get_ruledef(oid, true)` drops redundant parentheses (PostgreSQL 18.6).
-use pgarbor::{Database, SessionOptions, StatementResult};
+use pgarbor::StatementResult;
 use pgarbor_types::Datum;
 
 #[test]
 fn pretty_rule_definition() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "create table r (a int, b int); create table l (a int, b int); \
          create rule r2 as on delete to r where (old.a > 0 and old.b > 1) or old.a = 5 \

@@ -1,28 +1,15 @@
 //! Wave 12D integration tests: `explain_names.rs` PG 18.7 `select_rtable_names_for_explain`
 //! and `stand_ins` alias numbering across `equivclass`, `groupingsets`, `partition_prune`,
 //! `inherit`, and `partition_aggregate`.
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
-use pgarbor_types::Datum;
+use crate::support::execute;
 
-fn explain_text(s: &mut pgarbor::Session, sql: &str) -> String {
-    rows(s, sql)
-        .into_iter()
-        .flatten()
-        .map(|d| match d {
-            Datum::Text(t) => t,
-            other => panic!("expected text line in EXPLAIN output, got {other:?}"),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::explain_text;
 
 /// `equivclass:307, 369`: query-level (`rtable`) order keeps bare `ec1` on the base table
 /// while union children receive `ec1_1..ec1_3` and `ec1_4..ec1_6`.
 #[test]
 fn equivclass_307_and_369_base_table_keeps_bare_alias() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE ec1 (f1 int4 PRIMARY KEY, f2 int4, ff int8);
@@ -74,8 +61,7 @@ fn equivclass_307_and_369_base_table_keeps_bare_alias() {
 /// are never executed and must not consume `t2` / `t2_1` ahead of `SubPlan 3`.
 #[test]
 fn groupingsets_2405_and_2455_subplan_3_keeps_bare_t2() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TEMP TABLE gstest5 (id integer PRIMARY KEY, v integer);
@@ -111,8 +97,7 @@ fn groupingsets_2405_and_2455_subplan_3_keeps_bare_t2() {
 /// and flattened direct children precede nested relation `Append` branches.
 #[test]
 fn partition_prune_union_all_alias_numbering() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE ab (a int NOT NULL, b int NOT NULL) PARTITION BY LIST (a);
@@ -181,8 +166,7 @@ fn partition_prune_union_all_alias_numbering() {
 /// while non-partitioned inheritance (`Result -> Append`) keeps parent `i`.
 #[test]
 fn inherit_2088_partitioned_update_subplan_uses_first_child_alias() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE int4_tbl (f1 int4);
@@ -206,8 +190,7 @@ fn inherit_2088_partitioned_update_subplan_uses_first_child_alias() {
 /// `with:936`: main query `CTE Scan on test` keeps bare alias while `WorkTable Scan` gets `test_1`.
 #[test]
 fn recursive_cte_keeps_bare_alias_on_outer_cte_scan() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let plan = explain_text(
         &mut s,
         "EXPLAIN (VERBOSE, COSTS OFF)
@@ -223,8 +206,7 @@ fn recursive_cte_keeps_bare_alias_on_outer_cte_scan() {
 /// child keeps bare `tenk1` and the second gets `tenk1_1`.
 #[test]
 fn union_setop_intersect_names_children_in_plan_order() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE tenk1 (unique1 int PRIMARY KEY, fivethous int);
@@ -246,8 +228,7 @@ fn union_setop_intersect_names_children_in_plan_order() {
 /// scanned `atest12` (under `Subquery Scan on y`) keeps bare `atest12` and the second gets `atest12_1`.
 #[test]
 fn privileges_security_barrier_names_children_in_plan_order() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE atest12 (a int, b int);
@@ -272,8 +253,7 @@ fn privileges_security_barrier_names_children_in_plan_order() {
 /// claims bare `returning_e2`, `SubPlan 2` gets `returning_e2_1`, and `SubPlan 3` gets `returning_e2_2`.
 #[test]
 fn returning_1023_cte_named_before_subplans_in_fifo_order() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE returning_e1 (k int, c int);

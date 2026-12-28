@@ -1,11 +1,9 @@
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
 #[test]
 fn array_slice_update_takes_array_rhs() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int[])");
     execute(&mut s, "INSERT INTO t VALUES (ARRAY[1,2,3])");
     execute(&mut s, "UPDATE t SET a[1:2] = ARRAY[7,8]");
@@ -14,8 +12,7 @@ fn array_slice_update_takes_array_rhs() {
 
 #[test]
 fn verbose_maintenance_distinguishes_database_and_skipped_targets() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int)");
     execute(&mut s, "CREATE TABLE p(a int) PARTITION BY RANGE (a)");
     execute(&mut s, "CREATE TABLE leaf PARTITION OF p FOR VALUES FROM (0) TO (10)");
@@ -40,8 +37,7 @@ fn verbose_maintenance_distinguishes_database_and_skipped_targets() {
 
 #[test]
 fn nested_insert_rechecks_the_domain_of_the_field_container() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE DOMAIN positive_array AS int[] CHECK (VALUE[1]>0)");
     execute(&mut s, "CREATE TYPE composite_type AS (f positive_array)");
     execute(&mut s, "CREATE TABLE t(c composite_type)");
@@ -52,8 +48,7 @@ fn nested_insert_rechecks_the_domain_of_the_field_container() {
 
 #[test]
 fn explicit_verbose_maintenance_announces_only_processed_relations() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p(a int) PARTITION BY RANGE(a)");
     execute(&mut s, "CREATE TABLE leaf PARTITION OF p FOR VALUES FROM (0) TO (10)");
     let notices = s.simple_query("VACUUM (VERBOSE) p").expect("vacuum");
@@ -68,8 +63,7 @@ fn explicit_verbose_maintenance_announces_only_processed_relations() {
 
 #[test]
 fn regconstant_dependencies_require_existing_objects() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE VIEW v AS SELECT '4000000000'::regtype AS typ");
     assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_depend WHERE refobjid=4000000000::oid"), vec![vec![Datum::Int8(0)]]);
     execute(&mut s, "CREATE TABLE t(a regtype DEFAULT '4000000000'::regtype)");
@@ -78,8 +72,7 @@ fn regconstant_dependencies_require_existing_objects() {
 
 #[test]
 fn nested_insert_casts_typmodded_array_result() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE test_array_type AS (f varchar(3)[])");
     execute(&mut s, "CREATE TABLE t(c test_array_type)");
     execute(&mut s, "INSERT INTO t(c.f[1]) VALUES ('abc')");
@@ -89,8 +82,7 @@ fn nested_insert_casts_typmodded_array_result() {
 
 #[test]
 fn defaults_deduplicate_regclass_dependencies() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE SEQUENCE seq");
     execute(&mut s, "CREATE TABLE t(a bigint DEFAULT nextval('seq'::regclass) + nextval('seq'::regclass))");
     assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_depend WHERE refobjid='seq'::regclass AND classid='pg_attrdef'::regclass"), vec![vec![Datum::Int8(1)]]);

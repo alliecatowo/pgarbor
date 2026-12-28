@@ -1,12 +1,10 @@
 //! The order of the checks on a row that `INSERT` or `UPDATE` writes. Expected results are PostgreSQL
 //! 18.6's.
-use pgarbor::Database;
-use crate::support::{execute, rows, session};
+use crate::support::{execute, rows};
 
 #[test]
 fn a_row_must_be_valid_before_its_conflict_is_looked_for() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE m(id int PRIMARY KEY, v int CHECK (v < 1000), w int NOT NULL DEFAULT 0)");
     execute(&mut s, "INSERT INTO m VALUES (1, 1), (2, 2)");
     for (sql, code) in [
@@ -25,8 +23,7 @@ fn a_row_must_be_valid_before_its_conflict_is_looked_for() {
 
 #[test]
 fn a_view_check_option_sees_only_rows_that_were_stored() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE m(id int PRIMARY KEY, v int); INSERT INTO m VALUES (1, 1), (2, 2)");
     execute(&mut s, "CREATE VIEW mv AS SELECT * FROM m WHERE v < 100 WITH CHECK OPTION");
     for (sql, code) in [

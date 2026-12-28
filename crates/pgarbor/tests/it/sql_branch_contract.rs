@@ -5,8 +5,7 @@ use support::*;
 
 #[test]
 fn fork_inherits_sql_data_and_isolates_writes_and_ddl() {
-    let db = Database::in_memory().unwrap();
-    let mut main = session(&db, "main");
+    let (db, mut main) = crate::support::open_main();
     seed(&mut main);
     db.create_branch("feature", "main").unwrap();
     let mut feature = session(&db, "feature");
@@ -65,8 +64,7 @@ fn active_sql_session_blocks_destructive_branch_admin() {
 
 #[test]
 fn diff_branch_lists_the_schema_changes_since_the_fork() {
-    let db = Database::in_memory().unwrap();
-    let mut main = session(&db, "main");
+    let (db, mut main) = crate::support::open_main();
     seed(&mut main);
     db.create_branch("feature", "main").unwrap();
     assert!(db.diff_branch("feature", &DiffBase::ForkPoint).unwrap().schema.is_empty());

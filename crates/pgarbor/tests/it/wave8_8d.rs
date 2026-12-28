@@ -1,24 +1,14 @@
 //! Targeted tests for Wave 8 Lane 8D: PartitionAgg (`Finalize GroupAggregate -> Sort -> Append ->
 //! Partial HashAggregate`), `union` `int8_tbl` distinct estimate, and materialized `CTE Scan` stats.
 use crate::support;
-use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
-fn plan_lines(s: &mut Session, sql: &str) -> Vec<String> {
-    rows(s, &format!("EXPLAIN (COSTS OFF) {sql}"))
-        .into_iter()
-        .map(|row| match row.first() {
-            Some(Datum::Text(line)) => line.trim().to_string(),
-            other => format!("{other:?}"),
-        })
-        .collect()
-}
+use crate::support::plan_lines_trim as plan_lines;
 
 #[test]
 fn partition_agg_outer_joins_pick_finalize_groupagg_over_sort_append() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE pagg_tab1(x int, y int) PARTITION BY RANGE(x);
@@ -75,8 +65,7 @@ fn partition_agg_outer_joins_pick_finalize_groupagg_over_sort_append() {
 
 #[test]
 fn partition_agg_multilevel_uses_finalize_groupagg_over_sort_append() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE pagg_tab_ml (a int, b int, c text) PARTITION BY RANGE(a);
@@ -115,8 +104,7 @@ fn partition_agg_multilevel_uses_finalize_groupagg_over_sort_append() {
 
 #[test]
 fn union_distinct_int8_tbl_self_eq_uses_merge_append() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE int8_tbl (q1 int8, q2 int8)");
     execute(
         &mut s,
@@ -163,8 +151,7 @@ fn union_distinct_int8_tbl_self_eq_uses_merge_append() {
 
 #[test]
 fn materialized_cte_scan_propagates_distinct_stats_to_semijoin() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE tenk1 (unique1 int4, unique2 int4, ten int4)");
     execute(&mut s, "INSERT INTO tenk1 SELECT i, i, i % 10 FROM generate_series(0, 9999) i");
     execute(&mut s, "CREATE UNIQUE INDEX tenk1_unique1 ON tenk1(unique1)");

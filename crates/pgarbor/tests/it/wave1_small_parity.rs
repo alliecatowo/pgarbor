@@ -2,9 +2,9 @@
 
 use crate::support;
 
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
-use support::{rows, session};
+use support::rows;
 
 fn explain_text(s: &mut Session, sql: &str) -> String {
     let text = |row: Vec<Datum>| match row.into_iter().next() {
@@ -16,8 +16,7 @@ fn explain_text(s: &mut Session, sql: &str) -> String {
 
 #[test]
 fn explain_json_and_yaml_put_strategy_and_partial_mode_before_parallel_aware() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
 
     let json = explain_text(&mut s, "EXPLAIN (FORMAT JSON, COSTS OFF) SELECT count(*) FROM (SELECT 1 a) t");
     let node_type = json.find("\"Node Type\": \"Aggregate\"").expect("Node Type");

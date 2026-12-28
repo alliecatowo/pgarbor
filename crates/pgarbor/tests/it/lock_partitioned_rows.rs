@@ -1,8 +1,7 @@
 //! `SELECT ... FOR UPDATE / SHARE` on partitioned and inherited tables, alone and in joins, against a second session.
 //! The rows and errors are those of PostgreSQL 18.6.
-use crate::support::{execute, rows, session};
+use crate::support::{execute, session};
 use pgarbor::{Database, Session};
-use pgarbor_types::Datum;
 use std::time::Duration;
 
 /// Partition `p2` has its columns in another order, and one that was dropped.
@@ -21,20 +20,9 @@ const TABLES: &str = "
     CREATE TABLE j (id int PRIMARY KEY, w text, k int);
     INSERT INTO j VALUES (1, 'j1', 1), (2, 'j2', 1), (11, 'j11', 1), (12, 'j12', 2)";
 
-/// The one text column of `query`, a row per word.
-fn text(s: &mut Session, query: &str) -> String {
-    let rows = rows(s, query);
-    let words = rows.iter().map(|row| match row.as_slice() {
-        [Datum::Text(word)] => word.as_str(),
-        other => panic!("expected one text column from {query}: {other:?}"),
-    });
-    words.collect::<Vec<_>>().join(" ")
-}
+use crate::support::text_col_words as text;
 
-fn refused(s: &mut Session, query: &str) -> (String, String) {
-    let error = s.simple_query(query).expect_err(query);
-    (error.sqlstate.code().to_string(), error.message.clone())
-}
+use crate::support::error_pair as refused;
 
 /// Two sessions on the tables above.
 fn sessions(db: &Database) -> (Session, Session) {

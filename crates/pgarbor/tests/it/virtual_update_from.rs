@@ -5,8 +5,7 @@ use pgarbor_types::Datum;
 
 #[test]
 fn an_outer_join_beside_the_target_null_extends_virtual_columns() {
-    let db = pgarbor::Database::in_memory().unwrap();
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE g (a int, b int GENERATED ALWAYS AS (coalesce(a, 0) * 2) VIRTUAL)",
         "INSERT INTO g (a) VALUES (1), (2), (NULL)",
@@ -29,8 +28,7 @@ fn an_outer_join_beside_the_target_null_extends_virtual_columns() {
 
 #[test]
 fn the_whole_row_of_a_table_beside_its_own_copy_computes_virtual_columns() {
-    let db = pgarbor::Database::in_memory().unwrap();
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE g (a int, b int GENERATED ALWAYS AS (coalesce(a, 7)) VIRTUAL)",
         "CREATE TABLE d (a int, b int GENERATED ALWAYS AS (a * 2) VIRTUAL)",

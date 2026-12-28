@@ -1,15 +1,9 @@
 //! Btree indexes serve partial predicates, expression keys and `= ANY(array parameter)`.
 //! Plans and results checked against PostgreSQL 18.6 with `enable_seqscan` and `enable_bitmapscan` off.
-use pgarbor::{Database, Session, SessionOptions, StatementResult};
+use pgarbor::{Database, Session, SessionOptions};
 use pgarbor_types::Datum;
 
-fn rows(s: &mut Session, sql: &str) -> Vec<Vec<Datum>> {
-    let out = s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {} {}", e.sqlstate.code(), e.message));
-    match &out.last().expect("a statement").result {
-        StatementResult::Rows { rows, .. } => rows.clone(),
-        other => panic!("expected rows: {other:?}"),
-    }
-}
+use crate::support::rows_last as rows;
 
 fn plan(s: &mut Session, query: &str) -> String {
     rows(s, &format!("EXPLAIN (COSTS OFF) {query}"))
@@ -34,8 +28,7 @@ fn ints(s: &mut Session, sql: &str) -> Vec<i32> {
 
 #[test]
 fn btree_serves_partial_expression_and_array_conditions() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE t(id int PRIMARY KEY, a int, name text, active bool);
          INSERT INTO t SELECT g, g % 5, 'N' || g, g % 2 = 0 FROM generate_series(1, 50) g;
@@ -72,8 +65,7 @@ fn btree_serves_partial_expression_and_array_conditions() {
 
 #[test]
 fn same_named_user_operator_cannot_prove_a_partial_index_predicate() {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE FUNCTION reversed(int, int) RETURNS boolean LANGUAGE SQL IMMUTABLE STRICT AS 'SELECT $1 < $2';
          CREATE OPERATOR public.> (FUNCTION = reversed, LEFTARG = int, RIGHTARG = int);
@@ -88,8 +80,7 @@ fn same_named_user_operator_cannot_prove_a_partial_index_predicate() {
 
 #[test]
 fn user_equality_any_is_a_filter_not_an_index_probe() {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE FUNCTION not_equal(int,int) RETURNS boolean LANGUAGE SQL IMMUTABLE STRICT AS 'SELECT $1 <> $2'; CREATE OPERATOR public.= (FUNCTION=not_equal,LEFTARG=int,RIGHTARG=int); CREATE TABLE t(a int PRIMARY KEY); INSERT INTO t VALUES (1),(2); SET search_path=public,pg_catalog; SET enable_seqscan=off; SET enable_bitmapscan=off").expect("setup");
     s.simple_query("PREPARE p(int[]) AS SELECT a FROM t WHERE a = ANY ($1)").expect("prepare");
     assert_eq!(ints(&mut s, "EXECUTE p(ARRAY[1])"), [2]);
@@ -107,8 +98,7 @@ fn user_equality_any_is_a_filter_not_an_index_probe() {
 /// the index): a condition that the index predicate and the scan share counts once.
 #[test]
 fn partial_index_costing_counts_the_predicate_once() {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE t(x int, y int);
          INSERT INTO t SELECT g, g % 10 FROM generate_series(1, 20000) g;
@@ -187,8 +177,7 @@ fn any_of_other_integer_widths_and_inequalities_bound_an_index_scan() {
 
 #[test]
 fn row_comparison_with_a_null_first_value_is_an_index_condition() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE r(a int, b int);
          INSERT INTO r SELECT g % 50, g FROM generate_series(1, 5000) g;
@@ -204,8 +193,7 @@ fn row_comparison_with_a_null_first_value_is_an_index_condition() {
 
 #[test]
 fn create_table_as_query_does_not_see_the_table_it_creates() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     // PostgreSQL runs the query before the table exists, so the count of its own catalog entry is 0.
     assert_eq!(ints(&mut s, "CREATE TABLE self_seen AS SELECT count(*)::int AS n FROM pg_class WHERE relname = 'self_seen'; SELECT n FROM self_seen"), [0]);
 }

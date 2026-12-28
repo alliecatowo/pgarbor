@@ -32,8 +32,7 @@ fn json_table_starts_a_parenthesized_join() {
 
 #[test]
 fn not_valid_inside_a_check_expression_stays_there() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(valid bool)");
     execute(&mut s, "ALTER TABLE t ADD CHECK (NOT valid NOT IN (true))");
     execute(&mut s, "ALTER TABLE t ADD CONSTRAINT c2 CHECK (valid) NOT VALID");
@@ -41,8 +40,7 @@ fn not_valid_inside_a_check_expression_stays_there() {
 
 #[test]
 fn a_typed_default_takes_the_common_type() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE FUNCTION g(a anycompatible, b anycompatible DEFAULT 1) RETURNS text LANGUAGE sql \
                      AS 'SELECT pg_typeof(b)::text'");
     assert_eq!(seen(&mut s, "SELECT g(1.5)"), "numeric");
@@ -59,8 +57,7 @@ fn a_json_string_is_read_by_the_array_input_function() {
 
 #[test]
 fn an_inner_with_hides_the_recursive_name_from_a_data_change() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE dst(n int)");
     let shadowed = "WITH RECURSIVE x AS (INSERT INTO dst SELECT * FROM (WITH x AS (SELECT 1) SELECT * FROM x) s \
                     RETURNING n) SELECT n FROM x";
@@ -71,8 +68,7 @@ fn an_inner_with_hides_the_recursive_name_from_a_data_change() {
 
 #[test]
 fn a_view_keeps_a_constant_that_spells_a_cycle_clause() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE VIEW v AS SELECT ' CYCLE x TO ''a''::text DEFAULT ''b''::text USING y' AS s");
     assert_eq!(seen(&mut s, "SELECT s FROM v"), " CYCLE x TO 'a'::text DEFAULT 'b'::text USING y");
 }

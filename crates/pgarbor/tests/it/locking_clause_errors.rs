@@ -9,8 +9,7 @@ fn is_error(s: &mut Session, sql: &str, state: &str, message: &str, position: Op
 }
 
 fn table() -> (Database, Session) {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (id int PRIMARY KEY, v int)");
     execute(&mut s, "INSERT INTO t VALUES (1, 1), (2, 2)");
     (db, s)
@@ -64,8 +63,7 @@ fn the_kind_of_a_named_item_decides() {
 /// A locking clause reaches the tables behind views and sub-selects, and locks only the rows the query leaves.
 #[test]
 fn rows_behind_views_and_sub_selects_are_locked() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE t (id int PRIMARY KEY, v int)",
         "INSERT INTO t SELECT i, i FROM generate_series(1, 4) i",

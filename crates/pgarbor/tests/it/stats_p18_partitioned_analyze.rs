@@ -1,14 +1,12 @@
 //! PostgreSQL 18.6: ANALYZE of a partitioned table with no partitions left records zero rows and
 //! clears relhassubclass (PG `ANALYZE setting relhassubclass=f for partitioning`).
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn analyze_of_partitioned_table_without_partitions_records_zero_tuples() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE past_parted (i int) PARTITION BY LIST (i)");
     execute(&mut s, "CREATE TABLE past_part PARTITION OF past_parted FOR VALUES IN (1)");
     execute(&mut s, "INSERT INTO past_parted VALUES (1), (1)");

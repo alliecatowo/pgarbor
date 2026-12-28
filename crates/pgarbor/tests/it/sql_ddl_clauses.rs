@@ -1,13 +1,11 @@
 //! DDL clauses that the parser carries to the binder through markers.
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn type_change_collation_with_using_and_promoted_index() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int, b int)");
     execute(&mut s, "INSERT INTO t VALUES (1, 2)");
     execute(&mut s, "ALTER TABLE t ALTER COLUMN a TYPE text COLLATE \"C\" USING a::text || 'x', ADD c int");
@@ -23,8 +21,7 @@ fn type_change_collation_with_using_and_promoted_index() {
 
 #[test]
 fn operator_family_holds_an_operator_in_one_slot_per_purpose() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE OPERATOR FAMILY fam USING btree");
     execute(&mut s, "ALTER OPERATOR FAMILY fam USING btree ADD OPERATOR 1 < (int4, int4)");
     for sql in [
@@ -41,8 +38,7 @@ fn operator_family_holds_an_operator_in_one_slot_per_purpose() {
 
 #[test]
 fn alter_type_reaches_range_types_and_refuses_a_multirange_owner() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE bob");
     execute(&mut s, "CREATE TYPE fr AS RANGE (subtype = float8)");
     execute(&mut s, "ALTER TYPE fr OWNER TO bob");

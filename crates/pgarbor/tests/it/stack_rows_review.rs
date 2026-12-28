@@ -2,9 +2,8 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 fn int8s(rows: &[[i64; 2]]) -> Vec<Vec<Datum>> {
     rows.iter().map(|r| r.iter().map(|v| Datum::Int8(*v)).collect()).collect()
@@ -12,8 +11,7 @@ fn int8s(rows: &[[i64; 2]]) -> Vec<Vec<Datum>> {
 
 #[test]
 fn sort_keys_written_alike_keep_their_own_values() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE g (a int4)");
     execute(&mut s, "INSERT INTO g VALUES (1), (2)");
     execute(&mut s, "CREATE SEQUENCE n");
@@ -28,8 +26,7 @@ fn sort_keys_written_alike_keep_their_own_values() {
 
 #[test]
 fn a_unique_index_under_another_equality_does_not_make_a_join_unique() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for (name, body) in [
         ("s_lt", "$1 < $2 or ($1 = $2 and scale($1) < scale($2))"),
         ("s_le", "$1 < $2 or ($1 = $2 and scale($1) <= scale($2))"),
@@ -61,8 +58,7 @@ fn a_unique_index_under_another_equality_does_not_make_a_join_unique() {
 
 #[test]
 fn a_filter_under_another_collation_does_not_restrict_the_inputs_of_a_full_join() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)");
     execute(&mut s, "CREATE TABLE a (t text COLLATE \"C\")");
     execute(&mut s, "CREATE TABLE b (t text COLLATE \"C\")");
@@ -82,8 +78,7 @@ fn a_filter_under_another_collation_does_not_restrict_the_inputs_of_a_full_join(
 
 #[test]
 fn in_runs_the_volatile_sort_of_its_subquery_once() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE su (x int4)");
     execute(&mut s, "CREATE TABLE tt (x int4)");
     execute(&mut s, "INSERT INTO su VALUES (1), (2)");
@@ -96,8 +91,7 @@ fn in_runs_the_volatile_sort_of_its_subquery_once() {
 
 #[test]
 fn the_whole_row_of_an_unmatched_join_alias_is_null() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for join in ["CROSS JOIN", "FULL JOIN", "LEFT JOIN"] {
         let on = if join == "CROSS JOIN" { "" } else { " ON true" };
         let sql = format!(
@@ -117,8 +111,7 @@ fn the_whole_row_of_an_unmatched_join_alias_is_null() {
 
 #[test]
 fn a_condition_that_reads_no_relation_of_a_join_still_filters_it() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE b (id int4)");
     execute(&mut s, "CREATE TABLE t (x int4)");
     execute(&mut s, "INSERT INTO b VALUES (1)");
@@ -137,8 +130,7 @@ fn a_condition_that_reads_no_relation_of_a_join_still_filters_it() {
 
 #[test]
 fn in_over_a_volatile_sort_does_not_run_it_for_each_outer_row() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE su (x int4, y int4)");
     execute(&mut s, "CREATE TABLE tt (x int8, y int4)");
     execute(&mut s, "INSERT INTO su VALUES (1, 1), (2, 2)");

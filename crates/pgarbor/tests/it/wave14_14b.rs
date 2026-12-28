@@ -1,20 +1,9 @@
 //! Integration tests for Wave 14 lane 14B: merge:1844, returning:682/722, and partition_join:777.
 
-use crate::support::{execute, rows, session};
+use crate::support::{execute, session};
 use pgarbor::{Database, OpenOptions};
-use pgarbor_types::Datum;
 
-fn explain_text(s: &mut pgarbor::Session, sql: &str) -> String {
-    rows(s, sql)
-        .into_iter()
-        .flatten()
-        .map(|d| match d {
-            Datum::Text(t) => t,
-            other => panic!("expected text line in EXPLAIN output, got {other:?}"),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::explain_text;
 
 #[test]
 fn wave14_14b_merge_1844_subplan_id_order() {

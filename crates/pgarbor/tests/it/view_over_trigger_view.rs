@@ -2,8 +2,8 @@
 //! views restrict the rows that UPDATE, DELETE and MERGE reach; PostgreSQL 18.7 loses those of `security_barrier`
 //! views, and so do we (contracts/amendments/security-barrier-over-trigger-view.md). Values from 18.7.
 
-use crate::support::{execute, seen, session};
-use pgarbor::{Database, Session};
+use crate::support::{execute, seen};
+use pgarbor::Session;
 
 /// The rows that `sql` reached, as the triggers and rules wrote them down.
 fn reached(s: &mut Session, sql: &str) -> String {
@@ -14,8 +14,7 @@ fn reached(s: &mut Session, sql: &str) -> String {
 
 #[test]
 fn triggers_get_the_rows_that_plain_views_leave() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "create table t(a int, b text)",
         "insert into t values (1, 'x'), (2, 'x'), (3, 'x'), (20, 'x')",
@@ -45,8 +44,7 @@ fn triggers_get_the_rows_that_plain_views_leave() {
 
 #[test]
 fn rules_of_a_table_keep_the_condition_of_a_barrier_view_and_those_of_a_view_do_not() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "create table n(a int)",
         "insert into n values (1), (2), (20)",

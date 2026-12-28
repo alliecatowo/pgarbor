@@ -1,8 +1,7 @@
 //! The system columns of a table with row security: it is a table like any other to the statement that reads it. Results are
 //! those of PostgreSQL 18.6.
-use crate::support::{execute, rows, session};
+use crate::support::{execute, session};
 use pgarbor::{Database, Session};
-use pgarbor_types::Datum;
 
 const TABLES: &str = "
     CREATE TABLE t (id int PRIMARY KEY, v text, owner text);
@@ -29,14 +28,7 @@ fn reader(db: &Database) -> Session {
     s
 }
 
-fn text(s: &mut Session, query: &str) -> String {
-    let rows = rows(s, query);
-    let words = rows.iter().map(|row| match row.as_slice() {
-        [Datum::Text(word)] => word.as_str(),
-        other => panic!("expected one text column from {query}: {other:?}"),
-    });
-    words.collect::<Vec<_>>().join(" ")
-}
+use crate::support::text_col_words as text;
 
 #[test]
 fn a_secured_table_has_system_columns() {

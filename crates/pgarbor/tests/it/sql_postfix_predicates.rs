@@ -1,12 +1,7 @@
-use crate::support::{execute, rows, session};
-use pgarbor::{Database, Session};
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
-fn setup() -> (Database, Session) {
-    let db = Database::in_memory().expect("database");
-    let s = session(&db, "main");
-    (db, s)
-}
+use crate::support::open_main as setup;
 
 #[test]
 fn is_json_is_a_complete_predicate_for_what_follows_it() {

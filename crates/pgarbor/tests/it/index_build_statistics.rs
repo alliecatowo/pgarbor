@@ -1,7 +1,7 @@
 //! What an index build records about its table, and the settings that decide it. Values recorded from
 //! PostgreSQL 18.6 with `autovacuum = on`.
 use crate::support::*;
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
 
 fn sizes(s: &mut Session) -> String {
@@ -16,8 +16,7 @@ fn sizes(s: &mut Session) -> String {
 
 #[test]
 fn an_index_build_counts_the_table_while_autovacuum_is_active_for_it() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int, b text)");
     execute(&mut s, "CREATE TABLE t_off (a int) WITH (autovacuum_enabled = false)");
     execute(&mut s, "INSERT INTO t SELECT g, 'x' FROM generate_series(1, 1000) g");
@@ -33,8 +32,7 @@ fn an_index_build_counts_the_table_while_autovacuum_is_active_for_it() {
 
 #[test]
 fn alter_system_takes_effect_at_the_reload() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let show = |s: &mut Session| rows(s, "SELECT setting || ' ' || source FROM pg_settings WHERE name = 'autovacuum'");
     let text = |v: &str| vec![vec![Datum::Text(v.into())]];
     execute(&mut s, "ALTER SYSTEM SET autovacuum = off");

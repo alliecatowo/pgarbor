@@ -1,7 +1,7 @@
 //! A catalog looked up by key, above all inside a nested loop, produces the rows of the key and not the
 //! whole catalog, and each statement sees the catalog as it is then.
 
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_catalog::vrel::rows_produced_on_this_thread;
 use pgarbor_types::Datum;
 
@@ -25,8 +25,7 @@ fn chain(s: &mut Session, tables: usize) {
 
 #[test]
 fn a_nested_loop_over_catalogs_produces_the_rows_it_looks_up() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     chain(&mut s, 40);
     let before = rows_produced_on_this_thread();
     assert_eq!(rows(&mut s, FOREIGN_KEYS).len(), 39);
@@ -63,8 +62,7 @@ fn columns(s: &mut Session) -> Vec<String> {
 
 #[test]
 fn a_catalog_query_sees_each_change_at_once() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     let mut other = session(&db, "main");
     for setting in ["enable_hashjoin", "enable_mergejoin"] {
         execute(&mut s, &format!("SET {setting} = off"));
@@ -98,8 +96,7 @@ fn a_catalog_query_sees_each_change_at_once() {
 /// The producer of a catalog's rows may look a key up itself: that finds what all its rows hold.
 #[test]
 fn a_looked_up_key_finds_the_rows_that_all_rows_hold() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     chain(&mut s, 3);
     for sql in [
         "CREATE VIEW v AS SELECT * FROM t2",

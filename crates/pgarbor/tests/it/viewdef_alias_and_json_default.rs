@@ -1,14 +1,12 @@
 //! What `pg_get_viewdef` prints for a written alias and a boolean SQL/JSON default (expected values from
 //! PostgreSQL 18.6).
-use pgarbor::Database;
 use pgarbor_types::Datum;
 
-use crate::support::{execute, rows, session};
+use crate::support::{execute, rows};
 
 #[test]
 fn written_alias_and_boolean_default() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE tt(a int)");
     execute(s, "CREATE VIEW v1 AS SELECT a FROM tt AS tt");

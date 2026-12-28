@@ -4,11 +4,10 @@
 use crate::support;
 
 use pgarbor::{Database, Session};
-use support::{execute, seen, session};
+use support::{execute, seen};
 
 fn setup() -> (Database, Session) {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(x int, y text)");
     (db, s)
 }

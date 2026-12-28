@@ -10,10 +10,7 @@ fn acl(s: &mut Session, schema: &str) -> Datum {
     rows(s, &format!("SELECT nspacl::text FROM pg_namespace WHERE nspname = '{schema}'")).remove(0).remove(0)
 }
 
-fn denied(s: &mut Session, sql: &str, message: &str) {
-    let e = s.simple_query(sql).expect_err(sql);
-    assert_eq!((e.sqlstate.code(), e.message.as_str()), ("42501", message), "{sql}");
-}
+use crate::support::assert_denied as denied;
 
 #[test]
 fn privileges_on_builtin_schemas_are_stored_and_enforced() {
@@ -62,8 +59,7 @@ fn privileges_on_builtin_schemas_are_stored_and_enforced() {
 
 #[test]
 fn schema_wide_grants_reach_builtin_functions() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE a; GRANT ALL ON ALL SEQUENCES IN SCHEMA pg_catalog TO a");
     execute(&mut s, "REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA information_schema FROM PUBLIC; SET ROLE a");
     denied(

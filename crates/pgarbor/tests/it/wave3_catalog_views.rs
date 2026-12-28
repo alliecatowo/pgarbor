@@ -1,13 +1,11 @@
 //! Wave 3E integration tests: `DELETE FROM pg_class` and `sql_drop` TOAST reporting.
 
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
 #[test]
 fn delete_from_pg_class_hides_only_the_catalog_row() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE keep_me (a int)");
     execute(&mut s, "INSERT INTO keep_me VALUES (42)");
     execute(&mut s, "CREATE TABLE drop_me (c int)");
@@ -28,8 +26,7 @@ fn delete_from_pg_class_hides_only_the_catalog_row() {
 
 #[test]
 fn sql_drop_reports_toast_table_and_index_in_pg_order() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE et_log (n serial, line text)");
     execute(&mut s, "CREATE TABLE et_toast_test (id int, body text)");
     execute(

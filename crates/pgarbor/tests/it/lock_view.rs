@@ -1,6 +1,6 @@
 //! What `pg_locks` shows of a transaction. Expectations recorded from PostgreSQL 18.6.
 use crate::support::{execute, rows, session};
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -24,8 +24,7 @@ fn relations(s: &mut Session) -> Vec<String> {
 
 #[test]
 fn a_statement_locks_the_indexes_of_its_tables_in_one_mode() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (id int PRIMARY KEY, v int)");
     execute(&mut s, "INSERT INTO t VALUES (1, 1), (2, 2)");
     execute(&mut s, "CREATE TABLE f (a int REFERENCES t)");
@@ -58,8 +57,7 @@ fn a_statement_locks_the_indexes_of_its_tables_in_one_mode() {
 
 #[test]
 fn an_advisory_key_is_one_row_for_each_mode() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "BEGIN");
     execute(&mut s, "SELECT pg_advisory_lock(1), pg_advisory_lock(1), pg_advisory_xact_lock(1)");
     execute(&mut s, "SELECT pg_advisory_lock_shared(1)");
@@ -71,8 +69,7 @@ fn an_advisory_key_is_one_row_for_each_mode() {
 /// The first session that waits for a row has the tuple and waits for the transaction; the next waits for the tuple.
 #[test]
 fn the_queue_for_a_row() {
-    let db = Database::in_memory().expect("create");
-    let mut holder = session(&db, "main");
+    let (db, mut holder) = crate::support::open_main();
     execute(&mut holder, "CREATE TABLE t (id int PRIMARY KEY, v int)");
     execute(&mut holder, "INSERT INTO t VALUES (1, 1)");
     execute(&mut holder, "BEGIN");
@@ -110,8 +107,7 @@ fn the_queue_for_a_row() {
 
 #[test]
 fn a_strong_lock_on_another_branch_leaves_the_fast_path() {
-    let db = Database::in_memory().expect("create");
-    let mut main = session(&db, "main");
+    let (db, mut main) = crate::support::open_main();
     execute(&mut main, "CREATE TABLE t (v int)");
     db.create_branch("other", "main").expect("branch");
     let mut other = session(&db, "other");

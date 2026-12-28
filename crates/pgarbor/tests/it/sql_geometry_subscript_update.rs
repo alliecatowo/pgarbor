@@ -5,11 +5,10 @@ use crate::support;
 
 use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 fn setup() -> (Database, Session) {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(id int, p point, b box, l lseg, ln line, n text, a int[])");
     execute(&mut s, "INSERT INTO t VALUES (1, '(1,2)', '(4,4),(0,0)', '[(1,2),(3,4)]', '{1,2,3}', 'x', '{1}')");
     execute(&mut s, "INSERT INTO t (id) VALUES (2)");
@@ -104,8 +103,7 @@ fn conflict_updates_views_and_clause_boundaries() {
 
 #[test]
 fn nested_insert_assignments_evaluate_once() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE review_nested AS (x int, y int[])");
     execute(&mut s, "CREATE TABLE review_nested_table(c review_nested, a review_nested[])");
     execute(&mut s, "CREATE SEQUENCE review_seq");
@@ -117,8 +115,7 @@ fn nested_insert_assignments_evaluate_once() {
 /// Expected rows are PostgreSQL 18.6's.
 #[test]
 fn multi_row_insert_evaluates_cells_in_list_order() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE SEQUENCE s");
     execute(&mut s, "CREATE TABLE t(a int[], b int DEFAULT nextval('s'), g int GENERATED ALWAYS AS (b*10) STORED, i int GENERATED ALWAYS AS IDENTITY, c int)");
     execute(&mut s, "INSERT INTO t(a[1],b,a[2]) VALUES (nextval('s'),nextval('s'),nextval('s')),(nextval('s'),nextval('s'),nextval('s'))");

@@ -1,24 +1,12 @@
 //! Targeted regression tests for Wave 6C (`privileges`, `rowtypes`, `select_distinct`,
 //! `merge`, `rowtypes_alter`, `returning`).
-use crate::support::{execute, rows, seen, session};
-use pgarbor::Database;
-use pgarbor_types::Datum;
+use crate::support::{execute, seen};
 
-fn explain_text(s: &mut pgarbor::Session, sql: &str) -> String {
-    rows(s, sql)
-        .into_iter()
-        .filter_map(|r| match r.into_iter().next() {
-            Some(Datum::Text(line)) => Some(line),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::explain_text_lossy as explain_text;
 
 #[test]
 fn privileges_checks_view_before_base_table() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE w6c_u3 LOGIN",
         "CREATE ROLE w6c_u4 LOGIN",
@@ -40,8 +28,7 @@ fn privileges_checks_view_before_base_table() {
 
 #[test]
 fn rowtypes_array_type_subplan_numbering_and_dummy_project_set() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE int8_tbl (q1 int8, q2 int8)");
     let plan = explain_text(
         &mut s,
@@ -74,8 +61,7 @@ fn rowtypes_array_type_subplan_numbering_and_dummy_project_set() {
 
 #[test]
 fn select_distinct_cost_and_parallel_plans() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE tenk1 (hundred int, thousand int, tenthous int, pad text)",
         "INSERT INTO tenk1 SELECT i % 100, i % 1000, i % 10000, repeat('x', 80) FROM generate_series(0, 9999) i",
@@ -128,8 +114,7 @@ fn select_distinct_cost_and_parallel_plans() {
 
 #[test]
 fn merge_subplan_explain_and_partition_tableoid() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE src (a int, b int, c int, d int)",
         "CREATE TABLE tgt (a int, b int, c int, d int)",
@@ -182,8 +167,7 @@ fn merge_subplan_explain_and_partition_tableoid() {
 
 #[test]
 fn returning_subplan_numbering_and_view_rule_targetlist() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE returning_e1 (k int, c int)",
         "CREATE TABLE returning_e2 (k int, c int)",
@@ -223,8 +207,7 @@ fn returning_subplan_numbering_and_view_rule_targetlist() {
 
 #[test]
 fn rowtypes_alter_cached_plans_domains_and_index_bounds() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     const STALE: &str = "22P07 row type of datum tuple was altered after the datum's creation";
 
     // Hunk 1: SQL function cached plan constant.

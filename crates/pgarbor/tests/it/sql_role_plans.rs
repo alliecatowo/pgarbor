@@ -4,12 +4,11 @@
 use crate::support;
 
 use pgarbor::{Database, Session};
-use support::{execute, seen, session};
+use support::{execute, seen};
 
 /// A session of the bootstrap superuser with table `t` (rows 1-3), of which role `r` may only see row 1.
 fn secured() -> (Database, Session) {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE r",
         "GRANT ALL ON SCHEMA public TO r",

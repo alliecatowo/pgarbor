@@ -150,8 +150,7 @@ const RANGE_SETUP: &str = "
 
 #[test]
 fn a_call_in_from_is_replaced_by_the_query() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(RANGE_SETUP).expect("setup");
     let scan = |cond: &str| vec!["Index Scan using fi_pkey on fi".to_string(), format!("  Index Cond: {cond}")];
     for sql in ["f2(3) q", "f7(3) z", "f10(3) z(a int, b text)", "f10(3) z(a bigint, b text)"] {
@@ -195,8 +194,7 @@ fn a_call_in_from_is_replaced_by_the_query() {
 
 #[test]
 fn a_kept_plan_follows_a_new_query_in_from() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(RANGE_SETUP).expect("setup");
     s.simple_query("SET plan_cache_mode = force_generic_plan; PREPARE q(int) AS SELECT a FROM f2($1)").expect("prepare");
     assert_eq!(rows(&mut s, "EXECUTE q(3)"), [[Datum::Int4(3)]]);
@@ -207,8 +205,7 @@ fn a_kept_plan_follows_a_new_query_in_from() {
 
 #[test]
 fn a_built_in_function_written_in_sql_is_replaced_too() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE bt(a int, n numeric, t text, d date, ts timestamp, tz timestamptz, i interval, b bytea, tm time);
          INSERT INTO bt VALUES (3, 2.5, 'x', '2020-02-03', '2020-02-03 10:00', '2020-02-03 10:00', '1 day', 'abc', '10:00');
@@ -249,8 +246,7 @@ fn a_built_in_function_written_in_sql_is_replaced_too() {
 
 #[test]
 fn a_body_compares_with_the_collation_of_the_call() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
          CREATE TABLE ct(t text COLLATE ci, u text);
@@ -276,8 +272,7 @@ fn a_body_compares_with_the_collation_of_the_call() {
 
 #[test]
 fn void_and_record_results_are_not_refused_as_pseudo_types() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE FUNCTION v1() RETURNS void LANGUAGE sql AS 'SELECT pg_sleep(0)'",
         "CREATE FUNCTION v2(k int) RETURNS void LANGUAGE sql AS 'SELECT pg_advisory_xact_lock(k)'",
@@ -292,8 +287,7 @@ fn void_and_record_results_are_not_refused_as_pseudo_types() {
 
 #[test]
 fn a_composite_result_takes_the_type_modifiers_of_its_fields() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE ct AS (a numeric(4,2), b varchar(2))");
     for (name, rest) in [
         ("s", "STABLE AS $$ SELECT 1.234::numeric, 'ab'::varchar $$"),

@@ -46,8 +46,7 @@ fn stored_default_check_and_view_keep_their_values_under_another_datestyle_and_a
 fn self_join_keeps_rows_that_a_case_insensitive_join_tells_apart_under_the_index_collation() {
     // The unique index compares k under "C", where 'X' and 'x' are different keys, so both rows of b with id 1 and
     // k = 'x' under "C" stay. The join equates a.k and b.k under ci, which calls them equal: a is not the same row.
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
@@ -65,16 +64,14 @@ fn self_join_keeps_rows_that_a_case_insensitive_join_tells_apart_under_the_index
 fn a_filter_on_grouping_in_a_plain_group_by_is_applied_above_the_aggregate() {
     // GROUPING(a) is 0 for every row of a plain GROUP BY, so the filter keeps both groups. It is evaluated by the
     // aggregate, so it cannot move below it.
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE gt (a int, b int); INSERT INTO gt VALUES (1, 1), (1, 2), (2, 3)");
     assert_eq!(seen(&mut s, "SELECT * FROM (SELECT a, GROUPING(a) AS g FROM gt GROUP BY a) s WHERE g = 0 ORDER BY a"), "1|0; 2|0");
 }
 
 #[test]
 fn self_join_keeps_rows_that_a_unique_index_tells_apart_by_another_equality() {
-    let db = pgarbor::Database::in_memory().expect("create");
-    let mut s = db.session("main", pgarbor::SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let mut run = |sql: &str| s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
     for (name, body) in [
         ("s_lt", "$1 < $2 or ($1 = $2 and scale($1) < scale($2))"),
@@ -105,8 +102,7 @@ fn self_join_keeps_rows_that_a_unique_index_tells_apart_by_another_equality() {
 
 #[test]
 fn self_join_removal_leaves_an_equality_that_can_fail() {
-    let db = pgarbor::Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE t (id int PRIMARY KEY);
@@ -141,8 +137,7 @@ fn self_join_removal_leaves_an_equality_that_can_fail() {
 
 #[test]
 fn only_the_select_rule_of_a_view_is_named_return() {
-    let db = pgarbor::Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int); CREATE VIEW v AS SELECT 1 AS a");
     for (relation, rule) in [("t", "ON INSERT TO t DO ALSO NOTHING"), ("v", "ON INSERT TO v DO INSTEAD NOTHING")] {
         let sql = format!("CREATE OR REPLACE RULE \"_RETURN\" AS {rule}");
@@ -153,8 +148,7 @@ fn only_the_select_rule_of_a_view_is_named_return() {
 
 #[test]
 fn self_join_removal_merges_volatile_conditions_as_postgresql_does() {
-    let db = pgarbor::Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE SEQUENCE q; CREATE TABLE t (id int PRIMARY KEY); CREATE TABLE u (k int); INSERT INTO t VALUES (1); INSERT INTO u VALUES (1)");
     // PostgreSQL merges equal conditions that need the same tables once one of the pair is gone. Others it runs each.
     const N: &str = "nextval('q') > 0";

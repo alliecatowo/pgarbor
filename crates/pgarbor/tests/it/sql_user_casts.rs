@@ -31,8 +31,7 @@ fn error(s: &mut Session, sql: &str) -> (String, String, Option<u32>) {
 
 #[test]
 fn casts_run_in_assignments_arrays_and_checks() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     setup(&mut s);
     execute(&mut s, "INSERT INTO t (id) VALUES (1)");
     execute(&mut s, "INSERT INTO t VALUES (2, 9)");
@@ -46,8 +45,7 @@ fn casts_run_in_assignments_arrays_and_checks() {
 
 #[test]
 fn an_index_needs_an_immutable_cast_function() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     setup(&mut s);
     let (code, message, _) = error(&mut s, "CREATE INDEX ON t ((p::int))");
     assert_eq!(code, "42P17");

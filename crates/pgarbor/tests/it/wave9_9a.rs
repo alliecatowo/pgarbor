@@ -13,8 +13,7 @@ use pgarbor_types::Datum;
 
 #[test]
 fn drop_and_recreate_bulk_table_preserves_sibling_and_rollback() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE keep_me(id int primary key, v text)");
     execute(&mut s, "INSERT INTO keep_me SELECT g, 'k' || g FROM generate_series(1, 200) g");
     execute(&mut s, "CREATE TABLE drop_me(id serial primary key, v text)");
@@ -96,8 +95,7 @@ fn pk_update_fast_path_key_change_and_trigger_fallback_stay_exact() {
 
 #[test]
 fn track_activities_off_clears_query_id_on_simple_cache_miss() {
-    let db = Database::in_memory().expect("in-memory database");
-    let mut s1 = session(&db, "main");
+    let (db, mut s1) = crate::support::open_main();
     let mut s2 = session(&db, "main");
     execute(&mut s1, "SET compute_query_id = on");
     execute(&mut s1, "SET track_activities = on");

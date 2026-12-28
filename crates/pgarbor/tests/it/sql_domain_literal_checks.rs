@@ -11,8 +11,7 @@ fn error_of(s: &mut pgarbor::Session, sql: &str) -> (String, Option<u32>) {
 
 #[test]
 fn composite_literal_reports_domain_check_at_literal() {
-    let db = pgarbor::Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE DOMAIN posint AS int CHECK (VALUE > 0)");
     execute(&mut s, "CREATE TYPE r AS (a posint, b text)");
     assert_eq!(error_of(&mut s, "SELECT '(-1,x)'::r"), ("23514".to_string(), Some(8)));
@@ -23,8 +22,7 @@ fn composite_literal_reports_domain_check_at_literal() {
 
 #[test]
 fn array_literal_of_domain_reports_check_at_literal() {
-    let db = pgarbor::Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE DOMAIN posint AS int CHECK (VALUE > 0)");
     assert_eq!(error_of(&mut s, "SELECT '{1,-1}'::posint[]"), ("23514".to_string(), Some(8)));
     assert_eq!(error_of(&mut s, "SELECT array[1,-1]::posint[]"), ("23514".to_string(), None));
@@ -33,8 +31,7 @@ fn array_literal_of_domain_reports_check_at_literal() {
 
 #[test]
 fn not_null_domain_field_rejects_null_part() {
-    let db = pgarbor::Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE DOMAIN nn AS int NOT NULL");
     execute(&mut s, "CREATE TYPE r2 AS (x nn)");
     assert_eq!(error_of(&mut s, "SELECT '()'::r2"), ("23502".to_string(), Some(8)));
@@ -42,8 +39,7 @@ fn not_null_domain_field_rejects_null_part() {
 
 #[test]
 fn insert_of_composite_literal_checks_domain_field() {
-    let db = pgarbor::Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE DOMAIN posint AS int CHECK (VALUE > 0)");
     execute(&mut s, "CREATE TYPE r AS (a posint, b text)");
     execute(&mut s, "CREATE TABLE tt(c r)");
@@ -54,8 +50,7 @@ fn insert_of_composite_literal_checks_domain_field() {
 
 #[test]
 fn range_bounds_of_a_domain_subtype_are_checked() {
-    let db = pgarbor::Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE DOMAIN dsub AS int CHECK (VALUE > 0)");
     execute(&mut s, "CREATE TYPE drng AS RANGE (subtype = dsub)");
     execute(&mut s, "CREATE TABLE src(t text)");
@@ -74,8 +69,7 @@ fn range_bounds_of_a_domain_subtype_are_checked() {
 
 #[test]
 fn sql_json_functions_take_a_domain_over_json_or_jsonb() {
-    let db = pgarbor::Database::in_memory().unwrap();
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     crate::support::execute(&mut s, "CREATE DOMAIN jd AS jsonb");
     crate::support::execute(&mut s, "CREATE DOMAIN j AS json");
     let sql = "SELECT JSON_VALUE('{\"n\":7}'::jd, '$.n') = '7' AND JSON_EXISTS('{\"n\":7}'::j, '$.n')";
@@ -84,8 +78,7 @@ fn sql_json_functions_take_a_domain_over_json_or_jsonb() {
 
 #[test]
 fn io_cast_checks_the_outer_domain_only_once() {
-    let db = pgarbor::Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE SEQUENCE seq");
     execute(&mut s, "CREATE DOMAIN dr AS int4range CHECK (nextval('seq') = 1)");
     execute(&mut s, "CREATE TABLE input(v text)");

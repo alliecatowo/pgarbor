@@ -1,6 +1,6 @@
 //! View definitions and a few query shapes, with the text PostgreSQL 18.6 prints.
-use crate::support::{execute, rows, session};
-use pgarbor::{Database, Datum, Session};
+use crate::support::{execute, rows};
+use pgarbor::{Datum, Session};
 
 fn definition(s: &mut Session, query: &str) -> String {
     execute(s, "DROP VIEW IF EXISTS v");
@@ -13,8 +13,7 @@ fn definition(s: &mut Session, query: &str) -> String {
 
 #[test]
 fn view_definitions_keep_the_written_shape() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE t(a int)");
     execute(s, "CREATE TABLE u(a int)");
@@ -32,8 +31,7 @@ fn view_definitions_keep_the_written_shape() {
 /// and prints the bare name; the view must re-bind to the same columns it was written with.
 #[test]
 fn a_full_join_merged_column_is_printed_bare_and_the_other_input_is_renamed() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     for table in ["l", "r", "s"] {
         execute(s, &format!("CREATE TABLE {table}(id int)"));
@@ -49,8 +47,7 @@ fn a_full_join_merged_column_is_printed_bare_and_the_other_input_is_renamed() {
 /// expression keeps its inputs; a bare `id` would bind to the outer merged column.
 #[test]
 fn an_inner_merged_expression_is_not_printed_as_a_bare_outer_merged_column() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     for table in ["l", "r", "s"] {
         execute(s, &format!("CREATE TABLE {table}(id int)"));
@@ -64,8 +61,7 @@ fn an_inner_merged_expression_is_not_printed_as_a_bare_outer_merged_column() {
 
 #[test]
 fn distinct_on_picks_rows_before_unsorted_functions_expand() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE t(a int)");
     execute(s, "INSERT INTO t VALUES (0), (1), (1)");

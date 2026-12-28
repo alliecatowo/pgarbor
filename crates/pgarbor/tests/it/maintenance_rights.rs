@@ -3,13 +3,11 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn maintain_and_file_nodes() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE m");
     execute(&mut s, "CREATE TABLE t (a int PRIMARY KEY)");
     execute(&mut s, "CREATE MATERIALIZED VIEW mv AS SELECT 1 AS a");

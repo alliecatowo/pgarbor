@@ -1,7 +1,6 @@
 //! WITH queries that are not inlined and read columns of the queries around them. The results are those of
 //! PostgreSQL 18.6.
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
 use support::*;
 
@@ -87,8 +86,7 @@ const RESULTS: &[(&str, &str)] = &[
 
 #[test]
 fn a_with_query_runs_again_for_each_row_around_it() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE o (id int PRIMARY KEY, n int); INSERT INTO o VALUES (1, 3), (2, 2), (3, 0), (4, 2), (5, 2);
@@ -103,8 +101,7 @@ fn a_with_query_runs_again_for_each_row_around_it() {
 
 #[test]
 fn a_view_keeps_the_names_of_outer_columns_in_its_with_queries() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE o (id int, n int); CREATE TABLE t (a int, b int);

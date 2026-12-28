@@ -1,12 +1,10 @@
 //! A NULL field of a row keeps its type when records are compared; values from PostgreSQL 18.7.
 
-use crate::support::{seen, session};
-use pgarbor::Database;
+use crate::support::seen;
 
 #[test]
 fn null_fields_of_a_row_keep_their_type() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for (sql, expected) in [
         ("SELECT r = r FROM (VALUES (row(1,2)), (row(null::text))) v(r)", "t; t"),
         ("SELECT r < r, r <> r FROM (VALUES (row(1,2)), (row(null::text))) v(r)", "f|f; f|f"),

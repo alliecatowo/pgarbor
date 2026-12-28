@@ -2,15 +2,13 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, seen, session};
+use support::{execute, seen};
 
 const ACLS: &str = "SELECT string_agg(attname || ' ' || attacl::text, ', ' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 't'::regclass";
 
 #[test]
 fn system_columns_have_privileges_of_their_own() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE u",
         "CREATE ROLE n",

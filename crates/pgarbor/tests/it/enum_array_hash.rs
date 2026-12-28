@@ -1,9 +1,9 @@
 //! `hash_array` over enum (and domain) arrays, and PostgreSQL's operator, grouping and sorting rules for
 //! domains over enums.
 use crate::support;
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 fn setup(s: &mut Session) {
     execute(s, "CREATE TYPE color AS ENUM ('red', 'purple')");
@@ -38,8 +38,7 @@ fn hashes(s: &mut Session) -> (i32, i32, i64) {
 
 #[test]
 fn enum_array_hash_combines_element_hashes_and_survives_rename() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     setup(&mut s);
 
     let fold = |h: i32, e: i32| h.wrapping_mul(31).wrapping_add(e);
@@ -60,8 +59,7 @@ fn enum_array_hash_combines_element_hashes_and_survives_rename() {
 
 #[test]
 fn domain_elements_hash_like_their_base_type() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE DOMAIN positive AS int");
     assert_eq!(
         int4(&mut s, "SELECT hash_array('{1,2}'::positive[])"),
@@ -73,8 +71,7 @@ fn domain_elements_hash_like_their_base_type() {
 /// operators do not accept the domain, so callers must cast to the base type.
 #[test]
 fn domain_over_enum_comparison_needs_a_cast_to_the_base_enum() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE color AS ENUM ('red', 'mauve')");
     execute(&mut s, "CREATE DOMAIN shade AS color");
     execute(&mut s, "CREATE TABLE t(id int primary key, d shade)");
@@ -90,8 +87,7 @@ fn domain_over_enum_comparison_needs_a_cast_to_the_base_enum() {
 /// ORDER BY and set operations work on a domain over an enum although `d = d` does not resolve.
 #[test]
 fn domain_over_enum_sorts_and_groups_like_its_base_enum() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE color AS ENUM ('red', 'mauve')");
     execute(&mut s, "CREATE DOMAIN shade AS color");
     execute(&mut s, "CREATE DOMAIN tint AS shade");
@@ -127,8 +123,7 @@ fn domain_over_enum_sorts_and_groups_like_its_base_enum() {
 /// Joins compare with `=`, which PostgreSQL does not resolve for a domain over an enum.
 #[test]
 fn domain_over_enum_join_keys_need_a_cast() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE color AS ENUM ('red', 'mauve')");
     execute(&mut s, "CREATE DOMAIN shade AS color");
     execute(&mut s, "CREATE TABLE t(d shade)");

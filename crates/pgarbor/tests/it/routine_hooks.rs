@@ -1,19 +1,11 @@
 //! Functions PostgreSQL calls on behalf of another function: language validators, and the planner
 //! support function named by SUPPORT.
-use pgarbor::{Database, Session, SessionOptions, StatementResult};
+use pgarbor::{Session, StatementResult};
 
-fn session(db: &Database) -> Session {
-    db.session("main", SessionOptions::default()).expect("session")
-}
 
-fn run(s: &mut Session, sql: &str) {
-    s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {} {}", e.sqlstate.code(), e.message));
-}
+use crate::support::execute as run;
 
-fn failure(s: &mut Session, sql: &str) -> (String, String) {
-    let e = s.simple_query(sql).err().unwrap_or_else(|| panic!("{sql}: no error"));
-    (e.sqlstate.code().to_string(), e.message.clone())
-}
+use crate::support::error_pair as failure;
 
 fn text(s: &mut Session, sql: &str) -> String {
     let out = s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {} {}", e.sqlstate.code(), e.message));
@@ -25,8 +17,7 @@ fn text(s: &mut Session, sql: &str) -> String {
 
 #[test]
 fn a_user_validator_sees_the_new_function_and_can_refuse_it() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(
         &mut s,
         "CREATE TABLE seen (name text);
@@ -52,8 +43,7 @@ fn a_user_validator_sees_the_new_function_and_can_refuse_it() {
 
 #[test]
 fn a_support_function_is_recorded_and_estimates_rows() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(
         &mut s,
         "CREATE FUNCTION span(int4, int4) RETURNS SETOF int4 LANGUAGE sql STABLE STRICT ROWS 50

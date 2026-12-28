@@ -1,14 +1,12 @@
 //! Grouping keys of records after PL/pgSQL reassignment. Expected values were taken from
 //! PostgreSQL 18.6.
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use crate::support::{execute, rows, session};
+use crate::support::{execute, rows};
 
 #[test]
 fn record_variables_take_the_shape_of_each_assigned_value() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let distinct = |values: &str| format!("(SELECT count(*) FROM (SELECT DISTINCT x FROM (VALUES {values}) v(x)) u)");
     for (body, arg, values, want) in [
         ("a := row('a '::text); b := row('a'::text);", "row('q'::char(3))", "(a), (b)", 2),

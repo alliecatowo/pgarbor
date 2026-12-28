@@ -28,8 +28,7 @@ fn count(s: &mut Session, name: &str) -> Vec<Vec<Datum>> {
 
 #[test]
 fn create_copy_branch_and_drop() {
-    let db = Database::in_memory().expect("database");
-    let mut main = session(&db, "main");
+    let (db, mut main) = crate::support::open_main();
     execute(&mut main, "CREATE DATABASE appdb");
     assert_eq!(count(&mut main, "appdb"), vec![vec![Datum::Int8(1)]]);
     assert_eq!(state(&mut main, "CREATE DATABASE appdb"), "42P04");
@@ -63,8 +62,7 @@ fn create_copy_branch_and_drop() {
 
 #[test]
 fn connecting_warns_about_a_changed_collation_version() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE DATABASE old TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'und' LOCALE 'C.UTF-8' COLLATION_VERSION '1'");
     let mut old = connect(&db, "main", "old");
     let notices = old.take_notices();
@@ -75,8 +73,7 @@ fn connecting_warns_about_a_changed_collation_version() {
 
 #[test]
 fn partition_bounds_follow_an_icu_default_collation() {
-    let db = Database::in_memory().expect("database");
-    let mut main = session(&db, "main");
+    let (db, mut main) = crate::support::open_main();
     execute(&mut main, "CREATE DATABASE icu TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'und' LOCALE 'C.UTF-8'");
     let mut s = connect(&db, "main", "icu");
     execute(&mut s, "CREATE TABLE p (a text) PARTITION BY RANGE (a)");
@@ -88,8 +85,7 @@ fn partition_bounds_follow_an_icu_default_collation() {
 
 #[test]
 fn forced_drop_needs_the_right_to_terminate_every_session() {
-    let db = Database::in_memory().expect("database");
-    let mut main = session(&db, "main");
+    let (db, mut main) = crate::support::open_main();
     execute(&mut main, "CREATE ROLE owner_role CREATEDB");
     execute(&mut main, "SET ROLE owner_role");
     execute(&mut main, "CREATE DATABASE owned");
@@ -106,8 +102,7 @@ fn forced_drop_needs_the_right_to_terminate_every_session() {
 
 #[test]
 fn forced_drop_knows_a_superuser_session_after_its_role_is_renamed() {
-    let db = Database::in_memory().expect("database");
-    let mut main = session(&db, "main");
+    let (db, mut main) = crate::support::open_main();
     execute(&mut main, "CREATE ROLE admin SUPERUSER LOGIN");
     execute(&mut main, "CREATE ROLE owner_role CREATEDB");
     execute(&mut main, "GRANT pg_signal_backend TO owner_role");

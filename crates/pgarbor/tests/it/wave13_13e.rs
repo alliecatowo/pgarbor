@@ -1,20 +1,9 @@
 //! Integration tests for Wave 13 lane 13E: PG 18.7 optimizer EC, indxpath, joinrels, and allpaths parity.
 
-use crate::support::{execute, rows, session};
+use crate::support::{execute, session};
 use pgarbor::{Database, OpenOptions};
-use pgarbor_types::Datum;
 
-fn explain_text(s: &mut pgarbor::Session, sql: &str) -> String {
-    rows(s, sql)
-        .into_iter()
-        .flatten()
-        .map(|d| match d {
-            Datum::Text(t) => t,
-            other => panic!("expected text line in EXPLAIN output, got {other:?}"),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::explain_text;
 
 #[test]
 fn wave13_13e_inherit_partition_join_and_join_ec_parity() {
@@ -189,8 +178,7 @@ fn wave13_13e_inherit_partition_join_and_join_ec_parity() {
 /// `ppi_clauses` (`t1.two = two`) matching PG 18.7 `createplan.c:2924`.
 #[test]
 fn memoize_184_keeps_baserestrictinfo_before_ppi_clauses() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE m10k (unique1 int, two int, twenty int);

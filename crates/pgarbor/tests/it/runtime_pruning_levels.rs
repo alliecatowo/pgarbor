@@ -1,14 +1,12 @@
 //! Run-time pruning over several levels of `Append`: the inputs of a `UNION ALL` and partitions that are partitioned.
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 /// The plan and the rows are PostgreSQL 18.6's.
 #[test]
 fn partitions_of_union_all_inputs_are_pruned_by_the_one_append() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE ab (a int, b int) PARTITION BY LIST (a);
         CREATE TABLE ab1 PARTITION OF ab FOR VALUES IN (1);
         CREATE TABLE ab2 PARTITION OF ab FOR VALUES IN (2);
@@ -36,8 +34,7 @@ fn partitions_of_union_all_inputs_are_pruned_by_the_one_append() {
 /// is PostgreSQL 18.6's.
 #[test]
 fn sorted_partitioned_partitions_stay_nodes_when_pruned_at_run_time() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE r (a int, b int) PARTITION BY RANGE (a);
         CREATE TABLE r1 PARTITION OF r FOR VALUES FROM (0) TO (10);
         CREATE TABLE r2 PARTITION OF r FOR VALUES FROM (10) TO (20) PARTITION BY LIST (b);
@@ -73,8 +70,7 @@ fn sorted_partitioned_partitions_stay_nodes_when_pruned_at_run_time() {
 /// An input with a condition of its own keeps its `Append`, as in PostgreSQL 18.6.
 #[test]
 fn partitions_of_a_filtered_union_all_input_keep_their_own_append() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE ab (a int, b int) PARTITION BY LIST (a);
         CREATE TABLE ab1 PARTITION OF ab FOR VALUES IN (1);
         CREATE TABLE ab2 PARTITION OF ab FOR VALUES IN (2)");
@@ -107,8 +103,7 @@ fn partitions_of_a_filtered_union_all_input_keep_their_own_append() {
 /// PostgreSQL 18.7's.
 #[test]
 fn an_update_lists_the_partitions_left_after_start_pruning() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p (a int, b text) PARTITION BY LIST (a);
         CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1);
         CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2);

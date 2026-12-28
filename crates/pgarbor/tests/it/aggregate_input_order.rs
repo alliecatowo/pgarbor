@@ -3,14 +3,12 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{rows, session};
+use support::rows;
 
 #[test]
 fn filtered_aggregate_over_a_sub_select_row_does_not_presort() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     // The whole row of the merged sub-SELECT is a `ROW(...)`, which a FILTER keeps from being computed early.
     let got = rows(
         &mut s,

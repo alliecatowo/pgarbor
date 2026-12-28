@@ -44,8 +44,7 @@ fn statistics_survive_reopen_and_stay_on_their_branch() {
 /// (PG `do_analyze_rel`, `index_build`): a superuser's ANALYZE must not lend its rights to them.
 #[test]
 fn index_expressions_run_as_the_table_owner() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE idx_owner",
         "CREATE FUNCTION who(int) RETURNS text LANGUAGE plpgsql IMMUTABLE AS \
@@ -127,8 +126,7 @@ fn commands_with_new_storage_change_the_recorded_sizes() {
 /// sample its widths come from. Values recorded from PostgreSQL 18.6.
 #[test]
 fn vacuum_full_counts_partial_index_entries_past_the_sample() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE pe (a int)",
         "INSERT INTO pe SELECT generate_series(1, 70000)",
@@ -145,8 +143,7 @@ fn vacuum_full_counts_partial_index_entries_past_the_sample() {
 /// A rolled back TRUNCATE keeps the sizes, like the rows.
 #[test]
 fn truncate_sizes_follow_the_transaction() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in ["CREATE TABLE sz (a int)", "INSERT INTO sz SELECT generate_series(1, 1000)", "ANALYZE sz", "BEGIN", "TRUNCATE sz"] {
         execute(&mut s, sql);
     }
@@ -158,8 +155,7 @@ fn truncate_sizes_follow_the_transaction() {
 /// PostgreSQL 18.6 resets the indexes of a table that was never counted too.
 #[test]
 fn truncate_resets_the_indexes_of_an_unanalyzed_table() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE nv (a int PRIMARY KEY)");
     execute(&mut s, "CREATE INDEX nv_h ON nv (a)");
     assert_eq!(sizes(&mut s, "nv"), "nv 0 -1, nv_h 1 0, nv_pkey 1 0");
@@ -176,8 +172,7 @@ fn truncate_resets_the_indexes_of_an_unanalyzed_table() {
 /// Values recorded from PostgreSQL 18.6 with `autovacuum = off`.
 #[test]
 fn vacuum_counts_a_partial_compared_index() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE FUNCTION cv_cmp(int, int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT btint4cmp($2, $1)'",
         "CREATE OPERATOR CLASS cv_ops FOR TYPE int USING btree AS OPERATOR 3 =, FUNCTION 1 cv_cmp(int, int)",

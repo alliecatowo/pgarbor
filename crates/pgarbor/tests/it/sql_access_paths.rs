@@ -6,23 +6,18 @@ use crate::support;
 
 use std::sync::{Arc, Mutex};
 
-use pgarbor::{CopyChannel, CopyDirection, Database, Session};
+use pgarbor::{CopyChannel, CopyDirection, Session};
 use pgarbor_common::Result;
-use support::{execute, seen, session};
+use support::seen;
 
 /// A session of the bootstrap superuser, with roles `u` (the caller) and `w` (the owner of views).
 fn with_roles() -> Session {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, &["CREATE ROLE u", "CREATE ROLE w", "GRANT ALL ON SCHEMA public TO u, w"]);
     s
 }
 
-fn run(s: &mut Session, script: &[&str]) {
-    for sql in script {
-        execute(s, sql);
-    }
-}
+use crate::support::execute_all as run;
 
 fn check(s: &mut Session, cases: &[(&str, &str)]) {
     for (sql, expected) in cases {

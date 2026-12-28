@@ -1,7 +1,7 @@
 //! Disk spill integration tests for external merge sort and partitioned hash aggregation
 //! (issue #238). Expected row checksums recorded from PostgreSQL 18.7 oracle.
 use crate::support;
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
 use support::*;
 
@@ -22,8 +22,7 @@ fn explain(s: &mut Session, sql: &str) -> String {
 
 #[test]
 fn sort_spills_to_disk_and_matches_pg187() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(SETUP).expect("setup");
     s.simple_query("SET work_mem = '64kB'").expect("set work_mem");
 
@@ -55,8 +54,7 @@ fn sort_spills_to_disk_and_matches_pg187() {
 
 #[test]
 fn hash_agg_spills_to_disk_and_matches_pg187() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(SETUP).expect("setup");
     s.simple_query("SET work_mem = '64kB'; SET enable_sort = off").expect("set");
 

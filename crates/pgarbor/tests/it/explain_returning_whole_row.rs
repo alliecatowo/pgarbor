@@ -2,13 +2,11 @@
 //! that lost its last child is still expanded to itself until ANALYZE.
 
 use crate::support::{execute, rows};
-use pgarbor::Database;
 use pgarbor_types::Datum;
 
 #[test]
 fn whole_rows_and_the_parent_that_is_its_own_child() {
-    let db = Database::in_memory().expect("create");
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE foo (f1 int, f2 text)");
     execute(&mut s, "CREATE TABLE foochild (fc int) INHERITS (foo)");
     execute(&mut s, "DROP TABLE foochild");

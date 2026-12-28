@@ -1,5 +1,5 @@
 //! A statement that waited while another transaction dropped an object it refers to (PG `pg_depend.c`).
-use pgarbor::{Database, SessionOptions};
+use pgarbor::SessionOptions;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,8 +14,7 @@ fn a_reference_dropped_during_the_wait_is_reported() {
         ("DROP FOREIGN DATA WRAPPER w", "CREATE SERVER srv FOREIGN DATA WRAPPER w", "foreign-data wrapper"),
     ];
     for (drop, create, what) in cases {
-        let db = Database::in_memory().expect("database");
-        let mut a = db.session("main", SessionOptions::default()).expect("session a");
+        let (db, mut a) = crate::support::open_main();
         let mut watch = db.session("main", SessionOptions::default()).expect("session c");
         a.simple_query(
             "CREATE SCHEMA s; CREATE TYPE e AS ENUM ('x'); CREATE DOMAIN d AS int; \

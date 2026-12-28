@@ -3,14 +3,12 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn a_column_behind_a_dropped_one_cannot_be_dropped_from_under_a_view() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (f1 text, f2 text, f3 text, f4 text)");
     execute(&mut s, "ALTER TABLE t DROP COLUMN f2");
     execute(&mut s, "CREATE FUNCTION g() RETURNS SETOF t LANGUAGE sql STABLE AS 'SELECT * FROM t'");
@@ -24,8 +22,7 @@ fn a_column_behind_a_dropped_one_cannot_be_dropped_from_under_a_view() {
 
 #[test]
 fn a_view_stays_readable_after_a_column_it_does_not_read_is_dropped() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (f1 int, f2 int, f3 int, f4 int)");
     execute(&mut s, "INSERT INTO t VALUES (1, 2, 3, 4)");
     execute(&mut s, "CREATE FUNCTION g() RETURNS SETOF t LANGUAGE sql STABLE AS 'SELECT * FROM t'");

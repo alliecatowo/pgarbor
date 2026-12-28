@@ -3,9 +3,9 @@
 
 use crate::support;
 
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 fn inner_from(s: &mut Session, view: &str) -> String {
     let out = rows(s, &format!("SELECT pg_get_viewdef('{view}')"));
@@ -15,8 +15,7 @@ fn inner_from(s: &mut Session, view: &str) -> String {
 
 #[test]
 fn a_made_up_alias_goes_when_a_rename_ends_the_conflict() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for statement in [
         "CREATE SCHEMA other",
         "CREATE TABLE t (a int)",

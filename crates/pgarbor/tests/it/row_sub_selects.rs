@@ -1,13 +1,11 @@
 //! A row compared with, or assigned from, a sub-select runs it once per row of the query around it, however many
 //! columns it reads. Results are those of PostgreSQL 18.6.
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
 #[test]
 fn a_row_sub_select_runs_once_per_row() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int, b int); INSERT INTO t VALUES (1, 2), (3, 4); CREATE SEQUENCE s");
     let text = |v: &str| vec![vec![Datum::Text(v.into())]];
     for (query, expected) in [
@@ -31,8 +29,7 @@ fn a_row_sub_select_runs_once_per_row() {
 
 #[test]
 fn a_parenthesized_sub_select_may_start_an_in_list() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int); INSERT INTO t VALUES (1), (2), (3)");
     for (condition, expected) in [
         ("a IN ((SELECT 1), (SELECT 2))", "1,2"),
@@ -47,8 +44,7 @@ fn a_parenthesized_sub_select_may_start_an_in_list() {
 
 #[test]
 fn a_correlated_in_is_a_semijoin() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE o (a int, b int); INSERT INTO o VALUES (1, 1), (2, 1), (3, 3), (null, 1);

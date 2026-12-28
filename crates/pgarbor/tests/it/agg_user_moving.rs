@@ -1,13 +1,11 @@
 //! A user-defined aggregate over a moving window frame uses its moving-aggregate functions.
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn moving_window_uses_inverse_transition() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     // The inverse is deliberately not exact, so recomputing each frame would give other numbers.
     execute(&mut s, "CREATE FUNCTION keep(int4, int4) RETURNS int4 LANGUAGE sql STRICT AS 'SELECT $1'");
     execute(
@@ -26,8 +24,7 @@ fn moving_window_uses_inverse_transition() {
 
 #[test]
 fn peers_of_one_window_frame_share_the_final_result() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE SEQUENCE calls");
     execute(&mut s, "CREATE FUNCTION numbered(int4) RETURNS int8 LANGUAGE sql AS $$SELECT nextval('calls')$$");
     execute(&mut s, "CREATE AGGREGATE tally (int4) (sfunc = int4pl, stype = int4, initcond = '0', finalfunc = numbered)");
@@ -48,8 +45,7 @@ fn peers_of_one_window_frame_share_the_final_result() {
 
 #[test]
 fn a_moved_frame_head_restarts_an_aggregate_without_an_inverse() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE SEQUENCE calls");
     execute(&mut s, "CREATE FUNCTION step(int4, int4) RETURNS int4 LANGUAGE sql AS $$SELECT nextval('calls')::int4$$");
     execute(&mut s, "CREATE AGGREGATE numbered (int4) (sfunc = step, stype = int4, initcond = '0')");
@@ -65,8 +61,7 @@ fn a_moved_frame_head_restarts_an_aggregate_without_an_inverse() {
 
 #[test]
 fn a_restarted_window_frame_evaluates_volatile_input_again() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE SEQUENCE n");
     execute(&mut s, "CREATE AGGREGATE plain (int4) (sfunc = int4pl, stype = int4, initcond = '0')");
     execute(

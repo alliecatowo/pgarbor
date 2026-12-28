@@ -2,13 +2,11 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn insert_into_a_partitioned_table_cannot_return_transaction_columns() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p (a int PRIMARY KEY) PARTITION BY LIST (a)");
     execute(&mut s, "CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1, 2)");
     for sql in [

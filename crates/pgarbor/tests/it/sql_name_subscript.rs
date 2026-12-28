@@ -3,14 +3,12 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{rows, session};
+use support::rows;
 
 #[test]
 fn name_subscripts_and_anyarray_case() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let got = rows(&mut s, "SELECT typname[0]::text, typname[1]::text, typname[63]::text, typname[64]::text, typname[-1]::text FROM pg_type WHERE typname = 'bool'");
     let text = |t: &str| Datum::Text(t.into());
     assert_eq!(got, vec![vec![text("b"), text("o"), text(""), Datum::Null, Datum::Null]]);

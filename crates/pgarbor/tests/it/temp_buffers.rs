@@ -1,11 +1,9 @@
 //! `temp_buffers` (PostgreSQL `storage/buffer/localbuf.c`): open cursors pin pages of temporary tables.
-use crate::support::{execute, session};
-use pgarbor::Database;
+use crate::support::execute;
 
 #[test]
 fn cursors_cannot_pin_more_temporary_pages_than_temp_buffers() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "SET temp_buffers = 100",
         "CREATE TEMP TABLE t (a int, b text)",

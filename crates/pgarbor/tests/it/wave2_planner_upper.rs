@@ -2,7 +2,7 @@
 //! parallel hash join / partial aggregate / gather merge exact row parity, and safety gates.
 use crate::support;
 use pgarbor::Session;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 fn text(s: &mut Session, sql: &str) -> String {
     format!("{:?}", rows(s, sql))
@@ -22,8 +22,7 @@ fn enable_parallel(s: &mut Session) {
 
 #[test]
 fn parallel_upper_paths_match_serial_rows() {
-    let db = pgarbor::Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE t(a int, b int, c text)");
     execute(s, "INSERT INTO t SELECT g, g % 11, 'v' || (g % 13)::text FROM generate_series(1, 2000) g");
@@ -70,8 +69,7 @@ fn parallel_upper_paths_match_serial_rows() {
 
 #[test]
 fn parallel_safety_gates_block_unsafe_and_locking_queries() {
-    let db = pgarbor::Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE t(a int)");
     execute(s, "INSERT INTO t SELECT g FROM generate_series(1, 500) g");
@@ -92,8 +90,7 @@ fn parallel_safety_gates_block_unsafe_and_locking_queries() {
 
 #[test]
 fn sqljson_volatile_agg_postponed_above_sort() {
-    let db = pgarbor::Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     let plan = text(
         s,

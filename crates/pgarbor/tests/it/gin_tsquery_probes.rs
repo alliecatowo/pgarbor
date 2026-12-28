@@ -1,11 +1,9 @@
 //! A GIN search for a tsquery reads the posting lists of its words, not the whole index.
-use crate::support::{execute, seen, session};
-use pgarbor::Database;
+use crate::support::{execute, seen};
 
 #[test]
 fn tsquery_search_reads_the_entries_of_its_words() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE d(id int, v tsvector)");
     execute(&mut s, "INSERT INTO d SELECT g, to_tsvector('simple', 'w' || (g % 100) || ' k' || (g % 7)) FROM generate_series(1, 2000) g");
     execute(&mut s, "INSERT INTO d VALUES (0, ''), (-1, NULL), (-2, 'w5:1A k3:2')");

@@ -3,7 +3,7 @@
 use crate::support;
 
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 fn method(s: &mut pgarbor::Session, sql: &str) -> Vec<Datum> {
     rows(s, sql).into_iter().flatten().collect()
@@ -11,8 +11,7 @@ fn method(s: &mut pgarbor::Session, sql: &str) -> Vec<Datum> {
 
 #[test]
 fn passed_through_values_keep_their_method() {
-    let db = pgarbor::Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE l (f1 text COMPRESSION lz4); INSERT INTO l VALUES (repeat('1234567890', 1004))");
     for persistence in ["", "TEMP"] {
         execute(&mut s, &format!("CREATE {persistence} TABLE a (f1 text COMPRESSION pglz)"));
@@ -40,8 +39,7 @@ fn passed_through_values_keep_their_method() {
 
 #[test]
 fn a_view_tells_how_the_values_of_its_table_are_stored() {
-    let db = pgarbor::Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE src (v text COMPRESSION lz4); INSERT INTO src VALUES (repeat('abc', 2000))");
     execute(&mut s, "CREATE VIEW vw AS SELECT v FROM src; CREATE VIEW vv AS SELECT v AS z FROM vw");
     execute(&mut s, "CREATE VIEW computed AS SELECT repeat(v, 2) AS v FROM src");

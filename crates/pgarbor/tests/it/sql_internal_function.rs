@@ -19,10 +19,7 @@ fn first(s: &mut Session, sql: &str) -> Vec<Datum> {
     rows(s, sql).into_iter().next().expect(sql)
 }
 
-fn error(s: &mut Session, sql: &str) -> (String, String) {
-    let e = s.simple_query(sql).expect_err(sql);
-    (e.sqlstate.code().to_string(), e.message.clone())
-}
+use crate::support::error_pair as error;
 
 #[test]
 fn internal_functions_run_their_builtin() {

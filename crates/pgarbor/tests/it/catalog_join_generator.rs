@@ -1,9 +1,9 @@
 //! Generated joins of two to six system catalogs with semijoins, antijoins, outer joins, functions in FROM,
 //! `ORDER BY` and `LIMIT`. No setting of the planner may raise an error or change the rows.
-use pgarbor::{Database, Session, StatementResult};
+use pgarbor::{Session, StatementResult};
 use pgarbor_types::Datum;
 
-use crate::support::{execute, session};
+use crate::support::execute;
 
 /// Cases of an ordinary run. `PGARBOR_JOIN_CASES=2000` runs a long one, best in a release build.
 const CASES: usize = 36;
@@ -211,8 +211,7 @@ fn run(s: &mut Session, sql: &str, off: &[&str]) -> Vec<Vec<Datum>> {
 }
 
 fn run_catalog_join_slice(shard: usize, shards: usize) {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in SETUP {
         execute(&mut s, sql);
     }

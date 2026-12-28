@@ -2,15 +2,13 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, seen, session};
+use support::{execute, seen};
 
 const DENIED: &str = "42501 permission denied for schema c";
 
 #[test]
 fn owners_need_create_on_the_schema() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE r", "CREATE ROLE d", "GRANT d TO r",
         "CREATE SCHEMA c", "GRANT USAGE ON SCHEMA c TO r, d",
@@ -60,8 +58,7 @@ fn owners_need_create_on_the_schema() {
 
 #[test]
 fn a_routine_that_keeps_its_owner_is_not_checked() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE r", "CREATE ROLE other",
         "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'", "ALTER FUNCTION f() OWNER TO r",

@@ -2,14 +2,12 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn atomic_bodies_run_and_track_dependencies() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int)");
     execute(&mut s, "CREATE PROCEDURE ins(a int) LANGUAGE sql BEGIN ATOMIC INSERT INTO t VALUES (a); INSERT INTO t VALUES ($1 + 1); END");
     execute(&mut s, "CALL ins(1)");
@@ -31,8 +29,7 @@ fn atomic_bodies_run_and_track_dependencies() {
 
 #[test]
 fn bodies_check_dml_take_sublinks_and_depend_on_views() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int)");
     execute(&mut s, "CREATE VIEW v AS SELECT a FROM t");
     let error = s

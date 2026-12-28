@@ -3,18 +3,13 @@
 
 use crate::support;
 
-use pgarbor::{Database, Session};
-use support::{execute, seen, session};
+use support::{execute, seen};
 
-fn error(s: &mut Session, sql: &str) -> String {
-    let e = s.simple_query(sql).expect_err(sql);
-    format!("{} {}", e.sqlstate.code(), e.message)
-}
+use crate::support::error_text as error;
 
 #[test]
 fn a_variable_named_like_a_column_does_not_disturb_a_table_expression() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE t(c int CHECK (c > 0), g int GENERATED ALWAYS AS (c + 1) STORED)",
         "CREATE VIEW v AS SELECT c FROM t WHERE c > 5 WITH CHECK OPTION",
@@ -37,8 +32,7 @@ fn a_variable_named_like_a_column_does_not_disturb_a_table_expression() {
 
 #[test]
 fn a_utility_statement_does_not_see_the_routine() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(c int)");
     execute(&mut s, "PREPARE p(int) AS SELECT $1 + 1");
     let q = "42703 column \"q\" does not exist";
@@ -60,8 +54,7 @@ fn a_utility_statement_does_not_see_the_routine() {
 
 #[test]
 fn create_function_does_not_analyze_the_utility_statements_of_its_body() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE FUNCTION f(q int) RETURNS void LANGUAGE sql AS 'ALTER TABLE nosuch ALTER c SET DEFAULT q'");
     assert_eq!(error(&mut s, "SELECT f(1)"), "42P01 relation \"nosuch\" does not exist");
     execute(&mut s, "CREATE TABLE nosuch(c int)");

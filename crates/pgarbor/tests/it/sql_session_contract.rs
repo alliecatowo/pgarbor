@@ -3,8 +3,7 @@ use pgarbor_types::Datum;
 
 #[test]
 fn select_one_and_ddl_dml_metadata() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let out = s.simple_query("SELECT 1 AS answer").expect("select");
     match &out[0].result {
         StatementResult::Rows { columns, rows, tag } => {
@@ -26,8 +25,7 @@ fn select_one_and_ddl_dml_metadata() {
 
 #[test]
 fn deleting_rows_removes_unique_and_secondary_index_entries() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE delete_idx(id int primary key, k int unique, payload text); CREATE INDEX delete_payload ON delete_idx(payload); INSERT INTO delete_idx VALUES (1,10,'gone'),(2,20,'stay')",
     )
@@ -47,8 +45,7 @@ fn deleting_rows_removes_unique_and_secondary_index_entries() {
 
 #[test]
 fn whole_string_parse_and_implicit_rollback() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     assert_eq!(s.simple_query("CREATE TABLE must_not_exist(id int); SELEC 1").unwrap_err().sqlstate.code(), "42601");
     assert_eq!(s.simple_query("SELECT * FROM must_not_exist").unwrap_err().sqlstate.code(), "42P01");
     s.simple_query("CREATE TABLE t(id int)").expect("create table");
@@ -62,8 +59,7 @@ fn whole_string_parse_and_implicit_rollback() {
 
 #[test]
 fn failed_explicit_transaction_and_savepoint() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE t(id int primary key)").expect("create");
     s.simple_query("BEGIN; INSERT INTO t VALUES (1)").expect("begin");
     assert_eq!(s.simple_query("SELECT 1/0").unwrap_err().sqlstate.code(), "22012");
@@ -79,8 +75,7 @@ fn failed_explicit_transaction_and_savepoint() {
 
 #[test]
 fn unique_nulls_and_mixed_integer_join() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE t(id int unique); INSERT INTO t VALUES (NULL),(NULL),(1)").expect("NULL distinct");
     let out = s.simple_query("SELECT a.id FROM t a JOIN t b ON a.id::bigint = b.id WHERE a.id IS NOT NULL").expect("cross-type join");
     assert!(matches!(&out[0].result, StatementResult::Rows { rows, .. } if rows == &vec![vec![Datum::Int4(1)]]));
@@ -88,8 +83,7 @@ fn unique_nulls_and_mixed_integer_join() {
 
 #[test]
 fn show_and_txn_control_take_no_snapshot_and_rollback_discards() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("SELECT 1").expect("warm up");
     let out = s.simple_query("SHOW server_version").expect("SHOW needs no snapshot");
     assert_eq!(out[0].result.tag(), "SHOW");
@@ -115,8 +109,7 @@ fn count_rows(s: &mut pgarbor::Session, sql: &str) -> usize {
 
 #[test]
 fn update_delete_information_schema_and_subquery_filter() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE t(a int primary key, b text); INSERT INTO t VALUES (1,'x'),(2,'y')").expect("setup");
     assert_eq!(s.simple_query("UPDATE t SET b = b || '!' WHERE a = 1").expect("update")[0].result.tag(), "UPDATE 1");
     assert_eq!(count_rows(&mut s, "SELECT 1 FROM t WHERE b = 'x!'"), 1);
@@ -131,8 +124,7 @@ fn update_delete_information_schema_and_subquery_filter() {
 
 #[test]
 fn identity_sequence_name_option() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     // SEQUENCE NAME may appear among the other options in any order (PG gram.y SeqOptList).
     s.simple_query(
         r#"CREATE TABLE t (id bigint PRIMARY KEY GENERATED ALWAYS AS IDENTITY (sequence name "t_id_seq" INCREMENT BY 1 START WITH 1 MINVALUE 1 MAXVALUE 9223372036854775807 CACHE 1), v int)"#,
@@ -177,8 +169,7 @@ fn identity_sequence_name_option() {
 
 #[test]
 fn information_schema_columns_is_served_by_its_producer() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     // Virtual system views are served by their producers, not by re-parsing the stored definition
     // (whose `a.*` function arguments are whole-row references).
     assert!(count_rows(&mut s, "SELECT table_name FROM information_schema.columns") > 0);
@@ -204,8 +195,7 @@ fn information_schema_columns_is_served_by_its_producer() {
 #[test]
 fn utility_and_transaction_control_can_be_first_on_fresh_session() {
     for sql in ["SHOW server_version", "BEGIN", "ROLLBACK", "SET application_name = 'first'", "SHOW ALL"] {
-        let db = Database::in_memory().expect("database");
-        let mut s = db.session("main", SessionOptions::default()).expect("fresh session");
+        let (_db, mut s) = crate::support::open_main();
         let out = s.simple_query_raw(sql);
         assert!(out.error.is_none(), "first statement {sql}: {:?}", out.error);
         assert_eq!(out.statements.len(), 1, "{sql}");
@@ -218,8 +208,7 @@ fn utility_and_transaction_control_can_be_first_on_fresh_session() {
 
 #[test]
 fn sql_function_pseudo_types_are_rejected_at_definition() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let e = s.simple_query("CREATE FUNCTION int_arg(internal) RETURNS int LANGUAGE sql AS 'SELECT 1'").unwrap_err();
     assert_eq!(e.sqlstate.code(), "42P13");
     assert_eq!(e.message, "SQL functions cannot have arguments of type internal");
@@ -235,8 +224,7 @@ fn sql_function_pseudo_types_are_rejected_at_definition() {
 
 #[test]
 fn stored_config_settings_and_text_search_config_are_validated() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE FUNCTION cfg1(text) RETURNS text LANGUAGE sql AS 'SELECT $1'").expect("create");
     s.simple_query("CREATE ROLE cfg_role").expect("role");
     assert_eq!(s.simple_query("ALTER FUNCTION cfg1(text) SET nosuchparam = 1").unwrap_err().sqlstate.code(), "42704");
@@ -258,8 +246,7 @@ fn stored_config_settings_and_text_search_config_are_validated() {
 
 #[test]
 fn current_setting_tracks_live_deferrable_not_the_session_default() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     for (start, end, expected) in [
         ("BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE", "COMMIT", "on"),
         ("BEGIN", "ROLLBACK", "off"),
@@ -278,8 +265,7 @@ fn current_setting_tracks_live_deferrable_not_the_session_default() {
 
 #[test]
 fn maintenance_transaction_guards_preserve_ordinary_operations() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE guard_t(id int); CREATE INDEX guard_i ON guard_t(id)").expect("setup");
     for sql in ["CLUSTER", "DROP /* comment */ INDEX CoNcUrReNtLy IF EXISTS guard_i"] {
         s.simple_query("BEGIN").expect("begin");
@@ -293,8 +279,7 @@ fn maintenance_transaction_guards_preserve_ordinary_operations() {
 
 #[test]
 fn concurrent_drop_rejects_implicit_blocks_but_not_quoted_index_names() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(r#"CREATE TABLE t(x int); CREATE INDEX "concurrently" ON t(x); CREATE INDEX i ON t(x)"#).expect("setup");
     s.simple_query(r#"BEGIN; DROP INDEX "concurrently"; COMMIT"#).expect("ordinary quoted name");
     let err = s.simple_query("SELECT 1; DROP INDEX CONCURRENTLY i").expect_err("implicit block");
@@ -305,8 +290,7 @@ fn concurrent_drop_rejects_implicit_blocks_but_not_quoted_index_names() {
 #[test]
 fn serializable_rejects_write_skew_allowed_by_repeatable_read() {
     for (level, remaining) in [("REPEATABLE READ", 0), ("SERIALIZABLE", 1)] {
-        let db = Database::in_memory().expect("create");
-        let mut a = db.session("main", SessionOptions::default()).expect("session a");
+        let (db, mut a) = crate::support::open_main();
         let mut b = db.session("main", SessionOptions::default()).expect("session b");
         a.simple_query("CREATE TABLE duty(id int PRIMARY KEY, active boolean); INSERT INTO duty VALUES (1,true),(2,true)")
             .expect("seed");
@@ -336,8 +320,7 @@ fn serializable_rejects_write_skew_allowed_by_repeatable_read() {
 
 #[test]
 fn update_default_uses_column_expressions_for_each_selected_row() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE d (id int PRIMARY KEY, v int DEFAULT 42, plain int, serial_no int GENERATED BY DEFAULT AS IDENTITY);
          INSERT INTO d (id, v, plain) VALUES (1, 9, 7), (2, 8, 7), (3, 6, 7)",
@@ -360,8 +343,7 @@ fn update_default_uses_column_expressions_for_each_selected_row() {
 
 #[test]
 fn update_tuple_default_takes_the_view_default_or_null() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE d (a int DEFAULT 1, b int DEFAULT 2);
          INSERT INTO d VALUES (5, 6);
@@ -377,8 +359,7 @@ fn update_tuple_default_takes_the_view_default_or_null() {
 
 #[test]
 fn whole_row_materializes_virtual_columns_and_preserves_nulls() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE g(a int, b int GENERATED ALWAYS AS (a * 2) VIRTUAL); INSERT INTO g VALUES (1),(NULL)")
         .expect("setup");
     let query = "SELECT r FROM g AS r ORDER BY a NULLS LAST";
@@ -402,8 +383,7 @@ fn whole_row_materializes_virtual_columns_and_preserves_nulls() {
 
 #[test]
 fn virtual_whole_row_is_null_on_unmatched_side_of_join() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE g(a int, b int GENERATED ALWAYS AS (coalesce(a, 7)) VIRTUAL); INSERT INTO g VALUES (1)")
         .expect("setup");
     let query = "SELECT r FROM g AS l LEFT JOIN g AS r ON l.a = r.a + 1";
@@ -435,8 +415,7 @@ fn each_extended_or_query_transaction_starts_when_its_own_statement_does() {
 
 #[test]
 fn startup_options_outrank_stored_database_settings() {
-    let db = Database::in_memory().expect("create");
-    let mut admin = db.session("main", SessionOptions::default()).expect("session");
+    let (db, mut admin) = crate::support::open_main();
     admin.simple_query("ALTER DATABASE postgres SET extra_float_digits = 2").expect("database setting");
     let startup_gucs = vec![("extra_float_digits".to_string(), "0".to_string())];
     let mut s = db.session("main", SessionOptions { startup_gucs, ..SessionOptions::default() }).expect("session");
@@ -447,8 +426,7 @@ fn startup_options_outrank_stored_database_settings() {
 
 #[test]
 fn explain_generic_plan_keeps_parameters_in_the_plan() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE generic_t(a int)").expect("setup");
     let out = s.simple_query("EXPLAIN (GENERIC_PLAN, COSTS OFF) SELECT * FROM generic_t WHERE a > $1").expect("explain");
     assert!(
@@ -460,8 +438,7 @@ fn explain_generic_plan_keeps_parameters_in_the_plan() {
 
 #[test]
 fn a_portal_runs_the_tree_parsed_at_parse_whatever_the_string_settings_are_by_then() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("BEGIN").expect("begin");
     s.parse("set", r"SET application_name = 'x\'", &[]).expect("parse");
     s.bind("p", "set", &[], &[], &[]).expect("bind");
@@ -475,8 +452,7 @@ fn a_portal_runs_the_tree_parsed_at_parse_whatever_the_string_settings_are_by_th
 
 #[test]
 fn explain_needs_generic_plan_for_parameters_and_empty_reindex_schema_refuses_blocks() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let err = s.simple_query("EXPLAIN SELECT $1::int").expect_err("unbound parameter");
     assert_eq!(err.message, "there is no parameter $1");
     s.simple_query("CREATE SCHEMA empty_s").expect("setup");
@@ -488,8 +464,7 @@ fn explain_needs_generic_plan_for_parameters_and_empty_reindex_schema_refuses_bl
 
 #[test]
 fn explain_verbose_names_the_window_of_each_window_call() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE window_t(a int)").expect("setup");
     let out = s.simple_query("EXPLAIN (VERBOSE, COSTS OFF) SELECT rank() OVER (ORDER BY a) FROM window_t").expect("explain");
     assert!(
@@ -501,8 +476,7 @@ fn explain_verbose_names_the_window_of_each_window_call() {
 
 #[test]
 fn simple_query_destroys_the_unnamed_prepared_statement() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.parse("", "select 1", &[]).expect("parse");
     s.sync().expect("sync");
     s.simple_query("select 2").expect("query");
@@ -512,8 +486,7 @@ fn simple_query_destroys_the_unnamed_prepared_statement() {
 
 #[test]
 fn sql_fetch_reads_a_protocol_portal() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("begin").expect("begin");
     s.parse("", "select * from generate_series(1, 5)", &[]).expect("parse");
     s.bind("p", "", &[], &[], &[]).expect("bind");
@@ -529,8 +502,7 @@ fn sql_fetch_reads_a_protocol_portal() {
 
 #[test]
 fn a_cursor_over_a_sample_scan_is_scrollable_only_with_scroll() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE sampled(a int); INSERT INTO sampled VALUES (1),(2),(3)").expect("setup");
     let sampled = "SELECT a FROM sampled TABLESAMPLE SYSTEM (100)";
     for query in [sampled.to_string(), format!("{sampled} WHERE a > 0"), format!("{sampled} UNION ALL SELECT a FROM sampled")] {

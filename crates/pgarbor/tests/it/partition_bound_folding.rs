@@ -3,13 +3,11 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn a_list_bound_of_constant_operators_is_evaluated() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE lp (a int) PARTITION BY LIST (a)");
     execute(&mut s, "CREATE TABLE lp1 PARTITION OF lp FOR VALUES IN (2 + 1)");
     execute(&mut s, "INSERT INTO lp VALUES (3)");
@@ -18,8 +16,7 @@ fn a_list_bound_of_constant_operators_is_evaluated() {
 
 #[test]
 fn a_range_bound_of_current_timestamp_is_evaluated() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE tp (t timestamptz) PARTITION BY RANGE (t)");
     execute(
         &mut s,

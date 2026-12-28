@@ -8,8 +8,7 @@
 //! - `createplan.rs`: `common_key_type` / `can_compare` for user binary-coercible alias types
 //!   (`equivclass:502,525`).
 
-use crate::support::{execute, seen, session};
-use pgarbor::Database;
+use crate::support::{execute, seen};
 
 fn explain_lines(s: &mut pgarbor::Session, sql: &str) -> String {
     let mut out = Vec::new();
@@ -26,8 +25,7 @@ fn explain_lines(s: &mut pgarbor::Session, sql: &str) -> String {
 
 #[test]
 fn rule_rewrite_delete_to_update_alias_order_matches_pg187() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE base_tbl(id int PRIMARY KEY, data text, deleted boolean)");
     execute(&mut s, "INSERT INTO base_tbl VALUES (1, 'Row 1', false), (2, 'Row 2', true)");
     execute(
@@ -50,8 +48,7 @@ fn rule_rewrite_delete_to_update_alias_order_matches_pg187() {
 
 #[test]
 fn inherited_update_output_lists_tableoid_and_ctid_without_changing_execution() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t1 (a int, b int, c text)");
     execute(&mut s, "CREATE TABLE t11 (d text) INHERITS (t1)");
     execute(&mut s, "CREATE INDEX t1_a_idx ON t1(a)");
@@ -77,8 +74,7 @@ fn inherited_update_output_lists_tableoid_and_ctid_without_changing_execution() 
 
 #[test]
 fn merge_append_and_sort_append_expression_outputs_match_pg187() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE matest0 (id serial PRIMARY KEY, name text)");
     execute(&mut s, "CREATE TABLE matest1 (id integer PRIMARY KEY) INHERITS (matest0)");
     execute(&mut s, "CREATE TABLE matest2 (id integer PRIMARY KEY) INHERITS (matest0)");
@@ -111,8 +107,7 @@ fn merge_append_and_sort_append_expression_outputs_match_pg187() {
 
 #[test]
 fn equivclass_non_commutable_alias_merge_and_hash_full_join() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE int8alias1");
     execute(&mut s, "CREATE FUNCTION int8alias1in(cstring) RETURNS int8alias1 STRICT IMMUTABLE LANGUAGE internal AS 'int8in'");
     execute(&mut s, "CREATE FUNCTION int8alias1out(int8alias1) RETURNS cstring STRICT IMMUTABLE LANGUAGE internal AS 'int8out'");
@@ -153,8 +148,7 @@ fn equivclass_non_commutable_alias_merge_and_hash_full_join() {
 
 #[test]
 fn sort_append_result_only_for_inheritance_not_partitioned_appends() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SET enable_partitionwise_join = on");
     execute(&mut s, "CREATE TABLE matest0 (id int, name text)");
     execute(&mut s, "CREATE TABLE matest1 () INHERITS (matest0)");

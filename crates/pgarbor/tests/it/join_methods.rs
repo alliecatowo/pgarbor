@@ -16,8 +16,7 @@ const SETUP: &str = "
     ANALYZE big; ANALYZE fact; ANALYZE few; ANALYZE parts";
 
 fn open() -> (Database, Session) {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     s.simple_query(SETUP).expect("setup");
     (db, s)
 }
@@ -107,8 +106,7 @@ fn a_nested_loop_checks_the_equalities_itself() {
 /// Sub-queries of conditions become semijoins and antijoins; each query has the same rows as in PostgreSQL 18.6.
 #[test]
 fn conditions_with_sub_queries_are_joins() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE few(k int, n text);
          INSERT INTO few VALUES (5, 'a'), (77, 'b'), (9000, 'c'), (20000, 'd'), (NULL, 'e');
@@ -167,8 +165,7 @@ fn a_join_shows_that_its_inner_rows_are_unique() {
 /// the inputs estimates the same rows: PostgreSQL 18.6 gives 985800 for both.
 #[test]
 fn a_not_equal_join_estimates_the_same_in_either_order() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE na(k int); CREATE TABLE nb(k int);
          INSERT INTO na SELECT g % 7 FROM generate_series(1, 1000) g;

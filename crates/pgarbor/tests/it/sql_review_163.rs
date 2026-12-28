@@ -1,13 +1,8 @@
 //! PostgreSQL 18.6 review cases for statement binding, stored SQL and grammar.
-use crate::support::{execute, rows, session};
-use pgarbor::{Database, Session};
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
-fn setup() -> (Database, Session) {
-    let db = Database::in_memory().expect("database");
-    let s = session(&db, "main");
-    (db, s)
-}
+use crate::support::open_main as setup;
 
 #[test]
 fn constraint_comment_identifiers_follow_quoting() {

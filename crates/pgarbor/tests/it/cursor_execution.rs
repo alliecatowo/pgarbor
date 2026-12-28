@@ -2,13 +2,11 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, seen, session};
+use support::{execute, seen};
 
 #[test]
 fn a_fetch_runs_under_the_role_of_the_moment() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE a", "CREATE ROLE b", "GRANT b TO a",
         "CREATE TABLE t(x int, owner name)",
@@ -36,8 +34,7 @@ fn a_fetch_runs_under_the_role_of_the_moment() {
 
 #[test]
 fn a_cursor_keeps_its_snapshot_and_fails_when_it_reads_the_bad_row() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE e(x int)", "INSERT INTO e VALUES (1), (2), (0), (3)",
         "BEGIN", "DECLARE k CURSOR FOR SELECT x FROM e", "DECLARE d CURSOR FOR SELECT 10 / x FROM e",
@@ -55,8 +52,7 @@ fn a_cursor_keeps_its_snapshot_and_fails_when_it_reads_the_bad_row() {
 
 #[test]
 fn a_procedure_may_commit_inside_a_cursor_loop() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE e(x int)", "INSERT INTO e VALUES (1), (2), (3)",
         "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ DECLARE c CURSOR FOR SELECT x FROM e ORDER BY x; BEGIN \
@@ -70,8 +66,7 @@ fn a_procedure_may_commit_inside_a_cursor_loop() {
 
 #[test]
 fn a_table_in_use_cannot_be_changed() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE t(a int PRIMARY KEY, b int)", "INSERT INTO t VALUES (1, 1), (2, 2)",
         "CREATE MATERIALIZED VIEW m AS SELECT 1 AS a", "CREATE TABLE r(a int CONSTRAINT rk REFERENCES t)",
@@ -122,8 +117,7 @@ const OWNED_ROWS: [&str; 8] = [
 
 #[test]
 fn going_back_reads_the_rows_again_under_the_role_of_the_moment() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     OWNED_ROWS.iter().for_each(|sql| execute(&mut s, sql));
     for sql in ["SET ROLE a", "BEGIN", "DECLARE c SCROLL CURSOR FOR SELECT x, current_user::text FROM t"] {
         execute(&mut s, sql);
@@ -151,8 +145,7 @@ fn going_back_reads_the_rows_again_under_the_role_of_the_moment() {
 
 #[test]
 fn a_cursor_of_a_security_definer_function_reads_with_the_rights_of_its_reader() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     OWNED_ROWS.iter().for_each(|sql| execute(&mut s, sql));
     for sql in [
         "GRANT CREATE ON SCHEMA public TO b",
@@ -168,8 +161,7 @@ fn a_cursor_of_a_security_definer_function_reads_with_the_rights_of_its_reader()
 
 #[test]
 fn a_failed_fetch_leaves_a_cursor_that_cannot_be_run() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in ["BEGIN", "DECLARE c NO SCROLL CURSOR FOR SELECT x FROM generate_series(1, 3) x"] {
         execute(&mut s, sql);
     }
@@ -188,8 +180,7 @@ fn a_failed_fetch_leaves_a_cursor_that_cannot_be_run() {
 
 #[test]
 fn a_function_may_declare_a_cursor_for_the_client() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE t(x int)", "INSERT INTO t SELECT generate_series(1, 5)",
         "DO $$ BEGIN EXECUTE 'DECLARE c CURSOR WITH HOLD FOR SELECT x FROM t'; END $$",
@@ -216,8 +207,7 @@ fn a_function_may_declare_a_cursor_for_the_client() {
 
 #[test]
 fn a_cursor_on_a_view_reads_under_the_role_of_the_moment_and_a_revoke_comes_too_late() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     OWNED_ROWS.iter().for_each(|sql| execute(&mut s, sql));
     for sql in [
         "CREATE VIEW owned AS SELECT x, current_user::text FROM t",
@@ -256,8 +246,7 @@ fn a_cursor_on_a_view_reads_under_the_role_of_the_moment_and_a_revoke_comes_too_
 
 #[test]
 fn a_cursor_parameter_that_needs_quoting_can_be_passed() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         r#"CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$
@@ -269,8 +258,7 @@ fn a_cursor_parameter_that_needs_quoting_can_be_passed() {
 
 #[test]
 fn a_zero_fetch_from_a_refcursor_over_a_data_change_still_runs_it() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE r212 (x int)",
         "CREATE FUNCTION open_ret() RETURNS refcursor LANGUAGE plpgsql AS $$ DECLARE c refcursor := 'c'; BEGIN OPEN c FOR INSERT INTO r212 VALUES (1), (2) RETURNING x; RETURN c; END $$",
@@ -289,8 +277,7 @@ fn a_zero_fetch_from_a_refcursor_over_a_data_change_still_runs_it() {
 
 #[test]
 fn a_for_loop_over_a_dynamic_cursor_command_is_refused_and_a_standalone_one_runs() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t212c (x int)");
     execute(&mut s, "INSERT INTO t212c VALUES (1), (2)");
     execute(&mut s, "BEGIN");
@@ -313,8 +300,7 @@ fn a_for_loop_over_a_dynamic_cursor_command_is_refused_and_a_standalone_one_runs
 
 #[test]
 fn a_refresh_may_not_put_a_multirange_into_the_temporary_schema() {
-    let db = pgarbor::Database::in_memory().expect("create");
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "create function mr_action() returns bool language sql as 'select true'",
         "create materialized view mr_mv as select mr_action() with no data",

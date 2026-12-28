@@ -8,25 +8,14 @@
 //!   `information_schema.sql_identifier`) while preserving constrained domains.
 //! - `partition_prune:4371`: verify parallel append UNION ALL execution stays exact.
 
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
-fn plan_text(s: &mut pgarbor::Session, sql: &str) -> String {
-    rows(s, sql)
-        .into_iter()
-        .map(|r| match r.first() {
-            Some(Datum::Text(t)) => t.clone(),
-            other => format!("{other:?}"),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::explain_first_col_text as plan_text;
 
 #[test]
 fn partition_prune_pushes_outer_only_subplan_into_index_scan() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE int4_tbl (f1 int4)");
     execute(&mut s, "INSERT INTO int4_tbl VALUES (0), (1), (2)");
     execute(&mut s, "CREATE TABLE asptab (id int primary key) PARTITION BY RANGE (id)");
@@ -47,8 +36,7 @@ fn partition_prune_pushes_outer_only_subplan_into_index_scan() {
 
 #[test]
 fn equivclass_flattens_nested_union_all_and_preserves_implicit_coercion() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE ec1 (ff int8 primary key, f1 int8)");
     execute(&mut s, "CREATE UNIQUE INDEX ec1_expr2 ON ec1 ((ff + 2 + 1))");
     execute(&mut s, "CREATE UNIQUE INDEX ec1_expr3 ON ec1 ((ff + 3 + 1))");
@@ -84,8 +72,7 @@ fn equivclass_flattens_nested_union_all_and_preserves_implicit_coercion() {
 
 #[test]
 fn equivclass_collapses_dummy_domain_casts_and_keeps_constrained_domains() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TEMP TABLE undername (f1 name, f2 int)");
     execute(&mut s, "INSERT INTO undername VALUES ('foo', 1), ('bar', 2)");
     execute(
@@ -106,8 +93,7 @@ fn equivclass_collapses_dummy_domain_casts_and_keeps_constrained_domains() {
 
 #[test]
 fn partition_prune_parallel_append_union_all_executes_exact() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SET parallel_setup_cost = 0");
     execute(&mut s, "SET parallel_tuple_cost = 0");
     execute(&mut s, "SET min_parallel_table_scan_size = 0");

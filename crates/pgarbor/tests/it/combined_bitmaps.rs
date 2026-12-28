@@ -1,7 +1,5 @@
 //! Index conditions and combined bitmap scans. The plans are recorded from PostgreSQL 18.6.
 use crate::support;
-use pgarbor::{Database, Session};
-use pgarbor_types::Datum;
 use support::*;
 
 const TABLE: &str = "CREATE TABLE z(a int, b int, c int, f bool, t text COLLATE \"C\"); CREATE INDEX za ON z(a); CREATE INDEX zb ON z(b); CREATE INDEX zf ON z(f); CREATE INDEX zac ON z(a, c); CREATE INDEX zp ON z(c) WHERE b > 10; CREATE INDEX zt ON z(t)";
@@ -286,18 +284,11 @@ const PLANS: &[(&str, &[&str])] = &[
     ),
 ];
 
-fn plan(s: &mut Session, sql: &str) -> Vec<String> {
-    let text = |row: &Vec<Datum>| match row.first() {
-        Some(Datum::Text(line)) => line.to_string(),
-        other => format!("{other:?}"),
-    };
-    rows(s, sql).iter().map(text).collect()
-}
+use crate::support::explain_first_col_lossy as plan;
 
 #[test]
 fn plans_are_those_of_postgresql() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(TABLE).expect("table");
     s.simple_query("SET enable_seqscan = off").expect("set");
     for (condition, expected) in PLANS {
@@ -307,8 +298,7 @@ fn plans_are_those_of_postgresql() {
 
 #[test]
 fn every_way_finds_the_same_rows() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(TABLE).expect("table");
     let values = "SELECT nullif(g % 7, 6), nullif(g % 13, 12), nullif(g % 11, 10), \
                   CASE g % 3 WHEN 0 THEN true WHEN 1 THEN false END, \
@@ -331,8 +321,7 @@ fn every_way_finds_the_same_rows() {
 
 #[test]
 fn a_bitmap_and_stops_at_the_first_empty_bitmap() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(TABLE).expect("table");
     s.simple_query("SET enable_seqscan = off").expect("set");
     let sql = "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM z WHERE a = 1 AND b = 2";

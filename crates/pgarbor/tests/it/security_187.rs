@@ -14,8 +14,7 @@ fn check(s: &mut pgarbor::Session, cases: &[(&str, &str)]) {
 /// Release note item 1: a composite type is not altered under a stored expression built on it.
 #[test]
 fn composite_type_is_not_altered_under_a_stored_expression() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE a AS (x int); CREATE TYPE b AS (x int); CREATE TYPE c AS (x int)");
     execute(&mut s, "CREATE FUNCTION d1(t text DEFAULT (row(1)::a)::text) RETURNS text LANGUAGE sql AS 'select t'");
     execute(&mut s, "CREATE VIEW v AS SELECT '(1)'::b AS c");
@@ -44,8 +43,7 @@ fn composite_type_is_not_altered_under_a_stored_expression() {
 /// A variable or a function's result gives a view no dependency on the row type, as in 18.7.
 #[test]
 fn a_view_of_whole_rows_does_not_block_its_table() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE a(i int, j varchar(10)); INSERT INTO a VALUES (1, 'x')");
     execute(&mut s, "CREATE VIEW va AS SELECT count(a.*) AS n FROM a; CREATE VIEW vj AS SELECT to_jsonb(a) AS d FROM a");
     execute(&mut s, "CREATE VIEW vr AS SELECT a AS r FROM a; CREATE MATERIALIZED VIEW m AS SELECT a::text AS d FROM a");
@@ -68,8 +66,7 @@ fn a_view_of_whole_rows_does_not_block_its_table() {
 /// CVE-2026-16237: `ON CONFLICT DO UPDATE` through a view does not touch a row the view hides.
 #[test]
 fn on_conflict_through_a_view_needs_a_visible_row() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE b(id int PRIMARY KEY, pub bool, note text)");
     execute(&mut s, "INSERT INTO b VALUES (1, true, 'x'), (2, false, 'hidden')");
     execute(&mut s, "CREATE VIEW v AS SELECT * FROM b WHERE pub");
@@ -92,8 +89,7 @@ fn on_conflict_through_a_view_needs_a_visible_row() {
 /// CVE-2026-120154: the policies see the conflicting row before the statement's own WHERE does.
 #[test]
 fn on_conflict_checks_policies_before_the_where_clause() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE u; CREATE TABLE c(id int PRIMARY KEY, owner text, secret text)");
     execute(&mut s, "INSERT INTO c VALUES (2, 'other', 'hidden'); GRANT ALL ON c TO u");
     execute(&mut s, "ALTER TABLE c ENABLE ROW LEVEL SECURITY");
@@ -111,8 +107,7 @@ fn on_conflict_checks_policies_before_the_where_clause() {
 /// CVE-2026-116311: DROP OWNED leaves the policies of a table the caller does not own.
 #[test]
 fn drop_owned_leaves_policies_of_other_owners() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE eve; CREATE TABLE d(id int, owner name); INSERT INTO d VALUES (1, 'eve'), (2, 'bob')");
     execute(&mut s, "ALTER TABLE d ENABLE ROW LEVEL SECURITY; GRANT ALL ON d TO eve");
     execute(&mut s, "CREATE POLICY a ON d USING (true)");
@@ -128,8 +123,7 @@ fn drop_owned_leaves_policies_of_other_owners() {
 /// CVE-2026-116303: a foreign key check calls a cast function only if the owner of the table it reads may.
 #[test]
 fn foreign_key_checks_need_execute_on_the_cast_function() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE o; GRANT CREATE ON SCHEMA public TO PUBLIC; CREATE TYPE f AS ENUM ('1')");
     execute(&mut s, "CREATE FUNCTION f_int(f) RETURNS int LANGUAGE sql AS 'select $1::text::int'");
     execute(&mut s, "CREATE CAST (f AS int) WITH FUNCTION f_int(f) AS IMPLICIT; REVOKE EXECUTE ON FUNCTION f_int(f) FROM PUBLIC");
@@ -149,8 +143,7 @@ fn foreign_key_checks_need_execute_on_the_cast_function() {
 /// them, each row is checked as its trigger would, as the owner of the referenced table.
 #[test]
 fn validating_a_foreign_key_calls_casts_as_the_current_user() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE o; CREATE ROLE w; GRANT CREATE ON SCHEMA public TO PUBLIC; CREATE TYPE f AS ENUM ('1')");
     execute(&mut s, "CREATE FUNCTION f_int(f) RETURNS int LANGUAGE sql AS 'select $1::text::int'");
     execute(&mut s, "CREATE CAST (f AS int) WITH FUNCTION f_int(f) AS IMPLICIT; REVOKE EXECUTE ON FUNCTION f_int(f) FROM PUBLIC");
@@ -174,8 +167,7 @@ fn validating_a_foreign_key_calls_casts_as_the_current_user() {
 /// CVE-2026-116316: a security-restricted operation creates no temporary types either.
 #[test]
 fn security_restricted_operations_create_no_temporary_types() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TEMP TABLE keep(i int); CREATE TABLE t(i int); INSERT INTO t VALUES (1)");
     let cases = [
         ("create type pg_temp.a as enum ()", "cannot create a type in a temporary schema"),
@@ -199,8 +191,7 @@ fn security_restricted_operations_create_no_temporary_types() {
 /// CVE-2026-120148: no extended statistics on anonymous records.
 #[test]
 fn statistics_refuse_transient_types() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE s(a int, b int)");
     check(
         &mut s,
@@ -214,8 +205,7 @@ fn statistics_refuse_transient_types() {
 /// CVE-2026-18447: no argument of a SQL function, in or out, is "any".
 #[test]
 fn sql_functions_have_no_pseudo_type_arguments() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let refused = "42P13 SQL functions cannot have arguments of type \"any\"";
     check(
         &mut s,
@@ -231,8 +221,7 @@ fn sql_functions_have_no_pseudo_type_arguments() {
 /// the role that made it.
 #[test]
 fn operator_partners_return_one_type() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE FUNCTION f1(int, text) RETURNS bool LANGUAGE sql AS 'select true'");
     execute(&mut s, "CREATE FUNCTION f2(text, int) RETURNS int LANGUAGE sql AS 'select 1'");
     execute(&mut s, "CREATE OPERATOR === (LEFTARG = int, RIGHTARG = text, FUNCTION = f1)");
@@ -276,8 +265,7 @@ fn operator_partners_return_one_type() {
 /// CVE-2026-120143: a cursor over a transition table ends with its trigger function.
 #[test]
 fn cursors_over_transition_tables_end_with_the_trigger() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE m(i int)");
     execute(&mut s, "CREATE FUNCTION tg() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE c refcursor := 'kc'; BEGIN OPEN c FOR SELECT * FROM newt; RETURN NULL; END $$");
     execute(&mut s, "CREATE TRIGGER t AFTER INSERT ON m REFERENCING NEW TABLE AS newt FOR EACH STATEMENT EXECUTE FUNCTION tg()");
@@ -288,8 +276,7 @@ fn cursors_over_transition_tables_end_with_the_trigger() {
 /// Release note item 37: a string past PostgreSQL's limit is its error, not an allocation of any size.
 #[test]
 fn built_strings_stop_at_the_limit() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "SELECT length(concat_ws(repeat(',', 100000), VARIADIC array_fill('x'::text, array[20000])))",
         "SELECT length(array_to_string(array_fill('x'::text, array[20000]), repeat(',', 100000)))",
@@ -307,8 +294,7 @@ fn built_strings_stop_at_the_limit() {
 /// CVE-2026-6467: no extension goes into a temporary schema.
 #[test]
 fn extensions_are_not_installed_in_temporary_schemas() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TEMP TABLE tt(i int)");
     let shown = seen(&mut s, "DO $$ BEGIN EXECUTE format('CREATE EXTENSION citext SCHEMA %I', (SELECT nspname FROM pg_namespace WHERE oid = pg_my_temp_schema())); END $$");
     assert!(shown.starts_with("42939 unacceptable extension schema name \"pg_temp_"), "{shown}");
@@ -318,8 +304,7 @@ fn extensions_are_not_installed_in_temporary_schemas() {
 /// key, not as the owner of one of its partitions.
 #[test]
 fn referential_actions_call_casts_as_the_owner_of_the_declaring_table() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE b; GRANT CREATE ON SCHEMA public TO b");
     execute(&mut s, "CREATE TABLE seen(f text, who text); GRANT ALL ON seen TO public");
     execute(&mut s, "SET ROLE b");
@@ -351,8 +336,7 @@ fn referential_actions_call_casts_as_the_owner_of_the_declaring_table() {
 /// `tableoid` of a row that a policy or a view checks is that of the partition that holds it.
 #[test]
 fn checks_see_the_tableoid_of_the_partition() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p(k int PRIMARY KEY, secret int) PARTITION BY RANGE (k)");
     execute(&mut s, "CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (0) TO (100); INSERT INTO p VALUES (1, 100)");
     execute(&mut s, "CREATE VIEW vp AS SELECT * FROM p WHERE tableoid = 'p'::regclass");
@@ -392,8 +376,7 @@ fn checks_see_the_tableoid_of_the_partition() {
 /// A view condition may read the system columns of the conflicting row.
 #[test]
 fn on_conflict_through_a_view_over_system_columns() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(k int PRIMARY KEY, secret int)");
     execute(&mut s, "CREATE VIEW x AS SELECT * FROM t WHERE xmin::text <> '0'");
     execute(&mut s, "CREATE VIEW xn AS SELECT * FROM t WHERE tableoid <> 't'::regclass");
@@ -416,8 +399,7 @@ fn on_conflict_through_a_view_over_system_columns() {
 /// a transition table.
 #[test]
 fn a_trigger_ends_its_own_cursors_only() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE m(i int)");
     execute(&mut s, "CREATE FUNCTION mk() RETURNS void LANGUAGE plpgsql AS $$ DECLARE c refcursor := 'k3'; BEGIN OPEN c FOR SELECT 42; END $$");
     let body = |body: &str| format!("CREATE OR REPLACE FUNCTION tg() RETURNS trigger LANGUAGE plpgsql AS $$ {body} $$");
@@ -439,8 +421,7 @@ fn a_trigger_ends_its_own_cursors_only() {
 /// A field that a SQL-standard function body reads is not dropped from under it.
 #[test]
 fn a_function_body_depends_on_the_fields_it_reads() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE c7 AS (a int, b int); CREATE FUNCTION f7() RETURNS int LANGUAGE sql RETURN (ROW(1,2)::c7).a");
     execute(&mut s, "CREATE TABLE tt9(a int, b int); CREATE FUNCTION f9(x tt9) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT (x).a; END");
     check(
@@ -463,16 +444,14 @@ fn a_function_body_depends_on_the_fields_it_reads() {
 /// A string may not outgrow PostgreSQL's limit by the four bytes of its header.
 #[test]
 fn repeat_stops_at_the_size_limit_of_a_value() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     check(&mut s, &[("SELECT repeat('x', 1073741820)", "54000 requested length too large")]);
 }
 
 /// No extension goes into a temporary schema that the session has not used yet either.
 #[test]
 fn no_extension_in_a_temporary_schema_without_objects() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SET search_path = pg_temp, public");
     let seen = seen(&mut s, "CREATE EXTENSION pg_trgm");
     assert!(seen.starts_with("42939 unacceptable extension schema name \"pg_temp_"), "{seen}");
@@ -481,8 +460,7 @@ fn no_extension_in_a_temporary_schema_without_objects() {
 /// The only output parameter of a function, of type record, is its result.
 #[test]
 fn a_single_out_record_is_the_result() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE FUNCTION o3(OUT r record) LANGUAGE sql AS $$ SELECT ROW(1,2) $$");
     execute(&mut s, "CREATE FUNCTION o20(OUT r record) LANGUAGE sql AS 'SELECT 1'");
     execute(&mut s, "CREATE FUNCTION o6(OUT r record) RETURNS SETOF record LANGUAGE sql AS $$ SELECT ROW(1,2) UNION ALL SELECT ROW(3,4) $$");
@@ -502,8 +480,7 @@ fn a_single_out_record_is_the_result() {
 /// A field or an element of an expression is an index element only inside parentheses of its own.
 #[test]
 fn an_index_element_takes_parentheses_around_a_field() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE r AS (a int, b int); CREATE TABLE t(a int, b int, c int[])");
     check(
         &mut s,
@@ -519,8 +496,7 @@ fn an_index_element_takes_parentheses_around_a_field() {
 /// function body as in a view.
 #[test]
 fn a_stored_row_follows_the_attributes_of_its_type() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE c6 AS (a int, b int); CREATE TYPE c3 AS (a int, b int); CREATE TABLE tt(a int, b int)");
     execute(&mut s, "CREATE TYPE d AS (a int, b int)");
     for (ty, name) in [("c6", "6"), ("c3", "3"), ("tt", "t")] {
@@ -546,8 +522,7 @@ fn a_stored_row_follows_the_attributes_of_its_type() {
 /// Renaming the type prints each stored text again, which must not lose what its `ROW(...)` meant.
 #[test]
 fn a_stored_row_printed_again_still_follows_its_type() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE c AS (a int, b int); CREATE VIEW v AS SELECT ROW(1,2)::c AS x");
     execute(&mut s, "CREATE FUNCTION f() RETURNS c LANGUAGE sql RETURN ROW(1,2)::c");
     execute(&mut s, "ALTER TYPE c ADD ATTRIBUTE d int; ALTER TYPE c RENAME TO c2; ALTER TYPE c2 ADD ATTRIBUTE e int");
@@ -562,8 +537,7 @@ fn a_stored_row_printed_again_still_follows_its_type() {
 /// The same for a default of an argument, a domain or a column.
 #[test]
 fn a_stored_row_default_follows_the_attributes_of_the_type() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE ct AS (a int, b text)");
     execute(&mut s, "CREATE FUNCTION g(x ct DEFAULT ROW(3,'z')::ct) RETURNS text LANGUAGE sql RETURN x::text");
     execute(&mut s, "CREATE DOMAIN dm AS ct DEFAULT ROW(5,'m')::ct; CREATE TABLE td(i int, c dm, j text DEFAULT (ROW(6,'n')::ct)::text)");
@@ -576,8 +550,7 @@ fn a_stored_row_default_follows_the_attributes_of_the_type() {
 /// A conflicting row is stored: its `ctid` is read from the row, not taken for that of a new one.
 #[test]
 fn on_conflict_reads_the_ctid_of_the_conflicting_row() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     check(
         &mut s,
         &[
@@ -639,8 +612,7 @@ fn on_conflict_reads_the_ctid_of_the_conflicting_row() {
 /// UTF-8 target. The 18.7 server says `54000 requested length too large` for each of these.
 #[test]
 fn padding_and_repeat_stop_at_the_limit() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     check(
         &mut s,
         &[
@@ -656,8 +628,7 @@ fn padding_and_repeat_stop_at_the_limit() {
 /// An argument default written as an uncast `ROW(...)` has a field for each attribute its type has now.
 #[test]
 fn a_row_argument_default_follows_the_attributes_of_its_type() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE t AS (a int, b int); CREATE TYPE u AS (a int, b int); CREATE DOMAIN du AS u");
     execute(&mut s, "CREATE FUNCTION f(x t DEFAULT row(4,5)) RETURNS text LANGUAGE sql AS 'select x::text'");
     execute(&mut s, "CREATE FUNCTION g(x du DEFAULT row(4,5)) RETURNS text LANGUAGE sql AS 'select x::text'");
@@ -701,8 +672,7 @@ fn a_range_or_shell_type_creates_the_temporary_schema() {
 /// take away what others granted to it.
 #[test]
 fn drop_owned_revokes_as_the_current_user() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE u; CREATE ROLE v; CREATE TABLE p(k int); CREATE SCHEMA sc");
     execute(&mut s, "GRANT SELECT ON p TO u WITH GRANT OPTION; GRANT USAGE ON SCHEMA sc TO u");
     execute(&mut s, "SET ROLE u; GRANT SELECT ON p TO v; DROP OWNED BY u; RESET ROLE");
@@ -717,8 +687,7 @@ fn drop_owned_revokes_as_the_current_user() {
 /// with a terminator, and `string_agg` counts the delimiter of its first row.
 #[test]
 fn joined_strings_report_the_sizes_postgresql_reports() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for (sql, len, more) in [
         ("SELECT length(concat_ws(repeat(',', 100000), VARIADIC array_fill('x'::text, array[20000])))", 1073710738, 100002),
         ("SELECT length(array_to_string(array_fill('x'::text, array[20000]), repeat(',', 100000)))", 1073710738, 100002),
@@ -733,8 +702,7 @@ fn joined_strings_report_the_sizes_postgresql_reports() {
 /// `record[]` does not become an array of a composite type: only an `ARRAY[..]` cast to one is taken apart.
 #[test]
 fn anonymous_record_arrays_are_not_converted_to_composite_arrays() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE n AS (p int, q int); CREATE TABLE t(x n[])");
     check(
         &mut s,

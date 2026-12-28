@@ -1,12 +1,10 @@
 //! DDL error codes, texts and check order that differed from PostgreSQL 18.6.
 use crate::support::*;
-use pgarbor::Database;
 use pgarbor_types::Datum;
 
 /// Runs `setup`, then expects `sql` to fail with this SQLSTATE and message.
 fn fails(setup: &str, sql: &str, code: &str, message: &str) {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, setup);
     let error = s.simple_query(sql).expect_err(sql);
     assert_eq!((error.sqlstate.code(), error.message.as_str()), (code, message), "{sql}");
@@ -101,8 +99,7 @@ fn type_names_and_replaced_view_columns_read_as_in_postgresql() {
 
 #[test]
 fn alter_constraint_changes_whether_a_not_null_is_inherited() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p(a int, CONSTRAINT nn NOT NULL a NO INHERIT); CREATE TABLE c() INHERITS (p)");
     execute(&mut s, "CREATE TABLE g() INHERITS (c)");
     let state = "SELECT conrelid::regclass::text, coninhcount::int, conislocal, connoinherit FROM pg_constraint \

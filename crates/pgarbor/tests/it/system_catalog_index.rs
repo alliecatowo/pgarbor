@@ -1,6 +1,6 @@
 //! System catalogs are read through their indexes. Expected plans are those of PostgreSQL 18.6.
 
-use pgarbor::{Database, SessionOptions, StatementResult};
+use pgarbor::StatementResult;
 use pgarbor_types::Datum;
 
 fn lines(s: &mut pgarbor::Session, sql: &str) -> Vec<String> {
@@ -11,8 +11,7 @@ fn lines(s: &mut pgarbor::Session, sql: &str) -> Vec<String> {
 
 #[test]
 fn catalog_queries_use_the_system_indexes() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let plan = lines(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM pg_proc WHERE proname ~ '^(abc)$'");
     assert_eq!(
         plan,
@@ -46,8 +45,7 @@ fn catalog_queries_use_the_system_indexes() {
 /// PUBLIC may read `pg_proc`, so its statistics serve every role.
 #[test]
 fn a_plain_role_gets_the_same_catalog_plan() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let sql = "EXPLAIN SELECT * FROM pg_proc WHERE proname = 'int4' AND proargnames < '{b}'";
     let superuser = lines(&mut s, sql);
     s.simple_query("CREATE ROLE plain; SET ROLE plain").expect("setup");
@@ -57,8 +55,7 @@ fn a_plain_role_gets_the_same_catalog_plan() {
 /// A locked row of `pg_class` is known by its `oid`, so no index-only scan answers it.
 #[test]
 fn rows_of_pg_class_are_locked_through_an_index_scan() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE t5 (a int)").expect("setup");
     for (lock, name) in [("FOR UPDATE", "pg_type"), ("FOR SHARE", "t5")] {
         let sql = format!("SELECT relname::text FROM pg_class WHERE relname = '{name}' {lock}");
@@ -84,8 +81,7 @@ fn rows_of_pg_class_are_locked_through_an_index_scan() {
 /// Catalogs joined to a few rows are searched by the values of those rows, through their indexes.
 #[test]
 fn joined_catalogs_are_searched_by_the_values_of_outer_rows() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let plan = lines(
         &mut s,
         "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) \
@@ -128,8 +124,7 @@ fn joined_catalogs_are_searched_by_the_values_of_outer_rows() {
 /// PostgreSQL 18.6's.
 #[test]
 fn constraints_of_no_domain_are_found_by_every_scan() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE DOMAIN d AS int CONSTRAINT dc CHECK (value > 0); CREATE TABLE k (a int PRIMARY KEY, b d CHECK (b > 1))")
         .expect("setup");
     for settings in ["SET enable_indexscan = on", "SET enable_indexscan = off; SET enable_bitmapscan = off"] {
@@ -145,8 +140,7 @@ fn constraints_of_no_domain_are_found_by_every_scan() {
 /// A key of `DISTINCT` that the input computes itself has no parentheses around it (PostgreSQL 18.7).
 #[test]
 fn a_distinct_key_is_shown_as_the_input_computes_it() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("SET enable_sort = off").expect("set");
     let plan = lines(&mut s, "EXPLAIN (COSTS OFF) SELECT DISTINCT (i || '/' || j)::pg_lsn FROM generate_series(1, 3) i, generate_series(1, 3) j");
     assert_eq!(plan[1], "  Group Key: ((((i.i)::text || '/'::text) || (j.j)::text))::pg_lsn");
@@ -155,8 +149,7 @@ fn a_distinct_key_is_shown_as_the_input_computes_it() {
 /// The sort that a parallel `DISTINCT` puts above its hash table gets the key passed up (PostgreSQL 18.7).
 #[test]
 fn a_parallel_distinct_sorts_a_computed_key_in_parentheses() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE k (a int)",
         "INSERT INTO k SELECT g FROM generate_series(1, 100000) g",

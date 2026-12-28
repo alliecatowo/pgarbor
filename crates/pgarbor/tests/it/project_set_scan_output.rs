@@ -1,13 +1,12 @@
 //! `EXPLAIN (VERBOSE)` of a scan under `ProjectSet` lists the whole table row, or only the columns read where the table
 //! has a dropped column or a system column is read (lines of PostgreSQL 18.7).
 
-use pgarbor::{Database, SessionOptions, StatementResult};
+use pgarbor::StatementResult;
 use pgarbor_types::Datum;
 
 #[test]
 fn scan_under_project_set_lists_what_postgresql_does() {
-    let db = Database::in_memory().unwrap();
-    let mut s = db.session("main", SessionOptions::default()).unwrap();
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("create table t(a int, b int, c int); create index on t(a); insert into t select i,i,i from generate_series(1,2000) i").unwrap();
     s.simple_query("create table d(a int, b int, c int); alter table d drop column b; analyze t; analyze d").unwrap();
     let mut outputs = |query: &str| {

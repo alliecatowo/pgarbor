@@ -1,10 +1,8 @@
 //! `DEALLOCATE` run by `DO` or a function (PostgreSQL 18.6).
-use pgarbor::{Database, SessionOptions};
 
 #[test]
 fn a_block_deallocates_and_prepares_again() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let mut run = |sql: &str| s.simple_query(sql).map(drop).map_err(|e| e.sqlstate.code().to_string());
     run("prepare p as select 1").expect("prepare");
     run("do $$ begin deallocate p; prepare p as select 2; end $$").expect("replace");

@@ -2,19 +2,11 @@
 
 use crate::support;
 
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
-fn plan(s: &mut Session, sql: &str) -> Vec<String> {
-    rows(s, &format!("EXPLAIN (COSTS OFF) {sql}"))
-        .into_iter()
-        .map(|row| match row.first() {
-            Some(Datum::Text(line)) => line.trim().to_string(),
-            other => format!("{other:?}"),
-        })
-        .collect()
-}
+use crate::support::plan_lines_trim as plan;
 
 fn plan_verbose(s: &mut Session, sql: &str) -> Vec<String> {
     rows(s, &format!("EXPLAIN (VERBOSE, COSTS OFF) {sql}"))
@@ -28,8 +20,7 @@ fn plan_verbose(s: &mut Session, sql: &str) -> Vec<String> {
 
 #[test]
 fn with_search_and_cycle_worktable_output_matches_named_order() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TEMP TABLE graph0(f int, t int, label text)");
     execute(&mut s, "INSERT INTO graph0 VALUES (1, 2, 'a'), (2, 3, 'b')");
 
@@ -68,8 +59,7 @@ fn with_search_and_cycle_worktable_output_matches_named_order() {
 
 #[test]
 fn groupingsets_narrows_values_scan_output_and_keeps_filter_and_results() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
 
     let got = plan_verbose(
         &mut s,
@@ -104,8 +94,7 @@ fn groupingsets_narrows_values_scan_output_and_keeps_filter_and_results() {
 
 #[test]
 fn groupingsets_pulls_up_sublink_lateral_and_values_under_plain_group_by() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TEMP TABLE int8_tbl(q1 int8, q2 int8)");
     execute(&mut s, "INSERT INTO int8_tbl VALUES (123, 456), (123, 4567890123456789)");
 
@@ -150,8 +139,7 @@ fn groupingsets_pulls_up_sublink_lateral_and_values_under_plain_group_by() {
 
 #[test]
 fn partition_prune_merge_pulls_up_inner_fromless_subquery_and_prunes() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE part_abc (a int, b text, c bool) PARTITION BY LIST(a)");
     execute(&mut s, "CREATE TABLE part_abc_1 (b text, a int, c bool)");
     execute(&mut s, "ALTER TABLE part_abc ATTACH PARTITION part_abc_1 FOR VALUES IN (1)");
@@ -185,8 +173,7 @@ fn partition_prune_merge_pulls_up_inner_fromless_subquery_and_prunes() {
 
 #[test]
 fn partition_prune_parallel_union_all_uses_single_gather_parallel_append() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE listp (a int) PARTITION BY LIST(a)");
     execute(&mut s, "CREATE TABLE listp_12 PARTITION OF listp FOR VALUES IN (1, 2) PARTITION BY LIST(a)");
     execute(&mut s, "CREATE TABLE listp_12_1 PARTITION OF listp_12 FOR VALUES IN (1)");

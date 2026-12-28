@@ -2,13 +2,11 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, seen, session};
+use support::{execute, seen};
 
 #[test]
 fn a_self_join_across_an_outer_join_keeps_every_row() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE t(id int PRIMARY KEY, v int)", "INSERT INTO t VALUES (1, 10), (2, 20), (3, null)",
         "CREATE TABLE c(v int)", "INSERT INTO c VALUES (10), (99)",
@@ -27,8 +25,7 @@ fn a_self_join_across_an_outer_join_keeps_every_row() {
 
 #[test]
 fn what_is_unique_under_one_collation_need_not_be_under_another() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
         "CREATE TABLE m(x text COLLATE ci)", "CREATE UNIQUE INDEX ON m(x COLLATE \"C\")", "INSERT INTO m VALUES ('a'), ('A')",
@@ -44,8 +41,7 @@ fn what_is_unique_under_one_collation_need_not_be_under_another() {
 }
 
 fn refused(tables: &[&str], cases: &[(&str, &str, &str)]) {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for table in tables {
         execute(&mut s, &format!("CREATE TABLE {table} (a int)"));
     }
@@ -80,8 +76,7 @@ fn an_aliased_join_in_a_second_pair_of_parentheses_is_a_syntax_error() {
             ("(t1 CROSS JOIN ((t2 JOIN t3 USING (a)) AS j))", "42601", message),
         ],
     );
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t1 (a int); CREATE TABLE t2 (a int)");
     execute(&mut s, "SELECT * FROM ((t1 JOIN t2 USING (a)))");
     execute(&mut s, "SELECT * FROM ((t1 JOIN t2 USING (a)) AS j CROSS JOIN t1)");

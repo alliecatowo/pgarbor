@@ -2,7 +2,7 @@
 //! 18.7 plans it, and changes nothing.
 
 use crate::support::{execute, rows};
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
 
 fn plan(s: &mut Session, sql: &str) -> Vec<String> {
@@ -15,8 +15,7 @@ fn plan(s: &mut Session, sql: &str) -> Vec<String> {
 
 #[test]
 fn contradicted_constraints_give_a_dummy_input() {
-    let db = Database::in_memory().expect("create");
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE ch(a int CHECK (a < 5))");
     execute(&mut s, "INSERT INTO ch VALUES (1)");
     execute(&mut s, "SET constraint_exclusion = on");

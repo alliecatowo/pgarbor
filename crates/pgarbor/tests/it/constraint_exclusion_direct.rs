@@ -1,12 +1,11 @@
 //! `constraint_exclusion = on` also proves a directly queried table empty, VIRTUAL columns included. Expected
 //! plans come from PostgreSQL 18.7.
-use crate::support::{execute, session};
-use pgarbor::{Database, StatementResult};
+use crate::support::execute;
+use pgarbor::StatementResult;
 
 #[test]
 fn a_directly_queried_table_is_excluded_by_its_constraints() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE g (a int, b int GENERATED ALWAYS AS (a * 2) VIRTUAL NOT NULL, CHECK (b > 10))");
     execute(&mut s, "SET constraint_exclusion = on");
     for condition in ["b < 10", "b IS NULL"] {

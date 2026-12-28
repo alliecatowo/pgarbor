@@ -2,12 +2,11 @@
 //! num_nonnulls, ...) take any number of trailing arguments, unpacked, with no array packing
 //! (PG `parse_func.c` / `FuncnameGetCandidates`). The binder must accept more call arguments than
 //! declared parameters for these functions instead of failing with an internal error.
-use pgarbor::{Database, SessionOptions, StatementResult};
+use pgarbor::StatementResult;
 use pgarbor_types::Datum;
 
 fn one_value(sql: &str) -> Datum {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let out = s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
     match &out.last().expect("statement").result {
         StatementResult::Rows { rows, .. } => rows[0][0].clone(),
@@ -15,11 +14,7 @@ fn one_value(sql: &str) -> Datum {
     }
 }
 
-fn sqlstate(sql: &str) -> String {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
-    s.simple_query(sql).unwrap_err().sqlstate.code().to_string()
-}
+use crate::support::sqlstate_in_memory as sqlstate;
 
 #[test]
 fn concat_accepts_many_unpacked_arguments() {

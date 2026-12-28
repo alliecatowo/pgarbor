@@ -1,14 +1,12 @@
 //! A session on a database other than `postgres` reads the cluster-wide roles (PostgreSQL keeps them
 //! in `pg_authid`, which every database sees), and routine usage views list the dependencies of a
 //! function body and of its parameter defaults.
-use crate::support::{execute, rows, session};
+use crate::support::{execute, rows};
 use pgarbor::SessionOptions;
-use pgarbor::Database;
 
 #[test]
 fn bootstrap_superuser_is_visible_in_another_database() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE DATABASE other");
     let mut other = db
         .session("main", SessionOptions { database: "other".into(), ..SessionOptions::default() })
@@ -23,8 +21,7 @@ fn bootstrap_superuser_is_visible_in_another_database() {
 
 #[test]
 fn routine_usage_lists_body_and_default_dependencies() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE SEQUENCE usage_seq");
     execute(&mut s, "CREATE FUNCTION usage_body() RETURNS int LANGUAGE sql RETURN nextval('usage_seq')");
     execute(&mut s, "CREATE FUNCTION usage_default(x int DEFAULT nextval('usage_seq')) RETURNS int LANGUAGE sql AS 'SELECT x'");
