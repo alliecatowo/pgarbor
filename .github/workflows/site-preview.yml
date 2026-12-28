@@ -24,11 +24,11 @@ jobs:
     timeout-minutes: 12
     environment:
       name: site-preview
-      url: ${{ steps.sync.outputs.url }}
+      deployment: false
     permissions:
       actions: read
       contents: read
-      pull-requests: read
+      pull-requests: write
       id-token: write
     env:
       PR: ${{ github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.display_title }}
@@ -66,3 +66,8 @@ jobs:
           VERCEL_PREVIEW_RETIRE_TOKEN: ${{ secrets.VERCEL_PREVIEW_RETIRE_TOKEN }}
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/site-preview.py
+      - name: Update the preview on the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIEW_URL: ${{ steps.sync.outputs.url }}
+        run: python3 .github/scripts/preview-comment.py

@@ -92,3 +92,26 @@ for receipt in ({}, {"state": "DELETED", "uid": "dpl_B"}):
     else:
         raise AssertionError("Accepted an invalid deletion receipt")
 print("Preview selection, deferred cleanup, target checks and deletion receipts passed")
+
+comment = runpy.run_path(str(Path(__file__).with_name("preview-comment.py")))
+repo = "alliecatowo/pgarbor"
+url = "https://pgarbor-previews-ab1-team.vercel.app"
+pull = {"state": "open", "head": {"sha": "a"*40, "repo": {"full_name": repo}, "ref": "feature"},
+        "base": {"ref": "main"}, "user": {"login": "alliecatowo"}}
+bot = {"id": 23, "body": comment["MARK"], "user": {"login": "github-actions[bot]"}}
+for closed, comments, method in [
+    (False, [dict(bot, user={"login": "other"})], "POST"),
+    (False, [bot], "PATCH"), (True, [bot], "PATCH"), (True, [], None)
+]:
+    call = MagicMock(side_effect=[dict(pull, state="closed" if closed else "open"), [comments], {}])
+    with patch.dict(comment["update"].__globals__, gh=call):
+        comment["update"](repo, 12, "a"*40, url)
+    assert call.call_count == (3 if method else 2)
+    if method:
+        assert call.call_args.args[2] == method
+        assert (url in call.call_args.args[-1]) != closed
+call = MagicMock(return_value=pull)
+with patch.dict(comment["update"].__globals__, gh=call):
+    comment["update"](repo, 12, "b"*40, url)
+assert call.call_count == 1
+print("PR preview creation, update, stale heads and withdrawal passed")
