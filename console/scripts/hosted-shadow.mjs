@@ -140,8 +140,9 @@ export function hostedShadow(evidence, exports, now = Date.now()) {
   check(
     typeof reference === "string" &&
       /^[A-Za-z0-9._-]{1,100}$/.test(reference) &&
-      ["team", "builder"].includes(plan) &&
-      ["month", "year"].includes(term),
+      ((plan === "free" && term === null) ||
+        (["builder", "team"].includes(plan) &&
+          ["month", "year"].includes(term))),
     "Invalid allocation reference or plan",
   );
   fields(evidence.cost_cents, [
@@ -194,8 +195,8 @@ export function hostedShadow(evidence, exports, now = Date.now()) {
     billable: false,
     currency: "USD",
     amount_due_cents: "0",
-    lookup_key: plans[plan].product + "_" + term,
-    term_price_cents: String(plans[plan][term]),
+    lookup_key: plan === "free" ? null : plans[plan].product + "_" + term,
+    term_price_cents: plan === "free" ? "0" : String(plans[plan][term]),
     coverage: {
       days: days.size,
       expected_days: expected,

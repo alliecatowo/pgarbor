@@ -71,6 +71,20 @@ Use the [sandbox invoice check](../console/README.md#check-the-latest-sandbox-in
 
 A passing comparison still needs a human check of allocations and price eligibility, independent retention of records and a full cycle with real design partners. The operator command has no payment capability.
 
+### What can the free tier cost?
+
+Run the [hosted portfolio report](../console/free/README.md#reconcile-a-hosted-month) on a settled month. Include the free accounts that consume resources without paying. Compare the measured deployment with pricing scenarios using separate manifests. Keep applied credits out of both margin tests.
+
+This sensitivity test assumes one monthly Builder, one annual Team, and $2.12 monthly cost per account including support. It uses the proposed processing allowance above. The inputs are synthetic. Monthly recognized revenue stays at $36.17 rounded.
+
+| Free accounts | Monthly costs | Base margin | Double-cost margin | Additional monthly spend allowed |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | $4.24 | 83.78% | 72.05% | $3.98 |
+| 1 | $6.36 | 77.92% | 60.33% | $1.86 |
+| 2 | $8.48 | 72.05% | 48.61% | $0.26 reduction required |
+
+With two free accounts the base case passes, but the stress test fails. At this paid mix and paid-account cost, the free pair can consume at most $3.98 total per month. Measure the actual cost of inactive saves, preview churn and support before widening enrollment. Repeat with observed conversion and annual-plan uptake. No forecast here establishes realized profit.
+
 ## Launch gates in order
 
 1. **Internal rehearsal.** Run [the prototype](../cloud/README.md) with generated data. Record provisioning time, cancellation, expiry, export and actual allocated bytes. The local SQLite ledger is for experiments.

@@ -176,7 +176,7 @@ Migration 0023 starts a 31-day account ledger of prepared response bytes. The ga
 
 ### Compare hosted usage with costs
 
-The operator command reads local files only. It produces a **non-billable shadow invoice** for one account and one calendar month at the proposed Builder or Team price. No Stripe key, database access or network call is needed. Use the [private pilot ledger](../README.md#compare-a-month-against-provider-costs) separately for the organization deployment.
+The operator command reads local files only. It produces a **non-billable shadow invoice** for one account and one calendar month at the proposed Builder or Team price, or at zero revenue with `"plan": "free", "term": null`. No Stripe key, database access or network call is needed. Use the [private pilot ledger](../README.md#compare-a-month-against-provider-costs) separately for the organization deployment.
 
 1. Export **Projects → Usage → Export 31 days** at least weekly and once after the month closes. Store exports privately. The report ID is an opaque label for an account. The export date is partial and excluded, so a 31-day month requires at least two exports. Allow time for late measurements. Identical overlaps count once. Conflicting dates require investigation and a corrected set of exports.
 2. Record the account's report ID, UTC month, plan and term in a private JSON file. Supply independent admission counts, SQL CPU milliseconds and prepared response body bytes on the same UTC boundary. Match the gateway scope above. Actual provider egress can differ due to compression, retries, cancellation and protocol overhead. Reconcile provider costs separately. Allocate actual monthly costs before credits, including operating and support costs. Use whole USD cents as decimal strings. The Cloudflare allocation is a subset of gross costs. Include only applied credit. Never assign a shared account's entire statement to one project.
@@ -203,6 +203,46 @@ mise run hosted-shadow "$HOME/private/allocation.json" "$HOME/private/january/"*
 ```
 
 Exit 2 means invalid input. Exit 1 reports missing independent transfer evidence, incomplete transfer days (including legacy CSVs), an open period, missing dates, missing SQL timings, fewer than 24 storage samples on a day or nonzero variance. A day without a cloud project may legitimately have no samples and will need review. Exit 0 means these checks passed. Check both margin targets independently. The report applies [the same pricing assumptions](../../docs/COMMERCIAL.md#will-it-make-money) as the private pilot. Credits reduce cash outlay only. A clean report cannot prove the authenticity of a CSV, provider allocation, plan eligibility, support time or complete infrastructure cost. It always leaves zero due.
+
+### Reconcile a hosted month
+
+Use `mise run hosted-portfolio` to answer two questions. Do all account allocations add up to the settled costs? Would the proposed paid mix support the free tier? This reads local evidence only. No subscription, entitlement or payment changes.
+
+Prepare one allocation file per account using the format above. Use a unique allocation reference and reporting ID for each. Give every free account its actual costs and set `"plan": "free", "term": null`. Use proposed paid plans only for explicit scenarios. Collect current 22-column Usage CSVs covering the full closed UTC month for each account. Missing data blocks reconciliation, including days with no project samples. Investigate incomplete accounts separately before drawing conclusions about the whole service.
+
+Store a private manifest alongside the evidence. Paths inside the manifest resolve relative to it. This synthetic example uses the cost allocation above three times, once for each account. Replace all amounts with independently reconciled totals in whole USD cents. Include shared costs and support once. The Cloudflare subtotal is part of the total. Apply only credits actually used for this service in that month.
+
+```json
+{
+  "reference": "example-batch",
+  "month": "2026-01",
+  "cost_cents": { "compute": "225", "storage": "108", "transfer": "48", "shared": "105", "support": "150" },
+  "cloudflare": {
+    "cost_cents": { "compute": "225", "storage": "108", "transfer": "0", "shared": "0" },
+    "applied_credit_cents": "90"
+  },
+  "accounts": [
+    { "evidence": "builder.json", "usage": ["a1.csv", "a2.csv"] },
+    { "evidence": "team.json", "usage": ["b1.csv", "b2.csv"] },
+    { "evidence": "free.json", "usage": ["c1.csv", "c2.csv"] }
+  ]
+}
+```
+
+```sh
+month="$HOME/private/january"
+mise run hosted-portfolio "$month/statement.json"
+mise run hosted-portfolio "$month/statement.json" gate
+mise run hosted-portfolio "$month/statement.json" close "$month/closed.json"
+mise run hosted-portfolio "$month/statement.json" verify "$month/closed.json"
+```
+
+- **Report** shows counts, costs and projected contribution by plan and across all accounts. The summary includes the statement reference. Keep it generic. No account IDs, allocation references or paths appear in the summary.
+- **Gate** also exits 1 if either the 70% base or 50% double-cost target fails. A free-only month has no revenue, undefined margins and a failing gate. Positive `monthly_cost_headroom_cents` gives additional monthly spend allowed before either target fails. A negative value gives the required savings. Credits only affect cash outlay.
+- **Close** creates a private, create-only baseline containing reporting IDs, allocation evidence, daily usage and the results. Record poor margins too. Keep this file outside the repository with restricted access and an independent protected copy.
+- **Verify** recalculates the month against that baseline. Reordering accounts is harmless. Changes to daily values, pricing, allocations or the statement require investigation.
+
+All modes exit 1 on missing coverage, unexplained variance or settlement mismatch, and 2 on malformed input or file errors. Verification drift exits 1. The checks cannot establish whether the operator supplied every account or an authentic provider statement. Even a passing gate leaves zero due.
 
 ### Drill recovery after project deletion
 
