@@ -41,3 +41,7 @@ pub(super) mod supabase_vault;
 pub(super) mod pg_cron;
 pub(super) mod pg_jsonschema;
 pub(super) mod pg_net;
+pub(super) mod pg_prewarm;
+pub(super) mod pgrowlocks;
+pub(super) mod pgstattuple;
+pub(super) mod sslinfo;
