@@ -111,6 +111,30 @@ impl TxnSnapshot {
         }
     }
 
+    pub(crate) fn base_visit_range(
+        &self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        if bounds_are_empty(lower, upper) {
+            return Ok(());
+        }
+        if self.later.is_none()
+            && (self.shared.is_none() || !bounds_overlap_shared(lower, upper))
+        {
+            return self.tree.visit_range(lower, upper, f);
+        }
+        let mut iter = self.base_scan(lower, upper)?;
+        while let Some(pair) = iter.next() {
+            let (k, v) = pair?;
+            if !f(&k, &v)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn base_scan_rev<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
         match &self.later {
             Some(later) => later.scan_rev((&self.tree, self.shared.as_ref()), lower, upper),
@@ -136,6 +160,15 @@ impl KvRead for OwnView<'_> {
         Ok(Box::new(crate::overlay::merge_scan(base, self.overlay, lower, upper)?))
     }
 
+    fn visit_range(
+        &self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        visit_snapshot_with_overlay(self.view, self.overlay, lower, upper, f)
+    }
+
     fn scan_rev<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
         let base = self.view.base_scan_rev(lower, upper)?;
         crate::overlay::merge_scan_rev(base, self.overlay, lower, upper)
@@ -152,9 +185,153 @@ impl KvRead for TxnSnapshot {
         self.base_scan(lower, upper)
     }
 
+    fn visit_range(
+        &self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        self.base_visit_range(lower, upper, f)
+    }
+
     fn scan_rev<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
         self.base_scan_rev(lower, upper)
     }
+}
+
+fn bounds_are_empty(lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
+    match (lower, upper) {
+        (Bound::Included(a) | Bound::Excluded(a), Bound::Included(b) | Bound::Excluded(b)) => {
+            a > b
+                || (a == b
+                    && (matches!(lower, Bound::Excluded(_)) || matches!(upper, Bound::Excluded(_))))
+        }
+        _ => false,
+    }
+}
+
+/// Shared keys live exclusively under `SpaceId::CATALOG` (`[0,0,0,1]`) and `SpaceId::BRANCH_META`
+/// (`[0,0,0,3]`), so any range disjoint from `[0,0,0,1]..[0,0,0,4]` cannot touch them.
+fn bounds_overlap_shared(lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
+    const LOW: &[u8] = &[0, 0, 0, 1];
+    const HIGH: &[u8] = &[0, 0, 0, 4];
+    let after_high = matches!(lower, Bound::Included(k) | Bound::Excluded(k) if k >= HIGH);
+    let before_low = match upper {
+        Bound::Included(k) => k < LOW,
+        Bound::Excluded(k) => k <= LOW,
+        Bound::Unbounded => false,
+    };
+    !after_high && !before_low
+}
+
+fn range_may_overlap_half_open(lower: Bound<&[u8]>, upper: Bound<&[u8]>, start: &[u8], end: &[u8]) -> bool {
+    if start >= end {
+        return false;
+    }
+    let after_end = matches!(lower, Bound::Included(k) | Bound::Excluded(k) if k >= end);
+    let before_start = match upper {
+        Bound::Included(k) => k < start,
+        Bound::Excluded(k) => k <= start,
+        Bound::Unbounded => false,
+    };
+    !after_end && !before_start
+}
+
+fn range_may_overlap_closed(lower: Bound<&[u8]>, upper: Bound<&[u8]>, first: &[u8], last: &[u8]) -> bool {
+    let after_last = match lower {
+        Bound::Included(k) => k > last,
+        Bound::Excluded(k) => k >= last,
+        Bound::Unbounded => false,
+    };
+    let before_first = match upper {
+        Bound::Included(k) => k < first,
+        Bound::Excluded(k) => k <= first,
+        Bound::Unbounded => false,
+    };
+    !after_last && !before_first
+}
+
+fn visit_snapshot_with_overlay(
+    snap: &TxnSnapshot,
+    overlay: &Overlay,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+    f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+) -> Result<()> {
+    if bounds_are_empty(lower, upper) {
+        return Ok(());
+    }
+    let has_rd = !overlay.range_deletes.is_empty()
+        && overlay
+            .range_deletes
+            .iter()
+            .any(|(s, e)| range_may_overlap_half_open(lower, upper, s, e));
+    let has_runs = !overlay.sorted_runs.is_empty()
+        && overlay.sorted_runs.iter().any(|r| {
+            r.first_key()
+                .zip(r.last_key())
+                .is_some_and(|(first, last)| range_may_overlap_closed(lower, upper, first, last))
+        });
+    if has_rd || has_runs {
+        let base = snap.base_scan(lower, upper)?;
+        let mut iter = crate::overlay::merge_scan(base, overlay, lower, upper)?;
+        while let Some(pair) = iter.next() {
+            let (k, v) = pair?;
+            if !f(&k, &v)? {
+                break;
+            }
+        }
+        return Ok(());
+    }
+    if overlay.map.is_empty() {
+        return snap.base_visit_range(lower, upper, f);
+    }
+    let mut over_it = overlay.map.range::<[u8], _>((lower, upper)).peekable();
+    if over_it.peek().is_none() {
+        return snap.base_visit_range(lower, upper, f);
+    }
+    let mut stopped = false;
+    snap.base_visit_range(lower, upper, &mut |bk, bv| {
+        while let Some(&(ok, _)) = over_it.peek() {
+            match ok.as_slice().cmp(bk) {
+                std::cmp::Ordering::Less => {
+                    if let Some((ok, ov)) = over_it.next()
+                        && let Some(val) = ov
+                        && !f(ok, val)?
+                    {
+                        stopped = true;
+                        return Ok(false);
+                    }
+                }
+                std::cmp::Ordering::Equal => {
+                    if let Some((ok, ov)) = over_it.next()
+                        && let Some(val) = ov
+                        && !f(ok, val)?
+                    {
+                        stopped = true;
+                        return Ok(false);
+                    }
+                    return Ok(true);
+                }
+                std::cmp::Ordering::Greater => break,
+            }
+        }
+        if !f(bk, bv)? {
+            stopped = true;
+            return Ok(false);
+        }
+        Ok(true)
+    })?;
+    if !stopped {
+        for (ok, ov) in over_it {
+            if let Some(val) = ov
+                && !f(ok, val)?
+            {
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn base_scan<'a>(
@@ -763,6 +940,82 @@ impl Txn {
     /// The cumulative statistics as this transaction counts and sees them.
     pub fn stats(&self) -> &pgarbor_common::relstats::TxnStats {
         &self.stats
+    }
+
+    /// Borrowed range visitor over this transaction's snapshot merged with its overlay.
+    pub fn visit_range(
+        &self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let snap = self.snapshot.as_ref().ok_or_else(|| error::internal("no snapshot: begin_statement was not called"))?;
+        if !self.untracked_reads {
+            self.engine().ssi().on_read(self, lower, upper)?;
+        }
+        visit_snapshot_with_overlay(snap, &self.overlay, lower, upper, f)
+    }
+
+    /// Borrowed range visitor as of `view` (or current txn view when `None`), stopping after at
+    /// most `limit` pairs.
+    pub fn visit_range_in(
+        &self,
+        view: Option<&crate::overlay::ReadView>,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        limit: usize,
+        f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        if limit == 0 || bounds_are_empty(lower, upper) {
+            return Ok(());
+        }
+        let snap = match view {
+            Some(view) => view.base.as_deref().or(self.snapshot.as_ref()),
+            None => self.snapshot.as_ref(),
+        }
+        .ok_or_else(|| error::internal("no snapshot: begin_statement was not called"))?;
+        if !self.untracked_reads {
+            self.engine().ssi().on_read(self, lower, upper)?;
+        }
+        let overlay_clean = match view {
+            None => self.overlay.is_empty(),
+            Some(_) => self.overlay.writes == 0,
+        };
+        if overlay_clean {
+            if limit == usize::MAX {
+                return snap.base_visit_range(lower, upper, f);
+            }
+            let mut rem = limit;
+            return snap.base_visit_range(lower, upper, &mut |k, v| {
+                if !f(k, v)? {
+                    return Ok(false);
+                }
+                rem -= 1;
+                Ok(rem > 0)
+            });
+        }
+        if view.is_none() {
+            if limit == usize::MAX {
+                return visit_snapshot_with_overlay(snap, &self.overlay, lower, upper, f);
+            }
+            let mut rem = limit;
+            return visit_snapshot_with_overlay(snap, &self.overlay, lower, upper, &mut |k, v| {
+                if !f(k, v)? {
+                    return Ok(false);
+                }
+                rem -= 1;
+                Ok(rem > 0)
+            });
+        }
+        if let Some(view) = view {
+            let base = snap.base_scan(lower, upper)?;
+            for (k, v) in self.overlay.view_scan(view, base, lower, upper, limit)? {
+                if !f(&k, &v)? {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn database(&self) -> Oid {
@@ -1766,5 +2019,81 @@ mod paired_snapshot_tests {
         reader.begin_statement().unwrap();
         let later = reader.snapshot.as_ref().and_then(|s| s.later.as_ref()).unwrap();
         assert_eq!(later.changed().len(), 1);
+    }
+
+    #[test]
+    fn txn_visit_range_merges_overlay_and_respects_early_stop() {
+        let opts = EngineOptions { vfs: Some(Arc::new(MemVfs::new())), ..EngineOptions::default() };
+        let engine = Engine::create("visit-range-test.pga".as_ref(), &opts).unwrap();
+        let sess = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+
+        let mut writer = engine.begin(&sess, &TxnOptions::default()).unwrap();
+        writer.begin_statement().unwrap();
+        for (k, v) in [(b"b", b"2"), (b"d", b"4"), (b"f", b"6")] {
+            writer.overlay.put(k, v).unwrap();
+        }
+        writer.commit().unwrap();
+
+        let mut txn = engine.begin(&sess, &TxnOptions::default()).unwrap();
+        txn.begin_statement().unwrap();
+        // Clean overlay fast path.
+        let mut clean = Vec::new();
+        txn.visit_range(Bound::Unbounded, Bound::Unbounded, &mut |k, v| {
+            clean.push((k.to_vec(), v.to_vec()));
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(
+            clean,
+            vec![(b"b".to_vec(), b"2".to_vec()), (b"d".to_vec(), b"4".to_vec()), (b"f".to_vec(), b"6".to_vec())]
+        );
+
+        // Interleaved overlay insert before/middle/after, update, delete, and tombstone of missing key.
+        txn.overlay.put(b"a", b"1").unwrap();
+        txn.overlay.put(b"c", b"3").unwrap();
+        txn.overlay.put(b"d", b"40").unwrap();
+        txn.overlay.delete(b"b").unwrap();
+        txn.overlay.delete(b"e").unwrap();
+        txn.overlay.put(b"g", b"7").unwrap();
+
+        let mut merged = Vec::new();
+        txn.visit_range(Bound::Unbounded, Bound::Unbounded, &mut |k, v| {
+            merged.push((k.to_vec(), v.to_vec()));
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(
+            merged,
+            vec![
+                (b"a".to_vec(), b"1".to_vec()),
+                (b"c".to_vec(), b"3".to_vec()),
+                (b"d".to_vec(), b"40".to_vec()),
+                (b"f".to_vec(), b"6".to_vec()),
+                (b"g".to_vec(), b"7".to_vec()),
+            ]
+        );
+
+        // Early stop stops immediately without yielding tail overlay keys.
+        let mut early = Vec::new();
+        txn.visit_range(Bound::Included(&b"a"[..]), Bound::Included(&b"g"[..]), &mut |k, v| {
+            early.push((k.to_vec(), v.to_vec()));
+            Ok(early.len() < 2)
+        })
+        .unwrap();
+        assert_eq!(early, vec![(b"a".to_vec(), b"1".to_vec()), (b"c".to_vec(), b"3".to_vec())]);
+
+        // ReadView opened before subsequent overlay write + savepoint rollback keeps exact old view.
+        let view = txn.overlay.open_view();
+        let mark = txn.overlay.mark();
+        txn.overlay.put(b"d", b"999").unwrap();
+        txn.overlay.put(b"z", b"26").unwrap();
+        let mut in_view = Vec::new();
+        txn.visit_range_in(Some(&view), Bound::Unbounded, Bound::Unbounded, usize::MAX, &mut |k, v| {
+            in_view.push((k.to_vec(), v.to_vec()));
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(in_view, merged);
+        txn.overlay.rollback_to(mark).unwrap();
     }
 }

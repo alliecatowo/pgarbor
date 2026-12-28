@@ -288,6 +288,12 @@ struct AuxTable {
     advisory: HashMap<SessionId, Balance>,
 }
 
+/// Cacheline-padded strong-relation refcount slot so concurrent weak/strong relation checks
+/// never false-share a cache line across cores.
+#[repr(align(128))]
+#[derive(Debug, Default)]
+struct AlignedAtomicU32(AtomicU32);
+
 /// RAII guard owning one reference in `strong_rel_refs[bucket]`. Decrements on drop unless
 /// `commit()` transfers ownership to a newly inserted strong `Grant` or `Waiter`.
 struct StrongRefGuard<'a> {
@@ -299,7 +305,7 @@ impl<'a> StrongRefGuard<'a> {
         if is_strong_rel_mode(mode)
             && let Some(bucket) = strong_rel_bucket(tag)
         {
-            let r = &mgr.strong_rel_refs[bucket];
+            let r = &mgr.strong_rel_refs[bucket].0;
             r.fetch_add(1, Ordering::SeqCst);
             std::sync::atomic::fence(Ordering::SeqCst);
             StrongRefGuard { refs: Some(r) }
@@ -326,10 +332,12 @@ impl Drop for StrongRefGuard<'_> {
 pub struct LockManager {
     shards: Box<[LockShard]>,
     fp: Box<[FastPathBucket]>,
-    strong_rel_refs: Box<[AtomicU32]>,
+    strong_rel_refs: Box<[AlignedAtomicU32]>,
     aux: Mutex<AuxTable>,
     /// Mirror of `aux.session_txn.len() + aux.advisory.len()` so `release_txn` skips `aux` when 0.
     aux_active: AtomicUsize,
+    /// Mirror of `aux.advisory.len()` so `advisory_*` fast-skip `aux` on every normal commit/query.
+    advisory_active: AtomicUsize,
     pub(crate) yielding: crate::autovacuum::Yielding,
 }
 
@@ -512,14 +520,15 @@ impl LockManager {
     pub fn new() -> LockManager {
         let shards: Vec<LockShard> = (0..LOCK_SHARDS).map(|_| LockShard::default()).collect();
         let fp: Vec<FastPathBucket> = (0..FP_BUCKETS).map(|_| FastPathBucket::default()).collect();
-        let strong_rel_refs: Vec<AtomicU32> =
-            (0..STRONG_REL_BUCKETS).map(|_| AtomicU32::new(0)).collect();
+        let strong_rel_refs: Vec<AlignedAtomicU32> =
+            (0..STRONG_REL_BUCKETS).map(|_| AlignedAtomicU32::default()).collect();
         LockManager {
             shards: shards.into_boxed_slice(),
             fp: fp.into_boxed_slice(),
             strong_rel_refs: strong_rel_refs.into_boxed_slice(),
             aux: Mutex::new(AuxTable::default()),
             aux_active: AtomicUsize::new(0),
+            advisory_active: AtomicUsize::new(0),
             yielding: crate::autovacuum::Yielding::default(),
         }
     }
@@ -531,6 +540,8 @@ impl LockManager {
 
     #[inline]
     fn update_aux_active(&self, aux: &AuxTable) {
+        self.advisory_active
+            .store(aux.advisory.len(), Ordering::Release);
         self.aux_active
             .store(aux.session_txn.len() + aux.advisory.len(), Ordering::Release);
     }
@@ -550,7 +561,7 @@ impl LockManager {
         if is_strong_rel_lock(tag, mode)
             && let Some(bucket) = strong_rel_bucket(tag)
         {
-            self.strong_rel_refs[bucket].fetch_sub(1, Ordering::SeqCst);
+            self.strong_rel_refs[bucket].0.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
@@ -912,7 +923,7 @@ impl LockManager {
         mode: LockMode,
     ) -> Option<AcquireResult> {
         let bucket = strong_rel_bucket(tag)?;
-        if self.strong_rel_refs[bucket].load(Ordering::Acquire) != 0 {
+        if self.strong_rel_refs[bucket].0.load(Ordering::Acquire) != 0 {
             return None;
         }
         let mut fp = self.lock_fp(fp_bucket_of(sid));
@@ -935,15 +946,12 @@ impl LockManager {
             (idx, true)
         };
         std::sync::atomic::fence(Ordering::SeqCst);
-        if self.strong_rel_refs[bucket].load(Ordering::SeqCst) == 0 {
+        if self.strong_rel_refs[bucket].0.load(Ordering::SeqCst) == 0 {
             return Some(AcquireResult::Acquired { newly });
         }
         // A strong locker arrived concurrently: undo and fall back to the heavyweight shard.
         if newly {
             list.swap_remove(pos);
-            if list.is_empty() {
-                fp.grants.remove(&sid);
-            }
         } else {
             list[pos].count -= 1;
         }
@@ -1472,7 +1480,9 @@ impl LockManager {
             let mut fp = self.lock_fp(fp_bucket_of(session));
             if let Some(list) = fp.grants.get_mut(&session) {
                 list.retain(|g| !matches!(g.scope, LockScope::Transaction { txn: x, .. } if x == txn));
-                if list.is_empty() {
+                // Keep a small empty Vec alive for this active session to avoid malloc/free churn
+                // on every autocommit statement; `release_session` drops it on disconnect.
+                if list.is_empty() && list.capacity() > 16 {
                     fp.grants.remove(&session);
                 }
             }
@@ -1649,6 +1659,10 @@ impl LockManager {
 
     /// Release every Session-scope grant of `session` and remove any queued waiter.
     pub fn release_session(&self, session: SessionId) -> Result<usize> {
+        {
+            let mut fp = self.lock_fp(fp_bucket_of(session));
+            fp.grants.remove(&session);
+        }
         let mut aux = self.lock_aux();
         aux.advisory.remove(&session);
         self.update_aux_active(&aux);
@@ -1702,6 +1716,9 @@ impl LockManager {
     }
 
     pub fn advisory_spare(&self, session: SessionId, tag: &LockTag, mode: LockMode) -> bool {
+        if self.advisory_active.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let mut aux = self.lock_aux();
         let Some(balance) = aux.advisory.get_mut(&session) else {
             return false;
@@ -1836,16 +1853,25 @@ impl LockManager {
     }
 
     pub fn advisory_mark(&self, session: SessionId) -> usize {
+        if self.advisory_active.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
         self.lock_aux().advisory.get(&session).map_or(0, |b| b.calls.len())
     }
 
     pub fn advisory_rewind(&self, session: SessionId, mark: usize) {
+        if self.advisory_active.load(Ordering::Acquire) == 0 {
+            return;
+        }
         if let Some(balance) = self.lock_aux().advisory.get_mut(&session) {
             balance.rewind(mark);
         }
     }
 
     pub fn advisory_settle(&self, session: &SessionShared, limits: &WaitLimits) -> Result<()> {
+        if self.advisory_active.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
         let (owed, policy) = {
             let mut aux = self.lock_aux();
             let Some(balance) = aux.advisory.get_mut(&session.id) else {
@@ -2272,7 +2298,7 @@ mod tests {
         // Stored on fast path: visible in `holds` and `snapshot`.
         assert!(mgr.holds(SessionId(1), &rel, LockMode::RowExclusive).unwrap());
         assert_eq!(mgr.snapshot().unwrap().len(), 1);
-        assert_eq!(mgr.strong_rel_refs[bucket].load(Ordering::SeqCst), 0);
+        assert_eq!(mgr.strong_rel_refs[bucket].0.load(Ordering::SeqCst), 0);
 
         // Strong NoWait transfers s1 to heavyweight shard and reports NotAvailable.
         assert_eq!(
@@ -2280,7 +2306,7 @@ mod tests {
                 .unwrap(),
             AcquireResult::NotAvailable
         );
-        assert_eq!(mgr.strong_rel_refs[bucket].load(Ordering::SeqCst), 0);
+        assert_eq!(mgr.strong_rel_refs[bucket].0.load(Ordering::SeqCst), 0);
         assert!(mgr.holds(SessionId(1), &rel, LockMode::RowExclusive).unwrap());
         assert_eq!(mgr.snapshot().unwrap().len(), 1);
         assert!(
@@ -2300,9 +2326,9 @@ mod tests {
                 .unwrap(),
             AcquireResult::Acquired { newly: true }
         );
-        assert_eq!(mgr.strong_rel_refs[bucket].load(Ordering::SeqCst), 1);
+        assert_eq!(mgr.strong_rel_refs[bucket].0.load(Ordering::SeqCst), 1);
         mgr.release_txn(SessionId(2), TxnId(20)).unwrap();
-        assert_eq!(mgr.strong_rel_refs[bucket].load(Ordering::SeqCst), 0);
+        assert_eq!(mgr.strong_rel_refs[bucket].0.load(Ordering::SeqCst), 0);
         assert!(mgr.snapshot().unwrap().is_empty());
     }
 
@@ -2339,6 +2365,7 @@ mod tests {
         }
         assert!(mgr.snapshot().unwrap().is_empty());
         assert_eq!(mgr.aux_active.load(Ordering::Acquire), 0);
+        assert_eq!(mgr.advisory_active.load(Ordering::Acquire), 0);
 
         // Two-session cross-shard deadlock returns 40P01.
         let s1 = make_session(10);

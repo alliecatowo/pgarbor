@@ -120,7 +120,113 @@ impl KvRead for TreeSnapshot {
     fn scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
         Ok(Box::new(KeyIter::new(&self.snap, self.root, lower, upper)?))
     }
+    fn visit_range(
+        &self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        // Long keys are stored under stand-ins whose first `shared` bytes match the whole key
+        // followed by a 32-byte digest; fall back to `KeyIter` if a bound or encountered key
+        // reaches `shared`.
+        let shared = crate::btree::node::max_key_len(self.snap.page_size())
+            .saturating_add(1)
+            .saturating_sub(32);
+        let bound_long = |b: Bound<&[u8]>| match b {
+            Bound::Included(k) | Bound::Excluded(k) => k.len() >= shared,
+            Bound::Unbounded => false,
+        };
+        if bound_long(lower) || bound_long(upper) {
+            let mut iter = KeyIter::new(&self.snap, self.root, lower, upper)?;
+            while let Some(pair) = iter.next() {
+                let (k, v) = pair?;
+                if !f(&k, &v)? {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        let mut fallback_prefix: Option<Vec<u8>> = None;
+        crate::btree::read::visit_range(&self.snap, self.root, lower, upper, &mut |k, v| {
+            if k.len() >= shared {
+                fallback_prefix = Some(k[..shared].to_vec());
+                return Ok(false);
+            }
+            f(k, v)
+        })?;
+        if let Some(prefix) = fallback_prefix {
+            let mut iter = KeyIter::new(&self.snap, self.root, Bound::Included(&prefix), upper)?;
+            while let Some(pair) = iter.next() {
+                let (k, v) = pair?;
+                if !f(&k, &v)? {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
     fn scan_rev<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
         Ok(Box::new(RevKeyIter::new(&self.snap, self.root, lower, upper)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::container::handle::Container;
+    use crate::io::MemVfs;
+    use crate::container::options::CreateOptions;
+    use pgarbor_common::KvWrite;
+
+    #[test]
+    fn tree_snapshot_visit_range_handles_mixed_short_and_long_keys() {
+        let vfs = Arc::new(MemVfs::new());
+        let opts = CreateOptions { page_size: 4096, ..CreateOptions::default() };
+        let c = Container::create_with(vfs, "snap-visit.pga".as_ref(), &opts).unwrap();
+        let shared = crate::btree::node::max_key_len(4096) + 1 - 32;
+        let mut keys = vec![
+            b"a".to_vec(),
+            vec![1u8; shared - 1],
+            vec![1u8; shared + 10],
+            vec![1u8; crate::btree::node::max_key_len(4096) + 200],
+            b"z".to_vec(),
+        ];
+        keys.sort();
+        let mut wt = c.begin_write().unwrap();
+        let root = {
+            let mut tw = wt.tree(PageId::NONE);
+            for (i, k) in keys.iter().enumerate() {
+                tw.put(k, format!("v{i}").as_bytes()).unwrap();
+            }
+            tw.root()
+        };
+        wt.set_directory_root(root);
+        wt.commit().unwrap();
+
+        let snap = c.snapshot();
+        let tree = snap.directory();
+
+        let expected: Vec<_> = tree.scan(Bound::Unbounded, Bound::Unbounded).unwrap().map(|r| r.unwrap()).collect();
+        let mut got = Vec::new();
+        tree.visit_range(Bound::Unbounded, Bound::Unbounded, &mut |k, v| {
+            got.push((k.to_vec(), v.to_vec()));
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(got, expected);
+
+        let lo = vec![1u8; shared + 5];
+        let expected_sub: Vec<_> = tree
+            .scan(Bound::Included(lo.as_slice()), Bound::Unbounded)
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let mut got_sub = Vec::new();
+        tree.visit_range(Bound::Included(lo.as_slice()), Bound::Unbounded, &mut |k, v| {
+            got_sub.push((k.to_vec(), v.to_vec()));
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(got_sub, expected_sub);
     }
 }

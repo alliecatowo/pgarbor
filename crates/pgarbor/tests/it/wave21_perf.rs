@@ -405,6 +405,31 @@ fn bench_wave25_scan_agg_join() {
     assert_eq!(join_res.rows().len(), 10);
 
     let iters = 15usize;
+    let empty_sql = "SELECT count(*) FROM b_pk WHERE false";
+    let mut empty_times = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let r = s.query(empty_sql, &[]).unwrap();
+        empty_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(r.rows(), &[vec![Datum::Int8(0)]]);
+    }
+    empty_times.sort_by(f64::total_cmp);
+
+    let mut alloc_times = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let mut sink = 0i64;
+        for i in 0..100_000i32 {
+            let v = vec![Datum::Int4(i), Datum::Null];
+            if let Datum::Int4(x) = v[0] {
+                sink = sink.wrapping_add(i64::from(x));
+            }
+        }
+        std::hint::black_box(sink);
+        alloc_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    alloc_times.sort_by(f64::total_cmp);
+
     let count_sql = "SELECT count(*) FROM b_pk";
     let mut count_times = Vec::with_capacity(iters);
     for _ in 0..iters {
@@ -431,7 +456,9 @@ fn bench_wave25_scan_agg_join() {
     agg_times.sort_by(f64::total_cmp);
     join_times.sort_by(f64::total_cmp);
     eprintln!(
-        "wave25 bench (median of {iters}): count_100k={:.2}ms (min={:.2}ms) agg_100k={:.2}ms (min={:.2}ms) hash_join_agg_20kx40k={:.2}ms (min={:.2}ms)",
+        "wave25 bench (median of {iters}): empty={:.3}ms alloc_100k_vec2={:.2}ms count_100k={:.2}ms (min={:.2}ms) agg_100k={:.2}ms (min={:.2}ms) hash_join_agg_20kx40k={:.2}ms (min={:.2}ms)",
+        empty_times[iters / 2],
+        alloc_times[iters / 2],
         count_times[iters / 2],
         count_times[0],
         agg_times[iters / 2],
@@ -650,4 +677,118 @@ fn wave25_fast_int_hash_join_cross_type_null_outer_and_spill() {
     let got = s.query(j_sql, &[]).unwrap();
     assert_eq!(got.rows(), want.rows());
     s.simple_query("RESET work_mem").unwrap();
+}
+
+#[test]
+fn wave26_zero_alloc_scan_overlay_overflow_limit_and_read_view() {
+    let db = Database::in_memory().unwrap();
+    let mut s = db.session("main", SessionOptions::default()).unwrap();
+    s.simple_query(
+        "CREATE TABLE w26_empty (id int, v text);
+         CREATE TABLE w26_ovl (id int primary key, payload text);
+         INSERT INTO w26_ovl SELECT g, 'base-' || g::text FROM generate_series(1, 50) g;
+         CREATE TABLE w26_big (id int primary key, body text);",
+    )
+    .unwrap();
+
+    // 1. Empty table scans & aggregates.
+    assert_eq!(
+        s.query("SELECT count(*), sum(id) FROM w26_empty", &[]).unwrap().rows(),
+        &[vec![Datum::Int8(0), Datum::Null]]
+    );
+    assert!(s.query("SELECT id, v FROM w26_empty", &[]).unwrap().rows().is_empty());
+
+    // 2. Uncommitted overlay inserts, updates, and deletes interleaved with snapshot rows,
+    //    plus savepoint rollback and ReadView consistency.
+    s.simple_query(
+        "BEGIN;
+         INSERT INTO w26_ovl VALUES (0, 'ins-before');
+         UPDATE w26_ovl SET payload = 'upd-10' WHERE id = 10;
+         DELETE FROM w26_ovl WHERE id = 20;
+         INSERT INTO w26_ovl VALUES (51, 'ins-after');
+         SAVEPOINT sp1;
+         INSERT INTO w26_ovl VALUES (99, 'rolled-back');
+         UPDATE w26_ovl SET payload = 'temp-upd-30' WHERE id = 30;
+         DELETE FROM w26_ovl WHERE id = 40;
+         ROLLBACK TO SAVEPOINT sp1;",
+    )
+    .unwrap();
+    let ovl_agg = s.query("SELECT count(*), sum(id) FROM w26_ovl", &[]).unwrap();
+    // Base sum(1..=50) = 1275; +0 -20 +51 = 1306; count = 50 + 2 - 1 = 51.
+    assert_eq!(ovl_agg.rows(), &[vec![Datum::Int8(51), Datum::Int8(1306)]]);
+    let check_10 = s.query("SELECT payload FROM w26_ovl WHERE id = 10", &[]).unwrap();
+    assert_eq!(check_10.rows(), &[vec![Datum::Text("upd-10".into())]]);
+    let check_30 = s.query("SELECT payload FROM w26_ovl WHERE id = 30", &[]).unwrap();
+    assert_eq!(check_30.rows(), &[vec![Datum::Text("base-30".into())]]);
+    let check_40 = s.query("SELECT count(*) FROM w26_ovl WHERE id = 40", &[]).unwrap();
+    assert_eq!(check_40.rows(), &[vec![Datum::Int8(1)]]);
+    let check_99 = s.query("SELECT count(*) FROM w26_ovl WHERE id = 99", &[]).unwrap();
+    assert_eq!(check_99.rows(), &[vec![Datum::Int8(0)]]);
+    s.simple_query("COMMIT").unwrap();
+
+    // 3. Overflow (>2KB) values and LIMIT early termination.
+    let big_a = "A".repeat(12_000);
+    let big_b = "B".repeat(16_500);
+    let big_c = "C".repeat(20_000);
+    s.simple_query(&format!(
+        "INSERT INTO w26_big VALUES (1, '{big_a}'), (2, '{big_b}'), (3, '{big_c}');"
+    ))
+    .unwrap();
+    let got_big = s.query("SELECT id, length(body), body FROM w26_big ORDER BY id", &[]).unwrap();
+    assert_eq!(
+        got_big.rows(),
+        &[
+            vec![Datum::Int4(1), Datum::Int4(12_000), Datum::Text(big_a)],
+            vec![Datum::Int4(2), Datum::Int4(16_500), Datum::Text(big_b)],
+            vec![Datum::Int4(3), Datum::Int4(20_000), Datum::Text(big_c)],
+        ]
+    );
+    let lim_big = s.query("SELECT id FROM w26_big ORDER BY id LIMIT 1", &[]).unwrap();
+    assert_eq!(lim_big.rows(), &[vec![Datum::Int4(1)]]);
+
+    // 4. Multi-batch (>1024) table with single-scalar projection, LIMIT, NULLs, ALTER TABLE ADD COLUMN
+    //    fast default, and EXPLAIN (ANALYZE, BUFFERS).
+    s.simple_query(
+        "CREATE TABLE w26_many (id int, pad text);
+         INSERT INTO w26_many SELECT CASE WHEN g % 10 = 0 THEN NULL ELSE g END, 'p-' || g::text
+         FROM generate_series(1, 3000) g;
+         ALTER TABLE w26_many ADD COLUMN extra int DEFAULT 7;
+         INSERT INTO w26_many VALUES (3001, 'new', 11);
+         ANALYZE w26_many;",
+    )
+    .unwrap();
+    let many_agg = s
+        .query("SELECT count(*), count(id), sum(id), sum(extra) FROM w26_many", &[])
+        .unwrap();
+    // Sum(1..=3000) = 4501500; sum of multiples of 10 (10..=3000, 300 terms) = 10 * 300*301/2 = 451500;
+    // non-null sum = 4050000 + 3001 = 4053001; sum(extra) = 3000*7 + 11 = 21011.
+    assert_eq!(
+        many_agg.rows(),
+        &[vec![
+            Datum::Int8(3001),
+            Datum::Int8(2701),
+            Datum::Int8(4_053_001),
+            Datum::Int8(21_011),
+        ]]
+    );
+    let lim = s.query("SELECT id FROM w26_many LIMIT 5", &[]).unwrap();
+    assert_eq!(lim.rows().len(), 5);
+    let extra_agg = s.query("SELECT sum(extra) FROM w26_many", &[]).unwrap();
+    assert_eq!(extra_agg.rows(), &[vec![Datum::Int8(21_011)]]);
+
+    let exp = s
+        .query("EXPLAIN (ANALYZE, BUFFERS) SELECT count(*), sum(id) FROM w26_many", &[])
+        .unwrap();
+    let exp_text: Vec<String> = exp
+        .rows()
+        .iter()
+        .filter_map(|r| match &r[0] {
+            Datum::Text(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        exp_text.iter().any(|l| l.contains("Buffers:")),
+        "expected Buffers line in EXPLAIN (ANALYZE, BUFFERS), got: {exp_text:?}"
+    );
 }

@@ -9,14 +9,15 @@ PGArbor targets PostgreSQL 18.7. It is pre-alpha. Queries that execute successfu
 
 [Explore individual cases](/compatibility) or [inspect the open cases](/compatibility?mode=open). Filter by a SQL feature or a test name. Every case links to the exact revision tested.
 
-On December 28, 2026, Wave 24 (`cde6c260b`, PR `#411`) passed **5,826 of 5,837** recorded cases on macOS (0 lost),
-**7,446 / 7,446** Rust nextest tests (`50.1s`, 9 skipped), **234 / 235** PostgreSQL 18.7 regression files with
-`--features regress-library` (**`stats.sql` PASS**, **`brin.sql` PASS**, `LOST: none`, **16** total diff lines —
-ONLY `misc_functions:16`, down from 30 in Wave 23 and 8,049 baseline), **130 / 130** isolation files (**0** diff lines),
-**3,000** differential fuzz queries / **9,000** runs (**0** new wrong rows; only pre-existing ICU nondeterministic
-`seed 99007 #35`), **13 / 13** checks in `tests/apps/orm_dropin_matrix.py` (SQLAlchemy 2.1.10, `psycopg` 3.3.11,
-official `pgvector` 0.5.1, 9/9 MCP tools), and **48 / 48** checks in `tests/apps/supabase_dropin_matrix.py` (including
-binary-quantized `pgvector 0.8` HNSW/IVFFlat and `pg_jsonschema 0.3.3`).
+On December 28, 2026, Wave 25 (`4d03cae96`, PR `#416`) passed **5,826 of 5,837** recorded cases on macOS (0 lost),
+**7,458 / 7,458** Rust nextest tests (`48.8s`, 10 skipped), **234 / 235** PostgreSQL 18.7 regression files with
+`--features regress-library` (**16** total diff lines — ONLY `misc_functions:16`; `insert_conflict`, `stats`, `brin`,
+`type_sanity`, `opr_sanity`, `misc_sanity`, `sysviews`, `aggregates`, `groupingsets`, `join_hash`, and `join` ALL PASS),
+**130 / 130** isolation files (**0** diff lines), **3,000** differential fuzz queries / **9,000** runs (**0** new wrong
+rows, `8.0s`), **13 / 13** checks in `tests/apps/orm_dropin_matrix.py` (SQLAlchemy 2.1.10, `psycopg` 3.3.11, official
+`pgvector` 0.5.1, 9/9 MCP tools), and **48 / 48** checks in `tests/apps/supabase_dropin_matrix.py` (including
+binary-quantized `pgvector 0.8` HNSW/IVFFlat and `pg_jsonschema 0.3.3`). Non-test `crates/*/src/` contains `0`
+remaining `#[allow(dead_code)]` sites.
 
 | Run on December 25, 2026 | Passed | Mismatches | Quarantined |
 | --- | ---: | ---: | ---: |
@@ -44,6 +45,7 @@ The upstream suites exercise a different surface. Some tests require platform fe
 | PGArbor Wave 22 (`9d23e3ae9`, with `regress-library`) | **232 / 235** (**68** diff lines) | **130 / 130** |
 | PGArbor Wave 23 (`ed2befe55`, PR `#406`, with `regress-library`) | **233 / 235** (`join.sql` PASS, **30** diff lines) | **130 / 130** |
 | PGArbor Wave 24 (`cde6c260b`, PR `#411`, with `regress-library`) | **234 / 235** (`stats.sql` PASS, `brin.sql` PASS, **16** diff lines) | **130 / 130** |
+| PGArbor Wave 25 (`4d03cae96`, PR `#416`, with `regress-library`) | **234 / 235** (**16** diff lines: ONLY `misc_functions:16`) | **130 / 130** |
 | PostgreSQL 18.7 in this setup | 203 / 235 | 128 / 130 |
 
 Read the [parity tracker](https://github.com/alliecatowo/pgarbor/blob/main/docs/PARITY.md) for revisions and [issue #188](https://github.com/alliecatowo/pgarbor/issues/188) for remaining differences.
@@ -55,9 +57,11 @@ Read the [parity tracker](https://github.com/alliecatowo/pgarbor/blob/main/docs/
   direct catalog DML (`DELETE FROM pg_class`, `VACUUM FULL pg_class`), `#151` `sql_drop` TOAST events,
   `information_schema.column_udt_usage` builtin view expansion (`join.sql` PASS), real `pg_stat_io` +
   `pg_statio_user_tables` (`stats.sql` PASS), BRIN concurrent-DDL `VACUUM` retry fix (`brin.sql` PASS),
-  `BEGIN; SELECT now() = statement_timestamp();` parity, `shell_pty` `ctrl_r` flake fix, and `pgarbor-plan` debloat
-  (`-432` net LOC, `0` `#[allow(dead_code)]` / `#[allow(unused)]`).
-- **Extensions (41 bundled) & `LOAD` modules**: native Rust **`pgvector 0.8`** (`vector(n)`, `halfvec(n)`,
+  `BEGIN; SELECT now() = statement_timestamp();` parity, `shell_pty` `ctrl_r` flake fix, `#215` fixes (`ON CONFLICT`
+  inference `WHERE` + stored predicate settling, `dump` `routine_privileges` order + collation comments, disconnected
+  `\i` stop, parent `NOT NULL` with child `NOT VALID`), and `pgarbor-plan` debloat (`-432` net LOC, `0` remaining
+  `#[allow(dead_code)]` sites in non-test `crates/*/src/`).
+- **Extensions (45 bundled) & `LOAD` modules**: native Rust **`pgvector 0.8`** (`vector(n)`, `halfvec(n)`,
   `sparsevec(n)` typmods, `<->`/`<=>`/`<#>`/`<+>`/`<~>`/`<%>`, HNSW Algorithm 4 `select_neighbors_heuristic` with
   **1.0000 recall@10** on 1,000 vectors, **40 / 40 exact recall** on the near-parallel cosine reproducer, Wave 23
   **7.03× faster** in-memory bulk build — `1,752.07 → 249.27 ms` on 2,000×64-d cosine — and Wave 24 snapshot-keyed
@@ -66,7 +70,8 @@ Read the [parity tracker](https://github.com/alliecatowo/pgarbor/blob/main/docs/
   binary-quantized `bit` HNSW/IVFFlat (`bit_hamming_ops` `<~>` / `bit_jaccard_ops` `<%>`,
   **1.0000 recall@8**, expression HNSW index on `binary_quantize(embedding)::bit(n)`), IVFFlat indexes,
   `hnsw.iterative_scan`, hybrid **`rrf_score`**, and pure-Rust Okapi **`bm25_score`**), native zero-dep **`amcheck 1.5`**
-  (`bt_index_check`, `bt_index_parent_check`, `gin_index_check`, `verify_heapam`), native zero-dep
+  (`bt_index_check`, `bt_index_parent_check`, `gin_index_check`, `verify_heapam`), **`pgstattuple 1.5`**,
+  **`pgrowlocks 1.2`**, **`pg_prewarm 1.2`**, **`sslinfo 1.2`**, native zero-dep
   **`pg_jsonschema 0.3.3`** (Draft 4/7/2020-12 keywords, local JSON-pointer `$ref`, `CHECK` constraints), Supabase stack
   (**`pgjwt`**, **`supabase_vault`**, **`pg_cron`**, **`pg_net`**), `LOAD 'auto_explain'` with PG 18.7 `auto_explain.*`
   GUCs, `LOAD 'pgoutput'`, `LOAD 'pg_stat_statements'`, `pgcrypto` (including extra digests & constant-time modexp),
@@ -80,7 +85,12 @@ Read the [parity tracker](https://github.com/alliecatowo/pgarbor/blob/main/docs/
   `pgarbor_explain`, `pgarbor_branch_list`, `pgarbor_branch_create`, `pgarbor_branch_diff`, `pgarbor_branch_reset`,
   `pgarbor_vector_search`, `pgarbor_branch_ephemeral_query`). See [MCP server](/docs/cli#mcp-server) for Claude Code
   and Cursor configuration.
-- **Speed & durability**: Wave 19–24 **beats live PG 18.7** (container configured with `fsync=off`,
+- **Speed & durability**: Wave 25 (`4d03cae96`, PR `#416`) `scripts/bench_vs_pg.py` (disclosing PGArbor
+  `fsync=on, synchronous_commit=off, full_page_writes=on` vs PG 18.7 container `fsync=off, synchronous_commit=off,
+  full_page_writes=off`) wins **6/11 head-to-head benchmarks** (`delete_200k` **23.24×**, `add_pk_100k` **2.09×**,
+  `point_lookup_1c_prepared` **1.71×**, `max_id` **1.57×**, `order_desc_limit1` **1.48×**, `point_lookup_1c_simple`
+  **1.30×**) plus `init_and_ready` **42.2 ms**, `branch_create` **4.0 ms**, and `pgvector_hnsw_build_and_search`
+  **237.8 ms**. Earlier Wave 19–24 runs **beat live PG 18.7** (container configured with `fsync=off`,
   `synchronous_commit=off`) on extended/prepared TCP 8c `sync=off` (**31,001.7 tps** median / **35,730.8 tps** peak vs
   PG 18.7 **30,885.9 tps**) and simple-query 1c/8c reads & writes, plus Wave 21 **`bulk_insert_50k` 21.1× faster**
   (`21,495 → 1,018 ms`; Wave 22 low-contention **`889 ms`**), **`serial_insert_5k` 2.20× faster** (`400 → 182 ms`;

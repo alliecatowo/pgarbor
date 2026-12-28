@@ -20,6 +20,24 @@ pub trait KvRead {
     /// Ascending iteration over keys within the bounds.
     fn scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>>;
 
+    /// Visit `(key, value)` pairs in `[lower, upper]` in key order without forcing per-entry
+    /// heap allocations. Callback returns `Ok(true)` to continue or `Ok(false)` to stop early.
+    fn visit_range(
+        &self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let mut iter = self.scan(lower, upper)?;
+        while let Some(pair) = iter.next() {
+            let (k, v) = pair?;
+            if !f(&k, &v)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Iterate all keys starting with `prefix`.
     fn scan_prefix<'a>(&'a self, prefix: &[u8]) -> Result<KvIter<'a>> {
         match prefix_upper_bound(prefix) {
@@ -114,6 +132,22 @@ impl KvRead for MemKv {
                 .map(|(k, v)| Ok((k.clone(), v.clone()))),
         ))
     }
+    fn visit_range(
+        &self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        if bounds_are_empty_ref(lower, upper) {
+            return Ok(());
+        }
+        for (k, v) in self.map.range::<[u8], _>((lower, upper)) {
+            if !f(k, v)? {
+                break;
+            }
+        }
+        Ok(())
+    }
     fn scan_rev<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
         let lower = lower.map(|b| b.to_vec());
         let upper = upper.map(|b| b.to_vec());
@@ -126,6 +160,17 @@ impl KvRead for MemKv {
                 .rev()
                 .map(|(k, v)| Ok((k.clone(), v.clone()))),
         ))
+    }
+}
+
+fn bounds_are_empty_ref(lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
+    match (lower, upper) {
+        (Bound::Included(a) | Bound::Excluded(a), Bound::Included(b) | Bound::Excluded(b)) => {
+            a > b
+                || (a == b
+                    && (matches!(lower, Bound::Excluded(_)) || matches!(upper, Bound::Excluded(_))))
+        }
+        _ => false,
     }
 }
 
@@ -227,5 +272,43 @@ mod tests {
         assert_eq!(got, vec![(b"b".to_vec(), b"2".to_vec()), (b"a".to_vec(), b"1".to_vec())]);
         let pref: Vec<_> = ro.scan_prefix_rev(b"b").unwrap().map(|r| r.unwrap().0).collect();
         assert_eq!(pref, vec![b"b".to_vec()]);
+    }
+
+    #[test]
+    fn visit_range_memkv_and_default_fallback() {
+        struct ScanOnly(MemKv);
+        impl KvRead for ScanOnly {
+            fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+                self.0.get(key)
+            }
+            fn scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
+                self.0.scan(lower, upper)
+            }
+        }
+        let mut kv = MemKv::default();
+        kv.put(b"a", b"1").unwrap();
+        kv.put(b"b", b"2").unwrap();
+        kv.put(b"c", b"3").unwrap();
+        kv.put(b"d", b"4").unwrap();
+        let ro = ScanOnly(kv.clone());
+        // Empty / inverted bounds return nothing without panicking.
+        let mut empty = 0usize;
+        kv.visit_range(Bound::Included(&b"c"[..]), Bound::Included(&b"b"[..]), &mut |_, _| {
+            empty += 1;
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(empty, 0);
+        // Both MemKv override and default fallback agree with early stop.
+        for store in [&kv as &dyn KvRead, &ro as &dyn KvRead] {
+            let mut got = Vec::new();
+            store
+                .visit_range(Bound::Excluded(&b"a"[..]), Bound::Included(&b"d"[..]), &mut |k, v| {
+                    got.push((k.to_vec(), v.to_vec()));
+                    Ok(got.len() < 2)
+                })
+                .unwrap();
+            assert_eq!(got, vec![(b"b".to_vec(), b"2".to_vec()), (b"c".to_vec(), b"3".to_vec())]);
+        }
     }
 }

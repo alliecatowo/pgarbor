@@ -20,11 +20,14 @@ per RFC 001 §12.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import dataclasses
 import datetime as dt
 import json
 import math
+import multiprocessing
 import os
+import pickle
 import platform
 import random
 import socket
@@ -325,11 +328,52 @@ def _wait_ready(psycopg_mod: Any, dsn: str, timeout_s: float = 15.0) -> None:
     raise RuntimeError(f"server at {dsn} did not become ready in {timeout_s}s: {last_err}")
 
 
+def resolve_pgarbor_fsync(choice: str, pg_fsync: Optional[str]) -> str:
+    """Resolve --pgarbor-fsync ('auto', 'on', 'off') to 'on' or 'off'."""
+    if choice in ("on", "off"):
+        return choice
+    if pg_fsync is not None:
+        normalized = pg_fsync.strip().lower()
+        if normalized in ("on", "off"):
+            return normalized
+    return "on"
+
+
+def _point_lookup_worker_init(barrier: Any) -> None:
+    global _WORKER_BARRIER
+    _WORKER_BARRIER = barrier
+
+
+_WORKER_BARRIER: Any = None
+
+
+def _point_lookup_worker(params: Tuple[str, int, int, float, str, bool]) -> Tuple[int, float]:
+    """Top-level picklable worker for point_lookup_8c_prepared."""
+    dsn, wid, run_idx, point_duration, q_sql, use_global_barrier = params
+    import psycopg as worker_psycopg
+
+    wrng = random.Random(1000 + run_idx * 31 + wid)
+    with worker_psycopg.connect(dsn, autocommit=True, connect_timeout=10) as wconn:
+        with wconn.cursor() as wcur:
+            wcur.execute(q_sql, (1,), prepare=True).fetchone()
+            if use_global_barrier and _WORKER_BARRIER is not None:
+                _WORKER_BARRIER.wait(timeout=15)
+            local_c = 0
+            start_t = time.perf_counter()
+            end_t = start_t + point_duration
+            while time.perf_counter() < end_t:
+                wcur.execute(q_sql, (wrng.randint(1, 100_000),), prepare=True).fetchone()
+                local_c += 1
+            elapsed = time.perf_counter() - start_t
+            return local_c, elapsed
+
+
 def _start_pgarbor(
     pgarbor_bin: str,
     db_path: str,
     port: int,
     sync_mode: str,
+    fsync_mode: str = "on",
 ) -> subprocess.Popen[bytes]:
     cmd = [
         pgarbor_bin,
@@ -343,6 +387,8 @@ def _start_pgarbor(
         "trust",
         "-c",
         f"synchronous_commit={sync_mode}",
+        "-c",
+        f"fsync={fsync_mode}",
     ]
     return subprocess.Popen(
         cmd,
@@ -401,6 +447,8 @@ def run_suite_on_target(
     is_pgarbor: bool,
     pgarbor_bin: Optional[str] = None,
     sync_mode: str = "off",
+    fsync_mode: str = "on",
+    workers_mode: str = "processes",
 ) -> Tuple[Dict[str, List[float]], Dict[str, str]]:
     samples: Dict[str, List[float]] = {s.name: [] for s in BENCH_SPECS}
     notes: Dict[str, str] = {}
@@ -421,7 +469,7 @@ def run_suite_on_target(
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
-                proc = _start_pgarbor(pgarbor_bin, db_file, port, sync_mode)
+                proc = _start_pgarbor(pgarbor_bin, db_file, port, sync_mode, fsync_mode)
                 try:
                     _wait_ready(psycopg_mod, init_dsn, timeout_s=20.0)
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -591,39 +639,54 @@ def run_suite_on_target(
             n_workers = 8
             q_sql = "SELECT id, val FROM b_pk WHERE id = %s"
             for r in range(runs):
-                barrier = threading.Barrier(n_workers)
-                counts = [0] * n_workers
-                errors: List[Exception] = []
+                if workers_mode == "processes":
+                    mp_ctx = multiprocessing.get_context("spawn")
+                    barrier = mp_ctx.Barrier(n_workers)
+                    work_items = [
+                        (dsn, wid, r, point_duration, q_sql, True)
+                        for wid in range(n_workers)
+                    ]
+                    with concurrent.futures.ProcessPoolExecutor(
+                        max_workers=n_workers,
+                        mp_context=mp_ctx,
+                        initializer=_point_lookup_worker_init,
+                        initargs=(barrier,),
+                    ) as pool:
+                        results = list(pool.map(_point_lookup_worker, work_items))
+                    total = sum(c for c, _elapsed in results)
+                    max_elapsed = max((elapsed for _c, elapsed in results), default=point_duration)
+                    samples["point_lookup_8c_prepared"].append(total / max(max_elapsed, 1e-9))
+                else:
+                    barrier = threading.Barrier(n_workers)
+                    counts = [0] * n_workers
+                    errors: List[Exception] = []
 
-                def worker(wid: int) -> None:
-                    try:
-                        wrng = random.Random(1000 + r * 31 + wid)
-                        with psycopg_mod.connect(dsn, autocommit=True, connect_timeout=10) as wconn:
-                            with wconn.cursor() as wcur:
-                                wcur.execute(q_sql, (1,), prepare=True).fetchone()
-                                barrier.wait(timeout=15)
-                                local_c = 0
-                                end_t = time.perf_counter() + point_duration
-                                while time.perf_counter() < end_t:
-                                    wcur.execute(q_sql, (wrng.randint(1, 100_000),), prepare=True).fetchone()
-                                    local_c += 1
-                                counts[wid] = local_c
-                    except Exception as exc:
-                        errors.append(exc)
+                    def worker(wid: int) -> None:
+                        try:
+                            wrng = random.Random(1000 + r * 31 + wid)
+                            with psycopg_mod.connect(dsn, autocommit=True, connect_timeout=10) as wconn:
+                                with wconn.cursor() as wcur:
+                                    wcur.execute(q_sql, (1,), prepare=True).fetchone()
+                                    barrier.wait(timeout=15)
+                                    local_c = 0
+                                    end_t = time.perf_counter() + point_duration
+                                    while time.perf_counter() < end_t:
+                                        wcur.execute(q_sql, (wrng.randint(1, 100_000),), prepare=True).fetchone()
+                                        local_c += 1
+                                    counts[wid] = local_c
+                        except Exception as exc:
+                            errors.append(exc)
 
-                threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_workers)]
-                for t in threads:
-                    t.start()
-                t0 = time.perf_counter()
-                for t in threads:
-                    t.join()
-                if errors:
-                    raise RuntimeError(f"point_lookup_8c_prepared worker error: {errors[0]}")
-                total = sum(counts)
-                # Use point_duration for fair aggregate qps (threads run concurrently after barrier)
-                samples["point_lookup_8c_prepared"].append(total / max(point_duration, 1e-9))
-                _ = t0
-            print(f"  [{label}] point_lookup_8c_prepared: {fmt_value(compute_median(samples['point_lookup_8c_prepared']), 'qps')} qps", flush=True)
+                    threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_workers)]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join()
+                    if errors:
+                        raise RuntimeError(f"point_lookup_8c_prepared worker error: {errors[0]}")
+                    total = sum(counts)
+                    samples["point_lookup_8c_prepared"].append(total / max(point_duration, 1e-9))
+            print(f"  [{label}] point_lookup_8c_prepared ({workers_mode}): {fmt_value(compute_median(samples['point_lookup_8c_prepared']), 'qps')} qps", flush=True)
 
         # Cleanup b_pk
         if need_b_pk:
@@ -761,7 +824,24 @@ def run_self_test() -> int:
     decoded = json.loads(encoded)
     assert len(decoded["benchmarks"]) == 14
 
-    print("bench_vs_pg.py --self-test: PASS (14 specs, stats, ratio, table, metadata, JSON verified)")
+    # 7. --pgarbor-fsync resolution & picklable worker
+    assert resolve_pgarbor_fsync("auto", "off") == "off"
+    assert resolve_pgarbor_fsync("auto", "on") == "on"
+    assert resolve_pgarbor_fsync("auto", "OFF") == "off"
+    assert resolve_pgarbor_fsync("auto", None) == "on"
+    assert resolve_pgarbor_fsync("auto", "unavailable") == "on"
+    assert resolve_pgarbor_fsync("on", "off") == "on"
+    assert resolve_pgarbor_fsync("off", "on") == "off"
+    assert pickle.loads(pickle.dumps(_point_lookup_worker)) is _point_lookup_worker
+    parser = build_parser()
+    parsed_default = parser.parse_args(["--self-test"])
+    assert parsed_default.pgarbor_fsync == "auto"
+    assert parsed_default.workers_mode == "processes"
+    parsed_custom = parser.parse_args(["--pgarbor-fsync", "off", "--workers-mode", "threads", "--self-test"])
+    assert parsed_custom.pgarbor_fsync == "off"
+    assert parsed_custom.workers_mode == "threads"
+
+    print("bench_vs_pg.py --self-test: PASS (14 specs, stats, ratio, table, metadata, JSON, fsync/workers verified)")
     return 0
 
 
@@ -769,7 +849,7 @@ def run_self_test() -> int:
 # CLI entrypoint
 # ---------------------------------------------------------------------------
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Reproducible head-to-head benchmark suite: PGArbor vs PostgreSQL 18.7"
     )
@@ -778,9 +858,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--runs", type=int, default=3, help="Number of timed runs per benchmark (default: 3)")
     parser.add_argument("--point-duration", type=float, default=1.0, help="Seconds per point-lookup run (default: 1.0)")
     parser.add_argument("--pgarbor-sync", choices=("off", "on"), default="off", help="PGArbor synchronous_commit setting (default: off)")
+    parser.add_argument(
+        "--pgarbor-fsync",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="PGArbor fsync setting (default: auto matches --pg-dsn SHOW fsync, else on)",
+    )
+    parser.add_argument(
+        "--workers-mode",
+        choices=("threads", "processes"),
+        default="processes",
+        help="Concurrency driver for point_lookup_8c_prepared (default: processes)",
+    )
     parser.add_argument("--only", help="Comma-separated subset of benchmark names to run")
     parser.add_argument("--json", dest="json_path", help="Optional path to write full JSON results")
     parser.add_argument("--self-test", action="store_true", help="Validate stats/formatting/ratio math without a live server")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     if args.self_test:
@@ -818,13 +915,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "servers": {},
     }
 
+    pg_info: Optional[Dict[str, Any]] = None
+    if args.pg_dsn:
+        pg_info = _query_server_info(psycopg, args.pg_dsn)
+        meta["servers"]["postgres"] = pg_info
+    pgarbor_fsync = resolve_pgarbor_fsync(
+        args.pgarbor_fsync,
+        pg_info.get("settings", {}).get("fsync") if pg_info else None,
+    )
+    meta["pgarbor_fsync_requested"] = args.pgarbor_fsync
+    meta["pgarbor_fsync_effective"] = pgarbor_fsync
+    meta["workers_mode"] = args.workers_mode
+
     pa_samples: Dict[str, List[float]] = {}
     pa_notes: Dict[str, str] = {}
     pg_samples: Dict[str, List[float]] = {}
     pg_notes: Dict[str, str] = {}
 
     if args.pgarbor_bin:
-        print(f"Running PGArbor suite ({args.pgarbor_bin})...", flush=True)
+        print(f"Running PGArbor suite ({args.pgarbor_bin}, fsync={pgarbor_fsync}, sync={args.pgarbor_sync}, workers={args.workers_mode})...", flush=True)
         with tempfile.TemporaryDirectory(prefix="pgarbor-bench-run-") as td:
             db_file = os.path.join(td, "bench.pga")
             port = _pick_free_port()
@@ -834,7 +943,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            proc = _start_pgarbor(args.pgarbor_bin, db_file, port, args.pgarbor_sync)
+            proc = _start_pgarbor(args.pgarbor_bin, db_file, port, args.pgarbor_sync, pgarbor_fsync)
             try:
                 _wait_ready(psycopg, pa_dsn, timeout_s=20.0)
                 meta["servers"]["pgarbor"] = _query_server_info(psycopg, pa_dsn)
@@ -848,13 +957,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     is_pgarbor=True,
                     pgarbor_bin=args.pgarbor_bin,
                     sync_mode=args.pgarbor_sync,
+                    fsync_mode=pgarbor_fsync,
+                    workers_mode=args.workers_mode,
                 )
             finally:
                 _stop_proc(proc)
 
     if args.pg_dsn:
-        print("Running PostgreSQL 18.7 suite...", flush=True)
-        meta["servers"]["postgres"] = _query_server_info(psycopg, args.pg_dsn)
+        print(f"Running PostgreSQL 18.7 suite (workers={args.workers_mode})...", flush=True)
         pg_samples, pg_notes = run_suite_on_target(
             psycopg,
             "postgres",
@@ -863,6 +973,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.point_duration,
             selected,
             is_pgarbor=False,
+            workers_mode=args.workers_mode,
         )
 
     rows = [
