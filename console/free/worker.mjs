@@ -194,9 +194,24 @@ async function handle(request, env) {
       typeof input.sql !== "string" ||
       typeof input.save !== "boolean" ||
       input.sql.length > 8192 ||
-      (input.save && !input.sql.trim())
+      (input.save && !input.sql.trim() && !input.change)
     )
       return reject(400);
+    const change = input.change;
+    if (change !== undefined) {
+      const valid = (value) =>
+        typeof value === "string" &&
+        /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/.test(value);
+      if (
+        !input.save ||
+        input.sql ||
+        !change ||
+        !["fork", "snapshot", "restore"].includes(change.kind) ||
+        !valid(change.name) ||
+        (change.kind === "restore" && !valid(change.label))
+      )
+        return reject(400);
+    }
     const row = await env.DB.prepare(
       "SELECT image FROM workspace WHERE owner=? AND revision=?",
     )
@@ -211,6 +226,7 @@ async function handle(request, env) {
       input.branch,
       input.sql,
       input.save,
+      change,
     );
     if (result.error)
       return Response.json({ error: result.error, remaining }, { status: 422 });
@@ -234,6 +250,7 @@ async function handle(request, env) {
       revision,
       remaining,
       branches: result.branches,
+      directory: result.directory,
       results: result.results,
     });
   }

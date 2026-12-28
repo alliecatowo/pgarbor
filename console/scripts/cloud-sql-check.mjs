@@ -92,6 +92,23 @@ try {
     page.getByRole("button", { name, exact: true }).click();
   await click("Cloud SQL");
   await page.getByLabel("Cloud branch").selectOption("review");
+  const fork = (client, h, sql = "") =>
+    client.post("/api/free/workspace/query", {
+      headers: h,
+      data: {
+        branch: "review",
+        sql,
+        save: true,
+        change: { kind: "fork", name: "canary" },
+      },
+    });
+  expect((await fork(other.api, headers)).status()).toBe(409);
+  expect((await fork(api, headers, write)).status()).toBe(400);
+  await click("New snapshot");
+  await page.getByLabel("Snapshot name").fill("before-update");
+  await click("Save snapshot");
+  await expect(page.getByText("Saved before-update on review")).toBeVisible();
+  expect((await fork(api, headers)).status()).toBe(409);
   await page.locator(".cm-content").click();
   await page.keyboard.press("ControlOrMeta+a");
   await page.keyboard.insertText(write);
@@ -103,9 +120,37 @@ try {
     ),
   ).toBe(true);
   expect((await query(write, true)).status()).toBe(409);
+  await click("New branch");
+  await page.getByLabel("Branch name", { exact: true }).fill("review");
+  await expect(page.getByText("That branch already exists.")).toBeVisible();
+  await page.getByLabel("Branch name", { exact: true }).fill("canary");
+  await click("Create branch");
+  await expect(page.getByLabel("Cloud branch")).toHaveValue("canary");
+  await expect(page.locator(".cm-content")).toContainText("UPDATE cloud_test");
+  await click("Restore before-update from review");
+  await page.getByLabel("Recovery branch name").fill("rollback");
+  await click("Restore and switch");
+  await expect(page.getByLabel("Cloud branch")).toHaveValue("rollback");
+  await page.reload();
+  await click("Cloud SQL");
+  await expect(
+    page.getByRole("button", { name: "Restore before-update from review" }),
+  ).toBeVisible();
+  await page.getByLabel("Cloud branch").selectOption("rollback");
+  await page.locator(".cm-content").click();
+  await page.keyboard.press("ControlOrMeta+a");
+  await page.keyboard.insertText(select);
+  await click("Run");
+  await expect(page.locator("td").first()).toHaveText("41");
   const me = await (await api.get("/api/free/me")).json();
-  expect(me.history).toHaveLength(1);
+  expect(me.history).toHaveLength(2);
   headers["x-revision"] = String(me.project.revision);
+  expect(
+    (await (await query(select, false, "canary")).json()).results[0].rows,
+  ).toEqual([["42"]]);
+  expect(
+    (await query(select, false, "canary", other.api, other.headers)).status(),
+  ).toBe(422);
   expect((await (await query(select)).json()).results[0].rows).toEqual([
     ["42"],
   ]);
@@ -120,7 +165,7 @@ try {
     ).results[0].rows,
   ).toEqual([["41"]]);
   console.log(
-    "Hosted SQL without browser WASM, discard, atomic failures, commit, history, isolation and stale writes passed",
+    "Hosted SQL without browser WASM, discard, atomic failures, commit, fork, snapshot recovery, history, isolation and stale writes passed",
   );
 } finally {
   try {

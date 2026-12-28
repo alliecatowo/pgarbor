@@ -23,7 +23,16 @@ SELECT channel, sum(tickets) AS tickets
 FROM sales GROUP BY channel ORDER BY tickets DESC;
 ```
 
-Use **Run** to test changes on a disposable copy. Select SQL and press Ctrl or Cmd + Enter to run just that selection. **Run & save** executes the full editor after confirmation. The saved file changes only when the batch succeeds, all transactions finish and the project revision still matches. A failed statement discards the whole batch, even statements before a COMMIT. On a lost connection, reopen Projects and check the saved state before retrying. Use **Open database** for browser execution, persistent session settings and branch creation.
+Use **Run** to test changes on a disposable copy. Select SQL and press Ctrl or Cmd + Enter to run just that selection. **Run & save** executes the full editor after confirmation. The saved file changes only when the batch succeeds, all transactions finish and the project revision still matches. A failed statement discards the whole batch, even statements before a COMMIT. On a lost connection, reopen Projects and check the saved state before retrying. Use **Open database** for browser execution and session settings that last across queries.
+
+#### Try a migration on a new branch
+
+1. Pick your saved source branch and choose **New branch**. Name it `ticket-pricing`. The editor switches to the new branch and keeps your SQL text without executing it.
+2. Choose **New snapshot** and name it `before-pricing`. PGArbor saves committed data and schema for the postgres database.
+3. Use **Run & save** to apply a change on `ticket-pricing`. Switch back to the source to compare the original data.
+4. Under **Snapshots**, find `before-pricing` and choose **Restore as branch**. Enter a new name and choose **Restore and switch**. The snapshot's source branch keeps its changes even if a different branch was selected when you started recovery.
+
+Branch creation, snapshot creation and recovery each save the project immediately and consume one request. They share the 1 MiB limit and can expire the oldest entry in save history. Use a named snapshot for branch recovery or **Projects → Save history** to replace the whole project.
 
 Each account has 120 Cloud SQL requests per UTC day. Opening the editor loads the branch list and consumes one request. Failed executions also count. The browser editor remains available after the cap. Each batch has a 500 ms CPU budget, 8,192 characters of SQL and up to 16 statement results. The engine returns at most 100 rows per result and rejects large responses before saving. Keep the saved file under 1 MiB. This preview has no persistent Postgres network endpoint.
 

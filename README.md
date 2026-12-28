@@ -46,7 +46,7 @@ Ready to bring the row change back? Run `pgarbor branch apply preview --dry-run 
 
 ## Manage files from your browser
 
-[Create a free account](https://pgarbor.vercel.app/console) for one private development project up to 1 MiB. Choose **Cloud SQL** for short server-side queries on a saved branch, or **Open database** for browser execution. **Save to cloud** preserves the database and all its branches. Download or restore either of the two previous saves from **Projects → Save history**. Use disposable test data and keep a local copy.
+[Create a free account](https://pgarbor.vercel.app/console) for one private development project up to 1 MiB. Choose **Cloud SQL** for short server-side queries on a saved branch, or **Open database** for browser execution. In Cloud SQL, use **New branch** to isolate a change and **New snapshot** to capture a recovery point. In the browser editor, **Save to cloud** preserves the database and all its branches. Download or restore either of the two previous saves from **Projects → Save history**. Use disposable test data and keep a local copy.
 
 [Open the local editor](https://pgarbor.vercel.app/console?local=1) and choose **Files**. Open a trusted local development file, try a migration on a branch and save a complete `.pga` copy. [Check both branches with the CLI](https://pgarbor.vercel.app/docs/platform/).
 

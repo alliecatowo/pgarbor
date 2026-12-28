@@ -8,7 +8,7 @@ export default class Compute extends WorkerEntrypoint {
   fetch() {
     return new Response(null, { status: 404 });
   }
-  query(bytes, branch, sql, save) {
-    return run(module, bytes, branch, sql, save);
+  query(bytes, branch, sql, save, change) {
+    return run(module, bytes, branch, sql, save, change);
   }
 }
