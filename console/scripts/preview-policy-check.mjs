@@ -1,11 +1,22 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import assert from "node:assert/strict";
-import { generateKeyPair, SignJWT } from "jose";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { db, env } from "./cloud-test-db.mjs";
 import { createPreview, sweep } from "../free/previews.mjs";
-import { job } from "../free/github.mjs";
+import worker from "../free/worker.mjs";
 import { cloudQuery } from "../free/query.mjs";
 const { publicKey, privateKey } = await generateKeyPair("RS256");
+env.AUTH_SECRET = crypto.randomUUID();
+env.GATEWAY = crypto.randomUUID();
+const jwk = await exportJWK(publicKey);
+const original = globalThis.fetch;
+globalThis.fetch = async (url) => {
+  assert.equal(
+    String(url),
+    "https://token.actions.githubusercontent.com/.well-known/jwks",
+  );
+  return Response.json({ keys: [jwk] });
+};
 env.ORIGIN = "https://pgarbor.vercel.app";
 const connection = crypto.randomUUID();
 db.exec(
@@ -15,13 +26,18 @@ db.prepare(
   "INSERT INTO github_access(owner,id,repository,repository_id,repository_owner_id) VALUES('alice',?,'studio/api','30','15')",
 ).run(connection);
 const endpoint = env.ORIGIN + "/api/free/github/preview";
-async function request(change = {}, body = {}, jti = crypto.randomUUID()) {
+async function request(
+  change = {},
+  body = {},
+  jti = crypto.randomUUID(),
+  headers = {},
+) {
   const token = await new SignJWT({
     repository: "studio/api",
     repository_id: "30",
     repository_owner_id: "15",
     environment: "pgarbor-cloud",
-    event_name: "pull_request_target",
+    event_name: "workflow_run",
     sub: "repo:studio/api:environment:pgarbor-cloud",
     iss: "https://token.actions.githubusercontent.com",
     aud: endpoint + "#" + connection,
@@ -38,24 +54,31 @@ async function request(change = {}, body = {}, jti = crypto.randomUUID()) {
     .setJti(jti)
     .setProtectedHeader({ alg: "RS256" })
     .sign(privateKey);
-  return job(
+  return worker.fetch(
     new Request(endpoint, {
       method: "POST",
       headers: {
         "content-type": "application/json",
         authorization: "Bearer " + token,
+        "x-pgarbor-gateway": env.GATEWAY,
+        ...headers,
       },
       body: JSON.stringify({ connection, action: "open", number: 42, ...body }),
     }),
     env,
-    () => assert.fail("Workflow reached SQL"),
-    async () => publicKey,
   );
 }
 assert.equal((await request()).status, 403);
 db.exec("UPDATE github_access SET previews=1");
+for (const h of [{ origin: env.ORIGIN }, { cookie: "session=1" }])
+  assert.equal((await request({}, {}, undefined, h)).status, 403);
+assert.equal(
+  (await request({}, {}, undefined, { "x-pgarbor-gateway": "wrong" })).status,
+  404,
+);
 for (const change of [
   { event_name: "pull_request" },
+  { event_name: "pull_request_target" },
   { ref: "refs/pull/42/merge" },
   { aud: env.ORIGIN + "/api/free/github/query#" + connection },
   {
@@ -156,3 +179,5 @@ assert.equal(db.prepare("SELECT count(*) n FROM cloud_preview").get().n, 0);
 console.log(
   "Preview workflow authorization, cap, replay, isolation, concurrent close, expiry and deletion passed",
 );
+
+globalThis.fetch = original;

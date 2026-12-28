@@ -47,8 +47,9 @@ async function handle(request, env) {
   const path = url.pathname.slice(base.length);
   const headers = new Headers(request.headers);
   headers.delete("x-pgarbor-gateway");
+  const workflow = path === "/github/query" || path === "/github/preview";
   if (
-    path !== "/github/query" &&
+    !workflow &&
     request.method !== "GET" &&
     headers.get("origin") !== env.ORIGIN
   )
@@ -57,8 +58,7 @@ async function handle(request, env) {
   if (env.REQUESTS && !(await env.REQUESTS.limit({ key: ip })).success)
     return reject(429);
   if (path === "/metrics") return scrape(request, env.DB);
-  if (path === "/github/query" || path === "/github/preview")
-    return job(request, env, cloudQuery);
+  if (workflow) return job(request, env, cloudQuery);
   const providers = registry(env);
   const sso = /^\/(login|callback)\/(sso-[a-z-]+)$/.exec(path);
   const provider = providers.get(sso?.[2]);
