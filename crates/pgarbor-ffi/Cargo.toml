@@ -1,6 +1,6 @@
 [package]
 name = "pgarbor-ffi"
-description = "C ABI (cdylib/staticlib) over the PGArbor embedded API"
+description = "C ABI (cdylib) over the PGArbor embedded API"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,7 +10,7 @@ publish = false
 
 [lib]
 name = "pgarbor_ffi"
-crate-type = ["cdylib", "staticlib", "rlib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 pgarbor = { workspace = true }

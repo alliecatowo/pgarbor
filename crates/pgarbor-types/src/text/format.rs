@@ -402,7 +402,32 @@ fn concat_ws_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
         Datum::Null => return Ok(Datum::Null),
         d => value_str(&ioc, ctx.arg_type(0), d)?,
     };
-    let mut out = String::new();
+    let mut min_total: usize = 0;
+    let mut seen: usize = 0;
+    let mut guaranteed_overflow = false;
+    for d in rest {
+        if d.is_null() {
+            continue;
+        }
+        let il = match d {
+            Datum::Text(s) => s.len(),
+            _ => 0,
+        };
+        if seen > 0 {
+            if sep.len() >= super::size_limit::MAX_ALLOC_SIZE.saturating_sub(min_total) {
+                guaranteed_overflow = true;
+                break;
+            }
+            min_total += sep.len();
+        }
+        if il >= super::size_limit::MAX_ALLOC_SIZE.saturating_sub(min_total) {
+            guaranteed_overflow = true;
+            break;
+        }
+        min_total += il;
+        seen += 1;
+    }
+    let mut out = if guaranteed_overflow { StrSink::Count(0) } else { StrSink::Buf(String::new()) };
     let mut first_value = true;
     for (k, d) in rest.iter().enumerate() {
         if d.is_null() {
@@ -411,11 +436,17 @@ fn concat_ws_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
         if first_value {
             first_value = false;
         } else {
-            push_checked(&mut out, &sep)?;
+            check_room(out.len(), sep.len())?;
+            out.push_str(&sep);
         }
-        push_checked(&mut out, &value_str(&ioc, ctx.arg_type(k + 1), d)?)?;
+        let s = value_str(&ioc, ctx.arg_type(k + 1), d)?;
+        check_room(out.len(), s.len())?;
+        out.push_str(&s);
     }
-    Ok(Datum::Text(out))
+    match out {
+        StrSink::Buf(s) => Ok(Datum::Text(s)),
+        StrSink::Count(_) => Err(PgError::internal("concat_ws overflow check disagreed with output length")),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -589,9 +620,45 @@ pub(crate) fn push_checked(out: &mut String, s: &str) -> Result<()> {
     Ok(())
 }
 
+/// Output sink that can count exact byte length without allocating (used to fail fast on >1 GB strings).
+enum StrSink {
+    Buf(String),
+    Count(usize),
+}
+
+impl StrSink {
+    fn len(&self) -> usize {
+        match self {
+            StrSink::Buf(s) => s.len(),
+            StrSink::Count(n) => *n,
+        }
+    }
+
+    fn push_str(&mut self, s: &str) {
+        match self {
+            StrSink::Buf(buf) => buf.push_str(s),
+            StrSink::Count(n) => *n = n.saturating_add(s.len()),
+        }
+    }
+
+    fn push_byte_char(&mut self, ch: char) {
+        match self {
+            StrSink::Buf(buf) => buf.push(ch),
+            StrSink::Count(n) => *n = n.saturating_add(ch.len_utf8()),
+        }
+    }
+
+    fn push_spaces(&mut self, count: usize) {
+        match self {
+            StrSink::Buf(buf) => buf.extend(std::iter::repeat_n(' ', count)),
+            StrSink::Count(n) => *n = n.saturating_add(count),
+        }
+    }
+}
+
 /// Append `s` padded to `width` characters (PG text_format_append_string). A negative width
 /// implies left justification.
-fn push_padded(out: &mut String, s: &str, minus: bool, width: i32) -> Result<()> {
+fn push_padded_sink(out: &mut StrSink, s: &str, minus: bool, width: i32) -> Result<()> {
     if width == 0 {
         check_room(out.len(), s.len())?;
         out.push_str(s);
@@ -611,29 +678,18 @@ fn push_padded(out: &mut String, s: &str, minus: bool, width: i32) -> Result<()>
     if left {
         out.push_str(s);
         check_room(out.len(), pad)?;
-        for _ in 0..pad {
-            out.push(' ');
-        }
+        out.push_spaces(pad);
     } else {
         check_room(out.len(), pad)?;
-        for _ in 0..pad {
-            out.push(' ');
-        }
+        out.push_spaces(pad);
         out.push_str(s);
     }
     Ok(())
 }
 
-/// `format(text, VARIADIC "any")` and `format(text)`. A NULL format string yields NULL.
-fn format_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
-    let fmt_arg = match args.first() {
-        None | Some(Datum::Null) => return Ok(Datum::Null),
-        Some(d) => d,
-    };
-    let fmt = text_of(fmt_arg)?;
+fn format_into(fmt: &str, args: &[Datum], ctx: &FuncCtx, mut out: StrSink) -> Result<StrSink> {
     let ioc = ctx.io_ctx();
     let b = fmt.as_bytes();
-    let mut out = String::with_capacity(fmt.len() + 16);
     // Next argument position to print (PG `arg`); position 0 is the format string itself.
     let mut arg: usize = 1;
     let mut i: usize = 0;
@@ -647,7 +703,7 @@ fn format_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
         }
         advance(b, &mut i)?;
         if peek(b, i) == b'%' {
-            out.push('%');
+            out.push_byte_char('%');
             i += 1;
             continue;
         }
@@ -712,9 +768,43 @@ fn format_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
                 _ => s,
             }
         };
-        push_padded(&mut out, &text, spec.minus, width)?;
+        push_padded_sink(&mut out, &text, spec.minus, width)?;
     }
-    Ok(Datum::Text(out))
+    Ok(out)
+}
+
+/// `format(text, VARIADIC "any")` and `format(text)`. A NULL format string yields NULL.
+fn format_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let fmt_arg = match args.first() {
+        None | Some(Datum::Null) => return Ok(Datum::Null),
+        Some(d) => d,
+    };
+    let fmt = text_of(fmt_arg)?;
+    let max_arg_bytes = args
+        .iter()
+        .skip(1)
+        .map(|d| match d {
+            Datum::Text(s) => s.len(),
+            _ => 0,
+        })
+        .max()
+        .unwrap_or(0);
+    let max_specs = fmt.len() / 2;
+    let may_overflow = max_arg_bytes.saturating_mul(max_specs) >= super::size_limit::MAX_ALLOC_SIZE;
+    let total = if may_overflow {
+        // Count exact output bytes first so >1 GB format() calls fail without allocating a gigabyte.
+        match format_into(fmt, args, ctx, StrSink::Count(0))? {
+            StrSink::Count(n) => Some(n),
+            StrSink::Buf(s) => return Ok(Datum::Text(s)),
+        }
+    } else {
+        None
+    };
+    let cap = total.unwrap_or_else(|| fmt.len() + 16);
+    match format_into(fmt, args, ctx, StrSink::Buf(String::with_capacity(cap)))? {
+        StrSink::Buf(s) => Ok(Datum::Text(s)),
+        StrSink::Count(_) => Err(PgError::internal("format() produced count sink unexpectedly")),
+    }
 }
 
 #[cfg(test)]
@@ -747,7 +837,7 @@ mod tests {
     }
 
     fn err(d: Result<Datum>) -> (String, String) {
-        let e = d.err().expect("expected an error");
+        let e = d.err().expect("expected an error").into_inner();
         (e.sqlstate.code().to_string(), e.message)
     }
 

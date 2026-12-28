@@ -16,7 +16,7 @@ fn currtid2_follows_the_kind_of_the_relation() {
         let sql = format!("SELECT currtid2('{name}', '(0,1)')::text");
         match s.simple_query(&sql) {
             Ok(out) => format!("{:?}", out.len()),
-            Err(e) => e.message,
+            Err(e) => e.message.clone(),
         }
     };
     assert_eq!(probe("t"), "tid (0, 1) is not valid for relation \"t\"");

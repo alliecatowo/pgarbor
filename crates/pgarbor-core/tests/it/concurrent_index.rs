@@ -118,7 +118,7 @@ fn a_wait_for_a_transaction_that_waits_back_is_a_deadlock() {
     writer.lock_relation(T, LockMode::ShareUpdateExclusive, WaitPolicy::Block).unwrap();
     let error = over.recv_timeout(Duration::from_secs(10)).unwrap().unwrap_err();
     assert_eq!(error.sqlstate, pgarbor_common::SqlState::DEADLOCK_DETECTED);
-    assert!(error.detail.unwrap_or_default().contains("waits for ShareLock on virtual transaction"));
+    assert!(error.into_inner().detail.unwrap_or_default().contains("waits for ShareLock on virtual transaction"));
 }
 
 #[test]

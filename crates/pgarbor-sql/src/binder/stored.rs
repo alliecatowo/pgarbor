@@ -602,7 +602,7 @@ fn internal_stored(e: PgError) -> PgError {
     if matches!(e.sqlstate, pgarbor_common::SqlState::INVALID_OBJECT_DEFINITION | pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED) {
         return e;
     }
-    PgError::internal("could not bind stored expression").with_detail(e.message)
+    PgError::internal("could not bind stored expression").with_detail(e.into_inner().message)
 }
 
 /// The text of a domain CHECK, whose one column is the value being checked: PostgreSQL writes it as the

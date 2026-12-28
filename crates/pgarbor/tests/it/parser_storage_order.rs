@@ -19,7 +19,7 @@ fn storage_clauses_out_of_gram_y_order_are_syntax_errors() {
         ("CREATE MATERIALIZED VIEW mv2 TABLESPACE pg_default USING heap AS SELECT 1", "USING"),
         ("CREATE MATERIALIZED VIEW mv4 TABLESPACE pg_default WITH (fillfactor=70) AS SELECT 1", "WITH"),
     ] {
-        let message = s.simple_query(sql).expect_err(sql).message;
+        let message = s.simple_query(sql).expect_err(sql).message.clone();
         assert_eq!(message, format!("syntax error at or near \"{at}\""), "{sql}");
     }
 }
@@ -44,7 +44,7 @@ fn using_is_reserved_and_names_no_column() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
     for sql in ["CREATE TABLE tsx3 (using int)", "CREATE TABLE m12 (x int, using int)", "CREATE TABLE ctas_b5 (using) AS SELECT 1"] {
-        let message = s.simple_query(sql).expect_err(sql).message;
+        let message = s.simple_query(sql).expect_err(sql).message.clone();
         assert_eq!(message, "syntax error at or near \"using\"", "{sql}");
     }
     execute(&mut s, "CREATE TABLE m13 (\"using\" int)");
@@ -58,6 +58,6 @@ fn alter_table_only_with_a_parenthesized_name() {
     execute(&mut s, "ALTER TABLE ONLY (t1) ADD COLUMN q1 int");
     execute(&mut s, "ALTER TABLE ONLY (t1) ADD CONSTRAINT ca5 CHECK (a > 0) NOT VALID");
     execute(&mut s, "INSERT INTO t1 (a, q1) VALUES (1, 2)");
-    let message = s.simple_query("INSERT INTO t1 (a) VALUES (-1)").expect_err("check").message;
+    let message = s.simple_query("INSERT INTO t1 (a) VALUES (-1)").expect_err("check").message.clone();
     assert_eq!(message, "new row for relation \"t1\" violates check constraint \"ca5\"");
 }

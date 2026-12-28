@@ -1010,7 +1010,7 @@ mod tests {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
         let error = |body: &str| {
             let sql = format!("WITH RECURSIVE x(n) AS ({body}) SELECT * FROM x");
-            bind_sql(&env, &sql).expect_err("42P19").message
+            bind_sql(&env, &sql).expect_err("42P19").into_inner().message
         };
         let within = |place: &str| format!("recursive reference to query \"x\" must not appear within {place}");
         assert_eq!(error("SELECT n FROM x UNION ALL SELECT 1"), within("its non-recursive term"));

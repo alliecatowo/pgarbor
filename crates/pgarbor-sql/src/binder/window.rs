@@ -690,7 +690,7 @@ mod tests {
     fn message_of(r: Result<()>) -> String {
         match r {
             Ok(()) => String::from("<ok>"),
-            Err(e) => e.message,
+            Err(e) => e.into_inner().message,
         }
     }
 

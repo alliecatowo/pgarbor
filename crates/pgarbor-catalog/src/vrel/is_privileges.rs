@@ -48,7 +48,7 @@ use super::is_columns::{IsColumns, IsDomains};
 use super::is_core::IsAttributes;
 use super::is_routines::{IsParameters, IsRoutines};
 use super::rowbuild::RowBuilder;
-use super::{Row, ScanContext, ScanRequest, VirtualRelation};
+use super::{define_vrel, Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::acl::{self, AclObject, RoleGraph};
 use crate::builtin::{self, relid};
 use crate::env::CatalogEnv;
@@ -88,160 +88,83 @@ const UDT_PRIVS: &[(u32, &str)] = &[(acl_mode::USAGE, "TYPE USAGE")];
 
 // ------------------------------------------------------------------ producers
 
-/// Producer for `information_schema.table_privileges`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsTablePrivileges;
-
-impl VirtualRelation for IsTablePrivileges {
-    fn oid(&self) -> Oid {
-        relid::IS_TABLE_PRIVILEGES
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.table_privileges`.
+    pub IsTablePrivileges => relid::IS_TABLE_PRIVILEGES; scan(self, ctx, req) {
         let _ = req;
         scan_view(ctx, false, table_privileges_rows)
-    }
-}
+});
 
-/// Producer for `information_schema.column_privileges`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsColumnPrivileges;
-
-impl VirtualRelation for IsColumnPrivileges {
-    fn oid(&self) -> Oid {
-        relid::IS_COLUMN_PRIVILEGES
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.column_privileges`.
+    pub IsColumnPrivileges => relid::IS_COLUMN_PRIVILEGES; scan(self, ctx, req) {
         let _ = req;
         scan_view(ctx, false, column_privileges_rows)
-    }
-}
+});
 
-/// Producer for `information_schema.role_table_grants`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsRoleTableGrants;
-
-impl VirtualRelation for IsRoleTableGrants {
-    fn oid(&self) -> Oid {
-        relid::IS_ROLE_TABLE_GRANTS
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.role_table_grants`.
+    pub IsRoleTableGrants => relid::IS_ROLE_TABLE_GRANTS; scan(self, ctx, req) {
         let _ = req;
         scan_view(ctx, true, table_privileges_rows)
-    }
-}
+});
 
-/// Producer for `information_schema.role_column_grants`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsRoleColumnGrants;
-
-impl VirtualRelation for IsRoleColumnGrants {
-    fn oid(&self) -> Oid {
-        relid::IS_ROLE_COLUMN_GRANTS
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.role_column_grants`.
+    pub IsRoleColumnGrants => relid::IS_ROLE_COLUMN_GRANTS; scan(self, ctx, req) {
         let _ = req;
         scan_view(ctx, true, column_privileges_rows)
-    }
-}
+});
 
-/// Producer for `information_schema.usage_privileges`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsUsagePrivileges;
-
-impl VirtualRelation for IsUsagePrivileges {
-    fn oid(&self) -> Oid {
-        relid::IS_USAGE_PRIVILEGES
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.usage_privileges`.
+    pub IsUsagePrivileges => relid::IS_USAGE_PRIVILEGES; scan(self, ctx, req) {
         let _ = req;
         scan_view(ctx, false, usage_privileges_rows)
-    }
-}
+});
 
-/// Producer for `information_schema.role_usage_grants`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsRoleUsageGrants;
-
-impl VirtualRelation for IsRoleUsageGrants {
-    fn oid(&self) -> Oid {
-        relid::IS_ROLE_USAGE_GRANTS
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.role_usage_grants`.
+    pub IsRoleUsageGrants => relid::IS_ROLE_USAGE_GRANTS; scan(self, ctx, req) {
         let _ = req;
         scan_view(ctx, true, usage_privileges_rows)
-    }
-}
+});
 
-/// Producer for `information_schema.routine_privileges`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsRoutinePrivileges;
-
-impl VirtualRelation for IsRoutinePrivileges {
-    fn oid(&self) -> Oid {
-        relid::IS_ROUTINE_PRIVILEGES
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.routine_privileges`.
+    pub IsRoutinePrivileges => relid::IS_ROUTINE_PRIVILEGES; scan(self, ctx, req) {
         let _ = req;
         scan_view(ctx, false, routine_privileges_rows)
-    }
-}
+});
 
-/// Producer for `information_schema.role_routine_grants`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsRoleRoutineGrants;
-
-impl VirtualRelation for IsRoleRoutineGrants {
-    fn oid(&self) -> Oid {
-        relid::IS_ROLE_ROUTINE_GRANTS
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.role_routine_grants`.
+    pub IsRoleRoutineGrants => relid::IS_ROLE_ROUTINE_GRANTS; scan(self, ctx, req) {
         let _ = req;
         scan_view(ctx, true, routine_privileges_rows)
-    }
-}
+});
 
-/// Producer for `information_schema.udt_privileges`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsUdtPrivileges;
-
-impl VirtualRelation for IsUdtPrivileges {
-    fn oid(&self) -> Oid {
-        relid::IS_UDT_PRIVILEGES
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.udt_privileges`.
+    pub IsUdtPrivileges => relid::IS_UDT_PRIVILEGES; scan(self, ctx, req) {
         let _ = req;
         scan_view(ctx, false, udt_privileges_rows)
-    }
-}
+});
 
-/// Producer for `information_schema.role_udt_grants`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsRoleUdtGrants;
-
-impl VirtualRelation for IsRoleUdtGrants {
-    fn oid(&self) -> Oid {
-        relid::IS_ROLE_UDT_GRANTS
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.role_udt_grants`.
+    pub IsRoleUdtGrants => relid::IS_ROLE_UDT_GRANTS; scan(self, ctx, req) {
         let _ = req;
         scan_view(ctx, true, udt_privileges_rows)
-    }
-}
+});
 
-/// Producer for `information_schema.data_type_privileges`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsDataTypePrivileges;
-
-impl VirtualRelation for IsDataTypePrivileges {
-    fn oid(&self) -> Oid {
-        relid::IS_DATA_TYPE_PRIVILEGES
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.data_type_privileges`.
+    pub IsDataTypePrivileges => relid::IS_DATA_TYPE_PRIVILEGES; scan(self, ctx, req) {
         let _ = req;
         let env = PrivEnv::new(ctx)?;
         data_type_privileges_rows(ctx, &env)
-    }
-}
+});
 
 /// Registry slice.
 pub static RELATIONS: &[&dyn VirtualRelation] = &[

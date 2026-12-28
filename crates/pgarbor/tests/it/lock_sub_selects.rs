@@ -31,7 +31,7 @@ fn text(s: &mut Session, query: &str) -> String {
 
 fn refused(s: &mut Session, query: &str) -> (String, String) {
     let error = s.simple_query(query).expect_err(query);
-    (error.sqlstate.code().to_string(), error.message)
+    (error.sqlstate.code().to_string(), error.message.clone())
 }
 
 /// The rows of each query, and the ids that are then still free in `p` and in `j`.

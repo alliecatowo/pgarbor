@@ -509,7 +509,7 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
         .unwrap_or_else(|| data_dir.join("pg_hba.conf"));
 
     let hba = if hba_path.exists() {
-        Some(pgarbor_wire::hba::Rules::load(&hba_path).map_err(|e| CliError::refused(e.message))?)
+        Some(pgarbor_wire::hba::Rules::load(&hba_path).map_err(|e| CliError::refused(e.into_inner().message))?)
     } else if cli.hba_file.is_some() {
         return Err(CliError::not_found(format!(
             "could not open pg_hba.conf file \"{}\"",
@@ -611,7 +611,7 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
                     .map(resolve_ssl_path);
                 let minimum = loaded.get("ssl_min_protocol_version").unwrap_or("TLSv1.2");
                 cfg.enable_optional_tls(&cert_path, &key_path, minimum, ca_path.as_deref())
-                    .map_err(|e| CliError::refused(e.message))?;
+                    .map_err(|e| CliError::refused(e.into_inner().message))?;
             }
             Some(false) => {}
             None => {
@@ -627,7 +627,7 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
         cfg.auth = pgarbor_wire::AuthPolicy::ScramSha256;
     }
     cfg.validate()
-        .map_err(|e| if e.is_unimplemented() { CliError::from(e) } else { CliError::refused(e.message) })?;
+        .map_err(|e| if e.is_unimplemented() { CliError::from(e) } else { CliError::refused(e.into_inner().message) })?;
 
     let listening = |p| crate::pid_file::Listening {
         port: p,
@@ -691,7 +691,7 @@ fn reload_all(
     let next = crate::config_file::load_data_dir(data_dir, config_override, cli_overrides)?;
     let diff = prev.diff(&next);
     if hba_path.exists() {
-        let new_hba = pgarbor_wire::hba::Rules::load(hba_path).map_err(|e| CliError::refused(e.message))?;
+        let new_hba = pgarbor_wire::hba::Rules::load(hba_path).map_err(|e| CliError::refused(e.into_inner().message))?;
         if cfg.hba.is_some() {
             cfg.reload_hba(new_hba)?;
         }

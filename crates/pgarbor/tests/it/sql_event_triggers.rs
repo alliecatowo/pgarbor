@@ -147,7 +147,7 @@ fn dropped_parts_of_a_temporary_table_are_listed_in_pg_temp() {
         ("DROP POLICY p ON t", "policy pg_temp p on pg_temp.t t"),
         ("ALTER TABLE t ALTER a DROP DEFAULT", "default value pg_temp for pg_temp.t.a t"),
     ] {
-        let notices: Vec<_> = s.simple_query(sql).expect(sql).into_iter().flat_map(|o| o.notices).map(|n| n.message).collect();
+        let notices: Vec<_> = s.simple_query(sql).expect(sql).into_iter().flat_map(|o| o.notices).map(|n| n.message.clone()).collect();
         assert_eq!(notices, [listed], "{sql}");
     }
 }

@@ -339,7 +339,7 @@ mod datum_row {
     use std::fmt::Write;
 
     pub fn serialize<S: Serializer>(v: &[Datum], s: S) -> Result<S::Ok, S::Error> {
-        let bytes = tuple::encode_row(v).map_err(|e| S::Error::custom(e.message))?;
+        let bytes = tuple::encode_row(v).map_err(|e| S::Error::custom(e.into_inner().message))?;
         let mut hex = String::with_capacity(bytes.len() * 2);
         for b in bytes {
             write!(hex, "{b:02x}").map_err(S::Error::custom)?;
@@ -362,7 +362,7 @@ mod datum_row {
             })
             .collect();
         let bytes = bytes.ok_or_else(|| D::Error::custom("invalid hex in stored statistics"))?;
-        tuple::decode_row(&bytes).map_err(|e| D::Error::custom(e.message))
+        tuple::decode_row(&bytes).map_err(|e| D::Error::custom(e.into_inner().message))
     }
 }
 

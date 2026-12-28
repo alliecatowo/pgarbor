@@ -108,7 +108,7 @@ fn restricted_catalogs_need_the_privilege() {
     for name in ["pg_largeobject", "pg_authid"] {
         let sql = format!("SELECT count(*) FROM {name}");
         let error = s.simple_query(&sql).expect_err(&sql);
-        assert_eq!((error.sqlstate.code(), error.message), ("42501", format!("permission denied for table {name}")));
+        assert_eq!((error.sqlstate.code(), error.message.clone()), ("42501", format!("permission denied for table {name}")));
     }
 }
 
@@ -546,7 +546,7 @@ fn every_role_reads_pg_subscription_but_its_connection_string() {
     for sql in ["SELECT subconninfo FROM pg_subscription", "SELECT * FROM pg_subscription"] {
         let error = s.simple_query(sql).expect_err(sql);
         assert_eq!(
-            (error.sqlstate.code(), error.message),
+            (error.sqlstate.code(), error.message.clone()),
             ("42501", "permission denied for table pg_subscription".to_string())
         );
     }
@@ -627,7 +627,7 @@ fn a_column_grant_lets_the_role_read_that_column_only() {
         "COPY cg TO STDOUT",
     ] {
         let error = s.simple_query(sql).expect_err(sql);
-        assert_eq!((error.sqlstate.code(), error.message), ("42501", "permission denied for table cg".to_string()), "{sql}");
+        assert_eq!((error.sqlstate.code(), error.message.clone()), ("42501", "permission denied for table cg".to_string()), "{sql}");
     }
 }
 

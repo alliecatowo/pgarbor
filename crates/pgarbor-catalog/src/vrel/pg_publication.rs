@@ -2,14 +2,14 @@
 //! the rows of `pg_get_publication_tables`. PG reference: `catalog/pg_publication.c`.
 
 use super::rowbuild::{d, opt_expr, RowBuilder};
-use super::{Row, ScanContext, ScanRequest, VirtualRelation};
+use super::{define_vrel, VirtualRelation};
 use crate::builtin::relid;
 use crate::env::CatalogEnv;
 use crate::model::ext::{Publication, PublicationRel};
 use crate::model::{GeneratedKind, Persistence, RelKind, Relation};
 use crate::printer::TextOwner;
 use crate::snapshot::CatalogSnapshot;
-use pgarbor_common::{Oid, Result};
+use pgarbor_common::Oid;
 use pgarbor_types::Datum;
 
 /// One table a publication publishes.
@@ -123,15 +123,9 @@ pub fn filter_text(env: &CatalogEnv, member: Option<&PublicationRel>) -> Datum {
     member.map_or(Datum::Null, |m| opt_expr(env, TextOwner::Relation(m.relid), m.qual.as_ref()))
 }
 
-/// Producer for `pg_publication`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgPublication;
-
-impl VirtualRelation for PgPublication {
-    fn oid(&self) -> Oid {
-        relid::PG_PUBLICATION
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_publication`.
+    pub PgPublication => relid::PG_PUBLICATION; scan(self, ctx, _req) {
         let schema = self.schema()?;
         let mut out = Vec::new();
         for p in ctx.env.snapshot().publications() {
@@ -149,18 +143,11 @@ impl VirtualRelation for PgPublication {
             out.push(b.finish()?);
         }
         Ok(out)
-    }
-}
+});
 
-/// Producer for `pg_publication_rel`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgPublicationRel;
-
-impl VirtualRelation for PgPublicationRel {
-    fn oid(&self) -> Oid {
-        relid::PG_PUBLICATION_REL
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_publication_rel`.
+    pub PgPublicationRel => relid::PG_PUBLICATION_REL; scan(self, ctx, _req) {
         let schema = self.schema()?;
         let mut out = Vec::new();
         for m in ctx.env.snapshot().publication_rels() {
@@ -173,18 +160,11 @@ impl VirtualRelation for PgPublicationRel {
             out.push(b.finish()?);
         }
         Ok(out)
-    }
-}
+});
 
-/// Producer for `pg_publication_namespace`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgPublicationNamespace;
-
-impl VirtualRelation for PgPublicationNamespace {
-    fn oid(&self) -> Oid {
-        relid::PG_PUBLICATION_NAMESPACE
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_publication_namespace`.
+    pub PgPublicationNamespace => relid::PG_PUBLICATION_NAMESPACE; scan(self, ctx, _req) {
         let schema = self.schema()?;
         let mut out = Vec::new();
         for m in ctx.env.snapshot().publication_schemas() {
@@ -193,18 +173,11 @@ impl VirtualRelation for PgPublicationNamespace {
             out.push(b.finish()?);
         }
         Ok(out)
-    }
-}
+});
 
-/// Producer for the view `pg_publication_tables`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgPublicationTables;
-
-impl VirtualRelation for PgPublicationTables {
-    fn oid(&self) -> Oid {
-        relid::PG_PUBLICATION_TABLES
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for the view `pg_publication_tables`.
+    pub PgPublicationTables => relid::PG_PUBLICATION_TABLES; scan(self, ctx, _req) {
         let snap = ctx.env.snapshot();
         let schema = self.schema()?;
         let mut out = Vec::new();
@@ -231,18 +204,11 @@ impl VirtualRelation for PgPublicationTables {
             }
         }
         Ok(out)
-    }
-}
+});
 
-/// Producer for `pg_subscription`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgSubscription;
-
-impl VirtualRelation for PgSubscription {
-    fn oid(&self) -> Oid {
-        relid::PG_SUBSCRIPTION
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_subscription`.
+    pub PgSubscription => relid::PG_SUBSCRIPTION; scan(self, ctx, _req) {
         let schema = self.schema()?;
         let mut out = Vec::new();
         for s in ctx.env.snapshot().subscriptions() {
@@ -268,18 +234,11 @@ impl VirtualRelation for PgSubscription {
             out.push(b.finish()?);
         }
         Ok(out)
-    }
-}
+});
 
-/// Producer for `pg_stat_subscription_stats`: nothing replicates, so every count is zero.
-#[derive(Clone, Copy, Debug)]
-pub struct PgStatSubscriptionStats;
-
-impl VirtualRelation for PgStatSubscriptionStats {
-    fn oid(&self) -> Oid {
-        relid::PG_STAT_SUBSCRIPTION_STATS
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_stat_subscription_stats`: nothing replicates, so every count is zero.
+    pub PgStatSubscriptionStats => relid::PG_STAT_SUBSCRIPTION_STATS; scan(self, ctx, _req) {
         let schema = self.schema()?;
         let mut out = Vec::new();
         for s in ctx.env.snapshot().subscriptions() {
@@ -304,8 +263,7 @@ impl VirtualRelation for PgStatSubscriptionStats {
             out.push(b.finish()?);
         }
         Ok(out)
-    }
-}
+});
 
 pub static RELATIONS: &[&dyn VirtualRelation] = &[
     &PgPublication,

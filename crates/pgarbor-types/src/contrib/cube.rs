@@ -485,7 +485,7 @@ mod tests {
     }
 
     fn detail_of(s: &str) -> String {
-        Cube::parse(s).expect_err("is refused").detail.unwrap_or_default()
+        Cube::parse(s).expect_err("is refused").into_inner().detail.unwrap_or_default()
     }
 
     #[test]

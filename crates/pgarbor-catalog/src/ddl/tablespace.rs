@@ -514,8 +514,9 @@ impl CatalogTxn<'_> {
         }
         if found.is_empty() {
             let shown = if stored == 0 { "(database default)" } else { from };
-            let e = PgError::notice(format!("no matching relations in tablespace \"{shown}\" found"));
-            self.notice(PgError { sqlstate: SqlState(*b"P0002"), ..e });
+            let mut e = PgError::notice(format!("no matching relations in tablespace \"{shown}\" found"));
+            e.sqlstate = SqlState(*b"P0002");
+            self.notice(e);
         }
         Ok(Some((found, target.oid)))
     }

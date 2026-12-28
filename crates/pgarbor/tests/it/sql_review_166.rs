@@ -865,7 +865,7 @@ fn pg_temp_names_no_schema_of_its_own() {
         for sql in refused {
             match s.simple_query(sql) {
                 Err(e) if e.sqlstate.code()=="3F000" && e.message=="schema \"pg_temp\" does not exist" => {}
-                other => wrong.push(format!("{round}: {sql}: {:?}", other.err().map(|e| (e.sqlstate.code().to_string(), e.message)))),
+                other => wrong.push(format!("{round}: {sql}: {:?}", other.err().map(|e| (e.sqlstate.code().to_string(), e.message.clone())))),
             }
         }
         execute(&mut s,"CREATE TEMP TABLE IF NOT EXISTS z()");
@@ -904,7 +904,7 @@ fn pg_temp_names_no_schema_of_its_own() {
         let sql=format!("ALTER {object} SET SCHEMA pg_temp");
         match s.simple_query(&sql) {
             Err(e) if e.message=="cannot move objects into or out of temporary schemas" => {}
-            other => wrong.push(format!("{sql}: {:?}", other.err().map(|e| e.message))),
+            other => wrong.push(format!("{sql}: {:?}", other.err().map(|e| e.message.clone()))),
         }
     }
     assert!(wrong.is_empty(),"{wrong:#?}");
@@ -1054,7 +1054,7 @@ fn only_folding_an_inlined_sql_body_fails_during_inlining() {
     for (call, inlining) in [("runtime(1)", false), ("folded(0)", true), ("arm(0)", true), ("folded((random() * 0)::integer)", false)] {
         let e = s.simple_query(&format!("SELECT {call}")).unwrap_err();
         assert_eq!(e.sqlstate.code(), "22012", "{call}");
-        assert_eq!(e.context.is_some_and(|c| c.contains("during inlining")), inlining, "{call}");
+        assert_eq!(e.context.clone().is_some_and(|c| c.contains("during inlining")), inlining, "{call}");
     }
 }
 

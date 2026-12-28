@@ -479,7 +479,7 @@ mod tests {
     }
 
     fn fail(sql: &str) -> (String, Option<u32>) {
-        let e = super::super::parse(sql).expect_err(sql);
+        let e = super::super::parse(sql).expect_err(sql).into_inner();
         assert_eq!(e.sqlstate.code(), "42601", "{sql}");
         (e.message, e.position)
     }

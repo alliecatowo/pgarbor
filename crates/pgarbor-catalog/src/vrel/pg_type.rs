@@ -40,7 +40,7 @@ use crate::env::CatalogEnv;
 use std::borrow::Cow;
 use crate::printer::TextOwner;
 use super::rowbuild::{d, RowBuilder};
-use super::{Row, ScanContext, ScanRequest, VirtualRelation};
+use super::{define_vrel, Row, ScanRequest, VirtualRelation};
 use crate::builtin::{self, relid, SystemRel};
 use crate::model::{BaseTypeDef, EnumLabelDef, TypeDef, TypeObj};
 use crate::snapshot::{CatalogSnapshot, UserTypeRef};
@@ -53,30 +53,16 @@ use std::ops::ControlFlow;
 /// Depth limit when following domain base chains (corrupt data must not recurse forever).
 const MAX_DOMAIN_DEPTH: u32 = 64;
 
-/// Producer for `pg_type`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgType;
-
-impl VirtualRelation for PgType {
-    fn oid(&self) -> Oid {
-        relid::PG_TYPE
-    }
-
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_type`.
+    pub PgType => relid::PG_TYPE; scan(self, ctx, req) {
         let mut rows = Vec::new();
         self.scan_stream(ctx, req, &mut |row| {
             rows.push(row);
             Ok(ControlFlow::Continue(()))
         })?;
         Ok(rows)
-    }
-
-    fn scan_stream(
-        &self,
-        ctx: &ScanContext,
-        req: &ScanRequest,
-        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
-    ) -> Result<()> {
+} scan_stream(self, ctx, req, emit) {
         let schema = self.schema()?;
         let snapshot = ctx.env.snapshot();
         let want_oid = req.oid_eq_on(0);
@@ -112,33 +98,18 @@ impl VirtualRelation for PgType {
             }
         }
         Ok(())
-    }
-}
+});
 
-/// Producer for `pg_enum`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgEnum;
-
-impl VirtualRelation for PgEnum {
-    fn oid(&self) -> Oid {
-        relid::PG_ENUM
-    }
-
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_enum`.
+    pub PgEnum => relid::PG_ENUM; scan(self, ctx, req) {
         let mut rows = Vec::new();
         self.scan_stream(ctx, req, &mut |row| {
             rows.push(row);
             Ok(ControlFlow::Continue(()))
         })?;
         Ok(rows)
-    }
-
-    fn scan_stream(
-        &self,
-        ctx: &ScanContext,
-        req: &ScanRequest,
-        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
-    ) -> Result<()> {
+} scan_stream(self, ctx, req, emit) {
         let schema = self.schema()?;
         let want_type = req.oid_eq_on(1);
         // BTreeMap iteration: ascending enum type OID; labels sorted by enumsortorder within a type.
@@ -164,19 +135,11 @@ impl VirtualRelation for PgEnum {
             }
         }
         Ok(())
-    }
-}
+});
 
-/// Producer for `pg_range`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgRange;
-
-impl VirtualRelation for PgRange {
-    fn oid(&self) -> Oid {
-        relid::PG_RANGE
-    }
-
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_range`.
+    pub PgRange => relid::PG_RANGE; scan(self, ctx, req) {
         let schema = self.schema()?;
         let io_ctx = ctx.io_ctx();
         let want_oid = req.oid_eq_on(0);
@@ -225,8 +188,7 @@ impl VirtualRelation for PgRange {
             _ => 0,
         });
         Ok(rows)
-    }
-}
+});
 
 /// Every `pg_type` column, by name, for one row (values already shaped).
 struct TypeRow<'a> {
@@ -575,6 +537,7 @@ pub fn regproc_oid(name: &str) -> Oid {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vrel::ScanContext;
     use crate::ddl::spec::CreateEnumSpec;
     use crate::session::NullSessionInfo;
     use crate::testing;

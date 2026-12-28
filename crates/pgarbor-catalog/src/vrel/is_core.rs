@@ -78,7 +78,7 @@ use crate::printer::{PrintStyle, TextOwner};
 use crate::session::SessionInfo;
 use super::is_columns::describe_type_for_info_schema;
 use super::rowbuild::{d, RowBuilder};
-use super::{Row, ScanContext, ScanRequest, VirtualRelation};
+use super::{define_vrel, Row, VirtualRelation};
 use crate::acl::{self, AclObject, RoleGraph};
 use crate::builtin::{self, relid, SystemRel, PG_DATABASE_OWNER};
 use crate::deparse;
@@ -744,215 +744,110 @@ impl<'a> Session<'a> {
     }
 }
 
-/// Producer for `information_schema.schemata`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsSchemata;
-
-impl VirtualRelation for IsSchemata {
-    fn oid(&self) -> Oid {
-        relid::IS_SCHEMATA
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.schemata`.
+    pub IsSchemata => relid::IS_SCHEMATA; scan(self, ctx, _req) {
         let schema = self.schema()?;
         Session::new(ctx.env)?.schemata(schema)
-    }
-}
+});
 
-/// Producer for `information_schema.tables`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsTables;
-
-impl VirtualRelation for IsTables {
-    fn oid(&self) -> Oid {
-        relid::IS_TABLES
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.tables`.
+    pub IsTables => relid::IS_TABLES; scan(self, ctx, _req) {
         let schema = self.schema()?;
         Session::new(ctx.env)?.tables(schema, ctx.session)
-    }
-}
+});
 
-/// Producer for `information_schema.views`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsViews;
-
-impl VirtualRelation for IsViews {
-    fn oid(&self) -> Oid {
-        relid::IS_VIEWS
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.views`.
+    pub IsViews => relid::IS_VIEWS; scan(self, ctx, _req) {
         let schema = self.schema()?;
         Session::new(ctx.env)?.views(schema, ctx.session)
-    }
-}
+});
 
-/// Producer for `information_schema.sequences`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsSequences;
-
-impl VirtualRelation for IsSequences {
-    fn oid(&self) -> Oid {
-        relid::IS_SEQUENCES
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.sequences`.
+    pub IsSequences => relid::IS_SEQUENCES; scan(self, ctx, _req) {
         let schema = self.schema()?;
         Session::new(ctx.env)?.sequences(schema)
-    }
-}
+});
 
-/// Producer for `information_schema.information_schema_catalog_name`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsCatalogName;
-
-impl VirtualRelation for IsCatalogName {
-    fn oid(&self) -> Oid {
-        relid::IS_INFORMATION_SCHEMA_CATALOG_NAME
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.information_schema_catalog_name`.
+    pub IsCatalogName => relid::IS_INFORMATION_SCHEMA_CATALOG_NAME; scan(self, ctx, _req) {
         let schema = self.schema()?;
         Session::new(ctx.env)?.catalog_name(schema)
-    }
-}
+});
 
-/// Producer for `information_schema.character_sets`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsCharacterSets;
-
-impl VirtualRelation for IsCharacterSets {
-    fn oid(&self) -> Oid {
-        relid::IS_CHARACTER_SETS
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.character_sets`.
+    pub IsCharacterSets => relid::IS_CHARACTER_SETS; scan(self, ctx, _req) {
         let schema = self.schema()?;
         Session::new(ctx.env)?.character_sets(schema)
-    }
-}
+});
 
-/// Producer for `information_schema.collations`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsCollations;
-
-impl VirtualRelation for IsCollations {
-    fn oid(&self) -> Oid {
-        relid::IS_COLLATIONS
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.collations`.
+    pub IsCollations => relid::IS_COLLATIONS; scan(self, ctx, _req) {
         let schema = self.schema()?;
         Session::new(ctx.env)?.collations(schema)
-    }
-}
+});
 
-/// Producer for `information_schema.collation_character_set_applicability`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsCollationCharsetApplicability;
-
-impl VirtualRelation for IsCollationCharsetApplicability {
-    fn oid(&self) -> Oid {
-        relid::IS_COLLATION_CHARACTER_SET_APPLICABILITY
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.collation_character_set_applicability`.
+    pub IsCollationCharsetApplicability => relid::IS_COLLATION_CHARACTER_SET_APPLICABILITY; scan(self, ctx, _req) {
         let schema = self.schema()?;
         Session::new(ctx.env)?.collation_applicability(schema)
-    }
-}
+});
 
-/// Producer for `information_schema.enabled_roles`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsEnabledRoles;
-
-impl VirtualRelation for IsEnabledRoles {
-    fn oid(&self) -> Oid {
-        relid::IS_ENABLED_ROLES
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.enabled_roles`.
+    pub IsEnabledRoles => relid::IS_ENABLED_ROLES; scan(self, ctx, _req) {
         let schema = self.schema()?;
         Session::new(ctx.env)?.enabled_roles(schema)
-    }
-}
+});
 
-/// Producer for `information_schema.applicable_roles`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsApplicableRoles;
-
-impl VirtualRelation for IsApplicableRoles {
-    fn oid(&self) -> Oid {
-        relid::IS_APPLICABLE_ROLES
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.applicable_roles`.
+    pub IsApplicableRoles => relid::IS_APPLICABLE_ROLES; scan(self, ctx, _req) {
         let schema = self.schema()?;
         Session::new(ctx.env)?.applicable_roles(schema, false)
-    }
-}
+});
 
-/// Producer for `information_schema.administrable_role_authorizations`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsAdministrableRoleAuthorizations;
-
-impl VirtualRelation for IsAdministrableRoleAuthorizations {
-    fn oid(&self) -> Oid {
-        relid::IS_ADMINISTRABLE_ROLE_AUTHORIZATIONS
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.administrable_role_authorizations`.
+    pub IsAdministrableRoleAuthorizations => relid::IS_ADMINISTRABLE_ROLE_AUTHORIZATIONS; scan(self, ctx, _req) {
         let schema = self.schema()?;
         Session::new(ctx.env)?.applicable_roles(schema, true)
-    }
-}
+});
 
-/// Producer for `information_schema.user_defined_types`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsUserDefinedTypes;
-
-impl VirtualRelation for IsUserDefinedTypes {
-    fn oid(&self) -> Oid {
-        relid::IS_USER_DEFINED_TYPES
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.user_defined_types`.
+    pub IsUserDefinedTypes => relid::IS_USER_DEFINED_TYPES; scan(self, ctx, _req) {
         let schema = self.schema()?;
         Session::new(ctx.env)?.user_defined_types(schema)
-    }
-}
+});
 
-/// Producer for `information_schema.attributes`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsAttributes;
-
-impl VirtualRelation for IsAttributes {
-    fn oid(&self) -> Oid {
-        relid::IS_ATTRIBUTES
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.attributes`.
+    pub IsAttributes => relid::IS_ATTRIBUTES; scan(self, ctx, _req) {
         let schema = self.schema()?;
         Session::new(ctx.env)?.attributes(schema)
-    }
-}
+});
 
-/// Producer for `information_schema.triggers`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsTriggers;
-
-impl VirtualRelation for IsTriggers {
-    fn oid(&self) -> Oid {
-        relid::IS_TRIGGERS
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.triggers`.
+    pub IsTriggers => relid::IS_TRIGGERS; scan(self, ctx, _req) {
         let schema = self.schema()?;
         Session::new(ctx.env)?.triggers(schema)
-    }
-}
+});
 
-/// Producer for `information_schema.triggered_update_columns`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsTriggeredUpdateColumns;
-
-impl VirtualRelation for IsTriggeredUpdateColumns {
-    fn oid(&self) -> Oid {
-        relid::IS_TRIGGERED_UPDATE_COLUMNS
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.triggered_update_columns`.
+    pub IsTriggeredUpdateColumns => relid::IS_TRIGGERED_UPDATE_COLUMNS; scan(self, ctx, _req) {
         let schema = self.schema()?;
         Session::new(ctx.env)?.triggered_update_columns(schema)
-    }
-}
+});
 
 /// Registry slice.
 pub static RELATIONS: &[&dyn VirtualRelation] = &[
@@ -976,6 +871,7 @@ pub static RELATIONS: &[&dyn VirtualRelation] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vrel::{ScanContext, ScanRequest};
     use crate::session::NullSessionInfo;
     use crate::testing;
     use pgarbor_types::IoConfig;

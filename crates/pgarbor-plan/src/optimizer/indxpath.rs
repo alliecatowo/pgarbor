@@ -56,9 +56,18 @@ impl PlannerInfo {
         let catalog = crate::system_index::scans_by_index(&scan, &table);
         let mut current = false;
         if lateral.is_empty() {
+            let non_indexable = self.phv_non_indexable_quals(rel, id)?;
+            let idx_scan = if non_indexable.is_empty() {
+                None
+            } else {
+                let mut filtered = scan.clone();
+                filtered.quals.retain(|q| !non_indexable.contains(q));
+                Some(filtered)
+            };
+            let scan_for_choices = idx_scan.as_ref().unwrap_or(&scan);
             let choices = match catalog {
-                true => index::catalog_choices(st, &scan, &table, &names, None)?,
-                false => index::choices(st, &scan, &table, &names, None)?,
+                true => index::catalog_choices(st, scan_for_choices, &table, &names, None)?,
+                false => index::choices(st, scan_for_choices, &table, &names, None)?,
             };
             current = matches!(choices.as_slice(), [only] if matches!(only.pick, Pick::Tid(_)));
             let rows = self.rels[rel].rows;
@@ -88,6 +97,45 @@ impl PlannerInfo {
             }
         }
         Ok(())
+    }
+
+    /// Base-rel `Op` quals whose non-key operand is a `PlaceHolderVar` (`Computed`) evaluated at
+    /// `id` without referencing `id` itself. PG 18.7 `match_opclause_to_indexcol`
+    /// (`indxpath.c:2946`) rejects these via `!bms_is_member(index_relid, rinfo->right_relids)`
+    /// (`join:7982, 8073, 11538`).
+    fn phv_non_indexable_quals(&self, rel: RelId, id: u32) -> Result<Vec<BoundExpr>> {
+        let Some(entry) = self.p.entry(id) else { return Ok(Vec::new()) };
+        let own = Relids::one(id);
+        let is_const_phv_at_id = |e: &BoundExpr| -> bool {
+            let ExprKind::Column(c) = &strip_relabel(e).kind else { return false };
+            if c.levels_up != 0 {
+                return false;
+            }
+            let rt = super::relids::NullSets::entry(c.rt_index);
+            self.p
+                .computed(rt, c.attnum)
+                .is_some_and(|comp| comp.at.has(id) && !self.p.relids(&comp.expr).meets(own))
+        };
+        let columns = self.rels[rel].member.as_ref().map(|m| &m.member.columns);
+        let mut out = Vec::new();
+        for &cid in &entry.quals {
+            let raw = &self.p.clauses[cid].expr;
+            let ExprKind::Op(o) = &raw.kind else { continue };
+            if o.args.len() != 2 {
+                continue;
+            }
+            let lhs_phv = is_const_phv_at_id(&o.args[0]);
+            let rhs_phv = is_const_phv_at_id(&o.args[1]);
+            if lhs_phv == rhs_phv {
+                continue;
+            }
+            let mut q = self.p.spread(raw, &|_| false)?;
+            if let Some(cols) = columns {
+                q = cols.apply(q)?;
+            }
+            out.push(q);
+        }
+        Ok(out)
     }
 
     /// PG `set_tablesample_rel_pathlist`, for a member of a sampled table: a sample is read in one way.

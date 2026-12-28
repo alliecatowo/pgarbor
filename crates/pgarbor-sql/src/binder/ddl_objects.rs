@@ -1304,7 +1304,7 @@ mod tests {
             other => panic!("unexpected action {other:?}"),
         }
         assert!(matches!(bind(&[option("tablespace", text("x"))]).unwrap(), AlterAction::DatabaseTablespace { .. }));
-        let message = |options: &[DatabaseOption]| bind(options).unwrap_err().message;
+        let message = |options: &[DatabaseOption]| bind(options).unwrap_err().into_inner().message;
         assert_eq!(message(&[option("foo", int(1))]), "option \"foo\" not recognized");
         assert_eq!(message(&[option("connection_limit", text("x"))]), "connection_limit requires an integer value");
         assert_eq!(message(&[option("connection_limit", int(-2))]), "invalid connection limit: -2");

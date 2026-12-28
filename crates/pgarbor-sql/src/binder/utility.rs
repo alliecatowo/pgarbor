@@ -1595,7 +1595,7 @@ mod tests {
         assert_eq!(buffer_usage_limit_kb("abc"), None);
 
         let bul = |v: &str| MaintenanceOption { name: "BUFFER_USAGE_LIMIT".to_string(), value: Some(v.to_string()), pos: None };
-        let hint = |v: &str| check_buffer_usage_limit(&bul(v)).err().and_then(|e| e.hint);
+        let hint = |v: &str| check_buffer_usage_limit(&bul(v)).err().and_then(|e| e.into_inner().hint);
         assert!(check_buffer_usage_limit(&bul("128 kB")).is_ok());
         assert_eq!(hint("2 TB").as_deref(), Some("Value exceeds integer range."));
         assert_eq!(hint("1 XB").as_deref(), Some(MEMORY_UNITS_HINT));

@@ -16,7 +16,7 @@ fn import_error(s: &mut Session, modes: &str, id: &str) -> (String, String) {
     execute(s, &format!("BEGIN ISOLATION LEVEL {modes}"));
     let e = s.simple_query(&format!("SET TRANSACTION SNAPSHOT '{id}'")).expect_err(modes);
     execute(s, "ROLLBACK");
-    (e.sqlstate.code().to_string(), e.message)
+    (e.sqlstate.code().to_string(), e.message.clone())
 }
 
 fn count(s: &mut Session) -> Vec<Vec<Datum>> {

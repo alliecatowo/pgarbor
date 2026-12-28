@@ -24,7 +24,7 @@ fn value(s: &mut Session, sql: &str) -> Datum {
 fn error(s: &mut Session, sql: &str) -> (String, String) {
     match s.simple_query(sql) {
         Ok(_) => panic!("{sql:.60}... succeeded"),
-        Err(e) => (String::from_utf8_lossy(&e.sqlstate.0).into_owned(), e.message),
+        Err(e) => (String::from_utf8_lossy(&e.sqlstate.0).into_owned(), e.message.clone()),
     }
 }
 
@@ -193,7 +193,7 @@ fn unreadable_definitions_are_refused() {
                 assert_eq!(value(&mut s, "select x from v"), Datum::Bool(true), "{n}");
                 execute(&mut s, "drop view v");
             }
-            Err(e) => assert_eq!((String::from_utf8_lossy(&e.sqlstate.0).into_owned(), e.message), too_deep()),
+            Err(e) => assert_eq!((String::from_utf8_lossy(&e.sqlstate.0).into_owned(), e.message.clone()), too_deep()),
         }
     }
 }

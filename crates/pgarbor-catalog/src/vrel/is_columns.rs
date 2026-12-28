@@ -66,7 +66,7 @@
 //!   `pg_has_role(typowner, 'USAGE')` only (`column_udt_usage`, `domain_udt_usage`, ...).
 use crate::printer::TextOwner;
 use super::rowbuild::{d, RowBuilder};
-use super::{Row, ScanContext, ScanRequest, VirtualRelation};
+use super::{define_vrel, Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::acl::{self, AclObject, RoleGraph};
 use crate::builtin::{self, relid, BOOTSTRAP_SUPERUSER};
 use crate::env::CatalogEnv;
@@ -488,15 +488,9 @@ fn put_collation(b: &mut RowBuilder, db: &str, coll: Option<(&str, &str)>) {
 // columns
 // ---------------------------------------------------------------------------------------------
 
-/// Producer for `information_schema.columns`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsColumns;
-
-impl VirtualRelation for IsColumns {
-    fn oid(&self) -> Oid {
-        relid::IS_COLUMNS
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.columns`.
+    pub IsColumns => relid::IS_COLUMNS; scan(self, ctx, req) {
         let schema = self.schema()?;
         let cx = Cx::new(ctx)?;
         let want_table = text_filter(req, schema, "table_name");
@@ -587,8 +581,7 @@ impl VirtualRelation for IsColumns {
             }
         }
         Ok(rows)
-    }
-}
+});
 
 // ---------------------------------------------------------------------------------------------
 // domains (shared by domains, domain_constraints, domain_udt_usage, element_types)
@@ -630,15 +623,9 @@ fn all_domains(snap: &CatalogSnapshot) -> Vec<DomainRef<'_>> {
     v
 }
 
-/// Producer for `information_schema.domains`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsDomains;
-
-impl VirtualRelation for IsDomains {
-    fn oid(&self) -> Oid {
-        relid::IS_DOMAINS
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.domains`.
+    pub IsDomains => relid::IS_DOMAINS; scan(self, ctx, _req) {
         let schema = self.schema()?;
         let cx = Cx::new(ctx)?;
         let mut rows = Vec::new();
@@ -670,18 +657,11 @@ impl VirtualRelation for IsDomains {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `information_schema.domain_constraints`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsDomainConstraints;
-
-impl VirtualRelation for IsDomainConstraints {
-    fn oid(&self) -> Oid {
-        relid::IS_DOMAIN_CONSTRAINTS
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.domain_constraints`.
+    pub IsDomainConstraints => relid::IS_DOMAIN_CONSTRAINTS; scan(self, ctx, _req) {
         let schema = self.schema()?;
         let cx = Cx::new(ctx)?;
         let mut rows = Vec::new();
@@ -732,18 +712,11 @@ impl VirtualRelation for IsDomainConstraints {
             push(&mut rows, cx.ns(c.namespace)?, &c.name, dom, c.deferrable, c.initially_deferred)?;
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `information_schema.domain_udt_usage`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsDomainUdtUsage;
-
-impl VirtualRelation for IsDomainUdtUsage {
-    fn oid(&self) -> Oid {
-        relid::IS_DOMAIN_UDT_USAGE
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.domain_udt_usage`.
+    pub IsDomainUdtUsage => relid::IS_DOMAIN_UDT_USAGE; scan(self, ctx, _req) {
         let schema = self.schema()?;
         let cx = Cx::new(ctx)?;
         let mut rows = Vec::new();
@@ -763,22 +736,15 @@ impl VirtualRelation for IsDomainUdtUsage {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
 // ---------------------------------------------------------------------------------------------
 // column_domain_usage / column_udt_usage / column_column_usage
 // ---------------------------------------------------------------------------------------------
 
-/// Producer for `information_schema.column_domain_usage`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsColumnDomainUsage;
-
-impl VirtualRelation for IsColumnDomainUsage {
-    fn oid(&self) -> Oid {
-        relid::IS_COLUMN_DOMAIN_USAGE
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.column_domain_usage`.
+    pub IsColumnDomainUsage => relid::IS_COLUMN_DOMAIN_USAGE; scan(self, ctx, req) {
         let schema = self.schema()?;
         let cx = Cx::new(ctx)?;
         let want_table = text_filter(req, schema, "table_name");
@@ -808,18 +774,11 @@ impl VirtualRelation for IsColumnDomainUsage {
             }
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `information_schema.column_udt_usage`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsColumnUdtUsage;
-
-impl VirtualRelation for IsColumnUdtUsage {
-    fn oid(&self) -> Oid {
-        relid::IS_COLUMN_UDT_USAGE
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.column_udt_usage`.
+    pub IsColumnUdtUsage => relid::IS_COLUMN_UDT_USAGE; scan(self, ctx, req) {
         let schema = self.schema()?;
         let cx = Cx::new(ctx)?;
         let want_table = text_filter(req, schema, "table_name");
@@ -850,18 +809,11 @@ impl VirtualRelation for IsColumnUdtUsage {
             }
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `information_schema.column_column_usage`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsColumnColumnUsage;
-
-impl VirtualRelation for IsColumnColumnUsage {
-    fn oid(&self) -> Oid {
-        relid::IS_COLUMN_COLUMN_USAGE
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.column_column_usage`.
+    pub IsColumnColumnUsage => relid::IS_COLUMN_COLUMN_USAGE; scan(self, ctx, req) {
         let schema = self.schema()?;
         let cx = Cx::new(ctx)?;
         let want_table = text_filter(req, schema, "table_name");
@@ -907,8 +859,7 @@ impl VirtualRelation for IsColumnColumnUsage {
             }
         }
         Ok(rows)
-    }
-}
+});
 
 // ---------------------------------------------------------------------------------------------
 // element_types
@@ -952,15 +903,9 @@ struct ElemSource<'a> {
     collation: Oid,
 }
 
-/// Producer for `information_schema.element_types`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsElementTypes;
-
-impl VirtualRelation for IsElementTypes {
-    fn oid(&self) -> Oid {
-        relid::IS_ELEMENT_TYPES
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.element_types`.
+    pub IsElementTypes => relid::IS_ELEMENT_TYPES; scan(self, ctx, req) {
         let schema = self.schema()?;
         let cx = Cx::new(ctx)?;
         let want_name = text_filter(req, schema, "object_name");
@@ -1103,8 +1048,7 @@ impl VirtualRelation for IsElementTypes {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
 /// Registry slice.
 pub static RELATIONS: &[&dyn VirtualRelation] = &[

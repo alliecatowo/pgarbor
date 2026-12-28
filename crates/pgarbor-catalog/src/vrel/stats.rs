@@ -7,7 +7,7 @@ use pgarbor_common::relstats::{RelStats, TxnStats};
 use pgarbor_common::{Oid, PgError, Result};
 
 use super::rowbuild::{d, RowBuilder};
-use super::{Row, ScanContext, ScanRequest, VirtualRelation};
+use super::{define_vrel, Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::relid;
 use crate::model::{Relation, RelKind};
 use crate::sysfuncs::stats::{collected, consistency};
@@ -294,44 +294,23 @@ impl VirtualRelation for Counted {
     }
 }
 
-/// Producer for `pg_statio_all_sequences`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgStatioAllSequences;
-
-impl VirtualRelation for PgStatioAllSequences {
-    fn oid(&self) -> Oid {
-        relid::PG_STATIO_ALL_SEQUENCES
-    }
-    fn scan(&self, _ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_statio_all_sequences`.
+    pub PgStatioAllSequences => relid::PG_STATIO_ALL_SEQUENCES; scan(self, _ctx, _req) {
         Err(PgError::unimplemented("CAT-39", "statistics counter collection"))
-    }
-}
+});
 
-/// Producer for `pg_statio_user_sequences`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgStatioUserSequences;
-
-impl VirtualRelation for PgStatioUserSequences {
-    fn oid(&self) -> Oid {
-        relid::PG_STATIO_USER_SEQUENCES
-    }
-    fn scan(&self, _ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_statio_user_sequences`.
+    pub PgStatioUserSequences => relid::PG_STATIO_USER_SEQUENCES; scan(self, _ctx, _req) {
         Err(PgError::unimplemented("CAT-39", "statistics counter collection"))
-    }
-}
+});
 
-/// Producer for `pg_statio_sys_sequences`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgStatioSysSequences;
-
-impl VirtualRelation for PgStatioSysSequences {
-    fn oid(&self) -> Oid {
-        relid::PG_STATIO_SYS_SEQUENCES
-    }
-    fn scan(&self, _ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_statio_sys_sequences`.
+    pub PgStatioSysSequences => relid::PG_STATIO_SYS_SEQUENCES; scan(self, _ctx, _req) {
         Err(PgError::unimplemented("CAT-39", "statistics counter collection"))
-    }
-}
+});
 
 /// Registry slice.
 pub static RELATIONS: &[&dyn VirtualRelation] = &[

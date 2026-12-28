@@ -84,7 +84,7 @@ fn the_queue_for_a_row() {
         let (db, done) = (db.clone(), done.clone());
         waiters.push(std::thread::spawn(move || {
             let mut s = session(&db, "main");
-            let result = s.simple_query(sql).map(drop).map_err(|e| e.message);
+            let result = s.simple_query(sql).map(drop).map_err(|e| e.message.clone());
             done.send(result).expect("the test waits");
         }));
         let deadline = Instant::now() + Duration::from_secs(20);

@@ -17,7 +17,7 @@ fn a_loop_over_explain_adds_no_statement_line() {
         let e = s.simple_query(&sql).expect_err(&sql);
         let at = if query.starts_with("execute") { "EXECUTE statement" } else { "SELECT rows" };
         let context = format!("PL/pgSQL function inline_code_block line 1 at FOR over {at}");
-        assert_eq!((e.message.as_str(), e.context), ("division by zero", Some(context)), "{sql}");
+        assert_eq!((e.message.as_str(), e.context.clone()), ("division by zero", Some(context)), "{sql}");
     }
     // A plain EXPLAIN statement has the line.
     let e = s.simple_query("do $$ begin explain (costs off) execute z; end $$").expect_err("plain");

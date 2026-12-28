@@ -1495,6 +1495,6 @@ mod tests {
         let d = BoundDo { language: "plpgsql".to_string(), code: "BEGIN NULL; END".to_string() };
         assert_eq!(exec_do(&mut cx, &d).map(|r| r.tag().to_string()).ok().as_deref(), Some("DO"));
         let bad = BoundDo { language: "plpgsql".to_string(), code: "BEGIN RAISE EXCEPTION 'boom'; END".to_string() };
-        assert_eq!(exec_do(&mut cx, &bad).err().map(|e| e.message), Some("boom".to_string()));
+        assert_eq!(exec_do(&mut cx, &bad).err().map(|e| e.into_inner().message), Some("boom".to_string()));
     }
 }

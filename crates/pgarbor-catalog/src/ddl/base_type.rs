@@ -563,7 +563,7 @@ mod tests {
     use super::*;
 
     fn message(r: Result<()>) -> String {
-        r.err().map(|e| e.message).unwrap_or_default()
+        r.err().map(|e| e.into_inner().message).unwrap_or_default()
     }
 
     #[test]

@@ -61,7 +61,7 @@ from .. import config
 from ..model import Outcome, write_canonical_json
 from .manifest import RegressSchedule, RegressTest
 from .outdiff import compare_output
-from .psql import PsqlContainerPool, PsqlRun, run_admin_sql, run_psql, set_shared_pool
+from .psql import PsqlContainerPool, PsqlRun, native_psql_path, run_admin_sql, run_psql, set_shared_pool
 
 REGRESS_DB = "regression"
 SETUP_TEST = "test_setup"
@@ -354,6 +354,7 @@ def run_schedule(schedule: RegressSchedule, regress_dir: Path, host: str, port: 
     use_fast_psql = (
         os.environ.get("PGARBOR_FAST_PSQL", "1") != "0"
         and os.environ.get("PYTEST_CURRENT_TEST") is None
+        and native_psql_path() is None
     )
     if use_fast_psql:
         pool = PsqlContainerPool(regress_dir, out_dir)

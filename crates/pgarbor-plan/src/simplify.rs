@@ -238,7 +238,7 @@ fn simp_node(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Resul
                     return Ok(value);
                 }
             }
-            Ok(rewrite(e))
+            Ok(rewrite(ctx, e))
         }
     }
 }
@@ -872,7 +872,7 @@ fn is_clock_type(oid: Oid) -> bool {
 // ---------------------------------------------------------------------------------------------
 
 /// Structural rewrites of a node whose children are already simplified.
-fn rewrite(e: BoundExpr) -> BoundExpr {
+fn rewrite(ctx: &PlanContext, e: BoundExpr) -> BoundExpr {
     let BoundExpr { kind, ty, collation } = e;
     match kind {
         ExprKind::Bool(b) => {
@@ -892,15 +892,30 @@ fn rewrite(e: BoundExpr) -> BoundExpr {
         }
         ExprKind::Cast(c) => rewrite_cast(*c, ty),
         ExprKind::NullTest(test) => split_row_test(*test, ty),
-        ExprKind::FieldSelect(f) => simplify_field_select(*f, ty, collation),
+        ExprKind::FieldSelect(f) => simplify_field_select(ctx, *f, ty, collation),
         ExprKind::Op(o) => truth_comparison(*o).unwrap_or_else(|o| BoundExpr { kind: ExprKind::Op(Box::new(o)), ty, collation }),
         kind => BoundExpr { kind, ty, collation },
     }
 }
 
-/// Extract the selected field directly from a `Row(...)` constructor when no sibling field is
-/// volatile or contains a subplan (matching PG `eval_const_expressions` / `ROW(a, b).b -> b`).
-fn simplify_field_select(f: pgarbor_sql::ir::FieldSelect, ty: TypeId, collation: Oid) -> BoundExpr {
+/// Optimize field selection from a whole-row `Column` into a simple `Column` (matching PG
+/// `clauses.c:3455-3485`), or extract the selected field directly from a `Row(...)` constructor
+/// when no sibling field is volatile or contains a subplan.
+fn simplify_field_select(ctx: &PlanContext, f: pgarbor_sql::ir::FieldSelect, ty: TypeId, collation: Oid) -> BoundExpr {
+    if f.field > 0
+        && let ExprKind::Column(c) = &f.arg.kind
+        && c.levels_up == 0
+        && c.attnum == 0
+        && let Some(idx) = usize::try_from(f.field - 1).ok()
+        && let Some(fields) = pgarbor_types::TypeEnv::composite_fields(ctx.env, f.arg.ty.oid)
+        && let Some(field) = fields.get(idx)
+        && !field.dropped
+        && field.type_id.oid == ty.oid
+        && field.type_id.typmod == ty.typmod
+        && field.collation == collation
+    {
+        return BoundExpr::column(c.levels_up, c.rt_index, f.field, ty).collated(collation);
+    }
     if let ExprKind::Row(row) = &f.arg.kind
         && !row.explicit_cast
         && row.version.is_none()

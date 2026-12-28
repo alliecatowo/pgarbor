@@ -405,7 +405,7 @@ mod template_tests {
         assert!(matches!(dt, Dt::Timestamp(_)));
         let dt = Dt::parse_template("12:30 +02", "HH24:MI TZH").unwrap();
         assert!(matches!(dt, Dt::TimeTz(_, -7200)));
-        let message = |input, template| Dt::parse_template(input, template).unwrap_err().message;
+        let message = |input, template| Dt::parse_template(input, template).unwrap_err().into_inner().message;
         assert_eq!(message("2015/02/01", "YYYY-MM-DD"), "unmatched format separator \"-\"");
         assert_eq!(message("2015-02-01 x", "YYYY-MM-DD"), "trailing characters remain in input string after datetime format");
         assert_eq!(message("2015-02", "YYYY-MM-DD"), "input string is too short for datetime format");

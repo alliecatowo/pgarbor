@@ -511,6 +511,7 @@ jobs:
           restore-keys: |
             cargo-wasm-v2-${{ runner.os }}-${{ github.event_name == 'pull_request' && 'pr' || 'full' }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
             cargo-wasm-v2-${{ runner.os }}-${{ github.event_name == 'pull_request' && 'pr' || 'full' }}-
+            cargo-wasm-v2-${{ runner.os }}-
       - name: Build WASM and run Node smoke
         env:
           MISE_AUTO_INSTALL: "false"
@@ -564,7 +565,7 @@ jobs:
   build-macos:
     name: Build macOS archive (macos-15)
     needs: changes
-    if: needs.changes.outputs.run_engine == 'true' && github.event_name != 'push'
+    if: needs.changes.outputs.run_engine == 'true'
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -603,9 +604,12 @@ jobs:
           cargo build --locked "${flags[@]}" \
             --tests --bins --examples --lib --message-format=json-render-diagnostics \
             | tee /tmp/ci-macos-artifacts.jsonl >/dev/null
-          cargo nextest archive --locked "${flags[@]}" --archive-file nextest-archive-macos.tar.zst
-          cargo test --locked "${flags[@]}" --doc --no-fail-fast
+          if [[ "${GITHUB_EVENT_NAME}" != "push" ]]; then
+            cargo nextest archive --locked "${flags[@]}" --archive-file nextest-archive-macos.tar.zst
+            cargo test --locked "${flags[@]}" --doc --no-fail-fast
+          fi
       - name: Upload macOS nextest archive
+        if: github.event_name != 'push'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: nextest-archive-macos
@@ -613,6 +617,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Upload macOS binaries
+        if: github.event_name != 'push'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: macos-binaries
@@ -924,9 +929,10 @@ jobs:
           if [[ "$RUN_FFI" == true || "$RUN_DASHBOARD" == true || "$RUN_HARNESS" == true ]]; then
             NEED_BINDINGS_HARNESS=true
           fi
-          NEED_MACOS=false
+          NEED_BUILD_MACOS="$RUN_ENGINE"
+          NEED_TEST_MACOS=false
           if [[ "$RUN_ENGINE" == true && "$EVENT_NAME" != push ]]; then
-            NEED_MACOS=true
+            NEED_TEST_MACOS=true
           fi
 
           echo "changes=$CHANGES build-linux=$BUILD_LINUX test-rust=$TEST_RUST test-corpus=$TEST_CORPUS bindings-harness=$TEST_BINDINGS_HARNESS lint-and-doc=$LINT_AND_DOC wasm=$WASM build-macos=$BUILD_MACOS test-macos=$TEST_MACOS platform-sdk-wire=$PLATFORM_SDK_WIRE platform-projects=$PLATFORM_PROJECTS platform-smoke=$PLATFORM_SMOKE platform-stack=$PLATFORM_STACK"
@@ -939,8 +945,8 @@ jobs:
           passed "$TEST_BINDINGS_HARNESS" "$NEED_BINDINGS_HARNESS"
           passed "$LINT_AND_DOC" "$RUN_ENGINE"
           passed "$WASM" "$NEED_WASM"
-          passed "$BUILD_MACOS" "$NEED_MACOS"
-          passed "$TEST_MACOS" "$NEED_MACOS"
+          passed "$BUILD_MACOS" "$NEED_BUILD_MACOS"
+          passed "$TEST_MACOS" "$NEED_TEST_MACOS"
           passed "$PLATFORM_SDK_WIRE" "$RUN_PLATFORM"
           passed "$PLATFORM_PROJECTS" "$RUN_PLATFORM"
           passed "$PLATFORM_SMOKE" "$RUN_PLATFORM"

@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-static BLOB: &[u8] = include_bytes!("encoding_mb_data.bin");
+use pgarbor_pgdata::encoding_mb_data::BLOB;
 
 const MAGIC: &[u8] = b"PGMB\x02";
 const ENTRY_LEN: usize = 5;

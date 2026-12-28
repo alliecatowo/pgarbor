@@ -51,7 +51,7 @@ use crate::env::CatalogEnv;
 use crate::printer::TextOwner;
 use super::pg_type::regproc_oid;
 use super::rowbuild::{d, RowBuilder};
-use super::{Row, ScanContext, ScanRequest, VirtualRelation};
+use super::{define_vrel, Row, ScanRequest, VirtualRelation};
 use crate::builtin::{self, proc_support, relid, SystemRel};
 use crate::model::{ArgMode, Function};
 use crate::snapshot::CatalogSnapshot;
@@ -68,28 +68,16 @@ const BOOTSTRAP_SUPERUSER: Oid = 10;
 /// `prolang` of SQL-language builtins.
 const LANG_SQL: Oid = 14;
 
-/// Producer for `pg_proc`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgProc;
-
-impl VirtualRelation for PgProc {
-    fn oid(&self) -> Oid {
-        relid::PG_PROC
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_proc`.
+    pub PgProc => relid::PG_PROC; scan(self, ctx, req) {
         let mut rows = Vec::new();
         self.scan_stream(ctx, req, &mut |row| {
             rows.push(row);
             Ok(ControlFlow::Continue(()))
         })?;
         Ok(rows)
-    }
-    fn scan_stream(
-        &self,
-        ctx: &ScanContext,
-        req: &ScanRequest,
-        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
-    ) -> Result<()> {
+} scan_stream(self, ctx, req, emit) {
         let schema = self.schema()?;
         let oid = req.oid_eq_on(0);
         let name = text_filter(req, 1);
@@ -116,31 +104,18 @@ impl VirtualRelation for PgProc {
             }
         }
         Ok(())
-    }
-}
+});
 
-/// Producer for `pg_aggregate`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgAggregate;
-
-impl VirtualRelation for PgAggregate {
-    fn oid(&self) -> Oid {
-        relid::PG_AGGREGATE
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_aggregate`.
+    pub PgAggregate => relid::PG_AGGREGATE; scan(self, ctx, req) {
         let mut rows = Vec::new();
         self.scan_stream(ctx, req, &mut |row| {
             rows.push(row);
             Ok(ControlFlow::Continue(()))
         })?;
         Ok(rows)
-    }
-    fn scan_stream(
-        &self,
-        ctx: &ScanContext,
-        req: &ScanRequest,
-        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
-    ) -> Result<()> {
+} scan_stream(self, ctx, req, emit) {
         let schema = self.schema()?;
         let oid = req.oid_eq_on(0);
         for a in by_oid(catalog_data::AGGREGATES, oid, |a| a.oid) {
@@ -154,31 +129,18 @@ impl VirtualRelation for PgAggregate {
             }
         }
         Ok(())
-    }
-}
+});
 
-/// Producer for `pg_operator`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgOperator;
-
-impl VirtualRelation for PgOperator {
-    fn oid(&self) -> Oid {
-        relid::PG_OPERATOR
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_operator`.
+    pub PgOperator => relid::PG_OPERATOR; scan(self, ctx, req) {
         let mut rows = Vec::new();
         self.scan_stream(ctx, req, &mut |row| {
             rows.push(row);
             Ok(ControlFlow::Continue(()))
         })?;
         Ok(rows)
-    }
-    fn scan_stream(
-        &self,
-        ctx: &ScanContext,
-        req: &ScanRequest,
-        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
-    ) -> Result<()> {
+} scan_stream(self, ctx, req, emit) {
         let schema = self.schema()?;
         let oid = req.oid_eq_on(0);
         let name = text_filter(req, 1);
@@ -196,31 +158,18 @@ impl VirtualRelation for PgOperator {
             }
         }
         Ok(())
-    }
-}
+});
 
-/// Producer for `pg_cast`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgCast;
-
-impl VirtualRelation for PgCast {
-    fn oid(&self) -> Oid {
-        relid::PG_CAST
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_cast`.
+    pub PgCast => relid::PG_CAST; scan(self, ctx, req) {
         let mut rows = Vec::new();
         self.scan_stream(ctx, req, &mut |row| {
             rows.push(row);
             Ok(ControlFlow::Continue(()))
         })?;
         Ok(rows)
-    }
-    fn scan_stream(
-        &self,
-        ctx: &ScanContext,
-        req: &ScanRequest,
-        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
-    ) -> Result<()> {
+} scan_stream(self, ctx, req, emit) {
         let schema = self.schema()?;
         let oid = req.oid_eq_on(0);
         let source = req.oid_eq_on(1);
@@ -239,18 +188,11 @@ impl VirtualRelation for PgCast {
             }
         }
         Ok(())
-    }
-}
+});
 
-/// Producer for `pg_language`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgLanguage;
-
-impl VirtualRelation for PgLanguage {
-    fn oid(&self) -> Oid {
-        relid::PG_LANGUAGE
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_language`.
+    pub PgLanguage => relid::PG_LANGUAGE; scan(self, ctx, req) {
         let schema = self.schema()?;
         let oid = req.oid_eq_on(0);
         let mut rows = Vec::new();
@@ -268,18 +210,11 @@ impl VirtualRelation for PgLanguage {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `pg_transform` (only user rows: PGArbor has no builtin transforms).
-#[derive(Clone, Copy, Debug)]
-pub struct PgTransform;
-
-impl VirtualRelation for PgTransform {
-    fn oid(&self) -> Oid {
-        relid::PG_TRANSFORM
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_transform` (only user rows: PGArbor has no builtin transforms).
+    pub PgTransform => relid::PG_TRANSFORM; scan(self, ctx, req) {
         let schema = self.schema()?;
         let oid = req.oid_eq_on(0);
         let mut rows = Vec::new();
@@ -293,8 +228,7 @@ impl VirtualRelation for PgTransform {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
 /// Registry slice.
 pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgProc, &PgAggregate, &PgOperator, &PgCast, &PgLanguage, &PgTransform];
@@ -606,7 +540,7 @@ fn aggregate_row(schema: &'static SystemRel, a: &BuiltinAggregate) -> Result<Row
     let mut b = RowBuilder::new(schema);
     b.set("aggfnoid", d::oid(a.oid))
         .set("aggkind", d::char_(agg_kind_char(a.kind)))
-        .set("aggnumdirectargs", d::int2(a.num_direct_args()))
+        .set("aggnumdirectargs", d::int2(pgarbor_types::catalog_data::aggregate_num_direct_args(a)))
         .set("aggtransfn", d::oid(regproc_oid(a.transfn)))
         .set("aggfinalfn", d::oid(regproc_oid(a.finalfn)))
         .set("aggcombinefn", d::oid(0))
@@ -684,6 +618,7 @@ fn cast_row(schema: &'static SystemRel, c: &BuiltinCast) -> Result<Row> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vrel::ScanContext;
     use crate::data::CatalogData;
     use crate::env::CatalogEnv;
     use crate::model::common::StoredExpr;

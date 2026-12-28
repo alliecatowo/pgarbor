@@ -46,39 +46,25 @@ use crate::vrel::rowbuild::expr_list;
 use crate::env::CatalogEnv;
 use crate::printer::TextOwner;
 use super::rowbuild::{d, RowBuilder};
-use super::{Row, ScanContext, ScanRequest, VirtualRelation};
+use super::{define_vrel, Row, ScanRequest, VirtualRelation};
 use crate::builtin::{relid, SystemRel};
 use crate::model::{Constraint, ConstraintKind, Index, RelKind};
 use pgarbor_common::{Oid, Result};
 use pgarbor_types::Datum;
 
-/// Producer for `pg_index`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgIndex;
-
-impl VirtualRelation for PgIndex {
-    fn oid(&self) -> Oid {
-        relid::PG_INDEX
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_index`.
+    pub PgIndex => relid::PG_INDEX; scan(self, ctx, req) {
         let rel = self.schema()?;
         index_rows(ctx.env, rel, req)
-    }
-}
+});
 
-/// Producer for `pg_constraint`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgConstraint;
-
-impl VirtualRelation for PgConstraint {
-    fn oid(&self) -> Oid {
-        relid::PG_CONSTRAINT
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_constraint`.
+    pub PgConstraint => relid::PG_CONSTRAINT; scan(self, ctx, req) {
         let rel = self.schema()?;
         constraint_rows(ctx.env, rel, req)
-    }
-}
+});
 
 /// Registry slice.
 pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgIndex, &PgConstraint];

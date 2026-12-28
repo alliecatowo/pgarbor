@@ -39,7 +39,7 @@ fn beside(db: &Database, s: &mut Session, held: &[&str], meanwhile: &[&str], sta
             waited
         });
         started.recv().expect("the second session");
-        let error = s.simple_query(statement).err().map(|e| e.message);
+        let error = s.simple_query(statement).err().map(|e| e.message.clone());
         ended.store(true, Ordering::SeqCst);
         (holder.join().expect("the second session"), error)
     })
@@ -158,7 +158,7 @@ fn a_transaction_snapshot_does_not_hide_rows_from_a_domain_constraint() {
         execute(&mut s, &format!("BEGIN ISOLATION LEVEL {level}"));
         execute(&mut s, "SELECT count(*) FROM plain");
         execute(&mut session(&db, "main"), "INSERT INTO plain VALUES (-5)");
-        let error = s.simple_query("ALTER DOMAIN d ADD CONSTRAINT c CHECK (VALUE > 0)").err().map(|e| e.message);
+        let error = s.simple_query("ALTER DOMAIN d ADD CONSTRAINT c CHECK (VALUE > 0)").err().map(|e| e.message.clone());
         assert!(error.as_deref().is_some_and(|m| m.contains("violate the new constraint")), "{level}: {error:?}");
     }
 }
@@ -339,7 +339,7 @@ fn a_committed_statement_does_not_fail_for_an_advisory_lock() {
         let result = s.simple_query("CALL p()");
         drop(done);
         holder.join().expect("the second session");
-        result.map(|_| ()).map_err(|e| e.message)
+        result.map(|_| ()).map_err(|e| e.message.clone())
     });
     assert_eq!(result, Ok(()));
     assert_eq!(seen(&mut s, "SELECT count(*) FROM out"), "2");

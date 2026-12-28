@@ -46,7 +46,14 @@ fn settings(db: &Database) -> Result<Settings> {
         enabled: guc.show("autovacuum")? == "on" && guc.show("track_counts")? == "on",
         log_min_duration_ms: int("log_autovacuum_min_duration")?,
         max_workers: int("autovacuum_max_workers")?.max(1) as usize,
-        naptime: Duration::from_secs(int("autovacuum_naptime")?.max(1) as u64),
+        naptime: {
+            let override_ms = db.inner.autovacuum_naptime_override_ms.load(Ordering::Relaxed);
+            if override_ms > 0 {
+                Duration::from_millis(override_ms)
+            } else {
+                Duration::from_secs(int("autovacuum_naptime")?.max(1) as u64)
+            }
+        },
         thresholds: Thresholds {
             vacuum_threshold: number("autovacuum_vacuum_threshold")?,
             vacuum_max_threshold: number("autovacuum_vacuum_max_threshold")?,

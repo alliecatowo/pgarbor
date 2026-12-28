@@ -26,7 +26,7 @@ fn using_alias_is_visible_to_every_enclosing_join() {
         (format!("SELECT 1 FROM {ab} JOIN c ON true JOIN d AS ab ON true"), Some("42712")),
         (format!("SELECT 1 FROM {ab} JOIN c ON true JOIN (d JOIN d AS ab ON true) ON true"), Some("42712")),
     ] {
-        let got = s.simple_query(&sql).err().map(|e| (e.sqlstate.code().to_string(), e.message));
+        let got = s.simple_query(&sql).err().map(|e| (e.sqlstate.code().to_string(), e.message.clone()));
         if got.as_ref().map(|g| g.0.as_str()) != expected {
             wrong.push((sql, got));
         }
