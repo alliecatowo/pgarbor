@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { reserveQuery } from "./budget.mjs";
 import { betterAuth } from "better-auth";
 import { passkey } from "@better-auth/passkey";
 import { timingSafeEqual } from "node:crypto";
@@ -175,6 +176,65 @@ async function handle(request, env) {
         name,
         createdAt,
       })),
+    });
+  }
+  if (path === "/workspace/query" && request.method === "POST") {
+    if (!env.COMPUTE) return reject(503);
+    const head = Number(headers.get("x-revision"));
+    if (
+      !Number.isSafeInteger(head) ||
+      head <= 0 ||
+      headers.get("content-type") !== "application/json"
+    )
+      return reject(400);
+    const input = await request.json().catch(() => null);
+    if (
+      !input ||
+      typeof input.branch !== "string" ||
+      typeof input.sql !== "string" ||
+      typeof input.save !== "boolean" ||
+      input.sql.length > 8192 ||
+      (input.save && !input.sql.trim())
+    )
+      return reject(400);
+    const row = await env.DB.prepare(
+      "SELECT image FROM workspace WHERE owner=? AND revision=?",
+    )
+      .bind(owner, head)
+      .first();
+    if (!row) return reject(409);
+    const budget = await env.DB.prepare(reserveQuery).bind(owner).first();
+    if (!budget) return reject(429);
+    const remaining = 120 - budget.used;
+    const result = await env.COMPUTE.query(
+      new Uint8Array(row.image),
+      input.branch,
+      input.sql,
+      input.save,
+    );
+    if (result.error)
+      return Response.json({ error: result.error, remaining }, { status: 422 });
+    let revision = head;
+    if (input.save) {
+      if (
+        !(result.image instanceof Uint8Array) ||
+        !result.image.length ||
+        result.image.length > 1048576
+      )
+        return reject(502);
+      const { meta } = await env.DB.prepare(
+        "UPDATE workspace SET image=?, revision=revision+1,updated=CURRENT_TIMESTAMP WHERE owner=? AND revision=?",
+      )
+        .bind(result.image, owner, head)
+        .run();
+      if (!meta.changes) return reject(409);
+      revision++;
+    }
+    return Response.json({
+      revision,
+      remaining,
+      branches: result.branches,
+      results: result.results,
     });
   }
   if (path === "/workspace/history") {

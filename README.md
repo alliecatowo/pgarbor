@@ -46,7 +46,7 @@ Ready to bring the row change back? Run `pgarbor branch apply preview --dry-run 
 
 ## Manage files from your browser
 
-[Create a free account](https://pgarbor.vercel.app/console) for one private development project up to 1 MiB. SQL runs in your browser. **Save to cloud** preserves the database and all its branches. Download or restore either of the two previous saves from **Projects → Save history**. Use disposable test data and keep a local copy.
+[Create a free account](https://pgarbor.vercel.app/console) for one private development project up to 1 MiB. Choose **Cloud SQL** for short server-side queries on a saved branch, or **Open database** for browser execution. **Save to cloud** preserves the database and all its branches. Download or restore either of the two previous saves from **Projects → Save history**. Use disposable test data and keep a local copy.
 
 [Open the local editor](https://pgarbor.vercel.app/console?local=1) and choose **Files**. Open a trusted local development file, try a migration on a branch and save a complete `.pga` copy. [Check both branches with the CLI](https://pgarbor.vercel.app/docs/platform/).
 
@@ -60,7 +60,7 @@ One API change, one UI change, one database snapshot. In the [private Next.js pi
 
 [Run SQL on the private server](console/STACK.md#run-sql-on-the-private-server) · [Walk through a review](https://pgarbor.vercel.app/docs/platform/#review-two-pull-requests-together) · [Set up workplace sign-in](console/#workplace-sign-in-with-openid-connect) · [Connect GitHub Actions](.github/actions/fixture/) · [Monitor the worker](console/#monitor-the-private-pilot) · [Track backup and restore deadlines](console/STACK.md#monitor-backups-and-restore-drills)
 
-The public console runs in your browser. Team sharing requires a private deployment. Managed subscriptions are coming soon.
+The playground runs in your browser. Free accounts include 120 Cloud SQL requests per UTC day. Team sharing requires a private deployment. Managed subscriptions are coming soon.
 
 ## From a checkout
 

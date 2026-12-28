@@ -3,7 +3,7 @@ title = "From local to production"
 weight = 18
 +++
 
-**Use disposable development data today.** PGArbor is pre-alpha. The free preview hosts personal database files. Managed compute remains in development. Keep production data in a supported database with tested recovery.
+**Use disposable development data today.** PGArbor is pre-alpha. The free preview runs short SQL batches on personal database files. Always-on connections and managed production clusters remain in development. Keep production data in a supported database with tested recovery.
 
 ## Create a free cloud project
 
@@ -13,6 +13,19 @@ weight = 18
 4. Open **Projects**, sign out and sign back in. Open the database and use the branch picker to return to your work. If another tab saved first, download your edits before reopening. A stale tab cannot replace the newer version.
 
 The pilot accepts up to 100 accounts. Each account can store one project of up to 1 MiB. No card or automatic charges. Use the download button to keep your own .pga backup. For larger files, use the [local editor](/console?local=1) or [CLI](/install).
+
+### Run SQL in the cloud
+
+Choose **Projects → Cloud SQL** and select a saved branch in the header. Each request runs PGArbor in a fresh WebAssembly instance on Cloudflare. Start with the festival template, save a branch and try this query.
+
+```sql
+SELECT channel, sum(tickets) AS tickets
+FROM sales GROUP BY channel ORDER BY tickets DESC;
+```
+
+Use **Run** to test changes on a disposable copy. Select SQL and press Ctrl or Cmd + Enter to run just that selection. **Run & save** executes the full editor after confirmation. The saved file changes only when the batch succeeds, all transactions finish and the project revision still matches. A failed statement discards the whole batch, even statements before a COMMIT. On a lost connection, reopen Projects and check the saved state before retrying. Use **Open database** for browser execution, persistent session settings and branch creation.
+
+Each account has 120 Cloud SQL requests per UTC day. Opening the editor loads the branch list and consumes one request. Failed executions also count. The browser editor remains available after the cap. Each batch has a 500 ms CPU budget, 8,192 characters of SQL and up to 16 statement results. The engine returns at most 100 rows per result and rejects large responses before saving. Keep the saved file under 1 MiB. This preview has no persistent Postgres network endpoint.
 
 ### Recover a cloud save
 
