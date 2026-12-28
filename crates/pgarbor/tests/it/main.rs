@@ -688,4 +688,5 @@ mod wave14_14h;
 mod wave19_cic_perf;
 mod wave20_ctas_prune;
 mod wave21_perf;
+mod wave21_rules_rowid;
 mod pgvector;
