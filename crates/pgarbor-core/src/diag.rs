@@ -122,7 +122,7 @@ pub fn copy_rows(engine: &Engine, branch_filter: Option<pgarbor_common::BranchId
         .into_iter()
         .filter(|s| in_scope(s, branch_filter))
         .filter_map(|s| {
-            let progress = s.activity().copy?;
+            let progress = s.activity.lock().unwrap_or_else(|e| e.into_inner()).copy?;
             Some(CopyRow { pid: s.id.0, datid: s.database_oid, datname: s.database_name.clone(), usesysid: s.authenticated_role, progress })
         })
         .collect()
@@ -295,13 +295,13 @@ pub fn lock_rows(
         if !in_scope(&s, branch_filter) {
             continue;
         }
-        let a = s.activity();
-        if a.txn.is_some() && s.id.0 > 0 {
-            let row = lock_row(engine, "virtualxid", s.id, a.txn, LockMode::Exclusive)?;
+        let txn = s.current_txn();
+        if txn.is_some() && s.id.0 > 0 {
+            let row = lock_row(engine, "virtualxid", s.id, txn, LockMode::Exclusive)?;
             rows.push(LockRow { virtualxid: row.virtualtransaction.clone(), fastpath: true, ..row });
         }
-        if let Some(xid) = a.backend_xid {
-            let row = lock_row(engine, "transactionid", s.id, a.txn, LockMode::Exclusive)?;
+        if let Some(xid) = s.backend_xid() {
+            let row = lock_row(engine, "transactionid", s.id, txn, LockMode::Exclusive)?;
             rows.push(LockRow { transactionid: Some(xid.0), ..row });
         }
     }
@@ -386,7 +386,7 @@ fn key_wait_rows(engine: &Engine, s: &SessionShared, wait: &KeyWait, rows: &mut 
         let holder = wait.holders.first();
         let holder = holder.and_then(|id| engine.sessions().get(*id).or_else(|| engine.prepared.session(*id)));
         rows.push(LockRow {
-            transactionid: holder.and_then(|h| h.activity().backend_xid).map(|xid| xid.0),
+            transactionid: holder.and_then(|h| h.backend_xid()).map(|xid| xid.0),
             granted: false,
             waitstart_ms: Some(wait.since_unix_ms),
             ..lock_row(engine, "transactionid", s.id, txn, LockMode::Share)?

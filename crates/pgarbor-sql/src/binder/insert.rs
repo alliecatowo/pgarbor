@@ -124,8 +124,7 @@ pub fn bind_insert(b: &mut Binder, ins: &Insert) -> Result<BoundStatement> {
 /// Options that sqlparser accepts but PostgreSQL does not have (SQLite, MySQL, Hive, multi-table
 /// forms). PostgreSQL reports these as a syntax error at the foreign keyword.
 fn reject_foreign_syntax(b: &Binder, ins: &Insert) -> Result<()> {
-    let pos = b.pos(ins);
-    let bad = |word: &str| -> Result<()> { Err(diag::syntax_error_near(word, pos)) };
+    let bad = |word: &str| -> Result<()> { Err(diag::syntax_error_near(word, b.pos(ins))) };
     if ins.or.is_some() {
         return bad("OR");
     }
@@ -222,11 +221,15 @@ fn bind_insert_in_scope(b: &mut Binder, ins: &Insert) -> Result<BoundInsert> {
             (InsertSource::DefaultValues, Vec::new(), false)
         }
         Some(query) => {
-            let cols: Vec<InsertCol> = match &explicit {
-                Some(list) => list.clone(),
-                None => implicit_column_list(&target).into_iter().map(InsertCol::whole).collect(),
+            let implicit_cols: Vec<InsertCol>;
+            let cols: &[InsertCol] = match &explicit {
+                Some(list) => list.as_slice(),
+                None => {
+                    implicit_cols = target.live_columns().map(|c| InsertCol::whole(c.attnum)).collect();
+                    implicit_cols.as_slice()
+                }
             };
-            bind_source(b, query, &target, target_rt, &cols, explicit.is_some(), overriding, &mut written_rows)?
+            bind_source(b, query, &target, target_rt, cols, explicit.is_some(), overriding, &mut written_rows)?
         }
     };
 
@@ -320,16 +323,16 @@ fn bind_source(
         && query.locks.is_empty();
     if let (true, SetExpr::Values(vals)) = (plain, &*query.body) {
         // PG: the target relation is not in the namespace of the VALUES expressions.
-        let saved: Vec<(usize, bool, bool)> = b
-            .scope()?
-            .namespace
-            .iter()
-            .enumerate()
-            .filter(|(_, ns)| ns.rt_index == Some(target_rt))
-            .map(|(i, ns)| (i, ns.rel_visible, ns.cols_visible))
-            .collect();
-        for (i, _, _) in &saved {
-            if let Some(ns) = b.scope_mut()?.namespace.get_mut(*i) {
+        let mut first_saved: Option<(usize, bool, bool)> = None;
+        let mut extra_saved: Vec<(usize, bool, bool)> = Vec::new();
+        for (i, ns) in b.scope_mut()?.namespace.iter_mut().enumerate() {
+            if ns.rt_index == Some(target_rt) {
+                let entry = (i, ns.rel_visible, ns.cols_visible);
+                if first_saved.is_none() {
+                    first_saved = Some(entry);
+                } else {
+                    extra_saved.push(entry);
+                }
                 ns.rel_visible = false;
                 ns.cols_visible = false;
             }
@@ -337,7 +340,13 @@ fn bind_source(
         let r = expand_values_stars(b, vals).and_then(|expanded| {
             bind_values_source(b, expanded.as_ref().unwrap_or(vals), target, cols, explicit, overriding, written_rows)
         });
-        for (i, rv, cv) in saved {
+        if let Some((i, rv, cv)) = first_saved {
+            if let Some(ns) = b.scope_mut()?.namespace.get_mut(i) {
+                ns.rel_visible = rv;
+                ns.cols_visible = cv;
+            }
+        }
+        for (i, rv, cv) in extra_saved {
             if let Some(ns) = b.scope_mut()?.namespace.get_mut(i) {
                 ns.rel_visible = rv;
                 ns.cols_visible = cv;
@@ -401,7 +410,12 @@ fn bind_values_source(
         None => cols.len(),
     };
     let used: &[InsertCol] = if !explicit && row_len < cols.len() { &cols[..row_len] } else { cols };
-    let attnums = insert_target::distinct_attnums(used);
+    let has_indirection = used.iter().any(|e| !e.path.is_empty());
+    let attnums = if has_indirection {
+        insert_target::distinct_attnums(used)
+    } else {
+        used.iter().map(|e| e.attnum).collect()
+    };
     let mut targets: Vec<InsertTargetCol> = Vec::with_capacity(used.len());
     for entry in used {
         let col = col_of(target, entry.attnum)?;
@@ -413,16 +427,40 @@ fn bind_values_source(
             indirect: entry.indirect(),
         });
     }
-    let bound = values::bind_values_body(b, vals, Some(targets.as_slice()))?;
+    let mut bound = values::bind_values_body(b, vals, Some(targets.as_slice()))?;
+    if !has_indirection {
+        for row in &mut bound.rows {
+            for (cell, entry) in row.iter_mut().zip(used.iter()) {
+                if matches!(cell.kind, ExprKind::SetToDefault { .. }) {
+                    continue;
+                }
+                let col = col_of(target, entry.attnum)?;
+                if matches!(supplied_fate(col, overriding)?, SuppliedFate::UseDefault) {
+                    *cell = BoundExpr::new(ExprKind::SetToDefault { attnum: entry.attnum }, col.ty);
+                }
+            }
+        }
+        let srf_row = bound.rows.len() == 1 && bound.rows[0].iter().any(BoundExpr::contains_srf);
+        if srf_row {
+            match evaluate_then_fold(b, target, used, &bound.rows, overriding, true)? {
+                Some(source) => return Ok(source),
+                None => {
+                    return Err(PgError::unimplemented(
+                        "SQL-26",
+                        "set-returning function in INSERT ... VALUES for a view without column defaults",
+                    ))
+                }
+            }
+        }
+        return Ok((InsertSource::Values(bound.rows), attnums));
+    }
     let mut slots: Vec<Vec<BoundExpr>> = Vec::with_capacity(bound.rows.len());
     for row in bound.rows {
         let mut cells: Vec<BoundExpr> = Vec::with_capacity(row.len());
         for (cell, entry) in row.into_iter().zip(used.iter()) {
             cells.push(bind_entry_cell(target, entry, cell, overriding)?);
         }
-        if used.iter().any(|e| !e.path.is_empty()) {
-            written_rows.push(cells.clone());
-        }
+        written_rows.push(cells.clone());
         slots.push(cells);
     }
     // A single row with a set-returning function is a target list (PG `EXPR_KIND_VALUES_SINGLE`

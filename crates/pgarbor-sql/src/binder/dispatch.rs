@@ -150,7 +150,17 @@ pub fn bind_statement_keeping(stmt: &RawStatement, ctx: &BindContext, lost: &mut
             return Err(error);
         }
     };
-    if crate::parser::is_foreign_table_text(&stmt.text, "ALTER") {
+    let may_be_alter_foreign_table = match &statement {
+        BoundStatement::AlterTable(_) => true,
+        BoundStatement::Alter(action) => matches!(
+            action.as_ref(),
+            crate::ir::AlterAction::RenameRelation { .. }
+                | crate::ir::AlterAction::SetRelationSchema { .. }
+                | crate::ir::AlterAction::RelationOwner { .. }
+        ),
+        _ => false,
+    };
+    if may_be_alter_foreign_table && crate::parser::is_foreign_table_text(&stmt.text, "ALTER") {
         super::ddl_alter::require_foreign_table(b.env, &mut statement)?;
     }
     super::collation::assign_statement(&b, &mut statement)?;
