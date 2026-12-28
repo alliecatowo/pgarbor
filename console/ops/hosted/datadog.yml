@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+services:
+  datadog:
+    image: otel/opentelemetry-collector-contrib@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0
+    command: ["--config=/etc/otelcol/datadog.yaml"]
+    user: "${PGARBOR_METRICS_UID:-65534}:65534"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      PGARBOR_DD_ALIAS: ${PGARBOR_DD_ALIAS:?Provide a unique opaque alias}
+    volumes:
+      - ./datadog.yaml:/etc/otelcol/datadog.yaml:ro
+      - ${PGARBOR_METRICS_FILE:?Provide a dedicated metrics token file}:/run/secrets/metrics_token:ro
+      - ${PGARBOR_DD_API_KEY_FILE:?Provide a Datadog API key file}:/run/secrets/datadog_key:ro

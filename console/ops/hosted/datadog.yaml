@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+receivers:
+  prometheus:
+    config:
+      scrape_configs:
+        - job_name: pgarbor-cloud
+          scrape_interval: 60s
+          scrape_timeout: 10s
+          scheme: https
+          metrics_path: /api/free/metrics
+          follow_redirects: false
+          authorization:
+            type: Bearer
+            credentials_file: /run/secrets/metrics_token
+          static_configs:
+            - targets: [pgarbor.vercel.app]
+          metric_relabel_configs:
+            - source_labels: [__name__]
+              regex: pgarbor_cloud_(backup_configured|backup_overdue|backup_stalled|backup_expiry_seconds|backup_confirmed_seconds|response_bytes_today|file_bytes|retained_image_bytes|preview_bytes|staged_bytes|file_limit_bytes|requests_today|daily_limit|restore_points|protected_checkpoint|active_editors|token_expiry_seconds|requests_15m|failed_15m|conflict_15m|unavailable_15m|unconfirmed_15m|window_full|compute_p95_seconds)
+              action: keep
+            - regex: __name__|job|instance
+              action: labelkeep
+processors:
+  filter:
+    error_mode: propagate
+    metric_conditions:
+      - 'not IsMatch(metric.name, "^pgarbor_cloud_")'
+      - 'metric.type != METRIC_DATA_TYPE_GAUGE'
+  transform:
+    error_mode: propagate
+    metric_statements:
+      - 'set(metric.description, "")'
+      - 'set(resource.attributes["service.name"], "pgarbor-cloud")'
+      - 'set(resource.attributes["service.instance.id"], "${env:PGARBOR_DD_ALIAS}")'
+      - 'keep_keys(resource.attributes, ["service.name", "service.instance.id"])'
+      - 'keep_keys(datapoint.attributes, [])'
+exporters:
+  otlp_http:
+    metrics_endpoint: https://otlp.datadoghq.com/v1/metrics
+    encoding: json
+    compression: gzip
+    headers:
+      dd-api-key: ${file:/run/secrets/datadog_key}
+    timeout: 5s
+    sending_queue:
+      enabled: true
+      num_consumers: 1
+      queue_size: 12
+      block_on_overflow: false
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 5s
+      max_elapsed_time: 30s
+service:
+  pipelines:
+    metrics:
+      receivers: [prometheus]
+      processors: [filter, transform]
+      exporters: [otlp_http]
