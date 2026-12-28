@@ -161,7 +161,7 @@ pub(super) fn split_distinct(cx: Cx<'_, '_>, node: &mut PlanNode) -> Result<bool
         return Ok(false);
     }
 
-    let mut final_node = take(node);
+    let final_node = take(node);
     // The steps in between pass the rows through, so each looks like the DISTINCT it replaces.
     let template = final_node.clone_without_children(NodeKind::ValuesScan(crate::plan::ValuesScan::new(Vec::new(), None)));
     let NodeKind::Distinct(d) = final_node.kind else { return Ok(false) };

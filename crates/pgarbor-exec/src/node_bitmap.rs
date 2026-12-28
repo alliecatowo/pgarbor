@@ -8,7 +8,6 @@ use std::ops::Bound;
 use std::rc::Rc;
 
 use pgarbor_catalog::index_am::KeyRule;
-use pgarbor_catalog::model::common::acl_mode;
 use pgarbor_common::{PgError, Result, RowHeader};
 use pgarbor_core::overlay::ReadView;
 use pgarbor_plan::explain_fmt::ScanCounters;

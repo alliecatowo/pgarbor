@@ -86,12 +86,14 @@ fn valid_options(catalog: Oid) -> Vec<&'static str> {
     }
 }
 
-/// PG `is_valid_option` (`option.c`).
+/// PG `is_valid_option` (`option.c`). Unwired until `Handler::Postgres` is connected.
+#[allow(dead_code)]
 pub fn is_valid_option(keyword: &str, catalog: Oid) -> bool {
     valid_options(catalog).contains(&keyword)
 }
 
-/// PG `is_libpq_option` (`option.c`).
+/// PG `is_libpq_option` (`option.c`). Unwired until `Handler::Postgres` is connected.
+#[allow(dead_code)]
 pub fn is_libpq_option(keyword: &str) -> bool {
     SERVER_LIBPQ_OPTIONS.contains(&keyword) || MAPPING_LIBPQ_OPTIONS.contains(&keyword)
 }
@@ -233,7 +235,8 @@ pub fn extract_extension_list(cx: &ExecContext, extensions: &str, warn_on_missin
     Ok(oids_out)
 }
 
-/// PG `process_pgfdw_appname` (`option.c`).
+/// PG `process_pgfdw_appname` (`option.c`). Unwired until `Handler::Postgres` is connected.
+#[allow(dead_code)]
 pub fn process_pgfdw_appname(appname: &str, user: &str, db: &str, pid: i32) -> String {
     let mut out = String::with_capacity(appname.len());
     let mut chars = appname.chars();
@@ -264,8 +267,12 @@ pub struct RemoteTableInfo {
     pub remote_table: String,
     /// `(attnum, local_col_index, remote_col_name, type_id, dropped)` in table attribute order.
     pub columns: Vec<(i16, usize, String, TypeId, bool)>,
+    // Read by unwired DML/cursor-fetch paths (see module doc note).
+    #[allow(dead_code)]
     pub updatable: bool,
+    #[allow(dead_code)]
     pub truncatable: bool,
+    #[allow(dead_code)]
     pub fetch_size: usize,
 }
 
@@ -544,7 +551,8 @@ pub fn deparse_select_stmt_for_rel(info: &RemoteTableInfo, where_sql: Option<&st
     Ok(sql)
 }
 
-/// PG `deparseInsertSql` (`deparse.c` basics).
+/// PG `deparseInsertSql` (`deparse.c` basics). Unwired until DML executors route `Handler::Postgres`.
+#[allow(dead_code)]
 pub fn deparse_insert_sql(
     info: &RemoteTableInfo,
     values: &[Option<String>],
@@ -570,7 +578,8 @@ pub fn deparse_insert_sql(
     }
 }
 
-/// PG `deparseUpdateSql` (`deparse.c` basics).
+/// PG `deparseUpdateSql` (`deparse.c` basics). Unwired until DML executors route `Handler::Postgres`.
+#[allow(dead_code)]
 pub fn deparse_update_sql(
     info: &RemoteTableInfo,
     old_values: &[Option<String>],
@@ -598,7 +607,8 @@ pub fn deparse_update_sql(
     Ok(format!("UPDATE {rel} SET {} WHERE {}", sets.join(", "), preds.join(" AND ")))
 }
 
-/// PG `deparseDeleteSql` (`deparse.c` basics).
+/// PG `deparseDeleteSql` (`deparse.c` basics). Unwired until DML executors route `Handler::Postgres`.
+#[allow(dead_code)]
 pub fn deparse_delete_sql(
     info: &RemoteTableInfo,
     old_values: &[Option<String>],
@@ -619,7 +629,8 @@ pub fn deparse_delete_sql(
     Ok(format!("DELETE FROM {rel} WHERE {}", preds.join(" AND ")))
 }
 
-/// PG `deparseTruncateSql` (`deparse.c`).
+/// PG `deparseTruncateSql` (`deparse.c`). Unwired until DML executors route `Handler::Postgres`.
+#[allow(dead_code)]
 pub fn deparse_truncate_sql(info: &RemoteTableInfo) -> Result<String> {
     Ok(format!("TRUNCATE {}", info.qualified_name()?))
 }
@@ -640,6 +651,8 @@ fn remote_error(report: &Report, server_name: &str) -> PgError {
     error.with_context_line(format!("remote SQL command on foreign server \"{server_name}\""))
 }
 
+/// Used by unwired DML executors (see module doc note).
+#[allow(dead_code)]
 fn require_updatable(info: &RemoteTableInfo, op: &str) -> Result<()> {
     if !info.updatable {
         return Err(PgError::new(
@@ -651,6 +664,8 @@ fn require_updatable(info: &RemoteTableInfo, op: &str) -> Result<()> {
     Ok(())
 }
 
+/// Used by unwired DML executors (see module doc note).
+#[allow(dead_code)]
 fn format_row_values(cx: &ExecContext, info: &RemoteTableInfo, row: &[Datum]) -> Result<Vec<Option<String>>> {
     let io = cx.se.io_ctx();
     let mut out = vec![None; info.columns.len()];
@@ -727,7 +742,8 @@ impl ForeignRows for PgFdwRows {
     }
 }
 
-/// PG `postgresExecForeignInsert` (`postgres_fdw.c`).
+/// PG `postgresExecForeignInsert` (`postgres_fdw.c`). Unwired until DML executors route `Handler::Postgres`.
+#[allow(dead_code)]
 pub fn exec_foreign_insert(cx: &mut ExecContext, table: Oid, row: &[Datum]) -> Result<()> {
     super::require_host()?;
     let info = table_info(cx, table)?;
@@ -737,7 +753,8 @@ pub fn exec_foreign_insert(cx: &mut ExecContext, table: Oid, row: &[Datum]) -> R
     exec_remote_dml(cx, &info.server_name, &sql)
 }
 
-/// PG `postgresExecForeignUpdate` (`postgres_fdw.c`).
+/// PG `postgresExecForeignUpdate` (`postgres_fdw.c`). Unwired until DML executors route `Handler::Postgres`.
+#[allow(dead_code)]
 pub fn exec_foreign_update(
     cx: &mut ExecContext,
     table: Oid,
@@ -753,7 +770,8 @@ pub fn exec_foreign_update(
     exec_remote_dml(cx, &info.server_name, &sql)
 }
 
-/// PG `postgresExecForeignDelete` (`postgres_fdw.c`).
+/// PG `postgresExecForeignDelete` (`postgres_fdw.c`). Unwired until DML executors route `Handler::Postgres`.
+#[allow(dead_code)]
 pub fn exec_foreign_delete(cx: &mut ExecContext, table: Oid, old_row: &[Datum]) -> Result<()> {
     super::require_host()?;
     let info = table_info(cx, table)?;
@@ -763,7 +781,8 @@ pub fn exec_foreign_delete(cx: &mut ExecContext, table: Oid, old_row: &[Datum]) 
     exec_remote_dml(cx, &info.server_name, &sql)
 }
 
-/// PG `postgresExecForeignTruncate` (`postgres_fdw.c`).
+/// PG `postgresExecForeignTruncate` (`postgres_fdw.c`). Unwired until DML executors route `Handler::Postgres`.
+#[allow(dead_code)]
 pub fn exec_foreign_truncate(cx: &mut ExecContext, table: Oid) -> Result<()> {
     super::require_host()?;
     let info = table_info(cx, table)?;
@@ -777,6 +796,8 @@ pub fn exec_foreign_truncate(cx: &mut ExecContext, table: Oid) -> Result<()> {
     exec_remote_dml(cx, &info.server_name, &sql)
 }
 
+/// Used by unwired DML executors (see module doc note).
+#[allow(dead_code)]
 fn exec_remote_dml(cx: &ExecContext, server_name: &str, sql: &str) -> Result<()> {
     let mut conn = super::connect::open(cx, server_name)?;
     match conn.execute(sql, &|| cx.check_interrupts())? {
@@ -786,6 +807,8 @@ fn exec_remote_dml(cx: &ExecContext, server_name: &str, sql: &str) -> Result<()>
 }
 
 /// Session-cached connections for `postgres_fdw_get_connections` / `postgres_fdw_disconnect`.
+/// Unwired until persistent FDW connection cache is attached to `Session`.
+#[allow(dead_code)]
 #[derive(Default)]
 pub struct CachedConnections {
     pub entries: BTreeMap<String, (String, Conn)>,

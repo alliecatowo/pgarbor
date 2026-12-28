@@ -55,7 +55,7 @@ pub(super) fn extended_statistics(s: &mut pgarbor::Session, blockers: &mut Vec<S
 /// `ALTER TABLE ... ALTER COLUMN` for the settings of table `oid` that `CREATE TABLE` leaves at
 /// their defaults: statistics target, storage, compression method and options. The version of an attribute
 /// (`pg_attver`) is no setting: the restored table gives its own.
-pub(super) fn column_settings(s: &mut pgarbor::Session, oid: u32, table: &str, blockers: &mut Vec<String>) -> CliResult<Vec<String>> {
+pub(super) fn column_settings(s: &mut pgarbor::Session, oid: u32, table: &str, _blockers: &mut Vec<String>) -> CliResult<Vec<String>> {
     let mut statements = Vec::new();
     for r in text_rows(s, &format!("SELECT a.attname, a.attstattarget, CASE WHEN a.attstorage <> t.typstorage THEN a.attstorage END, a.attcompression, EXISTS (SELECT FROM pg_options_to_table(a.attoptions) o WHERE o.option_name <> 'pg_attver'), a.attnum FROM pg_attribute a JOIN pg_type t ON t.oid=a.atttypid WHERE a.attrelid={oid} AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum"))? {
         let column = quote_ident(required(&r, 0)?)?;
@@ -525,7 +525,7 @@ pub(super) fn aggregates(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -
 /// `CREATE OPERATOR` for the user operators. A commutator or negator that does not exist yet is
 /// named as PostgreSQL creates a shell for it, and the shell is filled by its own definition. A shell
 /// (no function) is not written itself, as pg_dump does: the definition that names it creates it.
-pub(super) fn operators(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<String> {
+pub(super) fn operators(s: &mut pgarbor::Session, _blockers: &mut Vec<String>) -> CliResult<String> {
     let mut text = String::new();
     let roles = role_names(s)?;
     for r in text_rows(s, "SELECT o.oid, n.nspname, o.oprname, o.oprowner, o.oprleft::oid, o.oprright::oid, o.oprcode::oid, o.oprcom::oid, o.oprnegate::oid, o.oprrest::oid, o.oprjoin::oid, o.oprcanhash, o.oprcanmerge FROM pg_operator o JOIN pg_namespace n ON n.oid=o.oprnamespace WHERE o.oid >= 16384 AND o.oprcode <> 0 ORDER BY o.oid")? {

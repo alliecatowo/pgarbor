@@ -12,7 +12,7 @@ use crate::env::CatalogEnv;
 use crate::errors;
 use crate::index_am;
 use crate::model::{
-    CatalogObject, Constraint, ConstraintKind, Index, IndexMethod, ObjectAddress, RelKind, Relation, StoredExpr,
+    CatalogObject, Constraint, ConstraintKind, Index, ObjectAddress, RelKind, Relation, StoredExpr,
 };
 use crate::naming;
 use crate::partition;

@@ -9,7 +9,7 @@
 //! Pages are sparse: a missing page, or the tail of a short one, reads as zeros. `size` is the end of
 //! the last page, as PostgreSQL derives it.
 
-use crate::acl::{self, AclObject};
+use crate::acl;
 use crate::model::common::AclItem;
 use crate::model::Acl;
 use pgarbor_types::Datum;

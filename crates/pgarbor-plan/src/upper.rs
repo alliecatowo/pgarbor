@@ -163,18 +163,6 @@ pub(crate) fn sort_path(st: &PlannerState, lp: &LogicalPlan, path: &Path, keys: 
     Ok(sort(st, path, keys.to_vec(), given, groups, kept))
 }
 
-/// The rows of `lp` in the order `keys`.
-pub(crate) fn ordered(st: &PlannerState, lp: &LogicalPlan, input: &Rel, keys: &[SortKeySpec], kept: Option<f64>) -> Result<Rel> {
-    let keys = input.equal.needed(keys);
-    let mut out = input.next();
-    for path in &input.paths {
-        if let Some(sorted) = in_order(st, lp, input, path, &keys, kept)? {
-            out.add(sorted);
-        }
-    }
-    Ok(out)
-}
-
 /// `keys`, which put equal rows together in any sequence, in the sequence in which `have` begins with some of them, and how
 /// many that are (PG `group_keys_reorder_by_pathkeys`, `get_useful_pathkeys_for_distinct`). `None` if that is no other one.
 pub(crate) fn resequenced(equal: &Equal, have: &[SortKeySpec], keys: &[SortKeySpec]) -> Option<(Vec<SortKeySpec>, usize)> {

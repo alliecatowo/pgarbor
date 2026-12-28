@@ -195,8 +195,6 @@ fn bind_insert_source(b: &mut Binder, values: &Values, targets: &[InsertTargetCo
     for row in &values.rows {
         let mut cells: Vec<Cell> = Vec::with_capacity(row.content.len());
         for e in &row.content {
-            // The target of this cell, counting the columns earlier `t.*` cells expanded to.
-            let i = cells.len();
             if let Some(cols) = expand_cell(b, e)? {
                 cells.extend(cols.into_iter().map(Cell::Value));
             } else if is_default_keyword(e) {

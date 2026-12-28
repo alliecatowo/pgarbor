@@ -38,7 +38,6 @@
 //! 5. Emit `input_row ++ results`; rows are emitted in input order, one per `next` call.
 //! `rescan(params)` clears buffers and rescans the input.
 use std::borrow::Cow;
-use std::cmp::Ordering;
 use pgarbor_common::ids::FIRST_NORMAL_OID;
 use pgarbor_types::catalog_data::Volatility;
 use std::collections::VecDeque;

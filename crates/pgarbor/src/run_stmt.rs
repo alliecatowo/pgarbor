@@ -583,7 +583,6 @@ impl Session {
             }
         }
 
-        let mut statement = statement;
         let mut values = params.values.clone();
         let mut types = param_types;
 

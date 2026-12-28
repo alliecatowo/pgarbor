@@ -37,9 +37,6 @@ use num_bigint::{BigInt, Sign};
 use pgarbor_common::{PgError, Result, SqlState};
 use std::cmp::Ordering;
 
-/// PG `NUMERIC_MAX_RESULT_SCALE` (clamp for explicit round/trunc scales).
-const MAX_RESULT_SCALE: i32 = 2000;
-
 fn div_by_zero() -> PgError {
     PgError::new(SqlState::DIVISION_BY_ZERO, "division by zero")
 }

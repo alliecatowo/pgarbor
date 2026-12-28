@@ -49,7 +49,6 @@ use super::from::relation_range_entry;
 use super::scope::{add_namespace_for_range, add_namespace_item, add_range_entry, mark_access, AccessKind};
 use super::stored::{bind_relation_expr, bind_stored_expr};
 use super::update_delete::bind_assignments;
-use crate::diag;
 use pgarbor_types::cast::CastContext;
 use crate::ir::{AccessNeeded, Arbiter, ArbiterSpec, BoundExpr, BoundOnConflict, CoercionForm, ConflictAction, ExprKind, InferenceQual, PseudoRelation, RangeKind, TargetTable};
 use crate::parser::{parse_expr_text, CONFLICT_EXPR_MARKER, CONFLICT_NO_TARGET_MARKER, CONFLICT_TARGET_MARKER, CONFLICT_WHERE_MARKER};

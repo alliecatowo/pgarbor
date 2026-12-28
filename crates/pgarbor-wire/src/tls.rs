@@ -238,8 +238,9 @@ impl ServerConfig {
             builder.with_no_client_auth()
         };
         let endpoint = chain.first().and_then(server_endpoint);
-        let mut config = builder.with_single_cert(chain, private_key)
-            .map_err(|_| invalid("invalid TLS certificate chain or mismatched private key"))?;
+        let mut config = builder
+            .with_single_cert(chain, private_key)
+            .map_err(|err| invalid("invalid TLS certificate chain or mismatched private key").with_detail(err.to_string()))?;
         if crl.is_some() {
             // Resumed sessions could outlive the list used for the original handshake.
             config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
@@ -354,6 +355,30 @@ impl Handshake {
         }
         Ok(u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]))
     }
+
+    /// Peek up to 8 bytes for Optional TLS negotiation without misclassifying a split
+    /// 8-byte `SSLRequest` or `GSSENCRequest` TCP segment as plaintext.
+    fn peek_header(&mut self) -> io::Result<([u8; 8], usize)> {
+        let prefix = 8u32.to_be_bytes();
+        let mut buf = [0u8; 8];
+        let mut yields = 0u32;
+        loop {
+            self.socket.set_read_timeout(Some(self.remaining()?))?;
+            let n = self.socket.peek(&mut buf)?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            if buf[0] == 0x16 || n == 8 || buf[..n.min(4)] != prefix[..n.min(4)] {
+                return Ok((buf, n));
+            }
+            if yields < 8 {
+                yields += 1;
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1).min(self.remaining()?));
+            }
+        }
+    }
 }
 
 impl Read for Handshake {
@@ -381,9 +406,7 @@ pub(crate) fn accept(stream: Stream, config: &ServerConfig, deadline: Instant) -
     let mut transport = Handshake { socket, deadline };
     transport.socket.set_read_timeout(Some(transport.remaining()?))?;
     if config.tls == TlsPolicy::Optional {
-        let mut head = [0u8; 8];
-        let n = transport.socket.peek(&mut head)?;
-        if n == 0 { return Err(io::ErrorKind::UnexpectedEof.into()); }
+        let (head, n) = transport.peek_header()?;
         let direct = head[0] == 0x16;
         let upgraded = if direct {
             true
@@ -396,12 +419,8 @@ pub(crate) fn accept(stream: Stream, config: &ServerConfig, deadline: Instant) -
             } else if code == GSSENC_REQUEST_CODE {
                 let _ = transport.request()?;
                 transport.write_all(b"N")?;
-                let mut next = [0u8; 8];
-                let m = transport.socket.peek(&mut next)?;
-                if m == 0 { return Err(io::ErrorKind::UnexpectedEof.into()); }
-                if next[0] == 0x16 {
-                    true
-                } else if m == 8 && next[..4] == 8u32.to_be_bytes()
+                let (next, m) = transport.peek_header()?;
+                if m == 8 && next[..4] == 8u32.to_be_bytes()
                     && u32::from_be_bytes([next[4], next[5], next[6], next[7]]) == SSL_REQUEST_CODE
                 {
                     let _ = transport.request()?;

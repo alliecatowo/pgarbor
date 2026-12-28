@@ -356,6 +356,7 @@ pub fn ordering_satisfies(have: &[SortKeySpec], want: &[SortKeySpec]) -> Result<
 
 /// The part of the rows a query reads that a `LIMIT` below it leaves, as [`Goal::fraction`] counts, when it is asked for
 /// `fraction` itself (PG `preprocess_limit`).
+#[cfg(test)]
 fn part_below(share: &Share, fraction: f64) -> f64 {
     const GUESS: f64 = 0.1;
     let number = |n: Option<RowCount>| match n {
@@ -385,47 +386,6 @@ fn part_below(share: &Share, fraction: f64) -> f64 {
         // All of them, it seems.
         (false, false) => if fraction + skipped >= 1.0 { 0.0 } else { fraction + skipped },
     }
-}
-
-/// `LIMIT` on each path of its input (PG `create_limit_path`).
-pub(crate) fn limit_paths(st: &mut PlannerState, l: &LogicalLimit, goal: Goal) -> Result<Rel> {
-    // `LIMIT NULL` and `OFFSET 0` take every row, and are no step of the plan (PG `limit_needed`).
-    let every = |e: Option<&BoundExpr>, zero: bool| {
-        e.is_none_or(|e| e.is_null_const() || (zero && matches!(e.as_const(), Some(Datum::Int8(0) | Datum::Int4(0)))))
-    };
-    // The constant is often written with another type, so it is folded first.
-    let count = l.count.clone().map(|e| crate::simplify::simplify_expr(st, e)).transpose()?;
-    let offset = l.offset.clone().map(|e| crate::simplify::simplify_expr(st, e)).transpose()?;
-    if every(count.as_ref(), false) && every(offset.as_ref(), true) {
-        return crate::upper::paths(st, &l.input, goal);
-    }
-    let share = Share::of_limit(count.as_ref(), offset.as_ref(), st.ctx.param_values.as_deref());
-    let below = Goal {
-        fraction: part_below(&share, goal.fraction),
-        kept: share.kept().filter(|_| !l.with_ties),
-        ..Goal::default()
-    };
-    let input = crate::upper::paths(st, &l.input, below)?;
-    let shown = Rc::new((l.count.clone(), l.offset.clone(), l.with_ties, l.ties_keys.clone()));
-    input.map(|path| {
-        let (cost, rows) = share.limited(path.cost, path.rows);
-        let shown = Rc::clone(&shown);
-        let made = path.above(st, cost, move |st, child| {
-            let (count, offset, with_ties, ties_keys) = shown.as_ref();
-            let (out, vars) = (child.out.clone(), child.vars.clone());
-            let kind = NodeKind::Limit(Box::new(LimitNode {
-                input: child,
-                count: count.clone().map(|e| crate::subplan::process_sublinks(st, e)).transpose()?,
-                offset: offset.clone().map(|e| crate::subplan::process_sublinks(st, e)).transpose()?,
-                with_ties: *with_ties,
-                ties_keys: ties_keys.clone(),
-            }));
-            let mut node = st.new_node(kind, out);
-            node.vars = vars;
-            Ok(node)
-        });
-        Ok(Path { rows, ..made })
-    })
 }
 
 /// Whether rows can be told apart by hashing these keys. PG has no hashing for anonymous records: they are

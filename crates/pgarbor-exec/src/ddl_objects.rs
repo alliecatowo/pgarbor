@@ -1057,7 +1057,7 @@ fn lock_trigger_clones(cx: &mut ExecContext, relation: Oid, name: &str, statemen
 }
 
 pub(crate) fn exec_trigger(cx: &mut ExecContext, command: &TriggerCommand) -> Result<ExecResult> {
-    use pgarbor_catalog::model::{DropBehavior, TriggerTiming};
+    use pgarbor_catalog::model::DropBehavior;
     use pgarbor_core::locks::LockMode;
 
     let tag = command.tag();

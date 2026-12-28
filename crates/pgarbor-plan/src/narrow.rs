@@ -1050,7 +1050,6 @@ mod tests {
     fn dummy_update_result_width_uses_assignments_plus_ctid() -> Result<()> {
         use crate::plan::{ModifyOp, ModifyTableNode, ModifyTarget, ResultNode, UpdateSpec};
         use pgarbor_catalog::model::RelKind;
-        use std::sync::Arc;
 
         with_state(|st| {
             let dummy = PlanNode::new(

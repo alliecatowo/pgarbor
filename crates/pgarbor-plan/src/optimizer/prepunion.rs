@@ -91,7 +91,6 @@ pub(crate) struct SetOperationStmt {
 /// Planner representation of a subquery leaf in a set-operation tree.
 #[derive(Clone, Debug)]
 pub(crate) struct SetOpSubquery {
-    pub rtindex: u32,
     pub processed_tlist: Vec<SetOpTargetEntry>,
     pub parse_target_list: Vec<SetOpTargetEntry>,
     pub has_grouping_or_distinct: bool,
@@ -1653,7 +1652,6 @@ mod tests {
             Vec::new()
         };
         SetOpSubquery {
-            rtindex,
             processed_tlist: vec![entry.clone()],
             parse_target_list: vec![entry],
             has_grouping_or_distinct: false,

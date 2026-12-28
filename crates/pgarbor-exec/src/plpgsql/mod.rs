@@ -26,7 +26,6 @@ use pgarbor_catalog::model::object::{Trigger, TriggerEvent};
 use pgarbor_catalog::model::{ArgMode, FuncKind, Function};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::datum::Record;
-use pgarbor_types::context::TypeEnv;
 use pgarbor_sql::plpgsql::{compile_body, Compile, PlFunction, Routine};
 use pgarbor_types::{oids, Datum, TypeId};
 

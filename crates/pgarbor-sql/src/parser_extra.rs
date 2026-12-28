@@ -17,7 +17,7 @@ use crate::extra_stmt::{AlterTablespaceAction, GrantedRole, LargeObjectAction, R
 use crate::ir::stmt::TransactionStmt;
 use pgarbor_catalog::ddl::tablespace::MovedKind;
 use pgarbor_common::{PgError, Result, SqlState};
-use sqlparser::ast::{ArgMode, DataType, Expr, ForValues, Ident, ObjectName, ObjectNamePart, OperateFunctionArg};
+use sqlparser::ast::{ArgMode, DataType, Expr, Ident, ObjectName, ObjectNamePart, OperateFunctionArg};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
@@ -977,7 +977,7 @@ fn parse_reindex(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
 /// `cluster.c` do (unknown names are 42601 at the name); the last `verbose` wins.
 fn parse_cluster(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("CLUSTER")?;
-    let mut verbose = false;
+    let mut verbose;
     let parenthesized = cx.token(&Token::LParen);
     if parenthesized {
         loop {

@@ -51,17 +51,16 @@ use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::errors;
 use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::snapshot::ClassRef;
-use pgarbor_catalog::{ownership, CatalogEnv, ObjClass, ObjectAddress, Relation, RelKind};
+use pgarbor_catalog::{CatalogEnv, RelKind};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::TypeId;
-use sqlparser::ast::{Analyze, DescribeAlias, Expr, Ident, LockTableMode, ObjectName, Statement, UtilityOption, Value, VacuumStatement};
+use sqlparser::ast::{DescribeAlias, Expr, Ident, LockTableMode, ObjectName, Statement, UtilityOption, Value};
 
 use sqlparser::tokenizer::Token;
 
 use super::context::{BindContext, Binder, BoundArg, ExprCtx};
 use super::params::ParamTable;
-use super::rights::require_maintain;
 use super::{coerce, dispatch, expr, params, types};
 use crate::diag;
 use crate::extra_stmt::{ExtraStatement, MaintenanceOption, MaintenanceTarget, ReindexKind};
@@ -121,18 +120,6 @@ fn check_database(b: &Binder, qn: &QualName) -> Result<()> {
     }
 }
 
-/// Resolve a table, view, or matview name (PG `RangeVarGetRelidExtended`): returns a copy of the
-/// catalog entry and the name's position. 42P01 when missing.
-fn resolve_relation(b: &mut Binder, name: &ObjectName) -> Result<(Relation, Option<u32>)> {
-    let qn = b.qual(name)?;
-    check_database(b, &qn)?;
-    let env: &CatalogEnv = b.env;
-    match env.resolve_relation(qn.schema.as_deref(), &qn.name) {
-        Ok(rel) => Ok((rel.clone(), qn.pos)),
-        Err(e) => Err(diag::with_position(e, qn.pos)),
-    }
-}
-
 /// Relation kinds that VACUUM / ANALYZE / CLUSTER / REINDEX TABLE act on.
 fn is_table_like(kind: RelKind) -> bool {
     matches!(kind, RelKind::Table | RelKind::PartitionedTable | RelKind::MatView)
@@ -151,17 +138,6 @@ fn kind_plural(kind: RelKind) -> &'static str {
         RelKind::ForeignTable => "foreign tables",
         RelKind::Toast => "TOAST tables",
     }
-}
-
-/// PG's skip WARNING for a maintenance command that names a relation it cannot process.
-fn skip_warning(b: &mut Binder, rel_name: &str, verb: &str) {
-    // PG `ereport(WARNING)` without an errcode: SQLSTATE 01000 (ERRCODE_WARNING), not 00000.
-    let w = PgError::new(
-        SqlState::WARNING,
-        format!("skipping \"{rel_name}\" --- cannot {verb} non-tables or special system tables"),
-    )
-    .with_severity(Severity::Warning);
-    b.notice(w);
 }
 
 /// A channel name: folded and truncated like any identifier (`b.ident`); empty is 22023.

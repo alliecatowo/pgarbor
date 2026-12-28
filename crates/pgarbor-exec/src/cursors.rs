@@ -835,7 +835,7 @@ pub fn listed(session: SessionKey) -> Vec<CursorRow> {
 pub fn active_sort_memory(session: SessionKey) -> Vec<(String, u64, u64, u64)> {
     let mut out = Vec::new();
     REGISTRY.with(|r| {
-        for ((s, _), p) in r.borrow().iter().filter(|((s, _), _)| *s == session) {
+        for (_, p) in r.borrow().iter().filter(|((s, _), _)| *s == session) {
             if let Ok(src) = p.source.try_borrow() {
                 if let Source::Query(q) = &*src {
                     let mut bufs = Vec::new();

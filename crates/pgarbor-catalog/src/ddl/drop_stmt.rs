@@ -68,8 +68,6 @@ use crate::snapshot::{ClassRef, UserTypeRef};
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState, FIRST_NORMAL_OID};
 use pgarbor_types::catalog_data::{builtin_type, ProcKind};
-use pgarbor_types::context::TypeEnv;
-use pgarbor_types::names::{display_name, format_type};
 use pgarbor_types::resolve::func::{signature_string, FuncCandidate};
 use std::collections::HashSet;
 

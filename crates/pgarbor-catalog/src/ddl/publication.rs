@@ -4,7 +4,7 @@
 //! (`PublicationAddTables`, `publication_add_relation`, `publication_add_schema`).
 
 use super::ext_operator::def_string;
-use super::ext_spec::{AlterExt, DefItem, DefVal, PubMemberOp, PubTableSpec};
+use super::ext_spec::{AlterExt, DefItem, PubMemberOp, PubTableSpec};
 use super::schema::{check_can_set_role, check_database_create};
 use super::range_type::conflicting_options;
 use crate::acl::RoleGraph;
@@ -650,6 +650,7 @@ fn column_list(rel: &Relation, names: &[String]) -> Result<Vec<i16>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ddl::ext_spec::DefVal;
 
     fn opt(name: &str, value: Option<&str>) -> DefItem {
         DefItem { name: name.into(), value: value.map(|v| DefVal::Str(v.into())), pos: None, arg_pos: None }

@@ -1,7 +1,6 @@
 //! Calls and times of the triggers a query fires, for `EXPLAIN ANALYZE` (PG `ExplainPrintTriggers`).
 use std::time::Duration;
 
-use pgarbor_catalog::model::ConstraintKind;
 use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_common::Oid;
 use pgarbor_plan::explain_fmt::{TriggerActual, TriggerReport};

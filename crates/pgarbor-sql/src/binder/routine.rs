@@ -136,12 +136,6 @@ impl BodySource {
         BodySource { text: body.value.clone(), first, quoted }
     }
 
-    /// A body given directly by the caller, starting at position 1.
-    #[cfg(test)]
-    pub(super) fn plain(text: &str) -> BodySource {
-        BodySource { text: text.to_string(), first: Some(1), quoted: false }
-    }
-
     /// Statement position of character `idx` of the value.
     pub(super) fn position(&self, idx: usize) -> Option<u32> {
         let doubled = if self.quoted { self.text.chars().take(idx).filter(|c| *c == '\'').count() } else { 0 };
@@ -961,7 +955,9 @@ fn validate(
         }
         return Err(PgError::unimplemented("SQL-37", "C language functions"));
     }
-    let Some(source) = source else { return Ok(()) };
+    if source.is_none() {
+        return Ok(());
+    }
     // `plpgsql_validator` refuses a shell type, a pseudo-type, even when bodies are not checked.
     let shell = |ty: Oid| pgarbor_types::TypeEnv::type_info(b.env, ty).is_some_and(|t| t.is_shell());
     let refused = if shell(f.ret) {

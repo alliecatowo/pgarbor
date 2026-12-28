@@ -15,7 +15,7 @@ use pgarbor_common::{BranchId, CommitSeq, Oid, PgError, Result, Severity, SqlSta
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
-use pgarbor_common::time::{Instant, SystemTime, UNIX_EPOCH};
+use pgarbor_common::time::Instant;
 
 /// Lock-free atomic mirrors of hot `Activity` fields (`txn`, `backend_xid`, `xid_commit_seq`, `state`).
 /// Stored inline inside `Interrupts` (which is already private-field) so external struct literals

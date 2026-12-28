@@ -20,7 +20,7 @@ use super::placeholder::Computed;
 use super::relids::{NullSets, Relids, ABOVE};
 use crate::context::PlannerState;
 use crate::join::sort_key;
-use crate::logical::{LogicalNode, LogicalPlan, LogicalScan, ScanSource};
+use crate::logical::{LogicalNode, LogicalPlan, LogicalScan};
 use crate::plan::JoinType;
 use crate::pushdown::{is_strict_for_rels, is_volatile};
 
@@ -196,10 +196,6 @@ impl Clause {
         }
     }
 
-    pub fn is_or(&self) -> bool {
-        matches!(&self.expr.kind, ExprKind::Bool(b) if b.op == BoolOp::Or)
-    }
-
     /// Whether one operand belongs to `outer` and the other to `inner`; then whether the left one is the outer one
     /// (PG `clause_sides_match_join`).
     pub fn sides(&self, outer: Relids, inner: Relids) -> Option<bool> {
@@ -330,11 +326,6 @@ impl Problem {
 
     pub fn entry_mut(&mut self, id: u32) -> Option<&mut Entry> {
         self.entries.get_mut(id as usize).and_then(Option::as_mut)
-    }
-
-    /// Whether clause `id` holds a sub-select.
-    pub fn has_plan(&self, id: usize) -> bool {
-        self.clauses[id].expr.any(&mut |e| matches!(e.kind, ExprKind::SubPlan(_) | ExprKind::SubLink(_)))
     }
 
     /// Whether clause `id` holds a sub-select that cannot be pushed into a parameterized scan of `inner`.
@@ -1070,11 +1061,6 @@ impl Problem {
     /// The expression `x IS NOT NULL` for `x = x`.
     pub fn not_null(e: BoundExpr) -> BoundExpr {
         BoundExpr::new(ExprKind::NullTest(Box::new(NullTest { arg: e, is_null: false, row_semantics: false })), TypeId::BOOL)
-    }
-
-    /// Whether some entry reads columns of others.
-    pub fn has_lateral(&self) -> bool {
-        self.entries.iter().flatten().any(|e| !e.reads.is_empty()) || self.computed.iter().any(|c| !c.reads.is_empty())
     }
 
     /// Which entries have to be joined first because others read their columns (PG `create_lateral_join_info`).

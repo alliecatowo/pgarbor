@@ -42,7 +42,7 @@ use pgarbor_common::Result;
 use pgarbor_types::{oids, registry};
 use sqlparser::ast::{
     AccessExpr, DataType, Expr, Ident, Query, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TrimWhereField,
-    Value, WildcardAdditionalOptions,
+    WildcardAdditionalOptions,
 };
 
 use super::context::{Binder, BoundArg, ExprCtx};

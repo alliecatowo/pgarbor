@@ -17,7 +17,7 @@
 //! * [`row_key_bytes`]: `keycodec::encode_key_vec` over selected slots of a row with ascending
 //!   NULLS-equal semantics: equal SQL values (NULL = NULL) <=> equal bytes; used as hash keys by
 //!   DISTINCT, set operations, aggregation, hash join.
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_plan::plan::SortKeySpec;
 use pgarbor_sql::ir::{BoundExpr, OpRef};
 use pgarbor_types::compare::cmp_sort;

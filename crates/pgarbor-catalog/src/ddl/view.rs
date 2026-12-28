@@ -49,7 +49,6 @@
 //! views) go through `alter_column::set_column_default`, which accepts views.
 use super::common::MAX_COLUMNS;
 use super::spec::*;
-use crate::builtin;
 use crate::env::CatalogEnv;
 use crate::errors;
 use crate::model::*;

@@ -112,9 +112,8 @@ use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::TypeEnv;
 use pgarbor_sql::deparse::expr::deparse_expr;
 use pgarbor_sql::deparse::{ColumnNamer, DeparseCtx, DeparseOptions};
-use pgarbor_types::catalog_data::AggKind;
 use pgarbor_sql::ir::{
-    Aggref, BoolOp, BoundExpr, ColumnRef, ExplainOptions, ExprKind, FrameBound, FrameExclusion, FrameUnits, OpExpr, OuterRef,
+    BoolOp, BoundExpr, ColumnRef, ExplainOptions, ExprKind, FrameBound, FrameExclusion, FrameUnits, OpExpr, OuterRef,
     SubLinkKind, SubPlanRef, XmlOp,
 };
 use pgarbor_types::text::format::quote_identifier;
@@ -1455,7 +1454,7 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
                     exprs.push(e);
                 }
             }
-            for mg in &m.merge {
+            if let Some(mg) = &m.merge {
                 exprs.extend(mg.on_condition.iter());
             }
             for action in m.merge.iter().flat_map(|mg| &mg.actions) {

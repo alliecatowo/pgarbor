@@ -46,13 +46,11 @@
 //!   `procedure` / `aggregate`. The table above is followed for the type words only.
 //! - Role, database, schema, tablespace, extension, language, access method and rule names are
 //!   printed UNQUOTED (`NameStr`); collation and relation names use `quote_qualified_identifier`.
-use crate::builtin;
 use crate::ddl::function::format_signature;
 use crate::env::CatalogEnv;
 use crate::model::{ObjClass, ObjectAddress, RelKind, SYSTEM_COLUMNS};
 use pgarbor_common::{Oid, Result};
 use pgarbor_types::catalog_data::{self, ProcKind};
-use pgarbor_types::names::format_type;
 use pgarbor_types::text::format::quote_identifier;
 
 /// PG `getObjectDescription` (module docs). `Ok(None)` if the object does not exist.
@@ -217,8 +215,7 @@ pub fn type_description(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option
         | ObjClass::Transform
         | ObjClass::ForeignDataWrapper
         | ObjClass::ForeignServer
-        | ObjClass::UserMapping
-        | ObjClass::EventTrigger => crate::ext::type_description_ext(env, addr).flatten(),
+        | ObjClass::UserMapping => crate::ext::type_description_ext(env, addr).flatten(),
         ObjClass::AccessMethod => env.access_method_display_name(addr.oid).map(|_| "access method"),
         ObjClass::Rewrite => (snap.relation(addr.oid).is_some_and(|r| r.view.is_some())
             || user_rule(snap, addr.oid).is_some())
@@ -387,6 +384,7 @@ pub(crate) fn default_acl_objects(objtype: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::builtin;
     use crate::ddl::spec::{ColumnSpec, ConstraintSpec, ConstraintSpecKind, CreateTableSpec};
     use crate::model::{Persistence, StoredExpr};
     use crate::testing;

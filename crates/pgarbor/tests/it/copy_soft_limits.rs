@@ -8,7 +8,7 @@ use crate::support;
 use pgarbor::{CopyChannel, CopyDirection, Database};
 use pgarbor_common::Result;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{rows, session};
 
 struct Input(VecDeque<Vec<u8>>);
 

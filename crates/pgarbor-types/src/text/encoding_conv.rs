@@ -438,7 +438,7 @@ fn jis_of_sjis(c1: u8, c2: u8) -> Jis {
         Jis::X0208(a, b)
     };
     match code {
-        ..0xeb3f => Jis::X0208(euc_first(c1, 0x9f, c2), euc_second(c2)),
+        ..=0xeb3e => Jis::X0208(euc_first(c1, 0x9f, c2), euc_second(c2)),
         0xeb40..0xf040 | 0xfc4c..=0xfcfc => alternate(EUC_ALTERNATE),
         0xf040..0xf540 => Jis::X0208(euc_first(c1.wrapping_sub(0x6f), 0xf3, c2), euc_second(c2)),
         0xf540..0xfa40 => Jis::X0212(euc_first(c1.wrapping_sub(0x74), 0xf3, c2), euc_second(c2)),
@@ -453,7 +453,7 @@ fn jis_of_sjis(c1: u8, c2: u8) -> Jis {
             }
         }
         // 0xeb3f is in none of PostgreSQL's ranges and is not a character.
-        _ => Jis::X0208(c1, c2),
+        0xeb3f => Jis::X0208(c1, c2),
     }
 }
 

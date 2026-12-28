@@ -7,7 +7,7 @@
 //! wrap widths, then prints the header lines and the data lines with the same marks psql uses for
 //! wrapped (`…`, `.`) and continued (`↵`, `+`) cells.
 use crate::ctx::CliError;
-use crate::table::{display_width, Expanded, Format, LineStyle, Separator, Style, Table, UniRule, XHeaderWidth};
+use crate::table::{display_width, Expanded, Format, LineStyle, Separator, Style, Table, XHeaderWidth};
 
 /// psql `printTextRule`: which horizontal rule a [`LineRule`] describes.
 const TOP: usize = 0;
@@ -707,7 +707,6 @@ pub fn aligned_vertical(t: &Table, style: &Style, output_columns: usize) -> Stri
         out.push('\n');
     }
 
-    let output_columns = output_columns;
     let mut swidth: i64;
     let mut dwidth_final = dwidth as i64;
     // The widths of the record layout (psql `print_aligned_vertical`, aligned and wrapped only).

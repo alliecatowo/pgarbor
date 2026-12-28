@@ -1007,8 +1007,7 @@ fn f_jsonb_array_element(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     })
 }
 
-fn f_jsonb_array_element_text(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
-    let enc = db_encoding(ctx);
+fn f_jsonb_array_element_text(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let j = jsonb_arg(&args[0])?;
     match array_elem(j, int4_arg(&args[1])?) {
         Some(v) => Ok(text_datum_or_null(jsonb_as_text(v)?)),

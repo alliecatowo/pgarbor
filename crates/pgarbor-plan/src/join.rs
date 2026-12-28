@@ -43,7 +43,7 @@ use std::borrow::Cow;
 use pgarbor_catalog::index_am::opclass_family;
 use pgarbor_catalog::model::IndexMethod;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
-use pgarbor_sql::ir::{BoundExpr, CollateExpr, ColumnRef, ExprKind, OpExpr, OpRef, OuterRef};
+use pgarbor_sql::ir::{BoundExpr, CollateExpr, ColumnRef, ExprKind, OpRef, OuterRef};
 use pgarbor_types::catalog_data::{builtin_operator, BuiltinOperator};
 use pgarbor_types::compare::{has_equality_key, is_hashable, is_orderable};
 use pgarbor_types::{oids, TypeId};
@@ -1125,7 +1125,6 @@ fn plan_lateral_join(st: &mut PlannerState, j: &LogicalJoin, quals: Vec<BoundExp
     let cost_with = |inner: Input| nested(outer, inner, pairs, filter, false);
     let mut cost = cost_with(inner);
     let options = &st.ctx.options;
-    let mut right = right;
     if param_exprs.is_empty() {
         let kept = cost_with(inner.kept(options.work_mem));
         if options.enable_material && !keeps_rows(&right) && kept.total < cost.total {
@@ -1637,7 +1636,7 @@ mod tests {
     use pgarbor_catalog::testing;
     const INT4: pgarbor_common::Oid = 23;
     use pgarbor_common::Oid;
-    use pgarbor_sql::ir::OpRef;
+    use pgarbor_sql::ir::{OpExpr, OpRef};
     use pgarbor_types::catalog_data::Volatility;
 
     const INT4_EQ: Oid = 96;

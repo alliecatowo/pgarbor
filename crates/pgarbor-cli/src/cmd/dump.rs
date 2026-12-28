@@ -957,7 +957,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
     let mut indexes_first=false;
     if !args.data_only && !args.schema_only && !table_ddl.is_empty() {
         let oids=table_ddl.iter().map(|t|t.oid.as_str()).collect::<Vec<_>>().join(", ");
-        indexes_first=!text_rows(s,&format!("SELECT 1 FROM pg_attribute a JOIN pg_type t ON t.oid=a.atttypid LEFT JOIN pg_type e ON e.oid=t.typelem WHERE a.attrelid IN ({oids}) AND a.attnum>0 AND NOT a.attisdropped AND (t.oid=2205 OR e.oid=2205 OR t.typtype='c' OR e.typtype='c') LIMIT 1"))?.is_empty();
+        indexes_first = !text_rows(s,&format!("SELECT 1 FROM pg_attribute a JOIN pg_type t ON t.oid=a.atttypid LEFT JOIN pg_type e ON e.oid=t.typelem WHERE a.attrelid IN ({oids}) AND a.attnum>0 AND NOT a.attisdropped AND (t.oid=2205 OR e.oid=2205 OR t.typtype='c' OR e.typtype='c') LIMIT 1"))?.is_empty();
     }
     let mut after_rows=Vec::new();
     for (builds_index,ddl) in constraints.into_iter().chain(indexes.into_iter().map(|ddl|(true,ddl))) {

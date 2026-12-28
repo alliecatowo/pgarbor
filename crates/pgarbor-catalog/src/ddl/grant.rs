@@ -211,17 +211,6 @@ impl<'a> CatalogTxn<'a> {
         }
     }
 
-    /// The tables of a schema must be those of a user schema: system relations have no ACL storage.
-    fn grant_check_schema(&self, snap: &CatalogSnapshot, ns: Oid) -> Result<()> {
-        if self.data().namespaces.contains_key(&ns) {
-            return Ok(());
-        }
-        match snap.namespace(ns) {
-            Some(n) => Err(errors::system_catalog_permission(&n.name)),
-            None => Err(errors::cache_lookup_failed("schema", ns)),
-        }
-    }
-
     /// Resolve one object address to a stored, user-owned object.
     fn grant_resolve(&self, snap: &CatalogSnapshot, addr: &ObjectAddress) -> Result<Found> {
         let data = self.data();

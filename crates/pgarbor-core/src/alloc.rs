@@ -25,7 +25,7 @@ use crate::shared_keys::SHARED_DATABASE_OID;
 use crate::txn::Txn;
 use pgarbor_common::page;
 use pgarbor_common::page::PageFill;
-use pgarbor_common::{BranchId, KvRead, Oid, PgError, RelId, Result, SpaceId, SqlState, FIRST_NORMAL_OID, TxnId};
+use pgarbor_common::{BranchId, KvRead, Oid, PgError, RelId, Result, SqlState, FIRST_NORMAL_OID, TxnId};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::ops::{Bound, Range};
@@ -644,19 +644,8 @@ pub(crate) fn place_slot(txn: &Txn, relid: RelId, size: u32, reserve: u32) -> Re
 
 /// A slot on page `block` of `relid` for an update of a row there, and the slots whose line pointers pruning
 /// freed. The flag asks to call again with a horizon: nothing was taken, the page is due to be pruned.
-/// When `append_if_full` is true and no slot fits on `block` (and pruning is not pending), allocates a new
-/// slot via `place` under the same table lock to avoid a second lock acquisition.
-pub(crate) fn place_on_page(
-    txn: &Txn,
-    relid: RelId,
-    block: u64,
-    size: u32,
-    reserve: u32,
-    horizon: Option<u64>,
-) -> Result<(Option<u64>, Vec<u64>, bool)> {
-    place_on_page_inner(txn, relid, block, size, reserve, horizon, false)
-}
-
+/// If no slot fits on `block` (and pruning is not pending), allocates a new slot via `place` under the same
+/// table lock to avoid a second lock acquisition.
 pub(crate) fn place_on_page_or_append(
     txn: &Txn,
     relid: RelId,

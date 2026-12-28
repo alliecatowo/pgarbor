@@ -2,7 +2,6 @@
 //! `exec_stmt_fetch`, `exec_stmt_close`, `exec_stmt_forc`) over [`crate::cursors`] portals.
 use pgarbor_types::text::format::quote_identifier;
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
 
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::ir::BoundStatement;

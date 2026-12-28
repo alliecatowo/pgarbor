@@ -12,7 +12,7 @@
 //! locales; ICU 76 versions `153.128[.x]`).
 use crate::builtin;
 use crate::ddl::ext_operator::{def_bool, def_string, func_rettype, lookup_func_exact, lookup_func_ref, resolve_tn};
-use crate::ddl::{contrib, locale};
+use crate::ddl::locale;
 use crate::ddl::ext_run::resolve_ext_object;
 use crate::ddl::ext_spec::*;
 use crate::env::CatalogEnv;

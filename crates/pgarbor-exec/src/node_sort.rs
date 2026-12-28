@@ -18,7 +18,7 @@
 //! with ties emits nothing. Output row = input row. Int8 limit values (`Datum::Int8`).
 use std::cmp::Ordering;
 
-use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_common::{PgError, Result};
 use pgarbor_plan::explain_fmt::{ScanCounters, SortMethod, SortReport, Space};
 use pgarbor_plan::plan::{LimitNode, PlanNode, SortNode};
 use pgarbor_sql::ir::BoundExpr;
@@ -28,8 +28,6 @@ use crate::build::BuildCtx;
 use crate::error;
 use crate::eval::eval;
 use crate::memory_model::work_mem;
-use crate::node_window::same_keys;
-use pgarbor_types::context::TypeEnv;
 use crate::runtime::{Executor, Row, RowPosition, RowSource, Walk};
 use crate::sort_space::SortSpace;
 use crate::sortutil::{compare_keys, eval_keys, sort_rows, SortKeyRt, TopN};

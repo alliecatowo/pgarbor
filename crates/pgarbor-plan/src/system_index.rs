@@ -5,7 +5,7 @@
 use pgarbor_catalog::builtin::{self, relid, system_statistics};
 use pgarbor_catalog::env::CatalogEnv;
 use pgarbor_catalog::model::Index;
-use pgarbor_common::{Oid, PgError, Result, FIRST_NORMAL_OID};
+use pgarbor_common::{Oid, FIRST_NORMAL_OID};
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
 
 use pgarbor_types::catalog_data::Volatility;

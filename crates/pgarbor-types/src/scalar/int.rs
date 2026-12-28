@@ -20,7 +20,7 @@
 //! recv requires exactly that many bytes.
 use crate::context::IoCtx;
 use crate::datum::{type_mismatch, Datum, TypeId};
-use crate::io::{invalid_binary, invalid_input_syntax};
+use crate::io::invalid_input_syntax;
 use crate::oids::{INT2, INT4, INT8};
 use pgarbor_common::{PgError, Result, SqlState};
 
@@ -49,15 +49,6 @@ impl IntKind {
             IntKind::I2 => 16,
             IntKind::I4 => 32,
             IntKind::I8 => 64,
-        }
-    }
-
-    /// Binary width in bytes.
-    fn width(self) -> usize {
-        match self {
-            IntKind::I2 => 2,
-            IntKind::I4 => 4,
-            IntKind::I8 => 8,
         }
     }
 

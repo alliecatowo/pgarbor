@@ -20,7 +20,7 @@ use pgarbor_catalog::partition::{self, BoundPositions, PartitionBound, RangeValu
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::context::IoConfig;
-use pgarbor_types::{io, oids, Datum, IoCtx, TypeEnv, TypeId};
+use pgarbor_types::{io, Datum, IoCtx, TypeEnv, TypeId};
 use sqlparser::ast::{
     CreateTable, Expr, ForValues, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectName, ObjectNamePart, OnCommit,
     PartitionBoundValue,

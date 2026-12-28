@@ -25,7 +25,6 @@ use crate::compare::{pg_hash_bytes, pg_hash_bytes_extended};
 use crate::context::{FuncCtx, IoCtx};
 use crate::datum::{Datum, Interval, TypeId, type_mismatch};
 use crate::func::FuncImpl;
-use crate::io::invalid_binary;
 use pgarbor_common::{PgError, Result, SqlState};
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicI64, Ordering as MemOrdering};

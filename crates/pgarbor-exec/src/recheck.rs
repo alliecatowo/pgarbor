@@ -212,7 +212,7 @@ impl Recheck {
             }
             Recheck::Join(join) => join.tests(slot, &reads),
             Recheck::Kept | Recheck::KeptRows { .. } => true,
-            Recheck::Result { .. } | Recheck::KeptRows { .. } | Recheck::Unknown => false,
+            Recheck::Result { .. } | Recheck::Unknown => false,
         }
     }
 

@@ -43,7 +43,7 @@
 //!   DEFERRABLE`), only valid for PK/UNIQUE/FK. CHECK + DEFERRABLE or a contradictory repeat is 42601
 //!   `misplaced DEFERRABLE clause`, positioned at the clause (oracle).
 use pgarbor_catalog::ddl::spec::{ConstraintSpec, ConstraintSpecKind, IndexKeySpec, SELF_REL};
-use pgarbor_catalog::model::{FkAction, FkMatch, IndexMethod};
+use pgarbor_catalog::model::{FkAction, FkMatch};
 use pgarbor_catalog::StoredExpr;
 use pgarbor_catalog::ddl::inherit::reads_whole_row;
 use pgarbor_catalog::ddl::spec::ChildCheck;

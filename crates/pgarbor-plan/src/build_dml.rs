@@ -1506,7 +1506,7 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
     st.changed_scan = Some((st.current_level(), upd.target_rt));
     let res = dml_input(st, &upd.range_table, upd.target_rt, &upd.from, &upd.policies, upd.where_.as_ref(), &extras);
     st.changed_scan = None;
-    let (mut input, from_vars) = res?;
+    let (input, from_vars) = res?;
     // A constant false WHERE excludes every member, and none is opened.
     if !upd.where_.as_ref().is_some_and(BoundExpr::is_false_const) {
         refuse_foreign_members(st, target.oid, &input, "update")?;
@@ -1594,7 +1594,7 @@ fn plan_delete_inner(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNod
     st.changed_scan = Some((st.current_level(), del.target_rt));
     let res = dml_input(st, &del.range_table, del.target_rt, &del.using, &del.policies, del.where_.as_ref(), &extras);
     st.changed_scan = None;
-    let (mut input, from_vars) = res?;
+    let (input, from_vars) = res?;
     // A constant false WHERE excludes every member, and none is opened.
     if !del.where_.as_ref().is_some_and(BoundExpr::is_false_const) {
         refuse_foreign_members(st, target.oid, &input, "delete from")?;

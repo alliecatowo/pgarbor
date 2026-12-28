@@ -72,7 +72,6 @@
 use std::collections::HashMap;
 use std::ops::Bound;
 
-use pgarbor_catalog::model::IndexMethod;
 use pgarbor_common::kv::prefix_upper_bound;
 use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 use pgarbor_core::locks::LockMode;
@@ -1162,7 +1161,7 @@ mod tests {
     use crate::memtxn::MemTxn;
     use crate::runtime::Runtime;
     use crate::tabledesc::{ColDesc, IdxKeyDesc};
-    use pgarbor_catalog::model::RelKind;
+    use pgarbor_catalog::model::{IndexMethod, RelKind};
     use pgarbor_types::context::IoConfig;
     use pgarbor_types::keycodec::KeyColumn;
     use std::cell::Cell;

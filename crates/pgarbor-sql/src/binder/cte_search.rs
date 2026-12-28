@@ -350,7 +350,6 @@ impl Clauses {
         if let Some(c) = &self.cycle {
             c.mark_values(b)?;
         }
-        let position = self.position().unwrap_or(0);
         let unsupported_side = |side: &str| {
             let m = format!("with a SEARCH or CYCLE clause, the {side} side of the UNION must be a SELECT");
             error(SqlState::FEATURE_NOT_SUPPORTED, m, 0)

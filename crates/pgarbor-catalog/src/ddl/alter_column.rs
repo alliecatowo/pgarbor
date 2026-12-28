@@ -112,7 +112,7 @@ use crate::model::relation::ATTRIBUTE_VERSION_OPTION;
 use crate::model::*;
 use crate::naming;
 use crate::txn::CatalogTxn;
-use pgarbor_common::{Oid, PgError, Result, Severity, SqlState, FIRST_NORMAL_OID};
+use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::{names, registry};
 
 /// Column attribute altered by [`CatalogTxn::set_column_attribute`].

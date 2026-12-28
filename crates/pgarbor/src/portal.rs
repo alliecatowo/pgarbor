@@ -51,7 +51,7 @@ use std::cell::RefCell;
 use crate::row_stream::Outlet;
 use pgarbor_plan::plan::{Plan, PlanKind};
 use pgarbor_sql::ir::BoundStatement;
-use pgarbor_sql::{parse_client, RawStatement};
+use pgarbor_sql::RawStatement;
 use pgarbor_types::io;
 use pgarbor_types::context::RegKind;
 use pgarbor_types::registry;

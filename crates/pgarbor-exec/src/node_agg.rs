@@ -824,7 +824,7 @@ impl PartialGroups {
     }
 }
 
-pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+pub fn build_aggregate(_node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     let nkeys = n.group_keys.len();
     let grouping = n.grouping_sets.is_some();
     if grouping && nkeys > MAX_MASK_KEYS {

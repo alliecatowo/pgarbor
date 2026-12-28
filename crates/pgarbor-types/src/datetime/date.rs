@@ -38,7 +38,6 @@ use crate::datum::{
     TIMESTAMP_NEG_INFINITY,
 };
 use crate::func::{FuncImpl, ScalarFn};
-use crate::io::invalid_binary;
 use pgarbor_common::{PgError, Result, SqlState};
 use std::cmp::Ordering;
 

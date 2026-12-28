@@ -22,8 +22,8 @@ use super::relids::Relids;
 use crate::context::{Below, PlannerState};
 use crate::partprune::PruneTree;
 use crate::plan::{
-    AggCall, AggSplit, AggStrategy, AggregateNode, AppendNode, DistinctNode, DistinctStrategy, Estimate, FilterNode, FrameSpec, GatherNode, HashJoinNode, LimitNode, MaterializeNode, MemoizeNode,
-    MergeJoinNode, MergeKey, NestedLoopNode, NodeKind, OutCol, PlanNode, ProjectNode, Prop, PropValue, ResultNode, SortKeySpec, SortNode, WindowAggNode, WindowCall,
+    AggStrategy, AggregateNode, AppendNode, DistinctNode, DistinctStrategy, Estimate, FilterNode, GatherNode, HashJoinNode, LimitNode, MaterializeNode, MemoizeNode,
+    MergeJoinNode, MergeKey, NestedLoopNode, NodeKind, OutCol, PlanNode, ProjectNode, Prop, PropValue, ResultNode, SortKeySpec, SortNode,
 };
 use crate::pushdown::is_volatile;
 use crate::wanted::Wanted;
@@ -985,7 +985,7 @@ impl PlannerInfo {
         let join_type = join.jointype.executed();
         let layout = crate::join::join_layout(&outer, &inner, join_type);
         let qual = crate::qual_order::filter(st, own);
-        let (outer_len, inner_len) = (outer.vars.len(), inner.vars.len());
+        let outer_len = outer.vars.len();
         let padding = self.padding(join, best_path.relids, &outer, &inner).map(|(mut vars, mut out)| {
             let keep = match join.jointype {
                 JoinType::Anti => orig_inner_len,
@@ -1055,136 +1055,6 @@ fn renamed_column(st: &PlannerState, e: BoundExpr) -> BoundExpr {
 fn name_of(input: &PlanNode, e: &BoundExpr) -> OutCol {
     let known = input.vars.iter().position(|v| v == e).and_then(|i| input.out.get(i));
     known.cloned().unwrap_or_else(|| OutCol { name: "?column?".to_string(), ty: e.ty })
-}
-
-/// PG `create_group_plan` (src/backend/optimizer/plan/createplan.c).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn create_group_plan(
-    st: &mut PlannerState,
-    input: PlanNode,
-    group_keys: Vec<BoundExpr>,
-    having: Option<BoundExpr>,
-    expected_groups: Vec<f64>,
-    key_order: Vec<usize>,
-    out: Vec<OutCol>,
-    vars: Vec<BoundExpr>,
-    est: Estimate,
-) -> PlanNode {
-    let ordering = input.ordering.clone();
-    let kind = NodeKind::Aggregate(Box::new(AggregateNode {
-        split: AggSplit::Simple,
-        strategy: AggStrategy::Sorted,
-        input,
-        group_keys,
-        aggs: Vec::new(),
-        grouping_sets: None,
-        rollups: Vec::new(),
-        dependent: Vec::new(),
-        key_order,
-        expected_groups,
-        having,
-    }));
-    let mut node = st.new_node(kind, out);
-    node.vars = vars;
-    node.est = est;
-    node.ordering = ordering;
-    node
-}
-
-/// PG `create_upper_unique_plan` (src/backend/optimizer/plan/createplan.c).
-pub(crate) fn create_upper_unique_plan(
-    st: &mut PlannerState,
-    input: PlanNode,
-    strategy: DistinctStrategy,
-    key_slots: Vec<u32>,
-    collations: Vec<Oid>,
-    est: Estimate,
-) -> PlanNode {
-    let (out, vars, ordering) = (input.out.clone(), input.vars.clone(), input.ordering.clone());
-    let kind = NodeKind::Distinct(Box::new(DistinctNode { strategy, input, key_slots, collations }));
-    let mut node = st.new_node(kind, out);
-    node.vars = vars;
-    node.est = est;
-    node.ordering = if strategy == DistinctStrategy::Sorted { ordering } else { Vec::new() };
-    node
-}
-
-/// PG `create_agg_plan` (src/backend/optimizer/plan/createplan.c).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn create_agg_plan(
-    st: &mut PlannerState,
-    input: PlanNode,
-    strategy: AggStrategy,
-    split: AggSplit,
-    group_keys: Vec<BoundExpr>,
-    aggs: Vec<AggCall>,
-    having: Option<BoundExpr>,
-    expected_groups: Vec<f64>,
-    dependent: Vec<usize>,
-    key_order: Vec<usize>,
-    out: Vec<OutCol>,
-    vars: Vec<BoundExpr>,
-    est: Estimate,
-) -> PlanNode {
-    let ordering = if matches!(strategy, AggStrategy::Sorted) { input.ordering.clone() } else { Vec::new() };
-    let kind = NodeKind::Aggregate(Box::new(AggregateNode {
-        split,
-        strategy,
-        input,
-        group_keys,
-        aggs,
-        grouping_sets: None,
-        rollups: Vec::new(),
-        dependent,
-        key_order,
-        expected_groups,
-        having,
-    }));
-    let mut node = st.new_node(kind, out);
-    node.vars = vars;
-    node.est = est;
-    node.ordering = ordering;
-    node
-}
-
-/// PG `create_windowagg_plan` (src/backend/optimizer/plan/createplan.c).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn create_windowagg_plan(
-    st: &mut PlannerState,
-    input: PlanNode,
-    partition_by: Vec<BoundExpr>,
-    order_by: Vec<SortKeySpec>,
-    frame: FrameSpec,
-    window_name: String,
-    funcs: Vec<WindowCall>,
-    func_vars: Vec<BoundExpr>,
-    func_outs: Vec<OutCol>,
-    run_condition: Option<BoundExpr>,
-    filter: Option<BoundExpr>,
-    top: bool,
-    est: Estimate,
-) -> PlanNode {
-    let mut out = input.out.clone();
-    out.extend(func_outs);
-    let mut vars = input.vars.clone();
-    vars.extend(func_vars);
-    let ordering = input.ordering.clone();
-    let kind = NodeKind::WindowAgg(Box::new(WindowAggNode {
-        input,
-        partition_by,
-        order_by,
-        frame,
-        window_name,
-        funcs,
-        run_condition,
-        filter,
-        top,
-    }));
-    let mut node = st.new_node(kind, out);
-    node.vars = vars;
-    node.est = est;
-    node.ordering = ordering;
-    node
 }
 
 /// PG `create_limit_plan` (src/backend/optimizer/plan/createplan.c).

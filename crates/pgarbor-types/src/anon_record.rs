@@ -231,10 +231,6 @@ pub fn has_key_shape(env: &dyn TypeEnv, ty: TypeId) -> bool {
     }
 }
 
-pub(crate) fn field_count_mismatch() -> PgError {
-    PgError::new(SqlState::DATATYPE_MISMATCH, "record value does not match its column count")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

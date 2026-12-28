@@ -1295,7 +1295,6 @@ mod imp {
         t.put(META_WRITER_HISTORY, &encode_writer_history(&history))?;
         t.put(META_STANDBY_MODE, &[0])?;
         let new_dir = t.root();
-        drop(t);
         w.set_directory_root(new_dir);
         let committed_seq = w.commit()?;
         let after_sb = container.superblock();
@@ -1335,7 +1334,6 @@ mod imp {
             .ok_or_else(|| PgError::internal("page generation counter overflow"))?;
         t.put(META_PAGE_GENERATION, &next.to_le_bytes())?;
         let new_dir = t.root();
-        drop(t);
         w.set_directory_root(new_dir);
         w.commit()?;
         Ok(next)
@@ -1355,7 +1353,6 @@ mod imp {
         let mut t = w.tree(dir_root);
         t.put(&history_key(entry.commit_seq), &encode_history_entry(entry))?;
         let new_dir = t.root();
-        drop(t);
         w.set_directory_root(new_dir);
         w.commit()?;
         Ok(())
@@ -3475,7 +3472,6 @@ mod imp {
             }
         }
         let new_dir = t.root();
-        drop(t);
         w.set_directory_root(new_dir);
         let committed_seq = w.commit()?;
         Ok(PromoteReport {

@@ -36,8 +36,6 @@ use crate::context::SessionEnv;
 use pgarbor_plan::plan::TableRef;
 use pgarbor_sql::ir::RulePrivilege;
 
-const PG_READ_ALL_DATA: Oid = 6181;
-
 /// Object word used in 42501 messages for a relation kind (PG `get_relkind_objtype` + `ObjectTypeString`).
 fn relation_word(kind: RelKind) -> &'static str {
     match kind {
@@ -47,21 +45,6 @@ fn relation_word(kind: RelKind) -> &'static str {
         RelKind::Sequence => "sequence",
         _ => "table",
     }
-}
-
-/// The right to run code in `language` (PG `ExecuteDoStmt`): USAGE of a trusted one, superuser for
-/// an untrusted one, which no grant can stand in for.
-pub(crate) fn require_language_use(se: &SessionEnv, language: &str) -> Result<()> {
-    let snap = se.env.snapshot();
-    let Some(lang) = snap.language_by_name(language) else { return Ok(()) };
-    let user = se.env.current_user();
-    let graph = RoleGraph::build(snap, se.env.database())?;
-    let allowed = graph.is_superuser(user)
-        || lang.trusted && {
-            let acl = effective_acl(AclObject::Language, lang.owner, lang.acl.as_ref())?;
-            privilege_mask(&graph, user, lang.owner, &acl, acl_mode::USAGE, false)? != 0
-        };
-    if allowed { Ok(()) } else { Err(permission_denied_for("language", &lang.name)) }
 }
 
 /// 42P01 for an OID that names no relation or sequence (should not happen after binding).

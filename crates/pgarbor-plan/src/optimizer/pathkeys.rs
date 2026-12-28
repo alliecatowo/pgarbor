@@ -153,7 +153,7 @@ impl PlannerInfo {
                 if !matched_pathkey {
                     break;
                 }
-                (at, matched_pathkey) = (at + 1, false);
+                at += 1;
                 if pathkeys.get(at).is_none_or(|k| k.class != clause_ec) {
                     break;
                 }

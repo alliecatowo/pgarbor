@@ -1,6 +1,6 @@
 //! Text-search catalog projections of the statement snapshot and the pinned builtin metadata.
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
-use crate::builtin::{relid, PG_CATALOG_NAMESPACE};
+use crate::builtin::relid;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::Datum::{Int4, Null, Oid as OidDatum, Text};
 
