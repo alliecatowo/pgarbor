@@ -45,6 +45,52 @@ try {
   await page.getByLabel("SQL query").fill("SELECT sum(tickets) FROM sales;");
   await click("Run");
   await expect(page.locator("td").first()).toHaveText("3515");
+  const editor = page.getByLabel("SQL query");
+  const library = page.getByRole("dialog");
+  const draft = "UPDATE sales SET tickets = 0;";
+  await editor.fill(draft);
+  await click("Saved queries");
+  await library.getByLabel("Query title").fill("Ticket changes");
+  await click("Save query");
+  await expect(library.getByText("1 of 20")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await editor.fill("SELECT 2");
+  await click("Saved queries");
+  await library.getByLabel("Search saved queries").fill("ticket");
+  await click("Ticket changes");
+  expect(
+    await library.evaluate((d) => d.scrollWidth <= d.clientWidth + 1),
+  ).toBe(true);
+  page.once("dialog", (d) => d.dismiss());
+  await click("Load query");
+  await expect(library).toBeVisible();
+  page.once("dialog", (d) => d.accept());
+  await click("Load query");
+  await expect(library).toBeHidden();
+  await expect(editor).toHaveText(draft);
+  await expect(page.locator("td")).toHaveCount(0);
+  await expect(page.getByLabel("Cloud branch")).toHaveValue("main");
+  const [file] = await Promise.all([
+    page.waitForEvent("download"),
+    click("Download SQL"),
+  ]);
+  expect(await readFile(await file.path(), "utf8")).toBe(draft);
+  await file.delete();
+  await editor.fill("SELECT 42");
+  await click("Saved queries");
+  await click("Ticket changes");
+  page.once("dialog", (d) => d.accept());
+  await click("Replace saved query");
+  await expect(library.getByText(/Query saved/)).toBeVisible();
+  await click("Ticket changes");
+  await expect(library.locator("pre").first()).toHaveText("SELECT 42");
+  page.once("dialog", (d) => d.accept());
+  await click("Delete query");
+  await expect(library.getByText("0 of 20")).toBeVisible();
+  await page.keyboard.press("Escape");
+  console.log(
+    "Private saved SQL, mobile search, declined replacement, download, edit and deletion passed",
+  );
   await click("Projects");
   const summary = page.getByLabel("Account overview", { exact: true });
   await expect(summary).toContainText("118 of 120 left");

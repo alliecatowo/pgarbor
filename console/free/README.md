@@ -10,6 +10,12 @@ Set independent random Worker secrets AUTH_SECRET and GATEWAY. Set PGARBOR_FREE_
 
 Usernames are mapped to internal addresses under users.pgarbor.invalid. Never deliver email to those addresses or auto-link another identity by username. Optional email sign-in keeps a separate, explicitly verified address on personal accounts. Existing workplace OIDC is configured in the [tenant guide](../README.md). Issuing Login with PGArbor tokens to third-party apps still requires client registration, consent, revocation and a separate issuer.
 
+## Private saved queries
+
+Apply migration 0029 before deploying the gateway and console. The personal session and project revision scope the library to the current owner. Updates and deletes additionally require a matching query version. SQL execution, preview grants, activity and database exports stay independent. Explicit saves can contain sensitive SQL. Treat the D1 rows as private project data. See [Save and reuse SQL](../../site/content/docs/platform.md#save-and-reuse-sql).
+
+Run `mise exec -- node console/scripts/saved-queries-check.mjs` for quota, isolation, stale revisions, two writers and cascading cleanup. The Cloud onboarding browser test covers the editor, including a canceled replacement and a SQL download.
+
 ## Personal security history
 
 Apply migration 0028 before deploying the gateway and console. Database triggers record changes in the source transaction and retain 200 rows per personal owner. The account owns the history across project deletion. The session-scoped GET at `/api/free/security/events` also requires the workspace owner header. Its public projection omits global sequence numbers and owner IDs. Keep action labels fixed. Never copy credential values, names or untrusted content into them.

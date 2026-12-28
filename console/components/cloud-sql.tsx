@@ -7,6 +7,7 @@ import { PreviewPlan } from "./preview-plan";
 import { ReviewDecision, type Review } from "./preview-reviews";
 import { previewLabel, type Preview } from "./cloud-previews";
 import CloudCatalog, { completions, type Catalog } from "./cloud-catalog";
+import { DownloadSql, SavedQueries } from "./saved-queries";
 import CloudCompare from "./cloud-compare";
 import CloudActivity from "./cloud-activity";
 import { Button } from "./ui/button";
@@ -461,6 +462,25 @@ export default function CloudSql({
                     ? "Test SQL against this revision. Each run starts from a fresh copy."
                     : "Each run starts from the saved branch. Run discards writes. Run & save applies the full editor in one update."}
                 </p>
+              </div>
+              <div className="flex flex-wrap gap-2 px-4 pt-3">
+                {!shared && !preview && (
+                  <SavedQueries
+                    owner={owner}
+                    revision={state.revision}
+                    branch={branch}
+                    text={text}
+                    disabled={busy}
+                    load={(sql) => {
+                      edit(sql);
+                      show([]);
+                      fail("");
+                      setSample("");
+                      report("Query loaded. Review before running.");
+                    }}
+                  />
+                )}
+                <DownloadSql text={text} />
               </div>
               <Editor
                 value={text}

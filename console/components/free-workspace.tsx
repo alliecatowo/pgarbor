@@ -1049,7 +1049,7 @@ export default function FreeWorkspace() {
                     perform(async () => {
                       if (
                         confirm(
-                          "Delete your cloud database, all branches, save history and protected checkpoint? This cannot be undone.",
+                          "Delete your cloud database, all branches, saved queries, save history and protected checkpoint? This cannot be undone.",
                         )
                       ) {
                         await project(user, "DELETE");
