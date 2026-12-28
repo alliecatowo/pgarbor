@@ -382,7 +382,10 @@ fn bind_when(b: &mut Binder, rel: &Relation, t: &CreateTrigger, condition: &Expr
     let mut columns = Vec::new();
     bound.collect_columns(0, &mut columns);
     for c in &columns {
-        check_when_variable(rel, t, c).map_err(|e| PgError { position: Some(c.pos).filter(|p| *p != 0), ..e })?;
+        check_when_variable(rel, t, c).map_err(|mut e| {
+            e.position = Some(c.pos).filter(|p| *p != 0);
+            e
+        })?;
     }
     store_condition(b, rel, &bound, &column_names(rel))
 }

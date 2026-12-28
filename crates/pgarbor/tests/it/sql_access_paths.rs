@@ -532,7 +532,7 @@ fn copy_checks_views_columns_and_policies() {
         let actual = match s.simple_query(sql) {
             Ok(_) => String::from_utf8(output.lock().expect("one thread").clone()).expect("text"),
             Err(e) => {
-                let detail = e.detail.map(|d| format!(": {d}")).unwrap_or_default();
+                let detail = e.detail.clone().map(|d| format!(": {d}")).unwrap_or_default();
                 format!("{} {}{detail}", e.sqlstate.code(), e.message)
             }
         };

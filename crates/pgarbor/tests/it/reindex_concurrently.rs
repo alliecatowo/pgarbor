@@ -103,7 +103,7 @@ fn a_drop_of_the_original_deadlocks_and_the_rebuild_goes_on() {
             scope.spawn(move || {
                 let mut s = session(db, "main");
                 execute(&mut s, &format!("SET deadlock_timeout = '{deadlock_timeout}'"));
-                s.simple_query(sql).map(|_| ()).map_err(|e| e.message)
+                s.simple_query(sql).map(|_| ()).map_err(|e| e.message.clone())
             })
         };
         let reindex = run("REINDEX INDEX CONCURRENTLY y_a", "10s");

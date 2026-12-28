@@ -311,7 +311,7 @@ mod tests {
         b[0] = b'X';
         let e = decode_page(4096, PageId(1), &b).unwrap_err();
         assert_eq!(e.sqlstate, SqlState::DATA_CORRUPTED);
-        assert!(e.detail.unwrap().starts_with("bad page magic 0x"));
+        assert!(e.into_inner().detail.unwrap().starts_with("bad page magic 0x"));
     }
 
     #[test]

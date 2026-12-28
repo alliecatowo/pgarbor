@@ -166,7 +166,9 @@ fn create(cx: &mut Cx<'_>, or_replace: bool, start: &TokenWithSpan) -> Result<Tr
 }
 
 fn unsupported_at(message: &str, position: Option<u32>) -> PgError {
-    PgError { position, ..PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message) }
+    let mut e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message);
+    e.position = position;
+    e
 }
 
 /// PG `TriggerEvents`. A repeated event is reported at the last token the grammar had read: the event
@@ -191,9 +193,9 @@ fn events(cx: &mut Cx<'_>) -> Result<(Vec<TriggerEvent>, Vec<Ident>)> {
             TriggerEvent::Update
         };
         if found.contains(&event) {
-            let near = cx.fail_at(&last);
-            let message = near.message.replacen("syntax error", "duplicate trigger events specified", 1);
-            return Err(PgError { message, ..near });
+            let mut near = cx.fail_at(&last);
+            near.message = near.message.replacen("syntax error", "duplicate trigger events specified", 1);
+            return Err(near);
         }
         found.push(event);
         if !cx.word("OR") {

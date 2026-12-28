@@ -5,7 +5,7 @@
 
 use crate::support;
 
-use pgarbor::{Database, PgError, Session};
+use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
 use support::{execute, rows, session};
 
@@ -38,8 +38,8 @@ fn refused(s: &mut Session, sql: &str) -> (String, String, Option<String>, Optio
     match s.simple_query(sql) {
         Ok(_) => panic!("{sql} must be refused"),
         Err(e) => {
-            let PgError { sqlstate, message, detail, hint, .. } = e;
-            (sqlstate.code().to_string(), message, detail, hint)
+            let inner = e.into_inner();
+            (inner.sqlstate.code().to_string(), inner.message, inner.detail, inner.hint)
         }
     }
 }

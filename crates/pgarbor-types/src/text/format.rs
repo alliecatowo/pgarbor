@@ -747,7 +747,7 @@ mod tests {
     }
 
     fn err(d: Result<Datum>) -> (String, String) {
-        let e = d.err().expect("expected an error");
+        let e = d.err().expect("expected an error").into_inner();
         (e.sqlstate.code().to_string(), e.message)
     }
 

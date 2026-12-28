@@ -12,7 +12,7 @@ fn one(s: &mut Session, sql: &str) -> Datum {
 
 fn error(s: &mut Session, sql: &str) -> (String, String) {
     let e = s.simple_query(sql).expect_err(sql);
-    (e.sqlstate.code().to_string(), e.message)
+    (e.sqlstate.code().to_string(), e.message.clone())
 }
 
 fn new_session(dir: &tempfile::TempDir) -> (Database, Session) {
@@ -212,9 +212,9 @@ fn copy_and_lock_check_the_statement_before_the_table() {
         ("COPY t TO PROGRAM 'cat'", "COPY to or from an external program", "pg_execute_server_program"),
     ] {
         let e = s.simple_query(sql).expect_err(sql);
-        assert_eq!((e.sqlstate.code(), e.message), ("42501", format!("permission denied to {action}")), "{sql}");
+        assert_eq!((e.sqlstate.code(), e.message.clone()), ("42501", format!("permission denied to {action}")), "{sql}");
         let detail = format!("Only roles with privileges of the \"{role}\" role may {action}.");
-        assert_eq!((e.detail, e.hint.as_deref()), (Some(detail), Some(hint)), "{sql}");
+        assert_eq!((e.detail.clone(), e.hint.as_deref()), (Some(detail), Some(hint)), "{sql}");
     }
     let lock = error(&mut s, "LOCK TABLE nope");
     assert_eq!(lock, ("25P01".into(), "LOCK TABLE can only be used in transaction blocks".into()));

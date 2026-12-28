@@ -91,7 +91,7 @@ fn run(cx: &mut ExecContext, sql: &str, args: &[(Datum, TypeId)]) -> Result<SpiR
     let results = spi::in_own_snapshot(cx, |cx| spi::run_text(cx, sql, &types, &values)).map_err(|mut e| {
         // PostgreSQL reports what these statements raise without naming them.
         let line = format!("SQL statement \"{sql}\"");
-        e.context = e.context.and_then(|c| {
+        e.context = e.context.take().and_then(|c| {
             let kept = c.strip_suffix(&line).unwrap_or(&c).trim_end_matches('\n');
             (!kept.is_empty()).then(|| kept.to_string())
         });

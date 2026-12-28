@@ -981,7 +981,7 @@ mod tests {
 
     #[test]
     fn the_libpq_validator_hints_at_the_nearest_option_of_the_catalog() {
-        let hint = |option: &str, catalog| postgresql_fdw_validator(&[option.to_string()], catalog).unwrap_err().hint;
+        let hint = |option: &str, catalog| postgresql_fdw_validator(&[option.to_string()], catalog).unwrap_err().into_inner().hint;
         assert!(postgresql_fdw_validator(&["host=x".into(), "port=1".into()], class_oid::PG_FOREIGN_SERVER).is_ok());
         assert_eq!(hint("hst=x", class_oid::PG_FOREIGN_SERVER).as_deref(), Some("Perhaps you meant the option \"host\"."));
         assert_eq!(hint("hostad=x", class_oid::PG_FOREIGN_SERVER).as_deref(), Some("Perhaps you meant the option \"host\"."));

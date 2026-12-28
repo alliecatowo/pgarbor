@@ -28,7 +28,7 @@ fn setup() -> (Database, Session) {
 
 fn error(s: &mut Session, sql: &str) -> (String, String) {
     let e = s.simple_query(sql).expect_err(sql);
-    (String::from_utf8_lossy(&e.sqlstate.0).into_owned(), e.message)
+    (String::from_utf8_lossy(&e.sqlstate.0).into_owned(), e.message.clone())
 }
 
 fn count(s: &mut Session, sql: &str) -> Datum {
@@ -186,7 +186,7 @@ fn nested_row_locks_apply_the_update_policy_once() {
         "SELECT * FROM (SELECT * FROM (SELECT * FROM t FOR SHARE) y FOR UPDATE) x FOR UPDATE",
     ] {
         let output = s.simple_query(sql).expect(sql);
-        let notices: Vec<_> = output.into_iter().flat_map(|o| o.notices).map(|n| n.message).collect();
+        let notices: Vec<_> = output.into_iter().flat_map(|o| o.notices).map(|n| n.message.clone()).collect();
         assert_eq!(notices, ["f 1", "f 2"], "{sql}");
     }
 }

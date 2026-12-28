@@ -18,7 +18,7 @@ fn composites_with_different_column_types_are_rejected_before_nulls_decide() {
         ("SELECT ROW(NULL::int,'x')::mix_it < ROW(NULL::text,'y')::mix_tt", "integer and text"),
         ("SELECT ROW(NULL::int,'x')::mix_it = ROW(NULL::text,'y')::mix_tt", "integer and text"),
     ] {
-        let text = s.simple_query(query).expect_err(query).message;
+        let text = s.simple_query(query).expect_err(query).message.clone();
         assert_eq!(text, format!("cannot compare dissimilar column types {message} at record column 1"), "{query}");
     }
 }
@@ -67,6 +67,6 @@ fn is_distinct_over_a_composite_compares_fields_like_postgres() {
     assert_eq!(rows(&mut s, "SELECT ROW(1,NULL)::dx_ct1 IS DISTINCT FROM ROW(2,NULL)::dx_ct1"), pgarbor_types::Datum::Bool(true));
     assert_eq!(rows(&mut s, "SELECT ROW(1,'a')::dx_ct1 IS DISTINCT FROM ROW(1,'a')::dx_ct1"), pgarbor_types::Datum::Bool(false));
     assert_eq!(rows(&mut s, "SELECT ROW(1,NULL) IS DISTINCT FROM ROW(1,NULL)::dx_ct1"), pgarbor_types::Datum::Bool(false));
-    let message = s.simple_query("SELECT ROW(1,NULL)::dx_ct1 IS DISTINCT FROM ROW(1,NULL)::dx_ct2").expect_err("types").message;
+    let message = s.simple_query("SELECT ROW(1,NULL)::dx_ct1 IS DISTINCT FROM ROW(1,NULL)::dx_ct2").expect_err("types").message.clone();
     assert_eq!(message, "operator does not exist: integer = text");
 }

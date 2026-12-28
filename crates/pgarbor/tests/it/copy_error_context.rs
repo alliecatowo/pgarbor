@@ -12,7 +12,7 @@ fn copy_context(s: &mut Session, sql: &str, input: &str) -> Option<String> {
     s.set_copy_channel(Some(Box::new(MemChannel { input: Some(input.as_bytes().to_vec()), output: Vec::new() })));
     match s.simple_query(sql) {
         Ok(_) => None,
-        Err(e) => e.context,
+        Err(e) => e.context.clone(),
     }
 }
 

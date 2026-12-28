@@ -813,7 +813,7 @@ mod tests {
     }
 
     fn message(e: PgError) -> String {
-        format!("{}|{}", e.message, e.detail.unwrap_or_default())
+        format!("{}|{}", e.message, e.detail.as_deref().unwrap_or_default())
     }
 
     #[test]

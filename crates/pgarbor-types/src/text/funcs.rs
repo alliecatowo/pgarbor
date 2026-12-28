@@ -1334,7 +1334,7 @@ mod tests {
     #[test]
     fn a_value_and_its_header_stay_under_the_allocation_limit() {
         assert!(check_value_size(1_073_741_819).is_ok());
-        let refused = check_value_size(1_200_000_000).map_err(|e| e.message);
+        let refused = check_value_size(1_200_000_000).map_err(|e| e.into_inner().message);
         assert_eq!(refused, Err("invalid memory alloc request size 1200000004".to_string()));
         assert!(check_value_size(1_073_741_820).is_err());
     }

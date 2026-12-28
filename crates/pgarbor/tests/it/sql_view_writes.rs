@@ -152,7 +152,7 @@ fn rules_need_no_select_on_a_target_that_is_only_written() {
 /// The error of `sql` with its DETAIL.
 fn failure(s: &mut Session, sql: &str) -> (String, Option<String>) {
     let e = s.simple_query(sql).expect_err(sql);
-    (e.message, e.detail)
+    (e.message.clone(), e.detail.clone())
 }
 
 #[test]
@@ -222,7 +222,7 @@ fn a_column_grant_lets_the_role_read_that_column_only() {
         "COPY cg TO STDOUT",
     ] {
         let error = s.simple_query(sql).expect_err(sql);
-        assert_eq!((error.sqlstate.code(), error.message), ("42501", "permission denied for table cg".to_string()), "{sql}");
+        assert_eq!((error.sqlstate.code(), error.message.clone()), ("42501", "permission denied for table cg".to_string()), "{sql}");
     }
 }
 

@@ -29,7 +29,7 @@ fn privileges_on_builtin_schemas_are_stored_and_enforced() {
     assert_eq!((e.sqlstate.code(), e.message.as_str()), ("2BP01", "dependent privileges exist"));
     let e = s.simple_query("DROP ROLE a").unwrap_err();
     assert_eq!(e.sqlstate.code(), "2BP01");
-    assert!(e.detail.unwrap_or_default().contains("privileges for schema pg_catalog"));
+    assert!(e.detail.clone().unwrap_or_default().contains("privileges for schema pg_catalog"));
     // DROP OWNED revokes as the current user, a superuser as the owner: what `a` granted stays, as in PostgreSQL.
     execute(&mut s, "DROP OWNED BY b");
     assert_eq!(acl(&mut s, "pg_catalog"), Datum::text("{postgres=UC/postgres,=U/postgres,a=C*/postgres,b=C/a}"));

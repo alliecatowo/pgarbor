@@ -973,7 +973,7 @@ mod tests {
     use crate::registry;
 
     fn code_and_message<T: std::fmt::Debug>(r: Result<T>) -> (String, String) {
-        let e = r.expect_err("expected an error");
+        let e = r.expect_err("expected an error").into_inner();
         (e.sqlstate.code().to_string(), e.message)
     }
 

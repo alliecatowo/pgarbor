@@ -443,7 +443,7 @@ mod tests {
         assert_eq!(out, vec![7, 8, 9]);
         let err = encode_backend(&Backend::ParameterDescription(vec![0; usize::from(u16::MAX) + 1]), TextCodec::default(), &mut out)
             .err();
-        assert_eq!(err.map(|e| e.message), Some("too many parameters".into()));
+        assert_eq!(err.map(|e| e.into_inner().message), Some("too many parameters".into()));
         assert_eq!(out, vec![7, 8, 9]);
     }
 }

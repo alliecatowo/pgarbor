@@ -11,7 +11,7 @@ use support::{execute, rows, session};
 fn denied(s: &mut Session, sql: &str) -> String {
     let error = s.simple_query(sql).expect_err(sql);
     assert_eq!(error.sqlstate.code(), "42501", "{sql}");
-    error.message
+    error.message.clone()
 }
 
 fn count(s: &mut Session, sql: &str) -> Vec<Vec<Datum>> {

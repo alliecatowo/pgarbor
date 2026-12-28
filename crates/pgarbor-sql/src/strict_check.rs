@@ -928,7 +928,7 @@ mod tests {
         assert_eq!(reject("SELECT ('a') 'b'"), ("syntax error at or near \"'b'\"".into(), Some(14)));
         assert_eq!(reject("SELECT int4[] '{1}'"), ("syntax error at or near \"]\"".into(), Some(13)));
         // A typmod before a string is a typed literal, not a second operand.
-        let message = parse("SELECT varchar(3) 'abc'").err().map(|e| e.message);
+        let message = parse("SELECT varchar(3) 'abc'").err().map(|e| e.into_inner().message);
         assert!(!message.is_some_and(|m| m.contains("'abc'")));
         // `DO LANGUAGE 'plpgsql' 'body'` is valid (dostmt_opt_list), so the check must not fire there.
         assert!(parse("DO LANGUAGE 'plpgsql' 'BEGIN END'").is_ok());

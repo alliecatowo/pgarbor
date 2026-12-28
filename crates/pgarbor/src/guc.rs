@@ -1774,7 +1774,7 @@ mod tests {
         let g = GucTable::new(true);
         let set = |v: &str| g.set("createrole_self_grant", &[v.to_string()], GucScope::Session);
         assert!(set("Set, inherit").is_ok() && set("").is_ok());
-        let detail = |r: Result<String>| r.expect_err("rejected").detail.unwrap_or_default();
+        let detail = |r: Result<String>| r.expect_err("rejected").into_inner().detail.unwrap_or_default();
         assert_eq!(detail(set("set,foo")), "Unrecognized key word: \"foo\".");
         assert_eq!(detail(set(",set")), "List syntax is invalid.");
     }

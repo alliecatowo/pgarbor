@@ -76,7 +76,7 @@ pub fn run(ctx: &mut Ctx, args: &FileArgs) -> CliResult<Exit> {
                 }
                 Err(error) => {
                     failure = Some(CliError::from(error.clone()));
-                    report.problems.push(error.message);
+                    report.problems.push(error.into_inner().message);
                 }
             }
             if failure.is_none() {
@@ -84,7 +84,7 @@ pub fn run(ctx: &mut Ctx, args: &FileArgs) -> CliResult<Exit> {
                     Ok(branch) => report.default_branch = branch.map(|record| record.name),
                     Err(error) => {
                         failure = Some(CliError::from(error.clone()));
-                        report.problems.push(error.message);
+                        report.problems.push(error.into_inner().message);
                     }
                 }
             }

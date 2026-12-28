@@ -178,7 +178,7 @@ fn a_lock_cycle_across_branches_is_a_deadlock() {
                 locked.wait();
                 let read = s.simple_query(&format!("SELECT * FROM pgarbor_table_at('{other}', 't')"));
                 execute(&mut s, "ROLLBACK");
-                read.map(drop).map_err(|e| (e.sqlstate.code().to_string(), e.message))
+                read.map(drop).map_err(|e| (e.sqlstate.code().to_string(), e.message.clone()))
             })
         })
         .collect();

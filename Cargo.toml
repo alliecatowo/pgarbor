@@ -88,8 +88,6 @@ panic = "deny"
 todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
-# Off while PgError is large; turn back on with https://github.com/alliecatowo/pgarbor/issues/134
-result_large_err = "allow"
 
 [profile.dev]
 debug = 0

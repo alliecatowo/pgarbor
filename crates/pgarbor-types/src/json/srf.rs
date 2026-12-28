@@ -962,7 +962,7 @@ mod tests {
         match d {
             Datum::Null => "NULL".to_string(),
             Datum::Text(s) | Datum::Json(s) => s.clone(),
-            Datum::Jsonb(j) => format_jsonb(j).unwrap_or_else(|e| e.message),
+            Datum::Jsonb(j) => format_jsonb(j).unwrap_or_else(|e| e.into_inner().message),
             Datum::Record(v) => format!("({})", v.iter().map(show).collect::<Vec<_>>().join(",")),
             other => format!("{other:?}"),
         }
@@ -995,7 +995,7 @@ mod tests {
         with_ctx(|ctx| {
             let int_array = TypeId::of(oids::INT4_ARRAY);
             let fail = |json| {
-                let e = populate_value(ctx, int_array, json).unwrap_err();
+                let e = populate_value(ctx, int_array, json).unwrap_err().into_inner();
                 (e.message, e.hint)
             };
             assert_eq!(fail("[[1],2]"), ("expected JSON array".into(), Some("See the array element [1].".into())));

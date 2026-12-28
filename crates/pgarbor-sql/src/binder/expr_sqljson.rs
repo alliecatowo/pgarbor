@@ -418,9 +418,10 @@ pub(super) fn bind_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<Opt
 /// (`transformJsonArrayQueryConstructor`), which holds the query once; binding its alias checks that the query
 /// has one column.
 fn bind_array_query(b: &mut Binder, call: &Call, ec: ExprCtx) -> Result<BoundExpr> {
-    let bound = bind_arg(b, call.expr(number(&call.spec, "aggregate"))?, ec).map_err(|e| {
+    let bound = bind_arg(b, call.expr(number(&call.spec, "aggregate"))?, ec).map_err(|mut e| {
         if e.message == "subquery must return only one column" {
-            at(PgError { position: None, ..e }, number(&call.spec, "at"))
+            e.position = None;
+            at(e, number(&call.spec, "at"))
         } else {
             e
         }

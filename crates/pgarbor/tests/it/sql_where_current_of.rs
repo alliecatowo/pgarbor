@@ -10,7 +10,7 @@ use support::{execute, rows, session};
 fn failure(s: &mut Session, sql: &str) -> (SqlState, String) {
     match s.simple_query(sql) {
         Ok(_) => panic!("SQL {sql:?} succeeded"),
-        Err(e) => (e.sqlstate, e.message),
+        Err(e) => (e.sqlstate, e.message.clone()),
     }
 }
 
