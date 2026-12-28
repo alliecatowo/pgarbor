@@ -18,6 +18,8 @@ const engine = new WebAssembly.Module(
   ),
 );
 env.COMPUTE = {
+  migrate: (bytes, branch, files) =>
+    run(engine, bytes, branch, "", true, undefined, files),
   query: (bytes, branch, sql, save, change) =>
     run(engine, bytes, branch, sql, save, change),
 };
@@ -83,6 +85,7 @@ try {
   for (const [script, ...args] of [
     ["account-recovery-browser.mjs"],
     ["cloud-recovery-check.mjs", "--history"],
+    ["cloud-teams-check.mjs", "--reviews"],
     ["cloud-metrics-check.mjs"],
     ["cloud-onboarding.mjs"],
   ]) {

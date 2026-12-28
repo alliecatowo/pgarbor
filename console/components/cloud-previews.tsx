@@ -280,7 +280,7 @@ export function CloudPreviews({
                   }
                 >
                   <Copy />
-                  {copied === p.id ? "Copied" : "Private link"}
+                  {copied === p.id ? "Copied" : "Owner link"}
                 </Button>
                 {p.check_connection && p.repository && (
                   <Button

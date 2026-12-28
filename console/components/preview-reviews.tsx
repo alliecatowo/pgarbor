@@ -2,6 +2,7 @@
 "use client";
 import { useState } from "react";
 import { MessageSquare, RefreshCw } from "lucide-react";
+import { CopyReviewLink } from "./review-link";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import type { Directory } from "./cloud-teams";
@@ -134,6 +135,7 @@ export function ReviewAccess({
                   ? " · " + new Date(r.reviewed * 1000).toLocaleString()
                   : ""}
               </span>
+              <CopyReviewLink review={r} />
               {r.note && <p className="whitespace-pre-wrap">{r.note}</p>}
               <Button
                 variant="outline"
