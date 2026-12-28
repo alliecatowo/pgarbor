@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
 import { startWorker } from "@/lib/browser-engine";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { createAuthClient } from "better-auth/react";
 import { passkeyClient } from "@better-auth/passkey/client";
 import Image from "next/image";
@@ -136,6 +136,7 @@ async function createImage(blank: boolean): Promise<ArrayBuffer> {
   }
 }
 export default function FreeWorkspace() {
+  const previewDialog = useRef<{ openFrom: (revision: number) => void }>(null);
   const [preview, setPreview] = useState<Preview>();
   const [shared, setShared] = useState<SharedProject>();
   const [cloudSql, setSql] = useState<
@@ -529,6 +530,9 @@ export default function FreeWorkspace() {
             {saved && !user.workplace && (
               <>
                 <CloudPreviews
+                  key={user.owner + ":" + saved.revision}
+                  saves={user.history}
+                  ref={previewDialog}
                   owner={user.owner}
                   revision={saved.revision}
                   disabled={busy}
@@ -693,6 +697,16 @@ export default function FreeWorkspace() {
                             }
                           >
                             Compare
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={busy}
+                            onClick={() =>
+                              previewDialog.current?.openFrom(item.revision)
+                            }
+                          >
+                            Copy to preview
                           </Button>
                           <Button
                             size="sm"
