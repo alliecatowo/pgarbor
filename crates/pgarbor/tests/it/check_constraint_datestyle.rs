@@ -2,14 +2,12 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn check_constraint_text_follows_the_session_datestyle() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SET DateStyle = 'Postgres, MDY'");
     execute(&mut s, "CREATE TABLE t (d date, CHECK (d >= '01-01-2009'::date))");
     let def = |s: &mut _| -> String {

@@ -1,6 +1,6 @@
 //! Plans over partitions, inheritance trees and `UNION ALL`. All plans and rows were recorded from PostgreSQL 18.6.
 use crate::support;
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use support::*;
 
 fn lines(s: &mut Session, sql: &str) -> String {
@@ -21,8 +21,7 @@ fn tables(s: &mut Session) {
 
 #[test]
 fn ordered_partitions_are_appended() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     tables(&mut s);
     s.simple_query("SET enable_seqscan = off").unwrap();
     let plan = lines(&mut s, "SELECT * FROM r ORDER BY a DESC");
@@ -36,8 +35,7 @@ fn ordered_partitions_are_appended() {
 
 #[test]
 fn a_sub_select_that_runs_once_restricts_the_inputs_of_union_all() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     tables(&mut s);
     let sql = "SELECT * FROM (SELECT * FROM r1 UNION ALL SELECT * FROM r2) u WHERE b = (SELECT 1)";
     let plan = lines(&mut s, sql);

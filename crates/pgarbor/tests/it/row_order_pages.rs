@@ -52,8 +52,7 @@ fn a_limit_over_moved_rows_does_not_read_the_table() {
 
 #[test]
 fn rows_in_place_among_moved_ones_keep_their_places() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (i int)");
     execute(&mut s, "INSERT INTO t SELECT g FROM generate_series(1, 60) g");
     // A rolled back insert leaves a slot that no record covers.

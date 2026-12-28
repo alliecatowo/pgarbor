@@ -1,14 +1,9 @@
 //! Which RETURNING system columns a row that moved between partitions still has, as PostgreSQL 18.6.
 
-use crate::support;
-
-use pgarbor::Database;
-use support::session;
 
 #[test]
 fn a_moved_row_has_system_columns_only_where_postgres_has_them() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "create table p(k int, v int) partition by range(k)",
         "create table p2 partition of p for values from (10) to (20)",

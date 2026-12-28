@@ -1,26 +1,15 @@
 //! Wave 3A join, memoize, and pathkey parity checks against PostgreSQL 18.7.
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
-fn plan_lines(s: &mut pgarbor::Session, query: &str) -> Vec<String> {
-    rows(s, &format!("EXPLAIN (COSTS OFF) {query}"))
-        .into_iter()
-        .flatten()
-        .map(|d| match d {
-            Datum::Text(t) => t,
-            other => format!("{other:?}"),
-        })
-        .collect()
-}
+use crate::support::plan_lines;
 
 /// PG 18.7 `join.out:2756`: a subquery already ordered `DESC, ASC` feeds `Merge Full Join`
 /// directly without a redundant re-sort.
 #[test]
 fn merge_full_join_keeps_desc_subquery_pathkeys() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE j1_tbl (i int, j int, t text);
@@ -44,8 +33,7 @@ fn merge_full_join_keeps_desc_subquery_pathkeys() {
 /// distinct cache keys, so `t4.i4 > t2ss.x` chooses `Memoize (Cache Key: (1), Cache Mode: binary)`.
 #[test]
 fn memoize_unwraps_constant_placeholder_cache_key() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TEMP TABLE t (i int PRIMARY KEY);");
     let query = "SELECT * FROM t t1 \
                  LEFT JOIN (SELECT 1 AS x, * FROM t t2(i2)) t2ss ON t1.i = t2ss.i2 \
@@ -61,8 +49,7 @@ fn memoize_unwraps_constant_placeholder_cache_key() {
 /// is added as an extra binary-mode cache key.
 #[test]
 fn memoize_adds_outer_column_as_extra_binary_key() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE m_tenk (unique1 int PRIMARY KEY, ten int, hundred int);

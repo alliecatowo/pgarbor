@@ -8,8 +8,7 @@ const LEFT: &str = "SELECT count(*)::text FROM pg_class WHERE relname = 'mine'";
 
 #[test]
 fn settings_do_not_keep_temporary_tables() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TEMP TABLE mine(a int, b text)");
     s.simple_query("SET default_transaction_read_only = on").expect("setting");
     s.simple_query("SET default_transaction_isolation = serializable").expect("setting");
@@ -19,8 +18,7 @@ fn settings_do_not_keep_temporary_tables() {
 
 #[test]
 fn a_concurrent_catalog_change_does_not_keep_temporary_tables() {
-    let db = Database::in_memory().expect("create");
-    let mut other = session(&db, "main");
+    let (db, mut other) = crate::support::open_main();
     let ((ready, is_ready), (end, may_end)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
     std::thread::scope(|scope| {
         let db = &db;

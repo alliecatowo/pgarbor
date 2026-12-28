@@ -2,8 +2,8 @@
 
 use crate::support;
 
-use pgarbor::{Database, MemChannel, Session};
-use support::{execute, session};
+use pgarbor::{MemChannel, Session};
+use support::execute;
 
 const NOT_NEW: &str =
     "cannot perform COPY FREEZE because the table was not created or truncated in the current subtransaction";
@@ -19,8 +19,7 @@ fn freeze(s: &mut Session, table: &str) -> Result<String, String> {
 
 #[test]
 fn freeze_follows_the_subtransaction_that_made_the_storage() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE f (a int)");
     execute(&mut s, "CREATE TABLE p (a int) PARTITION BY RANGE (a)");
     let not_new = || Err(NOT_NEW.to_string());

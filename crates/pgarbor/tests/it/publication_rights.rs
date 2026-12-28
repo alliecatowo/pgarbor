@@ -1,11 +1,9 @@
 //! Who may create a publication and become its owner. Recorded from PostgreSQL 18.6.
 use crate::support::*;
-use pgarbor::Database;
 
 #[test]
 fn creating_and_giving_away_a_publication_need_rights_on_the_database() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE a");
     execute(&mut s, "CREATE ROLE b");
     execute(&mut s, "SET ROLE a");

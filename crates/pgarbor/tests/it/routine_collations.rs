@@ -1,14 +1,12 @@
 //! Which collation a function compares under, as in PostgreSQL.
 use crate::support;
-use pgarbor::Database;
-use support::{execute, seen, session};
+use support::{execute, seen};
 
 const CI: &str = "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)";
 
 #[test]
 fn a_sql_standard_body_does_not_take_the_callers_collation() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, CI);
     execute(s, "CREATE FUNCTION s1(a text, b text) RETURNS bool LANGUAGE sql RETURN a = b");
@@ -21,8 +19,7 @@ fn a_sql_standard_body_does_not_take_the_callers_collation() {
 
 #[test]
 fn fields_of_rowtypes_and_trigger_rows_have_their_columns_collation() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, CI);
     execute(s, "CREATE TABLE t(a text COLLATE ci, b text)");

@@ -1,13 +1,11 @@
 //! `join_collapse_limit` and `from_collapse_limit` keep the joins as written. The plans are those of PostgreSQL 18.7.
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
 use support::*;
 
 #[test]
 fn collapse_limits_keep_the_joins_as_written() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE c1(a int, b int); CREATE TABLE c2(a int, b int); CREATE TABLE c3(a int, b int);
          INSERT INTO c1 SELECT g, g FROM generate_series(1, 1000) g;

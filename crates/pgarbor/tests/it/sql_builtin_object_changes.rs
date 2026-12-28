@@ -12,10 +12,7 @@ fn session(db: &Database, user: &str) -> Session {
     db.session("main", options).expect("session")
 }
 
-fn message(s: &mut Session, sql: &str) -> String {
-    let e = s.simple_query(sql).expect_err(sql);
-    format!("{} {}", e.sqlstate.code(), e.message)
-}
+use crate::support::error_text as message;
 
 fn text(s: &mut Session, sql: &str) -> Vec<String> {
     rows(s, sql)

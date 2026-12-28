@@ -163,9 +163,11 @@ pub fn builtin_opclass(oid: Oid) -> Option<&'static BuiltinOpclass> {
 /// index access method names. `None` for a table access method or a handler of another library.
 ///
 /// pgvector's `hnsw` and `ivfflat` access methods are registered via `CREATE ACCESS METHOD` and
-/// routed through `IndexMethod::Gist` here so existing planner/executor KNN paths pick them up
-/// without modifying exhaustive `IndexMethod` matches outside the vector lane; callers distinguish
-/// them with [`vector_am_of`].
+/// routed through `IndexMethod::Gist` here because `IndexMethod` has exhaustive matches outside
+/// the vector lane (including `pgarbor-plan/src/scan_cost.rs:406`, `pgarbor-plan/src/bitmap.rs:145`,
+/// `pgarbor-exec/src/index_method/mod.rs:87`, and `pgarbor-exec/src/analyze/sizes.rs:180`); callers
+/// distinguish them with [`vector_am_of`] so `pg_am`, `pg_indexes`, `amvalidate`, introspection, and
+/// `pg_relation_size` report `hnsw`/`ivfflat` accurately.
 pub fn method_of(env: &CatalogEnv, am: Oid) -> Option<IndexMethod> {
     if let Some(a) = builtin::ACCESS_METHODS.iter().find(|a| a.oid == am) {
         return IndexMethod::from_name(a.name);
@@ -190,6 +192,16 @@ pub fn method_of(env: &CatalogEnv, am: Oid) -> Option<IndexMethod> {
 pub enum VectorAm {
     Hnsw,
     Ivfflat,
+}
+
+impl VectorAm {
+    /// SQL access method name (`hnsw` or `ivfflat`).
+    pub fn name(self) -> &'static str {
+        match self {
+            VectorAm::Hnsw => "hnsw",
+            VectorAm::Ivfflat => "ivfflat",
+        }
+    }
 }
 
 /// Distance metric of a `pgvector` operator class.
@@ -232,8 +244,9 @@ pub fn vector_metric_of(env: &CatalogEnv, opclass: Oid) -> Option<VectorMetric> 
     }
 }
 
-/// Validate `WITH (...)` options for `pgvector` `hnsw` / `ivfflat` indexes.
-pub fn validate_vector_options(am: VectorAm, opts: &[String]) -> Result<Vec<String>> {
+/// Validate individual `WITH (...)` options for `pgvector` `hnsw` / `ivfflat` indexes without
+/// enforcing the cross-option `ef_construction >= 2 * m` invariant (used for partial `ALTER INDEX SET`).
+pub fn validate_vector_option_values(am: VectorAm, opts: &[String]) -> Result<Vec<String>> {
     let mut out: Vec<String> = Vec::with_capacity(opts.len());
     let mut seen: Vec<&str> = Vec::with_capacity(opts.len());
     if let Some((namespace, _)) = opts.iter().find_map(|o| split_option(o).0.split_once('.')) {
@@ -260,6 +273,23 @@ pub fn validate_vector_options(am: VectorAm, opts: &[String]) -> Result<Vec<Stri
             return Err(errors::option_out_of_bounds(v, name, &min.to_string(), &max.to_string()));
         }
         out.push(format!("{name}={v}"));
+    }
+    Ok(out)
+}
+
+/// Validate full `WITH (...)` options for `pgvector` `hnsw` / `ivfflat` indexes, including the
+/// pgvector 0.8 invariant `ef_construction >= 2 * m` (with defaults `m = 16`, `ef_construction = 64`).
+pub fn validate_vector_options(am: VectorAm, opts: &[String]) -> Result<Vec<String>> {
+    let out = validate_vector_option_values(am, opts)?;
+    if am == VectorAm::Hnsw {
+        let m = int_option(&out, "m", 16);
+        let ef_construction = int_option(&out, "ef_construction", 64);
+        if ef_construction < 2 * m {
+            return Err(PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "ef_construction must be greater than or equal to 2 * m",
+            ));
+        }
     }
     Ok(out)
 }
@@ -1079,5 +1109,30 @@ mod tests {
         let err = one(IndexMethod::Gist, "buffering=foo").err().expect("enum");
         assert_eq!(err.message, "invalid value for enum option \"buffering\": foo");
         assert_eq!(int_option(&["pages_per_range=4".to_string()], "pages_per_range", 128), 4);
+    }
+
+    #[test]
+    fn vector_options_validate_bounds_and_ef_m_ratio() {
+        let hnsw = |opts: &[&str]| {
+            validate_vector_options(VectorAm::Hnsw, &opts.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        let ivf = |opts: &[&str]| {
+            validate_vector_options(VectorAm::Ivfflat, &opts.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(hnsw(&["m=8", "ef_construction=32"]).unwrap(), vec!["m=8", "ef_construction=32"]);
+        assert_eq!(hnsw(&["m=2", "ef_construction=4"]).unwrap(), vec!["m=2", "ef_construction=4"]);
+        assert_eq!(hnsw(&["m=1"]).unwrap_err().sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        assert_eq!(hnsw(&["m=101", "ef_construction=300"]).unwrap_err().sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        assert_eq!(hnsw(&["ef_construction=3"]).unwrap_err().sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        assert_eq!(hnsw(&["ef_construction=1001"]).unwrap_err().sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        let ratio = hnsw(&["m=20", "ef_construction=32"]).unwrap_err();
+        assert_eq!(ratio.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        assert_eq!(ratio.message, "ef_construction must be greater than or equal to 2 * m");
+        assert_eq!(hnsw(&["m=40"]).unwrap_err().message, "ef_construction must be greater than or equal to 2 * m");
+        assert_eq!(hnsw(&["lists=4"]).unwrap_err().message, "unrecognized parameter \"lists\"");
+        assert_eq!(ivf(&["lists=4"]).unwrap(), vec!["lists=4"]);
+        assert_eq!(ivf(&["lists=0"]).unwrap_err().sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        assert_eq!(ivf(&["lists=32769"]).unwrap_err().sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        assert_eq!(ivf(&["m=16"]).unwrap_err().message, "unrecognized parameter \"m\"");
     }
 }

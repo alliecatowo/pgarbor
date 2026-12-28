@@ -13,8 +13,11 @@ use pgarbor_common::Oid;
 use pgarbor_types::TypeId;
 use serde::{Deserialize, Serialize};
 
-/// Index access method (`pg_am` OIDs). v1 implements btree only; others are accepted by the catalog
-/// only if the DDL layer allows them (it raises 0A000 for non-btree today).
+/// Index access method (`pg_am` OIDs). Core built-in variants remain minimal because exhaustive
+/// matches exist outside the vector lane (e.g. `pgarbor-plan/src/scan_cost.rs:406`,
+/// `pgarbor-plan/src/bitmap.rs:145`, `pgarbor-exec/src/index_method/mod.rs:87`, and
+/// `pgarbor-exec/src/analyze/sizes.rs:180`). Extension access methods (`hnsw`, `ivfflat`) carry
+/// their `pg_am` OID in [`Index::user_am`] and are distinguished via [`crate::index_am::vector_am_of`].
 // CONTRACT
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum IndexMethod {

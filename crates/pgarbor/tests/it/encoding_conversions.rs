@@ -2,13 +2,11 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, seen, session};
+use support::{execute, seen};
 
 #[test]
 fn convert_between_the_character_sets() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for (sql, expected) in [
         ("select encode(convert_to('表示ソ', 'SJIS'), 'hex'), encode(convert_to('表示', 'EUC_JP'), 'hex')", "955c8ea6835c|c9bdbca8"),
         ("select convert_from('\\x955c', 'SJIS'), encode(convert('\\x955c', 'SJIS', 'EUC_JP'), 'hex')", "表|c9bd"),

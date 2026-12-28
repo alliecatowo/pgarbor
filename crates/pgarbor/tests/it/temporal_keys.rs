@@ -1,15 +1,9 @@
 //! Keys `WITHOUT OVERLAPS` and `PERIOD` foreign keys. Expectations from PostgreSQL 18.6.
-use pgarbor::{Database, Session, SessionOptions, StatementResult};
+use pgarbor::{Session, StatementResult};
 
-fn session() -> (Database, Session) {
-    let db = Database::in_memory().expect("database");
-    let s = db.session("main", SessionOptions::default()).expect("session");
-    (db, s)
-}
+use crate::support::open_main as session;
 
-fn run(s: &mut Session, sql: &str) {
-    s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-}
+use crate::support::execute as run;
 
 /// SQLSTATE and message of a statement that fails.
 fn fails(s: &mut Session, sql: &str, code: &str, message: &str) {

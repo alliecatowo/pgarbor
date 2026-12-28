@@ -14,13 +14,7 @@ fn open() -> Database {
     db
 }
 
-fn count(s: &mut Session, sql: &str) -> i64 {
-    match rows(s, sql).first().and_then(|r| r.first()) {
-        Some(Datum::Int8(n)) => *n,
-        None => 0,
-        other => panic!("a count expected: {other:?}"),
-    }
-}
+use crate::support::count_i64 as count;
 
 fn wait_for(s: &mut Session, sql: &str) {
     let start = Instant::now();

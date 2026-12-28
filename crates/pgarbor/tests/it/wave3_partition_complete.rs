@@ -4,19 +4,14 @@
 //! Standalone test file; register in `crates/pgarbor/tests/it/main.rs` as:
 //! `mod wave3_partition_complete;`
 
-use crate::support::{execute, rows, session};
-use pgarbor::{Database, Session};
-use pgarbor_common::PgError;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
-fn error(s: &mut Session, sql: &str) -> PgError {
-    s.simple_query(sql).err().unwrap_or_else(|| panic!("{sql}: expected error"))
-}
+use crate::support::error_pg as error;
 
 #[test]
 fn create_table_partition_of_with_custom_opclass() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE FUNCTION my_int4_sort(int4, int4) RETURNS int LANGUAGE sql \
@@ -46,8 +41,7 @@ fn create_table_partition_of_with_custom_opclass() {
 
 #[test]
 fn attach_partition_with_custom_opclass() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE FUNCTION at_test_sql_partop(int4, int4) RETURNS int LANGUAGE sql \
@@ -72,8 +66,7 @@ fn attach_partition_with_custom_opclass() {
 
 #[test]
 fn reverse_order_opclass_validates_bounds_using_support_proc() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE FUNCTION rev_int4_cmp(int4, int4) RETURNS int LANGUAGE sql \

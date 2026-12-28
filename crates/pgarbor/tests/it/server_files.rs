@@ -3,24 +3,18 @@
 
 use crate::support;
 
-use pgarbor::{Database, Session};
+use pgarbor::Database;
 use pgarbor::OpenOptions;
 use pgarbor_types::Datum;
 use support::{execute, rows, session};
 
-fn failure(s: &mut Session, sql: &str) -> String {
-    let e = s.simple_query(sql).expect_err(sql);
-    format!("{} {}", e.sqlstate.code(), e.message)
-}
+use crate::support::error_text as failure;
 
-fn value(s: &mut Session, sql: &str) -> Datum {
-    rows(s, sql).into_iter().next().and_then(|row| row.into_iter().next()).expect(sql)
-}
+use crate::support::first_datum as value;
 
 #[test]
 fn a_missing_file_is_null_or_an_error() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for call in [
         "pg_read_file('nope', true)",
         "pg_read_file('nope', 0, 10, true)",
@@ -51,8 +45,7 @@ fn a_missing_file_is_null_or_an_error() {
 
 #[test]
 fn the_data_directory_is_empty() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for listing in [
         "pg_ls_dir('.')",
         "pg_ls_dir('nope', true, true)",
@@ -81,8 +74,7 @@ fn the_data_directory_is_empty() {
 
 #[test]
 fn host_files_are_out_of_reach() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     // This file exists on the host, so neither its contents nor "no such file" may come back.
     let host = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
     for call in [
@@ -99,8 +91,7 @@ fn host_files_are_out_of_reach() {
 
 #[test]
 fn only_granted_roles_may_call_them() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in ["CREATE ROLE plain", "CREATE ROLE monitor IN ROLE pg_monitor", "SET ROLE plain"] {
         execute(&mut s, sql);
     }
@@ -139,8 +130,7 @@ fn only_granted_roles_may_call_them() {
 
 #[test]
 fn there_is_no_log_file_to_rotate() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let results = s.simple_query("SELECT pg_rotate_logfile()").expect("a warning is not an error");
     assert_eq!(
         results[0].notices.iter().map(|n| n.message.as_str()).collect::<Vec<_>>(),
@@ -174,8 +164,7 @@ fn the_database_file_and_the_lock_file_are_the_data_directory() {
 
 #[test]
 fn pg_control_reads_the_database_file() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int)");
     assert_eq!(
         rows(

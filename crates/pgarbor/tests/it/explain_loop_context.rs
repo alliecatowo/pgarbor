@@ -1,12 +1,10 @@
 //! The CONTEXT of an error raised while a loop plans what EXPLAIN explains (expected lines from PostgreSQL 18.7).
-use pgarbor::Database;
 
-use crate::support::{execute, session};
+use crate::support::execute;
 
 #[test]
 fn a_loop_over_explain_adds_no_statement_line() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "PREPARE z AS SELECT 1/0");
     for query in [
         "explain (costs off) execute z",

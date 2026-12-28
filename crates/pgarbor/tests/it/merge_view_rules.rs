@@ -3,13 +3,11 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, session};
+use support::execute;
 
 #[test]
 fn merge_into_view_with_rules_is_refused_first() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE base_p25(a int PRIMARY KEY, b text)");
     execute(&mut s, "CREATE VIEW v_p25 AS SELECT a, b, (SELECT 1) AS d FROM base_p25 WHERE a > 0");
     execute(

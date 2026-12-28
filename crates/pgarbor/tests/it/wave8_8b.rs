@@ -4,21 +4,11 @@ use crate::support::{execute, rows, session};
 use pgarbor::Database;
 use pgarbor_types::Datum;
 
-fn explain_text(s: &mut pgarbor::Session, sql: &str) -> String {
-    rows(s, sql)
-        .into_iter()
-        .filter_map(|r| match r.into_iter().next() {
-            Some(Datum::Text(line)) => Some(line),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::explain_text_lossy as explain_text;
 
 #[test]
 fn collate_icu_memoize_and_pagg_tab3_omit_spurious_text_casts() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE COLLATION case_insensitive (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
         "CREATE COLLATION case_sensitive (provider = icu, locale = 'und-u-ks-level3', deterministic = true)",
@@ -103,8 +93,7 @@ fn collate_icu_memoize_and_pagg_tab3_omit_spurious_text_casts() {
 
 #[test]
 fn rangefuncs_whole_row_scan_prints_star() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE int8_tbl (q1 int8, q2 int8)",
         "INSERT INTO int8_tbl VALUES (123, 456)",
@@ -127,8 +116,7 @@ fn rangefuncs_whole_row_scan_prints_star() {
 
 #[test]
 fn merge_prunes_target_data_col_and_orders_empty_partitioned_target() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE src (a int, b int, c int, d int)",
         "CREATE TABLE tgt (a int, b int, c int)",
@@ -164,8 +152,7 @@ fn merge_prunes_target_data_col_and_orders_empty_partitioned_target() {
 
 #[test]
 fn updatable_views_bug_17972_keeps_subquery_scan_above_gated_result() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE t1 (a int)",
         "CREATE VIEW v1 WITH (security_barrier = true) AS SELECT * FROM t1",
@@ -192,8 +179,7 @@ fn updatable_views_bug_17972_keeps_subquery_scan_above_gated_result() {
 
 #[test]
 fn groupingsets_constant_sort_and_group_keys_match_pg18() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE int8_tbl (q1 int8, q2 int8)");
     execute(&mut s, "SET enable_hashagg = off");
     let p1 = explain_text(
@@ -218,8 +204,7 @@ fn groupingsets_constant_sort_and_group_keys_match_pg18() {
 
 #[test]
 fn returning_join_prunes_unused_columns() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TEMP TABLE foo (f1 int, f2 text, f3 int, f4 bigint)",
         "CREATE RULE foo_del_rule AS ON DELETE TO foo DO INSTEAD UPDATE foo SET f2 = f2 || ' (deleted)', f3 = -1, f4 = -1 WHERE f1 = OLD.f1 RETURNING *",

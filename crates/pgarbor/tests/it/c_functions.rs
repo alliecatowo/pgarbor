@@ -1,13 +1,11 @@
 //! `LANGUAGE C`: refused without a native library, and PostgreSQL's test library (the `regress-library`
 //! feature) behaving as `regress.c` does. Expectations from PostgreSQL 18.7's regression files.
-use crate::support::{execute, session};
-use pgarbor::Database;
+use crate::support::execute;
 
 #[cfg(not(feature = "regress-library"))]
 #[test]
 fn c_functions_are_refused_without_a_library() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE FUNCTION f(int) RETURNS int LANGUAGE C AS 'nosuchfile'",
         "CREATE FUNCTION f(oid, oid) RETURNS bool LANGUAGE C AS '/nowhere/regress.so', 'binary_coercible'",
@@ -25,8 +23,7 @@ mod with_the_test_library {
 
     #[test]
     fn path_and_locale_library_functions_run() {
-        let db = Database::in_memory().expect("create");
-        let mut s = session(&db, "main");
+        let (db, mut s) = crate::support::open_main();
         execute(&mut s, "CREATE FUNCTION test_relpath() RETURNS void AS 'regress' LANGUAGE C");
         execute(&mut s, "CREATE FUNCTION test_pg_locale_apis(oid) RETURNS void AS 'regress' LANGUAGE C STRICT");
         execute(&mut s, "SELECT test_relpath()");
@@ -37,8 +34,7 @@ mod with_the_test_library {
 
     #[test]
     fn a_support_function_gives_rows_and_selectivity() {
-        let db = Database::in_memory().expect("create");
-        let mut s = session(&db, "main");
+        let (db, mut s) = crate::support::open_main();
         for sql in [
             "CREATE TABLE t (a int, b int)",
             "INSERT INTO t SELECT g, g FROM generate_series(1, 10000) g",
@@ -59,8 +55,7 @@ mod with_the_test_library {
 
     #[test]
     fn functions_are_made_found_and_called() {
-        let db = Database::in_memory().expect("create");
-        let mut s = session(&db, "main");
+        let (db, mut s) = crate::support::open_main();
         execute(&mut s, "LOAD 'regress'");
         for (sql, state, message) in [
             (
@@ -91,8 +86,7 @@ mod with_the_test_library {
 
     #[test]
     fn a_trigger_function_keeps_the_old_row() {
-        let db = Database::in_memory().expect("create");
-        let mut s = session(&db, "main");
+        let (db, mut s) = crate::support::open_main();
         execute(&mut s, "CREATE FUNCTION trigger_return_old() RETURNS trigger AS 'regress' LANGUAGE C");
         execute(&mut s, "CREATE TABLE t (a int, gone int, b text)");
         execute(&mut s, "ALTER TABLE t DROP gone");
@@ -104,8 +98,7 @@ mod with_the_test_library {
 
     #[test]
     fn conversions_report_how_far_they_came_and_pglz_round_trips() {
-        let db = Database::in_memory().expect("create");
-        let mut s = session(&db, "main");
+        let (db, mut s) = crate::support::open_main();
         execute(&mut s, "CREATE FUNCTION test_enc_conversion(bytea, name, name, bool, validlen OUT int, result OUT bytea) AS 'regress', 'test_enc_conversion' LANGUAGE C STRICT");
         let got = rows(&mut s, "SELECT * FROM test_enc_conversion('\\x61c3a9c3', 'UTF8', 'LATIN1', true)");
         assert_eq!(got, vec![vec![Datum::Int4(3), Datum::Bytea(vec![0x61, 0xe9])]]);
@@ -121,8 +114,7 @@ mod with_the_test_library {
 #[cfg(feature = "regress-library")]
 #[test]
 fn a_type_over_native_input_and_output_takes_modifiers_and_refuses_bad_text_outright() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE FUNCTION widget_in(cstring) RETURNS widget AS 'regress' LANGUAGE C STRICT IMMUTABLE");
     execute(&mut s, "CREATE FUNCTION widget_out(widget) RETURNS cstring AS 'regress' LANGUAGE C STRICT IMMUTABLE");
     execute(
@@ -144,8 +136,7 @@ fn a_type_over_native_input_and_output_takes_modifiers_and_refuses_bad_text_outr
 /// literals and casts. Every outcome is PostgreSQL 18.7's.
 #[test]
 fn a_type_over_a_builtin_input_takes_its_modifier_functions() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "create type mv",
         "create function mvin(cstring, oid, integer) returns mv language internal strict immutable as 'varcharin'",
@@ -186,8 +177,7 @@ fn a_type_over_a_builtin_input_takes_its_modifier_functions() {
 #[cfg(feature = "regress-library")]
 #[test]
 fn element_types_and_mismatched_layouts_are_declared() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     for sql in [
         "create type cb",
         "create function int44in(cstring) returns cb as 'regress' language c strict immutable",
@@ -214,8 +204,7 @@ fn element_types_and_mismatched_layouts_are_declared() {
 /// The checks PostgreSQL makes on a new replication origin's name come first.
 #[test]
 fn a_replication_origin_name_is_checked() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for (name, code, message) in [
         ("repeat('a', 513)", "54000", "replication origin name is too long"),
         ("'pg_x'", "42939", "replication origin name \"pg_x\" is reserved"),

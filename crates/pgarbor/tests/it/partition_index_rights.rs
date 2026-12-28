@@ -4,13 +4,11 @@
 
 use crate::support;
 
-use pgarbor::{Database, OpenOptions, Session};
+use pgarbor::{Database, OpenOptions};
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, session};
 
-fn one(s: &mut Session, sql: &str) -> Datum {
-    rows(s, sql).remove(0).remove(0)
-}
+use crate::support::first_datum as one;
 
 #[test]
 fn partition_with_a_matching_index_needs_no_create_on_its_schema() {

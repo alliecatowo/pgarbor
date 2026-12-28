@@ -3,13 +3,11 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, rows, seen, session};
+use support::{execute, rows, seen};
 
 #[test]
 fn a_select_needs_no_columns() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for (sql, count) in [
         ("SELECT", 1),
         ("SELECT ALL", 1),
@@ -33,8 +31,7 @@ fn a_select_needs_no_columns() {
 
 #[test]
 fn perform_may_be_empty_and_parameters_are_variables() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE FUNCTION f(int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN $1 := $1 + 1; RETURN $1; END $$;

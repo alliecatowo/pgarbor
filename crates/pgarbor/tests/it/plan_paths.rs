@@ -1,7 +1,7 @@
 //! Plans that are chosen by cost, order and the share of the rows that is read. All plans and rows were recorded from
 //! PostgreSQL 18.6.
 use crate::support;
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use support::*;
 
 /// `sql` gives as many rows as `expected`, and each has its text.
@@ -38,8 +38,7 @@ fn tables(s: &mut Session) {
 
 #[test]
 fn an_index_that_gives_the_first_key_needs_only_an_incremental_sort() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     tables(&mut s);
     assert_rows(
         &mut s,
@@ -52,8 +51,7 @@ fn an_index_that_gives_the_first_key_needs_only_an_incremental_sort() {
 
 #[test]
 fn sorted_inputs_are_merged() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     tables(&mut s);
     assert_rows(
         &mut s,
@@ -85,8 +83,7 @@ fn sorted_inputs_are_merged() {
 
 #[test]
 fn conditions_go_into_the_inputs_of_a_union() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     tables(&mut s);
     let sql = "SELECT * FROM (SELECT 1 AS k, id FROM ONLY tree UNION ALL SELECT 2, id FROM leaf) s WHERE k = 2 AND id = 5";
     assert_rows(&mut s, &format!("EXPLAIN (COSTS OFF) {sql}"), &["Index Only Scan using leaf_pkey on leaf", "Index Cond: (id = 5)"]);
@@ -97,8 +94,7 @@ fn conditions_go_into_the_inputs_of_a_union() {
 
 #[test]
 fn every_table_of_a_tree_is_searched_for_outer_rows() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     tables(&mut s);
     let sql = "SELECT * FROM (VALUES (4), (5)) v (x) JOIN tree ON tree.id = v.x";
     assert_rows(
@@ -119,8 +115,7 @@ fn every_table_of_a_tree_is_searched_for_outer_rows() {
 
 #[test]
 fn sorted_set_operations_compare_neighbours() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     tables(&mut s);
     s.simple_query("SET enable_hashagg = off").unwrap();
     let both = "SELECT a FROM inc INTERSECT ALL SELECT id FROM tree";
@@ -145,8 +140,7 @@ fn sorted_set_operations_compare_neighbours() {
 
 #[test]
 fn a_boolean_column_without_statistics_is_true_in_half_of_the_rows() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE flags (f bool, n int)").unwrap();
     s.simple_query("INSERT INTO flags SELECT g % 2 = 0, g FROM generate_series(1, 1000) g").unwrap();
     for (test, count) in [("f", "rows=1235"), ("NOT f", "rows=1235"), ("f IS UNKNOWN", "rows=12 "), ("f IS NOT UNKNOWN", "rows=2458")] {
@@ -156,8 +150,7 @@ fn a_boolean_column_without_statistics_is_true_in_half_of_the_rows() {
 
 #[test]
 fn an_outer_join_stays_above_a_filter_on_what_a_lower_one_nulls() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE big (f1 int, f2 text)",
         "CREATE TABLE few (f1 int)",
@@ -175,8 +168,7 @@ fn an_outer_join_stays_above_a_filter_on_what_a_lower_one_nulls() {
 
 #[test]
 fn a_condition_that_tells_equal_values_apart_waits_for_the_grouping() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TYPE num AS (x numeric)",
         "CREATE TABLE n1 (a num)",
@@ -206,8 +198,7 @@ fn a_condition_that_tells_equal_values_apart_waits_for_the_grouping() {
 
 #[test]
 fn an_append_keeps_the_names_of_each_input() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE w1 (a text, b text)",
         "CREATE TABLE w2 (ab text PRIMARY KEY)",

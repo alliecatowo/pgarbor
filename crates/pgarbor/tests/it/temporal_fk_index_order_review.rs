@@ -3,8 +3,7 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, session};
+use support::execute;
 
 const PARENT: &str = "CREATE TABLE parent (id int4range, p int4range)";
 const TEMPORAL_PK: &str = "ALTER TABLE parent ADD CONSTRAINT parent_pk PRIMARY KEY (id, p WITHOUT OVERLAPS)";
@@ -13,8 +12,7 @@ const CHILD: &str = "CREATE TABLE child (c_id int4range, c_p int4range, FOREIGN 
 
 #[test]
 fn an_ordinary_unique_index_older_than_the_temporal_key_is_the_target() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, PARENT);
     execute(&mut s, ORDINARY);
     execute(&mut s, TEMPORAL_PK);
@@ -24,8 +22,7 @@ fn an_ordinary_unique_index_older_than_the_temporal_key_is_the_target() {
 
 #[test]
 fn a_temporal_key_older_than_the_ordinary_index_is_the_target_and_needs_period() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, PARENT);
     execute(&mut s, TEMPORAL_PK);
     execute(&mut s, ORDINARY);

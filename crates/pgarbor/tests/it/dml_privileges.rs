@@ -2,13 +2,11 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, session};
+use support::execute;
 
 #[test]
 fn schema_usage_and_returning_select() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE a",
         "CREATE SCHEMA s",
@@ -33,8 +31,7 @@ fn schema_usage_and_returning_select() {
 
 #[test]
 fn predefined_data_roles_show_in_privilege_functions() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in ["CREATE ROLE a", "CREATE SCHEMA s", "CREATE TABLE s.t(x int)", "GRANT pg_read_all_data TO a"] {
         execute(&mut s, sql);
     }
@@ -49,8 +46,7 @@ fn predefined_data_roles_show_in_privilege_functions() {
 
 #[test]
 fn pg_write_all_data_does_not_write_system_catalogs() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in ["CREATE ROLE w", "GRANT pg_write_all_data TO w"] {
         execute(&mut s, sql);
     }

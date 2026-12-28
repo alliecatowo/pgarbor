@@ -1,13 +1,11 @@
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
 use support::{execute, rows, session};
 
 #[test]
 fn extended_statistics_require_the_privileges_of_the_table_owner() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE samples (a int, b int)");
     execute(&mut s, "INSERT INTO samples VALUES (1, 1), (2, 2), (3, 3)");
     execute(&mut s, "CREATE STATISTICS samples_cols ON a, b FROM samples");
@@ -26,8 +24,7 @@ fn extended_statistics_require_the_privileges_of_the_table_owner() {
 
 #[test]
 fn vacuum_and_analyze_schedule_ordinary_inheritance_children() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p(a int)");
     execute(&mut s, "CREATE TABLE c() INHERITS (p)");
     execute(&mut s, "INSERT INTO c VALUES (1), (2)");
@@ -40,8 +37,7 @@ fn vacuum_and_analyze_schedule_ordinary_inheritance_children() {
 
 #[test]
 fn vacuum_does_not_reevaluate_expression_indexes() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int)");
     execute(&mut s, "INSERT INTO t VALUES (1), (2)");
     execute(&mut s, "CREATE FUNCTION f(i int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT i'");
@@ -54,8 +50,7 @@ fn vacuum_does_not_reevaluate_expression_indexes() {
 
 #[test]
 fn index_expression_statistics_use_the_default_target() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE target (a int)");
     execute(&mut s, "INSERT INTO target VALUES (0), (1), (0), (1), (0), (1), (0), (1)");
     execute(&mut s, "CREATE INDEX target_expr ON target((a + 1))");
@@ -67,8 +62,7 @@ fn index_expression_statistics_use_the_default_target() {
 
 #[test]
 fn forced_row_security_hides_statistics_even_from_owner() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE guarded(a int)");
     execute(&mut s, "INSERT INTO guarded VALUES (1),(2),(3)");
     execute(&mut s, "CREATE STATISTICS guarded_expr ON (a + 1) FROM guarded");
@@ -90,8 +84,7 @@ fn forced_row_security_hides_statistics_even_from_owner() {
 
 #[test]
 fn statistics_expressions_follow_column_renames() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int)");
     execute(&mut s, "CREATE STATISTICS ex ON (a + 1) FROM t");
     assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_stats_ext_exprs WHERE tablename = 't' AND avg_width IS NULL"), vec![vec![Datum::Int8(1)]]);
@@ -104,8 +97,7 @@ fn statistics_expressions_follow_column_renames() {
 
 #[test]
 fn disabled_statistics_objects_do_not_change_enabled_object_target() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int)");
     execute(&mut s, "INSERT INTO t VALUES (1),(2),(3)");
     execute(&mut s, "CREATE STATISTICS off_expr ON (a + 1) FROM t");
@@ -123,8 +115,7 @@ fn disabled_statistics_objects_do_not_change_enabled_object_target() {
 
 #[test]
 fn inherited_analyze_locks_the_child_before_reading_rows() {
-    let db = Database::in_memory().unwrap();
-    let mut owner = session(&db, "main");
+    let (db, mut owner) = crate::support::open_main();
     let mut analyzer = session(&db, "main");
     execute(&mut owner, "CREATE TABLE p(a int)");
     execute(&mut owner, "CREATE TABLE c() INHERITS (p)");
@@ -139,8 +130,7 @@ fn inherited_analyze_locks_the_child_before_reading_rows() {
 
 #[test]
 fn maintenance_keeps_the_page_estimate_for_brin_indexes() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int)");
     execute(&mut s, "INSERT INTO t SELECT i FROM generate_series(1,1000) i");
     execute(&mut s, "CREATE INDEX t_brin ON t USING brin(a)");
@@ -154,8 +144,7 @@ fn maintenance_keeps_the_page_estimate_for_brin_indexes() {
 
 #[test]
 fn skip_locked_drops_the_partitions_of_a_parent_it_cannot_look_at() {
-    let db = Database::in_memory().unwrap();
-    let mut owner = session(&db, "main");
+    let (db, mut owner) = crate::support::open_main();
     let mut maintainer = session(&db, "main");
     execute(&mut owner, "CREATE TABLE pp(a int) PARTITION BY RANGE (a)");
     execute(&mut owner, "CREATE TABLE leaf PARTITION OF pp FOR VALUES FROM (0) TO (100)");
@@ -185,8 +174,7 @@ fn skip_locked_drops_the_partitions_of_a_parent_it_cannot_look_at() {
 
 #[test]
 fn column_type_changes_rebind_extended_statistics() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int, b int)");
     execute(&mut s, "CREATE STATISTICS mods ON (a % 2) FROM t");
     execute(&mut s, "CREATE STATISTICS cols ON a, b FROM t");
@@ -206,8 +194,7 @@ fn column_type_changes_rebind_extended_statistics() {
 
 #[test]
 fn analyze_evaluates_stored_expressions_as_the_table_owner() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE owner",
         "CREATE ROLE maintainer",
@@ -238,8 +225,7 @@ fn analyze_evaluates_stored_expressions_as_the_table_owner() {
 
 #[test]
 fn analyze_measures_range_multirange_and_inet_columns() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE r(v int4range, n numrange, t tsrange, i8 int8range, m int4multirange, \
                      nm nummultirange, mm int8multirange, a inet)");
     execute(&mut s, "INSERT INTO r VALUES \
@@ -255,8 +241,7 @@ fn analyze_measures_range_multirange_and_inet_columns() {
 
 #[test]
 fn analyze_evaluates_partial_index_predicates_without_expression_statistics() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE t(a int, b int[])",
         "CREATE INDEX br ON t USING brin(a) WHERE a > 5",
@@ -296,8 +281,7 @@ fn analyze_evaluates_partial_index_predicates_without_expression_statistics() {
 
 #[test]
 fn skipped_analyze_keeps_no_lock_of_its_own() {
-    let db = Database::in_memory().unwrap();
-    let mut holder = session(&db, "main");
+    let (db, mut holder) = crate::support::open_main();
     let mut s = session(&db, "main");
     execute(&mut holder, "CREATE TABLE t(a int)");
     execute(&mut holder, "BEGIN; LOCK TABLE t IN SHARE UPDATE EXCLUSIVE MODE");
@@ -314,8 +298,7 @@ fn skipped_analyze_keeps_no_lock_of_its_own() {
 #[test]
 fn vacuum_and_analyze_hold_no_lock_on_a_finished_relation() {
     for command in ["VACUUM a, b", "ANALYZE a, b"] {
-        let db = Database::in_memory().unwrap();
-        let mut holder = session(&db, "main");
+        let (db, mut holder) = crate::support::open_main();
         execute(&mut holder, "CREATE TABLE a(x int)");
         execute(&mut holder, "CREATE TABLE b(x int)");
         execute(&mut holder, "BEGIN; LOCK TABLE b IN SHARE UPDATE EXCLUSIVE MODE");
@@ -336,8 +319,7 @@ fn vacuum_and_analyze_hold_no_lock_on_a_finished_relation() {
 
 #[test]
 fn multi_relation_vacuum_runs_through_the_extended_protocol() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE a(x int)");
     execute(&mut s, "CREATE TABLE b(x int)");
     execute(&mut s, "INSERT INTO a VALUES (1)");
@@ -352,8 +334,7 @@ fn multi_relation_vacuum_runs_through_the_extended_protocol() {
 /// names gets a warning when it is locked, or gone by the time its turn comes.
 #[test]
 fn only_named_relations_are_reported_as_locked_or_dropped() {
-    let db = Database::in_memory().unwrap();
-    let mut owner = session(&db, "main");
+    let (db, mut owner) = crate::support::open_main();
     let mut maintainer = session(&db, "main");
     let messages = |s: &mut pgarbor::Session, sql: &str| -> Vec<String> {
         s.simple_query(sql).unwrap()[0].notices.iter().map(|n| n.message.clone()).collect()
@@ -405,8 +386,7 @@ fn only_named_relations_are_reported_as_locked_or_dropped() {
 /// Values from PostgreSQL 18.6: rights are checked per relation when its turn comes, and column names after them.
 #[test]
 fn vacuum_checks_rights_of_each_partition_and_of_the_database_owner() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let messages = |s: &mut pgarbor::Session, sql: &str| -> Vec<String> {
         s.simple_query(sql).unwrap()[0].notices.iter().map(|n| n.message.clone()).collect()
     };

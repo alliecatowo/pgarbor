@@ -1,8 +1,7 @@
 //! Sub-selects, grouping sets and window functions; the expected values are PostgreSQL 18.6's.
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 fn text(rows: Vec<Vec<Datum>>) -> Vec<String> {
     rows.into_iter()
@@ -15,8 +14,7 @@ fn text(rows: Vec<Vec<Datum>>) -> Vec<String> {
 
 #[test]
 fn grouping_of_an_outer_level_and_direct_arguments_under_rollup() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let sql = "SELECT (SELECT grouping(v.a)) FROM (VALUES (1), (2)) v(a) GROUP BY ROLLUP (a) ORDER BY 1";
     assert_eq!(rows(&mut s, sql), vec![vec![Datum::Int4(0)], vec![Datum::Int4(0)], vec![Datum::Int4(1)]]);
     let sql = "SELECT rank(a) WITHIN GROUP (ORDER BY b) FROM (VALUES (1, 1), (1, 4), (3, 2)) v(a, b) \
@@ -26,8 +24,7 @@ fn grouping_of_an_outer_level_and_direct_arguments_under_rollup() {
 
 #[test]
 fn any_with_an_operator_across_types() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE FUNCTION int8_text_eq(int8, text) RETURNS boolean LANGUAGE sql AS 'SELECT $1::text = $2'");
     execute(&mut s, "CREATE OPERATOR = (procedure = int8_text_eq, leftarg = int8, rightarg = text)");
     let sql = "SELECT q FROM (VALUES (123::int8), (4)) v(q) WHERE q IN (SELECT '123'::text)";
@@ -36,8 +33,7 @@ fn any_with_an_operator_across_types() {
 
 #[test]
 fn conditions_on_a_sub_select_under_a_window() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE e (d text, n int)");
     let sql = "EXPLAIN (COSTS OFF) SELECT * FROM (SELECT d, row_number() OVER (PARTITION BY d ORDER BY n) r FROM e) s \
                WHERE r < 3";
@@ -67,8 +63,7 @@ fn conditions_on_a_sub_select_under_a_window() {
 /// A VIRTUAL generated column is NULL where an outer join or a grouping set makes it so, whatever its expression.
 #[test]
 fn virtual_columns_under_outer_joins_and_grouping_sets() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE g (a int, b int GENERATED ALWAYS AS (a * 2), c int GENERATED ALWAYS AS (10 + 10))");
     execute(&mut s, "INSERT INTO g VALUES (1), (2)");
     let sql = "SELECT t2.b, t2.c FROM g t1 LEFT JOIN g t2 ON false";
@@ -80,8 +75,7 @@ fn virtual_columns_under_outer_joins_and_grouping_sets() {
 /// A grouping expression that `ORDER BY` names, wherever it names it, is sorted in that direction for the grouping.
 #[test]
 fn grouping_sorts_in_the_direction_order_by_asks_for() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int, b int)");
     execute(&mut s, "SET enable_hashagg = off");
     let sql = "EXPLAIN (COSTS OFF) SELECT a, count(*) FROM t GROUP BY a ORDER BY count(*), a DESC";
@@ -92,8 +86,7 @@ fn grouping_sorts_in_the_direction_order_by_asks_for() {
 /// Set-returning functions over no rows leave nothing to join: the whole join is a `Result` that never runs.
 #[test]
 fn set_returning_functions_over_no_rows_make_the_join_empty() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE f (id int)");
     let sql = "EXPLAIN (COSTS OFF) SELECT * FROM f, (SELECT unnest(ARRAY[1,2]) FROM f WHERE false OFFSET 0) ss";
     let plan = text(rows(&mut s, sql));
@@ -103,8 +96,7 @@ fn set_returning_functions_over_no_rows_make_the_join_empty() {
 /// The scan of a sub-query that hands on fewer columns than the sub-query returns is shown, also over a sort.
 #[test]
 fn a_sub_query_scan_that_drops_columns_is_shown() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE em (empno int, salary int)");
     let sql = "EXPLAIN (COSTS OFF) SELECT empno FROM (SELECT empno, salary FROM em ORDER BY empno OFFSET 0) e";
     let plan = text(rows(&mut s, sql));
@@ -114,8 +106,7 @@ fn a_sub_query_scan_that_drops_columns_is_shown() {
 /// Where an InitPlan answers `max`, a sort above names its output.
 #[test]
 fn sort_keys_over_an_index_answered_max_name_the_initplan() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE mm (a int)");
     execute(&mut s, "CREATE INDEX ON mm (a)");
     execute(&mut s, "INSERT INTO mm SELECT g FROM generate_series(1, 3000) g");
@@ -127,8 +118,7 @@ fn sort_keys_over_an_index_answered_max_name_the_initplan() {
 /// Two grouping expressions that are the same are sorted by once.
 #[test]
 fn a_rollup_sorts_by_a_repeated_grouping_expression_once() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     // PostgreSQL 18.7 hashes these sets; without hashing it sorts them.
     execute(&mut s, "SET enable_hashagg = off");
     let sql = "EXPLAIN (COSTS OFF) SELECT g AS a, g AS b FROM generate_series(1,3) g GROUP BY a, ROLLUP (b)";
@@ -138,8 +128,7 @@ fn a_rollup_sorts_by_a_repeated_grouping_expression_once() {
 
 #[test]
 fn a_column_that_only_orders_the_result_keeps_the_scan_of_a_sub_select() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE d (x int, y int, z int)");
     let sql = "EXPLAIN (COSTS OFF) SELECT x, y FROM (SELECT * FROM d ORDER BY x, z, y) s ORDER BY y, x, z";
     let plan = text(rows(&mut s, sql));
@@ -159,8 +148,7 @@ fn a_column_that_only_orders_the_result_keeps_the_scan_of_a_sub_select() {
 
 #[test]
 fn init_plans_of_a_sub_select_are_shown_inside_its_scan() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE e (n int)");
     let sql = "EXPLAIN (COSTS OFF) SELECT * FROM (SELECT n, count((SELECT 1)) OVER (ORDER BY n DESC) c FROM e) s \
                WHERE c = 1";

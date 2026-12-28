@@ -1,13 +1,12 @@
 //! A prepared INSERT follows `session_replication_role` when it runs: the rule enabled `R` fires only
 //! under `replica`, the rule enabled `O` only otherwise. Values are PostgreSQL 18.6's (oracle).
 
-use pgarbor::{Database, SessionOptions, StatementResult};
+use pgarbor::StatementResult;
 use pgarbor_types::Datum;
 
 #[test]
 fn execute_follows_the_replication_role_it_runs_under() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let out = s
         .simple_query(
             "CREATE TABLE t(a int); CREATE TABLE lg(x int); \

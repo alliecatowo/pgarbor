@@ -39,16 +39,7 @@ fn setup_partition_join_tables(s: &mut pgarbor::Session) {
     );
 }
 
-fn explain_lines(s: &mut pgarbor::Session, sql: &str) -> Vec<String> {
-    rows(s, sql)
-        .into_iter()
-        .flatten()
-        .map(|d| match d {
-            Datum::Text(t) => t,
-            other => panic!("expected text line in EXPLAIN output, got {other:?}"),
-        })
-        .collect()
-}
+use crate::support::explain_lines;
 
 /// `partition_join:1374`: expression-index statistics lookup in `Problem::values` yields
 /// `rows=3,3,1` and selects `HashAggregate` on all three partitions (including `p3`).

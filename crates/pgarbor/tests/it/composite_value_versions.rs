@@ -27,8 +27,7 @@ fn feature_flags(path: &std::path::Path) -> u64 {
 
 #[test]
 fn a_changed_type_renews_the_versions_from_that_attribute_on() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, VERSIONS);
     execute(&mut s, "CREATE TYPE a AS (x bytea, y bytea, z int)");
     assert_eq!(seen(&mut s, "SELECT v('a')"), "1,1,1");
@@ -43,8 +42,7 @@ fn a_changed_type_renews_the_versions_from_that_attribute_on() {
 
 #[test]
 fn a_new_definition_of_the_same_type_refuses_earlier_values_and_an_added_attribute_does_not() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE b AS (x bytea, y bytea)");
     let cursor = "BEGIN; DECLARE c CURSOR FOR SELECT r::text FROM (SELECT row('1', '2')::b AS r FROM generate_series(1, 3) OFFSET 0) s";
     execute(&mut s, cursor);
@@ -63,8 +61,7 @@ fn a_new_definition_of_the_same_type_refuses_earlier_values_and_an_added_attribu
 
 #[test]
 fn an_attribute_dropped_and_added_again_is_null_in_stored_values() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE b AS (x bytea, y bytea); CREATE TABLE s (k b); INSERT INTO s VALUES ('(1,2)')");
     execute(&mut s, "ALTER TYPE b DROP ATTRIBUTE y; ALTER TYPE b ADD ATTRIBUTE y bytea");
     assert_eq!(seen(&mut s, "SELECT k::text, (k).y IS NULL FROM s"), r#"("\\x31",)|t"#);
@@ -72,8 +69,7 @@ fn an_attribute_dropped_and_added_again_is_null_in_stored_values() {
 
 #[test]
 fn an_index_on_a_composite_type_follows_its_attributes() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE b AS (x int, y int); CREATE TABLE h (k int, v b); CREATE UNIQUE INDEX ON h (v)");
     execute(&mut s, "INSERT INTO h SELECT g, ROW(g, null)::b FROM generate_series(1, 3) g; ALTER TYPE b ADD ATTRIBUTE z text");
     let twice = "23505 duplicate key value violates unique constraint \"h_v_idx\"";
@@ -88,8 +84,7 @@ fn an_index_on_a_composite_type_follows_its_attributes() {
 /// PostgreSQL does not check an index when a dropped attribute makes keys equal.
 #[test]
 fn keys_made_equal_by_a_dropped_attribute_stay_and_later_ones_are_refused() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE c AS (a int, b int); CREATE TABLE r (v c PRIMARY KEY, n int); CREATE TABLE l (v c[] UNIQUE)");
     execute(&mut s, "INSERT INTO r VALUES (ROW(1,1), 1), (ROW(1,2), 2), (ROW(1,3), 3)");
     execute(&mut s, "INSERT INTO l VALUES (ARRAY[ROW(1,1)::c]), (ARRAY[ROW(1,2)::c])");
@@ -120,8 +115,7 @@ fn keys_made_equal_by_a_dropped_attribute_stay_and_later_ones_are_refused() {
 
 #[test]
 fn an_index_on_an_expression_that_makes_a_composite_follows_its_attributes() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE e AS (a int); CREATE TABLE u (k int); INSERT INTO u VALUES (1), (7)");
     execute(&mut s, "CREATE UNIQUE INDEX uu ON u ((array[row(k)::e])); ALTER TYPE e ADD ATTRIBUTE y int");
     assert_eq!(seen(&mut s, "INSERT INTO u VALUES (7)"), "23505 duplicate key value violates unique constraint \"uu\"");
@@ -129,8 +123,7 @@ fn an_index_on_an_expression_that_makes_a_composite_follows_its_attributes() {
 
 #[test]
 fn a_row_made_by_an_earlier_plan_has_the_version_of_the_plan() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE t AS (a int, b bytea)");
     execute(&mut s, "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ BEGIN ALTER TYPE t ALTER ATTRIBUTE b TYPE text; RETURN 1; END $$");
     assert_eq!(seen(&mut s, r"SELECT (ROW(f(), '\x4649584d45'::bytea)::t)::text"), ALTERED);
@@ -138,8 +131,7 @@ fn a_row_made_by_an_earlier_plan_has_the_version_of_the_plan() {
 
 #[test]
 fn a_record_that_took_a_row_shows_an_attribute_added_later() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE d AS (x int, y int, z int); ALTER TYPE d DROP ATTRIBUTE x");
     execute(&mut s, "CREATE FUNCTION f() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r d; q record; BEGIN r := row(1,2); q := r; ALTER TYPE d ADD ATTRIBUTE w int; RETURN r::text || q::text; END $$");
     assert_eq!(seen(&mut s, "SELECT f()"), "(1,2,)(1,2,)");
@@ -147,8 +139,7 @@ fn a_record_that_took_a_row_shows_an_attribute_added_later() {
 
 #[test]
 fn a_row_variable_is_not_copied_into_one_that_knows_another_definition() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE t AS (b text)");
     execute(&mut s, "CREATE FUNCTION f() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r1 t; r2 t; BEGIN r2 := ROW('old')::t; ALTER TYPE t ALTER ATTRIBUTE b TYPE bytea; r1 := ROW('new')::t; r2 := r1; RETURN r2.b; END $$");
     assert_eq!(seen(&mut s, "SELECT f()"), "55000 assigned value is incompatible with the variable's type");
@@ -156,8 +147,7 @@ fn a_row_variable_is_not_copied_into_one_that_knows_another_definition() {
 
 #[test]
 fn a_string_literal_is_read_as_the_type_of_a_row_variable() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE t AS (a int, b text)");
     execute(&mut s, "CREATE FUNCTION f() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r t; BEGIN r := '(1,x)'; RETURN r.b || r.a; END $$");
     assert_eq!(seen(&mut s, "SELECT f()"), "x1");
@@ -165,8 +155,7 @@ fn a_string_literal_is_read_as_the_type_of_a_row_variable() {
 
 #[test]
 fn a_function_result_and_a_trigger_row_with_a_dropped_attribute_are_whole_values() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE d AS (x int, y int, z int); ALTER TYPE d DROP ATTRIBUTE x; CREATE TABLE ds (k d)");
     execute(&mut s, "CREATE FUNCTION mk() RETURNS d LANGUAGE plpgsql AS $$ BEGIN RETURN row(1,2); END $$");
     execute(&mut s, "INSERT INTO ds SELECT mk(); INSERT INTO ds VALUES (mk())");
@@ -181,8 +170,7 @@ fn a_function_result_and_a_trigger_row_with_a_dropped_attribute_are_whole_values
 
 #[test]
 fn a_type_gains_an_attribute_while_its_values_are_updated() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE e AS (a int, b int); CREATE TABLE v (k int, x e); INSERT INTO v VALUES (1, '(1,2)')");
     execute(&mut s, "CREATE FUNCTION addit() RETURNS int LANGUAGE plpgsql AS $$ BEGIN ALTER TYPE e ADD ATTRIBUTE c int; RETURN 5; END $$");
     execute(&mut s, "UPDATE v SET k = addit()");
@@ -191,8 +179,7 @@ fn a_type_gains_an_attribute_while_its_values_are_updated() {
 
 #[test]
 fn the_version_is_a_reserved_option() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int)");
     let options = "SELECT regexp_replace(attoptions::text, '=\\d+', '=N') FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum = 1";
     let before = seen(&mut s, NEWEST);
@@ -289,8 +276,7 @@ fn old_values_follow_attributes_added_and_dropped_in_one_statement() {
 
 #[test]
 fn a_row_goes_into_a_variable_that_holds_none_after_its_type_changed() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE t AS (a int, b text); CREATE TYPE u AS (a int, b int)");
     execute(&mut s, "CREATE FUNCTION f() RETURNS text LANGUAGE plpgsql AS $$ DECLARE v t; w t; BEGIN v := row(1,'x'); EXECUTE 'ALTER TYPE t ADD ATTRIBUTE e int'; w := v; RETURN w::text; END $$");
     assert_eq!(seen(&mut s, "SELECT f()"), "(1,x,)");
@@ -311,8 +297,7 @@ fn an_old_value_seen_as_a_record_has_the_attributes_added_since() {
 
 #[test]
 fn an_attribute_added_after_a_value_was_made_is_null_in_it() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE t AS (a int, b int); CREATE TABLE h (v t); INSERT INTO h VALUES (ROW(1, 2))");
     execute(&mut s, "ALTER TYPE t ADD ATTRIBUTE c int");
     assert_eq!(seen(&mut s, "SELECT (v IS NULL)::text || (v IS NOT NULL)::text || v::text FROM h"), "falsefalse(1,2,)");
@@ -320,8 +305,7 @@ fn an_attribute_added_after_a_value_was_made_is_null_in_it() {
 
 #[test]
 fn a_version_written_by_hand_is_not_counted_past_and_cannot_be_reset() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE x (x int); ALTER TABLE x ALTER COLUMN x RESET (pg_attver = 1)");
     execute(&mut s, "CREATE TYPE ct AS (a int)");
     execute(&mut s, "UPDATE pg_attribute SET attoptions = '{pg_attver=18446744073709551615}' WHERE attrelid = 'ct'::regclass");

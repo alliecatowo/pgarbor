@@ -189,8 +189,7 @@ impl Vfs for CountingVfs {
 
 #[test]
 fn pg_proc_filtered_and_unfiltered_limit_one_stream_lazily() {
-    let db = Database::in_memory().unwrap();
-    let mut s = db.session("main", SessionOptions::default()).unwrap();
+    let (_db, mut s) = crate::support::open_main();
 
     let all = s.simple_query("SELECT * FROM pg_proc;").unwrap();
     let all_rows = all[0].result.rows();
@@ -223,8 +222,7 @@ fn pg_proc_filtered_and_unfiltered_limit_one_stream_lazily() {
 
 #[test]
 fn bounded_index_scans_handle_max_desc_asc_and_deleted_tail() {
-    let db = Database::in_memory().unwrap();
-    let mut s = db.session("main", SessionOptions::default()).unwrap();
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE pts (id int PRIMARY KEY, v int);
          INSERT INTO pts SELECT g, g * 10 FROM generate_series(1, 500) g;",
@@ -258,8 +256,7 @@ fn bounded_index_scans_handle_max_desc_asc_and_deleted_tail() {
 
 #[test]
 fn extended_protocol_fast_path_reuses_plan_and_invalidates_on_ddl_and_search_path() {
-    let db = Database::in_memory().unwrap();
-    let mut s = db.session("main", SessionOptions::default()).unwrap();
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE ext_t (id int PRIMARY KEY, v int);
          INSERT INTO ext_t SELECT g, g FROM generate_series(1, 100) g;",

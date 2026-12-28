@@ -1,9 +1,9 @@
 //! `amvalidate()` for every index access method. Expected messages were taken from PostgreSQL 18.6.
 use crate::support;
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_common::Severity;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 /// Runs `amvalidate` on the class `name` and compares the INFO messages, without the words every one of
 /// them starts with: `F` stands for `operator family "<family>" of access method <am>` and `C` for the
@@ -27,8 +27,7 @@ fn check(s: &mut Session, name: &str, am: &str, valid: bool, want: &[&str]) {
 
 #[test]
 fn builtin_and_bundled_classes_are_valid() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for name in ["btree_gin", "btree_gist", "citext", "cube", "hstore", "intarray", "ltree", "pg_trgm"] {
         execute(&mut s, &format!("CREATE EXTENSION {name}"));
     }
@@ -41,8 +40,7 @@ fn builtin_and_bundled_classes_are_valid() {
 
 #[test]
 fn every_method_reports_its_broken_rules() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE FUNCTION h2(int4) RETURNS int4 IMMUTABLE LANGUAGE sql AS 'SELECT 1'");
 
     execute(&mut s, "CREATE OPERATOR FAMILY f1 USING btree");

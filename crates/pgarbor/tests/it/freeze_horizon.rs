@@ -19,8 +19,7 @@ const DATFROZEN: &str = "SELECT datfrozenxid::text FROM pg_database WHERE datnam
 
 #[test]
 fn new_file_starts_where_initdb_leaves_a_cluster_and_vacuum_freezes() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     assert_eq!(value(&mut s, DATFROZEN), "744");
     assert_eq!(
         value(&mut s, "SELECT concat_ws(' ', coalesce(txid_status(3), '-'), coalesce(txid_status(743), '-'), txid_status(744), txid_status(2))"),
@@ -110,8 +109,7 @@ fn vacuum_freeze_stops_at_the_oldest_running_transaction() {
 /// `relfrozenxid` (PostgreSQL's `RecentXmin`).
 #[test]
 fn new_storage_is_frozen_up_to_the_oldest_running_transaction() {
-    let db = Database::in_memory().expect("create");
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     let mut b = session(&db, "main");
     execute(&mut a, "CREATE TABLE w (a int)");
     execute(&mut a, "CREATE TABLE tr (a int)");
@@ -133,8 +131,7 @@ fn new_storage_is_frozen_up_to_the_oldest_running_transaction() {
 /// A role that may not vacuum the catalogs leaves them, and with them `datfrozenxid`, where they were.
 #[test]
 fn vacuum_freeze_of_a_role_without_rights_leaves_the_catalogs() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int)");
     execute(&mut s, "CREATE ROLE bob");
     let catalog = "SELECT relfrozenxid::text FROM pg_class WHERE relname = 'pg_class'";

@@ -1,13 +1,11 @@
 //! Where a SQL function whose body does not give its row type is reported (expected values from
 //! PostgreSQL 18.6).
-use pgarbor::Database;
 
-use crate::support::{execute, session};
+use crate::support::execute;
 
 #[test]
 fn row_shape_mismatch_names_where_the_body_was_checked() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TYPE ct AS (a int, b text)");
     execute(s, "SET check_function_bodies = off");

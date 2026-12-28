@@ -2,7 +2,7 @@
 //! and none for a partitioned table.
 
 use crate::support::{execute, rows};
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
 
 fn shape(s: &mut Session, sql: &str) -> Vec<String> {
@@ -16,8 +16,7 @@ fn shape(s: &mut Session, sql: &str) -> Vec<String> {
 
 #[test]
 fn computed_values_of_an_inherited_update_have_a_result() {
-    let db = Database::in_memory().expect("create");
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t1(a int, b text)");
     execute(&mut s, "CREATE TABLE t2(c int) INHERITS (t1)");
     execute(&mut s, "CREATE TABLE p(a int, b text) PARTITION BY RANGE (a)");

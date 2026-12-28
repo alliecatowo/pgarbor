@@ -1,14 +1,12 @@
 //! PostgreSQL 18.6: a single-row INSERT ... VALUES may call set-returning functions (PG plans the
 //! row as a target list), while a multi-row VALUES list may not.
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn single_row_values_expands_set_returning_function_into_one_row_per_element() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (i int, t text)");
     execute(&mut s, "INSERT INTO t(i, t) VALUES (generate_series(1,3), repeat('ab', 2))");
     assert_eq!(

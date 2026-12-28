@@ -287,10 +287,21 @@ impl PlannerInfo {
                 Some(node) => node.clone(),
                 None => {
                     let saved_in_no_rows = st.in_no_rows;
+                    let saved_subplans = st.subplans.len();
+                    let saved_plan_num = st.next_plan_num;
+                    let saved_initplan_cost = st.initplan_cost;
+                    let saved_converted = st.converted.len();
                     st.in_no_rows = true;
                     let built = crate::planner::plan_logical(st, &plan);
                     st.in_no_rows = saved_in_no_rows;
-                    built?
+                    let built = built?;
+                    // Discard InitPlans/SubPlans created only inside the dropped dummy relation body
+                    // (PG never plans a dummy rel's subplans; `join:9386`).
+                    st.subplans.truncate(saved_subplans);
+                    st.next_plan_num = saved_plan_num;
+                    st.initplan_cost = saved_initplan_cost;
+                    st.converted.truncate(saved_converted);
+                    built
                 }
             };
             crate::unscanned::require_scans(st, &node);
@@ -769,9 +780,19 @@ impl PlannerInfo {
     /// `extract_actual_join_clauses`: the conditions that decide about partners, and those on the joined rows, but for the
     /// `keys` of the join.
     fn split(&self, join: &JoinPath, joinrel: Relids, keys: &[usize]) -> Result<(Vec<BoundExpr>, Vec<BoundExpr>)> {
+        self.split_with_vars(join, joinrel, keys, &[])
+    }
+
+    fn split_with_vars(&self, join: &JoinPath, joinrel: Relids, keys: &[usize], outer_vars: &[BoundExpr]) -> Result<(Vec<BoundExpr>, Vec<BoundExpr>)> {
         let (mut joinclauses, mut otherclauses) = (Vec::new(), Vec::new());
         // One with only a part of its members here has the others as outer rows.
-        let there = |c: &super::placeholder::Computed| !c.at.meets(joinrel) || c.at.within(join.outer.relids) || c.at.within(join.inner.relids);
+        // A PHV already placed into `outer_vars` (e.g. as a NestLoopParam) can be referenced directly.
+        let there = |c: &super::placeholder::Computed| {
+            !c.at.meets(joinrel)
+                || c.at.within(join.outer.relids)
+                || c.at.within(join.inner.relids)
+                || outer_vars.iter().any(|v| matches!(&v.kind, ExprKind::Column(col) if col.levels_up == 0 && col.rt_index == c.entry && col.attnum == c.attnum))
+        };
         for id in join.joinrestrictinfo.iter().filter(|id| !keys.contains(id)) {
             let c = &self.p.clauses[*id];
             let e = self.p.spread(&c.expr, &there)?;
@@ -839,8 +860,7 @@ impl PlannerInfo {
 
     /// PG `create_nestloop_plan`.
     fn create_nestloop_plan(&mut self, st: &mut PlannerState, join: &JoinPath, best_path: &Path) -> Result<PlanNode> {
-        let (outer, mut inner) = self.sides(st, join, false)?;
-        let (own, above) = self.split(join, best_path.relids, &[])?;
+        let (mut outer, mut inner) = self.sides(st, join, false)?;
         // PG `replace_nestloop_params`, `identify_current_nestloop_params`.
         let (mut params, mut parts) = (Vec::new(), Vec::new());
         if join.inner.required_outer.meets(join.outer.relids) {
@@ -868,13 +888,25 @@ impl PlannerInfo {
                 .collect();
             crate::join::rewrite_nestloop_params(st, &mut inner, 0, self.p.level, &rels, &outer_exprs, &mut params)?;
         }
+        // PG `createplan.c:4489-4543`: nestloop parameter PHVs that are not already in `outer`'s
+        // targetlist must be added to `outer` (inserting a visible `Result` over non-projecting
+        // nodes like `Append`).
         let there = |c: &super::placeholder::Computed| !parts.iter().any(|p| (p.entry, p.attnum) == (c.entry, c.attnum));
+        let mut missing_phvs: Vec<(BoundExpr, BoundExpr, pgarbor_types::TypeId)> = Vec::new();
         let mut inner_params = Vec::with_capacity(params.len());
         for (expr, ty) in params {
             let e = match &expr.kind {
                 ExprKind::Column(c) => {
                     let mapped = match parts.iter().find(|p| (p.entry, p.attnum) == (c.rt_index, c.attnum)) {
-                        Some(p) => self.p.spread(&p.expr, &there)?,
+                        Some(p) => {
+                            let col = BoundExpr::new(ExprKind::Column(*c), ty).collated(p.expr.collation);
+                            if !outer.vars.contains(&col) && !missing_phvs.iter().any(|(mc, _, _)| *mc == col) {
+                                let rhs = self.p.spread(&p.expr, &there)?;
+                                let rhs = if self.p.view.is_some() { self.p.in_view(&rhs)? } else { rhs };
+                                missing_phvs.push((col.clone(), rhs, p.expr.ty));
+                            }
+                            col
+                        }
                         None => BoundExpr::new(ExprKind::Column(*c), ty),
                     };
                     match &self.p.view {
@@ -886,12 +918,42 @@ impl PlannerInfo {
             };
             inner_params.push(e);
         }
+        if !missing_phvs.is_empty() {
+            let (mut vars, mut out, mut exprs) = (outer.vars.clone(), outer.out.clone(), outer.vars.clone());
+            for (col, rhs, ty) in missing_phvs {
+                vars.push(col);
+                exprs.push(rhs);
+                out.push(OutCol { name: "?column?".into(), ty });
+            }
+            let est = outer.est;
+            let ordering = outer.ordering.clone();
+            let mut pnode = ProjectNode::new(outer, exprs);
+            if matches!(&pnode.input.kind, NodeKind::Append(_)) {
+                pnode.shown = Some(crate::plan::ShownProject::Result);
+            }
+            let mut wrapped = st.new_node(NodeKind::Project(Box::new(pnode)), out);
+            (wrapped.vars, wrapped.est, wrapped.ordering) = (vars, est, ordering);
+            outer = wrapped;
+        }
+        let (own, above) = self.split_with_vars(join, best_path.relids, &[], &outer.vars)?;
         let join_type = join.jointype.executed();
         let layout = crate::join::join_layout(&outer, &inner, join_type);
+        let (gates, own): (Vec<BoundExpr>, Vec<BoundExpr>) = if join.jointype == JoinType::Inner {
+            own.into_iter().partition(|q| crate::gating::is_gate(q) || crate::gating::is_initplan_gate(&st.subplans, q))
+        } else {
+            (Vec::new(), own)
+        };
         let qual = crate::qual_order::filter(st, own);
         let padding = self.padding(join, best_path.relids, &outer, &inner);
         let kind = NestedLoopNode { join_type, inner_unique: join.inner_unique, outer, inner, qual, inner_params };
-        Ok(self.finish(st, NodeKind::NestedLoop(Box::new(kind)), layout, padding, above, best_path))
+        let mut node = self.finish(st, NodeKind::NestedLoop(Box::new(kind)), layout, padding, above, best_path);
+        if let Some(predicate) = crate::qual_order::filter(st, gates) {
+            let (out, vars, est) = (node.out.clone(), node.vars.clone(), node.est);
+            let mut gated = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: node, predicate, gate: true })), out);
+            (gated.vars, gated.est) = (vars, est);
+            node = gated;
+        }
+        Ok(node)
     }
 
     /// PG `get_switched_clauses`: the operands of the keys, those of the outer side first, with the operator for this order.

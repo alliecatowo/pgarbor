@@ -1,15 +1,13 @@
 //! Composite values that outlive a change of their row type, as PostgreSQL 18.7 reports them.
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, seen, session};
+use support::{execute, seen};
 
 const STALE: &str = "22P07 row type of datum tuple was altered after the datum's creation";
 
 #[test]
 fn a_variable_is_refused_once_a_field_of_its_type_changed() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE t AS (a int, b bytea)");
     execute(&mut s, "CREATE FUNCTION f() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r t; BEGIN r := ROW(1, 'x'::bytea)::t; ALTER TYPE t ALTER ATTRIBUTE b TYPE text; RETURN r::text; END $$");
     assert_eq!(seen(&mut s, "SELECT f()"), STALE);
@@ -17,8 +15,7 @@ fn a_variable_is_refused_once_a_field_of_its_type_changed() {
 
 #[test]
 fn an_added_attribute_leaves_earlier_values_readable() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE t AS (a int, b bytea)");
     execute(&mut s, "CREATE TABLE r (v t)");
     execute(&mut s, "INSERT INTO r VALUES (ROW(1, 'x'))");
@@ -28,8 +25,7 @@ fn an_added_attribute_leaves_earlier_values_readable() {
 
 #[test]
 fn an_index_is_not_dropped_while_it_is_rebuilt_concurrently() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (i int); INSERT INTO t VALUES (1)");
     execute(&mut s, "CREATE FUNCTION g() RETURNS void LANGUAGE plpgsql AS 'begin drop index if exists public.other; end'");
     execute(&mut s, "CREATE FUNCTION f(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'begin perform public.g(); return $1; end'");
@@ -42,8 +38,7 @@ fn an_index_is_not_dropped_while_it_is_rebuilt_concurrently() {
 
 #[test]
 fn a_domain_check_cannot_alter_the_table_whose_statistics_are_restored() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE r (id uuid)");
     execute(&mut s, "CREATE FUNCTION f(uuid) RETURNS boolean LANGUAGE plpgsql AS 'begin alter table public.r alter column id type text; return true; end'");
     execute(&mut s, "CREATE DOMAIN d AS uuid CHECK (f(VALUE)); ALTER TABLE r ALTER COLUMN id TYPE d");
@@ -56,8 +51,7 @@ fn a_domain_check_cannot_alter_the_table_whose_statistics_are_restored() {
 /// Expected rows are what PostgreSQL 18.7 prints after its warning.
 #[test]
 fn a_stale_value_is_read_as_the_new_types_under_warn() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SET composite_type_mismatch = warn");
     for (n, (attributes, row, change, expected)) in [
         ("a int, b int", "1, 2", "ALTER ATTRIBUTE a TYPE float4", "(1e-45,2)"),
@@ -76,8 +70,7 @@ fn a_stale_value_is_read_as_the_new_types_under_warn() {
 
 #[test]
 fn as_many_fields_as_live_attributes_are_not_taken_for_the_live_ones() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE c2 AS (a int, b int)");
     execute(&mut s, "CREATE TABLE u (w c2[])");
     execute(&mut s, "INSERT INTO u VALUES (ARRAY[ROW(3, 4)]::c2[])");
@@ -95,8 +88,7 @@ fn as_many_fields_as_live_attributes_are_not_taken_for_the_live_ones() {
 /// A row variable holds the live attributes, a value the places of the dropped ones too.
 #[test]
 fn a_row_variable_takes_the_live_attributes_of_a_value() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE e AS (a int, b int, n int)");
     execute(&mut s, "ALTER TYPE e DROP ATTRIBUTE a");
     execute(&mut s, "CREATE FUNCTION f(p e) RETURNS text LANGUAGE plpgsql AS $$ DECLARE r e; BEGIN r := p; RETURN concat_ws(' ', p, p.b, r, r.b); END $$");

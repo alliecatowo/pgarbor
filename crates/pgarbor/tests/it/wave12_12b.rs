@@ -73,8 +73,7 @@ fn concurrent_updates_keep_stats_and_sums_exact() {
 
 #[test]
 fn sharded_storage_changes_preserves_repeatable_read_truncate() {
-    let db = Database::in_memory().expect("db");
-    let mut s1 = session(&db, "main");
+    let (db, mut s1) = crate::support::open_main();
     let mut s2 = session(&db, "main");
     execute(&mut s1, "CREATE TABLE w12b_rr (id int PRIMARY KEY, v int)");
     execute(&mut s1, "INSERT INTO w12b_rr VALUES (1, 10), (2, 20)");
@@ -93,8 +92,7 @@ fn sharded_storage_changes_preserves_repeatable_read_truncate() {
 
 #[test]
 fn notify_fast_path_roundtrip_and_unlisten() {
-    let db = Database::in_memory().expect("db");
-    let mut listener = session(&db, "main");
+    let (db, mut listener) = crate::support::open_main();
     let mut sender = session(&db, "main");
 
     // No listeners: NOTIFY commits cleanly without creating pending notifications.

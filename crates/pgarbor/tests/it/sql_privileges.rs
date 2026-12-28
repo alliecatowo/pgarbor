@@ -4,13 +4,9 @@ use crate::support;
 
 use pgarbor::{Database, Session, SessionOptions};
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
-/// SQLSTATE and message of the error `sql` must raise.
-fn error(s: &mut Session, sql: &str) -> (String, String) {
-    let e = s.simple_query(sql).expect_err(sql);
-    (e.sqlstate.code().to_string(), e.message.clone())
-}
+use crate::support::error_pair as error;
 
 fn text(s: &mut Session, sql: &str) -> Vec<String> {
     rows(s, sql)
@@ -28,8 +24,7 @@ fn denied(parameter: &str) -> (String, String) {
 
 #[test]
 fn parameter_privileges_are_shared_and_enforced() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE member; CREATE ROLE holder; GRANT holder TO member");
     execute(&mut s, "GRANT CREATE ON SCHEMA public TO member");
     // Old spellings and letter case name the same row.
@@ -83,8 +78,7 @@ fn parameter_privileges_are_shared_and_enforced() {
 
 #[test]
 fn defaults_are_sorted_and_reads_miss_the_statement_own_large_objects() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE a; CREATE ROLE b");
     execute(&mut s, "ALTER DEFAULT PRIVILEGES GRANT INSERT ON TABLES TO b");
     execute(&mut s, "ALTER DEFAULT PRIVILEGES GRANT UPDATE ON TABLES TO a");
@@ -109,8 +103,7 @@ fn defaults_are_sorted_and_reads_miss_the_statement_own_large_objects() {
 
 #[test]
 fn type_usage_is_required_wherever_a_type_is_built_in() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE u; GRANT CREATE ON SCHEMA public TO u");
     execute(&mut s, "CREATE DOMAIN d AS int; CREATE TYPE c AS (a int); CREATE TABLE r (a int); CREATE TABLE own (a int)");
     execute(&mut s, "ALTER TABLE own OWNER TO u; CREATE TABLE uses (a int DEFAULT ('(1)'::c).a CHECK (a > ('(1)'::c).a))");
@@ -175,8 +168,7 @@ fn type_usage_is_required_wherever_a_type_is_built_in() {
 
 #[test]
 fn the_temporary_schema_follows_temporary_on_the_database() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE u; REVOKE TEMP ON DATABASE postgres FROM PUBLIC; SET ROLE u");
     let sql = "CREATE TEMP TABLE x (a int)";
     let e = s.simple_query(sql).expect_err("no TEMPORARY");
@@ -206,8 +198,7 @@ fn login(db: &Database, user: &str, options: &[(&str, &str)]) -> pgarbor_common:
 
 #[test]
 fn stored_settings_apply_at_login_and_role_is_what_reset_returns_to() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE a LOGIN; CREATE ROLE b LOGIN; CREATE ROLE c; GRANT c TO a");
     execute(&mut s, "ALTER DATABASE postgres SET ROLE c");
     execute(&mut s, "ALTER ROLE ALL SET work_mem = '1MB'; ALTER DATABASE postgres SET work_mem = '2MB'");
@@ -253,8 +244,7 @@ fn stored_settings_apply_at_login_and_role_is_what_reset_returns_to() {
 
 #[test]
 fn system_catalog_privileges_can_be_granted_and_revoked() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let acl = "SELECT coalesce(relacl::text, 'null') FROM pg_class WHERE oid = 'pg_authid'::regclass";
     assert_eq!(text(&mut s, acl), ["{postgres=arwdDxtm/postgres}"]);
     execute(&mut s, "CREATE ROLE reader; GRANT SELECT ON pg_authid TO reader; REVOKE SELECT ON pg_class FROM PUBLIC");
@@ -269,8 +259,7 @@ fn system_catalog_privileges_can_be_granted_and_revoked() {
 
 #[test]
 fn a_backend_is_signalled_with_the_rights_of_the_executing_role() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE signaller LOGIN; CREATE ROLE owner LOGIN; CREATE ROLE member LOGIN; GRANT owner TO member");
     execute(&mut s, "GRANT pg_signal_backend TO signaller");
     execute(
@@ -300,8 +289,7 @@ fn a_backend_is_signalled_with_the_rights_of_the_executing_role() {
 
 #[test]
 fn privileges_come_before_policies_and_maintenance_defers_no_trigger() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE reader LOGIN; CREATE TABLE t (a int, b int)");
     execute(&mut s, "ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE VIEW v AS SELECT * FROM t");
     execute(&mut s, "CREATE POLICY p ON t USING (a IN (SELECT a FROM v))");
@@ -328,8 +316,7 @@ fn privileges_come_before_policies_and_maintenance_defers_no_trigger() {
 
 #[test]
 fn a_grant_on_a_pinned_object_depends_on_the_grantee() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE u; GRANT USAGE ON TYPE pg_catalog.int4 TO u; GRANT EXECUTE ON FUNCTION pg_sleep(float8) TO u");
     let recorded = "SELECT concat_ws(' ', classid::regclass, objid, objsubid, deptype) FROM pg_shdepend \
                     WHERE refobjid = 'u'::regrole ORDER BY objid";

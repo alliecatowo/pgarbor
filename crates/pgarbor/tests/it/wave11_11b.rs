@@ -17,8 +17,7 @@ use std::sync::Arc;
 
 #[test]
 fn extended_pk_update_fast_path_and_concurrent_sessions() {
-    let db = Database::in_memory().expect("db");
-    let mut s1 = session(&db, "main");
+    let (db, mut s1) = crate::support::open_main();
     let mut s2 = session(&db, "main");
     execute(&mut s1, "CREATE TABLE b11_acc (id int PRIMARY KEY, b int NOT NULL)");
     execute(&mut s1, "INSERT INTO b11_acc SELECT g, 0 FROM generate_series(1, 200) g");
@@ -70,8 +69,7 @@ fn extended_pk_update_fast_path_and_concurrent_sessions() {
 
 #[test]
 fn update_trigger_and_generated_column_semantics_preserved() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE b11_gen (id int PRIMARY KEY, a int NOT NULL, d int GENERATED ALWAYS AS (a * 2) STORED);
@@ -96,8 +94,7 @@ fn update_trigger_and_generated_column_semantics_preserved() {
 
 #[test]
 fn lock_prepared_preserves_access_share_locks_for_referenced_objects() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE b11_t1 (id int PRIMARY KEY, v int);

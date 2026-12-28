@@ -1,12 +1,10 @@
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn aclitem_input_requires_existing_roles() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in ["SELECT 'nosuchrole=r/postgres'::aclitem", "SELECT 'postgres=r/nosuchrole'::aclitem"] {
         let error = s.simple_query(sql).expect_err(sql);
         assert_eq!(error.message, "role \"nosuchrole\" does not exist");

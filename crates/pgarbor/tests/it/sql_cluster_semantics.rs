@@ -1,11 +1,10 @@
 //! Regression coverage for semantic fixes found by embedded differential review 02.
-use pgarbor::{Database, SessionOptions, StatementResult};
+use pgarbor::StatementResult;
 use pgarbor_types::Datum;
 
 #[test]
 fn view_dependency_survives_expansion() {
-    let db = Database::in_memory().expect("db");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE t(x int); CREATE VIEW v1 AS SELECT x FROM t; CREATE VIEW v2 AS SELECT x FROM v1").expect("setup");
     let e = s.simple_query("DROP VIEW v1").expect_err("dependent view");
     assert_eq!(e.sqlstate.code(), "2BP01");
@@ -15,8 +14,7 @@ fn view_dependency_survives_expansion() {
 
 #[test]
 fn view_grouped_by_pk_pins_the_primary_key() {
-    let db = Database::in_memory().expect("db");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE a(id int CONSTRAINT a_pkey PRIMARY KEY, k text); CREATE VIEW fdv AS SELECT id, k FROM a GROUP BY id")
         .expect("setup");
     let e = s.simple_query("ALTER TABLE a DROP CONSTRAINT a_pkey RESTRICT").expect_err("pinned by view");
@@ -27,8 +25,7 @@ fn view_grouped_by_pk_pins_the_primary_key() {
 
 #[test]
 fn system_columns_cannot_be_index_keys_expressions_or_predicates() {
-    let db = Database::in_memory().expect("db");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE t(x int)").expect("setup");
     for sql in ["CREATE INDEX ON t(tableoid)", "CREATE INDEX ON t((tableoid::oid))", "CREATE INDEX ON t(x) INCLUDE (xmin)", "CREATE INDEX ON t(x) WHERE tableoid > 0"] {
         let e = s.simple_query(sql).expect_err(sql);
@@ -39,8 +36,7 @@ fn system_columns_cannot_be_index_keys_expressions_or_predicates() {
 
 #[test]
 fn alter_add_volatile_default_uses_column_type() {
-    let db = Database::in_memory().expect("db");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE SEQUENCE seq; CREATE TABLE t(x int); INSERT INTO t VALUES (1),(2); ALTER TABLE t ADD COLUMN n int DEFAULT nextval('seq')").expect("rewrite");
     let out = s.simple_query("SELECT n FROM t ORDER BY x").expect("read");
     match &out[0].result {
@@ -51,8 +47,7 @@ fn alter_add_volatile_default_uses_column_type() {
 
 #[test]
 fn oid_binary_relabels_change_the_datum_variant() {
-    let db = Database::in_memory().expect("db");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let out = s.simple_query("SELECT 42::oid, 42::oid::int, (-1)::oid::int").expect("casts");
     match &out[0].result {
         StatementResult::Rows { rows, .. } => assert_eq!(*rows, vec![vec![Datum::Oid(42), Datum::Int4(42), Datum::Int4(-1)]]),
@@ -62,8 +57,7 @@ fn oid_binary_relabels_change_the_datum_variant() {
 
 #[test]
 fn pg_notify_null_channel_reports_parameter_error() {
-    let db = Database::in_memory().expect("db");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let e = s.simple_query("SELECT pg_notify(NULL, NULL)").expect_err("empty channel");
     assert_eq!(e.sqlstate.code(), "22023");
     assert_eq!(e.message, "channel name cannot be empty");
@@ -71,8 +65,7 @@ fn pg_notify_null_channel_reports_parameter_error() {
 
 #[test]
 fn mixed_integer_distinct_and_scalar_limit() {
-    let db = Database::in_memory().expect("db");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let out = s.simple_query("SELECT 5::bigint IS DISTINCT FROM 5::integer, NULL::bigint IS DISTINCT FROM 5, NULL::bigint IS NOT DISTINCT FROM NULL::integer").expect("distinct");
     match &out[0].result {
         StatementResult::Rows { rows, .. } => assert_eq!(*rows, vec![vec![Datum::Bool(false), Datum::Bool(true), Datum::Bool(true)]]),
@@ -87,8 +80,7 @@ fn mixed_integer_distinct_and_scalar_limit() {
 
 #[test]
 fn lateral_subquery_preserves_local_and_outer_columns() {
-    let db = Database::in_memory().expect("db");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE a(x int); CREATE TABLE b(y int); INSERT INTO a VALUES (1),(2); INSERT INTO b VALUES (1),(3)").expect("setup");
     let e = s.simple_query("SELECT * FROM a, (SELECT * FROM b WHERE y = a.x) q").expect_err("LATERAL required");
     assert_eq!(e.sqlstate.code(), "42P01");
@@ -101,8 +93,7 @@ fn lateral_subquery_preserves_local_and_outer_columns() {
 
 #[test]
 fn domain_constraint_validation_rejects_array_containers() {
-    let db = Database::in_memory().expect("db");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE DOMAIN pos AS int; CREATE DOMAIN pos2 AS pos; CREATE TABLE t(a pos2[])").expect("setup");
     for sql in ["ALTER DOMAIN pos SET NOT NULL", "ALTER DOMAIN pos ADD CHECK (VALUE > 0)"] {
         let e = s.simple_query(sql).expect_err("container");
@@ -114,8 +105,7 @@ fn domain_constraint_validation_rejects_array_containers() {
 
 #[test]
 fn utility_and_materialized_view_completion_tags() {
-    let db = Database::in_memory().expect("db");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     for (sql, tag) in [
         ("START TRANSACTION", "START TRANSACTION"), ("ROLLBACK", "ROLLBACK"),
         ("RESET ROLE", "RESET"), ("RESET SESSION AUTHORIZATION", "RESET"),
@@ -129,8 +119,7 @@ fn utility_and_materialized_view_completion_tags() {
 
 #[test]
 fn correlated_catalog_default_expression() {
-    let db = Database::in_memory().expect("db");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE nd (a int, b text DEFAULT NULL, c text DEFAULT '')").expect("setup");
     let out = s.simple_query("SELECT a.attname, (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true) FROM pg_catalog.pg_attrdef d WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef) IS NULL FROM pg_catalog.pg_attribute a WHERE a.attrelid = 'nd'::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum").expect("describe");
     match &out[0].result {
@@ -141,8 +130,7 @@ fn correlated_catalog_default_expression() {
 
 #[test]
 fn nested_set_expressions_advance_together_and_pad_with_nulls() {
-    let db = Database::in_memory().expect("db");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let out = s.simple_query("SELECT generate_series(1,3)+10, generate_series(1,2)*2").expect("sets");
     match &out[0].result {
         StatementResult::Rows { rows, .. } => assert_eq!(*rows, vec![
@@ -159,8 +147,7 @@ fn nested_set_expressions_advance_together_and_pad_with_nulls() {
 
 #[test]
 fn aggregates_of_an_enclosing_query_are_evaluated_there() {
-    let db = Database::in_memory().expect("db");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let out = s.simple_query("SELECT (SELECT count(t.x)) FROM (VALUES (1)) t(x)").expect("outer aggregate");
     match &out[0].result {
         StatementResult::Rows { rows, .. } => assert_eq!(*rows, vec![vec![Datum::Int8(1)]]),
@@ -170,8 +157,7 @@ fn aggregates_of_an_enclosing_query_are_evaluated_there() {
 
 #[test]
 fn single_field_composite_functions_and_old_record_output() {
-    let db = Database::in_memory().expect("db");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TYPE char2 AS (a char(2))").expect("type");
     let out = s.simple_query("SELECT * FROM jsonb_populate_record(NULL::char2, '{\"a\":\"aa\"}') q").expect("populate");
     match &out[0].result {
@@ -190,8 +176,7 @@ fn single_field_composite_functions_and_old_record_output() {
 
 #[test]
 fn newly_added_composite_fields_read_as_null_in_old_tuples() {
-    let db = Database::in_memory().expect("db");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE rt(a int); CREATE TABLE t(v rt); INSERT INTO t VALUES ('(1)'); ALTER TABLE rt ADD b int DEFAULT NULL").expect("setup");
     let out = s.simple_query("SELECT (v).a, (v).b FROM t").expect("field access");
     match &out[0].result {
@@ -202,8 +187,7 @@ fn newly_added_composite_fields_read_as_null_in_old_tuples() {
 
 #[test]
 fn a_rewrite_rebuilds_invalid_indexes_and_validates_those_without_a_constraint() {
-    let db = pgarbor::Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let mut run = |sql: &str| s.simple_query(sql).map(|r| format!("{r:?}")).map_err(|e| e.to_string());
     run("CREATE TABLE u(a int)").expect("create");
     run("INSERT INTO u VALUES (0), (1), (1)").expect("insert");

@@ -22,10 +22,7 @@ fn text_rows(values: &[&str]) -> Vec<Vec<Datum>> {
     values.iter().map(|v| vec![Datum::Text((*v).into())]).collect()
 }
 
-fn fails(s: &mut Session, sql: &str, state: &str, message: &str) {
-    let error = s.simple_query(sql).expect_err(sql);
-    assert_eq!((error.sqlstate.code(), error.message.as_str()), (state, message), "{sql}");
-}
+use crate::support::assert_fails as fails;
 
 #[test]
 fn create_snapshot_reset_rename_delete_and_reopen() {
@@ -69,8 +66,7 @@ fn create_snapshot_reset_rename_delete_and_reopen() {
 
 #[test]
 fn refusals_leave_every_branch_alone() {
-    let db = Database::in_memory().expect("create");
-    let mut main = session(&db, "main");
+    let (db, mut main) = crate::support::open_main();
     execute(&mut main, "SELECT pgarbor_create_branch('dev')");
     let mut dev = session(&db, "dev");
 

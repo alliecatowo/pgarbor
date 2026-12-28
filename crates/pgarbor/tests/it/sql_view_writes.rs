@@ -10,11 +10,7 @@ use support::{execute, rows, seen, session};
 const NO_VIEW: &str = "42501 permission denied for view v";
 const NO_TABLE: &str = "42501 permission denied for table b";
 
-fn run(s: &mut Session, script: &[&str]) {
-    for sql in script {
-        execute(s, sql);
-    }
-}
+use crate::support::execute_all as run;
 
 /// Views on `b`: `v`, `n` over `v` (both of role `w`), and `i` with security_invoker.
 fn views(db: &Database) -> Session {
@@ -96,8 +92,7 @@ fn column_privileges_on_a_view_limit_writes() {
 
 #[test]
 fn a_write_that_reads_its_target_needs_select() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let denied = "42501 permission denied for table a";
     run(&mut s, &[
         "CREATE ROLE u",
@@ -130,8 +125,7 @@ fn a_write_that_reads_its_target_needs_select() {
 
 #[test]
 fn rules_need_no_select_on_a_target_that_is_only_written() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, &[
         "CREATE ROLE u",
         "CREATE TABLE rs(a int)",
@@ -157,8 +151,7 @@ fn failure(s: &mut Session, sql: &str) -> (String, Option<String>) {
 
 #[test]
 fn errors_show_only_the_columns_the_caller_may_read_or_wrote() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, &[
         "CREATE ROLE u",
         "CREATE TABLE t(id int PRIMARY KEY, secret text UNIQUE, v int CHECK (v < 10), n int NOT NULL DEFAULT 1)",
@@ -204,8 +197,7 @@ fn errors_show_only_the_columns_the_caller_may_read_or_wrote() {
 
 #[test]
 fn a_column_grant_lets_the_role_read_that_column_only() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE cg(a int, b int)");
     execute(&mut s, "INSERT INTO cg VALUES (1, 2)");
     execute(&mut s, "CREATE ROLE cgr");
@@ -228,8 +220,7 @@ fn a_column_grant_lets_the_role_read_that_column_only() {
 
 #[test]
 fn an_upsert_through_views_needs_update_on_every_level_for_the_assigned_columns() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, &[
         "CREATE ROLE u",
         "CREATE ROLE w",

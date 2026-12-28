@@ -3,11 +3,10 @@
 use crate::support;
 use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 fn setup() -> (Database, Session) {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE rt1(a int);

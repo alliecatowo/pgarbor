@@ -5,17 +5,11 @@ use crate::support;
 
 use std::time::{Duration, Instant};
 
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
 use support::{execute, rows, session};
 
-fn text(s: &mut Session, sql: &str) -> Vec<String> {
-    let cell = |d: &Datum| match d {
-        Datum::Text(t) => t.to_string(),
-        other => panic!("not text: {other:?}"),
-    };
-    rows(s, sql).iter().map(|r| r.iter().map(cell).collect::<Vec<_>>().join(" ")).collect()
-}
+use crate::support::text_rows_space as text;
 
 fn indexes(s: &mut Session, table: &str) -> Vec<String> {
     let sql = format!(
@@ -27,8 +21,7 @@ fn indexes(s: &mut Session, table: &str) -> Vec<String> {
 
 #[test]
 fn the_copy_takes_over_constraint_comment_and_name() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE r (a int PRIMARY KEY, b int)");
     execute(&mut s, "CREATE UNIQUE INDEX r_b ON r (b)");
     execute(&mut s, "CREATE TABLE rf (a int REFERENCES r)");
@@ -53,8 +46,7 @@ fn the_copy_takes_over_constraint_comment_and_name() {
 
 #[test]
 fn a_failed_rebuild_leaves_every_copy_behind() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE x (a int, b int)");
     execute(&mut s, "INSERT INTO x VALUES (1, 1), (1, 2)");
     s.simple_query("CREATE UNIQUE INDEX CONCURRENTLY x_a ON x (a)").expect_err("duplicate");
@@ -76,8 +68,7 @@ fn a_failed_rebuild_leaves_every_copy_behind() {
 /// the commit of the invalid copy and the rebuild.
 #[test]
 fn a_drop_of_the_original_deadlocks_and_the_rebuild_goes_on() {
-    let db = Database::in_memory().expect("create");
-    let mut writer = session(&db, "main");
+    let (db, mut writer) = crate::support::open_main();
     let mut watcher = session(&db, "main");
     execute(&mut writer, "CREATE TABLE y (a int)");
     execute(&mut writer, "CREATE INDEX y_a ON y (a)");

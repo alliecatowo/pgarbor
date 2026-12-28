@@ -3,14 +3,12 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn containment_in_a_network_bounds_the_index_search() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (i inet)");
     execute(&mut s, "CREATE INDEX ti ON t (i)");
     execute(&mut s, "SET enable_seqscan = off");

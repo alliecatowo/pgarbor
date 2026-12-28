@@ -27,8 +27,10 @@ import argparse
 import datetime
 import decimal
 import json
+import math
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -736,6 +738,152 @@ def run_supabase_rls_and_extensions(runner: Runner, pg: psycopg.Connection, ora:
         runner.run("extensions", f"{ext} ({test_fn_desc})", run_ext)
 
 
+def _encode_vector_binary(vals: list[float]) -> bytes:
+    """Encode a pgvector binary payload: u16 BE dim, u16 BE unused=0, [f32 BE; dim]."""
+    return struct.pack(f">HH{len(vals)}f", len(vals), 0, *vals)
+
+
+def _decode_vector_binary(data: bytes) -> list[float]:
+    """Decode a pgvector binary payload into float values."""
+    dim, unused = struct.unpack_from(">HH", data, 0)
+    assert unused == 0, f"unexpected pgvector unused header field: {unused}"
+    assert len(data) == 4 + 4 * dim, f"unexpected pgvector binary length {len(data)} for dim={dim}"
+    return list(struct.unpack_from(f">{dim}f", data, 4))
+
+
+def run_pgvector_ai_checks(runner: Runner, pgarbor_dsn: str) -> None:
+    """Verify PGArbor native Rust pgvector 0.8 + HNSW + iterative_scan + RLS + binary wire roundtrip.
+
+    Does not require the PG 18.7 oracle container to have pgvector installed, and does not rely on
+    vector(n) typmod syntax so it remains compatible while typmod support lands independently.
+    """
+    def check_extension_and_ops() -> str:
+        with psycopg.connect(pgarbor_dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
+                cur.execute("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
+                ver = cur.fetchone()
+                assert ver is not None and ver[0].startswith("0.8"), f"unexpected vector extversion: {ver!r}"
+                cur.execute(
+                    "SELECT "
+                    "'[0,0]'::vector <-> '[3,4]'::vector, "
+                    "'[1,0]'::vector <=> '[0,1]'::vector, "
+                    "'[1,2]'::vector <#> '[3,4]'::vector, "
+                    "'[1,2]'::vector <+> '[4,-2]'::vector"
+                )
+                l2, cos, neg_ip, l1 = cur.fetchone()
+                assert math.isclose(l2, 5.0, abs_tol=1e-6), f"bad <->: {l2}"
+                assert math.isclose(cos, 1.0, abs_tol=1e-6), f"bad <=>: {cos}"
+                assert math.isclose(neg_ip, -11.0, abs_tol=1e-6), f"bad <#>: {neg_ip}"
+                assert math.isclose(l1, 7.0, abs_tol=1e-6), f"bad <+>: {l1}"
+            conn.commit()
+        return f"vector {ver[0]}, <->/<=>/<#>/<+> verified"
+
+    runner.run("ai_pgvector", "extension_and_distance_ops", check_extension_and_ops)
+
+    def check_binary_vector_roundtrip() -> str:
+        with psycopg.connect(pgarbor_dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
+                cur.execute("SELECT oid FROM pg_type WHERE typname = 'vector'")
+                row = cur.fetchone()
+                assert row is not None, "vector type missing from pg_type"
+                vec_oid = int(row[0])
+            conn.commit()
+
+            class VectorBinaryDumper(psycopg.adapt.Dumper):
+                format = psycopg.pq.Format.BINARY
+                oid = vec_oid
+
+                def dump(self, obj: list[float]) -> bytes:
+                    return _encode_vector_binary(obj)
+
+            class VectorBinaryLoader(psycopg.adapt.Loader):
+                format = psycopg.pq.Format.BINARY
+
+                def load(self, data: bytes) -> list[float]:
+                    return _decode_vector_binary(bytes(data))
+
+            conn.adapters.register_dumper(list, VectorBinaryDumper)
+            conn.adapters.register_loader(vec_oid, VectorBinaryLoader)
+
+            sample = [1.0, -2.5, 3.25]
+            with conn.cursor(binary=True) as cur:
+                cur.execute("SELECT %s::vector", (sample,), binary=True)
+                got = cur.fetchone()[0]
+                assert len(got) == len(sample), f"vector binary len mismatch: {got!r}"
+                assert all(math.isclose(a, b, abs_tol=1e-6) for a, b in zip(got, sample)), (
+                    f"vector binary mismatch: {got!r} != {sample!r}"
+                )
+            conn.commit()
+        return f"oid={vec_oid}, binary send/recv roundtrip OK"
+
+    runner.run("ai_pgvector", "binary_vector_wire_roundtrip", check_binary_vector_roundtrip)
+
+    def check_hnsw_iterative_scan_and_rls() -> str:
+        with psycopg.connect(pgarbor_dsn) as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
+                    cur.execute(f"DROP TABLE IF EXISTS {TEST_SCHEMA}.ai_docs CASCADE")
+                    cur.execute(
+                        f"CREATE TABLE {TEST_SCHEMA}.ai_docs ("
+                        f"  id int PRIMARY KEY, owner_id text NOT NULL, cat text NOT NULL, emb vector"
+                        f")"
+                    )
+                    for i in range(120):
+                        angle = i * 2.0 * math.pi / 120.0
+                        cat = "rare" if i % 12 == 0 else "common"
+                        owner = "user-a" if i % 10 == 0 else "user-b"
+                        emb = f"[{math.cos(angle):.6f},{math.sin(angle):.6f}]"
+                        cur.execute(
+                            f"INSERT INTO {TEST_SCHEMA}.ai_docs (id, owner_id, cat, emb) VALUES (%s, %s, %s, %s::vector)",
+                            (i, owner, cat, emb),
+                        )
+                    cur.execute(
+                        f"CREATE INDEX ai_docs_emb_hnsw ON {TEST_SCHEMA}.ai_docs USING hnsw (emb vector_cosine_ops)"
+                    )
+                    cur.execute("SET LOCAL hnsw.ef_search = 10")
+                    cur.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
+                    cur.execute(
+                        f"EXPLAIN SELECT id FROM {TEST_SCHEMA}.ai_docs ORDER BY emb <=> '[1,0]'::vector LIMIT 5"
+                    )
+                    plan_text = "\n".join(r[0] for r in cur.fetchall())
+                    assert "Index Scan using ai_docs_emb_hnsw" in plan_text, (
+                        f"expected HNSW Index Scan, got:\n{plan_text}"
+                    )
+                    cur.execute(
+                        f"SELECT id FROM {TEST_SCHEMA}.ai_docs "
+                        f"WHERE cat = 'rare' ORDER BY emb <=> '[1,0]'::vector LIMIT 5"
+                    )
+                    rare_ids = [r[0] for r in cur.fetchall()]
+                    assert len(rare_ids) == 5, f"expected 5 rare rows, got {rare_ids}"
+                    assert all(rid % 12 == 0 for rid in rare_ids), f"unexpected rare ids: {rare_ids}"
+
+                    # Combine HNSW iterative_scan with RLS policy.
+                    cur.execute(f"ALTER TABLE {TEST_SCHEMA}.ai_docs ENABLE ROW LEVEL SECURITY")
+                    cur.execute(
+                        f"CREATE POLICY ai_docs_auth_read ON {TEST_SCHEMA}.ai_docs "
+                        f"FOR SELECT TO supa_authenticated USING (owner_id = supa_auth.uid())"
+                    )
+                    cur.execute(f"GRANT SELECT ON {TEST_SCHEMA}.ai_docs TO supa_authenticated")
+                    cur.execute("SET LOCAL request.jwt.claims = '{\"sub\":\"user-a\",\"role\":\"authenticated\"}'")
+                    cur.execute("SET LOCAL ROLE supa_authenticated")
+                    cur.execute(
+                        f"SELECT id FROM {TEST_SCHEMA}.ai_docs ORDER BY emb <=> '[1,0]'::vector LIMIT 5"
+                    )
+                    rls_ids = [r[0] for r in cur.fetchall()]
+                    assert len(rls_ids) == 5, f"expected 5 RLS-visible rows, got {rls_ids}"
+                    assert all(rid % 10 == 0 for rid in rls_ids), f"unexpected RLS ids: {rls_ids}"
+                conn.rollback()
+            except Exception:
+                conn.rollback()
+                raise
+        return "HNSW Index Scan + iterative_scan=relaxed_order (WHERE + RLS) OK"
+
+    runner.run("ai_pgvector", "hnsw_iterative_scan_where_and_rls", check_hnsw_iterative_scan_and_rls)
+
+
 def run_listen_notify(runner: Runner, pgarbor_dsn: str) -> None:
     def check() -> str:
         received: list[tuple[str, str]] = []
@@ -1024,6 +1172,7 @@ def main() -> int:
                 return 1
             run_postgrest_introspection(runner, pg, ora)
             run_supabase_rls_and_extensions(runner, pg, ora)
+            run_pgvector_ai_checks(runner, args.pgarbor_dsn)
         finally:
             if not args.keep:
                 cleanup_fixture(pg)

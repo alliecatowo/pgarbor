@@ -6,8 +6,7 @@
 //!   DML triggered-view joins and `dml_join_output` / `dml_child_cols` column ordering.
 //! - `merge:2484,2500`: inner-only `MERGE` join flattening matches PG 18.7 `s2 JOIN (t JOIN s1)`.
 
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
 fn text_col(r: &[Vec<Datum>]) -> Vec<String> {
@@ -21,8 +20,7 @@ fn text_col(r: &[Vec<Datum>]) -> Vec<String> {
 
 #[test]
 fn groupingsets_2343_mixed_aggregate_keeps_initplan_1_and_3() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let plan = text_col(&rows(
         &mut s,
         "EXPLAIN (COSTS OFF) SELECT (SELECT grouping(v1)) FROM (VALUES ((SELECT 1))) v(v1) GROUP BY CUBE(v1)",
@@ -49,8 +47,7 @@ fn groupingsets_2343_mixed_aggregate_keeps_initplan_1_and_3() {
 
 #[test]
 fn inherit_1770_and_1793_merge_append_plans_match_pg187() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE matest0 (id int PRIMARY KEY, name text)");
     execute(&mut s, "CREATE TABLE matest1 (id int PRIMARY KEY) INHERITS (matest0)");
     execute(&mut s, "CREATE TABLE matest2 (id int PRIMARY KEY) INHERITS (matest0)");
@@ -106,8 +103,7 @@ fn inherit_1770_and_1793_merge_append_plans_match_pg187() {
 
 #[test]
 fn returning_787_triggered_view_propagates_base_rowmarks() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TEMP TABLE foo (f1 serial, f2 text, f3 int DEFAULT 42)");
     execute(&mut s, "ALTER TABLE foo ADD COLUMN f4 int8 DEFAULT 99");
     execute(&mut s, "CREATE TEMP TABLE foo_child () INHERITS (foo)");
@@ -153,8 +149,7 @@ fn returning_787_triggered_view_propagates_base_rowmarks() {
 
 #[test]
 fn merge_2484_2500_cj_target_order_matches_pg187() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE cj_target (tid integer, balance float, val text)");
     execute(&mut s, "CREATE TABLE cj_source1 (sid1 integer, scat integer, delta integer)");
     execute(&mut s, "CREATE TABLE cj_source2 (sid2 integer, sval text)");

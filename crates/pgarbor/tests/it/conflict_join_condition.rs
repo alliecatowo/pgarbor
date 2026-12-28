@@ -1,12 +1,10 @@
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn a_function_named_conflict_in_a_join_condition_is_not_a_conflict_target() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE FUNCTION conflict(int) RETURNS bool LANGUAGE sql AS 'SELECT $1 > 0'");
     execute(&mut s, "CREATE TABLE c(id int)");
     execute(&mut s, "CREATE TABLE d(id int PRIMARY KEY)");

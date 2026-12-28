@@ -4,14 +4,11 @@ use pgarbor::Database;
 use pgarbor_types::Datum;
 use support::{execute, rows, session};
 
-fn text(s: &str) -> Datum {
-    Datum::Text(s.into())
-}
+use crate::support::text_datum as text;
 
 #[test]
 fn concurrent_detach_keeps_the_bound_as_a_check() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE r (a int) PARTITION BY RANGE (a)");
     execute(&mut s, "CREATE TABLE r1 PARTITION OF r FOR VALUES FROM (1) TO (10)");
     execute(&mut s, "ALTER TABLE r DETACH PARTITION r1 CONCURRENTLY");
@@ -24,8 +21,7 @@ fn concurrent_detach_keeps_the_bound_as_a_check() {
 
 #[test]
 fn default_acl_identity_builtin_rename_and_owned_sequences() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO public");
     assert_eq!(
         rows(&mut s, "SELECT (pg_identify_object('pg_default_acl'::regclass, oid, 0)).identity FROM pg_default_acl"),
@@ -46,8 +42,7 @@ fn default_acl_identity_builtin_rename_and_owned_sequences() {
 
 #[test]
 fn settings_naming_missing_objects_are_checked() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "SET default_table_access_method = 'nope'",
         "SET default_tablespace = 'nope'",
@@ -62,8 +57,7 @@ fn settings_naming_missing_objects_are_checked() {
 
 #[test]
 fn exclusion_elements_take_expressions_and_collations() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE x (a text, EXCLUDE USING btree ((lower(a)) WITH =, a COLLATE \"C\" WITH =))");
     execute(&mut s, "INSERT INTO x VALUES ('A')");
     let err = s.simple_query("INSERT INTO x VALUES ('A')").unwrap_err();
@@ -77,8 +71,7 @@ fn quoted(path: &std::path::Path) -> String {
 
 #[test]
 fn large_objects_move_to_and_from_server_files() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let dir = tempfile::tempdir().unwrap();
     let path = quoted(&dir.path().join("it's"));
     execute(&mut s, "SELECT lo_from_bytea(9100, 'abc')");
@@ -92,8 +85,7 @@ fn large_objects_move_to_and_from_server_files() {
 /// More than one chunk of `lo_import`, ending inside a page.
 #[test]
 fn large_object_import_streams_long_files() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("long");
     let data: Vec<u8> = (0..200_003u32).map(|i| (i % 251) as u8).collect();
@@ -135,8 +127,7 @@ fn server_files_never_overwrite_the_database_under_another_name() {
 /// columns; its owner changes both, storage parameters only the table's.
 #[test]
 fn toast_relations_keep_their_own_versions() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE r");
     execute(&mut s, "CREATE TABLE t (a text)");
     let versions = |s: &mut _, table: &str| {
@@ -162,8 +153,7 @@ fn toast_relations_keep_their_own_versions() {
 /// PostgreSQL 18.6 reports 6 for a changed type beside a volatile default.
 #[test]
 fn a_rewrite_reports_all_its_reasons() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (id int)");
     execute(&mut s, "CREATE FUNCTION r() RETURNS event_trigger LANGUAGE plpgsql AS \
         $$ BEGIN RAISE NOTICE 'reason %', pg_event_trigger_table_rewrite_reason(); END $$");
@@ -181,8 +171,7 @@ fn a_rewrite_reports_all_its_reasons() {
 /// PostgreSQL 18.6 marks only `int4_dist(integer, integer)`.
 #[test]
 fn extension_update_alters_the_signatures_its_script_names() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE EXTENSION btree_gist VERSION '1.5'");
     execute(&mut s, "CREATE FUNCTION int4_dist(text, text) RETURNS int LANGUAGE sql AS 'SELECT 1'");
     execute(&mut s, "ALTER EXTENSION btree_gist ADD FUNCTION int4_dist(text, text)");
@@ -196,8 +185,7 @@ fn extension_update_alters_the_signatures_its_script_names() {
 /// PostgreSQL 18.6: "collations are not supported by type boolean".
 #[test]
 fn an_inference_predicate_keeps_its_collation() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (id int, active bool)");
     execute(&mut s, "CREATE UNIQUE INDEX ON t (id) WHERE active");
     for predicate in ["active COLLATE \"C\"", "(active COLLATE \"C\")"] {
@@ -210,8 +198,7 @@ fn an_inference_predicate_keeps_its_collation() {
 /// PostgreSQL 18.6: "function int4_dist(integer, integer) does not exist".
 #[test]
 fn extension_update_fails_for_a_renamed_script_function() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE EXTENSION btree_gist VERSION '1.5'");
     execute(&mut s, "ALTER FUNCTION int4_dist(integer, integer) RENAME TO mine");
     let err = s.simple_query("ALTER EXTENSION btree_gist UPDATE TO '1.6'").unwrap_err();
@@ -225,8 +212,7 @@ fn extension_update_fails_for_a_renamed_script_function() {
 /// PostgreSQL 18.6: the `pg_inherits` row of a parent that stays is not written again.
 #[test]
 fn each_inheritance_parent_keeps_its_own_row_version() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in ["CREATE TABLE p1 (a int)", "CREATE TABLE p2 (b int)", "CREATE TABLE ch () INHERITS (p1, p2)"] {
         execute(&mut s, sql);
     }
@@ -243,8 +229,7 @@ fn each_inheritance_parent_keeps_its_own_row_version() {
 /// PostgreSQL 18.6: a later grant to another role adds a `pg_shdepend` row and leaves the first.
 #[test]
 fn each_shared_dependency_keeps_its_own_row_version() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in ["CREATE ROLE a", "CREATE ROLE b", "CREATE TABLE g (i int)"] {
         execute(&mut s, sql);
     }
@@ -269,8 +254,7 @@ fn each_shared_dependency_keeps_its_own_row_version() {
 /// PostgreSQL 18.6: a bare `NULLS` is an operator class name, or a syntax error after one.
 #[test]
 fn an_inference_element_takes_nulls_only_with_first_or_last() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE c (id int PRIMARY KEY)");
     for element in ["id int4_ops NULLS", "id ASC NULLS", "id int4_ops nulls x"] {
         let sql = format!("INSERT INTO c VALUES (1) ON CONFLICT ({element}) DO NOTHING");
@@ -285,8 +269,7 @@ fn an_inference_element_takes_nulls_only_with_first_or_last() {
 /// PostgreSQL 18.6 leaves the chunks of the second row where they are. Their places are not known here.
 #[test]
 fn toast_ctids_are_refused_once_rows_were_removed() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE tt (id int, v text)");
     execute(&mut s, "ALTER TABLE tt ALTER v SET STORAGE EXTERNAL");
     execute(&mut s, "INSERT INTO tt VALUES (1, repeat('x', 3000)), (2, repeat('y', 3000))");
@@ -304,8 +287,7 @@ fn toast_ctids_are_refused_once_rows_were_removed() {
 /// PostgreSQL 18.6: only an update that carries the stored value over keeps its chunk id.
 #[test]
 fn a_recomputed_long_value_gets_a_new_chunk_id() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE tt (id int PRIMARY KEY, v text)");
     execute(&mut s, "ALTER TABLE tt ALTER v SET STORAGE EXTERNAL");
     execute(&mut s, "INSERT INTO tt VALUES (1, repeat('x', 5000))");
@@ -331,8 +313,7 @@ fn a_recomputed_long_value_gets_a_new_chunk_id() {
 /// PostgreSQL 18.7 adds this pg_upgrade function, parallel unsafe like its siblings that write.
 #[test]
 fn the_attribute_versions_function_is_unsafe_and_described() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     assert_eq!(
         rows(&mut s, "SELECT proparallel::text, obj_description(oid, 'pg_proc') FROM pg_proc WHERE proname = 'binary_upgrade_set_next_attribute_versions'"),
         vec![vec![text("u"), text("for use by pg_upgrade (per-attribute versions)")]]

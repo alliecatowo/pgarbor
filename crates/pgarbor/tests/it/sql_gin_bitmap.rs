@@ -1,15 +1,9 @@
 //! A GIN index changes the plan of a query, never its rows: every indexable operator is compared with
 //! the same query under `enable_bitmapscan = off` on random arrays and documents.
-use pgarbor::{Database, Session, SessionOptions, StatementResult};
+use pgarbor::{Database, Session, SessionOptions};
 use pgarbor_types::Datum;
 
-fn rows(s: &mut Session, sql: &str) -> Vec<Vec<Datum>> {
-    let out = s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {} {}", e.sqlstate.code(), e.message));
-    match &out.last().expect("a statement").result {
-        StatementResult::Rows { rows, .. } => rows.clone(),
-        other => panic!("expected rows: {other:?}"),
-    }
-}
+use crate::support::rows_last as rows;
 
 /// Deterministic xorshift, so a failure reproduces.
 struct Rng(u64);
@@ -122,8 +116,7 @@ fn check(s: &mut Session, table: &str, qual: &str) {
 }
 
 fn setup_gin_db() -> (Database, Rng) {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE arrays(id int, v int[]);
          CREATE TABLE docs(id int, v jsonb);
@@ -231,8 +224,7 @@ fn gin_scans_jsonb_path_ops_paths_match_seqscan() {
 /// Plans of PostgreSQL 18.6 for the same tables and settings.
 #[test]
 fn gin_conditions_are_listed_by_key_column_and_rechecked_as_written() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE t(id int, a int[], b int[], d jsonb, c int);
          CREATE INDEX t_ab ON t USING gin (a, b);
@@ -331,8 +323,7 @@ fn gin_conditions_are_listed_by_key_column_and_rechecked_as_written() {
 /// Plans of PostgreSQL 18.6 for the same tables after ANALYZE (PGArbor has no statistics to need it).
 #[test]
 fn joins_look_outer_rows_up_in_a_gin_index() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE t(id int, a int[], d jsonb, c int);
          CREATE INDEX t_a ON t USING gin (a);

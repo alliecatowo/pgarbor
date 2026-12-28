@@ -1,20 +1,17 @@
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn invalid_statistics_target_is_checked_before_missing_object() {
-    let db=Database::in_memory().unwrap();
-    let mut s=session(&db,"main");
+    let (_db, mut s) = crate::support::open_main();
     let e=s.simple_query("ALTER STATISTICS IF EXISTS missing SET STATISTICS -2").unwrap_err();
     assert_eq!(e.sqlstate.code(), "22023");
 }
 
 #[test]
 fn column_list_analyze_does_not_evaluate_unrelated_index_expression() {
-    let db=Database::in_memory().unwrap();
-    let mut s=session(&db,"main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s,"CREATE TABLE t(a int,b int); INSERT INTO t VALUES(1,1),(2,2)");
     execute(&mut s,"CREATE FUNCTION f(i int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT i'");
     execute(&mut s,"CREATE INDEX i ON t(f(a)) WHERE a>0");
@@ -31,8 +28,7 @@ fn column_list_analyze_does_not_evaluate_unrelated_index_expression() {
 
 #[test]
 fn analyze_preserves_old_partial_index_expression_stats_when_no_rows_qualify() {
-    let db=Database::in_memory().unwrap();
-    let mut s=session(&db,"main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s,"CREATE TABLE t(a int); INSERT INTO t VALUES(1),(2)");
     execute(&mut s,"CREATE INDEX i ON t((a+1)) WHERE a=1");
     execute(&mut s,"ANALYZE t");
@@ -45,8 +41,7 @@ fn analyze_preserves_old_partial_index_expression_stats_when_no_rows_qualify() {
 
 #[test]
 fn quoted_sql_procedure_defers_arbiter_inference_until_call() {
-    let db=Database::in_memory().unwrap();
-    let mut s=session(&db,"main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s,"CREATE TABLE t(id int)");
     execute(&mut s,"CREATE PROCEDURE f() LANGUAGE SQL AS 'INSERT INTO t VALUES(1) ON CONFLICT(id) DO NOTHING'");
     assert_eq!(s.simple_query("CALL f()").unwrap_err().sqlstate.code(), "42P10");
@@ -57,16 +52,14 @@ fn quoted_sql_procedure_defers_arbiter_inference_until_call() {
 
 #[test]
 fn explicit_variadic_does_not_fall_back_to_composite_field() {
-    let db=Database::in_memory().unwrap();
-    let mut s=session(&db,"main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s,"CREATE TYPE r AS (x int)");
     assert_eq!(s.simple_query("SELECT x(VARIADIC ROW(1)::r)").unwrap_err().sqlstate.code(), "42883");
 }
 
 #[test]
 fn unsupported_order_clause_is_after_qualified_column() {
-    let db=Database::in_memory().unwrap();
-    let mut s=session(&db,"main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s,"CREATE TABLE t(a int, \"order\" int)");
     let sql="UPDATE t SET a=t.order ORDER BY a";
     let e=s.simple_query(sql).unwrap_err();
@@ -76,8 +69,7 @@ fn unsupported_order_clause_is_after_qualified_column() {
 
 #[test]
 fn stored_insert_coercion_keeps_its_assignment_cast() {
-    let db=Database::in_memory().unwrap();
-    let mut s=session(&db,"main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s,"CREATE TYPE pt AS (a int,b int)");
     execute(&mut s,"CREATE FUNCTION i2p(int) RETURNS pt LANGUAGE sql IMMUTABLE AS 'SELECT ROW($1,$1)::pt'");
     execute(&mut s,"CREATE CAST(int AS pt) WITH FUNCTION i2p(int) AS ASSIGNMENT");
@@ -90,16 +82,14 @@ fn stored_insert_coercion_keeps_its_assignment_cast() {
 
 #[test]
 fn routine_placeholder_setting_requires_single_value() {
-    let db=Database::in_memory().unwrap();
-    let mut s=session(&db,"main");
+    let (_db, mut s) = crate::support::open_main();
     let e=s.simple_query("CREATE FUNCTION f() RETURNS int LANGUAGE sql SET myapp.mode TO 'a','b' AS 'SELECT 1'").unwrap_err();
     assert_eq!(e.sqlstate.code(), "42601");
 }
 
 #[test]
 fn routine_bodies_defer_named_arbiter_checks_until_execution() {
-    let db=Database::in_memory().unwrap();
-    let mut s=session(&db,"main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s,"CREATE TABLE t(a int, CONSTRAINT uq UNIQUE(a) DEFERRABLE)");
     execute(&mut s,"CREATE PROCEDURE p() LANGUAGE sql AS 'INSERT INTO t VALUES(1) ON CONFLICT ON CONSTRAINT uq DO NOTHING'");
     execute(&mut s,"CREATE PROCEDURE q() LANGUAGE sql BEGIN ATOMIC INSERT INTO t VALUES(2) ON CONFLICT ON CONSTRAINT uq DO NOTHING; END");
@@ -116,8 +106,7 @@ fn routine_bodies_defer_named_arbiter_checks_until_execution() {
 
 #[test]
 fn replacing_a_function_compares_effective_output_names() {
-    let db=Database::in_memory().unwrap();
-    let mut s=session(&db,"main");
+    let (_db, mut s) = crate::support::open_main();
     let create=|names: &str| format!("CREATE OR REPLACE FUNCTION f({names}) LANGUAGE sql AS $$SELECT 1, 'a'$$");
     execute(&mut s,&create("OUT integer, OUT label text"));
     execute(&mut s,&create("OUT column1 integer, OUT label text"));
@@ -128,8 +117,7 @@ fn replacing_a_function_compares_effective_output_names() {
 
 #[test]
 fn routine_bodies_keep_insert_target_selectors() {
-    let db=Database::in_memory().unwrap();
-    let mut s=session(&db,"main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s,"CREATE TYPE ct AS (x int, y int[]); CREATE TABLE t(a int[], b int, c ct)");
     execute(&mut s,"CREATE FUNCTION f(v int) RETURNS void LANGUAGE sql BEGIN ATOMIC
         INSERT INTO t(a[v], b, a[3]) VALUES (1,2,3);
@@ -148,8 +136,7 @@ fn routine_bodies_keep_insert_target_selectors() {
 
 #[test]
 fn statistics_source_may_have_column_aliases() {
-    let db=Database::in_memory().unwrap();
-    let mut s=session(&db,"main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s,"CREATE TABLE t(a int, b int)");
     execute(&mut s,"CREATE STATISTICS s1 ON a, b FROM t AS r(x, y)");
     execute(&mut s,"CREATE STATISTICS s2 ON a, b FROM ONLY (t) r(x)");
@@ -160,8 +147,7 @@ fn statistics_source_may_have_column_aliases() {
 
 #[test]
 fn paths_and_polygons_have_a_physical_size() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     assert_eq!(
         rows(&mut s, "SELECT pg_column_size('((0,0),(1,1))'::path), pg_column_size('((0,0),(1,1),(2,0))'::polygon)"),
         vec![vec![Datum::Int4(48), Datum::Int4(88)]]
@@ -178,8 +164,7 @@ fn paths_and_polygons_have_a_physical_size() {
 
 #[test]
 fn routine_bodies_defer_the_missing_constraint_index_until_execution() {
-    let db=Database::in_memory().unwrap();
-    let mut s=session(&db,"main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s,"CREATE TABLE t(a int CONSTRAINT positive CHECK(a>0))");
     execute(&mut s,"CREATE PROCEDURE p() LANGUAGE sql AS 'INSERT INTO t VALUES(1) ON CONFLICT ON CONSTRAINT positive DO NOTHING'");
     execute(&mut s,"CREATE PROCEDURE q() LANGUAGE sql BEGIN ATOMIC INSERT INTO t VALUES(2) ON CONFLICT ON CONSTRAINT positive DO NOTHING; END");
@@ -190,8 +175,7 @@ fn routine_bodies_defer_the_missing_constraint_index_until_execution() {
 
 #[test]
 fn routine_bodies_keep_returning_row_version_aliases() {
-    let db=Database::in_memory().unwrap();
-    let mut s=session(&db,"main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s,"CREATE TABLE t(n int); INSERT INTO t VALUES(1)");
     let cases=[
         ("f","UPDATE t SET n=n+1 RETURNING WITH (OLD AS before_row) before_row.n","RETURNING WITH (OLD AS before_row) before_row.n",1),
@@ -211,8 +195,7 @@ fn routine_bodies_keep_returning_row_version_aliases() {
 
 #[test]
 fn create_statistics_rejects_a_star_after_only() {
-    let db=Database::in_memory().unwrap();
-    let mut s=session(&db,"main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s,"CREATE TABLE t(a int,b int)");
     for sql in [
         "CREATE STATISTICS s ON a, b FROM ONLY t *",

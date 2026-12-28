@@ -1,13 +1,9 @@
 //! What a session remembers between statements. Expectations recorded from PostgreSQL 18.6.
-use crate::support::{execute, rows, session};
-use pgarbor::{Database, Session};
+use crate::support::{execute, rows};
+use pgarbor::Session;
 use pgarbor_types::Datum;
 
-/// SQLSTATE and message of the error `sql` fails with.
-fn error(s: &mut Session, sql: &str) -> (String, String) {
-    let e = s.simple_query(sql).expect_err(sql);
-    (e.sqlstate.code().to_string(), e.message.clone())
-}
+use crate::support::error_pair as error;
 
 fn is_error(s: &mut Session, sql: &str, state: &str, message: &str) {
     assert_eq!(error(s, sql), (state.to_string(), message.to_string()), "{sql}");
@@ -15,8 +11,7 @@ fn is_error(s: &mut Session, sql: &str, state: &str, message: &str) {
 
 #[test]
 fn lastval_ends_with_its_sequence_and_needs_a_right_on_it() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE reader");
     execute(&mut s, "CREATE SEQUENCE q");
     execute(&mut s, "SELECT nextval('q')");
@@ -35,8 +30,7 @@ fn lastval_ends_with_its_sequence_and_needs_a_right_on_it() {
 /// `max_prepared_transactions` is 0: PREPARE TRANSACTION ends the transaction after its last checks and fails.
 #[test]
 fn a_transaction_cannot_be_prepared() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let disabled = "prepared transactions are disabled";
     execute(&mut s, "BEGIN");
     is_error(&mut s, "PREPARE TRANSACTION 'x'", "55000", disabled);
@@ -83,8 +77,7 @@ fn a_transaction_cannot_be_prepared() {
 /// LOCK TABLE looks for a transaction block before it looks at its names; several statements in one string are one.
 #[test]
 fn lock_table_needs_a_block_first() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (id int PRIMARY KEY)");
     execute(&mut s, "CREATE SEQUENCE q");
     let outside = "LOCK TABLE can only be used in transaction blocks";
@@ -102,8 +95,7 @@ fn lock_table_needs_a_block_first() {
 /// DECLARE CURSOR is the other way round: the errors of its query come first.
 #[test]
 fn declare_cursor_analyses_its_query_first() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     is_error(&mut s, "DECLARE c CURSOR FOR SELECT nosuch", "42703", "column \"nosuch\" does not exist");
     let outside = "DECLARE CURSOR can only be used in transaction blocks";
     is_error(&mut s, "DECLARE c CURSOR FOR SELECT 1", "25P01", outside);
@@ -112,8 +104,7 @@ fn declare_cursor_analyses_its_query_first() {
 
 #[test]
 fn channels_keep_the_order_of_listen() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let mut channels = |sql: &str| {
         execute(&mut s, sql);
         let listed = rows(&mut s, "SELECT pg_listening_channels()");
@@ -137,8 +128,7 @@ fn execute_all(run: &mut impl FnMut(&str) -> Vec<String>, statements: &[&str]) {
 /// EXPLAIN shows the plan of the query of a cursor without declaring it, in or out of a transaction block.
 #[test]
 fn explain_declare_shows_the_plan_of_the_query() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int)");
     let query = rows(&mut s, "EXPLAIN (COSTS OFF) SELECT row_number() OVER () FROM t WHERE a > 0");
     let declared = rows(&mut s, "EXPLAIN (COSTS OFF) DECLARE c NO SCROLL CURSOR FOR SELECT row_number() OVER () FROM t WHERE a > 0");
@@ -150,8 +140,7 @@ fn explain_declare_shows_the_plan_of_the_query() {
 fn lock_table_in_a_multi_statement_string_runs_in_the_implicit_block() {
     // PG: a simple query with several statements is one implicit transaction block, so LOCK TABLE is
     // allowed there and its relation check (42809, materialized views cannot be locked) comes first.
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int)");
     execute(&mut s, "CREATE MATERIALIZED VIEW mv AS SELECT 1 AS x");
     assert!(s.simple_query("LOCK TABLE t; SELECT 1").is_ok());

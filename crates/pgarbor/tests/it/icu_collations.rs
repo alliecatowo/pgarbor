@@ -1,8 +1,8 @@
 //! ICU collations outside pattern matching: comparisons, aggregates, windows, joins, set operations, indexes
 //! and custom rules. Expected values were taken from PostgreSQL 18.6, except where a test says otherwise.
 
-use crate::support::{execute, rows, session};
-use pgarbor::{Database, Session};
+use crate::support::{execute, rows};
+use pgarbor::Session;
 use pgarbor_types::Datum;
 
 const SETUP: &str = "
@@ -22,8 +22,7 @@ fn lines(s: &mut Session, sql: &str) -> Vec<String> {
 
 #[test]
 fn queries_compare_under_the_collation() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, SETUP);
     let cases: &[(&str, &[&str])] = &[
         (
@@ -56,8 +55,7 @@ fn queries_compare_under_the_collation() {
 
 #[test]
 fn indexes_serve_only_their_own_order() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, SETUP);
     let queries: &[(&str, &[&str])] = &[
         ("SELECT id::text FROM q WHERE k COLLATE ui > 'a' AND k COLLATE ui <= 'B' ORDER BY k COLLATE ui", &["4", "1", "2"]),
@@ -86,8 +84,7 @@ fn indexes_serve_only_their_own_order() {
 
 #[test]
 fn a_new_column_collation_rebuilds_the_index() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, SETUP);
     execute(&mut s, "CREATE TABLE u(k text UNIQUE); INSERT INTO u VALUES ('a'), ('A')");
     let e = s.simple_query("ALTER TABLE u ALTER k TYPE text COLLATE ci").expect_err("duplicate keys");
@@ -101,8 +98,7 @@ fn a_new_column_collation_rebuilds_the_index() {
 
 #[test]
 fn collations_of_columns_and_conflicts() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, SETUP);
     execute(&mut s, "CREATE TABLE f(a text COLLATE ci, b text COLLATE ui); INSERT INTO f VALUES ('a', 'a')");
     assert_eq!(lines(&mut s, "SELECT concat_ws('|', COLLATION FOR (b), COLLATION FOR (b || 'x')) FROM f"), ["ui|ui"]);
@@ -114,8 +110,7 @@ fn collations_of_columns_and_conflicts() {
 
 #[test]
 fn collation_for_a_subquery() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, SETUP);
     for (argument, wanted) in [
         ("(SELECT 'a' COLLATE ci)", "ci"),
@@ -131,8 +126,7 @@ fn collation_for_a_subquery() {
 
 #[test]
 fn custom_rules_sort() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let cases = [
         (
             "&V << w <<< W",
@@ -160,8 +154,7 @@ fn custom_rules_sort() {
 
 #[test]
 fn refresh_version_takes_the_actual_version() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE COLLATION old (provider = icu, locale = 'und', version = '1.2.3.4')");
     let version = "SELECT concat_ws('|', collversion, collversion = pg_collation_actual_version(oid)) FROM pg_collation WHERE collname = 'old'";
     assert_eq!(lines(&mut s, version), ["1.2.3.4|f"]);
@@ -171,8 +164,7 @@ fn refresh_version_takes_the_actual_version() {
 
 #[test]
 fn exclusion_operators_compare_under_the_key_collation() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, SETUP);
     execute(&mut s, "CREATE TABLE t (v text COLLATE ci, EXCLUDE USING btree (v WITH =))");
     execute(&mut s, "INSERT INTO t VALUES ('a'), ('b')");
@@ -182,8 +174,7 @@ fn exclusion_operators_compare_under_the_key_collation() {
 
 #[test]
 fn a_composite_field_keeps_its_declared_collation() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, SETUP);
     execute(&mut s, "CREATE TYPE ct AS (x text COLLATE ci); CREATE DOMAIN dct AS ct");
     execute(&mut s, "CREATE TABLE p(payload ct, d dct); INSERT INTO p VALUES (ROW('a'), ROW('a'))");
@@ -193,8 +184,7 @@ fn a_composite_field_keeps_its_declared_collation() {
 
 #[test]
 fn turkic_lower_case_looks_past_marks_for_the_dot() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE COLLATION tr (provider = icu, locale = 'tr-TR')");
     // PostgreSQL 18.6: the dot above belongs to the I across a cedilla or a mark below, not across an acute.
     let cases = [
@@ -214,8 +204,7 @@ fn turkic_lower_case_looks_past_marks_for_the_dot() {
 
 #[test]
 fn initcap_titlecases_in_the_language_of_the_collation() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for (name, locale) in [("tr", "tr-TR"), ("az", "az"), ("nl", "nl-NL"), ("en", "en-US")] {
         execute(&mut s, &format!("CREATE COLLATION {name} (provider = icu, locale = '{locale}')"));
     }
@@ -234,8 +223,7 @@ fn initcap_titlecases_in_the_language_of_the_collation() {
 
 #[test]
 fn primary_additions_follow_every_string_that_starts_with_the_anchor() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE COLLATION r (provider = icu, locale = 'und', rules = '&a < x')");
     // PostgreSQL 18.6, with U+FFFF, the greatest weight there is.
     let words = [
@@ -249,8 +237,7 @@ fn primary_additions_follow_every_string_that_starts_with_the_anchor() {
 
 #[test]
 fn long_runs_of_a_tailored_character_sort() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE COLLATION r (provider = icu, locale = 'und', rules = '&a < x')");
     // Quick only if making a key takes time in proportion to the string.
     let sql = "SELECT concat_ws('|', repeat('x', 300000) < repeat('x', 300000) || 'a' COLLATE r,
@@ -260,8 +247,7 @@ fn long_runs_of_a_tailored_character_sort() {
 
 #[test]
 fn a_pruned_case_keeps_its_indeterminate_collation() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE COLLATION de (provider = icu, locale = 'de'); CREATE COLLATION fr (provider = icu, locale = 'fr');
         CREATE TABLE p(a text COLLATE de, b text COLLATE fr); INSERT INTO p VALUES ('b', 'x'), ('a', 'y'), ('c', 'z')");
     for result in ["CASE WHEN true THEN a ELSE b END", "CASE WHEN false THEN b ELSE a END", "coalesce('q'::text, a, b)"] {
@@ -275,8 +261,7 @@ fn a_pruned_case_keeps_its_indeterminate_collation() {
 
 #[test]
 fn user_operators_compare_under_an_icu_collation_in_every_form() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
         CREATE FUNCTION same(text, text) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT $1 = $2';
         CREATE OPERATOR === (LEFTARG = text, RIGHTARG = text, FUNCTION = same)");
@@ -294,8 +279,7 @@ fn user_operators_compare_under_an_icu_collation_in_every_form() {
 
 #[test]
 fn citext_equality_ignores_the_collation() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE EXTENSION citext;
         CREATE COLLATION ai (provider = icu, locale = 'und-u-ks-level1', deterministic = false)");
     let sql = "SELECT concat_ws('|',
@@ -311,8 +295,7 @@ fn citext_equality_ignores_the_collation() {
 
 #[test]
 fn returning_lists_of_cte_statements_keep_their_collations() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, SETUP);
     for dml in [
         "INSERT INTO q VALUES (7, 'x') RETURNING (SELECT 'A'::text COLLATE ci) AS s",
@@ -328,8 +311,7 @@ fn returning_lists_of_cte_statements_keep_their_collations() {
 
 #[test]
 fn set_operations_name_the_collations_that_conflicted_inside_an_arm() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, r#"CREATE TABLE ab(a text COLLATE "C", b text COLLATE "POSIX")"#);
     for sql in [
         "SELECT coalesce(a, b) FROM ab UNION SELECT ''::text",
@@ -345,8 +327,7 @@ fn set_operations_name_the_collations_that_conflicted_inside_an_arm() {
 /// PostgreSQL has these indexes; the keys of PGArbor cannot hold their order, so it refuses them.
 #[test]
 fn btree_indexes_on_nondeterministic_citext_are_refused() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, SETUP);
     execute(
         &mut s,
@@ -384,8 +365,7 @@ fn btree_indexes_on_nondeterministic_citext_are_refused() {
 
 #[test]
 fn a_hash_class_with_an_equality_of_its_own_hashes_with_its_function() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE EXTENSION citext;
@@ -409,8 +389,7 @@ fn a_hash_class_with_an_equality_of_its_own_hashes_with_its_function() {
 
 #[test]
 fn a_recursive_seed_takes_the_collation_of_an_outer_column() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, SETUP);
     execute(&mut s, "CREATE TABLE o(a text COLLATE ci); CREATE TABLE p(b text COLLATE ui); INSERT INTO o VALUES ('a')");
     // The recursive term compares under the collation of the seed, from whichever level it reads.
@@ -437,8 +416,7 @@ fn a_recursive_seed_takes_the_collation_of_an_outer_column() {
 
 #[test]
 fn a_function_scan_keeps_the_declared_collations_of_a_row_type() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, SETUP);
     execute(
         &mut s,
@@ -455,8 +433,7 @@ fn a_function_scan_keeps_the_declared_collations_of_a_row_type() {
 
 #[test]
 fn composite_values_compare_their_fields_under_the_declared_collations() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, SETUP);
     execute(&mut s, "CREATE TYPE ct AS (x text COLLATE ci); CREATE TYPE outer_ct AS (i ct, a text[])");
     execute(&mut s, "CREATE TABLE u(c ct UNIQUE, o outer_ct UNIQUE); INSERT INTO u VALUES (ROW('a'), ROW(ROW('a'), '{b}'))");
@@ -472,8 +449,7 @@ fn composite_values_compare_their_fields_under_the_declared_collations() {
 
 #[test]
 fn an_expression_key_takes_the_collation_of_its_expression() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, SETUP);
     execute(
         &mut s,
@@ -506,8 +482,7 @@ fn an_expression_key_takes_the_collation_of_its_expression() {
 
 #[test]
 fn a_join_operand_keeps_its_own_collation_under_that_of_the_join() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE a(x text COLLATE \"C\"); CREATE TABLE b(y text COLLATE \"C\");
@@ -523,8 +498,7 @@ fn a_join_operand_keeps_its_own_collation_under_that_of_the_join() {
 
 #[test]
 fn another_collation_evaluates_index_expressions_and_predicates_again() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, SETUP);
     for index in ["((a = 'x'))", "(b) WHERE a = 'x'"] {
         execute(
@@ -542,8 +516,7 @@ fn another_collation_evaluates_index_expressions_and_predicates_again() {
 
 #[test]
 fn an_expression_key_derives_its_collation_from_the_rebound_expression() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, SETUP);
     execute(
         &mut s,
@@ -565,8 +538,7 @@ fn an_expression_key_derives_its_collation_from_the_rebound_expression() {
 
 #[test]
 fn pattern_ops_refuse_nondeterministic_collations() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, SETUP);
     execute(&mut s, "CREATE TABLE t(a text COLLATE ci, b varchar COLLATE ci, c char(3) COLLATE ci, d text)");
     execute(&mut s, "CREATE INDEX t_d ON t(d text_pattern_ops); CREATE INDEX t_c ON t(a COLLATE \"C\" text_pattern_ops)");
@@ -586,8 +558,7 @@ fn pattern_ops_refuse_nondeterministic_collations() {
 
 #[test]
 fn a_hypothetical_set_aggregate_leaves_its_operands_as_they_evaluate() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE COLLATION en (provider = icu, locale = 'en'); CREATE TABLE u(v text); INSERT INTO u VALUES ('m')");
     // In code point order greatest('a', 'Z') is 'a' and greatest(v, 'Z') is 'm'.
     for (sql, rank) in [
@@ -603,8 +574,7 @@ fn a_hypothetical_set_aggregate_leaves_its_operands_as_they_evaluate() {
 
 #[test]
 fn a_recursive_seed_keeps_the_collation_of_pg_collation_for() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, SETUP);
     execute(&mut s, "CREATE TABLE r(v text COLLATE ci); INSERT INTO r VALUES ('a')");
     let sql = "WITH RECURSIVE t(v) AS (SELECT v FROM r WHERE pg_collation_for(v) = 'CI' UNION ALL SELECT v FROM t WHERE false)
@@ -614,8 +584,7 @@ fn a_recursive_seed_keeps_the_collation_of_pg_collation_for() {
 
 #[test]
 fn an_undecided_expression_key_keeps_its_collate_clause() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     // The clause is written when the index is made over the conflict, and when a column is altered into it.
     for sql in [
         "CREATE TABLE d(a text COLLATE \"C\", b text COLLATE \"POSIX\", c text COLLATE \"C\")",
@@ -643,8 +612,7 @@ fn an_undecided_expression_key_keeps_its_collate_clause() {
 /// The result of a sub-select keeps its collation inside an aggregate argument.
 #[test]
 fn a_sub_select_in_an_aggregate_argument_compares_under_its_collation() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, SETUP);
     for argument in ["(SELECT q.k COLLATE ci)", "CASE WHEN true THEN (SELECT q.k COLLATE ci) END"] {
         let sql = format!("SELECT count(DISTINCT {argument}) FROM q");
@@ -654,8 +622,7 @@ fn a_sub_select_in_an_aggregate_argument_compares_under_its_collation() {
 
 #[test]
 fn each_pair_of_a_hypothetical_set_aggregate_has_its_own_collation() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, SETUP);
     execute(&mut s, "CREATE COLLATION en (provider = icu, locale = 'en'); CREATE TABLE u(x text, y text)");
     execute(&mut s, "INSERT INTO u VALUES ('a', 'a'), ('a', 'Z'), ('A', 'b'), ('m', 'm')");
@@ -678,8 +645,7 @@ fn each_pair_of_a_hypothetical_set_aggregate_has_its_own_collation() {
 
 #[test]
 fn position_under_custom_rules_searches_without_trying_every_substring() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for (name, rules) in [("tl", "&b < c"), ("tl2", "&a << x <<< X &d = ch &f < abc")] {
         execute(&mut s, &format!("CREATE COLLATION {name} (provider = icu, locale = 'und', rules = '{rules}', deterministic = false)"));
     }
@@ -700,8 +666,7 @@ fn position_under_custom_rules_searches_without_trying_every_substring() {
 /// Results from PostgreSQL 18.6.
 #[test]
 fn an_ignorable_needle_matches_characters_and_never_the_empty_string() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE COLLATION n (provider = icu, locale = 'und', deterministic = false)");
     execute(&mut s, "CREATE COLLATION r (provider = icu, locale = 'und', deterministic = false, rules = '&b < c')");
     for c in ["n", "r"] {

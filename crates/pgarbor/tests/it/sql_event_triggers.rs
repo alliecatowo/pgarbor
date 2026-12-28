@@ -2,8 +2,8 @@
 
 use crate::support;
 
-use pgarbor::{Database, Session};
-use support::{execute, rows, session};
+use pgarbor::Session;
+use support::{execute, rows};
 
 /// The `(event, tag)` pairs logged since the last call.
 fn fired(s: &mut Session) -> Vec<String> {
@@ -25,8 +25,7 @@ fn fails(s: &mut Session, sql: &str, message: &str) {
 
 #[test]
 fn event_triggers_fire_filter_and_administer() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE log(n serial, e text, t text)");
     execute(&mut s, "CREATE FUNCTION lg() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log(e, t) VALUES (tg_event, tg_tag); END $$");
     for (name, event) in [("s", "ddl_command_start"), ("e", "ddl_command_end"), ("d", "sql_drop"), ("r", "table_rewrite")] {
@@ -73,8 +72,7 @@ fn event_triggers_fire_filter_and_administer() {
 
 #[test]
 fn a_failing_start_trigger_stops_the_command() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE FUNCTION no_ddl() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'command % is disabled', tg_tag; END $$");
     execute(&mut s, "CREATE EVENT TRIGGER guard ON ddl_command_start WHEN TAG IN ('create table') EXECUTE FUNCTION no_ddl()");
     fails(&mut s, "CREATE TABLE t(a int)", "command CREATE TABLE is disabled");
@@ -84,8 +82,7 @@ fn a_failing_start_trigger_stops_the_command() {
 
 #[test]
 fn sql_drop_guards_policy_rule_trigger_and_default_removal() {
-    let db = pgarbor::Database::in_memory().unwrap();
-    let mut s = support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "create table t(id int default 1)",
         "create policy p on t",
@@ -105,8 +102,7 @@ fn sql_drop_guards_policy_rule_trigger_and_default_removal() {
 
 #[test]
 fn object_identities_name_the_sessions_temporary_schema_pg_temp() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TEMP TABLE t(a int)");
     execute(&mut s, "CREATE FUNCTION pg_temp.f(pg_temp.t) RETURNS int LANGUAGE sql AS 'select 1'");
     let table = "'pg_class'::regclass, 't'::regclass, 0";
@@ -129,8 +125,7 @@ fn object_identities_name_the_sessions_temporary_schema_pg_temp() {
 
 #[test]
 fn dropped_parts_of_a_temporary_table_are_listed_in_pg_temp() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE FUNCTION g() RETURNS trigger LANGUAGE plpgsql AS 'begin return new; end'");
     execute(
         &mut s,
@@ -156,8 +151,7 @@ fn dropped_parts_of_a_temporary_table_are_listed_in_pg_temp() {
 fn ddl_command_start_fires_before_reindex_checks_its_tablespace() {
     // PG runs the ddl_command_start triggers in ProcessUtility, before ExecReindex looks up the tablespace:
     // a trigger that raises wins over the 42704 of a missing tablespace.
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int)");
     execute(&mut s, "CREATE FUNCTION boom() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'boom'; END $$");
     execute(&mut s, "CREATE EVENT TRIGGER boom_start ON ddl_command_start EXECUTE FUNCTION boom()");
@@ -168,8 +162,7 @@ fn ddl_command_start_fires_before_reindex_checks_its_tablespace() {
 
 #[test]
 fn a_table_rewrite_for_two_reasons_fires_once_with_both() {
-    let db = pgarbor::Database::in_memory().expect("create");
-    let mut s = db.session("main", pgarbor::SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE ACCESS METHOD heap2 TYPE TABLE HANDLER heap_tableam_handler;
          CREATE TABLE log(reason int);

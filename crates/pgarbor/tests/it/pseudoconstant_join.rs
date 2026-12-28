@@ -5,8 +5,7 @@ use pgarbor_types::Datum;
 
 #[test]
 fn a_pseudoconstant_join_condition_does_not_reorder_the_joins() {
-    let db = pgarbor::Database::in_memory().unwrap();
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE int8_tbl (q1 int8, q2 int8)",
         "INSERT INTO int8_tbl VALUES (123, 456), (123, 4567890123456789), (4567890123456789, 123), \

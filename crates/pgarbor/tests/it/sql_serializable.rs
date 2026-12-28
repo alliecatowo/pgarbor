@@ -5,20 +5,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn pair(setup: &str) -> (Database, Session, Session) {
-    let db = Database::in_memory().expect("database");
-    let mut a = db.session("main", SessionOptions::default()).expect("session a");
+    let (db, mut a) = crate::support::open_main();
     let b = db.session("main", SessionOptions::default()).expect("session b");
     a.simple_query(setup).expect("setup");
     (db, a, b)
 }
 
-fn run(s: &mut Session, sql: &str) {
-    s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-}
+use crate::support::execute as run;
 
-fn state(s: &mut Session, sql: &str) -> Option<String> {
-    s.simple_query(sql).err().map(|e| e.sqlstate.code().to_string())
-}
+use crate::support::error_opt_code as state;
 
 const DOCTORS: &str = "CREATE TABLE doctors(id int primary key, on_call bool); INSERT INTO doctors VALUES(1,true),(2,true)";
 const BEGIN: &str = "BEGIN ISOLATION LEVEL SERIALIZABLE";

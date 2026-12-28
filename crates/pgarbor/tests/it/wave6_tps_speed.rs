@@ -394,8 +394,7 @@ fn background_checkpointer_flushes_deferred_commits_durably_on_file_db() {
 
 #[test]
 fn session_plan_cache_hits_and_invalidates_on_ddl_and_gucs() {
-    let db = Database::in_memory().unwrap();
-    let mut s = db.session("main", SessionOptions::default()).unwrap();
+    let (_db, mut s) = crate::support::open_main();
 
     s.simple_query(
         "CREATE TABLE pcache_t (id int PRIMARY KEY, v int);

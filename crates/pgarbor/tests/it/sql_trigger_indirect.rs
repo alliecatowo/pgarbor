@@ -1,8 +1,8 @@
 //! BEFORE ROW triggers on indirect writes: upsert, foreign-key actions, partition routing and
 //! tables with stored generated columns.
 
-use pgarbor::{Database, Session};
-use crate::support::{execute, rows, session};
+use pgarbor::Session;
+use crate::support::{execute, rows};
 
 fn count(s: &mut Session, filter: &str) -> usize {
     rows(s, &format!("SELECT 1 FROM {filter}")).len()
@@ -10,8 +10,7 @@ fn count(s: &mut Session, filter: &str) -> usize {
 
 #[test]
 fn triggers_fire_on_upsert_cascade_and_routed_rows_before_generated_columns() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE p (id int4 PRIMARY KEY)",
         "CREATE TABLE c (id int4 PRIMARY KEY, pid int4 REFERENCES p ON UPDATE CASCADE, n int4, \

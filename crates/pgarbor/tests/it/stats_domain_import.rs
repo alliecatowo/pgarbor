@@ -1,14 +1,12 @@
 //! PostgreSQL 18.7 (values from the 18.7 server): restoring statistics for a column whose type is a
 //! domain over a range, multirange or tsvector type looks through the domain to the base type.
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn range_statistics_apply_through_domains() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE DOMAIN dom_range AS int4range");
     execute(&mut s, "CREATE DOMAIN dom_multirange AS int4multirange");
     execute(&mut s, "CREATE TABLE test_dom (drange dom_range, mrange dom_multirange)");
@@ -38,8 +36,7 @@ fn range_statistics_apply_through_domains() {
 
 #[test]
 fn tsvector_domain_takes_element_statistics() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE DOMAIN dom_tsv AS tsvector");
     execute(&mut s, "CREATE TABLE test_tsv (v dom_tsv)");
     let restore = "SELECT pg_restore_attribute_stats('schemaname', 'public', 'relname', 'test_tsv', \

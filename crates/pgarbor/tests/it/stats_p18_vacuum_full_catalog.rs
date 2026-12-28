@@ -1,13 +1,11 @@
 //! PostgreSQL 18.6: VACUUM FULL on a system catalog succeeds and leaves the catalog readable.
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn vacuum_full_on_system_catalogs_succeeds() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in ["VACUUM FULL pg_am", "VACUUM FULL pg_class", "VACUUM FULL pg_database"] {
         execute(&mut s, sql);
     }

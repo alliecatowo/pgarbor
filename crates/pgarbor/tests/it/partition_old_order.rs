@@ -105,8 +105,7 @@ fn a_table_of_an_older_build_keeps_byte_order() {
 
 #[test]
 fn a_new_table_places_rows_as_postgresql_does() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     create(&mut s);
     execute(&mut s, "INSERT INTO t VALUES ('a'), ('B'), ('b'), ('A')");
     assert_eq!(texts(&mut s, PLACED), ["p:A", "p:B", "p:a", "p:b"]);

@@ -1,12 +1,9 @@
 //! PRIMARY KEY / UNIQUE / EXCLUDE of partitioned tables are enforced by an index on every partition.
 use crate::support;
-use pgarbor::{Database, Datum, Session};
-use support::{execute, rows, session};
+use pgarbor::{Datum, Session};
+use support::{execute, rows};
 
-fn fails(s: &mut Session, sql: &str, code: &str, message: &str) {
-    let err = s.simple_query(sql).expect_err(sql);
-    assert_eq!((err.sqlstate.code(), err.message.as_str()), (code, message), "{sql}");
-}
+use crate::support::assert_fails as fails;
 
 /// The rows of a query whose columns are all text.
 fn texts(s: &mut Session, sql: &str) -> Vec<Vec<String>> {
@@ -19,8 +16,7 @@ fn texts(s: &mut Session, sql: &str) -> Vec<Vec<String>> {
 
 #[test]
 fn keys_of_partitioned_tables_reach_old_and_new_partitions() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE p(id int, v text) PARTITION BY RANGE (id)");
     execute(s, "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)");
@@ -45,8 +41,7 @@ fn keys_of_partitioned_tables_reach_old_and_new_partitions() {
 
 #[test]
 fn exclusion_constraints_reach_partitions() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE p(id int, d date, t text) PARTITION BY RANGE (id)");
     execute(s, "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)");
@@ -100,8 +95,7 @@ fn exclusion_constraints_reach_partitions() {
 
 #[test]
 fn keys_compare_the_partition_key_under_its_collation() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE u(t text COLLATE \"C\") PARTITION BY LIST (t)");
     fails(
@@ -133,8 +127,7 @@ fn keys_compare_the_partition_key_under_its_collation() {
 /// an index to adopt, but not operator families.
 #[test]
 fn partitions_adopt_equivalent_indexes() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE c(a int, b text) PARTITION BY RANGE (a)");
     execute(s, "CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (10)");
@@ -156,8 +149,7 @@ fn partitions_adopt_equivalent_indexes() {
 
 #[test]
 fn a_new_partition_gets_the_parents_indexes_before_its_own() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE g(a int PRIMARY KEY, b int, UNIQUE (a, b)) PARTITION BY RANGE (a)");
     fails(
@@ -179,8 +171,7 @@ fn a_new_partition_gets_the_parents_indexes_before_its_own() {
 
 #[test]
 fn only_adds_an_invalid_constraint_to_the_parent() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE o(a int, b int) PARTITION BY RANGE (a)");
     execute(s, "CREATE TABLE o1 PARTITION OF o FOR VALUES FROM (0) TO (10)");
@@ -216,8 +207,7 @@ fn only_adds_an_invalid_constraint_to_the_parent() {
 #[test]
 fn adopting_a_partitioned_index_keeps_its_existing_leaf_index() {
     use pgarbor_types::Datum;
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p (x int, y int) PARTITION BY LIST(x)");
     execute(&mut s, "CREATE TABLE m PARTITION OF p FOR VALUES IN (1) PARTITION BY LIST(y)");
     execute(&mut s, "CREATE TABLE c PARTITION OF m FOR VALUES IN (2)");
@@ -229,8 +219,7 @@ fn adopting_a_partitioned_index_keeps_its_existing_leaf_index() {
 
 #[test]
 fn unique_partition_index_must_use_the_partition_collation() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p(x text COLLATE \"C\") PARTITION BY LIST(x)");
     fails(&mut s, "CREATE UNIQUE INDEX ON p(x COLLATE \"POSIX\")", "0A000", "unique constraint on partitioned table must include all partitioning columns");
     execute(&mut s, "CREATE UNIQUE INDEX ON p(x COLLATE \"C\")");
@@ -239,8 +228,7 @@ fn unique_partition_index_must_use_the_partition_collation() {
 #[test]
 fn root_index_adopts_existing_leaf_with_different_sort_order() {
     use pgarbor_types::Datum;
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p(a int) PARTITION BY LIST(a)");
     execute(&mut s, "CREATE TABLE c PARTITION OF p FOR VALUES IN(1)");
     execute(&mut s, "CREATE INDEX child_idx ON c(a DESC NULLS LAST)");
@@ -250,8 +238,7 @@ fn root_index_adopts_existing_leaf_with_different_sort_order() {
 
 #[test]
 fn routed_upsert_updates_columns_by_name_in_a_reordered_leaf() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE p (gone int, id int, a text, b text) PARTITION BY RANGE (id)",
         "ALTER TABLE p DROP COLUMN gone",
@@ -276,8 +263,7 @@ fn routed_upsert_updates_columns_by_name_in_a_reordered_leaf() {
 
 #[test]
 fn a_nulls_not_distinct_index_backs_unique_but_not_a_primary_key() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE a (i int NOT NULL)");
     execute(s, "CREATE UNIQUE INDEX a_i ON a (i) NULLS NOT DISTINCT");
@@ -287,8 +273,7 @@ fn a_nulls_not_distinct_index_backs_unique_but_not_a_primary_key() {
 
 #[test]
 fn a_permanent_table_cannot_inherit_from_a_temporary_one() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TEMP TABLE tp (i int)");
     execute(s, "CREATE TEMP TABLE tc (i int)");
@@ -305,8 +290,7 @@ fn a_permanent_table_cannot_inherit_from_a_temporary_one() {
 
 #[test]
 fn attach_partition_rejects_child_constraints_weaker_than_the_parents() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE p (i int CHECK (i > 0)) PARTITION BY LIST (i)");
     for (child, constraint, what) in [
@@ -333,8 +317,7 @@ fn attach_partition_rejects_child_constraints_weaker_than_the_parents() {
 
 #[test]
 fn detach_partition_unlinks_constraints_from_the_parents() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE p (i int PRIMARY KEY) PARTITION BY LIST (i)");
     execute(s, "CREATE TABLE c PARTITION OF p FOR VALUES IN (1)");
@@ -347,8 +330,7 @@ fn detach_partition_unlinks_constraints_from_the_parents() {
 
 #[test]
 fn detach_drops_inherited_identity_from_the_whole_subtree() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE parent(id int GENERATED ALWAYS AS IDENTITY, k int) PARTITION BY RANGE (k)");
     execute(s, "CREATE TABLE mid(id int NOT NULL, k int) PARTITION BY RANGE (k)");

@@ -3,9 +3,9 @@
 
 use crate::support;
 
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_common::PgError;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 fn failure(s: &mut Session, sql: &str) -> PgError {
     match s.simple_query(sql) {
@@ -29,8 +29,7 @@ fn define(s: &mut Session, name: &str, body: &str) {
 
 #[test]
 fn definer_trigger_functions_run_as_their_owner_with_their_settings() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE trigger_owner",
         "GRANT USAGE, CREATE ON SCHEMA public TO trigger_owner",
@@ -60,8 +59,7 @@ fn definer_trigger_functions_run_as_their_owner_with_their_settings() {
 
 #[test]
 fn a_returned_row_of_another_type_is_matched_by_position() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE r (a int4, junk int4, b text, c numeric)",
         "ALTER TABLE r DROP COLUMN junk",
@@ -124,8 +122,7 @@ fn self_modified(s: &mut Session, sql: &str, change: &str) -> PgError {
 
 #[test]
 fn a_row_its_own_before_trigger_wrote_is_not_overwritten() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (id int4 PRIMARY KEY, v int4 CHECK (v < 100))");
     execute(&mut s, "INSERT INTO t VALUES (1, 1), (2, 2)");
     define(&mut s, "same", "BEGIN IF pg_trigger_depth() < 2 THEN UPDATE t SET v = v WHERE id = old.id; END IF; \
@@ -161,8 +158,7 @@ fn a_row_its_own_before_trigger_wrote_is_not_overwritten() {
 
 #[test]
 fn statement_triggers_and_volatile_functions_cannot_lose_their_writes() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE t (id int4 PRIMARY KEY, v int4)",
         "CREATE INDEX ON t (v)",
@@ -189,8 +185,7 @@ fn statement_triggers_and_volatile_functions_cannot_lose_their_writes() {
 
 #[test]
 fn upserts_notice_rows_written_by_triggers_and_other_statement_parts() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (id int4 PRIMARY KEY, v int4)");
     execute(&mut s, "INSERT INTO t VALUES (1, 1), (2, 2)");
     // A row the upsert updated is skipped by the statement's other parts.
@@ -223,8 +218,7 @@ fn upserts_notice_rows_written_by_triggers_and_other_statement_parts() {
 
 #[test]
 fn partition_moves_notice_rows_their_triggers_wrote() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE pt (id int4, v int4) PARTITION BY LIST (id)",
         "CREATE TABLE pt1 PARTITION OF pt FOR VALUES IN (1)",
@@ -244,8 +238,7 @@ fn partition_moves_notice_rows_their_triggers_wrote() {
 
 #[test]
 fn referential_actions_run_as_a_nested_command_of_the_table_owner() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE child_owner",
         "CREATE TABLE p (id int4 PRIMARY KEY)",
@@ -279,8 +272,7 @@ fn referential_actions_run_as_a_nested_command_of_the_table_owner() {
 
 #[test]
 fn copy_into_a_partitioned_table_fires_each_row_trigger_once() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE cp (id int4, v int4) PARTITION BY LIST (id)",
         "CREATE TABLE cp1 PARTITION OF cp FOR VALUES IN (1)",
@@ -301,8 +293,7 @@ fn copy_into_a_partitioned_table_fires_each_row_trigger_once() {
 
 #[test]
 fn redundant_update_suppression_keeps_columns_aligned_after_a_drop() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE su (a int4, junk int4, b text)",
         "ALTER TABLE su DROP COLUMN junk",

@@ -3,7 +3,6 @@
 //! GiST/SP-GiST pruned traversal, `synchronous_commit=off` power-cut safety,
 //! and lazy `pg_catalog` virtual relation streaming.
 
-use pgarbor::{Database, SessionOptions};
 use pgarbor_catalog::builtin::relid;
 use pgarbor_catalog::session::NullSessionInfo;
 use pgarbor_catalog::vrel::{rows_produced_on_this_thread, scan, scan_limit, ScanContext, ScanRequest};
@@ -81,8 +80,7 @@ fn right_edge_bulk_splice_and_order_by_desc_limit_1() {
         assert_eq!(count, 2_500);
     }
 
-    let db = Database::in_memory().unwrap();
-    let mut s = db.session("main", SessionOptions::default()).unwrap();
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE t (id int); INSERT INTO t SELECT g FROM generate_series(1, 1000) g;").unwrap();
     s.simple_query("ALTER TABLE t ADD PRIMARY KEY (id);").unwrap();
     let out = s.simple_query("SELECT id FROM t ORDER BY id DESC LIMIT 1;").unwrap();

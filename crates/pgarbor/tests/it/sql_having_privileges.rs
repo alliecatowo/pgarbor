@@ -1,12 +1,10 @@
-use crate::support::{execute, session};
-use pgarbor::Database;
+use crate::support::execute;
 
 /// PostgreSQL 18.6: HAVING without aggregates or GROUP BY never reads its input, but the query
 /// still needs `SELECT` on everything it names.
 #[test]
 fn having_without_grouping_still_checks_select_privileges() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE r",
         "CREATE TABLE t(a int, b int)",
@@ -49,8 +47,7 @@ fn having_without_grouping_still_checks_select_privileges() {
 /// Each CTE names the one before twice: walking every reference path would never finish.
 #[test]
 fn having_privilege_walk_visits_each_cte_once() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in ["CREATE ROLE r", "CREATE TABLE t(a int)", "SET ROLE r"] {
         execute(&mut s, sql);
     }
@@ -73,8 +70,7 @@ fn having_privilege_walk_visits_each_cte_once() {
 /// sub-select in FROM (or of an `IN` pulled up into the join) is never checked.
 #[test]
 fn having_without_grouping_checks_the_row_locks_postgres_checks() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE r",
         "CREATE TABLE t(a int)",

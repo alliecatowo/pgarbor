@@ -1,14 +1,12 @@
 //! `pg_restore_attribute_stats` checks the values against their domain, and then that the column
 //! the domain's constraint may have dropped is still there. Values from PostgreSQL 18.7.
 
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
 #[test]
 fn a_column_dropped_during_the_import_is_reported() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE FUNCTION chk(int) RETURNS bool LANGUAGE plpgsql AS $$BEGIN \

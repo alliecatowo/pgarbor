@@ -2,7 +2,7 @@
 //! entry for the sub-select (`rescan`, or a null left by an init plan), then the row identity.
 
 use crate::support::{execute, rows};
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
 
 fn outputs(s: &mut Session, sql: &str) -> Vec<String> {
@@ -16,8 +16,7 @@ fn outputs(s: &mut Session, sql: &str) -> Vec<String> {
 
 #[test]
 fn the_sub_select_of_a_multi_column_set_has_its_own_entry() {
-    let db = Database::in_memory().expect("create");
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int, b int, c int)");
     execute(&mut s, "CREATE TABLE s(a int, b int)");
     assert_eq!(

@@ -1,20 +1,11 @@
 //! Queries whose sub-queries become part of the joins around them still have an order to join them in, and every value
 //! is where the plan reads it. Expected values come from PostgreSQL 18.7.
-use crate::support::{execute, session};
-use pgarbor::{Database, Session, StatementResult};
+use crate::support::execute;
 
-/// The rows of the last statement, one column each.
-fn rows(s: &mut Session, sql: &str) -> String {
-    let out = s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {} {}", e.sqlstate.code(), e.message));
-    match &out.last().expect("a statement").result {
-        StatementResult::Rows { rows, .. } => rows.iter().map(|r| r[0].as_str().unwrap_or("NULL").to_string()).collect::<Vec<_>>().join(" "),
-        other => panic!("expected rows: {other:?}"),
-    }
-}
+use crate::support::rows_as_str as rows;
 
 fn check(cases: &[(&str, &str)]) {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, TABLES);
     for (sql, expected) in cases {
         assert_eq!(rows(&mut s, sql), *expected, "{sql}");
@@ -55,8 +46,7 @@ fn a_full_join_tells_the_side_of_a_value_that_simplifies_to_a_constant() {
 
 #[test]
 fn delete_and_update_compute_the_values_of_the_sub_queries_that_their_conditions_merge() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE a (id int PRIMARY KEY); CREATE TABLE b (id int PRIMARY KEY); CREATE TABLE c (id int, z int);
@@ -97,8 +87,7 @@ fn a_value_follows_the_rows_that_are_left_after_several_rows_without_from_are_dr
 
 #[test]
 fn a_whole_row_of_a_values_list_leaves_a_condition_free_to_move_above_an_outer_join() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, TABLES);
     execute(
         &mut s,
@@ -130,8 +119,7 @@ fn a_lateral_row_source_with_a_presence_marker_keeps_the_conditions_that_read_ou
 
 #[test]
 fn nested_lateral_sub_queries_under_not_exists_plan_without_recursing() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, TABLES);
     execute(&mut s, "CREATE VIEW sb WITH (security_barrier) AS SELECT a, b, c FROM t1 WHERE a IS NOT NULL OR b > 1");
     let sql = "SELECT coalesce(q6.k0::text, '-') FROM (t2 q1 LEFT JOIN (p q2 LEFT JOIN LATERAL (SELECT (CASE WHEN q3 IS NOT NULL THEN 6 END) AS k0, \

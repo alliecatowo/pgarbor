@@ -1,12 +1,10 @@
 //! Review repairs of the 18.7 batch. Expected results are PostgreSQL 18.7's.
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use crate::support::{execute, rows, session};
+use crate::support::{execute, rows};
 
 #[test]
 fn an_unproven_not_null_does_not_drop_a_group_key() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE g (a int, b int)");
     execute(&mut s, "INSERT INTO g VALUES (null,1),(null,2),(null,1),(null,2),(null,1),(5,5)");
     execute(&mut s, "CREATE UNIQUE INDEX ON g (a)");
@@ -20,8 +18,7 @@ fn an_unproven_not_null_does_not_drop_a_group_key() {
 
 #[test]
 fn alter_table_runs_its_actions_in_the_order_of_postgresqls_passes() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let table = |s: &mut pgarbor::Session| {
         execute(s, "DROP TABLE IF EXISTS t");
         execute(s, "CREATE TABLE t (x int, y text)");
@@ -59,8 +56,7 @@ fn alter_table_runs_its_actions_in_the_order_of_postgresqls_passes() {
 
 #[test]
 fn a_lateral_item_in_parentheses_reads_the_rows_an_outer_join_made_null() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE a (x int)", "INSERT INTO a VALUES (0)",
         "CREATE TABLE b (y int)", "INSERT INTO b VALUES (7)",
@@ -82,8 +78,7 @@ fn a_lateral_item_in_parentheses_reads_the_rows_an_outer_join_made_null() {
 
 #[test]
 fn a_view_keeps_the_column_names_of_a_whole_join_row() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE a (x int, y int)", "INSERT INTO a VALUES (1, 2)",
         "CREATE TABLE b (x int, z text)", "INSERT INTO b VALUES (1, 'q')",

@@ -14,6 +14,7 @@
 //! Synchronous, no async runtime, wasm32-compatible.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -227,6 +228,7 @@ fn inflight_writers(engine: &Engine, branch: BranchId, database: Oid, caller: Se
 #[derive(Debug, Default)]
 pub struct LogicalSlotManager {
     slots: Mutex<BTreeMap<String, LogicalSlot>>,
+    slot_count: AtomicUsize,
     #[cfg(not(target_arch = "wasm32"))]
     wait_mu: Mutex<u64>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -240,6 +242,21 @@ impl LogicalSlotManager {
 
     fn lock(&self) -> MutexGuard<'_, BTreeMap<String, LogicalSlot>> {
         self.slots.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Lock-free fast-path check for whether any logical replication slot exists.
+    pub fn has_slots(&self) -> bool {
+        self.slot_count.load(Ordering::Acquire) > 0
+    }
+
+    /// Current number of registered logical replication slots.
+    pub fn len(&self) -> usize {
+        self.slot_count.load(Ordering::Acquire)
+    }
+
+    /// True when no logical replication slots are registered.
+    pub fn is_empty(&self) -> bool {
+        !self.has_slots()
     }
 
     /// Wake any `create_slot` call waiting for in-flight write transactions to finish.
@@ -431,6 +448,7 @@ impl LogicalSlotManager {
             ));
         }
         slots.insert(opts.name.clone(), slot.clone());
+        self.slot_count.store(slots.len(), Ordering::Release);
         Ok(CreateSlotWithSnapshot {
             result: CreateSlotResult { slot, consistent_point_lsn, snapshot_name },
             snapshot_owner,
@@ -470,9 +488,11 @@ impl LogicalSlotManager {
                 ));
             }
         }
-        slots
+        let removed = slots
             .remove(name)
-            .ok_or_else(|| PgError::new(SqlState::UNDEFINED_OBJECT, format!("replication slot \"{name}\" does not exist")))
+            .ok_or_else(|| PgError::new(SqlState::UNDEFINED_OBJECT, format!("replication slot \"{name}\" does not exist")))?;
+        self.slot_count.store(slots.len(), Ordering::Release);
+        Ok(removed)
     }
 
     /// Drop temporary slots owned by `session_id` (called on session disconnect).
@@ -486,6 +506,7 @@ impl LogicalSlotManager {
         for name in &to_drop {
             slots.remove(name);
         }
+        self.slot_count.store(slots.len(), Ordering::Release);
         for slot in slots.values_mut() {
             if slot.active_pid == Some(session_id.0) {
                 slot.active_pid = None;

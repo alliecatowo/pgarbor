@@ -1,13 +1,11 @@
 //! Storage clauses of CREATE TABLE, CREATE TABLE AS and CREATE MATERIALIZED VIEW come in gram.y order (`USING`,
 //! then the options, then `TABLESPACE` last). `USING` is reserved, so it names no column, and `ALTER TABLE ONLY
 //! (name)` names one relation. Messages and outcomes are from PostgreSQL 18.6.
-use crate::support::{execute, session};
-use pgarbor::Database;
+use crate::support::execute;
 
 #[test]
 fn storage_clauses_out_of_gram_y_order_are_syntax_errors() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for (sql, at) in [
         ("CREATE TABLE tsx1 (x int) TABLESPACE pg_default WITH (fillfactor=70)", "WITH"),
         ("CREATE TABLE m5 (x int) TABLESPACE pg_default USING heap", "USING"),
@@ -26,8 +24,7 @@ fn storage_clauses_out_of_gram_y_order_are_syntax_errors() {
 
 #[test]
 fn storage_clauses_in_gram_y_order_are_accepted() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE m1 (x int) WITH (fillfactor=70) TABLESPACE pg_default",
         "CREATE TABLE m4 (x int) USING heap WITH (fillfactor=70) TABLESPACE pg_default",
@@ -41,8 +38,7 @@ fn storage_clauses_in_gram_y_order_are_accepted() {
 
 #[test]
 fn using_is_reserved_and_names_no_column() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in ["CREATE TABLE tsx3 (using int)", "CREATE TABLE m12 (x int, using int)", "CREATE TABLE ctas_b5 (using) AS SELECT 1"] {
         let message = s.simple_query(sql).expect_err(sql).message.clone();
         assert_eq!(message, "syntax error at or near \"using\"", "{sql}");
@@ -52,8 +48,7 @@ fn using_is_reserved_and_names_no_column() {
 
 #[test]
 fn alter_table_only_with_a_parenthesized_name() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t1 (a int)");
     execute(&mut s, "ALTER TABLE ONLY (t1) ADD COLUMN q1 int");
     execute(&mut s, "ALTER TABLE ONLY (t1) ADD CONSTRAINT ca5 CHECK (a > 0) NOT VALID");

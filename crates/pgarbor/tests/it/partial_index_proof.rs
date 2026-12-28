@@ -1,11 +1,10 @@
 //! Partial indexes whose predicate follows from a condition of another form, as PostgreSQL 18.6 proves it.
-use pgarbor::{Database, SessionOptions, StatementResult};
+use pgarbor::StatementResult;
 use pgarbor_types::Datum;
 
 #[test]
 fn predicates_over_names_and_text_are_proven_from_the_conditions() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     for ty in ["name", "text"] {
         s.simple_query(&format!(
             "CREATE TABLE o_{ty}(u int, s {ty}); CREATE INDEX p_{ty} ON o_{ty}(u) WHERE s < 'B'; SET enable_seqscan = off"
@@ -24,8 +23,7 @@ fn predicates_over_names_and_text_are_proven_from_the_conditions() {
 
 #[test]
 fn pattern_operators_are_estimated_like_the_comparisons() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE p(f text COLLATE \"C\"); INSERT INTO p SELECT chr(65 + g % 26) || 'AAA' FROM generate_series(0, 999) g; ANALYZE p",
     )
@@ -43,8 +41,7 @@ fn pattern_operators_are_estimated_like_the_comparisons() {
 
 #[test]
 fn an_or_on_one_column_is_searched_arm_by_arm_when_that_is_cheaper() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE g (a int NOT NULL, b int NOT NULL, c int NOT NULL);
          INSERT INTO g SELECT 1, 1, i FROM generate_series(1, 1000) i;
@@ -76,8 +73,7 @@ fn an_or_on_one_column_is_searched_arm_by_arm_when_that_is_cheaper() {
 
 #[test]
 fn like_on_text_does_not_search_a_bpchar_class_and_partitioned_indexes_are_named() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE c(f text COLLATE \"C\"); CREATE INDEX ON c(f bpchar_ops); SET enable_seqscan = off;
          CREATE TABLE pt (id int) PARTITION BY RANGE (id); CREATE INDEX pt_idx ON pt(id)",

@@ -5,7 +5,7 @@ use crate::support;
 
 use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 const SETUP: &[&str] = &[
     "CREATE SCHEMA s",
@@ -27,8 +27,7 @@ const SETUP: &[&str] = &[
 ];
 
 fn setup() -> (Database, Session) {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     for sql in SETUP {
         execute(&mut s, sql);
     }
@@ -139,8 +138,7 @@ fn a_child_check_matches_whatever_path_it_was_written_under() {
 
 #[test]
 fn whole_rows_keep_their_cast() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (id int, b text)");
     execute(&mut s, "CREATE TYPE pair AS (r t, n int)");
     execute(&mut s, "INSERT INTO t VALUES (1, 'one')");
@@ -160,8 +158,7 @@ fn whole_rows_keep_their_cast() {
 
 #[test]
 fn an_index_takes_its_name_from_the_expression() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int, b text)");
     execute(&mut s, "CREATE INDEX ON t (lower(b), (a::text), (a + 1))");
     execute(&mut s, "CREATE INDEX ON t (((ROW(a, b)::t).b))");
@@ -171,8 +168,7 @@ fn an_index_takes_its_name_from_the_expression() {
 
 #[test]
 fn a_materialized_view_is_filled_under_policies_it_does_not_store() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE reader",
         "CREATE TABLE t (a int, twice int GENERATED ALWAYS AS (a * 2) VIRTUAL)",
@@ -197,8 +193,7 @@ fn a_materialized_view_is_filled_under_policies_it_does_not_store() {
 
 #[test]
 fn a_view_names_the_views_it_reads() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE t (id int PRIMARY KEY, a int)",
         "INSERT INTO t VALUES (1, 2), (2, 3)",

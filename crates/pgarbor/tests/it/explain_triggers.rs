@@ -1,6 +1,6 @@
 //! The trigger lines of `EXPLAIN ANALYZE`. Every expected line is recorded from PostgreSQL 18.6.
 use crate::support;
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
 use support::*;
 
@@ -36,8 +36,7 @@ fn trigger_lines(s: &mut Session, options: &str, sql: &str) -> Vec<String> {
 
 #[test]
 fn every_trigger_a_statement_calls_is_listed() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(SETUP).expect("setup");
     let statements: [(&str, &[&str]); 14] = [
         (
@@ -125,8 +124,7 @@ fn every_trigger_a_statement_calls_is_listed() {
 
 #[test]
 fn the_name_of_a_constraint_trigger_shows_with_verbose_and_in_other_formats() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(SETUP).expect("setup");
     let line = trigger_lines(&mut s, ", VERBOSE", "INSERT INTO fk1 VALUES (3, 3)").concat();
     assert!(line.starts_with("Trigger RI_ConstraintTrigger_c_"), "{line}");
@@ -142,8 +140,7 @@ fn the_name_of_a_constraint_trigger_shows_with_verbose_and_in_other_formats() {
 /// PostgreSQL queues the check of an inserted row whatever its key is.
 #[test]
 fn an_inserted_null_key_leaves_a_pending_deferred_check() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(SETUP).expect("setup");
     s.simple_query("BEGIN; INSERT INTO fk2 VALUES (NULL)").expect("insert");
     let e = s.simple_query("ALTER TABLE fk2 ADD COLUMN z int").expect_err("pending events");
@@ -153,8 +150,7 @@ fn an_inserted_null_key_leaves_a_pending_deferred_check() {
 
 #[test]
 fn each_part_of_a_statement_counts_its_own_triggers() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN coalesce(new, old); END $$;
          CREATE TABLE tt(a int, b int);
@@ -254,8 +250,7 @@ fn each_part_of_a_statement_counts_its_own_triggers() {
 
 #[test]
 fn a_row_of_this_transaction_is_checked_again() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE fkp(id int PRIMARY KEY);
          INSERT INTO fkp VALUES (1), (2);
@@ -286,8 +281,7 @@ fn a_row_of_this_transaction_is_checked_again() {
 
 #[test]
 fn a_system_trigger_has_an_oid_of_its_own() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE ROLE r;
          CREATE TABLE pp(id int PRIMARY KEY DEFERRABLE);

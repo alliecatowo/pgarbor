@@ -34,8 +34,7 @@ fn compact_preserves_live_branch_catalog_index_and_named_snapshot() {
 
 #[test]
 fn compact_keeps_an_open_repeatable_read_snapshot_usable() {
-    let db = Database::in_memory().unwrap();
-    let mut reader = session(&db, "main");
+    let (db, mut reader) = crate::support::open_main();
     seed(&mut reader);
     execute(&mut reader, "BEGIN ISOLATION LEVEL REPEATABLE READ");
     assert_eq!(ids(&mut reader), expected_ids(&[1, 2]));

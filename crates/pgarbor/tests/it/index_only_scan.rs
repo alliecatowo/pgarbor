@@ -1,7 +1,7 @@
 //! Index-only scans and the choice between scans by cost: the plans of PostgreSQL 18.6, and rows that never
 //! differ from those of the table.
 use crate::support;
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
 use support::*;
 
@@ -52,8 +52,7 @@ fn table(s: &mut Session) {
 
 #[test]
 fn chosen_where_the_index_holds_every_column() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     table(&mut s);
     for (query, lines) in [
         ("SELECT a FROM io WHERE a = 7", vec!["Index Only Scan using io_pkey on io", "  Index Cond: (a = 7)"]),
@@ -90,8 +89,7 @@ fn chosen_where_the_index_holds_every_column() {
 
 #[test]
 fn a_partial_index_covers_the_condition_it_guarantees() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE p (a int, b int, c text)",
         "INSERT INTO p SELECT g, g % 5, 'c' || g FROM generate_series(1, 2000) g",
@@ -111,8 +109,7 @@ fn a_partial_index_covers_the_condition_it_guarantees() {
 
 #[test]
 fn heap_fetches_follow_the_visibility_map() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let options = "ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF";
     let fetches = |s: &mut Session, query: &str| -> String {
         let shown = explain(s, options, query);
@@ -135,8 +132,7 @@ fn heap_fetches_follow_the_visibility_map() {
 /// `horizons` and more).
 #[test]
 fn dead_rows_stay_while_a_snapshot_sees_them() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     let mut other = session(&db, "main");
     let fetches = |s: &mut Session, query: &str| -> i64 {
         let shown = explain(s, "ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF", query);
@@ -187,8 +183,7 @@ fn dead_rows_stay_while_a_snapshot_sees_them() {
 
 #[test]
 fn values_come_back_as_they_were_stored() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE v (n numeric, f float8, p char(5), i interval, t text, k int, j text[])",
         "INSERT INTO v VALUES (1.0, '-0', 'a', '30 days', E'x\\ty', 1, '{a,NULL}'), (1.00, 0, 'a  ', '1 mon', '', 2, '{}'), (NULL, 'NaN', NULL, NULL, NULL, NULL, NULL)",
@@ -209,8 +204,7 @@ fn values_come_back_as_they_were_stored() {
 
 #[test]
 fn sees_what_its_snapshot_sees() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     let mut other = session(&db, "main");
     table(&mut s);
     let query = "SELECT a FROM io WHERE a BETWEEN 1 AND 5 OR a > 998";
@@ -239,8 +233,7 @@ fn sees_what_its_snapshot_sees() {
 
 #[test]
 fn under_joins_sub_selects_and_partitions() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     table(&mut s);
     for sql in [
         "CREATE TABLE o (id int PRIMARY KEY, v int, w text)",
@@ -288,8 +281,7 @@ fn estimate(s: &mut Session, query: &str) -> f64 {
 
 #[test]
 fn small_tables_are_read_whole() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE small (id int PRIMARY KEY, v int); INSERT INTO small SELECT g, g FROM generate_series(1, 50) g");
     // Nobody has counted the rows.
     assert_eq!(plan(&mut s, "SELECT v FROM small WHERE id = 7")[0], "Index Scan using small_pkey on small");
@@ -301,8 +293,7 @@ fn small_tables_are_read_whole() {
 
 #[test]
 fn estimates_grow_with_the_table() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE g1 (id int, t text); INSERT INTO g1 SELECT g, 'x' || g FROM generate_series(1, 300) g; ANALYZE g1");
     assert_eq!(estimate(&mut s, "SELECT * FROM g1"), 300.0);
     execute(&mut s, "INSERT INTO g1 SELECT g, 'x' || g FROM generate_series(1, 3000) g");
@@ -326,8 +317,7 @@ fn estimates_grow_with_the_table() {
 
 #[test]
 fn a_cached_plan_lasts_until_the_table_is_analyzed() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE gp (id int PRIMARY KEY, v int)",
         "INSERT INTO gp SELECT g, g FROM generate_series(1, 20) g",

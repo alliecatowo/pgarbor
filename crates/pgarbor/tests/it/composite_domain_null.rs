@@ -3,15 +3,11 @@
 
 use crate::support;
 
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
-fn setup() -> (Database, Session) {
-    let db = Database::in_memory().expect("create");
-    let s = session(&db, "main");
-    (db, s)
-}
+use crate::support::open_main as setup;
 
 fn view_text(s: &mut Session, name: &str) -> String {
     let out = rows(s, &format!("SELECT pg_get_viewdef('{name}'::regclass)"));

@@ -1,13 +1,11 @@
 //! ALTER COLUMN TYPE keeps each index under its own access method's operator class.
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn hash_gin_and_brin_indexes_survive_a_type_change() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let cases = [
         ("hash", "text", "varchar(20)", "'a'", "k = 'a'"),
         ("gin", "int[]", "bigint[]", "'{1}'", "k @> '{1}'"),

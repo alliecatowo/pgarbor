@@ -1,16 +1,11 @@
 use crate::support;
-use pgarbor::Database;
-use support::{execute, session};
+use support::execute;
 
-fn fails(s: &mut pgarbor::Session, sql: &str, code: &str, message: &str) {
-    let e = s.simple_query(sql).unwrap_err();
-    assert_eq!((e.sqlstate.code(), e.message.as_str()), (code, message), "{sql}");
-}
+use crate::support::assert_fails as fails;
 
 #[test]
 fn generated_columns_refuse_what_postgresql_refuses() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
 
     execute(&mut s, "CREATE DOMAIN d AS int");
     fails(&mut s, "CREATE TABLE t (a int, b d GENERATED ALWAYS AS (a) VIRTUAL)", "0A000", "virtual generated column \"b\" cannot have a domain type");

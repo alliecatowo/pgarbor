@@ -1,35 +1,15 @@
 //! Wave 7 Lane 7g integration tests: EXISTS-to-ANY hashing and parallel InitPlan safety.
 use crate::support;
-use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
-use support::{execute, rows, seen, session};
+use support::{execute, rows, seen};
 
-fn enable_parallel(s: &mut Session) {
-    for setting in [
-        "parallel_setup_cost = 0",
-        "parallel_tuple_cost = 0",
-        "min_parallel_table_scan_size = 0",
-        "max_parallel_workers_per_gather = 4",
-    ] {
-        execute(s, &format!("SET {setting}"));
-    }
-}
+use crate::support::enable_parallel;
 
-fn plan_text(s: &mut Session, sql: &str) -> String {
-    rows(s, &format!("EXPLAIN (COSTS OFF) {sql}"))
-        .into_iter()
-        .map(|r| match r.as_slice() {
-            [Datum::Text(line)] => line.clone(),
-            other => format!("{other:?}"),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::plan_text;
 
 #[test]
 fn exists_in_or_converts_to_hashed_any_and_preserves_rows() {
-    let db = Database::in_memory().expect("in-memory db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE t_ex (a int PRIMARY KEY, b int, c int)");
     execute(s, "CREATE TABLE u_ex (k int PRIMARY KEY, v int)");
@@ -64,8 +44,7 @@ fn exists_in_or_converts_to_hashed_any_and_preserves_rows() {
 
 #[test]
 fn exists_to_any_in_values_cell_preserves_null_vs_false() {
-    let db = Database::in_memory().expect("in-memory db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE tv_outer (x int)");
     execute(s, "CREATE TABLE tv_inner (y int)");
@@ -80,8 +59,7 @@ fn exists_to_any_in_values_cell_preserves_null_vs_false() {
 
 #[test]
 fn parallel_outer_scan_allows_gather_initplan_without_limit() {
-    let db = Database::in_memory().expect("in-memory db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE p_outer (unique1 int, payload int)");
     execute(s, "CREATE TABLE p_inner (unique1 int)");

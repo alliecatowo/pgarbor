@@ -185,8 +185,7 @@ fn a_statement_after_a_commit_is_run_again() {
 /// UPDATE rule reads the table and runs first; only the update itself has to wait for the index.
 #[test]
 fn a_rule_action_runs_once() {
-    let db = Database::in_memory().expect("create");
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     execute(&mut a, "CREATE TABLE src (i int, v int)");
     execute(&mut a, "CREATE TABLE lg (i int, n serial)");
     execute(&mut a, "CREATE RULE r AS ON UPDATE TO src DO INSERT INTO lg VALUES (new.i)");
@@ -228,8 +227,7 @@ const WORK_THEN_LOCK: &str = "WITH w AS (INSERT INTO log (p) VALUES (work()) RET
                               INSERT INTO out SELECT nextval('s') FROM w";
 
 fn work(body: &str) -> (Database, Session) {
-    let db = Database::in_memory().expect("create");
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     for sql in ["CREATE SEQUENCE s", "CREATE TABLE log (p int)", "CREATE TABLE out (m bigint)", "CREATE TABLE flag (f int)"] {
         execute(&mut a, sql);
     }
@@ -388,8 +386,7 @@ fn sequences_keep_their_order_over_three_attempts() {
 #[test]
 fn a_writer_sees_a_replaced_domain_check() {
     for column in ["d", "over"] {
-        let db = Database::in_memory().expect("create");
-        let mut a = session(&db, "main");
+        let (db, mut a) = crate::support::open_main();
         for sql in [
             "CREATE DOMAIN d AS int CONSTRAINT loose CHECK (VALUE > 0)",
             "CREATE DOMAIN over AS d",
@@ -512,8 +509,7 @@ fn a_statement_that_has_written_the_catalog_is_run_again() {
             (1, "CREATE UNIQUE INDEX xu ON x (a)", "SELECT count(*) FROM x",
              Err("duplicate key value violates unique constraint \"xu\"")),
         ] {
-            let db = Database::in_memory().expect("create");
-            let mut a = session(&db, "main");
+            let (db, mut a) = crate::support::open_main();
             for sql in [
                 "CREATE TABLE x (a int)",
                 FUNCTION,
@@ -541,8 +537,7 @@ fn a_statement_that_has_written_the_catalog_is_run_again() {
 /// The same for a later part that reads a table truncated meanwhile: it sees it empty.
 #[test]
 fn a_statement_that_has_written_the_catalog_sees_a_truncation() {
-    let db = Database::in_memory().expect("create");
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     for sql in ["CREATE TABLE x (a int)", "INSERT INTO x VALUES (1), (2)", "CREATE TABLE o (a int)"] {
         execute(&mut a, sql);
     }
@@ -555,8 +550,7 @@ fn a_statement_that_has_written_the_catalog_sees_a_truncation() {
 /// before it stays known, so what is drawn from that sequence is drawn anew when the statement starts again.
 #[test]
 fn a_restarted_sequence_stays_known_when_a_statement_within_is_given_up() {
-    let db = Database::in_memory().expect("create");
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     for sql in [
         "CREATE SEQUENCE r",
         "CREATE TABLE first (i int)",

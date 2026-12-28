@@ -4,8 +4,7 @@
 //! Register in `crates/pgarbor/tests/it/main.rs`:
 //! `mod wave3_prepunion_merge;`
 
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
 fn explain_lines(s: &mut pgarbor::Session, sql: &str) -> Vec<String> {
@@ -20,8 +19,7 @@ fn explain_lines(s: &mut pgarbor::Session, sql: &str) -> Vec<String> {
 
 #[test]
 fn merge_inner_single_row_values_pulls_up_into_target_scan() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE base_tbl (a int PRIMARY KEY, b text DEFAULT 'Unspecified'); \
@@ -44,8 +42,7 @@ fn merge_inner_single_row_values_pulls_up_into_target_scan() {
 
 #[test]
 fn merge_not_matched_single_row_values_prunes_inheritance_tree() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE measurement (city_id int NOT NULL, logdate date NOT NULL, peaktemp int, unitsales int); \
@@ -71,8 +68,7 @@ fn merge_not_matched_single_row_values_prunes_inheritance_tree() {
 
 #[test]
 fn merge_nullable_source_keeps_placeholder_null_when_unmatched() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE mt(id int, v int); INSERT INTO mt VALUES (1, 10), (2, 20)");
 
     let got = rows(
@@ -93,8 +89,7 @@ fn merge_nullable_source_keeps_placeholder_null_when_unmatched() {
 
 #[test]
 fn merge_pulled_subquery_with_sublink_executes_cleanly() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE src (a int, b int, c int, d int); \
@@ -123,8 +118,7 @@ fn merge_pulled_subquery_with_sublink_executes_cleanly() {
 
 #[test]
 fn dummy_partitioned_update_reports_zero_rows() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE parted_tab (a int, b char) PARTITION BY LIST (a); \
@@ -137,8 +131,7 @@ fn dummy_partitioned_update_reports_zero_rows() {
 
 #[test]
 fn union_all_merge_append_keeps_constant_sort_key() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE t10 (thousand int, tenthous int, hundred int); \
@@ -162,8 +155,7 @@ fn union_all_merge_append_keeps_constant_sort_key() {
 
 #[test]
 fn union_all_mixed_array_types_do_not_flatten() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let plan = explain_lines(
         &mut s,
         "EXPLAIN (verbose, costs off) \
@@ -175,8 +167,7 @@ fn union_all_mixed_array_types_do_not_flatten() {
 
 #[test]
 fn recursive_union_distinct_rejects_non_hashable_type() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let err = s
         .simple_query(
             "WITH RECURSIVE t(n) AS ( \

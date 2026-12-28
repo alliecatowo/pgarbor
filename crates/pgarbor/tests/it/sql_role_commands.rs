@@ -22,8 +22,7 @@ fn refused(s: &mut Session, sql: &str) -> (String, String, String) {
 
 #[test]
 fn what_the_system_owns_is_neither_reassigned_nor_dropped() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE d; CREATE ROLE e; CREATE TABLE kept (a int)");
     for (sql, what) in [
         ("REASSIGN OWNED BY postgres TO d", "reassign ownership of objects owned by role postgres"),
@@ -45,8 +44,7 @@ fn what_the_system_owns_is_neither_reassigned_nor_dropped() {
 
 #[test]
 fn comment_on_role_needs_createrole_and_the_admin_option() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE a CREATEROLE; CREATE ROLE z; CREATE ROLE su SUPERUSER; CREATE ROLE q; GRANT z TO q WITH ADMIN OPTION");
     execute(&mut s, "SET ROLE a; CREATE ROLE b; COMMENT ON ROLE b IS 'mine'");
     let admin_on = |role: &str| format!("The current user must have the ADMIN option on role \"{role}\".");
@@ -67,8 +65,7 @@ fn comment_on_role_needs_createrole_and_the_admin_option() {
 
 #[test]
 fn a_granted_role_is_a_name() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE a; CREATE ROLE c");
     for sql in ["GRANT current_user TO c", "REVOKE ADMIN OPTION FOR session_user FROM a", "COMMENT ON ROLE current_user IS 'x'"] {
         assert_eq!(refused(&mut s, sql).0, "42601", "{sql}");
@@ -80,8 +77,7 @@ fn a_granted_role_is_a_name() {
 
 #[test]
 fn maintenance_needs_the_maintain_privilege() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE t (a int); CREATE INDEX i ON t (a); INSERT INTO t VALUES (1);

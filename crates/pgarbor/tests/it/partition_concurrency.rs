@@ -4,11 +4,9 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use pgarbor::{Database, Session, SessionOptions, StatementResult};
+use pgarbor::{Database, Session, StatementResult};
 
-fn session(db: &Database) -> Session {
-    db.session("main", SessionOptions::default()).expect("session")
-}
+use crate::support::main_session as session;
 
 fn database(setup: &str) -> Arc<Database> {
     let db = Database::in_memory().expect("database");

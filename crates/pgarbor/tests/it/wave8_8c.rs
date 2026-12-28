@@ -4,14 +4,12 @@
 //! - `rangefuncs:1406`: keyless FULL JOIN ON FALSE / ON TRUE row ordering matches PG 18.7 Merge Full Join.
 //! - `equivclass:499`: non-commutable merge/hash operators in FULL JOIN (if optimizer path also updated).
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
 use support::*;
 
 #[test]
 fn merge_on_sublink_does_not_duplicate_subplan() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE src (a int, b int, c int, d int);
@@ -48,8 +46,7 @@ fn merge_on_sublink_does_not_duplicate_subplan() {
 #[test]
 #[ignore = "requires node_mergejoin.rs mj_ConstFalseJoin (outside Lane 8c owned files)"]
 fn keyless_full_join_lateral_row_ordering_matches_pg187() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let got = rows(
         &mut s,
         "SELECT *
@@ -84,8 +81,7 @@ fn keyless_full_join_lateral_row_ordering_matches_pg187() {
 
 #[test]
 fn keyless_full_join_on_true_matches_pg187() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let i = Datum::Int4;
     let on_true = rows(
         &mut s,

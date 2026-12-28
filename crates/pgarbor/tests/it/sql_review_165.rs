@@ -1,11 +1,9 @@
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use crate::support::{execute, rows, session};
+use crate::support::{execute, rows};
 
 #[test]
 fn prepared_statement_names_are_not_keyword_calls() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "PREPARE nullif(int) AS SELECT $1");
     assert_eq!(rows(&mut s, "EXECUTE nullif(3)").len(), 1);
     assert!(!rows(&mut s, "EXPLAIN EXECUTE nullif(3)").is_empty());
@@ -38,8 +36,7 @@ impl pgarbor::CopyChannel for Output {
 
 #[test]
 fn copy_query_keeps_the_overriding_clause_of_cte_inserts() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(id int GENERATED ALWAYS AS IDENTITY, v int)");
     let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     s.set_copy_channel(Some(Box::new(Output(written.clone()))));
@@ -51,8 +48,7 @@ fn copy_query_keeps_the_overriding_clause_of_cte_inserts() {
 
 #[test]
 fn inheritance_marker_precedes_an_alias_spelled_nullif() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(x int); INSERT INTO t VALUES (1)");
     for sql in ["SELECT x FROM t * nullif(x)", "SELECT x FROM public.t * coalesce(x)"] {
         assert_eq!(rows(&mut s, sql).len(), 1, "{sql}");
@@ -63,8 +59,7 @@ fn inheritance_marker_precedes_an_alias_spelled_nullif() {
 
 #[test]
 fn copy_of_a_view_statement_counts_the_views_also_rules() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE b (id int)");
     execute(&mut s, "CREATE TABLE audit (x int)");
     execute(&mut s, "CREATE VIEW v AS SELECT * FROM b");
@@ -89,8 +84,7 @@ fn copy_of_a_view_statement_counts_the_views_also_rules() {
 
 #[test]
 fn on_conflict_update_computes_generated_columns_once() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE FUNCTION g(int) RETURNS int LANGUAGE plpgsql IMMUTABLE \
                      AS $$BEGIN RAISE NOTICE 'gen %', $1; RETURN $1 * 2; END$$");
     execute(&mut s, "CREATE TABLE t(id int PRIMARY KEY, a int, c int GENERATED ALWAYS AS (g(a)) STORED)");
@@ -103,8 +97,7 @@ fn on_conflict_update_computes_generated_columns_once() {
 
 #[test]
 fn an_enforced_check_does_not_merge_into_a_not_enforced_child_check() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p(a int)");
     execute(&mut s, "CREATE TABLE c(a int, CONSTRAINT k CHECK (a > 0) NOT ENFORCED) INHERITS (p)");
     for sql in [
@@ -124,8 +117,7 @@ fn an_enforced_check_does_not_merge_into_a_not_enforced_child_check() {
 
 #[test]
 fn a_local_not_enforced_check_does_not_merge_with_an_enforced_inherited_one() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p(a int, CONSTRAINT k CHECK (a > 0))");
     let error = s
         .simple_query("CREATE TABLE c(a int, CONSTRAINT k CHECK (a > 0) NOT ENFORCED) INHERITS (p)")
@@ -137,8 +129,7 @@ fn a_local_not_enforced_check_does_not_merge_with_an_enforced_inherited_one() {
 
 #[test]
 fn a_plpgsql_call_writes_back_into_positional_parameters() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE PROCEDURE ip(INOUT a int) LANGUAGE plpgsql AS $$ BEGIN a := a + 1; END $$");
     execute(&mut s, "CREATE PROCEDURE w(INOUT x int) LANGUAGE plpgsql AS $$ BEGIN CALL ip($1); END $$");
     assert_eq!(rows(&mut s, "CALL w(1)"), vec![vec![Datum::Int4(2)]]);
@@ -158,8 +149,7 @@ fn a_plpgsql_call_writes_back_into_positional_parameters() {
 
 #[test]
 fn prepare_parameter_type_errors_point_past_comments() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "PREPARE p(/* note */ nonexistent_type) AS SELECT $1",
         "PREPARE p(int, -- c, (\n  /* a /* nested */ , */ nonexistent_type) AS SELECT $1",

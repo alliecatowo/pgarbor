@@ -1,7 +1,7 @@
 //! A parameter of a domain type is checked against the domain when it is bound, NULL included, as
 //! PostgreSQL 18.7 does in `domain_in` and `domain_recv`.
-use crate::support::{execute, seen, session};
-use pgarbor::{Database, Datum, Session};
+use crate::support::{execute, seen};
+use pgarbor::{Datum, Session};
 
 /// Parse, bind with one text parameter and execute `sql`; the SQLSTATE of a failure.
 fn run(s: &mut Session, sql: &str, value: Option<&str>) -> Result<(), String> {
@@ -16,8 +16,7 @@ fn run(s: &mut Session, sql: &str, value: Option<&str>) -> Result<(), String> {
 
 #[test]
 fn a_bound_parameter_obeys_its_domain() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE DOMAIN d AS int NOT NULL",
         "CREATE DOMAIN e AS d",
@@ -47,8 +46,7 @@ fn a_bound_parameter_obeys_its_domain() {
 
 #[test]
 fn a_prepared_statement_run_with_typed_values_obeys_domains() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in ["CREATE DOMAIN d AS int NOT NULL", "CREATE TABLE t (v d)"] {
         execute(&mut s, sql);
     }
@@ -62,8 +60,7 @@ fn a_prepared_statement_run_with_typed_values_obeys_domains() {
 /// The elements of an array and the fields of a row value are checked like the value itself.
 #[test]
 fn a_bound_parameter_that_holds_a_domain_obeys_it() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in ["CREATE DOMAIN pos AS int CHECK (VALUE > 0)", "CREATE TYPE pair AS (a pos, b int)"] {
         execute(&mut s, sql);
     }

@@ -4,25 +4,14 @@
 //!    and mixed serial/parallel `Parallel Append` (`partition_aggregate:1452,1486`).
 //! 3. `Result` placement below `Gather Merge` (`select_parallel:753`) and leader-broadcast `InitPlan` with `Limit` (`select_parallel:1217`).
 //! 4. Partitioned table `share_of_entry` selectivity fallback (`partition_aggregate:759,799`, `partition_join:1941`).
-use crate::support::{execute, rows, session};
-use pgarbor::{Database, Session};
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
-fn explain(s: &mut Session, sql: &str) -> String {
-    rows(s, sql)
-        .into_iter()
-        .map(|r| match &r[0] {
-            Datum::Text(t) => t.clone(),
-            other => format!("{other:?}"),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::explain_first_col_text as explain;
 
 #[test]
 fn finalize_group_agg_gather_merge_sort_partial_hashagg() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE pagg_tab_para(x int, y int) PARTITION BY RANGE(x); \
@@ -78,8 +67,7 @@ fn finalize_group_agg_gather_merge_sort_partial_hashagg() {
 
 #[test]
 fn nonpartial_parallel_append_keeps_exact_whole_agg_rows() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE pagg_tab_ml (a int, b int, c text) PARTITION BY RANGE(a); \
@@ -117,8 +105,7 @@ fn nonpartial_parallel_append_keeps_exact_whole_agg_rows() {
 
 #[test]
 fn select_parallel_result_below_gather_merge_and_initplan_broadcast() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE tenk1(unique1 int, unique2 int, two int, ten int, twenty int, fivethous int); \
@@ -161,8 +148,7 @@ fn select_parallel_result_below_gather_merge_and_initplan_broadcast() {
 
 #[test]
 fn clausesel_partitioned_table_prefers_hash_aggregate() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE plt1 (a int, b int, c text) PARTITION BY LIST(c); \

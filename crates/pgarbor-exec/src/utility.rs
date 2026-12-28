@@ -1194,10 +1194,14 @@ pub(crate) fn new_filenodes(cx: &mut ExecContext, objects: Vec<Oid>) -> Result<(
     // A table in new storage holds nothing older than the oldest transaction still running, which may
     // write to it (PG `heapam_relation_set_new_filelocator`).
     let xid = cx.txn.recent_xmin();
+    let logical_tables = crate::ddl_repl::has_logical_slots_ctx(cx).then(|| tables.clone());
     run_ddl(cx, move |d| {
         tables.iter().try_for_each(|&oid| d.update_stats(oid, |s| (s.frozen_xid, s.freeze_limit) = (xid, xid)))
-    })
-    .map(|_| ())
+    })?;
+    if let Some(logical_tables) = logical_tables {
+        crate::ddl_repl::record_logical_truncate_if_empty(cx, &logical_tables);
+    }
+    Ok(())
 }
 
 /// The new file nodes of the TOAST table of `table` and its index, after VACUUM FULL rewrote them.

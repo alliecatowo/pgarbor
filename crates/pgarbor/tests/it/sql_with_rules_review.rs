@@ -1,17 +1,12 @@
 use crate::support;
-use pgarbor::Database;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
-fn fails(s: &mut pgarbor::Session, sql: &str, code: &str, message: &str) {
-    let e = s.simple_query(sql).unwrap_err();
-    assert_eq!((e.sqlstate.code(), e.message.as_str()), (code, message), "{sql}");
-}
+use crate::support::assert_fails as fails;
 
 /// PostgreSQL 18 with a DO INSTEAD rule whose action is VALUES: the WITH list runs once, inside the action.
 #[test]
 fn data_modifying_with_runs_once_in_a_values_rule_action() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TEMP TABLE bug6051 AS SELECT i FROM generate_series(1, 3) i");
     execute(&mut s, "CREATE TEMP TABLE bug6051_2 (i int)");
     execute(&mut s, "CREATE RULE bug6051_ins AS ON INSERT TO bug6051 DO INSTEAD INSERT INTO bug6051_2 VALUES(NEW.i)");
@@ -32,8 +27,7 @@ fn data_modifying_with_runs_once_in_a_values_rule_action() {
 /// PostgreSQL 18: DEFAULT VALUES through a rule leaves an identity column GENERATED ALWAYS to its sequence.
 #[test]
 fn default_values_through_rules_leave_generated_always_identity_alone() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TEMP TABLE id_alw1 (i int GENERATED ALWAYS AS IDENTITY)");
     execute(&mut s, "CREATE TEMP TABLE id_alw2 (i int GENERATED ALWAYS AS IDENTITY)");
     execute(&mut s, "CREATE TEMP VIEW id_alw2_view AS SELECT * FROM id_alw2");
@@ -64,8 +58,7 @@ fn default_values_through_rules_leave_generated_always_identity_alone() {
 /// PostgreSQL 18: a sub-select in an unread output of a sub-query is not computed, so its error never happens.
 #[test]
 fn unread_sub_select_output_is_not_evaluated() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TEMP TABLE int8_tbl (q1 int8, q2 int8)");
     execute(
         &mut s,
@@ -83,8 +76,7 @@ fn unread_sub_select_output_is_not_evaluated() {
 /// PostgreSQL 18: an operator error is placed on the operator, also when the left operand is a column.
 #[test]
 fn operator_error_points_at_the_operator() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let sql = "select n+1 from (select 'x'::text n) t";
     let e = s.simple_query(sql).unwrap_err();
     assert_eq!((e.sqlstate.code(), e.message.as_str()), ("42883", "operator does not exist: text + integer"));
@@ -94,8 +86,7 @@ fn operator_error_points_at_the_operator() {
 /// PostgreSQL 18: a recursive query's ORDER BY sub-select is located at its opening parenthesis.
 #[test]
 fn recursive_order_by_sub_select_is_located_at_its_parenthesis() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let sql = "WITH RECURSIVE x(n) AS (\n  SELECT 0 UNION SELECT 1\n  ORDER BY (SELECT n FROM x))\n\tSELECT * FROM x;";
     let e = s.simple_query(sql).unwrap_err();
     assert_eq!(e.sqlstate.code(), "0A000");

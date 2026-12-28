@@ -20,8 +20,7 @@ fn read(s: &mut Session, table: &str, condition: &str) -> Vec<String> {
 }
 
 fn open() -> (Database, Session) {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE li(a int, b text) PARTITION BY LIST (a);
          CREATE TABLE li1 PARTITION OF li FOR VALUES IN (1, 9);

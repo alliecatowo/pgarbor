@@ -621,6 +621,7 @@ fn store_update_with_mode(
     crate::stat_counts::changed(ex, td, [0, 1, 0]);
     after::queue_row_events(ex, td, rowid, Some(old_row), Some(&new_row), &rechecks, updated)?;
     constraints::check_stored_wco(ex, td, rowid, &new_row, WcoKind::ViewCheck)?;
+    crate::ddl_repl::record_logical_update(ex, td, old_row, &new_row);
     Ok(new_row)
 }
 

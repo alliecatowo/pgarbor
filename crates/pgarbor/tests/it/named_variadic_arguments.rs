@@ -3,13 +3,11 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, seen, session};
+use support::{execute, seen};
 
 #[test]
 fn a_variadic_parameter_is_named_only_with_the_keyword() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE FUNCTION v(a int, VARIADIC b text[]) RETURNS text LANGUAGE sql AS $$ SELECT a || array_to_string(b, ',') $$;
@@ -48,8 +46,7 @@ fn a_variadic_parameter_is_named_only_with_the_keyword() {
 
 #[test]
 fn call_follows_the_same_rule() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE PROCEDURE p(a int, VARIADIC b text[]) LANGUAGE sql AS ''");
     assert_eq!(seen(&mut s, "CALL p(1, b => array['x'])"), "42883 procedure p(integer, b => text[]) does not exist");
     execute(&mut s, "CALL p(1, VARIADIC b => array['x']); CALL p(a => 1, VARIADIC b => '{x}')");

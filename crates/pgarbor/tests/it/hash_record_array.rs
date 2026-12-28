@@ -2,12 +2,11 @@
 use crate::support;
 use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{rows, session};
+use support::rows;
 
 #[test]
 fn record_hash_combines_array_field_hashes() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     assert_eq!(
         rows(
             &mut s,
@@ -20,8 +19,7 @@ fn record_hash_combines_array_field_hashes() {
 
 #[test]
 fn unhashable_array_fields_are_reported_as_pg_does() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for (sql, ty) in [
         ("SELECT hash_record(row(ARRAY[row(1,2)]))", "record[]"),
         ("SELECT hash_record(row(ARRAY['{}'::json]))", "json[]"),
@@ -34,8 +32,7 @@ fn unhashable_array_fields_are_reported_as_pg_does() {
 
 #[test]
 fn negative_bit_length_is_a_typmod_error() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in ["CREATE TABLE b (a bit(-1))", "SELECT '1'::bit varying(-2)"] {
         let err = s.simple_query(sql).unwrap_err();
         assert_eq!(err.sqlstate.code(), "22023", "{sql}");

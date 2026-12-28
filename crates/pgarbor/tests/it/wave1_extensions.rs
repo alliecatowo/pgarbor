@@ -4,25 +4,16 @@ use crate::support;
 
 use pgarbor::{Database, Session, SessionOptions};
 use pgarbor_types::contrib::{isn, seg};
-use pgarbor_types::Datum;
-use support::{execute, rows};
+use support::execute;
 
 fn session(db: &Database, user: &str) -> Session {
     let options = SessionOptions { user: user.into(), ..Default::default() };
     db.session("main", options).expect("session")
 }
 
-fn text(s: &mut Session, sql: &str) -> String {
-    match rows(s, sql).into_iter().next().and_then(|row| row.into_iter().next()) {
-        Some(Datum::Text(t)) => t,
-        other => panic!("expected text, got {other:?}: {sql}"),
-    }
-}
+use crate::support::text_cell as text;
 
-fn failure(s: &mut Session, sql: &str) -> String {
-    let e = s.simple_query(sql).expect_err(sql);
-    format!("{} {}", e.sqlstate.code(), e.message)
-}
+use crate::support::error_text as failure;
 
 #[test]
 fn pgcrypto_extra_digests_and_hmacs_match_pg187() {

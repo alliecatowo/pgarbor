@@ -2,25 +2,13 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::execute;
 
-fn explain_text(s: &mut pgarbor::Session, sql: &str) -> String {
-    rows(s, sql)
-        .into_iter()
-        .filter_map(|r| match r.into_iter().next() {
-            Some(Datum::Text(line)) => Some(line),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::explain_text_lossy as explain_text;
 
 #[test]
 fn explain_truncates_long_duplicate_alias_to_namedatalen() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE int8_tbl (q1 int8, q2 int8)");
     let long_alias = "x".repeat(63);
     let expected = format!("{}_1", "x".repeat(61));
@@ -34,8 +22,7 @@ fn explain_truncates_long_duplicate_alias_to_namedatalen() {
 
 #[test]
 fn explain_values_whole_row_and_suffix_qualification() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let plan = explain_text(
         &mut s,
         "EXPLAIN (verbose, costs off) \
@@ -61,8 +48,7 @@ fn explain_values_whole_row_and_suffix_qualification() {
 
 #[test]
 fn explain_qualifies_outputs_when_other_level_has_no_from() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let cte_plan = explain_text(
         &mut s,
         "EXPLAIN (verbose, costs off) \
@@ -86,8 +72,7 @@ fn explain_qualifies_outputs_when_other_level_has_no_from() {
 
 #[test]
 fn explain_collate_redundant_cast_and_sort_key() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE COLLATION ci_test (provider = icu, locale = '@colStrength=secondary', deterministic = false)",

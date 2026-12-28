@@ -1,7 +1,6 @@
 //! `<@` and `@>` between an element and a range are rewritten only when they are the built-in operators. The
 //! expected values were taken from PostgreSQL 18.6.
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
 const SETUP: &str = "
@@ -13,8 +12,7 @@ const SETUP: &str = "
 
 /// The number of rows that a count query returns.
 fn count(sql: &str) -> i64 {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, SETUP);
     match rows(&mut s, sql).as_slice() {
         [row] => match row.as_slice() {

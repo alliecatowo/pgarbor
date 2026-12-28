@@ -1,9 +1,6 @@
 //! Partition pruning, partitionwise aggregation and the statements around them, with PostgreSQL 18's values.
-use pgarbor::{Database, Session, SessionOptions, StatementResult};
+use pgarbor::{Session, StatementResult};
 
-fn session(db: &Database) -> Session {
-    db.session("main", SessionOptions::default()).expect("session")
-}
 
 /// The rows of the last statement, columns joined by `|`, or the error.
 fn run(s: &mut Session, sql: &str) -> Result<Vec<String>, String> {
@@ -23,8 +20,7 @@ fn ok(s: &mut Session, sql: &str) -> Vec<String> {
 
 #[test]
 fn any_of_no_values_reads_no_partition() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     ok(&mut s, "CREATE TABLE l (k int) PARTITION BY LIST (k); CREATE TABLE l1 PARTITION OF l FOR VALUES IN (1)");
     ok(&mut s, "CREATE TABLE l2 PARTITION OF l FOR VALUES IN (2)");
     let none = ["Result", "  One-Time Filter: false"];
@@ -34,8 +30,7 @@ fn any_of_no_values_reads_no_partition() {
 
 #[test]
 fn a_range_key_with_many_bounds_on_each_column_is_pruned_within_a_budget() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     ok(&mut s, "CREATE TABLE m (a int, b int, c int) PARTITION BY RANGE (a, b, c)");
     ok(&mut s, "CREATE TABLE ma PARTITION OF m FOR VALUES FROM (0, 0, 0) TO (50, 0, 0)");
     ok(&mut s, "CREATE TABLE mb PARTITION OF m FOR VALUES FROM (50, 0, 0) TO (200, 0, 0)");
@@ -47,8 +42,7 @@ fn a_range_key_with_many_bounds_on_each_column_is_pruned_within_a_budget() {
 
 #[test]
 fn groups_of_a_nondeterministic_column_span_partitions_of_another_collation() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     ok(&mut s, "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)");
     ok(&mut s, "CREATE TABLE pa (a text COLLATE ci) PARTITION BY LIST (a COLLATE \"C\")");
     ok(&mut s, "CREATE TABLE pa1 PARTITION OF pa FOR VALUES IN ('a'); CREATE TABLE pa2 PARTITION OF pa FOR VALUES IN ('A')");
@@ -58,8 +52,7 @@ fn groups_of_a_nondeterministic_column_span_partitions_of_another_collation() {
 
 #[test]
 fn update_does_not_list_partitions_that_a_sub_query_only_reads() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     for t in ["src", "tgt"] {
         ok(&mut s, &format!("CREATE TABLE {t} (a int) PARTITION BY RANGE (a)"));
         ok(&mut s, &format!("CREATE TABLE {t}1 PARTITION OF {t} FOR VALUES FROM (0) TO (10)"));
@@ -71,8 +64,7 @@ fn update_does_not_list_partitions_that_a_sub_query_only_reads() {
 
 #[test]
 fn a_column_named_merge_and_a_type_named_generated_are_no_keywords() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     ok(&mut s, "CREATE TABLE j1 (id int); CREATE TABLE j2 (id int); CREATE TABLE j3 (id int, merge int)");
     ok(&mut s, "INSERT INTO j1 VALUES (1); INSERT INTO j2 VALUES (1); INSERT INTO j3 VALUES (1, 7)");
     let joined = "SELECT merge::text FROM j3 JOIN j1 USING (id) JOIN j2 ON j3.id = j2.id";
@@ -85,8 +77,7 @@ fn a_column_named_merge_and_a_type_named_generated_are_no_keywords() {
 
 #[test]
 fn rule_names_fold_and_drop_routine_keeps_its_tag() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     ok(&mut s, "CREATE TABLE t (a int); CREATE TABLE log (a int)");
     ok(&mut s, "CREATE RULE my_rule AS ON INSERT TO t DO ALSO INSERT INTO log VALUES (new.a)");
     ok(&mut s, "ALTER TABLE t DISABLE RULE MY_RULE");
@@ -99,8 +90,7 @@ fn rule_names_fold_and_drop_routine_keeps_its_tag() {
 
 #[test]
 fn copy_without_a_column_list_needs_no_privilege_on_generated_columns() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     ok(&mut s, "CREATE ROLE writer; CREATE TABLE gc (a int, b int GENERATED ALWAYS AS (a + 1) STORED)");
     ok(&mut s, "ALTER TABLE gc ENABLE ROW LEVEL SECURITY; GRANT INSERT (a) ON gc TO writer; SET ROLE writer");
     let refused = "0A000 COPY FROM not supported with row-level security";
@@ -110,8 +100,7 @@ fn copy_without_a_column_list_needs_no_privilege_on_generated_columns() {
 #[test]
 fn a_rule_computes_new_values_again_for_each_reference() {
     // PG puts the assigned expression in the place of each NEW reference, also inside generated columns.
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     ok(&mut s, "CREATE SEQUENCE s; CREATE TABLE t (x bigint, y bigint GENERATED ALWAYS AS (x + 1) STORED)");
     ok(&mut s, "CREATE TABLE log (x bigint, y bigint); INSERT INTO t (x) VALUES (0)");
     ok(&mut s, "CREATE RULE r AS ON UPDATE TO t DO ALSO INSERT INTO log VALUES (new.x, new.y)");
@@ -121,8 +110,7 @@ fn a_rule_computes_new_values_again_for_each_reference() {
 
 #[test]
 fn hash_partitions_of_large_and_mixed_moduli_are_pruned() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     ok(&mut s, "CREATE TABLE hp (a int) PARTITION BY HASH (a)");
     for (name, modulus, remainder) in [("hp0", 2, 0), ("hp1", 100_000_000, 1), ("hp3", 100_000_000, 3)] {
         ok(&mut s, &format!("CREATE TABLE {name} PARTITION OF hp FOR VALUES WITH (MODULUS {modulus}, REMAINDER {remainder})"));

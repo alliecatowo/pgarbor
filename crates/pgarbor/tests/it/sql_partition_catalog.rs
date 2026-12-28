@@ -5,7 +5,7 @@ use crate::support;
 
 use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 /// The one text column of `sql`'s rows; the queries join their columns with `concat_ws`.
 fn lines(s: &mut Session, sql: &str) -> Vec<String> {
@@ -19,8 +19,7 @@ fn lines(s: &mut Session, sql: &str) -> Vec<String> {
 }
 
 fn setup(statements: &[&str]) -> (Database, Session) {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     for sql in statements {
         execute(&mut s, sql);
     }

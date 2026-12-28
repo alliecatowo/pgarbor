@@ -1,14 +1,12 @@
 //! Writes and locks through a view over `ONLY` a table stay in that table. The values are PostgreSQL 18.6's.
 
 use crate::support::{execute, seen, session};
-use pgarbor::Database;
 
 const PARENT_AND_CHILD: &str = "SELECT tableoid::regclass::text, a, b FROM par ORDER BY 1 DESC, 2";
 
 #[test]
 fn writes_through_a_view_over_only_leave_child_tables_alone() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE par(a int, b text); CREATE TABLE chi() INHERITS (par);
@@ -64,8 +62,7 @@ fn writes_through_a_view_over_only_leave_child_tables_alone() {
 
 #[test]
 fn triggers_rules_and_row_locks_of_a_view_over_only_see_the_parent_rows() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE log(a int);

@@ -1,13 +1,11 @@
 //! Binder paths of the SQL surface that the recorded cases do not reach. Expected results are
 //! PostgreSQL 18.6's.
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use crate::support::{execute, rows, session};
+use crate::support::{execute, rows};
 
 #[test]
 fn an_untyped_empty_array_is_located_when_a_cast_encloses_its_call() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for (sql, position) in [
         ("SELECT cardinality(ARRAY[])::int", 20),
         ("SELECT cardinality((ARRAY[]))::int", 21),
@@ -22,8 +20,7 @@ fn an_untyped_empty_array_is_located_when_a_cast_encloses_its_call() {
 
 #[test]
 fn a_comment_ends_the_operator_of_a_quantified_sub_query() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "SELECT 'abc' ~/* comment */ ANY (SELECT 'a')",
         "SELECT 'abc' ~-- comment\n ANY (SELECT 'a')",
@@ -37,8 +34,7 @@ fn a_comment_ends_the_operator_of_a_quantified_sub_query() {
 
 #[test]
 fn a_sql_function_that_is_not_inlined_keeps_its_declared_volatility() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for (n, body) in [
         "SELECT DISTINCT 1",
         "SELECT 1 GROUP BY 1",
@@ -65,8 +61,7 @@ fn a_sql_function_that_is_not_inlined_keeps_its_declared_volatility() {
 // PG builds SEARCH and CYCLE from the built-in functions themselves, not from their names.
 #[test]
 fn search_and_cycle_ignore_functions_and_types_that_shadow_the_built_ins() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE SCHEMA mine",
         "SET search_path = mine, pg_catalog",
@@ -102,8 +97,7 @@ fn search_and_cycle_ignore_functions_and_types_that_shadow_the_built_ins() {
 
 #[test]
 fn a_stored_definition_keeps_the_operator_of_its_quantified_sub_query() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE u",
         "CREATE TABLE t(x text)",
@@ -127,8 +121,7 @@ fn a_stored_definition_keeps_the_operator_of_its_quantified_sub_query() {
 // analyzes only the body's query, so such a function keeps its declared volatility.
 #[test]
 fn a_sql_function_with_a_ddl_body_is_not_analyzed_for_inlining() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SET check_function_bodies = off");
     for (n, body) in [
         "CREATE TABLE inner_t (x int GENERATED ALWAYS AS (f0()) STORED)",
@@ -151,8 +144,7 @@ fn a_sql_function_with_a_ddl_body_is_not_analyzed_for_inlining() {
 // PG compares a row with the CYCLE path by the built-in record equality, not by the name `=`.
 #[test]
 fn cycle_ignores_a_record_equality_operator_that_shadows_the_built_in() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE SCHEMA mine",
         "CREATE FUNCTION mine.never(record, record) RETURNS bool LANGUAGE plpgsql AS 'BEGIN RETURN false; END'",
@@ -174,8 +166,7 @@ fn cycle_ignores_a_record_equality_operator_that_shadows_the_built_in() {
 
 #[test]
 fn search_and_cycle_find_the_self_reference_inside_a_parenthesized_join() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for from in [
         "(t CROSS JOIN (VALUES (1)) AS v(x)) WHERE t.n < 3",
         "((t CROSS JOIN (VALUES (1)) AS v(x)) CROSS JOIN (VALUES (2)) AS w(y)) WHERE t.n < 3",
@@ -202,8 +193,7 @@ fn search_and_cycle_find_the_self_reference_inside_a_parenthesized_join() {
 
 #[test]
 fn search_and_cycle_columns_are_not_distinct_keys_of_the_recursive_term() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for clause in ["SEARCH DEPTH FIRST BY n SET o", "SEARCH BREADTH FIRST BY n SET o", "CYCLE n SET c USING p"] {
         for select in ["DISTINCT 3", "DISTINCT ON (1) 3", "ALL 3"] {
             let sql = format!(
@@ -218,8 +208,7 @@ fn search_and_cycle_columns_are_not_distinct_keys_of_the_recursive_term() {
 
 #[test]
 fn a_view_depends_on_the_types_of_its_column_definitions() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for (n, from) in [
         "json_to_record('{}') AS r(x d0)",
         "ROWS FROM (json_to_record('{}') AS (x d1[]), generate_series(1, 2)) r",
@@ -241,8 +230,7 @@ fn a_view_depends_on_the_types_of_its_column_definitions() {
 // The names the rewrite passes the previous row's values under are its own.
 #[test]
 fn search_and_cycle_hidden_columns_do_not_collide_with_other_columns() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let text = |v: &str| Datum::Text(v.into());
     for (clause, expected) in [
         ("SEARCH DEPTH FIRST BY n SET seq", ["{(1)}", "{(1),(2)}", "{(1),(2),(3)}"]),

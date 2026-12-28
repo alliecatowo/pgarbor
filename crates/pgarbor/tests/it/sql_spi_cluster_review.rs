@@ -1,12 +1,10 @@
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn stored_geometric_values_report_their_short_varlena_size() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a path, b polygon)");
     execute(&mut s, "INSERT INTO t VALUES ('[(0,0),(1,1)]', '((0,0),(1,1))')");
     assert_eq!(
@@ -17,8 +15,7 @@ fn stored_geometric_values_report_their_short_varlena_size() {
 
 #[test]
 fn replacing_a_function_with_the_same_body_analyses_it_again() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let create = "CREATE OR REPLACE FUNCTION f() RETURNS boolean LANGUAGE plpgsql AS \
         'BEGIN RETURN (SELECT NULL::int = NULL); END'";
     execute(&mut s, create);
@@ -32,8 +29,7 @@ fn replacing_a_function_with_the_same_body_analyses_it_again() {
 
 #[test]
 fn cluster_on_a_point_gist_index_follows_the_z_order() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(i int, p point)");
     execute(&mut s, "INSERT INTO t VALUES (5,'(5,5)'), (0,NULL), (1,'(1,1)'), (-1,'(-1,-1)'), (3,'(3,3)')");
     execute(&mut s, "CREATE INDEX g ON t USING gist (p)");
@@ -46,8 +42,7 @@ fn cluster_on_a_point_gist_index_follows_the_z_order() {
 /// The points take several index pages, a ninth of them is NULL. Order from PostgreSQL 18.6.
 #[test]
 fn cluster_on_a_point_gist_index_of_several_pages() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(id int, p point)");
     execute(
         &mut s,
@@ -62,8 +57,7 @@ fn cluster_on_a_point_gist_index_of_several_pages() {
 
 #[test]
 fn functions_reach_the_prepared_statements_of_the_session() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "PREPARE p(int) AS SELECT $1 AS a");
     execute(&mut s, "DO $$ BEGIN CREATE TABLE z AS EXECUTE p(7); END $$");
     assert_eq!(rows(&mut s, "SELECT a FROM z"), vec![vec![Datum::Int4(7)]]);
@@ -76,8 +70,7 @@ fn functions_reach_the_prepared_statements_of_the_session() {
 
 #[test]
 fn altering_a_function_analyses_it_again() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE FUNCTION f() RETURNS boolean LANGUAGE plpgsql AS 'BEGIN RETURN (SELECT NULL::int = NULL); END'");
     execute(&mut s, "SET transform_null_equals = on");
     assert_eq!(rows(&mut s, "SELECT f()"), vec![vec![Datum::Bool(true)]]);
@@ -88,8 +81,7 @@ fn altering_a_function_analyses_it_again() {
 
 #[test]
 fn the_print_strict_params_setting_lists_the_parameters() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE u(id int)");
     execute(&mut s, "SET plpgsql.print_strict_params = on");
     let e = s

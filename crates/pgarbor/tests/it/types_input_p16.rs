@@ -1,10 +1,8 @@
 //! Type input and output behavior; expectations are PostgreSQL 18.6's.
 
-use pgarbor::{Database, SessionOptions};
 
 fn run(sql: &str) {
-    let db = Database::in_memory().unwrap();
-    let mut session = db.session("main", SessionOptions::default()).unwrap();
+    let (_db, mut session) = crate::support::open_main();
     session.simple_query(sql).unwrap();
 }
 
@@ -19,8 +17,7 @@ fn regproc_qualifies_an_overloaded_name() {
 #[test]
 fn the_statement_clock_has_microsecond_resolution() {
     // Twenty transactions that all start on a whole millisecond would mean a truncated clock.
-    let db = Database::in_memory().unwrap();
-    let mut session = db.session("main", SessionOptions::default()).unwrap();
+    let (_db, mut session) = crate::support::open_main();
     let whole = "DO $$ BEGIN ASSERT extract(microseconds from now())::bigint % 1000 <> 0; END $$";
     assert!((0..20).any(|_| session.simple_query(whole).is_ok()));
 }

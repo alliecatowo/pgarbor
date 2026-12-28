@@ -1,12 +1,10 @@
 //! A child of an inheritance tree that goes away while a REPEATABLE READ change of the parent waits
 //! for it; values from PostgreSQL 18.7.
 
-use crate::support::{execute, seen, session, while_waiting};
-use pgarbor::Database;
+use crate::support::{execute, seen, while_waiting};
 
 fn check(gone: &str, change: &str, expected: &str, left: &str) {
-    let db = Database::in_memory().expect("create");
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     a.simple_query(
         "create table p(a int); create table c1() inherits (p); create table c3() inherits (p);
          insert into p values (1); insert into c1 values (10); insert into c3 values (10000)",

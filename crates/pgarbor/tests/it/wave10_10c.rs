@@ -1,7 +1,6 @@
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 fn setup_prt1_prt2(s: &mut pgarbor::Session) {
     execute(
@@ -29,22 +28,12 @@ fn setup_prt1_prt2(s: &mut pgarbor::Session) {
     );
 }
 
-fn explain_lines(s: &mut pgarbor::Session, sql: &str) -> Vec<String> {
-    rows(s, sql)
-        .into_iter()
-        .flatten()
-        .map(|d| match d {
-            Datum::Text(t) => t,
-            other => panic!("expected text line in EXPLAIN output, got {other:?}"),
-        })
-        .collect()
-}
+use crate::support::explain_lines;
 
 /// `partition_join:190`: parent outer-rel row counts drive parameterized index scan on `prt1_p3`.
 #[test]
 fn partition_join_190_uses_parent_loop_count_index_scan() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     setup_prt1_prt2(&mut s);
     let query = "SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1 RIGHT JOIN prt2 t2 ON t1.a = t2.b WHERE t2.a = 0 ORDER BY t1.a, t2.b";
     let lines = explain_lines(&mut s, &format!("EXPLAIN (COSTS ON) {query}"));
@@ -61,8 +50,7 @@ fn partition_join_190_uses_parent_loop_count_index_scan() {
 /// `partition_join:441`: lateral join propagates parent loop counts across all 3 partitions.
 #[test]
 fn partition_join_441_lateral_uses_parameterized_index_scans() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     setup_prt1_prt2(&mut s);
     let query = "SELECT * FROM prt1 t1 LEFT JOIN LATERAL \
         (SELECT t2.a AS t2a, t3.a AS t3a, least(t1.a,t2.a,t3.b) FROM prt1 t2 JOIN prt2 t3 ON (t2.a = t3.b)) ss \
@@ -81,8 +69,7 @@ fn partition_join_441_lateral_uses_parameterized_index_scans() {
 /// `partition_join:720`: PlaceHolderVar COALESCE join uses parameterized index scans on all 3 partitions.
 #[test]
 fn partition_join_720_coalesce_uses_parameterized_index_scans() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     setup_prt1_prt2(&mut s);
     execute(&mut s, "SET enable_hashjoin TO false; SET enable_mergejoin TO false;");
     let query = "SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1 LEFT JOIN \
@@ -99,8 +86,7 @@ fn partition_join_720_coalesce_uses_parameterized_index_scans() {
 /// `partition_join:777`: nested PlaceHolderVar child join uses `prt3` index scans on all 3 partitions.
 #[test]
 fn partition_join_777_uses_prt3_index_scans() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     setup_prt1_prt2(&mut s);
     execute(
         &mut s,
@@ -137,8 +123,7 @@ fn partition_join_777_uses_prt3_index_scans() {
 /// `partition_join:1288`: semi-join against `prt1_e` must not fail in `setrefs` and returns exact rows.
 #[test]
 fn partition_join_1288_semijoin_prt1_e_succeeds_with_exact_rows() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     setup_prt1_prt2(&mut s);
     execute(
         &mut s,
@@ -168,8 +153,7 @@ fn partition_join_1288_semijoin_prt1_e_succeeds_with_exact_rows() {
 /// `partition_join:2680`: `prtx2_2` `BitmapAnd` orders join index `b_idx` before const index `c_idx`.
 #[test]
 fn partition_join_2680_prtx2_2_bitmap_and_order() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "set enable_partitionwise_join = on;
@@ -199,8 +183,7 @@ fn partition_join_2680_prtx2_2_bitmap_and_order() {
 /// `join:3660, 3709`: zero-column outer join results match PG 18.7 semantics.
 #[test]
 fn join_3660_3709_zero_column_outer_join_results() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TEMP TABLE i4 (f1 int);

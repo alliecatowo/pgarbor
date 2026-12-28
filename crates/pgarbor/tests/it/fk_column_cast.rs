@@ -1,14 +1,12 @@
 //! Where the referencing and the referenced column have no operator across their types, PG casts the
 //! referencing column, never the key (`ri_GenerateQual`). Values from PostgreSQL 18.7.
 
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
 #[test]
 fn actions_cast_the_referencing_column_to_the_key_type() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE e AS ENUM ('1', '2')");
     execute(&mut s, "CREATE FUNCTION e_int(e) RETURNS int LANGUAGE sql IMMUTABLE AS $$SELECT $1::text::int$$");
     execute(&mut s, "CREATE CAST (e AS int) WITH FUNCTION e_int(e) AS IMPLICIT");

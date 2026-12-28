@@ -1,11 +1,9 @@
 //! MERGE, and rules that still run the statement, on views with INSTEAD OF triggers.
 
-use pgarbor::{Database, SessionOptions};
 
 #[test]
 fn merge_and_also_rules_reach_instead_of_triggers() {
-    let db = Database::in_memory().unwrap();
-    let mut session = db.session("main", SessionOptions::default()).unwrap();
+    let (_db, mut session) = crate::support::open_main();
     session
         .simple_query(
             "CREATE TABLE t(id int, v text);

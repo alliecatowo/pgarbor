@@ -1,6 +1,6 @@
 //! A function scan read more than once keeps its rows. Expected calls are PostgreSQL 18.7's.
-use crate::support::{execute, seen, session};
-use pgarbor::{Database, Session};
+use crate::support::{execute, seen};
+use pgarbor::Session;
 
 fn notices(s: &mut Session, sql: &str) -> Vec<String> {
     let out = s.simple_query(sql).expect("query");
@@ -9,8 +9,7 @@ fn notices(s: &mut Session, sql: &str) -> Vec<String> {
 
 #[test]
 fn a_function_runs_again_only_for_other_parameters() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE t (a int)",
         "INSERT INTO t VALUES (1), (2), (3)",
@@ -30,8 +29,7 @@ fn a_function_runs_again_only_for_other_parameters() {
 
 #[test]
 fn exists_does_not_compute_the_target_list_of_its_sub_query() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE t (a int)",
         "INSERT INTO t VALUES (1), (2), (3)",

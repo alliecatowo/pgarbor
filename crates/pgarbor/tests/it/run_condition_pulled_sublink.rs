@@ -1,13 +1,12 @@
 //! A window function of a sub-query takes a run condition when its argument reads a column that a pull-up below turns
 //! into a sub-select; one written in the call refuses it (plans and rows of PostgreSQL 18.7).
 
-use pgarbor::{Database, SessionOptions, StatementResult};
+use pgarbor::StatementResult;
 use pgarbor_types::Datum;
 
 #[test]
 fn run_condition_over_a_pulled_up_sub_select() {
-    let db = Database::in_memory().unwrap();
-    let mut s = db.session("main", SessionOptions::default()).unwrap();
+    let (_db, mut s) = crate::support::open_main();
     let mut rows = |sql: &str| {
         let out = s.simple_query(sql).unwrap();
         let StatementResult::Rows { rows, .. } = &out[0].result else { panic!("no rows: {sql}") };

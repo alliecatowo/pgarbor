@@ -1,15 +1,7 @@
-use pgarbor::{Database, SessionOptions, StatementResult};
+use pgarbor::StatementResult;
 use pgarbor_types::Datum;
 
-fn rows(sql: &str) -> Vec<Vec<Datum>> {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
-    let out = s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-    match &out[0].result {
-        StatementResult::Rows { rows, .. } => rows.clone(),
-        other => panic!("expected rows: {other:?}"),
-    }
-}
+use crate::support::rows_in_memory as rows;
 
 #[test]
 fn recursive_series() {
@@ -43,8 +35,7 @@ fn infinite_recursion_is_stopped_lazily_by_limit() {
 
 #[test]
 fn manual_cycle_detection_terminates() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE graph (id int, link int, data text); INSERT INTO graph VALUES (1, 2, 'x'), (2, 3, 'y'), (3, 1, 'z'), (3, 4, 'w')").expect("setup");
     let out = s.simple_query("WITH RECURSIVE sg(id, link, depth, is_cycle, path) AS (SELECT g.id, g.link, 0, false, ARRAY[g.id] FROM graph g UNION ALL SELECT g.id, g.link, sg.depth + 1, g.id = ANY(path), path || g.id FROM graph g, sg WHERE g.id = sg.link AND NOT is_cycle) SELECT count(*) FROM sg").expect("query");
     match &out[0].result {
@@ -55,8 +46,7 @@ fn manual_cycle_detection_terminates() {
 
 #[test]
 fn recursion_only_evaluates_demanded_seed_rows() {
-    let db = Database::in_memory().expect("db");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE SEQUENCE seq").expect("sequence");
     s.simple_query("WITH RECURSIVE t(n) AS (SELECT nextval('seq') FROM generate_series(1,10) UNION ALL SELECT n+1 FROM t) SELECT n FROM t LIMIT 1").expect("one row");
     let out = s.simple_query("SELECT currval('seq')").expect("currval");
@@ -77,8 +67,7 @@ fn search_and_cycle_pass_on_repeated_column_names_they_do_not_name() {
         let int = |v| Datum::Int4(v);
         assert_eq!(got, [[int(1), int(10), int(20)], [int(2), int(11), int(21)]], "{clause}");
     }
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let out = s.simple_query(
         "WITH RECURSIVE t(n, x, x) AS (VALUES (1, 10, 20) UNION ALL SELECT n + 1, 10, 20 FROM t WHERE n < 2) \
          SEARCH DEPTH FIRST BY x SET ord SELECT * FROM t",
@@ -100,8 +89,7 @@ fn the_cycle_mark_takes_the_common_type_of_both_values() {
         let want: Vec<_> = [seed, seed, seed, closing].iter().map(|v| vec![Datum::text(*v)]).collect();
         assert_eq!(got, want, "{mark}");
     }
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let e = s.simple_query(&cycle("1 DEFAULT true", "hit")).expect_err("no common type");
     assert_eq!(e.sqlstate.0, *b"42804");
     assert_eq!(e.message, "CYCLE types integer and boolean cannot be matched");

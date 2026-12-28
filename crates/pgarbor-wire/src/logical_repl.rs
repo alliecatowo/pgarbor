@@ -13,33 +13,20 @@
 //! and terminates cleanly on `CopyDone` (`c`) or disconnect.
 //!
 //! See `contracts/amendments/wire-logical-repl-01.md`.
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ops::Bound;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use pgarbor::{BranchRef, Database, Session};
-use pgarbor_catalog::env::CatalogEnv;
-use pgarbor_catalog::model::relation::{RelKind, ReplicaIdentity};
-use pgarbor_catalog::search_path::SearchPath;
 use pgarbor_catalog::snapshot::CatalogSnapshot;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
-use pgarbor_common::{BranchId, KvRead, Oid, PgError, RelId, Result, RowHeader, Severity, SqlState};
-use pgarbor_core::alloc::row_key;
+use pgarbor_common::{BranchId, Oid, PgError, RelId, Result, Severity, SqlState};
 use pgarbor_core::logical_changes::{
-    commit_lsn_for_seq, unix_ms_to_pg_us, LogicalChangeKind, LogicalChangeLog, LogicalChangeRecorder,
-    LogicalColumn, LogicalColumnValue, LogicalCommitRecord, LogicalRelation, LogicalReplicaIdentity,
-    LogicalTuple, OriginFilter, WalLevel,
+    commit_lsn_for_seq, unix_ms_to_pg_us, LogicalChangeKind, LogicalCommitRecord, LogicalRelation,
+    LogicalTuple, LogicalColumnValue, OriginFilter, WalLevel,
 };
-use pgarbor_core::logical_slots::{
-    CreateSlotOptions, LogicalSlot, LogicalSlotManager, StartReplicationOptions,
-};
-use pgarbor_core::{BranchHead, SessionRequest, SessionId};
-use pgarbor_types::context::{IoConfig, IoCtx};
-use pgarbor_types::io as type_io;
-use pgarbor_types::tuple as row_tuple;
-use pgarbor_types::Datum;
+use pgarbor_core::logical_slots::{CreateSlotOptions, LogicalSlot, StartReplicationOptions};
+use pgarbor_core::{SessionRequest, SessionId};
 
 use crate::backend::{Backend, CopyResponse, RowField};
 use crate::conn_io::ConnIo;
@@ -77,12 +64,11 @@ fn now_pg_us() -> i64 {
     unix_ms_to_pg_us(unix_ms)
 }
 
-/// Shared logical replication state owned by [`crate::shared::Shared`].
+/// Shutdown wakeup bridge for [`crate::shared::Shared`].
+///
+/// Logical slots and committed row-change records live directly on `Engine` so SQL sessions
+/// (in-process and over wire) and walsenders share the exact same state.
 pub struct LogicalReplHub {
-    pub change_log: LogicalChangeLog,
-    pub slots: LogicalSlotManager,
-    active_slot_count: AtomicUsize,
-    capture_state: Mutex<HashMap<(BranchId, Oid), BranchHead>>,
     wake_mu: Mutex<u64>,
     wake_cv: Condvar,
 }
@@ -90,61 +76,22 @@ pub struct LogicalReplHub {
 impl LogicalReplHub {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            change_log: LogicalChangeLog::new(),
-            slots: LogicalSlotManager::new(),
-            active_slot_count: AtomicUsize::new(0),
-            capture_state: Mutex::new(HashMap::new()),
             wake_mu: Mutex::new(0),
             wake_cv: Condvar::new(),
         })
     }
 
-    /// Fast-path check avoiding any snapshot/diff work when no logical slots exist.
-    pub fn has_slots(&self) -> bool {
-        self.active_slot_count.load(Ordering::Acquire) > 0
-    }
-
-    /// Wake all waiting walsender streams (after a commit or shutdown request).
+    /// Wake all waiting walsender streams on server shutdown.
     pub fn notify_all(&self) {
         let mut seq = self.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
         *seq = seq.wrapping_add(1);
         self.wake_cv.notify_all();
     }
-
-    /// Wait up to `timeout` for a commit or shutdown wakeup.
-    fn wait_for_event(&self, seen_seq: u64, timeout: Duration) -> u64 {
-        let guard = self.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
-        if *guard != seen_seq {
-            return *guard;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let (guard, _) = self.wake_cv.wait_timeout(guard, timeout).unwrap_or_else(|e| e.into_inner());
-            *guard
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = timeout;
-            *guard
-        }
-    }
-
-    fn current_wake_seq(&self) -> u64 {
-        *self.wake_mu.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Seed the baseline `BranchHead` when a logical slot is created on `(branch, db_oid)`.
-    fn seed_baseline(&self, db: &Database, branch: BranchId, db_oid: Oid) -> Result<()> {
-        let head = db.engine().branch_head(&branch, db_oid)?;
-        let mut state = self.capture_state.lock().unwrap_or_else(|e| e.into_inner());
-        state.entry((branch, db_oid)).or_insert(head);
-        Ok(())
-    }
 }
 
 /// Capture the container `commit_seq` before a SQL statement executes.
 pub(crate) fn capture_before_head(shared: &Shared, _session: &Session) -> u64 {
-    if shared.config.on_commit.is_none() && !shared.logical_repl.has_slots() {
+    if shared.config.on_commit.is_none() && !shared.db.engine().has_logical_slots() {
         return 0;
     }
     shared.db.engine().container().commit_seq().0
@@ -153,29 +100,25 @@ pub(crate) fn capture_before_head(shared: &Shared, _session: &Session) -> u64 {
 /// Notify replication hooks after a SQL statement or `Sync` finishes.
 ///
 /// Always invokes `ServerConfig::on_commit` when `commit_seq` advanced.
-/// When at least one logical slot exists, records committed row changes into `LogicalChangeLog`
-/// and wakes streaming walsenders.
-pub(crate) fn after_sql_statement(shared: &Shared, session: &Session, before_seq: u64, sql_hint: &str) {
+/// Logical row-change capture happens in-executor inside `pgarbor-exec` and is sealed on commit
+/// by `Engine::flush_logical_committed()`.
+pub(crate) fn after_sql_statement(shared: &Shared, _session: &Session, before_seq: u64, _sql_hint: &str) {
+    let engine = shared.db.engine();
     let has_on_commit = shared.config.on_commit.is_some();
-    let has_slots = shared.logical_repl.has_slots();
+    let has_slots = engine.has_logical_slots();
     if !has_on_commit && !has_slots {
         return;
     }
-    let after_seq = shared.db.engine().container().commit_seq().0;
+    let after_seq = engine.container().commit_seq().0;
     if after_seq <= before_seq {
         return;
     }
     if let Some(cb) = &shared.config.on_commit {
         cb(after_seq);
     }
-    if !has_slots {
-        return;
+    if has_slots {
+        engine.flush_logical_committed();
     }
-    let Some(branch_id) = resolve_branch_id(&shared.db, &shared.config.branch_ref()) else {
-        return;
-    };
-    let db_oid = resolve_database_oid(&shared.db, branch_id, session.database_name());
-    let _ = capture_committed_changes(&shared.db, &shared.logical_repl, branch_id, db_oid, sql_hint);
 }
 
 fn resolve_branch_id(db: &Database, branch_ref: &BranchRef) -> Option<BranchId> {
@@ -195,249 +138,6 @@ fn resolve_database_oid(db: &Database, branch_id: BranchId, db_name: &str) -> Oi
         .and_then(|head| CatalogSnapshot::load(&head).ok())
         .and_then(|snap| snap.database_by_name(db_name).map(|d| d.oid))
         .unwrap_or(POSTGRES_DB_OID)
-}
-
-/// Diff the last captured `BranchHead` against the current committed `BranchHead` and append a
-/// `LogicalCommitRecord` to `hub.change_log` if any user table rows changed.
-fn capture_committed_changes(
-    db: &Database,
-    hub: &LogicalReplHub,
-    branch_id: BranchId,
-    db_oid: Oid,
-    sql_hint: &str,
-) -> Result<()> {
-    let key = (branch_id, db_oid);
-    let mut state = hub.capture_state.lock().unwrap_or_else(|e| e.into_inner());
-    let after_head = db.engine().branch_head(&branch_id, db_oid)?;
-    let after_seq = after_head.snapshot.commit_seq();
-    let Some(before_head) = state.get(&key).cloned() else {
-        state.insert(key, after_head);
-        return Ok(());
-    };
-    if after_seq <= before_head.snapshot.commit_seq() {
-        return Ok(());
-    }
-
-    let before_snap = CatalogSnapshot::load(&before_head)?;
-    let after_snap = CatalogSnapshot::load(&after_head)?;
-    let after_env = CatalogEnv::new(after_snap.clone(), &SearchPath::default(), 10)?;
-    let before_env = CatalogEnv::new(before_snap.clone(), &SearchPath::default(), 10)?;
-    let io_cfg = IoConfig::default();
-    let after_io = IoCtx::new(&after_env, &io_cfg);
-    let before_io = IoCtx::new(&before_env, &io_cfg);
-
-    let mut recorder = LogicalChangeRecorder::new(WalLevel::Logical, branch_id, db_oid, after_seq.0);
-    let is_truncate = sql_hint.to_ascii_uppercase().contains("TRUNCATE");
-
-    let mut rel_ids: BTreeSet<RelId> = BTreeSet::new();
-    for rel in after_snap.user_relations() {
-        if rel.kind == RelKind::Table && rel.oid >= 16384 {
-            rel_ids.insert(rel.oid);
-        }
-    }
-
-    for rel_oid in rel_ids {
-        let Some(after_rel) = after_snap.relation(rel_oid) else { continue };
-        let logical_rel = build_logical_relation(&after_snap, rel_oid);
-        let Some(logical_rel) = logical_rel else { continue };
-        let before_rel = before_snap.relation(rel_oid);
-
-        let before_rows = scan_table_rows(&before_head, rel_oid)?;
-        let after_rows = scan_table_rows(&after_head, rel_oid)?;
-        if before_rows == after_rows {
-            continue;
-        }
-
-        recorder.record_relation(logical_rel.clone());
-
-        if is_truncate && !before_rows.is_empty() && after_rows.is_empty() {
-            let upper = sql_hint.to_ascii_uppercase();
-            recorder.record_truncate(
-                vec![logical_rel.clone()],
-                vec![rel_oid],
-                upper.contains("CASCADE"),
-                upper.contains("RESTART IDENTITY"),
-            );
-            continue;
-        }
-
-        let key_indices = replica_key_indices(&after_snap, after_rel);
-        let mut emitted_delete_keys = Vec::new();
-
-        for (rowid, new_bytes) in &after_rows {
-            match before_rows.get(rowid) {
-                None => {
-                    let tuple = decode_logical_tuple(&after_io, after_rel, new_bytes)?;
-                    recorder.record_insert(None, rel_oid, tuple);
-                }
-                Some(old_bytes) if old_bytes != new_bytes => {
-                    let new_tuple = decode_logical_tuple(&after_io, after_rel, new_bytes)?;
-                    let (old_key, old_tuple) = match (before_rel, after_rel.replica_identity) {
-                        (Some(brel), ReplicaIdentity::Full) => {
-                            let old = decode_logical_tuple(&before_io, brel, old_bytes)?;
-                            (None, Some(old))
-                        }
-                        (Some(brel), _) if !key_indices.is_empty() => {
-                            let old = decode_logical_tuple(&before_io, brel, old_bytes)?;
-                            let kvals: Vec<LogicalColumnValue> = key_indices
-                                .iter()
-                                .filter_map(|&idx| old.values.get(idx).cloned())
-                                .collect();
-                            (Some(LogicalTuple::new(kvals)), None)
-                        }
-                        _ => (None, None),
-                    };
-                    recorder.record_update(None, rel_oid, old_key, old_tuple, new_tuple);
-                }
-                Some(_) => {}
-            }
-        }
-
-        for (rowid, old_bytes) in &before_rows {
-            if !after_rows.contains_key(rowid) {
-                let (old_key, old_tuple) = match (before_rel, after_rel.replica_identity) {
-                    (Some(brel), ReplicaIdentity::Full) => {
-                        let old = decode_logical_tuple(&before_io, brel, old_bytes)?;
-                        (None, Some(old))
-                    }
-                    (Some(brel), _) => {
-                        let old = decode_logical_tuple(&before_io, brel, old_bytes)?;
-                        let kvals: Vec<LogicalColumnValue> = if key_indices.is_empty() {
-                            old.values
-                        } else {
-                            key_indices
-                                .iter()
-                                .filter_map(|&idx| old.values.get(idx).cloned())
-                                .collect()
-                        };
-                        (Some(LogicalTuple::new(kvals)), None)
-                    }
-                    (None, _) => (None, None),
-                };
-                emitted_delete_keys.push((old_key, old_tuple));
-            }
-        }
-        for (old_key, old_tuple) in emitted_delete_keys {
-            recorder.record_delete(None, rel_oid, old_key, old_tuple);
-        }
-    }
-
-    state.insert(key, after_head);
-    drop(state);
-
-    if let Some(record) = recorder.finish_commit(after_seq, now_pg_us()) {
-        hub.change_log.append(record)?;
-        hub.notify_all();
-    }
-    Ok(())
-}
-
-fn scan_table_rows(head: &BranchHead, rel_oid: RelId) -> Result<BTreeMap<u64, Vec<u8>>> {
-    let lo = row_key(rel_oid, 0);
-    let hi = row_key(rel_oid, u64::MAX);
-    let mut rows = BTreeMap::new();
-    for item in head.scan(Bound::Included(&lo[..]), Bound::Included(&hi[..]))? {
-        let (k, v) = item?;
-        if k.len() == 12 {
-            let mut rb = [0u8; 8];
-            rb.copy_from_slice(&k[4..12]);
-            rows.insert(u64::from_be_bytes(rb), v);
-        }
-    }
-    Ok(rows)
-}
-
-fn decode_logical_tuple(
-    io_ctx: &IoCtx<'_>,
-    rel: &pgarbor_catalog::model::relation::Relation,
-    raw: &[u8],
-) -> Result<LogicalTuple> {
-    let (_header, tuple_bytes) = RowHeader::split(0, raw)?;
-    let datums = row_tuple::decode_row(tuple_bytes)?;
-    let mut values = Vec::with_capacity(rel.columns.len());
-    for (idx, col) in rel.columns.iter().enumerate() {
-        let datum = datums.get(idx).unwrap_or(&Datum::Null);
-        if matches!(datum, Datum::Null) {
-            values.push(LogicalColumnValue::Null);
-        } else {
-            let text = type_io::output(io_ctx, col.type_id, datum)?;
-            values.push(LogicalColumnValue::Text(text));
-        }
-    }
-    Ok(LogicalTuple::new(values))
-}
-
-fn replica_key_indices(
-    snap: &CatalogSnapshot,
-    rel: &pgarbor_catalog::model::relation::Relation,
-) -> Vec<usize> {
-    let key_attnums: Vec<i16> = snap
-        .indexes_of(rel.oid)
-        .into_iter()
-        .find(|idx| match rel.replica_identity {
-            ReplicaIdentity::Default => idx.primary && idx.valid && idx.immediate,
-            ReplicaIdentity::Index => idx.replident,
-            ReplicaIdentity::Nothing | ReplicaIdentity::Full => false,
-        })
-        .map(|idx| {
-            idx.keys[..usize::from(idx.n_key_columns).min(idx.keys.len())]
-                .iter()
-                .filter_map(|k| k.column)
-                .collect()
-        })
-        .unwrap_or_default();
-    rel.columns
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| key_attnums.contains(&c.attnum))
-        .map(|(i, _)| i)
-        .collect()
-}
-
-fn build_logical_relation(snap: &CatalogSnapshot, rel_oid: RelId) -> Option<LogicalRelation> {
-    let rel = snap.relation(rel_oid)?;
-    let ns_name = snap.namespace(rel.namespace).map(|n| n.name.as_str()).unwrap_or("");
-    let wire_ns = if ns_name == "pg_catalog" { "" } else { ns_name };
-    let replica_identity = match rel.replica_identity {
-        ReplicaIdentity::Default => LogicalReplicaIdentity::Default,
-        ReplicaIdentity::Nothing => LogicalReplicaIdentity::Nothing,
-        ReplicaIdentity::Full => LogicalReplicaIdentity::Full,
-        ReplicaIdentity::Index => LogicalReplicaIdentity::Index,
-    };
-    let key_cols: Vec<i16> = snap
-        .indexes_of(rel_oid)
-        .into_iter()
-        .find(|idx| match rel.replica_identity {
-            ReplicaIdentity::Default => idx.primary && idx.valid && idx.immediate,
-            ReplicaIdentity::Index => idx.replident,
-            ReplicaIdentity::Nothing | ReplicaIdentity::Full => false,
-        })
-        .map(|idx| {
-            idx.keys[..usize::from(idx.n_key_columns).min(idx.keys.len())]
-                .iter()
-                .filter_map(|k| k.column)
-                .collect()
-        })
-        .unwrap_or_default();
-    let columns = rel
-        .columns
-        .iter()
-        .map(|c| LogicalColumn {
-            attnum: c.attnum,
-            name: c.name.clone(),
-            type_oid: c.type_id.oid,
-            type_mod: c.type_id.typmod,
-            is_key: replica_identity == LogicalReplicaIdentity::Full || key_cols.contains(&c.attnum),
-            dropped: c.dropped,
-        })
-        .collect();
-    Some(LogicalRelation {
-        rel_id: rel.oid,
-        namespace: wire_ns.to_owned(),
-        name: rel.name.clone(),
-        replica_identity,
-        columns,
-    })
 }
 
 /// Publication filter for a `START_REPLICATION` stream.
@@ -582,9 +282,7 @@ pub fn run_walsender(
         .ok_or_else(|| WireError::Pg(PgError::new(SqlState::UNDEFINED_OBJECT, "branch does not exist")))?;
     let db_oid = resolve_database_oid(&shared.db, branch_id, session.database_name());
     let result = run_walsender_loop(&shared_io, shared, session, branch_ref, branch_id, db_oid, session_id);
-    shared.logical_repl.slots.drop_temp_slots_for_session(session_id);
-    let remaining = shared.logical_repl.slots.list_slots(None).len();
-    shared.logical_repl.active_slot_count.store(remaining, Ordering::Release);
+    shared.db.engine().logical_slots().drop_temp_slots_for_session(session_id);
     result
 }
 
@@ -706,10 +404,8 @@ fn run_walsender_loop(
                         }
                     }
                     ReplCommand::DropSlot { name, wait: _ } => {
-                        match shared.logical_repl.slots.drop_slot(&name, Some(session_id)) {
+                        match shared.db.engine().logical_slots().drop_slot(&name, Some(session_id)) {
                             Ok(_) => {
-                                let remaining = shared.logical_repl.slots.list_slots(None).len();
-                                shared.logical_repl.active_slot_count.store(remaining, Ordering::Release);
                                 let mut io = shared_io.borrow_mut();
                                 io.send_command_complete("DROP_REPLICATION_SLOT")?;
                                 io.send_ready(pgarbor::TxnStatus::Idle)?;
@@ -752,7 +448,7 @@ fn create_logical_slot(
     shared: &Shared,
     session: &Session,
     branch_ref: &BranchRef,
-    branch_id: BranchId,
+    _branch_id: BranchId,
     db_oid: Oid,
     name: String,
     temporary: bool,
@@ -782,7 +478,8 @@ fn create_logical_slot(
         internal: true,
         autovacuum: false,
     };
-    let handle = shared.db.engine().attach_session(&req)?;
+    let engine = shared.db.engine();
+    let handle = engine.attach_session(&req)?;
     let opts = CreateSlotOptions {
         name,
         plugin,
@@ -793,19 +490,14 @@ fn create_logical_slot(
         wal_level: if wal_level == WalLevel::Minimal { WalLevel::Logical } else { wal_level },
         ..CreateSlotOptions::new("", "")
     };
-    let created = shared.logical_repl.slots.create_slot(
-        shared.db.engine(),
+    let created = engine.logical_slots().create_slot(
+        engine,
         &handle,
         &opts,
-        &shared.logical_repl.change_log,
+        engine.logical_change_log(),
         Some(Duration::from_secs(5)),
     );
     drop(handle);
-    if created.is_ok() {
-        let _ = shared.logical_repl.seed_baseline(&shared.db, branch_id, db_oid);
-        let count = shared.logical_repl.slots.list_slots(None).len();
-        shared.logical_repl.active_slot_count.store(count, Ordering::Release);
-    }
     created
 }
 
@@ -837,10 +529,10 @@ fn stream_logical_slot(
         session_id,
         plugin_options: plugin_options.to_vec(),
     };
-    let (slot, backlog) = match shared
-        .logical_repl
-        .slots
-        .start_replication(&start_opts, &shared.logical_repl.change_log)
+    let engine = shared.db.engine();
+    let (slot, backlog) = match engine
+        .logical_slots()
+        .start_replication(&start_opts, engine.logical_change_log())
     {
         Ok(pair) => pair,
         Err(err) => {
@@ -860,7 +552,7 @@ fn stream_logical_slot(
         start_lsn,
         origin_filter,
     );
-    let _ = shared.logical_repl.slots.stop_replication(slot_name, session_id);
+    let _ = engine.logical_slots().stop_replication(slot_name, session_id);
     result
 }
 
@@ -900,9 +592,10 @@ fn stream_copy_both_loop(
     )?;
 
     let mut last_keepalive = pgarbor_common::time::Instant::now();
+    let engine = shared.db.engine();
     while !shared.is_stopping() {
-        let wake_seq = shared.logical_repl.current_wake_seq();
-        let next_commits = shared.logical_repl.change_log.commits_since(
+        let wake_seq = engine.logical_wake_seq();
+        let next_commits = engine.logical_change_log().commits_since(
             branch_id,
             db_oid,
             cursor_lsn,
@@ -929,7 +622,7 @@ fn stream_copy_both_loop(
                     Ok(CopyBothMessage::StandbyStatusUpdate { flush_lsn, apply_lsn, reply_requested, .. }) => {
                         let confirmed = flush_lsn.max(apply_lsn);
                         if confirmed > 0 {
-                            let _ = shared.logical_repl.slots.advance_confirmed_flush(
+                            let _ = engine.logical_slots().advance_confirmed_flush(
                                 &slot.name,
                                 confirmed,
                                 Some(confirmed),
@@ -960,7 +653,7 @@ fn stream_copy_both_loop(
                     send_keepalive(shared_io, shared, cursor_lsn, false)?;
                     last_keepalive = pgarbor_common::time::Instant::now();
                 } else {
-                    let _ = shared.logical_repl.wait_for_event(wake_seq, STREAM_POLL_INTERVAL);
+                    let _ = engine.wait_for_logical_event(wake_seq, STREAM_POLL_INTERVAL);
                 }
             }
         }

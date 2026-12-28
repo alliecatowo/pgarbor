@@ -2,14 +2,12 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn queued_triggers_keep_their_role() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let owner = rows(&mut s, "SELECT current_user::text")[0][0].clone();
     for sql in [
         "CREATE ROLE a",

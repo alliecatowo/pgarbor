@@ -2,14 +2,12 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn initial_privileges_of_builtin_objects() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let counts = "SELECT classoid::regclass::text || ' ' || (objsubid > 0)::text || ' ' || count(*)::text \
                   FROM pg_init_privs GROUP BY classoid, objsubid > 0 ORDER BY 1";
     let want: Vec<Vec<Datum>> = ["pg_class false 144", "pg_class true 17", "pg_namespace false 2", "pg_proc false 66"]
@@ -27,8 +25,7 @@ fn initial_privileges_of_builtin_objects() {
 
 #[test]
 fn acl_arrays_compare_for_equality_but_have_no_order() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let joined = "SELECT count(*)::text FROM pg_class c JOIN pg_init_privs i ON i.objoid = c.oid AND i.objsubid = 0 \
                   AND i.classoid = 'pg_class'::regclass WHERE c.relacl IS DISTINCT FROM i.initprivs";
     assert_eq!(rows(&mut s, joined), vec![vec![Datum::Text("0".into())]]);
@@ -38,8 +35,7 @@ fn acl_arrays_compare_for_equality_but_have_no_order() {
 
 #[test]
 fn acl_arrays_group_by_hashing() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let sql = "SELECT count(*)::text FROM (VALUES ('=r/postgres'::aclitem), ('=r/postgres')) v(a) GROUP BY a";
     assert_eq!(rows(&mut s, sql), vec![vec![Datum::Text("2".into())]]);
 }

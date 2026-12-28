@@ -10,8 +10,7 @@ fn first_line(s: &mut pgarbor::Session, query: &str) -> String {
 
 #[test]
 fn a_users_operator_sees_statistics_only_of_what_its_reader_may_read() {
-    let db = pgarbor::Database::in_memory().unwrap();
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let setup = [
         "CREATE TABLE t AS SELECT x AS a, 10001 - x AS b FROM generate_series(1,10000) x",
         "CREATE INDEX ON t (abs(a))",
@@ -37,8 +36,7 @@ fn a_users_operator_sees_statistics_only_of_what_its_reader_may_read() {
 
 #[test]
 fn users_operators_are_estimated_by_their_estimators() {
-    let db = pgarbor::Database::in_memory().unwrap();
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TYPE color AS ENUM ('red', 'blue', 'green')",
         "CREATE TABLE t3 (id int, c color)",
@@ -65,8 +63,7 @@ fn users_operators_are_estimated_by_their_estimators() {
 
 #[test]
 fn a_policy_bars_statistics_and_a_childs_are_read_by_the_privileges_on_its_parent() {
-    let db = pgarbor::Database::in_memory().unwrap();
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE FUNCTION same(int, int) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS $$ begin return $1 = $2; end $$",
         "CREATE OPERATOR === (procedure = same, leftarg = int, rightarg = int, restrict = eqsel)",

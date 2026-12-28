@@ -1,6 +1,6 @@
 //! Extended statistics in row estimates, and index bounds from a pattern on a `name` column.
 //! Estimates and plans as PostgreSQL 18.6 makes them.
-use pgarbor::{Database, Session, SessionOptions, StatementResult};
+use pgarbor::{Session, StatementResult};
 use pgarbor_types::Datum;
 
 fn plan(s: &mut Session, sql: &str) -> Vec<String> {
@@ -19,8 +19,7 @@ fn plan(s: &mut Session, sql: &str) -> Vec<String> {
 
 #[test]
 fn statistics_objects_shape_row_estimates() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE f(a int, b text, c int);
          INSERT INTO f SELECT mod(i,101), mod(i,51), mod(i,11) FROM generate_series(1,5000) i;
@@ -40,8 +39,7 @@ fn statistics_objects_shape_row_estimates() {
 
 #[test]
 fn a_pattern_bounds_a_name_key() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE t(a name, b int);
          INSERT INTO t SELECT 'n'||(i%500), i FROM generate_series(1,20000) i;

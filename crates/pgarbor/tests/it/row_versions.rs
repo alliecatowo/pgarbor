@@ -20,10 +20,7 @@ fn show(s: &mut Session, sql: &str) -> String {
     rows(s, sql).into_iter().map(line).collect::<Vec<_>>().join("; ")
 }
 
-fn fails(s: &mut Session, sql: &str, state: &str, message: &str) {
-    let error = s.simple_query(sql).expect_err(sql);
-    assert_eq!((error.sqlstate.code(), error.message.as_str()), (state, message), "{sql}");
-}
+use crate::support::assert_fails as fails;
 
 fn table(s: &mut Session) {
     execute(s, "CREATE TABLE t (id int PRIMARY KEY, v int)");
@@ -32,8 +29,7 @@ fn table(s: &mut Session) {
 
 #[test]
 fn returning_shows_the_old_and_the_new_version() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     table(&mut s);
     execute(&mut s, "BEGIN");
     for (sql, want) in [
@@ -73,8 +69,7 @@ fn returning_shows_the_old_and_the_new_version() {
 
 #[test]
 fn merge_reads_and_returns_versions() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     table(&mut s);
     execute(&mut s, "CREATE TABLE m (id int, v int); INSERT INTO m VALUES (2, 0), (9, 0)");
     let sql = "MERGE INTO t USING m ON t.id = m.id AND t.ctid = '(0,2)' \
@@ -109,8 +104,7 @@ fn others_see_the_mark_of_a_lock_or_a_delete() {
 
 #[test]
 fn new_storage_numbers_rows_in_their_physical_order() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let at = "SELECT id::text, ctid::text FROM t ORDER BY ctid";
     table(&mut s);
     execute(&mut s, "INSERT INTO t VALUES (4, 4); UPDATE t SET v = 0 WHERE id IN (1, 3)");
@@ -132,8 +126,7 @@ fn new_storage_numbers_rows_in_their_physical_order() {
 
 #[test]
 fn partitions_number_their_own_rows() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE q (k int, v int) PARTITION BY LIST (k); CREATE TABLE q1 PARTITION OF q FOR VALUES IN (1); \
@@ -148,8 +141,7 @@ fn partitions_number_their_own_rows() {
 
 #[test]
 fn foreign_keys_run_commands_of_their_own() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE z (i int); CREATE TABLE a (id int PRIMARY KEY, v int); CREATE TABLE b (p int REFERENCES a); \
@@ -207,8 +199,7 @@ fn rows_without_a_header_are_read_and_updated() {
 
 #[test]
 fn clauses_without_a_row_version_refuse_system_columns() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     table(&mut s);
     for (sql, state, message) in [
         ("ALTER TABLE t ADD CHECK (cmax IS NULL)", "42P10", "system column \"cmax\" reference in check constraint is invalid"),
@@ -237,8 +228,7 @@ fn updated_rows(s: &mut Session) {
 
 #[test]
 fn updated_rows_move_to_the_end() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     updated_rows(s);
     assert_eq!(show(s, "SELECT a::text FROM h"), "4; 5; 6; 1; 3; 2");

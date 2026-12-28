@@ -1,12 +1,10 @@
 //! Which join conditions match a partition key for partitionwise join (plan shapes from PostgreSQL 18.7).
-use pgarbor::Database;
 
-use crate::support::{execute, rows, session};
+use crate::support::{execute, rows};
 
 #[test]
 fn joins_on_text_keys_are_done_partition_by_partition() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     for (table, key, low, high) in [
         ("p", "c", "1", "2"),

@@ -1,12 +1,10 @@
 //! Differences that review comments found (issue 215): queries. Expected values were taken from PostgreSQL 18.7.
 
-use crate::support::{execute, seen, session};
-use pgarbor::Database;
+use crate::support::{execute, seen};
 
 #[test]
 fn a_join_in_parentheses_is_not_the_lone_recursive_reference() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let query = "WITH RECURSIVE r(n) AS (VALUES (1) UNION ALL SELECT * FROM (r CROSS JOIN (VALUES (0)) AS v(x)) \
                  WHERE n < 2) SEARCH DEPTH FIRST BY n SET o SELECT n FROM r";
     // PostgreSQL: each UNION query must have the same number of columns. The join's columns must not be lost.
@@ -18,8 +16,7 @@ fn a_join_in_parentheses_is_not_the_lone_recursive_reference() {
 
 #[test]
 fn a_full_join_on_an_equality_of_two_types_runs() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE d(i int, k date)");
     execute(&mut s, "CREATE TABLE ts(j int, k timestamp)");
     execute(&mut s, "INSERT INTO d VALUES (1,'2024-01-01'),(2,'2024-01-02'),(3,NULL)");
@@ -42,8 +39,7 @@ fn a_full_join_on_an_equality_of_two_types_runs() {
 
 #[test]
 fn a_prepared_strict_call_of_null_notices_the_replaced_function() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let body = "LANGUAGE plpgsql IMMUTABLE";
     execute(&mut s, &format!("CREATE FUNCTION f(int) RETURNS int {body} STRICT AS 'BEGIN RETURN coalesce($1, 7); END'"));
     execute(&mut s, "PREPARE p AS SELECT f(NULL)");

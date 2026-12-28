@@ -2,13 +2,11 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use support::{execute, seen, session};
 
 #[test]
 fn a_volatile_argument_is_evaluated_for_each_aggregate() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE FUNCTION add(int8, int8) RETURNS int8 LANGUAGE sql AS 'SELECT $1 + $2'",
         "CREATE FUNCTION neg(int8) RETURNS int8 LANGUAGE sql AS 'SELECT -$1'",
@@ -24,8 +22,7 @@ fn a_volatile_argument_is_evaluated_for_each_aggregate() {
 
 #[test]
 fn a_table_function_is_scanned_forward_only() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for from in [
         "json_table('[1,2,3]', '$[*]' COLUMNS (x int PATH '$'))",
         "xmltable('/r/x' PASSING '<r><x>1</x><x>2</x><x>3</x></r>' COLUMNS x int PATH '.')",
@@ -40,8 +37,7 @@ fn a_table_function_is_scanned_forward_only() {
 
 #[test]
 fn only_an_owner_drops_an_index_concurrently() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in ["CREATE TABLE u(x int)", "CREATE UNIQUE INDEX ux ON u((x + 0))", "CREATE ROLE other", "SET ROLE other"] {
         execute(&mut s, sql);
     }
@@ -54,8 +50,7 @@ fn only_an_owner_drops_an_index_concurrently() {
 
 #[test]
 fn a_concurrent_drop_that_gives_up_leaves_the_index_enforced() {
-    let db = Database::in_memory().expect("create");
-    let mut holder = session(&db, "main");
+    let (db, mut holder) = crate::support::open_main();
     for sql in ["CREATE TABLE u(x int)", "CREATE UNIQUE INDEX ux ON u(x)", "BEGIN", "INSERT INTO u VALUES (1)"] {
         execute(&mut holder, sql);
     }
@@ -69,8 +64,7 @@ fn a_concurrent_drop_that_gives_up_leaves_the_index_enforced() {
 
 #[test]
 fn on_conflict_beside_an_expression_index_never_reports_the_primary_key() {
-    let db = Database::in_memory().expect("create");
-    let mut setup = session(&db, "main");
+    let (db, mut setup) = crate::support::open_main();
     execute(&mut setup, "CREATE TABLE t(id int PRIMARY KEY, e text)");
     execute(&mut setup, "CREATE FUNCTION slow(text) RETURNS text LANGUAGE plpgsql IMMUTABLE AS 'BEGIN PERFORM pg_sleep(0.002); RETURN lower($1); END'");
     execute(&mut setup, "CREATE UNIQUE INDEX ON t(slow(e))");

@@ -18,8 +18,7 @@ fn lines(s: &mut Session, sql: &str) -> Vec<String> {
 
 #[test]
 fn a_stable_function_of_a_parameter_prunes_the_explained_generic_plan() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE probe_p23_scans_t (k int, v text) PARTITION BY RANGE (k)",
         "CREATE TABLE probe_p23_scans_t1 PARTITION OF probe_p23_scans_t FOR VALUES FROM (0) TO (10)",
@@ -55,8 +54,7 @@ fn a_stable_function_of_a_parameter_prunes_the_explained_generic_plan() {
 
 #[test]
 fn an_unknown_stable_value_keeps_the_known_key_pruning_of_a_generic_plan() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE probe_p23_scans_h (k int, j int) PARTITION BY RANGE (k, j)",
         "CREATE TABLE probe_p23_scans_h1 PARTITION OF probe_p23_scans_h FOR VALUES FROM (0, 0) TO (10, 10)",
@@ -111,8 +109,7 @@ fn equality_under_a_deterministic_collation_prunes_an_older_table() {
 
 #[test]
 fn a_retained_from_subquery_is_shown_as_a_subquery_scan() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE probe_p23_scans_b (a int, b int)");
     // PostgreSQL 18.6 output for `EXPLAIN (COSTS OFF)` of a LIMIT subquery with an outer filter.
     assert_eq!(

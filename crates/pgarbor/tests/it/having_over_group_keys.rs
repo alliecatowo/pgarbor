@@ -1,12 +1,11 @@
 //! HAVING over a grouping expression reads the grouped value, however it could be folded (PostgreSQL 18.7).
 
-use pgarbor::{Database, SessionOptions, StatementResult};
+use pgarbor::StatementResult;
 use pgarbor_types::Datum;
 
 #[test]
 fn folding_does_not_reach_into_a_grouping_expression() {
-    let db = Database::in_memory().unwrap();
-    let mut s = db.session("main", SessionOptions::default()).unwrap();
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE b (a bool)").unwrap();
     s.simple_query("INSERT INTO b VALUES (true)").unwrap();
     for from in ["b", "(VALUES (true)) t(a)", "(SELECT true a) t"] {
@@ -19,8 +18,7 @@ fn folding_does_not_reach_into_a_grouping_expression() {
 
 #[test]
 fn a_condition_from_outside_stops_at_the_grouping_expression() {
-    let db = Database::in_memory().unwrap();
-    let mut s = db.session("main", SessionOptions::default()).unwrap();
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE t (a bool)").unwrap();
     s.simple_query("INSERT INTO t VALUES (true), (false)").unwrap();
     for (sql, value) in [

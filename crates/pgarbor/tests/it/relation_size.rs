@@ -2,9 +2,9 @@
 
 use crate::support;
 
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 /// `(pg_relation_size, pg_table_size, pg_indexes_size, pg_total_relation_size)`.
 fn sizes(s: &mut Session, rel: &str) -> Vec<i64> {
@@ -21,8 +21,7 @@ fn sizes(s: &mut Session, rel: &str) -> Vec<i64> {
 
 #[test]
 fn an_empty_index_has_the_pages_of_its_access_method() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE am (id int4, a int4[], p point, b int4range)");
     for (name, on, want) in [
         ("am_btree", "btree (id)", 8192),
@@ -42,8 +41,7 @@ fn an_empty_index_has_the_pages_of_its_access_method() {
 
 #[test]
 fn empty_relations() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for (columns, want) in [
         ("id int4, body text", [0, 8192, 0, 8192]),
         ("id int4", [0, 0, 0, 0]),
@@ -65,8 +63,7 @@ fn empty_relations() {
 
 #[test]
 fn rows_fill_pages() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE sized (id int4 PRIMARY KEY, t text)");
     execute(&mut s, "INSERT INTO sized SELECT g, repeat('x', 100) FROM generate_series(1, 1000) g");
     let got = sizes(&mut s, "sized");
@@ -96,8 +93,7 @@ fn relpages(s: &mut Session) -> i32 {
 
 #[test]
 fn deleted_rows_keep_their_pages_until_vacuum_truncates() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE sized (id int4 PRIMARY KEY, t text)");
     fill(&mut s, 1, 1000);
     execute(&mut s, "DELETE FROM sized WHERE id > 500");
@@ -111,8 +107,7 @@ fn deleted_rows_keep_their_pages_until_vacuum_truncates() {
 
 #[test]
 fn vacuum_frees_space_for_later_rows() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE sized (id int4 PRIMARY KEY, t text)");
     fill(&mut s, 1, 1000);
     execute(&mut s, "DELETE FROM sized WHERE id <= 500");
@@ -135,8 +130,7 @@ fn vacuum_frees_space_for_later_rows() {
 
 #[test]
 fn updated_rows_leave_dead_versions() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE sized (id int4 PRIMARY KEY, t text)");
     fill(&mut s, 1, 1000);
     execute(&mut s, "UPDATE sized SET t = repeat('y', 100)");
@@ -157,8 +151,7 @@ fn updated_rows_leave_dead_versions() {
 
 #[test]
 fn updating_one_row_again_and_again_reuses_its_page() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE sized (id int4 PRIMARY KEY, n int4)");
     execute(&mut s, "INSERT INTO sized VALUES (1, 0)");
     for _ in 0..500 {
@@ -169,8 +162,7 @@ fn updating_one_row_again_and_again_reuses_its_page() {
 
 #[test]
 fn truncation_follows_option_and_setting() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE sized (id int4 PRIMARY KEY, t text) WITH (vacuum_truncate = false)");
     fill(&mut s, 1, 1000);
     execute(&mut s, "DELETE FROM sized WHERE id > 10");
@@ -190,8 +182,7 @@ fn truncation_follows_option_and_setting() {
 
 #[test]
 fn a_rolled_back_delete_leaves_nothing_dead() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE sized (id int4 PRIMARY KEY, t text)");
     fill(&mut s, 1, 100);
     execute(&mut s, "BEGIN");
@@ -203,8 +194,7 @@ fn a_rolled_back_delete_leaves_nothing_dead() {
 
 #[test]
 fn toast_pages_follow_vacuum() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     // A value that compresses would stay in its row.
     execute(&mut s, "CREATE TABLE sized (id int4 PRIMARY KEY, t text STORAGE EXTERNAL)");
     let toast = |s: &mut Session| {
@@ -221,18 +211,12 @@ fn toast_pages_follow_vacuum() {
     assert!(toast(&mut s) < full);
 }
 
-fn text(s: &mut Session, sql: &str) -> Vec<String> {
-    rows(s, sql).into_iter().map(|r| match &r[0] {
-        Datum::Text(t) => t.to_string(),
-        other => panic!("{sql}: {other:?}"),
-    }).collect()
-}
+use crate::support::explain_first_col as text;
 
 /// The storage of each column decides which values leave the row. Page counts from PostgreSQL 18.6.
 #[test]
 fn toast_pages_follow_the_storage_of_each_column() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let hashes = |n: u32| format!("(SELECT string_agg(md5(g::text || h), '') FROM generate_series(1, {n}) h)");
     for (columns, values, want) in [
         ("a text", "repeat('x', 5000)".to_string(), [1, 0]),
@@ -251,8 +235,7 @@ fn toast_pages_follow_the_storage_of_each_column() {
 /// A table has a TOAST table once a column can be stored out of line, and keeps it.
 #[test]
 fn a_plain_column_needs_no_toast_table() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let toast = "SELECT (reltoastrelid <> 0)::text FROM pg_class WHERE relname = 'p'";
     execute(&mut s, "CREATE TABLE p (id int4, t text STORAGE PLAIN)");
     assert_eq!(text(&mut s, toast), ["false"]);
@@ -264,8 +247,7 @@ fn a_plain_column_needs_no_toast_table() {
 
 #[test]
 fn column_storage_decides_what_is_compressed_or_moved_out() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     // PostgreSQL's heap sizes; its table sizes also hold the free space and visibility maps, not counted here.
     // plain_t keeps the TOAST table (an empty index page) it was created with.
     for (storage, heap, table) in [("plain", 81920, 90112), ("main", 8192, 16384), ("external", 8192, 106_496)] {
@@ -279,8 +261,7 @@ fn column_storage_decides_what_is_compressed_or_moved_out() {
 
 #[test]
 fn sizes_without_indexes_do_not_evaluate_index_expressions() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let function = "CREATE OR REPLACE FUNCTION ix(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS";
     execute(&mut s, &format!("{function} $$ BEGIN RETURN $1; END $$"));
     execute(&mut s, "CREATE TABLE h(a int); CREATE INDEX h_ix ON h(ix(a)); CREATE INDEX h_a ON h(a)");
@@ -292,8 +273,7 @@ fn sizes_without_indexes_do_not_evaluate_index_expressions() {
 
 #[test]
 fn a_table_without_indexes_has_no_index_size() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE plain(a text); CREATE TABLE empty()");
     execute(&mut s, "INSERT INTO plain SELECT repeat('x', 1000) FROM generate_series(1, 20)");
     let got = rows(&mut s, "SELECT pg_indexes_size('plain'), pg_indexes_size('empty')");
@@ -305,8 +285,7 @@ fn a_table_without_indexes_has_no_index_size() {
 
 #[test]
 fn index_cleanup_off_keeps_the_dead_line_pointers_of_the_toast_table() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let fill = "SELECT g, repeat('x', 19960) FROM generate_series(1, 20) g";
     for (table, options, vacuum, want) in [
         ("kept", "", "VACUUM (INDEX_CLEANUP off) kept", 409600),
@@ -335,8 +314,7 @@ fn index_cleanup_off_keeps_the_dead_line_pointers_of_the_toast_table() {
 
 #[test]
 fn index_cleanup_off_remembers_the_dead_entry_of_a_row_that_moved() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE s (id int PRIMARY KEY, v text)");
     execute(&mut s, "INSERT INTO s SELECT g, repeat('x', 1900) FROM generate_series(1, 8) g");
     execute(&mut s, "UPDATE s SET v = repeat('y', 1900) WHERE id = 1");
@@ -349,8 +327,7 @@ fn index_cleanup_off_remembers_the_dead_entry_of_a_row_that_moved() {
 
 #[test]
 fn rows_dead_before_an_index_was_built_do_not_hide_later_ones() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     // Numbers from PostgreSQL 18.6: VACUUM leaves a btree the pages its build allocated.
     for (table, ty, value, rows, bytes) in [("short", "int4", "g", 5000, 131072), ("long", "text", "repeat('x', 200) || g", 2000, 540672)] {
         let filled = format!("INSERT INTO {table} SELECT {value} FROM generate_series(1, {rows}) g");
@@ -370,8 +347,7 @@ fn rows_dead_before_an_index_was_built_do_not_hide_later_ones() {
 
 #[test]
 fn an_unknown_fork_name_of_a_missing_relation_is_null() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let missing = "SELECT pg_relation_size(0::oid, 'bogus'), pg_relation_size(999999::oid, 'bogus')";
     assert_eq!(rows(&mut s, missing), [[Datum::Null, Datum::Null]]);
     execute(&mut s, "CREATE TABLE forks (id int4)");
@@ -384,8 +360,7 @@ fn an_unknown_fork_name_of_a_missing_relation_is_null() {
 
 #[test]
 fn a_size_that_counts_the_indexes_of_a_system_catalog_is_unsupported() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     // PostgreSQL counts these indexes, which are not stored here: no number rather than a short one.
     for rel in ["pg_catalog.pg_class", "pg_catalog.pg_aggregate"] {
         for function in ["pg_indexes_size", "pg_total_relation_size"] {
@@ -407,8 +382,7 @@ fn a_size_that_counts_the_indexes_of_a_system_catalog_is_unsupported() {
 /// PostgreSQL counts every database of a tablespace; what a created one holds is not known here.
 #[test]
 fn a_tablespace_size_is_refused_when_another_database_would_add_to_it() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     assert_eq!(rows(&mut s, "SELECT pg_tablespace_size('pg_default') > 0"), [[Datum::Bool(true)]]);
     execute(&mut s, "CREATE DATABASE other");
     let e = s.simple_query("SELECT pg_tablespace_size('pg_default')").unwrap_err();
