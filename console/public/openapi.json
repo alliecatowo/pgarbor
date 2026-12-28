@@ -3,7 +3,7 @@
   "info": {
     "title": "PGArbor Cloud SQL",
     "version": "0.1.0",
-    "description": "Development preview for trusted server apps. Projects → Connect an app issues 24-hour credentials for all saved branches. Keep credentials out of client-side code."
+    "description": "Development preview for trusted server apps. The token selects a project or a single preview, including every branch in that file. Preview tokens expire with the preview. Keep credentials out of client-side code."
   },
   "externalDocs": {
     "url": "https://pgarbor.vercel.app/docs/platform/#connect-an-app"
@@ -15,7 +15,7 @@
       "post": {
         "operationId": "query",
         "summary": "Run SQL on a saved branch",
-        "description": "Each request opens an independent copy. Writes are discarded unless save is true. A save requires a writable token and the latest project revision. No cookies, browser Origin or URL parameters. Request body limit is 32768 bytes. Avoid automatic retries of writes.",
+        "description": "Each request opens an independent copy. Writes are discarded unless save is true. A save requires a writable token and the latest revision of the selected file. No cookies, browser Origin or URL parameters. Request body limit is 32768 bytes. Avoid automatic retries of writes.",
         "requestBody": {
           "required": true,
           "content": {
@@ -76,7 +76,7 @@
       "projectToken": {
         "type": "http",
         "scheme": "bearer",
-        "description": "PGArbor SQL project token"
+        "description": "PGArbor SQL project or preview token"
       }
     },
     "schemas": {

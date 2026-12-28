@@ -252,6 +252,8 @@ async function handle(request, env) {
   if (path === "/previews/imports" && request.method === "GET")
     return imports(env.DB, owner);
   if (path === "/previews") return previews(request, env, owner);
+  if (path === "/previews/access")
+    return manageTokens(request, env, owner, auth, "preview");
   if (path === "/sql/access")
     return manageTokens(request, env, owner, auth, "sql");
   if (path === "/metrics/access")

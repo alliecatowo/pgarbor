@@ -18,16 +18,25 @@ export default function TokenAccess({
   owner,
   revision,
   app = false,
+  preview,
+  initialTokens = 0,
   disabled = false,
 }: {
   app?: boolean;
+  preview?: string;
+  initialTokens?: number;
   disabled?: boolean;
   owner: string;
   revision: number;
 }) {
-  const path = app ? "/api/free/sql/access" : "/api/free/metrics/access";
+  const path = preview
+    ? "/api/free/previews/access?id=" + encodeURIComponent(preview)
+    : app
+      ? "/api/free/sql/access"
+      : "/api/free/metrics/access";
   const [open, toggle] = useState(false);
   const [keys, set] = useState<Key[]>();
+  const count = keys?.length ?? initialTokens;
   const [issued, show] = useState<{ id: string; token: string }>();
   const [error, fail] = useState("");
   const [busy, lock] = useState(false);
@@ -88,7 +97,7 @@ export default function TokenAccess({
           disabled={busy || disabled}
           onClick={() => {
             show(undefined);
-            set(undefined);
+            if (!open) set(undefined);
             toggle(!open);
             if (!open) void sync();
           }}
@@ -96,7 +105,7 @@ export default function TokenAccess({
           {app ? (
             <>
               <KeyRound />
-              Connect an app
+              {preview ? "Connect preview app" : "Connect an app"}
             </>
           ) : (
             <>
@@ -118,9 +127,21 @@ export default function TokenAccess({
           </Button>
         )}
       </div>
+      {preview && count > 0 && (
+        <small className="block mt-1 text-muted-foreground">
+          {count} active app {count === 1 ? "token" : "tokens"}
+        </small>
+      )}
       {open && (
         <div className="mt-2 grid min-w-0 gap-3">
-          {app ? (
+          {preview ? (
+            <p>
+              Use this token on a trusted server. It covers all branches and
+              future saves of this copy only. Each query uses your daily
+              allowance. Closing or expiring this preview ends app access.
+              Saving a new revision ends active reviews.
+            </p>
+          ) : app ? (
             <p>
               Server-side SQL for trusted apps. Tokens last 24 hours and cover
               every branch, including future saves. Each request uses your daily
@@ -140,9 +161,11 @@ export default function TokenAccess({
           <Link
             className="underline"
             href={
-              app
-                ? "/docs/platform/#connect-an-app"
-                : "/docs/platform/#connect-monitoring"
+              preview
+                ? "/docs/platform/#connect-a-preview-app"
+                : app
+                  ? "/docs/platform/#connect-an-app"
+                  : "/docs/platform/#connect-monitoring"
             }
             target="_blank"
             rel="noopener noreferrer"
@@ -266,7 +289,8 @@ export default function TokenAccess({
               {app && (
                 <label className="w-full">
                   <input type="checkbox" name="save" /> Allow saves on all
-                  branches, including destructive changes
+                  {preview ? "preview branches" : "branches"}, including
+                  destructive changes
                 </label>
               )}
               <Input

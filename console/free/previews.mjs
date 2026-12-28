@@ -74,7 +74,9 @@ export async function previews(request, env, owner) {
     }
     const { results } = await db
       .prepare(
-        "SELECT id,name,repository,source_revision,revision,length(image) bytes,expires,receipt FROM live_preview WHERE owner=? ORDER BY expires,id",
+        `SELECT id,name,repository,source_revision,revision,length(image) bytes,expires,receipt,
+        (SELECT count(*) FROM preview_sql_key k WHERE k.preview=live_preview.id AND k.expires>unixepoch()) token_count
+        FROM live_preview WHERE owner=? ORDER BY expires,id`,
       )
       .bind(owner)
       .all();

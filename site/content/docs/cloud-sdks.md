@@ -7,6 +7,8 @@ Query a hosted branch from Node.js, Python, Go or Rust. These clients use [Cloud
 
 ## Get a token
 
+For a staging backend, [issue a preview token](/docs/platform/#connect-a-preview-app) instead. All four clients use the same configuration. A preview token targets one copy and expires with it.
+
 1. Create a disposable project in the [console](/console). An empty database works for every example below.
 2. In **Projects → Connect an app**, leave **Allow saves** unchecked and confirm your password. Copy the token once.
 3. Set `PGARBOR_SQL_TOKEN` in your server's secret store. For a local Bash session, use the hidden prompt below. Keep this token out of client bundles and logs. It covers **every branch and future save** for 24 hours.
@@ -135,7 +137,7 @@ console.log(saved.results[0].rows, saved.remaining)
 | Go | `db.Save(ctx, query, revision)` | `*cloud.CloudError` with status 409 |
 | Rust | `db.save(query, revision)` | `Error::Http(409)` |
 
-**A revision covers the entire project.** If another writer saves first, read the affected rows and reconcile the change. After a timeout, check Activity and the stored data before retrying. Never automatically replay a write.
+**A revision covers the entire project or preview file.** If another writer saves first, read the affected rows and reconcile the change. After a timeout, check Activity and the stored data before retrying. Never automatically replay a write.
 
 Pass values as positional text or SQL NULL. Use `null`, `None`, `nil` or Rust `None` respectively. Keep SQL identifiers fixed. Supplying a parameter list selects single-statement execution. Omit it for a static batch. Check each result's `total` before assuming the returned rows are complete. Only the first 100 are included.
 
