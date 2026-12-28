@@ -282,7 +282,7 @@ fn database_in_use(message: String, sessions: usize, prepared: usize) -> pgarbor
 }
 
 /// The longest a command waits for the other users of a database to leave (PG `CountOtherDBBackends`).
-const DATABASE_USERS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const DATABASE_USERS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 // CONTRACT
 #[derive(Debug)]
@@ -705,7 +705,8 @@ impl Txn {
                 s.database_oid == oid && (s.autovacuum || !s.interrupts.is_terminating() || s.current_txn().is_some())
             });
             let prepared = self.prepared_in_database(oid);
-            if others.is_empty() && prepared == 0 || started.elapsed() >= DATABASE_USERS_WAIT {
+            let wait = self.engine.database_users_wait();
+            if others.is_empty() && prepared == 0 || started.elapsed() >= wait {
                 return Ok((others.len(), prepared));
             }
             let workers: Vec<_> = others.into_iter().filter(|s| s.autovacuum).collect();

@@ -61,6 +61,8 @@ pub(crate) struct DbInner {
     pub(crate) server: ServerSettings,
     /// Whether the autovacuum thread was started.
     pub(crate) autovacuum_runs: AtomicBool,
+    /// Optional sub-second autovacuum naptime override in ms (0 = use `autovacuum_naptime` GUC).
+    pub(crate) autovacuum_naptime_override_ms: std::sync::atomic::AtomicU64,
     /// The replication origin each backend has set up, and the remote position its commit will reach.
     pub(crate) origin_sessions: Mutex<std::collections::HashMap<i32, (pgarbor_common::Oid, Option<u64>)>>,
     /// See [`Database::on_server_log`].
@@ -110,6 +112,7 @@ impl Database {
                 conf_load_time_us: AtomicI64::new(now_us - PG_EPOCH_OFFSET_US),
                 server: ServerSettings::default(),
                 autovacuum_runs: AtomicBool::new(false),
+                autovacuum_naptime_override_ms: std::sync::atomic::AtomicU64::new(0),
                 log_sink: Mutex::default(),
                 origin_sessions: Mutex::default(),
             }),
@@ -120,6 +123,28 @@ impl Database {
     /// The handle of the autovacuum thread.
     pub(crate) fn background(inner: Arc<DbInner>) -> Database {
         Database { inner, autovacuum: None }
+    }
+
+    /// Override the `CountOtherDBBackends` busy-wait timeout (tests only; production keeps PG's 5s default).
+    #[doc(hidden)]
+    pub fn set_database_users_wait(&self, wait: std::time::Duration) {
+        self.inner.engine.set_database_users_wait(wait);
+    }
+
+    /// Current `CountOtherDBBackends` busy-wait timeout.
+    #[doc(hidden)]
+    pub fn database_users_wait(&self) -> std::time::Duration {
+        self.inner.engine.database_users_wait()
+    }
+
+    /// Override autovacuum naptime (tests only; production uses the `autovacuum_naptime` GUC).
+    #[doc(hidden)]
+    pub fn set_autovacuum_naptime(&self, naptime: std::time::Duration) {
+        let ms = naptime.as_millis().min(u64::MAX as u128) as u64;
+        self.inner.autovacuum_naptime_override_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
+        if let Some(av) = &self.autovacuum {
+            av.reloaded();
+        }
     }
 
     /// Receive what the server logs, a message at a time (`LOG:  ...`, `ERROR:  ...`), in place of

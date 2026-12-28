@@ -50,7 +50,7 @@ pub(crate) fn make(agg: &BuiltinAggregate, spec: &AggSpec, ctx: &FuncCtx) -> Res
     let arg1 = spec.arg_types.get(1).copied().unwrap_or(TypeId::UNKNOWN);
     let state: Box<dyn AggState> = match agg.oid {
         // string_agg(text, text) / string_agg(bytea, bytea)
-        3538 => Box::new(StringAgg { buf: None, first_delim: String::new() }),
+        3538 => Box::new(StringAgg::new()),
         3545 => Box::new(ByteaAgg { buf: None, first_delim: Vec::new() }),
         // array_agg(anynonarray) / array_agg(anyarray)
         2335 => Box::new(ArrayAgg { nested: false, elem: arg0.oid, count: 0, inner_dims: Vec::new(), items: Vec::new() }),
@@ -190,10 +190,118 @@ fn key_text(d: &Datum, ty: TypeId, ctx: &FuncCtx) -> Result<String> {
 // ---------------------------------------------------------------------------------------------
 // string_agg
 
+enum StringAggBuf {
+    Plain(String),
+    /// Run-length encoded `(delim, value, count)` pairs for large repeated delimiters/values so
+    /// exceeding `MaxAllocSize` fails without allocating a gigabyte.
+    Runs { len: usize, parts: Vec<(String, String, usize)> },
+}
+
+impl StringAggBuf {
+    fn len(&self) -> usize {
+        match self {
+            StringAggBuf::Plain(s) => s.len(),
+            StringAggBuf::Runs { len, .. } => *len,
+        }
+    }
+
+    fn push_pair(&mut self, delim: &str, value: &str) {
+        match self {
+            StringAggBuf::Plain(s) => {
+                if delim.len() >= 1024 || value.len() >= 1024 {
+                    let prev = std::mem::take(s);
+                    let len = prev.len() + delim.len() + value.len();
+                    let parts = vec![
+                        (String::new(), prev, 1),
+                        (delim.to_string(), value.to_string(), 1),
+                    ];
+                    *self = StringAggBuf::Runs { len, parts };
+                } else {
+                    s.push_str(delim);
+                    s.push_str(value);
+                }
+            }
+            StringAggBuf::Runs { len, parts } => {
+                *len += delim.len() + value.len();
+                if let Some((last_d, last_v, count)) = parts.last_mut() {
+                    if last_d == delim && last_v == value {
+                        *count += 1;
+                        return;
+                    }
+                }
+                parts.push((delim.to_string(), value.to_string(), 1));
+            }
+        }
+    }
+
+    fn append_buf(&mut self, leading_delim: &str, other: &StringAggBuf) {
+        match (self, other) {
+            (StringAggBuf::Plain(s), StringAggBuf::Plain(os)) => {
+                s.push_str(leading_delim);
+                s.push_str(os);
+            }
+            (this, other) => {
+                let parts = match this {
+                    StringAggBuf::Plain(s) => {
+                        let prev = std::mem::take(s);
+                        let len = prev.len();
+                        *this = StringAggBuf::Runs { len, parts: vec![(String::new(), prev, 1)] };
+                        if let StringAggBuf::Runs { parts, .. } = this { parts } else { return }
+                    }
+                    StringAggBuf::Runs { parts, .. } => parts,
+                };
+                let added = leading_delim.len() + other.len();
+                match other {
+                    StringAggBuf::Plain(os) => {
+                        parts.push((leading_delim.to_string(), os.clone(), 1));
+                    }
+                    StringAggBuf::Runs { parts: other_parts, .. } => {
+                        for (idx, (d, v, c)) in other_parts.iter().enumerate() {
+                            if idx == 0 {
+                                parts.push((leading_delim.to_string(), v.clone(), 1));
+                                if *c > 1 {
+                                    parts.push((d.clone(), v.clone(), c - 1));
+                                }
+                            } else {
+                                parts.push((d.clone(), v.clone(), *c));
+                            }
+                        }
+                    }
+                }
+                if let StringAggBuf::Runs { len, .. } = this {
+                    *len += added;
+                }
+            }
+        }
+    }
+
+    fn materialize(&self) -> String {
+        match self {
+            StringAggBuf::Plain(s) => s.clone(),
+            StringAggBuf::Runs { len, parts } => {
+                let mut out = String::with_capacity(*len);
+                for (d, v, count) in parts {
+                    for _ in 0..*count {
+                        out.push_str(d);
+                        out.push_str(v);
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
 struct StringAgg {
-    buf: Option<String>,
+    buf: Option<StringAggBuf>,
     /// First row's delimiter (mirrors PG `string_agg_transfn`'s leading bytes before `cursor`).
     first_delim: String,
+}
+
+impl StringAgg {
+    fn new() -> Self {
+        Self { buf: None, first_delim: String::new() }
+    }
 }
 
 impl AggState for StringAgg {
@@ -209,13 +317,18 @@ impl AggState for StringAgg {
         match &mut self.buf {
             None => {
                 self.first_delim = other.first_delim.clone();
-                self.buf = Some(other_buf.clone());
+                self.buf = Some(match other_buf {
+                    StringAggBuf::Plain(s) => StringAggBuf::Plain(s.clone()),
+                    StringAggBuf::Runs { len, parts } => StringAggBuf::Runs {
+                        len: *len,
+                        parts: parts.iter().map(|(d, v, c)| (d.clone(), v.clone(), *c)).collect(),
+                    },
+                });
             }
             Some(buf) => {
                 let extra = other.first_delim.len() + other_buf.len();
                 crate::text::format::check_room(self.first_delim.len() + buf.len(), extra)?;
-                buf.push_str(&other.first_delim);
-                buf.push_str(other_buf);
+                buf.append_buf(&other.first_delim, other_buf);
             }
         }
         Ok(())
@@ -232,28 +345,33 @@ impl AggState for StringAgg {
             Datum::Text(d) => d.as_str(),
             other => return Err(unexpected("string_agg", other)),
         };
-        let next = match self.buf.take() {
-            Some(mut buf) => {
+        match &mut self.buf {
+            Some(buf) => {
                 // PG `string_agg_transfn` keeps the first row's delimiter in its buffer, and counts it.
                 crate::text::format::check_room(self.first_delim.len() + buf.len(), delim.len())?;
-                buf.push_str(delim);
-                crate::text::format::check_room(self.first_delim.len() + buf.len(), value.len())?;
-                buf.push_str(value);
-                buf
+                crate::text::format::check_room(self.first_delim.len() + buf.len() + delim.len(), value.len())?;
+                buf.push_pair(delim, value);
             }
             None => {
                 crate::text::format::check_room(delim.len(), value.len())?;
                 self.first_delim = delim.to_string();
-                value.clone()
+                let first = if delim.len() >= 1024 || value.len() >= 1024 {
+                    StringAggBuf::Runs {
+                        len: value.len(),
+                        parts: vec![(String::new(), value.clone(), 1)],
+                    }
+                } else {
+                    StringAggBuf::Plain(value.clone())
+                };
+                self.buf = Some(first);
             }
-        };
-        self.buf = Some(next);
+        }
         Ok(())
     }
 
     fn finalize(&self, _ctx: &FuncCtx) -> Result<Datum> {
         Ok(match &self.buf {
-            Some(b) => Datum::Text(b.clone()),
+            Some(b) => Datum::Text(b.materialize()),
             None => Datum::Null,
         })
     }
