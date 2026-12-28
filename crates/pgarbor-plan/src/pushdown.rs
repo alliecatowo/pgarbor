@@ -49,7 +49,7 @@ use crate::simplify::split_conjuncts;
 
 /// Collect `(rt_index, attnum) -> expr` for non-volatile, relid-free, non-SRF expressions exported
 /// by non-nullable subquery scans (such as inlined `NOT MATERIALIZED` CTEs projecting `now()`).
-fn collect_subquery_pseudoconstants(plan: &LogicalPlan, nullable: bool, out: &mut Vec<((u32, i16), BoundExpr)>) {
+pub(crate) fn collect_subquery_pseudoconstants(plan: &LogicalPlan, nullable: bool, out: &mut Vec<((u32, i16), BoundExpr)>) {
     if nullable {
         return;
     }
@@ -125,6 +125,37 @@ fn substitute_subquery_pseudoconstants(plan: &LogicalPlan, conj: &mut [BoundExpr
         } else {
             *q = taken;
         }
+    }
+    Ok(())
+}
+
+/// Replace non-volatile, relid-free subquery outputs (e.g. `now()`) in `targets` when `plan`
+/// contains a top-level pseudoconstant gate filter created by `substitute_subquery_pseudoconstants`.
+pub(crate) fn substitute_targets_if_gated(plan: &LogicalPlan, targets: &mut [pgarbor_sql::ir::TargetEntry]) -> Result<()> {
+    let gated = matches!(&plan.node, LogicalNode::Filter(f) if f.quals.iter().any(crate::gating::is_gate));
+    if !gated {
+        return Ok(());
+    }
+    let mut map = Vec::new();
+    collect_subquery_pseudoconstants(plan, false, &mut map);
+    if map.is_empty() {
+        return Ok(());
+    }
+    for t in targets {
+        let has_hit = t.expr.any(&mut |x| matches!(&x.kind, ExprKind::Column(c) if c.levels_up == 0 && map.iter().any(|(k, _)| *k == (c.rt_index, c.attnum))));
+        if !has_hit {
+            continue;
+        }
+        let taken = std::mem::replace(&mut t.expr, BoundExpr::bool_const(false));
+        t.expr = taken.transform(&mut |n| {
+            if let ExprKind::Column(c) = &n.kind
+                && c.levels_up == 0
+                && let Some((_, expr)) = map.iter().find(|(k, _)| *k == (c.rt_index, c.attnum))
+            {
+                return Ok(expr.clone());
+            }
+            Ok(n)
+        })?;
     }
     Ok(())
 }

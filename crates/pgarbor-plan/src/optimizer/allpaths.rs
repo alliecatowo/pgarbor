@@ -610,7 +610,13 @@ impl PlannerInfo {
         if !required_outer.is_empty() {
             let (plan, checks) = self.with_checks(st, id, required_outer)?;
             if !checks.is_empty() {
-                node = Some(crate::planner::plan_logical(st, &plan)?);
+                if let Some(prev) = node.take()
+                    && let Some(filtered) = self.attach_checks_without_replan(st, id, required_outer, &checks, prev)?
+                {
+                    node = Some(filtered);
+                } else {
+                    node = Some(crate::planner::plan_logical(st, &plan)?);
+                }
             }
             ppi_clauses = checks;
         }
@@ -645,6 +651,76 @@ impl PlannerInfo {
         };
         add_path(&mut self.rels[rel], path);
         Ok(())
+    }
+
+    /// Attach parameterized `checks` directly to an already-planned `ValuesScan` or unpushable
+    /// `SubqueryScan` (e.g. a `minmax` `Result` InitPlan) so candidate replanning does not burn
+    /// extra `SubPlan`/`InitPlan` numbers in `st.next_plan_num` (`subselect:3112, 3355`).
+    fn attach_checks_without_replan(
+        &mut self,
+        st: &mut PlannerState,
+        id: u32,
+        required_outer: Relids,
+        checks: &[usize],
+        mut prev: crate::plan::PlanNode,
+    ) -> Result<Option<crate::plan::PlanNode>> {
+        let can_attach = matches!(&prev.kind, crate::plan::NodeKind::ValuesScan(_))
+            || match &prev.kind {
+                crate::plan::NodeKind::Project(p) if p.scan.is_some() => {
+                    let mut cur = &p.input;
+                    while let crate::plan::NodeKind::Project(inner) = &cur.kind && inner.shown.is_none() {
+                        cur = &inner.input;
+                    }
+                    matches!(&cur.kind, crate::plan::NodeKind::Result(_))
+                }
+                _ => false,
+            };
+        if !can_attach {
+            return Ok(None);
+        }
+        let mut raw_quals = Vec::with_capacity(checks.len());
+        for c in checks {
+            raw_quals.push(self.marked(*c, id, id, required_outer)?);
+        }
+        let quals = crate::subplan::process_sublinks_in(st, raw_quals)?;
+        let Some(predicate) = crate::qual_order::filter(st, quals.clone()) else {
+            return Ok(Some(prev));
+        };
+        let sel = crate::cost::selectivity(&predicate)?;
+        match &mut prev.kind {
+            crate::plan::NodeKind::ValuesScan(v) => {
+                let combined = match v.filter.take() {
+                    Some(existing) => BoundExpr::and_all(vec![existing, predicate]),
+                    None => predicate,
+                };
+                v.filter = Some(combined);
+                prev.est.rows = (prev.est.rows * sel).max(1.0);
+                Ok(Some(prev))
+            }
+            _ => {
+                let (out, vars, mut est, ordering, level) = (
+                    prev.out.clone(),
+                    prev.vars.clone(),
+                    prev.est,
+                    prev.ordering.clone(),
+                    prev.level,
+                );
+                est.rows = (est.rows * sel).max(1.0);
+                let mut filtered = st.new_node(
+                    crate::plan::NodeKind::Filter(Box::new(crate::plan::FilterNode {
+                        input: prev,
+                        predicate,
+                        gate: false,
+                    })),
+                    out,
+                );
+                filtered.vars = vars;
+                filtered.est = est;
+                filtered.ordering = ordering;
+                filtered.level = level;
+                Ok(Some(filtered))
+            }
+        }
     }
 
     /// PG `set_subquery_pathlist`: the ways to read a sub-select, or the inputs of `UNION ALL`, in an order that is of use,

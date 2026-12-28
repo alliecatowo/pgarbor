@@ -1517,6 +1517,8 @@ struct Pending {
     sort_result_exprs: Vec<BoundExpr>,
     /// Columns to emit in `Output:` order under a `ProjectSet -> Gather Merge -> Result -> Sort` (`select_parallel:1254`).
     gather_sort_order: Vec<BoundExpr>,
+    /// Outer child of a `NestedLoop`: PG uses `use_physical_tlist` for an unfiltered `SeqScan`.
+    is_nl_outer: bool,
 }
 
 /// A sub-select's scan that is not shown: its columns `vars` have the values `exprs`, terms of the level `within`.
@@ -3426,6 +3428,7 @@ fn ann_shown(
         }
         _ => Vec::new(),
     };
+    let is_nl = matches!(&node.kind, NodeKind::NestedLoop(_));
     let mut under: Vec<Known> = Vec::new();
     let mut input = Given::default();
     for (i, child) in node.children_mut().into_iter().enumerate() {
@@ -3441,6 +3444,7 @@ fn ann_shown(
             outer.push(texts);
         }
         let mut child_pend = Pending::default();
+        child_pend.is_nl_outer = i == 0 && is_nl;
         if i == 0 {
             if let Some((_, _, _, _, _, Some((merge_out, join_cols, partitioned)), _)) = &dml {
                 child_pend.output = Some((merge_out.clone(), terms_level(child)));
@@ -3982,7 +3986,22 @@ fn node_props(
         let src: Option<(&[BoundExpr], u32)> = match &pend.output {
             // PG `show_plan_tlist`: "not real helpful".
             _ if matches!(node.kind, NodeKind::Append(_)) => None,
-            Some((exprs, lvl)) => Some((exprs.as_slice(), *lvl)),
+            Some((exprs, lvl)) => {
+                // PG `create_scan_plan`: an unfiltered `SeqScan` on the outer side of a `NestedLoop`
+                // uses its physical targetlist (`use_physical_tlist`, `subselect:2833`).
+                if pend.is_nl_outer
+                    && pend.filters.is_empty()
+                    && let NodeKind::SeqScan(s) = &node.kind
+                    && s.filter.is_none()
+                    && exprs.len() < node.vars.len()
+                    && let Some((_, scan_rt)) = crate::explain_names::scanned_table(node)
+                    && exprs.iter().all(|e| matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum > 0 && c.rt_index == scan_rt))
+                {
+                    Some((node.vars.as_slice(), level))
+                } else {
+                    Some((exprs.as_slice(), *lvl))
+                }
+            }
             None => match &node.kind {
                 NodeKind::Result(r) => Some((r.exprs.as_slice(), level)),
                 NodeKind::ProjectSet(p) => {
@@ -4089,11 +4108,11 @@ fn node_props(
                         }
                     }
                 }
-                if matches!(&node.kind, NodeKind::SeqScan(_)) && !pend.row_change {
+                if let NodeKind::SeqScan(s) = &node.kind && !pend.row_change {
                     let mut extra_cols: Vec<BoundExpr> = Vec::new();
                     for e in exprs.iter().filter(|e| !crate::index::is_unread(e) && **e != mask) {
                         e.walk(&mut |x: &BoundExpr| {
-                            if let ExprKind::SubPlan(sp) = &x.kind {
+                            if let ExprKind::SubPlan(sp) = &x.kind && sp.kind != SubLinkKind::Row {
                                 for arg in &sp.args {
                                     if matches!(&arg.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum > 0)
                                         && !extra_cols.contains(arg)
@@ -4112,6 +4131,43 @@ fn node_props(
                             items.push(text);
                         }
                     }
+                    // PG `create_scan_plan`: a parameterized SeqScan emitting a lateral/PHV
+                    // expression referencing another relation disables `use_physical_tlist` and
+                    // keeps its own Vars referenced by its pushed-down join filter first
+                    // (`subselect:2431, 2544`: `t3.q2, (t2.q1 + 1)` and `t3.q1, t2.q2`).
+                    if let Some((_, scan_rt)) = crate::explain_names::scanned_table(node) {
+                        let has_outer_output = exprs.iter().any(|e| {
+                            e.any(&mut |x| matches!(&x.kind, ExprKind::OuterRef(_)))
+                        });
+                        if has_outer_output {
+                            let mut filter_own: Vec<BoundExpr> = Vec::new();
+                            for f in s.filter.iter().chain(pend.filters.iter().map(|(e, _)| e)) {
+                                if !f.any(&mut |x| matches!(&x.kind, ExprKind::OuterRef(_))) {
+                                    continue;
+                                }
+                                f.walk(&mut |x: &BoundExpr| {
+                                    if matches!(&x.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum > 0 && c.rt_index == scan_rt)
+                                        && !filter_own.contains(x)
+                                        && !exprs.contains(x)
+                                    {
+                                        filter_own.push(x.clone());
+                                    }
+                                    true
+                                });
+                            }
+                            let mut prepend: Vec<String> = Vec::new();
+                            for col in filter_own {
+                                let text = render_with_windows(st, &col, scope, windows.to_vec())?;
+                                if !items.iter().any(|it| *it == text) && !prepend.contains(&text) {
+                                    prepend.push(text);
+                                }
+                            }
+                            if !prepend.is_empty() {
+                                prepend.append(&mut items);
+                                items = prepend;
+                            }
+                        }
+                    }
                 }
                 if let NodeKind::Sort(s) = &node.kind
                     && {
@@ -4125,7 +4181,7 @@ fn node_props(
                     let mut extra_cols: Vec<BoundExpr> = Vec::new();
                     for e in exprs.iter().filter(|e| !crate::index::is_unread(e) && **e != mask) {
                         e.walk(&mut |x: &BoundExpr| {
-                            if let ExprKind::SubPlan(sp) = &x.kind {
+                            if let ExprKind::SubPlan(sp) = &x.kind && sp.kind != SubLinkKind::Row {
                                 for arg in &sp.args {
                                     if matches!(&arg.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum > 0)
                                         && !extra_cols.contains(arg)
@@ -4268,6 +4324,37 @@ fn node_props(
                 let mut conds = s.index_cond.clone();
                 if let Some((_, scan_rt)) = crate::explain_names::scanned_table(node) {
                     crate::qual_order::order_index_cond(st.ctx.env, scan_rt, &mut conds, &mut []);
+                }
+                // PG `equivclass.c:578`: `canonicalize_ec_expression` wraps a `text` Var/Column
+                // equated to a `name` Var/Column (`nameeqtext`, op 254) in a `RelabelType` to
+                // match the EC's `C` collation, and `ruleutils.c` prints it (`subselect:3126`).
+                for cond in &mut conds {
+                    if let ExprKind::Op(o) = &mut cond.kind
+                        && o.op.op == 254
+                        && o.args.len() == 2
+                        && matches!(&pgarbor_sql::predicate::strip_relabel(&o.args[0]).kind, ExprKind::Column(_))
+                        && matches!(&pgarbor_sql::predicate::strip_relabel(&o.args[1]).kind, ExprKind::Column(_) | ExprKind::OuterRef(_))
+                        && o.args[1].ty.oid == pgarbor_types::oids::TEXT
+                    {
+                        let arg = std::mem::replace(&mut o.args[1], BoundExpr::bool_const(false));
+                        let plan = pgarbor_types::cast::CastPlan {
+                            from: TypeId::TEXT,
+                            to: TypeId::TEXT,
+                            context: pgarbor_types::cast::CastContext::Implicit,
+                            steps: vec![pgarbor_types::cast::CastStep::Relabel],
+                        };
+                        o.args[1] = BoundExpr {
+                            collation: arg.collation,
+                            ..BoundExpr::new(
+                                ExprKind::Cast(Box::new(pgarbor_sql::ir::CastExpr {
+                                    arg,
+                                    plan,
+                                    form: pgarbor_sql::ir::CoercionForm::Explicit,
+                                })),
+                                TypeId::TEXT,
+                            )
+                        };
+                    }
                 }
                 let text = render_one(st, &BoundExpr::and_all(conds), sc_cond)?;
                 props.push(prop_text("Index Cond", text));

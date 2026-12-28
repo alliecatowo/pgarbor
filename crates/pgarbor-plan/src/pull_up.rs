@@ -619,7 +619,20 @@ fn merge(sel: &mut BoundSelect, part: Part, place: &Place, keep_one_row: bool) -
             });
             outside
         });
-    if (place.full || lateral_outer_qual) && !conditions.is_empty() {
+    let has_outer_join = {
+        fn check(item: &FromItem) -> bool {
+            match item {
+                FromItem::Range(_) => false,
+                FromItem::Join(j) => {
+                    matches!(j.kind, JoinKind::Left | JoinKind::Right | JoinKind::Full)
+                        || check(&j.left)
+                        || check(&j.right)
+                }
+            }
+        }
+        sel.from.iter().any(check)
+    };
+    if (place.full || ((place.joined || has_outer_join) && lateral_outer_qual)) && !conditions.is_empty() {
         // Keep conditions attached to the pulled-up subtree (PG `prepjointree.c:1634-1638`):
         // a full join takes no side conditions, and a lateral subquery's quals referencing
         // an outer relation must not migrate to outer WHERE and wrongly reduce an outer join

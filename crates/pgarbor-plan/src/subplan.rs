@@ -430,7 +430,15 @@ fn plan_one_sublink_with_top(
     // hashed ANY subplan and pick the cheaper one (preserving PG's SubPlan numbering when ANY wins).
     if kind == SubLinkKind::Exists && top_qual && !is_initplan {
         if let Some(simple_exists) = &tested {
-            if let Some(hashed_any) = try_exists_to_any(st, simple_exists, &root, ty, sibling_quals)? {
+            if let Some(hashed_any) = try_exists_to_any(
+                st,
+                simple_exists,
+                &root,
+                &corr.args,
+                corr.volatility,
+                ty,
+                sibling_quals,
+            )? {
                 return Ok(hashed_any);
             }
         }
@@ -871,6 +879,8 @@ fn try_exists_to_any(
     st: &mut PlannerState,
     simple_exists: &BoundQuery,
     exists_root: &PlanNode,
+    exists_args: &[BoundExpr],
+    exists_volatility: Volatility,
     ty: TypeId,
     sibling_quals: &[BoundExpr],
 ) -> Result<Option<BoundExpr>> {
@@ -920,7 +930,8 @@ fn try_exists_to_any(
         + (exists_root.est.total_cost - exists_root.est.startup_cost) / exists_root.est.rows.max(1.0);
     let exists_total = outer_rows * exists_per_probe;
     let hash_build = any_root.est.total_cost + crate::cost::CPU_OPERATOR_COST * any_root.est.rows;
-    let hash_total = hash_build + outer_rows * crate::cost::CPU_OPERATOR_COST * any_ops.len() as f64;
+    let hash_per_probe = crate::cost::CPU_OPERATOR_COST * any_ops.len() as f64;
+    let hash_total = hash_build + outer_rows * hash_per_probe;
     if hash_total >= exists_total {
         st.subplans.truncate(saved_subplans_len);
         st.next_plan_num = saved_plan_num;
@@ -941,6 +952,27 @@ fn try_exists_to_any(
         is_initplan: true,
         volatility: any_corr.volatility,
     });
+    // Retain the EXISTS alternative lazily so partitioned child scans with few rows can switch back
+    // to `EXISTS(SubPlan N)` (`subselect:1138`) without adding dead subplans on unpartitioned tables.
+    st.alt_subplans.insert(
+        id,
+        crate::context::AltSubPlan {
+            exists_def: SubPlanDef {
+                id: 0,
+                plan_num: saved_plan_num,
+                kind: SubLinkKind::Exists,
+                plan: exists_root.clone(),
+                n_params: exists_args.len() as u32,
+                is_initplan: false,
+                volatility: exists_volatility,
+            },
+            exists_args: exists_args.to_vec(),
+            exists_per_probe,
+            hash_build,
+            hash_per_probe,
+            assigned_exists_id: None,
+        },
+    );
     let sub = SubPlanRef {
         plan_id: id,
         kind: SubLinkKind::Any,

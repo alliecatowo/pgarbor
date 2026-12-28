@@ -579,6 +579,7 @@ impl Cutter<'_, '_> {
     fn in_shown_order(&self, node: &PlanNode, need: &[usize], slots: Vec<usize>) -> (Vec<usize>, Vec<usize>) {
         let mut both: Vec<(usize, usize)> = need.iter().copied().zip(slots).collect();
         match &node.kind {
+            NodeKind::HashJoin(h) if h.join_type == JoinType::Inner => {}
             NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) => {
                 // PG appends PlaceHolderVars (`RangeKind::Computed`) after plain Vars in join
                 // targetlists (`subselect:2427, 2540, 2610, 2681`), while keeping `need` order
