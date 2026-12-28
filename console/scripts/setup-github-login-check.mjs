@@ -35,6 +35,11 @@ for (const login of ["other", "alliecatowo"]) {
     assert.deepEqual(manifest.callback_urls, [
       "https://pgarbor.vercel.app/api/free/callback/github",
     ]);
+    assert.equal(manifest.url, "https://pgarbor.vercel.app");
+    assert.deepEqual(manifest.hook_attributes, {
+      url: "https://pgarbor.vercel.app/api/github/hooks",
+      active: false,
+    });
     assert.deepEqual(manifest.default_permissions, {});
     const callback = manifest.redirect_url + "?code=fixture1234&state=";
     assert.equal((await fetch(callback + state)).status, 403);

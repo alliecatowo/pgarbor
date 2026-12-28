@@ -75,7 +75,7 @@ export async function setup(exchange = fetch, install = save) {
         public: true,
         redirect_url: origin + "/complete",
         callback_urls: [site + "/api/free/callback/github"],
-        hook_attributes: { active: false },
+        hook_attributes: { url: site + "/api/github/hooks", active: false },
         default_permissions: {},
         default_events: [],
       };
