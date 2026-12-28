@@ -27,6 +27,7 @@ import { activity } from "./activity.mjs";
 import { cloudQuery } from "./query.mjs";
 import { betterAuth } from "better-auth";
 import { passkey } from "@better-auth/passkey";
+import { integrations } from "./integrations.mjs";
 import { manageRecovery, resetPassword } from "./account-recovery.mjs";
 import { timingSafeEqual } from "node:crypto";
 
@@ -255,7 +256,7 @@ async function handle(request, env, attribute, ctx) {
   if (path === "/me" && request.method === "GET") {
     const [current, history, pending] = await env.DB.batch([
       env.DB.prepare(
-        "SELECT name,revision,updated,length(image) AS bytes,(SELECT count(*) FROM active_editor e WHERE e.owner=workspace.owner) AS editors,EXISTS(SELECT 1 FROM editor_checkpoint c WHERE c.owner=workspace.owner) AS protectedSave FROM workspace WHERE owner=?",
+        "SELECT name,revision,updated,length(image) AS bytes,EXISTS(SELECT 1 FROM integration_pause h WHERE h.owner=workspace.owner) AS paused,(SELECT count(*) FROM active_editor e WHERE e.owner=workspace.owner) AS editors,EXISTS(SELECT 1 FROM editor_checkpoint c WHERE c.owner=workspace.owner) AS protectedSave FROM workspace WHERE owner=?",
       ).bind(owner),
       env.DB.prepare(
         "SELECT revision,updated,length(image) AS bytes FROM workspace_history WHERE owner=? ORDER BY revision DESC LIMIT 2",
@@ -274,6 +275,8 @@ async function handle(request, env, attribute, ctx) {
     });
   }
   if (headers.get("x-workspace-owner") !== owner) return reject(409);
+  if (path === "/integrations")
+    return integrations(request, env, auth, session);
   if (path === "/security/session" && request.method === "POST") {
     if (headers.get("content-type") !== "application/json") return reject(415);
     const body = await request.json().catch(() => null);

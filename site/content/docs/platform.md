@@ -36,7 +36,7 @@ The pilot accepts up to 100 accounts. Each account can store one project of up t
 
 **To reset your password**, sign out, open [Sign in](/console), choose **Forgot password?** and enter your username, saved code and a new password of 15–128 characters. After five attempts in a minute from one IP, wait a minute before retrying. A successful reset ends existing browser sessions and cancels pending email links. Sign in with the new password and save a fresh recovery code.
 
-Passkeys, linked sign-in methods, app tokens and automation credentials keep working. If you suspect someone else has access, review your sign-in methods, remove unfamiliar passkeys and rotate connected credentials.
+Passkeys, linked sign-in methods, app tokens and automation credentials keep working. If you suspect someone else has access, [pause integrations](#pause-integrations-during-an-incident), review your sign-in methods, remove unfamiliar passkeys and rotate connected credentials.
 
 **Lost the code too?** Try an enrolled passkey, linked GitHub account or another active session to download your database. A backup can be [opened locally](/console/recovery) without the password to your PGArbor account. The recovery code cannot decrypt encrypted backups. Keep the separate age key.
 
@@ -102,6 +102,24 @@ Use **Run** to test changes on a disposable copy. Select SQL and press Ctrl or C
 Branch creation, snapshot creation and recovery each save the project immediately and consume one request. They share the 1 MiB limit and can expire the oldest entry in save history. Use a named snapshot for branch recovery or **Projects → Save history** to replace the whole project.
 
 Each account has 120 Cloud SQL requests per UTC day. Opening the editor loads the branch list and consumes one request. Failed executions also count. The browser editor remains available after the cap. Each batch has a 500 ms CPU budget, 8,192 characters of SQL and up to 16 statement results. The engine returns at most 100 rows per result and rejects large responses before saving. Keep the saved file under 1 MiB. This preview has no persistent Postgres network endpoint.
+
+### Pause integrations during an incident
+
+Open **Projects → Integrations** in the [console](/console) to review external access to your saved project. Compare token prefixes, permissions, last use and expiry. Vercel entries identify the team, project and any pinned preview deployment. GitHub entries show repository permissions and the latest confirmed backup upload. The panel never displays a bearer token.
+
+1. **Contain access.** Select **Pause integrations**, enter your PGArbor password and choose **Confirm pause**. Look for **Paused since**. The pause persists across sign-outs and new saves. If the project changed, reload Projects and check the status before trying again.
+2. **Review credentials.** Revoke suspect SQL tokens, Vercel grants and monitoring tokens in the panel. Check **GitHub Actions** and **Back up & verify** for repository and backup access. Revoking a repository deletes its linked PR previews. Download any previews you need first. You can replace grants during a pause.
+3. **Review people separately.** Browser sessions and team access remain active. Check **Account security** for unfamiliar sessions and sign-in methods. Inspect **Organizations & teams** for unexpected members. If needed, [reset your password](#recover-a-forgotten-password). Password changes alone leave integrations configured.
+4. **Restore access.** Choose **Refresh access**. Confirm each remaining grant, select **Resume integrations** and enter your password. A new grant added after your review requires another refresh. All unexpired grants resume together. Revoked grants stay revoked.
+
+| During a pause | What to expect |
+| --- | --- |
+| Project and preview SQL | App tokens and Vercel identities are rejected. You can still use Cloud SQL in the console. |
+| GitHub Actions | SQL jobs, PR preview creation and cleanup, imports and preview checks are blocked. Existing previews keep their original expiry. |
+| Scheduled backups | Exports and upload confirmations stop. Manual downloads still work. |
+| Monitoring | Scrapes fail. External collectors may alert on missing data. |
+
+A pause cannot recall data already delivered. Requests admitted before the pause may have used allowance. Expiration dates keep advancing. After resuming, check the latest monitoring scrape, run any missed backup workflow and confirm the artifact. Re-run needed PR jobs and clean up previews from closed PRs. PGArbor does not replay missed jobs.
 
 ### Connect an app
 

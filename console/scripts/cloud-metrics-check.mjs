@@ -132,6 +132,82 @@ try {
   await click("Revoke");
   await expect(page.getByRole("button", { name: "Revoke" })).toHaveCount(0);
   expect((await read(token)).status).toBe(401);
+  // Use the second account to check the hold while the first stays live.
+  const grant = await other.api.post("/api/free/sql/access", {
+    headers: other.headers,
+    data: { password, writable: true },
+  });
+  expect(grant.status()).toBe(200);
+  const { token: sqlToken } = await grant.json();
+  const sql = () =>
+    fetch(baseURL + "/api/free/sql", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer " + sqlToken,
+      },
+      body: JSON.stringify({ sql: "SELECT id FROM cloud_test" }),
+    });
+  expect((await sql()).status).toBe(200);
+  const protectedPage = await other.ctx.newPage();
+  await protectedPage.setViewportSize({ width: 320, height: 840 });
+  await protectedPage.goto("/console");
+  const press = (name) =>
+    protectedPage.getByRole("button", { name, exact: true }).click();
+  const dialog = protectedPage.getByRole("dialog");
+  const control = async (mode) => {
+    await press(mode + " integrations");
+    await protectedPage
+      .getByLabel("Confirm integration password")
+      .fill(password);
+    await press("Confirm " + mode.toLowerCase());
+  };
+  await press("Integrations");
+  await expect(dialog).toContainText("Read and save");
+  const [incident] = await Promise.all([
+    protectedPage.waitForEvent("popup"),
+    dialog.getByRole("link", { name: /Incident response guide/ }).click(),
+  ]);
+  await expect(
+    incident.locator("#pause-integrations-during-an-incident"),
+  ).toHaveText("Pause integrations during an incident");
+  await incident.close();
+  await control("Pause");
+  await expect(dialog).toContainText("Paused since");
+  expect((await sql()).status).toBe(401);
+  const inventory = "/api/free/integrations";
+  expect((await api.get(inventory, { headers: other.headers })).status()).toBe(
+    409,
+  );
+  const state = await (await api.get(inventory, { headers })).json();
+  expect(state.pause).toBeNull();
+  expect(state.apps).toHaveLength(0);
+  expect(state.monitoring).toHaveLength(1);
+  const newKey = await other.api.post(access, {
+    headers: other.headers,
+    data: { password },
+  });
+  expect(newKey.status()).toBe(200);
+  const { token: metricsToken } = await newKey.json();
+  expect((await read(metricsToken)).status).toBe(401);
+  await protectedPage.reload();
+  await press("Integrations paused");
+  await expect(dialog).toContainText("2 configured");
+  expect(await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth + 1)).toBe(
+    true,
+  );
+  protectedPage.on("dialog", (d) => d.accept());
+  await protectedPage
+    .getByRole("button", { name: /Revoke Monitoring/ })
+    .click();
+  await expect(dialog).toContainText("1 configured");
+  await control("Resume");
+  await expect(dialog).toContainText("External access enabled");
+  expect((await sql()).status).toBe(200);
+  expect((await read(metricsToken)).status).toBe(401);
+  console.log(
+    "Mobile integration pause, refresh, selective revocation, tenant isolation and resume passed",
+  );
   if (process.argv.includes("--stack")) {
     expect(baseURL).toBe("https://pgarbor.vercel.app");
     await (await import("./metrics-stack.mjs")).check(rotated);

@@ -147,6 +147,10 @@ async function request(
     },
   ])
     assert.equal((await send(claims)).status, 403);
+  db.exec("INSERT INTO integration_pause(owner,id) VALUES('alice','block')");
+  assert.equal((await send()).status, 403);
+  assert.equal((await read()).attempted, null);
+  db.exec("DELETE FROM integration_pause");
   const result = await send();
   assert.equal(result.status, 200);
   assert.equal(result.headers.get("x-revision"), "4");
@@ -215,6 +219,15 @@ for (const body of [
   { action: "query" },
 ])
   assert.equal((await request({}, body)).status, 400);
+db.exec("INSERT INTO integration_pause(owner,id) VALUES('alice','block')");
+assert.equal((await request({}, {}, "first")).status, 403);
+assert.equal(
+  db
+    .prepare("INSERT INTO github_delivery VALUES(?,?,unixepoch()+60)")
+    .run(connection, "unused").changes,
+  0,
+);
+db.exec("DELETE FROM integration_pause");
 const created = await request({}, {}, "first");
 assert.equal(created.status, 200);
 const { id } = await created.json();
@@ -329,6 +342,15 @@ assert.equal(
   ).status,
   409,
 );
+db.exec("INSERT INTO integration_pause(owner,id) VALUES('alice','block')");
+assert.equal((await check({}, {}, "check")).status, 403);
+assert.equal((await request(manual, upload)).status, 403);
+assert.equal((await request({}, { action: "close" })).status, 403);
+assert.equal(
+  db.prepare("SELECT count(*) n FROM live_preview WHERE id=?").get(id).n,
+  1,
+);
+db.exec("DELETE FROM integration_pause");
 assert.equal((await check({}, {}, "check")).status, 200);
 assert.equal((await check({}, {}, "check")).status, 403);
 assert.equal(
