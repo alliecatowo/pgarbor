@@ -193,6 +193,57 @@ impl Checkpointer {
     }
 }
 
+/// Condvar wakeup handle for streaming logical replication walsenders.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Default)]
+struct LogicalWake {
+    mu: std::sync::Mutex<u64>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LogicalWake {
+    fn seq(&self) -> u64 {
+        *self.mu.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn notify_all(&self) {
+        let mut seq = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+        self.cv.notify_all();
+    }
+    fn wait(&self, seen_seq: u64, timeout: std::time::Duration) -> u64 {
+        let guard = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard != seen_seq {
+            return *guard;
+        }
+        let (guard, _) = self.cv.wait_timeout(guard, timeout).unwrap_or_else(|e| e.into_inner());
+        *guard
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, Default)]
+struct LogicalWake;
+
+#[cfg(target_arch = "wasm32")]
+impl LogicalWake {
+    fn seq(&self) -> u64 {
+        0
+    }
+    fn notify_all(&self) {}
+    fn wait(&self, _seen_seq: u64, _timeout: std::time::Duration) -> u64 {
+        0
+    }
+}
+
+/// Uncommitted logical row changes buffered for an in-flight transaction.
+#[derive(Debug)]
+struct PendingLogicalTxn {
+    session_id: SessionId,
+    xid: u64,
+    recorder: crate::logical_changes::LogicalChangeRecorder,
+}
+
 // CONTRACT
 /// A matched (storage snapshot, branch record, database tree) triple — see module docs.
 #[derive(Clone, Debug)]
@@ -276,6 +327,10 @@ pub struct Engine {
     last_flushed_checkpoint: AtomicU64,
     /// Wait timeout for `CountOtherDBBackends` in ms (PG default: 5000).
     database_users_wait_ms: AtomicU64,
+    logical_change_log: crate::logical_changes::LogicalChangeLog,
+    logical_slots: crate::logical_slots::LogicalSlotManager,
+    logical_pending: std::sync::Mutex<std::collections::HashMap<u64, PendingLogicalTxn>>,
+    logical_wake: LogicalWake,
     checkpointer: Checkpointer,
     pub(crate) closed: AtomicBool,
 }
@@ -331,6 +386,10 @@ impl Engine {
             branch_cache: std::sync::RwLock::new(None),
             last_flushed_checkpoint: AtomicU64::new(0),
             database_users_wait_ms: AtomicU64::new(crate::txn::DATABASE_USERS_WAIT.as_millis() as u64),
+            logical_change_log: crate::logical_changes::LogicalChangeLog::new(),
+            logical_slots: crate::logical_slots::LogicalSlotManager::new(),
+            logical_pending: std::sync::Mutex::new(std::collections::HashMap::new()),
+            logical_wake: LogicalWake::default(),
             checkpointer: Checkpointer::new(),
             closed: AtomicBool::new(false),
         }
@@ -491,7 +550,8 @@ impl Engine {
         std::time::Duration::from_millis(self.database_users_wait_ms.load(Ordering::Relaxed))
     }
 
-    /// Flush deferred commits if a `CHECKPOINT` statement incremented `stats.server().checkpoints`.
+    /// Flush deferred commits if a `CHECKPOINT` statement incremented `stats.server().checkpoints`,
+    /// and publish any newly committed in-executor logical change records.
     pub fn flush_checkpoint_if_needed(&self) -> Result<()> {
         let cur = self.stats.server().checkpoints() as u64;
         let last = self.last_flushed_checkpoint.load(Ordering::Acquire);
@@ -499,7 +559,167 @@ impl Engine {
             self.container.flush_durable()?;
             self.last_flushed_checkpoint.store(cur, Ordering::Release);
         }
+        if self.has_logical_slots() {
+            self.flush_logical_committed();
+        }
         Ok(())
+    }
+
+    /// Shared per-engine logical change log used by executor capture and walsenders.
+    pub fn logical_change_log(&self) -> &crate::logical_changes::LogicalChangeLog {
+        &self.logical_change_log
+    }
+
+    /// Shared per-engine logical replication slot manager.
+    pub fn logical_slots(&self) -> &crate::logical_slots::LogicalSlotManager {
+        &self.logical_slots
+    }
+
+    /// Lock-free fast-path check for whether at least one logical slot exists.
+    pub fn has_logical_slots(&self) -> bool {
+        self.logical_slots.has_slots()
+    }
+
+    /// Current wakeup sequence number for waiting walsender streams.
+    pub fn logical_wake_seq(&self) -> u64 {
+        self.logical_wake.seq()
+    }
+
+    /// Wake all waiting walsender streams (after a logical commit or shutdown).
+    pub fn notify_logical_waiters(&self) {
+        self.logical_wake.notify_all();
+    }
+
+    /// Wait up to `timeout` for a logical commit or shutdown notification.
+    pub fn wait_for_logical_event(&self, seen_seq: u64, timeout: std::time::Duration) -> u64 {
+        self.logical_wake.wait(seen_seq, timeout)
+    }
+
+    /// Record an in-executor logical change event for transaction `xid`.
+    /// No-op when zero logical slots exist.
+    pub fn record_logical_change(
+        &self,
+        session_id: SessionId,
+        branch: BranchId,
+        database: Oid,
+        xid: u64,
+        relation: Option<crate::logical_changes::LogicalRelation>,
+        kind: crate::logical_changes::LogicalChangeKind,
+    ) {
+        if !self.has_logical_slots() {
+            return;
+        }
+        let mut pending = self.logical_pending.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = pending.entry(xid).or_insert_with(|| PendingLogicalTxn {
+            session_id,
+            xid,
+            recorder: crate::logical_changes::LogicalChangeRecorder::new(
+                crate::logical_changes::WalLevel::Logical,
+                branch,
+                database,
+                xid,
+            ),
+        });
+        match kind {
+            crate::logical_changes::LogicalChangeKind::Insert { rel_id, new_tuple } => {
+                entry.recorder.record_insert(relation, rel_id, new_tuple);
+            }
+            crate::logical_changes::LogicalChangeKind::Update {
+                rel_id,
+                old_key,
+                old_tuple,
+                new_tuple,
+            } => {
+                entry.recorder.record_update(relation, rel_id, old_key, old_tuple, new_tuple);
+            }
+            crate::logical_changes::LogicalChangeKind::Delete {
+                rel_id,
+                old_key,
+                old_tuple,
+            } => {
+                entry.recorder.record_delete(relation, rel_id, old_key, old_tuple);
+            }
+            crate::logical_changes::LogicalChangeKind::Truncate {
+                rel_ids,
+                cascade,
+                restart_identity,
+            } => {
+                let rels = relation.into_iter().collect();
+                entry.recorder.record_truncate(rels, rel_ids, cascade, restart_identity);
+            }
+            crate::logical_changes::LogicalChangeKind::Relation(rel) => {
+                entry.recorder.record_relation(rel);
+            }
+            crate::logical_changes::LogicalChangeKind::Message {
+                transactional,
+                prefix,
+                content,
+            } => {
+                entry.recorder.record_message(transactional, prefix, content);
+            }
+            crate::logical_changes::LogicalChangeKind::Origin(meta) => {
+                entry.recorder.set_origin(Some(meta));
+            }
+        }
+    }
+
+    /// Discard buffered logical changes for an aborted transaction.
+    pub fn discard_logical_txn(&self, xid: u64) {
+        self.logical_pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&xid);
+    }
+
+    /// Seal and append all buffered logical transactions that have durably committed,
+    /// and discard any that rolled back. Safe to call repeatedly (idempotent).
+    pub fn flush_logical_committed(&self) {
+        let mut ready: Vec<PendingLogicalTxn> = Vec::new();
+        {
+            let mut pending = self.logical_pending.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.is_empty() {
+                return;
+            }
+            let sessions = self.sessions.sessions.read().unwrap_or_else(|e| e.into_inner());
+            let mut aborted_xids = Vec::new();
+            let mut committed_xids = Vec::new();
+            for (&xid, entry) in pending.iter() {
+                if self.aborted.contains(xid) {
+                    aborted_xids.push(xid);
+                } else {
+                    let still_active = sessions.get(&entry.session_id).is_some_and(|s| {
+                        s.activity.lock().unwrap_or_else(|e| e.into_inner()).backend_xid
+                            == Some(TxnId(entry.xid))
+                    });
+                    if !still_active {
+                        committed_xids.push(xid);
+                    }
+                }
+            }
+            drop(sessions);
+            for xid in aborted_xids {
+                pending.remove(&xid);
+            }
+            committed_xids.sort_unstable();
+            for xid in committed_xids {
+                if let Some(entry) = pending.remove(&xid) {
+                    ready.push(entry);
+                }
+            }
+        }
+        if ready.is_empty() {
+            return;
+        }
+        let commit_seq = self.container.commit_seq();
+        let commit_time_us = crate::logical_changes::unix_ms_to_pg_us(now_unix_ms());
+        let mut appended = false;
+        for entry in ready {
+            if let Some(record) = entry.recorder.finish_commit(commit_seq, commit_time_us)
+                && self.logical_change_log.append(record).is_ok()
+            {
+                appended = true;
+            }
+        }
+        if appended {
+            self.logical_wake.notify_all();
+        }
     }
 
     pub fn path(&self) -> &Path {

@@ -35,3 +35,6 @@ pub(super) mod bloom;
 pub(super) mod intagg;
 pub(super) mod postgres_fdw;
 pub(super) mod vector;
+pub(super) mod pgjwt;
+pub(super) mod supabase_vault;
+pub(super) mod pg_cron;

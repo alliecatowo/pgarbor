@@ -168,6 +168,7 @@ pub fn apply_delete(ex: &mut Executor, td: &TableDesc, rowid: u64, old_row: &[Da
     crate::heap_space::deleted(ex, td, rowid, old_row)?;
     crate::stat_counts::changed(ex, td, [0, 0, 1]);
     after::queue_row_events(ex, td, rowid, Some(old_row), None, &[], &[])?;
+    crate::ddl_repl::record_logical_delete(ex, td, old_row);
     Ok(true)
 }
 
@@ -208,6 +209,7 @@ fn apply_delete_cached(
     )?;
     crate::stat_counts::changed(ex, td, [0, 0, 1]);
     after::queue_row_events(ex, td, rowid, Some(old_row), None, &[], &[])?;
+    crate::ddl_repl::record_logical_delete(ex, td, old_row);
     Ok(true)
 }
 
