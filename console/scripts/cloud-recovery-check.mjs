@@ -321,6 +321,47 @@ try {
       Date.now() - start,
       "ms",
     );
+    const openBranch = async (editor) => {
+      const queries = [];
+      const watch = (req) => {
+        if (req.url().endsWith(workspace + "/query")) queries.push(req);
+      };
+      page.on("request", watch);
+      await page
+        .getByRole("button", { name: "Project branch, current branch main" })
+        .click();
+      await page.getByRole("menuitem", { name: /^review/ }).click();
+      await expect(
+        page.getByRole("button", {
+          name: "Project branch, current branch review",
+        }),
+      ).toBeVisible();
+      expect(queries.length).toBe(0);
+      page.off("request", watch);
+      await page.getByRole("button", { name: editor, exact: true }).click();
+    };
+    await openBranch("Cloud SQL");
+    await expect(page.getByLabel("Cloud branch")).toHaveValue("review");
+    await page.getByLabel("SQL query").fill("SELECT id FROM cloud_test;");
+    await page.getByRole("button", { name: "Run", exact: true }).click();
+    await expect(page.locator("td").first()).toHaveText("42");
+    await click("Projects");
+    await page.setViewportSize({ width: 1280, height: 850 });
+    await expect(
+      page.getByLabel("Account overview", { exact: true }),
+    ).toContainText("of 120 left");
+    await openBranch("Open database");
+    await expect(
+      page.getByRole("button", {
+        name: "Switch branch, current branch review",
+      }),
+    ).toBeEnabled();
+    await page.getByLabel("SQL query").fill("SELECT id FROM cloud_test;");
+    await page.getByLabel("SQL query").press("Control+Enter");
+    await expect(page.locator("td").first()).toHaveText("42");
+    console.log(
+      "Project picker opened the restored review branch in both editors without a SQL request for listing",
+    );
   }
 } finally {
   try {
