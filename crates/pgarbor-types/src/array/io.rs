@@ -695,7 +695,7 @@ mod tests {
     }
 
     fn detail(ty: TypeId, s: &str) -> String {
-        err(ty, s).detail.unwrap_or_default()
+        err(ty, s).into_inner().detail.unwrap_or_default()
     }
 
     #[test]

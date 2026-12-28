@@ -37,7 +37,7 @@ fn having_without_grouping_still_checks_select_privileges() {
         ("SELECT count(*) FROM (SELECT 1 FROM t HAVING true) q WHERE false", Some("table t")),
         ("SELECT 1 FROM f() HAVING true", None),
     ] {
-        let got = s.simple_query(sql).err().map(|e| (e.sqlstate.code().to_string(), e.message));
+        let got = s.simple_query(sql).err().map(|e| (e.sqlstate.code().to_string(), e.message.clone()));
         let expected = denied.map(|d| ("42501".to_string(), format!("permission denied for {d}")));
         if got != expected {
             wrong.push((sql, got));
@@ -104,7 +104,7 @@ fn having_without_grouping_checks_the_row_locks_postgres_checks() {
         ("SELECT (SELECT a FROM t FOR UPDATE) FROM u HAVING true".into(), Some("table t")),
         ("SELECT 1 FROM (SELECT a FROM v FOR SHARE) q HAVING true".into(), Some("view v")),
     ] {
-        let got = s.simple_query(&sql).err().map(|e| (e.sqlstate.code().to_string(), e.message));
+        let got = s.simple_query(&sql).err().map(|e| (e.sqlstate.code().to_string(), e.message.clone()));
         let expected = denied.map(|d| ("42501".to_string(), format!("permission denied for {d}")));
         if got != expected {
             wrong.push((sql, got));

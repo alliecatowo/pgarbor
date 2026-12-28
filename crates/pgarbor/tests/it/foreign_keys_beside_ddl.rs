@@ -40,7 +40,7 @@ fn beside(db: &Database, s: &mut Session, change: &[&str], statement: &str) -> (
             waited
         });
         changed.recv().expect("the change");
-        let error = s.simple_query(statement).err().map(|e| e.message);
+        let error = s.simple_query(statement).err().map(|e| e.message.clone());
         ended.store(true, Ordering::SeqCst);
         (holder.join().expect("the second session"), error)
     })
@@ -263,13 +263,13 @@ fn a_partition_with_a_pending_detach_is_not_locked() {
         let mut other = session(&db, "main");
         execute(&mut other, "SET statement_timeout = '200ms'");
         let gave_up = other.simple_query("ALTER TABLE pk DETACH PARTITION pk1 CONCURRENTLY").err();
-        assert_eq!(gave_up.map(|e| e.message).as_deref(), Some("canceling statement due to statement timeout"));
+        assert_eq!(gave_up.map(|e| e.message.clone()).as_deref(), Some("canceling statement due to statement timeout"));
         execute(&mut other, "BEGIN");
         execute(&mut other, "LOCK TABLE pk1 IN EXCLUSIVE MODE");
 
         execute(&mut s, "SET statement_timeout = '20s'");
         execute(&mut s, "INSERT INTO ch VALUES (2)");
-        let error = s.simple_query("UPDATE ch SET k = 1").err().map(|e| e.message);
+        let error = s.simple_query("UPDATE ch SET k = 1").err().map(|e| e.message.clone());
         let refused = "insert or update on table \"ch\" violates foreign key constraint \"ch_k_fkey\"";
         assert_eq!(error.as_deref(), Some(refused), "{isolation}");
         execute(&mut other, "ROLLBACK");
@@ -293,7 +293,7 @@ fn an_action_does_not_lock_a_referencing_partition_with_a_pending_detach() {
     let mut other = session(&db, "main");
     execute(&mut other, "SET statement_timeout = '200ms'");
     let gave_up = other.simple_query("ALTER TABLE ch DETACH PARTITION ch1 CONCURRENTLY").err();
-    assert_eq!(gave_up.map(|e| e.message).as_deref(), Some("canceling statement due to statement timeout"));
+    assert_eq!(gave_up.map(|e| e.message.clone()).as_deref(), Some("canceling statement due to statement timeout"));
     execute(&mut other, "BEGIN");
     execute(&mut other, "LOCK TABLE ch1 IN EXCLUSIVE MODE");
 

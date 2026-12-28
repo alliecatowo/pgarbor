@@ -64,7 +64,7 @@ fn file_names_are_arithmetic_over_the_position() {
     );
     for name in ["00000001000000010000000g", "0000000100000001000000FFzz", "", "+0000001000000010000000A"] {
         let e = s.simple_query(&format!("SELECT * FROM pg_split_walfile_name('{name}')")).unwrap_err();
-        assert_eq!((e.sqlstate.code(), e.message), ("22023", format!("invalid WAL file name \"{name}\"")));
+        assert_eq!((e.sqlstate.code(), e.message.clone()), ("22023", format!("invalid WAL file name \"{name}\"")));
     }
     let e = s.simple_query("SELECT pg_switch_wal()").unwrap_err();
     assert_eq!(e.sqlstate.code(), "0A000");

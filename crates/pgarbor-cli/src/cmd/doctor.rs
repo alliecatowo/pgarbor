@@ -100,7 +100,7 @@ fn integrity_check(path: &Path) -> DoctorCheck {
         Err(e) if e.exit == Exit::LOCKED => check("integrity", "skip", "integrity check skipped because the database is locked", Some("stop the process holding the database lock before verifying")),
         Err(e) => check("integrity", "fail", e.message, Some("run pgarbor verify and restore from a known-good copy if needed")),
         Ok(container) => match container.verify(&NoNestedRoots, VerifyLevel::Full) {
-            Err(e) => check("integrity", "fail", e.message, Some("run pgarbor verify and restore from a known-good copy if needed")),
+            Err(e) => check("integrity", "fail", e.into_inner().message, Some("run pgarbor verify and restore from a known-good copy if needed")),
             Ok(report) if report.is_ok() => check("integrity", "ok", format!("verified {} pages; {} reachable", report.pages_checked, report.reachable_pages), None),
             Ok(report) => {
                 let first = report.errors().next().map(|i| i.message.clone()).unwrap_or_else(|| "integrity verification found errors".to_string());

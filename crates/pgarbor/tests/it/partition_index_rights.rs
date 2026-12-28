@@ -37,7 +37,7 @@ fn partition_with_a_matching_index_needs_no_create_on_its_schema() {
     // A partition without a matching index gets a new one, which needs CREATE on s2 (42501).
     execute(&mut s, "SET ROLE r");
     let e = s.simple_query("CREATE INDEX ON s1.p (b)").expect_err("CREATE INDEX ON s1.p (b)");
-    assert_eq!((e.sqlstate.code().to_string(), e.message), ("42501".to_string(), "permission denied for schema s2".to_string()));
+    assert_eq!((e.sqlstate.code().to_string(), e.message.clone()), ("42501".to_string(), "permission denied for schema s2".to_string()));
     execute(&mut s, "RESET ROLE");
     assert_eq!(one(&mut s, partition_indexes), Datum::text("2"));
 }

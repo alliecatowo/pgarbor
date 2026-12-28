@@ -10,7 +10,7 @@ fn twice(s: &mut Session, sql: &str) -> Result<PortalStatus, String> {
     s.parse("", sql, &[]).expect(sql);
     s.bind("", "", &[], &[], &[]).expect(sql);
     s.execute("", 0).expect(sql);
-    let again = s.execute("", 0).map(|out| out.status).map_err(|e| e.message);
+    let again = s.execute("", 0).map(|out| out.status).map_err(|e| e.message.clone());
     s.sync().expect("sync");
     again
 }

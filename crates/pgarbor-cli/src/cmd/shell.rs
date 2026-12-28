@@ -897,7 +897,7 @@ mod interrupt_tests {
             });
             query_until_interrupted(&mut session, "select pg_sleep(30)")
         });
-        assert_eq!(out.error.map(|e| e.message), Some("canceling statement due to user request".to_string()));
+        assert_eq!(out.error.map(|e| e.into_inner().message), Some("canceling statement due to user request".to_string()));
         assert!(session.simple_query_raw("select 1").error.is_none());
         session.close();
         db.close().expect("close");

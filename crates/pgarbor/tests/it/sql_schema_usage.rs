@@ -31,7 +31,7 @@ fn setup() -> (Database, Session) {
 
 fn error(s: &mut Session, sql: &str) -> (String, String) {
     let e = s.simple_query(sql).expect_err(sql);
-    (e.sqlstate.code().to_string(), e.message)
+    (e.sqlstate.code().to_string(), e.message.clone())
 }
 
 fn denied(s: &mut Session, sql: &str) {
@@ -334,7 +334,7 @@ fn a_false_condition_keeps_the_privilege_checks() {
         ("SELECT secret FROM p", "p"),
     ] {
         let e = s.simple_query(sql).expect_err(sql);
-        assert_eq!((e.sqlstate.code(), e.message), ("42501", format!("permission denied for table {table}")), "{sql}");
+        assert_eq!((e.sqlstate.code(), e.message.clone()), ("42501", format!("permission denied for table {table}")), "{sql}");
     }
 }
 

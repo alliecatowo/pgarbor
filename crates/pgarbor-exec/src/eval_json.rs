@@ -142,7 +142,7 @@ fn check_exists_type(ex: &mut Executor, e: &SqlJsonExpr) -> Result<()> {
             SqlState(*b"42804"),
             format!("could not coerce ON ERROR expression ({}) to the RETURNING type", value.to_ascii_uppercase()),
         )
-        .with_detail(err.message)
+        .with_detail(err.into_inner().message)
     })
 }
 
@@ -500,7 +500,7 @@ fn coercion_error(err: PgError, empty: bool, written: &str) -> PgError {
     }
     let clause = if empty { "ON EMPTY" } else { "ON ERROR" };
     PgError::new(SqlState(*b"42804"), format!("could not coerce {clause} expression ({written}) to the RETURNING type"))
-        .with_detail(err.message)
+        .with_detail(err.into_inner().message)
 }
 
 const MAX_TABLE_ROWS: usize = 10_000_000;

@@ -21,7 +21,7 @@ fn verbose_maintenance_distinguishes_database_and_skipped_targets() {
     execute(&mut s, "CREATE TABLE leaf PARTITION OF p FOR VALUES FROM (0) TO (10)");
     let notices = |s: &mut pgarbor::Session, sql: &str| {
         let output = s.simple_query(sql).expect(sql);
-        output.into_iter().flat_map(|o| o.notices).map(|n| n.message).collect::<Vec<_>>()
+        output.into_iter().flat_map(|o| o.notices).map(|n| n.message.clone()).collect::<Vec<_>>()
     };
     assert!(notices(&mut s, "VACUUM (VERBOSE)").contains(&"vacuuming \"postgres.public.t\"".into()));
     assert!(notices(&mut s, "ANALYZE (VERBOSE)").contains(&"analyzing \"public.t\"".into()));

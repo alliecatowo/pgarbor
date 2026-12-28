@@ -13,7 +13,7 @@ fn freeze(s: &mut Session, table: &str) -> Result<String, String> {
     s.set_copy_channel(Some(Box::new(MemChannel { input: Some(b"1\n".to_vec()), output: Vec::new() })));
     match s.simple_query(&format!("COPY {table} FROM STDIN (FREEZE)")) {
         Ok(out) => Ok(out[0].result.tag().to_string()),
-        Err(e) => Err(e.message),
+        Err(e) => Err(e.message.clone()),
     }
 }
 

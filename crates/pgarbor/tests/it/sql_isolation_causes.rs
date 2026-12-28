@@ -9,7 +9,7 @@ fn session(db: &Database) -> Session {
 }
 
 fn run(s: &mut Session, sql: &str) -> Option<String> {
-    s.simple_query(sql).err().map(|e| e.message)
+    s.simple_query(sql).err().map(|e| e.message.clone())
 }
 
 /// `insert-conflict-specconflict`, `deadlock` specs: a notice raised before a lock wait is delivered
@@ -23,7 +23,7 @@ fn notices_are_delivered_before_a_lock_wait() {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let sink = seen.clone();
     waiter.set_notice_sink(Some(Rc::new(move |notices: Vec<pgarbor::PgError>| {
-        sink.borrow_mut().extend(notices.into_iter().map(|n| n.message));
+        sink.borrow_mut().extend(notices.into_iter().map(|n| n.message.clone()));
     })));
     let got = run(
         &mut waiter,

@@ -2850,7 +2850,7 @@ mod tests {
         let e = compile("(", RegexFlags::default()).unwrap_err();
         assert_eq!(e.sqlstate.code(), "2201B");
         assert_eq!(e.message, "invalid regular expression: parentheses () not balanced");
-        let msg = |p: &str| compile(p, RegexFlags::default()).unwrap_err().message;
+        let msg = |p: &str| compile(p, RegexFlags::default()).unwrap_err().into_inner().message;
         assert_eq!(msg("["), "invalid regular expression: brackets [] not balanced");
         assert_eq!(msg("a{2,1}"), "invalid regular expression: invalid repetition count(s)");
         assert_eq!(msg("a{300}"), "invalid regular expression: invalid repetition count(s)");

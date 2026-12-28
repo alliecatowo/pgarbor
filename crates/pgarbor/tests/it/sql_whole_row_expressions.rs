@@ -17,7 +17,7 @@ fn assert_rows(session: &mut Session, sql: &str, values: &str) {
 fn violation(session: &mut Session, sql: &str) -> String {
     let error = session.simple_query(sql).expect_err(sql);
     assert_eq!(error.sqlstate.to_string(), "23514", "{sql}: {error:?}");
-    error.message
+    error.message.clone()
 }
 
 #[test]

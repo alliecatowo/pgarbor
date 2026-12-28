@@ -26,7 +26,7 @@ fn text(s: &mut Session, sql: &str) -> String {
 
 fn error(s: &mut Session, sql: &str) -> (String, String, Option<u32>) {
     let e = s.simple_query(sql).expect_err(sql);
-    (e.sqlstate.code().to_string(), e.message, e.position)
+    (e.sqlstate.code().to_string(), e.message.clone(), e.position)
 }
 
 #[test]

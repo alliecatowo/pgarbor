@@ -30,7 +30,7 @@ pub fn run(ctx: &mut Ctx, args: &InitArgs) -> CliResult<Exit> {
     if !(4096..=65536).contains(&requested_page_size) || !requested_page_size.is_power_of_two() {
         return Err(CliError::usage("page size must be a power of two in 4096..=65536"));
     }
-    pgarbor_branches::name::validate_branch_name(&args.branch).map_err(|e| CliError::usage(e.message))?;
+    pgarbor_branches::name::validate_branch_name(&args.branch).map_err(|e| CliError::usage(e.into_inner().message))?;
     let parent = args.file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
     if !parent.is_dir() { return Err(CliError::not_found(format!("directory \"{}\" does not exist", parent.display()))); }
     let (created, uuid, page_size) = if args.file.exists() {

@@ -150,7 +150,7 @@ fn parse_document(data: &str) -> Result<Doc> {
         })
         .map_err(|e| {
             let mut out = PgError::new(SqlState(*b"2200M"), "could not parse XML document");
-            out.detail = e.detail;
+            out.detail = e.into_inner().detail;
             out
         })
 }

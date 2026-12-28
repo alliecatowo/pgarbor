@@ -161,7 +161,7 @@ fn a_bound_query_survives_ddl_of_another_session() {
             let other = scope.spawn(|| {
                 let mut b = db.session("main", SessionOptions::default()).expect("session b");
                 b.simple_query("SET lock_timeout = '20s'").expect("lock_timeout");
-                b.simple_query(ddl).map(drop).map_err(|e| e.message)
+                b.simple_query(ddl).map(drop).map_err(|e| e.message.clone())
             });
             let waited = crate::support::until_someone_waits(&mut watcher);
             // The Sync releases the portal's locks before anything can fail, so the DDL thread is never left waiting.
@@ -194,10 +194,10 @@ fn merge_puts_in_the_transition_table_the_row_inserted_after_the_target_stops_jo
         let merge = scope.spawn(|| {
             let mut b=db.session("main",SessionOptions::default()).expect("session b");
             b.simple_query("SET lock_timeout = '20s'").expect("lock_timeout");
-            b.simple_query("MERGE INTO t USING s ON t.k=s.k WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES(2,s.k)").map(drop).map_err(|e| e.message)
+            b.simple_query("MERGE INTO t USING s ON t.k=s.k WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES(2,s.k)").map(drop).map_err(|e| e.message.clone())
         });
         let waited = crate::support::until_someone_waits(&mut a);
-        let committed = a.simple_query("COMMIT").map(drop).map_err(|e| e.message);
+        let committed = a.simple_query("COMMIT").map(drop).map_err(|e| e.message.clone());
         let merged = merge.join().expect("merge thread");
         assert!(waited, "did not wait");
         committed.expect("commit");
@@ -221,10 +221,10 @@ fn merge_returns_system_columns_of_the_row_inserted_after_the_target_stops_joini
             b.simple_query("SET lock_timeout = '20s'").expect("lock_timeout");
             let sql="MERGE INTO t USING s ON t.k=s.k WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES(2,s.k) \
                      RETURNING concat_ws(',',merge_action(),t.id,old.ctid IS NULL,new.ctid=t.ctid,t.xmin IS NOT NULL,new.tableoid::regclass)";
-            b.simple_query(sql).map(|mut output| output.remove(0).result).map_err(|e| e.message)
+            b.simple_query(sql).map(|mut output| output.remove(0).result).map_err(|e| e.message.clone())
         });
         let waited = crate::support::until_someone_waits(&mut a);
-        let committed = a.simple_query("COMMIT").map(drop).map_err(|e| e.message);
+        let committed = a.simple_query("COMMIT").map(drop).map_err(|e| e.message.clone());
         let got = merge.join().expect("merge thread");
         assert!(waited, "did not wait");
         committed.expect("commit");
