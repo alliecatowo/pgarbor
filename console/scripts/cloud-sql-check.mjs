@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { chromium, expect } from "@playwright/test";
+import { pasteRepository, checkPatch } from "./repository-setup-check.mjs";
 import { cleanup } from "./cloud-test-cleanup.mjs";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -92,11 +93,14 @@ try {
   const click = (name) =>
     page.getByRole("button", { name, exact: true }).click();
   await click("GitHub Actions");
-  await page
-    .getByLabel("Repository", { exact: true })
-    .fill("alliecatowo/pgarbor");
-  await page.getByLabel("Repository ID").fill("1421069850");
-  await page.getByLabel("Owner ID").fill("98134425");
+  const repo = page.getByLabel("Repository", { exact: true });
+  await page.getByText("Fill from GitHub CLI").click();
+  await pasteRepository(repo, "owner/one 1 2\nowner/two 3 4");
+  await expect(page.getByText(/Paste one repository/)).toBeVisible();
+  await pasteRepository(repo, "alliecatowo/pgarbor\t1421069850\t98134425\n");
+  await expect(repo).toHaveValue("alliecatowo/pgarbor");
+  await expect(page.getByLabel("Repository ID")).toHaveValue("1421069850");
+  await expect(page.getByLabel("Owner ID")).toHaveValue("98134425");
   await page.getByLabel("Account password").fill(password);
   const checks = page.getByRole("checkbox", { name: /Preview SQL checks/ });
   await expect(checks).not.toBeChecked();
@@ -124,16 +128,34 @@ try {
     repository: "alliecatowo/pgarbor",
   });
   await page.getByText("Configure PR previews").click();
-  await expect(page.locator("details code")).toContainText(
-    "--repo='alliecatowo/pgarbor'",
-  );
+  await expect(
+    page
+      .locator("details code")
+      .filter({ hasText: "gh variable set PGARBOR_PREVIEWS" }),
+  ).toContainText("--repo='alliecatowo/pgarbor'");
+  const firstRepo = page.getByRole("region", { name: "alliecatowo/pgarbor" });
+  await firstRepo.getByText("Install workflows").click();
+  await checkPatch(page, firstRepo, ["preview-event", "preview", "check"]);
+  await firstRepo.getByLabel(/Include manual migration imports/).check();
+  await checkPatch(page, firstRepo, [
+    "preview-event",
+    "preview",
+    "check",
+    "import",
+  ]);
   await click("Add repository");
   await expect(checks).not.toBeChecked();
   await page
     .getByLabel("Repository", { exact: true })
     .fill("pgarbor-fixture/web");
-  await page.getByLabel("Repository ID").fill("99999999999999999999");
-  await page.getByLabel("Owner ID").fill("99999999999999999998");
+  await pasteRepository(
+    repo,
+    "pgarbor-fixture/web 99999999999999999999 99999999999999999998",
+  );
+  await expect(page.getByLabel("Repository ID")).toHaveValue(
+    "99999999999999999999",
+  );
+  await expect(page.getByLabel("Owner ID")).toHaveValue("99999999999999999998");
   await page.getByLabel("Account password").fill(password);
   await page.getByRole("checkbox", { name: /PR previews/ }).uncheck();
   await expect(
@@ -145,6 +167,11 @@ try {
   const second = page.getByRole("region", { name: "pgarbor-fixture/web" });
   await expect(second).toBeVisible();
   await expect(second.getByText("SQL access")).toBeVisible();
+  await second.getByText("Install workflows").click();
+  await checkPatch(page, second, ["cloud"]);
+  console.log(
+    "Repository import, numeric ID precision, preview checks, optional imports and SQL-only patches passed",
+  );
   const repos = await connections();
   expect(repos).toHaveLength(2);
   const web = repos.find((r) => r.repository === "pgarbor-fixture/web");

@@ -194,6 +194,9 @@ try {
     await expect(page.getByText("No backup sent yet.")).toBeVisible();
     const status = async () =>
       (await (await api.get("/api/free/backups", { headers })).json()).backup;
+    const { checkPatch } = await import("./repository-setup-check.mjs");
+    await click("Install workflows");
+    await checkPatch(page, page, ["backup"]);
     const active = await status();
     expect(
       active.recipient ===

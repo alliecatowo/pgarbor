@@ -18,6 +18,7 @@ import {
   DialogDescription,
 } from "./ui/dialog";
 import { Button } from "./ui/button";
+import { RepositoryFields, WorkflowSetup } from "./repository-setup";
 import { Input } from "./ui/input";
 
 type Connection = {
@@ -202,6 +203,7 @@ export function GithubAccess({
                             onFocus={(e) => e.currentTarget.select()}
                           />
                         </label>
+                        <WorkflowSetup access={c} />
                         {!!c.previews && (
                           <details className="rounded-lg bg-muted p-2">
                             <summary className="cursor-pointer font-medium">
@@ -302,35 +304,7 @@ export function GithubAccess({
                     });
                   }}
                 >
-                  <label>
-                    Repository
-                    <Input
-                      name="repository"
-                      required
-                      placeholder="owner/repository"
-                      maxLength={140}
-                    />
-                  </label>
-                  <div className="grid grid-cols-2 gap-2">
-                    <label>
-                      Repository ID
-                      <Input
-                        name="repository_id"
-                        inputMode="numeric"
-                        required
-                        pattern="[1-9][0-9]{0,19}"
-                      />
-                    </label>
-                    <label>
-                      Owner ID
-                      <Input
-                        name="repository_owner_id"
-                        inputMode="numeric"
-                        required
-                        pattern="[1-9][0-9]{0,19}"
-                      />
-                    </label>
-                  </div>
+                  <RepositoryFields />
                   <label>
                     Account password
                     <Input

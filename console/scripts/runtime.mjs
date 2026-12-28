@@ -49,3 +49,26 @@ const docs = readdirSync("../site/content/docs")
   })
   .sort((a, b) => a.order - b.order);
 publish("docs.json", (next) => writeFileSync(next, JSON.stringify(docs)));
+
+// Ship the exact workflow templates reviewed alongside this console build.
+const workflows = {};
+for (const key of [
+  "backup",
+  "preview-event",
+  "preview",
+  "check",
+  "import",
+  "cloud",
+]) {
+  const file = "../.github/workflows/pgarbor-" + key + ".yml";
+  const source = readFileSync(file, "utf8");
+  if (
+    !source.startsWith("# SPDX-License-Identifier:") ||
+    !source.endsWith("\n")
+  )
+    throw Error(file);
+  workflows[key] = source;
+}
+publish("public/runtime/workflows.json", (next) =>
+  writeFileSync(next, JSON.stringify(workflows)),
+);
