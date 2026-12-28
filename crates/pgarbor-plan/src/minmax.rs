@@ -152,7 +152,7 @@ pub(crate) fn by_index(
     }
     let value_of = |call: &Aggref, ty: TypeId, collation| {
         let (_, plan_id, args) = results.iter().find(|(c, ..)| c.agg == call.agg && c.args == call.args)?;
-        let sub = SubPlanRef { plan_id: *plan_id, kind: SubLinkKind::Scalar, test: None, ops: Vec::new(), eq_ops: Vec::new(), args: args.clone(), use_hash: false };
+        let sub = SubPlanRef { plan_id: *plan_id, kind: SubLinkKind::Scalar, test: None, ops: Vec::new(), eq_ops: Vec::new(), args: args.clone(), use_hash: false, unknown_eq_false: false };
         Some(BoundExpr { collation, ..BoundExpr::new(ExprKind::SubPlan(Box::new(sub)), ty) })
     };
     let replaced = |e: BoundExpr| {

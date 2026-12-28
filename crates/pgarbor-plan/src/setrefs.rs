@@ -1514,6 +1514,7 @@ mod tests {
                 eq_ops: Vec::new(),
                 args: vec![col(1, 1)],
                 use_hash: false,
+                unknown_eq_false: false,
             })),
             TypeId::BOOL,
         );

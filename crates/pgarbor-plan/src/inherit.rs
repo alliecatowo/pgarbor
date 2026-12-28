@@ -822,6 +822,7 @@ fn resolve_alt_subplans(st: &mut PlannerState, member: &Member, mscan: &mut Logi
                 eq_ops: Vec::new(),
                 args,
                 use_hash: false,
+                unknown_eq_false: false,
             };
             Ok(BoundExpr { collation: e.collation, ..BoundExpr::new(ExprKind::SubPlan(Box::new(exists_ref)), e.ty) })
         })?;

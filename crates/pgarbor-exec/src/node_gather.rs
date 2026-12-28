@@ -819,6 +819,7 @@ impl GatherOp {
                     eq_ops: Vec::new(),
                     args: Vec::new(),
                     use_hash: false,
+                    unknown_eq_false: false,
                 };
                 let _ = crate::subplan::eval_subplan(ex, &sp, &[])?;
                 if let Some(cache) = ex.rt.subplans.iter().find(|s| s.id == id).and_then(|s| s.cache.as_ref()) {

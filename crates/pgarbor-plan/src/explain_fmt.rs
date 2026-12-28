@@ -2735,6 +2735,7 @@ mod string_list_tests {
                 eq_ops: Vec::new(),
                 args: Vec::new(),
                 use_hash: false,
+                unknown_eq_false: false,
             })),
             TypeId::INT4,
         )

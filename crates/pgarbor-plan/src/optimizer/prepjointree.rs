@@ -2333,6 +2333,7 @@ mod tests {
                 ops: vec![eq_op.clone(), eq_op],
                 eq_ops: Vec::new(),
                 use_hash: false,
+                unknown_eq_false: false,
                 args: Vec::new(),
             })),
             TypeId::BOOL,
