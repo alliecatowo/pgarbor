@@ -597,3 +597,116 @@ fn hybrid_search_pgvector_fts_and_rrf_score() {
     assert!(fused[0] == 1 || fused[0] == 2, "top hybrid hit should be doc 1 or 2, got {fused:?}");
     assert!(!fused[..2].contains(&3), "irrelevant doc 3 must not outrank hybrid matches: {fused:?}");
 }
+
+#[test]
+fn bm25_score_and_hybrid_bm25_hnsw_rrf_search() {
+    let (_db, mut s) = setup_db();
+
+    // Default 4-arg call (k1=1.2, b=0.75), 5-arg call, and explicit 6-arg call.
+    let avg_exact = f8_val(
+        &mut s,
+        "SELECT bm25_score(to_tsvector('english', 'postgres vector search'), plainto_tsquery('english', 'postgres'), 3, 3.0)",
+    );
+    assert!((avg_exact - 1.0).abs() < 1e-12, "expected 1.0 at tf=1, dl=avgdl, got {avg_exact}");
+
+    let shorter = f8_val(
+        &mut s,
+        "SELECT bm25_score(to_tsvector('english', 'postgres'), plainto_tsquery('english', 'postgres'), 1, 5.0)",
+    );
+    let longer = f8_val(
+        &mut s,
+        "SELECT bm25_score(to_tsvector('english', 'postgres'), plainto_tsquery('english', 'postgres'), 10, 5.0)",
+    );
+    assert!(shorter > longer, "shorter doc ({shorter}) should outscore longer doc ({longer})");
+
+    let b_zero_a = f8_val(
+        &mut s,
+        "SELECT bm25_score(to_tsvector('english', 'postgres'), plainto_tsquery('english', 'postgres'), 1, 5.0, 1.2, 0.0)",
+    );
+    let b_zero_b = f8_val(
+        &mut s,
+        "SELECT bm25_score(to_tsvector('english', 'postgres'), plainto_tsquery('english', 'postgres'), 50, 5.0, 1.2, 0.0)",
+    );
+    assert!((b_zero_a - b_zero_b).abs() < 1e-12);
+
+    // Weighted tsvector (A > D).
+    let wt_a = f8_val(
+        &mut s,
+        "SELECT bm25_score(setweight(to_tsvector('english', 'postgres'), 'A'), to_tsquery('english', 'postgres'), 1, 1.0)",
+    );
+    let wt_d = f8_val(
+        &mut s,
+        "SELECT bm25_score(setweight(to_tsvector('english', 'postgres'), 'D'), to_tsquery('english', 'postgres'), 1, 1.0)",
+    );
+    assert!(wt_a > wt_d, "weight A ({wt_a}) should outscore weight D ({wt_d})");
+
+    // Validation errors -> 22023.
+    for bad in [
+        "SELECT bm25_score(to_tsvector('english', 'a'), to_tsquery('english', 'a'), 1, 1.0, -0.5, 0.75)",
+        "SELECT bm25_score(to_tsvector('english', 'a'), to_tsquery('english', 'a'), 1, 1.0, 1.2, 1.5)",
+        "SELECT bm25_score(to_tsvector('english', 'a'), to_tsquery('english', 'a'), 1, 1.0, 1.2, -0.1)",
+    ] {
+        let err = s.simple_query(bad).expect_err(&format!("expected error for: {bad}"));
+        assert_eq!(err.sqlstate.code(), "22023", "wrong sqlstate for {bad}: {err:?}");
+    }
+
+    // Hybrid RAG search: BM25 lexical ranking + pgvector HNSW cosine ranking fused via rrf_score.
+    execute(
+        &mut s,
+        "CREATE TABLE rag_docs (
+            id int PRIMARY KEY,
+            title text,
+            body text,
+            tsv tsvector,
+            doc_len int4,
+            emb vector(3)
+        )",
+    );
+    execute(
+        &mut s,
+        "INSERT INTO rag_docs VALUES
+            (1, 'postgres hnsw', 'postgres vector hnsw cosine search engine postgres vector', \
+             setweight(to_tsvector('english', 'postgres hnsw'), 'A') || setweight(to_tsvector('english', 'postgres vector hnsw cosine search engine postgres vector'), 'D'), 10, '[0.99,0.1,0]'),
+            (2, 'hybrid rag', 'hybrid bm25 vector search with rrf fusion', \
+             setweight(to_tsvector('english', 'hybrid rag'), 'A') || setweight(to_tsvector('english', 'hybrid bm25 vector search with rrf fusion'), 'D'), 9, '[0.95,0.3,0]'),
+            (3, 'gardening', 'watering tomatoes and pruning roses in spring', \
+             setweight(to_tsvector('english', 'gardening'), 'A') || setweight(to_tsvector('english', 'watering tomatoes and pruning roses in spring'), 'D'), 8, '[0,1,0]'),
+            (4, 'mvcc storage', 'postgres transactions wal durability and branching', \
+             setweight(to_tsvector('english', 'mvcc storage'), 'A') || setweight(to_tsvector('english', 'postgres transactions wal durability and branching'), 'D'), 7, '[0.6,0.8,0]')",
+    );
+    execute(
+        &mut s,
+        "CREATE INDEX rag_docs_emb_hnsw ON rag_docs USING hnsw (emb vector_cosine_ops) WITH (m = 8, ef_construction = 32)",
+    );
+
+    let fused = ids_from(
+        &mut s,
+        "WITH stats AS (
+            SELECT avg(doc_len)::float8 AS avgdl FROM rag_docs
+        ),
+        vec AS (
+            SELECT id, row_number() OVER (ORDER BY emb <=> '[0.98,0.15,0]') AS rnk
+            FROM rag_docs
+            ORDER BY emb <=> '[0.98,0.15,0]'
+            LIMIT 4
+        ),
+        bm25 AS (
+            SELECT r.id,
+                   row_number() OVER (
+                       ORDER BY bm25_score(r.tsv, to_tsquery('english', 'postgres | vector | hnsw'), r.doc_len, stats.avgdl) DESC, r.id ASC
+                   ) AS rnk
+            FROM rag_docs r, stats
+            WHERE bm25_score(r.tsv, to_tsquery('english', 'postgres | vector | hnsw'), r.doc_len, stats.avgdl) > 0
+            ORDER BY bm25_score(r.tsv, to_tsquery('english', 'postgres | vector | hnsw'), r.doc_len, stats.avgdl) DESC, r.id ASC
+            LIMIT 4
+        )
+        SELECT coalesce(vec.id, bm25.id) AS id
+        FROM vec
+        FULL OUTER JOIN bm25 ON vec.id = bm25.id
+        ORDER BY rrf_score(vec.rnk, bm25.rnk) DESC, id ASC
+        LIMIT 3",
+    );
+    assert_eq!(fused.len(), 3);
+    assert_eq!(fused[0], 1, "doc 1 matches both top BM25 and top HNSW cosine: {fused:?}");
+    assert!(!fused[..2].contains(&3), "irrelevant doc 3 must not appear in top 2: {fused:?}");
+}

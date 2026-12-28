@@ -182,6 +182,26 @@ pub(crate) static SCRIPTS: &[Script] = &[Script {
             false,
             b's',
         ),
+        // ---------------- hybrid search helpers (Okapi BM25) ----------------
+        f_defaults(
+            "bm25_score",
+            &[
+                ("tsvector", "doc", b'i'),
+                ("tsquery", "query", b'i'),
+                ("int4", "doc_len", b'i'),
+                ("float8", "avg_doc_len", b'i'),
+                ("float8", "k1", b'i'),
+                ("float8", "b", b'i'),
+            ],
+            &["1.2", "0.75"],
+            "float8",
+            false,
+            "bm25_score",
+            false,
+            b'i',
+            true,
+            b's',
+        ),
     ],
     aggregates: &[],
     operators: &[
