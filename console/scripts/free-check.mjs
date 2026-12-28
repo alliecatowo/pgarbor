@@ -114,6 +114,7 @@ try {
     ).toBe(true);
   for (const [method, path] of [
     ["GET", "security"],
+    ["POST", "security/session"],
     ["POST", "revoke-other-sessions"],
     ["POST", "change-password"],
     ["POST", "passkey/delete-passkey"],
@@ -229,7 +230,9 @@ try {
     expect(Object.keys(session).sort()).toEqual([
       "createdAt",
       "current",
+      "device",
       "expiresAt",
+      "id",
     ]);
   expect(settings.passkeys).toHaveLength(1);
   await click("Sign out other sessions");

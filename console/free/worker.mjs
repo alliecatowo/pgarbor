@@ -271,6 +271,22 @@ async function handle(request, env, attribute, ctx) {
     });
   }
   if (headers.get("x-workspace-owner") !== owner) return reject(409);
+  if (path === "/security/session" && request.method === "POST") {
+    if (headers.get("content-type") !== "application/json") return reject(415);
+    const body = await request.json().catch(() => null);
+    if (typeof body?.id !== "string" || body.id === session.session.id)
+      return reject(400);
+    // Resolve only within the caller's active sessions. The browser never
+    // supplies a Better Auth token or receives another session's credentials.
+    const sessions = await auth.api.listSessions({ headers });
+    const target = sessions.find((item) => item.id === body.id);
+    if (!target) return reject(404);
+    const result = await auth.api.revokeSession({
+      headers,
+      body: { token: target.token },
+    });
+    return reject(result.status ? 204 : 409);
+  }
   if (path === "/security/email")
     return manageEmail(request, env, auth, headers, session);
   if (path === "/usage" && request.method === "GET")
@@ -330,7 +346,11 @@ async function handle(request, env, attribute, ctx) {
       email: await emailSettings(env, owner),
       linked: accounts.some((a) => a.providerId === "github"),
       password: accounts.some((a) => a.providerId === "credential"),
-      sessions: sessions.map(({ id, createdAt, expiresAt }) => ({
+      sessions: sessions.map(({ id, createdAt, expiresAt, userAgent }) => ({
+        id,
+        device: userAgent?.startsWith("PGArbor/1 ")
+          ? userAgent.slice(10)
+          : "Unknown browser",
         current: id === session.session.id,
         createdAt,
         expiresAt,

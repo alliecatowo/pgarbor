@@ -114,6 +114,84 @@ try {
   page.on("dialog", (dialog) => dialog.accept());
   await click("Remove email sign-in");
   await page.getByText("Email sign-in removed.").waitFor();
+  const headers = { origin: env.ORIGIN };
+  const account = async (username, userAgent) => {
+    const context = await browser.newContext({
+      baseURL: env.ORIGIN,
+      userAgent,
+    });
+    const client = context.request;
+    const path = username === "maple" ? "sign-in" : "sign-up";
+    expect(
+      (
+        await client.post("/api/free/" + path + "/email", {
+          headers,
+          data: { username, password },
+        })
+      ).ok(),
+    ).toBe(true);
+    return client;
+  };
+  const firefox = await account(
+    "maple",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:120.0) Gecko/20100101 Firefox/120.0",
+  );
+  const tablet = await account(
+    "maple",
+    "Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1",
+  );
+  const foreign = await account("cedar", "untrusted-client");
+  const inspect = async (client) => {
+    const { owner } = await (await client.get("/api/free/me")).json();
+    const scoped = { ...headers, "x-workspace-owner": owner };
+    const { sessions } = await (
+      await client.get("/api/free/security", { headers: scoped })
+    ).json();
+    return {
+      sessions,
+      revoke: async (id) =>
+        (
+          await client.post("/api/free/security/session", {
+            headers: scoped,
+            data: { id },
+          })
+        ).status(),
+    };
+  };
+  const { sessions, revoke } = await inspect(page.request);
+  expect(sessions).toHaveLength(3);
+  for (const s of sessions)
+    expect(Object.keys(s).sort()).toEqual([
+      "createdAt",
+      "current",
+      "device",
+      "expiresAt",
+      "id",
+    ]);
+  const target = sessions.find((s) => s.device === "Firefox on Windows");
+  expect(target).toBeTruthy();
+  expect(await revoke(sessions.find((s) => s.current).id)).toBe(400);
+  expect(await (await inspect(foreign)).revoke(target.id)).toBe(404);
+  expect((await firefox.get("/api/free/me")).status()).toBe(200);
+  await click("Refresh sessions");
+  await page.getByText("Active sessions (3)").waitFor();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    320,
+  );
+  await page
+    .getByRole("button", { name: /^Sign out Firefox on Windows started/ })
+    .click();
+  await page.getByText("Active sessions (2)").waitFor();
+  expect(await revoke(target.id)).toBe(404);
+  expect((await firefox.get("/api/free/me")).status()).toBe(401);
+  for (const client of [tablet, foreign, page.request])
+    expect((await client.get("/api/free/me")).status()).toBe(200);
+  await click("Sign out other sessions");
+  await page.getByText("Active sessions (1)").waitFor();
+  expect((await tablet.get("/api/free/me")).status()).toBe(401);
+  console.log(
+    "Mobile device labels, isolated revocation, stale, current and cross-account protection passed",
+  );
   console.log(
     "Local mobile signup, email enrollment, confirmed magic link, session and unlink passed",
   );
