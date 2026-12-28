@@ -49,7 +49,8 @@
 //! call.arg_types`, `result_type = call.result_type`.
 //! Memory: all groups are held in memory (no spilling in v1). Call `ex.check_interrupts()` at least
 //! every 1024 input rows.
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, Hasher};
 use std::rc::Rc;
 
 use pgarbor_catalog::model::{FuncKind, Function};
@@ -60,6 +61,7 @@ use crate::node_window::WindowInput;
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
 use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::agg::{make_aggregate, AggSpec, AggState, SortOrder};
+use pgarbor_types::numeric::{arith, Numeric};
 use pgarbor_types::catalog_data::{builtin_aggregate, builtin_proc, AggKind, ProcKind, AGGREGATES};
 use pgarbor_types::context::IoCtx;
 use pgarbor_types::{io, registry};
@@ -774,6 +776,414 @@ struct SetTable {
     emit_order: Option<Vec<usize>>,
 }
 
+/// Fast deterministic hasher for integer hash-table keys (no SipHash overhead).
+#[derive(Clone, Copy, Default)]
+struct FastIntBuildHasher;
+
+struct FastIntHasher(u64);
+
+impl BuildHasher for FastIntBuildHasher {
+    type Hasher = FastIntHasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastIntHasher(0)
+    }
+}
+
+impl Hasher for FastIntHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.write_u64(i as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, mut x: u64) {
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        self.0 = x ^ (x >> 31);
+    }
+}
+
+/// Unboxed scalar aggregate specification for common non-DISTINCT, non-FILTER, non-ORDER-BY
+/// aggregates reading directly from an input column slot.
+#[derive(Clone, Copy, Debug)]
+enum FastAggSpec {
+    CountStar,
+    CountCol { col: usize },
+    SumInt4 { col: usize },
+    SumInt8 { col: usize },
+    SumFloat8 { col: usize },
+    AvgInt4 { col: usize },
+    AvgInt8 { col: usize },
+    AvgFloat8 { col: usize },
+    MinInt4 { col: usize },
+    MaxInt4 { col: usize },
+    MinInt8 { col: usize },
+    MaxInt8 { col: usize },
+    MinFloat8 { col: usize },
+    MaxFloat8 { col: usize },
+}
+
+/// Unboxed scalar aggregate accumulator preserving exact PG 18.7 NULL/overflow/numeric/NaN/-0.0 semantics.
+enum FastAgg {
+    Count { n: i64 },
+    SumInt4 { sum: i128, has: bool },
+    SumInt8 { sum: i128, has: bool, overflow: Option<Box<Numeric>> },
+    AvgInt { sum: i128, n: i64, overflow: Option<Box<Numeric>> },
+    SumFloat8 { cur: Option<f64> },
+    AvgFloat8 { n: i64, sx: f64, sxx: f64 },
+    MinInt4 { cur: Option<i32> },
+    MaxInt4 { cur: Option<i32> },
+    MinInt8 { cur: Option<i64> },
+    MaxInt8 { cur: Option<i64> },
+    MinFloat8 { cur: Option<f64> },
+    MaxFloat8 { cur: Option<f64> },
+}
+
+impl FastAggSpec {
+    fn from_call(c: &AggCallRt) -> Option<Self> {
+        if c.catalog.is_some()
+            || c.share_from.is_some()
+            || c.call.filter.is_some()
+            || c.call.distinct
+            || !c.call.order_by.is_empty()
+            || !c.call.direct_args.is_empty()
+            || !c.sort_keys.is_empty()
+            || c.collation != 0
+        {
+            return None;
+        }
+        let name = builtin_aggregate(c.call.agg)?.name;
+        let res = c.call.result_type.oid;
+        if c.call.star {
+            return (name == "count" && res == oids::INT8).then_some(Self::CountStar);
+        }
+        if c.call.args.len() != 1 || c.call.arg_types.len() != 1 {
+            return None;
+        }
+        let ExprKind::InputRef(slot) = c.call.args[0].kind else {
+            return None;
+        };
+        let col = slot as usize;
+        let arg = c.call.arg_types[0].oid;
+        match (name, arg, res) {
+            ("count", _, oids::INT8) => Some(Self::CountCol { col }),
+            ("sum", oids::INT4, oids::INT8) => Some(Self::SumInt4 { col }),
+            ("sum", oids::INT8, oids::NUMERIC) => Some(Self::SumInt8 { col }),
+            ("sum", oids::FLOAT8, oids::FLOAT8) => Some(Self::SumFloat8 { col }),
+            ("avg", oids::INT4, oids::NUMERIC) => Some(Self::AvgInt4 { col }),
+            ("avg", oids::INT8, oids::NUMERIC) => Some(Self::AvgInt8 { col }),
+            ("avg", oids::FLOAT8, oids::FLOAT8) => Some(Self::AvgFloat8 { col }),
+            ("min", oids::INT4, oids::INT4) => Some(Self::MinInt4 { col }),
+            ("max", oids::INT4, oids::INT4) => Some(Self::MaxInt4 { col }),
+            ("min", oids::INT8, oids::INT8) => Some(Self::MinInt8 { col }),
+            ("max", oids::INT8, oids::INT8) => Some(Self::MaxInt8 { col }),
+            ("min", oids::FLOAT8, oids::FLOAT8) => Some(Self::MinFloat8 { col }),
+            ("max", oids::FLOAT8, oids::FLOAT8) => Some(Self::MaxFloat8 { col }),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn init(self) -> FastAgg {
+        match self {
+            Self::CountStar | Self::CountCol { .. } => FastAgg::Count { n: 0 },
+            Self::SumInt4 { .. } => FastAgg::SumInt4 { sum: 0, has: false },
+            Self::SumInt8 { .. } => FastAgg::SumInt8 { sum: 0, has: false, overflow: None },
+            Self::AvgInt4 { .. } | Self::AvgInt8 { .. } => FastAgg::AvgInt { sum: 0, n: 0, overflow: None },
+            Self::SumFloat8 { .. } => FastAgg::SumFloat8 { cur: None },
+            Self::AvgFloat8 { .. } => FastAgg::AvgFloat8 { n: 0, sx: 0.0, sxx: 0.0 },
+            Self::MinInt4 { .. } => FastAgg::MinInt4 { cur: None },
+            Self::MaxInt4 { .. } => FastAgg::MaxInt4 { cur: None },
+            Self::MinInt8 { .. } => FastAgg::MinInt8 { cur: None },
+            Self::MaxInt8 { .. } => FastAgg::MaxInt8 { cur: None },
+            Self::MinFloat8 { .. } => FastAgg::MinFloat8 { cur: None },
+            Self::MaxFloat8 { .. } => FastAgg::MaxFloat8 { cur: None },
+        }
+    }
+
+    #[inline]
+    fn step(self, acc: &mut FastAgg, row: &[Datum]) -> Result<()> {
+        match (self, acc) {
+            (Self::CountStar, FastAgg::Count { n }) => *n += 1,
+            (Self::CountCol { col }, FastAgg::Count { n }) => {
+                if let Some(d) = row.get(col) {
+                    if !matches!(d, Datum::Null) {
+                        *n += 1;
+                    }
+                }
+            }
+            (Self::SumInt4 { col }, FastAgg::SumInt4 { sum, has }) => match row.get(col) {
+                Some(Datum::Int4(v)) => {
+                    *sum += i128::from(*v);
+                    *has = true;
+                }
+                Some(Datum::Null) | None => {}
+                Some(other) => return Err(PgError::internal(format!("expected Int4, got {other:?}"))),
+            },
+            (Self::SumInt8 { col }, FastAgg::SumInt8 { sum, has, overflow }) => match row.get(col) {
+                Some(Datum::Int8(v)) => {
+                    *has = true;
+                    if let Some(num) = overflow.as_mut() {
+                        **num = arith::add(num, &Numeric::from_i64(*v))?;
+                    } else if let Some(s) = sum.checked_add(i128::from(*v)) {
+                        *sum = s;
+                    } else {
+                        *overflow = Some(Box::new(arith::add(&Numeric::from_i128(*sum), &Numeric::from_i64(*v))?));
+                    }
+                }
+                Some(Datum::Null) | None => {}
+                Some(other) => return Err(PgError::internal(format!("expected Int8, got {other:?}"))),
+            },
+            (Self::AvgInt4 { col }, FastAgg::AvgInt { sum, n, .. }) => match row.get(col) {
+                Some(Datum::Int4(v)) => {
+                    *sum += i128::from(*v);
+                    *n += 1;
+                }
+                Some(Datum::Null) | None => {}
+                Some(other) => return Err(PgError::internal(format!("expected Int4, got {other:?}"))),
+            },
+            (Self::AvgInt8 { col }, FastAgg::AvgInt { sum, n, overflow }) => match row.get(col) {
+                Some(Datum::Int8(v)) => {
+                    *n += 1;
+                    if let Some(num) = overflow.as_mut() {
+                        **num = arith::add(num, &Numeric::from_i64(*v))?;
+                    } else if let Some(s) = sum.checked_add(i128::from(*v)) {
+                        *sum = s;
+                    } else {
+                        *overflow = Some(Box::new(arith::add(&Numeric::from_i128(*sum), &Numeric::from_i64(*v))?));
+                    }
+                }
+                Some(Datum::Null) | None => {}
+                Some(other) => return Err(PgError::internal(format!("expected Int8, got {other:?}"))),
+            },
+            (Self::SumFloat8 { col }, FastAgg::SumFloat8 { cur }) => match row.get(col) {
+                Some(Datum::Float8(v)) => {
+                    let v = *v;
+                    *cur = Some(match *cur {
+                        None => v,
+                        Some(s) => {
+                            let r = s + v;
+                            if r.is_infinite() && !s.is_infinite() && !v.is_infinite() {
+                                return Err(PgError::new(
+                                    SqlState::NUMERIC_VALUE_OUT_OF_RANGE,
+                                    "value out of range: overflow",
+                                ));
+                            }
+                            r
+                        }
+                    });
+                }
+                Some(Datum::Null) | None => {}
+                Some(other) => return Err(PgError::internal(format!("expected Float8, got {other:?}"))),
+            },
+            (Self::AvgFloat8 { col }, FastAgg::AvgFloat8 { n, sx, sxx }) => match row.get(col) {
+                Some(Datum::Float8(v)) => {
+                    let v = *v;
+                    let prev_n = *n as f64;
+                    let next_n = prev_n + 1.0;
+                    let next_sx = *sx + v;
+                    let mut next_sxx = *sxx;
+                    if *n > 0 {
+                        let tmp = v * next_n - next_sx;
+                        next_sxx += tmp * tmp / (next_n * prev_n);
+                        if next_sx.is_infinite() || next_sxx.is_infinite() {
+                            if !sx.is_infinite() && !v.is_infinite() {
+                                return Err(PgError::new(
+                                    SqlState::NUMERIC_VALUE_OUT_OF_RANGE,
+                                    "value out of range: overflow",
+                                ));
+                            }
+                            next_sxx = f64::NAN;
+                        }
+                    } else if v.is_nan() || v.is_infinite() {
+                        next_sxx = f64::NAN;
+                    }
+                    *n += 1;
+                    *sx = next_sx;
+                    *sxx = next_sxx;
+                }
+                Some(Datum::Null) | None => {}
+                Some(other) => return Err(PgError::internal(format!("expected Float8, got {other:?}"))),
+            },
+            (Self::MinInt4 { col }, FastAgg::MinInt4 { cur }) => match row.get(col) {
+                Some(Datum::Int4(v)) => {
+                    if cur.is_none_or(|c| *v <= c) {
+                        *cur = Some(*v);
+                    }
+                }
+                Some(Datum::Null) | None => {}
+                Some(other) => return Err(PgError::internal(format!("expected Int4, got {other:?}"))),
+            },
+            (Self::MaxInt4 { col }, FastAgg::MaxInt4 { cur }) => match row.get(col) {
+                Some(Datum::Int4(v)) => {
+                    if cur.is_none_or(|c| *v >= c) {
+                        *cur = Some(*v);
+                    }
+                }
+                Some(Datum::Null) | None => {}
+                Some(other) => return Err(PgError::internal(format!("expected Int4, got {other:?}"))),
+            },
+            (Self::MinInt8 { col }, FastAgg::MinInt8 { cur }) => match row.get(col) {
+                Some(Datum::Int8(v)) => {
+                    if cur.is_none_or(|c| *v <= c) {
+                        *cur = Some(*v);
+                    }
+                }
+                Some(Datum::Null) | None => {}
+                Some(other) => return Err(PgError::internal(format!("expected Int8, got {other:?}"))),
+            },
+            (Self::MaxInt8 { col }, FastAgg::MaxInt8 { cur }) => match row.get(col) {
+                Some(Datum::Int8(v)) => {
+                    if cur.is_none_or(|c| *v >= c) {
+                        *cur = Some(*v);
+                    }
+                }
+                Some(Datum::Null) | None => {}
+                Some(other) => return Err(PgError::internal(format!("expected Int8, got {other:?}"))),
+            },
+            (Self::MinFloat8 { col }, FastAgg::MinFloat8 { cur }) => match row.get(col) {
+                Some(Datum::Float8(v)) => {
+                    let v = *v;
+                    let replace = match *cur {
+                        None => true,
+                        Some(c) => {
+                            if v.is_nan() {
+                                c.is_nan()
+                            } else {
+                                c.is_nan() || v <= c
+                            }
+                        }
+                    };
+                    if replace {
+                        *cur = Some(v);
+                    }
+                }
+                Some(Datum::Null) | None => {}
+                Some(other) => return Err(PgError::internal(format!("expected Float8, got {other:?}"))),
+            },
+            (Self::MaxFloat8 { col }, FastAgg::MaxFloat8 { cur }) => match row.get(col) {
+                Some(Datum::Float8(v)) => {
+                    let v = *v;
+                    let replace = match *cur {
+                        None => true,
+                        Some(c) => v.is_nan() || (!c.is_nan() && v >= c),
+                    };
+                    if replace {
+                        *cur = Some(v);
+                    }
+                }
+                Some(Datum::Null) | None => {}
+                Some(other) => return Err(PgError::internal(format!("expected Float8, got {other:?}"))),
+            },
+            _ => return Err(PgError::internal("mismatched fast aggregate spec and accumulator")),
+        }
+        Ok(())
+    }
+}
+
+impl FastAgg {
+    fn finalize(&self) -> Result<Datum> {
+        match self {
+            Self::Count { n } => Ok(Datum::Int8(*n)),
+            Self::SumInt4 { sum, has } => {
+                if !*has {
+                    return Ok(Datum::Null);
+                }
+                let v = i64::try_from(*sum)
+                    .map_err(|_| PgError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "bigint out of range"))?;
+                Ok(Datum::Int8(v))
+            }
+            Self::SumInt8 { sum, has, overflow } => {
+                if !*has {
+                    return Ok(Datum::Null);
+                }
+                match overflow {
+                    Some(num) => Ok(Datum::Numeric(num.as_ref().clone())),
+                    None => Ok(Datum::Numeric(Numeric::from_i128(*sum))),
+                }
+            }
+            Self::AvgInt { sum, n, overflow } => {
+                if *n == 0 {
+                    return Ok(Datum::Null);
+                }
+                let q = match overflow {
+                    Some(num) => arith::div(num, &Numeric::from_i64(*n))?,
+                    None => arith::div(&Numeric::from_i128(*sum), &Numeric::from_i64(*n))?,
+                };
+                Ok(Datum::Numeric(q))
+            }
+            Self::SumFloat8 { cur } => Ok(cur.map_or(Datum::Null, Datum::Float8)),
+            Self::AvgFloat8 { n, sx, .. } => {
+                if *n == 0 {
+                    Ok(Datum::Null)
+                } else {
+                    Ok(Datum::Float8(*sx / *n as f64))
+                }
+            }
+            Self::MinInt4 { cur } | Self::MaxInt4 { cur } => Ok(cur.map_or(Datum::Null, Datum::Int4)),
+            Self::MinInt8 { cur } | Self::MaxInt8 { cur } => Ok(cur.map_or(Datum::Null, Datum::Int8)),
+            Self::MinFloat8 { cur } | Self::MaxFloat8 { cur } => Ok(cur.map_or(Datum::Null, Datum::Float8)),
+        }
+    }
+}
+
+struct FastIntHashSpec {
+    key_col: usize,
+    key_ty_oid: Oid,
+    aggs: Vec<FastAggSpec>,
+}
+
+#[derive(Default)]
+struct FastIntHashState {
+    map: HashMap<i64, usize, FastIntBuildHasher>,
+    null_group: Option<usize>,
+    keys: Vec<Option<i64>>,
+    /// Flat accumulator storage: group `gi` owns `accs[gi * naggs .. (gi + 1) * naggs]`.
+    accs: Vec<FastAgg>,
+    active: bool,
+}
+
+impl FastIntHashState {
+    fn clear(&mut self) {
+        self.map.clear();
+        self.null_group = None;
+        self.keys.clear();
+        self.accs.clear();
+        self.active = false;
+    }
+}
+
+fn int_key_to_datum(oid: Oid, v: Option<i64>) -> Datum {
+    match (oid, v) {
+        (_, None) => Datum::Null,
+        (oids::INT2, Some(k)) => Datum::Int2(k as i16),
+        (oids::INT4, Some(k)) => Datum::Int4(k as i32),
+        (_, Some(k)) => Datum::Int8(k),
+    }
+}
+
+fn extract_int_key_datum(row: &[Datum], col: usize) -> Result<Option<i64>> {
+    match row.get(col) {
+        Some(Datum::Null) | None => Ok(None),
+        Some(Datum::Int2(v)) => Ok(Some(i64::from(*v))),
+        Some(Datum::Int4(v)) => Ok(Some(i64::from(*v))),
+        Some(Datum::Int8(v)) => Ok(Some(*v)),
+        Some(other) => Err(PgError::internal(format!("expected integer group key, got {other:?}"))),
+    }
+}
+
 /// The aggregation operator (module docs).
 struct AggregateOp {
     input: Box<dyn RowSource>,
@@ -813,6 +1223,14 @@ struct AggregateOp {
     spill_batches: Vec<SpillBatch>,
     /// Spilled batch count, peak disk KiB, and peak memory bytes.
     spill_stats: HashSpillStats,
+    /// Fast path for keyless scalar aggregates over direct input columns.
+    fast_plain: Option<Vec<FastAggSpec>>,
+    /// Fast path for single-integer-key HashAgg over direct input columns.
+    fast_int_hash: Option<FastIntHashSpec>,
+    /// State populated by `fast_int_hash` when active.
+    fast_state: FastIntHashState,
+    /// Ready output rows emitted by `fast_plain`.
+    fast_out: VecDeque<Row>,
 }
 
 /// The states one participant of a partial aggregation ended up with.
@@ -955,6 +1373,28 @@ pub fn build_aggregate(_node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) ->
             SetTable { slot_order, ..SetTable::default() }
         })
         .collect();
+    let fast_specs: Option<Vec<FastAggSpec>> = if n.split == AggSplit::Simple
+        && !grouping
+        && n.rollups.is_empty()
+        && sets.len() == 1
+        && memory.is_none()
+    {
+        calls.iter().map(FastAggSpec::from_call).collect()
+    } else {
+        None
+    };
+    let fast_plain = fast_specs.as_ref().filter(|_| sets[0].members.is_empty()).cloned();
+    let fast_int_hash = fast_specs.and_then(|aggs| {
+        if sets[0].members == [0] && n.group_keys.len() == 1 && n.group_keys[0].collation == 0 {
+            let key_ty_oid = n.group_keys[0].ty.oid;
+            if matches!(key_ty_oid, oids::INT2 | oids::INT4 | oids::INT8) {
+                if let ExprKind::InputRef(slot) = n.group_keys[0].kind {
+                    return Some(FastIntHashSpec { key_col: slot as usize, key_ty_oid, aggs });
+                }
+            }
+        }
+        None
+    });
     Ok(Box::new(AggregateOp {
         input,
         rollups: n.rollups.clone(),
@@ -981,6 +1421,10 @@ pub fn build_aggregate(_node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) ->
         spill_disk: SpillDiskUsage::new(),
         spill_batches: Vec::new(),
         spill_stats: HashSpillStats { batches: 1, ..HashSpillStats::default() },
+        fast_plain,
+        fast_int_hash,
+        fast_state: FastIntHashState::default(),
+        fast_out: VecDeque::new(),
     }))
 }
 
@@ -1828,11 +2272,196 @@ impl AggregateOp {
         Ok(true)
     }
 
+    /// Fast path for keyless scalar aggregates (`count(*)`, `count(col)`, `sum`/`avg`/`min`/`max`
+    /// on `int4`/`int8`/`float8`).
+    fn consume_fast_plain(&mut self, ex: &mut Executor) -> Result<()> {
+        let Some(specs) = self.fast_plain.as_deref() else { return Ok(()) };
+        let mut accs: Vec<FastAgg> = specs.iter().copied().map(FastAggSpec::init).collect();
+        while let Some(row) = self.input.next(ex)? {
+            ex.tick(&mut self.ticks)?;
+            for (spec, acc) in specs.iter().copied().zip(accs.iter_mut()) {
+                spec.step(acc, &row)?;
+            }
+        }
+        let mut out = Vec::with_capacity(accs.len());
+        for acc in &accs {
+            out.push(acc.finalize()?);
+        }
+        if eval_opt_qual(ex, &self.having, &out)? {
+            self.fast_out.push_back(out);
+        } else {
+            self.removed += 1;
+        }
+        Ok(())
+    }
+
+    /// Fast path for single-integer-key `HashAgg` with unboxed scalar accumulators and zero
+    /// per-row key/arg allocations.
+    fn consume_fast_int_hash(&mut self, ex: &mut Executor) -> Result<()> {
+        let Some(spec) = self.fast_int_hash.as_ref() else { return Ok(()) };
+        let key_col = spec.key_col;
+        let key_ty_oid = spec.key_ty_oid;
+        let naggs = spec.aggs.len();
+        let allow_spill = cfg!(not(target_arch = "wasm32"));
+        let hash_mem_limit = hash_mem(ex.cx).max(64 << 10);
+        let init_parts = hash_choose_num_partitions(1000.0, DEFAULT_HASH_ENTRY_SIZE, 0, hash_mem_limit).0;
+        let mut mem_limit = hash_agg_mem_limit(hash_mem_limit, init_parts);
+        let mut est_bytes: usize = 0;
+        let mut peak_mem: usize = 0;
+        let mut spill_mode = false;
+        let mut spill: Option<HashAggSpill> = None;
+
+        self.fast_state.clear();
+        self.fast_state.active = true;
+        let mut map = std::mem::take(&mut self.fast_state.map);
+        let mut null_group = self.fast_state.null_group;
+        let mut keys = std::mem::take(&mut self.fast_state.keys);
+        let mut accs = std::mem::take(&mut self.fast_state.accs);
+        let aggs_spec = spec.aggs.clone();
+
+        while let Some(row) = self.input.next(ex)? {
+            ex.tick(&mut self.ticks)?;
+            let key = extract_int_key_datum(&row, key_col)?;
+            let found = match key {
+                Some(k) => map.get(&k).copied(),
+                None => null_group,
+            };
+            if let Some(gi) = found {
+                let base = gi * naggs;
+                for i in 0..naggs {
+                    aggs_spec[i].step(&mut accs[base + i], &row)?;
+                }
+                continue;
+            }
+            if allow_spill && !spill_mode && !keys.is_empty() && est_bytes > mem_limit {
+                spill_mode = true;
+                let entry_size = (est_bytes as f64 / keys.len().max(1) as f64).max(DEFAULT_HASH_ENTRY_SIZE);
+                let (s, lim) = HashAggSpill::init(0, keys.len().max(64) as f64, entry_size, hash_mem_limit);
+                spill = Some(s);
+                mem_limit = lim;
+            }
+            if spill_mode {
+                if let Some(s) = spill.as_mut() {
+                    let hash = match key {
+                        Some(k) => hash_bytes_u32(&k.to_le_bytes()),
+                        None => hash_bytes_u32(&[]),
+                    };
+                    s.spill_tuple(&self.spill_disk, hash, &row)?;
+                }
+                continue;
+            }
+            let gi = keys.len();
+            keys.push(key);
+            let base = gi * naggs;
+            for i in 0..naggs {
+                let mut acc = aggs_spec[i].init();
+                aggs_spec[i].step(&mut acc, &row)?;
+                accs.push(acc);
+            }
+            let _ = base;
+            match key {
+                Some(k) => {
+                    map.insert(k, gi);
+                }
+                None => {
+                    null_group = Some(gi);
+                }
+            }
+            if self.tables[0].slot_order.is_some()
+                && let Some(procs) = self.sets[0].hash_procs.as_deref()
+            {
+                let kd = int_key_to_datum(key_ty_oid, key);
+                match tuple_hash(ex, &self.sets[0].key_cols, procs, std::slice::from_ref(&kd)) {
+                    Ok(h) => {
+                        if let Some(order) = self.tables[0].slot_order.as_mut() {
+                            order.insert(h, gi);
+                        }
+                    }
+                    Err(e) if e.sqlstate == pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED => {
+                        self.tables[0].slot_order = None;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            est_bytes = est_bytes.saturating_add(48 + naggs * 32);
+            peak_mem = peak_mem.max(est_bytes);
+        }
+
+        if spill_mode {
+            self.spill_stats.spilled = true;
+            if let Some(s) = spill {
+                s.finish(0, &mut self.spill_batches, &mut self.spill_stats)?;
+            }
+        }
+        self.spill_stats.peak_memory_bytes = self.spill_stats.peak_memory_bytes.max(peak_mem);
+        self.spill_stats.disk_kilobytes = self.spill_stats.disk_kilobytes.max(self.spill_disk.peak_block_kilobytes());
+        self.fast_state.map = map;
+        self.fast_state.null_group = null_group;
+        self.fast_state.keys = keys;
+        self.fast_state.accs = accs;
+        Ok(())
+    }
+
     /// Hashed mode (PG `agg_retrieve_hash_table`): emit in-memory groups, then refill from spilled batches.
     fn next_hashed(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         if !self.consumed {
-            self.consume(ex)?;
-            self.consumed = true;
+            if self.fast_plain.is_some() {
+                self.consume_fast_plain(ex)?;
+                self.consumed = true;
+                return Ok(self.fast_out.pop_front());
+            } else if self.fast_int_hash.is_some() {
+                self.consume_fast_int_hash(ex)?;
+                self.consumed = true;
+            } else {
+                self.consume(ex)?;
+                self.consumed = true;
+            }
+        }
+        if let Some(row) = self.fast_out.pop_front() {
+            return Ok(Some(row));
+        }
+        if self.fast_plain.is_some() {
+            return Ok(None);
+        }
+        if self.fast_state.active {
+            let Some(spec) = self.fast_int_hash.as_ref() else {
+                self.fast_state.active = false;
+                return Ok(None);
+            };
+            let naggs = spec.aggs.len();
+            let key_ty_oid = spec.key_ty_oid;
+            if self.emit_idx == 0 && self.tables[0].emit_order.is_none() {
+                self.tables[0].emit_order = self.tables[0].slot_order.as_ref().map(SimpleHashOrder::emit_order);
+            }
+            loop {
+                let pos = self.emit_idx;
+                let gi = match &self.tables[0].emit_order {
+                    Some(order) => match order.get(pos) {
+                        Some(&g) => g,
+                        None => break,
+                    },
+                    None => {
+                        if pos >= self.fast_state.keys.len() {
+                            break;
+                        }
+                        pos
+                    }
+                };
+                self.emit_idx += 1;
+                let mut out = Vec::with_capacity(1 + naggs);
+                out.push(int_key_to_datum(key_ty_oid, self.fast_state.keys[gi]));
+                let base = gi * naggs;
+                for i in 0..naggs {
+                    out.push(self.fast_state.accs[base + i].finalize()?);
+                }
+                if eval_opt_qual(ex, &self.having, &out)? {
+                    return Ok(Some(out));
+                }
+                self.removed += 1;
+            }
+            self.fast_state.clear();
+            self.emit_set = self.sets.len();
+            self.emit_idx = 0;
         }
         loop {
             while self.emit_set < self.sets.len() {
@@ -1962,6 +2591,8 @@ impl RowSource for AggregateOp {
             memory.clear();
         }
         self.consumed = false;
+        self.fast_state.clear();
+        self.fast_out.clear();
         for table in self.tables.iter_mut() {
             table.index.clear();
             table.unkeyed.clear();
@@ -2116,6 +2747,10 @@ mod tests {
             spill_disk: SpillDiskUsage::new(),
             spill_batches: Vec::new(),
             spill_stats: HashSpillStats { batches: 1, ..HashSpillStats::default() },
+            fast_plain: None,
+            fast_int_hash: None,
+            fast_state: FastIntHashState::default(),
+            fast_out: VecDeque::new(),
         })
     }
 
@@ -2654,5 +3289,59 @@ mod tests {
             assert_eq!(rows[1], vec![Datum::Text("".into()), Datum::Int8(1), Datum::Int8(3)]);
         }
         Ok(())
+    }
+
+    #[test]
+    fn fast_agg_int_overflow_and_float_edge_cases() {
+        // sum(int4) -> int8 overflow raises 22003 "bigint out of range" if final sum exceeds i64.
+        let mut s4 = FastAgg::SumInt4 { sum: i128::from(i64::MAX) + 1, has: true };
+        let err = s4.finalize().unwrap_err();
+        assert_eq!(err.sqlstate.code(), "22003");
+        assert_eq!(err.message, "bigint out of range");
+        s4 = FastAgg::SumInt4 { sum: i128::from(i32::MAX) * 3, has: true };
+        assert_eq!(s4.finalize().unwrap(), Datum::Int8(6_442_450_941));
+
+        // sum(int8) -> numeric handles i128 overflow seamlessly.
+        let spec8 = FastAggSpec::SumInt8 { col: 0 };
+        let mut s8 = FastAgg::SumInt8 { sum: i128::MAX - 2, has: true, overflow: None };
+        spec8.step(&mut s8, &[Datum::Int8(10)]).unwrap();
+        assert!(matches!(s8, FastAgg::SumInt8 { overflow: Some(_), .. }));
+        let want = arith::add(&Numeric::from_i128(i128::MAX - 2), &Numeric::from_i64(10)).unwrap();
+        assert_eq!(s8.finalize().unwrap(), Datum::Numeric(want));
+
+        // avg(int8) -> numeric handles i128 overflow seamlessly.
+        let spec_a8 = FastAggSpec::AvgInt8 { col: 0 };
+        let mut a8 = FastAgg::AvgInt { sum: i128::MAX, n: 1, overflow: None };
+        spec_a8.step(&mut a8, &[Datum::Int8(1)]).unwrap();
+        let want_avg = arith::div(
+            &arith::add(&Numeric::from_i128(i128::MAX), &Numeric::from_i64(1)).unwrap(),
+            &Numeric::from_i64(2),
+        )
+        .unwrap();
+        assert_eq!(a8.finalize().unwrap(), Datum::Numeric(want_avg));
+
+        // min/max(float8): NaN > +Inf, NaN ties replace, -0.0 / +0.0 ties replace.
+        let min_f8 = FastAggSpec::MinFloat8 { col: 0 };
+        let max_f8 = FastAggSpec::MaxFloat8 { col: 0 };
+        let f8 = |d: Datum| match d {
+            Datum::Float8(v) => v,
+            other => panic!("expected Float8, got {other:?}"),
+        };
+        let mut mn = min_f8.init();
+        min_f8.step(&mut mn, &[Datum::Float8(f64::NAN)]).unwrap();
+        min_f8.step(&mut mn, &[Datum::Float8(f64::INFINITY)]).unwrap();
+        assert_eq!(mn.finalize().unwrap(), Datum::Float8(f64::INFINITY));
+        min_f8.step(&mut mn, &[Datum::Float8(-0.0)]).unwrap();
+        min_f8.step(&mut mn, &[Datum::Float8(0.0)]).unwrap();
+        assert_eq!(f8(mn.finalize().unwrap()).to_bits(), 0.0f64.to_bits());
+        min_f8.step(&mut mn, &[Datum::Float8(-0.0)]).unwrap();
+        assert_eq!(f8(mn.finalize().unwrap()).to_bits(), (-0.0f64).to_bits());
+
+        let mut mx = max_f8.init();
+        max_f8.step(&mut mx, &[Datum::Float8(f64::INFINITY)]).unwrap();
+        max_f8.step(&mut mx, &[Datum::Float8(f64::NAN)]).unwrap();
+        assert!(f8(mx.finalize().unwrap()).is_nan());
+        max_f8.step(&mut mx, &[Datum::Float8(1.0)]).unwrap();
+        assert!(f8(mx.finalize().unwrap()).is_nan());
     }
 }

@@ -25,6 +25,7 @@
 //! `rescan(params)`: rescan the outer child; the build side is reused when the epoch is unchanged,
 //! otherwise rebuilt after rescanning the inner child.
 use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -36,7 +37,7 @@ use pgarbor_types::context::TypeEnv;
 use pgarbor_types::join_key::{join_key_type, widen_join_key};
 use pgarbor_types::keycodec::{encode_key_vec, KeyColumn};
 use pgarbor_types::physical::{max_align, PAGE_SIZE};
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::build::BuildCtx;
 use crate::eval::{eval, eval_exprs, eval_opt_qual};
@@ -431,9 +432,139 @@ impl Drop for SharedHandle {
     }
 }
 
+/// Fast deterministic hasher for integer join keys (no SipHash overhead).
+#[derive(Clone, Copy, Default)]
+struct FastIntBuildHasher;
+
+struct FastIntHasher(u64);
+
+impl BuildHasher for FastIntBuildHasher {
+    type Hasher = FastIntHasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastIntHasher(0)
+    }
+}
+
+impl Hasher for FastIntHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.write_u64(i as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, mut x: u64) {
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        self.0 = x ^ (x >> 31);
+    }
+}
+
+const NO_NEXT: usize = usize::MAX;
+
+#[inline]
+fn hash_int_key(key: Option<i64>) -> u32 {
+    match key {
+        Some(k) => hash_bytes_u32(&k.to_le_bytes()),
+        None => 0,
+    }
+}
+
+#[inline]
+fn extract_int_key(row: &[Datum], col: usize) -> Result<Option<i64>> {
+    match row.get(col) {
+        Some(Datum::Null) | None => Ok(None),
+        Some(Datum::Int2(v)) => Ok(Some(i64::from(*v))),
+        Some(Datum::Int4(v)) => Ok(Some(i64::from(*v))),
+        Some(Datum::Int8(v)) => Ok(Some(*v)),
+        Some(other) => Err(PgError::internal(format!("expected integer join key, got {other:?}"))),
+    }
+}
+
+/// PG `ExecHashIncreaseNumBatches` for the single-integer-key fast path (intrusive chain).
+fn increase_num_batches_int(
+    spill: &mut SpillState,
+    table: &mut HashMap<i64, usize, FastIntBuildHasher>,
+    next_link: &mut Vec<usize>,
+    entry_keys: &mut Vec<Option<i64>>,
+    entries: &mut Vec<InnerEntry>,
+) -> Result<()> {
+    if !spill.grow_enabled || spill.nbatch >= MAX_BATCHES {
+        spill.grow_enabled = false;
+        return Ok(());
+    }
+    if spill.space_allowed <= spill.nbatch.saturating_mul(2 * PAGE_SIZE) {
+        spill.space_allowed = spill.space_allowed.saturating_mul(2);
+        return Ok(());
+    }
+    let new_nbatch = spill.nbatch.saturating_mul(2);
+    let cur_batch = spill.cur_batch;
+    let total = entries.len();
+    let to_move = spill
+        .entry_hashes
+        .iter()
+        .filter(|&&h| batch_of(h, spill.nbuckets, new_nbatch) != cur_batch)
+        .count();
+    if to_move == 0 || to_move == total {
+        spill.grow_enabled = false;
+        return Ok(());
+    }
+    spill.nbatch = new_nbatch;
+    spill.inner_spills.resize_with(new_nbatch, SpillSlot::empty);
+    spill.outer_spills.resize_with(new_nbatch, SpillSlot::empty);
+
+    let old_entries = std::mem::take(entries);
+    let old_keys = std::mem::take(entry_keys);
+    let old_hashes = std::mem::take(&mut spill.entry_hashes);
+    let old_sizes = std::mem::take(&mut spill.entry_sizes);
+    next_link.clear();
+    table.clear();
+
+    let mut new_mem = 0usize;
+    for (((entry, key), hash), size) in old_entries.into_iter().zip(old_keys).zip(old_hashes).zip(old_sizes) {
+        let b = batch_of(hash, spill.nbuckets, new_nbatch);
+        if b == cur_batch {
+            let idx = entries.len();
+            entries.push(entry);
+            entry_keys.push(key);
+            if let Some(k) = key {
+                let prev = table.insert(k, idx).unwrap_or(NO_NEXT);
+                next_link.push(prev);
+            } else {
+                next_link.push(NO_NEXT);
+            }
+            spill.entry_hashes.push(hash);
+            spill.entry_sizes.push(size);
+            new_mem = new_mem.saturating_add(size);
+        } else {
+            spill.inner_spills[b].push(&spill.disk, new_nbatch, hash, &entry.row)?;
+        }
+    }
+    spill.batch_mem_used = new_mem;
+    spill.record_peak();
+    Ok(())
+}
+
 /// Backing storage for either a local single-worker table or a shared parallel table.
 enum TableData {
     Local { table: HashMap<Vec<u8>, Vec<usize>>, entries: Vec<InnerEntry> },
+    /// Single-integer-key table with intrusive newest-first chains (zero per-bucket `Vec` allocs).
+    LocalInt {
+        table: HashMap<i64, usize, FastIntBuildHasher>,
+        next_link: Vec<usize>,
+        entries: Vec<InnerEntry>,
+    },
     Shared(Arc<SharedBuilt>),
 }
 
@@ -445,6 +576,7 @@ impl TableData {
     fn len(&self) -> usize {
         match self {
             TableData::Local { entries, .. } => entries.len(),
+            TableData::LocalInt { entries, .. } => entries.len(),
             TableData::Shared(built) => built.rows.len(),
         }
     }
@@ -456,28 +588,51 @@ impl TableData {
     fn bucket(&self, key: &[u8]) -> Option<&[usize]> {
         match self {
             TableData::Local { table, .. } => table.get(key).map(Vec::as_slice),
+            TableData::LocalInt { .. } => None,
             TableData::Shared(built) => built.table.get(key).map(Vec::as_slice),
         }
     }
 
+    #[inline]
+    fn int_head(&self, key: i64) -> usize {
+        match self {
+            TableData::LocalInt { table, .. } => table.get(&key).copied().unwrap_or(NO_NEXT),
+            _ => NO_NEXT,
+        }
+    }
+
+    #[inline]
+    fn int_next(&self, idx: usize) -> usize {
+        match self {
+            TableData::LocalInt { next_link, .. } => next_link.get(idx).copied().unwrap_or(NO_NEXT),
+            _ => NO_NEXT,
+        }
+    }
+
+    #[inline]
     fn row(&self, idx: usize) -> &[Datum] {
         match self {
             TableData::Local { entries, .. } => &entries[idx].row,
+            TableData::LocalInt { entries, .. } => &entries[idx].row,
             TableData::Shared(built) => &built.rows[idx],
         }
     }
 
+    #[inline]
     fn is_matched(&self, idx: usize) -> bool {
         match self {
             TableData::Local { entries, .. } => entries[idx].matched,
+            TableData::LocalInt { entries, .. } => entries[idx].matched,
             TableData::Shared(built) => built.matched[idx].load(Ordering::Acquire),
         }
     }
 
     /// Mark `idx` matched and return `true` iff this call transitioned it from unmatched to matched.
+    #[inline]
     fn mark_matched(&mut self, idx: usize) -> bool {
         match self {
             TableData::Local { entries, .. } => !std::mem::replace(&mut entries[idx].matched, true),
+            TableData::LocalInt { entries, .. } => !std::mem::replace(&mut entries[idx].matched, true),
             TableData::Shared(built) => !built.matched[idx].swap(true, Ordering::AcqRel),
         }
     }
@@ -487,10 +642,13 @@ impl TableData {
     }
 
     fn reset_matched_local(&mut self) {
-        if let TableData::Local { entries, .. } = self {
-            for entry in entries.iter_mut() {
-                entry.matched = false;
+        match self {
+            TableData::Local { entries, .. } | TableData::LocalInt { entries, .. } => {
+                for entry in entries.iter_mut() {
+                    entry.matched = false;
+                }
             }
+            TableData::Shared(_) => {}
         }
     }
 }
@@ -498,10 +656,12 @@ impl TableData {
 /// The outer row currently being probed.
 struct Probe {
     row: Row,
-    /// Key bytes of the outer row; `None` when a key value is NULL (no candidates).
+    /// Key bytes of the outer row; `None` when a key value is NULL (or using `int_cand`).
     key: Option<Vec<u8>>,
-    /// Next position in the candidate bucket.
+    /// Next position in the candidate bucket (`TableData::Local` / `Shared`).
     next_cand: usize,
+    /// Next entry index in the intrusive chain (`TableData::LocalInt`); `NO_NEXT` when exhausted.
+    int_cand: usize,
     /// Some candidate satisfied the residual qual.
     matched: bool,
 }
@@ -568,6 +728,11 @@ struct HashJoinOp {
     hash_mem_limit: Option<usize>,
     /// Multi-batch grace hybrid hash join state (native single-worker keyed joins only).
     spill: Option<SpillState>,
+    /// Fast path for single-integer-key joins: `(outer_col, inner_col)` when both keys are direct
+    /// `InputRef`s widening losslessly to `INT2`/`INT4`/`INT8`.
+    int_key: Option<(usize, usize)>,
+    /// Planner estimate of inner rows (for pre-sizing hash table without rehashing).
+    expected_inner_rows: usize,
 }
 
 /// Resolve a user-defined base type (e.g. `int8alias1` with `input = int8in`) to its underlying
@@ -698,6 +863,8 @@ impl HashJoinOp {
             tail_order: Vec::new(),
             hash_mem_limit: None,
             spill: None,
+            int_key: None,
+            expected_inner_rows: 1024,
         })
     }
 
@@ -776,6 +943,21 @@ impl HashJoinOp {
             self.built_epoch = ex.epoch();
             return Ok(());
         }
+        if self.shared.is_none()
+            && self.key_cols.len() == 1
+            && self.key_cols[0].collation == 0
+            && matches!(self.key_cols[0].ty.oid, oids::INT2 | oids::INT4 | oids::INT8)
+            && matches!(self.outer_keys[0].kind, ExprKind::InputRef(_))
+            && matches!(self.inner_keys[0].kind, ExprKind::InputRef(_))
+            && matches!(self.outer_keys[0].ty.oid, oids::INT2 | oids::INT4 | oids::INT8)
+            && matches!(self.inner_keys[0].ty.oid, oids::INT2 | oids::INT4 | oids::INT8)
+        {
+            if let (ExprKind::InputRef(oc), ExprKind::InputRef(ic)) = (&self.outer_keys[0].kind, &self.inner_keys[0].kind) {
+                self.int_key = Some((*oc as usize, *ic as usize));
+                return self.build_int(ex, *ic as usize);
+            }
+        }
+        self.int_key = None;
         let mut table: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
         let mut entries: Vec<InnerEntry> = Vec::new();
         let tail_nbuckets = self.tail_nbuckets.filter(|_| !self.keyless_inner_first() && self.need_tail);
@@ -895,6 +1077,153 @@ impl HashJoinOp {
         Ok(())
     }
 
+    /// Single-integer-key build using `HashMap<i64, usize, FastIntBuildHasher>` + intrusive chain.
+    fn build_int(&mut self, ex: &mut Executor, inner_col: usize) -> Result<()> {
+        let init_cap = self
+            .measured
+            .as_ref()
+            .map_or(self.expected_inner_rows, |(_, s)| s.buckets().max(self.expected_inner_rows))
+            .clamp(16, 1 << 20);
+        let mut table: HashMap<i64, usize, FastIntBuildHasher> =
+            HashMap::with_capacity_and_hasher(init_cap.min(1 << 20), FastIntBuildHasher);
+        let mut next_link: Vec<usize> = Vec::with_capacity(init_cap.min(1 << 20));
+        let mut entries: Vec<InnerEntry> = Vec::with_capacity(init_cap.min(1 << 20));
+        let mut entry_keys: Vec<Option<i64>> = Vec::new();
+        let tail_nbuckets = self.tail_nbuckets.filter(|_| !self.keyless_inner_first() && self.need_tail);
+        let key_types: Vec<TypeId> = self.key_cols.iter().map(|k| k.ty).collect();
+        let mut tail_buckets: Vec<(usize, usize)> = Vec::new();
+        let mut measured_sizes: Option<Vec<usize>> = self.measured.as_ref().map(|_| Vec::new());
+        let mut measured_hashes: Vec<u32> = Vec::new();
+        let mut measure_ok = self.measured.is_some();
+
+        let mut spill = if self.spill_enabled() {
+            let allowed = self.hash_mem_limit.unwrap_or_else(|| hash_mem(ex.cx));
+            let (nbuckets, nbatch) = self
+                .measured
+                .as_ref()
+                .map_or((1024, 1), |(_, size)| (size.buckets(), size.batches()));
+            Some(SpillState::new(nbuckets, nbatch, allowed))
+        } else {
+            None
+        };
+
+        while let Some(row) = self.inner.next(ex)? {
+            ex.tick(&mut self.ticks)?;
+            let key = extract_int_key(&row, inner_col)?;
+            if key.is_none() && !self.need_tail {
+                continue;
+            }
+            if measure_ok {
+                if let (Some((types, _)), Some(sizes)) = (&self.measured, &mut measured_sizes) {
+                    match raw_minimal_tuple(ex.cx, types, &row) {
+                        Some(tuple) => {
+                            sizes.push(tuple + hash_join_space::TUPLE_OVERHEAD);
+                            let vd = match key {
+                                Some(k) => widen_join_key(
+                                    match key_types[0].oid {
+                                        oids::INT2 => Datum::Int2(k as i16),
+                                        oids::INT4 => Datum::Int4(k as i32),
+                                        _ => Datum::Int8(k),
+                                    },
+                                    key_types[0],
+                                ),
+                                None => Datum::Null,
+                            };
+                            measured_hashes.push(hash_join_space::hash_keys(ex, &key_types, &[vd])?);
+                        }
+                        None => measure_ok = false,
+                    }
+                }
+            }
+            let hash = hash_int_key(key);
+            if let Some(sp) = spill.as_mut() {
+                sp.total_inner_rows += 1;
+                let b = batch_of(hash, sp.nbuckets, sp.nbatch);
+                if b != 0 {
+                    sp.inner_spills[b].push(&sp.disk, sp.nbatch, hash, &row)?;
+                    continue;
+                }
+                let entry_size = estimate_row_bytes(&row).saturating_add(HASH_ENTRY_OVERHEAD);
+                let idx = entries.len();
+                entries.push(InnerEntry { row, matched: false });
+                entry_keys.push(key);
+                if let Some(k) = key {
+                    let prev = table.insert(k, idx).unwrap_or(NO_NEXT);
+                    next_link.push(prev);
+                    if let Some(nbuckets) = tail_nbuckets {
+                        if sp.nbatch == 1 {
+                            let vd = match key_types[0].oid {
+                                oids::INT2 => Datum::Int2(k as i16),
+                                oids::INT4 => Datum::Int4(k as i32),
+                                _ => Datum::Int8(k),
+                            };
+                            let h = hash_join_space::hash_keys(ex, &key_types, &[vd])?;
+                            tail_buckets.push(((h as usize) & (nbuckets - 1), idx));
+                        }
+                    }
+                } else {
+                    next_link.push(NO_NEXT);
+                    if tail_nbuckets.is_some() && sp.nbatch == 1 {
+                        tail_buckets.push((0, idx));
+                    }
+                }
+                sp.entry_hashes.push(hash);
+                sp.entry_sizes.push(entry_size);
+                sp.batch_mem_used = sp.batch_mem_used.saturating_add(entry_size);
+                sp.record_peak();
+                if sp.needs_split() {
+                    increase_num_batches_int(sp, &mut table, &mut next_link, &mut entry_keys, &mut entries)?;
+                }
+            } else {
+                let idx = entries.len();
+                entries.push(InnerEntry { row, matched: false });
+                if let Some(k) = key {
+                    let prev = table.insert(k, idx).unwrap_or(NO_NEXT);
+                    next_link.push(prev);
+                    if let Some(nbuckets) = tail_nbuckets {
+                        let vd = match key_types[0].oid {
+                            oids::INT2 => Datum::Int2(k as i16),
+                            oids::INT4 => Datum::Int4(k as i32),
+                            _ => Datum::Int8(k),
+                        };
+                        let h = hash_join_space::hash_keys(ex, &key_types, &[vd])?;
+                        tail_buckets.push(((h as usize) & (nbuckets - 1), idx));
+                    }
+                } else {
+                    next_link.push(NO_NEXT);
+                    if tail_nbuckets.is_some() {
+                        tail_buckets.push((0, idx));
+                    }
+                }
+            }
+        }
+        let spilled = spill.as_ref().is_some_and(|s| s.nbatch > 1);
+        self.tail_order = if !spilled && tail_nbuckets.is_some() {
+            tail_buckets.sort_unstable_by_key(|&(bucket, idx)| (bucket, std::cmp::Reverse(idx)));
+            tail_buckets.into_iter().map(|(_, idx)| idx).collect()
+        } else {
+            Vec::new()
+        };
+        self.built = true;
+        self.built_epoch = ex.epoch();
+        if let Some((_, size)) = &self.measured {
+            if let Some(sizes) = measured_sizes.filter(|_| measure_ok) {
+                let built = hash_join_space::report(*size, &sizes, || Ok(measured_hashes))?;
+                self.report = Some(self.prior_report.map_or(built, |before| before.and(built)));
+            } else {
+                self.report = None;
+            }
+        } else if spilled {
+            if let Some(sp) = &spill {
+                let built = sp.report();
+                self.report = Some(self.prior_report.map_or(built, |before| before.and(built)));
+            }
+        }
+        self.spill = spill;
+        self.data = TableData::LocalInt { table, next_link, entries };
+        Ok(())
+    }
+
     /// Advance from `cur_batch` to the next batch with work to do (PG `ExecHashJoinNewBatch`).
     /// Returns `true` if a batch was loaded into `self.data` and `Phase::Probe` should resume.
     fn advance_batch(&mut self, ex: &mut Executor) -> Result<bool> {
@@ -927,45 +1256,86 @@ impl HashJoinOp {
                 None => None,
             };
 
-            let mut table: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
-            let mut entries: Vec<InnerEntry> = Vec::new();
-            if let Some(mut reader) = inner_reader {
-                while let Some((hash, row)) = reader.next()? {
-                    ex.tick(&mut self.ticks)?;
-                    let Some(sp) = self.spill.as_mut() else { break };
-                    let b = batch_of(hash, sp.nbuckets, sp.nbatch);
-                    if b != next_batch {
-                        sp.inner_spills[b].push(&sp.disk, sp.nbatch, hash, &row)?;
-                        continue;
-                    }
-                    let encoded = eval_key(ex, &self.inner_keys, &self.key_cols, &row)?;
-                    if encoded.is_none() && !self.need_tail {
-                        continue;
-                    }
-                    let entry_size = estimate_row_bytes(&row)
-                        .saturating_add(encoded.as_deref().map_or(0, <[u8]>::len))
-                        .saturating_add(HASH_ENTRY_OVERHEAD);
-                    let idx = entries.len();
-                    entries.push(InnerEntry { row, matched: false });
-                    if let Some(key) = encoded {
-                        table.entry(key).or_default().push(idx);
-                    }
-                    sp.entry_hashes.push(hash);
-                    sp.entry_sizes.push(entry_size);
-                    sp.batch_mem_used = sp.batch_mem_used.saturating_add(entry_size);
-                    sp.record_peak();
-                    if sp.needs_split() {
-                        increase_num_batches(sp, &mut table, &mut entries)?;
+            let data = if let Some((_, inner_col)) = self.int_key {
+                let mut table: HashMap<i64, usize, FastIntBuildHasher> = HashMap::with_hasher(FastIntBuildHasher);
+                let mut next_link: Vec<usize> = Vec::new();
+                let mut entries: Vec<InnerEntry> = Vec::new();
+                let mut entry_keys: Vec<Option<i64>> = Vec::new();
+                if let Some(mut reader) = inner_reader {
+                    while let Some((hash, row)) = reader.next()? {
+                        ex.tick(&mut self.ticks)?;
+                        let Some(sp) = self.spill.as_mut() else { break };
+                        let b = batch_of(hash, sp.nbuckets, sp.nbatch);
+                        if b != next_batch {
+                            sp.inner_spills[b].push(&sp.disk, sp.nbatch, hash, &row)?;
+                            continue;
+                        }
+                        let key = extract_int_key(&row, inner_col)?;
+                        if key.is_none() && !self.need_tail {
+                            continue;
+                        }
+                        let entry_size = estimate_row_bytes(&row).saturating_add(HASH_ENTRY_OVERHEAD);
+                        let idx = entries.len();
+                        entries.push(InnerEntry { row, matched: false });
+                        entry_keys.push(key);
+                        if let Some(k) = key {
+                            let prev = table.insert(k, idx).unwrap_or(NO_NEXT);
+                            next_link.push(prev);
+                        } else {
+                            next_link.push(NO_NEXT);
+                        }
+                        sp.entry_hashes.push(hash);
+                        sp.entry_sizes.push(entry_size);
+                        sp.batch_mem_used = sp.batch_mem_used.saturating_add(entry_size);
+                        sp.record_peak();
+                        if sp.needs_split() {
+                            increase_num_batches_int(sp, &mut table, &mut next_link, &mut entry_keys, &mut entries)?;
+                        }
                     }
                 }
-            }
+                TableData::LocalInt { table, next_link, entries }
+            } else {
+                let mut table: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+                let mut entries: Vec<InnerEntry> = Vec::new();
+                if let Some(mut reader) = inner_reader {
+                    while let Some((hash, row)) = reader.next()? {
+                        ex.tick(&mut self.ticks)?;
+                        let Some(sp) = self.spill.as_mut() else { break };
+                        let b = batch_of(hash, sp.nbuckets, sp.nbatch);
+                        if b != next_batch {
+                            sp.inner_spills[b].push(&sp.disk, sp.nbatch, hash, &row)?;
+                            continue;
+                        }
+                        let encoded = eval_key(ex, &self.inner_keys, &self.key_cols, &row)?;
+                        if encoded.is_none() && !self.need_tail {
+                            continue;
+                        }
+                        let entry_size = estimate_row_bytes(&row)
+                            .saturating_add(encoded.as_deref().map_or(0, <[u8]>::len))
+                            .saturating_add(HASH_ENTRY_OVERHEAD);
+                        let idx = entries.len();
+                        entries.push(InnerEntry { row, matched: false });
+                        if let Some(key) = encoded {
+                            table.entry(key).or_default().push(idx);
+                        }
+                        sp.entry_hashes.push(hash);
+                        sp.entry_sizes.push(entry_size);
+                        sp.batch_mem_used = sp.batch_mem_used.saturating_add(entry_size);
+                        sp.record_peak();
+                        if sp.needs_split() {
+                            increase_num_batches(sp, &mut table, &mut entries)?;
+                        }
+                    }
+                }
+                TableData::Local { table, entries }
+            };
 
             let outer_finished = match &mut self.spill {
                 Some(sp) => sp.outer_spills[next_batch].finish()?,
                 None => None,
             };
             let current_nbatch = self.spill.as_ref().map_or(1, |s| s.nbatch);
-            if entries.is_empty() && !pads_outer {
+            if data.is_empty() && !pads_outer {
                 // Inner batch is empty and unmatched outer rows are not emitted.
                 // Still forward any outer rows that belong to a higher batch if `nbatch` grew
                 // after `outer_spills[next_batch]` was first written.
@@ -985,7 +1355,7 @@ impl HashJoinOp {
                 continue;
             }
 
-            self.data = TableData::Local { table, entries };
+            self.data = data;
             if let Some(sp) = &mut self.spill {
                 sp.outer_reader = outer_finished.map(|(r, _)| r);
                 if self.measured.is_none() {
@@ -998,7 +1368,8 @@ impl HashJoinOp {
     }
 
     /// Pull the next outer row destined for `cur_batch`, spilling rows for higher batches.
-    fn next_outer_for_batch(&mut self, ex: &mut Executor) -> Result<Option<(Row, Option<Vec<u8>>)>> {
+    #[inline]
+    fn next_outer_for_batch(&mut self, ex: &mut Executor) -> Result<Option<(Row, Option<Vec<u8>>, usize)>> {
         loop {
             let cur_batch = self.spill.as_ref().map_or(0, |s| s.cur_batch);
             if cur_batch == 0 {
@@ -1006,6 +1377,21 @@ impl HashJoinOp {
                 let Some(row) = maybe_row else {
                     return Ok(None);
                 };
+                if let Some((outer_col, _)) = self.int_key {
+                    let key = extract_int_key(&row, outer_col)?;
+                    if let Some(sp) = self.spill.as_mut() {
+                        if sp.nbatch > 1 {
+                            let hash = hash_int_key(key);
+                            let b = batch_of(hash, sp.nbuckets, sp.nbatch);
+                            if b != 0 {
+                                sp.outer_spills[b].push(&sp.disk, sp.nbatch, hash, &row)?;
+                                continue;
+                            }
+                        }
+                    }
+                    let head = key.map_or(NO_NEXT, |k| self.data.int_head(k));
+                    return Ok(Some((row, None, head)));
+                }
                 let key = eval_key(ex, &self.outer_keys, &self.key_cols, &row)?;
                 if let Some(sp) = self.spill.as_mut() {
                     if sp.nbatch > 1 {
@@ -1017,7 +1403,7 @@ impl HashJoinOp {
                         }
                     }
                 }
-                return Ok(Some((row, key)));
+                return Ok(Some((row, key, NO_NEXT)));
             }
             let next_spilled = match &mut self.spill {
                 Some(sp) => match &mut sp.outer_reader {
@@ -1037,8 +1423,13 @@ impl HashJoinOp {
                     continue;
                 }
             }
+            if let Some((outer_col, _)) = self.int_key {
+                let key = extract_int_key(&row, outer_col)?;
+                let head = key.map_or(NO_NEXT, |k| self.data.int_head(k));
+                return Ok(Some((row, None, head)));
+            }
             let key = eval_key(ex, &self.outer_keys, &self.key_cols, &row)?;
-            return Ok(Some((row, key)));
+            return Ok(Some((row, key, NO_NEXT)));
         }
     }
 }
@@ -1096,7 +1487,7 @@ impl RowSource for HashJoinOp {
             let mut probe = match self.probe.take() {
                 Some(p) => p,
                 None => match self.next_outer_for_batch(ex)? {
-                    Some((row, key)) => Probe { row, key, next_cand: 0, matched: false },
+                    Some((row, key, int_cand)) => Probe { row, key, next_cand: 0, int_cand, matched: false },
                     None => {
                         if self.need_tail && !self.data.is_empty() && !self.keyless_inner_first() {
                             let emit_tail = match &mut self.shared {
@@ -1127,6 +1518,14 @@ impl RowSource for HashJoinOp {
             let keyless_full = self.join_type == JoinType::Full && self.outer_keys.is_empty() && self.inner_keys.is_empty();
             let cand = if self.keyless_inner_first() {
                 None
+            } else if matches!(self.data, TableData::LocalInt { .. }) {
+                if probe.int_cand == NO_NEXT {
+                    None
+                } else {
+                    let idx = probe.int_cand;
+                    probe.int_cand = self.data.int_next(idx);
+                    Some(idx)
+                }
             } else {
                 probe
                     .key
@@ -1164,8 +1563,7 @@ impl RowSource for HashJoinOp {
                         probe.matched = true;
                         match self.join_type {
                             JoinType::Semi => {
-                                self.pending.push_back(std::mem::take(&mut probe.row));
-                                keep = false;
+                                return Ok(Some(probe.row));
                             }
                             JoinType::Anti => {
                                 // A match disqualifies the outer row: nothing is emitted for it.
@@ -1174,15 +1572,23 @@ impl RowSource for HashJoinOp {
                             JoinType::RightSemi => {
                                 // Emit each matching inner row at most once, even across parallel workers.
                                 if first_match {
-                                    self.pending.push_back(self.data.row(idx).to_vec());
+                                    let out = self.data.row(idx).to_vec();
+                                    self.probe = Some(probe);
+                                    return Ok(Some(out));
                                 }
                             }
                             JoinType::RightAnti => {
                                 // Keep scanning the bucket so every matching inner row gets marked.
                             }
                             _ => {
+                                if probe.int_cand == NO_NEXT && matches!(self.data, TableData::LocalInt { .. }) {
+                                    let mut row = probe.row;
+                                    row.extend(self.data.row(idx).iter().cloned());
+                                    return Ok(Some(row));
+                                }
                                 let row = concat(&probe.row, self.data.row(idx));
-                                self.pending.push_back(row);
+                                self.probe = Some(probe);
+                                return Ok(Some(row));
                             }
                         }
                     }
@@ -1197,9 +1603,9 @@ impl RowSource for HashJoinOp {
                             JoinType::Left | JoinType::Full => {
                                 let mut row = probe.row;
                                 row.extend(std::iter::repeat_n(Datum::Null, self.inner_width));
-                                self.pending.push_back(row);
+                                return Ok(Some(row));
                             }
-                            JoinType::Anti => self.pending.push_back(probe.row),
+                            JoinType::Anti => return Ok(Some(probe.row)),
                             _ => {}
                         }
                     }
@@ -1341,6 +1747,7 @@ pub fn build_hash_join(node: &PlanNode, n: &HashJoinNode, b: &mut BuildCtx) -> R
     }
     let mem_limit = hash_mem(b.cx);
     op.hash_mem_limit = Some(mem_limit);
+    op.expected_inner_rows = (n.inner.est.rows.max(1.0) as usize).clamp(16, 1 << 20);
     if n.join_type == JoinType::Full && op.shared.is_none() && !n.outer_keys.is_empty() {
         let skew = matches!(n.outer_keys.as_slice(), [key] if matches!(key.kind, ExprKind::InputRef(_)));
         op.tail_nbuckets = Some(choose_hash_buckets(n.inner.est.rows, n.inner.est.width as usize, mem_limit, skew));
