@@ -12,7 +12,13 @@ type Security = {
   password: boolean;
   github: boolean;
   linked: boolean;
-  sessions: { current: boolean; createdAt: string; expiresAt: string }[];
+  sessions: {
+    id: string;
+    device: string;
+    current: boolean;
+    createdAt: string;
+    expiresAt: string;
+  }[];
   passkeys: { id: string; name: string | null; createdAt: string | null }[];
 };
 
@@ -58,6 +64,12 @@ export function AccountSecurity({
       headers,
       body: JSON.stringify(body),
     });
+    if (path === "security/session" && res.status === 404) {
+      await refresh();
+      throw Error(
+        "That session is no longer active. The list has been refreshed.",
+      );
+    }
     if (res.status === 429)
       throw Error("Too many attempts. Wait a minute and retry.");
     if (!res.ok)
@@ -137,17 +149,70 @@ export function AccountSecurity({
             <h2 className="font-semibold">
               Active sessions ({info.sessions.length})
             </h2>
-            <ul className="grid gap-2 max-h-40 overflow-auto">
-              {info.sessions.map((s, i) => (
-                <li key={i}>
-                  {s.current ? "This session" : "Other session"} ·{" "}
-                  {new Date(s.createdAt).toLocaleString()}
+            <p className="text-xs text-muted-foreground">
+              Browser names are estimates. Check when each session started.
+            </p>
+            <ul className="grid gap-2 max-h-72 overflow-auto">
+              {info.sessions.map((s) => (
+                <li key={s.id} className="rounded-lg border p-3 grid gap-1">
+                  <div className="font-medium">
+                    {s.device}
+                    {s.current && (
+                      <span className="ml-2 text-xs text-muted-foreground">
+                        This session
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-xs text-muted-foreground">
+                    Started {new Date(s.createdAt).toLocaleString()}
+                  </div>
                   <div className="text-xs text-muted-foreground">
                     Expires {new Date(s.expiresAt).toLocaleString()}
                   </div>
+                  {!s.current && (
+                    <Button
+                      className="mt-1 justify-self-start"
+                      size="sm"
+                      variant="outline"
+                      disabled={busy}
+                      aria-label={
+                        "Sign out " +
+                        s.device +
+                        " started " +
+                        new Date(s.createdAt).toLocaleString()
+                      }
+                      onClick={() => {
+                        if (
+                          confirm(
+                            "Sign out " +
+                              s.device +
+                              " started " +
+                              new Date(s.createdAt).toLocaleString() +
+                              "? Unsaved work on that device could be lost.",
+                          )
+                        )
+                          update(
+                            () => post("security/session", { id: s.id }),
+                            "Session signed out",
+                          );
+                      }}
+                    >
+                      Sign out device
+                    </Button>
+                  )}
                 </li>
               ))}
             </ul>
+            <Button
+              variant="outline"
+              disabled={busy}
+              onClick={() => {
+                setMessage("");
+                void perform(refresh);
+              }}
+            >
+              Refresh sessions
+            </Button>
             <Button
               variant="outline"
               disabled={busy || !info.sessions.some((s) => !s.current)}

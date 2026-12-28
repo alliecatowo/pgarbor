@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { userAgentFromString } from "next/server";
 import { freeOrigin } from "@/lib/free";
 const empty = (status: number) =>
   new Response(null, { status, headers: { "cache-control": "no-store" } });
@@ -39,6 +40,37 @@ async function handle(request: Request) {
       request.headers.get("x-vercel-forwarded-for")?.split(",")[0].trim() ||
       "127.0.0.1",
   });
+  if (
+    callback ||
+    /^\/api\/free\/(sign-up|sign-in|passkey|login)\//.test(url.pathname) ||
+    url.pathname === "/api/free/change-password"
+  ) {
+    const { browser, os } = userAgentFromString(
+      (request.headers.get("user-agent") || "").slice(0, 512),
+    );
+    const family = [
+      "Chrome",
+      "Firefox",
+      "Safari",
+      "Mobile Safari",
+      "Edge",
+      "Opera",
+      "Samsung Internet",
+    ].find((name) => name === browser.name);
+    const system = [
+      "Windows",
+      "Mac OS",
+      "Linux",
+      "Android",
+      "iOS",
+      "Chromium OS",
+      "Ubuntu",
+    ].find((name) => name === os.name);
+    headers.set(
+      "user-agent",
+      "PGArbor/1 " + (family || "Browser") + (system ? " on " + system : ""),
+    );
+  }
   for (const name of [
     "content-type",
     "origin",
