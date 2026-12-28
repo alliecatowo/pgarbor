@@ -276,6 +276,7 @@ try {
       "/initial-password",
       "/github",
       "/security",
+      "/security/recovery",
     ])
       assert.equal((await studio.send(path, {})).status, 403);
     assert.equal(

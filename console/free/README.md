@@ -10,6 +10,12 @@ Set independent random Worker secrets AUTH_SECRET and GATEWAY. Set PGARBOR_FREE_
 
 Usernames are mapped to internal addresses under users.pgarbor.invalid. Never deliver email to those addresses or auto-link another identity by username. Optional email sign-in keeps a separate, explicitly verified address on personal accounts. Existing workplace OIDC is configured in the [tenant guide](../README.md). Issuing Login with PGArbor tokens to third-party apps still requires client registration, consent, revocation and a separate issuer.
 
+## Personal password recovery
+
+Apply migration 0026 before deploying the gateway, then deploy the console. The gateway uses Better Auth's configured password verifier and hasher. The database stores one SHA-256 digest of a random 32-byte recovery secret per owner. A conditional credential update checks the digest and expiry again after hashing. The update trigger deletes the recovery row on any password update. The existing email trigger cancels pending links. The same D1 batch removes sessions only when the account holds the freshly generated salted hash. Account deletion cascades to the recovery row. Leave the migration installed during rollback.
+
+Run `mise exec -- node console/scripts/account-recovery-check.mjs` for the Worker lifecycle, including simultaneous attempts. After `mise run site`, run `mise exec -- node console/scripts/email-login-browser.mjs` for the local mobile flow. A production check with `mise exec -- node console/scripts/account-recovery-browser.mjs https://pgarbor.vercel.app` creates a disposable account, resets its password, signs back in and requests deletion. Verify the deletion response. Never collect a user's recovery code in support tickets.
+
 ## Email sign-in
 
 Apply migration 0025 before deploying the gateway. The default deployment has no sending binding or sender. It hides email enrollment and sign-in. Revocation stays available to a user who enrolled before delivery was disabled.
