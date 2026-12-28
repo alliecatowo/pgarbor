@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { randomBytes } from "node:crypto";
 import { chromium, expect } from "@playwright/test";
 import worker from "../free/worker.mjs";
-import { env } from "./email-login-fixture.mjs";
+import { db, env } from "./email-login-fixture.mjs";
 import { readFileSync } from "node:fs";
 await import("../free/prepare-sql.mjs");
 const { run } = await import("../free/compute/run.mjs");
@@ -79,17 +79,21 @@ try {
     if (ready?.email) break;
     await delay(200);
   }
-  // Exercise save history against the same isolated Next and gateway stack.
-  const drill = spawn(
-    process.execPath,
-    [
-      fileURLToPath(new URL("./cloud-recovery-check.mjs", import.meta.url)),
-      env.ORIGIN,
-      "--history",
-    ],
-    { stdio: "inherit" },
-  );
-  if ((await once(drill, "exit"))[0] !== 0) throw Error("History drill failed");
+  // Exercise real Next routing and gateway isolation in the CI browser.
+  for (const [script, ...args] of [
+    ["cloud-recovery-check.mjs", "--history"],
+    ["cloud-metrics-check.mjs"],
+  ]) {
+    const drill = spawn(
+      process.execPath,
+      [fileURLToPath(new URL(script, import.meta.url)), env.ORIGIN, ...args],
+      { stdio: "inherit" },
+    );
+    if ((await once(drill, "exit"))[0] !== 0) throw Error(script + " failed");
+    // Independent test suites share one loopback IP and an in-memory DB.
+    // Keep the real throttle active within each suite.
+    db.exec('DELETE FROM "rateLimit"');
+  }
   browser = await chromium.launch({
     channel: process.env.CHROME_CHANNEL || "chrome",
   });
