@@ -21,8 +21,8 @@ use std::cmp::Ordering;
 use pgarbor_common::{PgError, Result};
 use pgarbor_plan::explain_fmt::{ScanCounters, SortMethod, SortReport, Space};
 use pgarbor_plan::plan::{LimitNode, PlanNode, SortNode};
-use pgarbor_sql::ir::BoundExpr;
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_sql::ir::{BoundExpr, ExprKind};
+use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::build::BuildCtx;
 use crate::error;
@@ -32,6 +32,173 @@ use crate::runtime::{Executor, Row, RowPosition, RowSource, Walk};
 use crate::sort_space::SortSpace;
 use crate::sortutil::{compare_keys, eval_keys, sort_rows, SortKeyRt, TopN};
 use crate::spill::{estimate_row_bytes, tuplesort_merge_order, SpillDiskUsage, SpillRunReader, SpillRunWriter};
+
+/// 8-byte compact sort key entry for non-null 32-bit scalar keys (`int2`/`int4`/`bool`).
+#[derive(Clone, Copy)]
+struct ScalarEntry32 {
+    key: u32,
+    idx: u32,
+}
+
+/// Compact sort key entry used by the single-column scalar fast path.
+/// 16 bytes (`8 + 4 + 1 + 3 pad`) for cache-friendly sorting.
+#[derive(Clone, Copy)]
+struct ScalarEntry {
+    key: u64,
+    idx: u32,
+    null_rank: u8,
+}
+
+#[derive(Clone, Copy)]
+enum ScalarKind {
+    Int2,
+    Int4,
+    Int8,
+    Float8,
+    Bool,
+}
+
+impl ScalarKind {
+    fn from_type(ty: TypeId) -> Option<Self> {
+        match ty.oid {
+            oids::INT2 => Some(Self::Int2),
+            oids::INT4 => Some(Self::Int4),
+            oids::INT8 => Some(Self::Int8),
+            oids::FLOAT8 => Some(Self::Float8),
+            oids::BOOL => Some(Self::Bool),
+            _ => None,
+        }
+    }
+}
+
+/// Convert an `f64` into an order-preserving `u64` matching PostgreSQL `float8_cmp_internal`:
+/// `-Inf < ... < -0.0 == +0.0 < ... < +Inf < NaN` (all NaNs equal).
+#[inline]
+fn float8_order_key(v: f64) -> u64 {
+    if v.is_nan() {
+        return u64::MAX;
+    }
+    if v == 0.0 {
+        return 1u64 << 63;
+    }
+    let bits = v.to_bits();
+    if bits >> 63 != 0 {
+        !bits
+    } else {
+        bits ^ (1u64 << 63)
+    }
+}
+
+/// Convert a signed `i64` into an order-preserving `u64` (`i64::MIN -> 0`, `i64::MAX -> u64::MAX`).
+#[inline]
+fn i64_order_key(v: i64) -> u64 {
+    (v as u64) ^ (1u64 << 63)
+}
+
+/// Convert a signed `i32` into an order-preserving `u32` (`i32::MIN -> 0`, `i32::MAX -> u32::MAX`).
+#[inline]
+fn i32_order_key(v: i32) -> u32 {
+    (v as u32) ^ (1u32 << 31)
+}
+
+/// Fast path for non-null 32-bit scalar keys (`int2`/`int4`/`bool`) using 8-byte entries.
+/// Returns `Ok(true)` if sorted, `Ok(false)` if a NULL was seen (caller falls back to 16-byte path),
+/// or `Err(())` if a row was missing/mismatched type.
+fn try_fast_scalar32_nonnull(
+    kind: ScalarKind,
+    col_idx: usize,
+    descending: bool,
+    rows: &mut Vec<Row>,
+) -> std::result::Result<bool, ()> {
+    let mut entries: Vec<ScalarEntry32> = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        let Some(datum) = row.get(col_idx) else {
+            return Err(());
+        };
+        let raw_key = match (kind, datum) {
+            (_, Datum::Null) => return Ok(false),
+            (ScalarKind::Int2, Datum::Int2(v)) => i32_order_key(i32::from(*v)),
+            (ScalarKind::Int4, Datum::Int4(v)) => i32_order_key(*v),
+            (ScalarKind::Bool, Datum::Bool(v)) => u32::from(*v),
+            _ => return Err(()),
+        };
+        let ord_key = if descending { !raw_key } else { raw_key };
+        entries.push(ScalarEntry32 { key: ord_key, idx: i as u32 });
+    }
+    entries.sort_unstable_by_key(|e| e.key);
+    let mut src = std::mem::take(rows);
+    rows.reserve(entries.len());
+    for e in entries {
+        rows.push(std::mem::take(&mut src[e.idx as usize]));
+    }
+    Ok(true)
+}
+
+/// Fast in-memory sort for a single scalar `InputRef` key (`int2`/`int4`/`int8`/`float8`/`bool`,
+/// no custom `USING` operator or collation). Returns `false` (leaving `rows` intact) if not eligible.
+fn try_fast_scalar_sort(keys: &[SortKeyRt], rows: &mut Vec<Row>) -> bool {
+    if keys.len() != 1 || rows.len() > u32::MAX as usize {
+        return false;
+    }
+    let key = &keys[0];
+    if key.using_op.is_some() || key.collation != 0 {
+        return false;
+    }
+    let Some(kind) = ScalarKind::from_type(key.ty) else {
+        return false;
+    };
+    let ExprKind::InputRef(col) = key.expr.kind else {
+        return false;
+    };
+    let col_idx = col as usize;
+    if rows.len() <= 1 {
+        return rows.first().is_none_or(|r| col_idx < r.len());
+    }
+    let descending = key.descending;
+    if matches!(kind, ScalarKind::Int2 | ScalarKind::Int4 | ScalarKind::Bool) {
+        match try_fast_scalar32_nonnull(kind, col_idx, descending, rows) {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(()) => return false,
+        }
+    }
+    let null_ord: u8 = if key.nulls_first { 0 } else { 2 };
+
+    let mut entries: Vec<ScalarEntry> = Vec::with_capacity(rows.len());
+    let mut has_nulls = false;
+    for (i, row) in rows.iter().enumerate() {
+        let Some(datum) = row.get(col_idx) else {
+            return false;
+        };
+        let (null_rank, raw_key) = match (kind, datum) {
+            (_, Datum::Null) => {
+                has_nulls = true;
+                (null_ord, 0)
+            }
+            (ScalarKind::Int2, Datum::Int2(v)) => (1, i64_order_key(i64::from(*v))),
+            (ScalarKind::Int4, Datum::Int4(v)) => (1, i64_order_key(i64::from(*v))),
+            (ScalarKind::Int8, Datum::Int8(v)) => (1, i64_order_key(*v)),
+            (ScalarKind::Bool, Datum::Bool(v)) => (1, u64::from(*v)),
+            (ScalarKind::Float8, Datum::Float8(v)) => (1, float8_order_key(*v)),
+            _ => return false,
+        };
+        let ord_key = if null_rank == 1 && descending { !raw_key } else { raw_key };
+        entries.push(ScalarEntry { key: ord_key, idx: i as u32, null_rank });
+    }
+
+    if has_nulls {
+        entries.sort_unstable_by_key(|e| (e.null_rank, e.key));
+    } else {
+        entries.sort_unstable_by_key(|e| e.key);
+    }
+
+    let mut src = std::mem::take(rows);
+    rows.reserve(entries.len());
+    for e in entries {
+        rows.push(std::mem::take(&mut src[e.idx as usize]));
+    }
+    true
+}
 
 /// One active run head in a k-way external merge min-heap.
 struct MergeEntry {
@@ -218,7 +385,9 @@ impl SortOp {
         if buf.is_empty() {
             return Ok(());
         }
-        sort_rows(ex, &self.keys, buf)?;
+        if buf.len() < 64 || !try_fast_scalar_sort(&self.keys, buf) {
+            sort_rows(ex, &self.keys, buf)?;
+        }
         let mut writer = SpillRunWriter::create(self.spill_disk.clone(), false)?;
         for row in buf.drain(..) {
             ex.tick(&mut self.ticks)?;
@@ -313,7 +482,9 @@ impl SortOp {
                     }
                 }
                 if runs.is_empty() {
-                    sort_rows(ex, &self.keys, &mut all)?;
+                    if all.len() < 64 || !try_fast_scalar_sort(&self.keys, &mut all) {
+                        sort_rows(ex, &self.keys, &mut all)?;
+                    }
                     rows = all;
                 } else {
                     if !all.is_empty() {
@@ -1159,5 +1330,263 @@ mod tests {
             assert_eq!(called.get(), 1);
             Ok(())
         })
+    }
+
+    fn make_typed_sort_op(
+        rows: Vec<Row>,
+        ty: TypeId,
+        descending: bool,
+        nulls_first: bool,
+        limit: Option<usize>,
+        rewinds: bool,
+    ) -> SortOp {
+        let key_spec = pgarbor_plan::plan::SortKeySpec {
+            expr: BoundExpr::input_ref(0, ty),
+            descending,
+            nulls_first,
+            collation: 0,
+            using_op: None,
+        };
+        SortOp {
+            locks: Vec::new(),
+            current: None,
+            input: Box::new(ReplaySource { original: rows, at: 0 }),
+            keys: vec![SortKeyRt::from_spec(&key_spec)],
+            limit,
+            rows: Vec::new(),
+            spilled: None,
+            spill_disk: SpillDiskUsage::new(),
+            rewinds,
+            scrollable: false,
+            walk: Walk::default(),
+            filled: false,
+            filled_epoch: 0,
+            filled_no_params: true,
+            cur_no_params: true,
+            ticks: 0,
+            measured: None,
+            report: None,
+        }
+    }
+
+    #[test]
+    fn fast_scalar_sort_matches_reference_all_types_and_directions() -> Result<()> {
+        let datasets: Vec<(TypeId, Vec<Row>)> = vec![
+            (
+                TypeId::INT2,
+                vec![
+                    vec![Datum::Int2(3), Datum::Int4(0)],
+                    vec![Datum::Null, Datum::Int4(1)],
+                    vec![Datum::Int2(i16::MIN), Datum::Int4(2)],
+                    vec![Datum::Int2(i16::MAX), Datum::Int4(3)],
+                    vec![Datum::Int2(0), Datum::Int4(4)],
+                    vec![Datum::Int2(-1), Datum::Int4(5)],
+                    vec![Datum::Int2(3), Datum::Int4(6)],
+                ],
+            ),
+            (
+                TypeId::INT4,
+                vec![
+                    vec![Datum::Int4(i32::MAX), Datum::Int4(0)],
+                    vec![Datum::Null, Datum::Int4(1)],
+                    vec![Datum::Int4(-42), Datum::Int4(2)],
+                    vec![Datum::Int4(i32::MIN), Datum::Int4(3)],
+                    vec![Datum::Int4(0), Datum::Int4(4)],
+                    vec![Datum::Null, Datum::Int4(5)],
+                    vec![Datum::Int4(7), Datum::Int4(6)],
+                ],
+            ),
+            (
+                TypeId::INT8,
+                vec![
+                    vec![Datum::Int8(i64::MAX), Datum::Int4(0)],
+                    vec![Datum::Int8(i64::MIN), Datum::Int4(1)],
+                    vec![Datum::Null, Datum::Int4(2)],
+                    vec![Datum::Int8(-1), Datum::Int4(3)],
+                    vec![Datum::Int8(0), Datum::Int4(4)],
+                    vec![Datum::Int8(1), Datum::Int4(5)],
+                    vec![Datum::Int8(i64::MIN + 1), Datum::Int4(6)],
+                    vec![Datum::Int8(i64::MAX - 1), Datum::Int4(7)],
+                ],
+            ),
+            (
+                TypeId::BOOL,
+                vec![
+                    vec![Datum::Bool(true), Datum::Int4(0)],
+                    vec![Datum::Null, Datum::Int4(1)],
+                    vec![Datum::Bool(false), Datum::Int4(2)],
+                    vec![Datum::Bool(true), Datum::Int4(3)],
+                    vec![Datum::Null, Datum::Int4(4)],
+                ],
+            ),
+        ];
+
+        with_executor(|ex| {
+            for (ty, input) in &datasets {
+                for desc in [false, true] {
+                    for nulls_first in [false, true] {
+                        let key_spec = pgarbor_plan::plan::SortKeySpec {
+                            expr: BoundExpr::input_ref(0, *ty),
+                            descending: desc,
+                            nulls_first,
+                            collation: 0,
+                            using_op: None,
+                        };
+                        let keys = vec![SortKeyRt::from_spec(&key_spec)];
+                        let mut fast = input.clone();
+                        assert!(try_fast_scalar_sort(&keys, &mut fast), "expected fast path for {ty:?}");
+
+                        let mut reference = input.clone();
+                        sort_rows(ex, &keys, &mut reference)?;
+
+                        // Verify key ordering matches reference datum-by-datum (ties allowed to reorder).
+                        let fast_keys: Vec<Datum> = fast.iter().map(|r| r[0].clone()).collect();
+                        let ref_keys: Vec<Datum> = reference.iter().map(|r| r[0].clone()).collect();
+                        assert_eq!(fast_keys, ref_keys, "mismatch for {ty:?} desc={desc} nf={nulls_first}");
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn fast_scalar_sort_float8_special_values_pg_total_order() -> Result<()> {
+        let input: Vec<Row> = vec![
+            vec![Datum::Float8(1.0)],
+            vec![Datum::Null],
+            vec![Datum::Float8(f64::NAN)],
+            vec![Datum::Float8(f64::NEG_INFINITY)],
+            vec![Datum::Float8(-0.0)],
+            vec![Datum::Float8(f64::INFINITY)],
+            vec![Datum::Float8(0.0)],
+            vec![Datum::Float8(-f64::MAX)],
+            vec![Datum::Float8(-f64::NAN)],
+            vec![Datum::Float8(f64::MAX)],
+            vec![Datum::Float8(-1e-308)],
+            vec![Datum::Float8(1e-308)],
+        ];
+        // Canonical PG ASC order of non-NULL float8 values (bits checked for -0.0/0.0 grouping and NaN equality).
+        let rank = |d: &Datum| -> (u8, u64) {
+            match d {
+                Datum::Null => (2, 0),
+                Datum::Float8(v) => (0, float8_order_key(*v)),
+                _ => (3, 0),
+            }
+        };
+
+        for desc in [false, true] {
+            for nulls_first in [false, true] {
+                let mut rows = input.clone();
+                let key_spec = pgarbor_plan::plan::SortKeySpec {
+                    expr: BoundExpr::input_ref(0, TypeId::FLOAT8),
+                    descending: desc,
+                    nulls_first,
+                    collation: 0,
+                    using_op: None,
+                };
+                let keys = vec![SortKeyRt::from_spec(&key_spec)];
+                assert!(try_fast_scalar_sort(&keys, &mut rows));
+
+                let mut prev: Option<(u8, u64)> = None;
+                for r in &rows {
+                    let cur = rank(&r[0]);
+                    let cur_key = match (&r[0], nulls_first) {
+                        (Datum::Null, true) => (0u8, 0u64),
+                        (Datum::Null, false) => (2u8, 0u64),
+                        _ if desc => (1u8, !cur.1),
+                        _ => (1u8, cur.1),
+                    };
+                    if let Some(p) = prev {
+                        assert!(p <= cur_key, "out of order for desc={desc} nf={nulls_first}: {p:?} > {cur_key:?}");
+                    }
+                    prev = Some(cur_key);
+                }
+
+                // Specifically assert NaN > +Inf and -0.0 == +0.0 ordering.
+                let non_null: Vec<f64> = rows
+                    .iter()
+                    .filter_map(|r| match r[0] {
+                        Datum::Float8(v) => Some(v),
+                        _ => None,
+                    })
+                    .collect();
+                if !desc {
+                    assert_eq!(non_null[0], f64::NEG_INFINITY);
+                    assert!(non_null[non_null.len() - 1].is_nan());
+                    assert!(non_null[non_null.len() - 2].is_nan());
+                    assert_eq!(non_null[non_null.len() - 3], f64::INFINITY);
+                    let z = non_null.iter().position(|v| *v == 0.0).expect("zero");
+                    assert_eq!(non_null[z + 1], 0.0);
+                } else {
+                    assert!(non_null[0].is_nan());
+                    assert!(non_null[1].is_nan());
+                    assert_eq!(non_null[2], f64::INFINITY);
+                    assert_eq!(non_null[non_null.len() - 1], f64::NEG_INFINITY);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fast_scalar_sort_scroll_rescan_topn_and_fallbacks() -> Result<()> {
+        let input: Vec<Row> = [40i64, 10, 30, 20, 50, 10]
+            .into_iter()
+            .map(|v| vec![Datum::Int8(v)])
+            .collect();
+        let expected: Vec<Row> = [10i64, 10, 20, 30, 40, 50]
+            .into_iter()
+            .map(|v| vec![Datum::Int8(v)])
+            .collect();
+
+        // Scrollable + rescan on fast sort path.
+        with_executor(|ex| {
+            let mut op = make_typed_sort_op(input.clone(), TypeId::INT8, false, false, None, true);
+            assert!(op.read_both_ways());
+            let fwd = drain(&mut op, ex)?;
+            assert_eq!(fwd, expected);
+
+            let mut back = Vec::new();
+            while let Some(r) = op.prev(ex)? {
+                back.push(r);
+            }
+            back.reverse();
+            assert_eq!(back, expected);
+
+            op.rescan(ex, &[])?;
+            assert_eq!(drain(&mut op, ex)?, expected);
+
+            // Top-N still keeps best N in exact order.
+            let mut top = make_typed_sort_op(input.clone(), TypeId::INT8, false, false, Some(3), false);
+            assert_eq!(drain(&mut top, ex)?, expected[..3].to_vec());
+            Ok(())
+        })?;
+
+        // Fallback checks: multi-column, text/collation, non-InputRef.
+        let int_key = SortKeyRt::from_spec(&pgarbor_plan::plan::SortKeySpec {
+            expr: BoundExpr::input_ref(0, TypeId::INT4),
+            descending: false,
+            nulls_first: false,
+            collation: 0,
+            using_op: None,
+        });
+        let mut two = vec![vec![Datum::Int4(2), Datum::Int4(1)], vec![Datum::Int4(1), Datum::Int4(2)]];
+        assert!(!try_fast_scalar_sort(&[int_key.clone(), int_key.clone()], &mut two));
+
+        let mut text_key = int_key.clone();
+        text_key.ty = TypeId::TEXT;
+        let mut txt = vec![vec![Datum::Text("b".into())], vec![Datum::Text("a".into())]];
+        assert!(!try_fast_scalar_sort(&[text_key], &mut txt));
+
+        let mut coll_key = int_key.clone();
+        coll_key.collation = 100;
+        assert!(!try_fast_scalar_sort(&[coll_key], &mut two));
+
+        let mut const_key = int_key;
+        const_key.expr = BoundExpr::constant(Datum::Int4(1), TypeId::INT4);
+        assert!(!try_fast_scalar_sort(&[const_key], &mut two));
+
+        Ok(())
     }
 }

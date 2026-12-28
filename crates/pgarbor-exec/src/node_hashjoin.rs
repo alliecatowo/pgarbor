@@ -681,17 +681,18 @@ enum Phase {
 
 /// Pre-computed direct output slot descriptor so `HashJoin` can emit a final projected row
 /// without allocating an intermediate `outer ++ inner` row.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProjSlot {
     FromOuter(usize),
     FromInner(usize),
 }
 
+#[cfg(test)]
 impl ProjSlot {
     /// Build a projection plan from output expressions if every expression is an `InputRef`
     /// referencing either `0..outer_width` or `outer_width..(outer_width + inner_width)`.
     /// Returns `None` for non-trivial expressions or out-of-range references.
-    #[cfg_attr(not(test), allow(dead_code))]
     fn compile(exprs: &[BoundExpr], outer_width: usize, inner_width: usize) -> Option<Vec<Self>> {
         let mut plan = Vec::with_capacity(exprs.len());
         for expr in exprs {
@@ -784,6 +785,7 @@ struct HashJoinOp {
     outer_width: usize,
     inner_width: usize,
     /// Optional direct output projection plan (`FromOuter(i)` / `FromInner(i)`).
+    #[cfg(test)]
     proj: Option<Vec<ProjSlot>>,
     /// Right/Full/RightAnti: NULL-key inner rows are kept in `entries` for the unmatched tail.
     need_tail: bool,
@@ -939,6 +941,7 @@ impl HashJoinOp {
             qual,
             outer_width,
             inner_width,
+            #[cfg(test)]
             proj: None,
             need_tail: matches!(join_type, JoinType::Right | JoinType::Full | JoinType::RightAnti),
             track_matched: matches!(join_type, JoinType::Right | JoinType::Full | JoinType::RightSemi | JoinType::RightAnti),
@@ -1548,6 +1551,7 @@ impl RowSource for HashJoinOp {
                         let i = self.tail_pos;
                         self.tail_pos += 1;
                         let inner = self.data.row(i);
+                        #[cfg(test)]
                         if let Some(plan) = &self.proj {
                             return Ok(Some(ProjSlot::project_inner_padded(plan, inner)));
                         }
@@ -1567,11 +1571,13 @@ impl RowSource for HashJoinOp {
                         if !self.data.is_matched(i) {
                             let inner = self.data.row(i);
                             if self.join_type == JoinType::RightAnti {
+                                #[cfg(test)]
                                 if let Some(plan) = &self.proj {
                                     return Ok(Some(ProjSlot::project_inner_only(plan, inner)));
                                 }
                                 return Ok(Some(inner.to_vec()));
                             }
+                            #[cfg(test)]
                             if let Some(plan) = &self.proj {
                                 return Ok(Some(ProjSlot::project_inner_padded(plan, inner)));
                             }
@@ -1670,6 +1676,7 @@ impl RowSource for HashJoinOp {
                         probe.matched = true;
                         match self.join_type {
                             JoinType::Semi => {
+                                #[cfg(test)]
                                 if let Some(plan) = &self.proj {
                                     return Ok(Some(ProjSlot::project_outer_only(plan, &probe.row)));
                                 }
@@ -1683,10 +1690,13 @@ impl RowSource for HashJoinOp {
                                 // Emit each matching inner row at most once, even across parallel workers.
                                 if first_match {
                                     let inner = self.data.row(idx);
+                                    #[cfg(test)]
                                     let out = match &self.proj {
                                         Some(plan) => ProjSlot::project_inner_only(plan, inner),
                                         None => inner.to_vec(),
                                     };
+                                    #[cfg(not(test))]
+                                    let out = inner.to_vec();
                                     self.probe = Some(probe);
                                     return Ok(Some(out));
                                 }
@@ -1695,6 +1705,7 @@ impl RowSource for HashJoinOp {
                                 // Keep scanning the bucket so every matching inner row gets marked.
                             }
                             _ => {
+                                #[cfg(test)]
                                 if let Some(plan) = &self.proj {
                                     let row = ProjSlot::project_match(plan, &probe.row, self.data.row(idx));
                                     if !(probe.int_cand == NO_NEXT && matches!(self.data, TableData::LocalInt { .. })) {
@@ -1722,6 +1733,7 @@ impl RowSource for HashJoinOp {
                     if !probe.matched {
                         match self.join_type {
                             JoinType::Left | JoinType::Full => {
+                                #[cfg(test)]
                                 if let Some(plan) = &self.proj {
                                     return Ok(Some(ProjSlot::project_outer_padded(plan, &probe.row)));
                                 }
@@ -1730,6 +1742,7 @@ impl RowSource for HashJoinOp {
                                 return Ok(Some(row));
                             }
                             JoinType::Anti => {
+                                #[cfg(test)]
                                 if let Some(plan) = &self.proj {
                                     return Ok(Some(ProjSlot::project_outer_only(plan, &probe.row)));
                                 }

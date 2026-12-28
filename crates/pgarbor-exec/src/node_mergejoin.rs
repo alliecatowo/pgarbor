@@ -32,11 +32,163 @@ use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind};
 use pgarbor_types::join_key::{join_key_type, widen_join_key};
 use pgarbor_types::compare;
 use pgarbor_types::text::collate::with_collation;
-use pgarbor_types::Datum;
+use pgarbor_types::{oids, Datum};
 
 use crate::build::BuildCtx;
 use crate::eval;
 use crate::runtime::{Executor, Row, RowSource};
+
+/// Direct output slot descriptor so `MergeJoin` can emit projected rows without building an
+/// intermediate concatenated `left ++ right` row.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProjSlot {
+    FromOuter(usize),
+    FromInner(usize),
+}
+
+#[cfg(test)]
+impl ProjSlot {
+    fn compile(exprs: &[BoundExpr], outer_width: usize, inner_width: usize) -> Option<Vec<Self>> {
+        let mut plan = Vec::with_capacity(exprs.len());
+        for expr in exprs {
+            let ExprKind::InputRef(slot) = expr.kind else {
+                return None;
+            };
+            let idx = slot as usize;
+            if idx < outer_width {
+                plan.push(Self::FromOuter(idx));
+            } else if idx - outer_width < inner_width {
+                plan.push(Self::FromInner(idx - outer_width));
+            } else {
+                return None;
+            }
+        }
+        Some(plan)
+    }
+
+    #[inline]
+    fn project_match(plan: &[Self], outer: &[Datum], inner: &[Datum]) -> Row {
+        let mut row = Vec::with_capacity(plan.len());
+        for &slot in plan {
+            row.push(match slot {
+                Self::FromOuter(i) => outer[i].clone(),
+                Self::FromInner(i) => inner[i].clone(),
+            });
+        }
+        row
+    }
+
+    #[inline]
+    fn project_outer_padded(plan: &[Self], outer: &[Datum]) -> Row {
+        let mut row = Vec::with_capacity(plan.len());
+        for &slot in plan {
+            row.push(match slot {
+                Self::FromOuter(i) => outer[i].clone(),
+                Self::FromInner(_) => Datum::Null,
+            });
+        }
+        row
+    }
+
+    #[inline]
+    fn project_inner_padded(plan: &[Self], inner: &[Datum]) -> Row {
+        let mut row = Vec::with_capacity(plan.len());
+        for &slot in plan {
+            row.push(match slot {
+                Self::FromOuter(_) => Datum::Null,
+                Self::FromInner(i) => inner[i].clone(),
+            });
+        }
+        row
+    }
+
+    #[inline]
+    fn project_outer_only(plan: &[Self], outer: &[Datum]) -> Row {
+        let mut row = Vec::with_capacity(plan.len());
+        for &slot in plan {
+            row.push(match slot {
+                Self::FromOuter(i) => outer[i].clone(),
+                Self::FromInner(_) => Datum::Null,
+            });
+        }
+        row
+    }
+
+    #[inline]
+    fn project_inner_only(plan: &[Self], inner: &[Datum]) -> Row {
+        let mut row = Vec::with_capacity(plan.len());
+        for &slot in plan {
+            row.push(match slot {
+                Self::FromInner(i) => inner[i].clone(),
+                Self::FromOuter(_) => Datum::Null,
+            });
+        }
+        row
+    }
+}
+
+/// Fast-path descriptor for single-column integer merge joins (`int2`/`int4`/`int8`, lossless `i64`
+/// widening, direct `InputRef` key extraction, no custom collation).
+#[derive(Clone, Copy, Debug)]
+struct FastIntKey {
+    left_col: usize,
+    right_col: usize,
+    descending: bool,
+    nulls_first: bool,
+}
+
+impl FastIntKey {
+    fn compile(left_keys: &[MergeKey], right_keys: &[MergeKey]) -> Option<Self> {
+        let ([lk], [rk]) = (left_keys, right_keys) else {
+            return None;
+        };
+        let is_int = |ty_oid| matches!(ty_oid, oids::INT2 | oids::INT4 | oids::INT8);
+        if !is_int(lk.expr.ty.oid) || !is_int(rk.expr.ty.oid) {
+            return None;
+        }
+        if lk.descending != rk.descending || lk.nulls_first != rk.nulls_first {
+            return None;
+        }
+        if lk.expr.collation != 0 || rk.expr.collation != 0 {
+            return None;
+        }
+        let (ExprKind::InputRef(lcol), ExprKind::InputRef(rcol)) = (&lk.expr.kind, &rk.expr.kind) else {
+            return None;
+        };
+        Some(Self {
+            left_col: *lcol as usize,
+            right_col: *rcol as usize,
+            descending: lk.descending,
+            nulls_first: lk.nulls_first,
+        })
+    }
+}
+
+#[inline]
+fn extract_int_key(row: &[Datum], col: usize) -> Result<Option<i64>> {
+    match row.get(col) {
+        Some(Datum::Null) => Ok(None),
+        Some(Datum::Int2(v)) => Ok(Some(i64::from(*v))),
+        Some(Datum::Int4(v)) => Ok(Some(i64::from(*v))),
+        Some(Datum::Int8(v)) => Ok(Some(*v)),
+        _ => Err(PgError::internal("merge join integer key column missing or wrong type")),
+    }
+}
+
+#[inline]
+fn cmp_i64_dir(a: i64, b: i64, descending: bool) -> Ordering {
+    let o = a.cmp(&b);
+    if descending { o.reverse() } else { o }
+}
+
+/// Streaming state for the single-integer-key merge join fast path.
+enum FastState {
+    NeedLeft,
+    EmitGroup { lrow: Row, pos: usize, matched: bool },
+    Tail,
+    Done,
+}
 
 /// One right-side row with its evaluated join keys.
 struct RightEntry {
@@ -74,6 +226,19 @@ struct MergeJoinOp {
     const_false_left: Option<Row>,
     left_width: usize,
     right_width: usize,
+    /// Optional direct output projection plan (`FromOuter(i)` / `FromInner(i)`).
+    #[cfg(test)]
+    proj: Option<Vec<ProjSlot>>,
+    /// Single-integer-key fast path state.
+    fast_int: Option<FastIntKey>,
+    /// Track per-row `matched` bits on `fast_group` (only needed for Right/Full/RightAnti).
+    fast_track_matched: bool,
+    fast_group: Vec<Row>,
+    fast_group_matched: Vec<bool>,
+    fast_group_key: i64,
+    fast_group_valid: bool,
+    fast_right_next: Option<(Row, Option<i64>)>,
+    fast_state: FastState,
     /// Buffered right rows whose keys all equal `group_keys` (non-NULL keys only).
     group: Vec<RightEntry>,
     group_keys: Vec<Datum>,
@@ -325,6 +490,332 @@ impl MergeJoinOp {
         Ok(())
     }
 
+    /// Emit an unmatched right row using direct projection when configured.
+    fn fast_emit_unmatched_right(&mut self, rrow: Row) {
+        match self.join {
+            JoinType::Right | JoinType::Full => {
+                #[cfg(test)]
+                if let Some(plan) = &self.proj {
+                    self.queue.push_back(ProjSlot::project_inner_padded(plan, &rrow));
+                    return;
+                }
+                let mut out = null_row(self.left_width);
+                out.extend(rrow);
+                self.queue.push_back(out);
+            }
+            JoinType::RightAnti => {
+                #[cfg(test)]
+                if let Some(plan) = &self.proj {
+                    self.queue.push_back(ProjSlot::project_inner_only(plan, &rrow));
+                    return;
+                }
+                self.queue.push_back(rrow);
+            }
+            _ => {}
+        }
+    }
+
+    /// Format an unmatched right row directly (for Tail streaming without queue overhead).
+    #[inline]
+    fn fast_format_unmatched_right(&self, rrow: Row) -> Row {
+        if self.join == JoinType::RightAnti {
+            #[cfg(test)]
+            if let Some(plan) = &self.proj {
+                return ProjSlot::project_inner_only(plan, &rrow);
+            }
+            rrow
+        } else {
+            #[cfg(test)]
+            if let Some(plan) = &self.proj {
+                return ProjSlot::project_inner_padded(plan, &rrow);
+            }
+            let mut out = null_row(self.left_width);
+            out.extend(rrow);
+            out
+        }
+    }
+
+    /// Format an unmatched left row directly.
+    #[inline]
+    fn fast_format_unmatched_left(&self, lrow: Row) -> Row {
+        match self.join {
+            JoinType::Anti => {
+                #[cfg(test)]
+                if let Some(plan) = &self.proj {
+                    return ProjSlot::project_outer_only(plan, &lrow);
+                }
+                lrow
+            }
+            _ => {
+                #[cfg(test)]
+                if let Some(plan) = &self.proj {
+                    return ProjSlot::project_outer_padded(plan, &lrow);
+                }
+                let mut out = lrow;
+                out.extend(null_row(self.right_width));
+                out
+            }
+        }
+    }
+
+    /// Discard the buffered fast group while preserving its `Vec` allocation.
+    fn fast_drop_group(&mut self) {
+        if self.fast_track_matched {
+            let mut group = std::mem::take(&mut self.fast_group);
+            let mut flags = std::mem::take(&mut self.fast_group_matched);
+            for (rrow, matched) in group.drain(..).zip(flags.drain(..)) {
+                if !matched {
+                    self.fast_emit_unmatched_right(rrow);
+                }
+            }
+            self.fast_group = group;
+            self.fast_group_matched = flags;
+        } else {
+            self.fast_group.clear();
+        }
+        self.fast_group_valid = false;
+    }
+
+    #[inline]
+    fn fast_pull_right(&mut self, ex: &mut Executor, fk: FastIntKey) -> Result<Option<(Row, Option<i64>)>> {
+        if let Some(r) = self.fast_right_next.take() {
+            return Ok(Some(r));
+        }
+        if self.right_eof {
+            return Ok(None);
+        }
+        match self.right.next(ex)? {
+            None => {
+                self.right_eof = true;
+                Ok(None)
+            }
+            Some(row) => {
+                let k = extract_int_key(&row, fk.right_col)?;
+                Ok(Some((row, k)))
+            }
+        }
+    }
+
+    /// Advance the right input to match non-NULL left key `lkey`.
+    fn fast_load_group(&mut self, ex: &mut Executor, fk: FastIntKey, lkey: i64) -> Result<()> {
+        loop {
+            ex.tick(&mut self.ticks)?;
+            let Some((rrow, rkey)) = self.fast_pull_right(ex, fk)? else {
+                return Ok(());
+            };
+            let Some(rk) = rkey else {
+                if fk.nulls_first {
+                    // NULL < non-NULL: skip/emit unmatched right NULL and continue.
+                    self.fast_emit_unmatched_right(rrow);
+                    continue;
+                } else {
+                    // non-NULL < NULL: hold trailing NULL as lookahead.
+                    self.fast_right_next = Some((rrow, None));
+                    return Ok(());
+                }
+            };
+            match cmp_i64_dir(lkey, rk, fk.descending) {
+                Ordering::Less => {
+                    self.fast_right_next = Some((rrow, Some(rk)));
+                    return Ok(());
+                }
+                Ordering::Greater => {
+                    self.fast_emit_unmatched_right(rrow);
+                }
+                Ordering::Equal => {
+                    self.fast_group_key = rk;
+                    self.fast_group.push(rrow);
+                    if self.fast_track_matched {
+                        self.fast_group_matched.push(false);
+                    }
+                    loop {
+                        let Some((nx_row, nx_key)) = self.fast_pull_right(ex, fk)? else {
+                            break;
+                        };
+                        if nx_key == Some(rk) {
+                            self.fast_group.push(nx_row);
+                            if self.fast_track_matched {
+                                self.fast_group_matched.push(false);
+                            }
+                        } else {
+                            self.fast_right_next = Some((nx_row, nx_key));
+                            break;
+                        }
+                    }
+                    self.fast_group_valid = true;
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    /// Streaming execution loop for single-integer-key merge joins (`int2`/`int4`/`int8`).
+    fn fast_next(&mut self, ex: &mut Executor, fk: FastIntKey) -> Result<Option<Row>> {
+        loop {
+            if let Some(r) = self.queue.pop_front() {
+                return Ok(Some(r));
+            }
+            match std::mem::replace(&mut self.fast_state, FastState::NeedLeft) {
+                FastState::Done => {
+                    self.fast_state = FastState::Done;
+                    return Ok(None);
+                }
+                FastState::Tail => {
+                    if self.fast_group_valid {
+                        self.fast_drop_group();
+                        self.fast_state = FastState::Tail;
+                        continue;
+                    }
+                    if self.fast_track_matched {
+                        if let Some((rrow, _)) = self.fast_right_next.take() {
+                            self.fast_state = FastState::Tail;
+                            return Ok(Some(self.fast_format_unmatched_right(rrow)));
+                        }
+                        if !self.right_eof {
+                            match self.right.next(ex)? {
+                                Some(rrow) => {
+                                    self.fast_state = FastState::Tail;
+                                    return Ok(Some(self.fast_format_unmatched_right(rrow)));
+                                }
+                                None => {
+                                    self.right_eof = true;
+                                }
+                            }
+                        }
+                    }
+                    self.fast_state = FastState::Done;
+                    return Ok(None);
+                }
+                FastState::EmitGroup { mut lrow, mut pos, mut matched } => {
+                    let group_len = self.fast_group.len();
+                    while pos < group_len {
+                        if self.qual.is_some() {
+                            let combined = concat_rows(&lrow, &self.fast_group[pos]);
+                            if !eval::eval_opt_qual(ex, &self.qual, &combined)? {
+                                self.removed += 1;
+                                pos += 1;
+                                continue;
+                            }
+                            matched = true;
+                            if self.fast_track_matched {
+                                self.fast_group_matched[pos] = true;
+                            }
+                            let next_pos = pos + 1;
+                            match self.join {
+                                JoinType::Semi => {
+                                    #[cfg(test)]
+                                    if let Some(plan) = &self.proj {
+                                        return Ok(Some(ProjSlot::project_outer_only(plan, &lrow)));
+                                    }
+                                    return Ok(Some(lrow));
+                                }
+                                JoinType::Anti => {
+                                    break;
+                                }
+                                JoinType::RightAnti => {
+                                    pos = next_pos;
+                                    continue;
+                                }
+                                _ => {
+                                    #[cfg(test)]
+                                    if let Some(plan) = &self.proj {
+                                        let row = ProjSlot::project_match(plan, &lrow, &self.fast_group[pos]);
+                                        self.fast_state = FastState::EmitGroup { lrow, pos: next_pos, matched };
+                                        return Ok(Some(row));
+                                    }
+                                    self.fast_state = FastState::EmitGroup { lrow, pos: next_pos, matched };
+                                    return Ok(Some(combined));
+                                }
+                            }
+                        } else {
+                            matched = true;
+                            if self.fast_track_matched {
+                                self.fast_group_matched[pos] = true;
+                            }
+                            let next_pos = pos + 1;
+                            match self.join {
+                                JoinType::Semi => {
+                                    #[cfg(test)]
+                                    if let Some(plan) = &self.proj {
+                                        return Ok(Some(ProjSlot::project_outer_only(plan, &lrow)));
+                                    }
+                                    return Ok(Some(lrow));
+                                }
+                                JoinType::Anti => {
+                                    break;
+                                }
+                                JoinType::RightAnti => {
+                                    pos = next_pos;
+                                    continue;
+                                }
+                                _ => {
+                                    #[cfg(test)]
+                                    if let Some(plan) = &self.proj {
+                                        let row = ProjSlot::project_match(plan, &lrow, &self.fast_group[pos]);
+                                        self.fast_state = FastState::EmitGroup { lrow, pos: next_pos, matched };
+                                        return Ok(Some(row));
+                                    }
+                                    if next_pos == group_len {
+                                        lrow.extend_from_slice(&self.fast_group[pos]);
+                                        return Ok(Some(lrow));
+                                    }
+                                    let rrow = &self.fast_group[pos];
+                                    let mut row = Vec::with_capacity(lrow.len() + rrow.len());
+                                    row.extend_from_slice(&lrow);
+                                    row.extend_from_slice(rrow);
+                                    self.fast_state = FastState::EmitGroup { lrow, pos: next_pos, matched };
+                                    return Ok(Some(row));
+                                }
+                            }
+                        }
+                    }
+                    if !matched && matches!(self.join, JoinType::Left | JoinType::Full | JoinType::Anti) {
+                        return Ok(Some(self.fast_format_unmatched_left(lrow)));
+                    }
+                }
+                FastState::NeedLeft => {
+                    ex.tick(&mut self.ticks)?;
+                    let Some(lrow) = self.left.next(ex)? else {
+                        self.left_eof = true;
+                        self.fast_state = FastState::Tail;
+                        continue;
+                    };
+                    let Some(lkey) = extract_int_key(&lrow, fk.left_col)? else {
+                        if matches!(self.join, JoinType::Left | JoinType::Full | JoinType::Anti) {
+                            return Ok(Some(self.fast_format_unmatched_left(lrow)));
+                        }
+                        continue;
+                    };
+                    if self.fast_group_valid {
+                        match cmp_i64_dir(lkey, self.fast_group_key, fk.descending) {
+                            Ordering::Equal => {
+                                self.fast_state = FastState::EmitGroup { lrow, pos: 0, matched: false };
+                                continue;
+                            }
+                            Ordering::Greater => {
+                                self.fast_drop_group();
+                                self.fast_load_group(ex, fk, lkey)?;
+                            }
+                            Ordering::Less => {
+                                if matches!(self.join, JoinType::Left | JoinType::Full | JoinType::Anti) {
+                                    self.queue.push_back(self.fast_format_unmatched_left(lrow));
+                                }
+                                continue;
+                            }
+                        }
+                    } else {
+                        self.fast_load_group(ex, fk, lkey)?;
+                    }
+                    if self.fast_group_valid && lkey == self.fast_group_key {
+                        self.fast_state = FastState::EmitGroup { lrow, pos: 0, matched: false };
+                    } else if matches!(self.join, JoinType::Left | JoinType::Full | JoinType::Anti) {
+                        self.queue.push_back(self.fast_format_unmatched_left(lrow));
+                    }
+                }
+            }
+        }
+    }
+
     /// One unit of progress: consume one left row, or finish.
     fn step(&mut self, ex: &mut Executor) -> Result<()> {
         ex.tick(&mut self.ticks)?;
@@ -388,6 +879,9 @@ impl MergeJoinOp {
 
 impl RowSource for MergeJoinOp {
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        if let Some(fk) = self.fast_int {
+            return self.fast_next(ex, fk);
+        }
         loop {
             if let Some(r) = self.queue.pop_front() {
                 return Ok(Some(r));
@@ -406,6 +900,11 @@ impl RowSource for MergeJoinOp {
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
         self.left.rescan(ex, params)?;
         self.right.rescan(ex, params)?;
+        self.fast_group.clear();
+        self.fast_group_matched.clear();
+        self.fast_group_valid = false;
+        self.fast_right_next = None;
+        self.fast_state = FastState::NeedLeft;
         self.group.clear();
         self.group_keys.clear();
         self.group_valid = false;
@@ -439,6 +938,8 @@ pub fn build_merge_join(node: &PlanNode, n: &MergeJoinNode, b: &mut BuildCtx) ->
         && n.left_keys.is_empty()
         && n.right_keys.is_empty()
         && n.qual.as_ref().is_some_and(is_const_false_qual);
+    let fast_int = FastIntKey::compile(&n.left_keys, &n.right_keys);
+    let fast_track_matched = matches!(n.join_type, JoinType::Right | JoinType::Full | JoinType::RightAnti);
     Ok(Box::new(MergeJoinOp {
         join: n.join_type,
         left,
@@ -451,6 +952,16 @@ pub fn build_merge_join(node: &PlanNode, n: &MergeJoinNode, b: &mut BuildCtx) ->
         const_false_left: None,
         left_width: n.left.width(),
         right_width: n.right.width(),
+        #[cfg(test)]
+        proj: None,
+        fast_int,
+        fast_track_matched,
+        fast_group: Vec::new(),
+        fast_group_matched: Vec::new(),
+        fast_group_key: 0,
+        fast_group_valid: false,
+        fast_right_next: None,
+        fast_state: FastState::NeedLeft,
         group: Vec::new(),
         group_keys: Vec::new(),
         group_valid: false,
@@ -524,18 +1035,30 @@ mod tests {
 
     fn merge_op(join: JoinType, left: Vec<Row>, right: Vec<Row>, qual: Option<BoundExpr>) -> MergeJoinOp {
         let key = || vec![MergeKey { expr: BoundExpr::input_ref(0, TypeId::INT4), descending: false, nulls_first: false }];
+        let lk = key();
+        let rk = key();
+        let fast_int = FastIntKey::compile(&lk, &rk);
         MergeJoinOp {
             join,
             left: src(left),
             right: src(right),
-            left_keys: key(),
-            right_keys: key(),
+            left_keys: lk,
+            right_keys: rk,
             qual,
             const_false_join: false,
             const_false_started: false,
             const_false_left: None,
             left_width: 2,
             right_width: 2,
+            proj: None,
+            fast_int,
+            fast_track_matched: matches!(join, JoinType::Right | JoinType::Full | JoinType::RightAnti),
+            fast_group: Vec::new(),
+            fast_group_matched: Vec::new(),
+            fast_group_key: 0,
+            fast_group_valid: false,
+            fast_right_next: None,
+            fast_state: FastState::NeedLeft,
             group: Vec::new(),
             group_keys: Vec::new(),
             group_valid: false,
@@ -630,6 +1153,15 @@ mod tests {
             const_false_left: None,
             left_width: 2,
             right_width: 2,
+            proj: None,
+            fast_int: None,
+            fast_track_matched: true,
+            fast_group: Vec::new(),
+            fast_group_matched: Vec::new(),
+            fast_group_key: 0,
+            fast_group_valid: false,
+            fast_right_next: None,
+            fast_state: FastState::NeedLeft,
             group: Vec::new(),
             group_keys: Vec::new(),
             group_valid: false,
@@ -771,18 +1303,30 @@ mod tests {
         );
         // With NULLS FIRST, leading right NULLs are emitted before matched non-NULL keys.
         let nf_key = || vec![MergeKey { expr: BoundExpr::input_ref(0, TypeId::INT4), descending: false, nulls_first: true }];
+        let nf_lk = nf_key();
+        let nf_rk = nf_key();
+        let nf_fast = FastIntKey::compile(&nf_lk, &nf_rk);
         let mut nf_op = MergeJoinOp {
             join: JoinType::Right,
             left: src(vec![int_row(Some(1), 1)]),
             right: src(vec![int_row(None, 99), int_row(Some(1), 10)]),
-            left_keys: nf_key(),
-            right_keys: nf_key(),
+            left_keys: nf_lk,
+            right_keys: nf_rk,
             qual: None,
             const_false_join: false,
             const_false_started: false,
             const_false_left: None,
             left_width: 2,
             right_width: 2,
+            proj: None,
+            fast_int: nf_fast,
+            fast_track_matched: true,
+            fast_group: Vec::new(),
+            fast_group_matched: Vec::new(),
+            fast_group_key: 0,
+            fast_group_valid: false,
+            fast_right_next: None,
+            fast_state: FastState::NeedLeft,
             group: Vec::new(),
             group_keys: Vec::new(),
             group_valid: false,
@@ -803,5 +1347,254 @@ mod tests {
             ]
         );
         Ok(())
+    }
+
+    fn custom_merge_op(
+        join: JoinType,
+        left: Vec<Row>,
+        right: Vec<Row>,
+        l_ty: TypeId,
+        r_ty: TypeId,
+        descending: bool,
+        nulls_first: bool,
+        qual: Option<BoundExpr>,
+        use_fast: bool,
+        proj: Option<Vec<ProjSlot>>,
+    ) -> MergeJoinOp {
+        let lk = vec![MergeKey { expr: BoundExpr::input_ref(0, l_ty), descending, nulls_first }];
+        let rk = vec![MergeKey { expr: BoundExpr::input_ref(0, r_ty), descending, nulls_first }];
+        let fast_int = if use_fast { FastIntKey::compile(&lk, &rk) } else { None };
+        MergeJoinOp {
+            join,
+            left: src(left),
+            right: src(right),
+            left_keys: lk,
+            right_keys: rk,
+            qual,
+            const_false_join: false,
+            const_false_started: false,
+            const_false_left: None,
+            left_width: 2,
+            right_width: 2,
+            proj,
+            fast_int,
+            fast_track_matched: matches!(join, JoinType::Right | JoinType::Full | JoinType::RightAnti),
+            fast_group: Vec::new(),
+            fast_group_matched: Vec::new(),
+            fast_group_key: 0,
+            fast_group_valid: false,
+            fast_right_next: None,
+            fast_state: FastState::NeedLeft,
+            group: Vec::new(),
+            group_keys: Vec::new(),
+            group_valid: false,
+            right_next: None,
+            right_eof: false,
+            left_eof: false,
+            done: false,
+            queue: VecDeque::new(),
+            ticks: 0,
+            removed: 0,
+        }
+    }
+
+    fn sort_key_rows(mut rows: Vec<Row>, descending: bool, nulls_first: bool) -> Vec<Row> {
+        rows.sort_by(|a, b| {
+            let ka = match a[0] {
+                Datum::Null => None,
+                Datum::Int2(v) => Some(i64::from(v)),
+                Datum::Int4(v) => Some(i64::from(v)),
+                Datum::Int8(v) => Some(v),
+                _ => None,
+            };
+            let kb = match b[0] {
+                Datum::Null => None,
+                Datum::Int2(v) => Some(i64::from(v)),
+                Datum::Int4(v) => Some(i64::from(v)),
+                Datum::Int8(v) => Some(v),
+                _ => None,
+            };
+            match (ka, kb) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => if nulls_first { Ordering::Less } else { Ordering::Greater },
+                (Some(_), None) => if nulls_first { Ordering::Greater } else { Ordering::Less },
+                (Some(x), Some(y)) => {
+                    let o = x.cmp(&y);
+                    if descending { o.reverse() } else { o }
+                }
+            }
+        });
+        rows
+    }
+
+    #[test]
+    fn fast_int_merge_matches_reference_all_joins_directions_and_nulls() -> Result<()> {
+        let base_left = vec![
+            flag_row(None, true),
+            flag_row(Some(0), false),
+            flag_row(Some(1), true),
+            flag_row(Some(1), false),
+            flag_row(Some(2), false),
+            flag_row(Some(4), true),
+            flag_row(Some(4), true),
+            flag_row(Some(6), false),
+            flag_row(None, false),
+        ];
+        let base_right = vec![
+            flag_row(None, false),
+            flag_row(Some(-1), true),
+            flag_row(Some(1), true),
+            flag_row(Some(1), false),
+            flag_row(Some(2), false),
+            flag_row(Some(3), true),
+            flag_row(Some(4), true),
+            flag_row(Some(4), false),
+            flag_row(Some(5), true),
+            flag_row(None, true),
+        ];
+        let join_types = [
+            JoinType::Inner,
+            JoinType::Left,
+            JoinType::Right,
+            JoinType::Full,
+            JoinType::Semi,
+            JoinType::Anti,
+            JoinType::RightAnti,
+        ];
+        // Residual qual checks right.flag (slot 3).
+        let qual_opts = [None, Some(BoundExpr::input_ref(3, TypeId::BOOL))];
+
+        with_executor(|ex| {
+            for &jt in &join_types {
+                for desc in [false, true] {
+                    for nf in [false, true] {
+                        let left = sort_key_rows(base_left.clone(), desc, nf);
+                        let right = sort_key_rows(base_right.clone(), desc, nf);
+                        for qual in &qual_opts {
+                            let mut ref_op = custom_merge_op(
+                                jt, left.clone(), right.clone(), TypeId::INT4, TypeId::INT4, desc, nf, qual.clone(), false, None,
+                            );
+                            let mut fast_op = custom_merge_op(
+                                jt, left.clone(), right.clone(), TypeId::INT4, TypeId::INT4, desc, nf, qual.clone(), true, None,
+                            );
+                            assert!(fast_op.fast_int.is_some());
+                            let want = drain(&mut ref_op, ex)?;
+                            let got = drain(&mut fast_op, ex)?;
+                            assert_eq!(got, want, "mismatch jt={jt:?} desc={desc} nf={nf} qual={}", qual.is_some());
+                            assert_eq!(
+                                fast_op.scan_counters().removed_by_join_filter,
+                                ref_op.scan_counters().removed_by_join_filter,
+                                "removed mismatch jt={jt:?} desc={desc} nf={nf}"
+                            );
+                        }
+                    }
+                }
+            }
+            // Edge cases: empty left, empty right, both empty.
+            for (l, r) in [
+                (Vec::new(), sort_key_rows(base_right.clone(), false, false)),
+                (sort_key_rows(base_left.clone(), false, false), Vec::new()),
+                (Vec::new(), Vec::new()),
+            ] {
+                for &jt in &join_types {
+                    let mut ref_op = custom_merge_op(jt, l.clone(), r.clone(), TypeId::INT4, TypeId::INT4, false, false, None, false, None);
+                    let mut fast_op = custom_merge_op(jt, l.clone(), r.clone(), TypeId::INT4, TypeId::INT4, false, false, None, true, None);
+                    assert_eq!(drain(&mut fast_op, ex)?, drain(&mut ref_op, ex)?, "empty edge jt={jt:?}");
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn fast_int_merge_cross_type_int2_int4_int8_and_rescan() -> Result<()> {
+        let l_int2 = vec![
+            vec![Datum::Int2(-5), Datum::Int4(1)],
+            vec![Datum::Int2(1), Datum::Int4(2)],
+            vec![Datum::Int2(1), Datum::Int4(3)],
+            vec![Datum::Null, Datum::Int4(4)],
+        ];
+        let r_int8 = vec![
+            vec![Datum::Int8(i64::MIN), Datum::Int4(10)],
+            vec![Datum::Int8(-5), Datum::Int4(11)],
+            vec![Datum::Int8(1), Datum::Int4(12)],
+            vec![Datum::Int8(1), Datum::Int4(13)],
+            vec![Datum::Int8(i64::MAX), Datum::Int4(14)],
+            vec![Datum::Null, Datum::Int4(15)],
+        ];
+        with_executor(|ex| {
+            let mut ref_op = custom_merge_op(
+                JoinType::Full, l_int2.clone(), r_int8.clone(), TypeId::INT2, TypeId::INT8, false, false, None, false, None,
+            );
+            let mut fast_op = custom_merge_op(
+                JoinType::Full, l_int2, r_int8, TypeId::INT2, TypeId::INT8, false, false, None, true, None,
+            );
+            let want = drain(&mut ref_op, ex)?;
+            let got1 = drain(&mut fast_op, ex)?;
+            fast_op.rescan(ex, &[])?;
+            let got2 = drain(&mut fast_op, ex)?;
+            assert_eq!(got1, want);
+            assert_eq!(got2, want);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn fast_int_merge_direct_projection_all_join_types() -> Result<()> {
+        let left = vec![int_row(Some(1), 10), int_row(Some(1), 11), int_row(Some(3), 12), int_row(None, 13)];
+        let right = vec![int_row(Some(1), 20), int_row(Some(1), 21), int_row(Some(2), 22), int_row(None, 23)];
+        let proj_both = ProjSlot::compile(
+            &[BoundExpr::input_ref(3, TypeId::INT4), BoundExpr::input_ref(1, TypeId::INT4)],
+            2,
+            2,
+        )
+        .expect("proj_both");
+        assert_eq!(proj_both, vec![ProjSlot::FromInner(1), ProjSlot::FromOuter(1)]);
+        assert!(ProjSlot::compile(&[BoundExpr::input_ref(4, TypeId::INT4)], 2, 2).is_none());
+        assert!(ProjSlot::compile(&[BoundExpr::bool_const(true)], 2, 2).is_none());
+
+        with_executor(|ex| {
+            for jt in [JoinType::Inner, JoinType::Left, JoinType::Right, JoinType::Full] {
+                let mut ref_op = custom_merge_op(jt, left.clone(), right.clone(), TypeId::INT4, TypeId::INT4, false, false, None, false, None);
+                let want: Vec<Row> = drain(&mut ref_op, ex)?.into_iter().map(|r| vec![r[3].clone(), r[1].clone()]).collect();
+                let mut fast_op = custom_merge_op(
+                    jt, left.clone(), right.clone(), TypeId::INT4, TypeId::INT4, false, false, None, true, Some(proj_both.clone()),
+                );
+                assert_eq!(drain(&mut fast_op, ex)?, want, "proj mismatch {jt:?}");
+            }
+            let proj_outer = ProjSlot::compile(&[BoundExpr::input_ref(1, TypeId::INT4)], 2, 2).expect("proj_outer");
+            for jt in [JoinType::Semi, JoinType::Anti] {
+                let mut ref_op = custom_merge_op(jt, left.clone(), right.clone(), TypeId::INT4, TypeId::INT4, false, false, None, false, None);
+                let want: Vec<Row> = drain(&mut ref_op, ex)?.into_iter().map(|r| vec![r[1].clone()]).collect();
+                let mut fast_op = custom_merge_op(
+                    jt, left.clone(), right.clone(), TypeId::INT4, TypeId::INT4, false, false, None, true, Some(proj_outer.clone()),
+                );
+                assert_eq!(drain(&mut fast_op, ex)?, want, "proj mismatch {jt:?}");
+            }
+            let proj_inner = ProjSlot::compile(&[BoundExpr::input_ref(3, TypeId::INT4)], 2, 2).expect("proj_inner");
+            let mut ref_ra = custom_merge_op(
+                JoinType::RightAnti, left.clone(), right.clone(), TypeId::INT4, TypeId::INT4, false, false, None, false, None,
+            );
+            let want_ra: Vec<Row> = drain(&mut ref_ra, ex)?.into_iter().map(|r| vec![r[1].clone()]).collect();
+            let mut fast_ra = custom_merge_op(
+                JoinType::RightAnti, left, right, TypeId::INT4, TypeId::INT4, false, false, None, true, Some(proj_inner),
+            );
+            assert_eq!(drain(&mut fast_ra, ex)?, want_ra, "proj mismatch RightAnti");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn fast_int_key_rejects_ineligible_configs() {
+        let mk = |col, ty, desc, nf| MergeKey { expr: BoundExpr::input_ref(col, ty), descending: desc, nulls_first: nf };
+        assert!(FastIntKey::compile(&[mk(0, TypeId::INT4, false, false)], &[mk(0, TypeId::INT4, true, false)]).is_none());
+        assert!(FastIntKey::compile(&[mk(0, TypeId::INT4, false, false)], &[mk(0, TypeId::INT4, false, true)]).is_none());
+        assert!(FastIntKey::compile(&[mk(0, TypeId::FLOAT8, false, false)], &[mk(0, TypeId::FLOAT8, false, false)]).is_none());
+        assert!(FastIntKey::compile(&[mk(0, TypeId::TEXT, false, false)], &[mk(0, TypeId::TEXT, false, false)]).is_none());
+        assert!(FastIntKey::compile(
+            &[mk(0, TypeId::INT4, false, false), mk(1, TypeId::INT4, false, false)],
+            &[mk(0, TypeId::INT4, false, false), mk(1, TypeId::INT4, false, false)],
+        ).is_none());
+        assert!(FastIntKey::compile(&[mk(0, TypeId::INT2, true, true)], &[mk(1, TypeId::INT8, true, true)]).is_some());
     }
 }
