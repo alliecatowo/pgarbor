@@ -1,5 +1,27 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { instance } from "../.wrangler/engine/instance.mjs";
+// Opening the editor should still work if the catalog is too large or
+// unsupported. Never inspect a different branch as a fallback.
+function readCatalog(db, branch) {
+  try {
+    if (!JSON.parse(db.switch_branch(branch)).ok) return undefined;
+    const raw = db.exec(`SELECT table_name,column_name,data_type,is_nullable
+      FROM information_schema.columns WHERE table_schema='public'
+      ORDER BY table_name,ordinal_position LIMIT 513`);
+    if (raw.length > 131072) return undefined;
+    const reply = JSON.parse(raw);
+    if (!reply.ok) return undefined;
+    const entries = reply.results[0].rows;
+    return {
+      branch,
+      entries: entries.slice(0, 512),
+      limited: entries.length > 512,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 export function run(module, bytes, branch, sql, save, change, files, params) {
   try {
     const db = instance(module);
@@ -7,7 +29,13 @@ export function run(module, bytes, branch, sql, save, change, files, params) {
     if (params !== undefined && (change || files || !sql))
       return { error: "Send one SQL statement with parameters." };
     if (!sql && !change && !files)
-      return { branches, directory: JSON.parse(db.branch_directory()) };
+      return {
+        branches,
+        directory: JSON.parse(db.branch_directory()),
+        catalog: branches.includes(branch)
+          ? readCatalog(db, branch)
+          : undefined,
+      };
     if (!branches.includes(branch))
       return { error: "Save the branch before querying it." };
     if (change) {
@@ -34,7 +62,15 @@ export function run(module, bytes, branch, sql, save, change, files, params) {
       const image = db.save_image();
       if (image.byteLength > 1048576)
         return { error: "This change exceeds the 1 MiB project limit." };
-      return { image, directory, branches: directory.map((b) => b.name) };
+      return {
+        image,
+        directory,
+        branches: directory.map((b) => b.name),
+        catalog: readCatalog(
+          db,
+          change.kind === "snapshot" ? branch : change.name,
+        ),
+      };
     }
     if (branch !== "main" && !JSON.parse(db.switch_branch(branch)).ok)
       return { error: "Could not open this branch." };

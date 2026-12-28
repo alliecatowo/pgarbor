@@ -72,6 +72,10 @@ SELECT channel, sum(tickets) AS tickets
 FROM sales GROUP BY channel ORDER BY tickets DESC;
 ```
 
+**Explore a branch.** Search **Public schema** by table or column name. Expand a table to see types and required columns. Choose **Preview 25 rows** to run a sample query without replacing your draft. For suggestions in the editor, press Ctrl + Space. Autocomplete covers simple lowercase names.
+
+Opening Cloud SQL includes the saved branch schema. Switching branches hides unrelated suggestions. Choose **Load schema** if needed after switching branches or saving a change. Loading the schema and previewing rows each use one request. The explorer lists up to 512 public columns. Query `information_schema.columns` for larger catalogs.
+
 Use **Run** to test changes on a disposable copy. Select SQL and press Ctrl or Cmd + Enter to run just that selection. **Run & save** executes the full editor after confirmation. The saved file changes only when the batch succeeds, all transactions finish and the project revision still matches. A failed statement discards the whole batch, even statements before a COMMIT. On a lost connection, reopen Projects and check the saved state before retrying. Use **Open database** for browser execution and session settings that last across queries.
 
 #### Try a migration on a new branch
