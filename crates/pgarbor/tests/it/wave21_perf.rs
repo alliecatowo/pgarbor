@@ -927,3 +927,201 @@ fn wave27_reused_row_and_values_fast_path() {
         ]
     );
 }
+
+#[test]
+fn wave28_bulk_insert_fast_bind_correctness() {
+    let db = Database::in_memory().unwrap();
+    let mut s = db.session("main", SessionOptions::default()).unwrap();
+    s.simple_query(
+        "CREATE TABLE w28_types (
+             c2 int2,
+             c4 int4,
+             c8 int8,
+             ct text,
+             cb bool,
+             cd text DEFAULT 'def'
+         );
+         CREATE TABLE w28_vc (v varchar(5));
+         CREATE TABLE w28_ident (id int GENERATED ALWAYS AS IDENTITY, val text);
+         CREATE TABLE w28_gen (a int, g int GENERATED ALWAYS AS (a * 2) STORED);",
+    )
+    .unwrap();
+
+    // Multi-row VALUES covering all 5 fast types, NULL, DEFAULT, and signed integer bounds.
+    s.simple_query(
+        "INSERT INTO w28_types (c2, c4, c8, ct, cb, cd) VALUES
+           (-32768, -2147483648, -9223372036854775808, '', false, DEFAULT),
+           (32767, 2147483647, 9223372036854775807, 'hello', true, 'custom'),
+           (0, 42, 42, 'it''s', true, default),
+           (NULL, NULL, NULL, NULL, NULL, NULL);",
+    )
+    .unwrap();
+    let rows = s
+        .query("SELECT c2, c4, c8, ct, cb, cd FROM w28_types ORDER BY c2 NULLS LAST", &[])
+        .unwrap();
+    assert_eq!(
+        rows.rows(),
+        &[
+            vec![Datum::Int2(i16::MIN), Datum::Int4(i32::MIN), Datum::Int8(i64::MIN), Datum::Text("".into()), Datum::Bool(false), Datum::Text("def".into())],
+            vec![Datum::Int2(0), Datum::Int4(42), Datum::Int8(42), Datum::Text("it's".into()), Datum::Bool(true), Datum::Text("def".into())],
+            vec![Datum::Int2(i16::MAX), Datum::Int4(i32::MAX), Datum::Int8(i64::MAX), Datum::Text("hello".into()), Datum::Bool(true), Datum::Text("custom".into())],
+            vec![Datum::Null, Datum::Null, Datum::Null, Datum::Null, Datum::Null, Datum::Null],
+        ]
+    );
+
+    // Overflow error (22003) and varchar(5) length error (22001) fall back cleanly.
+    let ovf_sql = "INSERT INTO w28_types (c4) VALUES (1), (2147483648)";
+    let err = s.simple_query(ovf_sql).unwrap_err();
+    assert_eq!(err.sqlstate.code(), "22003");
+    assert_eq!(err.message, "integer out of range");
+
+    let ovf_i2_sql = "INSERT INTO w28_types (c2) VALUES (32768)";
+    let err = s.simple_query(ovf_i2_sql).unwrap_err();
+    assert_eq!(err.sqlstate.code(), "22003");
+    assert_eq!(err.message, "smallint out of range");
+
+    let vc_err = s.simple_query("INSERT INTO w28_vc (v) VALUES ('ok'), ('toolong')").unwrap_err();
+    assert_eq!(vc_err.sqlstate.code(), "22001");
+
+    // Wrong column count (42601) with exact PG position.
+    let extra_sql = "INSERT INTO w28_types (c4, ct) VALUES (1, 'a'), (2, 'b', 'surplus')";
+    let err = s.simple_query(extra_sql).unwrap_err();
+    assert_eq!(err.sqlstate.code(), "42601");
+    assert_eq!(err.message, "INSERT has more expressions than target columns");
+    assert_eq!(err.position, Some((extra_sql.find("'surplus'").unwrap() + 1) as u32));
+
+    let short_sql = "INSERT INTO w28_types (c4, ct) VALUES (1, 'a'), (2)";
+    let err = s.simple_query(short_sql).unwrap_err();
+    assert_eq!(err.sqlstate.code(), "42601");
+    assert_eq!(err.message, "INSERT has more target columns than expressions");
+    assert_eq!(err.position, Some((short_sql.find("ct").unwrap() + 1) as u32));
+
+    // Identity GENERATED ALWAYS: DEFAULT allowed, OVERRIDING USER/SYSTEM VALUE, non-DEFAULT rejected (428C9).
+    s.simple_query(
+        "INSERT INTO w28_ident (id, val) VALUES (DEFAULT, 'd1'), (DEFAULT, 'd2');
+         INSERT INTO w28_ident (id, val) OVERRIDING USER VALUE VALUES (999, 'u1'), (1000, 'u2');
+         INSERT INTO w28_ident (id, val) OVERRIDING SYSTEM VALUE VALUES (50, 's1'), (51, 's2');",
+    )
+    .unwrap();
+    let err = s.simple_query("INSERT INTO w28_ident (id, val) VALUES (DEFAULT, 'ok'), (77, 'bad')").unwrap_err();
+    assert_eq!(err.sqlstate.code(), "428C9");
+    let ident_rows = s.query("SELECT id, val FROM w28_ident ORDER BY val", &[]).unwrap();
+    assert_eq!(
+        ident_rows.rows(),
+        &[
+            vec![Datum::Int4(1), Datum::Text("d1".into())],
+            vec![Datum::Int4(2), Datum::Text("d2".into())],
+            vec![Datum::Int4(50), Datum::Text("s1".into())],
+            vec![Datum::Int4(51), Datum::Text("s2".into())],
+            vec![Datum::Int4(3), Datum::Text("u1".into())],
+            vec![Datum::Int4(4), Datum::Text("u2".into())],
+        ]
+    );
+
+    // Generated stored column: DEFAULT allowed, non-DEFAULT rejected (428C9).
+    s.simple_query("INSERT INTO w28_gen (a, g) VALUES (3, DEFAULT), (5, DEFAULT)").unwrap();
+    let err = s.simple_query("INSERT INTO w28_gen (a, g) VALUES (7, 14)").unwrap_err();
+    assert_eq!(err.sqlstate.code(), "428C9");
+    let gen_rows = s.query("SELECT a, g FROM w28_gen ORDER BY a", &[]).unwrap();
+    assert_eq!(
+        gen_rows.rows(),
+        &[
+            vec![Datum::Int4(3), Datum::Int4(6)],
+            vec![Datum::Int4(5), Datum::Int4(10)],
+        ]
+    );
+}
+
+#[test]
+fn wave28_bulk_insert_50k_breakdown() {
+    use pgarbor_catalog::testing;
+    use pgarbor_plan::context::{PlanContext, PlanOptions};
+    use pgarbor_plan::inline::FunctionInlining;
+    use pgarbor_sql::binder::{bind, BindContext, BindSession};
+    use pgarbor_sql::ir::BoundStatement;
+    use pgarbor_sql::parser::cursor::{parse_simple, SimpleStatement};
+    use pgarbor_types::context::IoConfig;
+    use std::time::Instant;
+
+    let n = 50_000usize;
+    let mut sql = String::with_capacity(n * 18 + 48);
+    sql.push_str("INSERT INTO t (id, val) VALUES ");
+    for i in 1..=n {
+        if i > 1 {
+            sql.push(',');
+        }
+        use std::fmt::Write;
+        let _ = write!(&mut sql, "({i},'v{i}')");
+    }
+
+    // Measure parse + bind + plan directly against a standalone catalog snapshot.
+    let (mut kv, env0) = testing::bootstrapped().unwrap();
+    let ddl_raw = match parse_simple("CREATE TABLE t (id int, val text)").unwrap().pop().unwrap() {
+        SimpleStatement::Ordinary(r) => r,
+        other => panic!("expected ordinary statement, got {other:?}"),
+    };
+    let bind_ctx0 = BindContext {
+        env: &env0,
+        session: BindSession { database: "postgres".to_string() },
+        io_config: IoConfig::default(),
+        statement_timestamp: 0,
+        declared_params: Vec::new(),
+        transform_null_equals: false,
+    };
+    let spec = match bind(&ddl_raw, &bind_ctx0).unwrap().statement {
+        BoundStatement::CreateTable(spec) => *spec,
+        other => panic!("expected CreateTable, got {other:?}"),
+    };
+    let (_, env) = testing::run(&mut kv, &env0, |txn| txn.create_table(&spec).map(|_| ())).unwrap();
+
+    let t0 = Instant::now();
+    let raw = match parse_simple(&sql).unwrap().pop().unwrap() {
+        SimpleStatement::Ordinary(r) => r,
+        other => panic!("expected ordinary statement, got {other:?}"),
+    };
+    let parse_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let bind_ctx = BindContext {
+        env: &env,
+        session: BindSession { database: "postgres".to_string() },
+        io_config: IoConfig::default(),
+        statement_timestamp: 0,
+        declared_params: Vec::new(),
+        transform_null_equals: false,
+    };
+    let t0 = Instant::now();
+    let bound = bind(&raw, &bind_ctx).unwrap();
+    let bind_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let plan_ctx = PlanContext {
+        env: &env,
+        param_types: bound.param_types,
+        param_values: None,
+        options: PlanOptions::default(),
+        rows_written: None,
+        notices: Default::default(),
+        functions: FunctionInlining::default(),
+    };
+    let t0 = Instant::now();
+    let _plan = pgarbor_plan::plan(&bound.statement, &plan_ctx).unwrap();
+    let plan_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    // End-to-end execution through the embedded session API.
+    let db = Database::in_memory().unwrap();
+    let mut s = db.session("main", SessionOptions::default()).unwrap();
+    s.simple_query("CREATE TABLE t (id int, val text)").unwrap();
+    let t0 = Instant::now();
+    let outs = s.simple_query(&sql).unwrap();
+    let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let exec_est_ms = (total_ms - parse_ms - bind_ms - plan_ms).max(0.0);
+
+    assert_eq!(outs[0].result.tag(), "INSERT 0 50000");
+    let check = s
+        .query("SELECT count(*), min(id), max(id) FROM t", &[])
+        .unwrap();
+    assert_eq!(check.rows(), &[vec![Datum::Int8(50_000), Datum::Int4(1), Datum::Int4(50_000)]]);
+    eprintln!(
+        "wave28 50k breakdown: parse={parse_ms:.2}ms bind={bind_ms:.2}ms plan={plan_ms:.2}ms \
+         exec_est={exec_est_ms:.2}ms total={total_ms:.2}ms"
+    );
+}

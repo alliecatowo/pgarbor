@@ -374,7 +374,10 @@ impl<'a> FastCursor<'a> {
                 let mut i = digits_start;
                 let mut acc: u64 = 0;
                 while i < self.bytes.len() && self.bytes[i].is_ascii_digit() {
-                    acc = acc.checked_mul(10)?.checked_add((self.bytes[i] - b'0') as u64)?;
+                    if i - digits_start >= 19 {
+                        return None;
+                    }
+                    acc = acc * 10 + u64::from(self.bytes[i] - b'0');
                     i += 1;
                 }
                 let len = i - digits_start;
@@ -581,8 +584,10 @@ impl<'a> FastCursor<'a> {
             }
         }
         self.eat_kw("VALUES")?;
-        let mut rows = Vec::new();
-        let mut row_cap = 0usize;
+        let rem = self.bytes.len().saturating_sub(self.pos);
+        let rows_cap = if rem > 2048 { (rem / 16).min(65_536) } else { 0 };
+        let mut rows = Vec::with_capacity(rows_cap);
+        let mut row_cap = columns.len();
         loop {
             let lparen = self.eat_byte(b'(')?;
             let mut row = Vec::with_capacity(row_cap);
