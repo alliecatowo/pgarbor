@@ -1,3 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+// An in-flight request from yesterday must never reset today's allowance.
+export const reserveSuffix = `ON CONFLICT(owner) DO UPDATE SET day=excluded.day,scope=excluded.scope,
+   used=CASE WHEN day=excluded.day THEN used+1 ELSE 1 END
+   WHERE day<excluded.day OR (day=excluded.day AND used<120) RETURNING used`;
 export const reserveQuery =
-  "INSERT INTO query_budget(owner,day,used) SELECT owner,?,1 FROM workspace WHERE owner=? AND revision=? ON CONFLICT(owner) DO UPDATE SET day=excluded.day, used=CASE WHEN day=excluded.day THEN used+1 ELSE 1 END WHERE day<>excluded.day OR used<120 RETURNING used";
+  "INSERT INTO query_budget(owner,day,used,scope) SELECT owner,?,1,? FROM workspace WHERE owner=? AND revision=? " +
+  reserveSuffix;

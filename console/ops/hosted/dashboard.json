@@ -635,6 +635,95 @@
           ]
         }
       }
+    },
+    {
+      "id": 11,
+      "title": "Retained database images",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgarbor"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 19,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "All images",
+          "expr": "pgarbor_cloud_retained_image_bytes{job=\"pgarbor-cloud\"}",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgarbor"
+          }
+        },
+        {
+          "refId": "B",
+          "legendFormat": "Current file",
+          "expr": "pgarbor_cloud_file_bytes{job=\"pgarbor-cloud\"}",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgarbor"
+          }
+        },
+        {
+          "refId": "C",
+          "legendFormat": "Previews",
+          "expr": "pgarbor_cloud_preview_bytes{job=\"pgarbor-cloud\"}",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgarbor"
+          }
+        },
+        {
+          "refId": "D",
+          "legendFormat": "Tested migration",
+          "expr": "pgarbor_cloud_staged_bytes{job=\"pgarbor-cloud\"}",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgarbor"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
     }
   ]
 }

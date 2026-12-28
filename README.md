@@ -50,7 +50,7 @@ Ready to bring the row change back? Run `pgarbor branch apply preview --dry-run 
 
 **Give a pull request its own database.** [Create a preview](https://pgarbor.vercel.app/docs/platform/#database-previews), [import SQL from a pinned GitHub commit](https://pgarbor.vercel.app/docs/platform/#import-files-from-github), [test migrations from several repositories together](https://pgarbor.vercel.app/docs/platform/#test-migrations-together), [ask a teammate to review it](https://pgarbor.vercel.app/docs/platform/#review-a-preview) and take the result home as a `.pga` file with a [migration receipt](https://pgarbor.vercel.app/docs/platform/#verify-a-migration-receipt). [Connect up to three repositories](https://pgarbor.vercel.app/docs/platform/#connect-multiple-repositories) to create and retire previews with your PRs.
 
-[Monitor a cloud project](https://pgarbor.vercel.app/docs/platform/#connect-monitoring) with Prometheus, Grafana or OpenTelemetry. Track SQL latency, daily usage and recovery points without exporting query text.
+[Monitor a cloud project](https://pgarbor.vercel.app/docs/platform/#connect-monitoring) with Prometheus, Grafana or OpenTelemetry. Track SQL latency, retained database sizes and recovery points without exporting query text. [Review 31 days of usage](https://pgarbor.vercel.app/docs/platform/#track-account-usage) or download a CSV.
 
 [Open the local editor](https://pgarbor.vercel.app/console?local=1) and choose **Files**. Open a trusted local development file, try a migration on a branch and save a complete `.pga` copy. [Check both branches with the CLI](https://pgarbor.vercel.app/docs/platform/).
 

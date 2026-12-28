@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import assert from "node:assert/strict";
+import { db, env } from "./cloud-test-db.mjs";
+import { usage, sampleUsage } from "../free/usage.mjs";
+import { reserveQuery } from "../free/budget.mjs";
+import { cloudQuery } from "../free/query.mjs";
+
+const report = async (id) => (await usage(env.DB, id)).json();
+const { today } = await report("alice");
+const yesterday = db.prepare("SELECT date('now','-1 day') AS day").get().day;
+db.exec(`
+INSERT INTO workspace(owner,name,revision,image) VALUES('alice','Confidential',1,zeroblob(200)),('bob','Other',1,zeroblob(11));
+UPDATE workspace SET image=zeroblob(300),revision=2,editor_event=1 WHERE owner='alice';
+INSERT INTO cloud_preview(id,owner,name,source_revision,image,expires) VALUES('p','alice','hidden',2,zeroblob(400),unixepoch()+3600);
+INSERT INTO preview_plan(owner,id,preview,revision,branch,expires,image) VALUES('alice','test','p',1,'main',unixepoch()+300,zeroblob(500));
+`);
+const reserve = db.prepare(reserveQuery);
+assert.equal(reserve.get(yesterday, "project", "alice", 2).used, 1);
+assert.equal(reserve.get(today, "github", "alice", 2).used, 1);
+assert.equal(reserve.get(yesterday, "project", "alice", 2), undefined);
+env.COMPUTE = { query: async () => ({ error: "unavailable fixture" }) };
+const run = (revision) =>
+  cloudQuery(
+    env,
+    "alice",
+    revision,
+    { sql: "SELECT 1", branch: "main", save: false },
+    "console",
+  );
+assert.equal((await run(1)).status, 409);
+assert.equal((await run(2)).status, 422);
+await sampleUsage(env.DB);
+await sampleUsage(env.DB);
+const initial = await report("alice");
+assert.equal(initial.used, 2);
+assert.equal(initial.recorded_today, 2);
+assert.deepEqual(
+  initial.requests
+    .filter((r) => r.day === today)
+    .map((r) => [r.scope, r.requests]),
+  [
+    ["github", 1],
+    ["project", 1],
+  ],
+);
+assert.deepEqual(initial.storage, {
+  current_bytes: 300,
+  history_bytes: 200,
+  checkpoint_bytes: 200,
+  preview_bytes: 400,
+  staged_bytes: 500,
+  total_bytes: 1600,
+  active_previews: 1,
+});
+assert.deepEqual(initial.samples, [
+  { day: today, samples: 1, mean_bytes: 1600, peak_bytes: 1600 },
+]);
+assert.doesNotMatch(
+  JSON.stringify(initial),
+  /Confidential|hidden|alice|test|SELECT/,
+);
+const other = await report("bob");
+assert.equal(other.storage.total_bytes, 11);
+assert.deepEqual(other.requests, []);
+db.exec(`INSERT INTO image_sample VALUES('alice',unixepoch()/3600-800,1);
+INSERT INTO request_meter(owner,day,scope,units) VALUES('alice',date('now','-31 days'),'project',1);
+DELETE FROM workspace WHERE owner='alice';`);
+await sampleUsage(env.DB);
+assert.equal((await report("alice")).storage, null);
+assert.equal((await report("alice")).used, 2);
+assert.equal(
+  db.prepare("SELECT count(*) AS n FROM image_sample WHERE owner='alice'").get()
+    .n,
+  1,
+);
+assert.equal(
+  db
+    .prepare("SELECT count(*) AS n FROM request_meter WHERE owner='alice'")
+    .get().n,
+  3,
+);
+db.exec("DELETE FROM user WHERE id='alice'");
+for (const table of [
+  "meter_start",
+  "image_sample",
+  "request_meter",
+  "query_budget",
+])
+  assert.equal(
+    db
+      .prepare("SELECT count(*) AS n FROM " + table + " WHERE owner='alice'")
+      .get().n,
+    0,
+  );
+console.log(
+  "Usage scope, midnight rollover, storage accounting, duplicate samples, retention and erasure passed",
+);

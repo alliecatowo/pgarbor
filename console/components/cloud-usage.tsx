@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+"use client";
+import { useState } from "react";
+import { ChartColumn, Download, RefreshCw } from "lucide-react";
+import { Button } from "./ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "./ui/dialog";
+
+const scopes = {
+  project: "My project",
+  preview: "Preview SQL",
+  migration: "Migration tests",
+  github: "GitHub Actions",
+  editor: "Editing another project",
+  review: "Reviewing another preview",
+  unclassified: "Earlier requests",
+};
+const parts = {
+  current_bytes: ["Current file", "bg-emerald-600"],
+  history_bytes: ["Save history", "bg-sky-600"],
+  checkpoint_bytes: ["Protected checkpoint", "bg-violet-500"],
+  preview_bytes: ["Database previews", "bg-amber-500"],
+  staged_bytes: ["Tested migration", "bg-rose-500"],
+};
+type Scope = keyof typeof scopes;
+type Part = keyof typeof parts;
+type Usage = {
+  today: string;
+  since: string;
+  daily_limit: number;
+  recorded_today: number;
+  used: number;
+  storage: null | Record<Part | "total_bytes" | "active_previews", number>;
+  requests: { day: string; scope: Scope; requests: number }[];
+  samples: {
+    day: string;
+    mean_bytes: number;
+    peak_bytes: number;
+    samples: number;
+  }[];
+};
+const size = (bytes: number) =>
+  bytes < 1024
+    ? bytes + " B"
+    : bytes < 1048576
+      ? (bytes / 1024).toFixed(1) + " KiB"
+      : (bytes / 1048576).toFixed(2) + " MiB";
+const categories = Object.keys(scopes) as Scope[];
+const images = Object.keys(parts) as Part[];
+function Report({ data }: { data: Usage }) {
+  const { today, storage, used, daily_limit: limit } = data;
+  const [period, range] = useState(7);
+  const [selected, pick] = useState(today);
+  const days = Array.from({ length: 31 }, (_, i) => {
+    const day = new Date(Date.parse(today) + (i - 30) * 86400000)
+      .toISOString()
+      .slice(0, 10);
+    const requests = data.requests.filter((r) => r.day === day);
+    const total = requests.reduce((n, r) => n + r.requests, 0);
+    const sample = data.samples.find((s) => s.day === day);
+    return { day, total, requests, sample, covered: day >= data.since };
+  });
+  const visible = days.slice(-period);
+  const focus = visible.find((d) => d.day === selected) ?? days[30];
+  function exportCsv() {
+    const rows = [
+      [
+        "day_utc",
+        "requests",
+        ...categories,
+        "storage_samples",
+        "mean_image_bytes",
+        "peak_image_bytes",
+      ],
+      ...days.map((d) => [
+        d.day,
+        d.covered ? d.total : "",
+        ...categories.map((k) =>
+          !d.covered
+            ? ""
+            : (d.requests.find((r) => r.scope === k)?.requests ?? 0),
+        ),
+        d.covered ? (d.sample?.samples ?? 0) : "",
+        d.sample?.mean_bytes ?? "",
+        d.sample?.peak_bytes ?? "",
+      ]),
+    ];
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(
+      new Blob([rows.map((row) => row.join(",")).join("\r\n") + "\r\n"], {
+        type: "text/csv",
+      }),
+    );
+    a.download = "pgarbor-usage-" + today + ".csv";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  }
+  return (
+    <>
+      <div className="grid grid-cols-2 gap-3">
+        <div className="rounded-xl border p-3">
+          <p className="text-xs text-muted-foreground">Requests left today</p>
+          <strong className="text-2xl tabular-nums">{limit - used}</strong>{" "}
+          <small>of {limit}</small>
+          <div className="mt-2 h-1.5 rounded bg-muted">
+            <div
+              className={
+                "h-full rounded " +
+                (used >= limit * 0.9 ? "bg-amber-500" : "bg-emerald-600")
+              }
+              style={{ width: (100 * (limit - used)) / limit + "%" }}
+            />
+          </div>
+        </div>
+        <div className="rounded-xl border p-3">
+          <p className="text-xs text-muted-foreground">Retained databases</p>
+          <strong className="text-xl tabular-nums">
+            {size(storage?.total_bytes ?? 0)}
+          </strong>
+          <p className="text-xs">
+            {storage?.active_previews ?? 0} of 2 previews active
+          </p>
+        </div>
+      </div>
+      {data.recorded_today !== used && (
+        <p role="alert">
+          Today’s recorded requests differ from the allowance counter. Refresh
+          before exporting.
+        </p>
+      )}
+      {used >= limit * 0.9 && (
+        <p className="rounded-lg bg-amber-50 p-3 text-amber-950">
+          Your allowance resets at 00:00 UTC. You can still run SQL in the
+          browser editor.
+        </p>
+      )}
+      <section className="grid gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <strong>{visible.reduce((n, r) => n + r.total, 0)} requests</strong>
+          <div className="flex gap-1">
+            {[7, 31].map((n) => (
+              <Button
+                key={n}
+                size="sm"
+                variant={period === n ? "secondary" : "ghost"}
+                aria-pressed={period === n}
+                onClick={() => {
+                  range(n);
+                  pick(today);
+                }}
+              >
+                {n} days
+              </Button>
+            ))}
+          </div>
+        </div>
+        <div className="flex h-24 gap-0.5" aria-label="Requests by UTC date">
+          {visible.map((d) => {
+            const title =
+              d.day + " · " + (d.covered ? d.total + " requests" : "No data");
+            return (
+              <button
+                type="button"
+                key={d.day}
+                aria-label={title}
+                title={title}
+                aria-pressed={d.day === focus.day}
+                onClick={() => pick(d.day)}
+                className="relative min-w-0 flex-1 rounded-sm bg-muted hover:bg-emerald-100 aria-pressed:ring-2 aria-pressed:ring-inset aria-pressed:ring-emerald-700"
+              >
+                <span
+                  className="absolute inset-x-0 bottom-0 rounded-sm bg-emerald-600"
+                  style={{
+                    height: (100 * d.total) / limit + "%",
+                    minHeight: d.total ? 3 : 0,
+                  }}
+                />
+                {period === 7 && (
+                  <span className="absolute inset-x-0 top-1 text-xs tabular-nums">
+                    {d.covered ? d.total : "–"}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+        <div className="flex justify-between text-xs text-muted-foreground">
+          <span>{visible[0].day}</span>
+          <span>Today · UTC</span>
+        </div>
+        <div className="rounded-xl bg-muted/60 p-3" aria-live="polite">
+          <strong>
+            {focus.day} ·{" "}
+            {focus.covered ? focus.total + " requests" : "No data"}
+          </strong>
+          {focus.requests.map((r) => (
+            <div className="flex justify-between" key={r.scope}>
+              <span>{scopes[r.scope]}</span>
+              <span>{r.requests}</span>
+            </div>
+          ))}
+          <p className="mt-1 text-xs text-muted-foreground">
+            {focus.sample
+              ? size(focus.sample.mean_bytes) +
+                " average · " +
+                size(focus.sample.peak_bytes) +
+                " peak · " +
+                focus.sample.samples +
+                " hourly samples"
+              : "No storage samples for this date."}
+          </p>
+        </div>
+        <small>
+          Recorded requests include failed SQL, editor opens and your work on
+          shared projects. Teammates use their own allowance. Metering began on{" "}
+          {data.since} UTC.
+        </small>
+      </section>
+      {storage && (
+        <section className="grid gap-2">
+          <strong>Storage now</strong>
+          <div className="flex h-2 overflow-hidden rounded-full">
+            {images.map((k) => (
+              <span
+                key={k}
+                className={parts[k][1]}
+                style={{
+                  width: (100 * storage[k]) / storage.total_bytes + "%",
+                }}
+              />
+            ))}
+          </div>
+          {images.map((k) => (
+            <div key={k} className="flex items-center gap-2">
+              <span className={"size-2 shrink-0 rounded-full " + parts[k][1]} />
+              {parts[k][0]}
+              <span
+                className="ml-auto tabular-nums"
+                title={storage[k] + " bytes"}
+              >
+                {size(storage[k])}
+              </span>
+            </div>
+          ))}
+          <small>
+            Each database file can hold 1 MiB. Copies count separately until
+            cleanup. Snapshots inside a file count once. Hourly samples can miss
+            short-lived copies.
+          </small>
+        </section>
+      )}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <a
+          className="underline"
+          href="/docs/platform/#track-account-usage"
+          target="_blank"
+          rel="noreferrer"
+        >
+          How usage works
+        </a>
+        <Button
+          disabled={data.recorded_today !== used}
+          variant="outline"
+          onClick={exportCsv}
+        >
+          <Download />
+          Export 31 days
+        </Button>
+      </div>
+    </>
+  );
+}
+export default function CloudUsage({
+  owner,
+  disabled,
+}: {
+  owner: string;
+  disabled: boolean;
+}) {
+  const [open, toggle] = useState(false);
+  const [data, set] = useState<Usage>();
+  const [error, fail] = useState(false);
+  const [busy, lock] = useState(false);
+  async function refresh() {
+    lock(true);
+    fail(false);
+    set(undefined);
+    try {
+      const res = await fetch("/api/free/usage", {
+        headers: { "x-workspace-owner": owner },
+        cache: "no-store",
+      });
+      if (!res.ok) throw Error();
+      set(await res.json());
+    } catch {
+      fail(true);
+    } finally {
+      lock(false);
+    }
+  }
+  return (
+    <>
+      <Button
+        variant="outline"
+        disabled={disabled || busy}
+        onClick={() => {
+          toggle(true);
+          void refresh();
+        }}
+      >
+        <ChartColumn />
+        Usage
+      </Button>
+      <Dialog open={open} onOpenChange={toggle}>
+        <DialogContent className="max-h-[90dvh] grid-cols-1 overflow-y-auto text-sm sm:max-w-xl">
+          <DialogHeader>
+            <DialogTitle>Account usage</DialogTitle>
+            <DialogDescription>
+              Free plan · $0 due · Daily reset at midnight UTC
+            </DialogDescription>
+          </DialogHeader>
+          <Button
+            className="justify-self-start"
+            size="sm"
+            variant="ghost"
+            disabled={busy}
+            onClick={() => void refresh()}
+          >
+            <RefreshCw />
+            Refresh usage
+          </Button>
+          {busy && <p role="status">Loading usage…</p>}
+          {error && (
+            <p role="alert">Could not load usage. Refresh or sign in again.</p>
+          )}
+          {data && <Report data={data} />}
+        </DialogContent>
+      </Dialog>
+    </>
+  );
+}

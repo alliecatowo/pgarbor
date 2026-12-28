@@ -3,7 +3,7 @@ import { db, env } from "./cloud-test-db.mjs";
 import assert from "node:assert/strict";
 import { manageMetrics, scrape } from "../free/metrics.mjs";
 db.exec(`INSERT INTO workspace(owner,name,revision,image) VALUES('alice','Private',1,x'0123'),('bob','Other',1,x'01');
- INSERT INTO query_budget VALUES('alice',date('now'),42);
+ INSERT INTO query_budget(owner,day,used) VALUES('alice',date('now'),42);
  INSERT INTO cloud_activity(owner,operation,outcome,started) VALUES('bob','run','failed',unixepoch()),('alice','run','failed',unixepoch()-901),('alice','run','pending',unixepoch()-70);`);
 const url = "https://example.invalid/api/free/metrics";
 const issue = (password, revision = 1) =>
@@ -58,6 +58,9 @@ for (const [key, value] of Object.entries({
   requests_today: 42,
   compute_p95_seconds: 1.9,
   file_bytes: 2,
+  retained_image_bytes: 2,
+  staged_bytes: 0,
+  preview_bytes: 0,
   window_full: 0,
 }))
   assert.ok(body.includes("pgarbor_cloud_" + key + " " + value + "\n"), key);

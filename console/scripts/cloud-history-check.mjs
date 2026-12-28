@@ -37,7 +37,22 @@ for (const file of readdirSync(new URL("../free/migrations/", import.meta.url))
     INSERT INTO preview_review VALUES('review','pin','member','bob',3,'approved','OK',unixepoch());
   `);
   }
+  if (file === "0016_account_usage.sql")
+    db.exec(
+      "INSERT INTO query_budget(owner,day,used) VALUES('bob',date('now'),13)",
+    );
   apply("migrations/" + file);
+  if (file === "0016_account_usage.sql") {
+    assert.equal(
+      db
+        .prepare(
+          "SELECT units FROM request_meter WHERE owner='bob' AND scope='unclassified'",
+        )
+        .get().units,
+      13,
+    );
+    db.exec("DELETE FROM query_budget;DELETE FROM request_meter");
+  }
   if (file === "0012_repositories.sql") {
     assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
     const row = db
@@ -82,25 +97,36 @@ const day = new Date().toISOString().slice(0, 10);
 const start = db.prepare(beginActivity);
 const finish = db.prepare(finishActivity);
 const activity = db.prepare(recentActivity);
-assert.equal(start.get("save", "console", null, "alice", 9, day), undefined);
-const bob = start.get("save", "console", null, "bob", 1, day);
+assert.equal(
+  start.get("save", "console", null, "alice", 9, day, day),
+  undefined,
+);
+const bob = start.get("save", "console", null, "bob", 1, day, day);
 assert.equal(finish.run("ok", 10, 1, "alice", bob.id).changes, 0);
 for (let i = 0; i < 245; i++) {
-  const event = start.get("run", "console", null, "alice", 1, day);
+  const event = start.get("run", "console", null, "alice", 1, day, day);
   finish.run("ok", i, 2, "alice", event.id);
 }
 assert.equal(activity.all("alice").length, 240);
 assert.equal(activity.all("alice").at(-1).elapsed, 5);
 assert.equal(activity.all("bob")[0].outcome, "pending");
 const reserve = db.prepare(reserveQuery);
-assert.equal(reserve.get(day, "alice", 2), undefined);
+assert.equal(reserve.get(day, "project", "alice", 2), undefined);
 for (let i = 1; i <= 120; i++)
-  assert.equal(reserve.get(day, "alice", 1).used, i);
-assert.equal(reserve.get(day, "alice", 1), undefined);
-assert.equal(start.get("save", "console", null, "alice", 1, day), undefined);
-assert.equal(reserve.get(day, "bob", 1).used, 1);
+  assert.equal(reserve.get(day, "project", "alice", 1).used, i);
+assert.equal(reserve.get(day, "project", "alice", 1), undefined);
+assert.equal(
+  start.get("save", "console", null, "alice", 1, day, day),
+  undefined,
+);
+assert.equal(reserve.get(day, "project", "bob", 1).used, 1);
+assert.equal(
+  db.prepare("SELECT sum(units) n FROM request_meter WHERE owner='alice'").get()
+    .n,
+  120,
+);
 db.exec("UPDATE query_budget SET day=date('now','-1 day') WHERE owner='alice'");
-assert.equal(reserve.get(day, "alice", 1).used, 1);
+assert.equal(reserve.get(day, "project", "alice", 1).used, 1);
 const save = db.prepare(
   "UPDATE workspace SET revision=revision+1,image=? WHERE owner=? AND revision=?",
 );
@@ -149,3 +175,4 @@ db.close();
 console.log(
   "Cloud save history migration, capacity, isolation, rollback and cascading deletion passed",
 );
+await import("./usage-check.mjs");

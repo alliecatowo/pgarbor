@@ -5,6 +5,7 @@ import {
   workplaceLogin,
   workplaceSession,
 } from "./workplace.mjs";
+import { sampleUsage, usage } from "./usage.mjs";
 import { imports } from "./imports.mjs";
 import { plan } from "./plans.mjs";
 import { previews, sweep } from "./previews.mjs";
@@ -199,6 +200,7 @@ async function handle(request, env) {
     if (
       ![
         "/me",
+        "/usage",
         "/teams",
         "/teams/query",
         "/reviews/query",
@@ -242,6 +244,8 @@ async function handle(request, env) {
     });
   }
   if (headers.get("x-workspace-owner") !== owner) return reject(409);
+  if (path === "/usage" && request.method === "GET")
+    return usage(env.DB, owner);
   if (path === "/previews/imports" && request.method === "GET")
     return imports(env.DB, owner);
   if (path === "/previews") return previews(request, env, owner);
@@ -475,6 +479,7 @@ async function handle(request, env) {
 const worker = {
   async scheduled(_event, env) {
     await sweep(env.DB);
+    await sampleUsage(env.DB);
   },
   async fetch(request, env) {
     try {

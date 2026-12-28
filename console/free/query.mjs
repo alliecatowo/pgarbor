@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { receipt } from "./receipts.mjs";
 import { beginActivity, finishActivity } from "./activity.mjs";
-import { reserveQuery } from "./budget.mjs";
+import { reserveQuery, reserveSuffix } from "./budget.mjs";
 const reject = (status) => new Response(null, { status });
 export async function cloudQuery(
   env,
@@ -77,7 +77,7 @@ export async function cloudQuery(
         : [owner, head];
   const target = preview ? "live_preview" : "workspace";
   const row = await env.DB.prepare(
-    "SELECT image FROM " + target + " WHERE " + match,
+    "SELECT image,date('now') today FROM " + target + " WHERE " + match,
   )
     .bind(...keys)
     .first();
@@ -85,13 +85,13 @@ export async function cloudQuery(
   const operation =
     change?.kind ?? (input.save ? "save" : input.sql || files ? "run" : "open");
   // Use one UTC date and revision for both statements even across midnight.
-  const day = new Date().toISOString().slice(0, 10);
+  const day = row.today;
   const [events, budgets] = await env.DB.batch([
     preview
       ? env.DB.prepare(
           `INSERT INTO cloud_activity(owner,operation,source,preview,editor,team,branch,repository)
        SELECT owner,?,'console',name,?,?,?,repository FROM live_preview WHERE ${match}
-       AND NOT EXISTS(SELECT 1 FROM query_budget WHERE owner=? AND day=? AND used>=120) RETURNING id`,
+       AND NOT EXISTS(SELECT 1 FROM query_budget WHERE owner=? AND (day>? OR (day=? AND used>=120))) RETURNING id`,
         ).bind(
           operation,
           review?.reviewer ?? null,
@@ -100,15 +100,16 @@ export async function cloudQuery(
           ...keys,
           review?.actor ?? owner,
           day,
+          day,
         )
       : editor
         ? env.DB.prepare(
             `INSERT INTO cloud_activity(owner,operation,source,editor,team,branch)
       SELECT w.owner,?,'console',e.actor,e.team,? FROM workspace w JOIN active_editor e ON w.owner=e.owner
       WHERE w.owner=? AND w.revision=? AND e.id=? AND e.recipient=?
-      AND NOT EXISTS(SELECT 1 FROM query_budget b WHERE b.owner=e.recipient AND b.day=? AND b.used>=120)
+      AND NOT EXISTS(SELECT 1 FROM query_budget b WHERE b.owner=e.recipient AND (b.day>? OR (b.day=? AND b.used>=120)))
       RETURNING id`,
-          ).bind(operation, input.branch, ...keys, day)
+          ).bind(operation, input.branch, ...keys, day, day)
         : env.DB.prepare(beginActivity).bind(
             operation,
             repository ? "github" : "console",
@@ -116,20 +117,29 @@ export async function cloudQuery(
             owner,
             head,
             day,
+            day,
           ),
     preview
       ? env.DB.prepare(
-          `INSERT INTO query_budget(owner,day,used) SELECT ?,?,1 FROM live_preview WHERE ${match}
-       ON CONFLICT(owner) DO UPDATE SET day=excluded.day,used=CASE WHEN day=excluded.day THEN used+1 ELSE 1 END
-       WHERE day<>excluded.day OR used<120 RETURNING used`,
-        ).bind(review?.actor ?? owner, day, ...keys)
+          `INSERT INTO query_budget(owner,day,used,scope) SELECT ?,?,1,? FROM live_preview WHERE ${match}
+       ${reserveSuffix}`,
+        ).bind(
+          review?.actor ?? owner,
+          day,
+          review ? "review" : files ? "migration" : "preview",
+          ...keys,
+        )
       : editor
         ? env.DB.prepare(
-            `INSERT INTO query_budget(owner,day,used) SELECT ?,?,1 FROM workspace WHERE ${match}
-       ON CONFLICT(owner) DO UPDATE SET day=excluded.day,used=CASE WHEN day=excluded.day THEN used+1 ELSE 1 END
-       WHERE day<>excluded.day OR used<120 RETURNING used`,
-          ).bind(editor.actor, day, ...keys)
-        : env.DB.prepare(reserveQuery).bind(day, owner, head),
+            `INSERT INTO query_budget(owner,day,used,scope) SELECT ?,?,1,? FROM workspace WHERE ${match}
+       ${reserveSuffix}`,
+          ).bind(editor.actor, day, "editor", ...keys)
+        : env.DB.prepare(reserveQuery).bind(
+            day,
+            repository ? "github" : "project",
+            owner,
+            head,
+          ),
   ]);
   const event = events.results[0],
     budget = budgets.results[0];
