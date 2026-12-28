@@ -1,6 +1,6 @@
 //! What `EXPLAIN ANALYZE` shows of a hash table. The numbers are recorded from PostgreSQL 18.6.
 use crate::support;
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
 use support::*;
 
@@ -15,8 +15,7 @@ fn explain(s: &mut Session, options: &str, sql: &str) -> String {
 
 #[test]
 fn hashed_grouping_shows_its_memory() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE hh(a int, b int, t text) WITH (autovacuum_enabled = off);
          INSERT INTO hh SELECT g, g % 10, 'v' || g FROM generate_series(1, 5000) g;
@@ -48,8 +47,7 @@ fn hashed_grouping_shows_its_memory() {
 
 #[test]
 fn the_memory_stands_between_the_filter_and_its_count() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE hh(a int, b int); INSERT INTO hh SELECT g, g % 10 FROM generate_series(1, 5000) g; ANALYZE hh")
         .expect("setup");
     let sql = "SELECT b, count(*) FROM hh GROUP BY b HAVING count(*) > 600";
@@ -75,8 +73,7 @@ fn the_memory_stands_between_the_filter_and_its_count() {
 
 #[test]
 fn grouping_sets_and_states_outside_of_the_tuple_count() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE hu(i int, k int, m int, b bigint, n numeric, t text, f float8) WITH (autovacuum_enabled = off);
          INSERT INTO hu SELECT g, g % 100, g % 7, g, g * 1.5, 'v' || g, g FROM generate_series(1, 10000) g;
@@ -138,8 +135,7 @@ fn grouping_sets_and_states_outside_of_the_tuple_count() {
 
 #[test]
 fn a_state_of_unknown_size_drops_the_figure_not_the_query() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE g(k int); INSERT INTO g VALUES (1), (1), (2); SET enable_sort = off").expect("setup");
     let sql = "SELECT k, array_agg(ROW(k, k)) FROM g GROUP BY k";
     assert_eq!(seen(&mut s, "SELECT k, array_agg(ROW(k, k))::text FROM g GROUP BY k ORDER BY k"), "1|{\"(1,1)\",\"(1,1)\"}; 2|{\"(2,2)\"}");

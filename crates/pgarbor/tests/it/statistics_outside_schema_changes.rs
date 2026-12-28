@@ -13,8 +13,7 @@ const COLUMNS: &str = "SELECT count(*) FROM pg_stats WHERE tablename = 'y'";
 
 #[test]
 fn analyze_does_not_wait_for_a_schema_change_of_another_table() {
-    let db = Database::in_memory().unwrap();
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     let mut h = session(&db, "main");
     let (a, h) = (&mut a, &mut h);
     execute(a, "CREATE TABLE y(a int)");
@@ -34,8 +33,7 @@ fn analyze_does_not_wait_for_a_schema_change_of_another_table() {
 
 #[test]
 fn analyze_is_no_concurrent_change_for_a_statement_of_another_transaction() {
-    let db = Database::in_memory().unwrap();
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     let mut b = session(&db, "main");
     let (a, b) = (&mut a, &mut b);
     execute(a, "CREATE TABLE y(a int)");
@@ -53,8 +51,7 @@ fn analyze_is_no_concurrent_change_for_a_statement_of_another_transaction() {
 
 #[test]
 fn statistics_of_a_transaction_go_when_it_rolls_back() {
-    let db = Database::in_memory().unwrap();
-    let mut a = session(&db, "main");
+    let (_db, mut a) = crate::support::open_main();
     let a = &mut a;
     execute(a, "CREATE TABLE y(a int)");
     execute(a, "INSERT INTO y VALUES (1), (2), (3)");
@@ -78,8 +75,7 @@ fn statistics_of_a_transaction_go_when_it_rolls_back() {
 
 #[test]
 fn an_index_built_after_an_analyze_it_waited_for_keeps_the_column_statistics() {
-    let db = Database::in_memory().unwrap();
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     let mut b = session(&db, "main");
     let (a, b) = (&mut a, &mut b);
     execute(a, "CREATE TABLE y(a int)");
@@ -117,8 +113,7 @@ fn statistics_survive_a_reopen() {
 
 #[test]
 fn analyze_is_no_difference_between_branches() {
-    let db = Database::in_memory().unwrap();
-    let mut main = session(&db, "main");
+    let (db, mut main) = crate::support::open_main();
     execute(&mut main, "CREATE TABLE y(a int)");
     execute(&mut main, "INSERT INTO y VALUES (1), (2)");
     db.create_branch("child", "main").unwrap();
@@ -132,8 +127,7 @@ fn analyze_is_no_difference_between_branches() {
 
 #[test]
 fn analyze_again_of_a_column_with_nan() {
-    let db = Database::in_memory().unwrap();
-    let mut a = session(&db, "main");
+    let (_db, mut a) = crate::support::open_main();
     let a = &mut a;
     execute(a, "CREATE TABLE y(a float8)");
     execute(a, "INSERT INTO y VALUES ('NaN'), ('NaN'), (1), (2)");
@@ -146,8 +140,7 @@ fn analyze_again_of_a_column_with_nan() {
 #[test]
 fn vacuum_leaves_a_stale_flag_of_pg_class_to_a_later_run_while_the_schema_is_locked() {
     const FLAGS: &str = "SELECT relhasindex FROM pg_class WHERE relname = 'y'";
-    let db = Database::in_memory().unwrap();
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     let mut h = session(&db, "main");
     let (a, h) = (&mut a, &mut h);
     execute(a, "CREATE TABLE y(a int)");
@@ -167,8 +160,7 @@ fn vacuum_leaves_a_stale_flag_of_pg_class_to_a_later_run_while_the_schema_is_loc
 #[test]
 fn vacuum_leaves_datfrozenxid_to_a_later_run_while_the_schema_is_locked() {
     const MOVED: &str = "SELECT age(datfrozenxid) < 3 FROM pg_database WHERE datname = current_database()";
-    let db = Database::in_memory().unwrap();
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     let mut h = session(&db, "main");
     let (a, h) = (&mut a, &mut h);
     execute(a, "CREATE TABLE y(a int)");
@@ -196,8 +188,7 @@ fn a_command_that_waited_for_an_analyze_changes_what_it_committed() {
         ("ALTER TABLE y ADD PRIMARY KEY (a)", "SELECT 1000::int8, 2::int8"),
         ("TRUNCATE y", "SELECT -1::int8, 2::int8"),
     ] {
-        let db = Database::in_memory().unwrap();
-        let mut a = session(&db, "main");
+        let (db, mut a) = crate::support::open_main();
         execute(&mut a, "CREATE TABLE y(a int, b int)");
         execute(&mut a, "INSERT INTO y SELECT g, g % 5 FROM generate_series(1, 1000) g");
         execute(&mut a, "BEGIN");
@@ -215,8 +206,7 @@ fn a_command_that_waited_for_an_analyze_changes_what_it_committed() {
 /// PostgreSQL 18.7: a transaction that analyzed one table sees what others commit about another.
 #[test]
 fn a_transaction_that_wrote_statistics_sees_those_others_commit() {
-    let db = Database::in_memory().unwrap();
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     let mut b = session(&db, "main");
     let (a, b) = (&mut a, &mut b);
     execute(a, "CREATE TABLE u(a int)");
@@ -237,8 +227,7 @@ fn a_transaction_that_wrote_statistics_sees_those_others_commit() {
 /// PostgreSQL 18.7: indexes built at the same time both keep their size.
 #[test]
 fn indexes_built_at_the_same_time_both_keep_their_size() {
-    let db = Database::in_memory().unwrap();
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     let mut b = session(&db, "main");
     let (a, b) = (&mut a, &mut b);
     execute(a, "CREATE TABLE y(a int)");
@@ -259,8 +248,7 @@ fn indexes_built_at_the_same_time_both_keep_their_size() {
 /// PostgreSQL 18.7: the in-place update of a catalog row waits for a GRANT that is changing the row.
 #[test]
 fn analyze_and_vacuum_wait_for_an_uncommitted_grant_on_the_row_they_update() {
-    let db = Database::in_memory().unwrap();
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     execute(&mut a, "CREATE TABLE y(a int)");
     execute(&mut a, "CREATE ROLE reader");
     for (grant, command) in [

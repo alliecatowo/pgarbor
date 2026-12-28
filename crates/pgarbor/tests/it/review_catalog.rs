@@ -2,13 +2,11 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, seen, session};
+use support::{execute, seen};
 
 #[test]
 fn publications_and_subscriptions_follow_their_owner() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE o1", "CREATE ROLE n1", "CREATE ROLE mem", "GRANT o1 TO mem", "GRANT CREATE ON DATABASE postgres TO o1",
         "CREATE PUBLICATION p1", "ALTER PUBLICATION p1 OWNER TO o1",
@@ -30,8 +28,7 @@ fn publications_and_subscriptions_follow_their_owner() {
 
 #[test]
 fn every_database_sees_every_subscription() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE DATABASE d2");
     let mut other = db.session("main", pgarbor::SessionOptions { database: "d2".to_string(), ..Default::default() }).expect("connect");
     execute(&mut other, "CREATE SUBSCRIPTION s2 CONNECTION 'dbname=x' PUBLICATION p WITH (connect = false)");
@@ -48,8 +45,7 @@ const NO_IDENTITY: &str = "does not have a replica identity and publishes";
 
 #[test]
 fn a_referential_action_needs_a_replica_identity_to_publish() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE par(id int PRIMARY KEY)", "CREATE TABLE ch(id int REFERENCES par ON DELETE CASCADE ON UPDATE CASCADE, v int)",
         "CREATE PUBLICATION pc FOR TABLE ch", "INSERT INTO par VALUES (1)", "INSERT INTO ch VALUES (1, 1)",
@@ -63,8 +59,7 @@ fn a_referential_action_needs_a_replica_identity_to_publish() {
 
 #[test]
 fn a_table_the_statement_cannot_reach_does_not_refuse_it() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE par(a int PRIMARY KEY)", "CREATE TABLE kid() INHERITS (par)", "CREATE PUBLICATION pub2 FOR TABLE ONLY kid",
         "CREATE TABLE pa(id int, v int) PARTITION BY LIST (id)", "CREATE TABLE pa1 PARTITION OF pa FOR VALUES IN (1)",
@@ -80,8 +75,7 @@ fn a_table_the_statement_cannot_reach_does_not_refuse_it() {
 
 #[test]
 fn a_view_is_made_over_a_recursive_query_with_search_or_cycle() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let r = "WITH RECURSIVE r(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM r WHERE n < 3)";
     for (name, clause) in [
         ("v1", "SEARCH DEPTH FIRST BY n SET o"),

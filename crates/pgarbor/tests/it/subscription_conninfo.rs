@@ -1,12 +1,10 @@
 //! `CREATE SUBSCRIPTION` reads a connection URI as libpq does (PostgreSQL 18.7 messages).
 use crate::support;
-use pgarbor::Database;
-use support::{seen, session};
+use support::seen;
 
 #[test]
 fn uris_libpq_accepts_and_rejects() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let mut create = |name: &str, conninfo: &str, connect: bool| {
         seen(&mut s, &format!("CREATE SUBSCRIPTION {name} CONNECTION '{conninfo}' PUBLICATION p WITH (connect={connect})"))
     };

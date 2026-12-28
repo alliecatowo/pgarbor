@@ -1,11 +1,9 @@
 //! Backward index scans (`ORDER BY ... DESC LIMIT 1`, `max(id)`, cursors, and posting lists).
-use crate::support::{execute, rows, seen, session};
-use pgarbor::Database;
+use crate::support::{execute, rows, seen};
 
 #[test]
 fn order_by_desc_limit_and_max_across_mutations() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (id int PRIMARY KEY, v text)");
     assert_eq!(seen(&mut s, "SELECT max(id) FROM t"), "NULL");
     assert!(rows(&mut s, "SELECT id FROM t ORDER BY id DESC LIMIT 1").is_empty());
@@ -42,8 +40,7 @@ fn order_by_desc_limit_and_max_across_mutations() {
 
 #[test]
 fn backward_scan_nulls_desc_index_and_posting_lists() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p (k int, seq int)");
     // More than SCAN_BATCH (256) rows sharing one key so the built posting list spans a batch.
     execute(&mut s, "INSERT INTO p SELECT 7, g FROM generate_series(1, 320) g");
@@ -82,8 +79,7 @@ fn backward_scan_nulls_desc_index_and_posting_lists() {
 
 #[test]
 fn backward_scan_with_cursors() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE c (id int PRIMARY KEY)");
     execute(&mut s, "INSERT INTO c SELECT g FROM generate_series(1, 300) g");
     execute(&mut s, "SET enable_seqscan = off");
@@ -104,8 +100,7 @@ fn backward_scan_with_cursors() {
 
 #[test]
 fn backward_scan_50k_rows_correctness() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE big (id int PRIMARY KEY, payload int)");
     execute(&mut s, "INSERT INTO big SELECT g, g * 2 FROM generate_series(1, 50000) g");
     execute(&mut s, "SET enable_seqscan = off");

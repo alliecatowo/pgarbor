@@ -4,13 +4,11 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{seen, session};
+use support::seen;
 
 #[test]
 fn passing_bytea_and_xml_values_pass_as_their_json_string() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     // Oracle (PostgreSQL 18.6): \xdead | \x78797a | abc | \x7b7d for the same calls.
     assert_eq!(seen(&mut s, "SELECT json_value('{}', '$x' PASSING '\\xdead'::bytea AS x)"), "\\xdead");
     assert_eq!(seen(&mut s, "SELECT json_value('{}', '$x' PASSING 'xyz'::bytea AS x)"), "\\x78797a");
@@ -20,8 +18,7 @@ fn passing_bytea_and_xml_values_pass_as_their_json_string() {
 
 #[test]
 fn passing_char_and_name_values_have_no_jsonpath_item() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     assert_eq!(
         seen(&mut s, "SELECT json_value('{}', '$x' PASSING 'x'::char(3) AS x)"),
         "22023 could not convert value of type character to jsonpath"
@@ -37,8 +34,7 @@ fn passing_char_and_name_values_have_no_jsonpath_item() {
 /// member count of the outermost container, or nothing.
 #[test]
 fn json_serialize_of_jsonb_is_the_head_of_its_binary_value() {
-    let db = pgarbor::Database::in_memory().expect("create");
-    let mut s = db.session("main", pgarbor::SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let array = |n: u32| format!("(SELECT coalesce(jsonb_agg(g), '[]') FROM generate_series(1, {n}) g)");
     for (value, expected) in [
         ("'{\"a\":1}'::jsonb".to_string(), "01"),

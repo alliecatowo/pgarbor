@@ -336,8 +336,7 @@ fn synchronous_commit_off_deferred_checkpoint_and_crash_safety() {
 
 #[test]
 fn sorted_bulk_btree_index_build_and_physical_duplicate_order() {
-    let db = Database::in_memory().unwrap();
-    let mut s = db.session("main", SessionOptions::default()).unwrap();
+    let (_db, mut s) = crate::support::open_main();
 
     s.simple_query(
         "CREATE TABLE t (id int, v int);
@@ -367,8 +366,7 @@ fn sorted_bulk_btree_index_build_and_physical_duplicate_order() {
 
 #[test]
 fn bulk_delete_indexes_triggers_fks_and_mvcc() {
-    let db = Database::in_memory().unwrap();
-    let mut s1 = db.session("main", SessionOptions::default()).unwrap();
+    let (db, mut s1) = crate::support::open_main();
     let mut s2 = db.session("main", SessionOptions::default()).unwrap();
 
     s1.simple_query(
@@ -422,8 +420,7 @@ fn bulk_delete_indexes_triggers_fks_and_mvcc() {
 
 #[test]
 fn virtual_scan_pg_proc_limit_1_streams_one_row() {
-    let db = Database::in_memory().unwrap();
-    let mut s = db.session("main", SessionOptions::default()).unwrap();
+    let (_db, mut s) = crate::support::open_main();
 
     let all = s.simple_query("SELECT * FROM pg_proc;").unwrap();
     assert!(all[0].result.rows().len() > 100);

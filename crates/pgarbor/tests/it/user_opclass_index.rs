@@ -4,20 +4,13 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
 
-use pgarbor::{Database, Session, SessionOptions, StatementResult};
+use pgarbor::{Database, Session, StatementResult};
 
-fn session(db: &Database) -> Session {
-    db.session("main", SessionOptions::default()).expect("session")
-}
+use crate::support::main_session as session;
 
-fn run(s: &mut Session, sql: &str) {
-    s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {} {}", e.sqlstate.code(), e.message));
-}
+use crate::support::execute as run;
 
-fn failure(s: &mut Session, sql: &str) -> (String, String) {
-    let e = s.simple_query(sql).err().unwrap_or_else(|| panic!("{sql}: no error"));
-    (e.sqlstate.code().to_string(), e.message.clone())
-}
+use crate::support::error_pair as failure;
 
 /// The single text column of a query, joined by spaces.
 fn column(s: &mut Session, sql: &str) -> String {
@@ -46,8 +39,7 @@ const ABS_CLASS: &str = "
 
 #[test]
 fn a_btree_searches_and_orders_with_the_comparison_function() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, ABS_CLASS);
     run(&mut s, "CREATE INDEX t_abs ON t (v abs_ops); SET enable_seqscan = off; SET enable_bitmapscan = off");
     let plan = column(&mut s, "EXPLAIN (COSTS OFF) SELECT id FROM t WHERE v |>| 2");
@@ -67,8 +59,7 @@ fn a_btree_searches_and_orders_with_the_comparison_function() {
 
 #[test]
 fn a_unique_index_refuses_keys_the_function_calls_equal() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, ABS_CLASS);
     let (code, message) = failure(&mut s, "CREATE UNIQUE INDEX t_abs ON t (v abs_ops)");
     assert_eq!((code.as_str(), message.as_str()), ("23505", "could not create unique index \"t_abs\""));
@@ -88,8 +79,7 @@ fn a_unique_index_refuses_keys_the_function_calls_equal() {
 /// under. Results from PostgreSQL 18.6.
 #[test]
 fn on_conflict_arbitrates_beside_an_exclusion_constraint() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, ABS_CLASS);
     run(&mut s, "CREATE TABLE both_kinds (id int4, span int4range, EXCLUDE USING gist (span WITH &&));
         CREATE UNIQUE INDEX both_abs ON both_kinds (id abs_ops);
@@ -106,8 +96,7 @@ fn on_conflict_arbitrates_beside_an_exclusion_constraint() {
 
 #[test]
 fn a_hash_class_hashes_with_its_function() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, ABS_CLASS);
     run(
         &mut s,
@@ -123,8 +112,7 @@ fn a_hash_class_hashes_with_its_function() {
 
 #[test]
 fn a_user_access_method_works_as_its_handler() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(
         &mut s,
         "CREATE ACCESS METHOD tree2 TYPE INDEX HANDLER bthandler;
@@ -158,8 +146,7 @@ fn a_user_access_method_works_as_its_handler() {
 
 #[test]
 fn an_exclusion_constraint_depends_on_what_its_index_uses() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(
         &mut s,
         "CREATE ACCESS METHOD hash2 TYPE INDEX HANDLER hashhandler;
@@ -187,8 +174,7 @@ fn an_exclusion_constraint_depends_on_what_its_index_uses() {
 
 #[test]
 fn an_index_has_the_properties_of_the_handler_and_its_classes() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(
         &mut s,
         "CREATE ACCESS METHOD gist2 TYPE INDEX HANDLER gisthandler;
@@ -208,8 +194,7 @@ fn an_index_has_the_properties_of_the_handler_and_its_classes() {
 
 #[test]
 fn only_a_default_btree_becomes_a_key() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(
         &mut s,
         "CREATE ACCESS METHOD tree2 TYPE INDEX HANDLER bthandler;
@@ -232,8 +217,7 @@ fn only_a_default_btree_becomes_a_key() {
 
 #[test]
 fn a_method_of_the_wrong_kind_is_refused() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, "CREATE ACCESS METHOD heap2 TYPE TABLE HANDLER heap_tableam_handler");
     let class = "CREATE OPERATOR CLASS c FOR TYPE int4 USING heap2 AS OPERATOR 1 <";
     let expected = |name: &str, kind: &str| ("55000".to_string(), format!("access method \"{name}\" is not of type {kind}"));
@@ -248,8 +232,7 @@ fn a_method_of_the_wrong_kind_is_refused() {
 
 #[test]
 fn a_built_in_key_beside_a_user_class_keeps_its_collation() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, ABS_CLASS);
     run(&mut s, "CREATE TABLE u (v int4, s text); INSERT INTO u VALUES (1, 'b'), (1, 'A'), (1, 'a'), (1, 'B');
         CREATE INDEX u_i ON u (v abs_ops, s COLLATE \"en-US-x-icu\"); SET enable_seqscan = off; SET enable_bitmapscan = off");
@@ -291,8 +274,7 @@ fn on_conflict_waits_for_the_row_without_the_index_lock() {
     // A new key frees the old one.
     assert_eq!(insert_against_a_locked_row("UPDATE t SET v = 100 WHERE id = 1", update), "1:100 50:-3");
     // DO NOTHING leaves the conflicting row unlocked, so it does not wait for the holder of its lock.
-    let db = Database::in_memory().expect("database");
-    let mut a = session(&db);
+    let (db, mut a) = crate::support::open_main();
     run(&mut a, ABS_CLASS);
     run(&mut a, "DELETE FROM t WHERE id = 6; CREATE UNIQUE INDEX t_abs ON t (v abs_ops)");
     run(&mut a, "BEGIN; SELECT * FROM t WHERE id = 1 FOR UPDATE");
@@ -312,8 +294,7 @@ fn on_conflict_waits_for_the_row_without_the_index_lock() {
 /// out of the compared indexes it found free before. Results from PostgreSQL 18.6.
 #[test]
 fn a_blocked_insert_waits_without_the_locks_of_earlier_indexes() {
-    let db = Database::in_memory().expect("database");
-    let mut a = session(&db);
+    let (db, mut a) = crate::support::open_main();
     run(&mut a, ABS_CLASS);
     run(&mut a, "DROP TABLE t; CREATE TABLE t (a int, b int, c int, CONSTRAINT t_c EXCLUDE USING btree (c WITH =));
         CREATE UNIQUE INDEX t_a ON t (a abs_ops); CREATE UNIQUE INDEX t_b ON t (b abs_ops);
@@ -339,8 +320,7 @@ fn a_blocked_insert_waits_without_the_locks_of_earlier_indexes() {
 /// citext has a key encoding of its own, which a class with another equality must not use.
 #[test]
 fn a_hash_class_on_an_extension_type_hashes_with_its_function() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(
         &mut s,
         "CREATE EXTENSION citext;
@@ -365,8 +345,7 @@ fn a_hash_class_on_an_extension_type_hashes_with_its_function() {
 /// user-defined function cannot learn here: such an index is refused, not built in another order.
 #[test]
 fn a_comparison_function_of_the_user_is_refused_under_an_icu_collation() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(
         &mut s,
         "CREATE FUNCTION my_cmp(text, text) RETURNS int4 LANGUAGE sql IMMUTABLE STRICT
@@ -387,8 +366,7 @@ fn a_comparison_function_of_the_user_is_refused_under_an_icu_collation() {
 /// its comparison function. Results from PostgreSQL 18.6.
 #[test]
 fn a_default_enum_class_orders_the_index_with_its_own_function() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, "
         CREATE TYPE mood AS ENUM ('a', 'b', 'c');
         CREATE FUNCTION rcmp(mood, mood) RETURNS int4 LANGUAGE sql IMMUTABLE STRICT AS 'SELECT enum_cmp($2, $1)';
@@ -420,8 +398,7 @@ fn a_unique_check_waits_for_the_writer_that_removes_the_equal_key() {
         ("UPDATE t SET v = 7", "COMMIT", false),
     ] {
         for arbitrate in ["", " ON CONFLICT DO NOTHING"] {
-            let db = Database::in_memory().expect("database");
-            let mut a = session(&db);
+            let (db, mut a) = crate::support::open_main();
             run(&mut a, ABS_CLASS);
             run(&mut a, "DELETE FROM t; INSERT INTO t VALUES (1, 1); CREATE UNIQUE INDEX t_abs ON t (v abs_ops)");
             run(&mut a, &format!("BEGIN; {remove}"));
@@ -447,8 +424,7 @@ fn a_unique_check_waits_for_the_writer_that_removes_the_equal_key() {
 /// A write calls the comparison function on the new key. Results from PostgreSQL 18.6.
 #[test]
 fn a_write_fails_when_the_comparison_function_rejects_the_key() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, "CREATE FUNCTION num_lt(text, text) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS 'SELECT $1::int4 < $2::int4';
         CREATE FUNCTION num_cmp(text, text) RETURNS int4 LANGUAGE sql IMMUTABLE STRICT AS 'SELECT $1::int4 - $2::int4';
         CREATE OPERATOR |<| (leftarg = text, rightarg = text, procedure = num_lt);
@@ -463,8 +439,7 @@ fn a_write_fails_when_the_comparison_function_rejects_the_key() {
 /// A column that is a key twice is compared by the class of each key. Results from PostgreSQL 18.6.
 #[test]
 fn a_repeated_column_is_matched_by_the_class_of_each_key() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, "CREATE FUNCTION rev_cmp(int4, int4) RETURNS int4 LANGUAGE sql IMMUTABLE STRICT AS 'SELECT btint4cmp($2, $1)';
         CREATE OPERATOR CLASS rev_ops FOR TYPE int4 USING btree AS
             OPERATOR 1 >, OPERATOR 2 >=, OPERATOR 3 =, OPERATOR 4 <=, OPERATOR 5 <, FUNCTION 1 rev_cmp(int4, int4);
@@ -479,8 +454,7 @@ fn a_repeated_column_is_matched_by_the_class_of_each_key() {
 /// from PostgreSQL 18.6.
 #[test]
 fn an_uncommitted_insert_holds_only_its_own_key() {
-    let db = Database::in_memory().expect("database");
-    let mut b = session(&db);
+    let (db, mut b) = crate::support::open_main();
     run(&mut b, ABS_CLASS);
     run(&mut b, "DELETE FROM t; INSERT INTO t VALUES (1, 1); CREATE UNIQUE INDEX t_abs ON t (v abs_ops)");
     run(&mut b, "SET lock_timeout = '10s'; BEGIN; DELETE FROM t WHERE id = 1");
@@ -511,8 +485,7 @@ fn an_uncommitted_insert_holds_only_its_own_key() {
 /// that wrote it is rolled back or the transaction ends. Results from PostgreSQL 18.6.
 #[test]
 fn a_writer_of_an_equal_key_waits_for_the_uncommitted_one() {
-    let db = Database::in_memory().expect("database");
-    let mut a = session(&db);
+    let (db, mut a) = crate::support::open_main();
     run(&mut a, ABS_CLASS);
     run(&mut a, "DELETE FROM t; CREATE UNIQUE INDEX t_abs ON t (v abs_ops)");
     run(&mut a, "BEGIN; INSERT INTO t VALUES (1, 1); SAVEPOINT s; INSERT INTO t VALUES (2, 2)");
@@ -539,8 +512,7 @@ fn a_retried_on_conflict_leaves_the_row_that_lost_the_key_unlocked() {
         ("UPDATE t SET v = 100 WHERE id = 1", "1:100 2:-1 50:-3"),
         ("UPDATE t SET v = 100 WHERE id = 1; INSERT INTO t VALUES (7, 3)", "1:100 2:-1 107:3"),
     ] {
-        let db = Database::in_memory().expect("database");
-        let mut a = session(&db);
+        let (db, mut a) = crate::support::open_main();
         run(&mut a, ABS_CLASS);
         run(&mut a, "DELETE FROM t WHERE id > 2; CREATE UNIQUE INDEX t_abs ON t (v abs_ops)");
         run(&mut a, "BEGIN; SELECT * FROM t WHERE id = 1 FOR UPDATE");
@@ -571,8 +543,7 @@ fn a_retried_on_conflict_leaves_the_row_that_lost_the_key_unlocked() {
 /// transactions may meet on that row without a deadlock. Results from PostgreSQL 18.6.
 #[test]
 fn an_uncommitted_insert_does_not_block_an_update_to_another_key() {
-    let db = Database::in_memory().expect("database");
-    let mut b = session(&db);
+    let (db, mut b) = crate::support::open_main();
     run(&mut b, ABS_CLASS);
     run(&mut b, "DELETE FROM t; INSERT INTO t VALUES (1, 1), (2, 2); CREATE UNIQUE INDEX t_abs ON t (v abs_ops)");
     let (inserted, first) = mpsc::channel();
@@ -605,8 +576,7 @@ fn an_uncommitted_insert_does_not_block_an_update_to_another_key() {
 fn a_write_compares_the_new_key_only_along_its_search_path() {
     for values in ["generate_series(1, 32)", "(g * 13) % 32 + 1 FROM generate_series(0, 31) g"] {
         for (other, rejected) in [(2, false), (16, false), (17, true), (25, true), (30, false), (32, true)] {
-            let db = Database::in_memory().expect("create");
-            let mut s = session(&db);
+            let (_db, mut s) = crate::support::open_main();
             run(&mut s, &format!("CREATE FUNCTION c(int4, int4) RETURNS int4 LANGUAGE plpgsql IMMUTABLE STRICT AS $$
                 BEGIN
                     IF ($1 = {other} AND $2 = 100) OR ($1 = 100 AND $2 = {other}) THEN RAISE 'compared'; END IF;
@@ -627,8 +597,7 @@ fn a_write_compares_the_new_key_only_along_its_search_path() {
 /// 13 times for this insert.
 #[test]
 fn a_write_to_a_large_compared_index_calls_the_function_a_bounded_number_of_times() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, "CREATE SEQUENCE calls;
         CREATE FUNCTION c(int4, int4) RETURNS int4 LANGUAGE plpgsql IMMUTABLE STRICT AS $$
             BEGIN PERFORM nextval('public.calls'); RETURN btint4cmp($1, $2); END $$;
@@ -643,8 +612,7 @@ fn a_write_to_a_large_compared_index_calls_the_function_a_bounded_number_of_time
 /// NULLs ahead of the other keys do not keep the function from seeing a new key. From PostgreSQL 18.6.
 #[test]
 fn a_key_is_compared_past_a_run_of_nulls() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, "CREATE FUNCTION c(int4, int4) RETURNS int4 LANGUAGE plpgsql IMMUTABLE STRICT AS $$
             BEGIN
                 IF $1 = 100 OR $2 = 100 THEN RAISE 'compared'; END IF;

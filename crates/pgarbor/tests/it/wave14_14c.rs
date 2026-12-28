@@ -3,27 +3,14 @@
 //! preserved, `subselect:2833` pseudoconstant `now() = now()` gating Result over Nested Loop,
 //! `join:5659` lateral qual preservation keeping LEFT JOIN unreduced, and `join:9226,9240`
 //! prepended pulled-up subquery quals.
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
-use pgarbor_types::Datum;
+use crate::support::{execute, rows};
 
-fn explain_text(s: &mut pgarbor::Session, sql: &str) -> String {
-    rows(s, sql)
-        .into_iter()
-        .flatten()
-        .map(|d| match d {
-            Datum::Text(t) => t,
-            other => panic!("expected text line in EXPLAIN output, got {other:?}"),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::explain_text;
 
 /// `subselect:1572`: split inner `ProjectSet` emits `generate_series(1, 50), i.f1`.
 #[test]
 fn subselect_1572_project_set_puts_srf_first() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE int4_tbl (f1 int);
@@ -43,8 +30,7 @@ fn subselect_1572_project_set_puts_srf_first() {
 /// `PlaceHolderVar`s after plain Vars while keeping `2478`'s plain-Var order.
 #[test]
 fn subselect_2427_2540_2610_2681_phv_join_output_order() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE int8_tbl (q1 int8, q2 int8);
@@ -126,8 +112,7 @@ fn subselect_2427_2540_2610_2681_phv_join_output_order() {
 /// becomes a gating `Result (One-Time Filter: (now() = now())) -> Nested Loop -> Materialize`.
 #[test]
 fn subselect_2833_now_eq_now_gates_nested_loop() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE subselect_tbl (f1 int, f2 int, f3 float);
@@ -148,8 +133,7 @@ fn subselect_2833_now_eq_now_gates_nested_loop() {
 /// and pulled-up subquery quals prepend before outer `WHERE` quals after self-join removal.
 #[test]
 fn join_5659_9226_9240_pull_up_quals() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE int8_tbl (q1 int8, q2 int8);
@@ -189,8 +173,7 @@ fn join_5659_9226_9240_pull_up_quals() {
 /// `limit:444`: a non-split `ProjectSet` directly under `Limit` (`Mode::Loose`) keeps SQL target order.
 #[test]
 fn limit_444_non_split_project_set_keeps_sql_order() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE t (a int, b int);

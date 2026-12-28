@@ -1,13 +1,11 @@
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 /// Bounds that differ but overlap one to one are still joined by pairs. The plan is PostgreSQL 18.6's.
 #[test]
 fn partitions_that_overlap_are_joined_by_pairs() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE l (a int, b int) PARTITION BY RANGE (a);
         CREATE TABLE l1 PARTITION OF l FOR VALUES FROM (0) TO (10);
         CREATE TABLE l2 PARTITION OF l FOR VALUES FROM (10) TO (20);
@@ -46,8 +44,7 @@ fn partitions_that_overlap_are_joined_by_pairs() {
 /// Sorted groups of interleaved list partitions are merged, not appended. The plan is PostgreSQL 18.6's.
 #[test]
 fn sorted_groups_of_partitions_are_merged() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE g (a int, b int) PARTITION BY LIST (a);
         CREATE TABLE g1 PARTITION OF g FOR VALUES IN (1, 3);
         CREATE TABLE g2 PARTITION OF g FOR VALUES IN (2, 4);
@@ -86,8 +83,7 @@ fn sorted_groups_of_partitions_are_merged() {
 /// PostgreSQL 18.6's.
 #[test]
 fn partitions_with_other_bounds_are_matched() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE ml (a int) PARTITION BY LIST (a);
         CREATE TABLE ml1 PARTITION OF ml FOR VALUES IN (NULL, 1, 3);
         CREATE TABLE ml2 PARTITION OF ml FOR VALUES IN (4, 6);
@@ -126,8 +122,7 @@ fn partitions_with_other_bounds_are_matched() {
 /// by the grouping key alone. The plan is PostgreSQL 18.6's.
 #[test]
 fn sorted_groups_with_ordered_aggregates_are_merged_by_the_group_key() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE g (a int, b int) PARTITION BY LIST (a);
         CREATE TABLE g1 PARTITION OF g FOR VALUES IN (1, 3);
         CREATE TABLE g2 PARTITION OF g FOR VALUES IN (2, 4);
@@ -161,8 +156,7 @@ fn sorted_groups_with_ordered_aggregates_are_merged_by_the_group_key() {
 /// PostgreSQL 18.6's.
 #[test]
 fn ordered_joins_of_partitions_are_merged() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE f (id bigint, PRIMARY KEY (id)) PARTITION BY RANGE (id);
         CREATE TABLE f0 PARTITION OF f FOR VALUES FROM ('0') TO ('1000');
         CREATE TABLE f1 PARTITION OF f FOR VALUES FROM ('1000') TO ('2000');
@@ -194,8 +188,7 @@ fn ordered_joins_of_partitions_are_merged() {
 /// PostgreSQL 18.6's.
 #[test]
 fn full_joins_using_the_key_are_joined_by_pairs() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE a (k int, v int) PARTITION BY RANGE (k);
         CREATE TABLE a1 PARTITION OF a FOR VALUES FROM (0) TO (10);
         CREATE TABLE a2 PARTITION OF a FOR VALUES FROM (10) TO (20);
@@ -244,8 +237,7 @@ fn full_joins_using_the_key_are_joined_by_pairs() {
 /// PostgreSQL 18.6's.
 #[test]
 fn text_keys_of_the_default_collation_are_joined_by_pairs() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE plt1 (c text) PARTITION BY LIST (c);
         CREATE TABLE plt1_p1 PARTITION OF plt1 FOR VALUES IN ('a');
         CREATE TABLE plt1_p2 PARTITION OF plt1 FOR VALUES IN ('b');

@@ -3,14 +3,12 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn a_domain_collation_may_be_schema_qualified() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE DOMAIN d AS text COLLATE PG_CATALOG.\"C\" DEFAULT 'a'");
     let sql = "SELECT typcollation::regcollation::text FROM pg_type WHERE typname = 'd'";
     assert_eq!(rows(&mut s, sql), vec![vec![Datum::Text("\"C\"".into())]]);

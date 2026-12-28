@@ -1,7 +1,7 @@
 //! `UPDATE SET (a, b) = (SELECT ..)` in several MERGE actions: PostgreSQL numbers the sub-selects within
 //! each action and keeps one row per number for the statement, the last action's.
 use crate::support;
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use support::*;
 
 fn merged(session: &mut Session, actions: &str, values: &str) {
@@ -16,8 +16,7 @@ fn merged(session: &mut Session, actions: &str, values: &str) {
 
 #[test]
 fn actions_share_the_rows_of_their_sub_selects() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE t (id int PRIMARY KEY, a int, b int, c int)",
         "CREATE TABLE s (id int, v int)",
@@ -61,8 +60,7 @@ fn actions_share_the_rows_of_their_sub_selects() {
 /// Every action's sub-select is planned, also one whose row a later action's replaces.
 #[test]
 fn a_replaced_sub_select_still_reports_its_planning_error() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE FOREIGN DATA WRAPPER w",
         "CREATE SERVER srv FOREIGN DATA WRAPPER w",

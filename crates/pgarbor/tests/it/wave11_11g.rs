@@ -4,20 +4,10 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
-fn explain_lines(s: &mut pgarbor::Session, sql: &str) -> Vec<String> {
-    rows(s, sql)
-        .into_iter()
-        .flatten()
-        .map(|d| match d {
-            Datum::Text(t) => t,
-            other => panic!("expected text line in EXPLAIN output, got {other:?}"),
-        })
-        .collect()
-}
+use crate::support::explain_lines;
 
 fn setup_prt1_prt2(s: &mut pgarbor::Session) {
     execute(
@@ -50,8 +40,7 @@ fn setup_prt1_prt2(s: &mut pgarbor::Session) {
 /// empty), so `group_by_has_partkey` returns false and grouping runs as partial partitionwise agg.
 #[test]
 fn partition_join_643_full_join_group_by_emits_outer_group_and_merge_append() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     setup_prt1_prt2(&mut s);
     execute(
         &mut s,

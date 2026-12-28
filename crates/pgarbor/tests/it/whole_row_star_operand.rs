@@ -1,11 +1,10 @@
 //! A qualified star followed by an operator is the whole-row value (PostgreSQL 18.6).
-use pgarbor::{Database, SessionOptions, StatementResult};
+use pgarbor::StatementResult;
 use pgarbor_types::Datum;
 
 #[test]
 fn star_operand_is_the_whole_row() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("create table t (a int, b text); insert into t values (1, 'x')").expect("setup");
     for (sql, want) in [
         ("select t.* is distinct from t.* from t", Datum::Bool(false)),

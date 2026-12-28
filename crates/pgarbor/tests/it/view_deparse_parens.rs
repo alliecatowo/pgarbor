@@ -3,14 +3,12 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn views_over_postfix_tests_and_tested_sublinks_keep_their_parentheses() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE nums (n int4, f boolean, x xml)");
     execute(
         &mut s,
@@ -41,8 +39,7 @@ fn views_over_postfix_tests_and_tested_sublinks_keep_their_parentheses() {
 
 #[test]
 fn a_scan_of_a_function_with_out_parameters_checks_the_row_it_returns() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE FUNCTION bar(OUT int, OUT numeric) LANGUAGE sql AS 'SELECT (1, 2)'");
     let error = s.simple_query("SELECT * FROM bar()").expect_err("mismatch");
     assert_eq!(error.message, "function return row and query-specified return row do not match");

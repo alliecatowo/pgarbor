@@ -4,20 +4,10 @@
 //! Register in `crates/pgarbor/tests/it/main.rs`:
 //! `mod wave6_regress_6d;`
 
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
-fn explain_text(s: &mut pgarbor::Session, sql: &str) -> String {
-    rows(s, sql)
-        .into_iter()
-        .filter_map(|r| match r.into_iter().next() {
-            Some(Datum::Text(line)) => Some(line),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::explain_text_lossy as explain_text;
 
 fn setup_tenk1(s: &mut pgarbor::Session) {
     execute(
@@ -55,8 +45,7 @@ fn setup_tenk1(s: &mut pgarbor::Session) {
 
 #[test]
 fn memoize_excludes_non_hashable_buried_outer_param() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     setup_tenk1(&mut s);
     execute(&mut s, "SET enable_seqscan = off; SET enable_hashjoin = off; SET enable_mergejoin = off;");
     let plan = explain_text(
@@ -79,8 +68,7 @@ fn memoize_excludes_non_hashable_buried_outer_param() {
 
 #[test]
 fn memoize_coalesce_with_initplan_does_not_execute_initplan() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     setup_tenk1(&mut s);
     execute(&mut s, "SET enable_seqscan = off; SET enable_hashjoin = off; SET enable_mergejoin = off;");
     let plan = explain_text(
@@ -103,8 +91,7 @@ fn memoize_coalesce_with_initplan_does_not_execute_initplan() {
 
 #[test]
 fn memoize_case_with_uncorrelated_all_subplan() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     setup_tenk1(&mut s);
     execute(&mut s, "SET enable_seqscan = off; SET enable_hashjoin = off; SET enable_mergejoin = off;");
     let plan = explain_text(
@@ -129,8 +116,7 @@ fn memoize_case_with_uncorrelated_all_subplan() {
 
 #[test]
 fn memoize_parallel_bitmap_heap_scan_nested_loop() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     setup_tenk1(&mut s);
     execute(
         &mut s,
@@ -167,8 +153,7 @@ fn memoize_parallel_bitmap_heap_scan_nested_loop() {
 
 #[test]
 fn union_sort_keys_and_result_output_parenthesized() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let plan = explain_text(
         &mut s,
         "EXPLAIN (costs off)
@@ -220,8 +205,7 @@ fn union_sort_keys_and_result_output_parenthesized() {
 
 #[test]
 fn rangefuncs_inlining_errors_folding_and_extractq2() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE FUNCTION array_to_set(anyarray) RETURNS SETOF record AS $$
@@ -287,8 +271,7 @@ fn rangefuncs_inlining_errors_folding_and_extractq2() {
 
 #[test]
 fn updatable_views_aliases_filter_order_returning_and_permissions() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE base_tbl (a int PRIMARY KEY, b text DEFAULT 'Unspecified');
@@ -354,8 +337,7 @@ fn updatable_views_aliases_filter_order_returning_and_permissions() {
 
 #[test]
 fn updatable_views_permissions_barrier_and_initplan_gate() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE ROLE u1;

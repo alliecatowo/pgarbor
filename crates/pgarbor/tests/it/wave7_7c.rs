@@ -1,24 +1,12 @@
 //! Targeted regression tests for Wave 7C (`rowtypes`, `select_distinct`, `rowtypes_alter`,
 //! `collate.icu.utf8`, `join_hash`, and `aggregates` line 2312 `PARTIAL` leak).
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
-use pgarbor_types::Datum;
+use crate::support::execute;
 
-fn explain_text(s: &mut pgarbor::Session, sql: &str) -> String {
-    rows(s, sql)
-        .into_iter()
-        .filter_map(|r| match r.into_iter().next() {
-            Some(Datum::Text(line)) => Some(line),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::explain_text_lossy as explain_text;
 
 #[test]
 fn rowtypes_dummy_result_over_inlined_cte_prints_cte_qualifier() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let plan = explain_text(
         &mut s,
         "EXPLAIN (VERBOSE, COSTS OFF)
@@ -33,8 +21,7 @@ fn rowtypes_dummy_result_over_inlined_cte_prints_cte_qualifier() {
 
 #[test]
 fn select_distinct_prefers_narrower_tenk1_hundred_index() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE tenk1 (unique1 int4, unique2 int4, hundred int4, thousand int4, tenthous int4, pad text)",
         "INSERT INTO tenk1 SELECT i, i, i % 100, i % 1000, i % 10000, repeat('x', 200) FROM generate_series(0, 9999) i",
@@ -56,8 +43,7 @@ fn select_distinct_prefers_narrower_tenk1_hundred_index() {
 
 #[test]
 fn rowtypes_alter_plpgsql_context_lines_match_pg18() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
 
     // RETURN NEXT of variable: fails at line 5 at assignment.
     execute(&mut s, "CREATE TYPE rta_type AS (a int, b bytea)");
@@ -166,8 +152,7 @@ $$",
 
 #[test]
 fn collate_icu_preserves_text_cast_in_sort_key_and_index_cond() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE COLLATION case_insensitive (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
         "CREATE COLLATION case_sensitive (provider = icu, locale = 'und-u-ks-level3', deterministic = true)",
@@ -217,8 +202,7 @@ fn collate_icu_preserves_text_cast_in_sort_key_and_index_cond() {
 
 #[test]
 fn join_hash_orders_scan_and_hash_output_with_tableoid() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE hjtest_1 (a text, b int, id int, c bool)",
         "CREATE TABLE hjtest_2 (a bool, id int, b text, c int)",
@@ -275,8 +259,7 @@ fn join_hash_orders_scan_and_hash_output_with_tableoid() {
 
 #[test]
 fn aggregates_project_set_over_finalize_hash_agg_omits_partial_in_sort_key() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE pagg_test (x int, y int)",
         "INSERT INTO pagg_test SELECT (CASE x % 4 WHEN 1 THEN NULL ELSE x END), x % 10 FROM generate_series(1, 5000) x",

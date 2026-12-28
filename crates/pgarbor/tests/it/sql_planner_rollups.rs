@@ -1,14 +1,8 @@
 //! Grouping sets and ordered aggregates. Plans checked against PostgreSQL 18.6.
-use pgarbor::{Database, Session, SessionOptions, StatementResult};
+use pgarbor::Session;
 use pgarbor_types::Datum;
 
-fn rows(s: &mut Session, sql: &str) -> Vec<Vec<Datum>> {
-    let out = s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {} {}", e.sqlstate.code(), e.message));
-    match &out.last().expect("a statement").result {
-        StatementResult::Rows { rows, .. } => rows.clone(),
-        other => panic!("expected rows: {other:?}"),
-    }
-}
+use crate::support::rows_last as rows;
 
 fn plan(s: &mut Session, query: &str) -> String {
     rows(s, &format!("EXPLAIN (COSTS OFF) {query}"))
@@ -24,8 +18,7 @@ fn plan(s: &mut Session, query: &str) -> String {
 /// PostgreSQL 18.6 with `enable_hashagg` off, on the same data: the rollups, their sorts, and the order of the rows.
 #[test]
 fn grouping_sets_are_planned_as_rollups() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE t(a int, b int, c int);
          INSERT INTO t VALUES (1, 1, 10), (1, 2, 20), (2, 1, 30);
@@ -52,8 +45,7 @@ fn grouping_sets_are_planned_as_rollups() {
 /// PostgreSQL 18.6: two targets that are one expression are two grouping keys, and a rollup leaves one of them NULL.
 #[test]
 fn equal_grouping_keys_are_told_apart() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let cases = [
         ("SELECT g a1, g a2 FROM generate_series(1,3) g GROUP BY a1, ROLLUP(a2) ORDER BY 1,2", "1,1 1,- 2,2 2,- 3,3 3,-"),
         ("SELECT g a1, g a2, g a3 FROM generate_series(1,2) g GROUP BY a2, ROLLUP(a1) ORDER BY 1,2", "1,1,1 2,2,2 -,1,- -,2,-"),

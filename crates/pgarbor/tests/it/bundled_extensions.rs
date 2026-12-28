@@ -12,17 +12,9 @@ fn session(db: &Database, user: &str) -> Session {
     db.session("main", options).expect("session")
 }
 
-fn text(s: &mut Session, sql: &str) -> String {
-    match rows(s, sql).into_iter().next().and_then(|row| row.into_iter().next()) {
-        Some(Datum::Text(t)) => t,
-        other => panic!("expected text, got {other:?}: {sql}"),
-    }
-}
+use crate::support::text_cell as text;
 
-fn failure(s: &mut Session, sql: &str) -> String {
-    let e = s.simple_query(sql).expect_err(sql);
-    format!("{} {}", e.sqlstate.code(), e.message)
-}
+use crate::support::error_text as failure;
 
 /// Runs `setup`, then checks the text each query returns and the error each statement fails with.
 fn check(setup: &[&str], values: &[(&str, &str)], failures: &[(&str, &str)]) {

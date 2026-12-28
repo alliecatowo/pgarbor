@@ -1,12 +1,9 @@
 //! Databases with a locale of their own. Expected values were taken from PostgreSQL 18.6.
 use crate::support::{execute, rows, session};
-use pgarbor::{Database, FormatCode, Session, SessionOptions};
+use pgarbor::{Database, FormatCode, Session};
 use pgarbor_types::{oids, Datum, TypeId};
 
-fn connect(db: &Database, name: &str) -> Session {
-    let opts = SessionOptions { database: name.to_string(), ..SessionOptions::default() };
-    db.connect(Some("main"), opts).expect("connect")
-}
+use crate::support::db_connect as connect;
 
 /// The single text value of a query.
 fn text(s: &mut Session, sql: &str) -> String {
@@ -24,8 +21,7 @@ const CASES: &str = "SELECT concat_ws('|', upper('\u{e9}\u{df}'), lower('\u{c9}\
 
 #[test]
 fn the_default_collation_follows_the_database() {
-    let db = Database::in_memory().unwrap();
-    let mut main = session(&db, "main");
+    let (db, mut main) = crate::support::open_main();
     let databases = [
         ("d_c", "LOCALE 'C'", "\u{e9}\u{df}|\u{c9}\u{3a3}|\u{e9}A Bc|f|f|f|f|\u{df}", "AB_ab", "b", "A|b"),
         ("d_uf", "BUILTIN_LOCALE 'PG_UNICODE_FAST'", "\u{c9}SS|\u{e9}\u{3c2}|\u{c9}a Bc|t|t|t|t|ss", "AB_ab", "b", "A|b"),
@@ -63,8 +59,7 @@ fn the_default_collation_follows_the_database() {
 
 #[test]
 fn collations_that_differ_from_the_default_decide_case_themselves() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let sql = "SELECT concat_ws('|', '\u{c9}' ILIKE '\u{e9}' COLLATE \"C\", '\u{c9}' ~* '\u{e9}' COLLATE \"C\", \
         '\u{e9}' ~ '\\w' COLLATE \"C\", upper('\u{df}\u{e9}' COLLATE \"C\"))";
     assert_eq!(text(&mut s, sql), "f|f|f|\u{df}\u{e9}");
@@ -75,8 +70,7 @@ fn collations_that_differ_from_the_default_decide_case_themselves() {
 
 #[test]
 fn pg_database_shows_what_was_asked_for() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let show = "SELECT concat_ws('|', encoding, datlocprovider, datcollate, datctype, coalesce(datlocale, '-'), \
         coalesce(daticurules, '-'), coalesce(datcollversion, '-')) FROM pg_database WHERE datname = 'x'";
     for (options, row) in [
@@ -98,8 +92,7 @@ fn pg_database_shows_what_was_asked_for() {
 
 #[test]
 fn unsuitable_locales_are_refused() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for (options, state, message) in [
         ("TEMPLATE template0 ENCODING 'nosuch'", "42704", "nosuch is not a valid encoding name"),
         ("TEMPLATE template0 ENCODING 36", "42704", "36 is not a valid encoding code"),
@@ -134,16 +127,11 @@ fn unsuitable_locales_are_refused() {
     }
 }
 
-/// The error of `sql`, as SQLSTATE and message.
-fn error(s: &mut Session, sql: &str) -> (String, String) {
-    let e = s.simple_query(sql).expect_err(sql);
-    (e.sqlstate.code().to_string(), e.message.clone())
-}
+use crate::support::error_pair as error;
 
 #[test]
 fn a_database_stores_text_in_its_encoding() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     let facts = "SELECT concat_ws('|', getdatabaseencoding(), length('\u{e9}'), octet_length('\u{e9}'), bit_length('\u{e9}'), \
         ascii('\u{e9}'), md5('\u{e9}'), hashtext('\u{e9}'), '\u{e9}'::bytea, E'\\303\\251' = '\u{e9}')";
     for (name, encoding, row) in [
@@ -165,8 +153,7 @@ fn a_database_stores_text_in_its_encoding() {
 
 #[test]
 fn a_character_the_encoding_lacks_is_refused() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE DATABASE l1 TEMPLATE template0 ENCODING 'LATIN1' LOCALE 'C'");
     let mut own = connect(&db, "l1");
     let euro = "character with byte sequence 0xe2 0x82 0xac in encoding \"UTF8\" has no equivalent in encoding \"LATIN1\"";
@@ -189,8 +176,7 @@ fn a_character_the_encoding_lacks_is_refused() {
 
 #[test]
 fn text_is_in_the_order_of_the_bytes_of_the_encoding() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE DATABASE l2 TEMPLATE template0 ENCODING 'LATIN2' LOCALE_PROVIDER libc LOCALE 'C'");
     let mut own = connect(&db, "l2");
     execute(&mut own, "CREATE TABLE t (a text PRIMARY KEY)");
@@ -312,8 +298,7 @@ fn a_parameter_the_encoding_lacks_aborts_the_transaction() {
 
 #[test]
 fn copy_to_refuses_a_null_marker_the_encoding_lacks() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for format in ["csv", "text"] {
         let sql = format!("COPY (SELECT 1) TO STDOUT WITH (format {format}, encoding 'LATIN1', null '\u{20ac}')");
         assert_eq!(error(&mut s, &sql).0, "22P05", "{format}");
@@ -345,8 +330,7 @@ fn regex_ranges_follow_the_bytes_of_a_single_byte_database() {
 /// the provider of the default collation.
 #[test]
 fn pg_trgm_takes_its_words_from_lc_ctype() {
-    let db = Database::in_memory().unwrap();
-    let mut main = session(&db, "main");
+    let (db, mut main) = crate::support::open_main();
     let ascii = "{}|{\"  a\",\"  b\",\" a \",\" b \"}";
     let unicode = "{0xe69b54,0xe82c48}|{0xa4f43b,\"  a\",\"  b\",\" b \",0x25e202}";
     let databases = [

@@ -4,11 +4,10 @@ use crate::support;
 
 use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 fn setup() -> (Database, Session) {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE u",
         "CREATE TABLE t(id int PRIMARY KEY, owner text, v int)",
@@ -95,8 +94,7 @@ fn copy_respects_policies() {
 
 #[test]
 fn merge_checks_an_inheritance_childs_old_row_before_its_triggers() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE u",
         "CREATE TABLE p(id int, v int)",
@@ -122,8 +120,7 @@ fn merge_checks_an_inheritance_childs_old_row_before_its_triggers() {
 
 #[test]
 fn a_column_grant_reads_through_policies() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE r",
         "CREATE TABLE c(a int, b int)",
@@ -144,8 +141,7 @@ fn a_column_grant_reads_through_policies() {
 
 #[test]
 fn a_locking_read_through_a_view_applies_the_view_owners_update_policies() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE ROLE own; CREATE ROLE cal; GRANT CREATE ON SCHEMA public TO own;
         CREATE TABLE t(id int); INSERT INTO t VALUES (1), (2), (3); ALTER TABLE t ENABLE ROW LEVEL SECURITY;
@@ -165,8 +161,7 @@ fn a_locking_read_through_a_view_applies_the_view_owners_update_policies() {
 /// A row locked at two query levels has each UPDATE policy condition once (PG `list_append_unique`).
 #[test]
 fn nested_row_locks_apply_the_update_policy_once() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE u",
         "CREATE TABLE t(a int)",
@@ -193,8 +188,7 @@ fn nested_row_locks_apply_the_update_policy_once() {
 
 #[test]
 fn checks_follow_rows_into_partitions_and_children() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE u",
         "CREATE TABLE p(k int, owner text) PARTITION BY LIST (k)",
@@ -238,8 +232,7 @@ fn checks_follow_rows_into_partitions_and_children() {
 
 #[test]
 fn a_row_merge_or_update_moves_to_another_partition_meets_only_the_update_policy() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE u",
         "CREATE TABLE t(id int, part int, v text) PARTITION BY LIST (part)",
@@ -269,8 +262,7 @@ fn a_row_merge_or_update_moves_to_another_partition_meets_only_the_update_policy
 // BEFORE INSERT triggers, which may make it pass.
 #[test]
 fn a_moved_row_is_checked_after_the_destinations_trigger() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE u",
         "CREATE TABLE t(k int, approved bool) PARTITION BY LIST (k)",

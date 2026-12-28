@@ -3,13 +3,11 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use support::{rows, session};
 
 #[test]
 fn another_roles_query_is_hidden() {
-    let db = Database::in_memory().expect("create");
-    let mut owner = session(&db, "main");
+    let (db, mut owner) = crate::support::open_main();
     owner.simple_query("set compute_query_id = on").expect("set");
     owner.simple_query("create role viewer login").expect("role");
     owner.simple_query("select 'secret_text'").expect("query");

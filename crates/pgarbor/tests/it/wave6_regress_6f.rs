@@ -1,7 +1,6 @@
 //! Targeted integration tests for Wave 6F:
 //! `join_hash`, `collate.icu.utf8`, `inherit`, and `select_parallel`.
-use crate::support::{execute, rows, seen, session};
-use pgarbor::Database;
+use crate::support::{execute, rows, seen};
 use pgarbor_types::Datum;
 
 fn explain(s: &mut pgarbor::Session, sql: &str) -> String {
@@ -43,8 +42,7 @@ fn setup_tenk1_like(s: &mut pgarbor::Session, name: &str) {
 
 #[test]
 fn join_hash_parallel_oblivious_and_full_hash_and_subplans() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
 
     execute(s, "CREATE TABLE simple AS SELECT generate_series(1, 20000) AS id, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'::text AS t");
@@ -104,8 +102,7 @@ fn join_hash_parallel_oblivious_and_full_hash_and_subplans() {
 
 #[test]
 fn collate_icu_hash_cond_semijoin_having_partitionwise_and_virtual_col() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
 
     execute(s, "CREATE COLLATION case_insensitive (provider = icu, locale = 'und-u-ks-level2', deterministic = false)");
@@ -206,8 +203,7 @@ fn collate_icu_hash_cond_semijoin_having_partitionwise_and_virtual_col() {
 
 #[test]
 fn inherit_dummy_update_rowtype_fold_and_index_cond_relabel() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
 
     execute(s, "CREATE TABLE some_tab (a int, b int)");
@@ -231,8 +227,7 @@ fn inherit_dummy_update_rowtype_fold_and_index_cond_relabel() {
 
 #[test]
 fn select_parallel_union_all_gather_merge_debug_and_stats() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
 
     let before_to_launch: i64 = match &rows(s, "SELECT parallel_workers_to_launch FROM pg_stat_database WHERE datname = current_database()")[0][0] {

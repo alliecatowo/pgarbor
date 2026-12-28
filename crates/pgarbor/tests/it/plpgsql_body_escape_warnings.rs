@@ -4,16 +4,14 @@
 //! the expression after reading it); running the expression warns about the bare expression; and a
 //! body compiled before the `SET` is lexed again under the setting in force at the call.
 
-use crate::support::{execute, session};
-use pgarbor::Database;
+use crate::support::execute;
 
 const BODY: &str = "$$\nbegin\n  raise notice 'foo\\\\bar\\041baz';\n  return 'foo\\\\bar\\041baz';\nend\n$$";
 const BACKSLASH_WARNING: &str = "nonstandard use of \\\\ in a string literal";
 
 #[test]
 fn validating_a_body_warns_for_each_literal_and_twice_for_an_expression() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SET standard_conforming_strings = off");
     let sql = format!("CREATE FUNCTION strtest() RETURNS text LANGUAGE plpgsql AS {BODY}");
     let out = s.simple_query(&sql).unwrap();
@@ -30,8 +28,7 @@ fn validating_a_body_warns_for_each_literal_and_twice_for_an_expression() {
 
 #[test]
 fn running_an_expression_names_the_bare_expression() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SET standard_conforming_strings = off");
     execute(&mut s, &format!("CREATE FUNCTION strtest() RETURNS text LANGUAGE plpgsql AS {BODY}"));
     let out = s.simple_query("SELECT strtest()").unwrap();
@@ -43,8 +40,7 @@ fn running_an_expression_names_the_bare_expression() {
 
 #[test]
 fn a_body_compiled_before_the_set_is_lexed_under_the_setting_at_the_call() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE FUNCTION r() RETURNS void LANGUAGE plpgsql AS $$begin raise notice 'a\\\\b\\041c'; end$$");
     execute(&mut s, "SELECT 1");
     execute(&mut s, "SET standard_conforming_strings = off");
@@ -61,8 +57,7 @@ fn backslash_warnings(s: &mut pgarbor::Session, sql: &str) -> usize {
 
 #[test]
 fn an_expression_warns_when_it_is_first_read_not_at_each_execution() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SET standard_conforming_strings = off");
     let create = "CREATE OR REPLACE FUNCTION f() RETURNS text LANGUAGE plpgsql AS $$ declare x text; begin for i in 1..3 loop x := 'a\\\\b'; end loop; return x; end $$";
     execute(&mut s, create);
@@ -76,8 +71,7 @@ fn an_expression_warns_when_it_is_first_read_not_at_each_execution() {
 
 #[test]
 fn every_sql_statement_of_a_body_is_read_twice_and_under_the_settings_of_the_function() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let body = "AS $$ begin perform 'a\\\\b'; end $$";
     let create = |name: &str, set: &str| format!("CREATE FUNCTION {name}() RETURNS void LANGUAGE plpgsql {set} {body}");
     assert_eq!(backslash_warnings(&mut s, &create("a", "SET standard_conforming_strings = off")), 2);
@@ -91,8 +85,7 @@ fn every_sql_statement_of_a_body_is_read_twice_and_under_the_settings_of_the_fun
 
 #[test]
 fn a_syntax_error_keeps_the_warnings_of_the_literals_before_it() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SET standard_conforming_strings = off");
     let sql = "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ begin perform 'a\\\\b'; this is not sql; end $$";
     let out = s.simple_query_raw_with(sql, |_, _| Ok(()));

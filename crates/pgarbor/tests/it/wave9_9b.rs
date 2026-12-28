@@ -2,14 +2,13 @@
 //! aggregates.out hunks 2655 (`test_rank`), 2761 (`least_agg` / `cleast_agg` VARIADIC),
 //! and 2882 (`my_avg(distinct one), my_sum(one)` presorted notice order).
 use crate::support;
-use pgarbor::{Database, StatementResult};
+use pgarbor::StatementResult;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn user_defined_hypothetical_variadic_rank() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "create aggregate my_rank(VARIADIC \"any\" ORDER BY VARIADIC \"any\") (
@@ -66,8 +65,7 @@ fn user_defined_hypothetical_variadic_rank() {
 
 #[test]
 fn variadic_polymorphic_aggregates_least_and_cleast() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "create table int8_tbl (q1 int8, q2 int8);
@@ -127,8 +125,7 @@ fn variadic_polymorphic_aggregates_least_and_cleast() {
 
 #[test]
 fn distinct_and_plain_user_agg_notice_order_matches_pg187() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "create type avg_state as (total bigint, count bigint);

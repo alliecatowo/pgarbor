@@ -1,13 +1,11 @@
 //! Inherited NOT NULL bookkeeping. Expected results are PostgreSQL 18.6's.
-use pgarbor::Database;
 use pgarbor_types::Datum;
 
-use crate::support::{execute, rows, session};
+use crate::support::{execute, rows};
 
 #[test]
 fn added_not_null_column_counts_each_inheritance_edge_once() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE a(x int); CREATE TABLE b() INHERITS(a); CREATE TABLE c() INHERITS(b);
         ALTER TABLE c ADD COLUMN z int; ALTER TABLE a ADD COLUMN z int NOT NULL");
     let counts = "SELECT coninhcount FROM pg_constraint
@@ -19,8 +17,7 @@ fn added_not_null_column_counts_each_inheritance_edge_once() {
 
 #[test]
 fn rename_constraint_supplied_by_a_parent_outside_the_tree_is_rejected() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p1 (a int NOT NULL, CONSTRAINT c CHECK (a > 0))");
     execute(&mut s, "CREATE TABLE p2 (a int NOT NULL, CONSTRAINT c CHECK (a > 0))");
     execute(&mut s, "CREATE TABLE k () INHERITS (p1, p2)");

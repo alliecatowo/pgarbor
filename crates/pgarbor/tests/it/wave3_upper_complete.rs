@@ -2,9 +2,9 @@
 //! unified `make_sort_input_target` and `cost_windowagg`, partitionwise aggregation
 //! (including `pagg_tab3`, `pagg_tab_m`, `pagg_tab`, `pagg_tab_para`), and `select_parallel`.
 use crate::support;
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 fn explain_lines(s: &mut Session, sql: &str) -> Vec<String> {
     rows(s, sql)
@@ -18,8 +18,7 @@ fn explain_lines(s: &mut Session, sql: &str) -> Vec<String> {
 
 #[test]
 fn sqljson_postpones_volatile_agg_wrapper_with_pg_sort_input_order() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let lines = explain_lines(
         &mut s,
         "EXPLAIN (VERBOSE, COSTS OFF) \
@@ -43,8 +42,7 @@ fn sqljson_postpones_volatile_agg_wrapper_with_pg_sort_input_order() {
 
 #[test]
 fn collate_pagg_tab3_splits_nondeterministic_and_full_matches_c() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE COLLATION case_insensitive (provider = icu, locale = '@colStrength=secondary', deterministic = false); \
@@ -91,8 +89,7 @@ fn collate_pagg_tab3_splits_nondeterministic_and_full_matches_c() {
 
 #[test]
 fn partition_aggregate_expression_key_and_plain_group() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "SET enable_partitionwise_aggregate TO true; \
@@ -143,8 +140,7 @@ fn partition_aggregate_expression_key_and_plain_group() {
 
 #[test]
 fn select_parallel_native_gather_and_parallel_append_est() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE pagg_tab_para(x int, y int) PARTITION BY RANGE(x); \
@@ -195,8 +191,7 @@ fn select_parallel_native_gather_and_parallel_append_est() {
 
 #[test]
 fn windowagg_uses_unified_cost_and_executes() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE w (p int, o int, v int); INSERT INTO w VALUES (1, 1, 10), (1, 2, 20), (2, 1, 30)");
     let got = rows(&mut s, "SELECT p, o, sum(v) OVER (PARTITION BY p ORDER BY o) FROM w ORDER BY p, o");
     assert_eq!(

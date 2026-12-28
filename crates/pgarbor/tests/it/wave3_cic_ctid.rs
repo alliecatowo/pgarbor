@@ -1,13 +1,11 @@
 //! Wave 3G tests: anonymous record hashing (PG 18.7 `rowtypes.c:1036`), `VACUUM FULL pg_class`
 //! non-blocking lock mode, and `VACUUM (FREEZE)` after concurrent `GRANT` on `pg_database`.
 use crate::support::{execute, rows, session};
-use pgarbor::Database;
 use pgarbor_types::Datum;
 
 #[test]
 fn hash_agg_anonymous_records_match_pg187_shape_checks() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SET enable_sort = off");
     execute(&mut s, "SET enable_hashagg = on");
 
@@ -58,8 +56,7 @@ fn hash_agg_anonymous_records_match_pg187_shape_checks() {
 
 #[test]
 fn vacuum_full_pg_class_does_not_take_access_exclusive() {
-    let db = Database::in_memory().expect("database");
-    let mut s1 = session(&db, "main");
+    let (db, mut s1) = crate::support::open_main();
     let mut s2 = session(&db, "main");
     execute(&mut s1, "BEGIN");
     execute(&mut s1, "SELECT count(*) FROM pg_class");
@@ -70,8 +67,7 @@ fn vacuum_full_pg_class_does_not_take_access_exclusive() {
 
 #[test]
 fn vacuum_freeze_after_concurrent_database_grant_keeps_datfrozenxid_monotonic() {
-    let db = Database::in_memory().expect("database");
-    let mut s1 = session(&db, "main");
+    let (db, mut s1) = crate::support::open_main();
     let mut s2 = session(&db, "main");
     let mut s3 = session(&db, "main");
     execute(&mut s1, "CREATE ROLE w3_temp_grantee");

@@ -1,9 +1,9 @@
 //! PostgreSQL implements `agg(DISTINCT ...)` by sorting, so order-sensitive aggregates see their
 //! distinct inputs ascending with NULLS LAST. Expected values were taken from PostgreSQL 18.
 use crate::support;
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 fn text(s: &mut Session, sql: &str) -> Vec<String> {
     rows(s, sql)[0]
@@ -17,8 +17,7 @@ fn text(s: &mut Session, sql: &str) -> Vec<String> {
 
 #[test]
 fn distinct_aggregates_receive_sorted_input() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
 
     assert_eq!(
         text(&mut s, "SELECT array_agg(DISTINCT x)::text FROM (VALUES (3),(NULL),(1),(3),(2),(NULL)) v(x)"),
@@ -52,8 +51,7 @@ fn distinct_aggregates_receive_sorted_input() {
 
 #[test]
 fn distinct_aggregates_sort_within_each_group() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let out = rows(
         &mut s,
         "SELECT g, array_agg(DISTINCT x)::text FROM (VALUES (2,9),(1,5),(2,4),(1,7),(2,9)) t(g,x) \
@@ -70,8 +68,7 @@ fn distinct_aggregates_sort_within_each_group() {
 
 #[test]
 fn distinct_sort_follows_the_argument_type_and_filter() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE color AS ENUM ('red', 'mauve')");
     execute(&mut s, "CREATE DOMAIN shade AS color");
     execute(&mut s, "CREATE TABLE t(id int primary key, e color, d shade)");
@@ -94,8 +91,7 @@ fn distinct_sort_follows_the_argument_type_and_filter() {
 
 #[test]
 fn distinct_evaluates_a_volatile_argument_once_per_row() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE SEQUENCE seq");
     assert_eq!(
         text(&mut s, "SELECT array_agg(DISTINCT nextval('seq'))::text FROM (VALUES (1),(2),(3)) v(x)"),
@@ -111,8 +107,7 @@ fn distinct_evaluates_a_volatile_argument_once_per_row() {
 /// argument carries, its order is the order `ORDER BY` gives the same expression.
 #[test]
 fn distinct_order_matches_order_by_under_any_collation() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE w(c text COLLATE \"C\", p text COLLATE \"POSIX\", d text)");
     execute(&mut s, "INSERT INTO w SELECT x, x, x FROM (VALUES ('b'),('A'),('a'),('B'),('é'),('b')) v(x)");
 

@@ -1,22 +1,11 @@
 //! Regression tests for planner target-list resolution (setrefs): whole-row references above a
 //! scan, simplified aggregate calls, functionally dependent GROUP BY columns, `tableoid`, and
 //! ALTER COLUMN TYPE ... USING.
-use pgarbor::{Database, Session, SessionOptions, StatementResult};
 use pgarbor_types::Datum;
 
-fn session() -> (Database, Session) {
-    let db = Database::in_memory().expect("create");
-    let s = db.session("main", SessionOptions::default()).expect("session");
-    (db, s)
-}
+use crate::support::open_main as session;
 
-fn rows(s: &mut Session, sql: &str) -> Vec<Vec<Datum>> {
-    let out = s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {} {}", e.sqlstate.code(), e.message));
-    match &out.last().expect("a statement").result {
-        StatementResult::Rows { rows, .. } => rows.clone(),
-        other => panic!("expected rows: {other:?}"),
-    }
-}
+use crate::support::rows_last as rows;
 
 #[test]
 fn whole_row_above_scan_and_join() {
@@ -113,8 +102,7 @@ fn explain_scan_uses_filter_selectivity_and_fixed_type_widths() {
 
 #[test]
 fn a_whole_row_missing_from_an_outer_join_is_null() {
-    let db = pgarbor::Database::in_memory().unwrap();
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     // A row of NULLs that exists is still a row; one the join did not find is NULL.
     for (source, missing) in [
         ("(SELECT 1 AS x, 2 AS y WHERE false) s ON true", true),
@@ -129,8 +117,7 @@ fn a_whole_row_missing_from_an_outer_join_is_null() {
 
 #[test]
 fn sub_queries_see_a_missing_whole_row_as_null() {
-    let db = pgarbor::Database::in_memory().unwrap();
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     crate::support::execute(&mut s, "CREATE TABLE t (x int)");
     for sql in [
         "SELECT (SELECT t IS NULL) FROM (SELECT 1) a LEFT JOIN t ON false",

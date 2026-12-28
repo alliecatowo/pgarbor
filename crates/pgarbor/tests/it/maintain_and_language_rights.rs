@@ -6,7 +6,7 @@ use crate::support;
 
 use pgarbor::Session;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 fn denied(s: &mut Session, sql: &str) -> String {
     let error = s.simple_query(sql).expect_err(sql);
@@ -20,8 +20,7 @@ fn count(s: &mut Session, sql: &str) -> Vec<Vec<Datum>> {
 
 #[test]
 fn cluster_needs_maintain_on_the_table() {
-    let db = pgarbor::Database::in_memory().expect("database");
-    let mut main = session(&db, "main");
+    let (_db, mut main) = crate::support::open_main();
     execute(&mut main, "CREATE ROLE clus_role");
     execute(&mut main, "CREATE TABLE clus_t (id int4 PRIMARY KEY, v int4)");
     execute(&mut main, "INSERT INTO clus_t VALUES (1, 30), (2, 10), (3, 20)");
@@ -41,8 +40,7 @@ fn cluster_needs_maintain_on_the_table() {
 
 #[test]
 fn reindex_table_needs_maintain_on_the_table() {
-    let db = pgarbor::Database::in_memory().expect("database");
-    let mut main = session(&db, "main");
+    let (_db, mut main) = crate::support::open_main();
     execute(&mut main, "CREATE ROLE reidx_role");
     execute(&mut main, "CREATE TABLE reidx_t (id int4 PRIMARY KEY, v int4)");
     execute(&mut main, "INSERT INTO reidx_t VALUES (1, 30), (2, 10), (3, 20)");
@@ -60,8 +58,7 @@ fn reindex_table_needs_maintain_on_the_table() {
 
 #[test]
 fn do_in_untrusted_language_needs_superuser() {
-    let db = pgarbor::Database::in_memory().expect("database");
-    let mut main = session(&db, "main");
+    let (_db, mut main) = crate::support::open_main();
     execute(&mut main, "CREATE ROLE qdo_role");
     execute(
         &mut main,

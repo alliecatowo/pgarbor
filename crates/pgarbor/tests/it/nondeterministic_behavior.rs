@@ -1,16 +1,14 @@
 //! What a nondeterministic collation reaches beyond plain comparisons: routines, partitioning, keys, grouping.
 //! Expected values are those of PostgreSQL 18.
 
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
 const CI: &str = "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)";
 
 #[test]
 fn routines_compare_with_the_collation_of_their_call() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, CI);
     execute(&mut s, "CREATE FUNCTION eq_sql(text, text) RETURNS boolean LANGUAGE sql AS 'SELECT $1 = $2'");
     execute(&mut s, "CREATE FUNCTION eq_pl(x text, y text) RETURNS boolean LANGUAGE plpgsql AS \
@@ -28,8 +26,7 @@ fn routines_compare_with_the_collation_of_their_call() {
 
 #[test]
 fn equal_strings_stay_together_in_partitions_keys_and_groups() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, CI);
     execute(&mut s, "CREATE TABLE p (b text COLLATE ci) PARTITION BY HASH (b)");
     execute(&mut s, "CREATE TABLE p0 PARTITION OF p FOR VALUES WITH (MODULUS 2, REMAINDER 0)");

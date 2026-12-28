@@ -3,13 +3,11 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, seen, session};
+use support::{execute, seen};
 
 #[test]
 fn a_table_moved_into_pg_catalog_can_be_dropped() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for statement in ["SET allow_system_table_mods = on", "CREATE TABLE mt (a int)", "ALTER TABLE mt SET SCHEMA pg_catalog"] {
         execute(&mut s, statement);
     }

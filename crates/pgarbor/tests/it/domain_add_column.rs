@@ -1,11 +1,9 @@
 //! ADD COLUMN of a constrained domain checks every existing row, as `ATExecAddColumn` does.
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 
 #[test]
 fn add_column_of_a_constrained_domain_checks_existing_rows() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE DOMAIN req AS int NOT NULL");
     execute(&mut s, "CREATE TABLE t(a int)");
     execute(&mut s, "ALTER TABLE t ADD COLUMN b req");

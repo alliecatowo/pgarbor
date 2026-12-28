@@ -1,10 +1,8 @@
 //! LIMIT ALL changes no row of a view, and still makes it one that cannot be written through.
-use pgarbor::{Database, SessionOptions};
 
 #[test]
 fn a_view_with_limit_all_is_not_automatically_updatable() {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE t(a int)").expect("table");
     let tails = ["LIMIT ALL", "LIMIT NULL", "FETCH FIRST NULL ROWS ONLY", "ORDER BY a LIMIT ALL"];
     for (i, tail) in tails.iter().enumerate() {

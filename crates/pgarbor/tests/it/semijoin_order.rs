@@ -1,13 +1,11 @@
 //! A semijoin whose own condition reads nothing of one side still follows the semijoins done on that side. Results
 //! are those of PostgreSQL 18.6.
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
 #[test]
 fn nested_sub_selects_whose_conditions_skip_a_table_find_a_join_order() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE a (id int, y int); CREATE TABLE b (x int); CREATE TABLE c (x int);

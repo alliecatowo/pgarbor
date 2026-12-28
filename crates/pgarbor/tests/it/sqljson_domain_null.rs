@@ -1,13 +1,11 @@
 //! SQL/JSON functions with a domain in the RETURNING type. Expected values are from PostgreSQL 18.7.
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn null_input_and_check_errors_reach_the_domain() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE DOMAIN q AS int CHECK (1 / coalesce(value, 0) = 0)",
         "CREATE TYPE cc AS (a int, b q)",

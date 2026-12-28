@@ -1,6 +1,6 @@
 //! Sort methods, hash tables, kept rows and loops in `EXPLAIN ANALYZE`. Every line is recorded from PostgreSQL 18.6.
 use crate::support;
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
 use support::*;
 
@@ -36,8 +36,7 @@ fn shows(s: &mut Session, sql: &str, expected: &[&str]) {
 
 #[test]
 fn sorts_show_their_method_and_space() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(SETUP).expect("setup");
     for (sql, expected) in [
         ("SELECT * FROM es ORDER BY r", "Sort Method: quicksort  Memory: 903kB"),
@@ -69,8 +68,7 @@ fn sorts_show_their_method_and_space() {
 
 #[test]
 fn the_hash_node_shows_its_table() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(SETUP).expect("setup");
     s.simple_query("SET enable_mergejoin = off; SET enable_nestloop = off").expect("set");
     shows(
@@ -111,8 +109,7 @@ fn the_hash_node_shows_its_table() {
 
 #[test]
 fn kept_rows_show_their_storage() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(SETUP).expect("setup");
     shows(
         &mut s,
@@ -163,8 +160,7 @@ fn kept_rows_show_their_storage() {
 
 #[test]
 fn sub_plans_show_the_rows_of_an_average_loop() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(SETUP).expect("setup");
     shows(
         &mut s,
@@ -180,8 +176,7 @@ fn sub_plans_show_the_rows_of_an_average_loop() {
 
 #[test]
 fn a_window_keeps_the_rows_in_reach() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(SETUP).expect("setup");
     for (call, kilobytes) in [
         ("sum(i) OVER (ORDER BY p)", 22),
@@ -204,8 +199,7 @@ fn a_window_keeps_the_rows_in_reach() {
 
 #[test]
 fn a_window_reads_ahead_to_the_row_a_function_asks_for() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("SET work_mem = '64kB'").expect("set");
     for call in [
         "first_value(g) OVER (ROWS BETWEEN 3000 FOLLOWING AND 3000 FOLLOWING)",
@@ -218,8 +212,7 @@ fn a_window_reads_ahead_to_the_row_a_function_asks_for() {
 
 #[test]
 fn each_sub_plan_and_cte_shows_its_own_loops() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(SETUP).expect("setup");
     shows(
         &mut s,
@@ -239,8 +232,7 @@ fn each_sub_plan_and_cte_shows_its_own_loops() {
 
 #[test]
 fn a_table_function_stores_all_its_rows_before_the_first_one() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(SETUP).expect("setup");
     for sql in [
         "SELECT * FROM json_table((SELECT jsonb_agg(repeat('a', 100)) FROM es), '$[*]' COLUMNS (v text PATH '$')) LIMIT 1",

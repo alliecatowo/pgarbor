@@ -1,14 +1,12 @@
 //! `lower`, `upper`, `initcap` and `casefold` run under the collation of their input, declared
 //! column collations and `name` included. Expected values were taken from PostgreSQL 18.
 
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
 #[test]
 fn case_mapping_honors_column_and_type_collations() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(c text COLLATE \"C\", p text COLLATE \"POSIX\", n name, d text)");
     execute(&mut s, "INSERT INTO t VALUES ('é','é','é','é')");
     let text = |t: &str| Datum::Text(t.into());
@@ -23,8 +21,7 @@ fn case_mapping_honors_column_and_type_collations() {
 
 #[test]
 fn derived_column_collation_ignores_inputs_that_do_not_reach_the_result() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(v text COLLATE \"POSIX\")");
     execute(&mut s, "INSERT INTO t VALUES ('a')");
     for derived in [

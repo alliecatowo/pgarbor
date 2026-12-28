@@ -1,12 +1,9 @@
 //! A condition that could tell of a row it is given is not evaluated for rows that a `security_barrier` view hides.
 //! The expected results are PostgreSQL 18.6's.
-use crate::support::session;
-use pgarbor::Database;
 
 #[test]
 fn a_leaky_condition_sees_only_the_rows_of_the_view() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE t(id int, owner text, secret text); \
          INSERT INTO t VALUES (1, 'me', 'mine'), (2, 'other', 'hidden'); \

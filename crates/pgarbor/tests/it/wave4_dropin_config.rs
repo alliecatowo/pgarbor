@@ -67,8 +67,7 @@ fn alter_system_in_db_persists_and_reloads_live() {
 
 #[test]
 fn alter_system_sql_and_pg_reload_conf_end_to_end() {
-    let db = Database::in_memory().expect("db");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
 
     s.simple_query("ALTER SYSTEM SET work_mem = '16MB'").expect("alter system set");
     let t1 = s.simple_query("SELECT pg_conf_load_time()").expect("t1");
@@ -113,8 +112,7 @@ fn alter_system_rejects_internal_and_tracks_pending_restart() {
 
 #[test]
 fn non_superuser_cannot_run_alter_system_or_reload() {
-    let db = Database::in_memory().expect("db");
-    let mut su = db.session("main", SessionOptions::default()).expect("su");
+    let (db, mut su) = crate::support::open_main();
     su.simple_query("CREATE ROLE unpriv LOGIN").expect("create role");
     su.close();
 

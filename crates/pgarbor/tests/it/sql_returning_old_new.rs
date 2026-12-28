@@ -1,14 +1,12 @@
 //! RETURNING `old` / `new`: whole rows, missing rows, joined column origins. Expected results are PostgreSQL 18.6's.
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn missing_row_versions_read_as_null_in_every_form() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(id int PRIMARY KEY, n int); CREATE VIEW v AS SELECT id, n + 1 AS m FROM t");
 
     let got = rows(&mut s, "INSERT INTO t VALUES (1, 2) RETURNING old IS NULL, old.id, old.tableoid, new.n");
@@ -30,8 +28,7 @@ fn missing_row_versions_read_as_null_in_every_form() {
 
 #[test]
 fn sub_query_view_columns_read_the_row_version() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE s(id int, x int); INSERT INTO s VALUES (1,10),(2,20)");
     execute(&mut s, "CREATE TABLE t(id int, a int); INSERT INTO t VALUES (1,1)");
     execute(&mut s, "CREATE VIEW v AS SELECT id, a, (SELECT x FROM s WHERE s.id = t.a) m FROM t");

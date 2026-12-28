@@ -13,10 +13,7 @@ fn new_session(dir: &tempfile::TempDir) -> (Database, Session) {
     (db, s)
 }
 
-fn denied(s: &mut Session, sql: &str, message: &str) {
-    let e = s.simple_query(sql).expect_err(sql);
-    assert_eq!((e.sqlstate.code(), e.message.as_str()), ("42501", message), "{sql}");
-}
+use crate::support::assert_denied as denied;
 
 #[test]
 fn only_the_owner_alters_and_only_a_maintainer_rebuilds() {

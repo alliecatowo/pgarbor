@@ -1,12 +1,10 @@
 //! An AFTER ROW trigger keeps its row's page pinned, so its updates do not prune that page
 //! (PG `AfterTriggerExecute`, `heap_page_prune_opt`).
-use crate::support::{execute, seen, session};
-use pgarbor::Database;
+use crate::support::{execute, seen};
 
 #[test]
 fn a_trigger_does_not_reuse_slots_on_the_page_of_its_row() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p (a int, mark int DEFAULT 0, filler text)");
     execute(&mut s, "INSERT INTO p SELECT g, 0, repeat('x', 100) FROM generate_series(1, 40) g");
     execute(&mut s, "UPDATE p SET mark = 1 WHERE a <= 10");

@@ -1,14 +1,12 @@
 //! `json(b)_populate_record(set)` over a `record` column whose shape differs from row to row. Expected
 //! values are from PostgreSQL 18.7.
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{rows, session};
+use support::rows;
 
 #[test]
 fn each_row_brings_its_own_shape() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let text = |v: &str| Datum::Text(v.to_string());
     let got = rows(
         &mut s,

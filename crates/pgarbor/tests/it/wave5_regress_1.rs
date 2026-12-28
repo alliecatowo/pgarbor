@@ -6,8 +6,7 @@ use std::sync::{Arc, Mutex};
 
 #[test]
 fn privileges_natural_join_checks_left_table_first() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE r_priv_u4 LOGIN");
     execute(&mut s, "CREATE TABLE atest5 (one int, two int unique, three int, four int unique)");
     execute(&mut s, "CREATE TABLE atest6 (one int, two int, blue int)");
@@ -22,8 +21,7 @@ fn privileges_natural_join_checks_left_table_first() {
 
 #[test]
 fn privileges_create_index_checks_expression_result_type_usage() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE r_idx_u LOGIN");
     execute(&mut s, "GRANT CREATE ON SCHEMA public TO r_idx_u");
     execute(&mut s, "CREATE TYPE priv_testtype1 AS (a int, b text)");
@@ -43,8 +41,7 @@ fn privileges_create_index_checks_expression_result_type_usage() {
 
 #[test]
 fn privileges_refresh_matview_concurrently_runs_predicate_fold_in_sro() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE r_sro_u LOGIN");
     execute(&mut s, "GRANT CREATE ON SCHEMA public TO r_sro_u");
     execute(
@@ -76,8 +73,7 @@ fn privileges_refresh_matview_concurrently_runs_predicate_fold_in_sro() {
 
 #[test]
 fn sqljson_explain_result_includes_resjunk_sort_key() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let plan: Vec<String> = rows(
         &mut s,
         "EXPLAIN (VERBOSE, COSTS OFF)
@@ -100,8 +96,7 @@ fn sqljson_explain_result_includes_resjunk_sort_key() {
 
 #[test]
 fn create_view_tt14v_and_natural_left_join_on_true() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
 
     // NATURAL LEFT JOIN with no common columns prints ON TRUE.
     execute(&mut s, "CREATE TABLE tt5 (a int, b int, cc int)");

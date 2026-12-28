@@ -1,14 +1,13 @@
 //! A table joined twice to another on its key is joined to itself (PG 18.7 `remove_useless_self_joins`), also where the
 //! outer joins become inner only by the condition of a join above them.
 use crate::support;
-use pgarbor::{Database, StatementResult};
+use pgarbor::StatementResult;
 use pgarbor_types::Datum;
 use support::*;
 
 #[test]
 fn a_self_join_that_follows_from_two_conditions_is_removed() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE t(id int PRIMARY KEY, x int); CREATE TABLE u(id int PRIMARY KEY);
          INSERT INTO t SELECT g, g FROM generate_series(1, 5) g; INSERT INTO u VALUES (1), (2); ANALYZE",
@@ -29,8 +28,7 @@ fn a_self_join_that_follows_from_two_conditions_is_removed() {
 
 #[test]
 fn two_tables_equal_to_the_same_third_column_are_one_row() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE t(id int PRIMARY KEY, x int); CREATE TABLE u(id int PRIMARY KEY)").expect("setup");
     let plan = rows(&mut s, "EXPLAIN (COSTS OFF) SELECT count(*) FROM u JOIN t s1 ON s1.id = u.id JOIN t s2 ON s2.id = u.id");
     let scans = plan.iter().filter(|r| matches!(&r[0], Datum::Text(line) if line.contains(" on t "))).count();
@@ -39,8 +37,7 @@ fn two_tables_equal_to_the_same_third_column_are_one_row() {
 
 #[test]
 fn a_condition_on_the_kept_copy_stays_above_an_anti_join() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (id int PRIMARY KEY, f float8, b int)");
     execute(&mut s, "CREATE TABLE u (x int)");
     execute(&mut s, "INSERT INTO t VALUES (1, 1, NULL), (2, 3, NULL), (3, 2, NULL)");

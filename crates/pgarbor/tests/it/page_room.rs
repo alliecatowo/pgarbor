@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use pgarbor::{Database, OpenOptions, Session, SessionOptions, StatementResult};
+use pgarbor::{Database, OpenOptions, Session, StatementResult};
 use pgarbor_types::Datum;
 
 /// The rows of the last statement, their values separated by spaces.
@@ -21,9 +21,7 @@ fn query(s: &mut Session, sql: &str) -> Vec<String> {
     }
 }
 
-fn session(db: &Database) -> Session {
-    db.session("main", SessionOptions::default()).expect("session")
-}
+use crate::support::main_session as session;
 
 fn half_empty(s: &mut Session) {
     query(s, "create table t (id int) with (autovacuum_enabled = off)");
@@ -55,8 +53,7 @@ fn a_slot_a_running_transaction_sees_is_not_used_again() {
 
 #[test]
 fn updates_of_one_row_stay_on_its_page() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     query(&mut s, "create table one (i int) with (autovacuum_enabled = off)");
     query(&mut s, "insert into one values (0)");
     for _ in 0..700 {
@@ -122,8 +119,7 @@ fn room_at_the_end_of_the_table_is_used_once_across_restarts() {
 /// The size of a table, the pages its `ctid`s name and what VACUUM truncates are one layout.
 #[test]
 fn sizes_follow_the_ctids_through_updates_and_vacuum() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     let size = "select pg_relation_size('s') / 8192, max(ctid)::text from s";
     query(&mut s, "create table s (i int, t text) with (autovacuum_enabled = off)");
     query(&mut s, "insert into s select g, repeat('x', g % 90) from generate_series(1, 5000) g");

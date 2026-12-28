@@ -1,7 +1,7 @@
 //! Plans that read a table by an index or a ctid, the order of filter conditions, and conditions ahead of row security:
 //! what PostgreSQL 18.6 shows for the same tables.
 use crate::support;
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
 use support::*;
 
@@ -53,8 +53,7 @@ fn tables(s: &mut Session) {
 
 #[test]
 fn index_order_replaces_a_sort() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     tables(&mut s);
     shows(&mut s, "SELECT a FROM t ORDER BY a LIMIT 5", &["Limit", "  ->  Index Only Scan using t_a on t"]);
     shows(&mut s, "SELECT * FROM t ORDER BY a DESC LIMIT 5", &["Limit", "  ->  Index Scan Backward using t_a on t"]);
@@ -73,8 +72,7 @@ fn index_order_replaces_a_sort() {
 
 #[test]
 fn min_and_max_read_one_entry() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     tables(&mut s);
     shows(
         &mut s,
@@ -99,8 +97,7 @@ fn min_and_max_read_one_entry() {
 
 #[test]
 fn a_bitmap_combines_index_methods() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     tables(&mut s);
     let query = "SELECT * FROM t WHERE tags @> array[7] AND b = 7";
     shows(
@@ -121,8 +118,7 @@ fn a_bitmap_combines_index_methods() {
 
 #[test]
 fn row_comparisons_are_index_conditions() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     tables(&mut s);
     shows(
         &mut s,
@@ -148,8 +144,7 @@ fn row_comparisons_are_index_conditions() {
 
 #[test]
 fn row_comparisons_find_the_same_rows_by_index() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE rc (a int, b int, c text)",
         "INSERT INTO rc SELECT nullif(g % 6, 5), nullif(g % 4, 3), chr(97 + g % 3) FROM generate_series(0, 35) g",
@@ -179,8 +174,7 @@ fn row_comparisons_find_the_same_rows_by_index() {
 
 #[test]
 fn a_join_on_ctid_looks_rows_up() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     tables(&mut s);
     shows(
         &mut s,
@@ -204,8 +198,7 @@ fn a_join_on_ctid_looks_rows_up() {
 
 #[test]
 fn a_ctid_range_finds_the_rows_in_it() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE r (a int)");
     execute(&mut s, "INSERT INTO r SELECT generate_series(1, 2000)");
     shows(
@@ -242,8 +235,7 @@ fn a_ctid_range_finds_the_rows_in_it() {
 
 #[test]
 fn cheap_conditions_are_tested_first() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     tables(&mut s);
     shows(
         &mut s,
@@ -259,8 +251,7 @@ fn cheap_conditions_are_tested_first() {
 
 #[test]
 fn nested_loops_look_rows_up_where_that_is_cheaper() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     tables(&mut s);
     shows(
         &mut s,
@@ -293,8 +284,7 @@ fn nested_loops_look_rows_up_where_that_is_cheaper() {
 
 #[test]
 fn a_simple_case_over_a_column_waits_for_the_policies() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE reader",
         "CREATE TABLE cased (a int, b int)",
@@ -321,8 +311,7 @@ fn a_simple_case_over_a_column_waits_for_the_policies() {
 
 #[test]
 fn nothing_that_leaks_sees_a_row_before_its_policies() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE reader",
         "CREATE TABLE rl (a int, b int, c text)",
@@ -391,8 +380,7 @@ fn nothing_that_leaks_sees_a_row_before_its_policies() {
 /// PostgreSQL); those inserted later come first, newest first.
 #[test]
 fn a_backward_scan_returns_a_posting_list_in_row_order() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE p (k int, t int)",
         "INSERT INTO p VALUES (1, 1), (NULL, 2), (1, 3), (NULL, 4)",
@@ -410,8 +398,7 @@ fn a_backward_scan_returns_a_posting_list_in_row_order() {
 
 #[test]
 fn delete_using_joins_without_an_index_to_look_up() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE producers (id int PRIMARY KEY, name text)",
         "CREATE TABLE films (id int PRIMARY KEY, producer_id int)",
@@ -426,8 +413,7 @@ fn delete_using_joins_without_an_index_to_look_up() {
 
 #[test]
 fn for_update_under_row_security_locks_the_rows_it_returns() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE reader",
         "CREATE TABLE held (a int PRIMARY KEY, b int)",
@@ -451,8 +437,7 @@ fn for_update_under_row_security_locks_the_rows_it_returns() {
 
 #[test]
 fn for_update_of_a_table_on_the_swapped_side_of_a_hash_join() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     for sql in ["CREATE TABLE s (id int, b int)", "CREATE TABLE u (id int)", "INSERT INTO s VALUES (1, 1), (2, 2), (3, 3)", "INSERT INTO u VALUES (2)", "BEGIN"] {
         execute(&mut s, sql);
     }
@@ -465,8 +450,7 @@ fn for_update_of_a_table_on_the_swapped_side_of_a_hash_join() {
 
 #[test]
 fn with_queries_read_from_lateral_and_correlated_sub_selects() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE s (id int, a int)");
     execute(&mut s, "INSERT INTO s VALUES (1, 1), (2, 1), (3, 2)");
     let lateral = "WITH w AS (SELECT * FROM s) SELECT x.id, y.id FROM s x, LATERAL (SELECT w.id FROM w WHERE w.a = x.a) y ORDER BY 1, 2";
@@ -477,8 +461,7 @@ fn with_queries_read_from_lateral_and_correlated_sub_selects() {
 
 #[test]
 fn gist_and_hash_indexes_are_scanned_row_by_row() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE g (p point)");
     execute(&mut s, "INSERT INTO g SELECT point(i, i) FROM generate_series(1, 100) i");
     execute(&mut s, "CREATE INDEX g_p ON g USING gist (p)");
@@ -500,8 +483,7 @@ fn gist_and_hash_indexes_are_scanned_row_by_row() {
 /// The join planner is offered the row-by-row scans of hash and GiST indexes, with the values of outer rows.
 #[test]
 fn a_join_searches_a_hash_index_for_the_values_of_the_outer_rows() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE big (a int, b int)");
     execute(&mut s, "INSERT INTO big SELECT i, i FROM generate_series(1, 10000) i");
     execute(&mut s, "CREATE INDEX big_a ON big USING hash (a)");

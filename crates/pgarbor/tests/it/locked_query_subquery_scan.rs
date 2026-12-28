@@ -1,12 +1,11 @@
 //! Beside `FOR UPDATE`, a sub-select that is not locked keeps its `Subquery Scan` (plans of PostgreSQL 18.7).
 
-use pgarbor::{Database, SessionOptions, StatementResult};
+use pgarbor::StatementResult;
 use pgarbor_types::Datum;
 
 #[test]
 fn an_unlocked_sub_select_keeps_its_scan_only_beside_a_lock() {
-    let db = Database::in_memory().unwrap();
-    let mut s = db.session("main", SessionOptions::default()).unwrap();
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("create table d(id int, t text); create table l(id int primary key)").unwrap();
     let mut scans = |sql: &str| {
         let out = s.simple_query(&format!("explain (costs off) {sql}")).unwrap();

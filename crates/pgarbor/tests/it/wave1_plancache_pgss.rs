@@ -3,14 +3,9 @@
 //! - Part 1B: `plancache.rs` dependency-based plan invalidation & PL/pgSQL folded constant stamps
 //! - Part 2: `pg_stat_statements` in-process stats collector
 use pgarbor::pg_stat_statements::{PgssStore, DEFAULT_MAX_ENTRIES};
-use pgarbor::types::{PortalStatus, SessionOptions};
-use pgarbor::Database;
+use pgarbor::types::PortalStatus;
 
-fn connect() -> (Database, pgarbor::Session) {
-    let db = Database::in_memory().expect("in-memory db");
-    let s = db.session("main", SessionOptions::default()).expect("session");
-    (db, s)
-}
+use crate::support::open_main as connect;
 
 #[test]
 fn protocol_execute_runs_sql_declare_portal_with_limits_and_binary() {

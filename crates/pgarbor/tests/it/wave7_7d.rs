@@ -33,8 +33,7 @@ fn displayed_row(s: &mut pgarbor::Session, sql: &str) -> Vec<String> {
 #[cfg(feature = "regress-library")]
 #[test]
 fn encoding_regress_invalid_utf8_nul_and_mblen() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE FUNCTION test_bytea_to_text(bytea) RETURNS text AS 'regress' LANGUAGE C STRICT",
         "CREATE FUNCTION test_text_to_bytea(text) RETURNS bytea AS 'regress' LANGUAGE C STRICT",

@@ -3,19 +3,11 @@
 
 use crate::support;
 
-use pgarbor::{Database, OpenOptions, Session};
+use pgarbor::{Database, OpenOptions};
 use pgarbor_types::Datum;
 use support::{execute, rows, session};
 
-fn plan_lines(s: &mut Session, sql: &str) -> Vec<String> {
-    rows(s, &format!("EXPLAIN (COSTS OFF) {sql}"))
-        .into_iter()
-        .map(|row| match row.first() {
-            Some(Datum::Text(line)) => line.trim().to_string(),
-            other => format!("{other:?}"),
-        })
-        .collect()
-}
+use crate::support::plan_lines_trim as plan_lines;
 
 #[test]
 fn partition_aggregate_keeps_partial_hashagg_above_parallel_append_for_nonparallel_full_parts() {
@@ -84,8 +76,7 @@ fn partition_aggregate_keeps_partial_hashagg_above_parallel_append_for_nonparall
 
 #[test]
 fn join_empty_group_by_folds_to_bare_result() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TEMP TABLE parted_b (id int PRIMARY KEY) PARTITION BY RANGE(id)");
     execute(&mut s, "CREATE TEMP TABLE parted_b1 PARTITION OF parted_b FOR VALUES FROM (0) TO (10)");
 
@@ -108,8 +99,7 @@ fn join_empty_group_by_folds_to_bare_result() {
 
 #[test]
 fn partition_join_prefers_sort_over_hashagg_when_keys_are_equal() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SET enable_partitionwise_join TO true");
     execute(&mut s, "SET enable_partitionwise_aggregate TO false");
     execute(&mut s, "CREATE TABLE plt1 (a int, b int, c text) PARTITION BY LIST(c)");

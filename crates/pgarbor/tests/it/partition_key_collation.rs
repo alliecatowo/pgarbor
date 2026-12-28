@@ -1,12 +1,10 @@
 //! A collated partition key column stays a column key (expected values from PostgreSQL 18.6).
-use pgarbor::Database;
 
-use crate::support::{execute, rows, session};
+use crate::support::{execute, rows};
 
 #[test]
 fn collated_key_column_deparses_once() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE p(a text) PARTITION BY RANGE (a COLLATE \"C\")");
     let actual = rows(s, "SELECT pg_get_partkeydef('p'::regclass)");
@@ -16,8 +14,7 @@ fn collated_key_column_deparses_once() {
 
 #[test]
 fn collate_inside_the_parentheses_settles_an_expression_key() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(
         s,

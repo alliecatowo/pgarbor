@@ -1,7 +1,7 @@
 //! Above the grouping, a set-returning call inside a grouping expression is read from the grouped value and never
 //! expanded again (rows and plan shapes of PostgreSQL 18.7).
 
-use pgarbor::{Database, SessionOptions, StatementResult};
+use pgarbor::StatementResult;
 use pgarbor_types::Datum;
 
 /// Query, rows (a null is empty), and the plan's lines without keys and indentation.
@@ -165,8 +165,7 @@ fn cell(d: &Datum) -> String {
 
 #[test]
 fn a_grouped_set_is_not_expanded_again() {
-    let db = Database::in_memory().unwrap();
-    let mut s = db.session("main", SessionOptions::default()).unwrap();
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE g (a int)",
         "INSERT INTO g VALUES (1), (2)",

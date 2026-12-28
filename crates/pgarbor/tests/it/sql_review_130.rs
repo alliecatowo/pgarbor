@@ -1,18 +1,14 @@
 //! Catalog guards: composite attribute changes, per-branch rights, multirange schemas and
 //! REASSIGN OWNED.
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
 use crate::support::{execute, rows, session};
 
-fn fails(s: &mut Session, sql: &str, state: &str, message: &str) {
-    let error = s.simple_query(sql).expect_err(sql);
-    assert_eq!((error.sqlstate.code(), error.message.as_str()), (state, message), "{sql}");
-}
+use crate::support::assert_fails as fails;
 
 #[test]
 fn composite_changes_see_nested_storage() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE inn AS (a int, b text)");
     execute(&mut s, "CREATE TYPE outt AS (i inn, k int)");
     execute(&mut s, "CREATE DOMAIN d AS outt");
@@ -32,8 +28,7 @@ fn composite_changes_see_nested_storage() {
 
 #[test]
 fn stored_definitions_keep_the_fields_they_select() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE pt AS (x int, y int)");
     execute(&mut s, "CREATE VIEW v AS SELECT ((row(1,2)::pt).x) AS x");
     execute(&mut s, "CREATE TABLE t (k int DEFAULT ((row(1,2)::pt).y))");
@@ -49,8 +44,7 @@ fn stored_definitions_keep_the_fields_they_select() {
 
 #[test]
 fn branch_rights_are_checked_in_the_target_branch() {
-    let db = Database::in_memory().unwrap();
-    let mut main = session(&db, "main");
+    let (db, mut main) = crate::support::open_main();
     execute(&mut main, "CREATE ROLE app LOGIN");
     execute(&mut main, "SELECT pgarbor_create_branch('dev')");
     let mut dev = session(&db, "dev");
@@ -63,8 +57,7 @@ fn branch_rights_are_checked_in_the_target_branch() {
 
 #[test]
 fn a_range_type_needs_create_on_the_multirange_schema() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE r");
     execute(&mut s, "CREATE SCHEMA locked");
     execute(&mut s, "CREATE SCHEMA mine AUTHORIZATION r");
@@ -79,8 +72,7 @@ fn a_range_type_needs_create_on_the_multirange_schema() {
 
 #[test]
 fn reassign_owned_keeps_event_triggers() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE su SUPERUSER");
     execute(&mut s, "CREATE ROLE plain");
     execute(
@@ -100,8 +92,7 @@ fn reassign_owned_keeps_event_triggers() {
 
 #[test]
 fn restricted_catalogs_need_the_privilege() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SELECT lo_from_bytea(4242, 'secret')");
     execute(&mut s, "CREATE ROLE reader");
     execute(&mut s, "SET ROLE reader");
@@ -114,8 +105,7 @@ fn restricted_catalogs_need_the_privilege() {
 
 #[test]
 fn read_all_data_role_applies_to_restricted_catalogs_and_relations() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE reader; CREATE TABLE t(id int); INSERT INTO t VALUES (5); CREATE SEQUENCE s");
     execute(&mut s, "GRANT pg_read_all_data TO reader");
     execute(&mut s, "SET ROLE reader");
@@ -130,8 +120,7 @@ fn read_all_data_role_applies_to_restricted_catalogs_and_relations() {
 
 #[test]
 fn only_case_result_arms_supply_result_collation() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(v text); INSERT INTO t VALUES ('É')");
     assert_eq!(rows(&mut s, "SELECT lower(CASE v COLLATE \"C\" WHEN 'x' THEN v ELSE v || '' END), lower(CASE WHEN v COLLATE \"C\" = 'x' THEN v ELSE v END), lower(CASE v WHEN 'x' THEN v COLLATE \"C\" ELSE v END) FROM t"), vec![vec![Datum::Text("é".into()), Datum::Text("é".into()), Datum::Text("É".into())]]);
     assert_eq!(rows(&mut s, "SELECT lower(CASE WHEN false THEN 'x' COLLATE \"C\" ELSE 'É' END), lower(coalesce('É'::text, 'x' COLLATE \"C\"))"), vec![vec![Datum::Text("É".into()), Datum::Text("É".into())]]);
@@ -139,8 +128,7 @@ fn only_case_result_arms_supply_result_collation() {
 
 #[test]
 fn explain_shows_the_subplan_of_a_sampling_argument() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int)");
     let plan = rows(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM t TABLESAMPLE bernoulli((SELECT 50))");
     assert!(plan.iter().flatten().any(|d| matches!(d, Datum::Text(t) if t.contains("InitPlan 1"))), "{plan:?}");
@@ -148,8 +136,7 @@ fn explain_shows_the_subplan_of_a_sampling_argument() {
 
 #[test]
 fn recursive_alter_column_type_retains_child_defaults() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p(a int DEFAULT 1);
         CREATE TABLE c(a int DEFAULT 2) INHERITS (p);
         CREATE TABLE d() INHERITS (p);
@@ -162,8 +149,7 @@ fn recursive_alter_column_type_retains_child_defaults() {
 
 #[test]
 fn validated_check_cannot_merge_with_child_not_valid_check() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p(a int); CREATE TABLE c() INHERITS (p);
         INSERT INTO c VALUES (-1); ALTER TABLE c ADD CONSTRAINT chk CHECK(a>0) NOT VALID");
     fails(&mut s, "ALTER TABLE p ADD CONSTRAINT chk CHECK(a>0)", "42P17",
@@ -172,8 +158,7 @@ fn validated_check_cannot_merge_with_child_not_valid_check() {
 
 #[test]
 fn routed_insert_generates_tableoid_of_storage_partition() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p(a int, generated oid GENERATED ALWAYS AS (tableoid) STORED) PARTITION BY RANGE(a);
         CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10);
         CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20)");
@@ -184,8 +169,7 @@ fn routed_insert_generates_tableoid_of_storage_partition() {
 
 #[test]
 fn inherited_generation_dependencies_refer_to_immediate_storage_relation() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p(a int); CREATE TABLE c() INHERITS (p); CREATE TABLE g() INHERITS (c);
         ALTER TABLE p ADD COLUMN gen int GENERATED ALWAYS AS (a+1) STORED");
     assert_eq!(rows(&mut s, "SELECT ad.adrelid = d.refobjid FROM pg_depend d JOIN pg_attrdef ad ON d.objid=ad.oid
@@ -196,8 +180,7 @@ fn inherited_generation_dependencies_refer_to_immediate_storage_relation() {
 
 #[test]
 fn recursive_alter_rejects_pending_child_trigger_events() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p(a int); CREATE TABLE c() INHERITS (p);
         CREATE TABLE referenced(id int PRIMARY KEY);
         ALTER TABLE c ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES referenced(id) DEFERRABLE INITIALLY DEFERRED");
@@ -209,8 +192,7 @@ fn recursive_alter_rejects_pending_child_trigger_events() {
 
 #[test]
 fn drop_role_checks_permission_before_special_specifiers_or_name_lookup() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE caller; CREATE ROLE existing; SET ROLE caller");
     for name in ["existing", "missing"] {
         let sql = format!("DROP ROLE {name}, CURRENT_USER");
@@ -223,8 +205,7 @@ fn drop_role_checks_permission_before_special_specifiers_or_name_lookup() {
 
 #[test]
 fn routine_replacement_hint_quotes_schema_and_name() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE SCHEMA private; CREATE FUNCTION private.\"has space\"(int, text) RETURNS int LANGUAGE sql AS 'SELECT 1'");
     let error = s.simple_query("CREATE OR REPLACE FUNCTION private.\"has space\"(int,text) RETURNS text LANGUAGE sql AS 'SELECT ''x'''").expect_err("return type");
     assert_eq!(error.hint.as_deref(), Some("Use DROP FUNCTION private.\"has space\"(integer,text) first."));
@@ -232,8 +213,7 @@ fn routine_replacement_hint_quotes_schema_and_name() {
 
 #[test]
 fn drop_access_method_list_requires_superuser() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ACCESS METHOD am1 TYPE TABLE HANDLER heap_tableam_handler;
         CREATE ACCESS METHOD am2 TYPE TABLE HANDLER heap_tableam_handler;
         CREATE ROLE caller; SET ROLE caller");
@@ -244,16 +224,14 @@ fn drop_access_method_list_requires_superuser() {
 
 #[test]
 fn aclexplode_rejects_null_elements() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     fails(&mut s, "SELECT aclexplode(ARRAY[NULL::aclitem])", "22004", "ACL arrays must not contain null values");
     assert_eq!(rows(&mut s, "SELECT aclexplode(NULL::aclitem[])"), Vec::<Vec<Datum>>::new());
 }
 
 #[test]
 fn qualified_whole_row_preserves_visible_relation() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int); INSERT INTO t VALUES (NULL),(1)");
     assert_eq!(rows(&mut s, "SELECT (public.t.*) IS NULL FROM public.t ORDER BY a NULLS FIRST"),
         vec![vec![Datum::Bool(true)], vec![Datum::Bool(false)]]);
@@ -262,8 +240,7 @@ fn qualified_whole_row_preserves_visible_relation() {
 
 #[test]
 fn aclexplode_requires_one_dimensional_acl_array() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     fails(&mut s, "SELECT aclexplode(ARRAY[ARRAY['postgres=r/postgres'::aclitem]])", "22023",
         "ACL arrays must be one-dimensional");
     // PostgreSQL's `check_acl` wants exactly one dimension, which an empty array does not have.
@@ -272,16 +249,14 @@ fn aclexplode_requires_one_dimensional_acl_array() {
 
 #[test]
 fn parenthesized_role_name_is_not_an_unrelated_range_alias() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let err = s.simple_query("SELECT (CURRENT_ROLE).a FROM (VALUES (1)) AS \"current_role\"(a)").expect_err("scalar role name");
     assert_eq!(err.sqlstate.code(), "42809");
 }
 
 #[test]
 fn unicode_role_names_are_accepted_in_set() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE readers; SET ROLE U&'read\\0065rs'");
     assert_eq!(rows(&mut s, "SELECT current_user"), vec![vec![Datum::Text("readers".into())]]);
     execute(&mut s, "RESET ROLE; SET SESSION AUTHORIZATION U&'read\\0065rs'");
@@ -291,8 +266,7 @@ fn unicode_role_names_are_accepted_in_set() {
 /// An `aclitem` holds role OIDs: a saved value follows a rename, not a reused name.
 #[test]
 fn saved_aclitem_keeps_role_oids() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let text = |v: &str| vec![vec![Datum::text(v)]];
     execute(&mut s, "CREATE ROLE \"old role\"; CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN 1; \
         GRANT EXECUTE ON FUNCTION f() TO \"old role\"");
@@ -332,8 +306,7 @@ fn saved_aclitem_keeps_role_oids() {
 /// An anonymous record has no field types: text that looks like an `aclitem` is written as it is.
 #[test]
 fn anonymous_record_keeps_text_that_looks_like_an_aclitem() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     assert_eq!(
         rows(&mut s, "SELECT row(E'x=r/\\x0110'::text)::text, row('=r/postgres'::aclitem)::text"),
         vec![vec![Datum::text("(x=r/\u{1}10)"), Datum::text("(=r/postgres)")]]
@@ -343,8 +316,7 @@ fn anonymous_record_keeps_text_that_looks_like_an_aclitem() {
 /// The byte that marks a role OID inside an `aclitem` value cannot be written in SQL text.
 #[test]
 fn sql_text_cannot_hold_a_nul_byte() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in ["SELECT E'a\\x00'", "SELECT E'\\000'", "SELECT U&'\\0000'", "SELECT chr(0)", "SELECT convert_from('\\x00', 'UTF8')"] {
         s.simple_query(sql).expect_err(sql);
     }
@@ -353,8 +325,7 @@ fn sql_text_cannot_hold_a_nul_byte() {
 /// SQL names the roles of an `aclitem`; the OID form that branch apply reads is not SQL input.
 #[test]
 fn sql_cannot_write_an_aclitem_role_oid() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for (input, message) in [
         ("=r/\\x0110", "a name must follow the \"/\" sign"),
         ("postgres=r/\\x0110", "a name must follow the \"/\" sign"),
@@ -366,8 +337,7 @@ fn sql_cannot_write_an_aclitem_role_oid() {
 
 #[test]
 fn extension_bare_procedure_and_schema_members_relocate() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE SCHEMA start; CREATE SCHEMA member; CREATE SCHEMA dest;
         CREATE EXTENSION hstore WITH SCHEMA start;
         CREATE PROCEDURE start.p(int) LANGUAGE sql AS 'SELECT 1';
@@ -383,8 +353,7 @@ fn extension_bare_procedure_and_schema_members_relocate() {
 
 #[test]
 fn extension_schema_move_waits_for_member_relation_readers() {
-    let db = Database::in_memory().expect("database");
-    let mut reader = session(&db, "main");
+    let (db, mut reader) = crate::support::open_main();
     let mut ddl = session(&db, "main");
     execute(&mut ddl, "CREATE SCHEMA dest; CREATE EXTENSION hstore;
         CREATE TABLE t(a int); ALTER EXTENSION hstore ADD TABLE t");
@@ -399,8 +368,7 @@ fn extension_schema_move_waits_for_member_relation_readers() {
 
 #[test]
 fn drop_wrong_relation_kind_does_not_wait_for_lock() {
-    let db = Database::in_memory().expect("database");
-    let mut reader = session(&db, "main");
+    let (db, mut reader) = crate::support::open_main();
     let mut ddl = session(&db, "main");
     execute(&mut ddl, "CREATE TABLE t(a int)");
     execute(&mut reader, "BEGIN; SELECT a FROM t");
@@ -411,8 +379,7 @@ fn drop_wrong_relation_kind_does_not_wait_for_lock() {
 
 #[test]
 fn lock_security_invoker_view_checks_source_privileges() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int); CREATE VIEW vi WITH (security_invoker=true) AS SELECT * FROM t;
         CREATE VIEW vo AS SELECT * FROM t; CREATE ROLE caller;
         GRANT SELECT ON vi,vo TO caller; REVOKE ALL ON t FROM PUBLIC; SET ROLE caller");
@@ -423,8 +390,7 @@ fn lock_security_invoker_view_checks_source_privileges() {
 
 #[test]
 fn drop_type_cascade_rewrites_stored_composites() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE inner_e AS ENUM ('x')");
     execute(&mut s, "CREATE TYPE pair AS (a int, e inner_e, b int)");
     execute(&mut s, "CREATE TABLE t(p pair, ps pair[])");
@@ -437,8 +403,7 @@ fn drop_type_cascade_rewrites_stored_composites() {
 
 #[test]
 fn input_collation_passes_through_ctes_and_computed_columns() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE ct(x text COLLATE \"C\")");
     execute(&mut s, "INSERT INTO ct VALUES ('É')");
     for sql in [
@@ -452,8 +417,7 @@ fn input_collation_passes_through_ctes_and_computed_columns() {
 
 #[test]
 fn on_conflict_on_a_view_maps_expressions_and_sub_queries_to_the_base_table() {
-    let db = pgarbor::Database::in_memory().expect("database");
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     crate::support::execute(
         &mut s,
         "CREATE TABLE u(a int PRIMARY KEY, b text);
@@ -469,8 +433,7 @@ fn on_conflict_on_a_view_maps_expressions_and_sub_queries_to_the_base_table() {
 
 #[test]
 fn copy_evaluates_defaults_of_rows_it_skips() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE c (id serial, a int, b int)");
     for input in ["x\t1\n", "1\t1\n2\tx\n3\t3\n"] {
         s.set_copy_channel(Some(Box::new(pgarbor::MemChannel { input: Some(input.into()), output: Vec::new() })));
@@ -481,8 +444,7 @@ fn copy_evaluates_defaults_of_rows_it_skips() {
 
 #[test]
 fn legacy_strings_decode_backslashes_in_plain_literals() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SET standard_conforming_strings = off");
     execute(&mut s, "SET escape_string_warning = off");
     let got = rows(&mut s, r"SELECT 'a\nb' = E'a\nb', 'it\'s', $$a\n$$, '\\'");
@@ -491,8 +453,7 @@ fn legacy_strings_decode_backslashes_in_plain_literals() {
 
 #[test]
 fn legacy_strings_check_a_continued_literal_as_a_whole() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SET standard_conforming_strings = off");
     execute(&mut s, "SET escape_string_warning = off");
     let got = rows(&mut s, "SELECT '\\303'\n'\\251', 'a\\303'\n'\\251' -- c\n'b', N'\\303'\n'\\251'");
@@ -504,8 +465,7 @@ fn legacy_strings_check_a_continued_literal_as_a_whole() {
 
 #[test]
 fn plpgsql_statements_keep_the_now_literal_of_their_cached_plan() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE stamps (x timestamptz, y timestamptz)");
     execute(
         &mut s,
@@ -521,8 +481,7 @@ fn plpgsql_statements_keep_the_now_literal_of_their_cached_plan() {
 
 #[test]
 fn a_rule_keeps_its_returning_row_alias() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(id int, a int)");
     execute(&mut s, "INSERT INTO t VALUES (1, 1)");
     execute(&mut s, "CREATE VIEW v AS SELECT * FROM t");
@@ -537,8 +496,7 @@ fn a_rule_keeps_its_returning_row_alias() {
 
 #[test]
 fn every_role_reads_pg_subscription_but_its_connection_string() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE reader");
     execute(&mut s, "SET ROLE reader");
     execute(&mut s, "SELECT count(*) FROM pg_subscription");
@@ -564,8 +522,7 @@ fn every_role_reads_pg_subscription_but_its_connection_string() {
 
 #[test]
 fn sql_drop_fires_only_for_the_command_that_dropped() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE victim(a int)");
     execute(&mut s, "CREATE TABLE ev(tag text, schema_name text)");
     execute(
@@ -593,8 +550,7 @@ fn sql_drop_fires_only_for_the_command_that_dropped() {
 
 #[test]
 fn column_grants_cover_counting_but_not_whole_rows() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int, b int)");
     execute(&mut s, "INSERT INTO t VALUES (1, 2)");
     execute(&mut s, "CREATE ROLE col_reader");
@@ -609,8 +565,7 @@ fn column_grants_cover_counting_but_not_whole_rows() {
 
 #[test]
 fn a_column_grant_lets_the_role_read_that_column_only() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE cg(a int, b int)");
     execute(&mut s, "INSERT INTO cg VALUES (1, 2)");
     execute(&mut s, "CREATE ROLE cgr");
@@ -633,8 +588,7 @@ fn a_column_grant_lets_the_role_read_that_column_only() {
 
 #[test]
 fn role_settings_forms_are_stored_per_database() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE r");
     execute(&mut s, "SET work_mem = '2MB'");
     execute(&mut s, "ALTER ROLE r SET work_mem FROM CURRENT");
@@ -649,8 +603,7 @@ fn role_settings_forms_are_stored_per_database() {
 
 #[test]
 fn role_reset_validates_the_name_only_when_the_targeted_settings_row_exists() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE r");
     let resets = |role: &str| format!("ALTER ROLE {role} RESET nonexistent_parameter");
     execute(&mut s, "ALTER ROLE r SET work_mem = '1MB'");
@@ -671,8 +624,7 @@ fn role_reset_validates_the_name_only_when_the_targeted_settings_row_exists() {
 
 #[test]
 fn a_failed_concurrent_build_leaves_an_invalid_index() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int)");
     execute(&mut s, "INSERT INTO t VALUES (1), (1)");
     s.simple_query("CREATE UNIQUE INDEX CONCURRENTLY i ON t(a)").expect_err("duplicates");
@@ -686,8 +638,7 @@ fn a_failed_concurrent_build_leaves_an_invalid_index() {
 
 #[test]
 fn a_record_function_must_return_its_column_definition_list() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE FUNCTION f() RETURNS record LANGUAGE plpgsql AS 'begin return row(1,2); end'");
     for (columns, ty) in [("a int, b bigint", "bigint"), ("a int, b text", "text")] {
         let sql = format!("SELECT * FROM f() AS x({columns})");
@@ -702,8 +653,7 @@ fn a_record_function_must_return_its_column_definition_list() {
 
 #[test]
 fn skip_locked_with_order_and_limit_locks_only_the_rows_returned() {
-    let db = Database::in_memory().expect("database");
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     let mut b = session(&db, "main");
     execute(&mut a, "CREATE TABLE q(id int)");
     execute(&mut a, "INSERT INTO q VALUES (3), (1), (2)");
@@ -716,8 +666,7 @@ fn skip_locked_with_order_and_limit_locks_only_the_rows_returned() {
 
 #[test]
 fn distinct_records_compare_only_as_far_as_they_must() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let count = |s: &mut Session, sql: &str| rows(s, sql).len();
     assert_eq!(count(&mut s, "SELECT DISTINCT row(point '(1,1)')"), 1);
     assert_eq!(count(&mut s, "SELECT DISTINCT row(x, point '(1,1)') FROM generate_series(1,3) x"), 3);
@@ -731,8 +680,7 @@ fn distinct_records_compare_only_as_far_as_they_must() {
 
 #[test]
 fn returned_rows_are_checked_against_declared_types() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE FUNCTION f() RETURNS TABLE(a text) LANGUAGE plpgsql AS \
@@ -751,8 +699,7 @@ fn returned_rows_are_checked_against_declared_types() {
 
 #[test]
 fn prepare_keeps_the_lexing_of_its_query_string() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a text)");
     execute(&mut s, r"SET standard_conforming_strings = off; PREPARE q AS SELECT 'x\' FROM t");
     execute(&mut s, "INSERT INTO t VALUES ('row')");
@@ -764,8 +711,7 @@ fn prepare_keeps_the_lexing_of_its_query_string() {
 
 #[test]
 fn whole_rows_in_on_conflict_on_a_view_have_the_view_shape() {
-    let db = pgarbor::Database::in_memory().expect("database");
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     crate::support::execute(
         &mut s,
         "CREATE TABLE b(id int PRIMARY KEY, extra int DEFAULT 7, observed text, note text DEFAULT 'x');

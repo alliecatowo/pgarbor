@@ -5,25 +5,13 @@
 //! - `merge-join`
 use crate::support;
 
-use pgarbor::Database;
-use pgarbor_types::Datum;
-use support::{execute, rows, seen, session};
+use support::{execute, seen};
 
-fn explain_text(s: &mut pgarbor::Session, sql: &str) -> String {
-    rows(s, sql)
-        .into_iter()
-        .map(|r| match &r[0] {
-            Datum::Text(t) => t.clone(),
-            other => format!("{other:?}"),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::explain_first_col_text as explain_text;
 
 #[test]
 fn eval_plan_qual_dropped_column_inlines_srf() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE epq_row AS (gone int, wide bigint, varlen text, id int, v int)");
     execute(&mut s, "ALTER TYPE epq_row DROP ATTRIBUTE gone");
     execute(&mut s, "ALTER TYPE epq_row DROP ATTRIBUTE wide");
@@ -61,8 +49,7 @@ fn eval_plan_qual_dropped_column_inlines_srf() {
 
 #[test]
 fn rowtypes_alter_parallel_seq_scan_output() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE rta_type AS (a int, b bytea)");
     execute(&mut s, "CREATE TABLE rta_ptab (id int, b bytea)");
     execute(&mut s, "INSERT INTO rta_ptab SELECT g, '\\x4649584d45' FROM generate_series(1, 10) g");
@@ -100,8 +87,7 @@ fn rowtypes_alter_parallel_seq_scan_output() {
 
 #[test]
 fn eval_plan_qual_selectresultforupdate_plan() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE table_a (id integer, value text)");
     execute(&mut s, "INSERT INTO table_a VALUES (1, 'tableAValue')");
     execute(&mut s, "CREATE TABLE jointest AS SELECT generate_series(1,10) AS id, 0 AS data");
@@ -135,8 +121,7 @@ fn eval_plan_qual_selectresultforupdate_plan() {
 
 #[test]
 fn merge_join_plans() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE src (id int PRIMARY KEY, val int)");
     execute(&mut s, "CREATE TABLE tgt (id int PRIMARY KEY, val int)");
     execute(&mut s, "INSERT INTO src SELECT x, x*10 FROM generate_series(1,3) g(x)");

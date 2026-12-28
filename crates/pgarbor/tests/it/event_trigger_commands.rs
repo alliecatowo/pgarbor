@@ -170,8 +170,7 @@ fn texts(lines: &[&str]) -> Vec<String> {
 
 #[test]
 fn ddl_commands_are_listed_for_every_kind_of_command() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in SETUP {
         execute(&mut s, sql);
     }
@@ -184,8 +183,7 @@ fn ddl_commands_are_listed_for_every_kind_of_command() {
 
 #[test]
 fn a_table_rewrite_sees_the_commands_completed_before_it() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE log(n serial, line text)");
     execute(&mut s, "CREATE TABLE t(i int GENERATED ALWAYS AS IDENTITY, j int)");
     execute(&mut s, "INSERT INTO t(j) VALUES (1)");
@@ -208,8 +206,7 @@ fn a_table_rewrite_sees_the_commands_completed_before_it() {
 
 #[test]
 fn what_a_command_drops_as_a_side_effect_is_not_listed() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE log(n serial, line text)");
     execute(&mut s, "CREATE TABLE t(i int GENERATED ALWAYS AS IDENTITY, j int, k serial)");
     execute(
@@ -226,8 +223,7 @@ fn what_a_command_drops_as_a_side_effect_is_not_listed() {
 
 #[test]
 fn a_change_between_the_timestamps_rewrites_unless_the_zone_is_utc() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE log(n serial, line text)");
     execute(&mut s, "CREATE TABLE t(at timestamptz)");
     execute(&mut s, "INSERT INTO t VALUES ('2020-07-01 12:00:00+00')");

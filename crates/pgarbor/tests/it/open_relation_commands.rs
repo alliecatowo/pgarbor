@@ -3,13 +3,11 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, seen, session};
+use support::{execute, seen};
 
 #[test]
 fn reindex_and_drop_sequence_wait_for_the_cursor() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for statement in ["CREATE TABLE t (a int PRIMARY KEY)", "INSERT INTO t VALUES (1), (2)", "CREATE SEQUENCE sq"] {
         execute(&mut s, statement);
     }

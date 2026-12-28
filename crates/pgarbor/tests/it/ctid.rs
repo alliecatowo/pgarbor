@@ -1,9 +1,9 @@
 //! The `ctid` system column and the `tid` type in the statements that locate rows by it. Expected
 //! values were taken from PostgreSQL 18.
 use crate::support;
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 fn text(s: &mut Session, sql: &str) -> String {
     match &rows(s, sql)[0][0] {
@@ -24,8 +24,7 @@ fn table(s: &mut Session) {
 
 #[test]
 fn ctid_is_readable_in_queries() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     table(&mut s);
     for (sql, want) in [
         ("SELECT string_agg(ctid::text, ' ' ORDER BY id) FROM t", "(0,1) (0,2) (0,3) (0,4)"),
@@ -47,8 +46,7 @@ fn ctid_is_readable_in_queries() {
 
 #[test]
 fn dml_locates_rows_by_ctid() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     table(&mut s);
     execute(&mut s, "DELETE FROM t a USING t b WHERE a.v = b.v AND a.ctid > b.ctid");
     assert_eq!(ids(&mut s), "1,2,4");
@@ -64,8 +62,7 @@ fn dml_locates_rows_by_ctid() {
 
 #[test]
 fn merge_reads_the_ctid_of_a_source_table() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE tt (a int)");
     execute(&mut s, "INSERT INTO tt VALUES (1)");
     execute(&mut s, "CREATE TABLE src (a int)");
@@ -84,8 +81,7 @@ fn merge_reads_the_ctid_of_a_source_table() {
 
 #[test]
 fn merge_when_conditions_read_a_source_ctid_only_through_a_sub_select() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE tt (a int)");
     execute(&mut s, "INSERT INTO tt VALUES (1), (2)");
     execute(&mut s, "CREATE TABLE src (a int)");

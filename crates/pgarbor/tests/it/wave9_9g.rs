@@ -3,20 +3,10 @@
 //! - `equivclass:499,520`: non-commutable user-defined merge/hash operators in FULL JOIN plan cleanly.
 //! - `updatable_views:2759`: unique inner semi-join reduces to Hash Join on UPDATE (with EPQ safety via `recheck::Join::look_up_lost`).
 //! - `returning:679,710`: rule-rewritten DML carries `tableoid`/`ctid` on target and `FROM` base tables.
-use crate::support::{execute, rows, session};
-use pgarbor::{Database, Session};
-use pgarbor_types::Datum;
+use crate::support::execute;
+use pgarbor::Session;
 
-fn explain_text(s: &mut Session, sql: &str) -> String {
-    rows(s, sql)
-        .into_iter()
-        .filter_map(|r| match r.into_iter().next() {
-            Some(Datum::Text(line)) => Some(line),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::explain_text_lossy as explain_text;
 
 fn setup_equivclass_aliases(s: &mut Session) {
     execute(
@@ -92,8 +82,7 @@ fn setup_equivclass_aliases(s: &mut Session) {
 
 #[test]
 fn broken_ec_derives_bigint_const_without_duplicate_alias_filter() {
-    let db = Database::in_memory().expect("create db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     setup_equivclass_aliases(&mut s);
     execute(
         &mut s,
@@ -120,8 +109,7 @@ fn broken_ec_derives_bigint_const_without_duplicate_alias_filter() {
 
 #[test]
 fn non_commutable_full_join_operator_plans_cleanly() {
-    let db = Database::in_memory().expect("create db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     setup_equivclass_aliases(&mut s);
     execute(
         &mut s,
@@ -156,8 +144,7 @@ fn non_commutable_full_join_operator_plans_cleanly() {
 
 #[test]
 fn update_unique_inner_semijoin_reduces_to_hash_join() {
-    let db = Database::in_memory().expect("create db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE base_tbl (a int);
@@ -176,8 +163,7 @@ fn update_unique_inner_semijoin_reduces_to_hash_join() {
 
 #[test]
 fn rule_rewritten_dml_preserves_target_and_from_identities() {
-    let db = Database::in_memory().expect("create db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TEMP TABLE foo (f1 int, f2 text, f3 int, f4 bigint);

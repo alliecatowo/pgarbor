@@ -1,12 +1,10 @@
 //! Deparsed functions, comments and object addresses, with PostgreSQL's values.
 use crate::support;
-use pgarbor::Database;
-use support::{execute, seen, session};
+use support::{execute, seen};
 
 #[test]
 fn transforms_parser_comments_and_system_columns() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TRANSFORM FOR int LANGUAGE sql (FROM SQL WITH FUNCTION prsd_lextype(internal), TO SQL WITH FUNCTION int4recv(internal))");
     execute(s, "CREATE FUNCTION f(int) RETURNS int TRANSFORM FOR TYPE int LANGUAGE sql AS 'select $1'");
@@ -29,8 +27,7 @@ fn transforms_parser_comments_and_system_columns() {
 
 #[test]
 fn a_rewriting_type_change_gives_the_toast_table_its_own_name_back() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE v4(id int PRIMARY KEY, d text)");
     execute(s, "SET allow_system_table_mods = on");

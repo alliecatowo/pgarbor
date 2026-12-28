@@ -1,12 +1,11 @@
 //! A hashed sub-plan answers across types, and is built again when a parameter from further out changes. Expected
 //! values come from PostgreSQL 18.7.
-use crate::support::{execute, session};
-use pgarbor::{Database, Session, StatementResult};
+use crate::support::execute;
+use pgarbor::{Session, StatementResult};
 
 #[test]
 fn a_hash_table_follows_outer_parameters_and_types() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE o (h int)");
     execute(&mut s, "INSERT INTO o VALUES (1), (2)");
     execute(&mut s, "CREATE TABLE i (v int2)");
@@ -28,8 +27,7 @@ fn a_hash_table_follows_outer_parameters_and_types() {
 
 #[test]
 fn an_operator_that_is_only_named_equals_is_called() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE OPERATOR public.= (LEFTARG = int4, RIGHTARG = int8, FUNCTION = int48ne)");
     execute(&mut s, "CREATE TABLE u (k int)");
     execute(&mut s, "INSERT INTO u VALUES (1), (2)");
@@ -44,8 +42,7 @@ fn text(s: &mut Session, sql: &str) -> Vec<String> {
 
 #[test]
 fn a_parameter_that_is_equal_but_not_the_same_builds_the_table_again() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (x float8, n numeric, i int)");
     execute(&mut s, "INSERT INTO t VALUES (0, 1.0, 1), ('-0', 1.00, 2), ('NaN', 'NaN', 3), (NULL, NULL, 4), (1, 2, 5)");
     execute(&mut s, "CREATE TABLE u (k int)");
@@ -58,8 +55,7 @@ fn a_parameter_that_is_equal_but_not_the_same_builds_the_table_again() {
 
 #[test]
 fn a_volatile_hashed_sub_select_runs_again_for_every_rescan_of_its_query() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE u (k int)");
     execute(&mut s, "INSERT INTO u VALUES (1), (2), (3)");
     execute(&mut s, "CREATE TABLE t (i int, x int)");

@@ -5,8 +5,7 @@ use pgarbor_types::Datum;
 use support::*;
 
 fn open() -> (Database, Session) {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE es(i int PRIMARY KEY, j int, t text);
          INSERT INTO es SELECT g, g % 10, 'x' || g FROM generate_series(1, 50) g",

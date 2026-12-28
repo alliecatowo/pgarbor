@@ -5,8 +5,7 @@ use support::{execute, rows, session};
 
 #[test]
 fn server_views_count_checkpoints_commits_and_tuples() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     let same = |s: &mut _, query: &str, expected: &str| {
         assert_eq!(format!("{:?}", rows(s, query)), format!("{:?}", rows(s, expected)), "{query}");
@@ -27,8 +26,7 @@ fn server_views_count_checkpoints_commits_and_tuples() {
 
 #[test]
 fn explain_shows_the_buffers_of_a_scan_unless_they_are_off() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE t(a int)");
     execute(s, "INSERT INTO t SELECT generate_series(1, 1000)");
@@ -67,8 +65,7 @@ fn prepared_transactions_count_when_they_are_resolved() {
 /// PostgreSQL 18.6 matches SLRU names exactly: another spelling resets `other`.
 #[test]
 fn an_slru_name_in_another_case_resets_other() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     let reset = |s: &mut _, name: &str| format!("{:?}", rows(s, &format!("SELECT stats_reset FROM pg_stat_slru WHERE name = '{name}'")));
     let (transaction, other) = (reset(s, "transaction"), reset(s, "other"));
@@ -90,8 +87,7 @@ fn int(s: &mut pgarbor::Session, query: &str) -> i64 {
 /// PostgreSQL shows nothing for the process ID of a session that has ended.
 #[test]
 fn an_ended_session_has_no_backend_statistics() {
-    let db = Database::in_memory().unwrap();
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     let mut b = session(&db, "main");
     let pid = int(&mut b, "SELECT pg_backend_pid()");
     let io = format!("SELECT count(*) FROM pg_stat_get_backend_io({pid})");
@@ -104,8 +100,7 @@ fn an_ended_session_has_no_backend_statistics() {
 /// The reads of a transaction stay its own when another session commits on the same thread meanwhile.
 #[test]
 fn sessions_on_one_thread_keep_their_own_file_work() {
-    let db = Database::in_memory().unwrap();
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     let mut b = session(&db, "main");
     execute(&mut a, "CREATE TABLE t(a int, b text)");
     execute(&mut a, "INSERT INTO t SELECT i, repeat('x', 100) FROM generate_series(1, 100000) i");

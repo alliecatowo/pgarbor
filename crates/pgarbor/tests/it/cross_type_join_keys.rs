@@ -1,11 +1,10 @@
 //! Equality of two types of one operator family is a hash and merge join condition, as in PostgreSQL 18.6.
-use pgarbor::{Database, SessionOptions, StatementResult};
+use pgarbor::StatementResult;
 use pgarbor_types::Datum;
 
 #[test]
 fn integers_of_two_widths_join_by_hash_and_merge() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE n(x int2); CREATE TABLE w(x int8); INSERT INTO n SELECT generate_series(1, 1000); \
          INSERT INTO w SELECT generate_series(501, 1500); ANALYZE n; ANALYZE w; SET enable_nestloop = off",
@@ -25,8 +24,7 @@ fn integers_of_two_widths_join_by_hash_and_merge() {
 /// PostgreSQL costs a nested loop over a side without rows as if it had one, so hashing that side wins.
 #[test]
 fn a_side_that_gives_no_rows_is_still_hashed() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE i8(q1 int8, q2 int8); INSERT INTO i8 VALUES (1,2),(3,4),(5,6),(7,8),(9,10); ANALYZE i8")
         .expect("setup");
     let out = s
@@ -39,8 +37,7 @@ fn a_side_that_gives_no_rows_is_still_hashed() {
 /// PostgreSQL does not look into a sub-plan when it asks whether a join condition is volatile, so it can be hashed.
 #[test]
 fn a_condition_with_a_correlated_sub_select_is_hashed() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE a(x int); CREATE TABLE b(x int); INSERT INTO a SELECT generate_series(1, 100); \
          INSERT INTO b SELECT generate_series(1, 100); ANALYZE a; ANALYZE b; SET enable_nestloop = off; SET enable_mergejoin = off",

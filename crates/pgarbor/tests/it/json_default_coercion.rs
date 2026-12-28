@@ -1,13 +1,11 @@
 //! A `DEFAULT ... ON ERROR` / `ON EMPTY` value of SQL/JSON whose conversion fails softly is reported
 //! against the clause, with the input function's error as DETAIL. Values from PostgreSQL 18.7.
 
-use crate::support::{execute, session};
-use pgarbor::Database;
+use crate::support::execute;
 
 #[test]
 fn a_soft_conversion_error_of_a_default_names_the_clause() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE FUNCTION f(text) RETURNS text LANGUAGE plpgsql STABLE AS $$BEGIN RETURN $1; END$$");
     for (sql, clause, detail) in [
         (

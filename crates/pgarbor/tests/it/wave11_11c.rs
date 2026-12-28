@@ -1,25 +1,13 @@
 use crate::support;
-use pgarbor::Database;
-use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::execute;
 
-fn explain_lines(s: &mut pgarbor::Session, sql: &str) -> Vec<String> {
-    rows(s, sql)
-        .into_iter()
-        .flatten()
-        .map(|d| match d {
-            Datum::Text(t) => t,
-            other => panic!("expected text line in EXPLAIN output, got {other:?}"),
-        })
-        .collect()
-}
+use crate::support::explain_lines;
 
 /// `updatable_views:3537, 3549` (bug #17972): outer `security_barrier` view `InitPlan 1`
 /// hoists onto `Update on t1` while remaining referenced by `One-Time Filter` inside `v1`.
 #[test]
 fn updatable_views_3537_hoists_outer_barrier_initplan_to_update() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE t1 (a int);
@@ -56,8 +44,7 @@ fn updatable_views_3537_hoists_outer_barrier_initplan_to_update() {
 /// `OFFSET 0` subquery `InitPlan` inside `UPDATE ... FROM` must stay inside its `Subquery Scan`.
 #[test]
 fn offset_zero_subquery_keeps_initplan_inside_subquery_scan() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE t1 (a int);
@@ -80,8 +67,7 @@ fn offset_zero_subquery_keeps_initplan_inside_subquery_scan() {
 /// RTEs are counted for sub-partition `Append`s and root RTE is skipped under pushed partial agg.
 #[test]
 fn partition_aggregate_multilevel_and_para_aliases() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "SET enable_partitionwise_aggregate TO true;
@@ -169,8 +155,7 @@ fn partition_aggregate_multilevel_and_para_aliases() {
 /// `subselect:1410, 2868`: correlated and worktable-reading CTEs attach to their owning `BindCtes` node.
 #[test]
 fn subselect_1410_and_2868_attach_ctes_to_owning_nodes() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE onek (four int, ten int);
@@ -217,8 +202,7 @@ fn subselect_1410_and_2868_attach_ctes_to_owning_nodes() {
 /// `inherit:2088`: `UPDATE` assignment `SubPlan` attaches to the first `Append` child scan, not `Append`.
 #[test]
 fn inherit_2088_attaches_update_subplan_to_first_append_child() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE int4_tbl (f1 int);
@@ -245,8 +229,7 @@ fn inherit_2088_attaches_update_subplan_to_first_append_child() {
 /// `select_parallel:627`: parallel `Sort` emits real per-worker `Sort Method` lines under `EXPLAIN ANALYZE`.
 #[test]
 fn select_parallel_627_reports_per_worker_sort_stats() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE tenk1 (ten int);

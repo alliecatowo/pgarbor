@@ -1,12 +1,10 @@
 //! Output arguments of PL/pgSQL CALL. Expected errors were taken from PostgreSQL 18.6.
 
-use pgarbor::Database;
-use crate::support::{execute, session};
+use crate::support::execute;
 
 #[test]
 fn call_rejects_targets_that_cannot_be_assigned() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE PROCEDURE p(IN a int, OUT b int) LANGUAGE plpgsql AS $$ BEGIN b := a; END $$");
     execute(&mut s, "CREATE PROCEDURE u(INOUT int, OUT int) LANGUAGE plpgsql AS $$ BEGIN NULL; END $$");
     for (body, code, message) in [

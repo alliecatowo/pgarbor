@@ -2,13 +2,11 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn view_reads_as_owner_unless_security_invoker() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE a",
         "CREATE TABLE t(x int)",

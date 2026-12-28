@@ -11,9 +11,7 @@ fn session(db: &Database, user: &str) -> Session {
     db.session("main", options).expect("session")
 }
 
-fn code(s: &mut Session, sql: &str) -> String {
-    s.simple_query(sql).expect_err(sql).sqlstate.code().to_string()
-}
+use crate::support::error_code as code;
 
 fn tag(result: &StatementResult) -> &str {
     match result {

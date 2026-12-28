@@ -1,12 +1,11 @@
 //! PostgreSQL 18.6 behavior around set-returning functions, PL/pgSQL and triggers.
 use crate::support;
-use pgarbor::{Database, StatementResult};
-use support::{execute, rows, session};
+use pgarbor::StatementResult;
+use support::{execute, rows};
 
 #[test]
 fn conditional_expressions_refuse_set_returning_arguments() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE FUNCTION srf(int) RETURNS SETOF int LANGUAGE sql AS 'select generate_series(1,$1)'");
     for (sql, code, message) in [
         ("SELECT coalesce(srf(2), 0)", "0A000", "set-returning functions are not allowed in COALESCE"),
@@ -22,8 +21,7 @@ fn conditional_expressions_refuse_set_returning_arguments() {
 
 #[test]
 fn deferred_trigger_notices_travel_with_the_committing_statement() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p (k int)");
     execute(
         &mut s,
@@ -40,8 +38,7 @@ fn deferred_trigger_notices_travel_with_the_committing_statement() {
 
 #[test]
 fn a_cte_statement_trigger_follows_the_outer_rows_it_fed() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE q (a int)");
     execute(&mut s, "INSERT INTO q VALUES (1), (2)");
     execute(
@@ -58,8 +55,7 @@ fn a_cte_statement_trigger_follows_the_outer_rows_it_fed() {
 
 #[test]
 fn dropped_objects_of_a_view_are_listed_as_postgresql_orders_them() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int PRIMARY KEY)");
     execute(&mut s, "CREATE VIEW v AS SELECT * FROM t");
     execute(
@@ -92,8 +88,7 @@ fn dropped_objects_of_a_view_are_listed_as_postgresql_orders_them() {
 
 #[test]
 fn rules_leave_the_tag_and_on_conflict_of_the_statement_as_postgresql_does() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (k int PRIMARY KEY)");
     execute(&mut s, "CREATE TABLE lg (k int)");
     execute(&mut s, "CREATE RULE r AS ON DELETE TO t DO INSTEAD INSERT INTO lg VALUES (old.k) RETURNING k");
@@ -114,8 +109,7 @@ fn rules_leave_the_tag_and_on_conflict_of_the_statement_as_postgresql_does() {
 
 #[test]
 fn plpgsql_compile_errors_carry_postgresql_codes_and_texts() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for (sql, code, message) in [
         ("DO $$ begin continue; end $$", "42601", "CONTINUE cannot be used outside a loop"),
         (
@@ -144,8 +138,7 @@ fn plpgsql_compile_errors_carry_postgresql_codes_and_texts() {
 
 #[test]
 fn plpgsql_context_lines_name_only_what_postgresql_names() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for (sql, context) in [
         (
             "DO $$ declare r record; begin r.x := 1; end $$",
@@ -160,8 +153,7 @@ fn plpgsql_context_lines_name_only_what_postgresql_names() {
 
 #[test]
 fn every_out_parameter_needs_an_input_that_determines_its_type() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let sql = "CREATE FUNCTION a(anycompatiblearray, text) RETURNS TABLE(x anyelement, y anyarray) \
                LANGUAGE plpgsql AS $$ begin return next; end $$";
     let e = s.simple_query(sql).expect_err(sql);
@@ -170,8 +162,7 @@ fn every_out_parameter_needs_an_input_that_determines_its_type() {
 
 #[test]
 fn a_rule_returning_constant_keeps_its_column_name_in_pg_rules() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (k int)");
     execute(&mut s, "CREATE TABLE lg (k int)");
     execute(&mut s, "CREATE RULE u AS ON UPDATE TO t DO INSTEAD INSERT INTO lg VALUES (old.k) RETURNING 0");

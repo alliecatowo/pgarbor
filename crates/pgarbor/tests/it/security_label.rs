@@ -3,15 +3,12 @@
 use crate::support;
 use std::sync::Arc;
 
-use pgarbor::Database;
 use pgarbor_catalog::seclabel::register_label_provider;
 use pgarbor_common::{PgError, SqlState};
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
-fn text(s: &str) -> Datum {
-    Datum::Text(s.to_string())
-}
+use crate::support::text_datum as text;
 
 #[test]
 fn a_registered_provider_stores_replaces_removes_and_forgets_labels() {
@@ -22,8 +19,7 @@ fn a_registered_provider_stores_replaces_removes_and_forgets_labels() {
             _ => Ok(()),
         }),
     );
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE sl_lab (id int4, c text)");
     execute(&mut s, "SECURITY LABEL ON TABLE sl_lab IS 'label-one'");
     assert_eq!(

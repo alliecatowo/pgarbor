@@ -1,13 +1,11 @@
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 /// A sliding frame removes rows with the inverse transition; NULL inputs are never added or removed.
 #[test]
 fn moving_user_aggregate_slides_over_nulls() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE AGGREGATE msum (int4) (stype = int4, sfunc = int4pl, mstype = int4, msfunc = int4pl, minvfunc = int4mi)",

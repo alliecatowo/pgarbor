@@ -7,8 +7,7 @@
 //!   (`Output: NULL::integer`) while keeping lateral order for `i4, ss1` and preserving
 //!   read constant outputs (`join:4710`).
 
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
 fn text_col(r: &[Vec<Datum>]) -> Vec<String> {
@@ -22,8 +21,7 @@ fn text_col(r: &[Vec<Datum>]) -> Vec<String> {
 
 #[test]
 fn join_2677_elides_trivial_lateral_subquery_scan_over_filtered_seq_scan() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE int8_tbl(q1 int8, q2 int8)");
     execute(
         &mut s,
@@ -50,8 +48,7 @@ fn join_2677_elides_trivial_lateral_subquery_scan_over_filtered_seq_scan() {
 
 #[test]
 fn join_4558_and_4652_preserve_lateral_order_for_nulled_outputs() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE int4_tbl(f1 int4)");
     execute(&mut s, "INSERT INTO int4_tbl VALUES (0),(123456),(-123456),(2147483647),(-2147483647)");
     execute(&mut s, "CREATE TABLE int8_tbl(q1 int8, q2 int8)");
@@ -93,8 +90,7 @@ fn join_4558_and_4652_preserve_lateral_order_for_nulled_outputs() {
 
 #[test]
 fn join_4800_and_4836_null_unused_limit_outputs_and_keep_lateral_order() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE int4_tbl(f1 int4)");
     execute(&mut s, "INSERT INTO int4_tbl VALUES (0),(123456),(-123456),(2147483647),(-2147483647)");
     execute(&mut s, "CREATE TABLE int8_tbl(q1 int8, q2 int8)");

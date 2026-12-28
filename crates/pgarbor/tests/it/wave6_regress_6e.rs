@@ -1,18 +1,10 @@
 //! Targeted tests for PG 18.7 regression lane 6E: `incremental_sort`, `groupingsets`, `aggregates`, and `with`.
 use crate::support;
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
-fn plan(s: &mut Session, sql: &str) -> Vec<String> {
-    rows(s, &format!("EXPLAIN (COSTS OFF) {sql}"))
-        .into_iter()
-        .map(|row| match row.first() {
-            Some(Datum::Text(line)) => line.trim().to_string(),
-            other => format!("{other:?}"),
-        })
-        .collect()
-}
+use crate::support::plan_lines_trim as plan;
 
 fn plan_verbose(s: &mut Session, sql: &str) -> Vec<String> {
     rows(s, &format!("EXPLAIN (COSTS OFF, VERBOSE) {sql}"))
@@ -52,8 +44,7 @@ fn setup_tenk1(s: &mut Session) {
 
 #[test]
 fn incremental_sort_parallel_lateral_and_collate_c() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     setup_tenk1(&mut s);
 
     for setting in [
@@ -216,8 +207,7 @@ fn incremental_sort_parallel_lateral_and_collate_c() {
 
 #[test]
 fn groupingsets_casted_keys_minmax_presorted_and_dependent_keys() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     setup_tenk1(&mut s);
     execute(&mut s, "CREATE TABLE int8_tbl (q1 int8, q2 int8)");
     execute(
@@ -324,8 +314,7 @@ fn groupingsets_casted_keys_minmax_presorted_and_dependent_keys() {
 
 #[test]
 fn aggregates_minmax_deparse_collation_and_parallel_combining() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     setup_tenk1(&mut s);
     execute(&mut s, "CREATE TABLE int4_tbl (f1 int4)");
     execute(&mut s, "INSERT INTO int4_tbl VALUES (0), (123456), (-123456), (2147483647), (-2147483647)");
@@ -582,8 +571,7 @@ fn aggregates_minmax_deparse_collation_and_parallel_combining() {
 
 #[test]
 fn with_materialized_cte_in_sublink_pulled_up_to_join() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     setup_tenk1(&mut s);
 
     // WITH 1 & WITH 3: materialized CTE in IN-sublink pulls up to a join instead of hashed SubPlan.
@@ -628,8 +616,7 @@ fn with_materialized_cte_in_sublink_pulled_up_to_join() {
 
 #[test]
 fn finalize_aggregate_does_not_leak_partial_into_sort_key() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "SET enable_partitionwise_aggregate TO true;

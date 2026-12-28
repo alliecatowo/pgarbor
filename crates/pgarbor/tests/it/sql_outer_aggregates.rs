@@ -3,10 +3,7 @@ use crate::support;
 use pgarbor::{Database, Session};
 use support::*;
 
-fn assert_rows(session: &mut Session, sql: &str, values: &str) {
-    let expected = format!("{:?}", rows(session, values));
-    assert_eq!(format!("{:?}", rows(session, sql)), expected, "{sql}");
-}
+use crate::support::assert_rows_eq as assert_rows;
 
 fn assert_error(session: &mut Session, sql: &str, message: &str, at: &str) {
     let error = session.simple_query(sql).expect_err(sql);

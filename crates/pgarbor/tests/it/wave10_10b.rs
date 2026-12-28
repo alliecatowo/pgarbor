@@ -7,7 +7,7 @@
 //! - `heap_space::updated` invariants across HOT updates, non-HOT updates, same-txn double updates,
 //!   variable-length updates, `VACUUM`, `pg_relation_size`, `ctid`, and crash reopen.
 
-use crate::support::{execute, rows, seen, session};
+use crate::support::{execute, rows, seen};
 use pgarbor::{Database, OpenOptions, PortalStatus, SessionOptions};
 use pgarbor_storage::{MemVfs, SyncMode, VerifyLevel, Vfs};
 use pgarbor_types::Datum;
@@ -16,8 +16,7 @@ use std::sync::Arc;
 
 #[test]
 fn unnamed_extended_update_reuses_cached_generic_plan_and_invalidates() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE bench_accounts (id int PRIMARY KEY, b int NOT NULL)");
     execute(&mut s, "INSERT INTO bench_accounts SELECT g, 0 FROM generate_series(1, 200) g");
 
@@ -55,8 +54,7 @@ fn unnamed_extended_update_reuses_cached_generic_plan_and_invalidates() {
 
 #[test]
 fn unnamed_extended_dml_returning_and_suspension() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE ret_t (id int PRIMARY KEY, v int NOT NULL)");
 
     let ins = "INSERT INTO ret_t VALUES ($1, $2) RETURNING id, v";
@@ -106,8 +104,7 @@ fn unnamed_extended_dml_returning_and_suspension() {
 
 #[test]
 fn named_prepared_uses_generic_plan_after_five_custom_runs() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE pc_t (id int PRIMARY KEY, b int NOT NULL)");
     execute(&mut s, "INSERT INTO pc_t SELECT g, 0 FROM generate_series(1, 100) g");
 
@@ -151,8 +148,7 @@ fn named_prepared_uses_generic_plan_after_five_custom_runs() {
 
 #[test]
 fn guc_generation_and_placeholders_stay_consistent_with_extended_cache() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE guc_ext (id int PRIMARY KEY, b int NOT NULL)");
     execute(&mut s, "INSERT INTO guc_ext VALUES (1, 0)");
 

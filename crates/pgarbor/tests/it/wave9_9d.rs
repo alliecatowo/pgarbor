@@ -4,25 +4,14 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
-fn explain_lines(s: &mut pgarbor::Session, sql: &str) -> Vec<String> {
-    rows(s, sql)
-        .into_iter()
-        .flatten()
-        .map(|d| match d {
-            Datum::Text(t) => t,
-            other => format!("{other:?}"),
-        })
-        .collect()
-}
+use crate::support::explain_lines_lossy as explain_lines;
 
 #[test]
 fn partition_join_bitmap_or_join_path_and_result() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "SET enable_partitionwise_join = on;
@@ -76,8 +65,7 @@ fn partition_join_bitmap_or_join_path_and_result() {
 
 #[test]
 fn updatable_views_subplan_filter_cost_chooses_index_scans() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE FUNCTION snoop(anyelement) RETURNS boolean AS $$

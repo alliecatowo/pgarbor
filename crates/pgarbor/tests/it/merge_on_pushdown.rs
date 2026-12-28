@@ -2,7 +2,7 @@
 //! it, as PostgreSQL 18.7 plans it. A row security policy still runs before a leaky function there.
 
 use crate::support::{execute, rows};
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
 
 fn plan(s: &mut Session, sql: &str) -> Vec<String> {
@@ -15,8 +15,7 @@ fn plan(s: &mut Session, sql: &str) -> Vec<String> {
 
 #[test]
 fn on_conditions_of_one_side_filter_its_scan() {
-    let db = Database::in_memory().expect("create");
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int, b int)");
     execute(&mut s, "CREATE TABLE src(a int)");
     let found = plan(&mut s, "MERGE INTO t USING src ON t.a = src.a AND t.a < 5 WHEN MATCHED THEN DELETE");
@@ -28,8 +27,7 @@ fn on_conditions_of_one_side_filter_its_scan() {
 
 #[test]
 fn a_leaky_function_in_on_never_sees_a_hidden_row() {
-    let db = Database::in_memory().expect("create");
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE bob",
         "CREATE TABLE t(a int, secret text)",

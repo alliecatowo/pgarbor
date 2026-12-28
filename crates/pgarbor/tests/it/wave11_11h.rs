@@ -9,24 +9,14 @@
 //! - `join:11457`: `LEFT JOIN t2 ON t2.a = 1 WHERE t2.a IS NULL` reduces to Anti Join even when
 //!   `t2.a = 1` has been pushed down into `t2`.
 use crate::support::{execute, rows, session};
-use pgarbor::{Database, OpenOptions, Session};
+use pgarbor::{Database, OpenOptions};
 use pgarbor_types::Datum;
 
-fn explain_text(s: &mut Session, sql: &str) -> String {
-    rows(s, sql)
-        .into_iter()
-        .filter_map(|r| match r.into_iter().next() {
-            Some(Datum::Text(line)) => Some(line),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::explain_text_lossy as explain_text;
 
 #[test]
 fn outer_join_in_antijoin_reduces_nested_left_join_to_inner() {
-    let db = Database::in_memory().expect("create db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "create temp table tt4x(c1 int, c2 int, c3 int);");
     let plan = explain_text(
         &mut s,
@@ -51,8 +41,7 @@ fn outer_join_in_antijoin_reduces_nested_left_join_to_inner() {
 
 #[test]
 fn any_subplan_with_volatile_sibling_reduces_left_join_to_inner() {
-    let db = Database::in_memory().expect("create db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "create table onek (unique1 int, unique2 int);
@@ -76,8 +65,7 @@ fn any_subplan_with_volatile_sibling_reduces_left_join_to_inner() {
 
 #[test]
 fn left_join_reduces_to_anti_with_pushed_down_rhs_qual() {
-    let db = Database::in_memory().expect("create db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "create temp table skip_fetch (a int, b int);
@@ -103,8 +91,7 @@ fn left_join_reduces_to_anti_with_pushed_down_rhs_qual() {
 
 #[test]
 fn composite_fk_join_selectivity_chooses_hash_join() {
-    let db = Database::in_memory().expect("create db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "create temp table fkest (x int, x10 int, x10b int, x100 int);
@@ -151,8 +138,7 @@ fn composite_fk_join_selectivity_chooses_hash_join() {
 
 #[test]
 fn nested_left_joins_reduce_transitively_to_inner_joins() {
-    let db = Database::in_memory().expect("create db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "create temp table onerow as select 1 as c;

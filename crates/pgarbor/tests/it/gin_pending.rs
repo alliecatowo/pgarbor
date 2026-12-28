@@ -5,7 +5,7 @@
 use crate::support;
 
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 fn count(out: Vec<Vec<Datum>>) -> i64 {
     match out.first().and_then(|r| r.first()) {
@@ -16,8 +16,7 @@ fn count(out: Vec<Vec<Datum>>) -> i64 {
 
 #[test]
 fn the_pending_list_is_merged_by_clean_and_vacuum() {
-    let db = pgarbor::Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE gin_pending (i int4[]) WITH (autovacuum_enabled = off)");
     execute(
         &mut s,
@@ -36,8 +35,7 @@ fn the_pending_list_is_merged_by_clean_and_vacuum() {
 
 #[test]
 fn the_pending_list_follows_fastupdate_the_limit_and_updates() {
-    let db = pgarbor::Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE g (a int4[])");
     execute(&mut s, "CREATE INDEX gi ON g USING gin (a) WITH (fastupdate = off)");
     execute(&mut s, "INSERT INTO g SELECT array[i] FROM generate_series(1, 1000) i");

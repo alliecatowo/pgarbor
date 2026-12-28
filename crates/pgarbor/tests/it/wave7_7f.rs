@@ -1,18 +1,10 @@
 //! Targeted tests for PG 18.7 Wave 7 Lane 7F: `aggregates`, `union`, `groupingsets`, and `with`.
 use crate::support;
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
-fn plan(s: &mut Session, sql: &str) -> Vec<String> {
-    rows(s, &format!("EXPLAIN (COSTS OFF) {sql}"))
-        .into_iter()
-        .map(|row| match row.first() {
-            Some(Datum::Text(line)) => line.trim().to_string(),
-            other => format!("{other:?}"),
-        })
-        .collect()
-}
+use crate::support::plan_lines_trim as plan;
 
 fn setup_int8_tbl(s: &mut Session) {
     execute(s, "CREATE TABLE int8_tbl (q1 int8, q2 int8)");
@@ -30,8 +22,7 @@ fn setup_int8_tbl(s: &mut Session) {
 
 #[test]
 fn array_agg_of_anonymous_record_skips_partial_aggregate() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE pagg_test (x int, y int)");
     execute(&mut s, "INSERT INTO pagg_test SELECT i % 20, i % 10 FROM generate_series(1, 5000) i");
     execute(&mut s, "ANALYZE pagg_test");
@@ -55,8 +46,7 @@ fn array_agg_of_anonymous_record_skips_partial_aggregate() {
 
 #[test]
 fn union_all_distinct_arms_keep_select_subquery_scan_under_merge_append() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     setup_int8_tbl(&mut s);
 
     let filtered = "SELECT DISTINCT q1
@@ -98,8 +88,7 @@ fn union_all_distinct_arms_keep_select_subquery_scan_under_merge_append() {
 
 #[test]
 fn grouping_sets_keep_literal_constant_sort_and_mixed_agg() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     setup_int8_tbl(&mut s);
 
     execute(&mut s, "SET enable_hashagg = off");

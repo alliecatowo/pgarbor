@@ -4,14 +4,12 @@
 //! Register in `crates/pgarbor/tests/it/main.rs`:
 //! `mod wave2_planner_prepunion;`
 
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
 #[test]
 fn union_intersect_except_and_duplicate_column_names() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE u1(a int, b text); CREATE TABLE u2(x int, y text)");
     execute(&mut s, "INSERT INTO u1 VALUES (1, 'a'), (1, 'a'), (2, 'b')");
     execute(&mut s, "INSERT INTO u2 VALUES (1, 'a'), (3, 'c')");
@@ -37,8 +35,7 @@ fn union_intersect_except_and_duplicate_column_names() {
 
 #[test]
 fn inherit_and_partitioned_ordered_append() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p(k int, v text) PARTITION BY RANGE (k)");
     execute(&mut s, "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)");
     execute(&mut s, "CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20)");
@@ -53,8 +50,7 @@ fn inherit_and_partitioned_ordered_append() {
 
 #[test]
 fn merge_single_row_values_and_non_strict_recheck() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE mt(id int, v int)");
     execute(&mut s, "INSERT INTO mt VALUES (1, 10), (2, 20), (NULL, 30)");
 
@@ -79,8 +75,7 @@ fn merge_single_row_values_and_non_strict_recheck() {
 
 #[test]
 fn with_recursive_union_and_union_all() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let got = rows(
         &mut s,
         "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 4) SELECT n FROM r ORDER BY n",
@@ -99,8 +94,7 @@ fn with_recursive_union_and_union_all() {
 
 #[test]
 fn subquery_placeholder_var_below_outer_join_and_returning() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE l(id int); CREATE TABLE r(id int, v int)");
     execute(&mut s, "INSERT INTO l VALUES (1), (2); INSERT INTO r VALUES (1, NULL)");
 

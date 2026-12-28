@@ -1,14 +1,12 @@
 //! `CREATE TABLE AS`, `SELECT INTO` and `CREATE TABLE AS EXECUTE` give each new column the collation its
 //! query derives, as a view does. Expected values were taken from PostgreSQL 18.6.
 
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
 #[test]
 fn create_table_as_keeps_the_collation_of_each_output_column() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, r#"CREATE TABLE c(a text COLLATE "C", b varchar(3) COLLATE "POSIX")"#);
     execute(&mut s, "CREATE TABLE d AS SELECT * FROM c");
     execute(&mut s, r#"CREATE TABLE e AS SELECT a || 'x' AS a2, a FROM c"#);

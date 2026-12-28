@@ -1,14 +1,12 @@
 //! Sub-queries inside the arguments and clauses of aggregate and window function calls. Expected
 //! values were taken from PostgreSQL 18.6.
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{rows, session};
+use support::rows;
 
 #[test]
 fn aggregate_and_window_calls_take_sub_queries() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let got = rows(
         &mut s,
         "select max((select 1)), max(x + (select 1)), count((select x % 2)) \

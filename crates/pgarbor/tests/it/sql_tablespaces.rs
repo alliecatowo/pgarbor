@@ -2,19 +2,13 @@
 
 use crate::support;
 
-use pgarbor::{Database, Session, SessionOptions};
+use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
 use support::{execute, rows, session};
 
-fn error(s: &mut Session, sql: &str) -> (String, String) {
-    let e = s.simple_query(sql).expect_err(sql);
-    (e.sqlstate.code().to_string(), e.message.clone())
-}
+use crate::support::error_pair as error;
 
-fn connect(db: &Database, name: &str) -> Session {
-    let opts = SessionOptions { database: name.to_string(), ..SessionOptions::default() };
-    db.connect(Some("main"), opts).expect("connect")
-}
+use crate::support::db_connect as connect;
 
 fn text(s: &mut Session, sql: &str) -> Vec<String> {
     let show = |row: Vec<Datum>| row[0].as_str().expect("text").to_string();
@@ -40,8 +34,7 @@ fn with_spaces(db: &Database) -> Session {
 
 #[test]
 fn a_directory_is_refused_and_leaves_nothing() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let (code, message) = error(&mut s, "CREATE TABLESPACE elsewhere LOCATION '/var/data'");
     assert_eq!(code, "58P01", "{message}");
     assert_eq!(error(&mut s, "CREATE TABLESPACE elsewhere LOCATION ''").0, "42P17");
@@ -126,8 +119,7 @@ fn clauses_of_schema_elements_are_kept() {
 /// index still lives in the tablespace it was created in.
 #[test]
 fn filepath_of_a_reindexed_index_stays_in_its_tablespace() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SET allow_in_place_tablespaces = on");
     execute(&mut s, "CREATE TABLESPACE fp LOCATION ''");
     execute(&mut s, "CREATE TABLE fp_t(a int); CREATE INDEX fp_i ON fp_t(a) TABLESPACE fp");
@@ -140,8 +132,7 @@ fn filepath_of_a_reindexed_index_stays_in_its_tablespace() {
 /// The init fork of an unlogged index is a page of its own tablespace, as its main fork is.
 #[test]
 fn an_unlogged_index_moves_its_init_fork_with_it() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SET allow_in_place_tablespaces = on");
     execute(&mut s, "CREATE TABLESPACE uf LOCATION ''");
     execute(&mut s, "CREATE UNLOGGED TABLE uf_t(a int); CREATE UNIQUE INDEX uf_i ON uf_t(a) TABLESPACE uf");
@@ -152,8 +143,7 @@ fn an_unlogged_index_moves_its_init_fork_with_it() {
 /// `public.tablespace` names a table called tablespace: the storage clauses are not read from its name.
 #[test]
 fn a_qualified_table_named_tablespace_is_created() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE public.tablespace (id integer)");
     assert_eq!(text(&mut s, "SELECT 'tablespace'::regclass::text"), vec!["tablespace"]);
 }
@@ -161,8 +151,7 @@ fn a_qualified_table_named_tablespace_is_created() {
 /// Shared catalogs keep their indexes in `global/` too, as PostgreSQL 18.6 reports for pg_authid's index.
 #[test]
 fn shared_catalog_indexes_are_reported_in_global() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     assert_eq!(text(&mut s, "SELECT (pg_relation_filepath('pg_authid_rolname_index') LIKE 'global/%')::text"), vec!["true"]);
 }
 

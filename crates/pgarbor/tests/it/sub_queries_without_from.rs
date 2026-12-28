@@ -1,19 +1,10 @@
 //! Sub-queries without FROM, one-row VALUES lists and constant functions as sides of outer joins. Expected values come from PostgreSQL 18.6.
-use crate::support::{execute, session};
-use pgarbor::{Database, Session, StatementResult};
+use crate::support::execute;
 
-/// The rows of the last statement, each written as a row.
-fn rows(s: &mut Session, sql: &str) -> String {
-    let out = s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {} {}", e.sqlstate.code(), e.message));
-    match &out.last().expect("a statement").result {
-        StatementResult::Rows { rows, .. } => rows.iter().map(|r| r[0].as_str().unwrap_or("NULL").to_string()).collect::<Vec<_>>().join(" "),
-        other => panic!("expected rows: {other:?}"),
-    }
-}
+use crate::support::rows_as_str as rows;
 
 fn check(cases: &[(&str, &str)]) {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, TABLES);
     for (sql, expected) in cases {
         assert_eq!(rows(&mut s, sql), *expected, "{sql}");

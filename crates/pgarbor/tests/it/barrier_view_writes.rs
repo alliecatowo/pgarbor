@@ -2,9 +2,9 @@
 
 use crate::support;
 
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 /// The rows `leak` was called with while `sql` ran, `a` of each.
 fn leaked(s: &mut Session, sql: &str) -> Vec<i32> {
@@ -20,8 +20,7 @@ fn leaked(s: &mut Session, sql: &str) -> Vec<i32> {
 
 #[test]
 fn hidden_rows_are_not_shown_to_functions() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE t(a int, b int)",
         "INSERT INTO t VALUES (1, 1), (-1, -1), (2, -2), (3, 3)",
@@ -46,8 +45,7 @@ fn hidden_rows_are_not_shown_to_functions() {
 
 #[test]
 fn explain_names_the_table_as_the_view_does() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in ["CREATE TABLE t(a int)", "CREATE VIEW v AS SELECT a AS x FROM t", "CREATE VIEW w AS SELECT a AS x FROM t q"] {
         execute(&mut s, sql);
     }

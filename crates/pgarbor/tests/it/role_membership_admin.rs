@@ -2,8 +2,8 @@
 //! with ADMIN OPTION on a third role is refused, with a permission error, when it grants or alters that
 //! role's members. It is not told "no possible grantors", which is an internal error.
 use crate::support;
-use pgarbor::{Database, Session};
-use support::{execute, session};
+use pgarbor::Session;
+use support::execute;
 
 /// The SQLSTATE, message and detail of the statement that must fail.
 fn refused(s: &mut Session, sql: &str) -> (String, String, String) {
@@ -13,8 +13,7 @@ fn refused(s: &mut Session, sql: &str) -> (String, String, String) {
 
 #[test]
 fn membership_changes_need_admin_privileges_not_a_grantor() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE ROLE u1; CREATE ROLE u2; CREATE ROLE u3; CREATE ROLE u5; \

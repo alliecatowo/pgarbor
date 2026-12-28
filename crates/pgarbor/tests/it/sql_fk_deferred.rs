@@ -4,19 +4,16 @@ use crate::support;
 
 use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 fn setup(fk_options: &str) -> (Database, Session) {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p (id int4 PRIMARY KEY)");
     execute(&mut s, &format!("CREATE TABLE c (pid int4 CONSTRAINT c_fk REFERENCES p {fk_options})"));
     (db, s)
 }
 
-fn sqlstate(s: &mut Session, sql: &str) -> String {
-    s.simple_query(sql).expect_err(sql).sqlstate.code().to_string()
-}
+use crate::support::error_code as sqlstate;
 
 fn count(s: &mut Session, table: &str) -> usize {
     rows(s, &format!("SELECT 1 FROM {table}")).len()
@@ -70,8 +67,7 @@ fn catching_an_error_keeps_the_calling_statements_checks() {
 
 #[test]
 fn referential_actions_recompute_stored_generated_columns() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE k (id int4 PRIMARY KEY)");
     execute(s, "CREATE TABLE t (r int4 REFERENCES k ON UPDATE CASCADE ON DELETE SET NULL, g int4 GENERATED ALWAYS AS (r * 10) STORED UNIQUE)");

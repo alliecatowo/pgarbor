@@ -1,11 +1,9 @@
 //! ON CONFLICT probes several unique indexes: a probe that waits holds no key of an earlier arbiter.
-use crate::support::{execute, session, while_waiting};
-use pgarbor::Database;
+use crate::support::{execute, while_waiting};
 
 #[test]
 fn on_conflict_does_not_hold_the_free_key_of_one_arbiter_while_it_waits_for_another() {
-    let db = Database::in_memory().unwrap();
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     execute(&mut a, "CREATE TABLE t(a int PRIMARY KEY, b int UNIQUE)");
     execute(&mut a, "BEGIN");
     execute(&mut a, "INSERT INTO t VALUES (9, 1)");

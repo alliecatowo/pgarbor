@@ -3,8 +3,8 @@
 
 use crate::support;
 
-use pgarbor::{Database, PortalStatus, Session};
-use support::{execute, session};
+use pgarbor::{PortalStatus, Session};
+use support::execute;
 
 fn twice(s: &mut Session, sql: &str) -> Result<PortalStatus, String> {
     s.parse("", sql, &[]).expect(sql);
@@ -17,8 +17,7 @@ fn twice(s: &mut Session, sql: &str) -> Result<PortalStatus, String> {
 
 #[test]
 fn a_finished_command_cannot_be_run_again() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(v int)");
     let complete = |tag: &str| Ok(PortalStatus::Complete { tag: tag.into() });
     assert_eq!(twice(&mut s, "INSERT INTO t VALUES (1)"), Err("portal \"\" cannot be run".into()));

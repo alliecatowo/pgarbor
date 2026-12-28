@@ -1,8 +1,6 @@
 //! `FOR UPDATE / SHARE` locks the rows that the sub-selects and views of a query read. What another session finds locked,
 //! and the errors, are those of PostgreSQL 18.6.
-use crate::support::{execute, rows, session};
-use pgarbor::{Database, Session};
-use pgarbor_types::Datum;
+use crate::support::{execute, session};
 
 const TABLES: &str = "
     CREATE TABLE p (id int, v text, k int) PARTITION BY RANGE (id);
@@ -19,26 +17,14 @@ const TABLES: &str = "
     CREATE VIEW two AS SELECT id FROM p ORDER BY id LIMIT 2;
     CREATE VIEW counted AS SELECT count(*) FROM generate_series(1, 3)";
 
-/// The one text column of `query`, a row per word.
-fn text(s: &mut Session, query: &str) -> String {
-    let rows = rows(s, query);
-    let words = rows.iter().map(|row| match row.as_slice() {
-        [Datum::Text(word)] => word.as_str(),
-        other => panic!("expected one text column from {query}: {other:?}"),
-    });
-    words.collect::<Vec<_>>().join(" ")
-}
+use crate::support::text_col_words as text;
 
-fn refused(s: &mut Session, query: &str) -> (String, String) {
-    let error = s.simple_query(query).expect_err(query);
-    (error.sqlstate.code().to_string(), error.message.clone())
-}
+use crate::support::error_pair as refused;
 
 /// The rows of each query, and the ids that are then still free in `p` and in `j`.
 #[test]
 fn rows_of_sub_selects_and_views_are_locked() {
-    let db = Database::in_memory().expect("database");
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     execute(&mut a, TABLES);
     let mut b = session(&db, "main");
     for (query, expected, free_in_p, free_in_j) in [
@@ -145,8 +131,7 @@ fn rows_of_sub_selects_and_views_are_locked() {
 
 #[test]
 fn rows_that_cannot_be_locked_are_refused() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, TABLES);
     for (query, message) in [
         ("SELECT * FROM grouped FOR UPDATE", "FOR UPDATE is not allowed with GROUP BY clause"),
@@ -171,8 +156,7 @@ fn rows_that_cannot_be_locked_are_refused() {
 /// The user needs UPDATE on the view, and the owner of the view on its table.
 #[test]
 fn locks_through_a_view_need_the_privileges_of_its_owner() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "
         CREATE ROLE owner; CREATE ROLE reader; GRANT CREATE ON SCHEMA public TO owner;
         CREATE TABLE t (id int, v text);

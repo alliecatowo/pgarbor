@@ -1,12 +1,10 @@
 //! A SQL-language function body may DECLARE a cursor with its arguments as parameters, and the cursor stays
 //! in the transaction for the client to FETCH (PostgreSQL `declares_cursor` in portals.sql).
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 
 #[test]
 fn sql_function_declares_a_cursor_that_the_transaction_fetches() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE tcur (a text)");
     execute(&mut s, "INSERT INTO tcur VALUES ('AB1'), ('AB2'), ('XY')");
     execute(

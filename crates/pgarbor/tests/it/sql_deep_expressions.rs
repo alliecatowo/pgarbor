@@ -34,8 +34,7 @@ fn too_deep() -> (String, String) {
 
 #[test]
 fn long_operator_chains() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let plus = |n: usize| format!("select 1{}", "+1".repeat(n));
     assert_eq!(value(&mut s, &plus(2000)), Datum::Int4(2001));
     assert_eq!(value(&mut s, &plus(4000)), Datum::Int4(4001));
@@ -55,8 +54,7 @@ fn long_operator_chains() {
 }
 
 fn check_nested_expr(open: &str, inner: &str, close: &str, n: usize, expected: Datum) {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     assert_eq!(value(&mut s, &format!("select {}", nest(open, inner, close, n))), expected, "{open}{close}");
     assert_eq!(error(&mut s, &format!("select {}", nest(open, inner, close, 30_000))), too_deep(), "{open}{close}");
 }
@@ -93,8 +91,7 @@ fn nested_expressions_is_true() { check_nested_expr("", "true", " is true", 3_00
 
 #[test]
 fn nested_expressions_xml() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let xml = nest("xmlconcat(", "'<a/>'", ")", 1_500);
     assert_eq!(value(&mut s, &format!("select {xml}::text")), Datum::Text("<a/>".into()));
     // What finds the operands of these is quadratic in the nesting, so it stops before PG does.
@@ -105,8 +102,7 @@ fn nested_expressions_xml() {
 
 #[test]
 fn nested_queries() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for (sql, expected) in [
         (format!("select {}", nest("(select ", "1", ")", 1_000)), Datum::Int4(1)),
         (format!("select * from {}", nest("(select * from ", "(select 1) x", ") x", 1_600)), Datum::Int4(1)),
@@ -184,8 +180,7 @@ fn stored_definitions_can_be_read_back() {
 /// What could not be read back is refused when it is created.
 #[test]
 fn unreadable_definitions_are_refused() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for n in [3_000, 6_000] {
         let e = nest("not ", "true", "", n);
         match s.simple_query(&format!("create view v as select {e} as x")) {
@@ -200,8 +195,7 @@ fn unreadable_definitions_are_refused() {
 
 #[test]
 fn recursive_routines() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "create function pl(a int) returns int language plpgsql as $$begin if a = 0 then return 0; end if; return pl(a-1)+1; end$$",
         "set check_function_bodies = off",
@@ -232,8 +226,7 @@ fn recursive_routines() {
 
 #[test]
 fn chains_of_views() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "create view v0 as select 1 as a");
     for i in 1..=120 {
         execute(&mut s, &format!("create view v{i} as select a+1 as a from v{}", i - 1));
@@ -243,8 +236,7 @@ fn chains_of_views() {
 
 #[test]
 fn nested_patterns() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     assert_eq!(value(&mut s, &format!("select 'a' ~ '{}'", nest("(", "a", ")", 6_000))), Datum::Bool(true));
     assert_eq!(
         error(&mut s, &format!("select 'a' ~ '{}'", nest("(", "a", ")", 1_000_000))),

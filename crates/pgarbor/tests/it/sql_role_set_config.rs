@@ -12,9 +12,7 @@ fn session(db: &Database, user: &str) -> Session {
     db.session("main", options).expect("session")
 }
 
-fn code(s: &mut Session, sql: &str) -> String {
-    s.simple_query(sql).expect_err(sql).sqlstate.code().to_string()
-}
+use crate::support::error_code as code;
 
 fn text(s: &mut Session, sql: &str) -> String {
     let row = rows(s, sql).into_iter().next().expect("a row");
@@ -210,8 +208,7 @@ fn reset_role_in_a_routine_returns_to_the_stored_role() {
 /// `allow_alter_system` could not be taken out again.
 #[test]
 fn alter_system_refuses_what_no_configuration_file_may_set() {
-    let db = pgarbor::Database::in_memory().expect("create");
-    let mut s = db.session("main", pgarbor::SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE ROLE bob LOGIN").expect("role");
     for name in [
         "allow_alter_system",

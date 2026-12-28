@@ -1,13 +1,11 @@
 //! A composite type with an implicit cast to a number still sorts and groups as a record (PostgreSQL 18.7).
 
 use crate::support::{execute, rows};
-use pgarbor::Database;
 use pgarbor_types::Datum;
 
 #[test]
 fn an_implicit_cast_does_not_make_the_sort_operator_ambiguous() {
-    let db = Database::in_memory().expect("create");
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TYPE c AS (v int)",
         "CREATE FUNCTION c_to_int(c) RETURNS int LANGUAGE sql AS 'SELECT ($1).v'",

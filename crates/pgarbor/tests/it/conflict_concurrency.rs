@@ -1,12 +1,10 @@
 //! Two-session behavior of ON CONFLICT DO NOTHING and of concurrent CREATE.
 use crate::support::{execute, session, while_waiting, while_waiting_at_most};
-use pgarbor::Database;
 use std::time::Duration;
 
 #[test]
 fn do_nothing_leaves_the_conflicting_row_unlocked() {
-    let db = Database::in_memory().unwrap();
-    let mut first = session(&db, "main");
+    let (db, mut first) = crate::support::open_main();
     execute(&mut first, "CREATE TABLE t(a int PRIMARY KEY, b int)");
     execute(&mut first, "INSERT INTO t VALUES (1, 1)");
     execute(&mut first, "BEGIN");
@@ -19,8 +17,7 @@ fn do_nothing_leaves_the_conflicting_row_unlocked() {
 
 #[test]
 fn concurrent_create_table_fails_at_the_type_name_index() {
-    let db = Database::in_memory().unwrap();
-    let mut first = session(&db, "main");
+    let (db, mut first) = crate::support::open_main();
     execute(&mut first, "BEGIN");
     execute(&mut first, "CREATE TABLE t(a int)");
     std::thread::scope(|scope| {
@@ -35,8 +32,7 @@ fn concurrent_create_table_fails_at_the_type_name_index() {
 
 #[test]
 fn an_exclusion_constraint_waits_for_any_running_update_of_the_row() {
-    let db = Database::in_memory().unwrap();
-    let mut first = session(&db, "main");
+    let (db, mut first) = crate::support::open_main();
     execute(&mut first, "CREATE TABLE e(id int, r int4range, EXCLUDE USING gist (r WITH &&))");
     for (end, shown) in [("DELETE FROM e", ""), ("SELECT 1", "23P01 conflicting key value violates exclusion constraint \"e_r_excl\"")] {
         execute(&mut first, "TRUNCATE e");
@@ -53,8 +49,7 @@ fn an_exclusion_constraint_waits_for_any_running_update_of_the_row() {
 
 #[test]
 fn on_conflict_waits_for_the_writer_of_the_row_when_an_exclusion_constraint_arbitrates_too() {
-    let db = Database::in_memory().unwrap();
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     execute(&mut a, "CREATE TABLE t(a int PRIMARY KEY, r int4range, note text, EXCLUDE USING gist (r WITH &&))");
     execute(&mut a, "INSERT INTO t VALUES (1, '[1,2)', 'x')");
     execute(&mut a, "BEGIN; UPDATE t SET note = 'y' WHERE a = 1");
@@ -66,8 +61,7 @@ fn on_conflict_waits_for_the_writer_of_the_row_when_an_exclusion_constraint_arbi
 #[test]
 #[should_panic(expected = "then fails")]
 fn a_failing_step_beside_a_waiting_session_is_reported() {
-    let db = Database::in_memory().unwrap();
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     execute(&mut a, "CREATE TABLE t(a int)");
     execute(&mut a, "BEGIN; LOCK TABLE t");
     while_waiting_at_most(&db, "1s", &["SELECT * FROM t"], || panic!("then fails"));

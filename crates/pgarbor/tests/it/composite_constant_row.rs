@@ -4,8 +4,7 @@ use pgarbor_types::Datum;
 
 #[test]
 fn a_constant_row_of_a_composite_type_is_folded() {
-    let db = pgarbor::Database::in_memory().unwrap();
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in ["CREATE TYPE t_rec AS (v numeric)", "CREATE TABLE u(a t_rec)"] {
         s.simple_query(sql).unwrap();
     }

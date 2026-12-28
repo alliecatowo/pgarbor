@@ -1,7 +1,6 @@
 //! When the index of a partitioned table is valid, and what commands on such an index are refused. Recorded
 //! from PostgreSQL 18.6.
 use crate::support;
-use pgarbor::Database;
 use support::*;
 
 const VALID: &str = "SELECT c.relname, i.indisvalid, coalesce(h.inhparent::regclass::text, '-') FROM pg_index i
@@ -13,8 +12,7 @@ fn valid_user_indexes(s: &mut pgarbor::Session) -> String {
 
 #[test]
 fn attaching_again_validates_the_parents() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE p (a int, b int) PARTITION BY RANGE (a)",
         "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)",
@@ -35,8 +33,7 @@ fn attaching_again_validates_the_parents() {
 
 #[test]
 fn attach_partition_makes_an_index_in_place_of_an_invalid_one() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE p (a int) PARTITION BY RANGE (a)",
         "CREATE INDEX pi ON p (a)",
@@ -56,8 +53,7 @@ fn attach_partition_makes_an_index_in_place_of_an_invalid_one() {
 
 #[test]
 fn concurrent_drop_of_a_temporary_partitioned_index_is_a_plain_one() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TEMP TABLE p (a int) PARTITION BY RANGE (a)");
     execute(&mut s, "CREATE INDEX pi ON p (a)");
     execute(&mut s, "DROP INDEX CONCURRENTLY pi");

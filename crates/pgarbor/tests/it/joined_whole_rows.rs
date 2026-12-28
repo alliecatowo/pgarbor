@@ -1,7 +1,6 @@
 //! Whole rows and `tableoid` of the tables that a data-modifying statement joins, with an outer join that has no row for
 //! them too. Results are those of PostgreSQL 18.6.
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
 const TABLES: &str = "
@@ -17,8 +16,7 @@ const TABLES: &str = "
 
 #[test]
 fn statements_read_whole_rows_and_the_table_of_a_row() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, TABLES);
     for (query, expected) in [
         (

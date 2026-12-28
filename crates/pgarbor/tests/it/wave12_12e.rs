@@ -1,20 +1,9 @@
 //! Integration tests for Wave 12 lane 12E: EXPLAIN, pushdown, and DML output parity.
 
-use crate::support::{execute, rows, session};
+use crate::support::{execute, session};
 use pgarbor::{Database, OpenOptions};
-use pgarbor_types::Datum;
 
-fn explain_text(s: &mut pgarbor::Session, sql: &str) -> String {
-    rows(s, sql)
-        .into_iter()
-        .flatten()
-        .map(|d| match d {
-            Datum::Text(t) => t,
-            other => panic!("expected text line in EXPLAIN output, got {other:?}"),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::explain_text;
 
 #[test]
 fn wave12_12e_with_inherit_join_partition_prune_explain_parity() {

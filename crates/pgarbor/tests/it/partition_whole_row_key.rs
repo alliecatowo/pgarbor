@@ -1,14 +1,12 @@
 //! A partition key that is the whole row of its table: the key has the table's own rowtype, so bounds
 //! written as row literals are read as that type, and rows route to the partition that matches them.
 
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
 #[test]
 fn whole_row_key_routes_rows_and_refuses_the_rest() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE partitioned (a int, b int) PARTITION BY LIST ((partitioned))");
     execute(&mut s, "CREATE TABLE partitioned1 PARTITION OF partitioned FOR VALUES IN ('(1,2)')");
     execute(&mut s, "CREATE TABLE partitioned2 PARTITION OF partitioned FOR VALUES IN ('(2,4)')");
@@ -29,8 +27,7 @@ fn whole_row_key_routes_rows_and_refuses_the_rest() {
 
 #[test]
 fn altering_a_column_of_a_whole_row_key_table_is_refused_as_in_postgres() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE u (a int, b int) PARTITION BY LIST ((u))");
     execute(&mut s, "CREATE TABLE u1 PARTITION OF u FOR VALUES IN ('(1,2)')");
     let err = s.simple_query("ALTER TABLE u ALTER COLUMN b TYPE int USING 0").unwrap_err();
@@ -42,8 +39,7 @@ fn altering_a_column_of_a_whole_row_key_table_is_refused_as_in_postgres() {
 
 #[test]
 fn adding_and_dropping_a_column_of_a_whole_row_key_tree_rewrites_the_bounds() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int, b int) PARTITION BY LIST ((t))");
     execute(&mut s, "CREATE TABLE t1 PARTITION OF t FOR VALUES IN ('(1,2)')");
     execute(&mut s, "INSERT INTO t VALUES (1, 2)");
@@ -61,8 +57,7 @@ fn adding_and_dropping_a_column_of_a_whole_row_key_tree_rewrites_the_bounds() {
 
 #[test]
 fn a_column_change_reaches_the_bounds_of_a_lower_level_whole_row_key() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE r (a int, b int) PARTITION BY RANGE (a)");
     execute(&mut s, "CREATE TABLE m PARTITION OF r FOR VALUES FROM (0) TO (10) PARTITION BY LIST ((m))");
     execute(&mut s, "CREATE TABLE g PARTITION OF m FOR VALUES IN ('(1,2)')");

@@ -46,8 +46,7 @@ fn beside(db: &Database, s: &mut Session, held: &[&str], meanwhile: &[&str], sta
 }
 
 fn database(setup: &[&str]) -> (Database, Session) {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     setup.iter().for_each(|sql| {
         execute(&mut s, sql);
     });

@@ -1,20 +1,12 @@
 //! Large-object behavior the recorded cases do not reach. Expected behavior is PostgreSQL 18's.
 use crate::support;
-use pgarbor::{Database, Session};
-use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, session};
 
-fn text(s: &mut Session, sql: &str) -> String {
-    match &rows(s, sql)[0][0] {
-        Datum::Text(t) => t.clone(),
-        other => panic!("expected text from {sql}: {other:?}"),
-    }
-}
+use crate::support::text_cell as text;
 
 #[test]
 fn descriptors_follow_subtransactions_and_read_only_ones_are_frozen() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SELECT lo_from_bytea(7001, 'old'::bytea)");
     execute(&mut s, "BEGIN");
     // INV_READ keeps seeing the object as it was at open; INV_WRITE sees the latest.
@@ -34,8 +26,7 @@ fn descriptors_follow_subtransactions_and_read_only_ones_are_frozen() {
 
 #[test]
 fn owned_large_objects_follow_drop_and_reassign_owned() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE lo_a");
     execute(&mut s, "CREATE ROLE lo_b");
     execute(&mut s, "SELECT lo_from_bytea(7002, 'x'::bytea)");
@@ -52,8 +43,7 @@ fn owned_large_objects_follow_drop_and_reassign_owned() {
 
 #[test]
 fn drop_owned_takes_the_grants_made_through_a_revoked_grant_option() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for role in ["lo_owner", "lo_a", "lo_b", "lo_c"] {
         execute(&mut s, &format!("CREATE ROLE {role}"));
     }
@@ -90,8 +80,7 @@ fn drop_owned_takes_the_grants_made_through_a_revoked_grant_option() {
 
 #[test]
 fn read_only_descriptors_ignore_later_commits_by_other_sessions() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     let mut other = session(&db, "main");
     execute(&mut s, "SELECT lo_from_bytea(7002, 'old'::bytea)");
     execute(&mut s, "BEGIN");
@@ -105,8 +94,7 @@ fn read_only_descriptors_ignore_later_commits_by_other_sessions() {
 
 #[test]
 fn a_rolled_back_exception_block_closes_its_descriptors() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SELECT lo_from_bytea(7003, 'abc'::bytea)");
     let outcome = format!(
         "{:?}",
@@ -130,8 +118,7 @@ fn a_rolled_back_exception_block_closes_its_descriptors() {
 
 #[test]
 fn lo_put_needs_select_and_update() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE lo_w");
     execute(&mut s, "SELECT lo_from_bytea(7004, 'abc'::bytea)");
     execute(&mut s, "GRANT UPDATE ON LARGE OBJECT 7004 TO lo_w");
@@ -149,8 +136,7 @@ fn lo_put_needs_select_and_update() {
 // PG `NumericOnly`: each OID of the list may carry a sign, and the oid input reads the signed value.
 #[test]
 fn a_large_object_grant_takes_signed_oids() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE lo_s");
     execute(&mut s, "SELECT lo_from_bytea(7005, 'x'::bytea)");
     execute(&mut s, "SELECT lo_from_bytea(7006, 'y'::bytea)");
@@ -177,8 +163,7 @@ fn a_large_object_grant_takes_signed_oids() {
 
 #[test]
 fn unlinking_an_object_takes_its_grants_with_it() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE lo_reader");
     execute(&mut s, "SELECT lo_create(7004)");
     execute(&mut s, "GRANT SELECT ON LARGE OBJECT 7004 TO lo_reader");

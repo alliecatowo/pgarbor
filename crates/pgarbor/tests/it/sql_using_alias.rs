@@ -1,12 +1,10 @@
-use crate::support::{execute, session};
-use pgarbor::Database;
+use crate::support::execute;
 
 /// PostgreSQL 18.6: a `USING .. AS x` alias belongs to its join's subtree, so it stays visible to
 /// the joins above it and to nothing beside it.
 #[test]
 fn using_alias_is_visible_to_every_enclosing_join() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for table in ["a(id int)", "b(id int)", "c(x int)", "d(id int)"] {
         execute(&mut s, &format!("CREATE TABLE {table}"));
     }

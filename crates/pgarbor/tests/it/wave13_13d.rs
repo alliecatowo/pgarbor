@@ -1,29 +1,17 @@
 //! Wave 13D integration tests: `subselect:1883` stable-vs-volatile notice counts,
 //! `subselect:1565` Materialize/Subquery Scan output retention, `subselect:2276` & `2478`
 //! join Output ordering, and `subselect:2601` & `2680` PHV wrapping rules.
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
-fn explain_text(s: &mut pgarbor::Session, sql: &str) -> String {
-    rows(s, sql)
-        .into_iter()
-        .flatten()
-        .map(|d| match d {
-            Datum::Text(t) => t,
-            other => panic!("expected text line in EXPLAIN output, got {other:?}"),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::explain_text;
 
 /// `subselect:1883` (and `1855`): a STABLE function in GROUP BY + outer `WHERE ss.v`
 /// runs in both the scan Filter and the output projection (2 NOTICEs per qualifying row),
 /// whereas a VOLATILE function stays above the aggregate (1 NOTICE per row).
 #[test]
 fn subselect_1883_stable_vs_volatile_tattle_notices() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE tenk1 (unique1 int, ten int);
@@ -61,8 +49,7 @@ fn subselect_1883_stable_vs_volatile_tattle_notices() {
 /// `subselect:1565`: Materialize over Filter -> Subquery Scan preserves both output columns.
 #[test]
 fn subselect_1565_materialize_keeps_subquery_scan_columns() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE int4_tbl (f1 int);
@@ -84,8 +71,7 @@ fn subselect_1565_materialize_keeps_subquery_scan_columns() {
 /// `subselect:2276` and `subselect:2478`: join Output ordering follows parent need order.
 #[test]
 fn subselect_2276_and_2478_join_output_order() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE tenk1 (unique1 int, ten int, fivethous int);
@@ -124,8 +110,7 @@ fn subselect_2276_and_2478_join_output_order() {
 /// is not double-wrapped, while a PHV across an additional outer join still wraps.
 #[test]
 fn subselect_2601_and_2680_phv_wrapping_and_rows() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE int8_tbl (q1 int8, q2 int8);

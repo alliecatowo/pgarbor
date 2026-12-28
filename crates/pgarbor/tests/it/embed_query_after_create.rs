@@ -3,16 +3,12 @@
 //! catalog and the table are read under that snapshot, as `simple_query` and the extended protocol do.
 //! Results are those PostgreSQL 18.7 gives for these statements.
 
-use pgarbor::{Database, FormatCode, MemChannel, Session, SessionOptions, StatementResult};
+use pgarbor::{FormatCode, MemChannel, SessionOptions, StatementResult};
 use pgarbor_types::Datum;
 
 const INT4: u32 = 23;
 
-fn session() -> (Database, Session) {
-    let db = Database::in_memory().expect("create");
-    let s = db.session("main", SessionOptions::default()).expect("session");
-    (db, s)
-}
+use crate::support::open_main as session;
 
 fn rows_of(result: StatementResult) -> Vec<Vec<Datum>> {
     match result {
@@ -130,8 +126,7 @@ fn query_in_block_after_error_is_refused_until_rollback() {
 
 #[test]
 fn query_in_second_session_sees_table_created_by_first() {
-    let db = Database::in_memory().expect("create");
-    let mut first = db.session("main", SessionOptions::default()).expect("session");
+    let (db, mut first) = crate::support::open_main();
     let mut second = db.session("main", SessionOptions::default()).expect("session");
     first.simple_query("CREATE TABLE t(a int); INSERT INTO t VALUES (9)").expect("create");
     let rows = rows_of(second.query("SELECT a FROM t WHERE a = $1", &[Datum::Int4(9)]).expect("second session"));

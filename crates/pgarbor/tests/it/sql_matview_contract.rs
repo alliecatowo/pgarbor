@@ -4,11 +4,7 @@ use crate::support;
 use pgarbor::{Database, Session};
 use support::*;
 
-fn run(session: &mut Session, statements: &[&str]) {
-    for sql in statements {
-        session.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-    }
-}
+use crate::support::execute_all as run;
 
 fn one(session: &mut Session, sql: &str) -> Vec<String> {
     rows(session, sql).into_iter().map(|r| format!("{r:?}")).collect()
@@ -32,8 +28,7 @@ fn two_schemas(session: &mut Session) {
 
 #[test]
 fn refresh_keeps_creation_relations_when_search_path_changes() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     two_schemas(&mut s);
     run(&mut s, &[
         "CREATE MATERIALIZED VIEW public.mv AS SELECT a FROM src",
@@ -50,8 +45,7 @@ fn refresh_keeps_creation_relations_when_search_path_changes() {
 
 #[test]
 fn refresh_follows_renamed_and_moved_sources() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     two_schemas(&mut s);
     run(&mut s, &[
         "CREATE MATERIALIZED VIEW public.mv AS SELECT a FROM src",
@@ -73,8 +67,7 @@ fn refresh_follows_renamed_and_moved_sources() {
 
 #[test]
 fn refresh_keeps_functions_types_and_same_named_sources_apart() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     two_schemas(&mut s);
     run(&mut s, &[
         "CREATE TYPE mood AS ENUM ('ok')",
@@ -91,8 +84,7 @@ fn refresh_keeps_functions_types_and_same_named_sources_apart() {
 
 #[test]
 fn refresh_restricts_search_path_and_restores_it_after_success_and_error() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, &[
         "CREATE SCHEMA app",
         "CREATE TABLE app.flag (fail bool)",
@@ -122,8 +114,7 @@ fn refresh_restricts_search_path_and_restores_it_after_success_and_error() {
 
 #[test]
 fn function_body_cannot_use_the_caller_path_and_failure_keeps_rows() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, &[
         "CREATE TABLE t (a int)",
         "INSERT INTO t VALUES (1)",
@@ -137,8 +128,7 @@ fn function_body_cannot_use_the_caller_path_and_failure_keeps_rows() {
 
 #[test]
 fn refresh_evaluates_domain_checks_and_table_expressions_written_under_the_caller_path() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, &[
         "CREATE FUNCTION positive(int) RETURNS bool IMMUTABLE LANGUAGE sql AS 'SELECT $1 > 0'",
         "CREATE DOMAIN pos AS int CHECK (positive(VALUE))",
@@ -154,16 +144,14 @@ fn refresh_evaluates_domain_checks_and_table_expressions_written_under_the_calle
 
 #[test]
 fn set_config_and_saved_settings_keep_a_list_value_verbatim() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, &["SELECT set_config('search_path', 'app, public', false)"]);
     assert_eq!(one(&mut s, "SHOW search_path"), one(&mut s, "SELECT 'app, public'::text"));
 }
 
 #[test]
 fn renaming_a_source_keeps_views_bound_from_another_search_path() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     two_schemas(&mut s);
     run(&mut s, &[
         "CREATE TYPE mood AS ENUM ('ok')",
@@ -197,8 +185,7 @@ fn refresh_finds_a_sequence_named_without_a_schema() {
 
 #[test]
 fn concurrent_refresh_tells_apart_values_that_print_alike() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, &[
         "SET extra_float_digits = 0",
         "CREATE TABLE src (x float8)",
@@ -212,8 +199,7 @@ fn concurrent_refresh_tells_apart_values_that_print_alike() {
 
 #[test]
 fn refresh_larger_than_the_spool_memory_keeps_every_row_and_reads_the_old_contents() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, &[
         "CREATE TABLE t (a int)",
         "INSERT INTO t SELECT generate_series(1, 6000)",
@@ -234,8 +220,7 @@ fn refresh_larger_than_the_spool_memory_keeps_every_row_and_reads_the_old_conten
 
 #[test]
 fn refresh_runs_each_index_predicate_and_expression_once_per_row() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, &[
         "CREATE FUNCTION p(a int[]) RETURNS bool IMMUTABLE LANGUAGE plpgsql AS \
          $$ BEGIN RAISE NOTICE 'p %', a[1]; RETURN a[1] > 1; END $$",

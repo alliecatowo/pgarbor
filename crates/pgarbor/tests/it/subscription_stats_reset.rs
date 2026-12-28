@@ -1,13 +1,11 @@
 //! `pg_stat_reset_subscription_stats` sets `stats_reset` in `pg_stat_subscription_stats`; PostgreSQL
 //! 18.6 shows NULL before the first reset and refuses OID 0 with 22023.
 
-use crate::support::{rows, session};
-use pgarbor::Database;
+use crate::support::rows;
 
 #[test]
 fn resetting_subscription_statistics_records_the_time() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE SUBSCRIPTION sub CONNECTION 'dbname=none' PUBLICATION p WITH (connect = false, slot_name = NONE)")
         .expect("subscription");
     let mut unset = |sql: &str| {

@@ -17,8 +17,7 @@ fn noise(n: usize) -> String {
 
 #[test]
 fn an_entry_is_measured_after_compression() {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE t(a int, b text); CREATE INDEX i ON t(b)").expect("setup");
     for value in ["repeat('abcdefgh', 400)".to_owned(), "repeat('a', 200000)".to_owned(), noise(2240), noise(2560)] {
         s.simple_query(&format!("INSERT INTO t VALUES (1, {value})")).unwrap_or_else(|e| panic!("{value}: {e:?}"));
@@ -69,8 +68,7 @@ fn long_keys_are_found_ordered_and_unique() {
 /// oversized INCLUDE value from the btree limit.
 #[test]
 fn an_include_column_counts_toward_the_entry_size() {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE t(a int, c text); CREATE INDEX i ON t(a) INCLUDE (c)").expect("setup");
     let error = s.simple_query(&format!("INSERT INTO t VALUES (1, {})", noise(4160))).expect_err("too long");
     assert_eq!(error.sqlstate.code(), "54000");
@@ -81,8 +79,7 @@ fn an_include_column_counts_toward_the_entry_size() {
 /// PostgreSQL's grammar puts TABLESPACE after INCLUDE and WITH and before WHERE.
 #[test]
 fn tablespace_stands_after_include_and_with_in_create_index() {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE ti(a int, b int)").expect("setup");
     let error = s.simple_query("CREATE INDEX ON ti (a) TABLESPACE pg_default INCLUDE (b)").expect_err("misplaced include");
     assert_eq!(error.sqlstate.code(), "42601");

@@ -1,14 +1,12 @@
 //! The constructor of a range type of the user is folded while planning, so `<@` of its result becomes
 //! comparisons. Expected plans are from PostgreSQL 18.7.
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn containment_in_a_constructed_range_is_two_comparisons() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE textrange_supp AS RANGE (subtype = text, subtype_opclass = text_pattern_ops)");
     execute(&mut s, "CREATE TABLE t (t text)");
     execute(&mut s, "INSERT INTO t VALUES ('a'), ('c'), ('d')");

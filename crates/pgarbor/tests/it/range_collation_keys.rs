@@ -1,12 +1,10 @@
 //! A range is keyed by the collation of its range type, as its operators compare it.
 use crate::support;
-use pgarbor::Database;
-use support::{execute, seen, session};
+use support::{execute, seen};
 
 #[test]
 fn an_index_scan_orders_ranges_as_a_seq_scan_does() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TYPE er AS RANGE (subtype = text, collation = \"en-x-icu\")");
     execute(s, "CREATE TABLE t(id int, r er)");
@@ -19,8 +17,7 @@ fn an_index_scan_orders_ranges_as_a_seq_scan_does() {
 
 #[test]
 fn equal_ranges_over_a_nondeterministic_collation_are_one_key() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)");
     execute(s, "CREATE TYPE cr AS RANGE (subtype = text, collation = ci)");

@@ -4,11 +4,10 @@ use crate::support;
 
 use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 fn setup() -> (Database, Session) {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE log(n serial, m text);
@@ -180,15 +179,7 @@ fn setup_view(s: &mut Session) {
     );
 }
 
-fn texts(s: &mut Session, sql: &str) -> Vec<String> {
-    rows(s, sql)
-        .into_iter()
-        .map(|r| match &r[0] {
-            Datum::Text(t) => t.to_string(),
-            other => panic!("not text: {other:?}"),
-        })
-        .collect()
-}
+use crate::support::explain_first_col as texts;
 
 #[test]
 fn instead_of_triggers_replace_update_and_delete_of_a_view() {
@@ -242,8 +233,7 @@ fn suppress_redundant_updates_keeps_columns_after_a_dropped_one_in_place() {
 
 #[test]
 fn suppress_redundant_updates_ignores_uncomputed_generated_columns() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE d(gone int, a int, b int GENERATED ALWAYS AS (a * 2) STORED);
@@ -258,8 +248,7 @@ fn suppress_redundant_updates_ignores_uncomputed_generated_columns() {
 
 #[test]
 fn tsvector_update_trigger_rebuilds_after_a_dropped_column() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE m(gone int, body text, tsv tsvector);
@@ -420,8 +409,7 @@ fn a_star_in_a_values_row_expands_to_the_columns_of_the_row() {
 
 #[test]
 fn instead_of_triggers_receive_the_rows_an_update_or_delete_reads_from_a_view() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE base(id int, n int);
@@ -488,8 +476,7 @@ fn information_schema_trigger_statement_preserves_arguments() {
 
 #[test]
 fn user_trigger_order_includes_referential_integrity_checks() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p(a int primary key); CREATE TABLE c(a int references p(a));
         CREATE FUNCTION backfill() RETURNS trigger LANGUAGE plpgsql AS $$
           BEGIN INSERT INTO p VALUES (NEW.a); RETURN NEW; END $$;

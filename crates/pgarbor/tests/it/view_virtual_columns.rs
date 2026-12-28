@@ -1,13 +1,11 @@
 //! A view over VIRTUAL generated columns names the columns (expected values from PostgreSQL 18.6).
-use pgarbor::Database;
 use pgarbor_types::Datum;
 
-use crate::support::{execute, rows, session};
+use crate::support::{execute, rows};
 
 #[test]
 fn view_definition_keeps_virtual_column_names() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE t(a int, b int GENERATED ALWAYS AS (a * 2) VIRTUAL)");
     execute(s, "CREATE VIEW v AS SELECT b FROM t");
@@ -20,8 +18,7 @@ fn view_definition_keeps_virtual_column_names() {
 
 #[test]
 fn printed_and_rewritten_definitions_name_virtual_columns() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE t(a int, g int GENERATED ALWAYS AS (a * 2) VIRTUAL)");
     execute(s, "CREATE VIEW v AS SELECT g FROM t WHERE g > 1");

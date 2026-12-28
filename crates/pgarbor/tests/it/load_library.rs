@@ -1,18 +1,14 @@
 //! `LOAD`, reserved setting prefixes and the temporary namespace made by asking for the current schema.
 //! Expectations recorded from PostgreSQL 18.6.
 use crate::support::{execute, rows, session};
-use pgarbor::{Database, Session};
+use pgarbor::Database;
 use pgarbor_types::Datum;
 
-fn is_error(s: &mut Session, sql: &str, state: &str, message: &str) {
-    let e = s.simple_query(sql).expect_err(sql);
-    assert_eq!((e.sqlstate.code(), e.message.as_str()), (state, message), "{sql}");
-}
+use crate::support::assert_fails as is_error;
 
 #[test]
 fn load_reserves_the_prefix_of_plpgsql() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SET plpgsql.extra_foo_warnings = true");
     execute(&mut s, "LOAD 'plpgsql'");
     let gone = "unrecognized configuration parameter \"plpgsql.extra_foo_warnings\"";
@@ -39,8 +35,7 @@ fn load_reserves_the_prefix_of_plpgsql() {
 /// The settings PL/pgSQL defines keep their values when it is loaded, and are set as before.
 #[test]
 fn loading_plpgsql_keeps_the_settings_it_defines() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SET plpgsql.print_strict_params = on");
     execute(&mut s, "LOAD 'plpgsql'");
     execute(&mut s, "SET plpgsql.extra_errors = 'too_many_rows'");
@@ -50,8 +45,7 @@ fn loading_plpgsql_keeps_the_settings_it_defines() {
 
 #[test]
 fn running_plpgsql_reserves_its_prefix() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "DO $$BEGIN END$$");
     let reserved = "invalid configuration parameter name \"plpgsql.nosuch\"";
     is_error(&mut s, "SELECT set_config('plpgsql.nosuch', '1', false)", "42602", reserved);
@@ -72,8 +66,7 @@ fn asking_for_the_current_schema_makes_the_temporary_one() {
 
 #[test]
 fn settings_have_their_flags() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let sql = "SELECT pg_settings_get_flags('Work_Mem')::text, pg_settings_get_flags('default_statistics_target')::text, \
         pg_settings_get_flags('does_not_exist') IS NULL";
     let text = |t: &str| Datum::Text(t.to_string());
@@ -82,8 +75,7 @@ fn settings_have_their_flags() {
 
 #[test]
 fn another_sessions_temporary_table_is_not_read_or_changed() {
-    let db = Database::in_memory().expect("create");
-    let mut owner = session(&db, "main");
+    let (db, mut owner) = crate::support::open_main();
     execute(&mut owner, "CREATE TEMP TABLE ot (a int PRIMARY KEY)");
     let mut s = session(&db, "main");
     let found = rows(&mut s, "SELECT relnamespace::regnamespace::text FROM pg_class WHERE relname = 'ot'");
@@ -106,8 +98,7 @@ fn another_sessions_temporary_table_is_not_read_or_changed() {
 /// CLUSTER and the sequence functions fail while a plain EXPLAIN shows a plan.
 #[test]
 fn another_sessions_temporary_relations_are_refused_where_they_are_read() {
-    let db = Database::in_memory().expect("create");
-    let mut owner = session(&db, "main");
+    let (db, mut owner) = crate::support::open_main();
     execute(&mut owner, "CREATE TEMP TABLE ot (a int PRIMARY KEY)");
     execute(&mut owner, "CREATE TEMP SEQUENCE os");
     let mut s = session(&db, "main");

@@ -1,13 +1,11 @@
 //! `EXPLAIN (VERBOSE)` of MERGE with RETURNING (output line from PostgreSQL 18.6).
-use pgarbor::Database;
 use pgarbor_types::Datum;
 
-use crate::support::{execute, rows, session};
+use crate::support::{execute, rows};
 
 #[test]
 fn returning_list_of_merge_is_shown() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE tt(a int)");
     let plan = rows(

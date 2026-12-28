@@ -1,8 +1,8 @@
 //! Grouped and windowed queries that the recorded cases do not reach. Expected results are PostgreSQL
 //! 18.6's.
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
-use crate::support::{execute, rows, seen, session};
+use crate::support::{execute, rows, seen};
 
 const TABLE: &str = "CREATE TABLE t(id int, a int, b text, v numeric);
     INSERT INTO t VALUES (1,1,'x',1.5),(2,2,'y',2),(3,2,'z',null),(4,null,'x',4)";
@@ -17,8 +17,7 @@ fn texts(s: &mut Session, query: &str) -> String {
 
 #[test]
 fn window_functions_read_the_rows_of_grouping_sets() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, TABLE);
     for (query, expected) in [
         ("SELECT a, rank() OVER (ORDER BY sum(id)) FROM t GROUP BY CUBE (a) ORDER BY 1, 2", "(1,1) (2,3) (,2) (,4)"),
@@ -40,8 +39,7 @@ fn window_functions_read_the_rows_of_grouping_sets() {
 
 #[test]
 fn a_sub_select_may_stand_in_an_aggregate_a_grouping_key_or_a_window_call() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, TABLE);
     execute(&mut s, "CREATE TABLE u(id int, a int, c text); INSERT INTO u VALUES (1,1,'x'),(2,2,'q'),(3,5,'r')");
     for (query, expected) in [
@@ -71,8 +69,7 @@ fn a_sub_select_may_stand_in_an_aggregate_a_grouping_key_or_a_window_call() {
 
 #[test]
 fn operators_bind_tighter_than_the_not_before_exists() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, TABLE);
     for (query, expected) in [
         ("SELECT NOT EXISTS (SELECT 1) IS NULL", "(t)"),
@@ -86,8 +83,7 @@ fn operators_bind_tighter_than_the_not_before_exists() {
 
 #[test]
 fn a_parenthesized_list_in_group_by_is_several_keys() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, TABLE);
     for (query, expected) in [
         ("SELECT a, count(*) FROM t GROUP BY (a, id) ORDER BY 1, 2", "(1,1) (2,1) (2,1) (,1)"),
@@ -111,8 +107,7 @@ fn a_parenthesized_list_in_group_by_is_several_keys() {
 
 #[test]
 fn records_and_arrays_of_records_compare_by_their_declared_column_types() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE g(s int, d int); INSERT INTO g VALUES (1, 2), (2, 1)");
     for (query, expected) in [
         (
@@ -148,8 +143,7 @@ fn records_and_arrays_of_records_compare_by_their_declared_column_types() {
 
 #[test]
 fn a_grouping_key_without_columns_is_null_only_as_the_grouping_target() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, TABLE);
     for (query, expected) in [
         ("SELECT now() IS NULL, count(*) FROM t GROUP BY GROUPING SETS ((now()), ())", "(f,4) (f,4)"),
@@ -167,8 +161,7 @@ fn a_grouping_key_without_columns_is_null_only_as_the_grouping_target() {
 
 #[test]
 fn grouping_in_a_window_key_names_its_own_argument() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, TABLE);
     let query = "SELECT grouping(b), grouping(a), count(*) OVER (PARTITION BY grouping(a)), count(*) OVER (PARTITION BY grouping(b)) \
                  FROM t GROUP BY GROUPING SETS ((a), (a, b), ()) ORDER BY 2, 1";
@@ -177,8 +170,7 @@ fn grouping_in_a_window_key_names_its_own_argument() {
 
 #[test]
 fn a_view_keeps_grouping_and_the_form_of_its_group_by() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, TABLE);
     for (query, group_by) in [
         ("SELECT a, GROUPING(a, b) FROM t GROUP BY ROLLUP(a, b)", "ROLLUP(a, b)"),

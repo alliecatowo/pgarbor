@@ -2,7 +2,7 @@
 use crate::support;
 use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 /// The `int8alias1` type of PostgreSQL's equivclass test, with its equality operator.
 fn make_int8alias1(s: &mut pgarbor::Session) {
@@ -23,8 +23,7 @@ fn make_int8alias1(s: &mut pgarbor::Session) {
 
 #[test]
 fn added_member_of_builtin_family_is_listed_and_others_stay() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     make_int8alias1(&mut s);
     execute(&mut s, "ALTER OPERATOR FAMILY integer_ops USING btree ADD OPERATOR 3 = (int8alias1, int8alias1)");
     assert_eq!(
@@ -55,8 +54,7 @@ fn added_member_of_builtin_family_is_listed_and_others_stay() {
 
 #[test]
 fn duplicate_member_of_builtin_family_is_refused() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let error = s
         .simple_query("ALTER OPERATOR FAMILY integer_ops USING btree ADD OPERATOR 3 = (int4, int4)")
         .unwrap_err();
@@ -68,8 +66,7 @@ fn duplicate_member_of_builtin_family_is_refused() {
 
 #[test]
 fn built_in_members_cannot_be_dropped() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let error = s
         .simple_query("ALTER OPERATOR FAMILY integer_ops USING btree DROP OPERATOR 3 (int4, int2)")
         .unwrap_err();
@@ -102,8 +99,7 @@ const ALIAS: &str = "
 
 #[test]
 fn added_equality_derives_and_searches_the_index() {
-    let db = Database::in_memory().expect("create");
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, ALIAS);
     let lines = |s: &mut pgarbor::Session, sql: &str| -> Vec<String> {
         rows(s, sql).into_iter().map(|r| format!("{:?}", r[0])).collect()
@@ -124,8 +120,7 @@ fn added_equality_derives_and_searches_the_index() {
 
 #[test]
 fn an_added_operator_that_differs_from_the_comparison_decides() {
-    let db = Database::in_memory().expect("create");
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE FUNCTION c(int4, oid) RETURNS int4 LANGUAGE internal IMMUTABLE STRICT AS 'btint4cmp';

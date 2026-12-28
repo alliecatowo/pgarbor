@@ -1,21 +1,10 @@
 //! Wave 13 lane 13B integration tests covering `select_parallel:697`,
 //! `partition_aggregate:1466,1500`, and `partition_prune:3601,3621,4373,4766,4779,4949`.
 
-use crate::support::{execute, rows, session};
-use pgarbor::{Database, OpenOptions, Session};
-use pgarbor_types::Datum;
+use crate::support::{execute, session};
+use pgarbor::{Database, OpenOptions};
 
-fn explain_text(s: &mut Session, sql: &str) -> String {
-    rows(s, sql)
-        .into_iter()
-        .flatten()
-        .map(|d| match d {
-            Datum::Text(t) => t,
-            other => panic!("expected text line in EXPLAIN output, got {other:?}"),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::explain_text;
 
 /// `select_parallel:697`: lateral join qual stays on `Subquery Scan on t2` instead of
 /// pushing down into `Seq Scan on tenk2 t2_1` (PG 18.7 `allpaths.c` `qual_is_pushdown_safe`).
@@ -96,8 +85,7 @@ fn partition_aggregate_1466_1500_names_parallel_append_children_1_to_3() {
 /// `stable_qual_pruning_1`.
 #[test]
 fn partition_prune_3601_3621_renumbers_surviving_alias_after_start_prune() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE stable_qual_pruning (a timestamp) PARTITION BY RANGE (a);
@@ -158,8 +146,7 @@ fn partition_prune_4373_orders_initplan_2_before_initplan_1() {
 /// post-prune aliases and `Sort Key: a`.
 #[test]
 fn partition_prune_4766_4779_4949_match_pg187_plans() {
-    let db = Database::in_memory().expect("in_memory");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "SET plan_cache_mode = force_generic_plan;

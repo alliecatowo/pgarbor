@@ -1,7 +1,6 @@
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 fn explain_lines(s: &mut pgarbor::Session, sql: &str) -> Vec<String> {
     rows(s, &format!("EXPLAIN (COSTS OFF) {sql}"))
@@ -18,8 +17,7 @@ fn explain_lines(s: &mut pgarbor::Session, sql: &str) -> Vec<String> {
 /// removable inner unique left joins to be eliminated (PG `join.out` 3279, 3294).
 #[test]
 fn redundant_antijoin_null_quals_allow_left_join_removal() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE tbl_anti_pk (a int primary key);
@@ -50,8 +48,7 @@ fn redundant_antijoin_null_quals_allow_left_join_removal() {
 /// above the join (PG `join.out` 8860, 8875, 8890).
 #[test]
 fn self_join_elimination_expression_unique_index_count() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE emp1 (id int primary key);
@@ -79,8 +76,7 @@ fn self_join_elimination_expression_unique_index_count() {
 /// `generate_series` (PG `join.out` 4768).
 #[test]
 fn memoize_suppressed_for_const_lateral_generate_series() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE onerow (x int);
@@ -105,8 +101,7 @@ fn memoize_suppressed_for_const_lateral_generate_series() {
 /// a non-partitionwise join (PG `partition_join.out` 549).
 #[test]
 fn partitionwise_join_lateral_tablesample() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "SET enable_partitionwise_join = true;
@@ -137,8 +132,7 @@ fn partitionwise_join_lateral_tablesample() {
 /// Out-of-range inequality predicates on analyzed tables use histogram clamping cleanly.
 #[test]
 fn analyzed_out_of_range_histogram_inequality() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE hist_t (x int);

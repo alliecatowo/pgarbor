@@ -3,13 +3,11 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, session};
+use support::execute;
 
 #[test]
 fn retyping_the_column_reports_the_merge_again() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE c1 (a float CHECK (a > 0), b float)");
     execute(&mut s, "CREATE TABLE c2 () INHERITS (c1)");
     execute(&mut s, "ALTER TABLE c2 ADD CONSTRAINT bm CHECK (b > 1)");

@@ -1,12 +1,10 @@
 //! The row a SQL function returns, as a named composite or as OUT parameters; values from PostgreSQL 18.7.
 
-use crate::support::{seen, session};
-use pgarbor::Database;
+use crate::support::seen;
 
 #[test]
 fn a_row_is_converted_to_a_composite_result_and_kept_as_a_record_result() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "create type ct as (a int, b numeric);
          create function fc() returns ct language sql as 'select (1,2)';

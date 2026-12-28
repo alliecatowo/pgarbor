@@ -1,12 +1,9 @@
 //! Hash partitions by the operator classes of users. Values from PostgreSQL 18.6 (its own test `hash_part`).
 use crate::support;
-use pgarbor::{Database, Datum, Session};
-use support::{execute, rows, session};
+use pgarbor::{Datum, Session};
+use support::{execute, rows};
 
-fn fails(s: &mut Session, sql: &str, code: &str, message: &str) {
-    let err = s.simple_query(sql).expect_err(sql);
-    assert_eq!((err.sqlstate.code(), err.message.as_str()), (code, message), "{sql}");
-}
+use crate::support::assert_fails as fails;
 
 fn classes(s: &mut Session) {
     execute(s, "CREATE FUNCTION hash_noop(value int4, seed int8) RETURNS int8 LANGUAGE sql STRICT IMMUTABLE AS 'SELECT value + seed'");
@@ -21,8 +18,7 @@ fn classes(s: &mut Session) {
 
 #[test]
 fn a_users_hash_function_decides_the_partition() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     classes(s);
     execute(s, "CREATE TABLE h (a int, b text, c int) PARTITION BY HASH (a noop_ops, b length_ops)");
@@ -40,8 +36,7 @@ fn a_users_hash_function_decides_the_partition() {
 
 #[test]
 fn satisfies_hash_partition_checks_its_arguments() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     classes(s);
     execute(s, "CREATE TABLE plain (a int)");
@@ -70,8 +65,7 @@ fn satisfies_hash_partition_checks_its_arguments() {
 
 #[test]
 fn a_class_without_an_extended_hash_function_has_no_partitions() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE FUNCTION plain_hash(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1'");
     execute(s, "CREATE OPERATOR CLASS plain_ops FOR TYPE int4 USING hash AS OPERATOR 1 =, FUNCTION 1 plain_hash(int)");
