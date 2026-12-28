@@ -238,6 +238,11 @@ pub(crate) fn process_grouping_exprs(
     Ok(BoundExpr::new(ExprKind::Grouping(Box::new(g)), ty))
 }
 
+/// Scratch flag set while planning the body of a `SubLink` inside `make_subplan_with_top` so
+/// `planner.rs` gates outer-parameter pseudoconstants (e.g. `t2.a = t1.a` in `join:8262`) without
+/// changing `FROM`-subquery `Filter:` placement (`join:4744, 4768, 6512, 8926, 8985`).
+pub(crate) const IN_SUBPLAN: &str = "in_subplan";
+
 fn make_subplan_with_top(
     st: &mut PlannerState,
     sl: SubLink,
@@ -400,7 +405,16 @@ fn plan_one_sublink_with_top(
         st.level_stack.push(st.cur_level);
     }
     let tested = (kind == SubLinkKind::Exists).then(|| without_output(&subquery)).flatten();
+    let saved_in_subplan = st.scratch.insert(IN_SUBPLAN, 1);
     let planned = planner::plan_query_share(&mut *st, tested.as_ref().unwrap_or(&*subquery), fraction);
+    match saved_in_subplan {
+        Some(v) => {
+            st.scratch.insert(IN_SUBPLAN, v);
+        }
+        None => {
+            st.scratch.remove(IN_SUBPLAN);
+        }
+    }
     st.level_stack = around;
     let mut root = planned?;
     let mut corr = Correlation::default();
@@ -423,7 +437,12 @@ fn plan_one_sublink_with_top(
     let n_params = corr.args.len() as u32;
     // PG `build_subplan`: `splan->parParam` contains only parameters from the level that owns the sub-plan.
     // A sub-plan whose parameters all come from enclosing levels is still an InitPlan (indirectly correlated).
-    let unrelated = corr.args.iter().all(|a| matches!(&a.kind, ExprKind::Column(c) if c.levels_up > 0));
+    // Exception: branches of a flattened `LATERAL UNION ALL` subquery belong to the enclosing level in PG
+    // (`flatten_simple_union_all`), so `levels_up == 1` references are local `SubPlan` params (`join:7239`).
+    let in_lateral_union = st.lateral_setop_branches.contains(&st.cur_level);
+    let unrelated = corr.args.iter().all(|a| {
+        matches!(&a.kind, ExprKind::Column(c) if c.levels_up > 0 && !(in_lateral_union && c.levels_up == 1))
+    });
     let is_initplan = unrelated;
     // PG `make_subplan` + `convert_EXISTS_to_ANY`: for a simple correlated EXISTS, also evaluate
     // converting it to an uncorrelated hashed ANY subplan with `unknown_eq_false = true` (NULL

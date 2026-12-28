@@ -122,25 +122,25 @@ pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan>
             QueryBody::Select(sel) if q.locking.is_empty() => {
                 let inlined = cte::inline_simple_ctes(st, sel);
                 let sel = inlined.as_ref().unwrap_or(sel);
+                let listed = crate::values_any::convert_select(st, sel)?;
+                let sel = listed.as_ref().unwrap_or(sel);
                 let sublinked = semijoin::pull_up_subquery_sublinks(st, sel)?;
                 let sel = sublinked.as_ref().unwrap_or(sel);
+                let lifted = semijoin::pull_up_into_from(st, sel)?;
+                let sel = lifted.as_ref().unwrap_or(sel);
+                let inlined_after = if lifted.is_some() { cte::inline_simple_ctes(st, sel) } else { None };
+                let sel = inlined_after.as_ref().unwrap_or(sel);
                 match pull_up::pull_up_subqueries(st, sel)? {
                     Some(sel) => {
                         pulled = BoundQuery { body: QueryBody::Select(Box::new(sel)), ..q.clone() };
                         &pulled
                     }
-                    None => match sublinked {
+                    None => match inlined_after.or(lifted).or(sublinked).or(listed).or(inlined) {
                         Some(sel) => {
                             pulled = BoundQuery { body: QueryBody::Select(Box::new(sel)), ..q.clone() };
                             &pulled
                         }
-                        None => match inlined {
-                            Some(sel) => {
-                                pulled = BoundQuery { body: QueryBody::Select(Box::new(sel)), ..q.clone() };
-                                &pulled
-                            }
-                            None => q,
-                        },
+                        None => q,
                     },
                 }
             }
@@ -1037,6 +1037,24 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 None
             };
             let is_dml_view_target = st.changed_scan == Some((st.current_level(), rt_index));
+            if entry.lateral {
+                let mut refs = Vec::new();
+                let mut qcopy = (**query).clone();
+                let _ = pgarbor_sql::binder::rule_walk::walk_query(&mut qcopy, 0, &mut |e, depth| {
+                    if let ExprKind::Column(c) = &e.kind
+                        && c.levels_up == depth + 1
+                    {
+                        let col = BoundExpr::column(0, c.rt_index, c.attnum, e.ty).collated(e.collation);
+                        if !refs.contains(&col) {
+                            refs.push(col);
+                        }
+                    }
+                    Ok(false)
+                });
+                if !refs.is_empty() {
+                    st.lateral_reads.insert((st.current_level(), rt_index), refs);
+                }
+            }
             let saved_vm = if is_dml_view_target {
                 st.scratch.insert(DML_VIEW_ROWMARKS, 1)
             } else {
@@ -1054,6 +1072,20 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 }
             }
             let mut plan = built?;
+            if entry.lateral && matches!(query.body, QueryBody::SetOp(_)) {
+                fn mark_setop_branches(plan: &LogicalPlan, out: &mut std::collections::HashSet<u32>) {
+                    match &plan.node {
+                        LogicalNode::SetOp(s) => {
+                            mark_setop_branches(&s.left, out);
+                            mark_setop_branches(&s.right, out);
+                        }
+                        _ => {
+                            out.insert(plan.level);
+                        }
+                    }
+                }
+                mark_setop_branches(&plan, &mut st.lateral_setop_branches);
+            }
             if let LogicalNode::Project(project) = &mut plan.node
                 && let LogicalNode::LockRows(lock) = &mut project.input.node
             {
