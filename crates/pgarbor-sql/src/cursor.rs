@@ -133,13 +133,39 @@ struct FastCursor<'a> {
     sql: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    line: u64,
+    line_start: usize,
+    saw_insert: bool,
 }
 
 impl<'a> FastCursor<'a> {
     #[inline]
     fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b' ' | b'\t') {
-            self.pos += 1;
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' => self.pos += 1,
+                b'\n' => {
+                    self.pos += 1;
+                    self.line += 1;
+                    self.line_start = self.pos;
+                }
+                _ => break,
+            }
+        }
+    }
+
+    #[inline]
+    fn skip_ws_and_semis(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b';' => self.pos += 1,
+                b'\n' => {
+                    self.pos += 1;
+                    self.line += 1;
+                    self.line_start = self.pos;
+                }
+                _ => break,
+            }
         }
     }
 
@@ -150,9 +176,10 @@ impl<'a> FastCursor<'a> {
 
     #[inline]
     fn span(&self, start: usize, end: usize) -> Span {
+        let base = self.line_start;
         Span::new(
-            sqlparser::tokenizer::Location::new(1, (start + 1) as u64),
-            sqlparser::tokenizer::Location::new(1, (end + 1) as u64),
+            sqlparser::tokenizer::Location::new(self.line, (start - base + 1) as u64),
+            sqlparser::tokenizer::Location::new(self.line, (end - base + 1) as u64),
         )
     }
 
@@ -169,8 +196,7 @@ impl<'a> FastCursor<'a> {
     }
 
     #[inline]
-    fn eat_kw(&mut self, kw: &str) -> Option<(usize, usize)> {
-        self.skip_ws();
+    fn eat_kw_here(&mut self, kw: &str) -> Option<(usize, usize)> {
         let kb = kw.as_bytes();
         let end = self.pos + kb.len();
         if end > self.bytes.len() {
@@ -187,6 +213,12 @@ impl<'a> FastCursor<'a> {
         let start = self.pos;
         self.pos = end;
         Some((start, end))
+    }
+
+    #[inline]
+    fn eat_kw(&mut self, kw: &str) -> Option<(usize, usize)> {
+        self.skip_ws();
+        self.eat_kw_here(kw)
     }
 
     #[inline]
@@ -208,6 +240,11 @@ impl<'a> FastCursor<'a> {
 
     #[inline]
     fn parse_ident(&mut self) -> Option<sqlparser::ast::Ident> {
+        self.parse_ident_inner(false)
+    }
+
+    #[inline]
+    fn parse_ident_inner(&mut self, allow_dot_after: bool) -> Option<sqlparser::ast::Ident> {
         self.skip_ws();
         let start = self.pos;
         let first = *self.bytes.get(start)?;
@@ -218,13 +255,16 @@ impl<'a> FastCursor<'a> {
         while i < self.bytes.len() && (self.bytes[i].is_ascii_alphanumeric() || self.bytes[i] == b'_') {
             i += 1;
         }
-        // Reject `$` (dollar-quoted or PG ident continuation), `.` (schema qualified), or > 63 bytes.
+        // Reject `$` (dollar-quoted or PG ident continuation), `'` (typed literal prefix),
+        // `.` (unless caller handles a single schema qualifier), or > 63 bytes.
         let len = i - start;
         if len == 0 || len > 63 {
             return None;
         }
-        if i < self.bytes.len() && matches!(self.bytes[i], b'$' | b'.' | b'\'') {
-            return None;
+        if let Some(&next) = self.bytes.get(i) {
+            if next == b'$' || next == b'\'' || (next == b'.' && !allow_dot_after) {
+                return None;
+            }
         }
         let mut lower = [0u8; 63];
         for (dst, &src_b) in lower.iter_mut().zip(&self.bytes[start..i]) {
@@ -250,6 +290,152 @@ impl<'a> FastCursor<'a> {
             })
         } else {
             None
+        }
+    }
+
+    #[inline]
+    fn parse_table_name(&mut self) -> Option<sqlparser::ast::ObjectName> {
+        let first = self.parse_ident_inner(true)?;
+        if self.eat_byte(b'.').is_some() {
+            let second = self.parse_ident_inner(false)?;
+            Some(sqlparser::ast::ObjectName::from(vec![first, second]))
+        } else {
+            Some(sqlparser::ast::ObjectName::from(vec![first]))
+        }
+    }
+
+    #[inline]
+    fn parse_insert_value(&mut self) -> Option<sqlparser::ast::Expr> {
+        self.skip_ws();
+        let start = self.pos;
+        let first = *self.bytes.get(start)?;
+        match first {
+            b'\'' => {
+                let mut i = start + 1;
+                let mut has_escape = false;
+                while i < self.bytes.len() {
+                    let b = self.bytes[i];
+                    if b == b'\'' {
+                        if self.bytes.get(i + 1) == Some(&b'\'') {
+                            has_escape = true;
+                            i += 2;
+                            continue;
+                        }
+                        let val = if !has_escape {
+                            self.sql[start + 1..i].to_string()
+                        } else {
+                            let mut s = String::with_capacity(i - start - 1);
+                            let mut j = start + 1;
+                            while j < i {
+                                if self.bytes[j] == b'\'' {
+                                    s.push('\'');
+                                    j += 2;
+                                } else {
+                                    let seg_start = j;
+                                    while j < i && self.bytes[j] != b'\'' {
+                                        j += 1;
+                                    }
+                                    s.push_str(&self.sql[seg_start..j]);
+                                }
+                            }
+                            s
+                        };
+                        let end = i + 1;
+                        self.pos = end;
+                        return Some(sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
+                            value: sqlparser::ast::Value::SingleQuotedString(val),
+                            span: self.span(start, end),
+                        }));
+                    }
+                    if b < 0x20 || b >= 0x7f || b == b'\\' {
+                        return None;
+                    }
+                    i += 1;
+                }
+                None
+            }
+            b'0'..=b'9' | b'-' | b'+' => {
+                let sign = match first {
+                    b'-' => Some(sqlparser::ast::UnaryOperator::Minus),
+                    b'+' => Some(sqlparser::ast::UnaryOperator::Plus),
+                    _ => None,
+                };
+                let digits_start = if sign.is_some() {
+                    self.pos += 1;
+                    self.skip_ws();
+                    self.pos
+                } else {
+                    start
+                };
+                let d0 = *self.bytes.get(digits_start)?;
+                if !d0.is_ascii_digit() {
+                    return None;
+                }
+                let mut i = digits_start;
+                let mut acc: u64 = 0;
+                while i < self.bytes.len() && self.bytes[i].is_ascii_digit() {
+                    acc = acc.checked_mul(10)?.checked_add((self.bytes[i] - b'0') as u64)?;
+                    i += 1;
+                }
+                let len = i - digits_start;
+                // Reject leading zeros (except "0"), floats, exponents, hex, trailing ident chars.
+                if len > 1 && d0 == b'0' {
+                    return None;
+                }
+                if i < self.bytes.len()
+                    && (self.bytes[i].is_ascii_alphabetic() || matches!(self.bytes[i], b'.' | b'_' | b'$'))
+                {
+                    return None;
+                }
+                let limit = if matches!(sign, Some(sqlparser::ast::UnaryOperator::Minus)) {
+                    (i64::MAX as u64) + 1
+                } else {
+                    i64::MAX as u64
+                };
+                if acc > limit {
+                    return None;
+                }
+                let val = self.sql[digits_start..i].to_string();
+                let val_expr = sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
+                    value: sqlparser::ast::Value::Number(val, false),
+                    span: self.span(digits_start, i),
+                });
+                self.pos = i;
+                Some(match sign {
+                    Some(op) => sqlparser::ast::Expr::UnaryOp { op, expr: Box::new(val_expr) },
+                    None => val_expr,
+                })
+            }
+            b'N' | b'n' => {
+                let (s, e) = self.eat_kw_here("NULL")?;
+                Some(sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
+                    value: sqlparser::ast::Value::Null,
+                    span: self.span(s, e),
+                }))
+            }
+            b'T' | b't' => {
+                let (s, e) = self.eat_kw_here("TRUE")?;
+                Some(sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
+                    value: sqlparser::ast::Value::Boolean(true),
+                    span: self.span(s, e),
+                }))
+            }
+            b'F' | b'f' => {
+                let (s, e) = self.eat_kw_here("FALSE")?;
+                Some(sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
+                    value: sqlparser::ast::Value::Boolean(false),
+                    span: self.span(s, e),
+                }))
+            }
+            b'D' | b'd' => {
+                let (s, e) = self.eat_kw_here("DEFAULT")?;
+                Some(sqlparser::ast::Expr::Identifier(sqlparser::ast::Ident {
+                    value: self.sql[s..e].to_string(),
+                    quote_style: None,
+                    span: self.span(s, e),
+                }))
+            }
+            _ => None,
         }
     }
 
@@ -371,39 +557,73 @@ impl<'a> FastCursor<'a> {
 
     fn parse_insert(&mut self) -> Option<Statement> {
         let (is, ie) = self.eat_kw("INSERT")?;
+        let insert_token = self.kw_attached(is, ie, sqlparser::keywords::Keyword::INSERT);
         self.eat_kw("INTO")?;
-        let table = self.parse_ident()?;
+        let table = self.parse_table_name()?;
         let mut columns = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b'(') {
             self.pos += 1;
             loop {
                 columns.push(sqlparser::ast::ObjectName::from(vec![self.parse_ident()?]));
-                if self.eat_byte(b',').is_some() {
-                    continue;
+                self.skip_ws();
+                match self.peek()? {
+                    b',' => {
+                        self.pos += 1;
+                        continue;
+                    }
+                    b')' => {
+                        self.pos += 1;
+                        break;
+                    }
+                    _ => return None,
                 }
-                self.eat_byte(b')')?;
-                break;
             }
         }
         self.eat_kw("VALUES")?;
-        let lparen = self.eat_byte(b'(')?;
-        let mut row = Vec::new();
-        let rparen = loop {
-            row.push(self.parse_literal()?);
-            if self.eat_byte(b',').is_some() {
-                continue;
+        let mut rows = Vec::new();
+        let mut row_cap = 0usize;
+        loop {
+            let lparen = self.eat_byte(b'(')?;
+            let mut row = Vec::with_capacity(row_cap);
+            let rparen = loop {
+                row.push(self.parse_insert_value()?);
+                self.skip_ws();
+                let next_pos = self.pos;
+                match self.peek()? {
+                    b',' => {
+                        self.pos = next_pos + 1;
+                        continue;
+                    }
+                    b')' => {
+                        self.pos = next_pos + 1;
+                        break self.span(next_pos, self.pos);
+                    }
+                    _ => return None,
+                }
+            };
+            if row_cap == 0 {
+                row_cap = row.len();
             }
-            break self.eat_byte(b')')?;
-        };
-        let values = sqlparser::ast::Values {
-            explicit_row: false,
-            value_keyword: false,
-            rows: vec![sqlparser::ast::Parens {
+            rows.push(sqlparser::ast::Parens {
                 opening_token: self.ch_attached(lparen, Token::LParen),
                 content: row,
                 closing_token: self.ch_attached(rparen, Token::RParen),
-            }],
+            });
+            let after_row = (self.pos, self.line, self.line_start);
+            self.skip_ws();
+            if self.peek() == Some(b',') {
+                self.pos += 1;
+                continue;
+            }
+            (self.pos, self.line, self.line_start) = after_row;
+            break;
+        }
+        self.saw_insert = true;
+        let values = sqlparser::ast::Values {
+            explicit_row: false,
+            value_keyword: false,
+            rows,
         };
         let query = sqlparser::ast::Query {
             with: None,
@@ -418,12 +638,12 @@ impl<'a> FastCursor<'a> {
             pipe_operators: Vec::new(),
         };
         Some(Statement::Insert(sqlparser::ast::Insert {
-            insert_token: self.kw_attached(is, ie, sqlparser::keywords::Keyword::INSERT),
+            insert_token,
             optimizer_hints: Vec::new(),
             or: None,
             ignore: false,
             into: true,
-            table: sqlparser::ast::TableObject::TableName(sqlparser::ast::ObjectName::from(vec![table])),
+            table: sqlparser::ast::TableObject::TableName(table),
             table_alias: None,
             columns,
             overwrite: false,
@@ -449,6 +669,7 @@ impl<'a> FastCursor<'a> {
 
     fn parse_update(&mut self) -> Option<Statement> {
         let (us, ue) = self.eat_kw("UPDATE")?;
+        let update_token = self.kw_attached(us, ue, sqlparser::keywords::Keyword::UPDATE);
         let table = self.parse_ident()?;
         self.eat_kw("SET")?;
         let mut assignments = Vec::new();
@@ -470,7 +691,7 @@ impl<'a> FastCursor<'a> {
         self.eat_byte(b'=')?;
         let where_val = self.parse_literal()?;
         Some(Statement::Update(sqlparser::ast::Update {
-            update_token: self.kw_attached(us, ue, sqlparser::keywords::Keyword::UPDATE),
+            update_token,
             optimizer_hints: Vec::new(),
             table: self.plain_table_factor(table),
             assignments,
@@ -490,6 +711,7 @@ impl<'a> FastCursor<'a> {
 
     fn parse_select(&mut self) -> Option<Statement> {
         let (ss, se) = self.eat_kw("SELECT")?;
+        let select_token = self.kw_attached(ss, se, sqlparser::keywords::Keyword::SELECT);
         let mut projection = Vec::new();
         loop {
             let col = self.parse_ident()?;
@@ -506,7 +728,7 @@ impl<'a> FastCursor<'a> {
         self.eat_byte(b'=')?;
         let where_val = self.parse_literal()?;
         let select = sqlparser::ast::Select {
-            select_token: self.kw_attached(ss, se, sqlparser::keywords::Keyword::SELECT),
+            select_token,
             optimizer_hints: Vec::new(),
             distinct: None,
             select_modifiers: None,
@@ -558,23 +780,16 @@ fn try_fast_parse_simple(sql: &str, lexing: Lexing) -> Option<Vec<SimpleStatemen
     if bytes.is_empty() {
         return None;
     }
-    // Every byte accepted by FastCursor is printable ASCII (plus space/tab), guaranteeing exact
-    // Location(1, byte_offset + 1) parity and zero encoding/escape/comment/newline edge cases.
-    let mut c = FastCursor { sql, bytes, pos: 0 };
-    c.skip_ws();
-    while c.peek() == Some(b';') {
-        c.pos += 1;
-        c.skip_ws();
-    }
+    // Every byte accepted by FastCursor is printable ASCII (plus space/tab, and `\n` for INSERT
+    // batches with exact `(line, col)` tracking), guaranteeing exact Location parity and zero
+    // encoding/escape/comment edge cases.
+    let mut c = FastCursor { sql, bytes, pos: 0, line: 1, line_start: 0, saw_insert: false };
+    c.skip_ws_and_semis();
     if c.pos >= bytes.len() {
         return None;
     }
     let first = c.parse_one_stmt()?;
-    c.skip_ws();
-    while c.peek() == Some(b';') {
-        c.pos += 1;
-        c.skip_ws();
-    }
+    c.skip_ws_and_semis();
     let make_raw = |src: &Arc<SourceMap>, index: usize, (byte_start, byte_end, stmt): (usize, usize, Statement)| {
         SimpleStatement::Ordinary(RawStatement {
             parsed: Parsed::Ast(Box::new(stmt)),
@@ -596,6 +811,9 @@ fn try_fast_parse_simple(sql: &str, lexing: Lexing) -> Option<Vec<SimpleStatemen
         })
     };
     if c.pos >= bytes.len() {
+        if c.line > 1 && !c.saw_insert {
+            return None;
+        }
         let src = Arc::new(SourceMap::new(sql).with_encoding(lexing.encoding));
         return Some(vec![make_raw(&src, 0, first)]);
     }
@@ -610,10 +828,11 @@ fn try_fast_parse_simple(sql: &str, lexing: Lexing) -> Option<Vec<SimpleStatemen
             if bytes[c.pos] != b';' {
                 return None;
             }
-            while c.peek() == Some(b';') || matches!(c.peek(), Some(b' ' | b'\t')) {
-                c.pos += 1;
-            }
+            c.skip_ws_and_semis();
         }
+    }
+    if c.line > 1 && !c.saw_insert {
+        return None;
     }
     let src = Arc::new(SourceMap::new(sql).with_encoding(lexing.encoding));
     let mut out = Vec::with_capacity(parsed_list.len());
@@ -1038,6 +1257,18 @@ mod declare_option_tests {
             "select a, b, id, v, items, key, text from tbl_1 where id = 99;",
             "BEGIN; INSERT INTO bench_bulk VALUES (1, 'x'); COMMIT; ROLLBACK;",
             "  ;  BEGIN ; INSERT INTO t VALUES (1, 'a') ; COMMIT ;  ",
+            // Multi-row INSERT, schema-qualified, newlines, escapes, signed ints, NULL/TRUE/FALSE/DEFAULT.
+            "INSERT INTO t VALUES (1, 'a'), (2, 'b')",
+            "INSERT INTO public.t (a, b, c, d, e, f) VALUES (1, 'it''s', -42, +7, NULL, TRUE), (2, '''''', 0, -0, false, DEFAULT)",
+            "insert into pg_catalog.t (x, y) values (9223372036854775807, -9223372036854775808), (+9223372036854775807, +0)",
+            "INSERT INTO t VALUES (1, 'a''b''c'), (2, ''), (3, ''''), (4, 'a'''), (5, '''a')",
+            "INSERT INTO t VALUES (1, null), (2, True), (3, fAlSe), (4, default), (5, Default)",
+            "\n\n  INSERT INTO public.t\n    (id, v)\n  VALUES\n    (1, 'line1'),\n    (-2, 'it''s'),\n    (3, NULL),\n    (4, TRUE),\n    (5, FALSE),\n    (6, DEFAULT) ;\n",
+            "BEGIN;\nINSERT INTO public.t (id, v) VALUES\n  (1, 'a'),\n  (2, 'b''c'),\n  (- 3, +\n4);\nCOMMIT;",
+            "INSERT INTO public . t (a, b) VALUES (1, 'x'), (2, 'y');",
+            "INSERT INTO t(a,b)VALUES(1,'a'),(2,'b')",
+            "\tINSERT\tINTO\tpublic.t\n\t(\ta,\tb\t)\nVALUES\n\t(1,\t'a''b'),\n\t(-9223372036854775808,\tdefault);",
+            "INSERT INTO t VALUES (1, 'a');\nSELECT v FROM t WHERE id = 1",
         ] {
             let fast = try_fast_parse_simple(sql, Lexing::default())
                 .expect(sql)
@@ -1070,14 +1301,47 @@ mod declare_option_tests {
             "SELECT v FROM t WHERE id = 1\n",
             "SELECT user FROM t WHERE id = 1",
             "SELECT v FROM public.t WHERE id = 1",
-            "INSERT INTO t VALUES (1, 'a'), (2, 'b')",
-            "INSERT INTO t VALUES (1, NULL)",
             "UPDATE t SET v = 'a'",
             "UPDATE t SET v = 'a' WHERE id = 1 RETURNING v",
             "SELECT v FROM t WHERE id = 1; DROP TABLE t",
             "BEGIN WORK",
             "COMMIT AND CHAIN",
             "ROLLBACK TO p",
+            // Multi-row INSERT edge cases that must fall back cleanly to sqlparser.
+            "INSERT INTO t VALUES (1, 9223372036854775808)",
+            "INSERT INTO t VALUES (1, -9223372036854775809)",
+            "INSERT INTO t VALUES (1, +9223372036854775808)",
+            "INSERT INTO t VALUES (1, 01)",
+            "INSERT INTO t VALUES (1, -01)",
+            "INSERT INTO t VALUES (1, 1.5)",
+            "INSERT INTO t VALUES (1, 1e5)",
+            "INSERT INTO t VALUES (1, 123::int)",
+            "INSERT INTO t VALUES (1, 1 + 2)",
+            "INSERT INTO t VALUES (1, --1)",
+            "INSERT INTO t VALUES (1, -NULL)",
+            "INSERT INTO t VALUES (1, NULL::text)",
+            "INSERT INTO t VALUES (1, E'a\\nb')",
+            "INSERT INTO t VALUES (1, $$abc$$)",
+            "INSERT INTO t VALUES (1, 'café')",
+            "INSERT INTO t VALUES (1, 'a\\b')",
+            "INSERT INTO t VALUES (1, 'a\nb')",
+            "INSERT INTO t VALUES (1, 'a',)",
+            "INSERT INTO t VALUES (1, 'a'),",
+            "INSERT INTO t (a,) VALUES (1)",
+            "INSERT INTO t () VALUES ()",
+            "INSERT INTO t VALUES ()",
+            "INSERT INTO t VALUES (1, 'a') RETURNING id",
+            "INSERT INTO t VALUES (1, 'a') ON CONFLICT DO NOTHING",
+            "INSERT INTO t (a, b) OVERRIDING SYSTEM VALUE VALUES (1, 'a')",
+            "INSERT INTO t VALUES (1, /* comment */ 'a')",
+            "INSERT INTO t VALUES (1, 'a') -- comment",
+            "INSERT INTO a.b.c VALUES (1)",
+            "INSERT INTO user.t VALUES (1)",
+            "INSERT INTO public.user VALUES (1)",
+            "INSERT INTO t VALUES (1, 'unterminated",
+            "INSERT INTO t VALUES (1, 'a') \r\n",
+            "INSERT INTO t VALUES (1, 'a') 'b'",
+            "INSERT INTO t VALUES (1, 'a' || 'b')",
         ] {
             assert!(try_fast_parse_simple(sql, Lexing::default()).is_none(), "should fallback: {sql}");
         }
