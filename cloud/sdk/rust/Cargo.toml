@@ -1,0 +1,13 @@
+[package]
+name = "pgarbor-cloud"
+version = "0.1.0-alpha.1"
+edition = "2024"
+license-file = "LICENSE"
+description = "Blocking HTTPS client for PGArbor Cloud SQL"
+repository = "https://github.com/alliecatowo/pgarbor"
+
+[workspace]
+
+[dependencies]
+reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }

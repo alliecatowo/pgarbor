@@ -1,0 +1,25 @@
+{
+  "name": "@pgarbor/cloud",
+  "version": "0.1.0-alpha.1",
+  "description": "Server-side PGArbor Cloud SQL client for Node.js",
+  "license": "SEE LICENSE IN LICENSE",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.js"
+    }
+  },
+  "files": [
+    "index.js",
+    "index.d.ts"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alliecatowo/pgarbor.git",
+    "directory": "cloud/sdk/node"
+  }
+}

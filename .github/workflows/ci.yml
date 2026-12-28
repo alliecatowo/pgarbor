@@ -685,7 +685,7 @@ jobs:
       - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
           version: 2026.11.2
-          install_args: node pnpm python uv go
+          install_args: node pnpm python uv go rust
           cache: false
       - name: Cache pnpm store
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -717,6 +717,7 @@ jobs:
           export PGARBOR_BIN="${GITHUB_WORKSPACE}/target/debug/pgarbor"
           node plugins/pgarbor/test.mjs
           (cd bindings/go && go test ./...)
+          mise run cloud-sdk
           mise run wire-tls
           (cd cloud && uv run --locked python -m unittest discover -v)
 
