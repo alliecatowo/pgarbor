@@ -60,7 +60,11 @@ async function handle(request: Request) {
   const cookies = request.headers
     .get("cookie")
     ?.split(/;\s*/)
-    .filter((c) => /^(?:__Secure-)?pgarbor-free\./.test(c));
+    .filter(
+      (c) =>
+        /^(?:__Secure-)?pgarbor-free\./.test(c) ||
+        c.startsWith("__Host-pgarbor-free.mail="),
+    );
   if (cookies?.length) headers.set("cookie", cookies.join("; "));
   let body;
   if (request.body) {

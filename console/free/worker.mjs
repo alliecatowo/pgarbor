@@ -5,6 +5,14 @@ import {
   workplaceLogin,
   workplaceSession,
 } from "./workplace.mjs";
+import {
+  clearExpiredMail,
+  emailSettings,
+  emailEnabled,
+  emailPlugin,
+  emailLogin,
+  manageEmail,
+} from "./email-login.mjs";
 import { sampleUsage, usage, recordResponse } from "./usage.mjs";
 import { imports } from "./imports.mjs";
 import { plan } from "./plans.mjs";
@@ -37,7 +45,7 @@ const endpoints = new Set([
   "POST /passkey/delete-passkey",
 ]);
 
-async function handle(request, env, attribute) {
+async function handle(request, env, attribute, ctx) {
   const key = request.headers.get("x-pgarbor-gateway");
   if (
     !env.AUTH_SECRET ||
@@ -75,7 +83,11 @@ async function handle(request, env, attribute) {
   const sso = /^\/(login|callback)\/(sso-[a-z-]+)$/.exec(path);
   const provider = providers.get(sso?.[2]);
   if (path === "/providers" && request.method === "GET")
-    return Response.json({ github: configured(env), sso: providers.size > 0 });
+    return Response.json({
+      github: configured(env),
+      sso: providers.size > 0,
+      email: emailEnabled(env),
+    });
   const auth = betterAuth({
     ...loginOptions(env),
     user: { deleteUser: { enabled: true } },
@@ -96,6 +108,9 @@ async function handle(request, env, attribute) {
       maxPasswordLength: 128,
     },
     plugins: [
+      ...(emailEnabled(env) && path === "/login/email"
+        ? [emailPlugin(env)]
+        : []),
       ...(provider ? [workplacePlugin(provider)] : []),
       passkey({
         rpID: new URL(env.ORIGIN).hostname,
@@ -104,6 +119,8 @@ async function handle(request, env, attribute) {
       }),
     ],
   });
+  if (path === "/login/email")
+    return emailLogin(request, env, auth, headers, ip, ctx);
   if (sso)
     return workplaceLogin(
       request,
@@ -254,6 +271,8 @@ async function handle(request, env, attribute) {
     });
   }
   if (headers.get("x-workspace-owner") !== owner) return reject(409);
+  if (path === "/security/email")
+    return manageEmail(request, env, auth, headers, session);
   if (path === "/usage" && request.method === "GET")
     return usage(env.DB, owner);
   if (path === "/previews/imports" && request.method === "GET")
@@ -308,6 +327,7 @@ async function handle(request, env, attribute) {
     ]);
     return Response.json({
       github: configured(env),
+      email: await emailSettings(env, owner),
       linked: accounts.some((a) => a.providerId === "github"),
       password: accounts.some((a) => a.providerId === "credential"),
       sessions: sessions.map(({ id, createdAt, expiresAt }) => ({
@@ -495,13 +515,19 @@ const worker = {
   async scheduled(_event, env) {
     await sweep(env.DB);
     await sampleUsage(env.DB);
+    await clearExpiredMail(env.DB);
   },
   async fetch(request, env, ctx) {
     try {
       let owner;
-      const response = await handle(request, env, (id) => {
-        owner = id;
-      });
+      const response = await handle(
+        request,
+        env,
+        (id) => {
+          owner = id;
+        },
+        ctx,
+      );
       if (owner && response.body && (response.ok || response.status === 422)) {
         const path = new URL(request.url).pathname.slice(base.length);
         const recording = recordResponse(env.DB, owner, path, response).catch(

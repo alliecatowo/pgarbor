@@ -3,10 +3,12 @@
 import { useState } from "react";
 import { ShieldCheck, Fingerprint } from "lucide-react";
 import { Button } from "./ui/button";
+import { LoginAddress } from "./email-login";
 import { LoginMethods } from "./github-login";
 import { Input } from "./ui/input";
 
 type Security = {
+  email?: { address: string | null };
   password: boolean;
   github: boolean;
   linked: boolean;
@@ -159,6 +161,15 @@ export function AccountSecurity({
               Sign out other sessions
             </Button>
           </div>
+          {info.email && info.password && (
+            <LoginAddress
+              owner={owner}
+              address={info.email.address}
+              busy={busy}
+              perform={perform}
+              refresh={refresh}
+            />
+          )}
           <LoginMethods
             owner={owner}
             linked={info.linked}
