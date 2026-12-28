@@ -26,7 +26,7 @@ use std::ops::Bound;
 
 use pgarbor_catalog::index_am::{int_option, require_key_order, KeyRule};
 use pgarbor_common::kv::prefix_upper_bound;
-use pgarbor_common::{KvRead, PgError, Result};
+use pgarbor_common::{KvRead, PgError, Result, RowHeader};
 use pgarbor_core::alloc::max_rowid;
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
@@ -37,7 +37,7 @@ use super::{keys_of, query_get, query_scan, rule, Bitmap, Search, SearchTest, Sp
 use crate::ddl_driver::run_ddl;
 use crate::error;
 use crate::index_key::index_prefix;
-use crate::rowstore::{HeapCursor, SCAN_BATCH};
+use crate::rowstore::{row_key as heap_row_key, HeapCursor, SCAN_BATCH};
 use crate::runtime::Executor;
 use crate::tabledesc::{IndexDesc, TableDesc};
 use crate::txn::kv_scan_vec;
@@ -438,17 +438,72 @@ pub fn desummarize(ex: &mut Executor, idx: &IndexDesc, block: u32) -> Result<()>
 
 // ----------------------------------------------------------------------------------------- search
 
+/// Number of heap pages currently in `td` (PostgreSQL `RelationGetNumberOfBlocks`), without a full
+/// table scan: uses `relation_stats` adjusted for pages appended since `counted_at`, or
+/// `rows_written` / `max_rowid` when the table has never been analyzed or vacuumed.
+fn heap_page_count(ex: &Executor, td: &TableDesc, per_page: u64) -> Result<u64> {
+    let page_of = |slot: u64| slot.checked_sub(1).map_or(0, |idx| idx / per_page + 1);
+    let max_id_page = max_rowid(&*ex.cx.txn, td.oid)?.map_or(0, page_of);
+    let written = ex.cx.txn.rows_written(td.oid)?;
+    let written_page = written.map_or(0, |w| page_of(w.versions));
+    let stats = ex.cx.se.env.snapshot().relation_stats(td.oid);
+    let pages = match (stats, written) {
+        (Some(s), Some(w)) => match s.counted_at {
+            Some(c) => {
+                let appended = written_page.saturating_sub(page_of(c.versions));
+                (s.pages.max(0) as u64).saturating_add(appended)
+            }
+            None => {
+                let _ = w;
+                (s.pages.max(0) as u64).max(written_page)
+            }
+        },
+        (Some(s), None) => s.pages.max(0) as u64,
+        (None, Some(_)) => written_page,
+        (None, None) => max_id_page,
+    };
+    Ok(pages.max(max_id_page))
+}
+
 /// The rows EXPLAIN ANALYZE reports for a search that found `spans`: PostgreSQL counts ten for each
 /// heap page it returns, and returns only pages the heap has.
-pub(crate) fn found_rows(ex: &Executor, td: &TableDesc, idx: &IndexDesc, spans: &[Span]) -> Result<u64> {
+pub(crate) fn found_rows(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, spans: &[Span]) -> Result<u64> {
     let per_page = u64::from(read_meta(ex, idx)?.rows_per_page.max(1));
-    let Some(last) = max_rowid(&*ex.cx.txn, td.oid)? else { return Ok(0) };
+    let total_pages = heap_page_count(ex, td, per_page)?;
+    if total_pages == 0 || spans.is_empty() {
+        return Ok(0);
+    }
+    let moved = ex.cx.txn.rows_moved(td.oid)?;
+    let page_of = |slot: u64| slot.checked_sub(1).map_or(1, |idx| idx / per_page + 1);
+    let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+    for s in spans {
+        let (first, end) = if moved && s.lo == s.hi {
+            // A row-summary span for an updated row may live under its original rowid's range even
+            // though its physical `version.slot` moved to another page.
+            let raw = ex.untracked(|ex| ex.cx.txn.get(&heap_row_key(td.oid, s.lo)))?;
+            let slot = match raw {
+                Some(bytes) => RowHeader::split(s.lo, &bytes).map(|(h, _)| h.slot).unwrap_or(s.lo),
+                None => s.lo,
+            };
+            let p = page_of(slot);
+            if p > total_pages {
+                continue;
+            }
+            (p, p)
+        } else {
+            let first = page_of(s.lo);
+            if first > total_pages {
+                continue;
+            }
+            (first, page_of(s.hi).min(total_pages))
+        };
+        ranges.push((first, end));
+    }
+    ranges.sort_unstable();
     let (mut pages, mut counted) = (0u64, 0u64);
-    for s in spans.iter().filter(|s| s.lo <= last) {
-        // Spans are in order; two of them may share a page.
-        let first = (s.lo.saturating_sub(1) / per_page + 1).max(counted + 1);
-        let end = s.hi.min(last).saturating_sub(1) / per_page + 1;
-        pages += (end + 1).saturating_sub(first);
+    for (first, end) in ranges {
+        let start = first.max(counted + 1);
+        pages += (end + 1).saturating_sub(start);
         counted = counted.max(end);
     }
     Ok(pages.saturating_mul(10))

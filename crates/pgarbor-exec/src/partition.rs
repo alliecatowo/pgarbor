@@ -90,8 +90,41 @@ fn relation<'s>(cx: &'s ExecContext, oid: Oid) -> Result<&'s Relation> {
     cx.se.env.snapshot().relation(oid).ok_or_else(|| relation_vanished(oid))
 }
 
-/// Routing description of partitioned table `oid` (cached).
+/// PG `MaxAllocSize` (`memutils.h`): largest single `palloc` request (1 GiB - 1).
+const MAX_ALLOC_SIZE: u64 = 0x3fff_ffff;
+
+/// Match PG `create_hash_bounds` (`partbounds.c`): `palloc(greatest_modulus * sizeof(int))`.
+/// Because every hash partition modulus must divide the next larger one, `greatest_modulus`
+/// equals the maximum modulus across the hash partitions.
+fn check_hash_bounds_alloc(children: &[(Oid, ResolvedBound)]) -> Result<()> {
+    let greatest = children
+        .iter()
+        .filter_map(|(_, b)| match b {
+            ResolvedBound::Hash { modulus, .. } => Some(u64::from(*modulus)),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let size = greatest.saturating_mul(4);
+    if size > MAX_ALLOC_SIZE {
+        return Err(PgError::internal(format!("invalid memory alloc request size {size}")));
+    }
+    Ok(())
+}
+
+/// Routing description of partitioned table `oid` (cached), checking hash bound allocation limits
+/// as PG `RelationBuildPartitionDesc` (`create_hash_bounds`) does.
 pub fn part_info(cx: &ExecContext, oid: Oid) -> Result<Rc<PartInfo>> {
+    let info = part_info_unchecked(cx, oid)?;
+    if info.strategy == b'h' {
+        check_hash_bounds_alloc(&info.children)?;
+    }
+    Ok(info)
+}
+
+/// Cached routing description without the `create_hash_bounds` allocation limit check (for callers
+/// like `satisfies_hash_partition` and direct partition checks that do not build `PartitionDesc`).
+fn part_info_unchecked(cx: &ExecContext, oid: Oid) -> Result<Rc<PartInfo>> {
     if let Some(hit) = cx.stmt.partitions.borrow().infos.get(&oid) {
         return Ok(Rc::clone(hit));
     }
@@ -297,7 +330,7 @@ pub(crate) fn satisfies_hash_partition(ex: &mut Executor, args: &[Datum], arg_ty
         Some(rel) if rel.partition_key.as_ref().is_none_or(|key| key.strategy != b'h') => {
             return Err(invalid(format!("\"{}\" is not a hash partitioned table", rel.name)));
         }
-        Some(_) => part_info(&*ex.cx, *parent)?,
+        Some(_) => part_info_unchecked(&*ex.cx, *parent)?,
     };
     let wrong_count = |given: usize| {
         let wanted = info.key_types.len();
@@ -508,7 +541,9 @@ pub fn check_partition_constraint(ex: &mut Executor, td: &TableDesc, row: &[Datu
             Some((p, _)) => *p,
             None => return Ok(true),
         };
-        let info = part_info(&*ex.cx, parent)?;
+        // PG `ExecPartitionCheck` evaluates the partition's own bound (e.g. `satisfies_hash_partition`)
+        // without calling `RelationBuildPartitionDesc` on the parent.
+        let info = part_info_unchecked(&*ex.cx, parent)?;
         let key = key_values(ex, parent, td.oid, row)?;
         let accepted = find_partition(ex, &info, &key, true)?;
         if accepted != Some(cur) {

@@ -137,3 +137,99 @@ fn whole_rows_convert_from_every_level_and_from_either_parent() {
     assert_eq!(seen(&mut s, "select q2::text from q2"), "(g,10)");
     assert_eq!(seen(&mut s, "select ch::text from ch"), "(9,g,10,11)");
 }
+
+#[test]
+fn hash_partition_huge_modulus_matches_pg187_alloc_limit() {
+    let (_db, mut s) = crate::support::open_main();
+    // PG 18.7 allows creating the first hash partition with a huge modulus (no PartitionDesc built yet),
+    // then fails with XX000 invalid memory alloc request size once bounds are built (2nd partition, INSERT into parent).
+    execute(&mut s, "CREATE TABLE hp(a int) PARTITION BY HASH (a)");
+    execute(&mut s, "CREATE TABLE hp1 PARTITION OF hp FOR VALUES WITH (MODULUS 2147483647, REMAINDER 0)");
+    assert_eq!(seen(&mut s, "SELECT satisfies_hash_partition('hp'::regclass, 2147483647, 0, 1)"), "f");
+    assert_eq!(
+        seen(&mut s, "INSERT INTO hp1 VALUES (1)"),
+        "23514 new row for relation \"hp1\" violates partition constraint"
+    );
+    assert_eq!(
+        seen(&mut s, "INSERT INTO hp VALUES (1)"),
+        "XX000 invalid memory alloc request size 8589934588"
+    );
+    assert_eq!(
+        seen(&mut s, "CREATE TABLE hp2 PARTITION OF hp FOR VALUES WITH (MODULUS 2147483647, REMAINDER 1)"),
+        "XX000 invalid memory alloc request size 8589934588"
+    );
+    assert_eq!(
+        seen(&mut s, "CREATE TABLE hp3 PARTITION OF hp FOR VALUES WITH (MODULUS 0, REMAINDER 0)"),
+        "XX000 invalid memory alloc request size 8589934588"
+    );
+    assert_eq!(
+        seen(&mut s, "CREATE TABLE hp4 PARTITION OF hp DEFAULT"),
+        "XX000 invalid memory alloc request size 8589934588"
+    );
+
+    // Exact boundary: MaxAllocSize / sizeof(int) = 0x3fffffff / 4 = 268435455 succeeds; 268435456 fails.
+    execute(&mut s, "CREATE TABLE hpk(a int) PARTITION BY HASH (a)");
+    execute(&mut s, "CREATE TABLE hpk1 PARTITION OF hpk FOR VALUES WITH (MODULUS 268435455, REMAINDER 0)");
+    execute(&mut s, "CREATE TABLE hpk2 PARTITION OF hpk FOR VALUES WITH (MODULUS 268435455, REMAINDER 1)");
+    assert_eq!(
+        seen(&mut s, "INSERT INTO hpk VALUES (1)"),
+        "23514 no partition of relation \"hpk\" found for row"
+    );
+
+    execute(&mut s, "CREATE TABLE hpl(a int) PARTITION BY HASH (a)");
+    execute(&mut s, "CREATE TABLE hpl1 PARTITION OF hpl FOR VALUES WITH (MODULUS 268435456, REMAINDER 0)");
+    assert_eq!(
+        seen(&mut s, "CREATE TABLE hpl2 PARTITION OF hpl FOR VALUES WITH (MODULUS 268435456, REMAINDER 1)"),
+        "XX000 invalid memory alloc request size 1073741824"
+    );
+    assert_eq!(
+        seen(&mut s, "INSERT INTO hpl VALUES (1)"),
+        "XX000 invalid memory alloc request size 1073741824"
+    );
+}
+
+#[test]
+fn whole_row_partition_bounds_accept_row_constructors() {
+    let (_db, mut s) = crate::support::open_main();
+    execute(&mut s, "CREATE TABLE wrp(a int, b text) PARTITION BY RANGE ((wrp))");
+    execute(&mut s, "CREATE TABLE wrp1 PARTITION OF wrp FOR VALUES FROM (ROW(0,'')) TO (ROW(100,'z'))");
+    execute(&mut s, "CREATE TABLE wrp2 PARTITION OF wrp FOR VALUES FROM ('(100,z)'::wrp) TO ('(200,z)'::wrp)");
+    execute(&mut s, "CREATE TABLE wrp3 PARTITION OF wrp FOR VALUES FROM (ROW(200, NULL)) TO (ROW(300, 'a'))");
+    execute(&mut s, "INSERT INTO wrp VALUES (1, 'a'), (150, 'b'), (250, 'c')");
+    assert_eq!(
+        seen(&mut s, "SELECT tableoid::regclass::text, a, b FROM wrp ORDER BY a"),
+        "wrp1|1|a; wrp2|150|b; wrp3|250|c"
+    );
+    assert_eq!(
+        seen(&mut s, "SELECT pg_get_expr(relpartbound, oid) FROM pg_class WHERE relname IN ('wrp1', 'wrp2', 'wrp3') ORDER BY relname"),
+        "FOR VALUES FROM ('(0,\"\")') TO ('(100,z)'); FOR VALUES FROM ('(100,z)') TO ('(200,z)'); FOR VALUES FROM ('(200,)') TO ('(300,a)')"
+    );
+    execute(&mut s, "UPDATE wrp SET a = 120 WHERE a = 1");
+    assert_eq!(
+        seen(&mut s, "SELECT tableoid::regclass::text, a, b FROM wrp ORDER BY a"),
+        "wrp2|120|a; wrp2|150|b; wrp3|250|c"
+    );
+
+    // Explicit cast, collation, nested ROW(), constant expression, and LIST with ROW(NULL, NULL).
+    execute(&mut s, "CREATE TYPE pair AS (x int, y text)");
+    execute(&mut s, "CREATE TABLE wrn(p pair, k int) PARTITION BY RANGE ((wrn))");
+    execute(&mut s, "CREATE TABLE wrn1 PARTITION OF wrn FOR VALUES FROM (ROW(ROW(0, 'a' COLLATE \"C\"), 1 + 1)) TO (ROW(ROW(10, 'z'), 20))");
+    execute(&mut s, "INSERT INTO wrn VALUES (ROW(5, 'm'), 3)");
+    assert_eq!(seen(&mut s, "SELECT tableoid::regclass::text, p::text, k FROM wrn"), "wrn1|(5,m)|3");
+    execute(&mut s, "CREATE TABLE wrn2 PARTITION OF wrn FOR VALUES FROM (ROW(ROW(10, 'z'), 20)::wrn) TO (ROW(ROW(20, 'z'), 30))");
+    execute(&mut s, "CREATE TABLE wrc(a int, b text) PARTITION BY RANGE ((wrc))");
+    execute(&mut s, "CREATE TABLE wrc1 PARTITION OF wrc FOR VALUES FROM (ROW(0, '')::wrc) TO (ROW(100, 'z')::wrc)");
+    assert_eq!(
+        seen(&mut s, "CREATE TABLE wrc2 PARTITION OF wrc FOR VALUES FROM (ROW(100, random()::text)) TO (ROW(200, 'z'))"),
+        "0A000 non-constant partition bound expressions is not supported by PGArbor yet"
+    );
+
+    execute(&mut s, "CREATE TABLE wlp(a int, b text) PARTITION BY LIST ((wlp))");
+    execute(&mut s, "CREATE TABLE wlp1 PARTITION OF wlp FOR VALUES IN (ROW(1, 'a'), ROW(NULL, NULL))");
+    execute(&mut s, "CREATE TABLE wlp2 PARTITION OF wlp FOR VALUES IN (NULL)");
+    execute(&mut s, "INSERT INTO wlp VALUES (1, 'a'), (NULL, NULL)");
+    assert_eq!(
+        seen(&mut s, "SELECT tableoid::regclass::text, a, b FROM wlp ORDER BY a NULLS LAST"),
+        "wlp1|1|a; wlp1|NULL|NULL"
+    );
+}
