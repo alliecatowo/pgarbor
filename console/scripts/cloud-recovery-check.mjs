@@ -227,7 +227,24 @@ try {
         latest.recipient,
       ])
         expect(metrics.includes(value)).toBe(false);
-      console.log("Confirmed backup timing and metrics privacy passed");
+      await expect
+        .poll(
+          async () => {
+            const { transfers } = await (
+              await api.get("/api/free/usage", { headers })
+            ).json();
+            return ["backup", "monitor"].map((scope) =>
+              transfers
+                .filter((t) => t.scope === scope)
+                .reduce((sum, t) => sum + t.bytes, 0),
+            );
+          },
+          { timeout: 15000, intervals: [1000, 2000, 3000] },
+        )
+        .toEqual([encrypted.length, Buffer.byteLength(metrics)]);
+      console.log(
+        "Confirmed backup timing, metrics privacy and exact encrypted and monitoring response bytes passed",
+      );
       await click("Refresh backup status");
       await expect(page.getByText(/Upload confirmed/)).toBeVisible({
         timeout: 15000,

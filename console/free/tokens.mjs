@@ -116,7 +116,7 @@ export async function manageTokens(request, env, owner, auth, kind) {
   );
 }
 
-export async function appQuery(request, env, query) {
+export async function appQuery(request, env, query, attribute) {
   if (
     request.method !== "POST" ||
     request.headers.has("cookie") ||
@@ -170,6 +170,7 @@ export async function appQuery(request, env, query) {
     .bind(key.id)
     .run();
   if (!used.meta.changes) return empty(401);
+  attribute?.(key.owner);
   return query(
     env,
     key.owner,

@@ -130,12 +130,16 @@ Deploy migration 0017, the private meter, SQL compute and then the gateway. Only
 
 Missing events remain unmeasured. A retry cannot count twice or recreate a deleted entry. An SQL failure can have timing even when no changes were saved. These totals exclude gateway, database, transfer and meter overhead. The hosted service can receive late measurements. Run `mise exec -- node console/scripts/cloud-previews-check.mjs http://localhost:8149 --migrations --cpu` against the local stack. Wrangler can return zero durations locally.
 
+### Measure gateway responses
+
+Migration 0023 starts a 31-day account ledger of prepared response bytes. The gateway counts authenticated 2xx and 422 bodies after authorization, excluding auth routes. Background writes aggregate by UTC date and category. A missed write logs `pgarbor:response-meter:missed` without identifying data. Investigate these warnings before reconciliation. Account deletion prevents recreation by a late write. Prometheus exposes `pgarbor_cloud_response_bytes_today` for the account, including previous scrapes. A usage read or scrape excludes its own response.
+
 ### Compare hosted usage with costs
 
 The operator command reads local files only. It produces a **non-billable shadow invoice** for one account and one calendar month at the proposed Builder or Team price. No Stripe key, database access or network call is needed. Use the [private pilot ledger](../README.md#compare-a-month-against-provider-costs) separately for the organization deployment.
 
 1. Export **Projects → Usage → Export 31 days** at least weekly and once after the month closes. Store exports privately. The report ID is an opaque label for an account. The export date is partial and excluded, so a 31-day month requires at least two exports. Allow time for late measurements. Identical overlaps count once. Conflicting dates require investigation and a corrected set of exports.
-2. Record the account's report ID, UTC month, plan and term in a private JSON file. Supply independent admission counts and SQL CPU milliseconds on the same UTC boundary. Allocate actual monthly costs before credits, including operating and support costs. Use whole USD cents as decimal strings. The Cloudflare allocation is a subset of gross costs. Include only applied credit. Never assign a shared account's entire statement to one project.
+2. Record the account's report ID, UTC month, plan and term in a private JSON file. Supply independent admission counts, SQL CPU milliseconds and prepared response body bytes on the same UTC boundary. Match the gateway scope above. Actual provider egress can differ due to compression, retries, cancellation and protocol overhead. Reconcile provider costs separately. Allocate actual monthly costs before credits, including operating and support costs. Use whole USD cents as decimal strings. The Cloudflare allocation is a subset of gross costs. Include only applied credit. Never assign a shared account's entire statement to one project.
 3. Run the comparison. This example is synthetic. Replace the ID and all measurements with your evidence.
 
 ```json
@@ -145,7 +149,7 @@ The operator command reads local files only. It produces a **non-billable shadow
   "report_id": "meter_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "plan": "builder",
   "term": "month",
-  "observed": { "requests": "62", "sql_cpu_ms": "310" },
+  "observed": { "requests": "62", "sql_cpu_ms": "310", "response_bytes": "465" },
   "cost_cents": { "compute": "75", "storage": "36", "transfer": "16", "shared": "35", "support": "50" },
   "cloudflare": {
     "cost_cents": { "compute": "75", "storage": "36", "transfer": "0", "shared": "0" },
@@ -158,7 +162,7 @@ The operator command reads local files only. It produces a **non-billable shadow
 mise run hosted-shadow "$HOME/private/allocation.json" "$HOME/private/january/"*.csv
 ```
 
-Exit 2 means invalid input. Exit 1 reports an open period, missing dates, missing SQL timings, fewer than 24 storage samples on a day or nonzero variance. A day without a cloud project may legitimately have no samples and will need review. Exit 0 means these checks passed. Check both margin targets independently. The report applies [the same pricing assumptions](../../docs/COMMERCIAL.md#will-it-make-money) as the private pilot. Credits reduce cash outlay only. A clean report cannot prove the authenticity of a CSV, provider allocation, plan eligibility, support time or complete infrastructure cost. It always leaves zero due.
+Exit 2 means invalid input. Exit 1 reports missing independent transfer evidence, incomplete transfer days (including legacy CSVs), an open period, missing dates, missing SQL timings, fewer than 24 storage samples on a day or nonzero variance. A day without a cloud project may legitimately have no samples and will need review. Exit 0 means these checks passed. Check both margin targets independently. The report applies [the same pricing assumptions](../../docs/COMMERCIAL.md#will-it-make-money) as the private pilot. Credits reduce cash outlay only. A clean report cannot prove the authenticity of a CSV, provider allocation, plan eligibility, support time or complete infrastructure cost. It always leaves zero due.
 
 ### Drill recovery after project deletion
 

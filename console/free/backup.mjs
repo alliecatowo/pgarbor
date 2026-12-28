@@ -65,7 +65,7 @@ export async function manageBackup(request, db, owner, auth) {
   return empty(result ? 204 : 409);
 }
 
-export async function exportBackup(request, env) {
+export async function exportBackup(request, env, attribute) {
   const bearer = request.headers.get("authorization");
   if (
     request.method !== "POST" ||
@@ -143,6 +143,7 @@ export async function exportBackup(request, env) {
     )
     .first();
   if (!accepted) return empty(409);
+  attribute?.(rule.owner);
   return new Response(bytes, {
     headers: {
       "content-type": "application/octet-stream",

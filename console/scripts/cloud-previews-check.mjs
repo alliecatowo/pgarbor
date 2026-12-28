@@ -260,12 +260,24 @@ try {
       .trim()
       .split("\r\n");
     expect(csv).toHaveLength(32);
+    await expect(
+      dialog.getByText("Response data", { exact: true }),
+    ).toBeVisible();
+    const [fullDay, sqlBytes, fileBytes, backupBytes, monitorBytes, apiBytes] =
+      csv.at(-1).split(",").slice(16);
+    expect(fullDay).toBe("0");
+    expect(Number(sqlBytes)).toBeGreaterThan(0);
+    expect(Number(fileBytes)).toBeGreaterThanOrEqual(bytes.length);
+    expect([backupBytes, monitorBytes]).toEqual(["0", "0"]);
+    expect(Number(apiBytes)).toBeGreaterThan(0);
     if (process.argv.includes("--cpu")) {
       await expect(dialog.getByText("4 of 4 timed")).toBeVisible();
       expect(
-        csv[0].endsWith(",timed_requests,sql_cpu_ms,sql_wall_ms,report_id"),
+        csv[0].endsWith(
+          ",timed_requests,sql_cpu_ms,sql_wall_ms,report_id,transfer_full_day,sql_response_bytes,file_response_bytes,backup_response_bytes,monitor_response_bytes,api_response_bytes",
+        ),
       ).toBe(true);
-      const [timed, cpu, wall, reportId] = csv.at(-1).split(",").slice(-4);
+      const [timed, cpu, wall, reportId] = csv.at(-1).split(",").slice(12, 16);
       expect(reportId).toMatch(/^meter_[a-f0-9]{32}$/);
       expect(timed).toBe("4");
       expect(cpu).toMatch(/^\d+$/);
