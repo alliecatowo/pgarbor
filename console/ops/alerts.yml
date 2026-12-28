@@ -37,3 +37,8 @@ groups:
         labels: {severity: critical}
         annotations:
           summary: At least two runs in 15 minutes lacked a usable runner response. Check the socket, runner and deployment.
+      - alert: OrganizationOwnerPauseExtended
+        expr: pgarbor_owner_pauses_over_day > 0 and (abs(time() - pgarbor_observed_seconds) < 45)
+        labels: {severity: warning}
+        annotations:
+          summary: An organization owner has paused projects for at least 24 hours. Confirm the incident with the owner. Never resume automatically.

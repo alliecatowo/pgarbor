@@ -291,12 +291,17 @@ try {
     409,
   );
   assert.equal((await decide("resume", 0)).status, 409);
-  windowMode("export-only");
+  assert.match(windowMode("status"), /access export-only \(owner\)/);
+  assert.match(
+    windowMode("export-only"),
+    /access export-only \(owner and operator\)/,
+  );
   assert.equal((await decide("resume", 1)).status, 409);
-  windowMode("active");
+  assert.match(windowMode("active"), /access export-only \(owner\)/);
   assert.equal((await (await call()).json()).exportOnly, true);
   const resumed = await decide("resume", 1);
   assert.equal(resumed.status, 200);
+  assert.match(windowMode("status"), /access active/);
   assert.deepEqual(
     (await resumed.json()).changes.map((c) => [c.revision, c.paused, c.mine]),
     [
@@ -313,8 +318,8 @@ try {
   const { id } = await pending.json();
   assert.equal((await call(item)).status, 409);
   assert.equal((await call(null, id)).status, 404);
-  assert.match(windowMode("export-only"), /access export-only/);
-  assert.match(windowMode("export-only"), /access export-only/);
+  assert.match(windowMode("export-only"), /access export-only \(operator\)/);
+  assert.match(windowMode("export-only"), /access export-only \(operator\)/);
   assert.equal(
     (await call({ name: "Blocked", template: "blank" }, null, other.id)).status,
     409,

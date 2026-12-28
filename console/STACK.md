@@ -67,7 +67,7 @@ Set `PGARBOR_SENTRY_DSN` on the stack host before startup to enable [Sentry repo
 
 ## Pause one organization
 
-Owners can independently [pause all teams](../site/content/docs/team-sql.md#pause-an-organization-during-an-incident) from the console. The operator commands below report and change only the operator window. An operator status of `active` can coexist with an owner pause. After clearing a window, verify effective access in **Teams → Project access**.
+Owners can independently [pause all teams](../site/content/docs/team-sql.md#pause-an-organization-during-an-incident) from the console. Each command reports the resulting organization mode and names the controls keeping it in export-only mode. The `active` command clears only the operator window. If the result says `export-only (owner)`, an owner must resume in **Teams → Project access** once the incident is resolved.
 
 Keep the stack running. Copy the organization ID from **Teams**, verify the target and use a second terminal with the same stack settings. Replace `ORG_ID` with that identifier.
 

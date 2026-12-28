@@ -916,9 +916,11 @@ try {
     true,
   );
   await page.setViewportSize({ width: 1280, height: 900 });
-  expect(change("status")).toContain("access active");
-  expect(change("export-only")).toContain("access export-only");
-  expect(change("status")).toContain("access export-only");
+  expect(change("status")).toContain("access export-only (owner)");
+  expect(change("export-only")).toContain(
+    "access export-only (owner and operator)",
+  );
+  expect(change("status")).toContain("access export-only (owner and operator)");
   expect((await setMode("resume", 1)).status()).toBe(409);
   await click("Refresh project access");
   await expect(gate.getByText(/An operator paused/)).toBeVisible();
@@ -963,12 +965,13 @@ try {
   expect((await (await context.request.get(url)).body()).equals(bytes)).toBe(
     true,
   );
-  expect(change("active")).toContain("access active");
+  expect(change("active")).toContain("access export-only (owner)");
   expect((await allowance()).status()).toBe(404);
   await click("Refresh project access");
   await click("Resume projects");
   await click("Confirm resume");
   await expect(gate.getByText("Active", { exact: true })).toBeVisible();
+  expect(change("status")).toContain("access active");
   await expect(page.getByText(/paused for this organization/)).toHaveCount(0);
   console.log(
     "Owner pause and resume, private export, operator overlap and organization isolation passed",
