@@ -1,6 +1,6 @@
 # Site preview lifecycle
 
-Only owner-authored, same-repository pull requests against main that change public web inputs listed in the preview workflows can publish. The unprivileged build produces allowlisted Next.js sources and browser assets with a one-day artifact lifetime. A separate main-branch job checks the PR revision again, authenticates to Vercel with short-lived GitHub OIDC, and publishes only to the protected pgarbor-previews project. Its URL appears in the job summary. The production project is separate.
+Only owner-authored, same-repository pull requests against main that change public web inputs listed in the preview workflows can publish. The unprivileged build produces allowlisted Next.js sources and browser assets with a one-day artifact lifetime. A separate main-branch job checks the PR revision again, authenticates to Vercel with short-lived GitHub OIDC, and publishes only to the protected pgarbor-previews project. One bot comment on the PR tracks the protected preview URL, branch and exact revision. Closing the PR replaces that link with a closure notice. The publisher runs trusted code from main with environment credentials and suppresses GitHub’s automatic main deployment record. A push to main cannot trigger a preview. The production project is separate.
 
 ## Retirement
 
