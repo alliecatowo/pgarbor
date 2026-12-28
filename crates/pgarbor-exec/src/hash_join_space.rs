@@ -33,6 +33,14 @@ pub(crate) struct Size {
 }
 
 impl Size {
+    pub(crate) fn buckets(&self) -> usize {
+        self.buckets
+    }
+
+    pub(crate) fn batches(&self) -> usize {
+        self.batches
+    }
+
     pub(crate) fn new(cx: &ExecContext, node: &HashJoinNode, parallel_participants: Option<usize>) -> Size {
         let base_allowed = hash_mem(cx);
         if let Some(nparticipants) = parallel_participants {
