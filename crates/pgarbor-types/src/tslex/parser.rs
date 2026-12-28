@@ -32,29 +32,29 @@ pub const TOKEN_TYPES: [(&str, &str); 23] = [
     ("entity", "XML entity"),
 ];
 
-const ASCIIWORD: u8 = 1;
-const WORD: u8 = 2;
-const NUMWORD: u8 = 3;
-const EMAIL: u8 = 4;
-const URL: u8 = 5;
-const HOST: u8 = 6;
-const SFLOAT: u8 = 7;
-const VERSION: u8 = 8;
-const NUMPART: u8 = 9;
-const PART: u8 = 10;
-const ASCIIPART: u8 = 11;
-const SPACE: u8 = 12;
-const TAG: u8 = 13;
-const PROTOCOL: u8 = 14;
-const NUMHWORD: u8 = 15;
-const ASCIIHWORD: u8 = 16;
-const HWORD: u8 = 17;
-const URLPATH: u8 = 18;
-const FILEPATH: u8 = 19;
-const DECIMAL: u8 = 20;
-const SIGNEDINT: u8 = 21;
-const UNSIGNEDINT: u8 = 22;
-const ENTITY: u8 = 23;
+pub const ASCIIWORD: u8 = 1;
+pub const WORD: u8 = 2;
+pub const NUMWORD: u8 = 3;
+pub const EMAIL: u8 = 4;
+pub const URL: u8 = 5;
+pub const HOST: u8 = 6;
+pub const SFLOAT: u8 = 7;
+pub const VERSION: u8 = 8;
+pub const NUMPART: u8 = 9;
+pub const PART: u8 = 10;
+pub const ASCIIPART: u8 = 11;
+pub const SPACE: u8 = 12;
+pub const TAG: u8 = 13;
+pub const PROTOCOL: u8 = 14;
+pub const NUMHWORD: u8 = 15;
+pub const ASCIIHWORD: u8 = 16;
+pub const HWORD: u8 = 17;
+pub const URLPATH: u8 = 18;
+pub const FILEPATH: u8 = 19;
+pub const DECIMAL: u8 = 20;
+pub const SIGNEDINT: u8 = 21;
+pub const UNSIGNEDINT: u8 = 22;
+pub const ENTITY: u8 = 23;
 
 /// One token: its type id and text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -663,16 +663,16 @@ fn in_ranges(c: char, ranges: &[(u32, u32)]) -> bool {
 }
 
 /// Printable ASCII other than the characters RFC 3986 disallows.
-pub(crate) fn is_url_char(c: char) -> bool {
+fn is_url_char(c: char) -> bool {
     c.is_ascii_graphic() && !"\"<>\\^`{|}".contains(c)
 }
 
-pub(crate) fn is_alpha(c: char) -> bool {
+fn is_alpha(c: char) -> bool {
     c.is_ascii_alphabetic() || (!c.is_ascii() && in_ranges(c, ALPHA))
 }
 
 /// A non-ASCII character that continues a word but cannot start one.
-pub(crate) fn is_mark(c: char) -> bool {
+fn is_mark(c: char) -> bool {
     !c.is_ascii() && in_ranges(c, MARKS)
 }
 
@@ -693,6 +693,24 @@ struct Position {
 /// Look-ahead parses nest once per `@` or `/`; this bounds the nesting on hostile input.
 const MAX_DEPTH: u32 = 64;
 
+fn is_host_entry_source(state: S) -> bool {
+    matches!(state, S::AsciiWord | S::UInt | S::NumWord)
+}
+
+fn is_host_state(state: S) -> bool {
+    matches!(
+        state,
+        S::HostFirstDomain
+            | S::HostFirstAN
+            | S::Host
+            | S::HostDomainSecond
+            | S::HostDomain
+            | S::PortFirst
+            | S::Port
+            | S::Email
+    )
+}
+
 struct Machine<'a> {
     text: &'a str,
     current: Position,
@@ -700,6 +718,12 @@ struct Machine<'a> {
     host_only: bool,
     ignore: bool,
     depth: u32,
+    /// Set once a `<!--` has scanned to EOF without finding `-->`: no later one can.
+    unclosed_comment: bool,
+    /// Active scan from `AsciiWord`/`UInt`/`NumWord` into a host or email state: `(from, max_byte)`.
+    host_probe: Option<(usize, usize)>,
+    /// Span of the most recent failed host/email scan; no later entry inside it can succeed.
+    dead_host: Option<(usize, usize)>,
 }
 
 impl<'a> Machine<'a> {
@@ -711,6 +735,9 @@ impl<'a> Machine<'a> {
             host_only: false,
             ignore: false,
             depth,
+            unclosed_comment: false,
+            host_probe: None,
+            dead_host: None,
         }
     }
 
@@ -793,31 +820,67 @@ impl<'a> Machine<'a> {
             let mut index = from;
             from = 0;
             // Every table ends in a rule that matches whatever the earlier ones did not.
-            while index + 1 < table.len() && !self.matches(table[index].0, c)? {
+            while index + 1 < table.len() {
+                let rule = &table[index];
+                let skip_dead_host = rule.1 == Do::Push
+                    && is_host_entry_source(self.current.state)
+                    && rule.2.is_some_and(is_host_state)
+                    && self
+                        .dead_host
+                        .is_some_and(|(lo, hi)| lo <= self.current.byte && self.current.byte <= hi);
+                if !skip_dead_host && self.matches(rule.0, c)? {
+                    break;
+                }
                 index += 1;
             }
-            let Some(&Rule(when, act, to, special)) = table.get(index) else {
+            let Some(&Rule(when, mut act, mut to, special)) = table.get(index) else {
                 return Err(PgError::internal("text search parser rule table"));
             };
             if index + 1 == table.len() && !self.matches(when, c)? {
                 return Err(PgError::internal("text search parser has no rule"));
             }
+            if self.current.state == S::CommentLast && to == Some(S::Comment) && self.unclosed_comment {
+                act = Do::Pop;
+                to = None;
+            }
+            if let Some((_, max_byte)) = self.host_probe.as_mut() {
+                *max_byte = (*max_byte).max(self.current.byte);
+            }
             self.special(special, start);
             let mut found = None;
             match act {
                 Do::Push => {
+                    if self.host_probe.is_none()
+                        && is_host_entry_source(self.current.state)
+                        && to.is_some_and(is_host_state)
+                    {
+                        self.host_probe = Some((self.current.byte, self.current.byte));
+                    }
                     let mut saved = self.current;
                     saved.resume = index + 1;
                     self.saved.push(saved);
                 }
-                Do::Pop => match self.saved.pop() {
-                    Some(saved) => {
-                        self.current = saved;
-                        from = saved.resume;
+                Do::Pop => {
+                    if self.current.byte >= text.len()
+                        && matches!(self.current.state, S::Comment | S::CloseCommentFirst | S::CloseCommentLast)
+                    {
+                        self.unclosed_comment = true;
                     }
-                    // Only a look-ahead starts with nothing saved: its guess failed.
-                    None => return Ok(None),
-                },
+                    match self.saved.pop() {
+                        Some(saved) => {
+                            if let Some(probe) = self.host_probe {
+                                if is_host_entry_source(saved.state) {
+                                    self.dead_host = Some(probe);
+                                    self.host_probe = None;
+                                }
+                            }
+                            self.current = saved;
+                            from = saved.resume;
+                        }
+                        // Only a look-ahead starts with nothing saved: its guess failed.
+                        None => return Ok(None),
+                    }
+                }
                 Do::Commit => {
                     self.saved.pop();
                 }
@@ -830,8 +893,12 @@ impl<'a> Machine<'a> {
                     }
                     None => return Err(PgError::internal("text search parser position stack")),
                 },
-                Do::RerunClear => self.saved.clear(),
+                Do::RerunClear => {
+                    self.host_probe = None;
+                    self.saved.clear();
+                }
                 Do::Emit(kind) | Do::EmitCommit(kind) | Do::EmitClear(kind) => {
+                    self.host_probe = None;
                     found = Some((kind, self.current.token_len));
                     self.current.token_len = 0;
                     match act {
@@ -866,6 +933,26 @@ impl<'a> Machine<'a> {
             self.current.token_len += width;
         }
     }
+}
+
+/// [`parse`] in a database with `encoding`. The libc locale of a single-byte database is `C`, in which only
+/// ASCII characters are letters.
+pub fn parse_in(encoding: i32, input: &str) -> Result<Vec<Token<'_>>> {
+    if input.is_ascii() || encoding == crate::text::encoding::UTF8 {
+        return parse(input);
+    }
+    // Blanks of the same length keep the offsets.
+    let blank = |c: char| match c.len_utf8() {
+        1 => c,
+        2 => '\u{a0}',
+        3 => '\u{2003}',
+        _ => '\u{f0000}',
+    };
+    let masked: String = input.chars().map(blank).collect();
+    let offset = |token: &Token| token.text.as_ptr() as usize - masked.as_ptr() as usize;
+    let tokens = parse(&masked)?;
+    let own = |t: &Token| Some(Token { kind: t.kind, text: input.get(offset(t)..offset(t) + t.text.len())? });
+    Ok(tokens.iter().filter_map(own).collect())
 }
 
 /// All tokens of `text`, in the order the parser reports them.

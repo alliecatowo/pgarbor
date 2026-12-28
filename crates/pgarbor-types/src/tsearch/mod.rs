@@ -5,7 +5,6 @@ pub mod config;
 pub mod funcs;
 pub mod headline;
 pub mod matching;
-pub mod parser;
 pub mod query;
 pub mod rank;
 pub mod rewrite;

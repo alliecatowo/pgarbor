@@ -46,7 +46,6 @@
 //!   every authentication request. Forgetting a flush before a blocking read hangs the client.
 //! * `TCP_NODELAY` on every accepted TCP stream.
 #![allow(clippy::too_many_arguments)]
-#![allow(dead_code)]
 
 pub mod auth;
 pub mod hba;
@@ -70,9 +69,7 @@ pub mod listener;
 pub mod notify_out;
 pub mod options_parse;
 pub mod param_report;
-pub mod pgoutput;
 pub mod registry;
-pub mod repl_proto;
 pub mod replication_stream;
 pub mod result_encode;
 pub mod row_sink;
