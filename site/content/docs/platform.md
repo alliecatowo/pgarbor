@@ -14,6 +14,12 @@ weight = 18
 
 The project picker downloads the saved file and reads its branch list locally. It uses no Cloud SQL requests. Opening Cloud SQL uses one request. Returning to Projects resets the picker to `main`. The overview shows the saved file size, remaining daily requests and seven UTC days of account activity. A dash marks days before tracking began. Choose **Usage** for the full report.
 
+**Email links are awaiting sender setup on the public pilot.** On a deployment with email enabled, sign in first, then open **Account security → Email sign-in**. Enter your private mailbox and password. Open the confirmation link in the same browser within ten minutes and confirm the address. For a GitHub account, set a password first.
+
+On your next visit choose **Sign in with a magic link**. Enter the verified address exactly as enrolled. Open the latest email in the requesting browser and select **Continue to console**. Links work once and expire after ten minutes. Wait one minute between requests. Each personal account has ten email attempts per UTC day. Keep your password for protected actions. Email links neither reset passwords nor create accounts.
+
+PGArbor stores the verified address until you remove it in **Account security** or delete your account. Cloudflare processes the recipient and message for delivery. Removing the address cancels pending links. Use **Sign out other sessions** if you lose mailbox access. Organization work profiles use SSO.
+
 When GitHub sign-in is enabled, choose **Continue with GitHub** for a new account. Already have a project? Sign in with your existing method and choose **Projects → Account security → Link GitHub**. Confirm your password to keep the same project. PGArbor uses your numeric GitHub ID and requests no repository access.
 
 If you joined through GitHub, save your PGArbor username (`gh.` followed by your GitHub ID). Add a password in **Account security** within ten minutes of signing in. You’ll need it to share a save, connect workflows, unlink GitHub or delete the account. Unlinking leaves existing sessions active.

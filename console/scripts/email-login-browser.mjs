@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+// Runs only against loopback with an in-memory mailbox, database and gateway.
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
+import { randomBytes } from "node:crypto";
+import { chromium, expect } from "@playwright/test";
+import worker from "../free/worker.mjs";
+import { env } from "./email-login-fixture.mjs";
+const inbox = [];
+env.ORIGIN = "http://localhost:8149";
+env.GATEWAY = randomBytes(32).toString("hex");
+env.EMAIL = {
+  send: async (message) => inbox.push(message.text.split("\n").at(-1)),
+};
+env.LOGIN_FROM = "signin@example.org";
+const gateway = createServer(async (req, res) => {
+  const bytes = [];
+  for await (const c of req) bytes.push(c);
+  const response = await worker.fetch(
+    new Request(env.ORIGIN + req.url, {
+      method: req.method,
+      headers: req.headers,
+      body: bytes.length ? Buffer.concat(bytes) : undefined,
+    }),
+    env,
+  );
+  res.writeHead(response.status, {
+    ...Object.fromEntries(response.headers),
+    "set-cookie": response.headers.getSetCookie(),
+  });
+  res.end(Buffer.from(await response.arrayBuffer()));
+});
+gateway.listen(8792, "127.0.0.1");
+await once(gateway, "listening");
+let next, browser;
+try {
+  next = spawn(
+    process.execPath,
+    [
+      "node_modules/next/dist/bin/next",
+      "start",
+      "-H",
+      "localhost",
+      "-p",
+      "8149",
+    ],
+    {
+      stdio: "ignore",
+      cwd: new URL("../", import.meta.url),
+      env: {
+        ...process.env,
+        PGARBOR_SURFACE: "site",
+        PGARBOR_FREE_GATEWAY: env.GATEWAY,
+        PGARBOR_FREE_WORKER: "http://127.0.0.1:8792",
+      },
+    },
+  );
+  for (let i = 0; i < 50; i++) {
+    const ready = await fetch(env.ORIGIN + "/api/free/providers")
+      .then((r) => r.json())
+      .catch(() => null);
+    if (next.exitCode !== null || i === 49)
+      throw Error("Local gateway failed to start");
+    if (ready?.email) break;
+    await delay(200);
+  }
+  browser = await chromium.launch({
+    channel: process.env.CHROME_CHANNEL || "chrome",
+  });
+  const page = await browser.newPage({
+    baseURL: env.ORIGIN,
+    viewport: { width: 320, height: 844 },
+  });
+  page.setDefaultTimeout(10000);
+  const password = randomBytes(18).toString("hex");
+  const email = "test@example.com";
+  const click = (name) =>
+    page.getByRole("button", { name, exact: true }).click();
+  const follow = async (name) => {
+    expect(inbox.length).toBe(1);
+    const url = inbox.shift();
+    expect(new URL(url).origin).toBe(env.ORIGIN);
+    await page.goto(url);
+    await page.getByRole("button", { name, exact: true }).waitFor();
+    expect(page.url()).toBe(env.ORIGIN + "/console/mail");
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+    ).toBe(320);
+    await click(name);
+  };
+  await page.goto("/console");
+  await page.getByLabel("Username").fill("maple");
+  await page.getByLabel("Password", { exact: true }).fill(password);
+  await click("Create free account");
+  await click("Account security");
+  await page.getByLabel("Sign-in email").fill(email);
+  await page.getByLabel("Confirm password for email sign-in").fill(password);
+  await click("Send confirmation email");
+  await page.getByText(/Open the confirmation email/).waitFor();
+  await follow("Confirm sign-in address");
+  await page.getByText(/Sign-in address confirmed/).waitFor();
+  await page.goto("/console");
+  await click("Sign out");
+  await page.getByText("Sign in with a magic link").click();
+  await page.getByLabel("Sign-in email").fill(email);
+  await click("Email a sign-in link");
+  await page.getByText(/If the address is linked/).waitFor();
+  await follow("Continue to console");
+  await page.getByText("Signed in as maple").waitFor();
+  await click("Account security");
+  await page.getByLabel("Confirm password for email sign-in").fill(password);
+  page.on("dialog", (dialog) => dialog.accept());
+  await click("Remove email sign-in");
+  await page.getByText("Email sign-in removed.").waitFor();
+  console.log(
+    "Local mobile signup, email enrollment, confirmed magic link, session and unlink passed",
+  );
+} finally {
+  next?.kill();
+  gateway.close();
+  await browser?.close();
+}

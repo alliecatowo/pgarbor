@@ -8,7 +8,19 @@ Deploy the Worker separately from Next.js with the pinned Better Auth dependenci
 
 Set independent random Worker secrets AUTH_SECRET and GATEWAY. Set PGARBOR_FREE_GATEWAY to the same gateway credential in Vercel production and PGARBOR_FREE_WORKER to the Worker HTTPS origin without a trailing slash. Never put either variable in a client bundle or preview. The gateway restricts host, path, body size, origin and forwarded cookies. The Worker checks the gateway credential, limits traffic and checks the Better Auth session. Direct calls without the gateway receive 404.
 
-Usernames are mapped to internal addresses under users.pgarbor.invalid. Never deliver email to those addresses or auto-link another identity by username. Real email sign-in needs a verified sender, email ownership checks and explicit linking from an authenticated session. Existing workplace OIDC is configured in the [tenant guide](../README.md). Issuing Login with PGArbor tokens to third-party apps still requires client registration, consent, revocation and a separate issuer.
+Usernames are mapped to internal addresses under users.pgarbor.invalid. Never deliver email to those addresses or auto-link another identity by username. Optional email sign-in keeps a separate, explicitly verified address on personal accounts. Existing workplace OIDC is configured in the [tenant guide](../README.md). Issuing Login with PGArbor tokens to third-party apps still requires client registration, consent, revocation and a separate issuer.
+
+## Email sign-in
+
+Apply migration 0025 before deploying the gateway. The default deployment has no sending binding or sender. It hides email enrollment and sign-in. Revocation stays available to a user who enrolled before delivery was disabled.
+
+Run `mise exec -- node console/scripts/email-login-check.mjs` for the gateway checks. After `mise run site`, run `mise exec -- node console/scripts/email-login-browser.mjs` with ports 8149 and 8792 available. Both tests use a local in-memory mailbox and synthetic accounts. Never configure a real sender for the tests.
+
+To activate delivery, first verify a dedicated sending subdomain in [Cloudflare Email Service](https://developers.cloudflare.com/email-service/api/send-emails/workers-api/). Check `mise exec -- wrangler email sending list` from this directory. Configure a [sender-restricted binding](https://developers.cloudflare.com/email-service/configuration/send-bindings/) named `EMAIL` and add its full sender address as `LOGIN_FROM` under `vars`. Keep `ORIGIN` fixed to the production site. Check Wrangler types and a dry-run bundle before deployment. Confirm the provider flag at `/api/free/providers`. Only test live delivery with an authorized recipient. Remove the binding and sender to stop new requests and redemption.
+
+The account password and current session authorize enrollment. The same session must confirm the address. A separate Better Auth plugin creates sessions after a one-time database update matches the link and requesting browser cookie. Only the digest is stored. Links expire after ten minutes. The scheduled job removes expired pending addresses and clears expired proofs. Password changes invalidate outstanding links. Removing the address cancels outstanding links but leaves existing sessions in place. Use **Sign out other sessions** to revoke them.
+
+The gateway limits sends to ten attempts per personal account per UTC day across enrollment and login. Enrollment and login each have a one-minute cooldown. Delivery failures count toward the cap. Watch for `pgarbor:login-mail:delivery-failed` and `pgarbor:login-mail:request-failed` without capturing addresses, request bodies or URLs with fragments. The request response intentionally does not disclose whether a sign-in address exists. Workplace access always requires its own provider.
 
 ## Cloud SQL
 

@@ -11,6 +11,10 @@ try {
     page.setDefaultTimeout(9000);
     const click = (name) => page.getByRole("button", { name }).click();
     const errors = [];
+    let downloads = 0;
+    page.context().on("request", (req) => {
+      if (new URL(req.url()).pathname.endsWith(".wasm")) downloads++;
+    });
     page.on("pageerror", (e) => errors.push(e.message));
     await page.goto(process.argv[2] || "http://127.0.0.1:3000");
     await expect(page.getByText("Velvet Circuit").first()).toBeVisible({
@@ -229,6 +233,7 @@ INSERT INTO bulk SELECT generate_series(1,501); SELECT price FROM shows WHERE id
       width,
       "SQL migration, row impact, report, discard, keep and source branch passed",
     );
+    expect(downloads, "one engine load across migration workers").toBe(1);
     await page.close();
   }
 } finally {
