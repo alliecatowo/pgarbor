@@ -31,6 +31,7 @@ type Event = {
   editor?: string;
   reviewer?: string;
   preview?: string;
+  repository?: string;
   team?: string;
   branch?: string;
   started: number;
@@ -252,6 +253,11 @@ export default function CloudActivity({
                       </b>
                       <div className="text-muted-foreground">
                         {timestamp(e.started)} UTC
+                        {e.repository && (
+                          <small className="block break-all">
+                            Repository · {e.repository}
+                          </small>
+                        )}
                         {e.preview && (
                           <small className="block break-all">
                             Preview · {e.preview}

@@ -24,8 +24,52 @@ for (const id of ["alice", "bob"]) {
 }
 for (const file of readdirSync(new URL("../free/migrations/", import.meta.url))
   .filter((x) => x.endsWith(".sql"))
-  .sort())
+  .sort()) {
+  if (file === "0012_repositories.sql") {
+    db.exec(`
+    INSERT INTO github_access(owner,id,repository,repository_id,repository_owner_id,previews) VALUES('alice','old','studio/legacy','12','15',1);
+    INSERT INTO github_delivery VALUES('old','seen',unixepoch()+500);
+    INSERT INTO cloud_preview(id,owner,connection,name,source_revision,revision,image,expires)
+      SELECT 'pin',owner,'old','pr-4',revision,3,image,unixepoch()+600 FROM workspace WHERE owner='alice';
+    INSERT INTO cloud_org VALUES('org','alice','Studio');
+    INSERT INTO cloud_team VALUES('group','org','QA');
+    INSERT INTO team_member(id,team,recipient,accepted) VALUES('member','group','bob',1);
+    INSERT INTO preview_review VALUES('review','pin','member','bob',3,'approved','OK',unixepoch());
+  `);
+  }
   apply("migrations/" + file);
+  if (file === "0012_repositories.sql") {
+    assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+    const row = db
+      .prepare("SELECT * FROM active_review WHERE id='review'")
+      .get();
+    assert.equal(row.decision, "approved");
+    assert.equal(row.note, "OK");
+    assert.equal(row.name, "studio/legacy · pr-4");
+    assert.equal(
+      db.prepare("SELECT queries FROM github_access WHERE id='old'").get()
+        .queries,
+      1,
+    );
+    assert.equal(
+      db
+        .prepare(
+          "SELECT count(*) n FROM live_preview p JOIN workspace w ON w.owner=p.owner WHERE p.image=w.image AND length(p.image)=1048576",
+        )
+        .get().n,
+      1,
+    );
+    assert.equal(
+      db.prepare(consumeSQL).get("seen", 2000000000, "old"),
+      undefined,
+    );
+    db.exec(
+      "DELETE FROM github_access WHERE id='old';DELETE FROM cloud_org WHERE id='org'",
+    );
+    for (const table of ["preview_review", "cloud_preview", "github_delivery"])
+      assert.equal(db.prepare("SELECT count(*) n FROM " + table).get().n, 0);
+  }
+}
 db.exec(
   "INSERT INTO github_access(owner,id,repository,repository_id,repository_owner_id) VALUES('alice','link','studio/api','30','15')",
 );
@@ -38,11 +82,11 @@ const day = new Date().toISOString().slice(0, 10);
 const start = db.prepare(beginActivity);
 const finish = db.prepare(finishActivity);
 const activity = db.prepare(recentActivity);
-assert.equal(start.get("save", "console", "alice", 9, day), undefined);
-const bob = start.get("save", "console", "bob", 1, day);
+assert.equal(start.get("save", "console", null, "alice", 9, day), undefined);
+const bob = start.get("save", "console", null, "bob", 1, day);
 assert.equal(finish.run("ok", 10, 1, "alice", bob.id).changes, 0);
 for (let i = 0; i < 245; i++) {
-  const event = start.get("run", "console", "alice", 1, day);
+  const event = start.get("run", "console", null, "alice", 1, day);
   finish.run("ok", i, 2, "alice", event.id);
 }
 assert.equal(activity.all("alice").length, 240);
@@ -53,7 +97,7 @@ assert.equal(reserve.get(day, "alice", 2), undefined);
 for (let i = 1; i <= 120; i++)
   assert.equal(reserve.get(day, "alice", 1).used, i);
 assert.equal(reserve.get(day, "alice", 1), undefined);
-assert.equal(start.get("save", "console", "alice", 1, day), undefined);
+assert.equal(start.get("save", "console", null, "alice", 1, day), undefined);
 assert.equal(reserve.get(day, "bob", 1).used, 1);
 db.exec("UPDATE query_budget SET day=date('now','-1 day') WHERE owner='alice'");
 assert.equal(reserve.get(day, "alice", 1).used, 1);

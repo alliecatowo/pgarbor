@@ -20,12 +20,16 @@ import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 export type Preview = {
   id: string;
+  repository?: string | null;
   name: string;
   revision: number;
   source_revision: number;
   bytes: number;
   expires: number;
 };
+export function previewLabel(p: Preview) {
+  return p.repository ? p.repository + " #" + p.name.slice(3) : p.name;
+}
 const path = "/api/free/previews";
 export function CloudPreviews({
   owner,
@@ -120,7 +124,10 @@ export function CloudPreviews({
       throw Error("Preview changed or expired. Refresh before downloading.");
     const a = document.createElement("a");
     a.href = URL.createObjectURL(await res.blob());
-    a.download = item.name + ".pga";
+    a.download =
+      (item.repository ? item.repository.replace("/", "-") + "-" : "") +
+      item.name +
+      ".pga";
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 30000);
   }
@@ -196,7 +203,25 @@ export function CloudPreviews({
               }
               key={p.id}
             >
-              <strong className="break-all">{p.name}</strong>
+              <strong className="break-all">
+                {p.repository ? (
+                  <a
+                    className="underline"
+                    href={
+                      "https://github.com/" +
+                      p.repository +
+                      "/pull/" +
+                      p.name.slice(3)
+                    }
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    {previewLabel(p)} ↗
+                  </a>
+                ) : (
+                  p.name
+                )}
+              </strong>
               <small>
                 From save {p.source_revision} · {Math.ceil(p.bytes / 1024)} KiB
                 · Ends {new Date(p.expires * 1000).toLocaleString()}
@@ -236,14 +261,14 @@ export function CloudPreviews({
                 </Button>
                 <Button
                   size="icon"
-                  aria-label={"Delete " + p.name}
+                  aria-label={"Delete " + previewLabel(p)}
                   variant="ghost"
                   disabled={busy}
                   onClick={() => {
                     if (
                       confirm(
                         "Permanently delete " +
-                          p.name +
+                          previewLabel(p) +
                           " and all its changes?",
                       )
                     )

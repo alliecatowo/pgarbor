@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { db, env } from "./cloud-test-db.mjs";
+import { manage } from "../free/github.mjs";
 import { createPreview, sweep } from "../free/previews.mjs";
 import worker from "../free/worker.mjs";
 import { cloudQuery } from "../free/query.mjs";
@@ -31,6 +32,7 @@ async function request(
   body = {},
   jti = crypto.randomUUID(),
   headers = {},
+  url = endpoint,
 ) {
   const token = await new SignJWT({
     repository: "studio/api",
@@ -55,7 +57,7 @@ async function request(
     .setProtectedHeader({ alg: "RS256" })
     .sign(privateKey);
   return worker.fetch(
-    new Request(endpoint, {
+    new Request(url, {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -174,6 +176,119 @@ assert.equal(db.prepare("SELECT count(*) n FROM live_preview").get().n, 0);
 await sweep(env.DB);
 assert.equal(db.prepare("SELECT count(*) n FROM cloud_preview").get().n, 0);
 assert.equal((await createPreview(env.DB, "alice", 4, "manual")).status, 200);
+assert.equal((await createPreview(env.DB, "alice", 4, "manual")).status, 409);
+db.exec("DELETE FROM cloud_preview");
+const management = (body, method = "POST", owner = "alice") =>
+  manage(
+    new Request(env.ORIGIN + "/api/free/github", {
+      method,
+      headers: { "x-revision": "4", "content-type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+    }),
+    env.DB,
+    owner,
+    {
+      api: {
+        verifyPassword: async ({ body }) => ({
+          status: body.password === "valid",
+        }),
+      },
+    },
+  );
+const connect = (repository, repository_id, previews = true, queries = false) =>
+  management({
+    repository: "studio/" + repository,
+    repository_id,
+    repository_owner_id: "15",
+    password: "valid",
+    previews,
+    queries,
+  });
+const connections = async () =>
+  (await (await management(null, "GET")).json()).connections;
+assert.equal((await connect("api", "30")).status, 204);
+assert.equal((await connect("API", "31")).status, 409);
+assert.equal((await connect("other", "30")).status, 409);
+assert.equal((await connect("web", "31", false, false)).status, 400);
+assert.equal((await connect("web", "31", true, true)).status, 204);
+assert.equal((await connect("other", "32", false, true)).status, 204);
+assert.equal((await connect("fourth", "33")).status, 409);
+const repos = await connections();
+const api = repos.find((c) => c.repository === "studio/api"),
+  web = repos.find((c) => c.repository === "studio/web"),
+  other = repos.find((c) => c.repository === "studio/other");
+const signed = (repo, action = "open", as = repo) => {
+  const sql = action === "query",
+    url = sql ? endpoint.replace("preview", "query") : endpoint;
+  const payload = {
+    repository: as.repository,
+    repository_id: as.repository_id,
+    sub: "repo:" + as.repository + ":environment:pgarbor-cloud",
+    event_name: sql ? "workflow_dispatch" : "workflow_run",
+    workflow_ref:
+      as.repository +
+      "/.github/workflows/" +
+      (sql ? "pgarbor-cloud" : "pgarbor-preview") +
+      ".yml@refs/heads/main",
+    aud: url + "#" + repo.id,
+  };
+  return request(
+    payload,
+    sql
+      ? {
+          connection: repo.id,
+          number: undefined,
+          action: undefined,
+          sql: "SELECT 1",
+        }
+      : { connection: repo.id, action },
+    undefined,
+    {},
+    url,
+  );
+};
+assert.equal((await signed(web, "open", api)).status, 403);
+assert.equal((await signed(other)).status, 403);
+assert.equal((await signed(api, "query")).status, 403);
+env.COMPUTE.query = async () => ({ results: [{ total: 1 }] });
+assert.equal((await signed(web, "query")).status, 200);
+assert.equal(
+  db
+    .prepare(
+      "SELECT repository FROM cloud_activity WHERE source='github' ORDER BY id DESC LIMIT 1",
+    )
+    .get().repository,
+  "studio/web",
+);
+const firstId = (await (await signed(api)).json()).id,
+  secondId = (await (await signed(web)).json()).id;
+assert.notEqual(firstId, secondId);
+assert.equal((await (await signed(web)).json()).id, secondId);
+const active = () =>
+  db
+    .prepare(
+      "SELECT repository FROM live_preview WHERE name='pr-42' ORDER BY repository",
+    )
+    .all()
+    .map((row) => row.repository);
+assert.deepEqual(active(), ["studio/api", "studio/web"]);
+assert.equal((await signed(api, "close")).status, 204);
+assert.deepEqual(active(), ["studio/web"]);
+assert.equal((await signed(api)).status, 200);
+assert.equal((await management({ id: web.id }, "DELETE", "bob")).status, 409);
+assert.equal((await management({ id: web.id }, "DELETE")).status, 204);
+assert.deepEqual(active(), ["studio/api"]);
+assert.equal((await signed(web)).status, 403);
+db.prepare("UPDATE github_access SET expires=unixepoch() WHERE id=?").run(
+  api.id,
+);
+assert.equal((await connections()).length, 1);
+assert.equal((await connect("api", "30")).status, 204);
+assert.equal((await signed(api)).status, 403);
+assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+console.log(
+  "Two repositories at PR 42, isolated tokens, scopes, limits, expiry and cleanup passed",
+);
 db.exec("DELETE FROM workspace WHERE owner='alice'");
 assert.equal(db.prepare("SELECT count(*) n FROM cloud_preview").get().n, 0);
 console.log(

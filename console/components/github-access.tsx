@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
 import { useState } from "react";
-import { GitPullRequest, Copy } from "lucide-react";
+import {
+  GitPullRequest,
+  Copy,
+  Plus,
+  GitBranch,
+  Database,
+  Terminal,
+  RefreshCw,
+} from "lucide-react";
 import {
   Dialog,
   DialogContent,
@@ -19,6 +27,7 @@ type Connection = {
   repository_owner_id: string;
   expires: number;
   previews: number;
+  queries: number;
 };
 export function GithubAccess({
   owner,
@@ -29,11 +38,27 @@ export function GithubAccess({
   revision: number;
   disabled: boolean;
 }) {
-  const [connection, set] = useState<Connection | null>();
+  const [connections, set] = useState<Connection[]>();
+  const [adding, add] = useState(false);
+  const [previews, allowPreviews] = useState(true);
+  const [queries, allowQueries] = useState(false);
   const [busy, lock] = useState(false);
   const [open, toggle] = useState(false);
   const [error, fail] = useState("");
-  const [copied, mark] = useState(false);
+  const [copied, mark] = useState("");
+  async function copy(key: string, value: string) {
+    try {
+      await navigator.clipboard.writeText(value);
+      mark(key);
+    } catch {
+      fail("Select the value to copy it manually.");
+    }
+  }
+  function reset() {
+    add(false);
+    allowQueries(false);
+    allowPreviews(true);
+  }
   const headers = {
     "content-type": "application/json",
     "x-workspace-owner": owner,
@@ -42,7 +67,7 @@ export function GithubAccess({
   async function sync(method = "GET", body?: object) {
     lock(true);
     fail("");
-    mark(false);
+    mark("");
     try {
       const url = "/api/free/github";
       if (method !== "GET") {
@@ -57,12 +82,16 @@ export function GithubAccess({
               ? "Wait a minute before trying again."
               : res.status === 403
                 ? "Check your password and sign in again."
-                : "Check the repository details or refresh Projects.",
+                : res.status === 409
+                  ? "Already connected, at the limit, or the save changed. Refresh Projects before retrying."
+                  : "Check the repository details or refresh Projects.",
           );
       }
       const res = await fetch(url, { headers, cache: "no-store" });
       if (!res.ok) throw Error("Refresh Projects and sign in again.");
-      set((await res.json()).connection);
+      const data = await res.json();
+      set(data.connections ?? (data.connection ? [data.connection] : []));
+      reset();
     } catch (e) {
       fail(e instanceof Error ? e.message : "Could not update GitHub access.");
     } finally {
@@ -75,6 +104,7 @@ export function GithubAccess({
         variant="outline"
         disabled={disabled || busy}
         onClick={() => {
+          reset();
           toggle(true);
           set(undefined);
           void sync();
@@ -88,129 +118,270 @@ export function GithubAccess({
           <DialogHeader>
             <DialogTitle>GitHub Actions</DialogTitle>
             <DialogDescription>
-              Allow one trusted workflow to run SQL on a disposable copy of main
-              for 30 days. It can read data and use your daily quota. Writes are
-              discarded.
+              Connect up to three repositories for 30 days each. They share this
+              project’s two preview slots and daily SQL allowance.
             </DialogDescription>
           </DialogHeader>
           {error && (
-            <p role="alert" className="text-red-700">
+            <p role="alert" className="text-red-700 text-sm">
               {error}
             </p>
           )}
-          {connection === undefined ? (
-            <p>{busy ? "Loading connection…" : "Connection unavailable."}</p>
-          ) : connection ? (
+          {!connections ? (
+            <p>
+              {busy ? "Loading repositories…" : "Repositories unavailable."}
+            </p>
+          ) : (
             <>
-              <div className="rounded-lg bg-muted p-3 grid gap-1 break-all">
-                <strong>{connection.repository}</strong>
-                <small>
-                  PR previews {connection.previews ? "enabled" : "off"}
-                </small>
-                <small>
-                  Repository {connection.repository_id} · Owner{" "}
-                  {connection.repository_owner_id}
-                </small>
-                <small>
-                  Expires {new Date(connection.expires * 1000).toLocaleString()}
-                </small>
-                <label className="grid gap-1 mt-2">
-                  Connection ID
-                  <Input readOnly value={connection.id} />
-                </label>
-                <Button
-                  variant="outline"
-                  onClick={async () => {
-                    try {
-                      await navigator.clipboard.writeText(connection.id);
-                      mark(true);
-                    } catch {
-                      fail("Select the ID to copy it manually.");
-                    }
+              {!!connections.length && !adding && (
+                <>
+                  <div className="flex items-center justify-between">
+                    <strong className="text-sm">
+                      {connections.length} of 3 connected
+                    </strong>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => void sync()}
+                    >
+                      <RefreshCw />
+                      Refresh
+                    </Button>
+                  </div>
+                  {connections.map((c) => {
+                    const command =
+                      "gh variable set PGARBOR_PREVIEWS --repo='" +
+                      c.repository +
+                      "' --body='" +
+                      c.id +
+                      "'";
+                    return (
+                      <section
+                        key={c.id}
+                        aria-label={c.repository}
+                        className="grid grid-cols-1 min-w-0 gap-3 rounded-xl border p-3 text-sm"
+                      >
+                        <div className="grid gap-1 break-all">
+                          <strong>{c.repository}</strong>
+                          <small className="text-muted-foreground">
+                            Repository {c.repository_id} · Owner{" "}
+                            {c.repository_owner_id}
+                          </small>
+                          <small>
+                            Expires{" "}
+                            {new Date(c.expires * 1000).toLocaleString()}
+                          </small>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          {!!c.previews && (
+                            <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-2 py-1 text-xs font-medium text-emerald-900">
+                              <GitBranch size={14} />
+                              PR previews
+                            </span>
+                          )}
+                          {!!c.queries && (
+                            <span className="inline-flex items-center gap-1 rounded bg-amber-50 px-2 py-1 text-xs font-medium text-amber-900">
+                              <Database size={14} />
+                              SQL access
+                            </span>
+                          )}
+                        </div>
+                        <label className="grid gap-1">
+                          Connection ID
+                          <Input
+                            className="font-mono text-xs"
+                            readOnly
+                            value={c.id}
+                            onFocus={(e) => e.currentTarget.select()}
+                          />
+                        </label>
+                        {!!c.previews && (
+                          <details className="rounded-lg bg-muted p-2">
+                            <summary className="cursor-pointer font-medium">
+                              Configure PR previews
+                            </summary>
+                            <p className="mt-2">
+                              Install both{" "}
+                              <a
+                                className="underline"
+                                href="/docs/platform/#database-previews"
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                workflow files
+                              </a>
+                              . Run this once to set the repository variable. It
+                              replaces any existing value.
+                            </p>
+                            <code className="block break-all select-all text-xs my-2">
+                              {command}
+                            </code>
+                            <Button
+                              disabled={busy}
+                              variant="outline"
+                              size="sm"
+                              onClick={() => void copy("setup" + c.id, command)}
+                            >
+                              <Terminal />
+                              {copied === "setup" + c.id
+                                ? "Copied"
+                                : "Copy command"}
+                            </Button>
+                          </details>
+                        )}
+                        <div className="flex flex-wrap justify-between gap-2">
+                          <Button
+                            disabled={busy}
+                            size="sm"
+                            variant="outline"
+                            onClick={() => void copy(c.id, c.id)}
+                          >
+                            <Copy />
+                            {copied === c.id ? "Copied" : "Copy ID"}
+                          </Button>
+                          <Button
+                            disabled={busy}
+                            size="sm"
+                            variant="ghost"
+                            className="text-destructive"
+                            onClick={() => {
+                              if (
+                                confirm(
+                                  "Revoke " +
+                                    c.repository +
+                                    " and delete its PR previews and reviews?",
+                                )
+                              )
+                                void sync("DELETE", { id: c.id });
+                            }}
+                          >
+                            Revoke access
+                          </Button>
+                        </div>
+                      </section>
+                    );
+                  })}
+                  {connections.length < 3 && (
+                    <Button
+                      disabled={busy}
+                      onClick={() => {
+                        fail("");
+                        add(true);
+                      }}
+                    >
+                      <Plus />
+                      Add repository
+                    </Button>
+                  )}
+                </>
+              )}
+              {(adding || connections.length === 0) && (
+                <form
+                  className="grid gap-3"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const data = Object.fromEntries(
+                      new FormData(e.currentTarget),
+                    );
+                    if (!queries && !previews) return;
+                    e.currentTarget.querySelector<HTMLInputElement>(
+                      "input[type=password]",
+                    )!.value = "";
+                    void sync("POST", { ...data, queries, previews });
                   }}
                 >
-                  <Copy />
-                  {copied ? "Copied" : "Copy ID"}
-                </Button>
-              </div>
-              <Button
-                disabled={busy}
-                variant="destructive"
-                onClick={() => {
-                  if (
-                    confirm(
-                      "Revoke this connection and delete its PR previews?",
-                    )
-                  )
-                    void sync("DELETE", { id: connection.id });
-                }}
-              >
-                Revoke access
-              </Button>
+                  <label>
+                    Repository
+                    <Input
+                      name="repository"
+                      required
+                      placeholder="owner/repository"
+                      maxLength={140}
+                    />
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <label>
+                      Repository ID
+                      <Input
+                        name="repository_id"
+                        inputMode="numeric"
+                        required
+                        pattern="[1-9][0-9]{0,19}"
+                      />
+                    </label>
+                    <label>
+                      Owner ID
+                      <Input
+                        name="repository_owner_id"
+                        inputMode="numeric"
+                        required
+                        pattern="[1-9][0-9]{0,19}"
+                      />
+                    </label>
+                  </div>
+                  <label>
+                    Account password
+                    <Input
+                      name="password"
+                      autoComplete="current-password"
+                      required
+                      type="password"
+                    />
+                  </label>
+                  <fieldset className="grid gap-2 text-sm">
+                    <legend className="font-semibold mb-1">
+                      Workflow permissions
+                    </legend>
+                    <label className="flex gap-3 rounded-lg border p-3 has-checked:border-emerald-600">
+                      <input
+                        type="checkbox"
+                        checked={previews}
+                        onChange={(e) => allowPreviews(e.target.checked)}
+                        className="mt-1 self-start"
+                      />
+                      <span>
+                        <b className="block">PR previews</b>Create and retire
+                        copies for this repository. The workflow receives a
+                        private link and cannot query data.
+                      </span>
+                    </label>
+                    <label className="flex gap-3 rounded-lg border p-3 has-checked:border-amber-600">
+                      <input
+                        type="checkbox"
+                        checked={queries}
+                        onChange={(e) => allowQueries(e.target.checked)}
+                        className="mt-1 self-start"
+                      />
+                      <span>
+                        <b className="block">SQL access</b>Allow manual checks
+                        to read project data from main. Writes are discarded.
+                        Protect main and the pgarbor-cloud environment.
+                      </span>
+                    </label>
+                  </fieldset>
+                  <Button
+                    type="submit"
+                    disabled={busy || (!previews && !queries)}
+                  >
+                    Connect repository
+                  </Button>
+                  {adding && (
+                    <Button
+                      variant="ghost"
+                      disabled={busy}
+                      onClick={() => {
+                        reset();
+                        fail("");
+                      }}
+                    >
+                      Cancel
+                    </Button>
+                  )}
+                </form>
+              )}
             </>
-          ) : (
-            <form
-              className="grid gap-3"
-              onSubmit={(e) => {
-                e.preventDefault();
-                const data = Object.fromEntries(new FormData(e.currentTarget));
-                e.currentTarget.reset();
-                void sync("POST", data);
-              }}
-            >
-              <label>
-                Repository
-                <Input
-                  name="repository"
-                  required
-                  placeholder="owner/repository"
-                  maxLength={140}
-                />
-              </label>
-              <div className="grid grid-cols-2 gap-2">
-                <label>
-                  Repository ID
-                  <Input
-                    name="repository_id"
-                    inputMode="numeric"
-                    required
-                    pattern="[1-9][0-9]{0,19}"
-                  />
-                </label>
-                <label>
-                  Owner ID
-                  <Input
-                    name="repository_owner_id"
-                    inputMode="numeric"
-                    required
-                    pattern="[1-9][0-9]{0,19}"
-                  />
-                </label>
-              </div>
-              <label>
-                Account password
-                <Input
-                  name="password"
-                  autoComplete="current-password"
-                  required
-                  type="password"
-                />
-              </label>
-              <label className="flex gap-2 items-start text-sm">
-                <input type="checkbox" name="previews" className="mt-1" /> Allow
-                pgarbor-preview.yml to create and delete private PR previews.
-                This workflow cannot query data.
-              </label>
-              <Button type="submit" disabled={busy}>
-                Connect repository
-              </Button>
-            </form>
           )}
-          <p className="text-sm text-muted-foreground">
-            Use manual runs of <code>pgarbor-cloud.yml</code> on main in the{" "}
-            <code>pgarbor-cloud</code> environment for SQL. Protect that
-            environment before connecting.
-          </p>
           <a
             className="underline"
             href="/docs/platform/#connect-github-actions"

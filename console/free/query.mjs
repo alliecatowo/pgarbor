@@ -29,6 +29,7 @@ export async function cloudQuery(
     (input.save && !input.sql.trim() && !input.change)
   )
     return reject(400);
+  const repository = source === "console" ? null : source.repository;
   const change = input.change;
   if (change !== undefined) {
     const valid = (value) =>
@@ -73,8 +74,8 @@ export async function cloudQuery(
   const [events, budgets] = await env.DB.batch([
     preview
       ? env.DB.prepare(
-          `INSERT INTO cloud_activity(owner,operation,source,preview,editor,team,branch)
-       SELECT owner,?,'console',name,?,?,? FROM live_preview WHERE ${match}
+          `INSERT INTO cloud_activity(owner,operation,source,preview,editor,team,branch,repository)
+       SELECT owner,?,'console',name,?,?,?,repository FROM live_preview WHERE ${match}
        AND NOT EXISTS(SELECT 1 FROM query_budget WHERE owner=? AND day=? AND used>=120) RETURNING id`,
         ).bind(
           operation,
@@ -95,7 +96,8 @@ export async function cloudQuery(
           ).bind(operation, input.branch, ...keys, day)
         : env.DB.prepare(beginActivity).bind(
             operation,
-            source,
+            repository ? "github" : "console",
+            repository,
             owner,
             head,
             day,
