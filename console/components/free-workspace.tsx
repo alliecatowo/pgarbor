@@ -24,6 +24,7 @@ import { WorkplaceLogin } from "./workplace-login";
 import { githubLogin } from "./github-login";
 import { RecoverPassword } from "./account-recovery";
 import { AccountSecurity } from "./account-security";
+import { reviewTarget, ReviewLanding } from "./review-link";
 import { CloudTeams, type SharedProject } from "./cloud-teams";
 import { CloudPreviews, type Preview } from "./cloud-previews";
 import CloudSql, { execute } from "./cloud-sql";
@@ -144,6 +145,7 @@ async function createImage(blank: boolean): Promise<ArrayBuffer> {
 export default function FreeWorkspace() {
   const previewDialog = useRef<{ openFrom: (revision: number) => void }>(null);
   const [preview, setPreview] = useState<Preview>();
+  const [reviewId, targetReview] = useState("");
   const [shared, setShared] = useState<SharedProject>();
   const [cloudSql, setSql] = useState<
     Awaited<ReturnType<typeof execute>> & { initialBranch?: string }
@@ -184,6 +186,9 @@ export default function FreeWorkspace() {
     me()
       .then((data) => {
         if (alive) {
+          const target = reviewTarget(!!data);
+          targetReview(target);
+          if (target) register(false);
           setUser(data);
           if (new URLSearchParams(location.search).get("login") === "sso")
             fail(
@@ -206,6 +211,17 @@ export default function FreeWorkspace() {
       alive = false;
     };
   }, []);
+  useEffect(() => {
+    if (user) reviewTarget(true);
+    function follow() {
+      const id = reviewTarget(!!user);
+      targetReview(id);
+      if (id) register(false);
+    }
+    window.addEventListener("hashchange", follow);
+    return () => window.removeEventListener("hashchange", follow);
+  }, [user]);
+
   async function perform(action: () => Promise<void>) {
     if (busy) return;
     setBusy(true);
@@ -318,6 +334,23 @@ export default function FreeWorkspace() {
       throw Error("Branch unavailable. Reload Projects.");
     setSql({ ...data, initialBranch: branch });
   }
+  async function openShared(access: SharedProject) {
+    if (!user) return;
+    const data = await execute(
+      user.owner,
+      access.revision,
+      "main",
+      "",
+      false,
+      undefined,
+      access.review ? undefined : access.id,
+      undefined,
+      access.review?.id,
+    );
+    if (data.error) throw Error(data.error);
+    setShared(access);
+    setSql(data);
+  }
   if (user && cloudSql && (shared || user.project))
     return (
       <CloudSql
@@ -362,6 +395,20 @@ export default function FreeWorkspace() {
     );
   if (workspace)
     return <Console cloud={workspace} identity={null} pilot={false} />;
+  if (user && reviewId)
+    return (
+      <ReviewLanding
+        key={user.owner + reviewId}
+        owner={user.owner}
+        username={user.username}
+        id={reviewId}
+        enter={openShared}
+        close={() => {
+          history.replaceState(history.state, "", "/console");
+          targetReview("");
+        }}
+      />
+    );
   const saved = user?.project;
   if (!user)
     return (
@@ -382,12 +429,16 @@ export default function FreeWorkspace() {
                 ? "Reset your password"
                 : signUp
                   ? "Create your account"
-                  : "Welcome back"}
+                  : reviewId
+                    ? "Sign in to review"
+                    : "Welcome back"}
             </h1>
             <p className="mt-1 text-sm text-muted-foreground">
               {resetMode === "reset"
                 ? "For personal accounts. Use your identity provider for workplace sign-in."
-                : "One private database, up to 1 MiB across branches. Run SQL in your browser or in the cloud. Use test data only."}
+                : reviewId
+                  ? "Use the account invited to this preview. If you sign in in another tab, reopen the review link there."
+                  : "One private database, up to 1 MiB across branches. Run SQL in your browser or in the cloud. Use test data only."}
             </p>
           </div>
           {error && (
@@ -676,22 +727,7 @@ export default function FreeWorkspace() {
               project={user.project}
               workplace={!!user.workplace}
               pending={user.pendingReviews ?? 0}
-              edit={async (access) => {
-                const data = await execute(
-                  user.owner,
-                  access.revision,
-                  "main",
-                  "",
-                  false,
-                  undefined,
-                  access.review ? undefined : access.id,
-                  undefined,
-                  access.review?.id,
-                );
-                if (data.error) throw Error(data.error);
-                setShared(access);
-                setSql(data);
-              }}
+              edit={openShared}
               disabled={busy}
             />
 
