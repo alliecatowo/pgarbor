@@ -1,5 +1,5 @@
 //! Text search configurations and dictionaries, and the builtin ones.
-use super::parser;
+use crate::tslex::parser;
 use crate::tslex::{DictOption, Dictionary, OptionValue, Template};
 use pgarbor_common::{Oid, PgError, Result};
 use std::collections::BTreeMap;
@@ -42,13 +42,13 @@ pub fn builtin_config(oid: Oid) -> Option<ConfigDef> {
         .filter(|t| {
             !matches!(
                 *t as u8,
-                parser::BLANK | parser::TAG | parser::PROTOCOL | parser::ENTITY
+                parser::SPACE | parser::TAG | parser::PROTOCOL | parser::ENTITY
             )
         })
         .map(|token| {
             let dict = match token as u8 {
-                parser::ASCIIWORD | parser::HWORD_ASCIIPART | parser::ASCIIHWORD => ascii,
-                parser::WORD | parser::HWORD_PART | parser::HWORD => other,
+                parser::ASCIIWORD | parser::ASCIIPART | parser::ASCIIHWORD => ascii,
+                parser::WORD | parser::PART | parser::HWORD => other,
                 _ => SIMPLE_DICT,
             };
             (token, vec![dict])

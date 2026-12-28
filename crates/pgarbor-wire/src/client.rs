@@ -61,7 +61,6 @@ pub struct QueryResponse {
 /// The test client (module docs).
 pub struct WireClient {
     pub(crate) stream: Stream,
-    pub(crate) buf: Vec<u8>,
     pub(crate) params: Vec<(String, String)>,
     pub(crate) key: Option<(i32, Vec<u8>)>,
     pub(crate) status: u8,
@@ -164,7 +163,7 @@ fn read_error(r: &mut MsgReader<'_>) -> Result<ErrorFields> {
 impl WireClient {
     fn startup(stream: Stream, peer: Option<SocketAddr>, user: &str, database: &str, password: Option<&str>) -> Result<Self> {
         if user.contains('\0') || database.contains('\0') { return Err(protocol("invalid startup parameter")); }
-        let mut client = Self { stream, buf: Vec::new(), params: Vec::new(), key: None, status: b'I', peer };
+        let mut client = Self { stream, params: Vec::new(), key: None, status: b'I', peer };
         client.set_timeout(Some(Duration::from_secs(10)))?;
         let mut data = Vec::from(196_608u32.to_be_bytes());
         for (key, value) in [("user",user),("database",database),("client_encoding","UTF8")] { data.extend_from_slice(key.as_bytes()); data.push(0); data.extend_from_slice(value.as_bytes()); data.push(0); }

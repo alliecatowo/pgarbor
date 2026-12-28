@@ -1,9 +1,8 @@
 //! `ts_headline`: the excerpt of a document that shows the query matches.
-use crate::tslex;
+use crate::tslex::{self, parser as p};
 use super::build::{analyzer, oversized};
 use super::config::ConfigDef;
 use super::matching::{evaluate, phrase, Matches, Source, Tri};
-use super::parser as p;
 use super::query::{Node, Operand, TsQuery};
 use super::TsResult;
 use crate::context::FuncCtx;
@@ -159,7 +158,7 @@ fn document<'a>(
         return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, message).into());
     }
     let (mut mapped, mut places) = (Vec::new(), Vec::new());
-    for token in p::parse(text) {
+    for token in p::parse(text)? {
         if oversized(ctx, token.text) {
             continue;
         }
@@ -359,14 +358,14 @@ struct Headline<'w, 'a, 'q> {
 }
 
 fn non_word(kind: u8) -> bool {
-    matches!(kind, p::BLANK | p::TAG | p::URL | p::NUMHWORD | p::ASCIIHWORD | p::HWORD)
+    matches!(kind, p::SPACE | p::TAG | p::URL | p::NUMHWORD | p::ASCIIHWORD | p::HWORD)
 }
 
 fn no_end(kind: u8) -> bool {
     non_word(kind)
         || matches!(
             kind,
-            p::SFLOAT | p::VERSION | p::FLOAT | p::INT | p::UINT | p::PROTOCOL | p::ENTITY
+            p::SFLOAT | p::VERSION | p::DECIMAL | p::SIGNEDINT | p::UNSIGNEDINT | p::PROTOCOL | p::ENTITY
         )
 }
 

@@ -750,7 +750,8 @@ pub(crate) fn member_node(st: &mut PlannerState, whole: &Whole, member: &Member,
     let (lp, scan, parent) = whole;
     let snap = st.ctx.env.snapshot().clone();
     let mrel = snap.relation(member.table).ok_or_else(|| PgError::internal(format!("could not open relation with OID {}", member.table)))?;
-    let mscan = member_scan(st, scan, parent, member)?;
+    let mut mscan = member_scan(st, scan, parent, member)?;
+    resolve_alt_subplans(st, member, &mut mscan)?;
     let (width, shown) = shown_columns(lp, scan);
     let mut node = index::choose_scan(st, &mscan, &wanted)?;
     narrow::set_scan_width(st, &mut node, member.table, &mscan)?;
@@ -766,6 +767,66 @@ pub(crate) fn member_node(st: &mut PlannerState, whole: &Whole, member: &Member,
     node.vars.extend(member.columns.all(&lp.vars[width..shown])?);
     node.out.extend_from_slice(&lp.out[width..shown]);
     Ok(node)
+}
+
+/// Re-evaluate deferred `EXISTS` vs hashed `ANY` alternatives (`PlannerState::alt_subplans`)
+/// using this child partition's row count (PG `setrefs.c` `fix_alternative_subplan`, `subselect:1138`).
+fn resolve_alt_subplans(st: &mut PlannerState, member: &Member, mscan: &mut LogicalScan) -> Result<()> {
+    if st.alt_subplans.is_empty() || mscan.quals.is_empty() {
+        return Ok(());
+    }
+    let has_alt = mscan.quals.iter().any(|q| {
+        q.any(&mut |x| matches!(&x.kind, ExprKind::SubPlan(sp) if st.alt_subplans.contains_key(&sp.plan_id)))
+    });
+    if !has_alt {
+        return Ok(());
+    }
+    let rel_rows = crate::relstats::RelEstimate::of(st, member.table)?
+        .map_or(st.ctx.options.default_table_rows, |r| r.rows(&[]))
+        .max(1.0);
+    for q in &mut mscan.quals {
+        let taken = std::mem::replace(q, BoundExpr::bool_const(false));
+        *q = taken.transform(&mut |e| {
+            let ExprKind::SubPlan(sp) = &e.kind else { return Ok(e) };
+            let hash_id = sp.plan_id;
+            let Some(alt) = st.alt_subplans.get(&hash_id) else { return Ok(e) };
+            let exists_total = rel_rows * alt.exists_per_probe;
+            let hash_total = alt.hash_build + rel_rows * alt.hash_per_probe;
+            if hash_total < exists_total {
+                return Ok(e);
+            }
+            let (exists_id, raw_args) = {
+                let alt_mut = match st.alt_subplans.get_mut(&hash_id) {
+                    Some(a) => a,
+                    None => return Ok(e),
+                };
+                let id = match alt_mut.assigned_exists_id {
+                    Some(id) => id,
+                    None => {
+                        let id = st.subplans.len() as u32;
+                        let mut def = alt_mut.exists_def.clone();
+                        def.id = id;
+                        st.subplans.push(def);
+                        alt_mut.assigned_exists_id = Some(id);
+                        id
+                    }
+                };
+                (id, alt_mut.exists_args.clone())
+            };
+            let args = member.columns.all(&raw_args)?;
+            let exists_ref = pgarbor_sql::ir::SubPlanRef {
+                plan_id: exists_id,
+                kind: pgarbor_sql::ir::SubLinkKind::Exists,
+                test: None,
+                ops: Vec::new(),
+                eq_ops: Vec::new(),
+                args,
+                use_hash: false,
+            };
+            Ok(BoundExpr { collation: e.collation, ..BoundExpr::new(ExprKind::SubPlan(Box::new(exists_ref)), e.ty) })
+        })?;
+    }
+    Ok(())
 }
 
 /// How many of the columns of `lp`, the scan `scan`, are those of the table, and how many are there with system columns.

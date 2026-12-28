@@ -10,6 +10,20 @@ Set independent random Worker secrets AUTH_SECRET and GATEWAY. Set PGARBOR_FREE_
 
 Usernames are mapped to internal addresses under users.pgarbor.invalid. Never deliver email to those addresses or auto-link another identity by username. Real email sign-in needs a verified sender, email ownership checks and explicit linking from an authenticated session. GitHub login needs a separate production OAuth registration. Existing workplace OIDC is configured in the [tenant guide](../README.md). Issuing Login with PGArbor tokens to third-party apps still requires client registration, consent, revocation and a separate issuer.
 
+## Cloud SQL
+
+Run `mise run wasm` from the root followed by `mise exec -- node console/free/prepare-sql.mjs`. This wraps the generated bindings in a factory so only compiled code is shared. From console/free deploy `mise exec -- wrangler deploy --config compute/wrangler.jsonc` first. Keep this service private with no routes, secrets or database bindings. Apply the reviewed D1 migrations and deploy the gateway with `mise exec -- wrangler deploy --keep-vars` before releasing the Next.js app. The gateway reserves a daily request before calling the private service. Each request receives one owner's image. Only an explicit save with a matching revision can replace that image. Removing the COMPUTE binding disables queries while preserving ordinary file saves.
+
+Run `mise exec -- node console/scripts/cloud-sql-check.mjs` from the root against the local pair. This uses disposable accounts and blocks browser WASM to verify server execution. Use `mise run test platform` for engine isolation and quota checks without remote credentials.
+
+## GitHub workload identity
+
+Apply migration 0004 before the new gateway. The browser management route requires a session, an owner match and password verification for connection creation. The separate GitHub query route rejects cookies and browser origins. It uses the fixed GitHub issuer and key set, an exact connection audience, immutable repository and owner IDs, the workflow path, main ref, manual event and environment. Each accepted token ID is consumed once in D1. Tokens, passwords and SQL stay out of activity records. See the [operator workflow](../../site/content/docs/platform.md#connect-github-actions). This connection does not sign people in to PGArbor.
+
+## Activity retention
+
+Migration 0003 adds a bounded event table tied to the current workspace. The gateway starts an event and reserves one account request in a D1 batch with the same revision and UTC day. A successful write and its outcome share a second batch. If execution stops before finalization, the pending entry remains unconfirmed. This is operational history, unsuitable for billing or compliance audits. Keep exports private. Event records omit SQL, results, error messages, branch identifiers and credentials.
+
 ## Local verification
 
 From console/free create an ignored .dev.vars file with ORIGIN=http://localhost:8149, a random AUTH_SECRET and a different random GATEWAY. Use local-only credentials. Run these commands in separate terminals after installing console dependencies.
@@ -17,7 +31,7 @@ From console/free create an ignored .dev.vars file with ORIGIN=http://localhost:
 ```sh
 mise exec -- wrangler d1 execute pgarbor-free --local --file schema.sql
 mise exec -- wrangler d1 migrations apply pgarbor-free --local
-mise exec -- wrangler dev --local --port 8792
+mise exec -- wrangler dev --local -c wrangler.jsonc -c compute/wrangler.jsonc --port 8792
 ```
 
 From the repository root set PGARBOR_FREE_WORKER=http://127.0.0.1:8792 and PGARBOR_FREE_GATEWAY to the local GATEWAY, then run `mise run site dev`. Open localhost, not the numeric address. In a third terminal run `mise exec -- node console/scripts/free-check.mjs`. The browser test creates two disposable accounts and tests password and passkey login, private branch persistence, isolation, conflicting saves and deletion. Never use real customer accounts for this test.

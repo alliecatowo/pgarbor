@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { createRemoteJWKSet, jwtVerify } from "jose";
+const issuer = "https://token.actions.githubusercontent.com";
+const github = createRemoteJWKSet(new URL(issuer + "/.well-known/jwks"), {
+  timeoutDuration: 4000,
+});
+const deny = (status = 403) => new Response(null, { status });
+const numeric = (value) =>
+  typeof value === "string" && /^[1-9][0-9]{0,19}$/.test(value);
+const uuid = (value) =>
+  typeof value === "string" &&
+  /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
+export const connectionSQL =
+  "SELECT id,repository,repository_id,repository_owner_id,expires FROM github_access WHERE owner=?";
+export const consumeSQL =
+  "INSERT INTO github_delivery(connection,token_id,expires) SELECT id,?,? FROM github_access WHERE id=? AND expires>unixepoch() AND (SELECT count(*) FROM github_delivery WHERE connection=github_access.id)<240 ON CONFLICT DO NOTHING RETURNING connection";
+export async function manage(request, db, owner, auth) {
+  if (request.method === "GET")
+    return Response.json({
+      connection: await db.prepare(connectionSQL).bind(owner).first(),
+    });
+  if (request.headers.get("content-type") !== "application/json")
+    return deny(415);
+  const body = await request.json().catch(() => null);
+  if (request.method === "DELETE" && uuid(body?.id)) {
+    const result = await db
+      .prepare("DELETE FROM github_access WHERE owner=? AND id=?")
+      .bind(owner, body.id)
+      .run();
+    return deny(result.meta.changes ? 204 : 409);
+  }
+  if (
+    request.method !== "POST" ||
+    typeof body?.repository !== "string" ||
+    !/^[a-zA-Z0-9-]{1,39}\/[a-zA-Z0-9_.-]{1,100}$/.test(body.repository) ||
+    !numeric(body.repository_id) ||
+    !numeric(body.repository_owner_id) ||
+    typeof body.password !== "string" ||
+    !body.password ||
+    body.password.length > 128
+  )
+    return deny(400);
+  try {
+    const verified = await auth.api.verifyPassword({
+      headers: request.headers,
+      body: { password: body.password },
+    });
+    if (!verified.status) return deny();
+  } catch {
+    return deny();
+  }
+  const result = await db
+    .prepare(
+      "INSERT INTO github_access(owner,id,repository,repository_id,repository_owner_id) SELECT owner,?,?,?,? FROM workspace WHERE owner=? AND revision=? ON CONFLICT DO NOTHING",
+    )
+    .bind(
+      crypto.randomUUID(),
+      body.repository,
+      body.repository_id,
+      body.repository_owner_id,
+      owner,
+      Number(request.headers.get("x-revision")),
+    )
+    .run();
+  return deny(result.meta.changes ? 204 : 409);
+}
+export async function verifyJob(token, rule, origin, keys = github) {
+  const audience = origin + "/api/free/github/query#" + rule.id;
+  try {
+    const { payload: p } = await jwtVerify(token, keys, {
+      issuer,
+      audience,
+      algorithms: ["RS256"],
+      maxTokenAge: 600,
+      requiredClaims: ["iat", "exp", "nbf", "jti", "sub"],
+    });
+    const repo = rule.repository;
+    const [owner, name] = repo.split("/");
+    const workflow =
+      repo + "/.github/workflows/pgarbor-cloud.yml@refs/heads/main";
+    const subjects = [
+      "repo:" + repo,
+      "repo:" +
+        owner +
+        "@" +
+        rule.repository_owner_id +
+        "/" +
+        name +
+        "@" +
+        rule.repository_id,
+    ];
+    if (
+      p.aud !== audience ||
+      p.repository !== repo ||
+      p.repository_id !== rule.repository_id ||
+      p.repository_owner_id !== rule.repository_owner_id ||
+      p.environment !== "pgarbor-cloud" ||
+      !subjects.some((s) => p.sub === s + ":environment:pgarbor-cloud") ||
+      p.event_name !== "workflow_dispatch" ||
+      p.ref !== "refs/heads/main" ||
+      p.workflow_ref !== workflow ||
+      (p.job_workflow_ref !== undefined && p.job_workflow_ref !== workflow) ||
+      !numeric(p.run_id) ||
+      !numeric(p.run_attempt) ||
+      typeof p.jti !== "string" ||
+      !p.jti ||
+      p.jti.length > 256 ||
+      !Number.isSafeInteger(p.exp) ||
+      p.exp <= p.iat ||
+      p.exp - p.iat > 600
+    )
+      return;
+    return { id: p.jti, expires: p.exp };
+  } catch {
+    return;
+  }
+}
+export async function job(request, env, query) {
+  const bearer = request.headers.get("authorization");
+  if (
+    request.method !== "POST" ||
+    request.headers.has("cookie") ||
+    request.headers.has("origin") ||
+    !bearer?.startsWith("Bearer ") ||
+    bearer.length > 16384 ||
+    request.headers.get("content-type") !== "application/json"
+  )
+    return deny();
+  const input = await request.json().catch(() => null);
+  if (
+    !uuid(input?.connection) ||
+    typeof input.sql !== "string" ||
+    !input.sql.trim() ||
+    input.sql.length > 8192 ||
+    Object.keys(input).some((k) => !["connection", "sql"].includes(k))
+  )
+    return deny(400);
+  const db = env.DB;
+  const rule = await db
+    .prepare(
+      "SELECT g.*,w.revision FROM github_access g JOIN workspace w ON w.owner=g.owner WHERE g.id=? AND g.expires>unixepoch()",
+    )
+    .bind(input.connection)
+    .first();
+  if (!rule) return deny();
+  const proof = await verifyJob(bearer.slice(7), rule, env.ORIGIN);
+  if (!proof) return deny();
+  const [, receipt] = await db.batch([
+    db
+      .prepare(
+        "DELETE FROM github_delivery WHERE connection=? AND expires<=unixepoch()",
+      )
+      .bind(rule.id),
+    db.prepare(consumeSQL).bind(proof.id, proof.expires, rule.id),
+  ]);
+  if (!receipt.results.length) return deny();
+  return query(
+    env,
+    rule.owner,
+    rule.revision,
+    { sql: input.sql, branch: "main", save: false },
+    "github",
+  );
+}

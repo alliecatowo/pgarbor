@@ -3,7 +3,7 @@ title = "From local to production"
 weight = 18
 +++
 
-**Use disposable development data today.** PGArbor is pre-alpha. The free preview hosts personal database files. Managed compute remains in development. Keep production data in a supported database with tested recovery.
+**Use disposable development data today.** PGArbor is pre-alpha. The free preview runs short SQL batches on personal database files. Always-on connections and managed production clusters remain in development. Keep production data in a supported database with tested recovery.
 
 ## Create a free cloud project
 
@@ -13,6 +13,60 @@ weight = 18
 4. Open **Projects**, sign out and sign back in. Open the database and use the branch picker to return to your work. If another tab saved first, download your edits before reopening. A stale tab cannot replace the newer version.
 
 The pilot accepts up to 100 accounts. Each account can store one project of up to 1 MiB. No card or automatic charges. Use the download button to keep your own .pga backup. For larger files, use the [local editor](/console?local=1) or [CLI](/install).
+
+### Run SQL in the cloud
+
+Choose **Projects → Cloud SQL** and select a saved branch in the header. Each request runs PGArbor in a fresh WebAssembly instance on Cloudflare. Start with the festival template, save a branch and try this query.
+
+```sql
+SELECT channel, sum(tickets) AS tickets
+FROM sales GROUP BY channel ORDER BY tickets DESC;
+```
+
+Use **Run** to test changes on a disposable copy. Select SQL and press Ctrl or Cmd + Enter to run just that selection. **Run & save** executes the full editor after confirmation. The saved file changes only when the batch succeeds, all transactions finish and the project revision still matches. A failed statement discards the whole batch, even statements before a COMMIT. On a lost connection, reopen Projects and check the saved state before retrying. Use **Open database** for browser execution and session settings that last across queries.
+
+#### Try a migration on a new branch
+
+1. Pick your saved source branch and choose **New branch**. Name it `ticket-pricing`. The editor switches to the new branch and keeps your SQL text without executing it.
+2. Choose **New snapshot** and name it `before-pricing`. PGArbor saves committed data and schema for the postgres database.
+3. Use **Run & save** to apply a change on `ticket-pricing`. Switch back to the source to compare the original data.
+4. Under **Snapshots**, find `before-pricing` and choose **Restore as branch**. Enter a new name and choose **Restore and switch**. The snapshot's source branch keeps its changes even if a different branch was selected when you started recovery.
+
+Branch creation, snapshot creation and recovery each save the project immediately and consume one request. They share the 1 MiB limit and can expire the oldest entry in save history. Use a named snapshot for branch recovery or **Projects → Save history** to replace the whole project.
+
+Each account has 120 Cloud SQL requests per UTC day. Opening the editor loads the branch list and consumes one request. Failed executions also count. The browser editor remains available after the cap. Each batch has a 500 ms CPU budget, 8,192 characters of SQL and up to 16 statement results. The engine returns at most 100 rows per result and rejects large responses before saving. Keep the saved file under 1 MiB. This preview has no persistent Postgres network endpoint.
+
+### Connect GitHub Actions
+
+Use a short-lived GitHub Actions identity to check schema changes against a disposable copy of your current cloud database. The workflow starts on `main` and can read project data. Anyone able to modify and run that workflow can potentially read that data. Use test data only. Protect the repository's main branch and the `pgarbor-cloud` environment. Require reviews and restrict deployments to main before connecting.
+
+1. Copy the [workflow template](https://github.com/alliecatowo/pgarbor/blob/main/.github/workflows/pgarbor-cloud.yml) to `.github/workflows/pgarbor-cloud.yml` on `main`. Keep the exact file name, manual trigger, environment and job permission for issuing GitHub identities.
+2. In your repository, get the canonical name, repository ID and owner ID with the GitHub CLI.
+
+```sh
+gh api 'repos/{owner}/{repo}' --jq '[.full_name, .id, .owner.id] | @tsv'
+```
+
+3. In [Projects](/console), open **GitHub Actions**. Enter those three values in order and confirm with your PGArbor password. Copy the connection ID. It identifies the project and grants no access by itself.
+4. Run the workflow from the Actions tab on main, or use the command below. Approve the environment deployment if required.
+
+```sh
+gh workflow run pgarbor-cloud.yml --ref main -f connection=YOUR_CONNECTION_ID
+```
+
+The example checks a SQL result and verifies that a second use of the token fails. To check your own migration, edit the fixed SQL and assertion together on a reviewed branch. Keep untrusted code, inputs and PR checkouts out of the job. Never print credentials or customer data. Each batch consumes one Cloud SQL request and appears under **Activity** as **GitHub Actions**. Changes are discarded, including committed transactions. The job cannot save, change branches, download a database image or administer the account.
+
+One connection per project lasts 30 days. **Revoke access** stops new requests. Already admitted requests can finish. Project deletion removes the connection. To change repositories or renew, revoke and reconnect. Sign-out alone leaves the connection active.
+
+The endpoint accepts only a JSON POST to `https://pgarbor.vercel.app/api/free/github/query` with `connection` and `sql`. Send a fresh [GitHub OIDC token](https://docs.github.com/en/actions/reference/security/oidc) as a Bearer token with audience equal to the endpoint followed by `#` and the connection ID. Each token is single-use. Custom issuers or custom subject templates outside the standard repository and environment formats are unsupported.
+
+### Check Cloud SQL activity
+
+Choose **Activity** in Projects or Cloud SQL. The daily request meter follows your account across project deletion and resets at midnight UTC. The file meter covers the current project including its branches and snapshots. A warning appears at 108 of 120 requests. Checking or exporting activity uses no Cloud SQL quota.
+
+The chart shows the current UTC hour and the previous 23 hours. Select a bar to filter by hour. **Errors only** shows failed commands, conflicting writes and unavailable compute. **Refresh** fetches the latest data. **Export JSON** downloads all retained events, including those hidden by your filters. Times in the export are Unix seconds and elapsed durations are milliseconds.
+
+The log keeps up to 240 requests for the current project, starting when activity tracking was enabled. It records operation type, outcome, timing and result row count. SQL text, returned values, error messages and branch names are excluded. A request that started but has no recorded outcome after one minute appears as **Unconfirmed**. Check your saved state before repeating a write. Early rejections such as invalid requests or an already stale revision do not consume compute and stay out of the log. Deleting the project clears its activity.
 
 ### Recover a cloud save
 

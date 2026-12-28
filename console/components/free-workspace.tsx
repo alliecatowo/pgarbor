@@ -13,7 +13,10 @@ import {
   Undo2,
 } from "lucide-react";
 import { AccountSecurity } from "./account-security";
+import CloudSql, { execute } from "./cloud-sql";
 import Console from "./console";
+import { GithubAccess } from "./github-access";
+import CloudActivity from "./cloud-activity";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 type Project = {
@@ -107,6 +110,7 @@ async function createImage(blank: boolean): Promise<ArrayBuffer> {
   }
 }
 export default function FreeWorkspace() {
+  const [cloudSql, setSql] = useState<Awaited<ReturnType<typeof execute>>>();
   const [user, setUser] = useState<Account | null>(null);
   const [busy, setBusy] = useState(true);
   const [error, fail] = useState("");
@@ -211,6 +215,14 @@ export default function FreeWorkspace() {
       },
     });
   }
+  if (user?.project && cloudSql)
+    return (
+      <CloudSql
+        owner={user.owner}
+        name={user.project.name}
+        initial={cloudSql}
+      />
+    );
   if (workspace)
     return <Console cloud={workspace} identity={null} pilot={false} />;
   const saved = user?.project;
@@ -236,8 +248,8 @@ export default function FreeWorkspace() {
         </h1>
         <p className="text-sm text-muted-foreground">
           {user ? "Signed in as " + user.username + ". " : ""}One private
-          database, up to 1 MiB across branches. Run SQL in your browser and
-          save a copy to the cloud. Use test data only.
+          database, up to 1 MiB across branches. Run SQL in your browser or on
+          the saved branch with Cloud SQL. Use test data only.
         </p>
         {error && (
           <p role="alert" className="text-sm text-red-700">
@@ -354,6 +366,25 @@ export default function FreeWorkspace() {
                   Open database
                   <ArrowRight />
                 </Button>
+                <Button
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() =>
+                    perform(async () => {
+                      const data = await execute(user.owner, saved.revision);
+                      if (data.error) throw Error(data.error);
+                      setSql(data);
+                    })
+                  }
+                >
+                  Cloud SQL
+                </Button>
+                <CloudActivity owner={user.owner} disabled={busy} />
+                <GithubAccess
+                  owner={user.owner}
+                  revision={saved.revision}
+                  disabled={busy}
+                />
                 {restored === saved.revision && (
                   <p className="text-sm text-emerald-800" role="status">
                     Restored all branches. Your previous database is in save

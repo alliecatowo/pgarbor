@@ -4,8 +4,14 @@
   "compatibility_date": "2026-11-01",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
+  "services": [{ "binding": "COMPUTE", "service": "pgarbor-sql" }],
   "preview_urls": false,
   "ratelimits": [
+    {
+      "name": "LINKS",
+      "namespace_id": "35902",
+      "simple": { "limit": 5, "period": 60 },
+    },
     {
       "name": "REQUESTS",
       "namespace_id": "35901",

@@ -477,7 +477,8 @@ impl PlannerInfo {
     }
 
     /// Whether `clause` reads a column of a unique-ified semijoin RHS that `create_unique_plan`'s
-    /// `HashAggregate` omits from its targetlist (`by.exprs` and `by.same` only).
+    /// `HashAggregate` omits from its targetlist (`by.exprs`, `by.same`, and same-EC RHS expressions
+    /// that `make_unique_path` adds to `by.same`).
     fn reads_dropped_semijoin_col(&self, id: u32, clause: usize, required_outer: Relids) -> bool {
         let Ok(expr) = self.p.spread(&self.p.clauses[clause].expr, &|c| c.at.within(required_outer)) else {
             return false;
@@ -491,24 +492,39 @@ impl PlannerInfo {
             if !by.hashes || !by.exprs.iter().all(|e| matches!(strip_relabel(e).kind, ExprKind::Column(_))) {
                 return false;
             }
-            let kept = |rt: u32, attnum: i16| {
-                by.exprs.iter().chain(&by.same).any(|e| {
-                    matches!(
-                        &strip_relabel(e).kind,
-                        ExprKind::Column(c)
-                            if c.levels_up == 0
-                                && super::relids::NullSets::entry(c.rt_index) == rt
-                                && c.attnum == attnum
-                    )
+            let kept_expr = |cand: &BoundExpr| {
+                let bare = strip_relabel(cand);
+                if by.exprs.iter().chain(&by.same).any(|e| strip_relabel(e) == bare) {
+                    return true;
+                }
+                self.p.classes.each().any(|(_, class)| {
+                    class.members.iter().any(|m| strip_relabel(&m.expr) == bare && !m.relids.is_empty() && m.relids.within(s.right))
+                        && by.exprs.iter().any(|ke| {
+                            let kb = strip_relabel(ke);
+                            class.members.iter().any(|m| strip_relabel(&m.expr) == kb)
+                        })
                 })
             };
-            expr.any(&mut |e| match &e.kind {
-                ExprKind::Column(c) if c.levels_up == 0 => {
-                    let rt = super::relids::NullSets::entry(c.rt_index);
-                    rt != id && s.right.has(rt) && !kept(rt, c.attnum)
+            let mut dropped = false;
+            let _ = expr.clone().transform_down(&mut |e| {
+                if dropped {
+                    return Ok::<_, PgError>((e, false));
                 }
-                _ => false,
-            })
+                if kept_expr(&e) {
+                    return Ok((e, false));
+                }
+                if let ExprKind::Column(c) = &e.kind
+                    && c.levels_up == 0
+                {
+                    let rt = super::relids::NullSets::entry(c.rt_index);
+                    if rt != id && s.right.has(rt) {
+                        dropped = true;
+                    }
+                    return Ok((e, false));
+                }
+                Ok((e, true))
+            });
+            dropped
         })
     }
 

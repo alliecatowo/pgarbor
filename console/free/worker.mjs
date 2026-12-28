@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { job, manage } from "./github.mjs";
+import { activity, beginActivity, finishActivity } from "./activity.mjs";
+import { reserveQuery } from "./budget.mjs";
 import { betterAuth } from "better-auth";
 import { passkey } from "@better-auth/passkey";
 import { timingSafeEqual } from "node:crypto";
@@ -34,11 +37,16 @@ async function handle(request, env) {
   const path = url.pathname.slice(base.length);
   const headers = new Headers(request.headers);
   headers.delete("x-pgarbor-gateway");
-  if (request.method !== "GET" && headers.get("origin") !== env.ORIGIN)
+  if (
+    path !== "/github/query" &&
+    request.method !== "GET" &&
+    headers.get("origin") !== env.ORIGIN
+  )
     return reject(403);
   const ip = headers.get("x-pgarbor-client") || "unknown";
   if (env.REQUESTS && !(await env.REQUESTS.limit({ key: ip })).success)
     return reject(429);
+  if (path === "/github/query") return job(request, env, cloudQuery);
   const auth = betterAuth({
     user: { deleteUser: { enabled: true } },
     baseURL: env.ORIGIN,
@@ -159,6 +167,16 @@ async function handle(request, env) {
     });
   }
   if (headers.get("x-workspace-owner") !== owner) return reject(409);
+  if (path === "/github") {
+    if (
+      request.method === "POST" &&
+      !(await env.LINKS.limit({ key: owner })).success
+    )
+      return reject(429);
+    return manage(request, env.DB, owner, auth);
+  }
+  if (path === "/activity" && request.method === "GET")
+    return activity(env.DB, owner);
   if (path === "/security" && request.method === "GET") {
     const [sessions, passkeys] = await Promise.all([
       auth.api.listSessions({ headers }),
@@ -176,6 +194,18 @@ async function handle(request, env) {
         createdAt,
       })),
     });
+  }
+  if (path === "/workspace/query" && request.method === "POST") {
+    if (!env.COMPUTE) return reject(503);
+    const head = Number(headers.get("x-revision"));
+    if (
+      !Number.isSafeInteger(head) ||
+      head <= 0 ||
+      headers.get("content-type") !== "application/json"
+    )
+      return reject(400);
+    const input = await request.json().catch(() => null);
+    return cloudQuery(env, owner, head, input, "console");
   }
   if (path === "/workspace/history") {
     const source = Number(url.searchParams.get("revision"));
@@ -258,6 +288,122 @@ async function handle(request, env) {
         headers: { "x-revision": String(nextRevision) },
       })
     : reject(409);
+}
+async function cloudQuery(env, owner, head, input, source) {
+  if (!env.COMPUTE) return reject(503);
+  if (
+    !input ||
+    typeof input.branch !== "string" ||
+    typeof input.sql !== "string" ||
+    typeof input.save !== "boolean" ||
+    input.sql.length > 8192 ||
+    (input.save && !input.sql.trim() && !input.change)
+  )
+    return reject(400);
+  const change = input.change;
+  if (change !== undefined) {
+    const valid = (value) =>
+      typeof value === "string" &&
+      /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/.test(value);
+    if (
+      !input.save ||
+      input.sql ||
+      !change ||
+      !["fork", "snapshot", "restore"].includes(change.kind) ||
+      !valid(change.name) ||
+      (change.kind === "restore" && !valid(change.label))
+    )
+      return reject(400);
+  }
+  const row = await env.DB.prepare(
+    "SELECT image FROM workspace WHERE owner=? AND revision=?",
+  )
+    .bind(owner, head)
+    .first();
+  if (!row) return reject(409);
+  const operation =
+    change?.kind ?? (input.save ? "save" : input.sql ? "run" : "open");
+  // Use one UTC date and revision for both statements even across midnight.
+  const day = new Date().toISOString().slice(0, 10);
+  const [events, budgets] = await env.DB.batch([
+    env.DB.prepare(beginActivity).bind(operation, source, owner, head, day),
+    env.DB.prepare(reserveQuery).bind(day, owner, head),
+  ]);
+  const event = events.results[0],
+    budget = budgets.results[0];
+  if (!event || !budget) {
+    const current = await env.DB.prepare(
+      "SELECT revision FROM workspace WHERE owner=?",
+    )
+      .bind(owner)
+      .first();
+    return reject(current?.revision === head ? 429 : 409);
+  }
+  const remaining = 120 - budget.used;
+  const started = Date.now();
+  const finish = (outcome, count = null) =>
+    env.DB.prepare(finishActivity).bind(
+      outcome,
+      Math.max(0, Date.now() - started),
+      count,
+      owner,
+      event.id,
+    );
+  let result;
+  try {
+    result = await env.COMPUTE.query(
+      new Uint8Array(row.image),
+      input.branch,
+      input.sql,
+      input.save,
+      change,
+    );
+  } catch {
+    await finish("unavailable").run();
+    return reject(503);
+  }
+  if (result.error) {
+    await finish("failed").run();
+    return Response.json({ error: result.error, remaining }, { status: 422 });
+  }
+  const rows =
+    result.results?.reduce((sum, entry) => sum + entry.total, 0) ?? null;
+  let revision = head;
+  if (input.save) {
+    if (
+      !(result.image instanceof Uint8Array) ||
+      !result.image.length ||
+      result.image.length > 1048576
+    ) {
+      await finish("unavailable").run();
+      return reject(502);
+    }
+    // Test the same revision within one D1 transaction for both records.
+    const [, write] = await env.DB.batch([
+      env.DB.prepare(
+        "UPDATE cloud_activity SET outcome=CASE WHEN EXISTS(SELECT 1 FROM workspace WHERE owner=? AND revision=?) THEN 'ok' ELSE 'conflict' END,elapsed=?,rows=? WHERE owner=? AND id=?",
+      ).bind(
+        owner,
+        head,
+        Math.max(0, Date.now() - started),
+        rows,
+        owner,
+        event.id,
+      ),
+      env.DB.prepare(
+        "UPDATE workspace SET image=?, revision=revision+1,updated=CURRENT_TIMESTAMP WHERE owner=? AND revision=?",
+      ).bind(result.image, owner, head),
+    ]);
+    if (!write.meta.changes) return reject(409);
+    revision++;
+  } else await finish("ok", rows).run();
+  return Response.json({
+    revision,
+    remaining,
+    branches: result.branches,
+    directory: result.directory,
+    results: result.results,
+  });
 }
 const worker = {
   async fetch(request, env) {
