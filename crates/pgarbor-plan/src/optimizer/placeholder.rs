@@ -21,6 +21,11 @@ pub(crate) struct Computed {
     pub expr: BoundExpr,
     /// Members of the sub-query, with its outer joins (PG `phrels`).
     pub within: Relids,
+    /// Whether the original syntactic scope (`phv->phrels`) contained more than one member before
+    /// `join_removal` dropped any useless outer-joined relations. PG 18.7 runs `reduce_outer_joins`
+    /// before `remove_useless_joins`, so `find_nonnullable_rels` sees multiple rels and does not
+    /// treat a constant-valued PHV as forcing its surviving single rel non-nullable (`join:7694, 7714`).
+    pub multi_member: bool,
     /// Where it is computed (PG `ph_eval_at`).
     pub at: Relids,
     /// Where it is read (PG `ph_needed`).
@@ -38,6 +43,7 @@ impl Problem {
         for rt in &lp.rels {
             let Some(computed) = st.computed.get(&(self.level, *rt)).filter(|_| !visible.contains_key(rt)) else { continue };
             // Joins that change nothing may have been left out with some of them.
+            let multi_member = computed.members.len() > 1;
             let members = computed.members.iter().copied().collect::<Relids>().and(self.base);
             let joins = self.join_scopes.iter().filter(|(scope, _)| scope.within(members)).map(|(_, id)| *id);
             let within = joins.fold(members, Relids::with);
@@ -49,6 +55,7 @@ impl Problem {
                     attnum: *attnum,
                     expr: expr.clone(),
                     within,
+                    multi_member,
                     at: within,
                     needed: Relids::EMPTY,
                     reads: Relids::EMPTY,

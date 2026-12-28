@@ -545,7 +545,7 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             let never = is_const_false(&scan_with_quals.quals);
             let mut node = index::choose_scan(st, &scan_with_quals, &wanted)?;
             if let NodeKind::IndexScan(s) = &mut node.kind {
-                qual_order::order_index_cond(st.ctx.env, scan.rt_index, &mut s.index_cond, &mut s.tested);
+                qual_order::order_index_cond(st.ctx.env, scan.rt_index, &mut s.index_cond, &mut s.tested, false);
             }
             narrow::set_scan_width(st, &mut node, table.oid, &scan_with_quals)?;
             // The scan's layout is the table row (bind-time `Column`s of the range entry) plus the
@@ -808,7 +808,8 @@ fn subquery_node(st: &mut PlannerState, mut child: PlanNode, shown: &SubquerySho
             inner = &p.input;
         }
         let project_set = matches!(&node.kind, NodeKind::Project(p) if matches!(&p.input.kind, NodeKind::ProjectSet(_)));
-        if matches!(&inner.kind, NodeKind::CteScan(_)) || project_set {
+        let is_plain_subquery = matches!(&node.kind, NodeKind::Project(p) if p.scan.is_some());
+        if matches!(&inner.kind, NodeKind::CteScan(_)) || project_set || is_plain_subquery {
             return Ok(dummy_result(st, node));
         }
     }
@@ -1212,7 +1213,7 @@ fn filter_node(st: &mut PlannerState, child: PlanNode, f_quals: &[BoundExpr], le
             | NodeKind::CteScan(_)
     ) || matches!(
         &inner.kind,
-        NodeKind::Project(p) if p.scan.is_some() && matches!(&p.input.kind, NodeKind::ProjectSet(_))
+        NodeKind::Project(p) if p.scan.is_some()
     );
     if is_relation && is_const_false(std::slice::from_ref(&predicate)) {
         return Ok(dummy_result(st, child));
