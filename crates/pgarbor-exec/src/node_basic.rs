@@ -29,7 +29,7 @@ use pgarbor_sql::ir::{BoundExpr, ExprKind};
 use pgarbor_types::Datum;
 
 use crate::build::BuildCtx;
-use crate::eval::{eval_exprs, eval_qual};
+use crate::eval::{eval, eval_exprs, eval_qual};
 use crate::runtime::{Executor, Row, RowPosition, RowSource, Walk};
 use crate::store_space::SharedStore;
 
@@ -58,6 +58,18 @@ impl RowSource for FilterOp {
             ex.tick(&mut self.ticks)?;
             if eval_qual(ex, &self.predicate, &row)? {
                 return Ok(Some(row));
+            }
+        }
+    }
+
+    fn next_into(&mut self, ex: &mut Executor, out: &mut Row) -> Result<bool> {
+        loop {
+            if !self.input.next_into(ex, out)? {
+                return Ok(false);
+            }
+            ex.tick(&mut self.ticks)?;
+            if eval_qual(ex, &self.predicate, out)? {
+                return Ok(true);
             }
         }
     }
@@ -92,6 +104,8 @@ struct ProjectOp {
     exprs: Vec<BoundExpr>,
     /// The expressions only pick slots of the input, each at most once: these.
     picks: Option<Vec<usize>>,
+    /// Reusable input row buffer for `next_into`.
+    buf: Row,
 }
 
 /// The input slots `exprs` consist of, if they are nothing else and no slot comes twice.
@@ -119,6 +133,26 @@ impl ProjectOp {
         // Each expression is evaluated exactly once for this input row (eval_exprs).
         eval_exprs(ex, &self.exprs, &row)
     }
+
+    fn project_into(&mut self, ex: &mut Executor, out: &mut Row) -> Result<()> {
+        out.clear();
+        if let Some(picks) = &self.picks {
+            out.reserve(picks.len());
+            for &slot in picks {
+                let value = self
+                    .buf
+                    .get_mut(slot)
+                    .ok_or_else(|| PgError::internal("a projection reads a slot its input does not have"))?;
+                out.push(std::mem::replace(value, Datum::Null));
+            }
+            return Ok(());
+        }
+        out.reserve(self.exprs.len());
+        for e in &self.exprs {
+            out.push(eval(ex, e, &self.buf)?);
+        }
+        Ok(())
+    }
 }
 
 impl RowSource for ProjectOp {
@@ -134,6 +168,14 @@ impl RowSource for ProjectOp {
         row.map(|row| self.project(ex, row)).transpose()
     }
 
+    fn next_into(&mut self, ex: &mut Executor, out: &mut Row) -> Result<bool> {
+        if !self.input.next_into(ex, &mut self.buf)? {
+            return Ok(false);
+        }
+        self.project_into(ex, out)?;
+        Ok(true)
+    }
+
     fn read_both_ways(&mut self) -> bool {
         self.input.read_both_ways()
     }
@@ -144,6 +186,7 @@ impl RowSource for ProjectOp {
     }
 
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
+        self.buf.clear();
         self.input.rescan(ex, params)
     }
 
@@ -388,7 +431,7 @@ pub fn build_filter(_node: &PlanNode, n: &FilterNode, b: &mut BuildCtx) -> Resul
 /// Builds a Project operator (module docs).
 pub fn build_project(_node: &PlanNode, n: &ProjectNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     let input = b.child(&n.input)?;
-    Ok(Box::new(ProjectOp { input, picks: picked_slots(&n.exprs), exprs: n.exprs.clone() }))
+    Ok(Box::new(ProjectOp { input, picks: picked_slots(&n.exprs), exprs: n.exprs.clone(), buf: Vec::new() }))
 }
 
 /// Builds an Append operator (module docs).
@@ -451,6 +494,18 @@ mod tests {
                 Ok(Some(r))
             } else {
                 Ok(None)
+            }
+        }
+
+        fn next_into(&mut self, _ex: &mut Executor, out: &mut Row) -> Result<bool> {
+            self.pulls.set(self.pulls.get() + 1);
+            if let Some(r) = self.rows.get(self.pos) {
+                self.pos += 1;
+                out.clear();
+                out.extend(r.iter().cloned());
+                Ok(true)
+            } else {
+                Ok(false)
             }
         }
 
@@ -653,9 +708,86 @@ mod tests {
             let rescans = Rc::new(Cell::new(0usize));
             let exprs = vec![BoundExpr { kind: ExprKind::InputRef(0), ty: TypeId::INT4, collation: 0 }];
             let rows = vec![int_row(4), int_row(5)];
-            let mut op = ProjectOp { input: VecSource::boxed(rows, &pulls, &rescans), picks: picked_slots(&exprs), exprs };
+            let mut op = ProjectOp { input: VecSource::boxed(rows, &pulls, &rescans), picks: picked_slots(&exprs), exprs, buf: Vec::new() };
             let out = drain(&mut op, ex)?;
             assert_eq!(out, vec![int_row(4), int_row(5)]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn filter_and_project_next_into_reuse_buffers_and_match_next() -> Result<()> {
+        with_ex(|ex| {
+            // FilterOp::next_into skips non-true rows and reuses `out`.
+            let pulls = Rc::new(Cell::new(0usize));
+            let rescans = Rc::new(Cell::new(0usize));
+            let pred = BoundExpr { kind: ExprKind::InputRef(0), ty: TypeId::BOOL, collation: 0 };
+            let rows = vec![
+                vec![Datum::Bool(false), Datum::Int4(1)],
+                vec![Datum::Bool(true), Datum::Int4(2)],
+                vec![Datum::Null, Datum::Int4(3)],
+                vec![Datum::Bool(true), Datum::Int4(4)],
+            ];
+            let mut fop = FilterOp { input: VecSource::boxed(rows, &pulls, &rescans), predicate: pred, ticks: 0 };
+            let mut buf = Vec::with_capacity(2);
+            let ptr = buf.as_ptr();
+            assert!(fop.next_into(ex, &mut buf)?);
+            assert_eq!(buf, vec![Datum::Bool(true), Datum::Int4(2)]);
+            assert!(fop.next_into(ex, &mut buf)?);
+            assert_eq!(buf, vec![Datum::Bool(true), Datum::Int4(4)]);
+            assert_eq!(buf.as_ptr(), ptr);
+            assert!(!fop.next_into(ex, &mut buf)?);
+            fop.rescan(ex, &[])?;
+            assert!(fop.next_into(ex, &mut buf)?);
+            assert_eq!(buf, vec![Datum::Bool(true), Datum::Int4(2)]);
+
+            // ProjectOp::next_into with `picks = Some(...)` reuses both `self.buf` and `out`.
+            let p_rows = vec![
+                vec![Datum::Int4(10), Datum::Text("a".into()), Datum::Int4(20)],
+                vec![Datum::Int4(30), Datum::Text("b".into()), Datum::Int4(40)],
+            ];
+            let exprs_pick = vec![
+                BoundExpr { kind: ExprKind::InputRef(2), ty: TypeId::INT4, collation: 0 },
+                BoundExpr { kind: ExprKind::InputRef(1), ty: TypeId::TEXT, collation: 0 },
+            ];
+            let mut pop_pick = ProjectOp {
+                input: VecSource::boxed(p_rows.clone(), &pulls, &rescans),
+                picks: picked_slots(&exprs_pick),
+                exprs: exprs_pick,
+                buf: Vec::new(),
+            };
+            let mut pbuf = Vec::with_capacity(2);
+            let pptr = pbuf.as_ptr();
+            assert!(pop_pick.next_into(ex, &mut pbuf)?);
+            assert_eq!(pbuf, vec![Datum::Int4(20), Datum::Text("a".into())]);
+            assert!(pop_pick.next_into(ex, &mut pbuf)?);
+            assert_eq!(pbuf, vec![Datum::Int4(40), Datum::Text("b".into())]);
+            assert_eq!(pbuf.as_ptr(), pptr);
+            assert!(!pop_pick.next_into(ex, &mut pbuf)?);
+            pop_pick.rescan(ex, &[])?;
+            assert!(pop_pick.next_into(ex, &mut pbuf)?);
+            assert_eq!(pbuf, vec![Datum::Int4(20), Datum::Text("a".into())]);
+
+            // ProjectOp::next_into with duplicate slot (picks == None) evaluates exprs into `out`.
+            let exprs_dup = vec![
+                BoundExpr { kind: ExprKind::InputRef(0), ty: TypeId::INT4, collation: 0 },
+                BoundExpr { kind: ExprKind::InputRef(0), ty: TypeId::INT4, collation: 0 },
+            ];
+            let mut pop_dup = ProjectOp {
+                input: VecSource::boxed(p_rows, &pulls, &rescans),
+                picks: picked_slots(&exprs_dup),
+                exprs: exprs_dup,
+                buf: Vec::new(),
+            };
+            assert!(pop_dup.picks.is_none());
+            let mut dbuf = Vec::with_capacity(2);
+            let dptr = dbuf.as_ptr();
+            assert!(pop_dup.next_into(ex, &mut dbuf)?);
+            assert_eq!(dbuf, vec![Datum::Int4(10), Datum::Int4(10)]);
+            assert!(pop_dup.next_into(ex, &mut dbuf)?);
+            assert_eq!(dbuf, vec![Datum::Int4(30), Datum::Int4(30)]);
+            assert_eq!(dbuf.as_ptr(), dptr);
+            assert!(!pop_dup.next_into(ex, &mut dbuf)?);
             Ok(())
         })
     }
