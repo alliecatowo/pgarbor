@@ -9,11 +9,12 @@ PGArbor targets PostgreSQL 18.7. It is pre-alpha. Queries that execute successfu
 
 [Explore individual cases](/compatibility) or [inspect the open cases](/compatibility?mode=open). Filter by a SQL feature or a test name. Every case links to the exact revision tested.
 
-On December 28, 2026, Wave 20+21 passed **5,826 of 5,837** recorded cases on macOS (0 lost),
-**7,431 / 7,431** Rust nextest tests, **232 / 235** PostgreSQL 18.7 regression files (**150** total diff lines:
-`stats:14`, `misc_functions:16`, `join:120`), **130 / 130** isolation files (**0** diff lines), **0** new fuzz wrong
-rows, **13 / 13** checks in `tests/apps/orm_dropin_matrix.py` (SQLAlchemy 2.1.10, `psycopg` 3.3.11, official `pgvector`
-0.5.1, MCP), and **46 / 46** checks in `tests/apps/supabase_dropin_matrix.py`.
+On December 28, 2026, Wave 22 (`9d23e3ae9`) passed **5,826 of 5,837** recorded cases on macOS (0 lost),
+**7,439 / 7,439** Rust nextest tests, **232 / 235** PostgreSQL 18.7 regression files (**68** total diff lines, down from
+8,049: `stats:14`, `misc_functions:16`, `join:38`), **130 / 130** isolation files (**0** diff lines), **0** new fuzz
+wrong rows, **13 / 13** checks in `tests/apps/orm_dropin_matrix.py` (SQLAlchemy 2.1.10, `psycopg` 3.3.11, official
+`pgvector` 0.5.1, 9-tool MCP), and **48 / 48** checks in `tests/apps/supabase_dropin_matrix.py` (including
+binary-quantized `pgvector 0.8` HNSW/IVFFlat and `pg_jsonschema 0.3.3`).
 
 | Run on December 25, 2026 | Passed | Mismatches | Quarantined |
 | --- | ---: | ---: | ---: |
@@ -38,6 +39,7 @@ The upstream suites exercise a different surface. Some tests require platform fe
 | PGArbor Wave 17 (`71401f3e0`, with `regress-library`) | **229 / 235** (510 diff lines) | **130 / 130** |
 | PGArbor Wave 19 (`2a5450244`, with `regress-library`) | **231 / 235** (275 diff lines) | **130 / 130** |
 | PGArbor Wave 20+21 (with `regress-library`) | **232 / 235** (150 diff lines) | **130 / 130** |
+| PGArbor Wave 22 (`9d23e3ae9`, with `regress-library`) | **232 / 235** (**68** diff lines) | **130 / 130** |
 | PostgreSQL 18.7 in this setup | 203 / 235 | 128 / 130 |
 
 Read the [parity tracker](https://github.com/alliecatowo/pgarbor/blob/main/docs/PARITY.md) for revisions and [issue #188](https://github.com/alliecatowo/pgarbor/issues/188) for remaining differences.
@@ -47,36 +49,40 @@ Read the [parity tracker](https://github.com/alliecatowo/pgarbor/blob/main/docs/
 - **SQL & DDL**: `CREATE DATABASE`, `CREATE TRIGGER`, full-text search, partitioned tables, custom opclass comparators,
   generated virtual/stored columns, `MERGE`, rules, updatable views, row-level security, `pg_node_tree` stored expressions,
   direct catalog DML (`DELETE FROM pg_class`, `VACUUM FULL pg_class`), `#151` `sql_drop` TOAST events.
-- **Extensions (39+ bundled) & `LOAD` modules**: native Rust **`pgvector 0.8`** (`vector(n)`, `halfvec(n)`,
-  `sparsevec(n)` typmods, `<->`/`<=>`/`<#>`/`<+>`, HNSW Algorithm 4 `select_neighbors_heuristic` with **1.0000
-  recall@10** on 1,000 vectors and **40 / 40 exact recall** on the near-parallel cosine reproducer, IVFFlat indexes,
-  `hnsw.iterative_scan`, hybrid **`rrf_score`**, and pure-Rust Okapi **`bm25_score`**), Supabase stack (**`pgjwt`**,
-  **`supabase_vault`**, **`pg_cron`**, **`pg_net`**), `LOAD 'auto_explain'` with PG 18.7 `auto_explain.*` GUCs,
-  `LOAD 'pgoutput'`, `LOAD 'pg_stat_statements'`, `pgcrypto` (including extra digests & constant-time modexp),
-  `uuid-ossp`, `pg_trgm`, `citext`, `hstore`, `ltree`, `btree_gin`, `btree_gist`, `cube`, `earthdistance`, `intarray`,
-  `unaccent`, `fuzzystrmatch`, `tablefunc`, `dict_int`, `dict_xsyn`, `file_fdw`, `dblink`, `lo`, `tcn`, `moddatetime`,
-  `autoinc`, `insert_username`, `refint`, `seg` 1.1–1.4, `isn`, `tsm_system_rows`/`tsm_system_time`, `postgres_fdw`,
-  `bloom`, `intagg`, `xml2`, and `pg_stat_statements`.
+- **Extensions (40 bundled) & `LOAD` modules**: native Rust **`pgvector 0.8`** (`vector(n)`, `halfvec(n)`,
+  `sparsevec(n)` typmods, `<->`/`<=>`/`<#>`/`<+>`/`<~>`/`<%>`, HNSW Algorithm 4 `select_neighbors_heuristic` with
+  **1.0000 recall@10** on 1,000 vectors and **40 / 40 exact recall** on the near-parallel cosine reproducer,
+  binary-quantized `bit` HNSW/IVFFlat (`bit_hamming_ops` `<~>` / `bit_jaccard_ops` `<%>`, **1.0000 recall@8**,
+  expression HNSW index on `binary_quantize(embedding)::bit(n)`), IVFFlat indexes, `hnsw.iterative_scan`, hybrid
+  **`rrf_score`**, and pure-Rust Okapi **`bm25_score`**), native zero-dep **`pg_jsonschema 0.3.3`** (Draft 4/7/2020-12
+  keywords, local JSON-pointer `$ref`, `CHECK` constraints), Supabase stack (**`pgjwt`**, **`supabase_vault`**,
+  **`pg_cron`**, **`pg_net`**), `LOAD 'auto_explain'` with PG 18.7 `auto_explain.*` GUCs, `LOAD 'pgoutput'`,
+  `LOAD 'pg_stat_statements'`, `pgcrypto` (including extra digests & constant-time modexp), `uuid-ossp`, `pg_trgm`,
+  `citext`, `hstore`, `ltree`, `btree_gin`, `btree_gist`, `cube`, `earthdistance`, `intarray`, `unaccent`,
+  `fuzzystrmatch`, `tablefunc`, `dict_int`, `dict_xsyn`, `file_fdw`, `dblink`, `lo`, `tcn`, `moddatetime`, `autoinc`,
+  `insert_username`, `refint`, `seg` 1.1–1.4, `isn`, `tsm_system_rows`/`tsm_system_time`, `postgres_fdw`, `bloom`,
+  `intagg`, `xml2`, and `pg_stat_statements`.
 - **Built-in MCP server**: `pgarbor mcp <DB_PATH> [--branch <NAME>] [--read-only] [--create]` exposes **9 database,
   vector-search, and branching tools** over synchronous stdio JSON-RPC 2.0 (`pgarbor_query`, `pgarbor_schema`,
   `pgarbor_explain`, `pgarbor_branch_list`, `pgarbor_branch_create`, `pgarbor_branch_diff`, `pgarbor_branch_reset`,
   `pgarbor_vector_search`, `pgarbor_branch_ephemeral_query`). See [MCP server](/docs/cli#mcp-server) for Claude Code
   and Cursor configuration.
-- **Speed & durability**: Wave 19–21 **beats live PG 18.7** (container configured with `fsync=off`,
+- **Speed & durability**: Wave 19–22 **beats live PG 18.7** (container configured with `fsync=off`,
   `synchronous_commit=off`) on extended/prepared TCP 8c `sync=off` (**31,001.7 tps** median / **35,730.8 tps** peak vs
   PG 18.7 **30,885.9 tps**) and simple-query 1c/8c reads & writes, plus Wave 21 **`bulk_insert_50k` 21.1× faster**
-  (`21,495 → 1,018 ms`), **`serial_insert_5k` 2.20× faster** (`400 → 182 ms`), and `delete_200k` **13.4×** PG 18.7
-  (2.61 ms). Multi-leaf zero-decode B+tree fast apply, cacheline-aligned `PageCache` shards, group commit, crash-safe
-  deferred `synchronous_commit = off`, `HashJoin` multi-batch grace hybrid disk spill (`#238`) alongside external sort,
-  `HashAgg`, and `WindowAgg` disk spill under `work_mem`, `O(log N)` backward B+tree scan (`order_by_desc_limit_1`
-  0.094 ms), lazy streaming catalog scans, GiST/SP-GiST trees, and sorted bulk B-tree index builds.
+  (`21,495 → 1,018 ms`; Wave 22 low-contention **`889 ms`**), **`serial_insert_5k` 2.20× faster** (`400 → 182 ms`;
+  Wave 22 low-contention **`168 ms`**), and `delete_200k` **13.4×** PG 18.7 (2.61 ms). Multi-leaf zero-decode B+tree fast
+  apply, cacheline-aligned `PageCache` shards, group commit, crash-safe deferred `synchronous_commit = off`, `HashJoin`
+  multi-batch grace hybrid disk spill (`#238`) alongside external sort, `HashAgg`, and `WindowAgg` disk spill under
+  `work_mem`, `O(log N)` backward B+tree scan (`order_by_desc_limit_1` 0.094 ms), lazy streaming catalog scans,
+  GiST/SP-GiST trees, and sorted bulk B-tree index builds.
 - **Replication & drop-in**: `crates/pgarbor-repl` + `pgarbor serve --replication-listen` primary streaming replication
   (`#190`), live wire `replication=database` + PG v3 `pgoutput` logical replication slots/subscriptions (`v1–v4`) with
   in-executor CDC capture, history retention & hole-punch reclamation, persistent branch ports, `--at` branch
   create/reset, backup/incremental/restore/PITR/`.pgarc` archive, drop-in `initdb`/`postgres` `argv[0]` dispatch,
   `postgresql.conf`/`postgresql.auto.conf`/`pg_hba.conf`/`ALTER SYSTEM` sync, `tests/apps/orm_dropin_matrix.py`
-  (**13 / 13 PASS**: SQLAlchemy 2.1.10, `psycopg` 3.3.11, official `pgvector` 0.5.1, MCP),
-  `tests/apps/supabase_dropin_matrix.py` (**46 / 46 PASS**), and `tests/apps/driver_matrix.py` (`node-pg`, `drizzle`,
+  (**13 / 13 PASS**: SQLAlchemy 2.1.10, `psycopg` 3.3.11, official `pgvector` 0.5.1, 9-tool MCP),
+  `tests/apps/supabase_dropin_matrix.py` (**48 / 48 PASS**), and `tests/apps/driver_matrix.py` (`node-pg`, `drizzle`,
   `prisma`, `sqlx`).
 
 ## Practical limits
@@ -91,4 +97,5 @@ Read the [parity tracker](https://github.com/alliecatowo/pgarbor/blob/main/docs/
 - The WebAssembly database is memory-only. These suite counts do not measure the browser build.
 - Remaining gaps: unchanged compiled C extensions (e.g., PostGIS) designed in RFC 003 (`#136`), the native PG 18 parser
   (`#236`), and the PG physical WAL bridge (`#196`). Native Rust `pgvector 0.8` (`vector(n)`, `halfvec(n)`,
-  `sparsevec(n)`, HNSW/IVFFlat, `hnsw.iterative_scan`, `rrf_score`, `bm25_score`) is built in.
+  `sparsevec(n)`, binary-quantized `bit_hamming_ops`/`bit_jaccard_ops`, HNSW/IVFFlat, `hnsw.iterative_scan`,
+  `rrf_score`, `bm25_score`) and `pg_jsonschema 0.3.3` are built in.
