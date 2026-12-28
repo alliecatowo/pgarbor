@@ -197,9 +197,9 @@ export async function query(sql, params = []) {
 
 ### Database previews
 
-Try a migration on a private copy of your last cloud save. Each preview includes every saved branch and snapshot. A preview has its own 1 MiB limit. Only the owner can download it. The owner can also [authorize an app](#connect-a-preview-app) to save changes to this copy. The owner can invite a [team reviewer](#review-a-preview) to query a specific revision. A link selects the copy after sign-in and grants no permissions.
+Try a migration or recover missing records on a private copy of your current or previous cloud save. Each preview includes every saved branch and snapshot. A preview has its own 1 MiB limit. Only the owner can download it. The owner can also [authorize an app](#connect-a-preview-app) to save changes to this copy. The owner can invite a [team reviewer](#review-a-preview) to query a specific revision. A link selects the copy after sign-in and grants no permissions.
 
-1. Open [Projects](/console) → **Database previews**. Name a preview `checkout-migration` and choose **Create preview**. The prefix `pr-` is reserved for GitHub.
+1. Open [Projects](/console) → **Database previews**. Choose **Source save**. Name a preview `checkout-migration` and choose **Create preview**. The prefix `pr-` is reserved for GitHub.
 2. Choose **Open preview**. Check the green banner and select a branch. **Run & save** persists changes in this copy. The source and its save history stay unchanged. Preview saves have no undo.
 3. Choose **Projects → Download** to keep the full file. Open it locally with the [dashboard](/docs/dashboard/). Check the branch before running queries.
 4. Delete the preview when finished. You can keep two at once. Access ends after 24 hours or on project deletion. There is no automatic merge back into the source.
@@ -461,6 +461,10 @@ Access expires after 30 days. Revoke and authorize again to renew or rotate the 
 ### Recover a cloud save
 
 Open **Projects → Save history** to download or restore either of the two previous saves. History starts with the next change to your cloud file. Saving identical bytes leaves history unchanged. Each version contains the whole database, including all branches and snapshots. A dropped table or deleted row can still exist in an earlier save.
+
+**Recover records without rolling back.** Choose **Copy to preview** beside a previous save. Confirm the source revision and choose **Create preview → Open preview**. Switch to the branch you need, then query the missing records. You can save changes to this copy or download the full database. Moving records into the current project is a separate, manual step.
+
+The copy uses one of your two [database preview](#database-previews) slots. It includes every branch and snapshot from that save, including data deleted since then. It stays available for up to 24 hours even after the source leaves history. Delete it when finished. If the project changes before creation, refresh Projects and recheck the revision.
 
 Choose **Compare** beside a save to preview a rollback. PGArbor downloads the current and saved files, then compares them in your browser. The arrow points from the current revision to the version you would restore. Check which branches and snapshot names would disappear. Select each shared branch to inspect public columns, indexes, constraints and row changes. Close the preview and check the revision number before restoring.
 

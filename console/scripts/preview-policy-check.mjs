@@ -601,3 +601,42 @@ console.log(
 );
 
 globalThis.fetch = original;
+
+// Different owners can have the same revision numbers.
+db.exec(`INSERT INTO workspace(owner,name,revision,image) VALUES('alice','New',7,x'aa'),('eve','New',7,x'bb');
+UPDATE workspace SET image=x'cc',revision=8 WHERE owner IN ('alice','eve');`);
+const fromSave = (name, source = 7) =>
+  createPreview(env.DB, "alice", 8, name, null, source);
+assert.equal((await fromSave("missing", 6)).status, 409);
+assert.equal(
+  (await createPreview(env.DB, "alice", 8, "pr-1", connection, 7)).status,
+  400,
+);
+assert.equal((await fromSave("past")).status, 200);
+const recovered = db
+  .prepare(
+    "SELECT *, expires-unixepoch() ttl FROM live_preview WHERE owner='alice'",
+  )
+  .get();
+assert.equal(recovered.source_revision, 7);
+assert.deepEqual([...recovered.image], [170]);
+assert.equal(recovered.connection, null);
+assert.ok(recovered.ttl > 86390 && recovered.ttl <= 86400);
+assert.equal((await fromSave("past")).status, 409);
+assert.equal((await createPreview(env.DB, "alice", 8, "now")).status, 200);
+assert.equal((await fromSave("full")).status, 409);
+db.prepare("UPDATE cloud_preview SET expires=unixepoch() WHERE id=?").run(
+  recovered.id,
+);
+assert.equal((await fromSave("fresh")).status, 200);
+assert.equal(
+  db
+    .prepare("SELECT count(*) n FROM cloud_preview WHERE id=?")
+    .get(recovered.id).n,
+  0,
+);
+db.exec("DELETE FROM workspace WHERE owner IN ('alice','eve')");
+assert.equal(db.prepare("SELECT count(*) n FROM cloud_preview").get().n, 0);
+console.log(
+  "Historical source isolation, revision, shared capacity, expiry and deletion passed",
+);

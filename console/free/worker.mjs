@@ -293,6 +293,7 @@ async function handle(request, env, attribute, ctx) {
     return usage(env.DB, owner);
   if (path === "/previews/imports" && request.method === "GET")
     return imports(env.DB, owner);
+  if (path === "/previews/history") return previews(request, env, owner, true);
   if (path === "/previews") return previews(request, env, owner);
   if (path === "/previews/access")
     return manageTokens(request, env, owner, auth, "preview");

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useState, useImperativeHandle, type Ref } from "react";
 import {
   Copy,
   Download,
@@ -39,11 +39,15 @@ const path = "/api/free/previews";
 export function CloudPreviews({
   owner,
   revision,
+  saves,
+  ref,
   disabled,
   enter,
 }: {
   owner: string;
   revision: number;
+  saves: { revision: number; updated: string }[];
+  ref: Ref<{ openFrom: (revision: number) => void }>;
   disabled: boolean;
   enter: (item: Preview) => Promise<void>;
 }) {
@@ -55,10 +59,18 @@ export function CloudPreviews({
     return id && /^[a-f0-9-]{36}$/.test(id) ? id : "";
   });
   const [open, toggle] = useState(Boolean(focus));
+  const [source, choose] = useState<number | null>(null);
   const [items, set] = useState<Preview[]>();
   const [busy, lock] = useState(false);
   const [error, fail] = useState("");
 
+  function openFrom(value: number | null) {
+    set(undefined);
+    fail("");
+    choose(value);
+    toggle(true);
+  }
+  useImperativeHandle(ref, () => ({ openFrom }));
   const [copied, mark] = useState("");
   const headers = (head: number) => ({
     "x-workspace-owner": owner,
@@ -103,10 +115,13 @@ export function CloudPreviews({
     }
   }
   async function update(item?: Preview, name?: string) {
-    const res = await fetch(path, {
+    const historical = !item && source !== null;
+    const res = await fetch(historical ? path + "/history" : path, {
       method: item ? "DELETE" : "POST",
       headers: headers(item?.revision ?? revision),
-      body: JSON.stringify(item ? { id: item.id } : { name }),
+      body: JSON.stringify(
+        item ? { id: item.id } : historical ? { name, source } : { name },
+      ),
     });
     if (!res.ok)
       throw Error(
@@ -117,6 +132,7 @@ export function CloudPreviews({
             : "Check for a duplicate name or changed save. Reopen Projects and retry.",
       );
     pick(item ? "" : (await res.json()).id);
+    if (!item) choose(null);
     set(undefined);
     reload((n) => n + 1);
   }
@@ -141,11 +157,7 @@ export function CloudPreviews({
       <Button
         variant="outline"
         disabled={disabled}
-        onClick={() => {
-          set(undefined);
-          fail("");
-          toggle(true);
-        }}
+        onClick={() => openFrom(null)}
       >
         <GitPullRequest />
         Database previews
@@ -198,6 +210,12 @@ export function CloudPreviews({
           {items && focus && !items.some((p) => p.id === focus) && (
             <p role="status">
               This preview expired, was removed or belongs to another account.
+            </p>
+          )}
+          {items?.length === 2 && source !== null && (
+            <p role="status">
+              Both preview slots are full. Download and remove an unused preview
+              to copy revision {source}.
             </p>
           )}
           {items?.map((p) => (
@@ -331,8 +349,34 @@ export function CloudPreviews({
               }}
             >
               <label className="grid gap-2 text-sm font-medium">
+                Source save
+                <select
+                  className="min-w-0 w-full rounded-md border p-2 bg-background text-sm"
+                  disabled={busy}
+                  value={source ?? ""}
+                  onChange={(e) =>
+                    choose(e.target.value ? Number(e.target.value) : null)
+                  }
+                >
+                  <option value="">Current · {revision}</option>
+                  {saves.map((s) => (
+                    <option key={s.revision} value={s.revision}>
+                      {s.revision} · {s.updated} UTC
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {source !== null && (
+                <p className="text-xs text-muted-foreground">
+                  Copy every branch from revision {source}, including records
+                  since deleted. Your current project stays unchanged.
+                </p>
+              )}
+              <label className="grid gap-2 text-sm font-medium">
                 Preview name
                 <Input
+                  key={source ?? "current"}
+                  defaultValue={source === null ? "" : "recovery-" + source}
                   name="name"
                   placeholder="checkout-migration"
                   pattern="[a-zA-Z0-9][a-zA-Z0-9_\-]{0,39}"
