@@ -21,9 +21,12 @@ case "${1:-up}" in
     docker compose "${args[@]}" exec -T alertmanager /bin/amtool check-config /etc/alertmanager/alertmanager.yml
     echo "http://127.0.0.1:${PGARBOR_METRICS_PORT:-3002}/d/pgarbor-cloud"
     ;;
+  datadog) exec node datadog.mjs start ;;
+  datadog-stop) exec node datadog.mjs stop ;;
+  datadog-check) exec node ../../scripts/hosted-datadog-check.mjs ;;
   check) exec node ../../scripts/hosted-alerts-check.mjs ;;
   down)
     PGARBOR_ALERT_WEBHOOK_FILE=/dev/null PGARBOR_METRICS_FILE=/dev/null GF_SECURITY_ADMIN_PASSWORD=unused docker compose "${args[@]}" -f notify.yml down
     ;;
-  *) echo "usage: mise run cloud-monitor [up|webhook|slack|check|down]" >&2; exit 2;;
+  *) echo "usage: mise run cloud-monitor [up|webhook|slack|datadog|datadog-stop|datadog-check|check|down]" >&2; exit 2;;
 esac

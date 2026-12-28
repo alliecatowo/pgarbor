@@ -64,6 +64,9 @@ try {
     page.getByRole("button", { name, exact: true }).click();
   await click("Activity");
   await click("Connect monitoring");
+  await expect(
+    page.getByRole("link", { name: /Datadog US1 relay/ }),
+  ).toHaveAttribute("href", "/docs/platform/#send-metrics-to-datadog");
   await page.getByLabel("Monitoring password").fill(password);
   await click("Create metrics token");
   const token = await page.getByLabel("New metrics token").inputValue();
