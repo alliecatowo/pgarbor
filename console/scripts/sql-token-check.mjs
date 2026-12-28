@@ -47,6 +47,19 @@ const query = (token, body = read) =>
     env,
     cloudQuery,
   );
+for (const params of [
+  null,
+  {},
+  1,
+  "a",
+  [1],
+  [true],
+  ["a\0b"],
+  ["\ud800"],
+  Array(129).fill(null),
+]) {
+  assert.equal((await query(one.token, { ...read, params })).status, 400);
+}
 assert.equal((await query(one.token, save)).status, 403);
 assert.equal((await query(two.token, { ...save, revision: 2 })).status, 409);
 assert.equal((await query(two.token, { ...read, owner: "bob" })).status, 400);

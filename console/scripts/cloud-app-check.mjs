@@ -33,7 +33,8 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
     });
   const revision = Number(headers["x-revision"]);
   const change = {
-    sql: "UPDATE cloud_test SET id=76; " + sql,
+    sql: "UPDATE cloud_test SET id=$1::int RETURNING id",
+    params: ["76"],
     branch: "review",
     save: true,
     revision,
@@ -50,6 +51,20 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
   };
   await rows(await call(read, { ...change, save: false }), 76);
   await rows(await call(read, { sql, branch: "review" }), 42);
+  expect((await call(write, { ...change, params: [76] })).status).toBe(400);
+  expect((await call(write, { ...change, params: [] })).status).toBe(422);
+  const spec = await (await fetch(baseURL + "/openapi.json")).json();
+  const example =
+    spec.paths["/api/free/sql"].post.requestBody.content["application/json"]
+      .example;
+  await rows(await call(read, example), 42);
+  const note = "O'Brien · 🌳";
+  const sample = await call(read, {
+    sql: "SELECT $1::text, $2::text",
+    params: [note, null],
+  });
+  expect(sample.status).toBe(200);
+  expect((await sample.json()).results[0].rows).toEqual([[note, null]]);
   const saved = await rows(await call(write, change), 76);
   expect(saved.revision).toBe(revision + 1);
   expect((await call(write, change)).status).toBe(409);
@@ -58,7 +73,8 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
   const events = (
     await (await api.get("/api/free/activity", { headers })).json()
   ).events;
-  expect(events.length).toBe(5);
+  expect(events.length).toBe(8);
+  expect(JSON.stringify(events).includes(note)).toBe(false);
   expect(events.every((e) => e.source === "api" && e.client && !e.sql)).toBe(
     true,
   );

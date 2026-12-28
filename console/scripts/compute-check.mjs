@@ -14,6 +14,24 @@ const original = save_image();
 const query = (sql, save = false, bytes = original) =>
   run(engine, bytes, "main", sql, save);
 const select = "SELECT id FROM apples";
+const bound = (sql, params, save = false) =>
+  run(engine, original, "main", sql, save, undefined, undefined, params);
+const text = "O'Brien; $2 · 🌳";
+assert.deepEqual(
+  bound("SELECT $1::text, $2::text, '$1'", [text, null]).results[0].rows,
+  [[text, null, "$1"]],
+);
+const added = bound(
+  "INSERT INTO apples VALUES ($1::int) RETURNING id",
+  ["27"],
+  true,
+);
+assert.deepEqual(added.results[0].rows, [["27"]]);
+assert.deepEqual(query(select, false, added.image).results[0].rows, [["27"]]);
+assert.match(bound("SELECT $1::int", ["apple"], true).error, /22P02/);
+assert.match(bound("SELECT 1; SELECT 2", [], true).error, /42601/);
+assert.match(bound("SELECT $1::int", [], true).error, /08P01/);
+console.log("Bound SQL round trip, persistence, parse and bind errors passed");
 const write = "INSERT INTO apples VALUES (31); " + select;
 assert.equal(query(write).image, null);
 assert.deepEqual(query(select).results[0].rows, []);

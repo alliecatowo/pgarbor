@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { instance } from "../.wrangler/engine/instance.mjs";
-export function run(module, bytes, branch, sql, save, change, files) {
+export function run(module, bytes, branch, sql, save, change, files, params) {
   try {
     const db = instance(module);
     const branches = db.open_image(new Uint8Array(bytes));
+    if (params !== undefined && (change || files || !sql))
+      return { error: "Send one SQL statement with parameters." };
     if (!sql && !change && !files)
       return { branches, directory: JSON.parse(db.branch_directory()) };
     if (!branches.includes(branch))
@@ -43,7 +45,8 @@ export function run(module, bytes, branch, sql, save, change, files) {
       const fail = (message) => ({
         error: (files ? "File " + (index + 1) + " · " : "") + message,
       });
-      const raw = db.exec(script);
+      const raw =
+        params === undefined ? db.exec(script) : db.exec_params(script, params);
       if (raw.length > 262144)
         return fail("Result too large. Select fewer columns or add LIMIT.");
       response = JSON.parse(raw);

@@ -200,14 +200,23 @@ export async function cloudQuery(
           files,
           budget.trace,
         )
-      : await env.COMPUTE.query(
-          new Uint8Array(row.image),
-          input.branch,
-          input.sql,
-          input.save,
-          change,
-          budget.trace,
-        );
+      : client && input.params !== undefined
+        ? await env.COMPUTE.queryParams(
+            new Uint8Array(row.image),
+            input.branch,
+            input.sql,
+            input.params,
+            input.save,
+            budget.trace,
+          )
+        : await env.COMPUTE.query(
+            new Uint8Array(row.image),
+            input.branch,
+            input.sql,
+            input.save,
+            change,
+            budget.trace,
+          );
   } catch {
     await finish("unavailable").run();
     return reject(503);

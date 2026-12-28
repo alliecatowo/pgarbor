@@ -1,4 +1,4 @@
-//! WebAssembly build of PGArbor: an in-memory database (MemVfs) behind one `exec(sql) -> JSON` call.
+//! WebAssembly build of PGArbor: an in-memory database (MemVfs) with simple and bound SQL execution.
 //!
 //! Success: `{"ok":true,"results":[{"columns":[{"name","type_oid"}],"rows":[[..]],"tag":".."}]}`.
 //! Failure: `{"ok":false,"error":{"sqlstate":"23505","message":"..","detail":..,"hint":..}}`.
@@ -167,6 +167,25 @@ pub fn exec_to_json(sql: &str) -> String {
 #[wasm_bindgen]
 pub fn exec(sql: &str) -> String {
     exec_to_json(sql)
+}
+
+/// Execute one statement with positional text values and SQL NULLs.
+#[wasm_bindgen]
+pub fn exec_params(sql: &str, params: Vec<JsValue>) -> String {
+    let mut bound = Vec::with_capacity(params.len());
+    for value in params {
+        if value.is_null() {
+            bound.push(None);
+        } else if let Some(text) = value.as_string().filter(|s| !s.contains('\0')) {
+            bound.push(Some(text));
+        } else {
+            return r#"{"ok":false,"error":{"sqlstate":"22023","message":"expected text without NUL or null","detail":null,"hint":null}}"#.into();
+        }
+    }
+    match session().and_then(|s| ffi::exec_params_json(s, sql, &bound)) {
+        Ok(results) => format!("{{\"ok\":true,\"results\":{results}}}"),
+        Err(e) => error_json(&e),
+    }
 }
 
 /// PostgreSQL ReadyForQuery status of the demo session. Returns I (idle),
