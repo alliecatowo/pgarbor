@@ -160,7 +160,7 @@ Tokens expire after 24 hours. Keep up to two during rotation. **Activity** ident
 
 ### Database previews
 
-Try a migration on a private copy of your last cloud save. Each preview includes every saved branch and snapshot. A preview has its own 1 MiB limit. Only the owner can save or download it. The owner can invite a [team reviewer](#review-a-preview) to query a specific revision. A link selects the copy after sign-in and grants no permissions.
+Try a migration on a private copy of your last cloud save. Each preview includes every saved branch and snapshot. A preview has its own 1 MiB limit. Only the owner can download it. The owner can also [authorize an app](#connect-a-preview-app) to save changes to this copy. The owner can invite a [team reviewer](#review-a-preview) to query a specific revision. A link selects the copy after sign-in and grants no permissions.
 
 1. Open [Projects](/console) → **Database previews**. Name a preview `checkout-migration` and choose **Create preview**. The prefix `pr-` is reserved for GitHub.
 2. Choose **Open preview**. Check the green banner and select a branch. **Run & save** persists changes in this copy. The source and its save history stay unchanged. Preview saves have no undo.
@@ -172,6 +172,30 @@ Try a migration on a private copy of your last cloud save. Each preview includes
 Opening or reopening a same-repository PR into main creates a private copy identified by repository and PR number. Follow the link in the Actions run summary. Closing the PR deletes its copy after the workflow runs. If environment approval is required, approve cleanup too. Connection expiry or revocation also ends access. Run **Sync PGArbor PR database** manually with the PR number to retry a failed job or recreate an expired preview. Repeated runs preserve an active copy and its original deadline. If both slots are full, download and remove an unused copy first.
 
 The notification job has no token permissions. The second workflow runs from the default branch and checks current PR state through the GitHub API. It never checks out PR code, imports migrations or refreshes your changes on push. Keep untrusted code out of this [privileged workflow](https://docs.github.com/en/actions/reference/security/secure-use). Apply reviewed SQL in the preview editor. Requests share the owner's daily Cloud SQL allowance.
+
+### Connect a preview app
+
+Run a staging backend or an agent against one disposable copy. A preview token covers all branches in that copy, including later changes. It cannot address the source database, sibling previews, account settings or downloads. The copy starts with the source data, so use sanitized fixtures and trusted apps.
+
+1. Open **Projects → Database previews**. Check the repository and PR number or the manual preview name. Choose **Connect preview app** inside that card.
+2. Leave saves off to discard writes. To test persistent migrations, enable **Allow saves**. Confirm your password and create the token. Up to two tokens can be active per preview.
+3. Set `PGARBOR_SQL_TOKEN` in the trusted staging backend's environment. Use the [same SDKs](/docs/cloud-sdks/) or [SQL endpoint](#connect-an-app). No preview ID or URL change is required. Never put tokens in PR comments, public frontend variables or jobs that execute untrusted PR code.
+4. Read the preview revision before saving. Saving changes only this copy and ends reviews of the previous revision. Refresh the preview list after app writes. **Activity** shows the token ID, repository when connected, preview name and branch. Requests count toward the owner's daily preview usage.
+5. Choose **Revoke** or delete the preview. Both expiry and repository disconnection end access. Closing a PR retires the database when the cleanup workflow completes. Recreating the same PR preview requires a fresh token.
+
+For example, use this with the Node client on a preview of **Canopy Festival**. Check the result in the preview editor, then open the source and confirm the prices are unchanged.
+
+```js
+import { Client } from "@pgarbor/cloud"
+
+const staging = new Client()
+const { revision } = await staging.query("SELECT price FROM shows WHERE id = 1")
+const result = await staging.save(
+  "UPDATE shows SET price = $1::int WHERE id = 1 RETURNING price",
+  revision, { params: ["25"] }
+)
+console.log(result.results[0].rows)
+```
 
 ### Connect multiple repositories
 

@@ -16,10 +16,12 @@ import {
   DialogTitle,
 } from "./ui/dialog";
 import { MigrationReceipt, type Receipt } from "./migration-receipt";
+import TokenAccess from "./token-access";
 import { ReviewAccess } from "./preview-reviews";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 export type Preview = {
+  token_count?: number;
   receipt?: Receipt | null;
   id: string;
   repository?: string | null;
@@ -271,7 +273,7 @@ export function CloudPreviews({
                       confirm(
                         "Permanently delete " +
                           previewLabel(p) +
-                          " and all its changes?",
+                          " and all its changes? Connected apps will lose access.",
                       )
                     )
                       void perform(() => update(p));
@@ -287,6 +289,14 @@ export function CloudPreviews({
                   owner
                 />
               )}
+              <TokenAccess
+                app
+                initialTokens={p.token_count}
+                preview={p.id}
+                owner={owner}
+                revision={p.revision}
+                disabled={busy}
+              />
               <ReviewAccess owner={owner} preview={p} />
             </section>
           ))}

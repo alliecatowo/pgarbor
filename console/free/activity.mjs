@@ -21,9 +21,16 @@ export async function activity(db, owner) {
     ...summary.results[0],
     events: events.results.map(
       ({ editor, team, branch, preview, repository, client_id, ...event }) => {
-        if (client_id)
-          return { ...event, source: "api", client: client_id, branch };
         if (repository) event.repository = repository;
+        if (client_id)
+          return {
+            ...event,
+            source: "api",
+            client: client_id,
+            branch,
+            ...(preview ? { preview } : {}),
+          };
+
         return preview
           ? editor
             ? { ...event, preview, reviewer: editor, team, branch }

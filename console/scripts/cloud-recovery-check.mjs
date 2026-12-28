@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { cleanup } from "./cloud-test-cleanup.mjs";
 import { chromium, expect } from "@playwright/test";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -186,14 +187,7 @@ try {
   }
 } finally {
   try {
-    for (const ctx of clients) {
-      const result = await ctx.request.post("/api/free/delete-user", {
-        headers: origin,
-        data: { password },
-      });
-      console.log("Test account deletion", result.status());
-      expect(result.ok()).toBe(true);
-    }
+    await cleanup(clients, origin, password);
   } finally {
     await browser.close();
   }

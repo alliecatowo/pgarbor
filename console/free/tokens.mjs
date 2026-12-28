@@ -3,23 +3,40 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 const empty = (status) => new Response(null, { status });
 export const hash = (value) => createHash("sha256").update(value).digest("hex");
 export async function manageTokens(request, env, owner, auth, kind) {
-  const app = kind === "sql";
+  const scoped = kind === "preview";
+  const preview = scoped ? new URL(request.url).searchParams.get("id") : null;
+  if (scoped && !/^[a-f0-9-]{36}$/.test(preview)) return empty(400);
+  const app = scoped || kind === "sql";
   const table = app ? "sql_key" : "metrics_key";
   const sql = (text, ...args) => env.DB.prepare(text).bind(...args);
-  const list = sql(
-    `SELECT id,expires,last_read${app ? ",writable" : ""} FROM ${table} WHERE owner=? AND expires>unixepoch() ORDER BY expires,id`,
-    owner,
-  );
+  const list = scoped
+    ? sql(
+        `SELECT k.id,k.expires,k.last_read,k.writable FROM preview_sql_key k
+    JOIN live_preview p ON p.id=k.preview WHERE p.owner=? AND k.preview=? AND k.expires>unixepoch() ORDER BY k.expires,k.id`,
+        owner,
+        preview,
+      )
+    : sql(
+        `SELECT id,expires,last_read${app ? ",writable" : ""} FROM ${table} WHERE owner=? AND expires>unixepoch() ORDER BY expires,id`,
+        owner,
+      );
   if (request.method === "GET")
     return Response.json({ keys: (await list.all()).results });
   if (request.headers.get("content-type") !== "application/json")
     return empty(415);
   const body = await request.json().catch(() => null);
   if (request.method === "DELETE" && typeof body?.id === "string") {
-    const result = await sql(
-      `DELETE FROM ${table} WHERE owner=? AND id=?`,
-      owner,
-      body.id,
+    const result = await (
+      scoped
+        ? sql(
+            `DELETE FROM preview_sql_key WHERE id=? AND preview=? AND EXISTS
+      (SELECT 1 FROM cloud_preview WHERE owner=? AND id=?)`,
+            body.id,
+            preview,
+            owner,
+            preview,
+          )
+        : sql(`DELETE FROM ${table} WHERE owner=? AND id=?`, owner, body.id)
     ).run();
     return empty(result.meta.changes ? 204 : 404);
   }
@@ -50,21 +67,48 @@ export async function manageTokens(request, env, owner, auth, kind) {
   }
   const token = (app ? "pgas_" : "pgam_") + randomBytes(32).toString("hex");
   const id = randomUUID();
-  const [, created, keys] = await env.DB.batch([
-    sql(`DELETE FROM ${table} WHERE owner=? AND expires<=unixepoch()`, owner),
-    sql(
-      `INSERT INTO ${table}(id,owner,digest${app ? ",writable" : ""})
+  const statements = scoped
+    ? [
+        sql(
+          `DELETE FROM preview_sql_key WHERE preview=? AND expires<=unixepoch() AND EXISTS
+      (SELECT 1 FROM cloud_preview WHERE owner=? AND id=?)`,
+          preview,
+          owner,
+          preview,
+        ),
+        sql(
+          `INSERT INTO preview_sql_key(id,preview,digest,writable,expires)
+      SELECT ?,id,?,?,min(expires,unixepoch()+86400) FROM live_preview
+      WHERE owner=? AND id=? AND revision=? AND (SELECT count(*) FROM preview_sql_key WHERE preview=?)<2 RETURNING id`,
+          id,
+          hash(token),
+          Number(body.writable),
+          owner,
+          preview,
+          revision,
+          preview,
+        ),
+        list,
+      ]
+    : [
+        sql(
+          `DELETE FROM ${table} WHERE owner=? AND expires<=unixepoch()`,
+          owner,
+        ),
+        sql(
+          `INSERT INTO ${table}(id,owner,digest${app ? ",writable" : ""})
       SELECT ?,owner,?${app ? ",?" : ""} FROM workspace WHERE owner=? AND revision=?
       AND (SELECT count(*) FROM ${table} WHERE owner=?)<2 RETURNING id`,
-      id,
-      hash(token),
-      ...(app ? [Number(body.writable)] : []),
-      owner,
-      revision,
-      owner,
-    ),
-    list,
-  ]);
+          id,
+          hash(token),
+          ...(app ? [Number(body.writable)] : []),
+          owner,
+          revision,
+          owner,
+        ),
+        list,
+      ];
+  const [, created, keys] = await env.DB.batch(statements);
   if (!created.results.length) return empty(409);
   return Response.json(
     { id, token, keys: keys.results },
@@ -112,7 +156,7 @@ export async function appQuery(request, env, query) {
   )
     return empty(400);
   const key = await env.DB.prepare(
-    `SELECT k.id,k.owner,k.writable,w.revision FROM sql_key k JOIN workspace w ON w.owner=k.owner WHERE k.digest=? AND k.expires>unixepoch()`,
+    `SELECT id,owner,writable,revision,preview FROM active_sql_key WHERE digest=?`,
   )
     .bind(hash(bearer.slice(7)))
     .first();
@@ -121,7 +165,7 @@ export async function appQuery(request, env, query) {
   if (input.revision !== undefined && input.revision !== key.revision)
     return empty(409);
   const used = await env.DB.prepare(
-    "UPDATE sql_key SET last_read=unixepoch() WHERE id=? AND expires>unixepoch()",
+    `UPDATE ${key.preview ? "preview_sql_key" : "sql_key"} SET last_read=unixepoch() WHERE id=? AND expires>unixepoch()`,
   )
     .bind(key.id)
     .run();
@@ -137,5 +181,7 @@ export async function appQuery(request, env, query) {
       save: input.save ?? false,
     },
     { client: key.id },
+    undefined,
+    key.preview,
   );
 }

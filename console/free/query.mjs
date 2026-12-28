@@ -46,10 +46,7 @@ export async function cloudQuery(
     return reject(400);
   const repository = source.repository ?? null;
   const client = source.client;
-  if (
-    client &&
-    (preview || editor || input.change !== undefined || files || review)
-  )
+  if (client && (editor || input.change !== undefined || files || review))
     return reject(403);
   const change = input.change;
   if (change !== undefined) {
@@ -67,24 +64,30 @@ export async function cloudQuery(
       return reject(400);
   }
   // Each new grant gets a new ID. Reinviting a user cannot revive an old tab.
-  const match = client
-    ? "owner=? AND revision=? AND EXISTS(SELECT 1 FROM sql_key k WHERE k.owner=workspace.owner AND k.id=? AND k.expires>unixepoch() AND k.writable>=?)"
-    : review
-      ? "owner=? AND revision=? AND id=? AND EXISTS(SELECT 1 FROM active_review r WHERE r.id=? AND r.recipient=? AND r.preview=live_preview.id)"
-      : preview
-        ? "owner=? AND revision=? AND id=?"
-        : editor
-          ? "owner=? AND revision=? AND EXISTS(SELECT 1 FROM active_editor e WHERE e.owner=workspace.owner AND e.id=? AND e.recipient=?)"
-          : "owner=? AND revision=?";
-  const keys = client
-    ? [owner, head, client, Number(input.save)]
-    : review
-      ? [owner, head, preview, review.id, review.actor]
-      : preview
-        ? [owner, head, preview]
-        : editor
-          ? [owner, head, editor.id, editor.actor]
-          : [owner, head];
+  const match =
+    client && preview
+      ? "owner=? AND revision=? AND id=? AND EXISTS(SELECT 1 FROM preview_sql_key k WHERE k.preview=? AND k.id=? AND k.expires>unixepoch() AND k.writable>=?)"
+      : client
+        ? "owner=? AND revision=? AND EXISTS(SELECT 1 FROM sql_key k WHERE k.owner=workspace.owner AND k.id=? AND k.expires>unixepoch() AND k.writable>=?)"
+        : review
+          ? "owner=? AND revision=? AND id=? AND EXISTS(SELECT 1 FROM active_review r WHERE r.id=? AND r.recipient=? AND r.preview=live_preview.id)"
+          : preview
+            ? "owner=? AND revision=? AND id=?"
+            : editor
+              ? "owner=? AND revision=? AND EXISTS(SELECT 1 FROM active_editor e WHERE e.owner=workspace.owner AND e.id=? AND e.recipient=?)"
+              : "owner=? AND revision=?";
+  const keys =
+    client && preview
+      ? [owner, head, preview, preview, client, Number(input.save)]
+      : client
+        ? [owner, head, client, Number(input.save)]
+        : review
+          ? [owner, head, preview, review.id, review.actor]
+          : preview
+            ? [owner, head, preview]
+            : editor
+              ? [owner, head, editor.id, editor.actor]
+              : [owner, head];
   const target = preview ? "live_preview" : "workspace";
   const row = await env.DB.prepare(
     "SELECT image,date('now') today FROM " + target + " WHERE " + match,
@@ -97,7 +100,7 @@ export async function cloudQuery(
   // Use one UTC date and revision for both statements even across midnight.
   const day = row.today;
   const [events, budgets] = await env.DB.batch([
-    client
+    client && !preview
       ? env.DB.prepare(
           `INSERT INTO cloud_activity(owner,operation,client_id,branch)
       SELECT owner,?,?,? FROM workspace WHERE ${match}
@@ -105,14 +108,15 @@ export async function cloudQuery(
         ).bind(operation, client, input.branch, ...keys, day, day)
       : preview
         ? env.DB.prepare(
-            `INSERT INTO cloud_activity(owner,operation,source,preview,editor,team,branch,repository)
-       SELECT owner,?,'console',name,?,?,?,repository FROM live_preview WHERE ${match}
+            `INSERT INTO cloud_activity(owner,operation,source,preview,editor,team,branch,repository,client_id)
+       SELECT owner,?,'console',name,?,?,?,repository,? FROM live_preview WHERE ${match}
        AND NOT EXISTS(SELECT 1 FROM query_budget WHERE owner=? AND (day>? OR (day=? AND used>=120))) RETURNING id`,
           ).bind(
             operation,
             review?.reviewer ?? null,
             review?.team ?? null,
-            review || files ? input.branch : null,
+            review || files || client ? input.branch : null,
+            client ?? null,
             ...keys,
             review?.actor ?? owner,
             day,
@@ -135,7 +139,7 @@ export async function cloudQuery(
               day,
               day,
             ),
-    client
+    client && !preview
       ? env.DB.prepare(
           `INSERT INTO query_budget(owner,day,used,scope,trace)
       SELECT owner,?,1,'project',lower(hex(randomblob(16))) FROM workspace WHERE ${match} ${reserveSuffix}`,
@@ -224,9 +228,9 @@ export async function cloudQuery(
   if (
     client &&
     !(await env.DB.prepare(
-      "SELECT 1 FROM sql_key WHERE owner=? AND id=? AND expires>unixepoch()",
+      "SELECT 1 FROM active_sql_key WHERE owner=? AND id=? AND preview IS ?",
     )
-      .bind(owner, client)
+      .bind(owner, client, preview ?? null)
       .first())
   ) {
     await finish("conflict").run();

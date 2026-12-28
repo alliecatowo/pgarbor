@@ -93,6 +93,43 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
     0,
   );
   expect((await call(write)).status).toBe(401);
+  await page.reload();
+  await click("Database previews");
+  await page.getByLabel("Preview name").fill("staging");
+  await click("Create preview");
+  await click("Connect preview app");
+  const temporary = await issue(false);
+  const staging = await issue(true);
+  const target = { ...change, revision: 1, params: ["97"] };
+  expect((await call(temporary, target)).status).toBe(403);
+  await rows(await call(staging, target), 97);
+  expect((await call(staging, target)).status).toBe(409);
+  await rows(await call(temporary, { sql, branch: "review" }), 97);
+  await rows(await call(read, { sql, branch: "review" }), 76);
+  const recent = (
+    await (await api.get("/api/free/activity", { headers })).json()
+  ).events;
+  expect(
+    recent.filter(
+      (e) =>
+        e.preview === "staging" &&
+        e.source === "api" &&
+        e.client &&
+        e.branch === "review" &&
+        e.outcome === "ok",
+    ),
+  ).toHaveLength(2);
+  const usage = await (await api.get("/api/free/usage", { headers })).json();
+  expect(usage.requests.find((r) => r.scope === "preview")?.requests).toBe(2);
+  await click("Refresh");
+  await expect(page.getByText("2 active app tokens")).toBeVisible();
+  await click("Delete staging");
+  await expect(page.getByText("0 of 2 active")).toBeVisible();
+  expect((await call(temporary)).status).toBe(401);
+  expect((await call(staging)).status).toBe(401);
+  console.log(
+    "Preview credentials isolated saves, usage, activity, expiry on deletion and project access passed",
+  );
   const removed = await api.delete("/api/free/workspace", {
     headers: { ...headers, "x-revision": String(saved.revision) },
   });
