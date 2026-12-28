@@ -140,6 +140,7 @@ fn null_error(what: &str) -> PgError {
 /// Text input (PG `typinput`, e.g. `int4in`), applying `ty.typmod` (varchar length, numeric scale, ...).
 /// Domain constraints (NOT NULL / CHECK) are NOT checked here: the executor checks them.
 pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
+    let orig_typmod = ty.typmod;
     let (info, ty) = info_for(ctx, ty)?;
     // PG `pg_node_tree_in`: only the server makes these values.
     if info.input == "pg_node_tree_in" {
@@ -149,7 +150,13 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
         return (native.parse)(s);
     }
     if crate::contrib::io_name(info.input).is_some() {
-        return crate::contrib::input(info.input, &info.name, s);
+        let datum = crate::contrib::input(info.input, &info.name, s)?;
+        if orig_typmod >= 0 && crate::contrib::vector::is_vector_input(info.input) {
+            if let Datum::Text(ref t) = datum {
+                crate::contrib::vector::check_vector_typmod_text(info.input, t, orig_typmod)?;
+            }
+        }
+        return Ok(datum);
     }
     match family_of(&info) {
         IoFamily::Bool => scalar::bool::input(ctx, ty, s),
@@ -217,9 +224,16 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 
 /// Binary input (PG `typreceive`), applying `ty.typmod`.
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
+    let orig_typmod = ty.typmod;
     let (info, ty) = info_for(ctx, ty)?;
     if crate::contrib::io_name(info.input).is_some() {
-        return crate::contrib::recv(info.input, &info.name, buf);
+        let datum = crate::contrib::recv(info.input, &info.name, buf)?;
+        if orig_typmod >= 0 && crate::contrib::vector::is_vector_input(info.input) {
+            if let Datum::Text(ref t) = datum {
+                crate::contrib::vector::check_vector_typmod_text(info.input, t, orig_typmod)?;
+            }
+        }
+        return Ok(datum);
     }
     // A fixed-size receive function reads its fields, then the caller finds what is left over.
     if let Some(size) = fixed_receive_size(&info.receive, buf.len()) {

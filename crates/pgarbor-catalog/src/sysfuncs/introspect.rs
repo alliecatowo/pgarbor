@@ -454,9 +454,24 @@ fn am_traits(method: IndexMethod) -> AmTraits {
     }
 }
 
+fn vector_am_traits() -> AmTraits {
+    AmTraits {
+        order: false,
+        order_by_op: true,
+        backward: false,
+        unique: false,
+        multi_col: false,
+        search_array: false,
+        search_nulls: false,
+        clusterable: false,
+        include: false,
+        tuples: true,
+    }
+}
+
 /// AM-wide properties (`pg_indexam_has_property`).
-fn am_property(method: IndexMethod, prop: &str) -> Option<bool> {
-    let am = am_traits(method);
+fn am_property(method: IndexMethod, vector_am: Option<index_am::VectorAm>, prop: &str) -> Option<bool> {
+    let am = if vector_am.is_some() { vector_am_traits() } else { am_traits(method) };
     match prop {
         "can_order" => Some(am.order),
         "can_unique" => Some(am.unique),
@@ -468,12 +483,12 @@ fn am_property(method: IndexMethod, prop: &str) -> Option<bool> {
 }
 
 /// Index-wide properties (`pg_index_has_property`).
-fn index_wide_property(method: IndexMethod, prop: &str) -> Option<bool> {
-    let am = am_traits(method);
+fn index_wide_property(method: IndexMethod, vector_am: Option<index_am::VectorAm>, prop: &str) -> Option<bool> {
+    let am = if vector_am.is_some() { vector_am_traits() } else { am_traits(method) };
     match prop {
         "clusterable" => Some(am.clusterable),
         "index_scan" => Some(am.tuples),
-        "bitmap_scan" => Some(true),
+        "bitmap_scan" => Some(vector_am.is_none()),
         "backward_scan" => Some(am.backward),
         _ => None,
     }
@@ -492,8 +507,14 @@ struct KeyPart {
 
 /// Column properties (`pg_index_column_has_property`), PG `amutils.c` with the `amproperty` and
 /// `amcanreturn` functions of the methods.
-fn column_property(env: &CatalogEnv, method: IndexMethod, part: KeyPart, prop: &str) -> Option<bool> {
-    let am = am_traits(method);
+fn column_property(
+    env: &CatalogEnv,
+    method: IndexMethod,
+    vector_am: Option<index_am::VectorAm>,
+    part: KeyPart,
+    prop: &str,
+) -> Option<bool> {
+    let am = if vector_am.is_some() { vector_am_traits() } else { am_traits(method) };
     let of_key = |value: bool| part.opclass.map(|_| value);
     match prop {
         "asc" => of_key(am.order && !part.descending),
@@ -501,8 +522,19 @@ fn column_property(env: &CatalogEnv, method: IndexMethod, part: KeyPart, prop: &
         "nulls_first" => of_key(am.order && part.nulls_first),
         "nulls_last" => of_key(am.order && !part.nulls_first),
         "orderable" => Some(am.order && part.opclass.is_some()),
+        "distance_orderable" if vector_am.is_some() => part.opclass.map(|class| {
+            let (Some(family), Some(input)) =
+                (index_am::opclass_family(env, class), index_am::opclass_input_type(env, class))
+            else {
+                return false;
+            };
+            env.family_operators(family)
+                .iter()
+                .any(|o| o.purpose == b'o' && (o.lefttype == input || o.righttype == input))
+        }),
         "distance_orderable" if am.order_by_op => part.opclass.map(|class| distance_orderable(env, method, class)),
         "distance_orderable" => Some(false),
+        "returnable" if vector_am.is_some() => Some(false),
         "returnable" => index_am::returnable(env, method, part.position, part.opclass),
         "search_array" => of_key(am.search_array),
         "search_nulls" => of_key(am.search_nulls),
@@ -548,14 +580,20 @@ fn indexam_has_property(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     let (Some(am), Some(prop)) = (oid_arg(args, 0), property_arg(args, 1)) else {
         return Ok(Datum::Null);
     };
-    property_result(index_am::method_of(ctx.env, am).and_then(|method| am_property(method, &prop)))
+    let vector_am = index_am::vector_am_of(ctx.env, am);
+    property_result(index_am::method_of(ctx.env, am).and_then(|method| am_property(method, vector_am, &prop)))
 }
 
 fn index_has_property(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     let (Some(oid), Some(prop)) = (oid_arg(args, 0), property_arg(args, 1)) else {
         return Ok(Datum::Null);
     };
-    property_result(index_method(ctx, oid).and_then(|method| index_wide_property(method, &prop)))
+    let vector_am = ctx
+        .env
+        .snapshot()
+        .index(oid)
+        .and_then(|idx| index_am::vector_am_of(ctx.env, idx.user_am));
+    property_result(index_method(ctx, oid).and_then(|method| index_wide_property(method, vector_am, &prop)))
 }
 
 fn index_column_has_property(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
@@ -571,6 +609,7 @@ fn index_column_has_property(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Dat
     let Some(idx) = ctx.env.snapshot().index(oid) else {
         return Ok(Datum::Null);
     };
+    let vector_am = index_am::vector_am_of(ctx.env, idx.user_am);
     let Some((position, key)) =
         usize::try_from(colno).ok().and_then(|n| Some((n, idx.keys.get(n.checked_sub(1)?)?)))
     else {
@@ -582,7 +621,7 @@ fn index_column_has_property(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Dat
         descending: key.descending,
         nulls_first: key.nulls_first,
     };
-    property_result(column_property(ctx.env, method, part, &prop))
+    property_result(column_property(ctx.env, method, vector_am, part, &prop))
 }
 
 /// `_pg_index_position(index oid, attnum)`: 1-based position of the attnum in `indkey`, NULL if absent.

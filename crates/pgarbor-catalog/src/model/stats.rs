@@ -80,6 +80,24 @@ pub fn index_pages(method: IndexMethod, entries: u64, key_size: usize) -> i32 {
     i32::try_from(pages).unwrap_or(i32::MAX)
 }
 
+/// Estimated pages of a `pgvector` HNSW or IVFFlat index with `entries` vectors of `key_size`
+/// average payload bytes.
+pub fn vector_index_pages(is_hnsw: bool, entries: u64, key_size: usize, m: usize, lists: usize) -> i32 {
+    const USABLE: u64 = (PAGE_SIZE - PAGE_HEADER - 16) as u64;
+    let pages = if is_hnsw {
+        // Metapage plus graph nodes storing the vector payload and up to 2*m layer-0 neighbor links.
+        let link_bytes = m.saturating_mul(2).saturating_mul(8);
+        let node_bytes = entries.saturating_mul((max_align(8 + key_size + link_bytes) + LINE_POINTER) as u64);
+        1 + if node_bytes == 0 { 0 } else { node_bytes.div_ceil(USABLE) }
+    } else {
+        // Metapage plus centroid pages plus posting-list vector entries.
+        let centroid_bytes = (lists as u64).min(entries.max(1)).saturating_mul((max_align(8 + key_size) + LINE_POINTER) as u64);
+        let list_bytes = entries.saturating_mul((max_align(8 + key_size) + LINE_POINTER) as u64);
+        1 + centroid_bytes.div_ceil(USABLE) + if list_bytes == 0 { 0 } else { list_bytes.div_ceil(USABLE) }
+    };
+    i32::try_from(pages).unwrap_or(i32::MAX)
+}
+
 /// How much was written to a table: its size, for the planner, between two counts of its rows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RowsWritten {
@@ -453,6 +471,9 @@ mod mcv_list_tests {
         assert_eq!(pages(IndexMethod::Gin, 0), 2);
         assert_eq!(pages(IndexMethod::Gist, 0), 1);
         assert_eq!(pages(IndexMethod::SpGist, 0), 3);
+        assert_eq!(vector_index_pages(true, 0, 16, 16, 100), 1);
+        assert!(vector_index_pages(true, 500, 1536, 16, 100) > vector_index_pages(true, 500, 12, 16, 100));
+        assert!(vector_index_pages(false, 500, 64, 16, 64) >= vector_index_pages(false, 500, 64, 16, 4));
     }
 
     #[test]

@@ -274,7 +274,20 @@ pub fn lookup_type_name(env: &dyn TypeEnv, tn: &TypeName) -> Result<TypeId> {
         None => env.type_by_name_checked(tn.schema.as_deref(), name)?.ok_or_else(|| not_exist(tn))?,
     };
 
+    let vector_input = env
+        .type_info(oid)
+        .map(|t| t.input)
+        .filter(|i| crate::contrib::vector::is_vector_input(i));
     if let Some(kind) = tn.deferred_typmod {
+        if vector_input.is_some() {
+            return Err(match kind {
+                DeferredTypmod::Expression => syntax_err("type modifiers must be simple constants or identifiers"),
+                DeferredTypmod::Identifier => PgError::unimplemented(
+                    "TYPE-TYPMOD-IDENT",
+                    "type modifiers that are identifiers are not supported yet",
+                ),
+            });
+        }
         return Err(deferred_typmod_error(oid, kind, tn));
     }
     let typmod_v = if oid == oids::INTERVAL {
@@ -283,6 +296,8 @@ pub fn lookup_type_name(env: &dyn TypeEnv, tn: &TypeName) -> Result<TypeId> {
         default_typmod.unwrap_or(-1)
     } else if env.type_info(oid).is_some_and(|t| t.input == "shell_in") {
         return Err(syntax_err(format!("type modifier cannot be specified for shell type \"{}\"", written_name(tn))));
+    } else if let Some(input) = vector_input {
+        crate::contrib::vector::vector_typmod_in(input, mods)?
     } else if !has_typmodin(env.typmod_like(oid)) {
         return Err(syntax_err(format!("type modifier is not allowed for type \"{}\"", written_name(tn))));
     } else {
@@ -851,7 +866,9 @@ fn format_base(env: &dyn TypeEnv, info: &registry::TypeInfo, typmod_v: i32, typm
             };
             // A user type that took over another type's modifier functions prints modifiers as it does.
             let like = env.typmod_like(oid);
-            if with_typemod && like != oid {
+            if with_typemod && crate::contrib::vector::is_vector_input(info.input) {
+                format!("{written}{}", crate::contrib::vector::vector_typmod_out(typmod_v))
+            } else if with_typemod && like != oid {
                 print_typmod(&written, like, typmod_v)?
             } else {
                 written

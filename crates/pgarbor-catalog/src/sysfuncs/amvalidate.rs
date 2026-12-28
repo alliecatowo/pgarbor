@@ -66,6 +66,7 @@ fn options() -> Signature {
 struct Validator<'a> {
     env: &'a CatalogEnv,
     method: IndexMethod,
+    vector_am: Option<index_am::VectorAm>,
     class: OpClassInfo,
     family_name: String,
     operators: Vec<AmOpEntry>,
@@ -77,6 +78,7 @@ struct Validator<'a> {
 pub(super) fn amvalidate(ctx: &CatalogCallCtx, opclass: Oid) -> Result<bool> {
     let env = ctx.env;
     let class = env.opclass_info(opclass).ok_or_else(|| errors::cache_lookup_failed("operator class", opclass))?;
+    let vector_am = index_am::vector_am_of(env, class.method);
     let method = index_am::method_of(env, class.method).ok_or_else(|| {
         PgError::unimplemented("CAT-49", format!("amvalidate for the index access method {}", class.method))
     })?;
@@ -86,15 +88,26 @@ pub(super) fn amvalidate(ctx: &CatalogCallCtx, opclass: Oid) -> Result<bool> {
     operators.sort_by_key(|o| (o.lefttype, o.righttype, o.strategy));
     let mut procs = env.family_procs(class.family);
     procs.sort_by_key(|p| (p.lefttype, p.righttype, p.procnum));
-    let mut v =
-        Validator { env, method, class, family_name: family.name, operators, procs, problems: Vec::new() };
-    let checked = match method {
-        IndexMethod::Btree => v.btree(),
-        IndexMethod::Hash => v.hash(),
-        IndexMethod::Gist => v.gist(),
-        IndexMethod::Gin => v.gin(),
-        IndexMethod::SpGist => v.spgist(),
-        IndexMethod::Brin => v.brin(),
+    let mut v = Validator {
+        env,
+        method,
+        vector_am,
+        class,
+        family_name: family.name,
+        operators,
+        procs,
+        problems: Vec::new(),
+    };
+    let checked = match vector_am {
+        Some(vam) => v.pgvector(vam),
+        None => match method {
+            IndexMethod::Btree => v.btree(),
+            IndexMethod::Hash => v.hash(),
+            IndexMethod::Gist => v.gist(),
+            IndexMethod::Gin => v.gin(),
+            IndexMethod::SpGist => v.spgist(),
+            IndexMethod::Brin => v.brin(),
+        },
     };
     let valid = v.problems.is_empty();
     // An error stops the check after the messages of what it found so far.
@@ -114,13 +127,17 @@ impl Validator<'_> {
         );
     }
 
+    fn am_name(&self) -> &'static str {
+        self.vector_am.map_or_else(|| self.method.name(), index_am::VectorAm::name)
+    }
+
     fn family_problem(&mut self, what: String) {
-        let message = format!("operator family \"{}\" of access method {} {what}", self.family_name, self.method.name());
+        let message = format!("operator family \"{}\" of access method {} {what}", self.family_name, self.am_name());
         self.report(message);
     }
 
     fn class_problem(&mut self, what: String) {
-        let message = format!("operator class \"{}\" of access method {} {what}", self.class.name, self.method.name());
+        let message = format!("operator class \"{}\" of access method {} {what}", self.class.name, self.am_name());
         self.report(message);
     }
 
@@ -374,6 +391,37 @@ impl Validator<'_> {
         }
         if groups.len() != hashable.len() * hashable.len() {
             self.family_problem("is missing cross-type operator(s)".into());
+        }
+        Ok(())
+    }
+
+    fn pgvector(&mut self, _am: index_am::VectorAm) -> Result<()> {
+        let input = self.class.input_type;
+        for p in self.procs.clone() {
+            self.check_same_types(&p);
+            if p.lefttype != input {
+                continue;
+            }
+            let want = match p.procnum {
+                1 => Some(exact(oids::FLOAT8, &[input, input])),
+                2 => Some(exact(oids::FLOAT8, &[input])),
+                3 => Some(exact(oids::INT4, &[input])),
+                4 => Some(exact(oids::BOOL, &[input])),
+                5 => Some(options()),
+                _ => None,
+            };
+            self.check_function(&p, want)?;
+        }
+        for o in self.operators.clone() {
+            self.check_strategy(&o, 1);
+            let result = self.operator_result(&o, "incorrect ORDER BY opfamily specification")?;
+            self.check_operator_signature(&o, result)?;
+        }
+        let groups = self.groups();
+        let own = self.own_group(&groups).map(|g| g.functions);
+        self.check_required(own, &[1]);
+        if self.own_group(&groups).is_none_or(|g| g.operators & bit(1) == 0) {
+            self.class_problem("is missing operator(s)".into());
         }
         Ok(())
     }

@@ -130,7 +130,10 @@ impl<'a> CatalogTxn<'a> {
         }
         let tablespace = self.place_index(&rel, spec.tablespace.as_deref())?;
         self.require_create_for_indexes(&rel)?;
-        let options = index_am::validate_options(spec.method, &spec.options)?;
+        let options = match index_am::vector_am_of(&env, spec.user_am) {
+            Some(am) => index_am::validate_vector_options(am, &spec.options)?,
+            None => index_am::validate_options(spec.method, &spec.options)?,
+        };
         let (keys, n_key) = resolve_index_keys(&env, &rel, spec)?;
         let snap = env.snapshot();
         let name = match &spec.name {
@@ -341,7 +344,10 @@ impl<'a> CatalogTxn<'a> {
         let rel = relation_of(&env, spec.table)?;
         let name = spec.name.clone().ok_or_else(|| PgError::internal("create_index_internal requires an index name"))?;
         let tablespace = self.place_index(&rel, spec.tablespace.as_deref())?;
-        let options = index_am::validate_options(spec.method, &spec.options)?;
+        let options = match index_am::vector_am_of(&env, spec.user_am) {
+            Some(am) => index_am::validate_vector_options(am, &spec.options)?,
+            None => index_am::validate_options(spec.method, &spec.options)?,
+        };
         let (keys, n_key) = resolve_index_keys(&env, &rel, spec)?;
         if env.snapshot().class_in_namespace(rel.namespace, &name).is_some() {
             return Err(errors::relation_already_exists(&name));
@@ -457,7 +463,11 @@ impl<'a> CatalogTxn<'a> {
             return Err(errors::alter_action_not_supported(action, &idx.name, "partitioned indexes"));
         }
         self.require_owner(&ObjectAddress::relation(index))?;
-        let new_set = index_am::validate_options(idx.method, set)?;
+        let vector_am = index_am::vector_am_of(&env, idx.user_am);
+        let new_set = match vector_am {
+            Some(am) => index_am::validate_vector_option_values(am, set)?,
+            None => index_am::validate_options(idx.method, set)?,
+        };
         let mut opts = idx.options.clone();
         // RESET names are not validated (PG `ATExecSetRelOptions` drops them as given): a name that
         // is not a parameter of this index simply matches nothing.
@@ -470,7 +480,10 @@ impl<'a> CatalogTxn<'a> {
             opts.retain(|o| option_name(o) != name);
             opts.push(s);
         }
-        let validated = index_am::validate_options(idx.method, &opts)?;
+        let validated = match vector_am {
+            Some(am) => index_am::validate_vector_options(am, &opts)?,
+            None => index_am::validate_options(idx.method, &opts)?,
+        };
         self.update_index(index, |i| {
             i.options = validated;
             Ok(())
