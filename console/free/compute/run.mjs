@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { instance } from "../.wrangler/engine/instance.mjs";
-export function run(module, bytes, branch, sql, save, change) {
+export function run(module, bytes, branch, sql, save, change, files) {
   try {
     const db = instance(module);
     const branches = db.open_image(new Uint8Array(bytes));
-    if (!sql && !change)
+    if (!sql && !change && !files)
       return { branches, directory: JSON.parse(db.branch_directory()) };
     if (!branches.includes(branch))
       return { error: "Save the branch before querying it." };
@@ -36,20 +36,32 @@ export function run(module, bytes, branch, sql, save, change) {
     }
     if (branch !== "main" && !JSON.parse(db.switch_branch(branch)).ok)
       return { error: "Could not open this branch." };
-    const raw = db.exec(sql);
-    if (raw.length > 262144)
-      return {
-        error: "Result too large. Select fewer columns or add LIMIT.",
-      };
-    const response = JSON.parse(raw);
-    if (!response.ok)
-      return {
-        error: response.error.sqlstate + " · " + response.error.message,
-      };
-    if (db.transaction_status() !== "I")
-      return { error: "Finish the transaction within one request." };
-    if (response.results.length > 16)
-      return { error: "Run up to 16 statements at a time." };
+    const steps = [];
+    let count = 0,
+      response;
+    for (const [index, script] of (files ?? [sql]).entries()) {
+      const fail = (message) => ({
+        error: (files ? "File " + (index + 1) + " · " : "") + message,
+      });
+      const raw = db.exec(script);
+      if (raw.length > 262144)
+        return fail("Result too large. Select fewer columns or add LIMIT.");
+      response = JSON.parse(raw);
+      if (!response.ok)
+        return fail(response.error.sqlstate + " · " + response.error.message);
+      if (db.transaction_status() !== "I")
+        return fail(
+          "Finish the transaction within " +
+            (files ? "this file." : "one request."),
+        );
+      count += response.results.length;
+      if (count > 16) return fail("Run up to 16 statements at a time.");
+      if (files) {
+        if (!response.results.some((r) => r.tag))
+          return fail("No statements found.");
+        steps.push(response.results.map((r) => r.tag));
+      }
+    }
     for (const result of response.results) {
       result.total = result.rows.length;
       result.rows = result.rows.slice(0, 100);
@@ -57,7 +69,7 @@ export function run(module, bytes, branch, sql, save, change) {
     const image = save ? db.save_image() : null;
     if (image && image.byteLength > 1048576)
       return { error: "This change exceeds the 1 MiB project limit." };
-    return { results: response.results, image };
+    return files ? { steps, image } : { results: response.results, image };
   } catch {
     return {
       error: "The engine could not complete the query. No changes saved.",

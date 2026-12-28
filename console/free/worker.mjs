@@ -5,6 +5,7 @@ import {
   workplaceLogin,
   workplaceSession,
 } from "./workplace.mjs";
+import { plan } from "./plans.mjs";
 import { previews, sweep } from "./previews.mjs";
 import { manageMetrics, scrape } from "./metrics.mjs";
 import { teams } from "./teams.mjs";
@@ -301,6 +302,7 @@ async function handle(request, env) {
   }
   if (
     (path === "/workspace/query" ||
+      path === "/previews/migrate" ||
       path === "/previews/query" ||
       path === "/reviews/query" ||
       path === "/teams/query") &&
@@ -365,12 +367,13 @@ async function handle(request, env) {
       });
     }
     if (input?.editor !== undefined) return reject(400);
-    if (path === "/previews/query") {
+    if (path === "/previews/query" || path === "/previews/migrate") {
       if (
         typeof input?.preview !== "string" ||
         !/^[a-f0-9-]{36}$/.test(input.preview)
       )
         return reject(400);
+      if (path === "/previews/migrate") return plan(env, owner, head, input);
       return cloudQuery(
         env,
         owner,

@@ -81,13 +81,37 @@ try {
   ).toBe(409);
   await click("Open preview");
   await expect(page.getByText("Private preview · checkout")).toBeVisible();
-  await page.locator(".cm-content").click();
-  await page.keyboard.press("ControlOrMeta+a");
-  await page.keyboard.insertText(
-    "UPDATE cloud_test SET id=99; SELECT id FROM cloud_test",
-  );
-  await click("Run & save");
-  await expect(page.locator("td").first()).toHaveText("99");
+  if (process.argv.includes("--migrations")) {
+    await click("Migrations");
+    await page.getByLabel("Add SQL files").setInputFiles([
+      {
+        name: "api.sql",
+        mimeType: "text/plain",
+        buffer: Buffer.from("UPDATE cloud_test SET id=id+1;"),
+      },
+      {
+        name: "web.sql",
+        mimeType: "text/plain",
+        buffer: Buffer.from("UPDATE cloud_test SET id=98;"),
+      },
+    ]);
+    await click("Test files");
+    await expect(page.getByText(/Test passed/)).toBeVisible({ timeout: 20000 });
+    expect((await list())[0].revision).toBe(1);
+    await click("Move file 2 up");
+    await expect(page.getByText(/Test passed/)).toHaveCount(0);
+    await click("Test files");
+    await click("Save tested result");
+    await expect(page.getByText(/Saved tested migrations/)).toBeVisible();
+  } else {
+    await page.locator(".cm-content").click();
+    await page.keyboard.press("ControlOrMeta+a");
+    await page.keyboard.insertText(
+      "UPDATE cloud_test SET id=99; SELECT id FROM cloud_test",
+    );
+    await click("Run & save");
+    await expect(page.locator("td").first()).toHaveText("99");
+  }
   expect(
     await page.evaluate(
       () => document.documentElement.scrollWidth <= innerWidth,

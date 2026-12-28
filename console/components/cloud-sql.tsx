@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { ArrowLeft, Cloud, GitBranch, Plus, Play, Save } from "lucide-react";
 import dynamic from "next/dynamic";
+import { PreviewPlan } from "./preview-plan";
 import { ReviewDecision, type Review } from "./preview-reviews";
 import { previewLabel, type Preview } from "./cloud-previews";
 import CloudActivity from "./cloud-activity";
@@ -263,6 +264,31 @@ export default function CloudSql({
               ))}
             </select>
           </label>
+          {preview && !shared && (
+            <PreviewPlan
+              key={preview.id + ":" + branch + ":" + state.revision}
+              owner={owner}
+              preview={preview.id}
+              label={previewLabel(preview)}
+              branch={branch}
+              revision={state.revision}
+              disabled={busy}
+              onBudget={(remaining) =>
+                setState((prev) => ({ ...prev, remaining }))
+              }
+              onSaved={(revision) => {
+                setState((prev) => ({ ...prev, revision }));
+                show([]);
+                fail("");
+                report(
+                  "Saved tested migrations on " +
+                    branch +
+                    " · revision " +
+                    revision,
+                );
+              }}
+            />
+          )}
           {!review && (
             <>
               <Button

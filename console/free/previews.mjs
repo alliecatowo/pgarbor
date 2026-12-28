@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 const empty = (status) => new Response(null, { status });
-export const sweep = (db) =>
-  db
+export const sweep = async (db) => {
+  await db.prepare("DELETE FROM preview_plan WHERE expires<=unixepoch()").run();
+  return db
     .prepare(
       "DELETE FROM cloud_preview WHERE id IN (SELECT id FROM cloud_preview WHERE expires<=unixepoch() ORDER BY expires LIMIT 100)",
     )
     .run();
+};
 
 // Copy inside D1 so the revision check, cap and snapshot are atomic.
 // A repeated PR event must preserve the reviewer's edits and original deadline.

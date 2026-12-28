@@ -5,6 +5,7 @@ import { db, env } from "./cloud-test-db.mjs";
 import { manage } from "../free/github.mjs";
 import { createPreview, sweep } from "../free/previews.mjs";
 import worker from "../free/worker.mjs";
+import { plan } from "../free/plans.mjs";
 import { cloudQuery } from "../free/query.mjs";
 const { publicKey, privateKey } = await generateKeyPair("RS256");
 env.AUTH_SECRET = crypto.randomUUID();
@@ -155,11 +156,46 @@ assert.equal(
 db.exec("UPDATE query_budget SET used=120");
 assert.equal((await query("alice", 2)).status, 429);
 db.exec("UPDATE query_budget SET used=1");
+const testPlan = (fields = {}, user = "alice", revision = 2) =>
+  plan(env, user, revision, { preview: id, branch: "main", ...fields });
+let calls = 0;
+env.COMPUTE.migrate = async () => ({
+  image: new Uint8Array([++calls]),
+  steps: [["SELECT 1"]],
+});
+for (const files of [[], [""], ["x".repeat(8193)], Array(9).fill("x"), [null]])
+  assert.equal((await testPlan({ files })).status, 400);
+const stage = async () => (await testPlan({ files: ["SELECT 1"] })).json();
+const old = await stage(),
+  current = await stage();
+assert.equal((await testPlan({ candidate: old.candidate })).status, 409);
+const ticket = { candidate: current.candidate };
+assert.equal((await testPlan(ticket, "bob")).status, 409);
+assert.equal((await testPlan({ ...ticket, branch: "other" })).status, 409);
+db.exec("UPDATE preview_plan SET expires=unixepoch()");
+assert.equal((await testPlan(ticket)).status, 409);
+await sweep(env.DB);
+assert.equal(db.prepare("SELECT count(*) n FROM preview_plan").get().n, 0);
+const next = await stage();
+assert.equal((await testPlan({ candidate: next.candidate })).status, 200);
+assert.equal(
+  db.prepare("SELECT image FROM cloud_preview WHERE id=?").get(id).image[0],
+  3,
+);
+assert.equal(calls, 3);
+assert.equal((await testPlan({ candidate: next.candidate })).status, 409);
+assert.equal(lastOutcome(), "ok");
+assert.equal((await testPlan({ files: ["SELECT 1"] }, "alice", 3)).status, 200);
+assert.equal((await query("alice", 3)).status, 200);
+assert.equal(db.prepare("SELECT count(*) n FROM preview_plan").get().n, 0);
+console.log(
+  "Candidate ownership, replacement, expiry, exact promotion, replay and invalidation passed",
+);
 env.COMPUTE.query = async () => {
   assert.equal((await request({}, { action: "close" })).status, 204);
   return { image: new Uint8Array([4]) };
 };
-assert.equal((await query("alice", 2)).status, 409);
+assert.equal((await query("alice", 4)).status, 409);
 assert.equal(
   db
     .prepare(
