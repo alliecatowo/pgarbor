@@ -174,11 +174,34 @@ Missing events remain unmeasured. A retry cannot count twice or recreate a delet
 
 Migration 0023 starts a 31-day account ledger of prepared response bytes. The gateway counts authenticated 2xx and 422 bodies after authorization, excluding auth routes. Background writes aggregate by UTC date and category. A missed write logs `pgarbor:response-meter:missed` without identifying data. Investigate these warnings before reconciliation. Account deletion prevents recreation by a late write. Prometheus exposes `pgarbor_cloud_response_bytes_today` for the account, including previous scrapes. A usage read or scrape excludes its own response.
 
+### Collect usage for a hosted study
+
+An operator with Wrangler access to the PGArbor D1 database can collect the same 31-day CSV as **Projects → Usage** for a list of participating accounts. Use an approved private machine and obtain consent for the study, storage location and retention period before adding participants. The command does not record consent. It accepts a private JSON list of one to 100 aliases and [reporting IDs](../../site/content/docs/platform.md#track-account-usage). Use lowercase aliases starting with a letter, up to 48 characters with digits, hyphens and underscores allowed.
+
+```json
+[
+  { "alias": "pilot-a", "report_id": "meter_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+  { "alias": "pilot-b", "report_id": "meter_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+]
+```
+
+Use separate directories for a local D1 fixture and the remote service. These example IDs need corresponding records. The operator command uses the existing Wrangler login. The report ID alone cannot authorize a database read.
+
+```sh
+mise run hosted-usage "$HOME/private/local.json" "$HOME/private/local-usage" --local
+mise run hosted-usage "$HOME/private/study.json" "$HOME/private/study-usage" --remote
+```
+
+- Schedule the remote command weekly on a trusted runner and once after month-end. Allow for late SQL timing records. Avoid midnight UTC. Each query reads up to ten listed accounts, so a batch can span several reads. A date change across reads stops the export.
+- Use a collection only after the command succeeds and the dated UTC directory contains `complete.json`. That file records the date, source and count. The directory is created with mode 0700 and the files with 0600. Missing accounts, duplicate IDs, duplicate aliases or an existing dated directory stop the run. Inspect a partial directory after an interruption and use a new output root for a retry.
+- Pass paths such as `study-usage/2026-02-01/pilot-a.csv` to the [monthly report](#reconcile-a-hosted-month). Include overlapping exports. A month with 31 days needs at least two. Today's partial row never counts toward a closed month. Missing storage hours or timings still block settlement.
+- The query reads metering records only. The reporting IDs appear in the Wrangler query and can appear in process listings and query logs. Keep diagnostics and CSVs private. No new customer endpoint or monitoring permission is required. Remove withdrawn participants from the list and manage deletion of collected files separately from account deletion.
+
 ### Compare hosted usage with costs
 
 The operator command reads local files only. It produces a **non-billable shadow invoice** for one account and one calendar month at the proposed Builder or Team price, or at zero revenue with `"plan": "free", "term": null`. No Stripe key, database access or network call is needed. Use the [private pilot ledger](../README.md#compare-a-month-against-provider-costs) separately for the organization deployment.
 
-1. Export **Projects → Usage → Export 31 days** at least weekly and once after the month closes. Store exports privately. The report ID is an opaque label for an account. The export date is partial and excluded, so a 31-day month requires at least two exports. Allow time for late measurements. Identical overlaps count once. Conflicting dates require investigation and a corrected set of exports.
+1. Use the [operator collection](#collect-usage-for-a-hosted-study) or **Projects → Usage → Export 31 days** at least weekly and once after the month closes. Store exports privately. The report ID is an opaque label for an account. The export date is partial and excluded, so a 31-day month requires at least two exports. Allow time for late measurements. Identical overlaps count once. Conflicting dates require investigation and a corrected set of exports.
 2. Record the account's report ID, UTC month, plan and term in a private JSON file. Supply independent admission counts, SQL CPU milliseconds and prepared response body bytes on the same UTC boundary. Match the gateway scope above. Actual provider egress can differ due to compression, retries, cancellation and protocol overhead. Reconcile provider costs separately. Allocate actual monthly costs before credits, including operating and support costs. Use whole USD cents as decimal strings. The Cloudflare allocation is a subset of gross costs. Include only applied credit. Never assign a shared account's entire statement to one project.
 3. Run the comparison. This example is synthetic. Replace the ID and all measurements with your evidence.
 

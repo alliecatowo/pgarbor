@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+#MISE description="Collect private 31-day usage CSVs for listed reporting IDs from local or remote D1"
+set -euo pipefail
+exec node console/scripts/hosted-usage.mjs "$@"
