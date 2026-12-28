@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { chromium, expect } from "@playwright/test";
 import { randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { batch } from "./databricks-usage.mjs";
 import { cleanup } from "./cloud-test-cleanup.mjs";
 
 const baseURL = process.argv[2] || "http://localhost:8149";
 if (!["http://localhost:8149", "https://pgarbor.vercel.app"].includes(baseURL))
   throw Error("Unexpected host");
-const browser = await chromium.launch({ channel: "chrome" });
+const browser = await chromium.launch({
+  channel: process.env.CHROME_CHANNEL || "chrome",
+});
 const password = randomBytes(18).toString("hex");
 const clients = [];
 try {
@@ -48,6 +52,24 @@ try {
   await page.getByRole("link", { name: "Workspace", exact: true }).click();
   await click("Usage");
   await expect(page.getByRole("dialog")).toContainText("118 of 120");
+  const [report] = await Promise.all([
+    page.waitForEvent("download"),
+    click("Export 31 days"),
+  ]);
+  const csv = await readFile(await report.path(), "utf8");
+  await report.delete();
+  // A brand-new account has only today's two requests. Its export must
+  // pass schema validation without publishing an open day.
+  expect(csv.trimEnd().split("\n").at(-1).split(",")[1]).toBe("2");
+  expect(() => batch([csv])).toThrow(/No closed usage days/);
+  const [guide] = await Promise.all([
+    page.waitForEvent("popup"),
+    page.getByRole("link", { name: /Export to Databricks/ }).click(),
+  ]);
+  await expect(guide.locator("#export-usage-to-databricks")).toHaveText(
+    "Export usage to Databricks",
+  );
+  await guide.close();
   await page.keyboard.press("Escape");
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
     320,

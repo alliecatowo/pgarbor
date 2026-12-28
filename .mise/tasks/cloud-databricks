@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+#MISE description="Prepare hosted usage locally or send it to a Databricks volume"
+set -euo pipefail
+if [[ "${1:-}" == check || "${1:-}" == upload ]]; then
+  export MISE_LOCKFILE=false
+  tool=databricks-cli@1.33.0
+  mise install "$tool" >&2
+  if [[ $1 == check ]]; then
+    exec mise exec "$tool" -- node console/scripts/databricks-usage-check.mjs
+  fi
+  exec mise exec "$tool" -- node console/scripts/databricks-usage.mjs "$@"
+fi
+exec node console/scripts/databricks-usage.mjs "$@"
