@@ -18,8 +18,7 @@
 //!   its range entry (`Column{rt_index: k, attnum: i+1}` <-> child slot `i`).
 //! * View references were already expanded to sub-queries by the binder.
 use pgarbor_common::Oid;
-use pgarbor_sql::ir::{BoundExpr, FrameBound, FrameExclusion, FrameUnits, GroupBy, LockStrength, LockWait, TableSample, TransitionTable};
-use pgarbor_types::TypeId;
+use pgarbor_sql::ir::{BoundExpr, FrameBound, FrameExclusion, FrameUnits, LockStrength, LockWait, TableSample, TransitionTable};
 
 use crate::plan::{FunctionItem, JoinType, OutCol, SetOpCmd, SortKeySpec, TableRef};
 
@@ -298,15 +297,4 @@ pub struct LockedTable {
     pub wait: LockWait,
     /// Whose privilege to lock it counts, if not that of the current user.
     pub check_as: Option<Oid>,
-}
-
-/// Convenience: the type list of a plan's output.
-pub fn out_types(p: &LogicalPlan) -> Vec<TypeId> {
-    p.out.iter().map(|c| c.ty).collect()
-}
-
-/// `GroupBy` helper: positions of the grouping expressions in the target list (re-exported for the
-/// builders).
-pub fn group_target_indexes(g: &GroupBy) -> &[usize] {
-    &g.exprs
 }

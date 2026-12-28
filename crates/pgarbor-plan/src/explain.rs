@@ -129,7 +129,7 @@ use crate::plan::{AggSplit, MergePlanActionKind,
 };
 
 /// Namer used while annotating: bind-time `Column` refs through the range names of the node's query
-/// level (`PlannerState::range_names[node.level]`); `qualify` is decided PER PROPERTY by `annotate_node`
+/// level (`PlannerState::range_names[node.level]`); `qualify` is decided PER PROPERTY by `annotate_all`
 /// (scan quals: VERBOSE only; upper-node expressions: multi-relation plan or VERBOSE, see module docs).
 /// `outer_params` is the stack of rendered parameter vectors for `OuterRef`: annotate pushes the rendered
 /// (always qualified) `NestedLoop::inner_params` before descending into the inner subtree and the rendered
@@ -356,12 +356,6 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
         }
     };
     Ok(text)
-}
-
-/// Fill `props` of every node in the tree rooted at `node` (and in sub-plans/CTEs held by `st`).
-/// Runs BEFORE `setrefs::finalize` (expressions are still bind-time).
-pub fn annotate_node(st: &mut PlannerState<'_>, node: &mut PlanNode) -> Result<()> {
-    annotate_all(st, node)
 }
 
 fn note_unshown(st: &mut PlannerState<'_>, node: &PlanNode) -> Result<()> {
@@ -4325,6 +4319,41 @@ fn collect_output_rts(
 /// a PHV `PlaceHolderVar`), are still needed at a higher join (excluding final targetlist bit 0),
 /// and were pruned from `node.vars` by `narrow::cut_plan`. The boolean is `true` when the column is
 /// a PHV sourced from outside `node`'s own base rels (e.g. `(t1.f1)` on `Sort` in `join:10765`).
+fn render_attr_needed_output(
+    st: &PlannerState<'_>,
+    node: &PlanNode,
+    attr_extras: &[(BoundExpr, bool)],
+    join_order: &Option<Vec<(u32, i16)>>,
+    scope: Scope<'_>,
+    windows: &[(BoundExpr, WindowText)],
+) -> Result<Option<Prop>> {
+    if attr_extras.is_empty() {
+        return Ok(None);
+    }
+    let mut extra_items = Vec::with_capacity(attr_extras.len());
+    let mut extra_cols = Vec::with_capacity(attr_extras.len());
+    for (col, is_phv) in attr_extras {
+        let rendered = render_with_windows(st, col, scope, windows.to_vec())?;
+        let text = if *is_phv && matches!(&node.kind, NodeKind::Sort(_)) {
+            format!("({rendered})")
+        } else {
+            rendered
+        };
+        if !extra_items.contains(&text) {
+            let col_key = match &col.kind {
+                ExprKind::Column(c) if !is_phv => Some((c.rt_index, c.attnum)),
+                _ => None,
+            };
+            extra_items.push(text);
+            extra_cols.push(col_key);
+        }
+    }
+    if let Some(order) = join_order {
+        reorder_join_output_items(&mut extra_items, &extra_cols, order);
+    }
+    Ok((!extra_items.is_empty()).then(|| prop_list("Output", extra_items)))
+}
+
 fn attr_needed_extras(
     st: &PlannerState<'_>,
     node: &PlanNode,
@@ -4893,31 +4922,8 @@ fn node_props(
                 }
             } else if pend.dml_cols.is_none() && pend.merge_cols.is_none() && !pend.row_change {
                 let (attr_extras, join_order) = attr_needed_extras(st, node, lvl, exprs, scope.outer, pend.has_parent);
-                if !attr_extras.is_empty() {
-                    let mut extra_items = Vec::with_capacity(attr_extras.len());
-                    let mut extra_cols = Vec::with_capacity(attr_extras.len());
-                    for (col, is_phv) in &attr_extras {
-                        let rendered = render_with_windows(st, col, scope, windows.to_vec())?;
-                        let text = if *is_phv && matches!(&node.kind, NodeKind::Sort(_)) {
-                            format!("({rendered})")
-                        } else {
-                            rendered
-                        };
-                        if !extra_items.contains(&text) {
-                            let col_key = match &col.kind {
-                                ExprKind::Column(c) if !is_phv => Some((c.rt_index, c.attnum)),
-                                _ => None,
-                            };
-                            extra_items.push(text);
-                            extra_cols.push(col_key);
-                        }
-                    }
-                    if let Some(order) = &join_order {
-                        reorder_join_output_items(&mut extra_items, &extra_cols, order);
-                    }
-                    if !extra_items.is_empty() {
-                        props.push(prop_list("Output", extra_items));
-                    }
+                if let Some(prop) = render_attr_needed_output(st, node, &attr_extras, &join_order, scope, windows)? {
+                    props.push(prop);
                 }
             }
         } else if pend.dml_cols.is_none() && pend.merge_cols.is_none() && !pend.row_change {
@@ -4928,29 +4934,8 @@ fn node_props(
                     qualify: multi_relation(st) && !st.scratch.contains_key(DUMMY_SINGLE_REL),
                     ..sc_up
                 };
-                let mut extra_items = Vec::with_capacity(attr_extras.len());
-                let mut extra_cols = Vec::with_capacity(attr_extras.len());
-                for (col, is_phv) in &attr_extras {
-                    let rendered = render_with_windows(st, col, scope, windows.to_vec())?;
-                    let text = if *is_phv && matches!(&node.kind, NodeKind::Sort(_)) {
-                        format!("({rendered})")
-                    } else {
-                        rendered
-                    };
-                    if !extra_items.contains(&text) {
-                        let col_key = match &col.kind {
-                            ExprKind::Column(c) if !is_phv => Some((c.rt_index, c.attnum)),
-                            _ => None,
-                        };
-                        extra_items.push(text);
-                        extra_cols.push(col_key);
-                    }
-                }
-                if let Some(order) = &join_order {
-                    reorder_join_output_items(&mut extra_items, &extra_cols, order);
-                }
-                if !extra_items.is_empty() {
-                    props.push(prop_list("Output", extra_items));
+                if let Some(prop) = render_attr_needed_output(st, node, &attr_extras, &join_order, scope, windows)? {
+                    props.push(prop);
                 }
             }
         }

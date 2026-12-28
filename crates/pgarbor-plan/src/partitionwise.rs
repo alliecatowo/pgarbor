@@ -355,17 +355,7 @@ fn has_subquery(e: &BoundExpr) -> bool {
     e.any(&mut |x| matches!(x.kind, ExprKind::SubLink(_) | ExprKind::SubPlan(_)))
 }
 
-/// `e` without casts that leave the value as it is.
-fn bare(mut e: &BoundExpr) -> &BoundExpr {
-    loop {
-        e = match &e.kind {
-            ExprKind::Cast(cast) if cast.plan.is_noop() => &cast.arg,
-            // The comparison's collation is checked against the key's apart.
-            ExprKind::Collate(c) => &c.arg,
-            _ => return e,
-        };
-    }
-}
+use crate::optimizer::relnode::bare;
 
 /// Which keys of which tables are known to be equal: for each key position, a set number by table.
 #[derive(Clone)]

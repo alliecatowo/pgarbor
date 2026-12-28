@@ -18,7 +18,7 @@ use super::costsize::{cost_agg, cost_group, gather_merge_cost, get_parallel_divi
 pub(crate) use super::costsize::cost_windowagg;
 use super::pathnodes::{PlannerInfo, RelId};
 use crate::context::PlannerState;
-use crate::cost::{CPU_OPERATOR_COST, CPU_TUPLE_COST};
+use crate::cost::CPU_OPERATOR_COST;
 use crate::logical::{LogicalAggregate, LogicalDistinct, LogicalLimit, LogicalNode, LogicalPlan, LogicalWindow};
 use crate::parallel::{self, Hazard};
 use crate::paths::{Goal, Path, Rel};
@@ -662,19 +662,6 @@ pub(crate) fn can_partial_agg(st: &PlannerState, a: &LogicalAggregate) -> bool {
 /// PG `is_degenerate_grouping` (src/backend/optimizer/plan/planner.c:4168).
 pub(crate) fn is_degenerate_grouping(a: &LogicalAggregate) -> bool {
     (!a.having.is_empty() || a.grouping_sets.is_some()) && a.aggrefs.is_empty() && a.group_exprs.is_empty()
-}
-
-/// PG `create_degenerate_grouping_paths` (src/backend/optimizer/plan/planner.c:4190).
-#[allow(dead_code)]
-pub(crate) fn create_degenerate_grouping_paths(
-    st: &PlannerState,
-    width: f64,
-    a: &LogicalAggregate,
-    make: impl Fn(&mut PlannerState) -> Result<crate::plan::PlanNode> + 'static,
-) -> Path {
-    let nrows = a.grouping_sets.as_ref().map_or(1, Vec::len).max(1) as f64;
-    let cost = Cost { startup: 0.0, total: CPU_TUPLE_COST * nrows };
-    Path::new(st, cost, nrows, width, make)
 }
 
 /// Metadata for a planner-chosen partial aggregation candidate (before `Finalize` and `Gather`).

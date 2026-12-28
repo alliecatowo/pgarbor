@@ -1,7 +1,7 @@
 //! Sub-links -> sub-plans (PLN-04). PG references: `optimizer/plan/subselect.c`
 //! (`SS_process_sublinks`, `make_subplan`, `build_subplan`, `convert_ANY_sublink_to_join`,
 //! `convert_EXISTS_sublink_to_join`, `SS_replace_correlation_vars`, `replace_correlation_vars_mutator`,
-//! `SS_make_initplan_output_param`, `hash_ok_operator`), `prepjointree.c` (`pull_up_sublinks`).
+//! `SS_make_initplan_output_param`, `hash_ok_operator`).
 //!
 //! ## `process_sublinks(st, e, parent_ranges)`
 //! Walks `e` (bind-time expression of the current query level) and replaces every `SubLink`
@@ -24,12 +24,6 @@
 //! 4. Each created `SubPlanDef` gets `id = st.subplans.len()`; the numbering is the order of creation
 //!    (EXPLAIN prints `SubPlan {id+1}` / `InitPlan {id+1}`; PG creates inner plans first).
 //!
-//! ## Pull-up of EXISTS / IN into semi-joins (`pull_up_sublinks`) - optional optimization
-//! For AND-ed WHERE conjuncts at the top level of a query block: `EXISTS (correlated simple SELECT ...)` ->
-//! `Semi` join, `NOT EXISTS` -> `Anti` join, `x IN (SELECT y ...)` (uncorrelated or correlated, no
-//! aggregates/limit) -> `Semi` join with qual `x = y`. NOT IN is never converted (NULL semantics).
-//! The function may return the plan unchanged; correctness never depends on it.
-//!
 //! ### Implementation notes (deviations from the sketch above, all semantics-preserving)
 //! * Step 1 uses `planner::plan_query_node` alone: it already runs `build::build_query` and
 //!   `planner::plan_logical` (the documented contract of that function), so calling `build_query` first
@@ -40,7 +34,7 @@
 //!   `(k, rt_index, attnum)`. A nested sub-plan's body is never walked again after it was created, so a
 //!   reference to two levels out must become a parameter of the nested sub-plan (its `args`), which the
 //!   enclosing walk then resolves in turn.
-//! * `pull_up_sublinks` does not convert anything (the contract allows it); see the function docs.
+//! * `EXISTS` / `IN` pull-up into semi/anti joins is handled in `semijoin.rs`.
 use pgarbor_catalog::model::IndexMethod;
 use pgarbor_common::{PgError, Result};
 use crate::semijoin::keeps_a_row;
@@ -55,7 +49,6 @@ use pgarbor_types::compare::{is_hashable, is_orderable};
 use pgarbor_types::{oids, TypeId};
 
 use crate::context::{PlannerState, OUTER_AGG_RT};
-use crate::logical::LogicalPlan;
 use crate::plan::{ConflictPlanAction, KeyEq, NodeKind, OutCol, PlanNode, ProjectNode, SubPlanDef};
 use crate::planner;
 
@@ -174,18 +167,6 @@ pub fn process_sublinks_in(st: &mut PlannerState, exprs: Vec<BoundExpr>) -> Resu
         out.push(process_sublinks_with_top(&mut *st, exprs[i].clone(), true, &siblings)?);
     }
     Ok(out)
-}
-
-/// Pull up top-level EXISTS/IN sub-links of `quals` into semi/anti joins on `plan` (module docs).
-/// Returns the new plan and the quals that remain (including converted-away ones removed).
-///
-/// Not implemented as a rewrite: the contract marks the pull-up as optional and says the plan may be
-/// returned unchanged. The conversion would need the sub-query's range table to be merged into the
-/// outer level (rt indexes are per level and must not be mixed in one `LogicalPlan`), which is not
-/// done in this version. The quals are returned as given, so the sub-links are planned as sub-plans.
-pub fn pull_up_sublinks(st: &mut PlannerState, plan: LogicalPlan, quals: Vec<BoundExpr>) -> Result<(LogicalPlan, Vec<BoundExpr>)> {
-    let _ = st;
-    Ok((plan, quals))
 }
 
 // ---------------------------------------------------------------------------------------------
