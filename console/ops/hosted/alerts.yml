@@ -24,3 +24,11 @@ groups:
         for: 1m
         annotations:
           summary: Five or more failed requests in 15 minutes. Check recent errors in Activity.
+      - alert: PGArborBackupMissing
+        expr: pgarbor_cloud_backup_overdue{job="pgarbor-cloud"} == 1 or pgarbor_cloud_backup_stalled{job="pgarbor-cloud"} == 1
+        annotations:
+          summary: Backup upload unconfirmed. Check Actions, verify the artifact and refresh the backup workflow.
+      - alert: PGArborBackupAccessExpiring
+        expr: pgarbor_cloud_backup_expiry_seconds{job="pgarbor-cloud"} - time() < 259200
+        annotations:
+          summary: Backup access has expired or expires within three days. Reconnect and update PGARBOR_BACKUP.

@@ -3,6 +3,7 @@ import "./import-workflow-check.mjs";
 import assert from "node:assert/strict";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { db, env } from "./cloud-test-db.mjs";
+import { createHash } from "node:crypto";
 import { manageBackup } from "../free/backup.mjs";
 import {
   Decrypter,
@@ -158,6 +159,25 @@ async function request(
   reader.addIdentity(identity);
   assert.deepEqual([...(await reader.decrypt(bytes))], [1]);
   assert.equal((await read()).run_id, "55");
+  const receipt = {
+    artifact: "113",
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+  };
+  const confirm = (claims = {}, body = {}) =>
+    send(
+      { aud: url + "#" + id + "/confirm", ...claims },
+      { ...receipt, ...body },
+    );
+  assert.equal((await send({}, receipt)).status, 403);
+  assert.equal((await confirm({ run_id: "56" })).status, 409);
+  assert.equal((await confirm({ run_attempt: "2" })).status, 409);
+  assert.equal((await confirm({}, { sha256: "a".repeat(64) })).status, 409);
+  assert.equal((await confirm({}, { artifact: "not-an-id" })).status, 400);
+  assert.equal((await read()).confirmed, null);
+  assert.equal((await confirm()).status, 204);
+  assert.equal((await confirm()).status, 409);
+  assert.equal((await read()).confirmed_digest, receipt.sha256);
+  assert.equal((await read()).confirmed_revision, 4);
   assert.equal((await send()).status, 429);
   assert.equal((await manageArchive("DELETE", { id }, "bob")).status, 409);
   db.exec("UPDATE github_backup SET expires=0");

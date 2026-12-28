@@ -179,3 +179,9 @@ Run the app drill above to verify a preview write leaves the project unchanged a
 ### Test encrypted GitHub delivery
 
 After migration 0021, deploy the gateway and site and merge the backup workflow to main. Run `mise run cloud-recovery https://pgarbor.vercel.app --archive` as a repository operator. This dispatches one real run in alliecatowo/pgarbor with a synthetic account, downloads and verifies its artifact, deletes that artifact, revokes the connection and restores the downloaded database. It does not set a recurring repository variable. If interrupted, inspect the specific run printed by the drill and check account cleanup. Production users should use a private repository and the [setup guide](https://pgarbor.vercel.app/docs/platform/#schedule-daily-backups).
+
+### Monitor backup confirmations
+
+Apply migration 0022 before deploying the gateway. Refresh the backup workflow on main. A second OIDC audience authorizes one upload receipt matching the run, attempt and SHA-256 of the encrypted file within 15 minutes of export. A trusted workflow reports the artifact ID. This cannot prove current availability or recoverability. Test restores independently.
+
+Prometheus reports `pgarbor_cloud_backup_configured`, `pgarbor_cloud_backup_stalled` and `pgarbor_cloud_backup_overdue` for every project. The optional gauges `pgarbor_cloud_backup_expiry_seconds` and `pgarbor_cloud_backup_confirmed_seconds` are Unix timestamps. A grant has 36 hours from creation to report its first upload. After that, each confirmation resets the 36-hour clock. Deleting the grant clears these alerts, so check that monitoring still covers the intended projects.

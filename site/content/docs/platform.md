@@ -355,7 +355,7 @@ Open [project health](http://127.0.0.1:3002/d/pgarbor-cloud) as **admin** with t
 
 ### Send alerts to Slack or a webhook
 
-The local monitor evaluates five rules. Delivery is off by default. Run the monitor on a machine that stays online. For a production on-call rotation, monitor that machine independently.
+The local monitor evaluates seven rules. Delivery is off by default. Run the monitor on a machine that stays online. For a production on-call rotation, monitor that machine independently.
 
 | Alert | When it fires | First check |
 |---|---|---|
@@ -364,6 +364,8 @@ The local monitor evaluates five rules. Delivery is off by default. Run the moni
 | Daily budget | At least 90% used | Check **Usage** before launching more jobs. |
 | Compute interrupted | An unavailable or unconfirmed request in the last 15 minutes persists in the metrics for a minute | Check the latest save before retrying a write. |
 | Repeated failures | At least five failed requests in 15 minutes for a full minute | Open **Activity → Errors only** and inspect recent changes. |
+| Backup missing | An attempt has gone 15 minutes without confirmation, or a configured schedule has gone 36 hours without a confirmed upload | Check the [workflow](#schedule-daily-backups), download the artifact if present and test a restore. Check for a failed confirmation step before retrying. |
+| Backup access expiring | The backup grant has expired or has fewer than three days left | Reauthorize in **Back up & verify** and replace the repository variable. |
 
 With the metrics file and Grafana password still set, store a dedicated Slack incoming webhook or Alertmanager-compatible HTTPS destination outside the checkout. Treat that URL as a secret. Use a private channel. The generic payload includes alert labels, timestamps, annotations and internal source links. Slack receives the rule name, status, summary and a console link. Neither includes SQL or row data.
 
@@ -405,7 +407,9 @@ Keep a second copy outside PGArbor with GitHub Actions. Use a private repository
 2. Protect `main` and restrict the `pgarbor-cloud` environment to main. Commit [pgarbor-backup.yml](https://github.com/alliecatowo/pgarbor/blob/main/.github/workflows/pgarbor-backup.yml) to `.github/workflows/` on main. Keep the filename. Run `gh api repos/OWNER/REPO --jq '[.full_name,.id,.owner.id]'` to get the three fields in order.
 3. Open **Projects → Back up & verify**. Enter the public recipient if needed. Expand **Daily backups with GitHub**, fill in the repository details and confirm your PGArbor password. Choose **Authorize encrypted backups** and run **Copy setup command** in your terminal. This sets or replaces the repository variable `PGARBOR_BACKUP`. One repository variable serves one project.
 4. In GitHub Actions, run **Archive encrypted PGArbor backup** manually on main. Open the completed run, download the artifact and extract it. Compare the SHA-256 of `project.pga.age` with `manifest.json`, then check the file locally using your key. The manifest records the encrypted file digest, revision and receipt time. Its metadata and file size are visible to anyone with artifact access. A matching digest alone cannot authenticate the sender.
-5. Check Actions regularly for failed, delayed or missed runs. The workflow requests [seven days of artifact retention](https://docs.github.com/en/actions/tutorials/store-and-share-data) and runs daily at 03:37 UTC. GitHub scheduling, storage limits, environment approvals and Actions charges depend on the repository. PGArbor shows the last export sent. Confirm successful storage in GitHub. Allow 15 minutes between attempts.
+5. Check Actions regularly for failed, delayed or missed runs. The workflow requests [seven days of artifact retention](https://docs.github.com/en/actions/tutorials/store-and-share-data) and runs daily at 03:37 UTC. GitHub scheduling, storage limits, environment approvals and Actions charges depend on the repository. Open **Refresh backup status**. **Upload confirmed** links to the artifact and shows the encrypted file digest for comparison. A workflow confirmation records the upload at that time. Later deletion, early expiry and restore failures are invisible to PGArbor. Allow 15 minutes between attempts.
+
+**Upgrading an existing schedule.** Replace the workflow file with the current version to enable confirmations. An older workflow can still store an artifact while reporting no confirmation. The confirmation step uses a separate GitHub identity bound to the original run and attempt. [Connect monitoring](#connect-monitoring) for missed upload and expiry alerts. Monitoring tokens disclose backup timing, expiry and health without repository names, file hashes or artifact IDs.
 
 Access expires after 30 days. Revoke and authorize again to renew or rotate the recipient, then update the variable. Revoking or deleting the project stops future exports. Remove the variable to stop scheduled attempts. Previously delivered files remain in GitHub until deleted or expired. Retain older keys while their backups exist.
 

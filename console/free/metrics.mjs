@@ -20,6 +20,33 @@ function render(info, events) {
       key + " " + value,
     );
   }
+  gauge(
+    "backup_configured",
+    "One when a backup connection exists, including expired grants.",
+    info.backup_configured,
+  );
+  gauge(
+    "backup_overdue",
+    "One after 36 hours without an upload confirmation on a configured schedule.",
+    info.backup_overdue,
+  );
+  gauge(
+    "backup_stalled",
+    "One when the latest backup attempt was unconfirmed after 15 minutes.",
+    info.backup_stalled,
+  );
+  if (info.backup_configured)
+    gauge(
+      "backup_expiry_seconds",
+      "Unix time when the backup grant expires.",
+      info.backup_expires,
+    );
+  if (info.backup_confirmed)
+    gauge(
+      "backup_confirmed_seconds",
+      "Unix time of the latest workflow upload confirmation.",
+      info.backup_confirmed,
+    );
   gauge("file_bytes", "Current project file size in bytes.", info.bytes);
   gauge(
     "retained_image_bytes",
@@ -110,11 +137,13 @@ export async function scrape(request, db) {
     sql(`UPDATE metrics_key SET last_read=unixepoch() WHERE digest=? AND expires>unixepoch()
          AND (last_read IS NULL OR last_read<=unixepoch()-15) RETURNING id`),
     sql(`SELECT unixepoch() AS now,k.expires,i.current_bytes AS bytes,${totalImages} AS retained,i.preview_bytes,i.staged_bytes,
+          b.owner IS NOT NULL AS backup_configured,coalesce(b.overdue,0) AS backup_overdue,
+          coalesce(b.stalled,0) AS backup_stalled,b.expires AS backup_expires,b.confirmed AS backup_confirmed,
           coalesce((SELECT used FROM query_budget WHERE owner=w.owner AND day=date('now')),0) AS used,
           (SELECT count(*) FROM workspace_history WHERE owner=w.owner) AS history,
           EXISTS(SELECT 1 FROM editor_checkpoint WHERE owner=w.owner) AS checkpoint,
           (SELECT count(*) FROM active_editor WHERE owner=w.owner) AS editors
-        FROM metrics_key k JOIN workspace w ON w.owner=k.owner JOIN image_usage i ON i.owner=w.owner WHERE k.digest=? AND k.expires>unixepoch()`),
+        FROM metrics_key k JOIN workspace w ON w.owner=k.owner JOIN image_usage i ON i.owner=w.owner LEFT JOIN backup_health b ON b.owner=w.owner WHERE k.digest=? AND k.expires>unixepoch()`),
     sql(`SELECT a.started,a.outcome,a.elapsed FROM cloud_activity a JOIN metrics_key k ON k.owner=a.owner
       WHERE k.digest=? AND k.expires>unixepoch() AND a.started>unixepoch()-900 ORDER BY a.id DESC LIMIT 240`),
   ]);

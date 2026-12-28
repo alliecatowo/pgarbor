@@ -51,6 +51,9 @@ export async function checkArchive(id, key, data, status) {
   assert.ok(
     item && (!item.workflow_run || item.workflow_run.id === Number(run)),
   );
+  assert.equal(delivery.artifact, String(item.id));
+  assert.equal(delivery.confirmed_run, run);
+  assert.equal(delivery.confirmed_revision, delivery.revision);
   const dir = mkdtempSync(join(tmpdir(), "pgarbor-archive-"));
   try {
     gh("run", "download", run, "--repo", repo, "-n", name, "-D", dir);
@@ -59,6 +62,7 @@ export async function checkArchive(id, key, data, status) {
       readFileSync(join(dir, "manifest.json"), "utf8"),
     );
     assert.equal(manifest.version, 1);
+    assert.equal(manifest.sha256, delivery.confirmed_digest);
     assert.equal(manifest.file, "project.pga.age");
     assert.equal(manifest.revision, String(delivery.revision));
     assert.equal(

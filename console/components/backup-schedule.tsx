@@ -9,6 +9,13 @@ type Schedule = {
   repository: string;
   recipient: string;
   expires: number;
+  overdue: number;
+  stalled: number;
+  confirmed: number | null;
+  confirmed_revision: number | null;
+  confirmed_run: string | null;
+  confirmed_digest: string | null;
+  artifact: string | null;
   checked: number;
   attempted: number | null;
   exported: number | null;
@@ -158,34 +165,68 @@ export function BackupSchedule({
                     repository variable.
                   </strong>
                 )}
-                {schedule.exported &&
-                  schedule.checked - schedule.exported > 129600 && (
-                    <strong role="alert">
-                      No export in 36 hours. Check the workflow in Actions.
-                    </strong>
-                  )}
+                {!!schedule.overdue && (
+                  <strong role="alert">
+                    No upload confirmation in 36 hours. Check the workflow in
+                    Actions.
+                  </strong>
+                )}
               </>
             )}
             <details>
               <summary>Saved public recipient</summary>
               <code className="break-all text-xs">{schedule.recipient}</code>
             </details>
-            {schedule.exported && (
-              <a
-                className="underline"
-                target="_blank"
-                rel="noopener noreferrer"
-                href={
-                  "https://github.com/" +
-                  schedule.repository +
-                  "/actions/runs/" +
-                  schedule.run_id
-                }
-              >
-                Revision {schedule.revision} sent {time(schedule.exported)} ·
-                Verify artifact ↗
-              </a>
+            {schedule.confirmed && (
+              <div className="grid gap-1 rounded-md border p-2">
+                <strong>
+                  Upload confirmed · Revision {schedule.confirmed_revision}
+                </strong>
+                <span>{time(schedule.confirmed)}</span>
+                <a
+                  className="underline"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  href={`https://github.com/${schedule.repository}/actions/runs/${schedule.confirmed_run}/artifacts/${schedule.artifact}`}
+                >
+                  Open GitHub artifact ↗
+                </a>
+                <details>
+                  <summary>Encrypted file SHA-256</summary>
+                  <code className="text-xs break-all">
+                    {schedule.confirmed_digest}
+                  </code>
+                </details>
+                <small>
+                  Reported by the workflow. Check retention in GitHub and test a
+                  restore.
+                </small>
+              </div>
             )}
+            {!!schedule.stalled && (
+              <strong role="alert">
+                Upload unconfirmed after 15 minutes. Check Actions and update
+                older workflows.
+              </strong>
+            )}
+            {schedule.exported &&
+              (!schedule.confirmed ||
+                schedule.exported > schedule.confirmed) && (
+                <a
+                  className="underline"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  href={
+                    "https://github.com/" +
+                    schedule.repository +
+                    "/actions/runs/" +
+                    schedule.run_id
+                  }
+                >
+                  Revision {schedule.revision} sent {time(schedule.exported)} ·
+                  Verify artifact ↗
+                </a>
+              )}
             {!schedule.exported && <p>No backup sent yet.</p>}
             {schedule.attempted &&
               schedule.attempted > (schedule.exported ?? 0) && (
