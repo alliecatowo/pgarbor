@@ -14,7 +14,7 @@ use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_types::compare::has_default_comparison;
 use pgarbor_types::TypeId;
 
-use super::initsplan::{is_column, Clause, Problem, Special};
+use super::initsplan::{Clause, Problem, Special};
 use super::relids::Relids;
 use crate::context::PlannerState;
 use crate::pushdown::is_volatile;
@@ -529,7 +529,13 @@ impl Problem {
 
     /// `None` if there is no operator for a pair of members that has to be compared.
     fn join_equalities_of(&mut self, st: &PlannerState, child: Option<usize>, id: usize, join: Relids, outer: Relids, inner: Relids, out: &mut Vec<usize>) -> Option<()> {
-        let members: Vec<(Relids, Oid, bool)> = self.classes.get(id).members.iter().map(|m| (m.relids, m.ty, is_column(&m.expr))).collect();
+        // PG `equivclass.c:1796`: only plain Vars (possibly relabeled) earn the Var score bonus;
+        // a PlaceHolderVar (`Computed`) is not a Var, so base columns beat lateral PHVs.
+        let is_plain_var = |e: &BoundExpr| match &strip_relabel(e).kind {
+            ExprKind::Column(c) => self.computed(super::relids::NullSets::entry(c.rt_index), c.attnum).is_none(),
+            _ => false,
+        };
+        let members: Vec<(Relids, Oid, bool)> = self.classes.get(id).members.iter().map(|m| (m.relids, m.ty, is_plain_var(&m.expr))).collect();
         let (mut outers, mut inners, mut others) = (Vec::new(), Vec::new(), Vec::new());
         let gone = self.not_passed_on(outer).or(self.not_passed_on(inner));
         for (i, m) in members.iter().enumerate().filter(|(_, m)| m.0.within(join) && !m.0.meets(gone)) {

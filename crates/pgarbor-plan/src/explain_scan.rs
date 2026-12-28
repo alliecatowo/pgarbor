@@ -153,6 +153,12 @@ fn has_outer_lateral(node: &PlanNode) -> bool {
                 }
                 cur = &f.input;
             }
+            NodeKind::Limit(l) => {
+                if cur.vars.iter().any(is_outer) {
+                    return true;
+                }
+                cur = &l.input;
+            }
             _ => return false,
         }
     }
