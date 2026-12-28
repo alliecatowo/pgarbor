@@ -28,6 +28,7 @@ const outcomes = {
 };
 type Event = {
   started: number;
+  source: "console" | "github";
   operation: keyof typeof labels;
   outcome: keyof typeof outcomes;
   elapsed: number | null;
@@ -237,7 +238,10 @@ export default function CloudActivity({
                     className="flex flex-wrap items-center justify-between gap-2 py-2"
                   >
                     <div>
-                      <b>{labels[e.operation]}</b>
+                      <b>
+                        {e.source === "github" ? "GitHub Actions · " : ""}
+                        {labels[e.operation]}
+                      </b>
                       <div className="text-muted-foreground">
                         {timestamp(e.started)} UTC
                       </div>

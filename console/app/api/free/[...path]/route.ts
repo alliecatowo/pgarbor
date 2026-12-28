@@ -7,8 +7,17 @@ async function handle(request: Request) {
   if (!config) return empty(404);
   const url = new URL(request.url);
   const origin = request.headers.get("origin");
+  const job = url.pathname === "/api/free/github/query";
   if (
-    (request.method !== "GET" && origin !== config.origin) ||
+    job &&
+    (request.method !== "POST" ||
+      request.headers.has("cookie") ||
+      request.headers.has("origin") ||
+      url.search)
+  )
+    return empty(403);
+  if (
+    (!job && request.method !== "GET" && origin !== config.origin) ||
     (origin && origin !== config.origin) ||
     request.headers.get("sec-fetch-site") === "cross-site"
   )
@@ -30,6 +39,12 @@ async function handle(request: Request) {
   ]) {
     const value = request.headers.get(name);
     if (value) headers.set(name, value);
+  }
+  if (job) {
+    const bearer = request.headers.get("authorization");
+    if (!bearer?.startsWith("Bearer ") || bearer.length > 16384)
+      return empty(403);
+    headers.set("authorization", bearer);
   }
   const cookies = request.headers
     .get("cookie")

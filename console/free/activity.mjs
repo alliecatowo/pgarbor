@@ -2,11 +2,11 @@
 // The event references the current workspace. A late response cannot add
 // history to a replacement database or recreate a deleted account.
 export const beginActivity =
-  "INSERT INTO cloud_activity(owner,operation) SELECT owner,? FROM workspace WHERE owner=? AND revision=? AND NOT EXISTS (SELECT 1 FROM query_budget WHERE owner=workspace.owner AND day=? AND used>=120) RETURNING id";
+  "INSERT INTO cloud_activity(owner,operation,source) SELECT owner,?,? FROM workspace WHERE owner=? AND revision=? AND NOT EXISTS (SELECT 1 FROM query_budget WHERE owner=workspace.owner AND day=? AND used>=120) RETURNING id";
 export const finishActivity =
   "UPDATE cloud_activity SET outcome=?,elapsed=?,rows=? WHERE owner=? AND id=?";
 export const recentActivity =
-  "SELECT started,operation,outcome,elapsed,rows FROM cloud_activity WHERE owner=? ORDER BY id DESC LIMIT 240";
+  "SELECT started,operation,source,outcome,elapsed,rows FROM cloud_activity WHERE owner=? ORDER BY id DESC LIMIT 240";
 export async function activity(db, owner) {
   const [summary, events] = await db.batch([
     db

@@ -60,6 +60,8 @@ One API change, one UI change, one database snapshot. In the [private Next.js pi
 
 [Run SQL on the private server](console/STACK.md#run-sql-on-the-private-server) · [Walk through a review](https://pgarbor.vercel.app/docs/platform/#review-two-pull-requests-together) · [Set up workplace sign-in](console/#workplace-sign-in-with-openid-connect) · [Connect GitHub Actions](.github/actions/fixture/) · [Monitor the worker](console/#monitor-the-private-pilot) · [Track backup and restore deadlines](console/STACK.md#monitor-backups-and-restore-drills)
 
+[Connect GitHub Actions](https://pgarbor.vercel.app/docs/platform/#connect-github-actions) to test SQL on a disposable cloud copy using short-lived workflow identity.
+
 The playground runs in your browser. Free accounts include 120 Cloud SQL requests per UTC day. Team sharing requires a private deployment. Managed subscriptions are coming soon.
 
 ## From a checkout

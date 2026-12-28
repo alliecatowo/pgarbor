@@ -90,6 +90,33 @@ try {
   await page.goto("/console");
   const click = (name) =>
     page.getByRole("button", { name, exact: true }).click();
+  await click("GitHub Actions");
+  await page
+    .getByLabel("Repository", { exact: true })
+    .fill("alliecatowo/pgarbor");
+  await page.getByLabel("Repository ID").fill("1421069850");
+  await page.getByLabel("Owner ID").fill("98134425");
+  await page.getByLabel("Account password").fill(password);
+  await click("Connect repository");
+  const id = page.getByLabel("Connection ID");
+  await expect(id).toBeVisible();
+  const connection = await id.inputValue();
+  const access = "/api/free/github";
+  expect((await other.api.get(access, { headers })).status()).toBe(409);
+  expect(
+    (
+      await api.post(access + "/query", {
+        headers,
+        data: { connection, sql: select },
+      })
+    ).status(),
+  ).toBe(403);
+  await click("Revoke access");
+  await expect(page.getByLabel("Account password")).toBeVisible();
+  expect(
+    (await (await api.get(access, { headers })).json()).connection,
+  ).toBeNull();
+  await page.keyboard.press("Escape");
   await click("Cloud SQL");
   await page.getByLabel("Cloud branch").selectOption("review");
   const fork = (client, h, sql = "") =>
@@ -179,6 +206,7 @@ try {
       "operation",
       "outcome",
       "rows",
+      "source",
       "started",
     ]);
   expect(JSON.stringify(summary)).not.toMatch(
