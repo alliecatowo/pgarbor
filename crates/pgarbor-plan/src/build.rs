@@ -1259,6 +1259,7 @@ pub fn build_from_item(st: &mut PlannerState, entries: &[RangeEntry], item: &Fro
             let scan = build_range_scan(st, entries, *rt_index, extras)?;
             let mut plan = scan_to_plan(st, entries, scan)?;
             crate::placeholder::add_to(entries, &mut plan);
+            add_computed_spanning_semi_anti(entries, &mut plan);
             Ok(plan)
         }
         FromItem::Join(join_item) => {
@@ -1296,7 +1297,39 @@ pub fn build_from_item(st: &mut PlannerState, entries: &[RangeEntry], item: &Fro
                 j.from_list = Some((st.from_lists, 0));
             }
             crate::placeholder::add_to(entries, &mut plan);
+            add_computed_spanning_semi_anti(entries, &mut plan);
             Ok(plan)
+        }
+    }
+}
+
+fn add_computed_spanning_semi_anti(entries: &[RangeEntry], plan: &mut LogicalPlan) {
+    fn collect(lp: &LogicalPlan, out: &mut Vec<u32>) {
+        for &r in &lp.rels {
+            if !out.contains(&r) {
+                out.push(r);
+            }
+        }
+        match &lp.node {
+            LogicalNode::Join(j) => {
+                collect(&j.left, out);
+                collect(&j.right, out);
+            }
+            LogicalNode::Filter(f) => collect(&f.input, out),
+            _ => {}
+        }
+    }
+    let mut all_rels = Vec::new();
+    collect(plan, &mut all_rels);
+    for (rt, entry) in (1u32..).zip(entries) {
+        if let RangeKind::Computed { exprs, members } = &entry.kind
+            && !exprs.is_empty()
+            && !plan.rels.contains(&rt)
+            && !members.is_empty()
+            && members.iter().all(|m| all_rels.contains(m))
+        {
+            plan.rels.push(rt);
+            plan.rels.sort_unstable();
         }
     }
 }

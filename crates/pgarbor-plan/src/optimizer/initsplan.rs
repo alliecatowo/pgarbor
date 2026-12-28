@@ -933,6 +933,19 @@ impl Problem {
         clause.constant = constant;
         clause.incompatible = place.incompatible;
         clause.outer = place.keeps;
+        // A qual from above a Semi/Anti join whose required relids meet the join's RHS (e.g. via
+        // a PHV spanning the Semi/Anti join, PG `join:11608`) must not be pushed down into that RHS.
+        if place.special.is_none_or(|sp| !matches!(sp.kind, Kind::Semi | Kind::Anti)) {
+            for s in &self.specials {
+                if matches!(s.kind, Kind::Semi | Kind::Anti)
+                    && s.min_left.within(place.scope)
+                    && s.min_right.within(place.scope)
+                    && required.meets(s.min_right)
+                {
+                    clause.outer = clause.outer.or(s.right);
+                }
+            }
+        }
         clause.has_clone = place.has_clone;
         clause.is_clone = place.is_clone;
         if required.len() > 1 {
@@ -946,7 +959,7 @@ impl Problem {
             return self.assign(clause);
         }
         if !of_outer {
-            if place.equivalence {
+            if place.equivalence && !clause.outer.meets(required) {
                 match self.equate(st, clause, domain)? {
                     None => return Ok(()),
                     Some(left) => clause = left,
