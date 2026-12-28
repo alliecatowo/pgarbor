@@ -139,9 +139,12 @@ fn dump_import_restores_rows_naming_indexes() {
     ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
     let dest=c.dir.path().join("restored.pga");
     ok(c.run(&["import",path(&dump),"--db",path(&dest),"--create","--single-transaction"]));
-    for query in queries {
-        let restored=json_ok(c.run(&["--json","exec",path(&dest),"-c",query]))["statements"][0]["rows"].clone();
-        assert_eq!(restored,c.rows("main",query));
+    let batch=queries.join(";\n");
+    let ask=|db:&std::path::Path| json_ok(c.run(&["--json","exec",path(db),"-c",&batch]));
+    let lhs=ask(&c.db);
+    let rhs=ask(&dest);
+    for (i,query) in queries.iter().enumerate() {
+        assert_eq!(rhs["statements"][i]["rows"],lhs["statements"][i]["rows"],"{query}");
     }
 }
 
@@ -187,8 +190,12 @@ fn dump_import_replays_multi_schema_forward_and_self_fks_indexes_and_special_lit
         ),
     ));
 
-    let before_a = c.rows("main", "SELECT id, b_id, code, amount, flag, raw, meta, note FROM app.a ORDER BY id");
-    let before_b = c.rows("main", "SELECT id, parent_id, name FROM app.b ORDER BY id");
+    let src_check = json_ok(c.sql(
+        "main",
+        "SELECT id, b_id, code, amount, flag, raw, meta, note FROM app.a ORDER BY id;\nSELECT id, parent_id, name FROM app.b ORDER BY id",
+    ));
+    let before_a = src_check["statements"][0]["rows"].clone();
+    let before_b = src_check["statements"][1]["rows"].clone();
     assert_eq!(
         before_a,
         json!([
@@ -213,17 +220,17 @@ fn dump_import_replays_multi_schema_forward_and_self_fks_indexes_and_special_lit
     ok(c.run(&["import", path(&dump), "--db", path(&dest), "--create"]));
     ok(c.run(&["verify", path(&dest)]));
 
-    let dest_rows = |sql: &str| {
-        let report = json_ok(c.run(&["--json", "exec", path(&dest), "-c", sql]));
-        assert_eq!(report["ok"], true, "{report}");
-        report["statements"].as_array().unwrap().last().unwrap()["rows"].clone()
-    };
-    assert_eq!(dest_rows("SELECT id, b_id, code, amount, flag, raw, meta, note FROM app.a ORDER BY id"), before_a);
-    assert_eq!(dest_rows("SELECT id, parent_id, name FROM app.b ORDER BY id"), before_b);
-    assert_eq!(
-        dest_rows("SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'app' AND c.relname = 'a_note_idx' AND c.relkind = 'i'"),
-        json!([["a_note_idx"]])
-    );
+    let dest_check = json_ok(c.run(&[
+        "--json",
+        "exec",
+        path(&dest),
+        "-c",
+        "SELECT id, b_id, code, amount, flag, raw, meta, note FROM app.a ORDER BY id;\nSELECT id, parent_id, name FROM app.b ORDER BY id;\nSELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'app' AND c.relname = 'a_note_idx' AND c.relkind = 'i'",
+    ]));
+    assert_eq!(dest_check["ok"], true, "{dest_check}");
+    assert_eq!(dest_check["statements"][0]["rows"], before_a);
+    assert_eq!(dest_check["statements"][1]["rows"], before_b);
+    assert_eq!(dest_check["statements"][2]["rows"], json!([["a_note_idx"]]));
 
     // Replayed constraints must actively enforce FK, self-FK, UNIQUE, CHECK, and NOT NULL.
     sqlstate(c.run(&["--json", "exec", path(&dest), "-c", "INSERT INTO app.a (id, b_id, code) VALUES (99, 999, 'bad_fk')"]), "23503");
@@ -390,34 +397,36 @@ fn dump_creates_relations_before_defaults_and_generated_columns_that_name_them()
 #[test]
 fn dump_creates_tables_before_columns_and_expressions_using_their_row_types() {
     let c=Cli::new();c.init();
-    for sql in [
+    json_ok(c.sql("main", [
         "CREATE TABLE a(x int); CREATE TABLE d(k int); CREATE TABLE z(n int)",
         "ALTER TABLE a ADD COLUMN g z GENERATED ALWAYS AS (ROW(x)::z) STORED",
         "ALTER TABLE a ADD COLUMN plain z",
         "ALTER TABLE a ADD COLUMN many z[]",
         "ALTER TABLE d ALTER COLUMN k SET DEFAULT length((NULL::z)::text)",
         "INSERT INTO a(x, plain, many) VALUES (1, ROW(2), ARRAY[ROW(3)::z])",
-    ] {
-        json_ok(c.sql("main",sql));
-    }
+    ].join(";\n").as_str()));
     let dump=c.dir.path().join("dump.sql");
     ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
     let dest=c.dir.path().join("imported.pga");
     ok(c.run(&["import",path(&dump),"--db",path(&dest),"--create"]));
-    let rows=|db,sql|json_ok(c.run(&["--json","exec",db,"-c",sql]))["statements"][0]["rows"].clone();
-    for sql in [
+    let queries=[
         "SELECT x, g::text, plain::text, many::text FROM a",
         "SELECT attrelid::regclass::text, attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid IN ('a'::regclass, 'd'::regclass) AND attnum > 0 ORDER BY 1, attnum",
         "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef ORDER BY 1",
-    ] {
-        assert_eq!(rows(path(&dest),sql),rows(path(&c.db),sql),"{sql}");
+    ];
+    let batch=queries.join(";\n");
+    let ask=|db|json_ok(c.run(&["--json","exec",db,"-c",&batch]));
+    let lhs=ask(path(&c.db));
+    let rhs=ask(path(&dest));
+    for (i,sql) in queries.iter().enumerate() {
+        assert_eq!(rhs["statements"][i]["rows"],lhs["statements"][i]["rows"],"{sql}");
     }
 }
 
 #[test]
 fn dump_completes_row_types_before_expressions_that_use_them() {
     let c=Cli::new();c.init();
-    for sql in [
+    json_ok(c.sql("main", [
         // `z` names itself, so it is created before its last column, which `a`, `b` and `d` need.
         "CREATE TABLE a(x int); CREATE TABLE b(x int); CREATE TABLE d(x int); CREATE TABLE y(n int); CREATE TABLE z(x int)",
         "ALTER TABLE z ADD COLUMN g regclass GENERATED ALWAYS AS ('z'::regclass) STORED",
@@ -427,19 +436,21 @@ fn dump_completes_row_types_before_expressions_that_use_them() {
         // `y` is only complete once the row type of its column is.
         "ALTER TABLE d ADD COLUMN r y GENERATED ALWAYS AS (ROW(x, ROW(x, NULL::regclass))::y) STORED",
         "INSERT INTO a(x) VALUES (1); INSERT INTO b(x) VALUES (2); INSERT INTO d(x) VALUES (3)",
-    ] {
-        json_ok(c.sql("main",sql));
-    }
+    ].join(";\n").as_str()));
     let dump=c.dir.path().join("dump.sql");
     ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
     let dest=c.dir.path().join("imported.pga");
     ok(c.run(&["import",path(&dump),"--db",path(&dest),"--create","--single-transaction"]));
-    let rows=|db,sql|json_ok(c.run(&["--json","exec",db,"-c",sql]))["statements"][0]["rows"].clone();
-    for sql in [
+    let queries=[
         "SELECT a.r::text, b.r, d.r::text FROM a, b, d",
         "SELECT attrelid::regclass::text, attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid IN ('a'::regclass, 'b'::regclass, 'd'::regclass, 'y'::regclass, 'z'::regclass) AND attnum > 0 ORDER BY 1, attnum",
-    ] {
-        assert_eq!(rows(path(&dest),sql),rows(path(&c.db),sql),"{sql}");
+    ];
+    let batch=queries.join(";\n");
+    let ask=|db|json_ok(c.run(&["--json","exec",db,"-c",&batch]));
+    let lhs=ask(path(&c.db));
+    let rhs=ask(path(&dest));
+    for (i,sql) in queries.iter().enumerate() {
+        assert_eq!(rhs["statements"][i]["rows"],lhs["statements"][i]["rows"],"{sql}");
     }
 }
 
@@ -510,7 +521,7 @@ fn dump_refuses_stored_references_to_relations_outside_its_inventory() {
 #[test]
 fn dump_import_restores_routines_and_triggers() {
     let c=Cli::new(); c.init();
-    for sql in [
+    json_ok(c.sql("main", [
         "CREATE TABLE t(a int, b int)",
         "CREATE TABLE log(a int)",
         "CREATE FUNCTION twice(int) RETURNS int LANGUAGE sql IMMUTABLE BEGIN ATOMIC SELECT $1 * 2; END",
@@ -519,7 +530,7 @@ fn dump_import_restores_routines_and_triggers() {
         "CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log VALUES (new.a); RETURN new; END $$",
         "CREATE TRIGGER noted AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION note()",
         "INSERT INTO t VALUES (7, 8)",
-    ] { json_ok(c.sql("main",sql)); }
+    ].join(";\n").as_str()));
     let dump=c.dir.path().join("dump.sql");
     ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
     let dest=c.dir.path().join("imported.pga");
@@ -537,7 +548,7 @@ fn dump_import_restores_routines_and_triggers() {
 #[test]
 fn dump_import_restores_statistics_text_search_and_column_settings() {
     let c=Cli::new(); c.init();
-    for sql in [
+    json_ok(c.sql("main", [
         "CREATE SCHEMA s2",
         "CREATE TEXT SEARCH DICTIONARY simp (TEMPLATE = simple, stopwords = english, accept = false)",
         "CREATE TEXT SEARCH DICTIONARY s2.\"Syn\" (TEMPLATE = pg_catalog.simple)",
@@ -550,15 +561,19 @@ fn dump_import_restores_statistics_text_search_and_column_settings() {
         "CREATE STATISTICS s2.\"St2\" ON (a + 1), b FROM t",
         "ALTER TABLE t ALTER c SET STORAGE EXTERNAL, ALTER c SET COMPRESSION pglz, ALTER a SET STATISTICS 55, ALTER a SET (n_distinct = 5)",
         "INSERT INTO t VALUES (1, 2, 'the Foxes')",
-    ] { json_ok(c.sql("main",sql)); }
+    ].join(";\n").as_str()));
     let dump=c.dir.path().join("dump.sql");
     ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
     let dest=c.dir.path().join("imported.pga");
     ok(c.run(&["import",path(&dump),"--db",path(&dest),"--create"]));
-    let rows=|sql:&str| json_ok(c.run(&["--json","exec",path(&dest),"-c",sql]))["statements"][0]["rows"].clone();
-    assert_eq!(rows("SELECT stxname::text, stxstattarget::text, stxkind::text FROM pg_statistic_ext ORDER BY 1"),json!([["St2",null,"{d,f,m,e}"],["st","77","{d}"]]));
-    assert_eq!(rows("SELECT mapdict::regdictionary::text FROM pg_ts_config_map WHERE mapcfg='cfg'::regconfig AND maptokentype=1 ORDER BY mapseqno"),json!([["simp"],["s2.\"Syn\""],["english_stem"]]));
-    assert_eq!(rows("SELECT attname::text, attstattarget::text, attstorage::text, attcompression::text, regexp_replace(attoptions::text, 'pg_attver=[0-9]+', 'pg_attver=N') FROM pg_attribute WHERE attrelid='t'::regclass AND attname IN ('a','c') ORDER BY 1"),
+    let checked=json_ok(c.run(&["--json","exec",path(&dest),"-c",concat!(
+        "SELECT stxname::text, stxstattarget::text, stxkind::text FROM pg_statistic_ext ORDER BY 1;\n",
+        "SELECT mapdict::regdictionary::text FROM pg_ts_config_map WHERE mapcfg='cfg'::regconfig AND maptokentype=1 ORDER BY mapseqno;\n",
+        "SELECT attname::text, attstattarget::text, attstorage::text, attcompression::text, regexp_replace(attoptions::text, 'pg_attver=[0-9]+', 'pg_attver=N') FROM pg_attribute WHERE attrelid='t'::regclass AND attname IN ('a','c') ORDER BY 1"
+    )]));
+    assert_eq!(checked["statements"][0]["rows"],json!([["St2",null,"{d,f,m,e}"],["st","77","{d}"]]));
+    assert_eq!(checked["statements"][1]["rows"],json!([["simp"],["s2.\"Syn\""],["english_stem"]]));
+    assert_eq!(checked["statements"][2]["rows"],
         json!([["a","55","p","","{pg_attver=N,n_distinct=5}"],["c",null,"e","p","{pg_attver=N}"]]));
     let again=c.dir.path().join("again.sql");
     ok(c.run(&["dump",path(&dest),"--output",path(&again)]));

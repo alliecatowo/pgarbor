@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -58,6 +59,94 @@ from ..oracle.container import OracleError, regress_mounts, runtime
 
 #: Result file names derive from the test name; container names must match this charset.
 _UNSAFE_NAME_CHARS = re.compile(r"[^A-Za-z0-9_.-]")
+#: Matches PostgreSQL 18.7 exactly (and not e.g. 18.70).
+_NATIVE_PSQL_187_RE = re.compile(r"^psql \(PostgreSQL\) 18\.7(?:\s|$)")
+
+
+def _is_psql_187(binary: str) -> bool:
+    try:
+        ver = subprocess.run([binary, "--version"], capture_output=True, text=True,
+                             timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return ver.returncode == 0 and _NATIVE_PSQL_187_RE.match(ver.stdout.strip()) is not None
+
+
+def native_psql_path() -> Optional[str]:
+    """Return a verified local ``psql 18.7`` binary when ``PGARBOR_NATIVE_PSQL=1`` is set.
+
+    Checks ``PATH`` first, then ``mise which psql``. Returns ``None`` unless the env opt-in is
+    enabled and ``<binary> --version`` starts with ``psql (PostgreSQL) 18.7``.
+    """
+    if os.environ.get("PGARBOR_NATIVE_PSQL") != "1":
+        return None
+    found = shutil.which("psql")
+    if found and _is_psql_187(found):
+        return found
+    try:
+        mise = subprocess.run(["mise", "which", "psql"], capture_output=True, text=True,
+                              timeout=5, check=False)
+        if mise.returncode == 0:
+            path = mise.stdout.strip()
+            if path and path != found and _is_psql_187(path):
+                return path
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _native_env(extra: dict[str, str]) -> dict[str, str]:
+    env = os.environ.copy()
+    env.pop("LC_ALL", None)
+    env.pop("LANGUAGE", None)
+    env.update(extra)
+    return env
+
+
+def _run_native_psql(binary: str, test: str, sql_file: Path, host: str, port: int, db: str,
+                     regress_dir: Path, out_dir: Path, timeout_s: float) -> PsqlRun:
+    results_dir = out_dir.resolve() / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    out_file = results_dir / f"{test}.out"
+    out_file.unlink(missing_ok=True)
+    env = _native_env(psql_env_vars(test, host, port, regress_dir, out_dir))
+    argv = [binary, *config.REGRESS_PSQL_FLAGS[:3], "-d", db, *config.REGRESS_PSQL_FLAGS[3:]]
+    stdin = sql_file.read_bytes()
+    start = time.monotonic()
+    code: Optional[int]
+    err = ""
+    timed_out = False
+    try:
+        with out_file.open("wb") as out_fh:
+            proc = subprocess.run(argv, input=stdin, stdout=out_fh, stderr=subprocess.STDOUT,
+                                  env=env, cwd=str(out_dir.resolve()), timeout=timeout_s,
+                                  check=False)
+        code = proc.returncode
+    except subprocess.TimeoutExpired:
+        code, timed_out = None, True
+        err = f"timed out after {timeout_s:g}s; kill issued"
+    except OSError as e:
+        raise OracleError(f"cannot run native psql {binary!r}: {e}") from e
+    elapsed_ms = int((time.monotonic() - start) * 1000)
+    return PsqlRun(test=test, out_file=out_file, exit_code=code, timed_out=timed_out,
+                   elapsed_ms=elapsed_ms, stderr=err)
+
+
+def _run_native_admin_sql(binary: str, sql: str, host: str, port: int, db: str) -> tuple[int, str]:
+    env = _native_env({
+        "PGHOST": host,
+        "PGPORT": str(port),
+        "PGUSER": config.PG_SUPERUSER,
+    })
+    argv = [binary, "-X", "-q", "-v", "ON_ERROR_STOP=1", "-d", db, "-c", sql]
+    try:
+        proc = subprocess.run(argv, input=b"", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              env=env, timeout=config.REGRESS_TEST_TIMEOUT_S, check=False)
+    except subprocess.TimeoutExpired:
+        return 124, f"admin sql timed out after {config.REGRESS_TEST_TIMEOUT_S:g}s"
+    except OSError as e:
+        raise OracleError(f"cannot run native psql {binary!r}: {e}") from e
+    return proc.returncode, proc.stdout.decode("utf-8", errors="replace")
 
 
 @dataclass
@@ -278,6 +367,10 @@ def run_psql(test: str, sql_file: Path, host: str, port: int, db: str, regress_d
     injectable for tests; default uses subprocess.run(input=..., timeout=...). Creates
     ``out_dir/results`` first."""
     if runner is None:
+        native = native_psql_path()
+        if native is not None:
+            return _run_native_psql(native, test, sql_file, host, port, db, regress_dir, out_dir,
+                                    timeout_s)
         pool = _get_pool()
         if pool is not None:
             return pool.run_psql(test, sql_file, host, port, db, regress_dir, out_dir, timeout_s)
@@ -305,6 +398,9 @@ def run_psql(test: str, sql_file: Path, host: str, port: int, db: str, regress_d
 def run_admin_sql(sql: str, host: str, port: int, db: str = "postgres") -> tuple[int, str]:
     """Run admin SQL (e.g. CREATE DATABASE "regression") through the same image's psql with
     ``-X -q -v ON_ERROR_STOP=1 -c <sql>``; return (exit_code, combined output)."""
+    native = native_psql_path()
+    if native is not None:
+        return _run_native_admin_sql(native, sql, host, port, db)
     pool = _get_pool()
     if pool is not None:
         return pool.run_admin_sql(sql, host, port, db)

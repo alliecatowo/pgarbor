@@ -43,7 +43,110 @@ use crate::model::{Acl, AclItem, Database, ExtObject, Namespace, ObjClass, Role,
 use crate::naming;
 use crate::persist::CatalogVersion;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
+
+/// Pre-parsed builtin catalog rows cloned into each snapshot instead of re-parsing ACL strings.
+struct BuiltinDefaults {
+    namespaces: HashMap<Oid, Namespace>,
+    namespace_by_name: HashMap<String, Oid>,
+    roles: HashMap<Oid, Role>,
+    role_by_name: HashMap<String, Oid>,
+    databases: HashMap<Oid, Database>,
+    database_by_name: HashMap<String, Oid>,
+    tablespaces: BTreeMap<Oid, Tablespace>,
+}
+
+fn init_builtin_defaults() -> Result<BuiltinDefaults> {
+    let builtin_role_oid = |name: &str| builtin::ROLES.iter().find(|r| r.name == name).map(|r| r.oid);
+
+    let mut namespaces = HashMap::with_capacity(builtin::NAMESPACES.len());
+    let mut namespace_by_name = HashMap::with_capacity(builtin::NAMESPACES.len());
+    for n in builtin::NAMESPACES.iter().filter(|n| n.oid != builtin::PUBLIC_NAMESPACE) {
+        let acl = parse_acl_text(n.acl, &builtin_role_oid)?;
+        let ns = Namespace { oid: n.oid, name: n.name.to_string(), owner: n.owner, acl };
+        namespace_by_name.insert(ns.name.clone(), ns.oid);
+        namespaces.insert(ns.oid, ns);
+    }
+
+    let mut roles = HashMap::with_capacity(builtin::ROLES.len());
+    let mut role_by_name = HashMap::with_capacity(builtin::ROLES.len());
+    for r in builtin::ROLES.iter() {
+        let role = Role {
+            oid: r.oid,
+            name: r.name.to_string(),
+            superuser: r.superuser,
+            inherit: r.inherit,
+            create_role: r.create_role,
+            create_db: r.create_db,
+            can_login: r.can_login,
+            replication: r.replication,
+            bypass_rls: r.bypass_rls,
+            conn_limit: r.conn_limit,
+            password: None,
+            valid_until: None,
+            config: Vec::new(),
+            superuser_config: Vec::new(),
+        };
+        role_by_name.insert(role.name.clone(), role.oid);
+        roles.insert(role.oid, role);
+    }
+
+    let mut databases = HashMap::with_capacity(builtin::DATABASES.len());
+    let mut database_by_name = HashMap::with_capacity(builtin::DATABASES.len());
+    for d in builtin::DATABASES.iter().filter(|d| d.oid != builtin::POSTGRES_DATABASE) {
+        let acl = parse_acl_text(d.acl, &builtin_role_oid)?;
+        let db = Database {
+            oid: d.oid,
+            name: d.name.to_string(),
+            owner: d.owner,
+            encoding: d.encoding,
+            locale_provider: d.locale_provider,
+            is_template: d.is_template,
+            allow_conn: d.allow_conn,
+            conn_limit: d.conn_limit,
+            collate: d.collate.to_string(),
+            ctype: d.ctype.to_string(),
+            locale: d.locale.map(|s| s.to_string()),
+            acl,
+            config: Vec::new(),
+            superuser_config: Vec::new(),
+            icu_rules: d.icu_rules.map(str::to_string),
+            coll_version: d.coll_version.map(str::to_string),
+            frozen_xid: 0,
+            catalog_frozen_xid: 0,
+            tablespace: d.tablespace,
+        };
+        database_by_name.insert(db.name.clone(), db.oid);
+        databases.insert(db.oid, db);
+    }
+
+    let mut tablespaces = BTreeMap::new();
+    for t in builtin::TABLESPACES {
+        tablespaces.insert(
+            t.oid,
+            Tablespace { oid: t.oid, name: t.name.to_string(), owner: t.owner, acl: None, options: Vec::new() },
+        );
+    }
+
+    Ok(BuiltinDefaults {
+        namespaces,
+        namespace_by_name,
+        roles,
+        role_by_name,
+        databases,
+        database_by_name,
+        tablespaces,
+    })
+}
+
+fn builtin_defaults() -> Result<&'static BuiltinDefaults> {
+    static DEFAULTS: OnceLock<Result<BuiltinDefaults>> = OnceLock::new();
+    match DEFAULTS.get_or_init(init_builtin_defaults) {
+        Ok(d) => Ok(d),
+        Err(e) => Err(e.clone()),
+    }
+}
 
 fn corrupt(kind: &str, oid: Oid, what: &str, target: Oid) -> PgError {
     PgError::new(
@@ -53,7 +156,8 @@ fn corrupt(kind: &str, oid: Oid, what: &str, target: Oid) -> PgError {
 }
 
 fn insert_class(idx: &mut SnapshotIndexes, ns: Oid, name: &str, c: ClassRef) -> Result<()> {
-    if idx.class_by_name.insert((ns, name.to_string()), c).is_some() {
+    let dup_builtin = builtin_class_by_name().contains_key(&(ns, name));
+    if dup_builtin || idx.class_by_name.entry(ns).or_default().insert(name.to_string(), c).is_some() {
         return Err(PgError::new(
             SqlState::DATA_CORRUPTED,
             format!("duplicate catalog entry for relation \"{ns}.{name}\""),
@@ -121,14 +225,11 @@ impl CatalogSnapshot {
     /// Build a snapshot (see module docs).
     // CONTRACT
     pub fn build(version: CatalogVersion, data: CatalogData) -> Result<CatalogSnapshot> {
-        let builtin_role_oid = |name: &str| builtin::ROLES.iter().find(|r| r.name == name).map(|r| r.oid);
+        let defaults = builtin_defaults()?;
         let mut idx = SnapshotIndexes::default();
 
         // 1. namespaces
-        for n in builtin::NAMESPACES.iter().filter(|n| n.oid != builtin::PUBLIC_NAMESPACE) {
-            let acl = parse_acl_text(n.acl, &builtin_role_oid)?;
-            idx.namespaces.insert(n.oid, Namespace { oid: n.oid, name: n.name.to_string(), owner: n.owner, acl });
-        }
+        idx.namespaces = defaults.namespaces.clone();
         for obj in data.ext.values() {
             if let ExtObject::BuiltinSchemaAcl(a) = obj {
                 if let Some(n) = idx.namespaces.get_mut(&a.oid) {
@@ -136,106 +237,66 @@ impl CatalogSnapshot {
                 }
             }
         }
-        for n in data.namespaces.values() {
-            idx.namespaces.insert(n.oid, n.clone());
-        }
-        for n in idx.namespaces.values() {
-            idx.namespace_by_name.insert(n.name.clone(), n.oid);
+        if data.namespaces.is_empty() {
+            idx.namespace_by_name = defaults.namespace_by_name.clone();
+        } else {
+            for n in data.namespaces.values() {
+                idx.namespaces.insert(n.oid, n.clone());
+            }
+            idx.namespace_by_name.reserve(idx.namespaces.len());
+            for n in idx.namespaces.values() {
+                idx.namespace_by_name.insert(n.name.clone(), n.oid);
+            }
         }
 
         // 2. roles. The bootstrap superuser is a row of the data; a database whose data holds no row for it still
         // knows it as its builtin default (roles are cluster-wide, so every session connects as one).
-        let data_has_bootstrap = data.roles.contains_key(&builtin::BOOTSTRAP_SUPERUSER);
-        for r in builtin::ROLES.iter().filter(|r| r.oid != builtin::BOOTSTRAP_SUPERUSER || !data_has_bootstrap) {
-            idx.roles.insert(
-                r.oid,
-                Role {
-                    oid: r.oid,
-                    name: r.name.to_string(),
-                    superuser: r.superuser,
-                    inherit: r.inherit,
-                    create_role: r.create_role,
-                    create_db: r.create_db,
-                    can_login: r.can_login,
-                    replication: r.replication,
-                    bypass_rls: r.bypass_rls,
-                    conn_limit: r.conn_limit,
-                    password: None,
-                    valid_until: None,
-                    config: Vec::new(),
-                    superuser_config: Vec::new(),
-                },
-            );
-        }
-        for r in data.roles.values() {
-            idx.roles.insert(r.oid, r.clone());
-        }
-        for r in idx.roles.values() {
-            idx.role_by_name.insert(r.name.clone(), r.oid);
+        idx.roles = defaults.roles.clone();
+        if data.roles.is_empty() {
+            idx.role_by_name = defaults.role_by_name.clone();
+        } else {
+            for r in data.roles.values() {
+                idx.roles.insert(r.oid, r.clone());
+            }
+            idx.role_by_name.reserve(idx.roles.len());
+            for r in idx.roles.values() {
+                idx.role_by_name.insert(r.name.clone(), r.oid);
+            }
         }
 
         // 3. databases
-        for d in builtin::DATABASES.iter().filter(|d| d.oid != builtin::POSTGRES_DATABASE) {
-            let acl = parse_acl_text(d.acl, &builtin_role_oid)?;
-            idx.databases.insert(
-                d.oid,
-                Database {
-                    oid: d.oid,
-                    name: d.name.to_string(),
-                    owner: d.owner,
-                    encoding: d.encoding,
-                    locale_provider: d.locale_provider,
-                    is_template: d.is_template,
-                    allow_conn: d.allow_conn,
-                    conn_limit: d.conn_limit,
-                    collate: d.collate.to_string(),
-                    ctype: d.ctype.to_string(),
-                    locale: d.locale.map(|s| s.to_string()),
-                    acl,
-                    config: Vec::new(),
-                    superuser_config: Vec::new(),
-                    icu_rules: d.icu_rules.map(str::to_string),
-                    coll_version: d.coll_version.map(str::to_string),
-                    frozen_xid: 0,
-                    catalog_frozen_xid: 0,
-                    tablespace: d.tablespace,
-                },
-            );
-        }
-        for d in data.databases.values() {
-            idx.databases.insert(d.oid, d.clone());
-        }
-        for d in idx.databases.values() {
-            idx.database_by_name.insert(d.name.clone(), d.oid);
+        idx.databases = defaults.databases.clone();
+        if data.databases.is_empty() {
+            idx.database_by_name = defaults.database_by_name.clone();
+        } else {
+            for d in data.databases.values() {
+                idx.databases.insert(d.oid, d.clone());
+            }
+            idx.database_by_name.reserve(idx.databases.len());
+            for d in idx.databases.values() {
+                idx.database_by_name.insert(d.name.clone(), d.oid);
+            }
         }
 
         // A built-in tablespace's ACL that GRANT changed before its row was persisted lives in the built-in
         // object ACL; the persisted row below takes precedence once one is written.
-        let builtin_acl = |oid: Oid| {
-            data.ext.values().find_map(|object| match object {
-                ExtObject::BuiltinObjectAcl(a) if a.class == ObjClass::Tablespace && a.oid == oid => Some(a.acl.clone()),
-                _ => None,
-            })
-        };
-        for t in builtin::TABLESPACES {
-            let made_in = Tablespace {
-                oid: t.oid,
-                name: t.name.to_string(),
-                owner: t.owner,
-                acl: builtin_acl(t.oid),
-                options: Vec::new(),
-            };
-            idx.tablespaces.insert(t.oid, made_in);
+        idx.tablespaces = defaults.tablespaces.clone();
+        for obj in data.ext.values() {
+            if let ExtObject::BuiltinObjectAcl(a) = obj {
+                if a.class == ObjClass::Tablespace {
+                    if let Some(t) = idx.tablespaces.get_mut(&a.oid) {
+                        if t.acl.is_none() {
+                            t.acl = Some(a.acl.clone());
+                        }
+                    }
+                }
+            }
         }
         for t in data.tablespaces.values() {
             idx.tablespaces.insert(t.oid, t.clone());
         }
 
-        // 4. pg_class names
-        for r in builtin::SYSTEM_RELS.iter() {
-            let c = if r.kind == b'i' { ClassRef::SystemIndex(r.oid) } else { ClassRef::Relation(r.oid) };
-            idx.class_by_name.insert((r.namespace, r.name.to_string()), c);
-        }
+        // 4. pg_class names (builtin::SYSTEM_RELS are served from the OnceLock map).
         for r in data.relations.values() {
             insert_class(&mut idx, r.namespace, &r.name, ClassRef::Relation(r.oid))?;
         }

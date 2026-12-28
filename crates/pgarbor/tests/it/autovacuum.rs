@@ -9,7 +9,9 @@ use pgarbor_types::Datum;
 fn open() -> Database {
     let mut options = OpenOptions::in_memory();
     options.settings.push(("autovacuum_naptime".into(), "1s".into()));
-    Database::create("autovacuum.pga", options).unwrap()
+    let db = Database::create("autovacuum.pga", options).unwrap();
+    db.set_autovacuum_naptime(Duration::from_millis(50));
+    db
 }
 
 fn count(s: &mut Session, sql: &str) -> i64 {
@@ -24,7 +26,7 @@ fn wait_for(s: &mut Session, sql: &str) {
     let start = Instant::now();
     while count(s, sql) == 0 {
         assert!(start.elapsed() < Duration::from_secs(30), "still nothing: {sql}");
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -138,6 +140,9 @@ fn a_worker_stops_for_a_rename_and_a_copy_of_its_database() {
 #[test]
 fn a_command_that_needs_a_database_waits_for_its_users_to_leave() {
     let db = open();
+    // Confirm PG's 5s default before shortening for this test.
+    assert_eq!(db.database_users_wait(), Duration::from_secs(5));
+    db.set_database_users_wait(Duration::from_millis(200));
     let mut s = session(&db, "main");
     execute(&mut s, "CREATE DATABASE other");
     let options = SessionOptions { database: "other".into(), ..SessionOptions::default() };
@@ -149,7 +154,7 @@ fn a_command_that_needs_a_database_waits_for_its_users_to_leave() {
             scope.spawn(move || {
                 let there = db.session("main", SessionOptions { database: name.into(), ..options }).unwrap();
                 connected.send(()).unwrap();
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(Duration::from_millis(50));
                 drop(there);
             });
             wait.recv().unwrap();
@@ -161,7 +166,7 @@ fn a_command_that_needs_a_database_waits_for_its_users_to_leave() {
     for sql in ["ALTER DATABASE held RENAME TO free", "DROP DATABASE held"] {
         let start = Instant::now();
         let error = s.simple_query(sql).expect_err(sql);
-        assert!(start.elapsed() >= Duration::from_secs(5), "{:?}", start.elapsed());
+        assert!(start.elapsed() >= Duration::from_millis(200), "{:?}", start.elapsed());
         assert_eq!(error.message, "database \"held\" is being accessed by other users");
         assert_eq!(error.detail.as_deref(), Some("There is 1 other session using the database."));
     }
@@ -176,7 +181,7 @@ fn a_worker_does_not_queue_behind_an_open_schema_change() {
     execute(&mut s, "BEGIN");
     execute(&mut s, "CREATE TABLE v (a int)");
     execute(&mut other, "INSERT INTO t SELECT generate_series(1, 3000)");
-    std::thread::sleep(Duration::from_millis(2500));
+    std::thread::sleep(Duration::from_millis(250));
     // It would otherwise be a deadlock: the worker holding `t` and waiting for this transaction.
     execute(&mut s, "ALTER TABLE t ADD COLUMN b int");
     execute(&mut s, "COMMIT");
@@ -196,7 +201,7 @@ fn wait_for_lines(lines: &Mutex<Vec<String>>, part: &str, at_least: usize) {
     let start = Instant::now();
     while lines.lock().unwrap().iter().filter(|l| l.contains(part)).count() < at_least {
         assert!(start.elapsed() < Duration::from_secs(30), "no {part:?} in {:?}", lines.lock().unwrap());
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -251,7 +256,7 @@ fn a_deleted_branch_and_a_dropped_database_are_no_errors() {
     execute(&mut there, "INSERT INTO t SELECT generate_series(1, 2000)");
     drop(there);
     execute(&mut s, "DROP DATABASE other");
-    std::thread::sleep(Duration::from_millis(2500));
+    std::thread::sleep(Duration::from_millis(250));
     assert_eq!(*lines.lock().unwrap(), Vec::<String>::new());
 }
 
@@ -318,6 +323,7 @@ fn a_locked_table_that_must_be_vacuumed_keeps_no_other_table_waiting() {
     options.settings.push(("autovacuum_naptime".into(), "1s".into()));
     options.settings.push(("autovacuum_freeze_max_age".into(), "100000".into()));
     let db = Database::create("wraparound.pga", options).unwrap();
+    db.set_autovacuum_naptime(Duration::from_millis(50));
     let mut holder = session(&db, "main");
     execute(&mut holder, "CREATE TABLE held (a int)");
     execute(&mut holder, "BEGIN");
@@ -342,14 +348,15 @@ fn a_reload_starts_the_nap_again() {
     let mut options = OpenOptions::in_memory();
     options.settings.push(("autovacuum_naptime".into(), "4s".into()));
     let db = Database::create("reload.pga", options).unwrap();
+    db.set_autovacuum_naptime(Duration::from_millis(400));
     let start = Instant::now();
     let mut s = session(&db, "main");
     execute(&mut s, "CREATE TABLE t (a int)");
     execute(&mut s, "INSERT INTO t SELECT generate_series(1, 2000)");
-    std::thread::sleep(Duration::from_secs(3).saturating_sub(start.elapsed()));
+    std::thread::sleep(Duration::from_millis(250).saturating_sub(start.elapsed()));
     execute(&mut s, "SELECT pg_reload_conf()");
     // The nap that began with the database would have ended by now.
-    std::thread::sleep(Duration::from_secs(2));
+    std::thread::sleep(Duration::from_millis(250));
     assert_eq!(count(&mut s, "SELECT autoanalyze_count FROM pg_stat_user_tables WHERE relname = 't'"), 0);
     wait_for(&mut s, "SELECT autoanalyze_count FROM pg_stat_user_tables WHERE relname = 't'");
 }
