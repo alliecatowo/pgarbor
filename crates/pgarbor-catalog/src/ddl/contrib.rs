@@ -554,6 +554,15 @@ pub(crate) static CONTROLS: &[Control] = &[
         ..NOTHING
     },
     Control {
+        name: "pageinspect",
+        versions: &["1.12"],
+        comment: "inspect the contents of database pages at a low level",
+        trusted: false,
+        scripts: scripts::pageinspect::SCRIPTS,
+        sql: scripts::pageinspect::SQL,
+        ..NOTHING
+    },
+    Control {
         name: "pg_buffercache",
         versions: &["1.6"],
         comment: "examine the shared buffer cache",
@@ -572,6 +581,15 @@ pub(crate) static CONTROLS: &[Control] = &[
         ..NOTHING
     },
     Control {
+        name: "pg_logicalinspect",
+        versions: &["1.0"],
+        comment: "functions to inspect logical decoding components",
+        trusted: false,
+        scripts: scripts::pg_logicalinspect::SCRIPTS,
+        sql: scripts::pg_logicalinspect::SQL,
+        ..NOTHING
+    },
+    Control {
         name: "pg_prewarm",
         versions: &["1.2"],
         comment: "prewarm relation data",
@@ -581,12 +599,30 @@ pub(crate) static CONTROLS: &[Control] = &[
         ..NOTHING
     },
     Control {
+        name: "pg_surgery",
+        versions: &["1.0"],
+        comment: "extension to perform surgery on a damaged relation",
+        trusted: false,
+        scripts: scripts::pg_surgery::SCRIPTS,
+        sql: scripts::pg_surgery::SQL,
+        ..NOTHING
+    },
+    Control {
         name: "pg_visibility",
         versions: &["1.2"],
         comment: "examine the visibility map (VM) and page-level visibility info",
         trusted: false,
         scripts: scripts::pg_visibility::SCRIPTS,
         sql: scripts::pg_visibility::SQL,
+        ..NOTHING
+    },
+    Control {
+        name: "pg_walinspect",
+        versions: &["1.1"],
+        comment: "functions to inspect contents of PostgreSQL Write-Ahead Log",
+        trusted: false,
+        scripts: scripts::pg_walinspect::SCRIPTS,
+        sql: scripts::pg_walinspect::SQL,
         ..NOTHING
     },
     Control {

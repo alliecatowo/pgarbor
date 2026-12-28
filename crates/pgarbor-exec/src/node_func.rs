@@ -193,8 +193,8 @@ fn check_returned_row(ex: &mut Executor, fields: &[Datum], columns: &[pgarbor_ty
             _ => continue,
         };
         let expected = pgarbor_types::registry::base_type(env, column.oid);
-        // A pg_lsn is held as the 64-bit number it is.
-        if expected == oids::PG_LSN && returned == oids::INT8 {
+        // pg_lsn, tid and xid8 are held as 64-bit integers.
+        if matches!(expected, oids::PG_LSN | oids::TID | oids::XID8) && returned == oids::INT8 {
             continue;
         }
         if expected != returned {
