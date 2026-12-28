@@ -23,9 +23,13 @@ fi
 if [[ "${1:-}" == check && "${GITHUB_ACTIONS:-}" == true ]]; then
   export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-1}"
 fi
-cargo build --locked -p pgarbor-cli
-mise run wasm
-export PGARBOR_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/pgarbor"
+if [[ "${PGARBOR_PREBUILT_BIN:-}" != 1 || -z "${PGARBOR_BIN:-}" || ! -x "${PGARBOR_BIN:-}" ]]; then
+  cargo build --locked -p pgarbor-cli
+  export PGARBOR_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/pgarbor"
+fi
+if [[ "${PGARBOR_PREBUILT_WASM:-}" != 1 || ! -f demo/web/pkg/pgarbor_wasm_bg.wasm ]]; then
+  mise run wasm
+fi
 if [[ "$PGARBOR_BIN" != /* ]]; then export PGARBOR_BIN="$PWD/$PGARBOR_BIN"; fi
 mkdir -p target
 cd console

@@ -215,52 +215,64 @@ impl GucTable {
     /// Table seeded with every definition at its boot value (`reset_val = boot_val`, source
     /// `Default`). `superuser`: whether the session user may set `Superuser`-context parameters.
     pub fn new(superuser: bool) -> GucTable {
-        let slots: Vec<GucSlot> = crate::guc_def::GUC_DEFS
-            .iter()
-            .chain(crate::guc_def::HIDDEN_DEFS.iter())
-            .map(|d| {
-                // Integer boot values are in base units; SHOW form uses the largest exact unit (`4MB`).
-                // Real boot values with a unit (`2` ms) also take their SHOW form (`2ms`).
-                let boot = if matches!(d.vartype, GucType::Int | GucType::Real) {
-                    guc_value::normalize(d, d.boot_val).unwrap_or_else(|_| d.boot_val.to_string())
-                } else {
-                    d.boot_val.to_string()
-                };
-                GucSlot {
-                    def: d,
-                    value: boot.clone(),
-                    source: GucSource::Default,
-                    reset_val: boot,
-                    reset_source: GucSource::Default,
-                }
-            })
-            .collect();
-        let mut inner = GucInner {
+        struct DefaultTemplate {
+            slots: Vec<GucSlot>,
+            is_superuser_idx: Option<usize>,
+            cached_codec: TextCodec,
+        }
+        static DEFAULT_TEMPLATE: std::sync::OnceLock<DefaultTemplate> = std::sync::OnceLock::new();
+        let template = DEFAULT_TEMPLATE.get_or_init(|| {
+            let mut slots: Vec<GucSlot> = crate::guc_def::GUC_DEFS
+                .iter()
+                .chain(crate::guc_def::HIDDEN_DEFS.iter())
+                .map(|d| {
+                    // Integer boot values are in base units; SHOW form uses the largest exact unit (`4MB`).
+                    // Real boot values with a unit (`2` ms) also take their SHOW form (`2ms`).
+                    let boot = if matches!(d.vartype, GucType::Int | GucType::Real) {
+                        guc_value::normalize(d, d.boot_val).unwrap_or_else(|_| d.boot_val.to_string())
+                    } else {
+                        d.boot_val.to_string()
+                    };
+                    GucSlot {
+                        def: d,
+                        value: boot.clone(),
+                        source: GucSource::Default,
+                        reset_val: boot,
+                        reset_source: GucSource::Default,
+                    }
+                })
+                .collect();
+            let is_superuser_idx = slots.iter().position(|s| s.def.name == "is_superuser");
+            // What `initdb` writes into postgresql.conf for an English locale: the built-in value stays
+            // `pg_catalog.simple`, but sessions start (and RESET returns) with `english`.
+            if let Some(idx) = slots.iter().position(|s| s.def.name == "default_text_search_config") {
+                let slot = &mut slots[idx];
+                slot.value = "pg_catalog.english".to_string();
+                slot.reset_val = slot.value.clone();
+                slot.source = GucSource::ConfigurationFile;
+                slot.reset_source = GucSource::ConfigurationFile;
+            }
+            let tmp = GucInner { slots, ..GucInner::default() };
+            let cached_codec = match (encoding_setting(&tmp, "client_encoding"), encoding_setting(&tmp, "server_encoding")) {
+                (Ok(client), Ok(server)) => TextCodec { client, server },
+                _ => TextCodec::default(),
+            };
+            DefaultTemplate { slots: tmp.slots, is_superuser_idx, cached_codec }
+        });
+        let mut slots = template.slots.clone();
+        // `is_superuser` reflects the session user (read-only, reported at startup).
+        if let Some(idx) = template.is_superuser_idx {
+            let su = if superuser { "on" } else { "off" };
+            slots[idx].value = su.to_string();
+            slots[idx].reset_val = su.to_string();
+        }
+        let inner = GucInner {
             slots,
             rights: ParameterRights { superuser, granted: Vec::new() },
             generation: 1,
-            cached_codec: TextCodec::default(),
+            cached_codec: template.cached_codec,
             ..GucInner::default()
         };
-        if let (Ok(client), Ok(server)) = (encoding_setting(&inner, "client_encoding"), encoding_setting(&inner, "server_encoding")) {
-            inner.cached_codec = TextCodec { client, server };
-        }
-        // `is_superuser` reflects the session user (read-only, reported at startup).
-        let su = if superuser { "on" } else { "off" };
-        if let Some(idx) = inner.slots.iter().position(|s| s.def.name == "is_superuser") {
-            inner.slots[idx].value = su.to_string();
-            inner.slots[idx].reset_val = su.to_string();
-        }
-        // What `initdb` writes into postgresql.conf for an English locale: the built-in value stays
-        // `pg_catalog.simple`, but sessions start (and RESET returns) with `english`.
-        // What `initdb` writes to postgresql.conf for an English locale; `boot_val` stays `simple`.
-        if let Some(idx) = inner.slots.iter().position(|s| s.def.name == "default_text_search_config") {
-            let slot = &mut inner.slots[idx];
-            slot.value = "pg_catalog.english".to_string();
-            slot.reset_val = slot.value.clone();
-            slot.source = GucSource::ConfigurationFile;
-            slot.reset_source = GucSource::ConfigurationFile;
-        }
         GucTable { inner: RefCell::new(inner) }
     }
 

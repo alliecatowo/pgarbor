@@ -21,14 +21,17 @@ try {
   );
   if (response.status !== 404)
     throw Error("Unexpected sandbox receiver on the public site");
-  for (const script of ["playground", "migration", "browser", "files"]) {
-    const { stdout } = await promisify(execFile)(
-      process.execPath,
-      ["scripts/" + script + ".mjs", "http://127.0.0.1:" + port],
-      { timeout: 180000 },
-    );
-    console.log(stdout.trim());
-  }
+  const outputs = await Promise.all(
+    ["playground", "migration", "browser", "files"].map(async (script) => {
+      const { stdout } = await promisify(execFile)(
+        process.execPath,
+        ["scripts/" + script + ".mjs", "http://127.0.0.1:" + port],
+        { timeout: 180000 },
+      );
+      return stdout.trim();
+    }),
+  );
+  for (const out of outputs) console.log(out);
 } catch (error) {
   console.error(error);
   process.exitCode = 1;

@@ -64,6 +64,13 @@ impl Autovacuum {
         if cfg!(target_arch = "wasm32") || db.inner.engine.is_read_only() {
             return;
         }
+        // `-c autovacuum=off` outranks `ALTER SYSTEM`, so the launcher can never run for this handle.
+        if let Some((_, value)) = db.inner.opts.settings.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("autovacuum")) {
+            let norm = value.trim().to_ascii_lowercase();
+            if matches!(norm.as_str(), "off" | "false" | "0" | "no" | "f" | "n") {
+                return;
+            }
+        }
         let mut thread = self.thread.lock().unwrap_or_else(|e| e.into_inner());
         if thread.is_some() || self.shared.stopping() {
             return;

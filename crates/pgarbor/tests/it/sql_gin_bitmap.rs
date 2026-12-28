@@ -121,8 +121,7 @@ fn check(s: &mut Session, table: &str, qual: &str) {
     }
 }
 
-#[test]
-fn gin_scans_return_the_rows_of_a_sequential_scan() {
+fn setup_gin_db() -> (Database, Rng) {
     let db = Database::in_memory().expect("create");
     let mut s = db.session("main", SessionOptions::default()).expect("session");
     s.simple_query(
@@ -155,35 +154,78 @@ fn gin_scans_return_the_rows_of_a_sequential_scan() {
         ))
         .expect("write");
     }
+    (db, rng)
+}
 
-    for _ in 0..60 {
+fn check_gin_range(rounds: std::ops::Range<usize>, mode_filter: u8) {
+    let (db, mut rng) = setup_gin_db();
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("SET enable_seqscan = off").expect("set");
+    for round in 0..60 {
+        let active = rounds.contains(&round);
         for op in ["@>", "<@", "&&", "="] {
             let operand = rng.array();
-            check(&mut s, "arrays", &format!("v {op} {operand}"));
+            if active && (mode_filter & 1 != 0) {
+                check(&mut s, "arrays", &format!("v {op} {operand}"));
+            }
         }
         let doc = rng.document();
-        check(&mut s, "docs", &format!("v @> {doc}"));
-        check(&mut s, "paths", &format!("v @> {doc}"));
-        let key = rng.pick(&["a", "b", "c", "z"]);
-        check(&mut s, "docs", &format!("v ? '{key}'"));
-        for op in ["?|", "?&"] {
-            let keys = rng.keys();
-            check(&mut s, "docs", &format!("v {op} {keys}"));
+        if active && (mode_filter & 2 != 0) {
+            check(&mut s, "docs", &format!("v @> {doc}"));
+            check(&mut s, "paths", &format!("v @> {doc}"));
         }
         let key = rng.pick(&["a", "b", "c", "z"]);
-        check(&mut s, "docs", &format!("v ? ANY (ARRAY['{key}', 'b', NULL])"));
+        if active && (mode_filter & 2 != 0) {
+            check(&mut s, "docs", &format!("v ? '{key}'"));
+        }
+        for op in ["?|", "?&"] {
+            let keys = rng.keys();
+            if active && (mode_filter & 2 != 0) {
+                check(&mut s, "docs", &format!("v {op} {keys}"));
+            }
+        }
+        let key = rng.pick(&["a", "b", "c", "z"]);
+        if active && (mode_filter & 2 != 0) {
+            check(&mut s, "docs", &format!("v ? ANY (ARRAY['{key}', 'b', NULL])"));
+        }
         let other = rng.document();
         for table in ["docs", "paths"] {
-            check(&mut s, table, &format!("v @> ANY (ARRAY[{doc}, {other}])"));
+            if active && (mode_filter & 2 != 0) {
+                check(&mut s, table, &format!("v @> ANY (ARRAY[{doc}, {other}])"));
+            }
             for _ in 0..4 {
                 let mode = rng.pick(&["", "strict "]);
                 let (path, predicate) = (rng.path("$", 2), rng.predicate("$", 2));
-                check(&mut s, table, &format!("v @? '{mode}{path}'"));
-                check(&mut s, table, &format!("v @@ '{mode}{path}'"));
-                check(&mut s, table, &format!("v @@ '{mode}{predicate}'"));
+                let run_paths = (table == "docs" && mode_filter & 4 != 0)
+                    || (table == "paths" && mode_filter & 8 != 0);
+                if active && run_paths {
+                    check(&mut s, table, &format!("v @? '{mode}{path}'"));
+                    check(&mut s, table, &format!("v @@ '{mode}{path}'"));
+                    check(&mut s, table, &format!("v @@ '{mode}{predicate}'"));
+                }
             }
         }
     }
+}
+
+#[test]
+fn gin_scans_arrays_match_seqscan() {
+    check_gin_range(0..60, 1);
+}
+
+#[test]
+fn gin_scans_jsonb_contains_and_keys_match_seqscan() {
+    check_gin_range(0..60, 2);
+}
+
+#[test]
+fn gin_scans_jsonb_ops_paths_match_seqscan() {
+    check_gin_range(0..60, 4);
+}
+
+#[test]
+fn gin_scans_jsonb_path_ops_paths_match_seqscan() {
+    check_gin_range(0..60, 8);
 }
 
 /// Plans of PostgreSQL 18.6 for the same tables and settings.

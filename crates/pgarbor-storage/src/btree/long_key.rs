@@ -561,27 +561,38 @@ mod tests {
     }
 
     fn check(sink: &MemSink, root: PageId, model: &BTreeMap<Vec<u8>, Vec<u8>>) {
-        let all = |(k, v): (&Vec<u8>, &Vec<u8>)| (k.clone(), v.clone());
-        let expected_all: Vec<Pair> = model.iter().map(all).collect();
-        let expected_all_rev: Vec<Pair> = model.iter().rev().map(all).collect();
-        assert_eq!(scan(sink, root, Bound::Unbounded, Bound::Unbounded), expected_all);
-        assert_eq!(scan_rev(sink, root, Bound::Unbounded, Bound::Unbounded), expected_all_rev);
-        for low in keys().iter().step_by(5) {
-            assert_eq!(get(sink, root, low).expect("get"), model.get(low).cloned());
-            for high in keys().iter().step_by(7).filter(|high| *high > low) {
+        let expected_all: Vec<(&[u8], &[u8])> = model.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+        let got_all = scan(sink, root, Bound::Unbounded, Bound::Unbounded);
+        assert!(got_all.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).eq(expected_all.iter().copied()));
+        let got_all_rev = scan_rev(sink, root, Bound::Unbounded, Bound::Unbounded);
+        assert!(got_all_rev.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).eq(expected_all.iter().rev().copied()));
+        let all_keys = keys();
+        for low in all_keys.iter().step_by(5) {
+            assert_eq!(get(sink, root, low).expect("get").as_deref(), model.get(low).map(Vec::as_slice));
+            for high in all_keys.iter().step_by(7).filter(|high| *high > low) {
                 for (lower, upper) in [
                     (Bound::Included(low.as_slice()), Bound::Excluded(high.as_slice())),
                     (Bound::Excluded(low.as_slice()), Bound::Included(high.as_slice())),
                     (Bound::Included(high.as_slice()), Bound::Included(low.as_slice())),
                 ] {
-                    let expected: Vec<Pair> = match (lower, upper) {
+                    let expected: Vec<(&[u8], &[u8])> = match (lower, upper) {
                         (Bound::Included(a) | Bound::Excluded(a), Bound::Included(b) | Bound::Excluded(b)) if a > b => Vec::new(),
-                        _ => model.range::<[u8], _>((lower, upper)).map(all).collect(),
+                        _ => model.range::<[u8], _>((lower, upper)).map(|(k, v)| (k.as_slice(), v.as_slice())).collect(),
                     };
-                    let mut expected_rev = expected.clone();
-                    expected_rev.reverse();
-                    assert!(scan(sink, root, lower, upper) == expected, "{} to {} bytes", low.len(), high.len());
-                    assert!(scan_rev(sink, root, lower, upper) == expected_rev, "rev {} to {} bytes", low.len(), high.len());
+                    let got = scan(sink, root, lower, upper);
+                    assert!(
+                        got.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).eq(expected.iter().copied()),
+                        "{} to {} bytes",
+                        low.len(),
+                        high.len(),
+                    );
+                    let got_rev = scan_rev(sink, root, lower, upper);
+                    assert!(
+                        got_rev.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).eq(expected.iter().rev().copied()),
+                        "rev {} to {} bytes",
+                        low.len(),
+                        high.len(),
+                    );
                 }
             }
         }

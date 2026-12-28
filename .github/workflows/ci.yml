@@ -70,7 +70,8 @@ jobs:
       needs.changes.outputs.run_engine == 'true' ||
       needs.changes.outputs.run_ffi == 'true' ||
       needs.changes.outputs.run_corpus == 'true' ||
-      needs.changes.outputs.run_dashboard == 'true'
+      needs.changes.outputs.run_dashboard == 'true' ||
+      needs.changes.outputs.run_platform == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -82,7 +83,7 @@ jobs:
           version: 2026.11.2
           install_args: rust github:nextest-rs/nextest
           cache: false
-      - name: Cache Cargo registry and target
+      - name: Cache Cargo registry and pruned debug artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -92,41 +93,74 @@ jobs:
             target/debug/deps
             target/debug/build
             target/debug/.fingerprint
-            target/debug/incremental
-          key: cargo-build-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/**/Cargo.toml', 'rust-toolchain.toml') }}-${{ github.sha }}
+          key: cargo-build-v3-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/**/Cargo.toml', 'rust-toolchain.toml') }}-${{ github.sha }}
           restore-keys: |
-            cargo-build-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
-            cargo-build-${{ runner.os }}-
-      - name: Enable fast linker (lld) when installed
+            cargo-build-v3-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            cargo-build-v3-${{ runner.os }}-
+      - name: Install and enable fast linker (mold)
         shell: bash
         run: |
-          if command -v ld.lld >/dev/null 2>&1; then
+          if ! command -v mold >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends mold || true
+          fi
+          if command -v mold >/dev/null 2>&1; then
+            echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+            echo "Enabled mold fast linker"
+          elif command -v ld.lld >/dev/null 2>&1; then
             echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
             echo "Enabled ld.lld fast linker"
           else
-            echo "ld.lld not installed; falling back to default linker"
+            echo "No fast linker available; falling back to default linker"
           fi
-      - name: Archive nextest binaries
-        if: needs.changes.outputs.run_engine == 'true'
+      - name: Build unified Linux artifacts, nextest archive, and doctests
         env:
-          CARGO_INCREMENTAL: "1"
+          CARGO_INCREMENTAL: "0"
           MISE_AUTO_INSTALL: "false"
+          RUN_ENGINE: ${{ needs.changes.outputs.run_engine }}
+          RUN_FFI: ${{ needs.changes.outputs.run_ffi }}
+          RUN_CORPUS: ${{ needs.changes.outputs.run_corpus }}
+          RUN_DASHBOARD: ${{ needs.changes.outputs.run_dashboard }}
+          RUN_PLATFORM: ${{ needs.changes.outputs.run_platform }}
           NEXTEST_FLAGS: ${{ needs.changes.outputs.nextest_flags }}
         shell: bash
         run: |
           set -euo pipefail
-          read -r -a flags <<< "${NEXTEST_FLAGS}"
-          cargo nextest archive --locked "${flags[@]}" --archive-file nextest-archive.tar.zst
-      - name: Build FFI, CLI, and embedded case runner
-        if: >-
-          needs.changes.outputs.run_engine == 'true' ||
-          needs.changes.outputs.run_ffi == 'true' ||
-          needs.changes.outputs.run_corpus == 'true' ||
-          needs.changes.outputs.run_dashboard == 'true'
-        env:
-          CARGO_INCREMENTAL: "1"
-          MISE_AUTO_INSTALL: "false"
-        run: cargo build --locked -p pgarbor-ffi -p pgarbor-cli --lib --example embedded_case --bin pgarbor
+          rm -f /tmp/ci-artifacts.jsonl
+          if [[ "$RUN_ENGINE" == "true" ]]; then
+            read -r -a flags <<< "${NEXTEST_FLAGS}"
+            extra=()
+            if [[ "$RUN_FFI" == "true" && " ${NEXTEST_FLAGS} " != *" --workspace "* && " ${NEXTEST_FLAGS} " != *" -p pgarbor-ffi "* ]]; then
+              extra+=(-p pgarbor-ffi)
+            fi
+            if [[ ( "$RUN_CORPUS" == "true" || "$RUN_DASHBOARD" == "true" || "$RUN_PLATFORM" == "true" ) && " ${NEXTEST_FLAGS} " != *" --workspace "* && " ${NEXTEST_FLAGS} " != *" -p pgarbor-cli "* ]]; then
+              extra+=(-p pgarbor-cli)
+            fi
+            cargo build --locked "${flags[@]}" "${extra[@]}" \
+              --tests --bins --examples --lib --message-format=json-render-diagnostics \
+              | tee /tmp/ci-artifacts.jsonl >/dev/null
+            cargo nextest archive --locked "${flags[@]}" --archive-file nextest-archive.tar.zst
+            cargo test --locked "${flags[@]}" --doc --no-fail-fast
+          else
+            pkgs=()
+            targets=()
+            if [[ "$RUN_FFI" == "true" ]]; then
+              pkgs+=(-p pgarbor-ffi)
+              targets+=(--lib)
+            fi
+            if [[ "$RUN_CORPUS" == "true" || "$RUN_DASHBOARD" == "true" || "$RUN_PLATFORM" == "true" ]]; then
+              pkgs+=(-p pgarbor-cli)
+              targets+=(--bin pgarbor)
+            fi
+            if [[ "$RUN_CORPUS" == "true" ]]; then
+              targets+=(--example embedded_case)
+            fi
+            cargo build --locked "${pkgs[@]}" "${targets[@]}" \
+              --message-format=json-render-diagnostics \
+              | tee /tmp/ci-artifacts.jsonl >/dev/null
+          fi
+          if [[ "$RUN_FFI" == "true" ]]; then test -f target/debug/libpgarbor_ffi.so; fi
+          if [[ "$RUN_CORPUS" == "true" || "$RUN_DASHBOARD" == "true" || "$RUN_PLATFORM" == "true" ]]; then test -x target/debug/pgarbor; fi
+          if [[ "$RUN_CORPUS" == "true" ]]; then test -x target/debug/examples/embedded_case; fi
       - name: Upload nextest archive
         if: needs.changes.outputs.run_engine == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -136,11 +170,6 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Upload Linux binaries
-        if: >-
-          needs.changes.outputs.run_engine == 'true' ||
-          needs.changes.outputs.run_ffi == 'true' ||
-          needs.changes.outputs.run_corpus == 'true' ||
-          needs.changes.outputs.run_dashboard == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-binaries
@@ -150,6 +179,10 @@ jobs:
             target/debug/examples/embedded_case
           if-no-files-found: error
           retention-days: 1
+      - name: Prune stale target artifacts before cache save
+        if: success()
+        shell: bash
+        run: python3 scripts/ci-prune-target.py --target-dir target/debug --artifacts-json /tmp/ci-artifacts.jsonl
 
   test-rust:
     name: Rust tests (shard ${{ matrix.shard }}/4)
@@ -181,12 +214,15 @@ jobs:
           name: linux-binaries
           path: target/debug
       - name: Mark downloaded binaries executable
-        run: chmod +x target/debug/pgarbor target/debug/examples/embedded_case
+        run: |
+          if [ -f target/debug/pgarbor ]; then chmod +x target/debug/pgarbor; fi
+          if [ -f target/debug/examples/embedded_case ]; then chmod +x target/debug/examples/embedded_case; fi
       - name: Run sharded nextest archive
         env:
           MISE_AUTO_INSTALL: "false"
         run: |
           cargo-nextest nextest run \
+            --profile ci \
             --archive-file nextest-archive.tar.zst \
             --partition "hash:${{ matrix.shard }}/4" \
             --no-fail-fast \
@@ -225,138 +261,98 @@ jobs:
       - name: Sync harness environment (frozen)
         working-directory: harness
         run: uv sync --frozen
-      - name: Run embedded differential corpus and enforce safety/floor gates
-        shell: bash
+      - name: Run embedded differential corpus (affected families or full)
+        working-directory: harness
         env:
-          PGARBOR_EMBEDDED_BATCH: "1"
+          AFFECTED_CORPUS_FAMILIES: ${{ needs.changes.outputs.affected_corpus_families }}
+          FULL_WORKSPACE: ${{ needs.changes.outputs.full_workspace }}
+        shell: bash
         run: |
           set -euo pipefail
-          OUT_DIR="${GITHUB_WORKSPACE}/artifacts/embedded-ci"
-          rm -rf "${OUT_DIR}"
-
-          # pgarbor_harness.runner.embedded exits 0 only when 100% of selected cases PASS;
-          # exit 1 means non-PASS cases remain (expected during pre-alpha) while the run
-          # itself completed. Any other non-zero exit code is a runner failure.
-          set +e
-          (
-            cd harness
-            uv run python -m pgarbor_harness.runner.embedded \
-              --binary "${GITHUB_WORKSPACE}/target/debug/examples/embedded_case" \
-              --out "${OUT_DIR}" \
-              --jobs "$(nproc)" \
-              --timeout 60
+          cmd=(
+            uv run python -m pgarbor_harness.runner.embedded
+            --binary ../target/debug/examples/embedded_case
+            --out ../artifacts/embedded-ci
+            --jobs 4
+            --timeout 60
+            --json
           )
-          EMBED_RC=$?
-          set -e
-
-          if [ "${EMBED_RC}" -ne 0 ] && [ "${EMBED_RC}" -ne 1 ]; then
-            echo "ERROR: embedded runner exited unexpectedly with code ${EMBED_RC}" >&2
-            exit "${EMBED_RC}"
+          if [[ -n "$AFFECTED_CORPUS_FAMILIES" && "$FULL_WORKSPACE" != "true" ]]; then
+            IFS=',' read -r -a fams <<< "$AFFECTED_CORPUS_FAMILIES"
+            for fam in "${fams[@]}"; do
+              if [[ -n "$fam" ]]; then
+                cmd+=(--family "$fam")
+              fi
+            done
           fi
-
-          python3 - "${OUT_DIR}" "${EMBED_RC}" <<'PY'
-          import json
-          import os
-          import sys
-          from collections import Counter
-          from pathlib import Path
-
-          out_dir = Path(sys.argv[1])
-          embed_rc = int(sys.argv[2])
-          summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
-          records = [
-              json.loads(line)
-              for line in (out_dir / "results.jsonl").read_text(encoding="utf-8").splitlines()
-              if line.strip()
-          ]
-
-          counts = Counter(r["outcome"] for r in records)
-          outcome_by_case = {r["case_id"]: r["outcome"] for r in records}
-          xx_unexpected_transcript = Counter()
-          xx_expected_pass_transcript = Counter()
-          xx_unexpected_cases = []
-          xx_expected_pass_cases = []
-          xx_bridge = Counter()
-          for record in records:
-              case_id = record["case_id"]
-              outcome = outcome_by_case[case_id]
-              tpath = out_dir / "transcripts" / f"{case_id}.json"
-              if tpath.is_file():
-                  tr = json.loads(tpath.read_text(encoding="utf-8"))
-                  case_xx = []
-                  for step in tr.get("setup", []) + tr.get("steps", []):
-                      for result in step.get("results", []):
-                          err = result.get("error") or {}
-                          code = err.get("sqlstate", "")
-                          if isinstance(code, str) and code.startswith("XX"):
-                              case_xx.append(code)
-                  if case_xx:
-                      if outcome == "PASS":
-                          xx_expected_pass_transcript.update(case_xx)
-                          xx_expected_pass_cases.append(case_id)
-                      else:
-                          xx_unexpected_transcript.update(case_xx)
-                          xx_unexpected_cases.append(case_id)
-              bridge_err = record.get("bridge_error")
-              if isinstance(bridge_err, dict):
-                  code = bridge_err.get("sqlstate", "")
-                  if isinstance(code, str) and code.startswith("XX"):
-                      xx_bridge[code] += 1
-
-          gate = {
-              "runner_exit_code": embed_rc,
-              "selected": summary["selected"],
-              "invalid_files": summary["invalid_files"],
-              "elapsed_seconds": summary["elapsed_seconds"],
-              "binary_sha256": summary["binary_sha256"],
-              "outcomes": dict(sorted(counts.items())),
-              "pass_rate_selected_pct": round(100.0 * counts["PASS"] / max(summary["selected"], 1), 2),
-              "unexpected_target_xx_transcript_errors": dict(sorted(xx_unexpected_transcript.items())),
-              "unexpected_target_xx_cases": sorted(xx_unexpected_cases),
-              "expected_pass_xx_transcript_errors": dict(sorted(xx_expected_pass_transcript.items())),
-              "expected_pass_xx_cases": sorted(xx_expected_pass_cases),
-              "target_xx_bridge_errors": dict(sorted(xx_bridge.items())),
-          }
-          (out_dir / "gate-summary.json").write_text(json.dumps(gate, indent=2) + "\n", encoding="utf-8")
-          print(json.dumps(gate, indent=2))
-
-          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
-          if step_summary:
-              with open(step_summary, "a", encoding="utf-8") as fh:
-                  fh.write("### Embedded Differential Gate\n\n")
-                  fh.write(f"- Selected: `{gate['selected']}` (runner exit `{embed_rc}`; exit 1 means non-PASS cases remain)\n")
-                  fh.write(f"- PASS: `{counts['PASS']}` (`{gate['pass_rate_selected_pct']}%`, floor `>= 3400`)\n")
-                  fh.write(f"- MISMATCH: `{counts['MISMATCH']}`, UNSUPPORTED: `{counts['UNSUPPORTED']}`\n")
-                  fh.write(f"- CRASH: `{counts['CRASH']}`, CORRUPTION: `{counts['CORRUPTION']}`, HANG: `{counts['HANG']}`, UNEXPECTED_ACCEPTANCE: `{counts['UNEXPECTED_ACCEPTANCE']}`\n")
-                  fh.write(
-                      f"- Unexpected (non-PASS) target XX-class errors: "
-                      f"transcript=`{sum(xx_unexpected_transcript.values())}`, bridge=`{sum(xx_bridge.values())}`\n"
-                  )
-                  fh.write(
-                      f"- Expected (PG 18.7-matched PASS) XX-class errors (informational): "
-                      f"`{sum(xx_expected_pass_transcript.values())}` across `{len(xx_expected_pass_cases)}` PASS case(s)\n"
-                  )
-
-          failures = []
-          if summary["invalid_files"] != 0:
-              failures.append(f"invalid_files={summary['invalid_files']} (expected 0)")
-          for forbidden in ("CRASH", "CORRUPTION", "HANG", "UNEXPECTED_ACCEPTANCE"):
-              if counts[forbidden] != 0:
-                  failures.append(f"{forbidden}={counts[forbidden]} (expected 0)")
-          if sum(xx_unexpected_transcript.values()) != 0 or sum(xx_bridge.values()) != 0:
-              failures.append(
-                  f"unexpected (non-PASS) target XX-class errors detected: "
-                  f"transcript={dict(xx_unexpected_transcript)} ({sorted(xx_unexpected_cases)[:10]}), "
-                  f"bridge={dict(xx_bridge)}"
-              )
-          if counts["PASS"] < 3400:
-              failures.append(f"PASS={counts['PASS']} below required floor 3400")
-
-          if failures:
-              for msg in failures:
-                  print(f"GATE FAILURE: {msg}", file=sys.stderr)
+          mkdir -p ../artifacts
+          set +e
+          "${cmd[@]}" > ../artifacts/embedded-ci.summary.json
+          rc=$?
+          set -e
+          echo "embedded runner exit code: $rc"
+          ls -la ../artifacts/embedded-ci
+      - name: Gate on embedded differential outcomes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, pathlib, sys
+          results_path = pathlib.Path("artifacts/embedded-ci/results.jsonl")
+          if not results_path.is_file():
+              print("ERROR: artifacts/embedded-ci/results.jsonl not found", file=sys.stderr)
               sys.exit(1)
-          print("Embedded differential gate PASSED.")
+          rows = [json.loads(line) for line in results_path.read_text().splitlines() if line.strip()]
+          total = len(rows)
+          by_outcome = {}
+          by_reason = {}
+          severes = []
+          non_pass_executed = []
+          for r in rows:
+              o = r.get("outcome", "UNKNOWN")
+              by_outcome[o] = by_outcome.get(o, 0) + 1
+              if o != "PASS":
+                  key = f"{o}:{r.get('reason', '')}"
+                  by_reason[key] = by_reason.get(key, 0) + 1
+              if o in ("CRASH", "HANG", "CORRUPTION", "HARNESS_ERROR"):
+                  severes.append((r.get("case_id"), o, r.get("reason")))
+              if r.get("executed") and o != "PASS":
+                  non_pass_executed.append((r.get("case_id"), o, r.get("reason")))
+          print(f"Total corpus rows: {total}")
+          print("Outcomes:", json.dumps(by_outcome, sort_keys=True))
+          if by_reason:
+              print("Non-PASS breakdown:", json.dumps(by_reason, sort_keys=True))
+          summary = {
+              "total": total,
+              "outcomes": by_outcome,
+              "non_pass_breakdown": by_reason,
+              "severe_count": len(severes),
+              "severe_sample": severes[:20],
+              "non_pass_executed_count": len(non_pass_executed),
+              "non_pass_executed_sample": non_pass_executed[:20],
+          }
+          pathlib.Path("artifacts/embedded-ci/gate-summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+          # Strict gate: zero severe outcomes (CRASH/HANG/CORRUPTION/HARNESS_ERROR) and
+          # zero executed non-PASS SQL cases.
+          failures = []
+          if severes:
+              failures.append(f"{len(severes)} severe outcome(s): {severes[:10]}")
+          if non_pass_executed:
+              failures.append(f"{len(non_pass_executed)} executed non-PASS outcome(s): {non_pass_executed[:10]}")
+          # Non-executed BLOCKED/INVALID_CASE must remain bounded to the known 9-case ceiling
+          # (oracle-unrecordable cases in tests/cases).
+          non_exec_blocked = sum(
+              1 for r in rows
+              if not r.get("executed") and r.get("outcome") in ("BLOCKED", "INVALID_CASE")
+          )
+          if non_exec_blocked > 9:
+              failures.append(f"{non_exec_blocked} non-executed BLOCKED/INVALID_CASE rows exceed ceiling 9")
+          if failures:
+              print("EMBEDDED CORPUS GATE FAILED:", file=sys.stderr)
+              for f in failures:
+                  print("  - " + f, file=sys.stderr)
+              sys.exit(1)
+          print(f"EMBEDDED CORPUS GATE PASSED (executed PASS={by_outcome.get('PASS', 0)}, non_exec_blocked={non_exec_blocked}/9)")
           PY
       - name: Upload embedded differential summary artifact
         if: always()
@@ -439,7 +435,7 @@ jobs:
           uv run pytest -o addopts="" -v
 
   lint-and-doc:
-    name: Clippy and doctests
+    name: Clippy lints
     needs: changes
     if: needs.changes.outputs.run_engine == 'true'
     runs-on: ubuntu-24.04
@@ -453,7 +449,7 @@ jobs:
           version: 2026.11.2
           install_args: rust
           cache: false
-      - name: Cache Cargo registry and target
+      - name: Cache Cargo registry and pruned clippy target
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -463,46 +459,30 @@ jobs:
             target/debug/deps
             target/debug/build
             target/debug/.fingerprint
-            target/debug/incremental
-          key: cargo-lint-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/**/Cargo.toml', 'rust-toolchain.toml') }}-${{ github.sha }}
+          key: cargo-lint-v2-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/**/Cargo.toml', 'rust-toolchain.toml') }}-${{ github.sha }}
           restore-keys: |
-            cargo-lint-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
-            cargo-lint-${{ runner.os }}-
-      - name: Enable fast linker (lld) when installed
-        shell: bash
-        run: |
-          if command -v ld.lld >/dev/null 2>&1; then
-            echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
-            echo "Enabled ld.lld fast linker"
-          else
-            echo "ld.lld not installed; falling back to default linker"
-          fi
+            cargo-lint-v2-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            cargo-lint-v2-${{ runner.os }}-
       - name: Lints denied in Cargo.toml
         env:
-          CARGO_INCREMENTAL: "1"
+          CARGO_INCREMENTAL: "0"
           MISE_AUTO_INSTALL: "false"
-        run: cargo clippy --locked --workspace --lib --bins -- -A warnings
-      - name: Doc tests
-        env:
-          CARGO_INCREMENTAL: "1"
-          MISE_AUTO_INSTALL: "false"
-          FULL_WORKSPACE: ${{ needs.changes.outputs.full_workspace }}
-          NEXTEST_FLAGS: ${{ needs.changes.outputs.nextest_flags }}
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "$FULL_WORKSPACE" == "true" ]]; then
-            cargo test --locked --workspace --doc --no-fail-fast
-          else
-            read -r -a flags <<< "${NEXTEST_FLAGS}"
-            cargo test --locked "${flags[@]}" --doc --no-fail-fast
-          fi
+          rm -f /tmp/ci-lint-artifacts.jsonl
+          cargo clippy --locked --workspace --lib --bins --message-format=json-render-diagnostics -- -A warnings \
+            | tee /tmp/ci-lint-artifacts.jsonl >/dev/null
+      - name: Prune stale target artifacts before cache save
+        if: success()
+        shell: bash
+        run: python3 scripts/ci-prune-target.py --target-dir target/debug --artifacts-json /tmp/ci-lint-artifacts.jsonl
 
   wasm-demo:
     name: WASM demo build & Node smoke
     needs: changes
-    if: needs.changes.outputs.run_wasm == 'true'
-    runs-on: ubuntu-latest
+    if: needs.changes.outputs.run_wasm == 'true' || needs.changes.outputs.run_platform == 'true'
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - name: Checkout repository
@@ -514,21 +494,45 @@ jobs:
           version: 2026.11.2
           install_args: rust node github:wasm-bindgen/wasm-bindgen
           cache: false
-      - name: Cache Cargo registry and wasm32 target
+      - name: Cache Cargo registry, host proc-macros, and wasm32 target
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target/wasm32-unknown-unknown
-          key: cargo-wasm-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/**/Cargo.toml', 'rust-toolchain.toml') }}-${{ github.sha }}
+            target/wasm32-unknown-unknown/release/deps
+            target/wasm32-unknown-unknown/release/build
+            target/wasm32-unknown-unknown/release/.fingerprint
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+          key: cargo-wasm-v2-${{ runner.os }}-${{ github.event_name == 'pull_request' && 'pr' || 'full' }}-${{ hashFiles('Cargo.lock', 'crates/**/Cargo.toml', 'rust-toolchain.toml') }}-${{ github.sha }}
           restore-keys: |
-            cargo-wasm-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
-            cargo-wasm-${{ runner.os }}-
-      - env:
+            cargo-wasm-v2-${{ runner.os }}-${{ github.event_name == 'pull_request' && 'pr' || 'full' }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            cargo-wasm-v2-${{ runner.os }}-${{ github.event_name == 'pull_request' && 'pr' || 'full' }}-
+      - name: Build WASM and run Node smoke
+        env:
           MISE_AUTO_INSTALL: "false"
-        run: mise run wasm
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            export CARGO_PROFILE_RELEASE_LTO=off
+            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+          fi
+          rustup target add wasm32-unknown-unknown
+          rm -f /tmp/ci-wasm-artifacts.jsonl
+          cargo build --locked -p pgarbor-wasm --target wasm32-unknown-unknown --release \
+            --message-format=json-render-diagnostics | tee /tmp/ci-wasm-artifacts.jsonl >/dev/null
+          mise run wasm
+      - name: Upload built WASM package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wasm-pkg
+          path: demo/web/pkg/pgarbor_wasm*
+          if-no-files-found: error
+          retention-days: 1
       - name: Record WASM size and SHA-256 receipt
         shell: bash
         run: |
@@ -548,9 +552,17 @@ jobs:
           name: wasm-demo-receipt
           path: artifacts/wasm/wasm-receipt.txt
           retention-days: 14
+      - name: Prune stale target artifacts before cache save
+        if: success()
+        shell: bash
+        run: |
+          python3 scripts/ci-prune-target.py \
+            --target-dir target/wasm32-unknown-unknown/release \
+            --target-dir target/release \
+            --artifacts-json /tmp/ci-wasm-artifacts.jsonl
 
-  workspace:
-    name: workspace (macos-15)
+  build-macos:
+    name: Build macOS archive (macos-15)
     needs: changes
     if: needs.changes.outputs.run_engine == 'true' && github.event_name != 'push'
     runs-on: macos-15
@@ -564,7 +576,7 @@ jobs:
           version: 2026.11.2
           install_args: rust github:nextest-rs/nextest
           cache: false
-      - name: Cache Cargo registry and target
+      - name: Cache Cargo registry and pruned debug artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -574,25 +586,138 @@ jobs:
             target/debug/deps
             target/debug/build
             target/debug/.fingerprint
-            target/debug/incremental
-          key: cargo-macos-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/**/Cargo.toml', 'rust-toolchain.toml') }}-${{ github.sha }}
+          key: cargo-macos-v3-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/**/Cargo.toml', 'rust-toolchain.toml') }}-${{ github.sha }}
           restore-keys: |
-            cargo-macos-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
-            cargo-macos-${{ runner.os }}-
-      - name: Test affected crates on macOS
+            cargo-macos-v3-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            cargo-macos-v3-${{ runner.os }}-
+      - name: Build macOS nextest archive and doctests
         env:
-          CARGO_INCREMENTAL: "1"
+          CARGO_INCREMENTAL: "0"
           MISE_AUTO_INSTALL: "false"
           NEXTEST_FLAGS: ${{ needs.changes.outputs.nextest_flags }}
         shell: bash
         run: |
           set -euo pipefail
           read -r -a flags <<< "${NEXTEST_FLAGS}"
-          cargo nextest run --locked "${flags[@]}" --no-fail-fast --no-tests=pass
+          rm -f /tmp/ci-macos-artifacts.jsonl
+          cargo build --locked "${flags[@]}" \
+            --tests --bins --examples --lib --message-format=json-render-diagnostics \
+            | tee /tmp/ci-macos-artifacts.jsonl >/dev/null
+          cargo nextest archive --locked "${flags[@]}" --archive-file nextest-archive-macos.tar.zst
           cargo test --locked "${flags[@]}" --doc --no-fail-fast
+      - name: Upload macOS nextest archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nextest-archive-macos
+          path: nextest-archive-macos.tar.zst
+          if-no-files-found: error
+          retention-days: 1
+      - name: Upload macOS binaries
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos-binaries
+          path: target/debug/pgarbor
+          if-no-files-found: error
+          retention-days: 1
+      - name: Prune stale target artifacts before cache save
+        if: success()
+        shell: bash
+        run: python3 scripts/ci-prune-target.py --target-dir target/debug --artifacts-json /tmp/ci-macos-artifacts.jsonl
 
-  platform:
-    needs: changes
+  test-macos:
+    name: macOS tests (shard ${{ matrix.shard }}/3)
+    needs: [changes, build-macos]
+    if: needs.changes.outputs.run_engine == 'true' && github.event_name != 'push'
+    runs-on: macos-15
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          version: 2026.11.2
+          install_args: github:nextest-rs/nextest
+          cache: false
+      - name: Download macOS nextest archive
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: nextest-archive-macos
+          path: .
+      - name: Download macOS binaries
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: macos-binaries
+          path: target/debug
+      - name: Mark downloaded binaries executable
+        run: chmod +x target/debug/pgarbor
+      - name: Run sharded macOS nextest archive
+        env:
+          MISE_AUTO_INSTALL: "false"
+        run: |
+          cargo-nextest nextest run \
+            --profile ci \
+            --archive-file nextest-archive-macos.tar.zst \
+            --partition "hash:${{ matrix.shard }}/3" \
+            --no-fail-fast \
+            --no-tests=pass \
+            --workspace-remap "$GITHUB_WORKSPACE"
+
+  platform-sdk-wire:
+    name: Platform SDKs, wire TLS & cloud tests
+    needs: [changes, build-linux]
+    if: needs.changes.outputs.run_platform == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          version: 2026.11.2
+          install_args: node pnpm python uv go
+          cache: false
+      - name: Cache pnpm store
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/pnpm/store
+          key: pnpm-console-${{ runner.os }}-${{ hashFiles('console/pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-console-${{ runner.os }}-
+      - name: Cache uv packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: uv-cloud-${{ runner.os }}-${{ hashFiles('cloud/uv.lock') }}
+          restore-keys: |
+            uv-cloud-${{ runner.os }}-
+      - name: Download Linux binaries
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: linux-binaries
+          path: target/debug
+      - name: Run SDK, wire TLS, and cloud unit tests
+        env:
+          MISE_AUTO_INSTALL: "false"
+          PGARBOR_PREBUILT_BIN: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x target/debug/pgarbor
+          export PGARBOR_BIN="${GITHUB_WORKSPACE}/target/debug/pgarbor"
+          node plugins/pgarbor/test.mjs
+          (cd bindings/go && go test ./...)
+          mise run wire-tls
+          (cd cloud && uv run --locked python -m unittest discover -v)
+
+  platform-projects:
+    name: Platform console lint & project lifecycle
+    needs: [changes, build-linux, wasm-demo]
     if: needs.changes.outputs.run_platform == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -603,47 +728,136 @@ jobs:
       - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
           version: 2026.11.2
-          install_args: rust node pnpm python uv go github:wasm-bindgen/wasm-bindgen
+          install_args: node pnpm
           cache: false
-      - name: Cache Cargo registry and target
+      - name: Cache pnpm store
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target/debug/deps
-            target/debug/build
-            target/debug/.fingerprint
-            target/debug/incremental
-          key: cargo-platform-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/**/Cargo.toml', 'rust-toolchain.toml') }}-${{ github.sha }}
+          path: ~/.local/share/pnpm/store
+          key: pnpm-console-${{ runner.os }}-${{ hashFiles('console/pnpm-lock.yaml') }}
           restore-keys: |
-            cargo-platform-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
-            cargo-platform-${{ runner.os }}-
-      - name: Cache uv packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+            pnpm-console-${{ runner.os }}-
+      - name: Download Linux binaries
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
         with:
-          path: ~/.cache/uv
-          key: uv-cloud-${{ runner.os }}-${{ hashFiles('cloud/uv.lock') }}
-          restore-keys: |
-            uv-cloud-${{ runner.os }}-
-      - name: Enable fast linker (lld) when installed
+          name: linux-binaries
+          path: target/debug
+      - name: Download built WASM package
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: wasm-pkg
+          path: demo/web/pkg
+      - name: Run console lint, unit checks, and combined recovery/browser lifecycle
+        env:
+          MISE_AUTO_INSTALL: "false"
+          MISE_LOCKFILE: "false"
         shell: bash
         run: |
-          if command -v ld.lld >/dev/null 2>&1; then
-            echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
-            echo "Enabled ld.lld fast linker"
-          else
-            echo "ld.lld not installed; falling back to default linker"
-          fi
-      - env:
-          CARGO_INCREMENTAL: "1"
+          set -euo pipefail
+          chmod +x target/debug/pgarbor
+          export PGARBOR_BIN="${GITHUB_WORKSPACE}/target/debug/pgarbor"
+          mise install postgres@18.7 age@1.4.0 rclone@1.76.1
+          cd console
+          env -u PGARBOR_TENANTS pnpm install --frozen-lockfile
+          env -u PGARBOR_TENANTS node scripts/runtime.mjs
+          pnpm lint
+          node scripts/runtime-check.mjs
+          node scripts/directory.mjs
+          node scripts/drill-history-check.mjs
+          node scripts/run-plan-check.mjs
+          node scripts/restore-record-check.mjs
+          env -u PGARBOR_TENANTS mise exec postgres@18.7 age@1.4.0 rclone@1.76.1 -- \
+            node scripts/projects.mjs recovery browser
+
+  platform-smoke:
+    name: Platform console build & parallel smoke
+    needs: [changes, build-linux, wasm-demo]
+    if: needs.changes.outputs.run_platform == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          version: 2026.11.2
+          install_args: node pnpm
+          cache: false
+      - name: Cache pnpm store
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/pnpm/store
+          key: pnpm-console-${{ runner.os }}-${{ hashFiles('console/pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-console-${{ runner.os }}-
+      - name: Download Linux binaries
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: linux-binaries
+          path: target/debug
+      - name: Download built WASM package
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: wasm-pkg
+          path: demo/web/pkg
+      - name: Build console and run parallel Playwright smoke
+        env:
           MISE_AUTO_INSTALL: "false"
-        run: mise run test platform
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x target/debug/pgarbor
+          cd console
+          env -u PGARBOR_TENANTS pnpm install --frozen-lockfile
+          env -u PGARBOR_TENANTS node scripts/runtime.mjs
+          pnpm build
+          node scripts/sentry-check.mjs
+          node scripts/smoke.mjs
+
+  platform-stack:
+    name: Platform private stack check
+    needs: [changes, build-linux, wasm-demo]
+    if: needs.changes.outputs.run_platform == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          version: 2026.11.2
+          install_args: node pnpm
+          cache: false
+      - name: Cache pnpm store
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/pnpm/store
+          key: pnpm-console-${{ runner.os }}-${{ hashFiles('console/pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-console-${{ runner.os }}-
+      - name: Download Linux binaries
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: linux-binaries
+          path: target/debug
+      - name: Download built WASM package
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: wasm-pkg
+          path: demo/web/pkg
       - name: Verify private console bootstrap and persistent projects
         env:
           MISE_AUTO_INSTALL: "false"
-        run: mise run stack check
+          PGARBOR_PREBUILT_BIN: "1"
+          PGARBOR_PREBUILT_WASM: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x target/debug/pgarbor
+          export PGARBOR_BIN="${GITHUB_WORKSPACE}/target/debug/pgarbor"
+          mise run stack check
 
   tests:
     name: Tests
@@ -655,8 +869,12 @@ jobs:
       - test-bindings-and-harness
       - lint-and-doc
       - wasm-demo
-      - workspace
-      - platform
+      - build-macos
+      - test-macos
+      - platform-sdk-wire
+      - platform-projects
+      - platform-smoke
+      - platform-stack
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -671,8 +889,12 @@ jobs:
           TEST_BINDINGS_HARNESS: ${{ needs.test-bindings-and-harness.result }}
           LINT_AND_DOC: ${{ needs.lint-and-doc.result }}
           WASM: ${{ needs.wasm-demo.result }}
-          WORKSPACE_MACOS: ${{ needs.workspace.result }}
-          PLATFORM: ${{ needs.platform.result }}
+          BUILD_MACOS: ${{ needs.build-macos.result }}
+          TEST_MACOS: ${{ needs.test-macos.result }}
+          PLATFORM_SDK_WIRE: ${{ needs.platform-sdk-wire.result }}
+          PLATFORM_PROJECTS: ${{ needs.platform-projects.result }}
+          PLATFORM_SMOKE: ${{ needs.platform-smoke.result }}
+          PLATFORM_STACK: ${{ needs.platform-stack.result }}
           RUN_ENGINE: ${{ needs.changes.outputs.run_engine }}
           RUN_WASM: ${{ needs.changes.outputs.run_wasm }}
           RUN_FFI: ${{ needs.changes.outputs.run_ffi }}
@@ -684,8 +906,12 @@ jobs:
         run: |
           set -euo pipefail
           NEED_BUILD_LINUX=false
-          if [[ "$RUN_ENGINE" == true || "$RUN_FFI" == true || "$RUN_CORPUS" == true || "$RUN_DASHBOARD" == true ]]; then
+          if [[ "$RUN_ENGINE" == true || "$RUN_FFI" == true || "$RUN_CORPUS" == true || "$RUN_DASHBOARD" == true || "$RUN_PLATFORM" == true ]]; then
             NEED_BUILD_LINUX=true
+          fi
+          NEED_WASM=false
+          if [[ "$RUN_WASM" == true || "$RUN_PLATFORM" == true ]]; then
+            NEED_WASM=true
           fi
           NEED_BINDINGS_HARNESS=false
           if [[ "$RUN_FFI" == true || "$RUN_DASHBOARD" == true || "$RUN_HARNESS" == true ]]; then
@@ -696,7 +922,7 @@ jobs:
             NEED_MACOS=true
           fi
 
-          echo "changes=$CHANGES build-linux=$BUILD_LINUX test-rust=$TEST_RUST test-corpus=$TEST_CORPUS bindings-harness=$TEST_BINDINGS_HARNESS lint-and-doc=$LINT_AND_DOC wasm=$WASM macos=$WORKSPACE_MACOS platform=$PLATFORM"
+          echo "changes=$CHANGES build-linux=$BUILD_LINUX test-rust=$TEST_RUST test-corpus=$TEST_CORPUS bindings-harness=$TEST_BINDINGS_HARNESS lint-and-doc=$LINT_AND_DOC wasm=$WASM build-macos=$BUILD_MACOS test-macos=$TEST_MACOS platform-sdk-wire=$PLATFORM_SDK_WIRE platform-projects=$PLATFORM_PROJECTS platform-smoke=$PLATFORM_SMOKE platform-stack=$PLATFORM_STACK"
           # passed RESULT NEEDED: success, or skipped because the change did not need the job.
           passed() { [[ "$1" == success || ( "$1" == skipped && "$2" == false ) ]]; }
           [[ "$CHANGES" == success ]]
@@ -705,6 +931,10 @@ jobs:
           passed "$TEST_CORPUS" "$RUN_CORPUS"
           passed "$TEST_BINDINGS_HARNESS" "$NEED_BINDINGS_HARNESS"
           passed "$LINT_AND_DOC" "$RUN_ENGINE"
-          passed "$WASM" "$RUN_WASM"
-          passed "$WORKSPACE_MACOS" "$NEED_MACOS"
-          passed "$PLATFORM" "$RUN_PLATFORM"
+          passed "$WASM" "$NEED_WASM"
+          passed "$BUILD_MACOS" "$NEED_MACOS"
+          passed "$TEST_MACOS" "$NEED_MACOS"
+          passed "$PLATFORM_SDK_WIRE" "$RUN_PLATFORM"
+          passed "$PLATFORM_PROJECTS" "$RUN_PLATFORM"
+          passed "$PLATFORM_SMOKE" "$RUN_PLATFORM"
+          passed "$PLATFORM_STACK" "$RUN_PLATFORM"

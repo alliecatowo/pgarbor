@@ -733,6 +733,18 @@ def _run_one(name: str, isolation_dir: Path, target: Any, out_dir: Path) -> Isol
     return done(Outcome.MISMATCH, "output differs from expected", res_path, d.diff_lines, mode)
 
 
+_SLOW_ISOLATION_SPECS = (
+    "receipt-report",
+    "alter-table-1",
+    "multiple-row-versions",
+    "deadlock-hard",
+    "eval-plan-qual",
+    "eval-plan-qual-dropped-column",
+    "prepared-transactions",
+    "freeze-the-dead",
+)
+
+
 def run_suite(isolation_dir: Path, target: object, out_dir: Path,
               only: Optional[list[str]] = None, jobs: int = 4) -> list[IsolationResult]:
     """Parse the schedule, run each spec in a fresh env of ``target`` (runner.targets.Target),
@@ -751,5 +763,8 @@ def run_suite(isolation_dir: Path, target: object, out_dir: Path,
     out_dir.mkdir(parents=True, exist_ok=True)
     if jobs <= 1 or len(names) <= 1:
         return [_run_one(n, isolation_dir, target, out_dir) for n in names]
+    rank = {name: i for i, name in enumerate(_SLOW_ISOLATION_SPECS)}
+    dispatch = sorted(names, key=lambda n: rank.get(n, len(rank)))
     with ThreadPoolExecutor(max_workers=jobs) as ex:
-        return list(ex.map(lambda n: _run_one(n, isolation_dir, target, out_dir), names))
+        by_name = dict(zip(dispatch, ex.map(lambda n: _run_one(n, isolation_dir, target, out_dir), dispatch)))
+    return [by_name[n] for n in names]
