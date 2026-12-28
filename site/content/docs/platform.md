@@ -77,6 +77,21 @@ Branch creation, snapshot creation and recovery each save the project immediatel
 
 Each account has 120 Cloud SQL requests per UTC day. Opening the editor loads the branch list and consumes one request. Failed executions also count. The browser editor remains available after the cap. Each batch has a 500 ms CPU budget, 8,192 characters of SQL and up to 16 statement results. The engine returns at most 100 rows per result and rejects large responses before saving. Keep the saved file under 1 MiB. This preview has no persistent Postgres network endpoint.
 
+### Database previews
+
+Try a migration on a private copy of your last cloud save. Each preview includes every saved branch and snapshot. A preview has its own 1 MiB limit. Only the project owner can open or download it. A link selects the copy after sign-in and grants no permissions.
+
+1. Open [Projects](/console) → **Database previews**. Name a preview `checkout-migration` and choose **Create preview**. The prefix `pr-` is reserved for GitHub.
+2. Choose **Open preview**. Check the green banner and select a branch. **Run & save** persists changes in this copy. The source and its save history stay unchanged. Preview saves have no undo.
+3. Choose **Projects → Download** to keep the full file. Open it locally with the [dashboard](/docs/dashboard/). Check the branch before running queries.
+4. Delete the preview when finished. You can keep two at once. Access ends after 24 hours or on project deletion. There is no automatic merge back into the source.
+
+**Automate it for pull requests.** [Connect GitHub Actions](#connect-github-actions) and select the option for `pgarbor-preview.yml` when connecting. Existing connections keep that permission off until you revoke and reconnect. Install the [preview workflow](https://github.com/alliecatowo/pgarbor/blob/main/.github/workflows/pgarbor-preview.yml) at the same path on main. Set the **repository variable** `PGARBOR_PREVIEWS` to your connection ID. Keep the environment restricted to main. The preview workflow can create and retire copies. The separate SQL workflow has read access to the source.
+
+Opening or reopening a same-repository PR into main creates a private copy named after its number. Follow the link in the Actions run summary. Closing the PR deletes its copy after the workflow runs. If environment approval is required, approve cleanup too. Connection expiry or revocation also ends access. Run **Sync PGArbor PR database** manually with the PR number to retry a failed job or recreate an expired preview. Repeated runs preserve an active copy and its original deadline. If both slots are full, download and remove an unused copy first.
+
+The workflow checks current PR state through the GitHub API. It never checks out PR code, imports migrations or refreshes your changes on push. Keep untrusted code out of this [privileged workflow](https://docs.github.com/en/actions/reference/security/secure-use). Apply reviewed SQL in the preview editor. Requests share the owner's daily Cloud SQL allowance.
+
 ### Connect GitHub Actions
 
 Use a short-lived GitHub Actions identity to check schema changes against a disposable copy of your current cloud database. The workflow starts on `main` and can read project data. Anyone able to modify and run that workflow can potentially read that data. Use test data only. Protect the repository's main branch and the `pgarbor-cloud` environment. Require reviews and restrict deployments to main before connecting.
@@ -107,7 +122,7 @@ Choose **Activity** in Projects or Cloud SQL. The daily request meter follows yo
 
 The chart shows the current UTC hour and the previous 23 hours. Select a bar to filter by hour. **Errors only** shows failed commands, conflicting writes and unavailable compute. **Refresh** fetches the latest data. **Export JSON** downloads all retained events, including those hidden by your filters. Times in the export are Unix seconds and elapsed durations are milliseconds.
 
-The log keeps up to 240 requests for the current project, starting when activity tracking was enabled. It records operation type, outcome, timing and result row count. For team editor requests it also records the editor username, team and source branch. SQL text, returned values and error messages are excluded. A request that started but has no recorded outcome after one minute appears as **Unconfirmed**. Check your saved state before repeating a write. Early rejections such as invalid requests or an already stale revision do not consume compute and stay out of the log. Deleting the project clears its activity.
+The log keeps up to 240 requests for the current project, starting when activity tracking was enabled. It records operation type, outcome, timing and result row count. For preview requests it includes the preview name even after the copy expires. For team editor requests it also records the editor username, team and source branch. SQL text, returned values and error messages are excluded. A request that started but has no recorded outcome after one minute appears as **Unconfirmed**. Check your saved state before repeating a write. Early rejections such as invalid requests or an already stale revision do not consume compute and stay out of the log. Deleting the project clears its activity.
 
 ### Connect monitoring
 

@@ -7,7 +7,7 @@ import {
 import { consumeSQL } from "../free/github.mjs";
 import { reserveQuery } from "../free/budget.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
 const db = new DatabaseSync(":memory:");
@@ -22,13 +22,10 @@ for (const id of ["alice", "bob"]) {
     "INSERT INTO workspace(owner,name,revision,image) VALUES(?,?,1,?)",
   ).run(id, id, Buffer.alloc(1048576));
 }
-apply("migrations/0001_history.sql");
-apply("migrations/0002_queries.sql");
-apply("migrations/0003_activity.sql");
-apply("migrations/0004_github.sql");
-apply("migrations/0005_login.sql");
-apply("migrations/0006_teams.sql");
-apply("migrations/0007_editors.sql");
+for (const file of readdirSync(new URL("../free/migrations/", import.meta.url))
+  .filter((x) => x.endsWith(".sql"))
+  .sort())
+  apply("migrations/" + file);
 db.exec(
   "INSERT INTO github_access(owner,id,repository,repository_id,repository_owner_id) VALUES('alice','link','studio/api','30','15')",
 );
