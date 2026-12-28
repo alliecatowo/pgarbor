@@ -302,14 +302,7 @@ impl Session {
     }
 
     /// Fire the `login` event triggers in a transaction of their own, before the client's first
-    /// statement. An error ends the connection.
-    #[allow(dead_code)]
-    pub(crate) fn run_login_triggers(&mut self) -> Result<()> {
-        let (_, snapshot) = crate::bootstrap::read_catalog_in(&self.db, &self.branch_name(), self.database_oid)?;
-        self.run_login_triggers_in(&snapshot)
-    }
-
-    /// [`Self::run_login_triggers`] reusing an already-fetched catalog snapshot.
+    /// statement, reusing an already-fetched catalog snapshot. An error ends the connection.
     pub(crate) fn run_login_triggers_in(&mut self, snapshot: &pgarbor_catalog::CatalogSnapshot) -> Result<()> {
         if !snapshot.event_triggers().any(|t| t.event == "login") {
             return Ok(());

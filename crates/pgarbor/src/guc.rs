@@ -616,7 +616,6 @@ impl GucTable {
         let log_analyze = get("auto_explain.log_analyze", "off") == "on";
         let log_verbose = get("auto_explain.log_verbose", "off") == "on";
         let log_buffers = get("auto_explain.log_buffers", "off") == "on";
-        let log_nested_statements = get("auto_explain.log_nested_statements", "off") == "on";
         let log_format = match get("auto_explain.log_format", "text") {
             "xml" => "xml",
             "json" => "json",
@@ -636,7 +635,6 @@ impl GucTable {
             log_verbose,
             log_buffers,
             log_format,
-            log_nested_statements,
             sample_rate,
             log_level,
         })
@@ -1061,8 +1059,6 @@ pub(crate) struct AutoExplainConfig {
     pub(crate) log_verbose: bool,
     pub(crate) log_buffers: bool,
     pub(crate) log_format: &'static str,
-    #[allow(dead_code)]
-    pub(crate) log_nested_statements: bool,
     pub(crate) sample_rate: f64,
     pub(crate) log_level: Severity,
 }

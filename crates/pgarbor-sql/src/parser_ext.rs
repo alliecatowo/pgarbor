@@ -2125,17 +2125,6 @@ fn security_label_object(cx: &mut Cx<'_>) -> Result<ObjectRef> {
     object_ref(cx)
 }
 
-/// Helper used by tests: the folded name of an ObjectName part list.
-#[allow(dead_code)]
-pub(crate) fn name_parts(n: &ObjectName) -> Vec<String> {
-    n.0.iter()
-        .filter_map(|p| match p {
-            ObjectNamePart::Identifier(id) => Some(id.value.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
 /// `CREATE ACCESS METHOD name TYPE TABLE|INDEX HANDLER handler` (gram.y `CreateAmStmt`): TYPE, then
 /// HANDLER, each required once. Any other type word is a syntax error.
 fn parse_create_access_method(cx: &mut Cx<'_>) -> Result<ExtStmt> {

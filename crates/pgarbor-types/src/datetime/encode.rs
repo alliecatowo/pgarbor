@@ -25,8 +25,7 @@
 //!   Infinite intervals: `infinity` / `-infinity`.
 //!
 //! Infinite values (`infinity`, `-infinity`) cannot be expressed in `Tm` / `Itm`; the caller (the
-//! date/timestamp/interval I/O layer) prints them with the `EncodeSpecial*` strings. See
-//! `EARLY` / `LATE` below for the spelling PG uses.
+//! date/timestamp/interval I/O layer) prints them with the `EncodeSpecial*` strings.
 use super::calendar::{date2j, j2day};
 use super::{Itm, Tm, MAX_INTERVAL_PRECISION, MAX_TIMESTAMP_PRECISION};
 use crate::context::{DateOrder, DateStyle, IntervalStyle};
@@ -37,12 +36,6 @@ use std::fmt::Write as _;
 const MAX_TIME_PRECISION: usize = 6;
 /// PG `MAXTZLEN`: maximum time zone abbreviation length printed.
 const MAXTZLEN: usize = 10;
-/// Spelling of `-infinity` for special values (PG `EARLY`).
-#[allow(dead_code)]
-const EARLY: &str = "-infinity";
-/// Spelling of `infinity` for special values (PG `LATE`).
-#[allow(dead_code)]
-const LATE: &str = "infinity";
 
 const DAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTH_NAMES: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
