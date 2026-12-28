@@ -153,6 +153,7 @@ case "${1:-dev}" in
     node scripts/email-login-check.mjs
     node scripts/account-recovery-check.mjs
     node scripts/integration-pause-check.mjs
+    node scripts/security-history-check.mjs
     node scripts/setup-github-login-check.mjs
     node scripts/team-policy-check.mjs
     node scripts/metrics-policy-check.mjs

@@ -188,7 +188,7 @@ try {
     data: { password },
   });
   expect(newKey.status()).toBe(200);
-  const { token: metricsToken } = await newKey.json();
+  const { token: metricsToken, id: metricsId } = await newKey.json();
   expect((await read(metricsToken)).status).toBe(401);
   await protectedPage.reload();
   await press("Integrations paused");
@@ -205,6 +205,30 @@ try {
   await expect(dialog).toContainText("External access enabled");
   expect((await sql()).status).toBe(200);
   expect((await read(metricsToken)).status).toBe(401);
+  const timeline = "/api/free/security/events";
+  const log = await (
+    await other.api.get(timeline, { headers: other.headers })
+  ).json();
+  expect(
+    log.events.filter((e) => e.area === "Integrations").map((e) => e.action),
+  ).toEqual([
+    "Integrations resumed",
+    "Monitoring token removed",
+    "Monitoring token added",
+    "Integrations paused",
+    "Project SQL token (read and save) added",
+  ]);
+  expect(
+    log.events.filter((e) => e.ref === metricsId.slice(0, 8)),
+  ).toHaveLength(2);
+  expect(JSON.stringify(log).includes(metricsToken)).toBe(false);
+  expect((await api.get(timeline, { headers: other.headers })).status()).toBe(
+    409,
+  );
+  const separate = await (await api.get(timeline, { headers })).json();
+  expect(separate.events.some((e) => e.action === "Integrations paused")).toBe(
+    false,
+  );
   console.log(
     "Mobile integration pause, refresh, selective revocation, tenant isolation and resume passed",
   );

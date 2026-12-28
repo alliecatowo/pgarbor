@@ -277,6 +277,7 @@ try {
       "/github",
       "/security",
       "/security/recovery",
+      "/security/events",
       "/integrations",
     ])
       assert.equal((await studio.send(path, {})).status, 403);
