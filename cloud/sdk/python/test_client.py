@@ -20,3 +20,28 @@ class TestClient(TestCase):
         self.assertEqual(json.loads(data), dict(sql="SELECT $1,$2", save=True,
                          revision=8, branch="trial", params=["a", None]))
         conn.close.assert_called_once()
+
+    @mock.patch("pgarbor_cloud.HTTPSConnection")
+    def test_identity(self, connect):
+        import base64
+        audience = "https://pgarbor.vercel.app/api/free/sql/12345678-1234-4321-8123-123456789abc"
+        conn = connect.return_value
+        conn.getresponse.return_value.status = 401
+
+        def jwt(aud, n):
+            payload = json.dumps({"aud": aud}).encode()
+            return f"test.{base64.urlsafe_b64encode(payload).decode().rstrip('=')}.{n}"
+
+        issued = iter([1, 2])
+        db = Client.vercel(audience, lambda aud: jwt(aud, next(issued)))
+        for n, call in enumerate([lambda: db.query("SELECT 1"), lambda: db.save("SELECT 2", 2)], 1):
+            with self.assertRaises(CloudError):
+                call()
+            headers = conn.request.call_args.args[-1]
+            self.assertEqual(headers["Authorization"], "Bearer " + jwt(audience, n))
+        for bad in [jwt("other", 1), jwt([audience], 1), "invalid", jwt(audience, 1) + "\n"]:
+            with self.assertRaises(ValueError):
+                Client.vercel(audience, lambda _: bad).query("SELECT 1")
+        with self.assertRaisesRegex(ValueError, "identity unavailable"):
+            db.query("SELECT 1")
+        self.assertEqual(conn.request.call_count, 2)

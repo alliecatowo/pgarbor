@@ -9,12 +9,43 @@ export class CloudError extends Error {
   }
 }
 
+const federated = Symbol();
 export class Client {
   #token;
-  constructor(token = env.PGARBOR_SQL_TOKEN) {
+  static vercel(audience, provider) {
+    if (
+      typeof audience !== "string" ||
+      !/^https:\/\/pgarbor\.vercel\.app\/api\/free\/sql\/[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(
+        audience,
+      ) ||
+      typeof provider !== "function"
+    )
+      throw new TypeError("Invalid PGArbor audience or provider");
+    return new Client(async () => {
+      try {
+        const token = await provider({ audience });
+        if (
+          typeof token === "string" &&
+          token.length <= 16377 &&
+          /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token)
+        ) {
+          const payload = JSON.parse(
+            Buffer.from(token.split(".")[1], "base64url").toString("utf8"),
+          );
+          if (payload.aud === audience) return token;
+        }
+      } catch {}
+      throw new Error("PGArbor identity unavailable or wrong audience");
+    }, federated);
+  }
+  constructor(token = env.PGARBOR_SQL_TOKEN, mode) {
+    if (mode === federated) {
+      this.#token = token;
+      return;
+    }
     if (typeof token !== "string" || !/^pgas_[0-9a-f]{64}$/.test(token))
       throw new Error("Missing or invalid PGArbor SQL token");
-    this.#token = token;
+    this.#token = () => token;
   }
 
   query(sql, options) {
@@ -34,19 +65,21 @@ export class Client {
         Array.from(params).some((v) => v !== null && typeof v !== "string"))
     )
       throw new TypeError("Expected text or null parameters");
+    const body = JSON.stringify({
+      sql,
+      branch,
+      params,
+      save: revision !== undefined,
+      revision,
+    });
+    const token = await this.#token();
     const response = await fetch("https://pgarbor.vercel.app/api/free/sql", {
       method: "POST",
       headers: {
-        authorization: "Bearer " + this.#token,
+        authorization: "Bearer " + token,
         "content-type": "application/json",
       },
-      body: JSON.stringify({
-        sql,
-        branch,
-        params,
-        save: revision !== undefined,
-        revision,
-      }),
+      body,
       redirect: "error",
       signal: AbortSignal.timeout(20000),
     });

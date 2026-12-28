@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 """Server-side client for PGArbor Cloud SQL."""
 from http.client import HTTPSConnection
+import base64
+from collections.abc import Callable
 import json
 import os
 import re
@@ -18,7 +20,33 @@ class Client:
             token = os.getenv("PGARBOR_SQL_TOKEN", "")
         if not re.fullmatch(r"pgas_[a-f0-9]{64}", token):
             raise ValueError("Missing or invalid PGArbor SQL token")
-        self._token = token
+        self._credential = lambda: token
+
+    @classmethod
+    def vercel(cls, audience: str, provider: Callable[[str], str]) -> "Client":
+        """Ask a server-side provider for the connection audience on every request."""
+        if not isinstance(audience, str) or not re.fullmatch(
+            r"https://pgarbor\.vercel\.app/api/free/sql/[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}", audience
+        ) or not callable(provider):
+            raise ValueError("Invalid PGArbor audience or provider")
+
+        def credential():
+            try:
+                token = provider(audience)
+                if isinstance(token, str) and len(token) <= 16377 and re.fullmatch(
+                    r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", token
+                ):
+                    data = token.split(".")[1]
+                    claims = json.loads(base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)))
+                    if claims["aud"] == audience:
+                        return token
+            except Exception:
+                pass
+            raise ValueError("PGArbor identity unavailable or wrong audience")
+
+        client = cls.__new__(cls)
+        client._credential = credential
+        return client
 
     def query(self, sql: str, *, branch="main", params=None) -> dict:
         """Execute on a disposable copy of the branch."""
@@ -40,11 +68,13 @@ class Client:
             ):
                 raise TypeError("Expected text or null parameters")
             body["params"] = params
+        payload = json.dumps(body, ensure_ascii=False).encode()
+        token = self._credential()
         conn = HTTPSConnection("pgarbor.vercel.app", timeout=20)
         try:
             conn.request(
-                "POST", "/api/free/sql", json.dumps(body, ensure_ascii=False).encode(),
-                {"Authorization": "Bearer " + self._token,
+                "POST", "/api/free/sql", payload,
+                {"Authorization": "Bearer " + token,
                  "Content-Type": "application/json"},
             )
             response = conn.getresponse()

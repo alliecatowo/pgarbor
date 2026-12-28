@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 //! Blocking PGArbor Cloud SQL client. Tokens cover all branches.
 //! Run on a trusted server and check the latest save after a network failure.
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{blocking, redirect, retry};
 use serde::{Deserialize, Serialize};
 use std::{fmt, time::Duration};
@@ -9,7 +10,7 @@ const ENDPOINT: &str = "https://pgarbor.vercel.app/api/free/sql";
 
 pub struct Client {
     http: blocking::Client,
-    token: String,
+    credential: Box<dyn Fn() -> Result<String, Error> + Send + Sync>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -80,12 +81,43 @@ impl Client {
             v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())) {
             return Err(Error::Token);
         }
+        Self::build(move || Ok(token.clone()))
+    }
+
+    /// Fetch an audience-specific Vercel identity for each request.
+    pub fn vercel<F>(audience: String, provider: F) -> Result<Self, Error>
+    where F: Fn(&str) -> Option<String> + Send + Sync + 'static {
+        let id = audience.strip_prefix(ENDPOINT).and_then(|s| s.strip_prefix('/')).ok_or(Error::Token)?;
+        if id.len() != 36 || !id.bytes().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == b'-',
+            _ => c.is_ascii_hexdigit() && !c.is_ascii_uppercase(),
+        }) {
+            return Err(Error::Token);
+        }
+        Self::build(move || {
+            let token = provider(&audience).ok_or(Error::Token)?;
+            if token.len() > 16377 { return Err(Error::Token); }
+            let mut parts = token.split('.');
+            let mut segment = || parts.next().filter(|s| !s.is_empty() && s.bytes().all(|c|
+                c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))).ok_or(Error::Token);
+            segment()?;
+            let payload = URL_SAFE_NO_PAD.decode(segment()?).map_err(|_| Error::Token)?;
+            segment()?;
+            let claims: serde_json::Value = serde_json::from_slice(&payload).map_err(|_| Error::Token)?;
+            if parts.next().is_some() || claims.get("aud").and_then(|v| v.as_str()) != Some(audience.as_str()) {
+                return Err(Error::Token);
+            }
+            Ok(token)
+        })
+    }
+
+    fn build(credential: impl Fn() -> Result<String, Error> + Send + Sync + 'static) -> Result<Self, Error> {
         let http = blocking::Client::builder()
             .timeout(Duration::from_secs(20))
             .redirect(redirect::Policy::none())
             .retry(retry::never())
             .build()?;
-        Ok(Self { http, token })
+        Ok(Self { http, credential: Box::new(credential) })
     }
 
     pub fn from_env() -> Result<Self, Error> {
@@ -103,7 +135,7 @@ impl Client {
     }
 
     fn execute(&self, url: &str, query: Query<'_>, revision: Option<u64>) -> Result<Reply, Error> {
-        let response = self.http.post(url).bearer_auth(&self.token)
+        let response = self.http.post(url).bearer_auth((self.credential)()?)
             .json(&Request { query, save: revision.is_some(), revision }).send()?;
         if response.status().as_u16() != 200 {
             return Err(Error::Http(response.status().as_u16()));
@@ -115,6 +147,25 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vercel_credentials() -> Result<(), Error> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let audience = format!("{ENDPOINT}/12345678-1234-4321-8123-123456789abc");
+        let calls = AtomicUsize::new(0);
+        let client = Client::vercel(audience, move |aud| {
+            let n = calls.fetch_add(1, Ordering::Relaxed);
+            if n == 3 { return None; }
+            let payload = serde_json::json!({"aud": if n == 2 { "other" } else { aud }});
+            Some(format!("test.{}.{n}", URL_SAFE_NO_PAD.encode(payload.to_string())))
+        })?;
+        assert_ne!((client.credential)()?, (client.credential)()?);
+        for _ in 0..2 {
+            let query = Query { branch: "main", sql: "SELECT 1", params: None };
+            assert!(matches!(client.save(query, 1), Err(Error::Token)));
+        }
+        Ok(())
+    }
 
     #[test]
     fn bound_save() -> Result<(), Error> {

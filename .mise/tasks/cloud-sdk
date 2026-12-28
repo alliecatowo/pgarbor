@@ -16,7 +16,7 @@ out="$(mktemp -d "$root/target/cloud-sdk-XXXXXXXX")"
   (cd rust && cargo test --locked)
   (cd node && npm pack --silent --ignore-scripts --pack-destination "$out")
   uv build --wheel python --out-dir "$out"
-  (cd rust && cargo package --locked && cp "$CARGO_TARGET_DIR/package/pgarbor-cloud-0.1.0-alpha.1.crate" "$out/")
+  (cd rust && cargo package --locked && cp "$CARGO_TARGET_DIR/package/pgarbor-cloud-0.1.0-alpha.2.crate" "$out/")
   (cd go && go test ./... && tar czf "$out/pgarbor-cloud-go.tar.gz" LICENSE README.md go.mod cloud.go)
   cp "$root/console/public/openapi.json" "$out/"
   (cd "$out" && shasum -a 256 *.tgz *.whl *.crate *.tar.gz openapi.json >SHA256SUMS)

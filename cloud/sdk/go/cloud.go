@@ -5,18 +5,20 @@ package cloud
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"regexp"
+	"strings"
 	"time"
 )
 
 type Client struct {
-	token string
-	http  *http.Client
+	credential func(context.Context) (string, error)
+	http       *http.Client
 }
 
 func (*Client) String() string   { return "PGArbor Cloud client" }
@@ -59,7 +61,35 @@ func New(token string) (*Client, error) {
 	if !valid.MatchString(token) {
 		return nil, errors.New("missing or invalid PGArbor SQL token")
 	}
-	return &Client{token: token, http: &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+	return newClient(func(context.Context) (string, error) { return token, nil }), nil
+}
+
+var audiencePattern = regexp.MustCompile(`^https://pgarbor\.vercel\.app/api/free/sql/[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$`)
+var jwtPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$`)
+
+// NewVercel calls provider with the configured audience before each request.
+func NewVercel(audience string, provider func(context.Context, string) (string, error)) (*Client, error) {
+	if !audiencePattern.MatchString(audience) || provider == nil {
+		return nil, errors.New("invalid PGArbor audience or provider")
+	}
+	return newClient(func(ctx context.Context) (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		token, err := provider(ctx, audience)
+		if err == nil && len(token) <= 16377 && jwtPattern.MatchString(token) {
+			payload, err := base64.RawURLEncoding.DecodeString(strings.Split(token, ".")[1])
+			var claims map[string]any
+			if err == nil && json.Unmarshal(payload, &claims) == nil && claims["aud"] == audience {
+				return token, nil
+			}
+		}
+		return "", errors.New("PGArbor identity unavailable or wrong audience")
+	}), nil
+}
+
+func newClient(credential func(context.Context) (string, error)) *Client {
+	return &Client{credential: credential, http: &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
 func FromEnv() (*Client, error) { return New(os.Getenv("PGARBOR_SQL_TOKEN")) }
 
@@ -93,7 +123,11 @@ func (c *Client) execute(ctx context.Context, q Query, revision uint64) (Reply, 
 		return Reply{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	token, err := c.credential(ctx)
+	if err != nil {
+		return Reply{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
 	res, err := c.http.Do(req)
 	if err != nil {
 		return Reply{}, err

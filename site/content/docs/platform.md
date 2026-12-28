@@ -160,7 +160,7 @@ Tokens expire after 24 hours. Keep up to two during rotation. **Activity** ident
 
 ### Connect Vercel without a stored token
 
-A Vercel Function can query PGArbor using a [Vercel-issued identity](https://vercel.com/docs/oidc/reference) scoped to one connection. Enable OIDC in the Vercel project and install `@vercel/oidc` 6.0.8 or later in your server app. Keep the exchanged JWT private. The same short-lived token can serve multiple requests until expiry.
+[Use a Cloud SQL SDK](/docs/cloud-sdks/#vercel-identity) or follow the HTTP example below. A Vercel Function can query PGArbor using a [Vercel-issued identity](https://vercel.com/docs/oidc/reference) scoped to one connection. Enable OIDC in the Vercel project and install `@vercel/oidc` 6.0.8 or later in your server app. Keep the exchanged JWT private. The same short-lived token can serve multiple requests until expiry.
 
 1. In [Projects](/console), choose **Connect an app** for production or **Database previews → Connect preview app** for an isolated deployment. Check **Use Vercel identity**.
 2. Enter the Vercel team slug, team ID (`team_…`) and project ID (`prj_…`). Find the IDs in Vercel settings or a linked project’s `.vercel/project.json` as `orgId` and `projectId`. For a preview, enter the exact Vercel deployment ID (`dpl_…`) from the deployment details.

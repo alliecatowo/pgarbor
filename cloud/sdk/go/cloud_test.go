@@ -3,9 +3,11 @@ package cloud
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -36,5 +38,46 @@ func TestRequest(t *testing.T) {
 	var e *CloudError
 	if !errors.As(err, &e) || e.Status != 409 || calls != 1 {
 		t.Fatal("expected one conflict")
+	}
+}
+
+func TestVercel(t *testing.T) {
+	const audience = "https://pgarbor.vercel.app/api/free/sql/12345678-1234-4321-8123-123456789abc"
+	jwt := func(a string, n int) string {
+		return "test." + base64.RawURLEncoding.EncodeToString([]byte(`{"aud":"`+a+`"}`)) + "." + strconv.Itoa(n)
+	}
+	calls, issued := 0, 0
+	db, err := NewVercel(audience, func(ctx context.Context, a string) (string, error) {
+		issued++
+		if issued == 3 {
+			return jwt("other", issued), nil
+		}
+		if issued == 4 {
+			return "", errors.New("sensitive")
+		}
+		return jwt(a, issued), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.http.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.Header.Get("Authorization") != "Bearer "+jwt(audience, calls) {
+			t.Fatal("wrong credential")
+		}
+		return &http.Response{StatusCode: 401, Body: http.NoBody}, nil
+	})
+	for i := 0; i < 4; i++ {
+		_, err = db.Save(context.Background(), Query{SQL: "SELECT 1"}, 1)
+		var ce *CloudError
+		if i < 2 && (!errors.As(err, &ce) || ce.Status != 401) {
+			t.Fatal("expected HTTP rejection")
+		}
+		if i >= 2 && (err == nil || strings.Contains(err.Error(), "sensitive")) {
+			t.Fatal("expected sanitized error")
+		}
+	}
+	if calls != 2 || issued != 4 {
+		t.Fatal("unexpected retry or stale credential")
 	}
 }
