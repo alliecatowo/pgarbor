@@ -2,6 +2,7 @@
 "use client";
 import { useState } from "react";
 import { Button } from "./ui/button";
+import { RepositoryFields, WorkflowSetup } from "./repository-setup";
 import { Input } from "./ui/input";
 
 type Schedule = {
@@ -107,33 +108,7 @@ export function BackupSchedule({
               Only encrypted data is delivered. The connection expires after 30
               days.
             </p>
-            <label>
-              Backup repository
-              <Input
-                required
-                name="repository"
-                placeholder="owner/repo"
-                maxLength={140}
-              />
-            </label>
-            <label>
-              Backup repository ID
-              <Input
-                required
-                name="repository_id"
-                pattern="[1-9][0-9]{0,19}"
-                inputMode="numeric"
-              />
-            </label>
-            <label>
-              Backup owner ID
-              <Input
-                required
-                name="repository_owner_id"
-                pattern="[1-9][0-9]{0,19}"
-                inputMode="numeric"
-              />
-            </label>
+            <RepositoryFields backup />
             <label>
               Confirm backup password
               <Input
@@ -158,6 +133,7 @@ export function BackupSchedule({
               </strong>
             ) : (
               <>
+                <WorkflowSetup />
                 <span>Access ends {time(schedule.expires)}</span>
                 {schedule.expires - schedule.checked < 259200 && (
                   <strong role="alert">

@@ -435,15 +435,18 @@ Choose what each repository can do with a short-lived GitHub Actions identity. P
 - **PR previews** is selected by default. The [preview workflows](#database-previews) can create or retire copies for this repository. Opening a link still requires the project owner's account.
 - **SQL access** allows `pgarbor-cloud.yml` to run a disposable batch against the saved main branch. Anyone who can change and run that workflow could read project data. Enable it only for trusted repositories.
 
-1. For SQL access, copy the [workflow template](https://github.com/alliecatowo/pgarbor/blob/main/.github/workflows/pgarbor-cloud.yml) to `.github/workflows/pgarbor-cloud.yml` on `main`. Keep the exact file name, manual trigger, environment and job permission for issuing GitHub identities. For previews, install the [two preview workflows](#database-previews).
+1. In [Projects](/console), open **GitHub Actions → Fill from GitHub CLI**. For a second or third repository, choose **Add repository** first.
 2. In your repository, get the canonical name, repository ID and owner ID with the GitHub CLI.
 
 ```sh
 gh api 'repos/{owner}/{repo}' --jq '[.full_name, .id, .owner.id] | @tsv'
 ```
 
-3. In [Projects](/console), open **GitHub Actions**. Enter those three values, select the permissions and confirm with your PGArbor password. The connection ID identifies this repository and grants no access by itself. For previews, follow [the setup steps](#database-previews).
-4. For SQL access, run the workflow from the Actions tab on main, or use the command below. Approve the environment deployment if required.
+3. Paste the output line into **Repository** to fill all three fields, or enter them manually. Verify the owner and repository IDs, select permissions and confirm with your PGArbor password. The connection ID identifies this repository and grants no access by itself.
+4. Choose **Install workflows → Download Git patch** for that repository. The patch includes both preview workflows for PR previews, the check workflow for preview SQL checks and the [manual SQL workflow](https://github.com/alliecatowo/pgarbor/blob/main/.github/workflows/pgarbor-cloud.yml) for SQL access. Opt into [migration imports](#import-files-from-github) only if you want to send selected PR files to PGArbor.
+5. Move the patch to the repository root on a new branch. Inspect the contents and run the displayed `git apply --check` and `git apply` commands. These patches add files under `.github/workflows/`. If files already exist, compare them manually. Commit only the workflow files, review their permissions and merge to main. No credentials or connection IDs are included in the patch.
+6. For previews, [set the repository variable](#database-previews) from **Configure PR previews** after the workflows land on main.
+7. For SQL access, run the workflow from the Actions tab on main, or use the command below. Approve the environment deployment if required.
 
 ```sh
 gh workflow run pgarbor-cloud.yml --ref main -f connection=YOUR_CONNECTION_ID
@@ -668,8 +671,8 @@ The file includes all branches and named snapshots up to the downloaded save, wi
 Keep a second copy outside PGArbor with GitHub Actions. Use a private repository with `main` as its default branch. This grant only delivers encrypted copies. It is separate from the GitHub connection for previews and SQL.
 
 1. Verify a manual encrypted backup and store the recovery key separately. Use the same public recipient for the schedule. Never add the private key to GitHub.
-2. Protect `main` and restrict the `pgarbor-cloud` environment to main. Commit [pgarbor-backup.yml](https://github.com/alliecatowo/pgarbor/blob/main/.github/workflows/pgarbor-backup.yml) to `.github/workflows/` on main. Keep the filename. Run `gh api repos/OWNER/REPO --jq '[.full_name,.id,.owner.id]'` to get the three fields in order.
-3. Open **Projects → Back up & verify**. Enter the public recipient if needed. Expand **Daily backups with GitHub**, fill in the repository details and confirm your PGArbor password. Choose **Authorize encrypted backups** and run **Copy setup command** in your terminal. This sets or replaces the repository variable `PGARBOR_BACKUP`. One repository variable serves one project.
+2. Protect `main` and restrict the `pgarbor-cloud` environment to main. Use **Fill from GitHub CLI** in the backup form to get the repository details. Paste the output line into **Backup repository**.
+3. Open **Projects → Back up & verify**. Enter the public recipient if needed. Expand **Daily backups with GitHub**, fill in the repository details and confirm your PGArbor password. Choose **Authorize encrypted backups → Install workflows**. Apply the patch on a new branch and review [pgarbor-backup.yml](https://github.com/alliecatowo/pgarbor/blob/main/.github/workflows/pgarbor-backup.yml) before merging to main. Run **Copy setup command** in your terminal. This sets or replaces the repository variable `PGARBOR_BACKUP`. One repository variable serves one project.
 4. In GitHub Actions, run **Archive encrypted PGArbor backup** manually on main. Open the completed run, download the artifact and extract it. Compare the SHA-256 of `project.pga.age` with `manifest.json`, then check the file locally using your key. The manifest records the encrypted file digest, revision and receipt time. Its metadata and file size are visible to anyone with artifact access. A matching digest alone cannot authenticate the sender.
 5. Check Actions regularly for failed, delayed or missed runs. The workflow requests [seven days of artifact retention](https://docs.github.com/en/actions/tutorials/store-and-share-data) and runs daily at 03:37 UTC. GitHub scheduling, storage limits, environment approvals and Actions charges depend on the repository. Open **Refresh backup status**. **Upload confirmed** links to the artifact and shows the encrypted file digest for comparison. A workflow confirmation records the upload at that time. Later deletion, early expiry and restore failures are invisible to PGArbor. Allow 15 minutes between attempts.
 

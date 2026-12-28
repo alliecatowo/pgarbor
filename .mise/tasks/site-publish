@@ -20,7 +20,7 @@ printf '%s\n' '{"framework":"nextjs","build":{"env":{"PGARBOR_SURFACE":"site"}},
 verify_source "$1"
 vercel deploy "$out" --project pgarbor --scope allie-juan-studios --prod --yes --meta "revision=$1"
 base=https://pgarbor.vercel.app
-for asset in runtime/demo/pkg/pgarbor_wasm_bg.wasm arbor.png; do
+for asset in runtime/demo/pkg/pgarbor_wasm_bg.wasm arbor.png runtime/workflows.json; do
   curl -fsSL --compressed --max-time 120 "$base/$asset" | cmp - "console/public/$asset"
   echo "Verified $asset against $1"
 done

@@ -83,6 +83,7 @@ try {
   }
   // Exercise real Next routing and gateway isolation in the CI browser.
   for (const [script, ...args] of [
+    ["cloud-sql-check.mjs"],
     ["account-recovery-browser.mjs"],
     ["cloud-recovery-check.mjs", "--history"],
     ["cloud-teams-check.mjs", "--reviews"],
