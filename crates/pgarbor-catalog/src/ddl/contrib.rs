@@ -554,12 +554,39 @@ pub(crate) static CONTROLS: &[Control] = &[
         ..NOTHING
     },
     Control {
+        name: "pg_buffercache",
+        versions: &["1.6"],
+        comment: "examine the shared buffer cache",
+        trusted: false,
+        scripts: scripts::pg_buffercache::SCRIPTS,
+        sql: scripts::pg_buffercache::SQL,
+        ..NOTHING
+    },
+    Control {
+        name: "pg_freespacemap",
+        versions: &["1.2", "1.3"],
+        comment: "examine the free space map (FSM)",
+        trusted: false,
+        scripts: scripts::pg_freespacemap::SCRIPTS,
+        sql: scripts::pg_freespacemap::SQL,
+        ..NOTHING
+    },
+    Control {
         name: "pg_prewarm",
         versions: &["1.2"],
         comment: "prewarm relation data",
         trusted: false,
         scripts: scripts::pg_prewarm::SCRIPTS,
         sql: scripts::pg_prewarm::SQL,
+        ..NOTHING
+    },
+    Control {
+        name: "pg_visibility",
+        versions: &["1.2"],
+        comment: "examine the visibility map (VM) and page-level visibility info",
+        trusted: false,
+        scripts: scripts::pg_visibility::SCRIPTS,
+        sql: scripts::pg_visibility::SQL,
         ..NOTHING
     },
     Control {
@@ -981,6 +1008,12 @@ impl<'a> CatalogTxn<'a> {
     /// extension: its SQL statements created them.
     pub fn adopt_script_objects(&mut self, plan: &ExtensionPlan, before: &CatalogSnapshot) -> Result<()> {
         let snap = self.snapshot()?;
+        let relations = snap
+            .data()
+            .relations
+            .keys()
+            .filter(|o| !before.data().relations.contains_key(*o))
+            .map(|o| ObjectAddress::relation(*o));
         let functions = snap.data().functions.keys().filter(|o| before.function(**o).is_none()).map(|o| ObjectAddress::proc(*o));
         // A type's array type is created with it, so it is a member too (PG `recordDependencyOnCurrentExtension`).
         let types = snap.data().types.iter().filter(|(o, _)| before.type_obj(**o).is_none()).flat_map(|(o, t)| {
@@ -1012,7 +1045,8 @@ impl<'a> CatalogTxn<'a> {
             .user_opfamilies()
             .filter(|f| before.user_opfamily(f.oid).is_none())
             .map(|f| ObjectAddress::new(ObjClass::OpFamily, f.oid));
-        let created: Vec<ObjectAddress> = functions
+        let created: Vec<ObjectAddress> = relations
+            .chain(functions)
             .chain(types)
             .chain(dictionaries)
             .chain(wrappers)
