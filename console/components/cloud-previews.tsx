@@ -21,6 +21,7 @@ import { ReviewAccess } from "./preview-reviews";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 export type Preview = {
+  check_connection?: string | null;
   token_count?: number;
   receipt?: Receipt | null;
   id: string;
@@ -263,6 +264,26 @@ export function CloudPreviews({
                   <Copy />
                   {copied === p.id ? "Copied" : "Private link"}
                 </Button>
+                {p.check_connection && p.repository && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() =>
+                      perform(async () => {
+                        await navigator.clipboard.writeText(
+                          `gh workflow run pgarbor-check.yml --repo ${p.repository} --ref main -f connection=${p.check_connection} -f number=${p.name.slice(3)} -f preview=${p.id} -f revision=${p.revision}`,
+                        );
+                        mark("check-" + p.id);
+                      })
+                    }
+                  >
+                    <Copy />
+                    {copied === "check-" + p.id
+                      ? "Command copied"
+                      : "Copy check command"}
+                  </Button>
+                )}
                 <Button
                   size="icon"
                   aria-label={"Delete " + previewLabel(p)}

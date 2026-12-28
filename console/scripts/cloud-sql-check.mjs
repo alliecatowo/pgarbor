@@ -97,6 +97,9 @@ try {
   await page.getByLabel("Repository ID").fill("1421069850");
   await page.getByLabel("Owner ID").fill("98134425");
   await page.getByLabel("Account password").fill(password);
+  const checks = page.getByRole("checkbox", { name: /Preview SQL checks/ });
+  await expect(checks).not.toBeChecked();
+  await checks.check();
   await click("Connect repository");
   const id = page.getByLabel("Connection ID");
   await expect(id).toBeVisible();
@@ -115,6 +118,7 @@ try {
     (await (await api.get(access, { headers })).json()).connections;
   expect((await connections())[0]).toMatchObject({
     previews: 1,
+    preview_checks: 1,
     queries: 0,
     repository: "alliecatowo/pgarbor",
   });
@@ -123,6 +127,7 @@ try {
     "--repo='alliecatowo/pgarbor'",
   );
   await click("Add repository");
+  await expect(checks).not.toBeChecked();
   await page
     .getByLabel("Repository", { exact: true })
     .fill("pgarbor-fixture/web");
@@ -133,6 +138,7 @@ try {
   await expect(
     page.getByRole("button", { name: "Connect repository" }),
   ).toBeDisabled();
+  await expect(checks).toBeDisabled();
   await page.getByRole("checkbox", { name: /SQL access/ }).check();
   await click("Connect repository");
   const second = page.getByRole("region", { name: "pgarbor-fixture/web" });

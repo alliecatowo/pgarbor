@@ -46,6 +46,17 @@ export async function cloudQuery(
     return reject(400);
   const repository = source.repository ?? null;
   const client = source.client;
+  if (
+    source.check &&
+    (!preview ||
+      editor ||
+      client ||
+      files ||
+      review ||
+      input.save ||
+      input.change !== undefined)
+  )
+    return reject(403);
   if (client && (editor || input.change !== undefined || files || review))
     return reject(403);
   const change = input.change;
@@ -64,8 +75,9 @@ export async function cloudQuery(
       return reject(400);
   }
   // Each new grant gets a new ID. Reinviting a user cannot revive an old tab.
-  const match =
-    client && preview
+  const match = source.check
+    ? "owner=? AND revision=? AND id=? AND connection=? AND name=? AND EXISTS(SELECT 1 FROM github_access g WHERE g.id=live_preview.connection AND g.preview_checks=1)"
+    : client && preview
       ? "owner=? AND revision=? AND id=? AND EXISTS(SELECT 1 FROM preview_sql_key k WHERE k.preview=? AND k.id=? AND k.expires>unixepoch() AND k.writable>=?)"
       : client
         ? "owner=? AND revision=? AND EXISTS(SELECT 1 FROM sql_key k WHERE k.owner=workspace.owner AND k.id=? AND k.expires>unixepoch() AND k.writable>=?)"
@@ -76,8 +88,9 @@ export async function cloudQuery(
             : editor
               ? "owner=? AND revision=? AND EXISTS(SELECT 1 FROM active_editor e WHERE e.owner=workspace.owner AND e.id=? AND e.recipient=?)"
               : "owner=? AND revision=?";
-  const keys =
-    client && preview
+  const keys = source.check
+    ? [owner, head, preview, source.check, "pr-" + source.number]
+    : client && preview
       ? [owner, head, preview, preview, client, Number(input.save)]
       : client
         ? [owner, head, client, Number(input.save)]
@@ -109,13 +122,14 @@ export async function cloudQuery(
       : preview
         ? env.DB.prepare(
             `INSERT INTO cloud_activity(owner,operation,source,preview,editor,team,branch,repository,client_id)
-       SELECT owner,?,'console',name,?,?,?,repository,? FROM live_preview WHERE ${match}
+       SELECT owner,?,?,name,?,?,?,repository,? FROM live_preview WHERE ${match}
        AND NOT EXISTS(SELECT 1 FROM query_budget WHERE owner=? AND (day>? OR (day=? AND used>=120))) RETURNING id`,
           ).bind(
             operation,
+            source.check ? "github" : "console",
             review?.reviewer ?? null,
             review?.team ?? null,
-            review || files || client ? input.branch : null,
+            review || files || client || source.check ? input.branch : null,
             client ?? null,
             ...keys,
             review?.actor ?? owner,

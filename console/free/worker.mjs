@@ -51,7 +51,10 @@ async function handle(request, env) {
   const path = url.pathname.slice(base.length);
   const headers = new Headers(request.headers);
   headers.delete("x-pgarbor-gateway");
-  const workflow = path === "/github/query" || path === "/github/preview";
+  const workflow =
+    path === "/github/check" ||
+    path === "/github/query" ||
+    path === "/github/preview";
   if (
     !workflow &&
     path !== "/sql" &&

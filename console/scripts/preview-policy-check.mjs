@@ -168,6 +168,73 @@ const query = (owner = "alice", revision = 1) =>
     id,
   );
 env.COMPUTE = { query: async () => ({ image: new Uint8Array([3]) }) };
+const checkURL = env.ORIGIN + "/api/free/github/check";
+const check = (claims = {}, body = {}, nonce) =>
+  request(
+    {
+      ...manual,
+      workflow_ref:
+        "studio/api/.github/workflows/pgarbor-check.yml@refs/heads/main",
+      aud: checkURL + "#" + connection + "/42/" + id + "/1",
+      ...claims,
+    },
+    { action: undefined, preview: id, revision: 1, sql: "SELECT 1", ...body },
+    nonce,
+    {},
+    checkURL,
+  );
+assert.equal((await check()).status, 403);
+db.exec("UPDATE github_access SET preview_checks=1,queries=0");
+for (const invalid of [
+  { save: true },
+  { branch: "main" },
+  { preview: null },
+  { revision: 0 },
+  { number: "42" },
+])
+  assert.equal((await check({}, invalid)).status, 400);
+for (const invalid of [
+  { revision: 2 },
+  { preview: crypto.randomUUID() },
+  { number: 43 },
+])
+  assert.equal((await check({}, invalid)).status, 403);
+for (const invalid of [
+  { event_name: "workflow_run" },
+  manual,
+  { aud: endpoint + "#" + connection },
+])
+  assert.equal((await check(invalid)).status, 403);
+assert.equal(
+  (
+    await check(
+      { aud: checkURL + "#" + connection + "/43/" + id + "/1" },
+      { number: 43 },
+    )
+  ).status,
+  409,
+);
+assert.equal((await check({}, {}, "check")).status, 200);
+assert.equal((await check({}, {}, "check")).status, 403);
+assert.equal(
+  db.prepare("SELECT revision FROM cloud_preview WHERE id=?").get(id).revision,
+  1,
+);
+assert.equal(
+  db.prepare("SELECT source FROM cloud_activity WHERE preview='pr-42'").get()
+    .source,
+  "github",
+);
+const compute = env.COMPUTE;
+env.COMPUTE = {
+  query: async () => {
+    db.exec("UPDATE github_access SET preview_checks=0");
+    return { results: [] };
+  },
+};
+assert.equal((await check()).status, 409);
+env.COMPUTE = compute;
+db.exec("UPDATE github_access SET queries=1");
 assert.equal((await query("bob")).status, 409);
 assert.equal((await query()).status, 200);
 const lastOutcome = () =>
