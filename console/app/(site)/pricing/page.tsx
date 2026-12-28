@@ -32,7 +32,7 @@ export default async function Pricing() {
               <b>Free cloud preview · $0</b>
               <p>
                 One private project, up to 1 MiB including branches. Browser
-                SQL, manual cloud saves and .pga downloads. Limited to 100
+                SQL, two previous saves and .pga downloads. Limited to 100
                 accounts.
               </p>
             </div>

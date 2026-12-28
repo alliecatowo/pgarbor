@@ -127,11 +127,79 @@ try {
       ).status(),
     ).toBe(409);
   }
+  expect(data.history).toHaveLength(1);
+  const historyPath =
+    "/api/free/workspace/history?revision=" + data.history[0].revision;
+  const ownerHeaders = {
+    ...origin,
+    "x-workspace-owner": data.owner,
+    "x-revision": String(data.project.revision),
+  };
+  for (const method of ["GET", "POST"]) {
+    expect(
+      (
+        await other.request.fetch(historyPath, {
+          method,
+          headers: ownerHeaders,
+        })
+      ).status(),
+    ).toBe(409);
+    const own = (await (await other.request.get("/api/free/me")).json()).owner;
+    expect(
+      (
+        await other.request.fetch(historyPath, {
+          method,
+          headers: { ...ownerHeaders, "x-workspace-owner": own },
+        })
+      ).status(),
+    ).toBe(method === "GET" ? 404 : 409);
+  }
   await erase(other);
   page.on("dialog", (d) => d.accept());
   await click("Projects");
   await click("Sign out");
   await click("Sign in with passkey");
+  await page.getByText("Save history (1)").click();
+  const download = page.waitForEvent("download");
+  await click("Download");
+  const file = await download;
+  expect(file.suggestedFilename()).toBe(
+    "Orchard-" + data.history[0].revision + ".pga",
+  );
+  const before = await (
+    await context.request.get(historyPath, { headers: ownerHeaders })
+  ).body();
+  const body = await (
+    await context.request.get("/api/free/workspace", { headers: ownerHeaders })
+  ).body();
+  expect(before.equals(body)).toBe(false);
+  await click("Restore");
+  await expect(
+    page.getByRole("status").filter({ hasText: "Restored all branches" }),
+  ).toBeVisible();
+  const currentImage = async () =>
+    (
+      await context.request.get("/api/free/workspace", {
+        headers: ownerHeaders,
+      })
+    ).body();
+  expect((await currentImage()).equals(before)).toBe(true);
+  expect(
+    (
+      await context.request.post(historyPath, { headers: ownerHeaders })
+    ).status(),
+  ).toBe(409);
+  await page
+    .getByRole("button", { name: "Restore", exact: true })
+    .first()
+    .click();
+  await expect.poll(async () => (await currentImage()).equals(body)).toBe(true);
+  expect(
+    (
+      await context.request.get(historyPath, { headers: ownerHeaders })
+    ).status(),
+  ).toBe(404);
+  await expect(page.getByText("Save history (2)")).toBeVisible();
   await click("Open database");
   await click("Switch branch, current branch main");
   await page.getByRole("menuitem", { name: /^release/ }).click();
@@ -185,13 +253,16 @@ try {
   ).toHaveCount(0);
   await click("Delete cloud copy");
   await expect(page.getByLabel("Project name")).toBeVisible();
+  expect(
+    (await (await context.request.get("/api/free/me")).json()).history,
+  ).toHaveLength(0);
   await page.getByText("Delete account", { exact: true }).click();
   await page.getByLabel("Confirm password").fill(replacement);
   await click("Delete account permanently");
   await expect(page.getByText("Create free account")).toBeVisible();
   expect((await context.request.get("/api/free/me")).status()).toBe(401);
   console.log(
-    "Password signup, passkey, branch persistence, stale write, tenant isolation, session revocation, password rotation, passkey removal and deletion passed",
+    "Password signup, passkey, branch persistence, stale write, recovery and undo, history pruning, tenant isolation, session revocation, password rotation, passkey removal and deletion passed",
   );
 } finally {
   await browser.close();

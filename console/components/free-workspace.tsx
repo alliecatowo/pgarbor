@@ -4,7 +4,14 @@ import { useState, useEffect } from "react";
 import { createAuthClient } from "better-auth/react";
 import { passkeyClient } from "@better-auth/passkey/client";
 import Image from "next/image";
-import { Database, Fingerprint, ArrowRight } from "lucide-react";
+import {
+  Database,
+  Fingerprint,
+  ArrowRight,
+  History,
+  Download,
+  Undo2,
+} from "lucide-react";
 import { AccountSecurity } from "./account-security";
 import Console from "./console";
 import { Button } from "./ui/button";
@@ -15,7 +22,12 @@ type Project = {
   updated: string;
   bytes: number;
 };
-type Account = { username: string; owner: string; project: Project | null };
+type Account = {
+  username: string;
+  owner: string;
+  project: Project | null;
+  history: Omit<Project, "name">[];
+};
 export type Cloud = {
   name: string;
   image: ArrayBuffer;
@@ -98,6 +110,7 @@ export default function FreeWorkspace() {
   const [user, setUser] = useState<Account | null>(null);
   const [busy, setBusy] = useState(true);
   const [error, fail] = useState("");
+  const [restored, setRestored] = useState<number>();
   const [signUp, register] = useState(true);
   const [workspace, open] = useState<Cloud | null>(null);
 
@@ -128,6 +141,43 @@ export default function FreeWorkspace() {
     } finally {
       setBusy(false);
     }
+  }
+  async function version(account: Account, source: number, restore: boolean) {
+    if (!account.project) return;
+    if (
+      restore &&
+      !confirm(
+        "Restore every branch from this save? Your current database will move into history. The oldest previous save may expire.",
+      )
+    )
+      return;
+    const res = await fetch(api + "/workspace/history?revision=" + source, {
+      method: restore ? "POST" : "GET",
+      cache: "no-store",
+      headers: {
+        "x-workspace-owner": account.owner,
+        "x-revision": String(account.project.revision),
+      },
+    });
+    if (!res.ok)
+      throw Error(
+        "Could not access that save. Refresh Projects and check the latest history.",
+      );
+    if (restore) {
+      const latest = await me();
+      setUser(latest);
+      setRestored(
+        latest?.owner === account.owner
+          ? account.project.revision + 1
+          : undefined,
+      );
+      return;
+    }
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(await res.blob());
+    link.download = account.project.name + "-" + source + ".pga";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 5000);
   }
   async function enter(account: Account, initial?: ArrayBuffer) {
     if (!account.project)
@@ -304,6 +354,59 @@ export default function FreeWorkspace() {
                   Open database
                   <ArrowRight />
                 </Button>
+                {restored === saved.revision && (
+                  <p className="text-sm text-emerald-800" role="status">
+                    Restored all branches. Your previous database is in save
+                    history.
+                  </p>
+                )}
+                <details className="text-sm border-y py-3">
+                  <summary className="cursor-pointer font-medium">
+                    <History className="inline mr-1" size={16} />
+                    Save history ({user.history.length})
+                  </summary>
+                  <p className="text-xs text-muted-foreground my-3">
+                    Keep the two previous saves across all branches. Saving an
+                    unchanged file skips history.
+                  </p>
+                  <ol className="grid gap-3">
+                    {user.history.map((item, i) => (
+                      <li className="grid gap-1" key={item.revision}>
+                        <strong>
+                          {i === 0 ? "Previous save" : "Older save"} ·{" "}
+                          {Math.ceil(item.bytes / 1024)} KiB
+                        </strong>
+                        <span className="text-xs text-muted-foreground">
+                          {item.updated} UTC
+                        </span>
+                        <div className="flex flex-wrap gap-2 mt-1">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={busy}
+                            onClick={() =>
+                              perform(() => version(user, item.revision, false))
+                            }
+                          >
+                            <Download />
+                            Download
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={busy}
+                            onClick={() =>
+                              perform(() => version(user, item.revision, true))
+                            }
+                          >
+                            <Undo2 />
+                            Restore
+                          </Button>
+                        </div>
+                      </li>
+                    ))}
+                  </ol>
+                </details>
                 <Button
                   disabled={busy}
                   variant="ghost"
@@ -311,7 +414,7 @@ export default function FreeWorkspace() {
                     perform(async () => {
                       if (
                         confirm(
-                          "Delete your cloud database and all its branches? This cannot be undone.",
+                          "Delete your cloud database, all branches and save history? This cannot be undone.",
                         )
                       ) {
                         await project(user, "DELETE");

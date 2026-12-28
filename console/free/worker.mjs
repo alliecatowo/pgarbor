@@ -143,12 +143,20 @@ async function handle(request, env) {
   if (!session) return reject(401);
   const owner = session.user.id;
   if (path === "/me" && request.method === "GET") {
-    const project = await env.DB.prepare(
-      "SELECT name,revision,updated,length(image) AS bytes FROM workspace WHERE owner=?",
-    )
-      .bind(owner)
-      .first();
-    return Response.json({ username: session.user.name, owner, project });
+    const [current, history] = await env.DB.batch([
+      env.DB.prepare(
+        "SELECT name,revision,updated,length(image) AS bytes FROM workspace WHERE owner=?",
+      ).bind(owner),
+      env.DB.prepare(
+        "SELECT revision,updated,length(image) AS bytes FROM workspace_history WHERE owner=? ORDER BY revision DESC LIMIT 2",
+      ).bind(owner),
+    ]);
+    return Response.json({
+      username: session.user.name,
+      owner,
+      project: current.results[0] ?? null,
+      history: history.results,
+    });
   }
   if (headers.get("x-workspace-owner") !== owner) return reject(409);
   if (path === "/security" && request.method === "GET") {
@@ -168,6 +176,35 @@ async function handle(request, env) {
         createdAt,
       })),
     });
+  }
+  if (path === "/workspace/history") {
+    const source = Number(url.searchParams.get("revision"));
+    if (!Number.isSafeInteger(source) || source <= 0) return reject(400);
+    if (request.method === "GET") {
+      const row = await env.DB.prepare(
+        "SELECT image FROM workspace_history WHERE owner=? AND revision=?",
+      )
+        .bind(owner, source)
+        .first();
+      if (!row) return reject(404);
+      return new Response(new Uint8Array(row.image), {
+        headers: {
+          "content-type": "application/octet-stream",
+          "x-revision": String(source),
+        },
+      });
+    }
+    if (request.method !== "POST") return reject(405);
+    const head = Number(headers.get("x-revision"));
+    if (!Number.isSafeInteger(head) || head <= 0) return reject(400);
+    // Compare and move the head in one statement. The trigger archives the
+    // displaced image before pruning even when restoring the oldest version.
+    const { meta } = await env.DB.prepare(
+      "UPDATE workspace SET image=h.image, revision=workspace.revision+1, updated=CURRENT_TIMESTAMP FROM workspace_history AS h WHERE workspace.owner=? AND workspace.revision=? AND h.owner=workspace.owner AND h.revision=?",
+    )
+      .bind(owner, head, source)
+      .run();
+    return reject(meta.changes ? 204 : 409);
   }
   if (path !== "/workspace") return reject(404);
   if (request.method === "GET") {
