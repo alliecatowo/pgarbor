@@ -25,6 +25,7 @@ const files = [
   "016-team-run-limits",
   "017-sql-failure-reasons",
   "018-sandbox-events",
+  "019-owner-pauses",
 ];
 async function control(mode) {
   if (
@@ -134,6 +135,15 @@ async function control(mode) {
  AND EXISTS (SELECT FROM pg_index WHERE indexrelid='public.pga_fixture_revision'::regclass AND indisunique AND indisvalid)
  AND EXISTS (SELECT FROM pg_trigger WHERE tgrelid='public.pga_events'::regclass
    AND tgname='pga_fixture_transition' AND tgenabled IN ('O','A')) AS fixture_access,
+ has_function_privilege('pgarbor_web','public.pga_project_paused(text)','EXECUTE')
+ AND NOT has_function_privilege('pgarbor_worker','public.pga_project_paused(text)','EXECUTE')
+ AND has_table_privilege('pgarbor_web','public.pga_owner_pauses','SELECT')
+ AND has_column_privilege('pgarbor_web','public.pga_owner_pauses','paused','INSERT')
+ AND NOT has_column_privilege('pgarbor_web','public.pga_owner_pauses','at','INSERT')
+ AND NOT has_any_column_privilege('pgarbor_worker','public.pga_owner_pauses','SELECT,INSERT')
+ AND NOT EXISTS (SELECT FROM unnest(ARRAY['pgarbor_web','pgarbor_worker']) r(name)
+   WHERE has_any_column_privilege(r.name,'public.pga_owner_pauses','UPDATE')
+      OR has_table_privilege(r.name,'public.pga_owner_pauses','DELETE,TRUNCATE')) AS owner_pauses,
  has_table_privilege('pgarbor_web','public.pga_export_windows','SELECT')
  AND NOT EXISTS (SELECT FROM unnest(ARRAY['pgarbor_web','pgarbor_worker']) r(name)
    WHERE has_any_column_privilege(r.name,'public.pga_access_events','SELECT,INSERT,UPDATE')

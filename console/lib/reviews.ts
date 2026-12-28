@@ -97,10 +97,9 @@ export async function reviews(
   // Skip remote work while paused. Check again under lock after GitHub returns.
   if (
     (
-      await pool.query(
-        "SELECT FROM public.pga_export_windows WHERE organization=$1",
-        [actor.organizationId],
-      )
+      await pool.query("SELECT WHERE public.pga_project_paused($1)", [
+        actor.organizationId,
+      ])
     ).rowCount
   )
     return missing();

@@ -879,9 +879,52 @@ try {
       env,
       encoding: "utf8",
     });
+  const pauseUrl = origin + "/api/organizations/" + org + "/pause";
+  const gate = page.getByRole("region", {
+    name: "Organization project access",
+  });
+  const setMode = (mode, revision, from = origin) =>
+    context.request.put(pauseUrl, {
+      headers: {
+        origin: from,
+        "x-pgarbor-mode": mode,
+        "x-pgarbor-revision": String(revision),
+      },
+    });
+  expect(
+    (await setMode("pause", 0, "https://other.example.org")).status(),
+  ).toBe(403);
+  await page.setViewportSize({ width: 320, height: 920 });
+  await click("Pause projects");
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Cancel", exact: true })
+    .click();
+  expect((await allowance()).status()).toBe(200);
+  await click("Pause projects");
+  await click("Confirm pause");
+  await expect(gate.getByText("Export only", { exact: true })).toBeVisible();
+  await expect(page.getByText(/paused for this organization/)).toBeVisible();
+  expect((await setMode("resume", 0)).status()).toBe(409);
+  expect((await query(read)).status()).toBe(404);
+  expect((await (await context.request.get(url)).body()).equals(bytes)).toBe(
+    true,
+  );
+  await gate.getByText("Recent owner changes").click();
+  await expect(gate.getByText("Paused · You")).toBeVisible();
+  expect(await gate.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+    true,
+  );
+  await page.setViewportSize({ width: 1280, height: 900 });
   expect(change("status")).toContain("access active");
   expect(change("export-only")).toContain("access export-only");
   expect(change("status")).toContain("access export-only");
+  expect((await setMode("resume", 1)).status()).toBe(409);
+  await click("Refresh project access");
+  await expect(gate.getByText(/An operator paused/)).toBeVisible();
+  await expect(
+    gate.getByRole("button", { name: "Resume projects" }),
+  ).toHaveCount(0);
   await click("Refresh projects");
   await expect(page.getByText(/paused for this organization/)).toBeVisible();
   expect((await query(read)).status()).toBe(404);
@@ -892,6 +935,8 @@ try {
   await expect(currentId).not.toHaveText(id);
   const otherOrg = (await currentId.innerText()).split(" · ")[1];
   expect(otherOrg).not.toBe(org);
+  expect((await context.request.get(pauseUrl)).status()).toBe(404);
+  await expect(gate.getByText("Active", { exact: true })).toBeVisible();
   await expect(
     page.getByText("Project access is off for this team.").first(),
   ).toBeVisible();
@@ -919,6 +964,15 @@ try {
     true,
   );
   expect(change("active")).toContain("access active");
+  expect((await allowance()).status()).toBe(404);
+  await click("Refresh project access");
+  await click("Resume projects");
+  await click("Confirm resume");
+  await expect(gate.getByText("Active", { exact: true })).toBeVisible();
+  await expect(page.getByText(/paused for this organization/)).toHaveCount(0);
+  console.log(
+    "Owner pause and resume, private export, operator overlap and organization isolation passed",
+  );
   await click("Refresh projects");
   await expect(page.getByRole("button", { name: "New project" })).toBeVisible();
   expect((await allowance()).status()).toBe(200);

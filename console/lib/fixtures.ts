@@ -105,6 +105,16 @@ export async function fixture(
     );
     if (!grant || !["owner", "admin"].includes(grant.role)) return missing();
     if (await organizationPaused(db, rule.organization)) return missing();
+    // An owner pause invalidates unused CI identities across every team.
+    if (
+      (
+        await db.query(
+          "SELECT FROM (SELECT at FROM public.pga_owner_pauses WHERE organization=$1 ORDER BY revision DESC LIMIT 1) latest WHERE extract(epoch FROM at) >= $2::numeric",
+          [rule.organization, issued],
+        )
+      ).rowCount
+    )
+      return missing();
     // Read after pga_locked_grant acquires the same team lock as a policy change.
     // A resume requires a fresh GitHub identity, even for previously unused runs.
     const {

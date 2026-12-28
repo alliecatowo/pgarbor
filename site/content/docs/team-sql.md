@@ -75,6 +75,14 @@ Each team shares 30 attempts across its projects in a rolling hour. An attempt b
 
 An accepted run counts even when the SQL fails or the runner is busy. A request rejected because the team is already at its limit consumes no slot. If a response is interrupted, check **Activity log → Server SQL** before retrying. The pilot has no usage charges.
 
+## Pause an organization during an incident
+
+As an organization owner, open **Teams → Project access**. Check the organization name, choose **Pause projects** and confirm. This covers every team, including teams you don’t belong to. Your role alone gives you no access to their data.
+
+The pause stops new project builds, copies, retries, team slot changes, server runs, cap edits, review access and GitHub fixture downloads. Work already admitted can finish. Team owners and admins with existing access can still download ready snapshots. You can inspect those copies locally. If someone should lose access to exports, revoke their membership as well.
+
+Review the last ten decisions under **Recent owner changes**. Refresh project access before choosing **Resume projects**. A stack or operator restriction must be cleared separately. Team caps and individual fixture pauses survive a resume. Request fresh GitHub credentials for CI after reopening.
+
 ## Set a monthly team cap
 
 For a team running a migration trial, you might allow 100 server runs each month across all its projects. An organization owner who belongs to the team can open **Run on server → Manage monthly cap**, enter `100` and choose **Save cap**. Admins on the team can see the limit. The console warns at 80 runs and stops new submissions at 100. The separate 30-per-hour limit still applies.
