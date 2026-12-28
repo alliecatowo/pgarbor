@@ -710,3 +710,179 @@ fn bm25_score_and_hybrid_bm25_hnsw_rrf_search() {
     assert_eq!(fused[0], 1, "doc 1 matches both top BM25 and top HNSW cosine: {fused:?}");
     assert!(!fused[..2].contains(&3), "irrelevant doc 3 must not appear in top 2: {fused:?}");
 }
+
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn rand_f32_unit_range(state: &mut u64) -> f32 {
+    let r = (splitmix64(state) >> 40) as f32 / ((1u32 << 24) as f32);
+    r * 2.0 - 1.0
+}
+
+fn format_vec(v: &[f32]) -> String {
+    let mut s = String::with_capacity(v.len() * 10 + 2);
+    s.push('[');
+    for (i, x) in v.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&format!("{x:.6}"));
+    }
+    s.push(']');
+    s
+}
+
+#[test]
+fn hnsw_wave20_near_parallel_cosine_reproducer() {
+    let (_db, mut s) = setup_db();
+    execute(&mut s, "CREATE TABLE w20 (id int PRIMARY KEY, name text, emb vector(3))");
+
+    // 5 orthogonal target vectors (item-0 has exact distance 0.0 to [0,0,1])
+    // and 35 near-parallel noise vectors lying in the z=0 plane.
+    for i in 0..40i32 {
+        let z = if i < 5 { 1.0 } else { 0.0 };
+        let y = 0.1 * ((i % 5) as f64);
+        execute(
+            &mut s,
+            &format!("INSERT INTO w20 VALUES ({i}, 'item-{i}', '[{i},{y:.6},{z:.6}]')"),
+        );
+    }
+
+    let exact_order: Vec<String> = rows(&mut s, "SELECT name FROM w20 ORDER BY emb <=> '[0,0,1]', id LIMIT 40")
+        .into_iter()
+        .map(|r| match r.into_iter().next() {
+            Some(Datum::Text(t)) => t,
+            other => panic!("expected text, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(exact_order[0], "item-0", "seqscan sanity check failed: {exact_order:?}");
+
+    for (m, ef_construction) in [(8, 32), (16, 64)] {
+        let idx_name = format!("w20_hnsw_m{m}_ef{ef_construction}");
+        execute(
+            &mut s,
+            &format!(
+                "CREATE INDEX {idx_name} ON w20 USING hnsw (emb vector_cosine_ops) \
+                 WITH (m = {m}, ef_construction = {ef_construction})"
+            ),
+        );
+        let plan = explain_text(&mut s, "EXPLAIN SELECT name FROM w20 ORDER BY emb <=> '[0,0,1]' LIMIT 10");
+        assert!(plan.contains(&format!("Index Scan using {idx_name}")), "expected index scan for {idx_name}:\n{plan}");
+
+        execute(&mut s, "SET hnsw.ef_search = 100");
+        execute(&mut s, "SET hnsw.iterative_scan = relaxed_order");
+
+        let got_rows = rows(&mut s, "SELECT name, (emb <=> '[0,0,1]') FROM w20 ORDER BY emb <=> '[0,0,1]' LIMIT 40");
+        let got_names: Vec<String> = got_rows
+            .iter()
+            .map(|r| match &r[0] {
+                Datum::Text(t) => t.clone(),
+                other => panic!("expected text, got {other:?}"),
+            })
+            .collect();
+        let top_dist = match &got_rows[0][1] {
+            Datum::Float8(v) => *v,
+            other => panic!("expected float8, got {other:?}"),
+        };
+
+        eprintln!(
+            "wave20 m={m} ef_c={ef_construction}: returned={}/40 top={} (dist={top_dist:.6})",
+            got_names.len(),
+            got_names[0]
+        );
+        assert_eq!(got_names[0], "item-0", "m={m} ef_c={ef_construction}: top neighbor was {}, got {:?}", got_names[0], &got_names[..got_names.len().min(10)]);
+        assert!(top_dist.abs() < 1e-9, "m={m} ef_c={ef_construction}: expected dist 0.0, got {top_dist}");
+        assert_eq!(got_names.len(), exact_order.len(), "m={m} ef_c={ef_construction}: recall incomplete ({}/40)", got_names.len());
+        assert_eq!(
+            &got_names[..5],
+            &exact_order[..5],
+            "m={m} ef_c={ef_construction}: top-5 mismatch: got {:?}, expected {:?}",
+            &got_names[..5],
+            &exact_order[..5]
+        );
+
+        // Exercise DELETE + re-INSERT on target item-0 while keeping index consistent.
+        execute(&mut s, "DELETE FROM w20 WHERE id = 0");
+        execute(&mut s, "INSERT INTO w20 VALUES (0, 'item-0', '[0,0,1]')");
+        let after_reinsert = text_val(&mut s, "SELECT name FROM w20 ORDER BY emb <=> '[0,0,1]' LIMIT 1");
+        assert_eq!(after_reinsert, "item-0", "m={m} ef_c={ef_construction}: failed after delete+reinsert");
+
+        execute(&mut s, &format!("DROP INDEX {idx_name}"));
+    }
+}
+
+#[test]
+fn hnsw_1000vec_recall_l2_cosine_ip() {
+    use pgarbor_types::contrib::vector::{dense_cosine_distance, dense_dot, dense_l2_squared};
+    use std::collections::HashSet;
+
+    let n = 1000usize;
+    let dim = 16usize;
+    let n_queries = 25usize;
+    let k = 10usize;
+    let mut rng = 0x1234_5678_9ABC_DEF0u64;
+
+    let data: Vec<Vec<f32>> = (0..n)
+        .map(|_| (0..dim).map(|_| rand_f32_unit_range(&mut rng)).collect())
+        .collect();
+    let queries: Vec<Vec<f32>> = (0..n_queries)
+        .map(|_| (0..dim).map(|_| rand_f32_unit_range(&mut rng)).collect())
+        .collect();
+
+    let (_db, mut s) = setup_db();
+    execute(&mut s, "CREATE TABLE vecs (id int PRIMARY KEY, emb vector(16))");
+    // Bulk insert in chunks to keep test runtime fast.
+    for chunk_start in (0..n).step_by(50) {
+        let chunk_end = (chunk_start + 50).min(n);
+        let mut sql = String::from("INSERT INTO vecs VALUES ");
+        for (idx, i) in (chunk_start..chunk_end).enumerate() {
+            if idx > 0 {
+                sql.push(',');
+            }
+            sql.push_str(&format!("({i}, '{}')", format_vec(&data[i])));
+        }
+        execute(&mut s, &sql);
+    }
+
+    for (opclass, op, name, dist_fn) in [
+        ("vector_l2_ops", "<->", "l2", dense_l2_squared as fn(&[f32], &[f32]) -> f64),
+        ("vector_cosine_ops", "<=>", "cosine", dense_cosine_distance as fn(&[f32], &[f32]) -> f64),
+        ("vector_ip_ops", "<#>", "ip", (|a: &[f32], b: &[f32]| -dense_dot(a, b)) as fn(&[f32], &[f32]) -> f64),
+    ] {
+        let idx_name = format!("vecs_hnsw_{name}");
+        execute(
+            &mut s,
+            &format!("CREATE INDEX {idx_name} ON vecs USING hnsw (emb {opclass}) WITH (m = 16, ef_construction = 64)"),
+        );
+        execute(&mut s, "SET hnsw.ef_search = 100");
+        execute(&mut s, "SET hnsw.iterative_scan = off");
+
+        let mut total_hits = 0usize;
+        for q in &queries {
+            let mut truth: Vec<(f64, i32)> = data
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (dist_fn(q, v), i as i32))
+                .collect();
+            truth.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let truth_top: HashSet<i32> = truth.iter().take(k).map(|&(_, id)| id).collect();
+
+            let q_lit = format_vec(q);
+            let got = ids_from(
+                &mut s,
+                &format!("SELECT id FROM vecs ORDER BY emb {op} '{q_lit}' LIMIT {k}"),
+            );
+            total_hits += got.iter().filter(|id| truth_top.contains(id)).count();
+        }
+        let recall = total_hits as f64 / ((n_queries * k) as f64);
+        eprintln!("hnsw 1000-vec 16-d {opclass} recall@{k} = {recall:.4} ({total_hits}/{})", n_queries * k);
+        assert!(recall >= 0.95, "{opclass} recall@{k} too low: {recall:.4}");
+
+        execute(&mut s, &format!("DROP INDEX {idx_name}"));
+    }
+}
