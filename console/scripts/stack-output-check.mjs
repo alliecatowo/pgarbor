@@ -72,4 +72,13 @@ assert.deepEqual(messages, [
   "Team slots in use 1 / 2",
   "Control database: Unknown organization",
 ]);
+for (const source of ["owner", "operator", "owner and operator"]) {
+  const line = "Organization project access export-only (" + source + ")";
+  const accepted = [];
+  controlResult(
+    { status: 0, stdout: line + "\n" + line + secret + "\n" },
+    { log: (message) => accepted.push(message) },
+  );
+  assert.deepEqual(accepted, [line]);
+}
 console.log("Private process events and operator output filtering passed");

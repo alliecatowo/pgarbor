@@ -268,10 +268,22 @@ async function control(mode) {
               [org, action],
             );
           }
+          const {
+            rows: [owner],
+          } = await client.query(
+            "SELECT paused FROM public.pga_owner_pauses WHERE organization=$1 ORDER BY revision DESC LIMIT 1",
+            [org],
+          );
+          const sources = [
+            owner?.paused && "owner",
+            requested && "operator",
+          ].filter(Boolean);
           await client.query("COMMIT");
           console.log(
             "Organization project access " +
-              (requested ? "export-only" : "active"),
+              (sources.length
+                ? "export-only (" + sources.join(" and ") + ")"
+                : "active"),
           );
         }
       }

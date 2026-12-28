@@ -16,6 +16,14 @@ WITH recent_sql AS (
   FROM public.pga_events a
   LEFT JOIN public.pga_events r ON r.query_start=a.event_id
   WHERE a.action='query-started' AND a.at>=now()-interval '15 minutes' AND a.at<now()
+), access_state AS (
+  SELECT w.organization IS NOT NULL AS operator_paused, p.paused AS owner_paused, p.at
+  FROM public.organization o
+  LEFT JOIN public.pga_export_windows w ON w.organization=o.id
+  LEFT JOIN LATERAL (
+    SELECT paused, at FROM public.pga_owner_pauses
+    WHERE organization=o.id ORDER BY revision DESC LIMIT 1
+  ) p ON true
 )
 SELECT
   count(*) FILTER (WHERE status='queued') AS queued,
@@ -32,7 +40,11 @@ SELECT
   (SELECT sql_statement FROM recent_sql) AS sql_statement,
   (SELECT sql_busy FROM recent_sql) AS sql_busy,
   (SELECT sql_stopped FROM recent_sql) AS sql_stopped,
-  (SELECT sql_unavailable FROM recent_sql) AS sql_unavailable
+  (SELECT sql_unavailable FROM recent_sql) AS sql_unavailable,
+  (SELECT count(*) FROM access_state WHERE owner_paused OR operator_paused) AS paused_orgs,
+  (SELECT count(*) FROM access_state WHERE owner_paused) AS owner_pauses,
+  (SELECT count(*) FROM access_state WHERE operator_paused) AS operator_pauses,
+  (SELECT count(*) FROM access_state WHERE owner_paused AND at<=now()-interval '24 hours') AS owner_pauses_over_day
 FROM public.pga_projects;
 REVOKE ALL ON public.pga_health FROM PUBLIC;
 COMMIT;

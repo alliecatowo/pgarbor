@@ -20,6 +20,10 @@ const names = [
   "sql_busy",
   "sql_stopped",
   "sql_unavailable",
+  "paused_orgs",
+  "owner_pauses",
+  "operator_pauses",
+  "owner_pauses_over_day",
 ]
   .map((n) => "pgarbor_" + n)
   .sort();
@@ -74,6 +78,10 @@ createServer(async (req, res) => {
         busy: values.pgarbor_sql_busy,
         stopped: values.pgarbor_sql_stopped,
         unavailable: values.pgarbor_sql_unavailable,
+        paused: values.pgarbor_paused_orgs,
+        owners: values.pgarbor_owner_pauses,
+        operators: values.pgarbor_operator_pauses,
+        overdue: values.pgarbor_owner_pauses_over_day,
         p95: values.pgarbor_sql_p95_ms,
       }),
     );

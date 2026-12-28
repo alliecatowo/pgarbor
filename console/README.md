@@ -283,6 +283,8 @@ The existing `PGARBOR_PROJECT_TEAMS` list grants fixed access independently of s
 
 Upgrade every web instance before using this control. For the private stack, follow [Pause one organization](STACK.md#pause-one-organization). For a separately managed deployment, select the correct tenant database with `PGARBOR_MIGRATION_URL` on the operator host and use `mise run platform database organization ORG_ID status`. Substitute `export-only` or `active` for `status` to make a change.
 
+Apply migration 019 before using the updated commands. Each result shows the combined organization decision under lock. An `active` request clears the operator window and can still report `export-only (owner)`. Check any stack-wide restriction separately.
+
 Admissions take a shared lock on the organization until commit. An operator change waits up to ten seconds for the exclusive row lock. If it times out, check status before retrying. Repeating the same mode preserves the original start time. Inspect `public.pga_export_windows` for current windows and `public.pga_access_events` in ID order for changes. The actor is the database login. Keep operator attribution in your deployment logs if you share a migration login. These records are outside project archives. Reconcile them from your control database backup before reopening a recovered service.
 
 ### Owner incident controls
@@ -628,20 +630,36 @@ Run `mise run platform projects monitor` with Docker Compose to test the full op
 
 ### Connect the operator dashboard
 
-1. On a trusted private host, apply [002-monitoring.sql](migrations/002-monitoring.sql) after migration 017. Reapply this optional view before updating the collector. It adds an index for recent SQL admissions. Schedule the index build during a quiet period because it blocks event writes. Create a dedicated login with database connect, public schema usage and `GRANT SELECT ON public.pga_health TO observer`. Ensure it inherits no other data access. Keep the view owner separate. This optional view returns one row across all teams.
+1. On a trusted private host, apply [002-monitoring.sql](migrations/002-monitoring.sql) after migration 019. Reapply this optional view before updating the collector. It adds an index for recent SQL admissions. Schedule the index build during a quiet period because it blocks event writes. Create a dedicated login with database connect, public schema usage and `GRANT SELECT ON public.pga_health TO observer`. Ensure it inherits no other data access. Keep the view owner separate. This optional view returns one row across all teams.
 2. Supply `PGARBOR_METRICS_DSN` for the reader and a dedicated random `GF_SECURITY_ADMIN_PASSWORD` from a secret manager. Use verified TLS for a remote database. Set `PGARBOR_CONTROL_NETWORK` to an existing private Docker network that can reach PostgreSQL. It defaults to `pgarbor-private`. Only trusted operator services may share that network. The collector serves unauthenticated metrics on port 9464 inside its networks.
 3. Run `mise run platform monitor`. Open [Project operations](http://127.0.0.1:3001/d/pgarbor-projects) and sign in as admin. Only Grafana publishes a host port, bound to IPv4 loopback. Stop with Ctrl+C. Treat Docker access and Compose output as privileged. Credentials are in the container environment.
-4. The [collector](ops/collector.yaml) reads the aggregate view every ten seconds. [Prometheus](ops/prometheus.yml) scrapes every five seconds, retaining fifteen gauges with fixed labels. Snapshot storage measures file payloads only. The query scans projects and aggregates the last 15 minutes of SQL admissions. Measure its cost before increasing pilot limits.
+4. The [collector](ops/collector.yaml) reads the aggregate view every ten seconds. [Prometheus](ops/prometheus.yml) scrapes every five seconds, retaining nineteen gauges with fixed labels. Snapshot storage measures file payloads only. The query scans projects, checks the latest owner revision per current organization and aggregates the last 15 minutes of SQL admissions. Measure its cost before increasing pilot limits.
 
 | Alert | Operator response |
 | --- | --- |
 | ProjectMetricsStale | Check scrape status, database connectivity, reader grants and clock synchronization. An absent sample or one over 45 seconds old must persist for 30 seconds. Treat other values as unknown until fresh data arrives. |
+| OrganizationOwnerPauseExtended | After 24 hours, check with the owner whether the incident is ongoing. Pauses require manual release. An operator window blocks owner changes. |
 | ProjectQueueStalled | Check worker availability, queue attempts and disk space when the oldest queued project exceeds two minutes. Confirm recovery from the ready count and project events before retrying. |
 | ProjectProvisioningFailed | Review the last 15 minutes of worker logs and grant changes. Access revocation can intentionally fail queued work. Never bypass authorization to clear an alert. |
 | ServerSqlRunnerUnavailable | Critical at two unusable responses in 15 minutes. Check the runner process, Unix socket, transport deadlines and image compatibility. Pause new requests if service is unreliable. |
 | ServerSqlRunnerBusy | Warning at five busy responses in 15 minutes. Look for competing requests, stagger retries and check the single active job before expanding capacity. |
 | ServerSqlRunsStopped | Warning at three stopped executions in 15 minutes. Check container startup, engine deadlines, output size and resource pressure. |
 | ServerSqlOutcomeMissing | Check runner availability, recent deployments, access revocations during execution and final event writes. Use the [ledger](#organization-ledger) to reconcile the affected month. Never infer success from the alert clearing. |
+
+The export-only total (`pgarbor_paused_orgs`) counts each current organization once. `pgarbor_owner_pauses` and `pgarbor_operator_pauses` can overlap. Stack-wide restrictions are separate. The 24-hour warning uses `pgarbor_owner_pauses_over_day` and requires a sample less than 45 seconds old. A stale sample can clear the warning while restrictions remain.
+
+To identify affected organizations, run this query privately as the control database owner. Keep IDs out of alert payloads and shared logs. Verify each result with the [organization status command](#organization-export-windows) before coordinating recovery.
+
+```sql
+SELECT o.id, p.at
+FROM public.organization o
+CROSS JOIN LATERAL (
+  SELECT paused, at FROM public.pga_owner_pauses
+  WHERE organization=o.id ORDER BY revision DESC LIMIT 1
+) p
+WHERE p.paused AND p.at <= now() - interval '24 hours'
+ORDER BY p.at;
+```
 
 The SQL panels count runs by admission time across the fleet. The three new runner alerts require samples less than 45 seconds from the Prometheus clock. A quiet window or a stale collector can clear an alert. Confirm recovery with an authorized test on a disposable project. Revisit the pilot thresholds as traffic grows.
 
@@ -661,7 +679,7 @@ Each server instance attempts one event per group per minute, with two in flight
 
 ### Send fleet metrics to Datadog
 
-Enable this only for an operator-owned [Datadog US1 OTLP metrics intake](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest/metrics/). The [relay](ops/datadog.yaml) scrapes the collector every ten seconds. It exports the fifteen fleet gauges over HTTPS with only the service name and fleet alias as resource attributes. A fleet spans **all teams**. Never connect a customer's account here. Check ingestion costs before enabling delivery.
+Enable this only for an operator-owned [Datadog US1 OTLP metrics intake](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest/metrics/). The [relay](ops/datadog.yaml) scrapes the collector every ten seconds. It exports the nineteen fleet gauges over HTTPS with only the service name and fleet alias as resource attributes. A fleet spans **all teams**. Never connect a customer's account here. Check ingestion costs before enabling delivery.
 
 Keep the dashboard settings above. Store a dedicated API key as 32 lowercase hexadecimal characters without a trailing newline (use `printf %s`) in a regular file outside the checkout. Grant the collector user (UID 10001) read access and restrict access to its parent directory. Choose a unique opaque alias starting with a letter and containing up to 32 lowercase letters, digits or hyphens. Keep customer and project names out of it.
 
