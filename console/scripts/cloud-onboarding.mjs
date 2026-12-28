@@ -45,6 +45,20 @@ try {
   await page.getByLabel("SQL query").fill("SELECT sum(tickets) FROM sales;");
   await click("Run");
   await expect(page.locator("td").first()).toHaveText("3515");
+  await click("Export rows");
+  const [exportedResult] = await Promise.all([
+    page.waitForEvent("download"),
+    click("Download JSON"),
+  ]);
+  const payload = JSON.parse(
+    await readFile(await exportedResult.path(), "utf8"),
+  );
+  await exportedResult.delete();
+  expect(payload.rows).toEqual([["3515"]]);
+  expect(payload.exported).toBe(1);
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toBeHidden();
+  console.log("Cloud SQL result download passed");
   const editor = page.getByLabel("SQL query");
   const library = page.getByRole("dialog");
   const draft = "UPDATE sales SET tickets = 0;";

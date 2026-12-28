@@ -791,24 +791,6 @@ function Workspace({
                         <Clock3 />
                         {history.find((entry) => !entry.job.snapshot)?.ms} ms
                       </span>
-                      <Button
-                        size="icon-sm"
-                        variant="ghost"
-                        aria-label="Download all loaded rows as JSON"
-                        onClick={() => {
-                          const a = document.createElement("a");
-                          a.href = URL.createObjectURL(
-                            new Blob([JSON.stringify(result, null, 2)], {
-                              type: "application/json",
-                            }),
-                          );
-                          a.download = active + ".json";
-                          a.click();
-                          setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-                        }}
-                      >
-                        <Download />
-                      </Button>
                     </>
                   )}
                 </div>
