@@ -844,11 +844,20 @@ pub struct ValuesScan {
     pub filter: Option<BoundExpr>,
     /// `*VALUES*`, or that with a number where the plan has several.
     pub alias: String,
+    /// `true` when every cell in `rows` is a plain `ExprKind::Const(_)` (excluding `regclass`
+    /// constants, which carry relation dependencies). Planner passes skip O(N) AST walks over
+    /// `rows` when this is set. Any pass that replaces `rows` with non-const expressions must
+    /// clear this to `false`.
+    pub all_const: bool,
 }
 
 impl ValuesScan {
     pub fn new(rows: Vec<Vec<BoundExpr>>, filter: Option<BoundExpr>) -> ValuesScan {
-        ValuesScan { rows, filter, alias: "*VALUES*".to_string() }
+        ValuesScan { rows, filter, alias: "*VALUES*".to_string(), all_const: false }
+    }
+
+    pub fn new_const_checked(rows: Vec<Vec<BoundExpr>>, filter: Option<BoundExpr>, all_const: bool) -> ValuesScan {
+        ValuesScan { rows, filter, alias: "*VALUES*".to_string(), all_const }
     }
 }
 

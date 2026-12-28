@@ -792,3 +792,138 @@ fn wave26_zero_alloc_scan_overlay_overflow_limit_and_read_view() {
         "expected Buffers line in EXPLAIN (ANALYZE, BUFFERS), got: {exp_text:?}"
     );
 }
+
+#[test]
+fn wave27_reused_row_and_values_fast_path() {
+    let db = Database::in_memory().unwrap();
+    let mut s = db.session("main", SessionOptions::default()).unwrap();
+
+    // 1. Plain scalar fold + mid-stream fallback (short rows from ADD COLUMN DEFAULT) + wide text.
+    let big = "W".repeat(12_000);
+    s.simple_query(&format!(
+        "CREATE TABLE w27_t (id int, i8 bigint, f8 float8, pad text);
+         INSERT INTO w27_t
+         SELECT CASE WHEN g % 10 = 0 THEN NULL ELSE g END,
+                g::bigint,
+                g::float8,
+                CASE WHEN g = 1 THEN '{big}' ELSE 'p-' || g::text END
+         FROM generate_series(1, 2000) g;
+         ALTER TABLE w27_t ADD COLUMN extra int DEFAULT 7;
+         INSERT INTO w27_t VALUES (2001, 2001, 2001.0, 'after-alter', 11), (2002, NULL, NULL, 'null-after', NULL);
+         ANALYZE w27_t;"
+    ))
+    .unwrap();
+
+    // Expected sums:
+    // id: sum(1..=2000) - sum(10,20..2000) = 2001000 - 201000 = 1800000; + 2001 + 2002 = 1804003
+    // count(id) = 1800 + 2 = 1802
+    // extra: 2000 * 7 + 11 = 14011
+    let r = s
+        .query("SELECT count(*), count(id), sum(id), min(id), max(id) FROM w27_t", &[])
+        .unwrap();
+    assert_eq!(
+        r.rows(),
+        &[vec![
+            Datum::Int8(2002),
+            Datum::Int8(1802),
+            Datum::Int8(1_804_003),
+            Datum::Int4(1),
+            Datum::Int4(2002),
+        ]]
+    );
+    let r_count = s.query("SELECT count(*) FROM w27_t", &[]).unwrap();
+    assert_eq!(r_count.rows(), &[vec![Datum::Int8(2002)]]);
+    let r_extra = s.query("SELECT count(*), sum(extra) FROM w27_t", &[]).unwrap();
+    assert_eq!(r_extra.rows(), &[vec![Datum::Int8(2002), Datum::Int8(14_011)]]);
+    let r_having = s.query("SELECT count(*), sum(id) FROM w27_t HAVING count(*) > 5000", &[]).unwrap();
+    assert!(r_having.rows().is_empty());
+    let r_lim0 = s.query("SELECT count(*), sum(id) FROM w27_t LIMIT 0", &[]).unwrap();
+    assert!(r_lim0.rows().is_empty());
+    let r_lim1 = s.query("SELECT count(*), sum(id) FROM w27_t LIMIT 1", &[]).unwrap();
+    assert_eq!(r_lim1.rows(), &[vec![Datum::Int8(2002), Datum::Int8(1_804_003)]]);
+
+    // 2. EXPLAIN (ANALYZE, BUFFERS) reports exact rows=2002, loops=1, and Buffers: on both
+    //    count(*) and count(*), sum(id) fast-fold paths.
+    for q in [
+        "EXPLAIN (ANALYZE, BUFFERS) SELECT count(*) FROM w27_t",
+        "EXPLAIN (ANALYZE, BUFFERS) SELECT count(*), sum(id) FROM w27_t",
+        "EXPLAIN (ANALYZE, BUFFERS) SELECT count(*), sum(extra) FROM w27_t",
+    ] {
+        let exp = s.query(q, &[]).unwrap();
+        let lines: Vec<String> = exp
+            .rows()
+            .iter()
+            .filter_map(|row| match &row[0] {
+                Datum::Text(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        let joined = lines.join("\n");
+        assert!(joined.contains("rows=2002.00 loops=1"), "expected rows=2002.00 loops=1 in:\n{joined}");
+        assert!(joined.contains("Buffers:"), "expected Buffers: in:\n{joined}");
+    }
+
+    // 3. Overflow semantics on fold_plain_scalar (float8 sum/avg 22003, int8 -> numeric).
+    s.simple_query(
+        "CREATE TABLE w27_ovf_f8 (x float8);
+         INSERT INTO w27_ovf_f8 VALUES (1e308), (1e308);
+         CREATE TABLE w27_ovf_i8 (x bigint);
+         INSERT INTO w27_ovf_i8 VALUES (9223372036854775807), (9223372036854775807);
+         CREATE TABLE w27_empty (x int);
+         CREATE TABLE w27_nulls (x int, f float8);
+         INSERT INTO w27_nulls VALUES (NULL, NULL), (NULL, NULL);",
+    )
+    .unwrap();
+    assert_eq!(s.simple_query("SELECT sum(x) FROM w27_ovf_f8").unwrap_err().sqlstate.code(), "22003");
+    assert_eq!(s.simple_query("SELECT avg(x) FROM w27_ovf_f8").unwrap_err().sqlstate.code(), "22003");
+    assert_eq!(
+        s.query("SELECT sum(x)::text FROM w27_ovf_i8", &[]).unwrap().rows(),
+        &[vec![Datum::Text("18446744073709551614".into())]]
+    );
+    assert_eq!(
+        s.query("SELECT count(*), sum(x), avg(x), min(x), max(x) FROM w27_empty", &[]).unwrap().rows(),
+        &[vec![Datum::Int8(0), Datum::Null, Datum::Null, Datum::Null, Datum::Null]]
+    );
+    assert_eq!(
+        s.query("SELECT count(*), count(x), sum(x), sum(f), min(f), max(f) FROM w27_nulls", &[]).unwrap().rows(),
+        &[vec![Datum::Int8(2), Datum::Int8(0), Datum::Null, Datum::Null, Datum::Null, Datum::Null]]
+    );
+
+    // 4. Single-int-key HashAgg via next_into.
+    s.simple_query(
+        "CREATE TABLE w27_grp (k int, v int);
+         INSERT INTO w27_grp SELECT g % 50, g FROM generate_series(1, 5000) g;
+         INSERT INTO w27_grp VALUES (NULL, 100), (NULL, 50);",
+    )
+    .unwrap();
+    let grp = s
+        .query("SELECT k, count(*), sum(v) FROM w27_grp GROUP BY k ORDER BY k NULLS LAST", &[])
+        .unwrap();
+    assert_eq!(grp.rows().len(), 51);
+    assert_eq!(
+        grp.rows().last().unwrap(),
+        &vec![Datum::Null, Datum::Int8(2), Datum::Int8(150)]
+    );
+
+    // 5. Constant and mixed VALUES fast paths with NULLs, text, filter, and LIMIT.
+    let vals_const = s
+        .query("SELECT a, b FROM (VALUES (1, 'a'), (2, NULL), (3, 'c'), (4, 'd')) AS t(a, b) WHERE a >= 2 LIMIT 2", &[])
+        .unwrap();
+    assert_eq!(
+        vals_const.rows(),
+        &[
+            vec![Datum::Int4(2), Datum::Null],
+            vec![Datum::Int4(3), Datum::Text("c".into())],
+        ]
+    );
+    let vals_mixed = s
+        .query("SELECT a, b FROM (VALUES (1, 10 + 1), (2, NULL), (3, 30 + 3)) AS t(a, b) WHERE a <> 2", &[])
+        .unwrap();
+    assert_eq!(
+        vals_mixed.rows(),
+        &[
+            vec![Datum::Int4(1), Datum::Int4(11)],
+            vec![Datum::Int4(3), Datum::Int4(33)],
+        ]
+    );
+}

@@ -62,6 +62,9 @@ use crate::index::unread_attnum;
 
 /// Simplify one expression (module docs).
 pub fn simplify_expr(st: &mut PlannerState, mut e: BoundExpr) -> Result<BoundExpr> {
+    if matches!(e.kind, ExprKind::Const(_)) {
+        return Ok(e);
+    }
     let ctx = st.ctx;
     // An expression over a grouping expression reads its value (PostgreSQL does from the parser on), so folding must
     // not reach into it: `NOT (NOT a)` over `GROUP BY NOT a` is not `a`. A marker stands for it meanwhile.

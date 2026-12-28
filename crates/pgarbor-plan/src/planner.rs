@@ -679,13 +679,22 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             rows_node(st, scan, lp, kind, rows, cost::CPU_TUPLE_COST, called * cost::CPU_OPERATOR_COST)
         }
         ScanSource::Values { rows } => {
+            let mut all_const = true;
             let mut cells = Vec::with_capacity(rows.len());
             for row in rows {
-                cells.push(subplan::process_sublinks_in(st, row.clone())?);
+                if row.iter().all(crate::build_dml::is_plain_const) {
+                    cells.push(row.clone());
+                } else {
+                    let planned = subplan::process_sublinks_in(st, row.clone())?;
+                    if all_const && planned.iter().any(|c| !crate::build_dml::is_plain_const(c)) {
+                        all_const = false;
+                    }
+                    cells.push(planned);
+                }
             }
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let est_rows = scan_rows(st, scan, &quals)?;
-            let kind = NodeKind::ValuesScan(ValuesScan::new(cells, qual_order::filter(st, quals)));
+            let kind = NodeKind::ValuesScan(ValuesScan::new_const_checked(cells, qual_order::filter(st, quals), all_const));
             rows_node(st, scan, lp, kind, est_rows, cost::CPU_OPERATOR_COST + cost::CPU_TUPLE_COST, 0.0)
         }
         ScanSource::Cte { cte_id } => {
@@ -2021,6 +2030,241 @@ mod tests {
         let restricted = super::push_into_subquery(&mut st, (0, 2), &mut quals, &child_scan)?;
         assert!(restricted.is_some());
         assert_eq!(quals, vec![lateral_qual], "lateral join qual must stay on Subquery Scan");
+        Ok(())
+    }
+
+    fn find_values_scan(node: &crate::plan::PlanNode) -> Option<&crate::plan::ValuesScan> {
+        match &node.kind {
+            NodeKind::ValuesScan(v) => Some(v),
+            _ => node.children().into_iter().find_map(find_values_scan),
+        }
+    }
+
+    fn bind_sql_with_params(env: &CatalogEnv, sql: &str, declared_params: Vec<TypeId>) -> Result<BindOutput> {
+        let raw = parse_one(sql)?;
+        let bind_ctx = BindContext {
+            env,
+            session: BindSession { database: "postgres".to_string() },
+            io_config: IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params,
+            transform_null_equals: false,
+        };
+        bind(&raw, &bind_ctx)
+    }
+
+    fn plan_ctx_with_params(env: &CatalogEnv, param_types: Vec<TypeId>) -> PlanContext<'_> {
+        PlanContext {
+            env,
+            param_types,
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        }
+    }
+
+    #[test]
+    fn values_scan_all_const_classification_and_explain_parity() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let ddl = bind_sql(&env, "create table b_bulk (id int4, val text)")?;
+        let spec = match ddl.statement {
+            BoundStatement::CreateTable(spec) => spec,
+            _ => return Err(PgError::internal("expected CREATE TABLE")),
+        };
+        let (_res, env) = testing::run(&mut kv, &env, |t| t.create_table(&spec).map(|_| ()))?;
+
+        // Backward compatibility: ValuesScan::new defaults all_const to false.
+        let compat = crate::plan::ValuesScan::new(Vec::new(), None);
+        assert!(!compat.all_const);
+
+        // Pure constant INSERT ... VALUES -> all_const = true.
+        let bound_const = bind_sql(&env, "insert into b_bulk (id, val) values (1, 'a'), (2, 'b')")?;
+        let plan_const = crate::plan(&bound_const.statement, &plan_ctx(&env))?;
+        let vs_const = find_values_scan(&plan_const.root)
+            .ok_or_else(|| PgError::internal("expected ValuesScan"))?;
+        assert!(vs_const.all_const, "pure constant INSERT VALUES must set all_const = true");
+
+        // Constant-foldable expression (1 + 2) -> folds to Const -> all_const = true.
+        let bound_fold = bind_sql(&env, "insert into b_bulk (id, val) values (1 + 2, 'a'), (4, 'b')")?;
+        let plan_fold = crate::plan(&bound_fold.statement, &plan_ctx(&env))?;
+        let vs_fold = find_values_scan(&plan_fold.root)
+            .ok_or_else(|| PgError::internal("expected ValuesScan"))?;
+        assert!(vs_fold.all_const, "constant-folded INSERT VALUES must set all_const = true");
+
+        // Volatile call -> all_const = false.
+        let bound_vol = bind_sql(&env, "insert into b_bulk (id, val) values (1, 'a'), (2, random()::text)")?;
+        let plan_vol = crate::plan(&bound_vol.statement, &plan_ctx(&env))?;
+        let vs_vol = find_values_scan(&plan_vol.root)
+            .ok_or_else(|| PgError::internal("expected ValuesScan"))?;
+        assert!(!vs_vol.all_const, "volatile call must set all_const = false");
+
+        // Param -> all_const = false.
+        let bound_param = bind_sql_with_params(&env, "insert into b_bulk (id, val) values ($1, 'a'), (2, 'b')", vec![TypeId::INT4])?;
+        let plan_param = crate::plan(&bound_param.statement, &plan_ctx_with_params(&env, vec![TypeId::INT4]))?;
+        let vs_param = find_values_scan(&plan_param.root)
+            .ok_or_else(|| PgError::internal("expected ValuesScan"))?;
+        assert!(!vs_param.all_const, "Param must set all_const = false");
+
+        // SubPlan -> all_const = false.
+        let bound_sub = bind_sql(&env, "insert into b_bulk (id, val) values ((select 1), 'a'), (2, 'b')")?;
+        let plan_sub = crate::plan(&bound_sub.statement, &plan_ctx(&env))?;
+        let vs_sub = find_values_scan(&plan_sub.root)
+            .ok_or_else(|| PgError::internal("expected ValuesScan"))?;
+        assert!(!vs_sub.all_const, "SubPlan must set all_const = false");
+
+        // regclass constant -> all_const = false and records relation dependency.
+        let ddl_reg = bind_sql(&env, "create table reg_t (r regclass)")?;
+        let spec_reg = match ddl_reg.statement {
+            BoundStatement::CreateTable(spec) => spec,
+            _ => return Err(PgError::internal("expected CREATE TABLE")),
+        };
+        let (_res_reg, env) = testing::run(&mut kv, &env, |t| t.create_table(&spec_reg).map(|_| ()))?;
+        let b_bulk_oid = match &bound_const.statement {
+            BoundStatement::Insert(ins) => ins.target.oid,
+            _ => return Err(PgError::internal("expected INSERT")),
+        };
+        let bound_reg = bind_sql(&env, "insert into reg_t (r) values ('reg_t'::regclass), ('b_bulk'::regclass)")?;
+        let plan_reg = crate::plan(&bound_reg.statement, &plan_ctx(&env))?;
+        let vs_reg = find_values_scan(&plan_reg.root)
+            .ok_or_else(|| PgError::internal("expected ValuesScan"))?;
+        assert!(!vs_reg.all_const, "regclass constants must set all_const = false so deps are recorded");
+        assert!(plan_reg.deps.relations.contains(&b_bulk_oid), "regclass constant must record referenced relation dep");
+
+        // SELECT FROM VALUES: pure const with WHERE filter keeps all_const = true and finalizes filter.
+        let bound_sel_const = bind_sql(&env, "select id, val from (values (1, 'a'), (2, 'b')) as v(id, val) where id > 1")?;
+        let plan_sel_const = crate::plan(&bound_sel_const.statement, &plan_ctx(&env))?;
+        let vs_sel_const = find_values_scan(&plan_sel_const.root)
+            .ok_or_else(|| PgError::internal("expected ValuesScan"))?;
+        assert!(vs_sel_const.all_const);
+        assert!(vs_sel_const.filter.is_some(), "VALUES filter must still be preserved");
+
+        // SELECT FROM VALUES: correlated Var -> all_const = false.
+        let bound_var = bind_sql(&env, "select b.id from b_bulk b join lateral (select x from (values (b.id), (2)) as v(x)) s on true")?;
+        let plan_var = crate::plan(&bound_var.statement, &plan_ctx(&env))?;
+        let vs_var = find_values_scan(&plan_var.root)
+            .ok_or_else(|| PgError::internal("expected ValuesScan"))?;
+        assert!(!vs_var.all_const, "correlated Var in VALUES must set all_const = false");
+
+        // SELECT FROM VALUES: non-const expression / Param / SubPlan -> all_const = false.
+        let bound_expr = bind_sql(&env, "select x from (values (1), (random()::int4)) as v(x)")?;
+        let plan_expr = crate::plan(&bound_expr.statement, &plan_ctx(&env))?;
+        let vs_expr = find_values_scan(&plan_expr.root)
+            .ok_or_else(|| PgError::internal("expected ValuesScan"))?;
+        assert!(!vs_expr.all_const);
+
+        // EXPLAIN (VERBOSE, COSTS ON) matches identically with all_const = true vs all_const = false.
+        let mut explain_ctx = plan_ctx(&env);
+        explain_ctx.options.for_explain = true;
+        let mut plan_fast = crate::plan(&bound_const.statement, &explain_ctx)?;
+        let mut plan_slow = plan_fast.clone();
+        if let NodeKind::ModifyTable(m) = &mut plan_slow.root.kind {
+            if let NodeKind::ValuesScan(vs) = &mut m.input.kind {
+                assert!(vs.all_const);
+                vs.all_const = false;
+            }
+        }
+        let explain_opts = pgarbor_sql::ir::ExplainOptions {
+            verbose: true,
+            costs: true,
+            ..pgarbor_sql::ir::ExplainOptions::default()
+        };
+        let session = crate::explain_fmt::ExplainSession {
+            planner: PlanOptions::default(),
+            settings: Vec::new(),
+            query_id: None,
+            planning: crate::explain_fmt::PlanningUsage::default(),
+            io_timing: false,
+        };
+        let out_fast = crate::explain_plan(&plan_fast, &explain_opts, &session)?;
+        let out_slow = crate::explain_plan(&plan_slow, &explain_opts, &session)?;
+        assert_eq!(out_fast, out_slow, "EXPLAIN (VERBOSE, COSTS ON) must match identically");
+        // Also ensure plan_fast itself is unchanged and valid.
+        if let NodeKind::ModifyTable(m) = &mut plan_fast.root.kind {
+            assert!(matches!(&m.input.kind, NodeKind::ValuesScan(vs) if vs.all_const));
+        }
+
+        // Same EXPLAIN check for SELECT FROM VALUES with filter.
+        let plan_sel_fast = crate::plan(&bound_sel_const.statement, &explain_ctx)?;
+        let mut plan_sel_slow = plan_sel_fast.clone();
+        if let NodeKind::ValuesScan(vs) = &mut plan_sel_slow.root.kind {
+            assert!(vs.all_const);
+            vs.all_const = false;
+        }
+        let sel_out_fast = crate::explain_plan(&plan_sel_fast, &explain_opts, &session)?;
+        let sel_out_slow = crate::explain_plan(&plan_sel_slow, &explain_opts, &session)?;
+        assert_eq!(sel_out_fast, sel_out_slow, "SELECT VALUES EXPLAIN (VERBOSE, COSTS ON) must match identically");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_bulk_insert_50k_values_plan() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let ddl = bind_sql(&env, "create table b_bulk (id int4, val text)")?;
+        let spec = match ddl.statement {
+            BoundStatement::CreateTable(spec) => spec,
+            _ => return Err(PgError::internal("expected CREATE TABLE")),
+        };
+        let (_res, env) = testing::run(&mut kv, &env, |t| t.create_table(&spec).map(|_| ()))?;
+        let bound = bind_sql(&env, "insert into b_bulk (id, val) values (1, 'v1')")?;
+        let mut ins = match bound.statement {
+            BoundStatement::Insert(ins) => ins,
+            _ => return Err(PgError::internal("expected INSERT")),
+        };
+        let rows: Vec<Vec<pgarbor_sql::ir::BoundExpr>> = (1..=50_000i32)
+            .map(|i| {
+                vec![
+                    pgarbor_sql::ir::BoundExpr::constant(pgarbor_types::Datum::Int4(i), TypeId::INT4),
+                    pgarbor_sql::ir::BoundExpr::constant(pgarbor_types::Datum::Text(format!("v{i}")), TypeId::TEXT),
+                ]
+            })
+            .collect();
+        let mut clone_times = Vec::with_capacity(9);
+        for _ in 0..9 {
+            let t0 = std::time::Instant::now();
+            let c = rows.to_vec();
+            clone_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            drop(c);
+        }
+        clone_times.sort_by(f64::total_cmp);
+
+        ins.source = pgarbor_sql::ir::InsertSource::Values(rows);
+        let stmt = BoundStatement::Insert(ins);
+        // Warmup
+        let _ = crate::plan(&stmt, &plan_ctx(&env))?;
+        let mut times = Vec::with_capacity(9);
+        let mut plan_only_times = Vec::with_capacity(9);
+        let mut drop_times = Vec::with_capacity(9);
+        for _ in 0..9 {
+            let t0 = std::time::Instant::now();
+            let p = crate::plan(&stmt, &plan_ctx(&env))?;
+            let t1 = std::time::Instant::now();
+            drop(p);
+            let t2 = std::time::Instant::now();
+            plan_only_times.push((t1 - t0).as_secs_f64() * 1000.0);
+            drop_times.push((t2 - t1).as_secs_f64() * 1000.0);
+            times.push((t2 - t0).as_secs_f64() * 1000.0);
+        }
+        times.sort_by(f64::total_cmp);
+        plan_only_times.sort_by(f64::total_cmp);
+        drop_times.sort_by(f64::total_cmp);
+        let mut explain_ctx = plan_ctx(&env);
+        explain_ctx.options.for_explain = true;
+        let _ = crate::plan(&stmt, &explain_ctx)?;
+        let mut etimes = Vec::with_capacity(9);
+        for _ in 0..9 {
+            let t0 = std::time::Instant::now();
+            let _ = crate::plan(&stmt, &explain_ctx)?;
+            etimes.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        etimes.sort_by(f64::total_cmp);
+        eprintln!("rows.to_vec() floor (no drop): median={:.3} ms", clone_times[4]);
+        eprintln!("AFTER plan 50k INSERT (plan only): median={:.3} ms (min={:.3} max={:.3})", plan_only_times[4], plan_only_times[0], plan_only_times[8]);
+        eprintln!("AFTER plan 50k INSERT (drop only): median={:.3} ms", drop_times[4]);
+        eprintln!("AFTER plan 50k INSERT (plan+drop): median={:.3} ms (min={:.3} max={:.3})", times[4], times[0], times[8]);
+        eprintln!("AFTER plan 50k INSERT (for_explain=true, plan+drop): median={:.3} ms (min={:.3} max={:.3})", etimes[4], etimes[0], etimes[8]);
         Ok(())
     }
 }

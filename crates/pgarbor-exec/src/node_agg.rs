@@ -1097,6 +1097,225 @@ impl FastAggSpec {
         }
     }
 
+    /// If every spec is either `CountStar` or references the exact same direct input column,
+    /// returns `Ok(Some(col))` (`None` = `CountStar` only). Returns `Err(())` if ineligible.
+    fn single_col_of_specs(specs: &[FastAggSpec]) -> std::result::Result<Option<usize>, ()> {
+        let mut col: Option<usize> = None;
+        for spec in specs {
+            let arg = match *spec {
+                FastAggSpec::CountStar => continue,
+                FastAggSpec::CountCol { arg }
+                | FastAggSpec::SumInt4 { arg }
+                | FastAggSpec::SumInt8 { arg }
+                | FastAggSpec::SumFloat8 { arg }
+                | FastAggSpec::AvgInt4 { arg }
+                | FastAggSpec::AvgInt8 { arg }
+                | FastAggSpec::AvgFloat8 { arg }
+                | FastAggSpec::MinInt4 { arg }
+                | FastAggSpec::MaxInt4 { arg }
+                | FastAggSpec::MinInt8 { arg }
+                | FastAggSpec::MaxInt8 { arg }
+                | FastAggSpec::MinFloat8 { arg }
+                | FastAggSpec::MaxFloat8 { arg } => arg,
+            };
+            match arg {
+                FastArg::Col(c) => match col {
+                    None => col = Some(c),
+                    Some(prev) if prev == c => {}
+                    Some(_) => return Err(()),
+                },
+                _ => return Err(()),
+            }
+        }
+        Ok(col)
+    }
+
+    /// Step an unboxed scalar value decoded directly from v1 tuple bytes `(tag, bits)`.
+    /// Returns `Ok(false)` when `tag` does not match the expected type (caller falls back to
+    /// `next_into` without consuming this row).
+    #[inline]
+    fn step_scalar(self, acc: &mut FastAgg, tag: u8, bits: u64) -> Result<bool> {
+        match (self, acc) {
+            (Self::CountStar, FastAgg::Count { n }) => *n += 1,
+            (Self::CountCol { .. }, FastAgg::Count { n }) => {
+                if tag != 0x00 {
+                    *n += 1;
+                }
+            }
+            (Self::SumInt4 { .. }, FastAgg::SumInt4 { sum, has }) => match tag {
+                0x00 => {}
+                0x04 => {
+                    *sum += i128::from(bits as u32 as i32);
+                    *has = true;
+                }
+                _ => return Ok(false),
+            },
+            (Self::SumInt8 { .. }, FastAgg::SumInt8 { sum, has, overflow }) => match tag {
+                0x00 => {}
+                0x05 => {
+                    let v = bits as i64;
+                    *has = true;
+                    if let Some(num) = overflow.as_mut() {
+                        **num = arith::add(num, &Numeric::from_i64(v))?;
+                    } else if let Some(s) = sum.checked_add(i128::from(v)) {
+                        *sum = s;
+                    } else {
+                        *overflow = Some(Box::new(arith::add(&Numeric::from_i128(*sum), &Numeric::from_i64(v))?));
+                    }
+                }
+                _ => return Ok(false),
+            },
+            (Self::AvgInt4 { .. }, FastAgg::AvgInt { sum, n, .. }) => match tag {
+                0x00 => {}
+                0x04 => {
+                    *sum += i128::from(bits as u32 as i32);
+                    *n += 1;
+                }
+                _ => return Ok(false),
+            },
+            (Self::AvgInt8 { .. }, FastAgg::AvgInt { sum, n, overflow }) => match tag {
+                0x00 => {}
+                0x05 => {
+                    let v = bits as i64;
+                    *n += 1;
+                    if let Some(num) = overflow.as_mut() {
+                        **num = arith::add(num, &Numeric::from_i64(v))?;
+                    } else if let Some(s) = sum.checked_add(i128::from(v)) {
+                        *sum = s;
+                    } else {
+                        *overflow = Some(Box::new(arith::add(&Numeric::from_i128(*sum), &Numeric::from_i64(v))?));
+                    }
+                }
+                _ => return Ok(false),
+            },
+            (Self::SumFloat8 { .. }, FastAgg::SumFloat8 { cur }) => match tag {
+                0x00 => {}
+                0x07 => {
+                    let v = f64::from_bits(bits);
+                    *cur = Some(match *cur {
+                        None => v,
+                        Some(s) => {
+                            let r = s + v;
+                            if r.is_infinite() && !s.is_infinite() && !v.is_infinite() {
+                                return Err(PgError::new(
+                                    SqlState::NUMERIC_VALUE_OUT_OF_RANGE,
+                                    "value out of range: overflow",
+                                ));
+                            }
+                            r
+                        }
+                    });
+                }
+                _ => return Ok(false),
+            },
+            (Self::AvgFloat8 { .. }, FastAgg::AvgFloat8 { n, sx, sxx }) => match tag {
+                0x00 => {}
+                0x07 => {
+                    let v = f64::from_bits(bits);
+                    let prev_n = *n as f64;
+                    let next_n = prev_n + 1.0;
+                    let next_sx = *sx + v;
+                    let mut next_sxx = *sxx;
+                    if *n > 0 {
+                        let tmp = v * next_n - next_sx;
+                        next_sxx += tmp * tmp / (next_n * prev_n);
+                        if next_sx.is_infinite() || next_sxx.is_infinite() {
+                            if !sx.is_infinite() && !v.is_infinite() {
+                                return Err(PgError::new(
+                                    SqlState::NUMERIC_VALUE_OUT_OF_RANGE,
+                                    "value out of range: overflow",
+                                ));
+                            }
+                            next_sxx = f64::NAN;
+                        }
+                    } else if v.is_nan() || v.is_infinite() {
+                        next_sxx = f64::NAN;
+                    }
+                    *n += 1;
+                    *sx = next_sx;
+                    *sxx = next_sxx;
+                }
+                _ => return Ok(false),
+            },
+            (Self::MinInt4 { .. }, FastAgg::MinInt4 { cur }) => match tag {
+                0x00 => {}
+                0x04 => {
+                    let v = bits as u32 as i32;
+                    if cur.is_none_or(|c| v <= c) {
+                        *cur = Some(v);
+                    }
+                }
+                _ => return Ok(false),
+            },
+            (Self::MaxInt4 { .. }, FastAgg::MaxInt4 { cur }) => match tag {
+                0x00 => {}
+                0x04 => {
+                    let v = bits as u32 as i32;
+                    if cur.is_none_or(|c| v >= c) {
+                        *cur = Some(v);
+                    }
+                }
+                _ => return Ok(false),
+            },
+            (Self::MinInt8 { .. }, FastAgg::MinInt8 { cur }) => match tag {
+                0x00 => {}
+                0x05 => {
+                    let v = bits as i64;
+                    if cur.is_none_or(|c| v <= c) {
+                        *cur = Some(v);
+                    }
+                }
+                _ => return Ok(false),
+            },
+            (Self::MaxInt8 { .. }, FastAgg::MaxInt8 { cur }) => match tag {
+                0x00 => {}
+                0x05 => {
+                    let v = bits as i64;
+                    if cur.is_none_or(|c| v >= c) {
+                        *cur = Some(v);
+                    }
+                }
+                _ => return Ok(false),
+            },
+            (Self::MinFloat8 { .. }, FastAgg::MinFloat8 { cur }) => match tag {
+                0x00 => {}
+                0x07 => {
+                    let v = f64::from_bits(bits);
+                    let replace = match *cur {
+                        None => true,
+                        Some(c) => {
+                            if v.is_nan() {
+                                c.is_nan()
+                            } else {
+                                c.is_nan() || v <= c
+                            }
+                        }
+                    };
+                    if replace {
+                        *cur = Some(v);
+                    }
+                }
+                _ => return Ok(false),
+            },
+            (Self::MaxFloat8 { .. }, FastAgg::MaxFloat8 { cur }) => match tag {
+                0x00 => {}
+                0x07 => {
+                    let v = f64::from_bits(bits);
+                    let replace = match *cur {
+                        None => true,
+                        Some(c) => v.is_nan() || (!c.is_nan() && v >= c),
+                    };
+                    if replace {
+                        *cur = Some(v);
+                    }
+                }
+                _ => return Ok(false),
+            },
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
     #[inline]
     fn step(self, acc: &mut FastAgg, row: &[Datum]) -> Result<()> {
         match (self, acc) {
@@ -2435,10 +2654,63 @@ impl AggregateOp {
     fn consume_fast_plain(&mut self, ex: &mut Executor) -> Result<()> {
         let Some(specs) = self.fast_plain.as_deref() else { return Ok(()) };
         let mut accs: Vec<FastAgg> = specs.iter().copied().map(FastAggSpec::init).collect();
-        while let Some(row) = self.input.next(ex)? {
-            ex.tick(&mut self.ticks)?;
-            for (spec, acc) in specs.iter().copied().zip(accs.iter_mut()) {
-                spec.step(acc, &row)?;
+        let mut finished = false;
+        if let Ok(single_col) = FastAggSpec::single_col_of_specs(specs) {
+            let folded = match (specs, accs.as_mut_slice()) {
+                ([FastAggSpec::CountStar], [FastAgg::Count { n }]) => {
+                    self.input.fold_plain_scalar(ex, None, &mut |_tag, _bits| {
+                        *n += 1;
+                        Ok(true)
+                    })?
+                }
+                ([FastAggSpec::CountStar, FastAggSpec::SumInt4 { .. }], [FastAgg::Count { n }, FastAgg::SumInt4 { sum, has }]) => {
+                    self.input.fold_plain_scalar(ex, single_col, &mut |tag, bits| {
+                        match tag {
+                            0x00 => {
+                                *n += 1;
+                                Ok(true)
+                            }
+                            0x04 => {
+                                *n += 1;
+                                *sum += i128::from(bits as u32 as i32);
+                                *has = true;
+                                Ok(true)
+                            }
+                            _ => Ok(false),
+                        }
+                    })?
+                }
+                _ => self.input.fold_plain_scalar(ex, single_col, &mut |tag, bits| {
+                    // Validate every spec before mutating any accumulator on mismatch.
+                    let all_ok = specs.iter().all(|s| match (*s, tag) {
+                        (FastAggSpec::CountStar | FastAggSpec::CountCol { .. }, _) => true,
+                        (FastAggSpec::SumInt4 { .. } | FastAggSpec::AvgInt4 { .. } | FastAggSpec::MinInt4 { .. } | FastAggSpec::MaxInt4 { .. }, 0x00 | 0x04) => true,
+                        (FastAggSpec::SumInt8 { .. } | FastAggSpec::AvgInt8 { .. } | FastAggSpec::MinInt8 { .. } | FastAggSpec::MaxInt8 { .. }, 0x00 | 0x05) => true,
+                        (FastAggSpec::SumFloat8 { .. } | FastAggSpec::AvgFloat8 { .. } | FastAggSpec::MinFloat8 { .. } | FastAggSpec::MaxFloat8 { .. }, 0x00 | 0x07) => true,
+                        _ => false,
+                    });
+                    if !all_ok {
+                        return Ok(false);
+                    }
+                    for (spec, acc) in specs.iter().copied().zip(accs.iter_mut()) {
+                        if !spec.step_scalar(acc, tag, bits)? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                })?,
+            };
+            if let Some((_consumed, done)) = folded {
+                finished = done;
+            }
+        }
+        if !finished {
+            let mut scratch = Row::new();
+            while self.input.next_into(ex, &mut scratch)? {
+                ex.tick(&mut self.ticks)?;
+                for (spec, acc) in specs.iter().copied().zip(accs.iter_mut()) {
+                    spec.step(acc, &scratch)?;
+                }
             }
         }
         let mut out = Vec::with_capacity(accs.len());
@@ -2476,8 +2748,9 @@ impl AggregateOp {
         let mut keys = std::mem::take(&mut self.fast_state.keys);
         let mut accs = std::mem::take(&mut self.fast_state.accs);
         let aggs_spec = spec.aggs.clone();
+        let mut row = Row::new();
 
-        while let Some(row) = self.input.next(ex)? {
+        while self.input.next_into(ex, &mut row)? {
             ex.tick(&mut self.ticks)?;
             let key = extract_int_key_datum(&row, key_col)?;
             let found = match key {

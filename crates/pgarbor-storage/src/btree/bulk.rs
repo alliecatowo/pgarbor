@@ -2,10 +2,11 @@
 #[allow(unused_imports)]
 use crate::btree::long_key::max_stored_key_len;
 use crate::btree::node::{
-    decode_node, encode_node, internal_spans, leaf_spans, max_inline_value,
-    node_capacity, span_key, underflow_threshold, InternalEntry, InternalNode, LeafEntry, LeafNode,
-    LeafValue, Node, INTERNAL_CELL_OVERHEAD, INTERNAL_HEADER_LEN, LEAF_CELL_OVERHEAD,
-    LEAF_HEADER_LEN, SLOT_LEN, VTAG_INLINE,
+    decode_node, encode_inline_leaf, encode_node, internal_cell_at, internal_child_for_header,
+    internal_header, internal_spans, leaf_cell_at, leaf_header, leaf_spans, leaf_spans_into,
+    max_inline_value, node_capacity, patch_internal_child_at, span_key, underflow_threshold,
+    InternalEntry, InternalNode, LeafEntry, LeafNode, LeafValue, Node, INTERNAL_CELL_OVERHEAD,
+    INTERNAL_HEADER_LEN, LEAF_CELL_OVERHEAD, LEAF_HEADER_LEN, SLOT_LEN, VTAG_INLINE,
 };
 #[allow(unused_imports)]
 use crate::btree::{delete::delete_sorted, insert::put, overflow::write_overflow};
@@ -54,12 +55,17 @@ fn max_key_in(src: &dyn PageSource, root: PageId) -> Result<Option<Vec<u8>>> {
         let page = src.read_page(id)?;
         match page.kind {
             PageKind::Leaf => {
-                let spans = leaf_spans(id, &page.payload)?;
-                return Ok(spans.last().map(|s| span_key(&page.payload, s).to_vec()));
+                let (nkeys, slots_end) = leaf_header(id, &page.payload)?;
+                if nkeys == 0 {
+                    return Ok(None);
+                }
+                let span = leaf_cell_at(id, &page.payload, slots_end, nkeys - 1, page.payload.len() <= u32::MAX as usize)?;
+                return Ok(Some(span_key(&page.payload, &span).to_vec()));
             }
             PageKind::Internal => {
-                let (_level, first_child, spans) = internal_spans(id, &page.payload)?;
-                id = spans.last().map_or(first_child, |s| s.child);
+                let (_level, _first_child, nkeys, slots_end) = internal_header(id, &page.payload)?;
+                let (last_child, _, _) = internal_cell_at(id, &page.payload, slots_end, nkeys - 1)?;
+                id = last_child;
             }
             _ => return Err(error::invalid_page(id, "expected a b-tree node")),
         }
@@ -70,24 +76,35 @@ fn max_key_in(src: &dyn PageSource, root: PageId) -> Result<Option<Vec<u8>>> {
 /// Return `(level, first_key)` of a non-empty tree root.
 fn tree_meta(src: &dyn PageSource, root: PageId) -> Result<(u16, Vec<u8>)> {
     let page = src.read_page(root)?;
-    let level = match page.kind {
-        PageKind::Leaf => 0,
-        PageKind::Internal => internal_spans(root, &page.payload)?.0,
+    let (level, mut id) = match page.kind {
+        PageKind::Leaf => {
+            let (nkeys, slots_end) = leaf_header(root, &page.payload)?;
+            if nkeys == 0 {
+                return Err(error::invalid_page(root, "empty leaf in subtree splice"));
+            }
+            let span = leaf_cell_at(root, &page.payload, slots_end, 0, page.payload.len() <= u32::MAX as usize)?;
+            return Ok((0, span_key(&page.payload, &span).to_vec()));
+        }
+        PageKind::Internal => {
+            let (lvl, first_child, _nkeys, _slots_end) = internal_header(root, &page.payload)?;
+            (lvl, first_child)
+        }
         _ => return Err(error::invalid_page(root, "expected a b-tree node")),
     };
-    let mut id = root;
+    drop(page);
     for _ in 0..64 {
         let p = src.read_page(id)?;
         match p.kind {
             PageKind::Leaf => {
-                let spans = leaf_spans(id, &p.payload)?;
-                let first = spans
-                    .first()
-                    .ok_or_else(|| error::invalid_page(id, "empty leaf in subtree splice"))?;
-                return Ok((level, span_key(&p.payload, first).to_vec()));
+                let (nkeys, slots_end) = leaf_header(id, &p.payload)?;
+                if nkeys == 0 {
+                    return Err(error::invalid_page(id, "empty leaf in subtree splice"));
+                }
+                let span = leaf_cell_at(id, &p.payload, slots_end, 0, p.payload.len() <= u32::MAX as usize)?;
+                return Ok((level, span_key(&p.payload, &span).to_vec()));
             }
             PageKind::Internal => {
-                let (_lvl, first_child, _spans) = internal_spans(id, &p.payload)?;
+                let (_lvl, first_child, _nkeys, _slots_end) = internal_header(id, &p.payload)?;
                 id = first_child;
             }
             _ => return Err(error::invalid_page(id, "expected a b-tree node")),
@@ -562,48 +579,33 @@ fn for_each_range_rec(
 }
 
 /// Encode a slice `range` of variable-width inline entries from a [`SortedRun::Packed`] straight
-/// into a single leaf page payload with zero per-entry heap allocations.
-fn encode_packed_leaf(run: &SortedRun, range: std::ops::Range<usize>, page_size: u32) -> Result<Vec<u8>> {
+/// into a single leaf page payload whose exact `total` byte length is already known.
+fn encode_packed_leaf(
+    key_offsets: &[u32],
+    val_offsets: &[u32],
+    keys: &[u8],
+    vals: &[u8],
+    range: std::ops::Range<usize>,
+    total: usize,
+    page_size: u32,
+) -> Result<Vec<u8>> {
     let count = range.len();
-    let mut total = LEAF_HEADER_LEN + count * SLOT_LEN;
-    for pos in range.clone() {
-        let (k, v) = run.entry_at(pos);
-        total += LEAF_CELL_OVERHEAD + k.len() + v.len();
-    }
     let cap = node_capacity(page_size);
-    if total > cap {
-        return Err(PgError::internal(format!("leaf node overflow: {total} bytes exceeds capacity {cap}")));
-    }
-    let nkeys = u16::try_from(count)
-        .map_err(|_| PgError::internal(format!("leaf node has {count} entries, more than u16 allows")))?;
-    let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(&nkeys.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    let slots_at = out.len();
-    out.resize(slots_at + SLOT_LEN * count, 0);
-    for (idx, pos) in range.enumerate() {
-        let (k, v) = run.entry_at(pos);
-        let cell_at = out.len();
-        let off = u16::try_from(cell_at)
-            .map_err(|_| PgError::internal(format!("leaf cell offset {cell_at} exceeds u16")))?;
-        let slot = slots_at + SLOT_LEN * idx;
-        out[slot..slot + SLOT_LEN].copy_from_slice(&off.to_le_bytes());
-        let klen_u16 = u16::try_from(k.len())
-            .map_err(|_| PgError::internal(format!("leaf key length {} exceeds u16", k.len())))?;
-        let vlen_u32 = u32::try_from(v.len())
-            .map_err(|_| PgError::internal(format!("leaf value length {} exceeds u32", v.len())))?;
-        out.extend_from_slice(&klen_u16.to_le_bytes());
-        out.push(VTAG_INLINE);
-        out.extend_from_slice(&vlen_u32.to_le_bytes());
-        out.extend_from_slice(k);
-        out.extend_from_slice(v);
-    }
-    debug_assert_eq!(out.len(), total);
-    Ok(out)
+    encode_inline_leaf(
+        count,
+        total,
+        cap,
+        range.map(|pos| {
+            (
+                &keys[key_offsets[pos] as usize..key_offsets[pos + 1] as usize],
+                &vals[val_offsets[pos] as usize..val_offsets[pos + 1] as usize],
+            )
+        }),
+    )
 }
 
 /// Encode a slice `range` of fixed-width entries straight into a single leaf page payload without
-/// per-entry `Vec<u8>` allocations.
+/// per-entry `Vec<u8>` allocations or redundant capacity checks.
 fn encode_fixed_leaf(
     bytes: &[u8],
     key_len: usize,
@@ -613,11 +615,15 @@ fn encode_fixed_leaf(
     page_size: u32,
 ) -> Result<Vec<u8>> {
     let count = range.len();
-    let entry_len = SLOT_LEN + LEAF_CELL_OVERHEAD + key_len + val_len;
+    let cell_stride = LEAF_CELL_OVERHEAD + stride;
+    let entry_len = SLOT_LEN + cell_stride;
     let total = LEAF_HEADER_LEN + count * entry_len;
     let cap = node_capacity(page_size);
     if total > cap {
         return Err(PgError::internal(format!("leaf node overflow: {total} bytes exceeds capacity {cap}")));
+    }
+    if total > usize::from(u16::MAX) {
+        return Err(PgError::internal(format!("leaf cell offset {total} exceeds u16")));
     }
     let nkeys = u16::try_from(count)
         .map_err(|_| PgError::internal(format!("leaf node has {count} entries, more than u16 allows")))?;
@@ -625,45 +631,370 @@ fn encode_fixed_leaf(
         .map_err(|_| PgError::internal(format!("leaf key length {key_len} exceeds u16")))?;
     let vlen_u32 = u32::try_from(val_len)
         .map_err(|_| PgError::internal(format!("leaf value length {val_len} exceeds u32")))?;
-    let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(&nkeys.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    let cell_stride = LEAF_CELL_OVERHEAD + stride;
-    let mut cell_at = LEAF_HEADER_LEN + SLOT_LEN * count;
-    for _ in 0..count {
-        let off = u16::try_from(cell_at)
-            .map_err(|_| PgError::internal(format!("leaf cell offset {cell_at} exceeds u16")))?;
-        out.extend_from_slice(&off.to_le_bytes());
-        cell_at += cell_stride;
-    }
     let klen_bytes = klen_u16.to_le_bytes();
     let vlen_bytes = vlen_u32.to_le_bytes();
+    let mut out = vec![0u8; total];
+    out[0..2].copy_from_slice(&nkeys.to_le_bytes());
+    let mut slot_pos = LEAF_HEADER_LEN;
+    let mut cell_pos = LEAF_HEADER_LEN + SLOT_LEN * count;
     let mut src_start = range.start * stride;
     for _ in 0..count {
-        let kv = &bytes[src_start..src_start + stride];
+        out[slot_pos..slot_pos + SLOT_LEN].copy_from_slice(&(cell_pos as u16).to_le_bytes());
+        slot_pos += SLOT_LEN;
+        out[cell_pos..cell_pos + 2].copy_from_slice(&klen_bytes);
+        out[cell_pos + 2] = VTAG_INLINE;
+        out[cell_pos + 3..cell_pos + 7].copy_from_slice(&vlen_bytes);
+        out[cell_pos + LEAF_CELL_OVERHEAD..cell_pos + cell_stride]
+            .copy_from_slice(&bytes[src_start..src_start + stride]);
         src_start += stride;
-        out.extend_from_slice(&klen_bytes);
-        out.push(VTAG_INLINE);
-        out.extend_from_slice(&vlen_bytes);
-        out.extend_from_slice(kv);
+        cell_pos += cell_stride;
     }
-    debug_assert_eq!(out.len(), total);
+    debug_assert_eq!(cell_pos, total);
     Ok(out)
 }
 
+/// Validate a [`SortedRun::Packed`] layout, strict ascending key order, inline size limits, and
+/// partition it into balanced leaf `(range, encoded_bytes)` slices in a single linear pass.
+/// Returns `Ok(None)` if any entry requires overflow/error fallback.
+fn partition_packed_inline(
+    key_offsets: &[u32],
+    val_offsets: &[u32],
+    keys: &[u8],
+    vals: &[u8],
+    page_size: u32,
+    max_key: usize,
+    max_inline: usize,
+) -> Result<Option<Vec<(std::ops::Range<usize>, usize)>>> {
+    if key_offsets.len() != val_offsets.len() {
+        return Err(PgError::internal("bulk build input keys are not strictly ascending"));
+    }
+    if key_offsets.is_empty() {
+        if !keys.is_empty() || !vals.is_empty() {
+            return Err(PgError::internal("bulk build input keys are not strictly ascending"));
+        }
+        return Ok(Some(Vec::new()));
+    }
+    if key_offsets[0] != 0
+        || val_offsets[0] != 0
+        || key_offsets[key_offsets.len() - 1] as usize != keys.len()
+        || val_offsets[val_offsets.len() - 1] as usize != vals.len()
+    {
+        return Err(PgError::internal("bulk build input keys are not strictly ascending"));
+    }
+    let n = key_offsets.len() - 1;
+    let cap = node_capacity(page_size);
+    let fill_limit = cap * BULK_FILL_PERCENT / 100;
+    let min_fill = cap / 2;
+    let mut leaves: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
+    let mut start = 0usize;
+    let mut cur_bytes = LEAF_HEADER_LEN;
+    let mut prev_k_lo = 0usize;
+    let mut prev_k_hi = 0usize;
+    for i in 0..n {
+        let k_lo = key_offsets[i] as usize;
+        let k_hi = key_offsets[i + 1] as usize;
+        let v_lo = val_offsets[i] as usize;
+        let v_hi = val_offsets[i + 1] as usize;
+        if k_lo > k_hi || v_lo > v_hi {
+            return Err(PgError::internal("bulk build input keys are not strictly ascending"));
+        }
+        let k_len = k_hi - k_lo;
+        let v_len = v_hi - v_lo;
+        if i > 0 && &keys[prev_k_lo..prev_k_hi] >= &keys[k_lo..k_hi] {
+            return Err(PgError::internal("bulk build input keys are not strictly ascending"));
+        }
+        prev_k_lo = k_lo;
+        prev_k_hi = k_hi;
+        if k_len > max_key
+            || v_len > max_inline
+            || k_len > usize::from(u16::MAX)
+            || v_len > u32::MAX as usize
+        {
+            return Ok(None);
+        }
+        let cost = SLOT_LEN + LEAF_CELL_OVERHEAD + k_len + v_len;
+        if i > start && cur_bytes + cost > fill_limit {
+            leaves.push((start..i, cur_bytes));
+            start = i;
+            cur_bytes = LEAF_HEADER_LEN;
+        }
+        cur_bytes += cost;
+    }
+    if start < n {
+        leaves.push((start..n, cur_bytes));
+    }
+    if leaves.len() >= 2 {
+        let last_idx = leaves.len() - 1;
+        if leaves[last_idx].1 < min_fill {
+            let prev_start = leaves[last_idx - 1].0.start;
+            let end = leaves[last_idx].0.end;
+            let total_payload = (leaves[last_idx - 1].1 - LEAF_HEADER_LEN)
+                + (leaves[last_idx].1 - LEAF_HEADER_LEN);
+            if LEAF_HEADER_LEN + total_payload <= cap {
+                leaves.pop();
+                leaves[last_idx - 1] = (prev_start..end, LEAF_HEADER_LEN + total_payload);
+            } else {
+                let target_half = total_payload / 2;
+                let mut acc = 0usize;
+                let mut mid = prev_start + 1;
+                let mut left_bytes = LEAF_HEADER_LEN;
+                for i in prev_start..end - 1 {
+                    let k_len = (key_offsets[i + 1] - key_offsets[i]) as usize;
+                    let v_len = (val_offsets[i + 1] - val_offsets[i]) as usize;
+                    let c = SLOT_LEN + LEAF_CELL_OVERHEAD + k_len + v_len;
+                    if i > prev_start && acc + c > target_half && (end - i) >= 1 {
+                        mid = i;
+                        left_bytes = LEAF_HEADER_LEN + acc;
+                        break;
+                    }
+                    acc += c;
+                    mid = i + 1;
+                    left_bytes = LEAF_HEADER_LEN + acc;
+                }
+                let right_bytes = LEAF_HEADER_LEN + (total_payload - (left_bytes - LEAF_HEADER_LEN));
+                if left_bytes <= cap && right_bytes <= cap {
+                    leaves[last_idx - 1] = (prev_start..mid, left_bytes);
+                    leaves[last_idx] = (mid..end, right_bytes);
+                }
+            }
+        }
+    }
+    Ok(Some(leaves))
+}
+
+/// Check whether `run` is strictly ascending and fits entirely in inline leaf cells (no overflow
+/// values, no oversized keys) in a single linear pass. Returns `Ok(Some(()))` for inline-valid,
+/// `Ok(None)` when fallback is required for overflow/limit handling, or `Err` if keys are not
+/// strictly ascending.
+fn validate_run_inline(page_size: u32, run: &SortedRun) -> Result<Option<()>> {
+    let max_key = max_stored_key_len(page_size);
+    let max_inline = max_inline_value(page_size);
+    let cap = node_capacity(page_size);
+    match run {
+        SortedRun::Fixed { key_len, val_len, bytes } => {
+            let Some(stride) = key_len.checked_add(*val_len) else {
+                return Err(PgError::internal("bulk build input keys are not strictly ascending"));
+            };
+            if stride == 0 {
+                if !bytes.is_empty() {
+                    return Err(PgError::internal("bulk build input keys are not strictly ascending"));
+                }
+                return Ok(Some(()));
+            }
+            if !bytes.len().is_multiple_of(stride) {
+                return Err(PgError::internal("bulk build input keys are not strictly ascending"));
+            }
+            let n = bytes.len() / stride;
+            let mut prev_start = 0usize;
+            for i in 1..n {
+                let cur_start = i * stride;
+                if &bytes[prev_start..prev_start + *key_len] >= &bytes[cur_start..cur_start + *key_len] {
+                    return Err(PgError::internal("bulk build input keys are not strictly ascending"));
+                }
+                prev_start = cur_start;
+            }
+            if *key_len > max_key
+                || *val_len > max_inline
+                || *key_len > usize::from(u16::MAX)
+                || *val_len > u32::MAX as usize
+                || LEAF_HEADER_LEN + SLOT_LEN + LEAF_CELL_OVERHEAD + *key_len + *val_len > cap
+            {
+                return Ok(None);
+            }
+        }
+        SortedRun::Packed { key_offsets, val_offsets, keys, vals } => {
+            if key_offsets.len() != val_offsets.len() {
+                return Err(PgError::internal("bulk build input keys are not strictly ascending"));
+            }
+            if key_offsets.is_empty() {
+                if !keys.is_empty() || !vals.is_empty() {
+                    return Err(PgError::internal("bulk build input keys are not strictly ascending"));
+                }
+                return Ok(Some(()));
+            }
+            if key_offsets[0] != 0
+                || val_offsets[0] != 0
+                || key_offsets[key_offsets.len() - 1] as usize != keys.len()
+                || val_offsets[val_offsets.len() - 1] as usize != vals.len()
+            {
+                return Err(PgError::internal("bulk build input keys are not strictly ascending"));
+            }
+            let n = key_offsets.len() - 1;
+            let mut prev_k_lo = 0usize;
+            let mut prev_k_hi = 0usize;
+            for i in 0..n {
+                let k_lo = key_offsets[i] as usize;
+                let k_hi = key_offsets[i + 1] as usize;
+                let v_lo = val_offsets[i] as usize;
+                let v_hi = val_offsets[i + 1] as usize;
+                if k_lo > k_hi || v_lo > v_hi {
+                    return Err(PgError::internal("bulk build input keys are not strictly ascending"));
+                }
+                if i > 0 && &keys[prev_k_lo..prev_k_hi] >= &keys[k_lo..k_hi] {
+                    return Err(PgError::internal("bulk build input keys are not strictly ascending"));
+                }
+                prev_k_lo = k_lo;
+                prev_k_hi = k_hi;
+                let k_len = k_hi - k_lo;
+                let v_len = v_hi - v_lo;
+                if k_len > max_key
+                    || v_len > max_inline
+                    || k_len > usize::from(u16::MAX)
+                    || v_len > u32::MAX as usize
+                    || LEAF_HEADER_LEN + SLOT_LEN + LEAF_CELL_OVERHEAD + k_len + v_len > cap
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        SortedRun::Pairs(pairs) => {
+            for (i, (k, v)) in pairs.iter().enumerate() {
+                if i > 0 && pairs[i - 1].0.as_slice() >= k.as_slice() {
+                    return Err(PgError::internal("bulk build input keys are not strictly ascending"));
+                }
+                if k.len() > max_key
+                    || v.len() > max_inline
+                    || k.len() > usize::from(u16::MAX)
+                    || v.len() > u32::MAX as usize
+                    || LEAF_HEADER_LEN + SLOT_LEN + LEAF_CELL_OVERHEAD + k.len() + v.len() > cap
+                {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    Ok(Some(()))
+}
+
+/// Fast zero-`ops`-Vec path when a strictly ascending inline `SortedRun` lands inside a single
+/// leaf's routing interval (e.g., inserting a table's `(relid, rowid)` rows into a shared B+tree
+/// that also contains higher-prefix keys like `stats_keys` or other relations).
+fn try_apply_run_single_leaf(sink: &mut dyn PageSink, root: PageId, run: &SortedRun) -> Result<Option<PageId>> {
+    let (Some(first_key), Some(last_key)) = (run.first_key(), run.last_key()) else {
+        return Ok(Some(root));
+    };
+    // `(page_id, child_idx, child_off, is_last_child, level)`
+    let mut path: Vec<(PageId, usize, usize, bool, u16)> = Vec::new();
+    let mut id = root;
+    let mut all_rightmost = true;
+    let leaf_payload = loop {
+        if path.len() >= 64 {
+            return Err(error::invalid_page(id, "b-tree too deep, possible cycle"));
+        }
+        let page = sink.read_page(id)?;
+        match page.kind {
+            PageKind::Leaf => break page,
+            PageKind::Internal => {
+                let (level, first_child, nkeys, slots_end) = internal_header(id, &page.payload)?;
+                let route = internal_child_for_header(id, &page.payload, first_child, nkeys, slots_end, first_key)?;
+                if route.child_idx < nkeys {
+                    let (_, _, next_sep) = internal_cell_at(id, &page.payload, slots_end, route.child_idx)?;
+                    if last_key >= next_sep {
+                        return Ok(None);
+                    }
+                }
+                let is_last = route.child_idx == nkeys;
+                all_rightmost &= is_last;
+                path.push((id, route.child_idx, route.child_off, is_last, level));
+                id = route.child;
+            }
+            _ => return Err(error::invalid_page(id, "expected a b-tree node")),
+        }
+    };
+    let ps = sink.page_size();
+    if validate_run_inline(ps, run)?.is_none() {
+        return Ok(None);
+    }
+    let mut spans = Vec::new();
+    leaf_spans_into(leaf_payload.id, &leaf_payload.payload, &mut spans)?;
+    let append = all_rightmost
+        && spans.last().is_none_or(|last| first_key > span_key(&leaf_payload.payload, last));
+    let outcome = crate::btree::apply::apply_leaf_run_streaming(
+        sink,
+        id,
+        &leaf_payload.payload,
+        &spans,
+        Vec::new(),
+        run,
+        append,
+        path.is_empty(),
+    )?;
+    drop(leaf_payload);
+    let mut cur_pieces = match outcome {
+        crate::btree::apply::LeafMergeOutcome::Unchanged => return Ok(Some(root)),
+        crate::btree::apply::LeafMergeOutcome::Fallback => return Ok(None),
+        crate::btree::apply::LeafMergeOutcome::Written(pieces) => pieces,
+    };
+    if path.is_empty() {
+        return Ok(Some(crate::btree::apply::write_internal_pieces_bottom_up(sink, cur_pieces, 1, append)?));
+    }
+    let mut cur_append = append;
+    let mut last_child_id = id;
+    let mut top_level = 0u16;
+    while let Some((parent_id, child_idx, child_off, is_last, level)) = path.pop() {
+        top_level = level;
+        cur_append &= is_last;
+        if cur_pieces.len() == 1 {
+            let new_child = cur_pieces[0].1;
+            if new_child == last_child_id {
+                return Ok(Some(root));
+            }
+            let parent_page = sink.read_page(parent_id)?;
+            let patched = patch_internal_child_at(&parent_page.payload, child_off, new_child);
+            drop(parent_page);
+            let new_parent = sink.cow_write(parent_id, PageKind::Internal, patched)?;
+            cur_pieces[0].1 = new_parent;
+            last_child_id = parent_id;
+        } else {
+            cur_pieces = crate::btree::apply::splice_internal_child(
+                sink,
+                parent_id,
+                child_idx,
+                cur_pieces,
+                cur_append,
+            )?;
+            last_child_id = parent_id;
+        }
+    }
+    if cur_pieces.len() == 1 {
+        return Ok(Some(cur_pieces[0].1));
+    }
+    let new_level = top_level.checked_add(1).ok_or_else(|| error::corrupt("b-tree level overflow"))?;
+    Ok(Some(crate::btree::apply::write_internal_pieces_bottom_up(sink, cur_pieces, new_level, cur_append)?))
+}
+
 /// Build a new tree directly from a pre-validated strictly ascending [`SortedRun`].
-/// For [`SortedRun::Fixed`] with inline values, writes leaf payloads straight from the contiguous
-/// buffer with zero per-entry heap allocations.
+/// For [`SortedRun::Fixed`] and [`SortedRun::Packed`] with inline values, writes leaf payloads
+/// straight from the contiguous buffers with zero per-entry heap allocations.
 pub fn build_from_sorted_run(sink: &mut dyn PageSink, run: &SortedRun) -> Result<PageId> {
     if run.is_empty() {
         return Ok(PageId::NONE);
     }
-    if !run.validate_strictly_ascending() {
-        return Err(PgError::internal("bulk build input keys are not strictly ascending"));
-    }
     let page_size = sink.page_size();
     let max_key = max_stored_key_len(page_size);
     let max_inline = max_inline_value(page_size);
+    if let SortedRun::Packed { key_offsets, val_offsets, keys, vals } = run
+        && let Some(leaves) = partition_packed_inline(key_offsets, val_offsets, keys, vals, page_size, max_key, max_inline)?
+    {
+        if leaves.len() == 1 {
+            let (range, total) = &leaves[0];
+            let payload = encode_packed_leaf(key_offsets, val_offsets, keys, vals, range.clone(), *total, page_size)?;
+            return sink.write_new(PageKind::Leaf, payload);
+        }
+        let mut builder = Builder::new(page_size);
+        for (leaf, total) in leaves {
+            let k_lo = key_offsets[leaf.start] as usize;
+            let k_hi = key_offsets[leaf.start + 1] as usize;
+            let first_key = keys[k_lo..k_hi].to_vec();
+            let payload = encode_packed_leaf(key_offsets, val_offsets, keys, vals, leaf, total, page_size)?;
+            let id = sink.write_new(PageKind::Leaf, payload)?;
+            builder.push(sink, 1, Item::Child { key: first_key, id })?;
+        }
+        return builder.finish_from(sink, 1);
+    }
+    if !run.validate_strictly_ascending() {
+        return Err(PgError::internal("bulk build input keys are not strictly ascending"));
+    }
     if let SortedRun::Fixed { key_len, val_len, bytes } = run
         && *key_len <= max_key
         && *val_len <= max_inline
@@ -719,82 +1050,6 @@ pub fn build_from_sorted_run(sink: &mut dyn PageSink, run: &SortedRun) -> Result
             return builder.finish_from(sink, 1);
         }
     }
-    if let SortedRun::Packed { .. } = run {
-        let n = run.len();
-        let cap = node_capacity(page_size);
-        let fill_limit = cap * BULK_FILL_PERCENT / 100;
-        let min_fill = cap / 2;
-        let mut all_inline = true;
-        let mut leaves: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
-        let mut start = 0usize;
-        let mut cur_bytes = LEAF_HEADER_LEN;
-        for i in 0..n {
-            let (k, v) = run.entry_at(i);
-            if k.len() > max_key || v.len() > max_inline || k.len() > u16::MAX as usize || v.len() > u32::MAX as usize {
-                all_inline = false;
-                break;
-            }
-            let cost = SLOT_LEN + LEAF_CELL_OVERHEAD + k.len() + v.len();
-            if i > start && cur_bytes + cost > fill_limit {
-                leaves.push((start..i, cur_bytes));
-                start = i;
-                cur_bytes = LEAF_HEADER_LEN;
-            }
-            cur_bytes += cost;
-        }
-        if all_inline {
-            if start < n {
-                leaves.push((start..n, cur_bytes));
-            }
-            if leaves.len() >= 2 {
-                let last_idx = leaves.len() - 1;
-                if leaves[last_idx].1 < min_fill {
-                    let prev_start = leaves[last_idx - 1].0.start;
-                    let end = leaves[last_idx].0.end;
-                    let total_payload = (leaves[last_idx - 1].1 - LEAF_HEADER_LEN)
-                        + (leaves[last_idx].1 - LEAF_HEADER_LEN);
-                    if LEAF_HEADER_LEN + total_payload <= cap {
-                        leaves.pop();
-                        leaves[last_idx - 1] = (prev_start..end, LEAF_HEADER_LEN + total_payload);
-                    } else {
-                        let target_half = total_payload / 2;
-                        let mut acc = 0usize;
-                        let mut mid = prev_start + 1;
-                        let mut left_bytes = LEAF_HEADER_LEN;
-                        for i in prev_start..end - 1 {
-                            let (k, v) = run.entry_at(i);
-                            let c = SLOT_LEN + LEAF_CELL_OVERHEAD + k.len() + v.len();
-                            if i > prev_start && acc + c > target_half && (end - i) >= 1 {
-                                mid = i;
-                                left_bytes = LEAF_HEADER_LEN + acc;
-                                break;
-                            }
-                            acc += c;
-                            mid = i + 1;
-                            left_bytes = LEAF_HEADER_LEN + acc;
-                        }
-                        let right_bytes = LEAF_HEADER_LEN + (total_payload - (left_bytes - LEAF_HEADER_LEN));
-                        if left_bytes <= cap && right_bytes <= cap {
-                            leaves[last_idx - 1] = (prev_start..mid, left_bytes);
-                            leaves[last_idx] = (mid..end, right_bytes);
-                        }
-                    }
-                }
-            }
-            if leaves.len() == 1 {
-                let payload = encode_packed_leaf(run, leaves[0].0.clone(), page_size)?;
-                return sink.write_new(PageKind::Leaf, payload);
-            }
-            let mut builder = Builder::new(page_size);
-            for (leaf, _) in leaves {
-                let first_key = run.key_at(leaf.start).to_vec();
-                let payload = encode_packed_leaf(run, leaf, page_size)?;
-                let id = sink.write_new(PageKind::Leaf, payload)?;
-                builder.push(sink, 1, Item::Child { key: first_key, id })?;
-            }
-            return builder.finish_from(sink, 1);
-        }
-    }
     let mut items = (0..run.len()).map(|i| {
         let (k, v) = run.entry_at(i);
         Ok((k.to_vec(), v.to_vec()))
@@ -804,7 +1059,8 @@ pub fn build_from_sorted_run(sink: &mut dyn PageSink, run: &SortedRun) -> Result
 
 /// Apply a strictly ascending [`SortedRun`] (all puts, no deletes) to `root`, using direct
 /// bottom-up build when `root` is empty, O(height) right-edge `join_right` splice when strictly
-/// past `max_key_in(root)`, and single-walk `apply_sorted` otherwise.
+/// past `max_key_in(root)`, direct single-leaf streaming merge when `[first, last]` lands inside
+/// one leaf's routing interval, and single-walk `apply_sorted` otherwise.
 pub fn apply_sorted_run(sink: &mut dyn PageSink, root: PageId, run: &SortedRun) -> Result<PageId> {
     if run.is_empty() {
         return Ok(root);
@@ -843,6 +1099,11 @@ pub fn apply_sorted_run(sink: &mut dyn PageSink, root: PageId, run: &SortedRun) 
             }
             sink.release_page(right)?;
         }
+    }
+    if run.len() >= SUBTREE_SPLICE_MIN
+        && let Some(new_root) = try_apply_run_single_leaf(sink, root, run)?
+    {
+        return Ok(new_root);
     }
     if !run.validate_strictly_ascending() {
         return Err(PgError::internal("bulk build input keys are not strictly ascending"));
@@ -1726,5 +1987,157 @@ mod tests {
         assert!(removed > 0);
         assert_eq!(run.len(), n - 10);
         assert!(run.validate_strictly_ascending());
+    }
+
+    #[test]
+    fn apply_sorted_run_single_leaf_middle_of_tree_and_invariants() {
+        use crate::container::options::{CreateOptions, SyncMode};
+        use crate::container::Container;
+        use crate::io::MemVfs;
+        use std::path::Path;
+        use std::sync::Arc;
+
+        let make_packed = |relid: u32, start: u64, count: usize, vtag: &str| {
+            let mut key_offsets = Vec::with_capacity(count + 1);
+            let mut val_offsets = Vec::with_capacity(count + 1);
+            let mut keys = Vec::with_capacity(count * 12);
+            let mut vals = Vec::with_capacity(count * 24);
+            key_offsets.push(0);
+            val_offsets.push(0);
+            let r = relid.to_be_bytes();
+            for i in start..start + count as u64 {
+                keys.extend_from_slice(&r);
+                keys.extend_from_slice(&i.to_be_bytes());
+                vals.extend_from_slice(format!("{vtag}-{i}").as_bytes());
+                key_offsets.push(keys.len() as u32);
+                val_offsets.push(vals.len() as u32);
+            }
+            SortedRun::Packed { key_offsets, val_offsets, keys, vals }
+        };
+
+        for ps in [4096u32, 8192] {
+            let mut sink = MemSink::new(ps);
+            let mut model = BTreeMap::new();
+            let mut base = Vec::new();
+            // Keys strictly before relid 16385.
+            for i in 0..300u64 {
+                let mut k = 1259u32.to_be_bytes().to_vec();
+                k.extend_from_slice(&i.to_be_bytes());
+                let v = vec![(i % 251) as u8; 32];
+                model.insert(k.clone(), v.clone());
+                base.push((k, v));
+            }
+            // Existing row inside relid 16385 (tests interleaving & overwrite in same leaf).
+            let mut k_exist = 16385u32.to_be_bytes().to_vec();
+            k_exist.extend_from_slice(&5u64.to_be_bytes());
+            model.insert(k_exist.clone(), b"old-5".to_vec());
+            base.push((k_exist.clone(), b"old-5".to_vec()));
+            // Untouched overflow cell after relid 16385 (forces middle-of-tree & preserves overflow).
+            let ovf_key = b"s:ovf:big".to_vec();
+            let ovf_val = vec![0xABu8; 5000];
+            model.insert(ovf_key.clone(), ovf_val.clone());
+            base.push((ovf_key.clone(), ovf_val));
+            // Stats sentinel strictly after relid 16385.
+            let stats_k = b"s:stats:stamp".to_vec();
+            model.insert(stats_k.clone(), b"stamp-0".to_vec());
+            base.push((stats_k.clone(), b"stamp-0".to_vec()));
+
+            let root = build(&mut sink, &base).unwrap();
+            let run = make_packed(16385, 1, 1500, "row");
+            for i in 0..run.len() {
+                let (k, v) = run.entry_at(i);
+                model.insert(k.to_vec(), v.to_vec());
+            }
+            let merged = apply_sorted_run(&mut sink, root, &run).unwrap();
+            check_tree(&sink, merged).unwrap();
+            let expected: Vec<_> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            assert_eq!(scan(&sink, merged).unwrap(), expected);
+
+            // Second run appending within relid 16385 (still < stats_k) triggers parent internal split.
+            let run2 = make_packed(16385, 1501, 2000, "more");
+            for i in 0..run2.len() {
+                let (k, v) = run2.entry_at(i);
+                model.insert(k.to_vec(), v.to_vec());
+            }
+            let merged2 = apply_sorted_run(&mut sink, merged, &run2).unwrap();
+            check_tree(&sink, merged2).unwrap();
+            let expected2: Vec<_> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            assert_eq!(scan(&sink, merged2).unwrap(), expected2);
+
+            // Run touching the existing overflow key falls back cleanly without corrupting it.
+            let mut ovf_run_k = Vec::new();
+            ovf_run_k.extend_from_slice(&ovf_key);
+            let mut ovf_k_off = vec![0u32];
+            let mut ovf_v_off = vec![0u32];
+            let mut ovf_vals = Vec::new();
+            ovf_vals.extend_from_slice(b"replaced-ovf");
+            ovf_k_off.push(ovf_run_k.len() as u32);
+            ovf_v_off.push(ovf_vals.len() as u32);
+            let ovf_run = SortedRun::Packed {
+                key_offsets: ovf_k_off,
+                val_offsets: ovf_v_off,
+                keys: ovf_run_k,
+                vals: ovf_vals,
+            };
+            let after_ovf = apply_sorted_run(&mut sink, merged2, &ovf_run).unwrap();
+            check_tree(&sink, after_ovf).unwrap();
+            assert_eq!(get(&sink, after_ovf, &ovf_key).unwrap().as_deref(), Some(&b"replaced-ovf"[..]));
+        }
+
+        // Verify CoW snapshot immutability on a real Container.
+        let vfs = Arc::new(MemVfs::new());
+        let c = Container::create_with(
+            vfs,
+            Path::new("/cow_bulk.pga"),
+            &CreateOptions { page_size: 4096, sync: SyncMode::Off, ..CreateOptions::default() },
+        )
+        .unwrap();
+        let mut w = c.begin_write().unwrap();
+        let mut init_batch = WriteBatch::new();
+        init_batch.put(b"a:0", b"before");
+        init_batch.put(b"s:stats", b"s0");
+        let r0 = w.apply(PageId::NONE, &init_batch).unwrap();
+        w.set_directory_root(r0);
+        w.commit().unwrap();
+
+        let snap0 = c.snapshot();
+        let mut w = c.begin_write().unwrap();
+        let mut b = WriteBatch::new();
+        b.push_sorted_run(make_packed(16385, 1, 800, "cow"));
+        let r1 = w.apply(r0, &b).unwrap();
+        w.set_directory_root(r1);
+        w.commit().unwrap();
+
+        assert_eq!(get(&snap0, snap0.directory_root(), b"a:0").unwrap().as_deref(), Some(&b"before"[..]));
+        assert_eq!(get(&snap0, snap0.directory_root(), b"s:stats").unwrap().as_deref(), Some(&b"s0"[..]));
+        assert!(get(&snap0, snap0.directory_root(), &[16385u32.to_be_bytes().as_slice(), 1u64.to_be_bytes().as_slice()].concat()).unwrap().is_none());
+        let snap1 = c.snapshot();
+        assert_eq!(get(&snap1, snap1.directory_root(), &[16385u32.to_be_bytes().as_slice(), 800u64.to_be_bytes().as_slice()].concat()).unwrap().as_deref(), Some(&b"cow-800"[..]));
+
+        // Non-ascending Packed run rejected cleanly.
+        let bad = SortedRun::Packed {
+            key_offsets: vec![0, 1, 2],
+            val_offsets: vec![0, 1, 2],
+            keys: b"ba".to_vec(),
+            vals: b"12".to_vec(),
+        };
+        assert!(build_from_sorted_run(&mut MemSink::new(4096), &bad).is_err());
+        let bad_off = SortedRun::Packed {
+            key_offsets: vec![0, 2, 1],
+            val_offsets: vec![0, 1, 2],
+            keys: b"ab".to_vec(),
+            vals: b"12".to_vec(),
+        };
+        assert!(build_from_sorted_run(&mut MemSink::new(4096), &bad_off).is_err());
+        // Duplicate key rejected cleanly in single-leaf path.
+        let dup = SortedRun::Packed {
+            key_offsets: vec![0, 1, 2],
+            val_offsets: vec![0, 1, 2],
+            keys: b"mm".to_vec(),
+            vals: b"12".to_vec(),
+        };
+        let mut s = MemSink::new(4096);
+        let root = build(&mut s, &[(b"a".to_vec(), b"1".to_vec()), (b"z".to_vec(), b"9".to_vec())]).unwrap();
+        assert!(try_apply_run_single_leaf(&mut s, root, &dup).is_err());
     }
 }
