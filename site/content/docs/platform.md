@@ -16,7 +16,7 @@ When GitHub sign-in is enabled, choose **Continue with GitHub** for a new accoun
 
 If you joined through GitHub, save your PGArbor username (`gh.` followed by your GitHub ID). Add a password in **Account security** within ten minutes of signing in. You’ll need it to share a save, connect workflows, unlink GitHub or delete the account. Unlinking leaves existing sessions active.
 
-The pilot accepts up to 100 accounts. Each account can store one project of up to 1 MiB. No card or automatic charges. Use [Back up & verify](#restore-from-a-downloaded-backup) to keep a private .pga file. For larger files, use the [local editor](/console?local=1) or [CLI](/install).
+The pilot accepts up to 100 accounts. Each account can store one project of up to 1 MiB. No card or automatic charges. Use [Back up & verify](#restore-from-a-downloaded-backup) to keep an encrypted copy outside PGArbor. For larger files, use the [local editor](/console?local=1) or [CLI](/install).
 
 ### Organization sign-in
 
@@ -383,10 +383,17 @@ Run `mise run cloud-monitor check` to simulate failures and verify retries and r
 
 ### Restore from a downloaded backup
 
-1. In [Projects](/console), choose **Back up & verify → Download cloud backup**. Save any pending edits first. Store the unencrypted file privately on a separate device.
-2. Under **Check a trusted .pga locally**, select that file. The browser opens every branch, reads the public catalog and counts named snapshots. It fetches the current save to compare SHA-256 hashes. Look for **Matches this cloud save**. Record the hash separately if you need to identify this version later.
-3. If you lose the project, sign in to a personal account with an empty project slot. Choose **Restore from backup** and check your file again. Confirm the branches and hash before choosing **Upload and restore**. The selected file stays on your device until you upload it. A project created in another tab blocks the restore.
-4. Wait for **Restored and verified against your backup**. PGArbor reads the newly saved file back and compares its bytes by SHA-256. Open **Cloud SQL**, select each important branch and query known records before resuming work.
+1. Save pending edits, then open [Projects](/console) → **Back up & verify**. Choose **Download new recovery key** or paste your existing public age recipient beginning with `age1`. A new key fills in the public recipient automatically. Move the private `.key` file to a separate secure location before downloading the backup. PGArbor cannot replace a lost key.
+2. Choose **Download encrypted backup**. Store the `.pga.age` file on another device. Its filename includes your project name and revision. For a plain database file, expand **Unencrypted export** instead.
+3. Under **Check backup locally**, select the backup, then select its key if prompted. The browser unlocks the file, opens every branch and counts tables and snapshots. It fetches the current cloud save for comparison. Look for **Matches this cloud save** and record the SHA-256 hash separately.
+4. To recover after deletion, sign in with an empty project slot and choose **Restore from backup**. Repeat the local check. Confirm the branch list and hash, then choose **Upload and restore**. The browser sends the decrypted database to PGArbor. The recovery key stays on your device. A project created in another tab blocks the restore.
+5. Wait for **Restored and verified against your backup**. PGArbor reads the restored file back and compares its hash. Open **Cloud SQL** and query known records on each important branch before resuming work.
+
+**Offline recovery.** To keep your key entirely outside the browser, use [age](https://github.com/FiloSottile/age) 1.4.0 to decrypt the download on a trusted computer. The output is unencrypted. Choose a new filename in a private directory.
+
+```sh
+age -d -i recovery.key -o recovered.pga project-7.pga.age
+```
 
 The file includes all branches and named snapshots up to the downloaded save, within the 1 MiB limit. Later writes, save history, editor checkpoints, previews, permissions and integrations are outside the backup. Opening the catalog does not validate every row or establish who created the file. Only open trusted files. For an existing project, use save history below or inspect your backup in the [local editor](/console?local=1).
 
