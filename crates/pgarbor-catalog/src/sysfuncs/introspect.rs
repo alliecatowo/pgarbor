@@ -205,8 +205,8 @@ fn partition_tree_rows(ctx: &CatalogCallCtx, root: Oid) -> Vec<Datum> {
 const DEFAULT_COLLATION_OID: Oid = 100;
 /// `pg_relation_is_updatable` bits: UPDATE (4) | INSERT (8) | DELETE (16).
 const UPDATABLE_BITS: i32 = 4 | 8 | 16;
-/// Keyword table compiled in from the PG 18 reference.
-const KEYWORDS_CSV: &str = include_str!("../../../../contracts/reference/pg18/pg_keywords.csv");
+/// Keyword table exported by `pgarbor-pgdata` (verified in sync with PG 18.7 reference).
+const KEYWORDS_CSV: &str = pgarbor_pgdata::PG_KEYWORDS_CSV;
 
 // ---------------------------------------------------------------- argument helpers
 

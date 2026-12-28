@@ -1,38 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
-import { DatabaseSync } from "node:sqlite";
-import { readFileSync, readdirSync } from "node:fs";
+import { db, env } from "./cloud-test-db.mjs";
 import assert from "node:assert/strict";
+import { cloudQuery } from "../free/query.mjs";
 import { teams } from "../free/teams.mjs";
-const db = new DatabaseSync(":memory:");
-const base = new URL("../free/", import.meta.url);
-for (const path of [
-  "schema.sql",
-  ...readdirSync(new URL("migrations/", base))
-    .filter((x) => x.endsWith(".sql"))
-    .sort()
-    .map((x) => "migrations/" + x),
-])
-  db.exec(readFileSync(new URL(path, base), "utf8"));
-for (const id of ["alice", "bob", "eve"])
-  db.prepare(
-    "INSERT INTO user(id,name,email,emailVerified,createdAt,updatedAt) VALUES(?,?,?,0,0,0)",
-  ).run(id, id, id + "@example.invalid");
-const env = {
-  LINKS: { limit: () => ({ success: true }) },
-  DB: {
-    prepare: (query) => ({
-      bind: (...params) => {
-        const st = db.prepare(query);
-        return {
-          run: () => ({ meta: st.run(...params) }),
-          first: () => st.get(...params),
-          all: () => ({ results: st.all(...params) }),
-        };
-      },
-    }),
-    batch: (stmts) => stmts.map((stmt) => stmt.all()),
-  },
-};
 const send = (actor, action, body = {}) =>
   teams(
     new Request(
@@ -116,6 +86,84 @@ await check(404, "bob", "download", grant);
 await check(204, "alice", "share", grant);
 await check(204, "bob", "copy", grant);
 await check(409, "bob", "copy", grant);
+await check(409, "alice", "edit", grant);
+await check(204, "alice", "revoke", grant);
+await check(409, "bob", "edit", grant);
+await check(403, "alice", "edit", { ...grant, password: "wrong" });
+await check(204, "alice", "edit", grant);
+await check(409, "alice", "share", grant);
+await check(409, "alice", "edit", grant);
+const currentEditor = async () => (await list("bob")).members[0].editor;
+const old = await currentEditor();
+assert.ok(old);
+await check(409, "eve", "end-edit", { target: old });
+await check(404, "bob", "download", grant);
+let running = () => {};
+env.COMPUTE = {
+  query: async () => {
+    await running();
+    return { image: Uint8Array.of(3), results: [{ total: 1 }] };
+  },
+};
+const query = (id, actor = "bob", head = 2) =>
+  cloudQuery(
+    env,
+    "alice",
+    head,
+    { branch: "main", sql: "UPDATE test SET i=3", save: true },
+    "console",
+    { id, actor },
+  );
+assert.equal((await query(old, "eve")).status, 409);
+running = async () => {
+  await check(204, "alice", "end-edit", { target: old });
+  await check(204, "alice", "edit", grant);
+};
+assert.equal((await query(old)).status, 403);
+assert.equal((await query(old)).status, 409);
+assert.equal((await list("alice")).checkpoint, null);
+const editor = await currentEditor();
+assert.notEqual(editor, old);
+running = () => db.exec("UPDATE workspace SET revision=3 WHERE owner='alice'");
+assert.equal((await query(editor)).status, 409);
+assert.equal((await list("alice")).checkpoint, null);
+running = () => {};
+assert.equal((await query(editor, "bob", 3)).status, 200);
+assert.equal(
+  db.prepare("SELECT used FROM query_budget WHERE owner='bob'").get().used,
+  3,
+);
+assert.equal(
+  db.prepare("SELECT used FROM query_budget WHERE owner='alice'").get(),
+  undefined,
+);
+assert.deepEqual(
+  db
+    .prepare(
+      "SELECT outcome FROM cloud_activity WHERE editor='bob' ORDER BY id",
+    )
+    .all()
+    .map((row) => row.outcome),
+  ["conflict", "conflict", "ok"],
+);
+const checkpoint = (await list("alice")).checkpoint.id;
+assert.equal(
+  db.prepare("SELECT hex(image) image FROM editor_checkpoint").get().image,
+  "02",
+);
+await check(409, "bob", "keep-changes", { revision: 4, checkpoint });
+await check(204, "alice", "keep-changes", { revision: 4, checkpoint });
+assert.equal((await list("alice")).checkpoint, null);
+db.exec("UPDATE query_budget SET used=120 WHERE owner='bob'");
+assert.equal((await query(editor, "bob", 4)).status, 429);
+db.exec("UPDATE cloud_editor SET expires=unixepoch()");
+assert.equal(await currentEditor(), null);
+assert.equal((await query(editor, "bob", 4)).status, 409);
+await check(204, "alice", "edit", { ...grant, revision: 4 });
+assert.notEqual(await currentEditor(), editor);
+console.log(
+  "Concurrent revoke and regrant, stale write, checkpoint ownership, allowance and expiry passed",
+);
 await check(204, "bob", "remove", grant);
 await check(404, "bob", "download", grant);
 await check(204, "alice", "invite", await invite());

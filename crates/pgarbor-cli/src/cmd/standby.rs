@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::Args;
-use pgarbor_wire::replication_stream::{StandbyConfig, StandbyNode};
+use pgarbor_repl::{StandbyConfig, StandbyNode};
 
 use crate::cli::AuthArg;
 use crate::ctx::{CliError, CliResult, Ctx};

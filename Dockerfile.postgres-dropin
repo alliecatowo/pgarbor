@@ -14,8 +14,8 @@ RUN apt-get update \
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-COPY contracts/reference/pg18/pg_keywords.csv ./contracts/reference/pg18/pg_keywords.csv
 COPY dashboard ./dashboard
+COPY LICENSE* LICENSING.md ./
 
 RUN cargo build --locked --release -p pgarbor-cli --bin pgarbor
 
@@ -28,6 +28,7 @@ RUN apt-get update \
     && useradd --system --gid 999 --uid 999 --home-dir /var/lib/postgresql --shell /bin/sh postgres
 
 COPY --from=builder /src/target/release/pgarbor /usr/local/bin/pgarbor
+COPY LICENSE* LICENSING.md /usr/share/doc/pgarbor/
 RUN ln -s /usr/local/bin/pgarbor /usr/local/bin/postgres \
     && ln -s /usr/local/bin/pgarbor /usr/local/bin/postmaster \
     && ln -s /usr/local/bin/pgarbor /usr/local/bin/initdb

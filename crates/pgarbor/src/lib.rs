@@ -23,7 +23,6 @@
 //! | configuration | [`guc_def`], [`guc_table`] (generated), [`guc_value`], [`guc`], [`guc_derive`] |
 //! | bindings seam | [`ffi`] |
 #![allow(clippy::too_many_arguments)]
-#![allow(dead_code)]
 
 pub mod apply;
 mod autovacuum;

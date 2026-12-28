@@ -2,6 +2,7 @@
 "use client";
 import { useState } from "react";
 import { Activity, RefreshCw, Download } from "lucide-react";
+import MetricsAccess from "./metrics-access";
 import { Button } from "./ui/button";
 import {
   Dialog,
@@ -27,6 +28,9 @@ const outcomes = {
   pending: "Pending",
 };
 type Event = {
+  editor?: string;
+  team?: string;
+  branch?: string;
   started: number;
   source: "console" | "github";
   operation: keyof typeof labels;
@@ -44,7 +48,9 @@ const issue = (event: Event) =>
 export default function CloudActivity({
   owner,
   disabled,
+  revision,
 }: {
+  revision: number;
   owner: string;
   disabled: boolean;
 }) {
@@ -244,6 +250,11 @@ export default function CloudActivity({
                       </b>
                       <div className="text-muted-foreground">
                         {timestamp(e.started)} UTC
+                        {e.editor && (
+                          <div className="break-all">
+                            Editor · {e.editor} · {e.team} / {e.branch}
+                          </div>
+                        )}
                       </div>
                     </div>
                     <div className="text-right">
@@ -271,12 +282,14 @@ export default function CloudActivity({
                 )}
               </div>
               <p className="text-xs text-muted-foreground">
-                Last 240 requests for this project. Timings cover the compute
-                call. Row counts include rows beyond the display limit. SQL text
-                and results stay out of this log.
+                Last 240 requests for this project. Team editors use their own
+                daily allowance. Timings cover the compute call. Row counts
+                include rows beyond the display limit. SQL text and results stay
+                out of this log.
               </p>
             </>
           )}
+          {open && <MetricsAccess owner={owner} revision={revision} />}
           <div className="flex flex-wrap justify-end gap-2">
             <Button variant="outline" onClick={refresh} disabled={busy}>
               <RefreshCw />

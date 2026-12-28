@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+#MISE description="Check a hosted OIDC registry from stdin or install it with --apply"
+set -euo pipefail
+exec node console/scripts/setup-workplace.mjs "$@"

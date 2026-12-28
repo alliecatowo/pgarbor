@@ -388,7 +388,9 @@ pub(crate) fn insert_speculative_entries(
 ) -> Result<Speculative> {
     let mut out = Speculative { rechecks: Vec::new(), conflict: false, computed: Vec::new() };
     for idx in &td.indexes {
-        if index_method::handles(idx) {
+        if crate::vector_index::handles(ex, idx) {
+            crate::vector_index::insert(ex, idx, rowid, row)?;
+        } else if index_method::handles(idx) {
             index_method::insert(ex, idx, rowid, row)?;
         } else if let Some(e) = index_key::make_entry(ex, idx, rowid, row)? {
             e.check_size(ex, idx, rowid, row)?;
@@ -439,7 +441,9 @@ pub(crate) fn insert_entries_with(
 ) -> Result<Vec<Oid>> {
     let mut rechecks = Vec::new();
     for idx in &td.indexes {
-        if index_method::handles(idx) {
+        if crate::vector_index::handles(ex, idx) {
+            crate::vector_index::insert(ex, idx, rowid, row)?;
+        } else if index_method::handles(idx) {
             index_method::insert(ex, idx, rowid, row)?;
         } else if let Some(e) = match ready.iter().position(|(oid, _)| *oid == idx.oid) {
             Some(at) => Some(index_key::entry_for_row(ready.swap_remove(at).1, rowid)),
@@ -487,7 +491,9 @@ pub fn delete_entries(ex: &mut Executor, td: &TableDesc, rowid: u64, old_row: &[
         if !idx.exclusion.is_empty() {
             crate::exclusion::mark_writer(ex, idx, rowid)?;
         }
-        if index_method::handles(idx) {
+        if crate::vector_index::handles(ex, idx) {
+            crate::vector_index::delete(ex, idx, rowid, old_row)?;
+        } else if index_method::handles(idx) {
             index_method::delete(ex, idx, rowid, old_row)?;
         } else if let Some(e) = index_key::make_entry(ex, idx, rowid, old_row)? {
             let key = stored_key(ex, idx, e, rowid)?;
@@ -540,6 +546,11 @@ pub fn update_entries(
             }
         }
         if idx.is_compared() && compared::unchanged(ex, idx, old_row, new_row)? {
+            continue;
+        }
+        if crate::vector_index::handles(ex, idx) {
+            crate::vector_index::update(ex, idx, rowid, old_row, new_row)?;
+            check_exclusion(ex, td, idx, rowid, new_row, &mut rechecks)?;
             continue;
         }
         if index_method::handles(idx) {
@@ -1086,6 +1097,11 @@ pub(crate) fn refill_index(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -
 fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, check: bool) -> Result<(u64, usize)> {
     if check && !idx.exclusion.is_empty() {
         crate::exclusion::check_all(ex, td, idx)?;
+    }
+    if crate::vector_index::handles(ex, idx) {
+        let entries = crate::vector_index::build(ex, td, idx)?;
+        let key_size = if entries == 0 { 0 } else { sizes::key_size(ex, td, idx)? };
+        return Ok((entries, key_size));
     }
     if index_method::handles(idx) {
         let entries = index_method::build(ex, td, idx)?;

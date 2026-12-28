@@ -18,6 +18,19 @@ If you joined through GitHub, save your PGArbor username (`gh.` followed by your
 
 The pilot accepts up to 100 accounts. Each account can store one project of up to 1 MiB. No card or automatic charges. Use the download button to keep your own .pga backup. For larger files, use the [local editor](/console?local=1) or [CLI](/install).
 
+### Organization sign-in
+
+The hosted preview supports operator-configured OpenID Connect providers. **Sign in with SSO** appears when a provider has been configured. Ask your administrator for the organization sign-in code. A team invitation code serves a different purpose and expires after 15 minutes.
+
+1. Sign out of any personal account and open [the console](/console). Choose **Sign in with SSO** and enter your organization’s code.
+2. Confirm you’re at your identity provider before entering credentials. Your first successful login creates a separate work profile. A matching email address never joins it to a personal account.
+3. Open **Organizations & teams → Join & review**. Generate a code and send it privately to the project owner. Verify the team and owner before accepting their invitation.
+4. Download an explicitly shared save or open **Shared Cloud SQL** with editor access. Work profiles have no personal project, password, GitHub login or passkeys. An editor uses their own request allowance.
+
+Work sessions last up to an hour. Sign out of your provider separately on shared devices. **Delete work profile** is available within ten minutes of sign-in. It removes team memberships. To return, sign in again and request another invitation.
+
+**For owners.** Find your organization ID in **Manage → Organization SSO**. Have the operator register the provider using the [hosted SSO setup guide](https://github.com/alliecatowo/pgarbor/tree/main/console/free#hosted-organization-sso). You can still invite personal accounts. The preview does not enforce SSO on every member, import directory groups or sync offboarding. Remove a departing member from all teams immediately. Deleting an organization deletes its work profiles.
+
 ### Share a save with a teammate
 
 Use **Projects → Organizations & teams** in the [free console](/console) to review a migration together. Each owner can create one organization with five teams and ten people per team, including pending invitations. Names are labels. Confirm the owner’s username with your teammate.
@@ -30,6 +43,17 @@ Use **Projects → Organizations & teams** in the [free console](/console) to re
 6. **Reviewer** — Refresh teams and download the save or choose **Copy to my project** if your project slot is empty. Open Cloud SQL to test a change on your independent copy. Only open files from people you trust.
 
 The grant ends after 24 hours, when the owner replaces, restores or deletes the save, or when either side ends the membership. The owner can also select **Stop sharing**. Requests already served and independent copies stay with the recipient. Deleting an organization removes its teams and access grants while preserving personal projects.
+
+### Edit a shared project in Cloud SQL
+
+For a working session, the owner can grant an accepted teammate **editor** access. Use disposable data. Editors can read and change every branch and snapshot, including future saves and changes that feed connected GitHub Actions checks. They can copy query results. Only the owner can manage access, connect workflows, restore whole files or delete the project.
+
+1. The owner opens **Organizations & teams → Manage**. Under the teammate, choose **Share**, enter your password, select **Grant editor access** and confirm. Stop any existing review for that person first, even if it belongs to another team.
+2. The editor opens **Join & review**, refreshes teams and selects **Open shared Cloud SQL**. Check the owner label, then create a branch before testing changes. An editor can work without a personal project.
+3. **Run** discards changes. **Run & save** writes directly to the owner’s file. Branch and snapshot actions also save immediately. Each request counts against the editor’s own daily allowance. When another save wins, copy your SQL and reopen the project before retrying.
+4. The owner can choose **Revoke editing** at any time. Removing the member or deleting the team also ends access. Grants expire after 24 hours. An old tab cannot resume editing after a new grant.
+
+**Recover from shared changes.** The first editor write that changes the file protects its previous contents separately from the two most recent saves. Later edits, revocation, expiry and ordinary history restores leave this checkpoint in place. Reload Projects and open **Organizations & teams → Manage**. **Restore and revoke** restores all branches to the checkpoint and ends every editor grant. This also undoes your own later changes. Download your current file first if you want both versions. **Keep changes** discards the checkpoint and leaves permissions unchanged. The next editor write that changes the file protects a new copy. Deleting the cloud project also deletes the checkpoint.
 
 ### Run SQL in the cloud
 
@@ -83,7 +107,32 @@ Choose **Activity** in Projects or Cloud SQL. The daily request meter follows yo
 
 The chart shows the current UTC hour and the previous 23 hours. Select a bar to filter by hour. **Errors only** shows failed commands, conflicting writes and unavailable compute. **Refresh** fetches the latest data. **Export JSON** downloads all retained events, including those hidden by your filters. Times in the export are Unix seconds and elapsed durations are milliseconds.
 
-The log keeps up to 240 requests for the current project, starting when activity tracking was enabled. It records operation type, outcome, timing and result row count. SQL text, returned values, error messages and branch names are excluded. A request that started but has no recorded outcome after one minute appears as **Unconfirmed**. Check your saved state before repeating a write. Early rejections such as invalid requests or an already stale revision do not consume compute and stay out of the log. Deleting the project clears its activity.
+The log keeps up to 240 requests for the current project, starting when activity tracking was enabled. It records operation type, outcome, timing and result row count. For team editor requests it also records the editor username, team and source branch. SQL text, returned values and error messages are excluded. A request that started but has no recorded outcome after one minute appears as **Unconfirmed**. Check your saved state before repeating a write. Early rejections such as invalid requests or an already stale revision do not consume compute and stay out of the log. Deleting the project clears its activity.
+
+### Connect monitoring
+
+Open **Projects → Activity → Connect monitoring** on your own cloud save. Confirm your PGArbor password and copy the token once. GitHub users can set a password in Account security. A collector can see file size, editor count, recovery coverage, recent request outcomes and your account’s daily SQL usage. It cannot read rows, names, SQL or account identifiers.
+
+**Run Grafana locally** with Docker Compose and mise from the repository root. Store the token alone in a private file outside the checkout. In Bash, use hidden prompts to keep both secrets out of shell history.
+
+```bash
+mkdir -p "$HOME/.config/pgarbor"
+export PGARBOR_METRICS_FILE="$HOME/.config/pgarbor/metrics-token"
+read -rs -p 'Metrics token: ' token && echo
+(umask 077 && printf '%s' "$token" > "$PGARBOR_METRICS_FILE")
+unset token
+read -rs -p 'New local Grafana password: ' GF_SECURITY_ADMIN_PASSWORD && echo
+export GF_SECURITY_ADMIN_PASSWORD
+mise run cloud-monitor
+```
+
+Open [project health](http://127.0.0.1:3002/d/pgarbor-cloud) as **admin** with that Grafana password. Allow a minute for the first scrape. Run Cloud SQL to populate compute p95. The chart uses timed requests over the last 15 minutes. Counts cover the latest 240 events and can undercount at high volume. Editor requests count toward the editor’s daily allowance. The account meter resets at midnight UTC.
+
+**Rotate every 30 days.** Create a second token, replace the file, run `mise run cloud-monitor` again and refresh the token list to verify a new scrape before revoking the first. Revocation and project deletion stop future reads. The starter keeps samples in memory. Recreating containers or running `mise run cloud-monitor down` clears that history.
+
+**Use your own infrastructure.** Copy the [Prometheus job, Grafana dashboard and alert rules](https://github.com/alliecatowo/pgarbor/tree/main/console/ops/hosted) or use the OpenTelemetry Collector Contrib configuration with `PGARBOR_OTLP_ENDPOINT` set to your TLS OTLP gRPC destination. Mount a readable token at `/run/secrets/metrics_token`. Use a separate token for each collector. Send a bearer header over HTTPS to `https://pgarbor.vercel.app/api/free/metrics` without browser cookies, origin or query parameters. A 401 means the token is missing or invalid. A 429 means slow down. Allow at least 15 seconds between reads and prefer one minute.
+
+Prometheus evaluates four alerts covering failed scrapes for two minutes, expiry within three days, 90% daily usage and interrupted compute. Connect your own Alertmanager for notifications. For interrupted requests, check the latest save before retrying writes.
 
 ### Recover a cloud save
 

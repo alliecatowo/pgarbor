@@ -48,6 +48,8 @@ Ready to bring the row change back? Run `pgarbor branch apply preview --dry-run 
 
 [Create a free account](https://pgarbor.vercel.app/console) for one private development project up to 1 MiB. Choose **Cloud SQL** for short server-side queries on a saved branch, or **Open database** for browser execution. In Cloud SQL, use **New branch** to isolate a change and **New snapshot** to capture a recovery point. In the browser editor, **Save to cloud** preserves the database and all its branches. Download or restore either of the two previous saves from **Projects → Save history**. Use disposable test data and keep a local copy.
 
+[Monitor a cloud project](https://pgarbor.vercel.app/docs/platform/#connect-monitoring) with Prometheus, Grafana or OpenTelemetry. Track SQL latency, daily usage and recovery points without exporting query text.
+
 [Open the local editor](https://pgarbor.vercel.app/console?local=1) and choose **Files**. Open a trusted local development file, try a migration on a branch and save a complete `.pga` copy. [Check both branches with the CLI](https://pgarbor.vercel.app/docs/platform/).
 
 Run `pgarbor dashboard start` in a trusted directory of disposable databases. [See the dashboard and setup guide](https://pgarbor.vercel.app/docs/dashboard/) for Node.js requirements, screenshots and branch workflows.

@@ -32,16 +32,26 @@ export async function execute(
   sql = "",
   save = false,
   change?: Change,
+  editor?: string,
 ) {
-  const response = await fetch("/api/free/workspace/query", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-workspace-owner": owner,
-      "x-revision": String(revision),
+  const response = await fetch(
+    editor ? "/api/free/teams/query" : "/api/free/workspace/query",
+    {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-workspace-owner": owner,
+        "x-revision": String(revision),
+      },
+      body: JSON.stringify({ branch, sql, save, change, editor }),
     },
-    body: JSON.stringify({ branch, sql, save, change }),
-  });
+  );
+  if (editor && response.status === 403)
+    throw Error("Editing access ended. Copy your SQL before leaving.");
+  if (editor && response.status === 409)
+    throw Error(
+      "This shared project changed or access ended. Copy your SQL and reopen it from Organizations & teams.",
+    );
   if (response.status === 409)
     throw Error(
       "This project changed. Copy your SQL and reopen Cloud SQL from Projects.",
@@ -67,7 +77,9 @@ export default function CloudSql({
   owner,
   name,
   initial,
+  shared,
 }: {
+  shared?: { id: string; owner: string; team: string; expires: number };
   owner: string;
   name: string;
   initial: State;
@@ -98,6 +110,7 @@ export default function CloudSql({
       !change &&
       !confirm(
         "Run the full editor and save changes to " +
+          (shared ? shared.owner + " / " + name + " / " : "") +
           branch +
           "? This may expire the oldest previous save.",
       )
@@ -116,6 +129,7 @@ export default function CloudSql({
         sql,
         save,
         change,
+        shared?.id,
       );
       setState({
         ...state,
@@ -250,11 +264,24 @@ export default function CloudSql({
               </form>
             </DialogContent>
           </Dialog>
-          <CloudActivity owner={owner} disabled={busy} />
+          {!shared && (
+            <CloudActivity
+              revision={state.revision}
+              owner={owner}
+              disabled={busy}
+            />
+          )}
           <small className="sm:ml-auto">
             {state.remaining} requests left today · UTC
           </small>
         </header>
+        {shared && (
+          <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm break-all">
+            <b>Team editor · {shared.team}</b> · {shared.owner} owns this
+            project. Saving changes their database. Access ends{" "}
+            {new Date(shared.expires * 1000).toLocaleString()}.
+          </div>
+        )}
         <div className="min-w-0 overflow-hidden rounded-xl border bg-white shadow-sm">
           <div className="p-4 border-b">
             <h1 className="flex gap-2 items-center text-lg font-semibold">

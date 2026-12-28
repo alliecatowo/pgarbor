@@ -9,7 +9,7 @@ import { expect } from "@playwright/test";
 // Keycloak 26.8.4. Isolated test realm, no host-mounted directories or admin login.
 const image =
   "quay.io/keycloak/keycloak@sha256:d6fa62cdbf02f731d58ecc23d26dc90d3696a7bd839d6452189ad19b454bb165";
-export async function keycloak(file, origin, secondOrigin) {
+export async function keycloak(file, origin, secondOrigin, cloud = false) {
   const docker = (...args) =>
     execFileSync("docker", args, { encoding: "utf8", timeout: 180000 }).trim();
   const secret = randomBytes(32).toString("hex");
@@ -28,7 +28,12 @@ export async function keycloak(file, origin, secondOrigin) {
         publicClient: false,
         standardFlowEnabled: true,
         directAccessGrantsEnabled: false,
-        redirectUris: [origin + "/api/auth/callback/workforce"],
+        redirectUris: [
+          origin +
+            (cloud
+              ? "/api/free/callback/sso-studio"
+              : "/api/auth/callback/workforce"),
+        ],
         attributes: { "pkce.code.challenge.method": "S256" },
       },
     ],
@@ -53,7 +58,12 @@ export async function keycloak(file, origin, secondOrigin) {
         {
           ...realm.clients[0],
           secret: secondSecret,
-          redirectUris: [secondOrigin + "/api/auth/callback/workforce"],
+          redirectUris: [
+            secondOrigin +
+              (cloud
+                ? "/api/free/callback/sso-forest"
+                : "/api/auth/callback/workforce"),
+          ],
         },
       ],
     }),
@@ -197,6 +207,7 @@ export async function keycloak(file, origin, secondOrigin) {
     return {
       stop,
       login,
+      ...(cloud ? { password } : {}),
       second: {
         PGARBOR_OIDC_ISSUER: issuer.replace(/studio$/, "forest"),
         PGARBOR_OIDC_CLIENT_ID: clientId,

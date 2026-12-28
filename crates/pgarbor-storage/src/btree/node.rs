@@ -1078,27 +1078,6 @@ pub(crate) fn leaf_apply_ops_raw(
     Some(Some(out))
 }
 
-/// Remove the unused `le_u16` helper warning if unused; keep `le_u32`/`le_u64` clean.
-#[allow(dead_code)]
-fn le_u16(p: &[u8], at: usize) -> Option<u16> {
-    let end = at.checked_add(2)?;
-    Some(u16::from_le_bytes(<[u8; 2]>::try_from(p.get(at..end)?).ok()?))
-}
-
-/// Little-endian u32 at `at`, or `None` when out of bounds.
-#[allow(dead_code)]
-fn le_u32(p: &[u8], at: usize) -> Option<u32> {
-    let end = at.checked_add(4)?;
-    Some(u32::from_le_bytes(<[u8; 4]>::try_from(p.get(at..end)?).ok()?))
-}
-
-/// Little-endian u64 at `at`, or `None` when out of bounds.
-#[allow(dead_code)]
-fn le_u64(p: &[u8], at: usize) -> Option<u64> {
-    let end = at.checked_add(8)?;
-    Some(u64::from_le_bytes(<[u8; 8]>::try_from(p.get(at..end)?).ok()?))
-}
-
 fn cell_oob(id: PageId, i: usize) -> PgError {
     error::invalid_page(id, format!("cell {i} out of bounds"))
 }

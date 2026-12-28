@@ -230,12 +230,215 @@ fn execute_batch(
     let mut only_pending_indices: BTreeMap<(BranchId, Oid), Vec<usize>> = BTreeMap::new();
     let mut wrote_any = false;
 
+    // Fast path: inspect each member's overlay keys in a single pass. When a batch of 2+ members
+    // contains only plain overlays on the same `(branch, database)` with no `only_pending`,
+    // `guarded`, `database_ops`, `prepared_gid`, `range_deletes`, `sorted_runs`, or oversized keys,
+    // skip all per-group/per-scope BTreeMap allocations and merge directly into one CoW apply.
+    let first_scope = (batch[0].txn.branch, batch[0].txn.database);
+    let mut all_plain_same_scope = len >= 2;
+    let mut batch_has_shared = false;
+    let mut batch_has_stats_row = false;
+    let mut batch_has_own_stats = false;
+    if all_plain_same_scope {
+        for item in &batch {
+            if item.only_pending
+                || item.txn.branch != first_scope.0
+                || item.txn.database != first_scope.1
+                || !item.txn.guarded.is_empty()
+                || !item.txn.database_ops.is_empty()
+                || item.txn.prepared_gid.is_some()
+                || !item.txn.overlay.range_deletes().is_empty()
+                || !item.txn.overlay.sorted_runs().is_empty()
+                || item.txn.overlay.is_empty()
+            {
+                all_plain_same_scope = false;
+                break;
+            }
+            for k in item.txn.overlay.as_map().keys() {
+                if k.len() > MAX_COALESCED_KEY_LEN {
+                    all_plain_same_scope = false;
+                    break;
+                }
+                if first_scope.1 != crate::shared_keys::SHARED_DATABASE_OID
+                    && !batch_has_shared
+                    && !item.txn.overlay.is_private(k)
+                    && crate::shared_keys::is_shared_key(k)
+                {
+                    batch_has_shared = true;
+                }
+                if !batch_has_stats_row && pgarbor_common::stats_keys::is_stats_row_key(k) {
+                    batch_has_stats_row = true;
+                }
+                if !batch_has_own_stats && k.as_slice() == OWN_STATS_STAMP_KEY.as_slice() {
+                    batch_has_own_stats = true;
+                }
+            }
+            if !all_plain_same_scope {
+                break;
+            }
+        }
+    }
+
     // Group fast-path members (non-empty plain overlays with no guarded writes, DB ops, or
     // prepared GIDs) by `(branch, database)` so concurrent commits in a batch share ONE CoW
     // B-tree traversal instead of duplicating root-to-leaf pages per member.
-    let mut coalesced_groups: BTreeMap<(BranchId, Oid), Vec<usize>> = BTreeMap::new();
     let mut handled = vec![false; len];
-    if len >= 2 {
+    if all_plain_same_scope {
+        let (branch, db) = first_scope;
+        for h in &mut handled {
+            *h = true;
+        }
+        let cp = w.checkpoint();
+        let dir = w.directory_root();
+        let rec = match directory::load_record(&w.tree(dir), &branch) {
+            Ok(Some(rec)) => Some(rec),
+            Ok(None) => {
+                let err = pgarbor_branches::error::branch_id_not_found(&branch);
+                for slot in &mut outcomes {
+                    *slot = Some(Err(err.clone()));
+                    counters.record_isolated_error();
+                }
+                None
+            }
+            Err(e) => {
+                for slot in &mut outcomes {
+                    *slot = Some(Err(e.clone()));
+                    counters.record_isolated_error();
+                }
+                None
+            }
+        };
+        if let Some(rec) = rec {
+            let shared_root = if batch_has_shared {
+                match rec.database_root(crate::shared_keys::SHARED_DATABASE_OID) {
+                    Some(r) => Some(r),
+                    None => {
+                        let err = error::database_not_in_branch(
+                            crate::shared_keys::SHARED_DATABASE_OID,
+                            &rec.name,
+                        );
+                        for slot in &mut outcomes {
+                            *slot = Some(Err(err.clone()));
+                            counters.record_isolated_error();
+                        }
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let shared_ok = !batch_has_shared || shared_root.is_some();
+            if shared_ok {
+                let old_root = rec.database_root(db);
+                let mut merged_local: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+                let mut merged_shared: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+                let mut merged_features = 0u64;
+                let mut valid_indices: Vec<usize> = Vec::with_capacity(len);
+                let mut saved_local: Vec<(usize, Vec<(RelId, u64)>)> = Vec::with_capacity(len);
+                let mut ok_gen = rec.generation;
+
+                for (idx, item) in batch.iter_mut().enumerate() {
+                    if !rec.is_active() || rec.generation != item.txn.generation {
+                        outcomes[idx] = Some(Err(error::branch_changed_under_transaction(&item.txn.branch_name)));
+                        counters.record_isolated_error();
+                        continue;
+                    }
+                    if old_root.is_none() {
+                        outcomes[idx] = Some(Err(error::database_not_in_branch(db, &item.txn.branch_name)));
+                        counters.record_isolated_error();
+                        continue;
+                    }
+                    let saved = match item.txn.save_slot_counters() {
+                        Ok(saved) => saved,
+                        Err(e) => {
+                            outcomes[idx] = Some(Err(e));
+                            counters.record_isolated_error();
+                            continue;
+                        }
+                    };
+                    let (map, _, _) = item.txn.overlay.take_committed_parts();
+                    if shared_root.is_none() {
+                        if merged_local.is_empty() {
+                            merged_local = map;
+                        } else {
+                            merged_local.extend(map);
+                        }
+                    } else {
+                        for (k, v) in map {
+                            if crate::shared_keys::is_shared_key(&k) {
+                                merged_shared.insert(k, v);
+                            } else {
+                                merged_local.insert(k, v);
+                            }
+                        }
+                    }
+                    merged_features |= item.txn.features;
+                    ok_gen = item.txn.generation;
+                    saved_local.push((idx, saved));
+                    valid_indices.push(idx);
+                }
+                if !valid_indices.is_empty()
+                    && let Some(old_root) = old_root
+                {
+                    let apply_res = (|| -> Result<()> {
+                        if batch_has_own_stats {
+                            merged_local.remove(OWN_STATS_STAMP_KEY.as_slice());
+                        }
+                        if batch_has_stats_row {
+                            let stamp = commit_seq.0.to_be_bytes().to_vec();
+                            merged_local.insert(pgarbor_common::stats_keys::stats_stamp_key(), Some(stamp));
+                        }
+                        w.require_feature(merged_features);
+                        let new_root = w.apply(old_root, &WriteBatch::from_map(merged_local))?;
+                        let mut changed = Vec::with_capacity(2);
+                        if new_root != old_root || shared_root.is_none() {
+                            changed.push((db, new_root));
+                        }
+                        if let Some(old_shared) = shared_root
+                            && !merged_shared.is_empty()
+                        {
+                            let new_shared = w.apply(old_shared, &WriteBatch::from_map(merged_shared))?;
+                            changed.push((crate::shared_keys::SHARED_DATABASE_OID, new_shared));
+                        }
+                        let ctx = OpCtx { commit_seq, now_unix_ms: commit::now_unix_ms() };
+                        let new_dir = {
+                            let mut t = w.tree(dir);
+                            for (database, root) in changed {
+                                ops::advance_head(&mut t, &ctx, &branch, ok_gen, database, root)?;
+                            }
+                            directory::store_next_xid(&mut t, engine.peek_next_txn_id())?;
+                            engine.store_attribute_version(&mut t)?;
+                            t.root()
+                        };
+                        w.set_directory_root(new_dir);
+                        Ok(())
+                    })();
+                    match apply_res {
+                        Ok(()) => {
+                            w.freeze_private();
+                            for (idx, saved) in saved_local {
+                                batch[idx].txn.session.update_activity(|a| a.xid_commit_seq = Some(commit_seq));
+                                saved_slots[idx] = saved;
+                                for &relid in &batch[idx].seq_relids {
+                                    written_seq_keys.insert((branch, db, relid));
+                                }
+                            }
+                            touched_scopes.insert((branch, db), ok_gen);
+                            wrote_any = true;
+                        }
+                        Err(e) => {
+                            w.rollback_to(cp);
+                            for idx in valid_indices {
+                                outcomes[idx] = Some(Err(e.clone()));
+                                counters.record_isolated_error();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if len >= 2 {
+        let mut coalesced_groups: BTreeMap<(BranchId, Oid), Vec<usize>> = BTreeMap::new();
         for (i, item) in batch.iter().enumerate() {
             if item.only_pending {
                 only_pending_indices
@@ -797,7 +1000,7 @@ mod native {
 
     /// Maximum consecutive deferred batches drained by one leader before handing leadership to a
     /// waiting follower (eliminates condvar handoff bubbles while preventing starvation).
-    const MAX_DEFERRED_LEADER_DRAINS: usize = 4;
+    const MAX_DEFERRED_LEADER_DRAINS: usize = 32;
 
     #[derive(Debug)]
     enum SlotState {
@@ -1179,8 +1382,10 @@ mod native {
             }
             let wait_for_siblings = |state: &mut QueueState, batch_len: usize, sessions: &[SessionId], now: Instant| {
                 let target = state.sync_target(now);
-                (target > 1 && batch_len < target)
-                    || minimum_active_backends(engine, sessions, COMMIT_SIBLINGS)
+                if target > 1 {
+                    return batch_len < target;
+                }
+                minimum_active_backends(engine, sessions, COMMIT_SIBLINGS)
             };
             if !wait_for_siblings(&mut state, batch.len(), batch_sessions, start) {
                 state.last_batch_size = batch.len();

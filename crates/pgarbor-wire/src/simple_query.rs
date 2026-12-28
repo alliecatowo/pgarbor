@@ -34,6 +34,7 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> Wir
     let reporter = &mut ctx.reporter;
     let mut transport_error = None;
     let prepared = std::cell::RefCell::new(None);
+    let before_head = crate::logical_repl::capture_before_head(ctx.shared, session);
     let out = session.simple_query_streaming_checked_output(sql, |session, output| {
         *prepared.borrow_mut() = Some(crate::result_encode::prepare_statement_rows(session, output)?);
         Ok(())
@@ -92,6 +93,7 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> Wir
     }
 
     let mut io = ctx.io.borrow_mut();
+    crate::logical_repl::after_sql_statement(ctx.shared, session, before_head, sql);
     crate::notify_out::queue(&mut io, session)?;
     crate::result_encode::finish_cycle(&mut io, &mut ctx.reporter, out.status)
 }

@@ -152,6 +152,10 @@ pub(crate) fn direct_scans<'c>(
         }
         let by_distance: Option<Vec<BoundExpr>> = keys.iter().map(|k| distance(env, &c.keys, k, rt)).collect();
         let order_by = by_distance.unwrap_or_default();
+        // pgvector HNSW/IVFFlat indexes only answer ORDER BY <distance_op> queries.
+        if pgarbor_catalog::index_am::vector_am_of(env, c.index.user_am).is_some() && order_by.is_empty() {
+            continue;
+        }
         if found.is_none() && order_by.is_empty() && c.predicate.is_empty() && !covers(st, c.index, &c.predicate) {
             continue;
         }

@@ -1,5 +1,19 @@
 import init, {version, branch_directory, create_snapshot, fork_snapshot, open_image, save_image, exec, fork_branch, switch_branch, transaction_status} from './demo/pkg/pgarbor_wasm.js'
 
+// Chrome can fail a large WASM cache write when a second tab opens.
+// Retry only module loading. Never repeat a database operation.
+async function startEngine() {
+  try {
+    await init()
+  } catch (error) {
+    if (error instanceof WebAssembly.RuntimeError) throw error
+    const url = new URL('./demo/pkg/pgarbor_wasm_bg.wasm', import.meta.url)
+    const response = await fetch(url, {cache: 'no-store'})
+    if (!response.ok) throw error
+    await init({module_or_path: await response.arrayBuffer()})
+  }
+}
+
 const seed = `CREATE TABLE artists (id int PRIMARY KEY, name text, genre text);
 INSERT INTO artists VALUES (1,'Velvet Circuit','House'),(2,'Sunset Atlas','Indie'),
  (3,'Late Checkout','Disco'),(4,'Cloud Study','Ambient'),(5,'Saffron Sky','Soul'),(6,'Cobalt Club','Techno');
@@ -150,7 +164,7 @@ function compare(table, reference) {
 self.onmessage = async ({data}) => {
   try {
     if (data.image) {
-      await init()
+      await startEngine()
       const branches = open_image(new Uint8Array(data.image))
       const schema = check(exec(catalog))[0].rows
       postMessage({branches, directory: directory(), schema, active, txn: transaction_status()})
@@ -162,7 +176,7 @@ self.onmessage = async ({data}) => {
       return
     }
     if (data.start) {
-      await init()
+      await startEngine()
       if (!data.blank) check(exec(seed))
     }
     if ((data.snapshot || data.fork || data.branch || data.compare) && transaction_status() !== 'I') {

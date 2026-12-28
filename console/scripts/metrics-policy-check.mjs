@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { db, env } from "./cloud-test-db.mjs";
+import assert from "node:assert/strict";
+import { manageMetrics, scrape } from "../free/metrics.mjs";
+db.exec(`INSERT INTO workspace(owner,name,revision,image) VALUES('alice','Private',1,x'0123'),('bob','Other',1,x'01');
+ INSERT INTO query_budget VALUES('alice',date('now'),42);
+ INSERT INTO cloud_activity(owner,operation,outcome,started) VALUES('bob','run','failed',unixepoch()),('alice','run','failed',unixepoch()-901),('alice','run','pending',unixepoch()-70);`);
+const url = "https://example.invalid/api/free/metrics";
+const issue = (password, revision = 1) =>
+  manageMetrics(
+    new Request(url + "/access", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-revision": String(revision),
+      },
+      body: JSON.stringify({ password }),
+    }),
+    env,
+    "alice",
+    {
+      api: {
+        verifyPassword: ({ body }) => ({ status: body.password === "test" }),
+      },
+    },
+  );
+assert.equal((await issue("wrong")).status, 403);
+assert.equal((await issue("test", 2)).status, 409);
+const { token } = await (await issue("test")).json();
+assert.ok(
+  !JSON.stringify(db.prepare("SELECT * FROM metrics_key").all()).includes(
+    token,
+  ),
+);
+const read = (headers = {}, qs = "") =>
+  scrape(
+    new Request(url + qs, {
+      headers: { authorization: "Bearer " + token, ...headers },
+    }),
+    env.DB,
+  );
+for (const headers of [
+  { cookie: "a=b" },
+  { origin: "https://example.invalid" },
+])
+  assert.equal((await read(headers)).status, 403);
+assert.equal((await read({}, "?test=1")).status, 403);
+for (let i = 1; i <= 20; i++)
+  db.prepare(
+    "INSERT INTO cloud_activity(owner,operation,outcome,elapsed,branch) VALUES('alice','run','ok',?,'Private')",
+  ).run(i * 100);
+const body = await (await read()).text();
+assert.doesNotMatch(body, /alice|bob|Private|Other|pgam_/);
+for (const [key, value] of Object.entries({
+  requests_15m: 21,
+  failed_15m: 0,
+  unconfirmed_15m: 1,
+  requests_today: 42,
+  compute_p95_seconds: 1.9,
+  file_bytes: 2,
+  window_full: 0,
+}))
+  assert.ok(body.includes("pgarbor_cloud_" + key + " " + value + "\n"), key);
+assert.equal((await read()).status, 429);
+db.exec(`UPDATE metrics_key SET last_read=unixepoch()-16;
+WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<241)
+INSERT INTO cloud_activity(owner,operation,outcome) SELECT 'alice','run','failed' FROM seq`);
+const full = await (await read()).text();
+assert.match(full, /pgarbor_cloud_window_full 1\n/);
+assert.match(full, /pgarbor_cloud_failed_15m 240\n/);
+assert.doesNotMatch(full, /compute_p95/);
+db.exec("UPDATE metrics_key SET expires=unixepoch()");
+assert.equal((await read()).status, 401);
+assert.equal((await issue("test")).status, 200);
+assert.equal((await issue("test")).status, 200);
+assert.equal((await issue("test")).status, 409);
+db.exec("DELETE FROM workspace");
+assert.equal(db.prepare("SELECT count(*) n FROM metrics_key").get().n, 0);
+console.log("Metrics expiry, retention, p95, isolation and key policy passed");

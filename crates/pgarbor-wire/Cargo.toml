@@ -9,6 +9,8 @@ repository.workspace = true
 [dependencies]
 pgarbor-common = { workspace = true }
 pgarbor-types = { workspace = true }
+pgarbor-catalog = { workspace = true }
+pgarbor-core = { workspace = true }
 pgarbor = { workspace = true }
 sha2 = { workspace = true }
 rustls = { workspace = true }

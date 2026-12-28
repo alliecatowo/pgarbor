@@ -125,8 +125,7 @@ pub(crate) static SCRIPTS: &[Script] = &[
     },
 ];
 
-/// SQL statements to run after creating the functions (register in `contrib.rs`).
-#[allow(dead_code)]
+/// SQL statements to run after creating the functions (registered in `contrib.rs`).
 pub(crate) static SQL: &[&str] = &[
     "CREATE FOREIGN DATA WRAPPER postgres_fdw HANDLER postgres_fdw_handler VALIDATOR postgres_fdw_validator",
 ];

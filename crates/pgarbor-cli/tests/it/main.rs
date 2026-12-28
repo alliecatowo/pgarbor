@@ -15,6 +15,7 @@ mod explain_usage;
 mod help_descriptions;
 mod import_failures;
 mod process_lifecycle;
+mod replication_cli;
 mod serve_branch_commands_e2e;
 mod serve_branch_exec_e2e;
 mod serve_settings;

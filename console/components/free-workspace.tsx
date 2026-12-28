@@ -12,9 +12,10 @@ import {
   Download,
   Undo2,
 } from "lucide-react";
+import { WorkplaceLogin } from "./workplace-login";
 import { githubLogin } from "./github-login";
 import { AccountSecurity } from "./account-security";
-import { CloudTeams } from "./cloud-teams";
+import { CloudTeams, type SharedProject } from "./cloud-teams";
 import CloudSql, { execute } from "./cloud-sql";
 import Console from "./console";
 import { GithubAccess } from "./github-access";
@@ -26,8 +27,11 @@ type Project = {
   revision: number;
   updated: string;
   bytes: number;
+  editors?: number;
+  protectedSave?: number;
 };
 type Account = {
+  workplace?: { slug: string; name: string };
   username: string;
   owner: string;
   project: Project | null;
@@ -112,11 +116,13 @@ async function createImage(blank: boolean): Promise<ArrayBuffer> {
   }
 }
 export default function FreeWorkspace() {
+  const [shared, setShared] = useState<SharedProject>();
   const [cloudSql, setSql] = useState<Awaited<ReturnType<typeof execute>>>();
   const [user, setUser] = useState<Account | null>(null);
   const [busy, setBusy] = useState(true);
   const [error, fail] = useState("");
   const [restored, setRestored] = useState<number>();
+  const [sso, enableSso] = useState(false);
   const [github, enableGithub] = useState(false);
   const [signUp, register] = useState(true);
   const [workspace, open] = useState<Cloud | null>(null);
@@ -127,7 +133,10 @@ export default function FreeWorkspace() {
       .then(async (res) => {
         if (res.ok) {
           const data = await res.json();
-          if (alive) enableGithub(data.github === true);
+          if (alive) {
+            enableGithub(data.github === true);
+            enableSso(data.sso === true);
+          }
         }
       })
       .catch(() => {});
@@ -135,6 +144,10 @@ export default function FreeWorkspace() {
       .then((data) => {
         if (alive) {
           setUser(data);
+          if (new URLSearchParams(location.search).get("login") === "sso")
+            fail(
+              "Organization sign-in did not finish. Check your sign-in code and verified email with your administrator.",
+            );
           if (new URLSearchParams(location.search).get("login") === "failed") {
             fail(
               "GitHub sign-in did not finish. If you already have a PGArbor account, sign in and link GitHub in Account security.",
@@ -169,7 +182,7 @@ export default function FreeWorkspace() {
     if (
       restore &&
       !confirm(
-        "Restore every branch from this save? Your current database will move into history. The oldest previous save may expire.",
+        "Restore every branch from this save? Active editors will still have access. Your current database will move into history. The oldest previous save may expire.",
       )
     )
       return;
@@ -233,11 +246,12 @@ export default function FreeWorkspace() {
       },
     });
   }
-  if (user?.project && cloudSql)
+  if (user && cloudSql && (shared || user.project))
     return (
       <CloudSql
         owner={user.owner}
-        name={user.project.name}
+        name={shared?.name ?? user.project!.name}
+        shared={shared}
         initial={cloudSql}
       />
     );
@@ -256,24 +270,37 @@ export default function FreeWorkspace() {
           </span>
         </div>
         <h1>
-          {user
-            ? saved
-              ? "Your project"
-              : "Create a project"
-            : signUp
-              ? "Create your account"
-              : "Welcome back"}
+          {user?.workplace
+            ? user.workplace.name
+            : user
+              ? saved
+                ? "Your project"
+                : "Create a project"
+              : signUp
+                ? "Create your account"
+                : "Welcome back"}
         </h1>
         <p className="text-sm text-muted-foreground">
-          {user ? "Signed in as " + user.username + ". " : ""}One private
-          database, up to 1 MiB across branches. Run SQL in your browser or on
-          the saved branch with Cloud SQL. Use test data only.
+          {user?.workplace ? (
+            <span className="break-all">
+              Work profile · {user.username}. Use Join &amp; review for team
+              access. Sign in through {user.workplace.slug} again after one
+              hour.
+            </span>
+          ) : (
+            <>
+              {user ? "Signed in as " + user.username + ". " : ""}One private
+              database, up to 1 MiB across branches. Run SQL in your browser or
+              on the saved branch with Cloud SQL. Use test data only.
+            </>
+          )}
         </p>
         {error && (
           <p role="alert" className="text-sm text-red-700">
             {error}
           </p>
         )}
+        {!user && sso && <WorkplaceLogin busy={busy} perform={perform} />}
         {!user ? (
           <form
             className="grid gap-4"
@@ -392,7 +419,7 @@ export default function FreeWorkspace() {
           </form>
         ) : (
           <>
-            {saved ? (
+            {user.workplace ? null : saved ? (
               <div className="grid gap-3 rounded-xl border p-4">
                 <b className="break-all flex gap-2">
                   <Database size={18} />
@@ -422,7 +449,11 @@ export default function FreeWorkspace() {
                 >
                   Cloud SQL
                 </Button>
-                <CloudActivity owner={user.owner} disabled={busy} />
+                <CloudActivity
+                  revision={saved.revision}
+                  owner={user.owner}
+                  disabled={busy}
+                />
                 <GithubAccess
                   owner={user.owner}
                   revision={saved.revision}
@@ -488,7 +519,7 @@ export default function FreeWorkspace() {
                     perform(async () => {
                       if (
                         confirm(
-                          "Delete your cloud database, all branches and save history? This cannot be undone.",
+                          "Delete your cloud database, all branches, save history and protected checkpoint? This cannot be undone.",
                         )
                       ) {
                         await project(user, "DELETE");
@@ -559,21 +590,38 @@ export default function FreeWorkspace() {
               key={"teams-" + user.owner}
               owner={user.owner}
               project={user.project}
+              workplace={!!user.workplace}
+              edit={async (access) => {
+                const data = await execute(
+                  user.owner,
+                  access.revision,
+                  "main",
+                  "",
+                  false,
+                  undefined,
+                  access.id,
+                );
+                if (data.error) throw Error(data.error);
+                setShared(access);
+                setSql(data);
+              }}
               disabled={busy}
             />
-            <AccountSecurity
-              key={user.owner}
-              owner={user.owner}
-              busy={busy}
-              perform={perform}
-              add={async () => {
-                const result = await keys().passkey.addPasskey();
-                if (result.error)
-                  throw Error(
-                    "Passkey registration did not complete. Sign in again and retry.",
-                  );
-              }}
-            />
+            {!user.workplace && (
+              <AccountSecurity
+                key={user.owner}
+                owner={user.owner}
+                busy={busy}
+                perform={perform}
+                add={async () => {
+                  const result = await keys().passkey.addPasskey();
+                  if (result.error)
+                    throw Error(
+                      "Passkey registration did not complete. Sign in again and retry.",
+                    );
+                }}
+              />
+            )}
             <Button
               variant="ghost"
               disabled={busy}
@@ -592,50 +640,82 @@ export default function FreeWorkspace() {
             >
               Sign out
             </Button>
-            <details className="text-sm">
-              <summary>Delete account</summary>
-              <form
-                className="mt-3 grid gap-3"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  const password = new FormData(event.currentTarget).get(
-                    "password",
-                  );
-                  if (
-                    !confirm(
-                      "Delete this account, your organization, memberships and every cloud branch? Existing teammate copies remain.",
-                    )
-                  )
-                    return;
+            {user.workplace ? (
+              <Button
+                variant="outline"
+                disabled={busy}
+                onClick={() =>
                   void perform(async () => {
-                    const response = await fetch(api + "/delete-user", {
+                    if (
+                      !confirm(
+                        "Delete this work profile and leave its teams? Returning will require a new invitation.",
+                      )
+                    )
+                      return;
+                    const res = await fetch(api + "/leave-workplace", {
                       method: "POST",
-                      headers: { "content-type": "application/json" },
-                      body: JSON.stringify({ password }),
+                      headers: {
+                        "content-type": "application/json",
+                        "x-workspace-owner": user.owner,
+                      },
+                      body: "{}",
                     });
-                    if (!response.ok)
+                    if (!res.ok)
                       throw Error(
-                        "Could not delete this account. Check your password.",
+                        "Sign in again and remove your profile within ten minutes.",
                       );
                     setUser(null);
-                    register(true);
-                  });
-                }}
+                  })
+                }
               >
-                <label>
-                  Confirm password
-                  <Input
-                    required
-                    type="password"
-                    autoComplete="current-password"
-                    name="password"
-                  />
-                </label>
-                <Button variant="destructive" type="submit" disabled={busy}>
-                  Delete account permanently
-                </Button>
-              </form>
-            </details>
+                Delete work profile
+              </Button>
+            ) : (
+              <details className="text-sm">
+                <summary>Delete account</summary>
+                <form
+                  className="mt-3 grid gap-3"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    const password = new FormData(event.currentTarget).get(
+                      "password",
+                    );
+                    if (
+                      !confirm(
+                        "Delete this account, your organization, its work profiles, memberships and every cloud branch? Existing teammate copies remain.",
+                      )
+                    )
+                      return;
+                    void perform(async () => {
+                      const response = await fetch(api + "/delete-user", {
+                        method: "POST",
+                        headers: { "content-type": "application/json" },
+                        body: JSON.stringify({ password }),
+                      });
+                      if (!response.ok)
+                        throw Error(
+                          "Could not delete this account. Check your password.",
+                        );
+                      setUser(null);
+                      register(true);
+                    });
+                  }}
+                >
+                  <label>
+                    Confirm password
+                    <Input
+                      required
+                      type="password"
+                      autoComplete="current-password"
+                      name="password"
+                    />
+                  </label>
+                  <Button variant="destructive" type="submit" disabled={busy}>
+                    Delete account permanently
+                  </Button>
+                </form>
+              </details>
+            )}
           </>
         )}
         <a className="text-center text-xs underline" href="/demo">

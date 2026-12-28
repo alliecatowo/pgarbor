@@ -21,6 +21,7 @@ pub mod pgcrypto;
 pub mod pg_trgm;
 pub mod seg;
 pub mod uuid_ossp;
+pub mod vector;
 pub mod xml2;
 
 use crate::text::locale::Ctype;
@@ -60,6 +61,7 @@ const IO_SYMBOLS: &[&str] = &[
     "gbtreekey_in", "gbtreekey_out",
     "ghstore_in", "ghstore_out",
     "gtrgm_in", "gtrgm_out",
+    "halfvec_in", "halfvec_out", "halfvec_recv", "halfvec_send",
     "hstore_in", "hstore_out", "hstore_recv", "hstore_send",
     "isbn13_in", "isbn_in", "ismn13_in", "ismn_in", "isn_out", "issn13_in", "issn_in",
     "lquery_in", "lquery_out", "lquery_recv", "lquery_send",
@@ -67,7 +69,9 @@ const IO_SYMBOLS: &[&str] = &[
     "ltree_in", "ltree_out", "ltree_recv", "ltree_send",
     "ltxtq_in", "ltxtq_out", "ltxtq_recv", "ltxtq_send",
     "seg_in", "seg_out",
+    "sparsevec_in", "sparsevec_out", "sparsevec_recv", "sparsevec_send",
     "upc_in",
+    "vector_in", "vector_out", "vector_recv", "vector_send",
 ];
 
 /// The `TypeInfo` I/O name of an extension type's I/O symbol.
@@ -80,11 +84,14 @@ pub fn input(symbol: &str, type_name: &str, s: &str) -> Result<Datum> {
     Ok(Datum::Text(match symbol {
         "bqarr_in" => intarray::QueryInt::parse(s)?.to_text(),
         "cube_in" => cube::Cube::parse(s)?.to_text(1)?,
+        "halfvec_in" => vector::Halfvec::parse(s)?.to_text(),
         "hstore_in" => hstore::Hstore::parse(s)?.to_text(),
         "ltree_in" => ltree::parse_ltree(s)?,
         "lquery_in" => ltree::Lquery::parse(s)?.to_text(),
         "ltxtq_in" => ltree::Ltxtquery::parse(s)?.to_text(),
         "seg_in" => seg::Seg::parse(s)?.encode(),
+        "sparsevec_in" => vector::Sparsevec::parse(s)?.to_text(),
+        "vector_in" => vector::Vector::parse(s)?.to_text(),
         "ean13_in" | "isbn13_in" | "ismn13_in" | "issn13_in" | "isbn_in" | "ismn_in" | "issn_in" | "upc_in" => {
             isn::encode(isn::parse(symbol, s, false)?)
         }
@@ -116,7 +123,10 @@ pub fn output(symbol: &str, value: &str, io: &IoConfig) -> Result<String> {
 pub fn recv(symbol: &str, type_name: &str, buf: &[u8]) -> Result<Datum> {
     match symbol {
         "cube_in" => Ok(Datum::Text(cube::Cube::receive(buf)?.to_text(1)?)),
+        "halfvec_in" => Ok(Datum::Text(vector::Halfvec::receive(buf)?.to_text())),
         "hstore_in" => Ok(Datum::Text(hstore::Hstore::receive(buf)?.to_text())),
+        "sparsevec_in" => Ok(Datum::Text(vector::Sparsevec::receive(buf)?.to_text())),
+        "vector_in" => Ok(Datum::Text(vector::Vector::receive(buf)?.to_text())),
         "ltree_in" | "lquery_in" | "ltxtq_in" => {
             let kind = match symbol {
                 "ltree_in" => "ltree",
@@ -139,7 +149,10 @@ pub fn recv(symbol: &str, type_name: &str, buf: &[u8]) -> Result<Datum> {
 pub fn send(symbol: &str, type_name: &str, value: &str) -> Result<Vec<u8>> {
     match symbol {
         "cube_in" => Ok(cube::Cube::parse(value)?.send()),
+        "halfvec_in" => Ok(vector::Halfvec::parse(value)?.send()),
         "hstore_in" => Ok(hstore::Hstore::parse(value)?.send()),
+        "sparsevec_in" => Ok(vector::Sparsevec::parse(value)?.send()),
+        "vector_in" => Ok(vector::Vector::parse(value)?.send()),
         "ltree_in" | "lquery_in" | "ltxtq_in" => Ok([&[1u8], value.as_bytes()].concat()),
         _ => Err(PgError::unimplemented(LEASE, format!("binary format of type {type_name}"))),
     }
@@ -151,10 +164,13 @@ pub fn send(symbol: &str, type_name: &str, value: &str) -> Result<Vec<u8>> {
 pub enum Order {
     Citext,
     Cube,
+    Halfvec,
     Hstore,
     Isn,
     Ltree,
     Seg,
+    Sparsevec,
+    Vector,
 }
 
 impl Order {
@@ -163,10 +179,13 @@ impl Order {
         Some(match symbol {
             "citext_cmp" => Order::Citext,
             "cube_cmp" => Order::Cube,
+            "halfvec_cmp" => Order::Halfvec,
             "hstore_cmp" => Order::Hstore,
             "isn_cmp" => Order::Isn,
             "ltree_cmp" => Order::Ltree,
             "seg_cmp" => Order::Seg,
+            "sparsevec_cmp" => Order::Sparsevec,
+            "vector_cmp" => Order::Vector,
             _ => return None,
         })
     }
@@ -179,10 +198,13 @@ impl Order {
                 citext::compare(env, &citext::fold(ctype, a), &citext::fold(ctype, b))?
             }
             Order::Cube => cube::Cube::parse(a)?.compare(&cube::Cube::parse(b)?),
+            Order::Halfvec => vector::Halfvec::parse(a)?.compare(&vector::Halfvec::parse(b)?),
             Order::Hstore => hstore::Hstore::parse(a)?.sort_key().cmp(&hstore::Hstore::parse(b)?.sort_key()),
             Order::Isn => isn::decode(a)?.cmp(&isn::decode(b)?),
             Order::Ltree => ltree::compare(a, b),
             Order::Seg => seg::Seg::decode(a)?.compare(&seg::Seg::decode(b)?),
+            Order::Sparsevec => vector::Sparsevec::parse(a)?.compare(&vector::Sparsevec::parse(b)?),
+            Order::Vector => vector::Vector::parse(a)?.compare(&vector::Vector::parse(b)?),
         })
     }
 
@@ -201,7 +223,7 @@ impl Order {
     /// Whether [`Self::key`] sorts as [`Self::compare`] does. The order of cubes with different numbers of
     /// dimensions is not transitive, so no key can express it.
     pub fn has_sort_key(self) -> bool {
-        !matches!(self, Order::Cube | Order::Seg)
+        !matches!(self, Order::Cube | Order::Seg | Order::Sparsevec)
     }
 
     /// Bytes that are equal exactly for equal values (see [`Self::has_sort_key`]). For citext they do
@@ -210,11 +232,14 @@ impl Order {
         Ok(match self {
             Order::Citext => citext::fold(ctype, value).into_bytes(),
             Order::Cube => cube::Cube::parse(value)?.equality_key(),
+            Order::Halfvec => vector::Halfvec::parse(value)?.sort_key(),
             Order::Hstore => hstore::Hstore::parse(value)?.sort_key(),
             Order::Isn => isn::decode(value)?.to_be_bytes().to_vec(),
             Order::Ltree => ltree::sort_key(value),
             // Equal segments differ at most in the sign of a zero.
             Order::Seg => value.replace("80000000", "00000000").into_bytes(),
+            Order::Sparsevec => vector::Sparsevec::parse(value)?.to_text().into_bytes(),
+            Order::Vector => vector::Vector::parse(value)?.sort_key(),
         })
     }
 }
@@ -249,6 +274,9 @@ pub fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Output> {
         return Ok(out);
     }
     if let Some(out) = fuzzystrmatch::call(symbol, args)? {
+        return Ok(out);
+    }
+    if let Some(out) = vector::call(symbol, args)? {
         return Ok(out);
     }
     let found = match symbol.split_once('_') {

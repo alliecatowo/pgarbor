@@ -4,7 +4,7 @@ The Next.js console at /console opens personal projects only on the configured p
 
 ## Runtime
 
-Deploy the Worker separately from Next.js with the pinned Better Auth dependencies in the console lockfile. Use a dedicated D1 database. Apply schema.sql once to an empty database. For both new and existing databases, review pending migrations with `mise exec -- wrangler d1 migrations list pgarbor-free --remote` from console/free. Apply reviewed changes with `mise exec -- wrangler d1 migrations apply pgarbor-free --remote` before deploying the Worker and then Next.js. The auth tables come from Better Auth 1.7.32 with passkeys and database rate limiting. Review schema changes before upgrading. The pilot cap is enforced by a database trigger. Each account holds at most 1 MiB of current data and two prior images, up to 300 MiB across the pilot before metadata and storage overhead. Migration 0001 starts history on the next changed save. The trigger runs within the update. A failed archive aborts the write. Leave the migration in place if rolling back the Worker. The authenticated user ID scopes every operation and a conditional revision check prevents stale replacement.
+Deploy the Worker separately from Next.js with the pinned Better Auth dependencies in the console lockfile. Use a dedicated D1 database. Apply schema.sql once to an empty database. For both new and existing databases, review pending migrations with `mise exec -- wrangler d1 migrations list pgarbor-free --remote` from console/free. Apply reviewed changes with `mise exec -- wrangler d1 migrations apply pgarbor-free --remote` before deploying the Worker and then Next.js. The auth tables come from Better Auth 1.7.32 with passkeys and database rate limiting. Review schema changes before upgrading. The pilot cap is enforced by a database trigger. Each account holds at most 1 MiB of current data plus two prior images and one editor checkpoint, up to 400 MiB across the pilot before metadata and storage overhead. Migration 0001 starts history on the next changed save. The trigger runs within the update. A failed archive aborts the write. Leave the migration in place if rolling back the Worker. The authenticated user ID scopes every operation and a conditional revision check prevents stale replacement.
 
 Set independent random Worker secrets AUTH_SECRET and GATEWAY. Set PGARBOR_FREE_GATEWAY to the same gateway credential in Vercel production and PGARBOR_FREE_WORKER to the Worker HTTPS origin without a trailing slash. Never put either variable in a client bundle or preview. The gateway restricts host, path, body size, origin and forwarded cookies. The Worker checks the gateway credential, limits traffic and checks the Better Auth session. Direct calls without the gateway receive 404.
 
@@ -18,9 +18,37 @@ Run `mise exec -- node console/scripts/cloud-sql-check.mjs` from the root agains
 
 ## Hosted teams
 
-Apply migration 0006 before deploying the gateway. The signed-in account owns at most one organization. The database consumes invitation codes on membership insertion and clears access on workspace update or deletion. The read and copy statements check the same recipient, membership, head and expiry. Sharing requires password confirmation. Reviewers receive the whole file and cannot modify the source. They keep any independent copies. Private deployment OIDC roles remain separate.
+Apply migrations 0006 and 0007 before deploying the gateway. The signed-in account owns at most one organization. The database consumes invitation codes on membership insertion and clears access on workspace update or deletion. The read and copy statements check the same recipient, membership, head and expiry. Sharing requires password confirmation. Reviewers receive the whole file and cannot modify the source. They keep any independent copies. Private deployment OIDC roles remain separate.
 
 Run `mise exec -- node console/scripts/team-policy-check.mjs` for SQLite policy checks. Against the local pair run `mise exec -- node console/scripts/cloud-teams-check.mjs` for two Chrome sessions covering the invitation, review and revocation flow. The latter creates and deletes two test accounts.
+
+A team editor uses the separate /teams/query endpoint with an authenticated recipient, membership-bound grant ID and expected revision. Active editor access spans saves, expires in 24 hours and charges the recipient’s own daily budget. The owner can revoke a grant without removing membership. A new grant gets a new ID. The conditional write rechecks the grant in the database. A trigger preserves the original file on the first changed editor save. Restoring this checkpoint revokes all editors and replaces the image in the same transaction. Removing an organization leaves its owner’s checkpoint intact.
+
+Use `mise exec -- node console/scripts/cloud-teams-check.mjs http://localhost:8149 --editing` for the two-session editor, recovery and revocation check. Allow a minute between browser suites for the request limiter.
+
+## Hosted organization SSO
+
+Apply migration 0008 and deploy the Worker and site first. Confirm the organization ID and authorization to configure its issuer with the organization owner. Restrict the confidential OIDC client to intended employees at the provider. Require verified email, MFA and authorization code flow with S256 PKCE and client_secret_post. The provider must publish its discovery document under the issuer and use HTTPS endpoints on the same origin. The ID token must include a stable subject, email and boolean `email_verified: true`. Register a distinct client per organization with the exact redirect URI, for example `https://pgarbor.vercel.app/api/free/callback/sso-orchard`.
+
+Keep the complete JSON array in the operator’s secret manager. The sign-in code is the slug, 3–32 lowercase letters and internal hyphens. Each organization and slug may appear once. This example uses placeholders.
+
+```json
+[
+  {
+    "slug": "orchard",
+    "org": "00000000-0000-4000-8000-000000000000",
+    "issuer": "https://identity.example.org/realms/orchard",
+    "clientId": "pgarbor-orchard",
+    "clientSecret": "<secret manager value>"
+  }
+]
+```
+
+Pipe the registry from a trusted secret manager into `mise run workplace-sso`. The command checks discovery and prints callback addresses. It cannot verify credentials or redirect registration without signing in. To install, pipe the same array into `mise run workplace-sso -- --apply`. This checks the organization IDs against production D1 and sets only WORKPLACE_OIDC on pgarbor-free. Use `--replace` for an existing registry. Include every active provider. Omitted providers lose access on their next project request. To disable the last provider remove the Worker secret. Keep a recovery copy in the secret manager. Never pass credentials as command arguments, commit them or put them in a preview.
+
+Verify an assigned user can sign in and an unverified identity cannot. SSO identities are scoped by organization, provider, issuer, client and subject. Changing a binding creates a distinct identity. Client secret rotation alone preserves membership. Remove old memberships during migrations. Provider tokens and actual email addresses stay out of the account tables. Work profiles count toward the global pilot limit. They can accept team invitations only in the bound organization. Roles still require explicit grants. An existing session can last up to one hour after the provider disables a user. Remove their team memberships immediately. Deleting the organization also removes its work profiles.
+
+Run `mise exec -- node console/scripts/cloud-sso-check.mjs` with Docker, OpenSSL and Chrome for the Worker, SQLite and two isolated Keycloak realms. After installing the console dependencies and building the site, run `cd console && mise exec -- node scripts/cloud-sso-check.mjs --console` to exercise the mobile Next.js flow. This uses ports 8149 and 8792, a disposable SQLite adapter and a local Keycloak container.
 
 ## GitHub sign-in
 
@@ -28,7 +56,7 @@ Apply migration 0005 and deploy the gateway and site first. From a trusted check
 
 The [GitHub App manifest](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest) sets the callback to `https://pgarbor.vercel.app/api/free/callback/github`. The helper passes only GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET to Wrangler over stdin for pgarbor-free. It discards the generated private key and webhook secret. Remove the unused key in GitHub App settings. If setup fails after registration, inspect the app and Worker secret names before creating another registration. The task refuses to overwrite either existing login secret. For rotation use Wrangler secret put with a new client secret from the same app, verify sign-in, then revoke the old secret.
 
-Verify `/api/free/providers` returns `{"github":true}`. Test a sign-in and a password-confirmed link and unlink. GitHub accounts use the numeric user ID under the reserved gh. prefix. No mailbox matching, repository scopes or persisted GitHub tokens are required. Keep sign-in separate from workflow authorization.
+Verify `/api/free/providers` includes `"github":true`. Test a sign-in and a password-confirmed link and unlink. GitHub accounts use the numeric user ID under the reserved gh. prefix. No mailbox matching, repository scopes or persisted GitHub tokens are required. Keep sign-in separate from workflow authorization.
 
 ## GitHub workload identity
 
@@ -36,7 +64,7 @@ Apply migration 0004 before the new gateway. The browser management route requir
 
 ## Activity retention
 
-Migration 0003 adds a bounded event table tied to the current workspace. The gateway starts an event and reserves one account request in a D1 batch with the same revision and UTC day. A successful write and its outcome share a second batch. If execution stops before finalization, the pending entry remains unconfirmed. This is operational history, unsuitable for billing or compliance audits. Keep exports private. Event records omit SQL, results, error messages, branch identifiers and credentials.
+Migration 0003 adds a bounded event table tied to the current workspace. The gateway starts an event and reserves one account request in a D1 batch with the same revision and UTC day. A successful write and its outcome share a second batch. If execution stops before finalization, the pending entry remains unconfirmed. This is operational history, unsuitable for billing or compliance audits. Keep exports private. Event records omit SQL, results, error messages and credentials. Team editor events include the username, team and source branch.
 
 ## Local verification
 
@@ -49,3 +77,9 @@ mise exec -- wrangler dev --local -c wrangler.jsonc -c compute/wrangler.jsonc --
 ```
 
 From the repository root set PGARBOR_FREE_WORKER=http://127.0.0.1:8792 and PGARBOR_FREE_GATEWAY to the local GATEWAY, then run `mise run site dev`. Open localhost, not the numeric address. In a third terminal run `mise exec -- node console/scripts/free-check.mjs`. The browser test creates two disposable accounts and tests password and passkey login, private branch persistence, isolation, conflicting saves and deletion. Never use real customer accounts for this test.
+
+### Hosted metrics
+
+Apply D1 migration 0009 before deploying the gateway and Next.js routes. Keep the scrape endpoint behind the gateway and disable caching. Only token digests are persisted. Treat metrics as private account data. The [collector pack](../ops/hosted) targets one project per stack. The owner can issue two read-only tokens for rotation.
+
+Run `mise exec -- node console/scripts/metrics-policy-check.mjs` from the repository root. The browser check `mise exec -- node console/scripts/cloud-metrics-check.mjs http://localhost:8149` needs the local gateway, site and Chrome. Use https://pgarbor.vercel.app with `--stack` to also test production with an isolated Docker Compose project and Grafana on loopback port 3039. This creates and deletes two disposable accounts.

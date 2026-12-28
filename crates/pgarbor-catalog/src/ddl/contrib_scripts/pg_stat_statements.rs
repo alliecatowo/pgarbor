@@ -99,15 +99,3 @@ pub(crate) static SCRIPTS: &[Script] = &[Script {
     casts: &[],
     opclasses: &[],
 }];
-
-/// Follow-up SQL statements to register as `contrib_sql::PG_STAT_STATEMENTS` once wired.
-/// Note: `pg_stat_statements_reset` defaults (`DEFAULT 0`, `DEFAULT false`) require either
-/// `FunctionSpec` default-arg support or a SQL `CREATE OR REPLACE FUNCTION` override.
-#[allow(dead_code)]
-pub(crate) static SQL: &[&str] = &[
-    "CREATE VIEW pg_stat_statements AS SELECT * FROM pg_stat_statements(true)",
-    "GRANT SELECT ON pg_stat_statements TO PUBLIC",
-    "CREATE VIEW pg_stat_statements_info AS SELECT * FROM pg_stat_statements_info()",
-    "GRANT SELECT ON pg_stat_statements_info TO PUBLIC",
-    "REVOKE ALL ON FUNCTION pg_stat_statements_reset(oid, oid, bigint, boolean) FROM PUBLIC",
-];

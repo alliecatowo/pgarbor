@@ -28,9 +28,6 @@ pub(crate) static SCRIPTS: &[Script] = &[Script {
 }];
 
 /// Follow-up SQL statements from `contrib/bloom/bloom--1.0.sql`.
-/// Requires `CREATE ACCESS METHOD bloom TYPE INDEX HANDLER blhandler` and `IndexAmRoutine`
-/// hook support in the catalog/executor before enabling.
-#[allow(dead_code)]
 pub(crate) static SQL: &[&str] = &[
     "CREATE ACCESS METHOD bloom TYPE INDEX HANDLER blhandler",
     "COMMENT ON ACCESS METHOD bloom IS 'bloom index access method'",

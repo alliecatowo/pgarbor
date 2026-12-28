@@ -17,7 +17,6 @@
 //! * [`run_with`]: same with explicit args and sinks (tests).
 //! Clap usage errors exit 64 (not clap's default 2: exit 2 is reserved for "address in use" by
 //! harness-02); `--help`/`--version` exit 0 and print to stdout.
-#![allow(dead_code)]
 
 pub mod branch_ops;
 pub mod cli;

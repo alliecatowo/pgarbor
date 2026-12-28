@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
+import Link from "next/link";
 import { useState } from "react";
 import {
   Users,
@@ -19,7 +20,19 @@ import {
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 type Group = { id: string; name: string };
+export type SharedProject = {
+  id: string;
+  name: string;
+  team: string;
+  owner: string;
+  revision: number;
+  expires: number;
+};
 type Member = {
+  editor: string | null;
+  editorExpires: number | null;
+  liveName: string | null;
+  liveRevision: number | null;
   id: string;
   team: string;
   teamName: string;
@@ -32,9 +45,15 @@ type Member = {
   revision: number | null;
   expires: number | null;
 };
-type Directory = { org: Group | null; teams: Group[]; members: Member[] };
+type Directory = {
+  checkpoint: { id: number; created: number } | null;
+  org: Group | null;
+  teams: Group[];
+  members: Member[];
+};
 type Action = {
   action: string;
+  checkpoint?: number;
   target?: string;
   name?: string;
   code?: string;
@@ -46,9 +65,18 @@ export function CloudTeams({
   owner,
   project,
   disabled,
+  edit,
+  workplace,
 }: {
+  workplace: boolean;
+  edit: (access: SharedProject) => Promise<void>;
   owner: string;
-  project: { name: string; revision: number } | null;
+  project: {
+    name: string;
+    revision: number;
+    editors?: number;
+    protectedSave?: number;
+  } | null;
   disabled: boolean;
 }) {
   const [open, toggle] = useState(false);
@@ -57,7 +85,9 @@ export function CloudTeams({
   const [error, fail] = useState("");
   const [code, show] = useState("");
   const [copied, mark] = useState(false);
-  const [tab, select] = useState<"manage" | "join">("manage");
+  const [tab, select] = useState<"manage" | "join">(
+    workplace ? "join" : "manage",
+  );
   const headers = {
     "x-workspace-owner": owner,
     "content-type": "application/json",
@@ -85,7 +115,7 @@ export function CloudTeams({
                   : "This action is unavailable. Refresh Projects and check your access, project and team limits.",
           );
         if (body.action === "code") show((await result.json()).code);
-        if (body.action === "copy") {
+        if (body.action === "copy" || body.action === "restore-checkpoint") {
           location.reload();
           return;
         }
@@ -169,6 +199,12 @@ export function CloudTeams({
       </Button>
     );
   }
+  const editors = directory
+    ? directory.members.filter((m) => m.manager && m.editor).length
+    : project?.editors;
+  const protectedSave = directory
+    ? directory.checkpoint
+    : project?.protectedSave;
   const org = directory?.org;
   const inbox = directory?.members.filter((m) => !m.manager) ?? [];
   return (
@@ -186,25 +222,41 @@ export function CloudTeams({
         <Users />
         Organizations & teams
       </Button>
+      {!!project && (!!editors || !!protectedSave) && (
+        <div className="text-sm rounded-lg border border-amber-300 bg-amber-50 p-3">
+          {!!editors && (
+            <p>
+              {editors} team {editors === 1 ? "editor has" : "editors have"}{" "}
+              access to all branches and future saves.
+            </p>
+          )}
+          {!!protectedSave && (
+            <p>Protected save available in Organizations & teams → Manage.</p>
+          )}
+        </div>
+      )}
       <Dialog open={open} onOpenChange={toggle}>
         <DialogContent className="max-h-[88dvh] overflow-y-auto sm:max-w-2xl">
           <DialogHeader>
             <DialogTitle>Organizations & teams</DialogTitle>
             <DialogDescription>
-              Share a saved database with a teammate. Each copy lives in its own
-              project.
+              {workplace
+                ? "Accept invitations and open projects from your organization."
+                : "Give a teammate a copy of one save or let them edit the live project."}
             </DialogDescription>
           </DialogHeader>
           <div className="flex flex-wrap gap-1 border-b pb-2">
-            <Button
-              size="sm"
-              variant={tab === "manage" ? "default" : "ghost"}
-              aria-pressed={tab === "manage"}
-              onClick={() => select("manage")}
-            >
-              <Building2 />
-              Manage
-            </Button>
+            {!workplace && (
+              <Button
+                size="sm"
+                variant={tab === "manage" ? "default" : "ghost"}
+                aria-pressed={tab === "manage"}
+                onClick={() => select("manage")}
+              >
+                <Building2 />
+                Manage
+              </Button>
+            )}
             <Button
               size="sm"
               variant={tab === "join" ? "default" : "ghost"}
@@ -235,6 +287,58 @@ export function CloudTeams({
             disabled={busy}
             className="grid min-w-0 gap-4 text-sm break-words"
           >
+            {directory?.checkpoint && project && tab === "manage" && (
+              <section className="rounded-xl border bg-muted/30 p-3 grid gap-2">
+                <strong>
+                  Before shared edits ·{" "}
+                  {new Date(
+                    directory.checkpoint.created * 1000,
+                  ).toLocaleString()}
+                </strong>
+                <p>
+                  Protected until you decide. Restore replaces every branch,
+                  including your own later work, and ends all editor access.
+                  Keeping changes removes this checkpoint. Active editors can
+                  keep working.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    variant="outline"
+                    onClick={() => {
+                      if (
+                        confirm(
+                          "Restore the protected database and revoke all editors? This may expire the oldest save.",
+                        )
+                      )
+                        void sync({
+                          action: "restore-checkpoint",
+                          revision: project.revision,
+                          checkpoint: directory.checkpoint!.id,
+                        });
+                    }}
+                  >
+                    Restore and revoke
+                  </Button>
+                  <Button
+                    variant="outline"
+                    onClick={() => {
+                      if (
+                        confirm(
+                          "Discard this protected copy and keep the current project?",
+                        )
+                      )
+                        void sync({
+                          action: "keep-changes",
+                          revision: project.revision,
+                          checkpoint: directory.checkpoint!.id,
+                        });
+                    }}
+                  >
+                    Keep changes
+                  </Button>
+                </div>
+              </section>
+            )}
             {directory &&
               tab === "manage" &&
               (org ? (
@@ -248,6 +352,23 @@ export function CloudTeams({
                       Up to five teams with ten people each. Ask your teammate
                       for a code from Join & review.
                     </p>
+                    <details>
+                      <summary className="cursor-pointer">
+                        Organization SSO
+                      </summary>
+                      <p className="mt-2 text-muted-foreground">
+                        Use this organization ID when registering your identity
+                        provider with the operator. Only share client secrets
+                        through your secret manager.
+                      </p>
+                      <code className="break-all select-all">{org.id}</code>
+                      <Link
+                        className="block underline mt-2"
+                        href="/docs/platform/#organization-sign-in"
+                      >
+                        SSO setup guide
+                      </Link>
+                    </details>
                     {directory.teams.length < 5 &&
                       entry("Team name", "Create team", "team", org.id)}
                   </div>
@@ -280,7 +401,28 @@ export function CloudTeams({
                               )}
                             </div>
                             {!!m.accepted &&
-                              (m.project ? (
+                              (m.editor ? (
+                                <div className="grid gap-2">
+                                  <span className="break-all">
+                                    Editor · {m.liveName} · until{" "}
+                                    {new Date(
+                                      m.editorExpires! * 1000,
+                                    ).toLocaleString()}
+                                  </span>
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    onClick={() =>
+                                      void sync({
+                                        action: "end-edit",
+                                        target: m.editor!,
+                                      })
+                                    }
+                                  >
+                                    Revoke editing
+                                  </Button>
+                                </div>
+                              ) : m.project ? (
                                 <div className="flex flex-wrap items-center gap-2">
                                   <span className="break-all">
                                     {m.project} · expires{" "}
@@ -307,10 +449,12 @@ export function CloudTeams({
                                     Share {project.name}
                                   </summary>
                                   <p className="my-2">
-                                    Give {m.recipient} access to every branch
-                                    and historical page in this file for 24
-                                    hours or until your next save. They can keep
-                                    a copy. Share disposable data only.
+                                    A review shares a copy of every branch and
+                                    historical page until the next save or 24
+                                    hours. Editors can read and change all
+                                    branches, including future saves, for 24
+                                    hours. Both can keep data. Use disposable
+                                    data only.
                                   </p>
                                   <form
                                     className="flex gap-2 flex-wrap"
@@ -321,9 +465,25 @@ export function CloudTeams({
                                           "password",
                                         ),
                                       );
+                                      const editing =
+                                        (
+                                          event.nativeEvent as SubmitEvent
+                                        ).submitter?.getAttribute("value") ===
+                                        "edit";
                                       event.currentTarget.reset();
+                                      if (
+                                        editing &&
+                                        !confirm(
+                                          "Let " +
+                                            m.recipient +
+                                            " edit every branch of " +
+                                            project.name +
+                                            " and read future saves for 24 hours?",
+                                        )
+                                      )
+                                        return;
                                       void sync({
-                                        action: "share",
+                                        action: editing ? "edit" : "share",
                                         target: m.id,
                                         revision: project.revision,
                                         password,
@@ -342,6 +502,13 @@ export function CloudTeams({
                                     <Button type="submit">
                                       Share this save
                                     </Button>
+                                    <Button
+                                      variant="outline"
+                                      type="submit"
+                                      value="edit"
+                                    >
+                                      Grant editor access
+                                    </Button>
                                   </form>
                                 </details>
                               ) : (
@@ -353,7 +520,7 @@ export function CloudTeams({
                   ))}
                   {remove(
                     "Delete organization",
-                    "Remove this organization, all teams and all access grants? Personal projects and existing copies will remain.",
+                    "Remove this organization, all work profiles, teams and access grants? Personal projects and existing copies will remain.",
                     org.id,
                     "delete-org",
                   )}
@@ -424,7 +591,45 @@ export function CloudTeams({
                       {m.orgName} / {m.teamName}
                     </strong>
                     <span className="break-all">Owner · {m.owner}</span>
-                    {m.project ? (
+                    {m.editor ? (
+                      <>
+                        <p className="break-all">
+                          Editor · {m.liveName} · until{" "}
+                          {new Date(m.editorExpires! * 1000).toLocaleString()}
+                        </p>
+                        <small>
+                          Changes apply to {m.owner}’s project. Requests use
+                          your allowance. The owner sees your username, team,
+                          branch and action.
+                        </small>
+                        <Button
+                          onClick={async () => {
+                            lock(true);
+                            fail("");
+                            try {
+                              await edit({
+                                id: m.editor!,
+                                owner: m.owner,
+                                name: m.liveName!,
+                                revision: m.liveRevision!,
+                                team: m.orgName + " / " + m.teamName,
+                                expires: m.editorExpires!,
+                              });
+                            } catch (e) {
+                              fail(
+                                e instanceof Error
+                                  ? e.message
+                                  : "Could not open the project. Refresh teams.",
+                              );
+                            } finally {
+                              lock(false);
+                            }
+                          }}
+                        >
+                          Open shared Cloud SQL
+                        </Button>
+                      </>
+                    ) : m.project ? (
                       <>
                         <p className="break-all">
                           {m.project} · available until{" "}
@@ -435,7 +640,7 @@ export function CloudTeams({
                           stay with you after access ends.
                         </small>
                         <div className="flex flex-wrap gap-2">
-                          {!project && (
+                          {!workplace && !project && (
                             <Button
                               onClick={() =>
                                 void sync({

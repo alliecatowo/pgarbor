@@ -495,6 +495,14 @@ pub(crate) static CONTROLS: &[Control] = &[
         ..NOTHING
     },
     Control {
+        name: "vector",
+        versions: &["0.8.0"],
+        comment: "vector data type and ivfflat and hnsw access methods",
+        scripts: scripts::vector::SCRIPTS,
+        sql: scripts::vector::SQL,
+        ..NOTHING
+    },
+    Control {
         name: "xml2",
         versions: &["1.1", "1.2"],
         comment: "XPath querying and XSLT",
@@ -904,7 +912,27 @@ impl<'a> CatalogTxn<'a> {
             .foreign_wrappers()
             .filter(|w| before.foreign_wrapper(w.oid).is_none())
             .map(|w| ObjectAddress::new(ObjClass::ForeignDataWrapper, w.oid));
-        let created: Vec<ObjectAddress> = functions.chain(types).chain(dictionaries).chain(wrappers).collect();
+        let access_methods = snap
+            .user_access_methods()
+            .into_iter()
+            .filter(|a| before.user_access_methods().iter().all(|b| b.oid != a.oid))
+            .map(|a| ObjectAddress::new(ObjClass::AccessMethod, a.oid));
+        let opclasses = snap
+            .user_opclasses()
+            .filter(|c| before.user_opclass(c.oid).is_none())
+            .map(|c| ObjectAddress::new(ObjClass::OpClass, c.oid));
+        let opfamilies = snap
+            .user_opfamilies()
+            .filter(|f| before.user_opfamily(f.oid).is_none())
+            .map(|f| ObjectAddress::new(ObjClass::OpFamily, f.oid));
+        let created: Vec<ObjectAddress> = functions
+            .chain(types)
+            .chain(dictionaries)
+            .chain(wrappers)
+            .chain(access_methods)
+            .chain(opclasses)
+            .chain(opfamilies)
+            .collect();
         let mut extension = snap
             .user_extensions()
             .find(|e| e.name == plan.control.name)
