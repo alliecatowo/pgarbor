@@ -462,7 +462,15 @@ Access expires after 30 days. Revoke and authorize again to renew or rotate the 
 
 Open **Projects → Save history** to download or restore either of the two previous saves. History starts with the next change to your cloud file. Saving identical bytes leaves history unchanged. Each version contains the whole database, including all branches and snapshots. A dropped table or deleted row can still exist in an earlier save.
 
-**Recover records without rolling back.** Choose **Copy to preview** beside a previous save. Confirm the source revision and choose **Create preview → Open preview**. Switch to the branch you need, then query the missing records. You can save changes to this copy or download the full database. Moving records into the current project is a separate, manual step.
+**Recover records without rolling back.** Choose **Copy to preview** beside a previous save. Confirm the source revision and choose **Create preview → Open preview**. Switch to the branch you need, then query the missing records. You can save changes to this copy or download the full database.
+
+**Insert selected rows into the project.** As the owner, run a query in the preview with one uniquely named result column per destination column. For example, use `SELECT id, customer AS customer_name FROM orders WHERE id = 42` to match `id` and `customer_name` in the destination. Review the actual results, especially after running a query that changes data temporarily.
+
+1. Choose **Recover rows**. Pick the destination branch and enter the exact table name without the `public.` prefix. Keep **Create a new branch first** selected to test on a new branch of the current project. Clear it only to insert directly into the selected branch.
+2. Select rows in query order. The picker uses the first 100 returned rows regardless of table filters. Select up to 128 cells per insert. Choose **Check insert locally** to try the insert on a disposable copy. It sends no writes to the server.
+3. Review the destination and returned values. **Save to project** uploads the checked file only if the project revision is still current. This can expire the oldest save. You remain in the preview. Open the destination in Cloud SQL to verify the records.
+
+Recovery inserts into ordinary public tables. It does not merge or update matching records. Unique constraints can reject the batch. Without them, repeated inserts can create duplicates. Values are bound as text or SQL null. If the returned values differ, the check stops. Check omitted defaults, sequences and triggers before saving. The comparison covers the selected columns only.
 
 The copy uses one of your two [database preview](#database-previews) slots. It includes every branch and snapshot from that save, including data deleted since then. It stays available for up to 24 hours even after the source leaves history. Delete it when finished. If the project changes before creation, refresh Projects and recheck the revision.
 
