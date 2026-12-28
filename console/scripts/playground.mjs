@@ -18,9 +18,21 @@ try {
       await page.getByRole("menuitem", { name, exact: true }).click();
       await button("Run SQL").click();
     };
+    let interrupted = false;
+    if (width === 320) {
+      await page.route(
+        "**/pgarbor_wasm_bg.wasm",
+        (route) => {
+          interrupted = true;
+          return route.abort("failed");
+        },
+        { times: 1 },
+      );
+    }
     await page.goto(url.href);
     const result = page.locator(".results");
     await expect(result).toContainText("72675", { timeout: 60000 });
+    if (width === 320) expect(interrupted).toBe(true);
     expect(
       await page.evaluate(() => document.documentElement.scrollWidth),
     ).toBe(width);
