@@ -14,7 +14,8 @@ const endpoints = new Set([
   "POST /passkey/verify-registration",
   "GET /passkey/generate-authenticate-options",
   "POST /passkey/verify-authentication",
-  "GET /passkey/list-user-passkeys",
+  "POST /change-password",
+  "POST /revoke-other-sessions",
   "POST /passkey/delete-passkey",
 ]);
 
@@ -65,12 +66,37 @@ async function handle(request, env) {
     ],
   });
   if (endpoints.has(request.method + " " + path)) {
+    const security = [
+      "/change-password",
+      "/revoke-other-sessions",
+      "/passkey/delete-passkey",
+    ].includes(path);
+    if (security) {
+      const session = await auth.api.getSession({ headers });
+      if (!session) return reject(401);
+      if (headers.get("x-workspace-owner") !== session.user.id)
+        return reject(409);
+    }
     let body;
     if (request.method === "POST") {
       if (headers.get("content-type")?.split(";")[0] !== "application/json")
         return reject(415);
       body = await request.text();
       if (body.length > 32768) return reject(413);
+      if (path === "/change-password") {
+        const { currentPassword, newPassword } = JSON.parse(body);
+        if (
+          typeof currentPassword !== "string" ||
+          typeof newPassword !== "string" ||
+          currentPassword === newPassword
+        )
+          return reject(400);
+        body = JSON.stringify({
+          currentPassword,
+          newPassword,
+          revokeOtherSessions: true,
+        });
+      }
       if (path === "/delete-user") {
         const { password } = JSON.parse(body);
         if (typeof password !== "string" || !password.length)
@@ -93,13 +119,25 @@ async function handle(request, env) {
       }
     }
     headers.delete("content-length");
-    return auth.handler(
+    const response = await auth.handler(
       new Request(env.ORIGIN + url.pathname + url.search, {
         method: request.method,
         headers,
         body,
       }),
     );
+    if (
+      response.ok &&
+      (security ||
+        path.endsWith("/email") ||
+        path.startsWith("/passkey/verify-"))
+    ) {
+      const out = new Headers();
+      for (const cookie of response.headers.getSetCookie())
+        out.append("set-cookie", cookie);
+      return Response.json({ success: true }, { headers: out });
+    }
+    return response;
   }
   const session = await auth.api.getSession({ headers });
   if (!session) return reject(401);
@@ -113,6 +151,24 @@ async function handle(request, env) {
     return Response.json({ username: session.user.name, owner, project });
   }
   if (headers.get("x-workspace-owner") !== owner) return reject(409);
+  if (path === "/security" && request.method === "GET") {
+    const [sessions, passkeys] = await Promise.all([
+      auth.api.listSessions({ headers }),
+      auth.api.listPasskeys({ headers }),
+    ]);
+    return Response.json({
+      sessions: sessions.map(({ id, createdAt, expiresAt }) => ({
+        current: id === session.session.id,
+        createdAt,
+        expiresAt,
+      })),
+      passkeys: passkeys.map(({ id, name, createdAt }) => ({
+        id,
+        name,
+        createdAt,
+      })),
+    });
+  }
   if (path !== "/workspace") return reject(404);
   if (request.method === "GET") {
     const row = await env.DB.prepare(

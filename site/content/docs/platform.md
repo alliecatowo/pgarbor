@@ -14,6 +14,8 @@ weight = 18
 
 The pilot accepts up to 100 accounts. Each account can store one project of up to 1 MiB. No card or automatic charges. Use the download button to keep your own .pga backup. For larger files, use the [local editor](/console?local=1) or [CLI](/install).
 
+**Account security.** Return to **Projects** after saving. Open **Account security** to add or remove a passkey, review session start and expiry times, or sign out other sessions. Changing your password requires the current password and signs out other sessions. Registered passkeys still work after a password change. Remove any you no longer control. Signing out cannot erase a database already loaded in another browser.
+
 **Data and deletion.** Requests pass through Vercel to a Cloudflare Worker. Cloudflare D1 stores account details, password hashes, passkey registrations, session information and the saved database. Do not upload sensitive or production data. **Delete cloud copy** removes the active database. **Delete account** requires your password and removes the account and associated project. Provider backups and logs can outlive deletion. Previously downloaded copies remain on your devices.
 
 ## One change, four environments
