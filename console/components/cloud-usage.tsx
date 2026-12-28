@@ -31,12 +31,20 @@ type Scope = keyof typeof scopes;
 type Part = keyof typeof parts;
 type Usage = {
   today: string;
+  report_id: string;
   since: string;
   daily_limit: number;
   recorded_today: number;
   used: number;
   storage: null | Record<Part | "total_bytes" | "active_previews", number>;
-  requests: { day: string; scope: Scope; requests: number }[];
+  requests: {
+    day: string;
+    scope: Scope;
+    requests: number;
+    timed: number;
+    cpu_ms: number | null;
+    wall_ms: number | null;
+  }[];
   samples: {
     day: string;
     mean_bytes: number;
@@ -63,7 +71,19 @@ function Report({ data }: { data: Usage }) {
     const requests = data.requests.filter((r) => r.day === day);
     const total = requests.reduce((n, r) => n + r.requests, 0);
     const sample = data.samples.find((s) => s.day === day);
-    return { day, total, requests, sample, covered: day >= data.since };
+    const timed = requests.reduce((n, r) => n + r.timed, 0);
+    const cpu = requests.reduce((n, r) => n + (r.cpu_ms ?? 0), 0);
+    const wall = requests.reduce((n, r) => n + (r.wall_ms ?? 0), 0);
+    return {
+      day,
+      total,
+      requests,
+      sample,
+      timed,
+      cpu,
+      wall,
+      covered: day >= data.since,
+    };
   });
   const visible = days.slice(-period);
   const focus = visible.find((d) => d.day === selected) ?? days[30];
@@ -76,6 +96,10 @@ function Report({ data }: { data: Usage }) {
         "storage_samples",
         "mean_image_bytes",
         "peak_image_bytes",
+        "timed_requests",
+        "sql_cpu_ms",
+        "sql_wall_ms",
+        "report_id",
       ],
       ...days.map((d) => [
         d.day,
@@ -88,6 +112,10 @@ function Report({ data }: { data: Usage }) {
         d.covered ? (d.sample?.samples ?? 0) : "",
         d.sample?.mean_bytes ?? "",
         d.sample?.peak_bytes ?? "",
+        d.covered ? d.timed : "",
+        d.timed ? d.cpu : "",
+        d.timed ? d.wall : "",
+        data.report_id,
       ]),
     ];
     const a = document.createElement("a");
@@ -204,6 +232,28 @@ function Report({ data }: { data: Usage }) {
               <span>{r.requests}</span>
             </div>
           ))}
+          {focus.total > 0 && (
+            <div className="mt-3 border-t pt-2">
+              <div className="flex flex-wrap justify-between gap-1">
+                <strong>SQL compute</strong>
+                <span>
+                  {focus.timed} of {focus.total} timed
+                </span>
+              </div>
+              {focus.timed > 0 && (
+                <p className="tabular-nums">
+                  {focus.cpu.toLocaleString()} ms CPU ·{" "}
+                  {focus.wall.toLocaleString()} ms elapsed
+                </p>
+              )}
+              {focus.timed < focus.total && (
+                <small>
+                  Partial coverage. Refresh for late measurements. Earlier
+                  requests may have no timing.
+                </small>
+              )}
+            </div>
+          )}
           <p className="mt-1 text-xs text-muted-foreground">
             {focus.sample
               ? size(focus.sample.mean_bytes) +
@@ -254,6 +304,10 @@ function Report({ data }: { data: Usage }) {
           </small>
         </section>
       )}
+      <small>
+        The CSV includes a stable reporting ID for matching exports from this
+        account. Share it only with trusted recipients.
+      </small>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <a
           className="underline"

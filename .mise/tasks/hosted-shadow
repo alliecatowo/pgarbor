@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+#MISE description="Compare hosted usage CSVs to a monthly cost allocation without billing"
+set -euo pipefail
+exec node console/scripts/hosted-shadow.mjs "$@"

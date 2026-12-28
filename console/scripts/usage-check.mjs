@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { db, env } from "./cloud-test-db.mjs";
 import { usage, sampleUsage } from "../free/usage.mjs";
 import { reserveQuery } from "../free/budget.mjs";
+import meter from "../free/meter/tail.mjs";
 import { cloudQuery } from "../free/query.mjs";
 
 const report = async (id) => (await usage(env.DB, id)).json();
@@ -18,7 +19,13 @@ const reserve = db.prepare(reserveQuery);
 assert.equal(reserve.get(yesterday, "project", "alice", 2).used, 1);
 assert.equal(reserve.get(today, "github", "alice", 2).used, 1);
 assert.equal(reserve.get(yesterday, "project", "alice", 2), undefined);
-env.COMPUTE = { query: async () => ({ error: "unavailable fixture" }) };
+let trace;
+env.COMPUTE = {
+  query: async (...args) => {
+    trace = args.at(-1);
+    return { error: "unavailable fixture" };
+  },
+};
 const run = (revision) =>
   cloudQuery(
     env,
@@ -29,10 +36,36 @@ const run = (revision) =>
   );
 assert.equal((await run(1)).status, 409);
 assert.equal((await run(2)).status, 422);
+assert.match(trace, /^[a-f0-9]{32}$/);
+const event = {
+  scriptName: "pgarbor-sql",
+  logs: [{ message: ["pgarbor:sql:" + trace] }],
+  cpuTime: 19,
+  wallTime: 47,
+};
+await meter.tail(
+  [
+    { ...event, scriptName: "unrelated" },
+    { ...event, logs: [] },
+    { ...event, logs: event.logs.concat(event.logs) },
+    { ...event, cpuTime: -1 },
+    { ...event, wallTime: null },
+  ],
+  env,
+);
+assert.equal(db.prepare("SELECT count(*) n FROM sql_timing").get().n, 0);
+await meter.tail([event, { ...event, cpuTime: 123 }], env);
 await sampleUsage(env.DB);
 await sampleUsage(env.DB);
 const initial = await report("alice");
 assert.equal(initial.used, 2);
+assert(!JSON.stringify(initial).includes(trace));
+const current = initial.requests.filter((r) => r.day === today);
+assert.equal(current[0].cpu_ms, null);
+assert.equal(current[0].timed, 0);
+assert.equal(current[1].cpu_ms, 19);
+assert.equal(current[1].wall_ms, 47);
+assert.equal(current[1].timed, 1);
 assert.equal(initial.recorded_today, 2);
 assert.deepEqual(
   initial.requests
@@ -80,6 +113,8 @@ assert.equal(
   3,
 );
 db.exec("DELETE FROM user WHERE id='alice'");
+await meter.tail([event], env);
+assert.equal(db.prepare("SELECT count(*) n FROM sql_timing").get().n, 0);
 for (const table of [
   "meter_start",
   "image_sample",

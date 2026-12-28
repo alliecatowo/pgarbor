@@ -176,3 +176,4 @@ console.log(
   "Cloud save history migration, capacity, isolation, rollback and cascading deletion passed",
 );
 await import("./usage-check.mjs");
+await import("./hosted-shadow-check.mjs");

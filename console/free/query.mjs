@@ -121,7 +121,7 @@ export async function cloudQuery(
           ),
     preview
       ? env.DB.prepare(
-          `INSERT INTO query_budget(owner,day,used,scope) SELECT ?,?,1,? FROM live_preview WHERE ${match}
+          `INSERT INTO query_budget(owner,day,used,scope,trace) SELECT ?,?,1,?,lower(hex(randomblob(16))) FROM live_preview WHERE ${match}
        ${reserveSuffix}`,
         ).bind(
           review?.actor ?? owner,
@@ -131,7 +131,7 @@ export async function cloudQuery(
         )
       : editor
         ? env.DB.prepare(
-            `INSERT INTO query_budget(owner,day,used,scope) SELECT ?,?,1,? FROM workspace WHERE ${match}
+            `INSERT INTO query_budget(owner,day,used,scope,trace) SELECT ?,?,1,?,lower(hex(randomblob(16))) FROM workspace WHERE ${match}
        ${reserveSuffix}`,
           ).bind(editor.actor, day, "editor", ...keys)
         : env.DB.prepare(reserveQuery).bind(
@@ -177,6 +177,7 @@ export async function cloudQuery(
           new Uint8Array(row.image),
           input.branch,
           files,
+          budget.trace,
         )
       : await env.COMPUTE.query(
           new Uint8Array(row.image),
@@ -184,6 +185,7 @@ export async function cloudQuery(
           input.sql,
           input.save,
           change,
+          budget.trace,
         );
   } catch {
     await finish("unavailable").run();

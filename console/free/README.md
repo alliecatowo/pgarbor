@@ -12,7 +12,7 @@ Usernames are mapped to internal addresses under users.pgarbor.invalid. Never de
 
 ## Cloud SQL
 
-Run `mise run wasm` from the root followed by `mise exec -- node console/free/prepare-sql.mjs`. This wraps the generated bindings in a factory so only compiled code is shared. From console/free deploy `mise exec -- wrangler deploy --config compute/wrangler.jsonc` first. Keep this service private with no routes, secrets or database bindings. Apply the reviewed D1 migrations and deploy the gateway with `mise exec -- wrangler deploy --keep-vars` before releasing the Next.js app. The gateway reserves a daily request before calling the private service. Each request receives one owner's image. Only an explicit save with a matching revision can replace that image. Removing the COMPUTE binding disables queries while preserving ordinary file saves.
+Run `mise run wasm` from the root followed by `mise exec -- node console/free/prepare-sql.mjs`. This wraps the generated bindings in a factory so only compiled code is shared. From console/free apply migrations through 0017, then deploy `mise exec -- wrangler deploy --config meter/wrangler.jsonc` followed by `mise exec -- wrangler deploy --config compute/wrangler.jsonc`. Keep the SQL service private with no routes, secrets or database bindings. Deploy the gateway with `mise exec -- wrangler deploy --keep-vars` before releasing the Next.js app. The gateway reserves a daily request before calling the private service. Each request receives one owner's image. Only an explicit save with a matching revision can replace that image. Removing the COMPUTE binding disables queries while preserving ordinary file saves.
 
 Run `mise exec -- node console/scripts/cloud-sql-check.mjs` from the root against the local pair. This uses disposable accounts and blocks browser WASM to verify server execution. Use `mise run test platform` for engine isolation and quota checks without remote credentials.
 
@@ -75,7 +75,7 @@ From console/free create an ignored .dev.vars file with ORIGIN=http://localhost:
 ```sh
 mise exec -- wrangler d1 execute pgarbor-free --local --file schema.sql
 mise exec -- wrangler d1 migrations apply pgarbor-free --local
-mise exec -- wrangler dev --local -c wrangler.jsonc -c compute/wrangler.jsonc --port 8792
+mise exec -- wrangler dev --local -c wrangler.jsonc -c compute/wrangler.jsonc -c meter/wrangler.jsonc --port 8792
 ```
 
 From the repository root set PGARBOR_FREE_WORKER=http://127.0.0.1:8792 and PGARBOR_FREE_GATEWAY to the local GATEWAY, then run `mise run site dev`. Open localhost, not the numeric address. In a third terminal run `mise exec -- node console/scripts/free-check.mjs`. The browser test creates two disposable accounts and tests password and passkey login, private branch persistence, isolation, conflicting saves and deletion. Never use real customer accounts for this test.
@@ -123,3 +123,39 @@ Apply 0016 before deploying the gateway. Request reservations append to request_
 The ten-minute cleanup job samples retained database images once per UTC hour. Repeated sweeps skip existing samples. At the 100-account capacity this adds at most 2,400 samples and 12,000 ordinary admission entries per day before index writes. Retain today and 30 prior UTC dates. The sweep deletes up to 500 aged request rows per pass and clears expired samples. GET /api/free/usage scopes the report to the active session and workspace-owner header. Hourly samples survive project removal until account erasure or retention cleanup.
 
 Prometheus exposes pgarbor_cloud_retained_image_bytes, pgarbor_cloud_preview_bytes and pgarbor_cloud_staged_bytes alongside file_bytes. The logical byte total includes every retained database image, including expired copies awaiting removal. It excludes import text, receipts, indexes, provider retention and storage overhead. Use the account report for product limits. Provider cost reconciliation and payment collection remain separate work.
+
+### Measure hosted SQL CPU
+
+Deploy migration 0017, the private meter, SQL compute and then the gateway. Only pgarbor-sql sends [Tail events](https://developers.cloudflare.com/workers/observability/logs/tail-workers/) to pgarbor-meter. The SQL Worker emits an opaque random token before execution. The meter has no HTTP route. It accepts a single marker per invocation and stores the [provider CPU and wall times](https://developers.cloudflare.com/changelog/post/2025-04-09-workers-timing/) in integer milliseconds against the original admission. It never persists the trace payload. Do not attach the gateway to this consumer or log SQL, parameters, account data or credentials.
+
+Missing events remain unmeasured. A retry cannot count twice or recreate a deleted entry. An SQL failure can have timing even when no changes were saved. These totals exclude gateway, database, transfer and meter overhead. The hosted service can receive late measurements. Run `mise exec -- node console/scripts/cloud-previews-check.mjs http://localhost:8149 --migrations --cpu` against the local stack. Wrangler can return zero durations locally.
+
+### Compare hosted usage with costs
+
+The operator command reads local files only. It produces a **non-billable shadow invoice** for one account and one calendar month at the proposed Builder or Team price. No Stripe key, database access or network call is needed. Use the [private pilot ledger](../README.md#compare-a-month-against-provider-costs) separately for the organization deployment.
+
+1. Export **Projects → Usage → Export 31 days** at least weekly and once after the month closes. Store exports privately. The report ID is an opaque label for an account. The export date is partial and excluded, so a 31-day month requires at least two exports. Allow time for late measurements. Identical overlaps count once. Conflicting dates require investigation and a corrected set of exports.
+2. Record the account's report ID, UTC month, plan and term in a private JSON file. Supply independent admission counts and SQL CPU milliseconds on the same UTC boundary. Allocate actual monthly costs before credits, including operating and support costs. Use whole USD cents as decimal strings. The Cloudflare allocation is a subset of gross costs. Include only applied credit. Never assign a shared account's entire statement to one project.
+3. Run the comparison. This example is synthetic. Replace the ID and all measurements with your evidence.
+
+```json
+{
+  "reference": "example-allocation",
+  "month": "2026-01",
+  "report_id": "meter_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "plan": "builder",
+  "term": "month",
+  "observed": { "requests": "62", "sql_cpu_ms": "310" },
+  "cost_cents": { "compute": "75", "storage": "36", "transfer": "16", "shared": "35", "support": "50" },
+  "cloudflare": {
+    "cost_cents": { "compute": "75", "storage": "36", "transfer": "0", "shared": "0" },
+    "applied_credit_cents": "30"
+  }
+}
+```
+
+```sh
+mise run hosted-shadow "$HOME/private/allocation.json" "$HOME/private/january/"*.csv
+```
+
+Exit 2 means invalid input. Exit 1 reports an open period, missing dates, missing SQL timings, fewer than 24 storage samples on a day or nonzero variance. A day without a cloud project may legitimately have no samples and will need review. Exit 0 means these checks passed. Check both margin targets independently. The report applies [the same pricing assumptions](../../docs/COMMERCIAL.md#will-it-make-money) as the private pilot. Credits reduce cash outlay only. A clean report cannot prove the authenticity of a CSV, provider allocation, plan eligibility, support time or complete infrastructure cost. It always leaves zero due.

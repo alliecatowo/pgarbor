@@ -30,6 +30,34 @@ function round(n, d) {
 
 // Compare independent resource totals separately from actual allocated spend.
 // Contributions use thousandths of a cent until the final display rounding.
+// Promotional credits affect cash only. Margin tests use gross costs.
+export function allocatedCash(input) {
+  const costs = totalCost(input);
+  let cash;
+  if (Object.hasOwn(input, "cloudflare")) {
+    const allocation = input.cloudflare;
+    fields(allocation, ["cost_cents", "applied_credit_cents"]);
+    const resources = ["compute", "storage", "transfer", "shared"];
+    fields(allocation.cost_cents, resources);
+    let gross = 0n;
+    for (const resource of resources) {
+      const share = amount(allocation.cost_cents[resource]);
+      if (share > amount(input.cost_cents[resource]))
+        throw Error("Cloudflare allocation exceeds gross " + resource);
+      gross += share;
+    }
+    const credit = amount(allocation.applied_credit_cents);
+    if (credit > gross) throw Error("Credit exceeds Cloudflare allocation");
+    cash = {
+      cloudflare_gross_cents: String(gross),
+      cloudflare_credit_cents: String(credit),
+      cloudflare_net_cents: String(gross - credit),
+      allocated_monthly_cost_after_credit_cents: String(costs - credit),
+    };
+  }
+  return cash;
+}
+
 export function shadow(report, input) {
   const dimensions = report.sql_runs
     ? [...buildDimensions, "measured_sql_ms"]
@@ -57,31 +85,7 @@ export function shadow(report, input) {
     throw Error("Check evidence scope, price and source reference");
   fields(input.observed, dimensions);
   fields(input.cost_cents, categories);
-  const costs = totalCost(input);
-  // The statement allocation is a subset of the gross cost already entered.
-  // Promotional credits affect cash only, never the plan viability tests.
-  let cash;
-  if (hasCloudflare) {
-    const allocation = input.cloudflare;
-    fields(allocation, ["cost_cents", "applied_credit_cents"]);
-    const resources = ["compute", "storage", "transfer", "shared"];
-    fields(allocation.cost_cents, resources);
-    let gross = 0n;
-    for (const resource of resources) {
-      const share = amount(allocation.cost_cents[resource]);
-      if (share > amount(input.cost_cents[resource]))
-        throw Error("Cloudflare allocation exceeds gross " + resource);
-      gross += share;
-    }
-    const credit = amount(allocation.applied_credit_cents);
-    if (credit > gross) throw Error("Credit exceeds Cloudflare allocation");
-    cash = {
-      cloudflare_gross_cents: String(gross),
-      cloudflare_credit_cents: String(credit),
-      cloudflare_net_cents: String(gross - credit),
-      allocated_monthly_cost_after_credit_cents: String(costs - credit),
-    };
-  }
+  const cash = allocatedCash(input);
   const blockers = [];
   if (!report.ended) blockers.push("open_period");
   for (const key of [
