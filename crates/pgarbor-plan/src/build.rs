@@ -1282,6 +1282,19 @@ pub fn build_from_item(st: &mut PlannerState, entries: &[RangeEntry], item: &Fro
             };
             let (right, quals) = if matches!(join_type, JoinType::Semi | JoinType::Anti) { with_own_quals(st, right, quals)? } else { (right, quals) };
             let mut plan = make_join(st, left, right, join_type, quals, lateral);
+            if join_type == JoinType::Inner
+                && join_item.quals.is_none()
+                && entries.iter().any(|e| match &e.kind {
+                    RangeKind::Computed { members, .. } if members.len() >= 2 => {
+                        members.len() == plan.rels.len() && members.iter().all(|m| plan.rels.contains(m))
+                    }
+                    _ => false,
+                })
+                && let LogicalNode::Join(j) = &mut plan.node
+            {
+                st.from_lists += 1;
+                j.from_list = Some((st.from_lists, 0));
+            }
             crate::placeholder::add_to(entries, &mut plan);
             Ok(plan)
         }

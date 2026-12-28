@@ -2136,6 +2136,7 @@ mod tests {
                 eq_ops: Vec::new(),
                 args: Vec::new(),
                 use_hash: false,
+                unknown_eq_false: false,
             })),
             TypeId::INT4,
         )
@@ -2253,6 +2254,7 @@ mod tests {
                 eq_ops: Vec::new(),
                 args: vec![BoundExpr::constant(pgarbor_types::Datum::Int4(1), TypeId::INT4)],
                 use_hash: false,
+                unknown_eq_false: false,
             })),
             TypeId::BOOL,
         );

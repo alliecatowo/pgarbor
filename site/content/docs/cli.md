@@ -17,6 +17,7 @@ weight = 20
 | `compact` | Rewrite the file keeping only reachable pages |
 | `dump`, `import` | Write and replay plain SQL |
 | `branch ...` | [Branch management](/docs/branching/) |
+| `mcp FILE` | Run the built-in stdio JSON-RPC 2.0 MCP server (7 tools) |
 | `version` | Version and build information |
 
 ## Which database and branch
@@ -189,6 +190,48 @@ pgarbor serve dev.pga --auth scram-sha-256 --clientcert verify-full \
 - **Schedule renewal.** Replace the bundle and restart before the earliest `nextUpdate`. An expired list blocks new connections that rely on it. Existing sessions stay open until disconnected. TLS session resumption is disabled while CRL checks are enabled.
 
 The same setting works with `--auth cert` and `--clientcert verify-ca`. Without a CRL file the listener skips revocation checks. PGArbor does not fetch lists or watch a directory for changes.
+
+## MCP server
+
+`pgarbor mcp <DB_PATH> [--branch <NAME>] [--read-only] [--create]` runs a synchronous stdio JSON-RPC 2.0 Model Context
+Protocol (MCP) server for AI coding agents such as Claude Code and Cursor. Pass `--read-only` to refuse write
+statements and branch mutations, or `--create` to initialize a missing database file on startup.
+
+| Tool | Purpose |
+| --- | --- |
+| `pgarbor_query` | Execute SQL against a branch and return columns and rows as JSON |
+| `pgarbor_schema` | Inspect tables, views, indexes, and column types |
+| `pgarbor_explain` | Return the `EXPLAIN` plan (optionally with `ANALYZE`) for a SQL query |
+| `pgarbor_branch_list` | List branches in the database (optionally including deleted retained branches) |
+| `pgarbor_branch_create` | Create an instant zero-copy copy-on-write branch |
+| `pgarbor_branch_diff` | Compare schema changes between two branches |
+| `pgarbor_branch_reset` | Reset a branch head to match another branch |
+
+Add PGArbor to Claude Code (`.mcp.json`) or Cursor (`.cursor/mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "pgarbor": {
+      "command": "pgarbor",
+      "args": ["mcp", "./dev.pga", "--branch", "main"]
+    }
+  }
+}
+```
+
+Use `--read-only` in shared or inspection-only agent configurations:
+
+```json
+{
+  "mcpServers": {
+    "pgarbor-readonly": {
+      "command": "pgarbor",
+      "args": ["mcp", "./dev.pga", "--read-only"]
+    }
+  }
+}
+```
 
 ## Dump and import
 

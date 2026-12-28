@@ -770,9 +770,32 @@ pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
                 m.target.table.alias = modname;
             }
         }
-        let Some(name) = named_entry(node).and_then(|entry| given.get(&entry)) else { return };
-        if let Some(alias) = scan_alias(node) {
-            alias.clone_from(name);
+        if let Some(name) = named_entry(node).and_then(|entry| given.get(&entry)) {
+            if let Some(alias) = scan_alias(node) {
+                alias.clone_from(name);
+            }
+            return;
+        }
+        // PG `ExplainPreScanNode` adds `scanrelid` even for zero-column tables (e.g. `onerow()`),
+        // whose scans have empty `vars` so `scanned_entry` returns `None` (`join:4353`).
+        let is_table_scan = matches!(
+            node.kind,
+            NodeKind::SeqScan(_)
+                | NodeKind::IndexScan(_)
+                | NodeKind::BitmapHeapScan(_)
+                | NodeKind::ForeignScan(_)
+                | NodeKind::VirtualScan(_)
+        );
+        if is_table_scan && let Some(alias) = scan_alias(node) && !alias.is_empty() {
+            if let Some(count) = names.get(alias.as_str()).copied() {
+                let next = (count + 1..)
+                    .find(|n| !names.contains_key(&unique_rtable_name(alias, *n)))
+                    .unwrap_or(count);
+                let modname = unique_rtable_name(alias, next);
+                names.insert(alias.clone(), next);
+                *alias = modname;
+            }
+            names.insert(alias.clone(), 0);
         }
     });
     // PG 18.7 `flatten_simple_union_all` reserves `"*SELECT* 1"` on the parent `UNION ALL` `Append`

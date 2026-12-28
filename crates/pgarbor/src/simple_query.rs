@@ -194,11 +194,9 @@ impl Session {
         // Fast path: check the 64-entry per-session LRU Parse+Bind+Plan cache before invoking
         // `sqlparser`, the binder, or the planner.
         let started = now_unix_us();
-        if self.block != BlockState::Failed
-            && self.declaring.is_none()
-            && (self.opts.converts_text
-                || self.guc.text_codec().is_ok_and(|c| c.server == UTF8))
-        {
+        let utf8_fast = self.opts.converts_text
+            || self.guc.text_codec().is_ok_and(|c| c.server == UTF8);
+        if self.block != BlockState::Failed && self.declaring.is_none() && utf8_fast {
             if let Some(step) = self.try_run_cached_simple(sql, started, check_output) {
                 match step {
                     Ok(output) => {
@@ -217,7 +215,11 @@ impl Session {
             }
         }
 
-        let text = self.database_text(sql);
+        let text = if utf8_fast {
+            Ok(std::borrow::Cow::Borrowed(sql))
+        } else {
+            self.database_text(sql)
+        };
         self.set_activity_at(BackendState::Active, Some(text.as_deref().unwrap_or(sql)), started);
 
         // The whole string is lexed under the settings in force when it arrives.
@@ -231,6 +233,7 @@ impl Session {
             // Lexer warnings precede a syntax error, or the empty query's response.
             self.pending_notices.append(&mut lexed);
         }
+        let mut activity_idle_set = false;
         match parsed {
             // Step 2: a syntax error fails the whole string before any statement runs.
             Err(error) => self.fail_query(&mut out, StepFailure { error, notices: Vec::new() }),
@@ -260,13 +263,18 @@ impl Session {
                         && lexed.is_empty()
                         && self.block != BlockState::Failed
                         && self.declaring.is_none()
-                        && (self.opts.converts_text
-                            || self.guc.text_codec().is_ok_and(|c| c.server == UTF8));
+                        && utf8_fast;
                     let step = if cache_eligible {
                         if let SimpleStatement::Ordinary(stmt) = raw {
                             if Self::is_simple_cache_candidate(stmt) {
-                                self.run_and_cache_simple(sql, stmt, started, check_output)
-                                    .unwrap_or_else(|| self.run_query_statement(raw, started, false, true, check_output))
+                                match self.run_and_cache_simple(sql, stmt, started, check_output) {
+                                    Some(Ok(output)) => {
+                                        activity_idle_set = self.block == BlockState::Idle;
+                                        Ok(output)
+                                    }
+                                    Some(Err(failure)) => Err(failure),
+                                    None => self.run_query_statement(raw, started, false, true, check_output),
+                                }
                             } else {
                                 self.run_query_statement(raw, started, implicit, index + 1 == count, check_output)
                             }
@@ -289,6 +297,7 @@ impl Session {
                         });
                     if let Err(failure) = step {
                         // Step 4f: the remaining statements are skipped.
+                        activity_idle_set = false;
                         self.fail_query(&mut out, failure);
                         break;
                     }
@@ -297,7 +306,9 @@ impl Session {
         }
 
         // Step 5.
-        self.set_activity(self.idle_activity(), None);
+        if !activity_idle_set {
+            self.set_activity(self.idle_activity(), None);
+        }
         out.status = self.txn_status();
         out
     }
@@ -526,20 +537,16 @@ impl Session {
         if let Err(error) = self.ensure_txn() {
             return Some(Err(StepFailure { error, notices: Vec::new() }));
         }
-        if begins {
-            self.handle.shared().update_activity(|a| a.xact_start_us = Some(started));
-        }
-
         let shared = std::sync::Arc::clone(self.handle.shared());
         if shared.interrupts.take_memory_log() {
             self.log_memory_contexts();
         }
+        // `run_simple_string` already set state/query/query_start_us/state_change_ms.
         shared.update_activity(|a| {
+            if begins {
+                a.xact_start_us = Some(started);
+            }
             a.query_id = None;
-            a.state = BackendState::Active;
-            a.query = sql.to_string();
-            a.query_start_us = Some(started);
-            a.state_change_ms = started / 1000;
         });
 
         let pgss = crate::pg_stat_statements::global();
@@ -931,7 +938,10 @@ impl Session {
             a.state = state;
             a.state_change_ms = now / 1000;
             if let Some(text) = query {
-                a.query = text.to_string();
+                if a.query != text {
+                    a.query.clear();
+                    a.query.push_str(text);
+                }
                 a.query_start_us = Some(now);
             }
         });

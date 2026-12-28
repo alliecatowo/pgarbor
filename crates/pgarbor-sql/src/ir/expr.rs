@@ -696,6 +696,9 @@ pub struct SubPlanRef {
     pub args: Vec<BoundExpr>,
     /// Hashed ANY subplan (uncorrelated `x IN (select ...)`): build a hash table once.
     pub use_hash: bool,
+    /// PG `SubPlan::unknownEqFalse`: treat UNKNOWN (NULL) probe results as FALSE (used when a
+    /// simple `EXISTS` is converted to a hashed `ANY` subplan outside top-level quals).
+    pub unknown_eq_false: bool,
 }
 
 /// One aggregate-ORDER-BY / WITHIN GROUP / window ORDER BY key.

@@ -550,6 +550,7 @@ mod tests {
                 eq_ops: Vec::new(),
                 args: Vec::new(),
                 use_hash,
+                unknown_eq_false: false,
             })),
             TypeId::BOOL,
         );

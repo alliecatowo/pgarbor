@@ -1201,6 +1201,7 @@ mod tests {
                 ops: Vec::new(),
                 eq_ops: Vec::new(),
                 use_hash: false,
+                unknown_eq_false: false,
                 args,
             })),
             TypeId::BOOL,
