@@ -16,6 +16,10 @@ Run `mise run wasm` from the root followed by `mise exec -- node console/free/pr
 
 Run `mise exec -- node console/scripts/cloud-sql-check.mjs` from the root against the local pair. This uses disposable accounts and blocks browser WASM to verify server execution. Use `mise run test platform` for engine isolation and quota checks without remote credentials.
 
+## GitHub workload identity
+
+Apply migration 0004 before the new gateway. The browser management route requires a session, an owner match and password verification for connection creation. The separate GitHub query route rejects cookies and browser origins. It uses the fixed GitHub issuer and key set, an exact connection audience, immutable repository and owner IDs, the workflow path, main ref, manual event and environment. Each accepted token ID is consumed once in D1. Tokens, passwords and SQL stay out of activity records. See the [operator workflow](../../site/content/docs/platform.md#connect-github-actions). This connection does not sign people in to PGArbor.
+
 ## Activity retention
 
 Migration 0003 adds a bounded event table tied to the current workspace. The gateway starts an event and reserves one account request in a D1 batch with the same revision and UTC day. A successful write and its outcome share a second batch. If execution stops before finalization, the pending entry remains unconfirmed. This is operational history, unsuitable for billing or compliance audits. Keep exports private. Event records omit SQL, results, error messages, branch identifiers and credentials.

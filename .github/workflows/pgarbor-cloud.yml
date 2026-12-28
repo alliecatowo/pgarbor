@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+name: Test Cloud SQL with GitHub identity
+on:
+  workflow_dispatch:
+    inputs:
+      connection:
+        description: PGArbor connection ID
+        required: true
+        type: string
+permissions: {}
+jobs:
+  query:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: pgarbor-cloud
+    timeout-minutes: 3
+    permissions:
+      id-token: write
+    steps:
+      - name: Test an isolated SQL batch and verify single-use access
+        env:
+          CONNECTION: ${{ inputs.connection }}
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          const connection = process.env.CONNECTION;
+          if (!/^[a-f0-9-]{36}$/.test(connection)) throw Error("Invalid connection ID");
+          const endpoint = "https://pgarbor.vercel.app/api/free/github/query";
+          const url = new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL);
+          url.searchParams.set("audience", endpoint + "#" + connection);
+          const identity = await fetch(url, {
+            headers: { authorization: "Bearer " + process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN },
+            redirect: "error"
+          });
+          if (!identity.ok) throw Error("GitHub identity unavailable");
+          const { value } = await identity.json();
+          const send = () => fetch(endpoint, {
+            method: "POST", redirect: "error",
+            headers: { authorization: "Bearer " + value, "content-type": "application/json" },
+            body: JSON.stringify({ connection, sql: "SELECT 21 * 2 AS answer" })
+          });
+          const result = await send();
+          if (!result.ok) throw Error("Cloud SQL returned HTTP " + result.status);
+          if ((await result.json()).results[0].rows[0][0] !== "42") throw Error("Wrong SQL result");
+          if ((await send()).status !== 403) throw Error("Expected token reuse to fail");
+          console.log("Cloud SQL succeeded and rejected token reuse.");
+          JS

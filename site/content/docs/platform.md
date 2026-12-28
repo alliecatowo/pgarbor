@@ -36,6 +36,30 @@ Branch creation, snapshot creation and recovery each save the project immediatel
 
 Each account has 120 Cloud SQL requests per UTC day. Opening the editor loads the branch list and consumes one request. Failed executions also count. The browser editor remains available after the cap. Each batch has a 500 ms CPU budget, 8,192 characters of SQL and up to 16 statement results. The engine returns at most 100 rows per result and rejects large responses before saving. Keep the saved file under 1 MiB. This preview has no persistent Postgres network endpoint.
 
+### Connect GitHub Actions
+
+Use a short-lived GitHub Actions identity to check schema changes against a disposable copy of your current cloud database. The workflow starts on `main` and can read project data. Anyone able to modify and run that workflow can potentially read that data. Use test data only. Protect the repository's main branch and the `pgarbor-cloud` environment. Require reviews and restrict deployments to main before connecting.
+
+1. Copy the [workflow template](https://github.com/alliecatowo/pgarbor/blob/main/.github/workflows/pgarbor-cloud.yml) to `.github/workflows/pgarbor-cloud.yml` on `main`. Keep the exact file name, manual trigger, environment and job permission for issuing GitHub identities.
+2. In your repository, get the canonical name, repository ID and owner ID with the GitHub CLI.
+
+```sh
+gh api 'repos/{owner}/{repo}' --jq '[.full_name, .id, .owner.id] | @tsv'
+```
+
+3. In [Projects](/console), open **GitHub Actions**. Enter those three values in order and confirm with your PGArbor password. Copy the connection ID. It identifies the project and grants no access by itself.
+4. Run the workflow from the Actions tab on main, or use the command below. Approve the environment deployment if required.
+
+```sh
+gh workflow run pgarbor-cloud.yml --ref main -f connection=YOUR_CONNECTION_ID
+```
+
+The example checks a SQL result and verifies that a second use of the token fails. To check your own migration, edit the fixed SQL and assertion together on a reviewed branch. Keep untrusted code, inputs and PR checkouts out of the job. Never print credentials or customer data. Each batch consumes one Cloud SQL request and appears under **Activity** as **GitHub Actions**. Changes are discarded, including committed transactions. The job cannot save, change branches, download a database image or administer the account.
+
+One connection per project lasts 30 days. **Revoke access** stops new requests. Already admitted requests can finish. Project deletion removes the connection. To change repositories or renew, revoke and reconnect. Sign-out alone leaves the connection active.
+
+The endpoint accepts only a JSON POST to `https://pgarbor.vercel.app/api/free/github/query` with `connection` and `sql`. Send a fresh [GitHub OIDC token](https://docs.github.com/en/actions/reference/security/oidc) as a Bearer token with audience equal to the endpoint followed by `#` and the connection ID. Each token is single-use. Custom issuers or custom subject templates outside the standard repository and environment formats are unsupported.
+
 ### Check Cloud SQL activity
 
 Choose **Activity** in Projects or Cloud SQL. The daily request meter follows your account across project deletion and resets at midnight UTC. The file meter covers the current project including its branches and snapshots. A warning appears at 108 of 120 requests. Checking or exporting activity uses no Cloud SQL quota.

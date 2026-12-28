@@ -8,6 +8,11 @@
   "preview_urls": false,
   "ratelimits": [
     {
+      "name": "LINKS",
+      "namespace_id": "35902",
+      "simple": { "limit": 5, "period": 60 },
+    },
+    {
       "name": "REQUESTS",
       "namespace_id": "35901",
       "simple": { "limit": 90, "period": 60 },
