@@ -27,6 +27,9 @@ const outcomes = {
   pending: "Pending",
 };
 type Event = {
+  editor?: string;
+  team?: string;
+  branch?: string;
   started: number;
   source: "console" | "github";
   operation: keyof typeof labels;
@@ -244,6 +247,11 @@ export default function CloudActivity({
                       </b>
                       <div className="text-muted-foreground">
                         {timestamp(e.started)} UTC
+                        {e.editor && (
+                          <div className="break-all">
+                            Editor · {e.editor} · {e.team} / {e.branch}
+                          </div>
+                        )}
                       </div>
                     </div>
                     <div className="text-right">
@@ -271,9 +279,10 @@ export default function CloudActivity({
                 )}
               </div>
               <p className="text-xs text-muted-foreground">
-                Last 240 requests for this project. Timings cover the compute
-                call. Row counts include rows beyond the display limit. SQL text
-                and results stay out of this log.
+                Last 240 requests for this project. Team editors use their own
+                daily allowance. Timings cover the compute call. Row counts
+                include rows beyond the display limit. SQL text and results stay
+                out of this log.
               </p>
             </>
           )}

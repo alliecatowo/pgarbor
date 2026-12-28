@@ -31,6 +31,17 @@ Use **Projects → Organizations & teams** in the [free console](/console) to re
 
 The grant ends after 24 hours, when the owner replaces, restores or deletes the save, or when either side ends the membership. The owner can also select **Stop sharing**. Requests already served and independent copies stay with the recipient. Deleting an organization removes its teams and access grants while preserving personal projects.
 
+### Edit a shared project in Cloud SQL
+
+For a working session, the owner can grant an accepted teammate **editor** access. Use disposable data. Editors can read and change every branch and snapshot, including future saves and changes that feed connected GitHub Actions checks. They can copy query results. Only the owner can manage access, connect workflows, restore whole files or delete the project.
+
+1. The owner opens **Organizations & teams → Manage**. Under the teammate, choose **Share**, enter your password, select **Grant editor access** and confirm. Stop any existing review for that person first, even if it belongs to another team.
+2. The editor opens **Join & review**, refreshes teams and selects **Open shared Cloud SQL**. Check the owner label, then create a branch before testing changes. An editor can work without a personal project.
+3. **Run** discards changes. **Run & save** writes directly to the owner’s file. Branch and snapshot actions also save immediately. Each request counts against the editor’s own daily allowance. When another save wins, copy your SQL and reopen the project before retrying.
+4. The owner can choose **Revoke editing** at any time. Removing the member or deleting the team also ends access. Grants expire after 24 hours. An old tab cannot resume editing after a new grant.
+
+**Recover from shared changes.** The first editor write that changes the file protects its previous contents separately from the two most recent saves. Later edits, revocation, expiry and ordinary history restores leave this checkpoint in place. Reload Projects and open **Organizations & teams → Manage**. **Restore and revoke** restores all branches to the checkpoint and ends every editor grant. This also undoes your own later changes. Download your current file first if you want both versions. **Keep changes** discards the checkpoint and leaves permissions unchanged. The next editor write that changes the file protects a new copy. Deleting the cloud project also deletes the checkpoint.
+
 ### Run SQL in the cloud
 
 Choose **Projects → Cloud SQL** and select a saved branch in the header. Each request runs PGArbor in a fresh WebAssembly instance on Cloudflare. Start with the festival template, save a branch and try this query.
@@ -83,7 +94,7 @@ Choose **Activity** in Projects or Cloud SQL. The daily request meter follows yo
 
 The chart shows the current UTC hour and the previous 23 hours. Select a bar to filter by hour. **Errors only** shows failed commands, conflicting writes and unavailable compute. **Refresh** fetches the latest data. **Export JSON** downloads all retained events, including those hidden by your filters. Times in the export are Unix seconds and elapsed durations are milliseconds.
 
-The log keeps up to 240 requests for the current project, starting when activity tracking was enabled. It records operation type, outcome, timing and result row count. SQL text, returned values, error messages and branch names are excluded. A request that started but has no recorded outcome after one minute appears as **Unconfirmed**. Check your saved state before repeating a write. Early rejections such as invalid requests or an already stale revision do not consume compute and stay out of the log. Deleting the project clears its activity.
+The log keeps up to 240 requests for the current project, starting when activity tracking was enabled. It records operation type, outcome, timing and result row count. For team editor requests it also records the editor username, team and source branch. SQL text, returned values and error messages are excluded. A request that started but has no recorded outcome after one minute appears as **Unconfirmed**. Check your saved state before repeating a write. Early rejections such as invalid requests or an already stale revision do not consume compute and stay out of the log. Deleting the project clears its activity.
 
 ### Recover a cloud save
 

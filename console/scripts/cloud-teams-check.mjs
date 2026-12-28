@@ -101,65 +101,145 @@ try {
   expect((await b.post(share)).status()).toBe(409);
   await a.click("Refresh teams");
   await a.page.getByText("Share Orchard", { exact: true }).click();
-  await a.page.getByLabel("Confirm sharing password").fill(password);
-  await a.click("Share this save");
-  await expect(a.page.getByText("Stop sharing")).toBeVisible();
-  await b.click("Refresh teams");
-  await expect(b.page.getByText("Download save")).toBeVisible();
-  for (const { page } of [a, b])
+  if (process.argv.includes("--editing")) {
+    await a.page.getByLabel("Confirm sharing password").fill(password);
+    await a.click("Grant editor access");
+    await expect(a.page.getByText("Revoke editing")).toBeVisible();
+    await b.click("Refresh teams");
+    const { editor, recipient } = (await b.list()).members[0];
+    expect(editor).toBeTruthy();
+    const query = (c, head, sql = "SELECT * FROM cloud_test", save = false) =>
+      c.api.post("/api/free/teams/query", {
+        headers: { ...c.headers, "x-revision": String(head) },
+        data: { editor, branch: "review", sql, save },
+      });
+    expect((await query(a, revision)).status()).toBe(403);
     expect(
-      await page
-        .getByRole("dialog")
-        .evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+      (await b.post({ action: "download", target, revision })).status(),
+    ).toBe(404);
+    await b.page.getByRole("button", { name: "Open shared Cloud SQL" }).click();
+    await expect(b.page.getByText(/Team editor · Orchard Labs/)).toBeVisible();
+    await b.page.getByLabel("Cloud branch").selectOption("review");
+    await b.page.locator(".cm-content").click();
+    await b.page.keyboard.press("ControlOrMeta+a");
+    const write = "UPDATE cloud_test SET id=id+1; SELECT * FROM cloud_test";
+    await b.page.keyboard.insertText(write);
+    await b.click("Run & save");
+    await expect(b.page.locator("td").first()).toHaveText("42");
+    expect((await query(b, revision, write, true)).status()).toBe(409);
+    for (let step = 1; step <= 2; step++)
+      expect((await query(b, revision + step, write, true)).status()).toBe(200);
+    expect(
+      (await (await query(b, revision + 3)).json()).results[0].rows,
+    ).toEqual([["44"]]);
+    const activity = await (
+      await a.api.get("/api/free/activity", { headers: a.headers })
+    ).json();
+    expect(activity.used).toBe(0);
+    expect(
+      activity.events.filter(
+        (e) =>
+          e.editor === recipient &&
+          e.branch === "review" &&
+          e.operation === "save" &&
+          e.team === "QA",
+      ),
+    ).toHaveLength(3);
+    const { checkpoint } = await a.list();
+    expect(checkpoint.id).toBeGreaterThan(0);
+    const restore = {
+      action: "restore-checkpoint",
+      checkpoint: checkpoint.id,
+      revision,
+    };
+    expect((await a.post(restore)).status()).toBe(409);
+    expect(
+      (await b.post({ ...restore, revision: revision + 3 })).status(),
+    ).toBe(409);
+    await a.page.reload();
+    await a.click("Organizations & teams");
+    await a.page.getByRole("button", { name: "Restore and revoke" }).click();
+    await expect(a.page.getByRole("dialog")).toHaveCount(0);
+    expect((await query(b, revision + 4, write, true)).status()).toBe(403);
+    expect((await a.list()).checkpoint).toBe(null);
+    const restored = await a.api.get("/api/free/workspace", {
+      headers: a.headers,
+    });
+    expect((await restored.body()).equals(bytes)).toBe(true);
+    await a.click("Organizations & teams");
+    await a.click("Delete organization");
+    console.log(
+      "Shared Cloud SQL, branch writes, stale revisions, editor attribution, protected restore and automatic revocation passed",
+    );
+  } else {
+    await a.page.getByLabel("Confirm sharing password").fill(password);
+    await a.click("Share this save");
+    await expect(a.page.getByText("Stop sharing")).toBeVisible();
+    await b.click("Refresh teams");
+    await expect(b.page.getByText("Download save")).toBeVisible();
+    for (const { page } of [a, b])
+      expect(
+        await page
+          .getByRole("dialog")
+          .evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+      ).toBe(true);
+    const read = { action: "download", target, revision };
+    expect((await a.post(read)).status()).toBe(404);
+    expect((await b.post({ ...read, revision: revision + 1 })).status()).toBe(
+      404,
+    );
+    expect((await (await b.post(read)).body()).equals(bytes)).toBe(true);
+    await b.page.getByRole("button", { name: "Copy to my project" }).click();
+    await expect(
+      b.page.getByRole("button", { name: "Open database" }),
+    ).toBeVisible();
+    expect((await b.post({ ...read, action: "copy" })).status()).toBe(409);
+    await a.click("Stop sharing");
+    expect((await b.post(read)).status()).toBe(404);
+    expect((await a.post(share)).status()).toBe(204);
+    expect((await b.post(read)).status()).toBe(200);
+    const update = await a.api.put("/api/free/workspace", {
+      headers: {
+        ...a.headers,
+        "x-revision": String(revision),
+        "x-project-name": "Fresh",
+      },
+      data: bytes,
+    });
+    expect(update.status()).toBe(204);
+    expect((await b.post(read)).status()).toBe(404);
+    expect((await b.list()).members[0].project).toBe(null);
+    await a.click("Delete organization");
+    expect((await b.list()).members).toEqual([]);
+    expect(
+      (
+        await (
+          await b.api.get("/api/free/workspace", { headers: b.headers })
+        ).body()
+      ).equals(bytes),
     ).toBe(true);
-  const read = { action: "download", target, revision };
-  expect((await a.post(read)).status()).toBe(404);
-  expect((await b.post({ ...read, revision: revision + 1 })).status()).toBe(
-    404,
-  );
-  expect((await (await b.post(read)).body()).equals(bytes)).toBe(true);
-  await b.page.getByRole("button", { name: "Copy to my project" }).click();
-  await expect(
-    b.page.getByRole("button", { name: "Open database" }),
-  ).toBeVisible();
-  expect((await b.post({ ...read, action: "copy" })).status()).toBe(409);
-  await a.click("Stop sharing");
-  expect((await b.post(read)).status()).toBe(404);
-  expect((await a.post(share)).status()).toBe(204);
-  expect((await b.post(read)).status()).toBe(200);
-  const update = await a.api.put("/api/free/workspace", {
-    headers: {
-      ...a.headers,
-      "x-revision": String(revision),
-      "x-project-name": "Fresh",
-    },
-    data: bytes,
-  });
-  expect(update.status()).toBe(204);
-  expect((await b.post(read)).status()).toBe(404);
-  expect((await b.list()).members[0].project).toBe(null);
-  await a.click("Delete organization");
-  expect((await b.list()).members).toEqual([]);
-  expect(
-    (
-      await (
-        await b.api.get("/api/free/workspace", { headers: b.headers })
-      ).body()
-    ).equals(bytes),
-  ).toBe(true);
-  console.log(
-    "Team invitations, acceptance, access boundaries, file copy, revocation, next save and organization deletion passed",
-  );
+    console.log(
+      "Team invitations, acceptance, access boundaries, file copy, revocation, next save and organization deletion passed",
+    );
+  }
 } finally {
   try {
+    const statuses = [];
     for (const ctx of clients) {
-      const result = await ctx.request.post("/api/free/delete-user", {
-        headers: origin,
-        data: { password },
-      });
+      const remove = () =>
+        ctx.request.post("/api/free/delete-user", {
+          headers: origin,
+          data: { password },
+        });
+      let result = await remove();
+      if (result.status() === 429) {
+        await new Promise((resolve) => setTimeout(resolve, 62000));
+        result = await remove();
+      }
       console.log("Test account deletion", result.status());
-      expect(result.ok()).toBe(true);
+      statuses.push(result.ok());
     }
+    expect(statuses.every(Boolean)).toBe(true);
   } finally {
     await browser.close();
   }
