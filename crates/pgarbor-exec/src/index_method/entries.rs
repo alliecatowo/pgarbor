@@ -403,6 +403,16 @@ impl HeldRows {
         Ok(HeldRows { prefix: column_prefix(idx, 0)?, batch: Vec::new().into_iter(), last_key: None, done: false })
     }
 
+    /// Restrict the scan to only non-NULL (`present == true`) or only NULL (`present == false`) entries of column 0.
+    pub(crate) fn for_presence(idx: &IndexDesc, present: bool) -> Result<HeldRows> {
+        if super::rule(idx, 0)? != KeyRule::Scan {
+            return Err(PgError::internal(format!("the entries of index \"{}\" do not hold its columns", idx.name)));
+        }
+        let mut prefix = column_prefix(idx, 0)?;
+        prefix.extend_from_slice(if present { &PRESENT } else { &ABSENT });
+        Ok(HeldRows { prefix, batch: Vec::new().into_iter(), last_key: None, done: false })
+    }
+
     /// Row id and value (`index_key::method_entry_row`) of the next entry.
     pub fn next(&mut self, ex: &Executor) -> Result<Option<(u64, Vec<u8>)>> {
         loop {

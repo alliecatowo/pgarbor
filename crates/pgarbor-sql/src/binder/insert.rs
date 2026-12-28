@@ -429,14 +429,48 @@ fn bind_values_source(
     }
     let mut bound = values::bind_values_body(b, vals, Some(targets.as_slice()))?;
     if !has_indirection {
-        for row in &mut bound.rows {
-            for (cell, entry) in row.iter_mut().zip(used.iter()) {
-                if matches!(cell.kind, ExprKind::SetToDefault { .. }) {
-                    continue;
-                }
+        let mut any_special = false;
+        for entry in used {
+            let col = col_of(target, entry.attnum)?;
+            if col.identity.is_some() || col.generated.is_some() {
+                any_special = true;
+                break;
+            }
+        }
+        if any_special {
+            enum ColFate<'a> {
+                Keep,
+                UseDefault(i16, TypeId),
+                Reject(&'a TargetColumn),
+            }
+            let mut fates: Vec<ColFate<'_>> = Vec::with_capacity(used.len());
+            for entry in used {
                 let col = col_of(target, entry.attnum)?;
-                if matches!(supplied_fate(col, overriding)?, SuppliedFate::UseDefault) {
-                    *cell = BoundExpr::new(ExprKind::SetToDefault { attnum: entry.attnum }, col.ty);
+                let fate = if col.identity.is_none() && col.generated.is_none() {
+                    ColFate::Keep
+                } else {
+                    match supplied_fate(col, overriding) {
+                        Ok(SuppliedFate::Keep) => ColFate::Keep,
+                        Ok(SuppliedFate::UseDefault) => ColFate::UseDefault(entry.attnum, col.ty),
+                        Err(_) => ColFate::Reject(col),
+                    }
+                };
+                fates.push(fate);
+            }
+            for row in &mut bound.rows {
+                for (cell, fate) in row.iter_mut().zip(fates.iter()) {
+                    if matches!(cell.kind, ExprKind::SetToDefault { .. }) {
+                        continue;
+                    }
+                    match *fate {
+                        ColFate::Keep => {}
+                        ColFate::UseDefault(attnum, ty) => {
+                            *cell = BoundExpr::new(ExprKind::SetToDefault { attnum }, ty);
+                        }
+                        ColFate::Reject(col) => {
+                            supplied_fate(col, overriding)?;
+                        }
+                    }
                 }
             }
         }

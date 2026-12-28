@@ -50,6 +50,10 @@ use crate::toast::columns_as_written;
 use crate::txn::kv_scan_vec;
 
 const PREFIX: &[u8; 8] = b"\0\0\0\x03spc:";
+/// Separate space-3 prefix for [`VisMap`] so `has_records` / `has_any_records` over `PREFIX` stay untouched.
+const VIS_PREFIX: &[u8; 8] = b"\0\0\0\x03vis:";
+/// Cap on dirty/new rows replayed by [`try_incremental_visibility`] before falling back to a full survey.
+const INCREMENTAL_LIMIT: usize = 1024;
 /// Bytes of a page for tuples and their line pointers.
 const CAPACITY: usize = PAGE_SIZE - PAGE_HEADER;
 /// PG `MaxHeapTupleSize`: a page minus its header and one line pointer.
@@ -66,6 +70,13 @@ const TRUNCATE_FRACTION: u32 = 16;
 fn relation_key(relation: Oid) -> Vec<u8> {
     let mut key = PREFIX.to_vec();
     key.extend_from_slice(&relation.to_be_bytes());
+    key
+}
+
+fn vis_key(table: Oid) -> [u8; 12] {
+    let mut key = [0u8; 12];
+    key[..8].copy_from_slice(VIS_PREFIX);
+    key[8..12].copy_from_slice(&table.to_be_bytes());
     key
 }
 
@@ -264,6 +275,71 @@ impl SpaceMap {
         }
         n.end()?;
         Ok(SpaceMap { pages, horizon, runs, toast })
+    }
+}
+
+/// Compact per-page state written by a clean VACUUM (every page all-visible, no dead rows left),
+/// allowing [`Visibility::of`] to replay only dirty and newly inserted rows.
+#[derive(Clone, Debug, PartialEq)]
+struct VisMap {
+    pages: u32,
+    visible_below: u64,
+    fillfactor: u32,
+    /// `Pages::cursor` after placing all live rows `< visible_below` (`0` when a [`SpaceMap`] is kept).
+    cursor: u32,
+    runs: Vec<(u64, u32)>,
+    used: Vec<u16>,
+}
+
+impl VisMap {
+    fn encode(&self) -> Vec<u8> {
+        let head = [
+            u64::from(self.pages),
+            self.visible_below,
+            u64::from(self.fillfactor),
+            u64::from(self.cursor),
+            self.runs.len() as u64,
+        ];
+        let mut before = 0u64;
+        let runs = self.runs.iter().flat_map(|&(rowid, page)| {
+            let step = rowid.wrapping_sub(before);
+            before = rowid;
+            [step, u64::from(page)]
+        });
+        let used = self.used.iter().map(|&u| u64::from(u));
+        encode(head.into_iter().chain(runs).chain(used))
+    }
+
+    fn decode(value: &[u8]) -> Result<VisMap> {
+        let mut n = Numbers(value);
+        let pages = n.next_u32()?;
+        let visible_below = n.next()?;
+        let fillfactor = n.next_u32()?;
+        let cursor = n.next_u32()?;
+        let run_count = n.next()?;
+        if pages == 0 || cursor >= pages {
+            return Err(invalid_record());
+        }
+        let mut runs = Vec::with_capacity(usize::try_from(run_count).unwrap_or(0).min(1024));
+        let mut rowid = 0u64;
+        for _ in 0..run_count {
+            rowid = rowid.checked_add(n.next()?).ok_or_else(invalid_record)?;
+            let page = n.next_u32()?;
+            if page >= pages {
+                return Err(invalid_record());
+            }
+            runs.push((rowid, page));
+        }
+        let mut used = Vec::with_capacity(usize::try_from(pages).unwrap_or(0).min(1024));
+        for _ in 0..pages {
+            let bytes = u16::try_from(n.next()?).map_err(|_| invalid_record())?;
+            if usize::from(bytes) > CAPACITY {
+                return Err(invalid_record());
+            }
+            used.push(bytes);
+        }
+        n.end()?;
+        Ok(VisMap { pages, visible_below, fillfactor, cursor, runs, used })
     }
 }
 
@@ -652,6 +728,12 @@ pub(crate) struct Survey {
     high_water: u32,
     /// Pages up to the last row, by its slot.
     live_end: u32,
+    /// Table fillfactor used when laying out this survey.
+    fillfactor: u32,
+    /// Bytes occupied by live rows alone on each page (feeds [`VisMap`] after a clean VACUUM).
+    live_used: Vec<usize>,
+    /// True if any live row triggered the `NEARLY_EMPTY` threshold in [`Pages::insert`].
+    saw_nearly_empty: bool,
 }
 
 /// Counts of a [`Survey`].
@@ -711,6 +793,9 @@ impl Survey {
             // A page that a rolled back insert filled stays part of the table.
             high_water: cx.txn.rows_written(table)?.map_or(0, |w| pages_of(w.versions)),
             live_end: 0,
+            fillfactor,
+            live_used: Vec::new(),
+            saw_nearly_empty: false,
         })
     }
 
@@ -741,6 +826,8 @@ impl Survey {
             }
             _ => {
                 let page = self.place_home(rowid, need);
+                add_used(&mut self.live_used, page, need);
+                self.saw_nearly_empty |= need + self.pages.reserve > NEARLY_EMPTY;
                 if rowid >= self.visible_below {
                     flag(&mut self.changed, page);
                 }
@@ -868,6 +955,8 @@ impl Survey {
                 flag(&mut self.recent, page);
             }
             if let Some(block) = l.live {
+                add_used(&mut self.live_used, page, l.need);
+                self.saw_nearly_empty |= l.need + self.pages.reserve > NEARLY_EMPTY;
                 self.is_compact &= page == block;
                 self.runs.push((l.rowid, page));
                 if l.heap_only && page != l.home {
@@ -922,8 +1011,20 @@ impl Survey {
             found,
             map: self.map,
             high_water: self.high_water,
+            fillfactor: self.fillfactor,
+            cursor: Pages::page(self.pages.cursor),
+            live_used: self.live_used,
+            saw_nearly_empty: self.saw_nearly_empty,
         })
     }
+}
+
+fn add_used(used: &mut Vec<usize>, page: u32, need: usize) {
+    let page = page as usize;
+    if used.len() <= page {
+        used.resize(page + 1, 0);
+    }
+    used[page] += need;
 }
 
 /// Pages of a table whose last slot is `slot` (0 = none).
@@ -981,8 +1082,91 @@ pub(crate) enum Visibility {
     NoneVisible,
     /// The table has not changed since VACUUM: every row with a lower id is on an all-visible page.
     Below(u64),
+    /// Replayed only dirty and newly inserted rows on top of the clean VACUUM [`VisMap`].
+    Incremental { visible_below: u64, runs: Vec<(u64, u32)>, changed: Vec<bool> },
     /// What changed since is known from the pages of all rows.
     Surveyed(Box<HeapSpace>),
+}
+
+/// Replay only dirty rows (`rowid < below`) and newly inserted rows (`rowid >= below`) on top of
+/// the saved [`VisMap`]. Returns `Ok(None)` to fall back to a full [`survey`].
+fn try_incremental_visibility(
+    ex: &mut Executor,
+    td: &TableDesc,
+    below: u64,
+    mut dead_rows: DeadRows,
+) -> Result<Option<Visibility>> {
+    let Some(raw) = ex.cx.txn.get(&vis_key(td.oid))? else { return Ok(None) };
+    let map = VisMap::decode(&raw)?;
+    if map.pages == 0 || map.visible_below != below || map.used.len() != map.pages as usize {
+        return Ok(None);
+    }
+    let current_ff = ex.se().env.snapshot().relation(td.oid).map_or(100, |r| fillfactor(&r.options));
+    if map.fillfactor != current_ff {
+        return Ok(None);
+    }
+    let mut dead_list = Vec::new();
+    while let Some((dead_rowid, dead)) = dead_rows.next(ex.cx)? {
+        if dead_list.len() >= INCREMENTAL_LIMIT
+            || dead_rowid >= below
+            || dead.versions != 1
+            || dead.stubs != 0
+            || dead.hole != 0
+            || dead.left != 0
+            || dead.chunks != 0
+        {
+            return Ok(None);
+        }
+        dead_list.push((dead_rowid, dead));
+    }
+    let mut pages = Pages {
+        reserve: PAGE_SIZE * (100 - current_ff.min(100) as usize) / 100,
+        used: map.used.iter().map(|&u| usize::from(u)).collect(),
+        cursor: map.cursor as usize,
+    };
+    let mut changed = Vec::new();
+    let mut later = Vec::new();
+    let columns = stored_columns(td);
+    let mut ticks = 0u32;
+    let mut lookup = HeapCursor::by_rowid(td.oid);
+    for (dead_rowid, dead) in dead_list {
+        ex.tick(&mut ticks)?;
+        let run_idx = map.runs.partition_point(|r| r.0 <= dead_rowid).checked_sub(1);
+        let Some(&(_, home)) = run_idx.and_then(|i| map.runs.get(i)) else { return Ok(None) };
+        let version = usize::try_from(dead.bytes).unwrap_or(CAPACITY).clamp(1, CAPACITY - LINE_POINTER);
+        let dead_need = (version + LINE_POINTER).min(CAPACITY);
+        // `map.used[home]` already includes this row's pre-update/pre-delete live version size;
+        // `Survey::place_dead` places `dead_need` in its stead instead of adding it a second time.
+        if pages.used.get(home as usize).is_none_or(|&u| u < dead_need) {
+            return Ok(None);
+        }
+        flag(&mut changed, home);
+        lookup.seek(dead_rowid, dead_rowid);
+        if let Some((_rowid, _ver, row)) = lookup.next_version(ex, td, None)? {
+            let written = columns_as_written(&columns, &lookup.long_values);
+            let (size, _ext) = stored_row(&ex.se().env, &written, &row)?;
+            later.push((home, max_align(size) + LINE_POINTER));
+        }
+    }
+    let mut new_cursor = HeapCursor::by_rowid(td.oid);
+    new_cursor.seek(below, u64::MAX);
+    let mut new_count = 0usize;
+    while let Some((_rowid, _ver, row)) = new_cursor.next_version(ex, td, None)? {
+        ex.tick(&mut ticks)?;
+        new_count += 1;
+        if new_count > INCREMENTAL_LIMIT {
+            return Ok(None);
+        }
+        let written = columns_as_written(&columns, &new_cursor.long_values);
+        let (size, _ext) = stored_row(&ex.se().env, &written, &row)?;
+        let page = pages.insert(max_align(size) + LINE_POINTER);
+        flag(&mut changed, page);
+    }
+    for (home, need) in later {
+        let page = if pages.try_on(home, need) { home } else { pages.insert(need) };
+        flag(&mut changed, page);
+    }
+    Ok(Some(Visibility::Incremental { visible_below: below, runs: map.runs, changed }))
 }
 
 impl Visibility {
@@ -995,7 +1179,8 @@ impl Visibility {
         let below = Self::visible_below(ex, td);
         // PostgreSQL takes no predicate lock on the visibility map.
         ex.untracked(|ex| {
-            if DeadRows::new(td.oid).peek(ex.cx)?.is_none() {
+            let mut dead_rows = DeadRows::new(td.oid);
+            if dead_rows.peek(ex.cx)?.is_none() {
                 if below == 0 {
                     return Ok(Visibility::Nothing);
                 }
@@ -1007,6 +1192,11 @@ impl Visibility {
             } else if below == 0 {
                 // No page is all-visible, so skip surveying the whole table unless dead entries are needed.
                 return Ok(Visibility::NoneVisible);
+            }
+            if below > 0
+                && let Some(vis) = try_incremental_visibility(ex, td, below, dead_rows)?
+            {
+                return Ok(vis);
             }
             let marked = ex.txn().dead_entries_marked_before(index);
             Ok(Visibility::Surveyed(Box::new(survey(ex, td, marked, |_, _, _| {})?)))
@@ -1029,6 +1219,11 @@ impl Visibility {
         match self {
             Visibility::Nothing | Visibility::NoneVisible => false,
             Visibility::Below(below) => rowid < *below,
+            Visibility::Incremental { visible_below, runs, changed } => {
+                let run = runs.partition_point(|r| r.0 <= rowid).checked_sub(1).and_then(|i| runs.get(i));
+                rowid < *visible_below
+                    && run.is_some_and(|&(_, page)| !changed.get(page as usize).copied().unwrap_or(false))
+            }
             Visibility::Surveyed(space) => space.is_visible(rowid),
         }
     }
@@ -1079,6 +1274,10 @@ pub(crate) struct HeapSpace {
     map: Option<SpaceMap>,
     /// Pages up to the last slot ever handed out.
     high_water: u32,
+    fillfactor: u32,
+    cursor: u32,
+    live_used: Vec<usize>,
+    saw_nearly_empty: bool,
 }
 
 impl HeapSpace {
@@ -1200,6 +1399,7 @@ pub(crate) struct Vacuumed {
     moved: Vec<(u64, u32)>,
     records: bool,
     map: Option<SpaceMap>,
+    vis_map: Option<VisMap>,
 }
 
 impl HeapSpace {
@@ -1265,11 +1465,52 @@ impl HeapSpace {
         let is_flagged = |pages: &[bool], page: usize| pages.get(page).copied().unwrap_or(false);
         let not_visible = |page: &usize| is_flagged(&self.recent, *page) || keep_entries && is_flagged(&self.referenced, *page);
         let dead_pages = (0..pages as usize).filter(not_visible).count();
+        let all_visible = pages.saturating_sub(Pages::page(dead_pages));
+        let has_space_map = map != SpaceMap::default();
+        let vis_map = if what.main
+            && pages > 0
+            && all_visible == pages
+            && self.found.recent_rows == 0
+            && self.fresh_from.is_none()
+            && !keep_entries
+            && self.live_used.len() <= pages as usize
+            && (has_space_map || self.map.is_none() || !self.saw_nearly_empty)
+        {
+            let mut used = Vec::with_capacity(pages as usize);
+            let mut ok = true;
+            for &u in &self.live_used {
+                match u16::try_from(u) {
+                    Ok(v) if usize::from(v) <= CAPACITY => used.push(v),
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            used.resize(pages as usize, 0);
+            let cursor = if has_space_map {
+                0
+            } else if self.map.is_none() {
+                self.cursor.min(pages - 1)
+            } else {
+                self.compact_pages.saturating_sub(1).min(pages - 1)
+            };
+            ok.then(|| VisMap {
+                pages,
+                visible_below: self.visible_after_vacuum(),
+                fillfactor: self.fillfactor,
+                cursor,
+                runs: self.runs.iter().map(|&(rowid, page)| (rowid, page.min(pages - 1))).collect(),
+                used,
+            })
+        } else {
+            None
+        };
         let removable = self.found.dead_entries.saturating_sub(self.found.recent_entries);
         Ok(Vacuumed {
             table,
             pages,
-            all_visible: pages.saturating_sub(Pages::page(dead_pages)),
+            all_visible,
             dead_rows: self.found.recent_rows + if keep_entries { removable } else { 0 },
             toast_pages,
             removed_chunks: dead_chunks && what.toast && !keep_chunks,
@@ -1281,7 +1522,8 @@ impl HeapSpace {
             recent_from: self.recent_from,
             moved: self.moved.clone(),
             records: self.found.records > 0,
-            map: (map != SpaceMap::default()).then_some(map),
+            map: has_space_map.then_some(map),
+            vis_map,
         })
     }
 }
@@ -1304,6 +1546,7 @@ impl Vacuumed {
         }
         put_or_delete(cx, &relation_key(self.table), self.map.as_ref().map(SpaceMap::encode))?;
         if self.main {
+            put_or_delete(cx, &vis_key(self.table), self.vis_map.as_ref().map(VisMap::encode))?;
             for &(index, pages, needed) in indexes {
                 // VACUUM merges a GIN index's pending list.
                 cx.txn.pending_list(index, &mut |list| *list = Default::default());
@@ -1358,6 +1601,14 @@ impl Vacuumed {
 /// `relation` (a table or an index) is getting new storage.
 pub(crate) fn forget(cx: &mut ExecContext, relation: Oid, latest: bool) -> Result<()> {
     cx.txn.note_new_storage(relation, false);
+    let vk = vis_key(relation);
+    if cx.txn.get(&vk)?.is_some() {
+        if latest {
+            cx.txn.delete_fresh(&vk)?;
+        } else {
+            cx.txn.delete(&vk)?;
+        }
+    }
     let (start, end) = record_range(relation);
     crate::row_order::delete_range(cx, Bound::Included(start), end, latest)
 }
@@ -1472,5 +1723,219 @@ mod pages_tests {
         assert_eq!(narrow.get(1), Some(false));
         assert_eq!(narrow.get(63), Some(true));
         assert_eq!(narrow.get(64), None);
+    }
+
+    #[test]
+    fn vis_map_round_trip_and_disjoint_prefix() {
+        let vm = VisMap {
+            pages: 3,
+            visible_below: 5001,
+            fillfactor: 70,
+            cursor: 2,
+            runs: vec![(1, 0), (18, 1), (42, 2)],
+            used: vec![512, 1024, 256],
+        };
+        let encoded = vm.encode();
+        assert_eq!(VisMap::decode(&encoded).expect("decode"), vm);
+
+        let key = vis_key(16384);
+        assert_eq!(&key[..8], VIS_PREFIX);
+        assert_ne!(&key[..8], PREFIX);
+        assert_eq!(&key[8..12], &16384u32.to_be_bytes());
+    }
+
+    #[test]
+    fn incremental_visibility_matches_full_survey_across_mutations() {
+        use crate::context::{NoGuc, NoServices, SessionEnv};
+        use crate::memtxn::MemTxn;
+        use crate::rowstore;
+        use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec};
+        use pgarbor_catalog::env::CatalogEnv;
+        use pgarbor_catalog::model::stats::RelationStats;
+        use pgarbor_catalog::model::{Persistence, RelKind};
+        use pgarbor_catalog::testing;
+        use pgarbor_common::MemKv;
+        use pgarbor_types::context::IoConfig;
+        use pgarbor_types::TypeId;
+        use std::cell::Cell;
+
+        fn make_table(fillfactor: u32) -> (MemKv, CatalogEnv, Oid) {
+            let (mut kv, env) = testing::bootstrapped().expect("bootstrap");
+            let mut oid = 0;
+            let spec = CreateTableSpec {
+                namespace: env.creation_namespace().expect("ns"),
+                name: format!("vis_t_{fillfactor}"),
+                owner: env.current_user(),
+                kind: RelKind::Table,
+                persistence: Persistence::Permanent,
+                columns: vec![ColumnSpec::new("id", TypeId::INT4), ColumnSpec::new("v", TypeId::TEXT)],
+                constraints: Vec::new(),
+                options: vec![format!("fillfactor={fillfactor}")],
+                if_not_exists: false,
+                inherits: Vec::new(),
+                extra: Default::default(),
+            };
+            let (_, next) = testing::run(&mut kv, &env, |t| {
+                oid = t.create_table(&spec)?.map(|c| c.table).unwrap_or(0);
+                Ok(())
+            })
+            .expect("create table");
+            (kv, next, oid)
+        }
+
+        fn with_ex<T>(
+            txn: &mut MemTxn,
+            env: &CatalogEnv,
+            f: impl FnOnce(&mut Executor<'_, '_, '_>) -> Result<T>,
+        ) -> T {
+            let guc = NoGuc;
+            let services = NoServices;
+            let rng = Cell::new(1u128);
+            let se = SessionEnv::new(env.clone(), IoConfig::default(), &guc, &services, &rng, 0, 0);
+            let mut cx = ExecContext::new(txn, se);
+            let mut rt = Runtime::default();
+            let mut ex = Executor::new(&mut rt, &mut cx);
+            f(&mut ex).expect("exec")
+        }
+
+        fn run_vacuum(kv: &mut MemKv, env: &mut CatalogEnv, txn: &mut MemTxn, oid: Oid, td: &TableDesc) {
+            let (visible_below, pages, all_visible) = with_ex(txn, env, |ex| {
+                let space = survey(ex, td, u64::MAX, |_, _, _| {})?;
+                let what = Cleanup {
+                    main: true,
+                    toast: true,
+                    rewrite_toast: false,
+                    // `MemTxn::alloc_rows` ignores tuple sizes when assigning slots (so `live_end` is 1 even for
+                    // multi-page tables); keep `truncate: false` here so `pages` matches `self.pages.used.len()`.
+                    truncate: false,
+                    truncate_toast: false,
+                    indexes: IndexCleanup::On,
+                    toast_indexes: IndexCleanup::On,
+                };
+                let outcome = space.vacuum(ex.cx, oid, &what)?;
+                let (pages, all_visible) = (outcome.pages, outcome.all_visible);
+                let below = space.visible_after_vacuum();
+                outcome.apply(ex.cx, &[])?;
+                Ok((below, pages, all_visible))
+            });
+            let (_, next) = testing::run(kv, env, |t| {
+                t.update_stats(oid, |s: &mut RelationStats| {
+                    s.pages = pages as i32;
+                    s.all_visible = all_visible as i32;
+                    s.visible_below = visible_below;
+                })
+            })
+            .expect("update stats");
+            *env = next;
+        }
+
+        fn assert_matches_survey(txn: &mut MemTxn, env: &CatalogEnv, td: &TableDesc, live_rowids: &[u64], label: &str) {
+            with_ex(txn, env, |ex| {
+                let below = Visibility::visible_below(ex, td);
+                assert!(below > 0, "{label}: expected visible_below > 0");
+                let inc = try_incremental_visibility(ex, td, below, DeadRows::new(td.oid))?
+                    .unwrap_or_else(|| panic!("{label}: expected Incremental"));
+                let full = Visibility::Surveyed(Box::new(survey(ex, td, 0, |_, _, _| {})?));
+                for &rowid in live_rowids {
+                    assert_eq!(inc.covers(rowid), full.covers(rowid), "{label}: mismatch at rowid {rowid}");
+                }
+                Ok(())
+            });
+        }
+
+        fn insert_n(txn: &mut MemTxn, env: &CatalogEnv, td: &TableDesc, start: i32, count: i32, payload_len: usize) -> Vec<u64> {
+            let payload = "x".repeat(payload_len);
+            with_ex(txn, env, |ex| {
+                let mut ids = Vec::with_capacity(count as usize);
+                for i in start..start + count {
+                    let row = vec![Datum::Int4(i), Datum::text(payload.clone())];
+                    let rowid = rowstore::insert_heap(ex, td, &row)?;
+                    ids.push(rowid);
+                }
+                Ok(ids)
+            })
+        }
+
+        fn update_one(txn: &mut MemTxn, env: &CatalogEnv, td: &TableDesc, rowid: u64, new_val: &str) {
+            with_ex(txn, env, |ex| {
+                let Some(old) = rowstore::get_row(ex, td, rowid)? else {
+                    panic!("missing row {rowid}");
+                };
+                let new = vec![old[0].clone(), Datum::text(new_val)];
+                let upd = Update::of(ex, td, &old, &new)?;
+                updated(ex, td, rowid, &old, &upd)?;
+                rowstore::write_row(ex, td, rowid, &new)?;
+                Ok(())
+            });
+        }
+
+        fn delete_one(txn: &mut MemTxn, env: &CatalogEnv, td: &TableDesc, rowid: u64) {
+            with_ex(txn, env, |ex| {
+                let Some(old) = rowstore::get_row(ex, td, rowid)? else {
+                    panic!("missing row {rowid}");
+                };
+                deleted(ex, td, rowid, &old)?;
+                rowstore::delete_heap(ex, td.oid, rowid)?;
+                Ok(())
+            });
+        }
+
+        for ff in [100u32, 70u32] {
+            // Case 1: clean inserts + VACUUM + same-size, smaller, and spilling larger update.
+            let (mut kv, mut env, oid) = make_table(ff);
+            let td = tabledesc::build_table_desc(&SessionEnv::new(env.clone(), IoConfig::default(), &NoGuc, &NoServices, &Cell::new(1u128), 0, 0), oid).expect("td");
+            let mut txn = MemTxn::new();
+            let ids = insert_n(&mut txn, &env, &td, 1, 80, 300);
+            run_vacuum(&mut kv, &mut env, &mut txn, oid, &td);
+            // Clean compact VACUUM must leave `has_records` false while storing `vis_key`.
+            with_ex(&mut txn, &env, |ex| {
+                assert!(!has_records(ex.cx, oid)?, "ff={ff}: vis_key must not pollute spc: range");
+                assert!(ex.cx.txn.get(&vis_key(oid))?.is_some(), "ff={ff}: expected vis_key after clean VACUUM");
+                Ok(())
+            });
+            // Same-size update
+            update_one(&mut txn, &env, &td, ids[0], &"y".repeat(300));
+            assert_matches_survey(&mut txn, &env, &td, &ids, &format!("ff={ff} same-size update"));
+            // Smaller update on another row
+            update_one(&mut txn, &env, &td, ids[30], "s");
+            assert_matches_survey(&mut txn, &env, &td, &ids, &format!("ff={ff} smaller update"));
+            // Larger update that spills off its home page
+            update_one(&mut txn, &env, &td, ids[5], &"z".repeat(1800));
+            assert_matches_survey(&mut txn, &env, &td, &ids, &format!("ff={ff} spilling update"));
+            // Post-VACUUM inserts + updates
+            let mut all_ids = ids.clone();
+            all_ids.extend(insert_n(&mut txn, &env, &td, 81, 10, 400));
+            assert_matches_survey(&mut txn, &env, &td, &all_ids, &format!("ff={ff} post-vacuum inserts + updates"));
+
+            // Case 2: VACUUM after deletes (writes VisMap over fragmented SpaceMap), then delete + insert + update.
+            delete_one(&mut txn, &env, &td, ids[10]);
+            delete_one(&mut txn, &env, &td, ids[11]);
+            delete_one(&mut txn, &env, &td, ids[40]);
+            let mut remaining: Vec<u64> = all_ids.iter().copied().filter(|&id| id != ids[10] && id != ids[11] && id != ids[40]).collect();
+            run_vacuum(&mut kv, &mut env, &mut txn, oid, &td);
+            // Delete 1 row after VACUUM
+            delete_one(&mut txn, &env, &td, remaining[0]);
+            remaining.remove(0);
+            assert_matches_survey(&mut txn, &env, &td, &remaining, &format!("ff={ff} post-delete-vacuum delete"));
+            // Post-vacuum insert into freed space + update
+            remaining.extend(insert_n(&mut txn, &env, &td, 200, 5, 250));
+            update_one(&mut txn, &env, &td, remaining[20], &"w".repeat(1500));
+            assert_matches_survey(&mut txn, &env, &td, &remaining, &format!("ff={ff} post-delete-vacuum insert+update"));
+
+            // Case 3: Multi-version update (versions > 1) cleanly returns None and falls back to survey.
+            update_one(&mut txn, &env, &td, remaining[20], &"q".repeat(100));
+            with_ex(&mut txn, &env, |ex| {
+                let below = Visibility::visible_below(ex, &td);
+                assert!(try_incremental_visibility(ex, &td, below, DeadRows::new(td.oid))?.is_none(), "ff={ff}: versions > 1 must fall back");
+                Ok(())
+            });
+
+            // Case 4: forget removes vis_key.
+            with_ex(&mut txn, &env, |ex| {
+                forget(ex.cx, oid, false)?;
+                assert!(ex.cx.txn.get(&vis_key(oid))?.is_none(), "ff={ff}: forget must delete vis_key");
+                Ok(())
+            });
+        }
     }
 }

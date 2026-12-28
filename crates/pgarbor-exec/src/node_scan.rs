@@ -1462,7 +1462,10 @@ impl IndexScanSource {
         let td = Rc::clone(&self.td);
         let mut dead = 0;
         if let Some(idx) = self.entries.and_then(|i| td.indexes.get(i)).filter(|idx| counts && idx.predicate.is_none()) {
-            let need_dead_survey = matches!(self.visibility, None | Some(Visibility::NoneVisible));
+            let need_dead_survey = matches!(
+                self.visibility,
+                None | Some(Visibility::NoneVisible | Visibility::Incremental { .. })
+            );
             if need_dead_survey {
                 let vis = Visibility::of_for_dead(ex, &td, self.index_oid)?;
                 self.visibility = Some(vis);

@@ -294,6 +294,9 @@ impl Session {
         self.db.engine().clear_session_synchronous_commit(self.handle.id());
         self.block = BlockState::Idle;
         self.handle.shared().interrupts.begin_exit();
+        // Release session advisory locks before dropping temporary objects so another session's
+        // open schema change asking for the same advisory lock does not block temp cleanup.
+        let _ = self.db.engine().locks().advisory_release_all(self.handle.id(), false);
         // Session end cannot report an error; what stays behind is removed by the next session
         // that gets this backend id.
         let _ = self.remove_temp_objects(true);

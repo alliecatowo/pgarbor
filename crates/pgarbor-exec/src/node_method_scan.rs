@@ -112,12 +112,27 @@ impl MethodScanSource {
         let rows = if self.only {
             let td = self.td.clone();
             let idx = td.indexes.get(self.index).ok_or_else(|| PgError::internal("an index scan lost its index"))?;
-            // A condition with a NULL value searches for nothing.
-            self.reads_all_entries = match conditions(ex, idx, &self.probes)? {
-                Some(conds) => index_method::note_entry_scan(ex, idx, &conds)?,
-                None => index_method::serializable::reads_every_entry(idx),
-            };
-            Rows::Entries(HeldRows::of(idx)?)
+            match conditions(ex, idx, &self.probes)? {
+                None => {
+                    // A condition with a NULL operand on a strict operator matches nothing.
+                    self.reads_all_entries = false;
+                    return Ok(Rows::ByDistance(Vec::new().into_iter()));
+                }
+                Some(conds) => {
+                    self.reads_all_entries = index_method::note_entry_scan(ex, idx, &conds)?;
+                    if !self.reads_all_entries {
+                        // Selective index method (e.g. hash): probe instead of scanning all entries.
+                        let found = probed(ex, &td, idx, &self.probes)?;
+                        Rows::Table(found.spans().to_vec().into_iter(), false)
+                    } else {
+                        match key0_presence(&conds) {
+                            Key0Presence::Empty => return Ok(Rows::ByDistance(Vec::new().into_iter())),
+                            Key0Presence::Only(present) => Rows::Entries(HeldRows::for_presence(idx, present)?),
+                            Key0Presence::Any => Rows::Entries(HeldRows::of(idx)?),
+                        }
+                    }
+                }
+            }
         } else {
             let td = self.td.clone();
             let idx = td.indexes.get(self.index).ok_or_else(|| PgError::internal("an index scan lost its index"))?;
@@ -172,7 +187,7 @@ impl MethodScanSource {
                     {
                         // Only a row the search finds is read.
                         ex.cx.txn.note_read(&rowstore::row_key(self.td.oid, rowid))?;
-                        return Ok(Some((rowid, version, row, true)));
+                        return Ok(Some((rowid, version, row, false)));
                     }
                 }
                 Some(Rows::ByDistance(rowids)) => {
@@ -375,6 +390,33 @@ impl RowSource for MethodScanSource {
         self.done = false;
         Ok(())
     }
+}
+
+/// Whether column 0 probes of a [`KeyRule::Scan`] index restrict entries to `PRESENT`, `ABSENT`, or nothing.
+enum Key0Presence {
+    Any,
+    Only(bool),
+    Empty,
+}
+
+fn key0_presence(conds: &[index_method::Search]) -> Key0Presence {
+    let mut want: Option<bool> = None;
+    for c in conds {
+        let next = match (c.column, &c.test) {
+            (_, index_method::SearchTest::AnyOf(_, values)) if values.is_empty() => return Key0Presence::Empty,
+            (0, index_method::SearchTest::Null(is_null)) => Some(!is_null),
+            (0, index_method::SearchTest::Op(..) | index_method::SearchTest::AnyOf(..)) => Some(true),
+            _ => None,
+        };
+        if let Some(p) = next {
+            match want {
+                None => want = Some(p),
+                Some(prev) if prev != p => return Key0Presence::Empty,
+                Some(_) => {}
+            }
+        }
+    }
+    want.map_or(Key0Presence::Any, Key0Presence::Only)
 }
 
 /// The scan node `n`, whose permissions are checked.

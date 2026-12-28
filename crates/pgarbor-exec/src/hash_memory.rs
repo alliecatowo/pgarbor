@@ -9,7 +9,7 @@ use pgarbor_types::physical::{align_up, max_align, stored_size, value_size};
 use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::context::ExecContext;
-use crate::memory_model::{minimal_tuple, work_mem, AllocSet, FIRST_BLOCK};
+use crate::memory_model::{hash_mem, minimal_tuple, work_mem, AllocSet, FIRST_BLOCK};
 
 /// About what a block of the context of the tuples needs for itself.
 const BLOCK_HEADER: usize = 48;
@@ -142,15 +142,6 @@ impl HashMemory {
     ) -> Option<HashMemory> {
         // PG `hash_create_memory`: a context grows by at most a sixteenth of work_mem at a time.
         let largest = previous_power_of_two(work_mem(cx) / 16).clamp(FIRST_BLOCK, LARGEST_BLOCK);
-        let mut meta = AllocSet::new(LARGEST_BLOCK);
-        let tables: Vec<Table> = tables
-            .iter()
-            .map(|(keys, expected)| {
-                let buckets = (((expected.max(1.0) / 0.9) as usize).max(2)).next_power_of_two();
-                add_table(&mut meta, *keys, buckets);
-                Table { buckets, groups: 0, held: Vec::new() }
-            })
-            .collect();
         let mut transitions = Vec::new();
         let mut followed = Vec::with_capacity(calls.len());
         for (i, call) in calls.iter().enumerate() {
@@ -160,6 +151,32 @@ impl HashMemory {
                 transitions.push(Transition { kept: kept(cx, call)?, stored: stored.get(i).copied().unwrap_or(false) });
             }
         }
+        // PG `hash_agg_set_limits` + `hash_choose_num_buckets`: cap the initial bucket count
+        // using the hash memory limit and per-entry size so an inflated group estimate cannot
+        // reserve tens of megabytes for a handful of actual groups.
+        let hash_mem_limit = hash_mem(cx);
+        let entry_sizes: Vec<usize> = tables.iter().map(|&(keys, _)| hash_agg_entry_size(keys, &transitions)).collect();
+        let total_entry: f64 = tables
+            .iter()
+            .zip(&entry_sizes)
+            .map(|(&(_, expected), &entry_size)| expected.max(1.0) * entry_size as f64)
+            .sum();
+        let mem_limit = if total_entry <= hash_mem_limit as f64 {
+            hash_mem_limit
+        } else {
+            (hash_mem_limit as f64 * 0.75) as usize
+        };
+        let per_table_mem = mem_limit / tables.len().max(1);
+        let mut meta = AllocSet::new(LARGEST_BLOCK);
+        let tables: Vec<Table> = tables
+            .iter()
+            .zip(entry_sizes)
+            .map(|(&(keys, expected), entry_size)| {
+                let buckets = hash_choose_num_buckets(entry_size, expected, per_table_mem);
+                add_table(&mut meta, keys, buckets);
+                Table { buckets, groups: 0, held: Vec::new() }
+            })
+            .collect();
         Some(HashMemory {
             meta,
             contexts: tables.len() * FIRST_BLOCK,
@@ -469,4 +486,97 @@ fn passed_by_value(cx: &ExecContext, ty: Oid) -> bool {
 
 fn previous_power_of_two(n: usize) -> usize {
     if n.is_power_of_two() { n } else { n.next_power_of_two() / 2 }
+}
+
+/// Conservative equivalent of PG `hash_agg_entry_size` when `plan_width` is not passed in.
+fn hash_agg_entry_size(keys: usize, transitions: &[Transition]) -> usize {
+    // PG `MAXALIGN(SizeofMinimalTupleHeader) + tupleWidth`, estimating 8 bytes per key column.
+    let tuple_chunk = max_align(16usize.saturating_add(keys.saturating_mul(8)));
+    let pergroup = transitions.len().saturating_mul(CALL_STATE);
+    let trans_space: usize = transitions
+        .iter()
+        .map(|t| match t.kept {
+            Kept::Inline | Kept::Copy { first: None, .. } => 0,
+            Kept::Fixed(sz) | Kept::Made(sz) | Kept::Copy { first: Some(sz), .. } => sz,
+            Kept::Numeric { .. } => NUMERIC_STATE,
+            Kept::Array(_) => ARRAY_STATE,
+            Kept::Text(_) => 24 + TEXT_ROOM,
+        })
+        .fold(0usize, usize::saturating_add);
+    let trans_chunk = if trans_space > 0 {
+        8usize.saturating_add(trans_space.min(1 << 28).next_power_of_two())
+    } else {
+        0
+    };
+    BUCKET.saturating_add(tuple_chunk).saturating_add(pergroup).saturating_add(trans_chunk)
+}
+
+/// PG `hash_choose_num_buckets` followed by `simplehash.h`'s `SH_FILLFACTOR` (0.9) and power-of-two sizing.
+fn hash_choose_num_buckets(entry_size: usize, expected: f64, memory: usize) -> usize {
+    let max_nbuckets = ((memory / entry_size.max(1)) >> 1).max(1);
+    let ngroups = (expected.max(1.0).min(max_nbuckets as f64) as usize).max(1);
+    let scaled = ((ngroups as f64 / 0.9) as usize).max(2);
+    scaled.checked_next_power_of_two().unwrap_or(1 << 28)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{GucAccess, NoServices, SessionEnv};
+    use crate::memtxn::MemTxn;
+    use crate::memory_model::hash_mem;
+    use pgarbor_common::PgError;
+    use pgarbor_types::context::IoConfig;
+    use std::cell::Cell;
+
+    struct SmallWorkMemGuc(&'static str);
+
+    impl GucAccess for SmallWorkMemGuc {
+        fn get(&self, name: &str) -> Option<String> {
+            match name {
+                "work_mem" => Some(self.0.to_string()),
+                "hash_mem_multiplier" => Some("2.0".to_string()),
+                _ => None,
+            }
+        }
+        fn set(&self, _name: &str, _value: &str, _is_local: bool) -> Result<String> {
+            Err(PgError::internal("read-only"))
+        }
+        fn check_setting(&self, _name: &str, _value: &str) -> Result<()> {
+            Err(PgError::internal("read-only"))
+        }
+        fn check_reset(&self, _name: &str) -> Result<()> {
+            Err(PgError::internal("read-only"))
+        }
+        fn check_parameter_name(&self, _name: &str) -> Result<()> {
+            Err(PgError::internal("read-only"))
+        }
+        fn settings(&self) -> Result<Vec<pgarbor_catalog::session::SettingRow>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn initial_buckets_capped_by_hash_mem() {
+        let mut txn = MemTxn::new();
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+        let guc = SmallWorkMemGuc("64kB");
+        let services = NoServices;
+        let rng = Cell::new(1u128);
+        let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
+        let cx = ExecContext::new(&mut txn, se);
+
+        let limit_kb = (hash_mem(&cx) / 1024) as u64;
+        assert_eq!(limit_kb, 128);
+
+        for expected in [10_000_000.0, f64::INFINITY] {
+            let mut mem = HashMemory::new(&cx, &[(1, expected)], &[], &[]).expect("hash memory");
+            for i in 0..5 {
+                mem.add_group(&cx, 0, &[TypeId::INT4], &[Datum::Int4(i)]).expect("add group");
+            }
+            let kb = mem.kilobytes().expect("kb");
+            assert!(kb <= limit_kb, "expected {kb}kB <= {limit_kb}kB for estimate {expected}");
+            assert!(mem.tables[0].buckets <= 2048, "buckets={}", mem.tables[0].buckets);
+        }
+    }
 }

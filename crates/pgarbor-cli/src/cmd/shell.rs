@@ -332,8 +332,14 @@ pub(crate) fn run_lines(ctx: &mut Ctx, session: &mut Session, settings: &mut She
     Ok(flow)
 }
 
+fn sync_standard_conforming_strings(session: &Session, splitter: &mut ScriptSplitter) {
+    let on = session.setting("standard_conforming_strings").map(|v| v != "off").unwrap_or(true);
+    splitter.set_standard_conforming_strings(on);
+}
+
 fn run_input(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, branch: &str, text: &str, file: Option<&str>) -> CliResult<Flow> {
     let mut splitter = ScriptSplitter::new();
+    sync_standard_conforming_strings(session, &mut splitter);
     let outer = std::mem::take(&mut ctx.at);
     let mut lines = text.split_inclusive('\n');
     let mut number = 0u64;
@@ -383,6 +389,7 @@ fn run_input(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings,
                     Err(e) => { e.render(ctx); ctx.failed = true; }
                 },
             }
+            sync_standard_conforming_strings(session, &mut splitter);
             if settings.connect_failed {
                 break 'script Flow::Abort;
             }
@@ -596,6 +603,7 @@ fn interactive_turns(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellS
     let mut input = stdin.lock();
     let mut splitter = ScriptSplitter::new();
     if run_startup(ctx, session, settings, branch)? { return Ok(Exit::OK); }
+    sync_standard_conforming_strings(session, &mut splitter);
     let mut line = String::new();
     loop {
         let superuser = session.setting("is_superuser").map(|s| s != "off").unwrap_or(true);
@@ -621,6 +629,7 @@ fn interactive_turns(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellS
             Err(e) => { e.render(ctx); return Ok(e.exit); }
         };
         if process_items(ctx, session, settings, branch, items)? { return Ok(Exit::OK); }
+        sync_standard_conforming_strings(session, &mut splitter);
     }
 }
 
@@ -642,6 +651,7 @@ fn edit_turns(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings
     }
     let mut splitter = ScriptSplitter::new();
     if run_startup(ctx, session, settings, branch)? { return Ok(Exit::OK); }
+    sync_standard_conforming_strings(session, &mut splitter);
     let mut names = line_edit::Names::default();
     // Lines of the statement being typed, stored as one history entry like psql.
     let mut entry = String::new();
@@ -664,6 +674,7 @@ fn edit_turns(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings
             Ok(line) => line,
             Err(ReadlineError::Interrupted) => {
                 splitter = ScriptSplitter::new();
+                sync_standard_conforming_strings(session, &mut splitter);
                 entry.clear();
                 continue;
             }
@@ -692,7 +703,7 @@ fn edit_turns(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings
             }
             match process_items(ctx, session, settings, branch, items) {
                 Ok(true) => { stop = Some(Ok(Exit::OK)); break; }
-                Ok(false) => (),
+                Ok(false) => sync_standard_conforming_strings(session, &mut splitter),
                 Err(e) => { stop = Some(Err(e)); break; }
             }
         }

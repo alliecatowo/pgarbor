@@ -29,33 +29,39 @@ pass every file in the same setup, because some need its C test library or anoth
 | 2026-12-28 | `cde6c260b` (Wave 24, PR `#411`), with the test library | **234 / 235** | **130 / 130** | **16 / 0** |
 | 2026-12-28 | `4d03cae96` (Wave 25, PR `#416`), with the test library | **234 / 235** | **130 / 130** | **16 / 0** |
 | 2026-12-28 | `4fe63b46d` (Wave 26, PR `#420`), with the test library | **234 / 235** | **130 / 130** | **16 / 0** |
+| 2026-12-28 | `d68868ece` (Wave 27, PR `#423`), with the test library | **234 / 235** | **130 / 130** | **16 / 0** |
 
 The rows marked "with the test library" were built with the cargo feature `regress-library`: PostgreSQL's C test
 functions, written in Rust. Normal builds don't have them.
 
-At Wave 26 (`4fe63b46d`, PR `#420`):
+At Wave 27 (`d68868ece`, PR `#423`):
 - **Isolation suite: 130 / 130 (100%, 0 diff lines)** — surpassing PostgreSQL 18.7's 128/130 in the same container setup.
-- **Regression suite: 234 / 235 (16 total diff lines — ONLY `misc_functions:16`; `LOST: none`; `insert_conflict`, `stats`, `brin`,
-  `type_sanity`, `opr_sanity`, `misc_sanity`, `sysviews`, `aggregates`, `groupingsets`, `join_hash`, `join` ALL PASS)**
-  — measured with `--features regress-library`, down from 30 diff lines in Wave 23, 68 in Wave 22, 150 in Wave 20+21,
-  275 in Wave 19, 510 in Wave 17, 822 in Wave 14, 6,110 in Wave 5, and 8,049 baseline (surpassing PostgreSQL 18.7's
-  203/235 in the same container setup).
-- **Recorded corpus: 5,826 / 5,837 (macOS)** — 9 quarantined, 0 lost.
-- **Rust tests (nextest): 7,470 / 7,470 passing (`50.2s`, 10 skipped).**
-- **Differential fuzz (`fuzz/rows.py`)**: 3,000 queries / 9,000 runs (**0 new wrong rows**, `7.6s`; only pre-existing
-  ICU nondeterministic `seed 99007 #35`).
-- **Code hygiene**: `0` remaining `#[allow(dead_code)]` sites in non-test `crates/*/src/`.
+- **Regression suite: 234 / 235 (16 total diff lines — ONLY `misc_functions:16`, the intentional single-file
+  copy-on-write architecture boundary: lists `<db>.pga` + `postmaster.pid` and empty `pg_ls_waldir()` instead of fake
+  `base/` or WAL files; `LOST: none`)** — measured with `--features regress-library`, down from 30 diff lines in
+  Wave 23, 68 in Wave 22, 150 in Wave 20+21, 275 in Wave 19, 510 in Wave 17, 822 in Wave 14, 6,110 in Wave 5, and
+  8,049 baseline (surpassing PostgreSQL 18.7's 203/235 in the same container setup).
+- **Recorded corpus (`./check`): 5,826 / 5,837 (macOS)** — 0 regressions (2 macOS fp last-digit diffs, 9 unrecordable on oracle).
+- **Rust tests (nextest): 7,481 / 7,481 passing (`49.1s`).**
+- **Random differential fuzz vs PG 18.7**: **3,000 queries / 0 wrong rows** (`7.7s`).
+- **Code hygiene**: **0** non-test `#[allow(dead_code)]` across `crates/*/src/`.
 - **Drop-in & driver matrices**:
-  - `tests/apps/orm_dropin_matrix.py`: **13 / 13 PASS** (SQLAlchemy 2.1.10, `psycopg` 3.3.11, official `pgvector`
-    0.5.1 binary wire roundtrip, and built-in **9-tool** `pgarbor mcp` stdio JSON-RPC 2.0 including
-    `pgarbor_vector_search` and `pgarbor_branch_ephemeral_query`).
-  - `tests/apps/supabase_dropin_matrix.py`: **48 / 48 PASS** (PostgREST introspection, Supabase Auth/Storage/RLS +
-    triggers + JSONB + extensions including `pgjwt`, `supabase_vault`, `pg_cron`, `pg_net`, `pg_jsonschema 0.3.3`
-    Draft 4/7/2020-12 + `CHECK` constraints, `pgvector 0.8` typmod/HNSW/`iterative_scan`/`rrf_score`/binary-quantized
-    `bit_hamming_ops`/`bit_jaccard_ops`, live wire `replication=database` + `pgoutput` CDC, `LISTEN`/`NOTIFY`,
-    `psycopg` v3 binary wire, PgBouncer reuse, bidirectional `pg_dump`/`pg_restore`).
-  - `tests/apps/driver_matrix.py` covering `node-pg`, `drizzle`, `prisma`, and `sqlx` fixtures.
-- **`pgvector 0.8` HNSW Algorithm 4 + binary quantization**: `select_neighbors_heuristic` achieves **1.0000 recall@10**
+  - `tests/apps/orm_dropin_matrix.py`: **13 / 13 PASS** (incl. 9-tool `pgarbor mcp`).
+  - `tests/apps/supabase_dropin_matrix.py`: **48 / 48 PASS** (incl. `pgjwt`, `supabase_vault`, `pg_cron`, `pg_net`,
+    `pg_jsonschema 0.3.3`, `pgvector 0.8.0` with HNSW/IVFFlat & binary quantization).
+  - `tests/apps/driver_matrix.py`: **PASS** (TLSv1.3 `require`/`verify-ca`/`verify-full`, server-side cursors, COPY,
+    extended protocol, savepoints, `LISTEN`/`NOTIFY`, advisory locks).
+- **Bundled extensions: 48** (including `pgvector 0.8.0` with HNSW/IVFFlat & binary quantization, `pgjwt`,
+  `supabase_vault`, `pg_cron`, `pg_net`, `pg_jsonschema 0.3.3`, `amcheck 1.5`, `isn`, `pgstattuple 1.5`,
+  `pgrowlocks 1.2`, `pg_prewarm 1.2`, `sslinfo 1.2`, `pg_buffercache 1.6`, `pg_freespacemap 1.2/1.3`,
+  `pg_visibility 1.2`).
+- **Wave 27 live head-to-head benchmarks (`d68868ece`, PR `#423`)**: `scripts/bench_vs_pg.py` (3-run median,
+  `--pgarbor-fsync auto --workers-mode processes`; PGArbor `fsync=off, synchronous_commit=off, full_page_writes=on` vs
+  PG 18.7 `fsync=off, synchronous_commit=off, full_page_writes=off`): **10 / 11 wins** (only `bulk_insert_50k_multi_val`
+  at **38.676** vs 27.813 ms / **1.39× slower** remains). PGArbor-only: `branch_create` **0.1703 ms**,
+  `init_and_ready` **38.771 ms**, `pgvector_hnsw_build_and_search` **251.62 ms**.
+- **Durable group commit (`fsync=on, synchronous_commit=on`)**: **246.7 tps (1c) -> 1,776.7 tps (8c)** (**7.2× scaling**).
+- **`pgvector 0.8.0` HNSW Algorithm 4 + binary quantization**: `select_neighbors_heuristic` achieves **1.0000 recall@10**
   on 1,000 vectors, **40 / 40 exact recall** on the near-parallel cosine reproducer, and **1.0000 recall@8** on
   binary-quantized `bit` HNSW/IVFFlat (`bit_hamming_ops` `<~>` / `bit_jaccard_ops` `<%>`) including expression HNSW
   indexes on `binary_quantize(embedding)::bit(n)`. Wave 23 in-memory Algorithm 4 bulk build is **7.03× faster**
@@ -106,7 +112,32 @@ At Wave 26 (`4fe63b46d`, PR `#420`):
 - **180s `kill -9` crash-recovery stress test (Wave 5)**: 24,549 txns, 2,464 checks, 2,038 vacuums, 720 snapshots,
   `errors {}`, `BAD 0 []`, **0 differing tables after `kill -9` and reopen**.
 
-## Head-to-head release benchmarks (Wave 26 `scripts/bench_vs_pg.py` & Wave 19–25 vs PG 18.7)
+## Head-to-head release benchmarks (Wave 27 `scripts/bench_vs_pg.py` vs PG 18.7)
+
+Wave 27 (`d68868ece`, PR `#423`) `scripts/bench_vs_pg.py` run (3-run median, `--pgarbor-fsync auto --workers-mode processes`;
+PGArbor `fsync=off, synchronous_commit=off, full_page_writes=on` vs PG 18.7 `fsync=off, synchronous_commit=off,
+full_page_writes=off`): **10 / 11 head-to-head wins vs PG 18.7**.
+
+| Benchmark | Unit | PGArbor (med) | PG 18.7 (med) | Result |
+|---|---|---:|---:|---|
+| `delete_200k` | ms | **1.189** | 29.947 | **25.18× faster** |
+| `point_lookup_1c_prepared` | qps | **20,048.3** | 6,178.6 | **3.24× faster** |
+| `agg_100k` | ms | **1.303** | 3.485 | **2.67× faster** |
+| `max_id` | ms | **0.0499** | 0.1097 | **2.20× faster** |
+| `point_lookup_8c_prepared` | qps | **61,268.2** | 28,687.1 | **2.14× faster** |
+| `add_pk_100k` | ms | **5.038** | 10.556 | **2.10× faster** |
+| `order_desc_limit1` | ms | **0.0780** | 0.1347 | **1.73× faster** |
+| `point_lookup_1c_simple` | qps | **11,406.7** | 7,817.4 | **1.46× faster** |
+| `serial_insert_5k_multi_val` | ms | **2.489** | 2.827 | **1.14× faster** |
+| `hash_join_agg_20kx40k` | ms | **10.969** | 11.251 | **1.03× faster** |
+| `bulk_insert_50k_multi_val` | ms | 38.676 | **27.813** | 1.39× slower (sole remaining gap) |
+| `branch_create` | ms | **0.1703** | — | PGArbor-only |
+| `init_and_ready` | ms | **38.771** | — | PGArbor-only |
+| `pgvector_hnsw_build_and_search` | ms | **251.62** | — | PGArbor-only |
+
+Durable group commit (`fsync=on, synchronous_commit=on`): **246.7 tps (1c) -> 1,776.7 tps (8c)** (**7.2× scaling**).
+Run `scripts/bench_vs_pg.py --durable` to reproduce durable commit TPS measurements alongside full live `SHOW fsync`,
+`SHOW synchronous_commit`, and `SHOW full_page_writes` disclosure.
 
 Wave 26 (`4fe63b46d`, PR `#420`) `scripts/bench_vs_pg.py` run (3-run median, `--pgarbor-fsync auto --workers-mode processes`,
 disclosing live durability settings: PGArbor `fsync=off, synchronous_commit=off, full_page_writes=on` vs PG 18.7 container
@@ -182,6 +213,7 @@ The files that still differ are listed in issue #188 and in [HANDOFF.md](HANDOFF
 | 2026-12-28 | `cde6c260b` (Wave 24, PR `#411`) | 5,826 / 5,837 (macOS) | 9 | **7,446 / 7,446 pass** (`50.1s`, 9 skipped); PG 18.7 regress **234 / 235** (`stats.sql` PASS, `brin.sql` PASS, `LOST: none`, **16** lines — ONLY `misc_functions:16`), isolation **130 / 130** (**0** lines), `fuzz` 3,000 queries / 9,000 runs (**0** new wrong rows; only pre-existing ICU nondeterministic `seed 99007 #35`), `supabase_dropin_matrix.py` **48 / 48**, `orm_dropin_matrix.py` **13 / 13** (9/9 MCP tools), real `pg_stat_io` + `pg_statio_user_tables`, `FastCursor` multi-row ASCII `INSERT ... VALUES` (`parse_bulk_50k` **79.2×**, `exec_bulk_50k` **9.25×**, `Database::in_memory()`), HNSW CSR cache + fast `f32` beam search (`search_avg` **6.43×** `1.498 → 0.233 ms/q`, `warm_ef100` `0.079 ms/q`, `warm_ef40` `0.059 ms/q`, kernel `37.6 µs/q`, `recall@10 = 1.0000` across all 5 metrics), `pgarbor-plan` debloat (`-432` net LOC), BRIN concurrent-DDL `VACUUM` retry fix |
 | 2026-12-28 | `4d03cae96` (Wave 25, PR `#416`) | 5,826 / 5,837 (macOS) | 9 | **7,458 / 7,458 pass** (`48.8s`, 10 skipped); PG 18.7 regress **234 / 235** (**16** lines — ONLY `misc_functions:16`; `insert_conflict`, `stats`, `brin`, `type_sanity`, `opr_sanity`, `misc_sanity`, `sysviews`, `aggregates`, `groupingsets`, `join_hash`, `join` ALL PASS), isolation **130 / 130** (**0** lines), `fuzz` 3,000 queries / 9,000 runs (**0** new wrong rows, `8.0s`), `supabase_dropin_matrix.py` **48 / 48**, `orm_dropin_matrix.py` **13 / 13** (9/9 MCP tools), **45 bundled extensions** (+`pgstattuple 1.5`, `pgrowlocks 1.2`, `pg_prewarm 1.2`, `sslinfo 1.2`), `0` `#[allow(dead_code)]` sites in non-test `crates/*/src/`, `#215` fixes (`ON CONFLICT` inference `WHERE` + stored predicate settling, `dump` `routine_privileges` order + collation comments, disconnected `\i` stop, parent `NOT NULL` with child `NOT VALID`), Wave 25 `scripts/bench_vs_pg.py` **6/11 head-to-head wins** (`delete_200k` 23.24×, `add_pk_100k` 2.09×, `point_lookup_1c_prepared` 1.71×, `max_id` 1.57×, `order_desc_limit1` 1.48×, `point_lookup_1c_simple` 1.30×; `init_and_ready` 42.2 ms, `branch_create` 4.0 ms, `pgvector_hnsw_build_and_search` 237.8 ms) |
 | 2026-12-28 | `4fe63b46d` (Wave 26, PR `#420`) | 5,826 / 5,837 (macOS) | 9 | **7,470 / 7,470 pass** (`50.2s`, 10 skipped); PG 18.7 regress **234 / 235** (**16** lines — ONLY `misc_functions:16`; `LOST: none`), isolation **130 / 130** (**0** lines), `fuzz` 3,000 queries / 9,000 runs (**0** new wrong rows, `7.6s`), `supabase_dropin_matrix.py` **48 / 48**, `orm_dropin_matrix.py` **13 / 13** (9/9 MCP tools), **48 bundled extensions** (+`pg_buffercache 1.6`, `pg_freespacemap 1.2/1.3`, `pg_visibility 1.2`), zero-alloc `visit_range`, live Wave 26 `scripts/bench_vs_pg.py` (3-run median, `--pgarbor-fsync auto --workers-mode processes`, PGArbor `fsync=off, synchronous_commit=off, full_page_writes=on` vs PG 18.7 `fsync=off, synchronous_commit=off, full_page_writes=off`) **7 / 11 head-to-head wins** (`delete_200k` **21.05×**, `point_lookup_8c_prepared` **69,175.7 vs 31,481.0 qps / 2.20×**, `add_pk_100k` **2.16×**, `max_id` **1.89×**, `point_lookup_1c_prepared` **1.79×**, `point_lookup_1c_simple` **1.35×**, `order_desc_limit1` **1.22×**; `agg_100k` **4.38 ms**, `branch_create` **0.20 ms**, `init_and_ready` **37.3 ms**, `pgvector_hnsw_build_and_search` **254.7 ms**) |
+| 2026-12-28 | `d68868ece` (Wave 27, PR `#423`) | 5,826 / 5,837 (macOS) | 9 | **7,481 / 7,481 pass** (`49.1s`); PG 18.7 regress **234 / 235** (**16** lines — ONLY `misc_functions:16`; `LOST: none`), isolation **130 / 130** (**0** lines), `fuzz` 3,000 queries / **0 wrong rows** (`7.7s`), `supabase_dropin_matrix.py` **48 / 48**, `orm_dropin_matrix.py` **13 / 13** (incl. 9-tool `pgarbor mcp`), `driver_matrix.py` **PASS**, **48 bundled extensions**, **0** non-test `#[allow(dead_code)]`, live Wave 27 `scripts/bench_vs_pg.py` (3-run median, `--pgarbor-fsync auto --workers-mode processes`, PGArbor `fsync=off, synchronous_commit=off, full_page_writes=on` vs PG 18.7 `fsync=off, synchronous_commit=off, full_page_writes=off`) **10 / 11 wins** (`delete_200k` **25.18×**, `point_lookup_1c_prepared` **3.24×**, `agg_100k` **2.67×**, `max_id` **2.20×**, `point_lookup_8c_prepared` **2.14×**, `add_pk_100k` **2.10×**, `order_desc_limit1` **1.73×**, `point_lookup_1c_simple` **1.46×**, `serial_insert_5k_multi_val` **1.14×**, `hash_join_agg_20kx40k` **1.03×**; sole gap `bulk_insert_50k_multi_val` 38.676 vs 27.813 ms / **1.39× slower**; `branch_create` **0.1703 ms**, `init_and_ready` **38.771 ms**, `pgvector_hnsw_build_and_search` **251.62 ms**), durable group commit (`fsync=on, synchronous_commit=on`) **246.7 tps (1c) -> 1,776.7 tps (8c)** (**7.2× scaling**) |
 
 Complete parity (100%) is not reached yet.
 
@@ -220,7 +252,7 @@ The first round of lanes started from these open cases. 30 cases were open in al
 | functions | 85 |
 | security-queries | 188 |
 
-## Wave 20–26 highlights & remaining gaps
+## Wave 20–27 highlights & remaining gaps
 
 - **48 bundled extensions** (48 in `crates/pgarbor-catalog/src/ddl/contrib.rs`), including:
   - Native Rust **`pgvector 0.8`** (`vector(n)`, `halfvec(n)`, `sparsevec(n)` with exact typmod validation and
