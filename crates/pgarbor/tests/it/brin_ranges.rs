@@ -116,3 +116,71 @@ fn vacuum_summarizes_brin_despite_concurrent_unrelated_ddl() {
     stop.store(true, Ordering::Relaxed);
     ddl_worker.join().expect("ddl worker");
 }
+
+#[test]
+fn bitmap_index_scan_row_count_matches_pg187_across_dml_and_ranges() {
+    use support::seen;
+    fn index_actual_rows(plan: &str) -> String {
+        for part in plan.split("; ") {
+            if part.contains("Bitmap Index Scan") {
+                if let Some(actual) = part.split("actual ").nth(1) {
+                    if let Some(after) = actual.split("rows=").nth(1) {
+                        return after.split(' ').next().unwrap_or("").to_string();
+                    }
+                }
+            }
+        }
+        panic!("no Bitmap Index Scan in plan: {plan}");
+    }
+
+    let (_db, mut s) = crate::support::open_main();
+    execute(&mut s, "CREATE TABLE brin_t(a int, b text)");
+    execute(&mut s, "INSERT INTO brin_t SELECT i, repeat('x', 50) FROM generate_series(1, 10000) i");
+    execute(&mut s, "CREATE INDEX brin_t_a_idx ON brin_t USING brin(a) WITH (pages_per_range = 1)");
+    execute(&mut s, "ANALYZE brin_t");
+    execute(&mut s, "SET enable_seqscan = off");
+
+    assert_eq!(index_actual_rows(&seen(&mut s, "EXPLAIN ANALYZE SELECT * FROM brin_t WHERE a BETWEEN 100 AND 120")), "10.00");
+    assert_eq!(index_actual_rows(&seen(&mut s, "EXPLAIN ANALYZE SELECT * FROM brin_t WHERE a = 500")), "10.00");
+    assert_eq!(index_actual_rows(&seen(&mut s, "EXPLAIN ANALYZE SELECT * FROM brin_t WHERE a = -999")), "0.00");
+
+    execute(&mut s, "DELETE FROM brin_t WHERE a BETWEEN 50 AND 150");
+    assert_eq!(index_actual_rows(&seen(&mut s, "EXPLAIN ANALYZE SELECT * FROM brin_t WHERE a BETWEEN 100 AND 120")), "10.00");
+
+    execute(&mut s, "UPDATE brin_t SET a = 500 WHERE a = 9000");
+    assert_eq!(index_actual_rows(&seen(&mut s, "EXPLAIN ANALYZE SELECT * FROM brin_t WHERE a = 500")), "20.00");
+
+    // 500 new rows fill page 103 (sharing it with the moved updated row) and pages 104..108,
+    // so 7 distinct heap pages match (PG 18.7 reports 70.00, not 80.00).
+    execute(&mut s, "INSERT INTO brin_t SELECT 500, repeat('y', 50) FROM generate_series(1, 500)");
+    assert_eq!(index_actual_rows(&seen(&mut s, "EXPLAIN ANALYZE SELECT * FROM brin_t WHERE a = 500")), "70.00");
+
+    execute(&mut s, "SELECT brin_desummarize_range('brin_t_a_idx', 0)");
+    assert_eq!(index_actual_rows(&seen(&mut s, "EXPLAIN ANALYZE SELECT * FROM brin_t WHERE a = 5")), "60.00");
+
+    execute(&mut s, "SELECT brin_summarize_new_values('brin_t_a_idx')");
+    assert_eq!(index_actual_rows(&seen(&mut s, "EXPLAIN ANALYZE SELECT * FROM brin_t WHERE a = 500")), "70.00");
+
+    // Trailing deletes without VACUUM keep their heap pages in PG 18.7.
+    execute(&mut s, "CREATE TABLE brin_td(a int)");
+    execute(&mut s, "INSERT INTO brin_td SELECT generate_series(1, 10000)");
+    execute(&mut s, "CREATE INDEX brin_td_idx ON brin_td USING brin(a) WITH (pages_per_range = 1)");
+    execute(&mut s, "ANALYZE brin_td");
+    assert_eq!(index_actual_rows(&seen(&mut s, "EXPLAIN ANALYZE SELECT * FROM brin_td WHERE a > 9000")), "60.00");
+    execute(&mut s, "DELETE FROM brin_td WHERE a > 5000");
+    assert_eq!(index_actual_rows(&seen(&mut s, "EXPLAIN ANALYZE SELECT * FROM brin_td WHERE a > 9000")), "60.00");
+    execute(&mut s, "VACUUM brin_td");
+    assert_eq!(index_actual_rows(&seen(&mut s, "EXPLAIN ANALYZE SELECT * FROM brin_td WHERE a > 9000")), "0.00");
+
+    // Empty table before/after insert, delete, and VACUUM truncation.
+    execute(&mut s, "CREATE TABLE brin_e(a int)");
+    execute(&mut s, "CREATE INDEX brin_e_idx ON brin_e USING brin(a) WITH (pages_per_range = 1)");
+    assert_eq!(index_actual_rows(&seen(&mut s, "EXPLAIN ANALYZE SELECT * FROM brin_e WHERE a = 1")), "0.00");
+    execute(&mut s, "INSERT INTO brin_e SELECT i FROM generate_series(1, 500) i");
+    assert_eq!(index_actual_rows(&seen(&mut s, "EXPLAIN ANALYZE SELECT * FROM brin_e WHERE a = 1")), "30.00");
+    // Unsummarized pages 1 and 2 remain after DELETE until VACUUM (range 0 was summarized empty at build).
+    execute(&mut s, "DELETE FROM brin_e");
+    assert_eq!(index_actual_rows(&seen(&mut s, "EXPLAIN ANALYZE SELECT * FROM brin_e WHERE a = 1")), "20.00");
+    execute(&mut s, "VACUUM brin_e");
+    assert_eq!(index_actual_rows(&seen(&mut s, "EXPLAIN ANALYZE SELECT * FROM brin_e WHERE a = 1")), "0.00");
+}
