@@ -9,7 +9,7 @@ const id = (value) =>
   typeof value === "string" && /^[0-9a-f-]{36}$/.test(value);
 const label = (value) =>
   typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}$/.test(value);
-export async function teams(request, env, actor, auth) {
+export async function teams(request, env, actor, auth, workplace) {
   const sql = (query, ...args) => env.DB.prepare(query).bind(...args);
   if (request.method === "GET") {
     const [org, groups, members, checkpoint] = await env.DB.batch([
@@ -46,6 +46,8 @@ export async function teams(request, env, actor, auth) {
   const body = await request.json().catch(() => null);
   if (!body || typeof body !== "object") return empty(400);
   const { action, name, target, code, revision, password } = body;
+  if (workplace && !["code", "accept", "remove", "download"].includes(action))
+    return empty(403);
   const uuid = () => crypto.randomUUID();
   const change = async (statement) =>
     empty((await statement.run()).meta.changes ? 204 : 409);
@@ -109,6 +111,7 @@ export async function teams(request, env, actor, auth) {
         `INSERT INTO team_member(id,team,recipient) SELECT ?,t.id,c.recipient
      FROM cloud_team t JOIN cloud_org o ON t.org=o.id JOIN invite_code c ON c.code=?
      WHERE o.owner=? AND t.id=? AND c.expires>unixepoch() AND c.recipient<>o.owner
+     AND NOT EXISTS(SELECT 1 FROM workplace WHERE principal=c.recipient AND org<>o.id)
      AND (SELECT count(*) FROM team_member WHERE team=t.id)<10 ON CONFLICT DO NOTHING`,
         uuid(),
         code,

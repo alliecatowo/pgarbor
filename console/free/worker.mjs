@@ -1,4 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import {
+  registry,
+  workplacePlugin,
+  workplaceLogin,
+  workplaceSession,
+} from "./workplace.mjs";
 import { teams } from "./teams.mjs";
 import { configured, loginOptions, login } from "./login.mjs";
 import { job, manage } from "./github.mjs";
@@ -49,6 +55,11 @@ async function handle(request, env) {
   if (env.REQUESTS && !(await env.REQUESTS.limit({ key: ip })).success)
     return reject(429);
   if (path === "/github/query") return job(request, env, cloudQuery);
+  const providers = registry(env);
+  const sso = /^\/(login|callback)\/(sso-[a-z-]+)$/.exec(path);
+  const provider = providers.get(sso?.[2]);
+  if (path === "/providers" && request.method === "GET")
+    return Response.json({ github: configured(env), sso: providers.size > 0 });
   const auth = betterAuth({
     ...loginOptions(env),
     user: { deleteUser: { enabled: true } },
@@ -69,6 +80,7 @@ async function handle(request, env) {
       maxPasswordLength: 128,
     },
     plugins: [
+      ...(provider ? [workplacePlugin(provider)] : []),
       passkey({
         rpID: new URL(env.ORIGIN).hostname,
         rpName: "PGArbor",
@@ -76,7 +88,16 @@ async function handle(request, env) {
       }),
     ],
   });
-  if (["/providers", "/login/github", "/callback/github"].includes(path))
+  if (sso)
+    return workplaceLogin(
+      request,
+      env,
+      auth,
+      headers,
+      provider,
+      sso[1] === "callback",
+    );
+  if (["/login/github", "/callback/github"].includes(path))
     return login(request, env, auth, path, headers);
   if (endpoints.has(request.method + " " + path)) {
     const security = [
@@ -159,6 +180,32 @@ async function handle(request, env) {
   const session = await auth.api.getSession({ headers });
   if (!session) return reject(401);
   const owner = session.user.id;
+  let workplace;
+  if (session.user.name.startsWith("work.")) {
+    workplace = await workplaceSession(env.DB, providers, session);
+    if (!workplace) {
+      const res = await auth.api.signOut({ headers, asResponse: true });
+      const out = new Headers();
+      for (const cookie of res.headers.getSetCookie())
+        out.append("set-cookie", cookie);
+      return new Response(null, { status: 401, headers: out });
+    }
+    if (!["/me", "/teams", "/teams/query", "/leave-workplace"].includes(path))
+      return reject(403);
+    if (path === "/leave-workplace" && request.method === "POST") {
+      if (
+        headers.get("x-workspace-owner") !== owner ||
+        Date.now() - new Date(session.session.createdAt).getTime() > 600000
+      )
+        return reject(403);
+      await env.DB.prepare(
+        "DELETE FROM user WHERE id=? AND EXISTS(SELECT 1 FROM workplace WHERE principal=?)",
+      )
+        .bind(owner, owner)
+        .run();
+      return reject(204);
+    }
+  }
   if (path === "/me" && request.method === "GET") {
     const [current, history] = await env.DB.batch([
       env.DB.prepare(
@@ -170,13 +217,14 @@ async function handle(request, env) {
     ]);
     return Response.json({
       username: session.user.name,
+      workplace,
       owner,
       project: current.results[0] ?? null,
       history: history.results,
     });
   }
   if (headers.get("x-workspace-owner") !== owner) return reject(409);
-  if (path === "/teams") return teams(request, env, owner, auth);
+  if (path === "/teams") return teams(request, env, owner, auth, workplace);
   if (path === "/initial-password" && request.method === "POST") {
     if (
       headers.get("content-type") !== "application/json" ||

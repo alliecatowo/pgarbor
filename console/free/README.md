@@ -26,13 +26,37 @@ A team editor uses the separate /teams/query endpoint with an authenticated reci
 
 Use `mise exec -- node console/scripts/cloud-teams-check.mjs http://localhost:8149 --editing` for the two-session editor, recovery and revocation check. Allow a minute between browser suites for the request limiter.
 
+## Hosted organization SSO
+
+Apply migration 0008 and deploy the Worker and site first. Confirm the organization ID and authorization to configure its issuer with the organization owner. Restrict the confidential OIDC client to intended employees at the provider. Require verified email, MFA and authorization code flow with S256 PKCE and client_secret_post. The provider must publish its discovery document under the issuer and use HTTPS endpoints on the same origin. The ID token must include a stable subject, email and boolean `email_verified: true`. Register a distinct client per organization with the exact redirect URI, for example `https://pgarbor.vercel.app/api/free/callback/sso-orchard`.
+
+Keep the complete JSON array in the operator’s secret manager. The sign-in code is the slug, 3–32 lowercase letters and internal hyphens. Each organization and slug may appear once. This example uses placeholders.
+
+```json
+[
+  {
+    "slug": "orchard",
+    "org": "00000000-0000-4000-8000-000000000000",
+    "issuer": "https://identity.example.org/realms/orchard",
+    "clientId": "pgarbor-orchard",
+    "clientSecret": "<secret manager value>"
+  }
+]
+```
+
+Pipe the registry from a trusted secret manager into `mise run workplace-sso`. The command checks discovery and prints callback addresses. It cannot verify credentials or redirect registration without signing in. To install, pipe the same array into `mise run workplace-sso -- --apply`. This checks the organization IDs against production D1 and sets only WORKPLACE_OIDC on pgarbor-free. Use `--replace` for an existing registry. Include every active provider. Omitted providers lose access on their next project request. To disable the last provider remove the Worker secret. Keep a recovery copy in the secret manager. Never pass credentials as command arguments, commit them or put them in a preview.
+
+Verify an assigned user can sign in and an unverified identity cannot. SSO identities are scoped by organization, provider, issuer, client and subject. Changing a binding creates a distinct identity. Client secret rotation alone preserves membership. Remove old memberships during migrations. Provider tokens and actual email addresses stay out of the account tables. Work profiles count toward the global pilot limit. They can accept team invitations only in the bound organization. Roles still require explicit grants. An existing session can last up to one hour after the provider disables a user. Remove their team memberships immediately. Deleting the organization also removes its work profiles.
+
+Run `mise exec -- node console/scripts/cloud-sso-check.mjs` with Docker, OpenSSL and Chrome for the Worker, SQLite and two isolated Keycloak realms. After installing the console dependencies and building the site, run `cd console && mise exec -- node scripts/cloud-sso-check.mjs --console` to exercise the mobile Next.js flow. This uses ports 8149 and 8792, a disposable SQLite adapter and a local Keycloak container.
+
 ## GitHub sign-in
 
 Apply migration 0005 and deploy the gateway and site first. From a trusted checkout on the operator’s Mac, run `mise run github-login`. Confirm **PGArbor Login** as **alliecatowo** in the same browser within an hour. Leave the process running through the return to loopback. No repository installation is needed.
 
 The [GitHub App manifest](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest) sets the callback to `https://pgarbor.vercel.app/api/free/callback/github`. The helper passes only GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET to Wrangler over stdin for pgarbor-free. It discards the generated private key and webhook secret. Remove the unused key in GitHub App settings. If setup fails after registration, inspect the app and Worker secret names before creating another registration. The task refuses to overwrite either existing login secret. For rotation use Wrangler secret put with a new client secret from the same app, verify sign-in, then revoke the old secret.
 
-Verify `/api/free/providers` returns `{"github":true}`. Test a sign-in and a password-confirmed link and unlink. GitHub accounts use the numeric user ID under the reserved gh. prefix. No mailbox matching, repository scopes or persisted GitHub tokens are required. Keep sign-in separate from workflow authorization.
+Verify `/api/free/providers` includes `"github":true`. Test a sign-in and a password-confirmed link and unlink. GitHub accounts use the numeric user ID under the reserved gh. prefix. No mailbox matching, repository scopes or persisted GitHub tokens are required. Keep sign-in separate from workflow authorization.
 
 ## GitHub workload identity
 
