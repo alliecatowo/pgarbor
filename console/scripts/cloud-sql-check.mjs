@@ -202,7 +202,32 @@ try {
   ).toBeNull();
   await page.keyboard.press("Escape");
   await click("Cloud SQL");
+  const tabEditor = page.getByRole("textbox", {
+    name: "SQL query",
+    exact: true,
+  });
+  await tabEditor.fill(select);
+  await click("Run");
+  await expect(page.locator("td").first()).toHaveText("41");
+  await click("Duplicate tab");
+  await expect(tabEditor).toHaveText(select);
+  await expect(page.locator("td")).toHaveCount(0);
   await page.getByLabel("Cloud branch").selectOption("review");
+  await tabEditor.fill("SELECT 28");
+  await click("Run");
+  await expect(page.locator("td").first()).toHaveText("28");
+  await click("Query 1 · main");
+  await expect(tabEditor).toHaveText(select);
+  await expect(page.getByLabel("Cloud branch")).toHaveValue("main");
+  await expect(page.locator("td").first()).toHaveText("41");
+  await click("Query 2 · review");
+  await expect(page.locator("td").first()).toHaveText("28");
+  await expect(page.getByLabel("Cloud branch")).toHaveValue("review");
+  await tabEditor.press("ControlOrMeta+z");
+  await expect(tabEditor).toHaveText(select);
+  await expect(page.getByText("Last run · SELECT 28")).toBeVisible();
+  await tabEditor.press("ControlOrMeta+Shift+z");
+  await expect(tabEditor).toHaveText("SELECT 28");
   const fork = (client, h, sql = "") =>
     client.post("/api/free/workspace/query", {
       headers: h,
@@ -219,8 +244,16 @@ try {
   await page.getByLabel("Snapshot name").fill("before-update");
   await click("Save snapshot");
   await expect(page.getByText("Saved before-update on review")).toBeVisible();
+  await click("Query 1 · main");
+  await expect(page.getByText(/Database changed. Run again/)).toBeVisible();
+  await expect(page.locator("td")).toHaveCount(0);
+  await click("Query 2 · review");
+  await expect(tabEditor).toHaveText("SELECT 28");
+  console.log(
+    "Independent tab branches, drafts, results and stale result invalidation passed",
+  );
   expect((await fork(api, headers)).status()).toBe(409);
-  await page.locator(".cm-content").click();
+  await tabEditor.click();
   await page.keyboard.press("ControlOrMeta+a");
   await page.keyboard.insertText(write);
   await click("Run & save");
@@ -237,7 +270,7 @@ try {
   await page.getByLabel("Branch name", { exact: true }).fill("canary");
   await click("Create branch");
   await expect(page.getByLabel("Cloud branch")).toHaveValue("canary");
-  await expect(page.locator(".cm-content")).toContainText("UPDATE cloud_test");
+  await expect(tabEditor).toContainText("UPDATE cloud_test");
   await click("Restore before-update from review");
   await page.getByLabel("Recovery branch name").fill("rollback");
   await click("Restore and switch");
@@ -248,7 +281,7 @@ try {
     page.getByRole("button", { name: "Restore before-update from review" }),
   ).toBeVisible();
   await page.getByLabel("Cloud branch").selectOption("rollback");
-  await page.locator(".cm-content").click();
+  await tabEditor.click();
   await page.keyboard.press("ControlOrMeta+a");
   await page.keyboard.insertText(select);
   await click("Run");

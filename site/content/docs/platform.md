@@ -112,6 +112,18 @@ Opening Cloud SQL includes the saved branch schema. Switching branches hides unr
 
 Use **Run** to test changes on a disposable copy. Select SQL and press Ctrl or Cmd + Enter to run just that selection. **Run & save** executes the full editor after confirmation. The saved file changes only when the batch succeeds, all transactions finish and the project revision still matches. A failed statement discards the whole batch, even statements before a COMMIT. On a lost connection, reopen Projects and check the saved state before retrying. Use **Open database** for browser execution and session settings that last across queries.
 
+#### Work with query tabs
+
+Use **New tab** for a blank editor or **Duplicate tab** to copy the current SQL and branch. You can keep up to eight tabs open. To compare a migration by hand, run a query on main, duplicate the tab, choose a different branch and run again. Switch between the tabs to inspect both results. Opening and switching tabs uses no SQL requests.
+
+- Each tab keeps its own draft, branch, undo history and last query results in this page. Changing the active tab’s branch clears its results and keeps the text. **Last run** shows the SQL behind the results if the editor text differs.
+- A save that advances the database revision clears results in other tabs. Re-run those queries to refresh them. Changes in another browser may require reopening the project.
+- **Run & save** applies the active tab’s full SQL to its branch. To keep a draft for later, use **Saved queries** in your own project or download a file.
+
+**Take your tabs with you.** Before closing or reloading, choose **Tab files → Download tabs**. The plain JSON file contains all SQL text, including comments and literals, branch names and the active tab index. Keep it private. Results, credentials outside the SQL, undo history and database contents are excluded. If the file would exceed 1 MiB, use **Download SQL** on individual tabs.
+
+To resume after signing back in, open Cloud SQL in the intended project and choose **Tab files → Open tab file**. Expand each draft to inspect it. Branch names must exist, but different projects can have matching names. Verify the project before choosing **Replace tabs**. This discards the open tabs and results. No SQL runs until you request it. **Cancel import** keeps your current workspace.
+
 #### Export query results
 
 Select a column heading to sort, filter the loaded rows, then choose **Export rows** to [pick columns and download JSON or CSV](/docs/playground/#sort-and-export-results). The browser creates the file from the current result without spending another SQL request. If the dialog warns that the result is partial, narrow your SQL query before downloading.

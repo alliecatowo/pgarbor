@@ -8,6 +8,7 @@ import { ReviewDecision, type Review } from "./preview-reviews";
 import { previewLabel, type Preview } from "./cloud-previews";
 import CloudCatalog, { completions, type Catalog } from "./cloud-catalog";
 import { DownloadSql, SavedQueries } from "./saved-queries";
+import QueryTabs, { useQueryTabs } from "./query-tabs";
 import CloudCompare from "./cloud-compare";
 import CloudActivity from "./cloud-activity";
 import { Button } from "./ui/button";
@@ -23,6 +24,7 @@ import Snapshots, { type Branch } from "./snapshots";
 import ResultView, { type Result } from "./result-view";
 import type { Recovery } from "./recover-rows";
 const RecoverRows = dynamic(() => import("./recover-rows"));
+const noSchema: Record<string, string[]> = {};
 const Editor = dynamic(() => import("./editor"), { ssr: false });
 type State = {
   catalog?: Catalog;
@@ -131,21 +133,15 @@ export default function CloudSql({
 }) {
   const review = shared?.review;
   const [state, setState] = useState(initial);
-  const [branch, pick] = useState(initialBranch);
+  const workspace = useQueryTabs(initialBranch);
+  const { current, update, invalidateOthers } = workspace;
+  const { branch, text, sample, status, results, index, error } = current;
   const catalog = state.catalog?.branch === branch ? state.catalog : undefined;
   const schema = useMemo(() => completions(catalog), [catalog]);
-  const [sample, setSample] = useState("");
-  const [text, edit] = useState(
-    "SELECT table_name FROM information_schema.tables\nWHERE table_schema = 'public' ORDER BY table_name;",
-  );
   const [creating, open] = useState(false);
   const [candidate, rename] = useState("");
   const duplicate = state.branches.includes(candidate);
   const [busy, lock] = useState(false);
-  const [error, fail] = useState("");
-  const [results, show] = useState<Result[]>([]);
-  const [index, select] = useState(0);
-  const [status, report] = useState("");
   const result = results[index];
   async function run(
     sql: string,
@@ -181,10 +177,11 @@ export default function CloudSql({
     )
       return;
     lock(true);
-    fail("");
-    report("");
-    if (action !== "catalog") show([]);
-    if (action !== "catalog") setSample(action === "sample" ? sql : "");
+    update({
+      error: "",
+      status: "",
+      ...(action === "catalog" ? {} : { results: [], sample: sql, index: 0 }),
+    });
     const start = performance.now();
     try {
       const data = await execute(
@@ -198,6 +195,8 @@ export default function CloudSql({
         preview?.id,
         review?.id,
       );
+      if (data.revision !== undefined && data.revision !== state.revision)
+        invalidateOthers();
       setState({
         ...state,
         remaining: data.remaining,
@@ -216,39 +215,42 @@ export default function CloudSql({
           throw Error(
             "Schema unavailable. Query information_schema.columns for this branch.",
           );
-        report("Loaded schema for " + branch);
+        update({ status: "Loaded schema for " + branch });
         return;
       }
       if (change) {
         if (change.kind === "snapshot")
-          report("Saved " + change.name + " on " + source);
+          update({ status: "Saved " + change.name + " on " + source });
         else {
-          pick(change.name);
-          report(
-            "Created " +
+          update({
+            branch: change.name,
+            status:
+              "Created " +
               change.name +
               " from " +
               source +
               (change.kind === "restore" ? " at " + change.label : ""),
-          );
+          });
         }
         return;
       }
       const rows = data.results ?? [];
-      show(rows);
-      select(Math.max(0, rows.length - 1));
-      report(
-        (save ? "Saved to " + branch : "Run only") +
+      update({
+        results: rows,
+        index: Math.max(0, rows.length - 1),
+        status:
+          (save ? "Saved to " + branch : "Run only") +
           " · " +
           Math.round(performance.now() - start) +
           " ms",
-      );
+      });
     } catch (e) {
-      fail(
-        e instanceof Error && !(e instanceof TypeError)
-          ? e.message
-          : "Connection lost. Check your project before retrying.",
-      );
+      update({
+        error:
+          e instanceof Error && !(e instanceof TypeError)
+            ? e.message
+            : "Connection lost. Check your project before retrying.",
+      });
     } finally {
       lock(false);
     }
@@ -278,10 +280,14 @@ export default function CloudSql({
               disabled={busy}
               value={branch}
               onChange={(e) => {
-                pick(e.target.value);
-                show([]);
-                report("");
-                fail("");
+                update({
+                  branch: e.target.value,
+                  results: [],
+                  status: "",
+                  error: "",
+                  sample: "",
+                  index: 0,
+                });
               }}
             >
               {state.directory.map((b) => (
@@ -334,14 +340,17 @@ export default function CloudSql({
               }
               onSaved={(revision) => {
                 setState((prev) => ({ ...prev, revision, catalog: undefined }));
-                show([]);
-                fail("");
-                report(
-                  "Saved tested migrations on " +
+                invalidateOthers();
+                update({
+                  results: [],
+                  sample: "",
+                  error: "",
+                  status:
+                    "Saved tested migrations on " +
                     branch +
                     " · revision " +
                     revision,
-                );
+                });
               }}
             />
           )}
@@ -463,6 +472,12 @@ export default function CloudSql({
                     : "Each run starts from the saved branch. Run discards writes. Run & save applies the full editor in one update."}
                 </p>
               </div>
+              <QueryTabs
+                workspace={workspace}
+                busy={busy}
+                branches={state.branches}
+                name={name}
+              />
               <div className="flex flex-wrap gap-2 px-4 pt-3">
                 {!shared && !preview && (
                   <SavedQueries
@@ -472,22 +487,33 @@ export default function CloudSql({
                     text={text}
                     disabled={busy}
                     load={(sql) => {
-                      edit(sql);
-                      show([]);
-                      fail("");
-                      setSample("");
-                      report("Query loaded. Review before running.");
+                      update({
+                        text: sql,
+                        results: [],
+                        index: 0,
+                        error: "",
+                        sample: "",
+                        status: "Query loaded. Review before running.",
+                      });
                     }}
                   />
                 )}
                 <DownloadSql text={text} />
               </div>
-              <Editor
-                value={text}
-                onRun={(sql) => void run(sql)}
-                onChange={edit}
-                schema={schema}
-              />
+              {workspace.tabs.map((tab) => (
+                <div key={tab.id} hidden={tab.id !== current.id}>
+                  <Editor
+                    value={tab.text}
+                    onRun={(sql) => {
+                      if (tab.id === current.id) void run(sql);
+                    }}
+                    onChange={(text) => {
+                      if (tab.id === current.id) update({ text });
+                    }}
+                    schema={tab.id === current.id ? schema : noSchema}
+                  />
+                </div>
+              ))}
               <div className="flex flex-wrap gap-2 items-center border-t p-3">
                 <span
                   className="mr-auto min-w-0 basis-full sm:basis-auto text-sm wrap-anywhere empty:hidden"
@@ -521,9 +547,9 @@ export default function CloudSql({
                 </p>
               ) : result ? (
                 <>
-                  {sample && (
+                  {sample && sample !== text && (
                     <code className="mb-2 block break-all text-xs">
-                      {sample}
+                      Last run · {sample}
                     </code>
                   )}
                   <div className="flex flex-wrap gap-2 items-center pb-3">
@@ -532,7 +558,7 @@ export default function CloudSql({
                         key={i}
                         size="sm"
                         variant={i === index ? "secondary" : "ghost"}
-                        onClick={() => select(i)}
+                        onClick={() => update({ index: i })}
                       >
                         {i + 1} · {entry.tag}
                       </Button>
@@ -547,7 +573,7 @@ export default function CloudSql({
                     result.rows.length > 0 &&
                     result.columns.length > 0 && (
                       <RecoverRows
-                        key={"recover-" + index}
+                        key={current.id + "-recover-" + index}
                         name={name}
                         recovery={recovery}
                         result={result}
@@ -555,7 +581,10 @@ export default function CloudSql({
                       />
                     )}
                   {result.columns.length > 0 && (
-                    <ResultView key={"result-" + index} result={result} />
+                    <ResultView
+                      key={current.id + "-result-" + index}
+                      result={result}
+                    />
                   )}
                 </>
               ) : (
