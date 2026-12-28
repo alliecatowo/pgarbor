@@ -125,6 +125,14 @@ assert.notEqual(initial.id, next.id);
 assert.equal(next.decision, null);
 db.exec("UPDATE query_budget SET used=120 WHERE owner='bob'");
 assert.equal((await testReview(next.id)).status, 429);
+assert.equal(
+  db
+    .prepare(
+      "SELECT scope FROM request_meter WHERE owner='bob' ORDER BY id LIMIT 1",
+    )
+    .get().scope,
+  "review",
+);
 db.exec("UPDATE cloud_preview SET revision=2");
 assert.equal(
   db.prepare("SELECT receipt FROM cloud_preview").get().receipt,
@@ -204,6 +212,14 @@ assert.equal((await query(old)).status, 409);
 assert.equal((await list("alice")).checkpoint, null);
 const editor = await currentEditor();
 assert.notEqual(editor, old);
+assert.equal(
+  db
+    .prepare(
+      "SELECT scope FROM request_meter WHERE owner='bob' ORDER BY id DESC LIMIT 1",
+    )
+    .get().scope,
+  "editor",
+);
 running = () => db.exec("UPDATE workspace SET revision=3 WHERE owner='alice'");
 assert.equal((await query(editor)).status, 409);
 assert.equal((await list("alice")).checkpoint, null);

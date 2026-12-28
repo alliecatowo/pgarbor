@@ -20,6 +20,7 @@ import { CloudPreviews, type Preview } from "./cloud-previews";
 import CloudSql, { execute } from "./cloud-sql";
 import Console from "./console";
 import { GithubAccess } from "./github-access";
+import CloudUsage from "./cloud-usage";
 import CloudActivity from "./cloud-activity";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -610,6 +611,11 @@ export default function FreeWorkspace() {
                 before connecting workflows or deleting your account.
               </small>
             )}
+            <CloudUsage
+              key={"usage-" + user.owner}
+              owner={user.owner}
+              disabled={busy}
+            />
             <CloudTeams
               key={"teams-" + user.owner}
               owner={user.owner}

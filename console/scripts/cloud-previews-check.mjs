@@ -129,6 +129,9 @@ try {
     await click("Test files");
     await expect(page.getByText(/Test passed/)).toBeVisible({ timeout: 20000 });
     expect((await list())[0].revision).toBe(1);
+    const staged = await (await api.get("/api/free/usage", { headers })).json();
+    expect(staged.storage.staged_bytes).toBeGreaterThan(0);
+    expect(staged.storage.active_previews).toBe(1);
     await click("Move file 2 up");
     await expect(page.getByText(/Test passed/)).toHaveCount(0);
     await click("Test files");
@@ -214,6 +217,52 @@ try {
   });
   reader.open_image(bytes);
   expect(JSON.parse(reader.exec(data.sql)).results[0].rows).toEqual([["99"]]);
+  if (process.argv.includes("--migrations")) {
+    const endpoint = "/api/free/usage";
+    expect((await other.api.get(endpoint, { headers })).status()).toBe(409);
+    const data = await (await api.get(endpoint, { headers })).json();
+    expect(data.storage.preview_bytes).toBe(bytes.length);
+    expect(data.storage.staged_bytes).toBe(0);
+    expect(data.used).toBe(4);
+    expect(data.recorded_today).toBe(4);
+    expect(
+      Object.fromEntries(data.requests.map((row) => [row.scope, row.requests])),
+    ).toEqual({ preview: 1, migration: 2, project: 1 });
+    expect(JSON.stringify(data)).not.toMatch(
+      /checkout|Orchard|cloud_test|SELECT|UPDATE/,
+    );
+    await page.keyboard.press("Escape");
+    await click("Usage");
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByText("Migration tests")).toBeVisible();
+    await click("31 days");
+    await expect(
+      dialog.getByRole("button", { name: /^20.*(requests|No data)$/ }),
+    ).toHaveCount(31);
+    expect(
+      await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth + 1),
+    ).toBe(true);
+    const saved = page.waitForEvent("download");
+    await click("Export 31 days");
+    const csv = readFileSync(await (await saved).path(), "utf8")
+      .trim()
+      .split("\r\n");
+    expect(csv).toHaveLength(32);
+    expect(csv[1].split(",")[1]).toBe("");
+    expect(csv.at(-1).split(",").slice(0, 6)).toEqual([
+      data.today,
+      "4",
+      "1",
+      "1",
+      "2",
+      "0",
+    ]);
+    await page.keyboard.press("Escape");
+    await click("Database previews");
+    console.log(
+      "Account usage, staged storage, quota reconciliation, isolation and 31-day mobile CSV passed",
+    );
+  }
   await click("Delete checkout");
   await expect(open).toHaveCount(0);
   expect((await list()).length).toBe(0);

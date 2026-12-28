@@ -192,17 +192,29 @@ Each connection lasts 30 days. **Revoke access** stops new requests and deletes 
 
 The endpoint accepts only a JSON POST to `https://pgarbor.vercel.app/api/free/github/query` with `connection` and `sql`. Send a fresh [GitHub OIDC token](https://docs.github.com/en/actions/reference/security/oidc) as a Bearer token with audience equal to the endpoint followed by `#` and the connection ID. Each token is single-use. Custom issuers or custom subject templates outside the standard repository and environment formats are unsupported.
 
+### Track account usage
+
+Open **Projects → Usage** in the [console](/console). Check how many of your 120 daily Cloud SQL requests remain, switch between 7 and 31 days, and select a date to see where the requests went. Each day starts at midnight UTC. The Free plan has no overage charges. When you reach the limit, you can still work locally or use the browser editor.
+
+- **Your allowance** covers your project and previews, migrations you test, GitHub SQL jobs on your connection and any queries you run on a teammate’s project. Opening Cloud SQL counts as one request. A rejected stale revision costs nothing. SQL errors and conflicts after admission use a request.
+- **A migration test** uses one request for the entire batch. Saving the tested image uses no additional request. Preview provisioning, reading usage and downloading files also use no SQL allowance.
+- **Storage now** counts the current file, previous saves, the protected editor checkpoint, previews and a staged migration result. Each file has its own 1 MiB limit. Branches and snapshots live inside the file. Separate copies each count at full size, even when identical. An expired copy counts until cleanup removes it.
+
+**Export 31 days** downloads a CSV in UTC. Blank rows before metering began have no usage measurements. Earlier requests on the rollout day count toward the allowance even when their source is unknown. The storage columns show the sample count and the mean and highest observed logical sizes in bytes. Sampling runs once per hour while a cloud project exists. A blank size means there was no sample. Short-lived previews may fall between samples. These figures exclude infrastructure overhead, provider backups and metadata.
+
+Deleting a project clears its activity. Account-level counts and sampled sizes remain in the rolling 31-day report, including when you create another project. Deleting the account removes its usage records.
+
 ### Check Cloud SQL activity
 
 Choose **Activity** in Projects or Cloud SQL. The daily request meter follows your account across project deletion and resets at midnight UTC. The file meter covers the current project including its branches and snapshots. A warning appears at 108 of 120 requests. Checking or exporting activity uses no Cloud SQL quota.
 
 The chart shows the current UTC hour and the previous 23 hours. Select a bar to filter by hour. **Errors only** shows failed commands, conflicting writes and unavailable compute. **Refresh** fetches the latest data. **Export JSON** downloads all retained events, including those hidden by your filters. Times in the export are Unix seconds and elapsed durations are milliseconds.
 
-The log keeps up to 240 requests for the current project, starting when activity tracking was enabled. It records operation type, outcome, timing and result row count. For GitHub checks and PR previews it includes the repository name. Preview names remain in activity after the copy expires. For team edits and preview reviews it also records the username, team and source branch. SQL text, returned values and error messages are excluded. A request that started but has no recorded outcome after one minute appears as **Unconfirmed**. Check your saved state before repeating a write. Early rejections such as invalid requests or an already stale revision do not consume compute and stay out of the log. Deleting the project clears its activity.
+The log keeps up to 240 events for the current project, starting when activity tracking was enabled. It records operation type, outcome, timing and result row count. For GitHub checks and PR previews it includes the repository name. Preview names remain in activity after the copy expires. For team edits and preview reviews it also records the username, team and source branch. SQL text, returned values and error messages are excluded. A request that started but has no recorded outcome after one minute appears as **Unconfirmed**. Check your saved state before repeating a write. Early rejections such as invalid requests or an already stale revision do not consume compute and stay out of the log. Deleting the project clears its activity.
 
 ### Connect monitoring
 
-Open **Projects → Activity → Connect monitoring** on your own cloud save. Confirm your PGArbor password and copy the token once. GitHub users can set a password in Account security. A collector can see file size, editor count, recovery coverage, recent request outcomes and your account’s daily SQL usage. It cannot read rows, names, SQL or account identifiers.
+Open **Projects → Activity → Connect monitoring** on your own cloud save. Confirm your PGArbor password and copy the token once. GitHub users can set a password in Account security. A collector can see current, retained, preview and staged database sizes, editor count, recovery coverage, recent request outcomes and your account’s daily SQL usage. It cannot read rows, names, SQL or account identifiers.
 
 **Run Grafana locally** with Docker Compose and mise from the repository root. Store the token alone in a private file outside the checkout. In Bash, use hidden prompts to keep both secrets out of shell history.
 
@@ -217,7 +229,7 @@ export GF_SECURITY_ADMIN_PASSWORD
 mise run cloud-monitor
 ```
 
-Open [project health](http://127.0.0.1:3002/d/pgarbor-cloud) as **admin** with that Grafana password. Allow a minute for the first scrape. Run Cloud SQL to populate compute p95. The chart uses timed requests over the last 15 minutes. Counts cover the latest 240 events and can undercount at high volume. Editor requests count toward the editor’s daily allowance. The account meter resets at midnight UTC.
+Open [project health](http://127.0.0.1:3002/d/pgarbor-cloud) as **admin** with that Grafana password. Allow a minute for the first scrape. Run Cloud SQL to populate compute p95. **Retained database images** shows the total alongside the current database, preview copies and staged migration. History and protected checkpoints contribute to the total. The chart uses timed requests over the last 15 minutes. Counts cover the latest 240 events and can undercount at high volume. Editor requests count toward the editor’s daily allowance. The account meter resets at midnight UTC.
 
 **Rotate every 30 days.** Create a second token, replace the file, run `mise run cloud-monitor` again and refresh the token list to verify a new scrape before revoking the first. Revocation and project deletion stop future reads. The starter keeps samples in memory. Recreating containers or running `mise run cloud-monitor down` clears that history.
 

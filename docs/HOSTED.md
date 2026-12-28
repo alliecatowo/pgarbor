@@ -1,6 +1,6 @@
 # PGArbor Cloud · product proposal and commit plan
 
-**Private pilot.** The public Next.js app includes an ephemeral browser playground. The [private stack](../console/STACK.md) supports signed-in team snapshots, disposable SQL runs and an [operator-controlled export window](../console/STACK.md#pause-project-operations). The local dashboard runs on loopback. Public hosted databases, paid signup and a service guarantee remain future work.
+**Free hosted pilot.** The public Next.js app includes a browser playground, account signup, private cloud saves, isolated SQL execution, team workflows and [usage reports](https://pgarbor.vercel.app/docs/platform/#track-account-usage). The [private stack](../console/STACK.md) supports signed-in team snapshots, disposable SQL runs and an [operator-controlled export window](../console/STACK.md#pause-project-operations). The local dashboard runs on loopback. Always-on database endpoints, paid subscriptions and a service guarantee remain future work.
 
 ## Hosted preview milestone
 
@@ -45,7 +45,7 @@ These are interview prompts. Before selling, calculate monthly cost per workspac
 
 ## Deployment shape
 
-- **Public surface.** Keep the Zola site and in-memory demo on Vercel. Use a separate authenticated console origin. Share presentation components behind a typed adapter. The local Node bridge accepts a private launch URL and executes CLI commands. It must stay local.
+- **Public surface.** The Next.js deployment on Vercel serves marketing, docs, the playground and the console. A same-origin gateway fronts the Cloudflare Worker. A separate private Worker runs SQL without database credentials. The local Node bridge accepts a private launch URL and executes CLI commands. It must stay local.
 - **Control plane.** A service backed by managed PostgreSQL owns organizations, memberships, projects, branch IDs, leases, operations, snapshots, audit events and usage. Scope every lookup by organization. Distinguish platform memberships from SQL roles. Store secret references separately. No raw SQL, credentials or result rows in analytics.
 - **Data plane.** Start in one region with one isolated worker and durable volume per project. One process owns the file and opens branch-bound sessions via the embedded API. Keep the sync engine unchanged. Run the worker outside the web request lifecycle. Enforce CPU, memory, disk and session ceilings. Keep filesystem access project-local and restrict outbound connectivity. Treat uploaded files and user SQL as untrusted. Begin with service-created fixtures only.
 - **Ownership.** Use a generation number and storage-enforced exclusive attachment. On lost ownership, stop routing and fence the old writer before resuming. A timed-out lease alone never authorizes a second writer. If fencing cannot be proven, stay unavailable. Restore to a new volume and verify before switching traffic.

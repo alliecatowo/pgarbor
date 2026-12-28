@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { totalImages } from "./usage.mjs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 const empty = (status) => new Response(null, { status });
 const hash = (value) => createHash("sha256").update(value).digest("hex");
@@ -88,6 +89,21 @@ function render(info, events) {
     );
   }
   gauge("file_bytes", "Current project file size in bytes.", info.bytes);
+  gauge(
+    "retained_image_bytes",
+    "Total logical database bytes including history, checkpoints, previews and staged images.",
+    info.retained,
+  );
+  gauge(
+    "preview_bytes",
+    "Retained database preview bytes, including copies awaiting cleanup.",
+    info.preview_bytes,
+  );
+  gauge(
+    "staged_bytes",
+    "Retained migration candidate image bytes.",
+    info.staged_bytes,
+  );
   gauge("file_limit_bytes", "Maximum project file size in bytes.", 1048576);
   gauge(
     "requests_today",
@@ -161,12 +177,12 @@ export async function scrape(request, db) {
   const [access, project, events] = await db.batch([
     sql(`UPDATE metrics_key SET last_read=unixepoch() WHERE digest=? AND expires>unixepoch()
          AND (last_read IS NULL OR last_read<=unixepoch()-15) RETURNING id`),
-    sql(`SELECT unixepoch() AS now,k.expires,length(w.image) AS bytes,
+    sql(`SELECT unixepoch() AS now,k.expires,i.current_bytes AS bytes,${totalImages} AS retained,i.preview_bytes,i.staged_bytes,
           coalesce((SELECT used FROM query_budget WHERE owner=w.owner AND day=date('now')),0) AS used,
           (SELECT count(*) FROM workspace_history WHERE owner=w.owner) AS history,
           EXISTS(SELECT 1 FROM editor_checkpoint WHERE owner=w.owner) AS checkpoint,
           (SELECT count(*) FROM active_editor WHERE owner=w.owner) AS editors
-        FROM metrics_key k JOIN workspace w ON w.owner=k.owner WHERE k.digest=? AND k.expires>unixepoch()`),
+        FROM metrics_key k JOIN workspace w ON w.owner=k.owner JOIN image_usage i ON i.owner=w.owner WHERE k.digest=? AND k.expires>unixepoch()`),
     sql(`SELECT a.started,a.outcome,a.elapsed FROM cloud_activity a JOIN metrics_key k ON k.owner=a.owner
       WHERE k.digest=? AND k.expires>unixepoch() AND a.started>unixepoch()-900 ORDER BY a.id DESC LIMIT 240`),
   ]);
