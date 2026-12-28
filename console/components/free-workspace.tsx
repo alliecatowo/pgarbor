@@ -77,6 +77,7 @@ async function project(
   method: string,
   name = "",
   image?: ArrayBuffer,
+  recovery = false,
 ) {
   const result = await fetch(api + "/workspace", {
     method,
@@ -98,7 +99,9 @@ async function project(
       Number(result.headers.get("x-revision")) !== user.project?.revision)
   )
     throw Error(
-      "The cloud copy changed. Download your edits using Download .pga before reopening.",
+      recovery
+        ? "Project or session changed. Reopen the preview from Projects and check the destination again."
+        : "The cloud copy changed. Download your edits using Download .pga before reopening.",
     );
   if (result.status === 413)
     throw Error(
@@ -318,6 +321,37 @@ export default function FreeWorkspace() {
         name={shared?.name ?? user.project!.name}
         shared={shared}
         preview={preview}
+        recovery={
+          preview && !shared && user.project
+            ? {
+                revision: user.project.revision,
+                read: async () =>
+                  (
+                    await project(user, "GET", "", undefined, true)
+                  ).arrayBuffer(),
+                save: async (image) => {
+                  const res = await project(
+                    user,
+                    "PUT",
+                    user.project!.name,
+                    image,
+                    true,
+                  );
+                  const revision = Number(res.headers.get("x-revision"));
+                  const updated = {
+                    ...user,
+                    project: {
+                      ...user.project!,
+                      revision,
+                      bytes: image.byteLength,
+                    },
+                  };
+                  setUser(updated);
+                  return revision;
+                },
+              }
+            : undefined
+        }
         initial={cloudSql}
         initialBranch={cloudSql.initialBranch}
       />

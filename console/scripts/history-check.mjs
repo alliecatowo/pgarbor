@@ -108,6 +108,115 @@ export async function checkHistory({ page, api, headers }) {
   await put();
   expect((await copy(headers)).status()).toBe(409);
   expect(await query("SELECT id FROM cloud_test")).toEqual([["77"]]);
+  await page.reload();
+  const click = (name) =>
+    page.getByRole("button", { name, exact: true }).click();
+  await click("Database previews");
+  await click("Open preview");
+  await page.getByLabel("Cloud branch").selectOption("review");
+  await page
+    .getByLabel("SQL query")
+    .fill(
+      "SELECT id, 'O''Brien; $1' AS note FROM cloud_test UNION ALL SELECT 78,NULL UNION ALL SELECT 79, 'omit' ORDER BY id",
+    );
+  await click("Run");
+  const start = async () => {
+    await click("Recover rows");
+    await dialog.getByLabel("Destination branch").selectOption("main");
+    await dialog.getByLabel("Table in public").fill("cloud_test");
+    await dialog.getByLabel("Recover row 1").check();
+    await dialog.getByLabel("Recover row 2").check();
+    await expect(dialog.getByText("2 selected · 4 of 128 cells")).toBeVisible();
+  };
+  await start();
+  await dialog
+    .getByLabel("Table in public")
+    .fill('cloud_test"; DROP TABLE cloud_test; --');
+  await click("Check insert locally");
+  await expect(dialog.getByRole("alert")).toContainText(
+    "matching writable columns",
+  );
+  await expect(
+    dialog.getByRole("button", { name: "Save to project" }),
+  ).toHaveCount(0);
+  await dialog.getByLabel("Table in public").fill("cloud_test");
+  await dialog.getByLabel("New branch name").fill("rescued");
+  const baseline = await read();
+  await click("Check insert locally");
+  await expect(dialog.getByText(/Checked locally/)).toBeVisible({
+    timeout: 12000,
+  });
+  await expect(dialog.getByText("O'Brien; $1", { exact: true })).toBeVisible();
+  await expect(dialog.getByText("NULL", { exact: true })).toBeVisible();
+  expect((await read()).equals(baseline)).toBe(true);
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+    true,
+  );
+  await click("Save to project");
+  await expect(
+    dialog.getByText(/Saved 2 rows to Orchard .*rescued/),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  const head = await (await api.get("/api/free/me")).json();
+  headers["x-revision"] = String(head.project.revision);
+  const rows = async (branch) => {
+    const result = await api.post(workspace + "/query", {
+      headers,
+      data: {
+        branch,
+        save: false,
+        sql: "SELECT id,note FROM cloud_test ORDER BY id",
+      },
+    });
+    expect(result.status()).toBe(200);
+    return (await result.json()).results[0].rows;
+  };
+  expect(await rows("main")).toEqual([
+    ["41", null],
+    ["99", null],
+    ["100", null],
+  ]);
+  expect(await rows("rescued")).toEqual([
+    ["41", null],
+    ["77", "O'Brien; $1"],
+    ["78", null],
+    ["99", null],
+    ["100", null],
+  ]);
+  await start();
+  await dialog.getByLabel("Create a new branch first").uncheck();
+  await click("Check insert locally");
+  await expect(dialog.getByText(/Checked locally/)).toBeVisible();
+  await click("Save to project");
+  await expect(
+    dialog.getByText(/Saved 2 rows to Orchard .*main/),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  headers["x-revision"] = String(
+    (await (await api.get("/api/free/me")).json()).project.revision,
+  );
+  expect(await rows("main")).toEqual(await rows("rescued"));
+  expect(await query("SELECT id FROM cloud_test")).toEqual([["77"]]);
+  await start();
+  await click("Check insert locally");
+  await expect(dialog.getByText(/Checked locally/)).toBeVisible();
+  const concurrent = await api.post(workspace + "/query", {
+    headers,
+    data: {
+      branch: "main",
+      save: true,
+      sql: "INSERT INTO cloud_test(id) VALUES (101)",
+    },
+  });
+  expect(concurrent.status()).toBe(200);
+  headers["x-revision"] = String((await concurrent.json()).revision);
+  const latest = await read();
+  await click("Save to project");
+  await expect(dialog.getByRole("alert")).toContainText(/changed/);
+  expect((await read()).equals(latest)).toBe(true);
+  console.log(
+    "Selected rows, bound text and NULL, branch isolation and stale recovery passed",
+  );
   expect(
     (
       await api.delete(previews, { headers: previewHeaders, data: { id } })

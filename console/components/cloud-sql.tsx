@@ -18,6 +18,8 @@ import {
 } from "./ui/dialog";
 import Snapshots, { type Branch } from "./snapshots";
 import ResultView, { type Result } from "./result-view";
+import type { Recovery } from "./recover-rows";
+const RecoverRows = dynamic(() => import("./recover-rows"));
 const Editor = dynamic(() => import("./editor"), { ssr: false });
 type State = {
   revision: number;
@@ -107,7 +109,9 @@ export default function CloudSql({
   initialBranch = "main",
   shared,
   preview,
+  recovery,
 }: {
+  recovery?: Recovery;
   preview?: Preview;
   shared?: {
     review?: Review;
@@ -365,7 +369,7 @@ export default function CloudSql({
         {preview && (
           <div className="rounded-lg border border-emerald-300 bg-emerald-50 p-3 text-sm break-all">
             <b>Private preview · {previewLabel(preview)}</b> · From save{" "}
-            {preview.source_revision}. Changes stay in this copy until{" "}
+            {preview.source_revision}. SQL saves stay in this copy until{" "}
             {new Date(preview.expires * 1000).toLocaleString()}. Download it
             from Database previews before expiry.
           </div>
@@ -451,6 +455,19 @@ export default function CloudSql({
                   {result.rows.length} of {result.total} rows
                 </small>
               </div>
+              {recovery &&
+                preview &&
+                !shared &&
+                result.rows.length > 0 &&
+                result.columns.length > 0 && (
+                  <RecoverRows
+                    key={index}
+                    name={name}
+                    recovery={recovery}
+                    result={result}
+                    source={branch}
+                  />
+                )}
               {result.columns.length > 0 && (
                 <ResultView key={index} result={result} />
               )}

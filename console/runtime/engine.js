@@ -1,4 +1,4 @@
-import init, {version, branch_directory, create_snapshot, fork_snapshot, open_image, save_image, exec, fork_branch, switch_branch, transaction_status} from './demo/pkg/pgarbor_wasm.js'
+import init, {version, branch_directory, create_snapshot, fork_snapshot, open_image, save_image, exec, exec_params, fork_branch, switch_branch, transaction_status} from './demo/pkg/pgarbor_wasm.js'
 
 // Chrome can fail a large WASM cache write when a second tab opens.
 // Retry only module loading. Never repeat a database operation.
@@ -177,12 +177,44 @@ function compare(table, reference) {
     tag: removed.length || added.length ? removed.length + ' removed · ' + added.length + ' added' : 'Identical rows'}]
 }
 
+// Run only inside a disposable copy of the destination. All names must
+// resolve exactly before quoting them. Row values never become SQL text.
+function recoverRows({table, columns, rows, fork}) {
+  if (fork) {
+    if (!/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/.test(fork)) throw Error('Choose a valid new branch name.')
+    check(fork_branch(fork, active))
+    connect(fork)
+  }
+  const available = check(exec_params(`SELECT a.attname
+    FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid=a.attrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+    WHERE n.nspname='public' AND c.relkind='r' AND c.relname=$1
+    AND a.attnum>0 AND NOT a.attisdropped AND a.attgenerated=''`, [table]))[0].rows
+  const names = new Set(available.map(row => row[0]))
+  if (!names.size || !columns.length || columns.some(name => !names.has(name)) ||
+      new Set(columns).size !== columns.length) throw Error('Choose an ordinary public table with matching writable columns. Use unique column aliases.')
+  if (!rows.length || rows.length * columns.length > 128 || rows.some(row => row.length !== columns.length))
+    throw Error('Choose up to 128 cells per insert.')
+  const quote = name => '"' + name.replaceAll('"','""') + '"'
+  const fields = columns.map(quote).join(', ')
+  let index = 0
+  const values = rows.map(row => '(' + row.map(() => '$' + (++index)).join(', ') + ')').join(', ')
+  const sql = 'INSERT INTO public.' + quote(table) + ' (' + fields + ') VALUES ' + values + ' RETURNING ' + fields
+  const [result] = check(exec_params(sql, rows.flat()))
+  if (transaction_status() !== 'I' || JSON.stringify(result.rows) !== JSON.stringify(rows))
+    throw Error('Returned values differ from the selection. Check types, defaults and triggers.')
+  const image = save_image()
+  if (image.byteLength > 1048576) throw Error('The result exceeds the 1 MiB project limit.')
+  postMessage({image:image.buffer, active, sql, result}, [image.buffer])
+}
+
 self.onmessage = async ({data}) => {
   try {
     if (data.image) {
       await startEngine(data.modulePort)
       const branches = open_image(new Uint8Array(data.image))
       if (data.branch && data.branch !== active) connect(data.branch)
+      if (data.recover) return recoverRows(data.recover)
       if (data.historyPort) {
         // Each file needs its own WASM instance. Exchange bounded row data
         // directly between disposable workers, never through the UI thread.
