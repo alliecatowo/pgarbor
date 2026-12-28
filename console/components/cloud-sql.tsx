@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { ArrowLeft, Cloud, GitBranch, Plus, Play, Save } from "lucide-react";
 import dynamic from "next/dynamic";
+import type { Preview } from "./cloud-previews";
 import CloudActivity from "./cloud-activity";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -33,9 +34,14 @@ export async function execute(
   save = false,
   change?: Change,
   editor?: string,
+  preview?: string,
 ) {
   const response = await fetch(
-    editor ? "/api/free/teams/query" : "/api/free/workspace/query",
+    preview
+      ? "/api/free/previews/query"
+      : editor
+        ? "/api/free/teams/query"
+        : "/api/free/workspace/query",
     {
       method: "POST",
       headers: {
@@ -43,9 +49,13 @@ export async function execute(
         "x-workspace-owner": owner,
         "x-revision": String(revision),
       },
-      body: JSON.stringify({ branch, sql, save, change, editor }),
+      body: JSON.stringify({ branch, sql, save, change, editor, preview }),
     },
   );
+  if (preview && response.status === 409)
+    throw Error(
+      "Preview changed or expired. Copy your SQL and reopen Database previews.",
+    );
   if (editor && response.status === 403)
     throw Error("Editing access ended. Copy your SQL before leaving.");
   if (editor && response.status === 409)
@@ -78,7 +88,9 @@ export default function CloudSql({
   name,
   initial,
   shared,
+  preview,
 }: {
+  preview?: Preview;
   shared?: { id: string; owner: string; team: string; expires: number };
   owner: string;
   name: string;
@@ -110,9 +122,15 @@ export default function CloudSql({
       !change &&
       !confirm(
         "Run the full editor and save changes to " +
-          (shared ? shared.owner + " / " + name + " / " : "") +
+          (preview
+            ? preview.name + " / "
+            : shared
+              ? shared.owner + " / " + name + " / "
+              : "") +
           branch +
-          "? This may expire the oldest previous save.",
+          (preview
+            ? "? Preview saves have no undo."
+            : "? This may expire the oldest previous save."),
       )
     )
       return;
@@ -130,6 +148,7 @@ export default function CloudSql({
         save,
         change,
         shared?.id,
+        preview?.id,
       );
       setState({
         ...state,
@@ -180,7 +199,11 @@ export default function CloudSql({
           <Button
             variant="outline"
             disabled={busy}
-            onClick={() => location.reload()}
+            onClick={() =>
+              location.assign(
+                preview ? "/console?preview=" + preview.id : "/console",
+              )
+            }
           >
             <ArrowLeft />
             Projects
@@ -225,8 +248,8 @@ export default function CloudSql({
                 <DialogTitle>New branch</DialogTitle>
                 <DialogDescription className="break-all">
                   Start from the last saved state of {branch}. This uses one
-                  request and may expire the oldest save. Editor text carries
-                  over without running.
+                  request{preview ? "" : " and may expire the oldest save"}.
+                  Editor text carries over without running.
                 </DialogDescription>
               </DialogHeader>
               <form
@@ -264,7 +287,7 @@ export default function CloudSql({
               </form>
             </DialogContent>
           </Dialog>
-          {!shared && (
+          {!shared && !preview && (
             <CloudActivity
               revision={state.revision}
               owner={owner}
@@ -275,6 +298,14 @@ export default function CloudSql({
             {state.remaining} requests left today · UTC
           </small>
         </header>
+        {preview && (
+          <div className="rounded-lg border border-emerald-300 bg-emerald-50 p-3 text-sm break-all">
+            <b>Private preview · {preview.name}</b> · From save{" "}
+            {preview.source_revision}. Changes stay in this copy until{" "}
+            {new Date(preview.expires * 1000).toLocaleString()}. Download it
+            from Database previews before expiry.
+          </div>
+        )}
         {shared && (
           <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm break-all">
             <b>Team editor · {shared.team}</b> · {shared.owner} owns this

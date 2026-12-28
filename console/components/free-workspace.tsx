@@ -16,6 +16,7 @@ import { WorkplaceLogin } from "./workplace-login";
 import { githubLogin } from "./github-login";
 import { AccountSecurity } from "./account-security";
 import { CloudTeams, type SharedProject } from "./cloud-teams";
+import { CloudPreviews, type Preview } from "./cloud-previews";
 import CloudSql, { execute } from "./cloud-sql";
 import Console from "./console";
 import { GithubAccess } from "./github-access";
@@ -116,6 +117,7 @@ async function createImage(blank: boolean): Promise<ArrayBuffer> {
   }
 }
 export default function FreeWorkspace() {
+  const [preview, setPreview] = useState<Preview>();
   const [shared, setShared] = useState<SharedProject>();
   const [cloudSql, setSql] = useState<Awaited<ReturnType<typeof execute>>>();
   const [user, setUser] = useState<Account | null>(null);
@@ -252,6 +254,7 @@ export default function FreeWorkspace() {
         owner={user.owner}
         name={shared?.name ?? user.project!.name}
         shared={shared}
+        preview={preview}
         initial={cloudSql}
       />
     );
@@ -449,6 +452,26 @@ export default function FreeWorkspace() {
                 >
                   Cloud SQL
                 </Button>
+                <CloudPreviews
+                  owner={user.owner}
+                  revision={saved.revision}
+                  disabled={busy}
+                  enter={async (item) => {
+                    const data = await execute(
+                      user.owner,
+                      item.revision,
+                      "main",
+                      "",
+                      false,
+                      undefined,
+                      undefined,
+                      item.id,
+                    );
+                    if (data.error) throw Error(data.error);
+                    setPreview(item);
+                    setSql(data);
+                  }}
+                />
                 <CloudActivity
                   revision={saved.revision}
                   owner={user.owner}

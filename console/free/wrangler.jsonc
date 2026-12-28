@@ -5,6 +5,7 @@
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
   "services": [{ "binding": "COMPUTE", "service": "pgarbor-sql" }],
+  "triggers": { "crons": ["*/10 * * * *"] },
   "preview_urls": false,
   "ratelimits": [
     {

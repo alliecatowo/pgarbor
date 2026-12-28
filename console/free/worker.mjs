@@ -5,6 +5,7 @@ import {
   workplaceLogin,
   workplaceSession,
 } from "./workplace.mjs";
+import { previews, sweep } from "./previews.mjs";
 import { manageMetrics, scrape } from "./metrics.mjs";
 import { teams } from "./teams.mjs";
 import { configured, loginOptions, login } from "./login.mjs";
@@ -56,7 +57,8 @@ async function handle(request, env) {
   if (env.REQUESTS && !(await env.REQUESTS.limit({ key: ip })).success)
     return reject(429);
   if (path === "/metrics") return scrape(request, env.DB);
-  if (path === "/github/query") return job(request, env, cloudQuery);
+  if (path === "/github/query" || path === "/github/preview")
+    return job(request, env, cloudQuery);
   const providers = registry(env);
   const sso = /^\/(login|callback)\/(sso-[a-z-]+)$/.exec(path);
   const provider = providers.get(sso?.[2]);
@@ -226,6 +228,7 @@ async function handle(request, env) {
     });
   }
   if (headers.get("x-workspace-owner") !== owner) return reject(409);
+  if (path === "/previews") return previews(request, env, owner);
   if (path === "/metrics/access")
     return manageMetrics(request, env, owner, auth);
   if (path === "/teams") return teams(request, env, owner, auth, workplace);
@@ -285,7 +288,9 @@ async function handle(request, env) {
     });
   }
   if (
-    (path === "/workspace/query" || path === "/teams/query") &&
+    (path === "/workspace/query" ||
+      path === "/previews/query" ||
+      path === "/teams/query") &&
     request.method === "POST"
   ) {
     if (!env.COMPUTE) return reject(503);
@@ -315,6 +320,23 @@ async function handle(request, env) {
       });
     }
     if (input?.editor !== undefined) return reject(400);
+    if (path === "/previews/query") {
+      if (
+        typeof input?.preview !== "string" ||
+        !/^[a-f0-9-]{36}$/.test(input.preview)
+      )
+        return reject(400);
+      return cloudQuery(
+        env,
+        owner,
+        head,
+        input,
+        "console",
+        undefined,
+        input.preview,
+      );
+    }
+    if (input?.preview !== undefined) return reject(400);
     return cloudQuery(env, owner, head, input, "console");
   }
   if (path === "/workspace/history") {
@@ -400,6 +422,9 @@ async function handle(request, env) {
     : reject(409);
 }
 const worker = {
+  async scheduled(_event, env) {
+    await sweep(env.DB);
+  },
   async fetch(request, env) {
     try {
       return await handle(request, env);

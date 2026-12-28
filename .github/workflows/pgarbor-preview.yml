@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+name: Sync PGArbor PR database
+on:
+  pull_request_target:
+    types: [opened, reopened, closed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      number:
+        description: Pull request number to sync
+        required: true
+        type: string
+      connection:
+        description: PGArbor connection ID (defaults to PGARBOR_PREVIEWS)
+        type: string
+permissions: {}
+jobs:
+  sync:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (vars.PGARBOR_PREVIEWS != '' && github.event.pull_request.head.repo.id == github.event.repository.id))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    environment: pgarbor-cloud
+    concurrency:
+      group: pgarbor-pr-${{ github.event.pull_request.number || inputs.number }}
+      cancel-in-progress: false
+    permissions:
+      id-token: write
+      pull-requests: read
+    steps:
+      # Never check out, build or execute PR content in this privileged job.
+      - name: Reconcile the private database with current PR state
+        env:
+          CONNECTION: ${{ inputs.connection || vars.PGARBOR_PREVIEWS }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.number }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import { appendFileSync } from "node:fs";
+          const { CONNECTION: connection, PR_NUMBER, GH_TOKEN, GITHUB_REPOSITORY, GITHUB_STEP_SUMMARY } = process.env;
+          const number = Number(PR_NUMBER);
+          if (!/^[a-f0-9-]{36}$/.test(connection) || !/^[1-9]\d*$/.test(PR_NUMBER) || !Number.isSafeInteger(number)) throw Error("Check connection and PR number");
+          const pr = await fetch("https://api.github.com/repos/" + GITHUB_REPOSITORY + "/pulls/" + number, {
+            headers: { authorization: "Bearer " + GH_TOKEN }, redirect: "error"
+          });
+          if (!pr.ok) throw Error("Cannot read PR");
+          const { base, head, state } = await pr.json();
+          if (base.ref !== "main" || (state === "open" && head.repo?.id !== base.repo.id)) throw Error("Expected same-repository PR into main");
+          const action = state === "closed" ? "close" : "open";
+          const endpoint = "https://pgarbor.vercel.app/api/free/github/preview";
+          const url = new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL);
+          url.searchParams.set("audience", endpoint + "#" + connection);
+          const identity = await fetch(url, {
+            headers: { authorization: "Bearer " + process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN }, redirect: "error"
+          });
+          if (!identity.ok) throw Error("GitHub identity unavailable");
+          const { value } = await identity.json();
+          const result = await fetch(endpoint, {
+            method: "POST", redirect: "error",
+            headers: { authorization: "Bearer " + value, "content-type": "application/json" },
+            body: JSON.stringify({ connection, number, action })
+          });
+          if (!result.ok) throw Error("Preview sync returned HTTP " + result.status);
+          const note = action === "close" ? "Preview removed" :
+            "[Open private preview](https://pgarbor.vercel.app/console?preview=" + encodeURIComponent((await result.json()).id) + ")";
+          appendFileSync(GITHUB_STEP_SUMMARY, "### PGArbor · PR #" + number + "\n\n" + note + "\n");
+          JS

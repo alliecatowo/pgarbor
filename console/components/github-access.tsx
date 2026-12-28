@@ -18,6 +18,7 @@ type Connection = {
   repository_id: string;
   repository_owner_id: string;
   expires: number;
+  previews: number;
 };
 export function GithubAccess({
   owner,
@@ -104,6 +105,9 @@ export function GithubAccess({
               <div className="rounded-lg bg-muted p-3 grid gap-1 break-all">
                 <strong>{connection.repository}</strong>
                 <small>
+                  PR previews {connection.previews ? "enabled" : "off"}
+                </small>
+                <small>
                   Repository {connection.repository_id} · Owner{" "}
                   {connection.repository_owner_id}
                 </small>
@@ -133,7 +137,11 @@ export function GithubAccess({
                 disabled={busy}
                 variant="destructive"
                 onClick={() => {
-                  if (confirm("Revoke this workflow’s access to your project?"))
+                  if (
+                    confirm(
+                      "Revoke this connection and delete its PR previews?",
+                    )
+                  )
                     void sync("DELETE", { id: connection.id });
                 }}
               >
@@ -188,14 +196,19 @@ export function GithubAccess({
                   type="password"
                 />
               </label>
+              <label className="flex gap-2 items-start text-sm">
+                <input type="checkbox" name="previews" className="mt-1" /> Allow
+                pgarbor-preview.yml to create and delete private PR previews.
+                This workflow cannot query data.
+              </label>
               <Button type="submit" disabled={busy}>
                 Connect repository
               </Button>
             </form>
           )}
           <p className="text-sm text-muted-foreground">
-            Only manual runs of <code>pgarbor-cloud.yml</code> on main in the{" "}
-            <code>pgarbor-cloud</code> environment qualify. Protect that
+            Use manual runs of <code>pgarbor-cloud.yml</code> on main in the{" "}
+            <code>pgarbor-cloud</code> environment for SQL. Protect that
             environment before connecting.
           </p>
           <a

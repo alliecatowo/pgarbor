@@ -19,6 +19,7 @@ const env = {
   LINKS: { limit: () => ({ success: true }) },
   DB: {
     prepare: (query) => ({
+      run: () => ({ meta: db.prepare(query).run() }),
       bind: (...params) => {
         const st = db.prepare(query);
         return {
