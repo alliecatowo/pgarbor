@@ -861,6 +861,7 @@ impl PlannerInfo {
     /// PG `create_nestloop_plan`.
     fn create_nestloop_plan(&mut self, st: &mut PlannerState, join: &JoinPath, best_path: &Path) -> Result<PlanNode> {
         let (mut outer, mut inner) = self.sides(st, join, false)?;
+        super::allpaths::simplify_never_null_gates(&self.p, &mut inner);
         // PG `replace_nestloop_params`, `identify_current_nestloop_params`.
         let (mut params, mut parts) = (Vec::new(), Vec::new());
         if join.inner.required_outer.meets(join.outer.relids) {

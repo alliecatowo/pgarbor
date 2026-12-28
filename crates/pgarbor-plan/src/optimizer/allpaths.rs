@@ -640,7 +640,9 @@ impl PlannerInfo {
                     {
                         node = Some(filtered);
                     } else {
-                        node = Some(crate::planner::plan_logical(st, &plan)?);
+                        let mut built = crate::planner::plan_logical(st, &plan)?;
+                        simplify_never_null_gates(&self.p, &mut built);
+                        node = Some(built);
                     }
                 }
                 ppi_clauses = checks;
@@ -814,7 +816,8 @@ impl PlannerInfo {
             let (plan, ppi_clauses) = self.with_checks(st, id, required_outer)?;
             let goal = Goal { loops: Some(self.get_loop_count(st, id, required_outer)?), ..Goal::default() };
             let best = Rc::clone(crate::upper::paths(st, &plan, goal)?.cheapest()?);
-            let node = best.build(st)?;
+            let mut node = best.build(st)?;
+            simplify_never_null_gates(&self.p, &mut node);
             if !crate::join::searches_by_outer(&node) {
                 continue;
             }
@@ -1107,6 +1110,63 @@ fn needs_limit(lp: &LogicalPlan) -> bool {
         LogicalNode::Project(p) => needs_limit(&p.input),
         LogicalNode::Filter(f) => needs_limit(&f.input),
         _ => false,
+    }
+}
+
+/// Strip redundant `col IS NOT NULL` conjuncts from `Result::one_time_filter` inside
+/// pushed-down `UNION ALL` branches when the referenced outer column is provably non-null
+/// and not nulled by an enclosing outer join (matching PG `join:5076`).
+pub(super) fn simplify_never_null_gates(p: &super::initsplan::Problem, node: &mut crate::plan::PlanNode) {
+    let strip = |filter: BoundExpr| -> Option<BoundExpr> {
+        let mut kept = Vec::new();
+        for conj in crate::simplify::split_conjuncts(filter) {
+            let redundant = matches!(
+                &conj.kind,
+                ExprKind::NullTest(nt)
+                    if !nt.is_null
+                        && !nt.row_semantics
+                        && matches!(&nt.arg.kind, ExprKind::Column(c) if (c.levels_up == crate::join::MARK_LEVEL || c.levels_up == 0 || c.levels_up == 1 || c.levels_up == 2)
+                            && p.entry(super::relids::NullSets::entry(c.rt_index)).is_some_and(|e| e.nulled_by.is_empty())
+                            && p.never_null(&BoundExpr::new(
+                                ExprKind::Column(pgarbor_sql::ir::ColumnRef { levels_up: 0, ..*c }),
+                                nt.arg.ty,
+                            )))
+            );
+            if !redundant {
+                kept.push(conj);
+            }
+        }
+        match kept.len() {
+            0 => None,
+            1 => kept.pop(),
+            _ => Some(BoundExpr::and_all(kept)),
+        }
+    };
+    match &mut node.kind {
+        crate::plan::NodeKind::Result(r) => {
+            if let Some(filter) = r.one_time_filter.take() {
+                r.one_time_filter = strip(filter);
+            }
+        }
+        crate::plan::NodeKind::Filter(f) if f.gate => {
+            let pred = std::mem::replace(&mut f.predicate, BoundExpr::bool_const(true));
+            simplify_never_null_gates(p, &mut f.input);
+            match strip(pred) {
+                Some(remaining) => f.predicate = remaining,
+                None => {
+                    let placeholder = crate::plan::PlanNode::new(crate::plan::NodeKind::BitmapOr(Vec::new()), Vec::new());
+                    let inner = std::mem::replace(&mut f.input, placeholder);
+                    *node = inner;
+                }
+            }
+        }
+        crate::plan::NodeKind::Append(a) => {
+            for child in &mut a.children {
+                simplify_never_null_gates(p, child);
+            }
+        }
+        crate::plan::NodeKind::Project(pr) => simplify_never_null_gates(p, &mut pr.input),
+        _ => {}
     }
 }
 

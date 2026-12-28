@@ -636,15 +636,23 @@ impl Cutter<'_, '_> {
                 | NodeKind::Gather(_)
         );
         node.est.width = if passes { bytes(&mut cut.widths.iter().copied()) } else { bytes(&mut slots.iter().map(|&s| cut.widths[s])) };
+        let reordered_hj = mode == Mode::Small
+            && slots.len() == node.width()
+            && matches!(&node.kind, NodeKind::HashJoin(h) if h.join_type == JoinType::Right)
+            && slots.iter().enumerate().any(|(i, &s)| i != s);
         let project = match mode {
             Mode::Projects | Mode::Loose => false,
-            Mode::Small => slots.len() < node.width(),
+            Mode::Small => slots.len() < node.width() || reordered_hj,
             Mode::Exact => slots.len() != node.width() || slots.iter().enumerate().any(|(i, &s)| i != s),
         };
         if !project {
             return Ok(cut);
         }
-        let (need, slots) = if mode == Mode::Small { self.in_shown_order(node, need, slots) } else { (need.to_vec(), slots) };
+        let (need, slots) = if mode == Mode::Small && !reordered_hj {
+            self.in_shown_order(node, need, slots)
+        } else {
+            (need.to_vec(), slots)
+        };
         let exprs = pick(&node.vars, &slots);
         let out = pick(&node.out, &slots);
         let (est, level) = (node.est, node.vars_level());

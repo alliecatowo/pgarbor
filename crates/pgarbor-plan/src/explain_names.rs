@@ -530,6 +530,11 @@ impl<'a, 'c> NameCollector<'a, 'c> {
                     Bucket::Deferred
                 }
                 Bucket::Primary if union_all => Bucket::UnionAll,
+                Bucket::UnionAll
+                    if matches!(&node.kind, NodeKind::Project(p) if matches!(p.shown, Some(ShownProject::Subquery { .. }))) =>
+                {
+                    Bucket::Deferred
+                }
                 other => other,
             };
             self.walk(child, child_bucket);
