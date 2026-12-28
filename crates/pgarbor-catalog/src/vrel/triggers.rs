@@ -4,26 +4,18 @@ use crate::vrel::rowbuild::opt_expr;
 use crate::printer::TextOwner;
 use super::rowbuild::{d, RowBuilder};
 use super::pg_class::keep_oid;
-use super::{Row, ScanContext, ScanRequest, VirtualRelation};
+use super::{define_vrel, VirtualRelation};
 use crate::builtin::relid;
 use crate::model::{Constraint, Trigger};
 use std::borrow::Cow;
-use pgarbor_common::{Oid, Result};
 use pgarbor_types::Datum;
-
-struct PgTrigger;
 
 /// `tgargs`: every argument followed by a NUL byte.
 fn args_bytes(t: &Trigger) -> Vec<u8> {
     t.args.iter().flat_map(|a| a.bytes().chain(std::iter::once(0))).collect()
 }
 
-impl VirtualRelation for PgTrigger {
-    fn oid(&self) -> Oid {
-        relid::PG_TRIGGER
-    }
-
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(PgTrigger => relid::PG_TRIGGER; scan(self, ctx, req) {
         let schema = self.schema()?;
         let snap = ctx.env.snapshot();
         let mut constraints: Vec<&Constraint> = snap.data().constraints.values().collect();
@@ -58,7 +50,6 @@ impl VirtualRelation for PgTrigger {
                 row.finish()
             })
             .collect()
-    }
-}
+});
 
 pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgTrigger];

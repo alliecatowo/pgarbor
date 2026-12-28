@@ -19,7 +19,7 @@
 use crate::ddl::contrib::CONTROLS;
 use super::pg_type::regproc_oid;
 use super::rowbuild::{d, RowBuilder};
-use super::{Row, ScanContext, ScanRequest, VirtualRelation};
+use super::{define_vrel, Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::{self, relid, TextRows};
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::{io, Datum, TypeId};
@@ -75,15 +75,9 @@ fn text_rows(ctx: &ScanContext, data: &TextRows, req: &ScanRequest) -> Result<Ve
     Ok(out)
 }
 
-/// Producer for `pg_collation`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgCollation;
-
-impl VirtualRelation for PgCollation {
-    fn oid(&self) -> Oid {
-        relid::PG_COLLATION
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_collation`.
+    pub PgCollation => relid::PG_COLLATION; scan(self, ctx, req) {
         let schema = self.schema()?;
         let mut rows = Vec::with_capacity(builtin::COLLATIONS.len());
         for c in ctx.env.snapshot().all_collations() {
@@ -106,18 +100,11 @@ impl VirtualRelation for PgCollation {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `pg_am`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgAm;
-
-impl VirtualRelation for PgAm {
-    fn oid(&self) -> Oid {
-        relid::PG_AM
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_am`.
+    pub PgAm => relid::PG_AM; scan(self, ctx, req) {
         let schema = self.schema()?;
         let mut rows = Vec::with_capacity(builtin::ACCESS_METHODS.len());
         for am in builtin::ACCESS_METHODS {
@@ -150,24 +137,16 @@ impl VirtualRelation for PgAm {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `pg_opclass`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgOpclass;
-
-impl VirtualRelation for PgOpclass {
-    fn oid(&self) -> Oid {
-        relid::PG_OPCLASS
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_opclass`.
+    pub PgOpclass => relid::PG_OPCLASS; scan(self, ctx, req) {
         let mut rows = text_rows(ctx, &builtin::OPCLASSES, req)?;
         apply_builtin_names(ctx, &mut rows);
         rows.extend(super::pg_ext::opclass_user_rows(ctx, req)?);
         Ok(rows)
-    }
-}
+});
 
 /// Columns 2..=4 of `pg_opclass` and `pg_opfamily` rows are name, namespace and owner.
 fn apply_builtin_names(ctx: &ScanContext, rows: &mut [Row]) {
@@ -181,33 +160,20 @@ fn apply_builtin_names(ctx: &ScanContext, rows: &mut [Row]) {
     }
 }
 
-/// Producer for `pg_opfamily`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgOpfamily;
-
-impl VirtualRelation for PgOpfamily {
-    fn oid(&self) -> Oid {
-        relid::PG_OPFAMILY
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_opfamily`.
+    pub PgOpfamily => relid::PG_OPFAMILY; scan(self, ctx, req) {
         let mut rows = text_rows(ctx, &builtin::OPFAMILIES, req)?;
         // A built-in family that has a stored copy (after ALTER ... ADD/DROP) is listed from that copy.
         rows.retain(|row| !matches!(row.first(), Some(&Datum::Oid(oid)) if ctx.env.snapshot().user_opfamily(oid).is_some()));
         apply_builtin_names(ctx, &mut rows);
         rows.extend(super::pg_ext::opfamily_user_rows(ctx, req)?);
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `pg_extension`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgExtension;
-
-impl VirtualRelation for PgExtension {
-    fn oid(&self) -> Oid {
-        relid::PG_EXTENSION
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_extension`.
+    pub PgExtension => relid::PG_EXTENSION; scan(self, ctx, req) {
         let schema = self.schema()?;
         let snap = ctx.env.snapshot();
         let mut rows = Vec::with_capacity(builtin::EXTENSIONS.len());
@@ -227,18 +193,11 @@ impl VirtualRelation for PgExtension {
         }
         rows.extend(super::pg_ext::extension_user_rows(ctx, schema, req)?);
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `pg_available_extensions`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgAvailableExtensions;
-
-impl VirtualRelation for PgAvailableExtensions {
-    fn oid(&self) -> Oid {
-        relid::PG_AVAILABLE_EXTENSIONS
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_available_extensions`.
+    pub PgAvailableExtensions => relid::PG_AVAILABLE_EXTENSIONS; scan(self, ctx, req) {
         let schema = self.schema()?;
         let snap = ctx.env.snapshot();
         let mut rows = Vec::with_capacity(CONTROLS.len());
@@ -251,18 +210,11 @@ impl VirtualRelation for PgAvailableExtensions {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `pg_available_extension_versions`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgAvailableExtensionVersions;
-
-impl VirtualRelation for PgAvailableExtensionVersions {
-    fn oid(&self) -> Oid {
-        relid::PG_AVAILABLE_EXTENSION_VERSIONS
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_available_extension_versions`.
+    pub PgAvailableExtensionVersions => relid::PG_AVAILABLE_EXTENSION_VERSIONS; scan(self, ctx, req) {
         let schema = self.schema()?;
         let snap = ctx.env.snapshot();
         let mut rows = Vec::new();
@@ -283,8 +235,7 @@ impl VirtualRelation for PgAvailableExtensionVersions {
             }
         }
         Ok(rows)
-    }
-}
+});
 
 
 /// Registry slice.

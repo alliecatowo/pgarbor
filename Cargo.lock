@@ -1005,6 +1005,7 @@ name = "pgarbor-catalog"
 version = "0.1.0"
 dependencies = [
  "pgarbor-common",
+ "pgarbor-pgdata",
  "pgarbor-types",
  "serde",
  "serde_json",
@@ -1096,6 +1097,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pgarbor-pgdata"
+version = "0.1.0"
+dependencies = [
+ "pgarbor-common",
+]
+
+[[package]]
 name = "pgarbor-plan"
 version = "0.1.0"
 dependencies = [
@@ -1157,6 +1165,7 @@ dependencies = [
  "miniz_oxide",
  "num-bigint",
  "pgarbor-common",
+ "pgarbor-pgdata",
  "proptest",
  "rust-stemmers",
  "serde",

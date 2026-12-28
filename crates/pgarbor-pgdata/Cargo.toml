@@ -1,0 +1,13 @@
+[package]
+name = "pgarbor-pgdata"
+description = "Immutable static PostgreSQL 18.7 reference tables (compile-once leaf crate)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+pgarbor-common = { workspace = true }
+
+[lints]
+workspace = true

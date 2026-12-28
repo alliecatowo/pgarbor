@@ -16,7 +16,6 @@ pub mod hstore;
 pub mod intagg;
 pub mod intarray;
 pub mod isn;
-mod isn_tables;
 pub mod ltree;
 pub mod pgcrypto;
 pub mod pg_trgm;

@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 pgarbor-common = { workspace = true }
+pgarbor-pgdata = { workspace = true }
 pgarbor-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

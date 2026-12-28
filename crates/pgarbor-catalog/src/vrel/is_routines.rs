@@ -53,7 +53,7 @@
 use std::borrow::Cow;
 use crate::printer::TextOwner;
 use super::rowbuild::{d, RowBuilder};
-use super::{Row, ScanContext, ScanRequest, VirtualRelation};
+use super::{define_vrel, Row, ScanContext, VirtualRelation};
 use crate::acl::{self, RoleGraph};
 use crate::env::CatalogEnv;
 use crate::builtin::{self, relid, SystemRel};
@@ -67,146 +67,76 @@ use pgarbor_types::context::TypeEnv;
 use pgarbor_types::names::format_type;
 use pgarbor_types::registry::TypeInfo;
 
-/// Producer for `information_schema.routines`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsRoutines;
-
-impl VirtualRelation for IsRoutines {
-    fn oid(&self) -> Oid {
-        relid::IS_ROUTINES
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.routines`.
+    pub IsRoutines => relid::IS_ROUTINES; scan(self, ctx, req) {
         // The executor re-applies the WHERE clause, so the equality filters are not needed here.
         let _ = req;
         routines(ctx)
-    }
-}
+});
 
-/// Producer for `information_schema.parameters`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsParameters;
-
-impl VirtualRelation for IsParameters {
-    fn oid(&self) -> Oid {
-        relid::IS_PARAMETERS
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.parameters`.
+    pub IsParameters => relid::IS_PARAMETERS; scan(self, ctx, req) {
         let _ = req;
         parameters(ctx)
-    }
-}
+});
 
-/// Producer for `information_schema.routine_column_usage`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsRoutineColumnUsage;
-
-impl VirtualRelation for IsRoutineColumnUsage {
-    fn oid(&self) -> Oid {
-        relid::IS_ROUTINE_COLUMN_USAGE
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.routine_column_usage`.
+    pub IsRoutineColumnUsage => relid::IS_ROUTINE_COLUMN_USAGE; scan(self, ctx, req) {
         let _ = req;
         routine_column_usage(ctx)
-    }
-}
+});
 
-/// Producer for `information_schema.routine_routine_usage`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsRoutineRoutineUsage;
-
-impl VirtualRelation for IsRoutineRoutineUsage {
-    fn oid(&self) -> Oid {
-        relid::IS_ROUTINE_ROUTINE_USAGE
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.routine_routine_usage`.
+    pub IsRoutineRoutineUsage => relid::IS_ROUTINE_ROUTINE_USAGE; scan(self, ctx, req) {
         let _ = req;
         routine_routine_usage(ctx)
-    }
-}
+});
 
-/// Producer for `information_schema.routine_sequence_usage`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsRoutineSequenceUsage;
-
-impl VirtualRelation for IsRoutineSequenceUsage {
-    fn oid(&self) -> Oid {
-        relid::IS_ROUTINE_SEQUENCE_USAGE
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.routine_sequence_usage`.
+    pub IsRoutineSequenceUsage => relid::IS_ROUTINE_SEQUENCE_USAGE; scan(self, ctx, req) {
         let _ = req;
         routine_sequence_usage(ctx)
-    }
-}
+});
 
-/// Producer for `information_schema.routine_table_usage`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsRoutineTableUsage;
-
-impl VirtualRelation for IsRoutineTableUsage {
-    fn oid(&self) -> Oid {
-        relid::IS_ROUTINE_TABLE_USAGE
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.routine_table_usage`.
+    pub IsRoutineTableUsage => relid::IS_ROUTINE_TABLE_USAGE; scan(self, ctx, req) {
         let _ = req;
         routine_table_usage(ctx)
-    }
-}
+});
 
-/// Producer for `information_schema.view_column_usage`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsViewColumnUsage;
-
-impl VirtualRelation for IsViewColumnUsage {
-    fn oid(&self) -> Oid {
-        relid::IS_VIEW_COLUMN_USAGE
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.view_column_usage`.
+    pub IsViewColumnUsage => relid::IS_VIEW_COLUMN_USAGE; scan(self, ctx, req) {
         let _ = req;
         view_column_usage(ctx)
-    }
-}
+});
 
-/// Producer for `information_schema.view_table_usage`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsViewTableUsage;
-
-impl VirtualRelation for IsViewTableUsage {
-    fn oid(&self) -> Oid {
-        relid::IS_VIEW_TABLE_USAGE
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.view_table_usage`.
+    pub IsViewTableUsage => relid::IS_VIEW_TABLE_USAGE; scan(self, ctx, req) {
         let _ = req;
         view_table_usage(ctx)
-    }
-}
+});
 
-/// Producer for `information_schema.view_routine_usage`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsViewRoutineUsage;
-
-impl VirtualRelation for IsViewRoutineUsage {
-    fn oid(&self) -> Oid {
-        relid::IS_VIEW_ROUTINE_USAGE
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.view_routine_usage`.
+    pub IsViewRoutineUsage => relid::IS_VIEW_ROUTINE_USAGE; scan(self, ctx, req) {
         let _ = req;
         view_routine_usage(ctx)
-    }
-}
+});
 
-/// Producer for `information_schema.check_constraint_routine_usage`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsCheckConstraintRoutineUsage;
-
-impl VirtualRelation for IsCheckConstraintRoutineUsage {
-    fn oid(&self) -> Oid {
-        relid::IS_CHECK_CONSTRAINT_ROUTINE_USAGE
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.check_constraint_routine_usage`.
+    pub IsCheckConstraintRoutineUsage => relid::IS_CHECK_CONSTRAINT_ROUTINE_USAGE; scan(self, ctx, req) {
         let _ = req;
         check_constraint_routine_usage(ctx)
-    }
-}
+});
 
 /// Registry slice.
 pub static RELATIONS: &[&dyn VirtualRelation] = &[
@@ -1033,6 +963,7 @@ fn check_constraint_routine_usage(ctx: &ScanContext) -> Result<Vec<Row>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vrel::ScanRequest;
     use crate::session::NullSessionInfo;
     use crate::testing;
     use pgarbor_types::{Datum, IoConfig};

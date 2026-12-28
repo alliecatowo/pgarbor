@@ -17,7 +17,7 @@
 //!   `session.sequence_state(oid)?.last_value` (NULL if never called or no state).
 use crate::printer::PrintStyle;
 use super::rowbuild::{d, RowBuilder};
-use super::{Row, ScanContext, ScanRequest, VirtualRelation};
+use super::{define_vrel, Row, VirtualRelation};
 use crate::builtin::{self, relid};
 use crate::deparse;
 use crate::model::{RelKind, Relation};
@@ -67,15 +67,9 @@ fn ordered(mut rows: Vec<(String, String, Row)>) -> Vec<Row> {
     rows.into_iter().map(|(_, _, row)| row).collect()
 }
 
-/// Producer for `pg_tables`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgTables;
-
-impl VirtualRelation for PgTables {
-    fn oid(&self) -> Oid {
-        relid::PG_TABLES
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_tables`.
+    pub PgTables => relid::PG_TABLES; scan(self, ctx, req) {
         // No fast path: the executor re-applies the WHERE clause.
         let _ = req;
         let snap = ctx.env.snapshot();
@@ -99,18 +93,11 @@ impl VirtualRelation for PgTables {
             out.push((schemaname, rel.name.clone(), b.finish()?));
         }
         Ok(ordered(out))
-    }
-}
+});
 
-/// Producer for `pg_views`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgViews;
-
-impl VirtualRelation for PgViews {
-    fn oid(&self) -> Oid {
-        relid::PG_VIEWS
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_views`.
+    pub PgViews => relid::PG_VIEWS; scan(self, ctx, req) {
         let env = ctx.env.for_listing();
         let _ = req;
         let snap = ctx.env.snapshot();
@@ -130,18 +117,11 @@ impl VirtualRelation for PgViews {
             out.push((schemaname, rel.name.clone(), b.finish()?));
         }
         Ok(ordered(out))
-    }
-}
+});
 
-/// Producer for `pg_matviews`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgMatviews;
-
-impl VirtualRelation for PgMatviews {
-    fn oid(&self) -> Oid {
-        relid::PG_MATVIEWS
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_matviews`.
+    pub PgMatviews => relid::PG_MATVIEWS; scan(self, ctx, req) {
         let env = ctx.env.for_listing();
         let _ = req;
         let snap = ctx.env.snapshot();
@@ -167,18 +147,11 @@ impl VirtualRelation for PgMatviews {
             out.push((schemaname, rel.name.clone(), b.finish()?));
         }
         Ok(ordered(out))
-    }
-}
+});
 
-/// Producer for `pg_indexes`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgIndexes;
-
-impl VirtualRelation for PgIndexes {
-    fn oid(&self) -> Oid {
-        relid::PG_INDEXES
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_indexes`.
+    pub PgIndexes => relid::PG_INDEXES; scan(self, ctx, req) {
         let env = ctx.env.for_listing();
         let _ = req;
         let snap = ctx.env.snapshot();
@@ -200,18 +173,11 @@ impl VirtualRelation for PgIndexes {
             out.push((schemaname, index.name.clone(), b.finish()?));
         }
         Ok(ordered(out))
-    }
-}
+});
 
-/// Producer for `pg_sequences`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgSequences;
-
-impl VirtualRelation for PgSequences {
-    fn oid(&self) -> Oid {
-        relid::PG_SEQUENCES
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_sequences`.
+    pub PgSequences => relid::PG_SEQUENCES; scan(self, ctx, req) {
         let _ = req;
         let snap = ctx.env.snapshot();
         let schema = self.schema()?;
@@ -235,8 +201,7 @@ impl VirtualRelation for PgSequences {
             out.push((schemaname, seq.name.clone(), b.finish()?));
         }
         Ok(ordered(out))
-    }
-}
+});
 
 
 /// Registry slice.
@@ -245,6 +210,7 @@ pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgTables, &PgViews, &PgMatvie
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vrel::{ScanContext, ScanRequest};
     use pgarbor_types::Datum;
     use crate::session::NullSessionInfo;
     use crate::testing;

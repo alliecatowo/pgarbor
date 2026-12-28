@@ -6,6 +6,7 @@ members = [
   "crates/pgarbor-storage",
   "crates/pgarbor-fault",
   "crates/pgarbor-branches",
+  "crates/pgarbor-pgdata",
   "crates/pgarbor-types",
   "crates/pgarbor-catalog",
   "crates/pgarbor-core",
@@ -31,6 +32,7 @@ pgarbor-common = { path = "crates/pgarbor-common" }
 pgarbor-storage = { path = "crates/pgarbor-storage" }
 pgarbor-fault = { path = "crates/pgarbor-fault" }
 pgarbor-branches = { path = "crates/pgarbor-branches" }
+pgarbor-pgdata = { path = "crates/pgarbor-pgdata" }
 pgarbor-types = { path = "crates/pgarbor-types" }
 pgarbor-catalog = { path = "crates/pgarbor-catalog" }
 pgarbor-core = { path = "crates/pgarbor-core" }
