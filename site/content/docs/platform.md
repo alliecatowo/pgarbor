@@ -462,6 +462,10 @@ Access expires after 30 days. Revoke and authorize again to renew or rotate the 
 
 Open **Projects → Save history** to download or restore either of the two previous saves. History starts with the next change to your cloud file. Saving identical bytes leaves history unchanged. Each version contains the whole database, including all branches and snapshots. A dropped table or deleted row can still exist in an earlier save.
 
+Choose **Compare** beside a save to preview a rollback. PGArbor downloads the current and saved files, then compares them in your browser. The arrow points from the current revision to the version you would restore. Check which branches and snapshot names would disappear. Select each shared branch to inspect public columns, indexes, constraints and row changes. Close the preview and check the revision number before restoring.
+
+Row comparison covers up to 32 ordinary public tables per branch. It compares displayed values for up to 500 rows per table and 2,000 rows per branch. An update counts as a removal and an addition. **Counts only** means the columns differ or a row limit was reached. Equal counts can hide changes. The preview skips snapshot contents and objects outside that scope.
+
 **Restore** replaces the entire cloud database and puts the displaced version first in history. Restore that first entry to undo the change. The oldest entry can expire during a restore. Download any version you want to keep first. Reopen the database in other tabs before editing again. Stale tabs cannot overwrite the restored version.
 
 History shares storage with your project. Keep a separate local backup for longer retention or recovery after deletion.

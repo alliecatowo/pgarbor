@@ -17,7 +17,7 @@ type TableImpact = {
 };
 type Impact = { state: "limit" } | { state: "compared"; tables: TableImpact[] };
 
-function RowReview({ impact }: { impact?: Impact }) {
+export function RowReview({ impact }: { impact?: Impact }) {
   if (!impact || impact.state === "limit")
     return (
       <p className="text-sm text-muted-foreground">
