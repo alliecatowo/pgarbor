@@ -83,20 +83,20 @@ jobs:
           version: 2026.11.2
           install_args: rust github:nextest-rs/nextest
           cache: false
-      - name: Cache Cargo registry and pruned ci-test artifacts
+      - name: Cache Cargo registry and pruned debug artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target/ci-test/deps
-            target/ci-test/build
-            target/ci-test/.fingerprint
-          key: cargo-build-v2-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/**/Cargo.toml', 'rust-toolchain.toml') }}-${{ github.sha }}
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+          key: cargo-build-v3-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/**/Cargo.toml', 'rust-toolchain.toml') }}-${{ github.sha }}
           restore-keys: |
-            cargo-build-v2-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
-            cargo-build-v2-${{ runner.os }}-
+            cargo-build-v3-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            cargo-build-v3-${{ runner.os }}-
       - name: Install and enable fast linker (mold)
         shell: bash
         run: |
@@ -135,11 +135,11 @@ jobs:
             if [[ ( "$RUN_CORPUS" == "true" || "$RUN_DASHBOARD" == "true" || "$RUN_PLATFORM" == "true" ) && " ${NEXTEST_FLAGS} " != *" --workspace "* && " ${NEXTEST_FLAGS} " != *" -p pgarbor-cli "* ]]; then
               extra+=(-p pgarbor-cli)
             fi
-            cargo build --locked --profile ci-test "${flags[@]}" "${extra[@]}" \
+            cargo build --locked "${flags[@]}" "${extra[@]}" \
               --tests --bins --examples --lib --message-format=json-render-diagnostics \
               | tee /tmp/ci-artifacts.jsonl >/dev/null
-            cargo nextest archive --locked --cargo-profile ci-test "${flags[@]}" --archive-file nextest-archive.tar.zst
-            cargo test --locked --profile ci-test "${flags[@]}" --doc --no-fail-fast
+            cargo nextest archive --locked "${flags[@]}" --archive-file nextest-archive.tar.zst
+            cargo test --locked "${flags[@]}" --doc --no-fail-fast
           else
             pkgs=()
             targets=()
@@ -154,13 +154,13 @@ jobs:
             if [[ "$RUN_CORPUS" == "true" ]]; then
               targets+=(--example embedded_case)
             fi
-            cargo build --locked --profile ci-test "${pkgs[@]}" "${targets[@]}" \
+            cargo build --locked "${pkgs[@]}" "${targets[@]}" \
               --message-format=json-render-diagnostics \
               | tee /tmp/ci-artifacts.jsonl >/dev/null
           fi
-          if [[ "$RUN_FFI" == "true" ]]; then test -f target/ci-test/libpgarbor_ffi.so; fi
-          if [[ "$RUN_CORPUS" == "true" || "$RUN_DASHBOARD" == "true" || "$RUN_PLATFORM" == "true" ]]; then test -x target/ci-test/pgarbor; fi
-          if [[ "$RUN_CORPUS" == "true" ]]; then test -x target/ci-test/examples/embedded_case; fi
+          if [[ "$RUN_FFI" == "true" ]]; then test -f target/debug/libpgarbor_ffi.so; fi
+          if [[ "$RUN_CORPUS" == "true" || "$RUN_DASHBOARD" == "true" || "$RUN_PLATFORM" == "true" ]]; then test -x target/debug/pgarbor; fi
+          if [[ "$RUN_CORPUS" == "true" ]]; then test -x target/debug/examples/embedded_case; fi
       - name: Upload nextest archive
         if: needs.changes.outputs.run_engine == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -174,15 +174,15 @@ jobs:
         with:
           name: linux-binaries
           path: |
-            target/ci-test/libpgarbor_ffi.so
-            target/ci-test/pgarbor
-            target/ci-test/examples/embedded_case
+            target/debug/libpgarbor_ffi.so
+            target/debug/pgarbor
+            target/debug/examples/embedded_case
           if-no-files-found: error
           retention-days: 1
       - name: Prune stale target artifacts before cache save
         if: success()
         shell: bash
-        run: python3 scripts/ci-prune-target.py --target-dir target/ci-test --artifacts-json /tmp/ci-artifacts.jsonl
+        run: python3 scripts/ci-prune-target.py --target-dir target/debug --artifacts-json /tmp/ci-artifacts.jsonl
 
   test-rust:
     name: Rust tests (shard ${{ matrix.shard }}/4)
@@ -285,6 +285,7 @@ jobs:
               fi
             done
           fi
+          mkdir -p ../artifacts
           set +e
           "${cmd[@]}" > ../artifacts/embedded-ci.summary.json
           rc=$?
@@ -462,19 +463,6 @@ jobs:
           restore-keys: |
             cargo-lint-v2-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
             cargo-lint-v2-${{ runner.os }}-
-      - name: Install and enable fast linker (mold)
-        shell: bash
-        run: |
-          if ! command -v mold >/dev/null 2>&1; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends mold || true
-          fi
-          if command -v mold >/dev/null 2>&1; then
-            echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-            echo "Enabled mold fast linker"
-          elif command -v ld.lld >/dev/null 2>&1; then
-            echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
-            echo "Enabled ld.lld fast linker"
-          fi
       - name: Lints denied in Cargo.toml
         env:
           CARGO_INCREMENTAL: "0"
@@ -588,20 +576,20 @@ jobs:
           version: 2026.11.2
           install_args: rust github:nextest-rs/nextest
           cache: false
-      - name: Cache Cargo registry and pruned ci-test artifacts
+      - name: Cache Cargo registry and pruned debug artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target/ci-test/deps
-            target/ci-test/build
-            target/ci-test/.fingerprint
-          key: cargo-macos-v2-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/**/Cargo.toml', 'rust-toolchain.toml') }}-${{ github.sha }}
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+          key: cargo-macos-v3-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/**/Cargo.toml', 'rust-toolchain.toml') }}-${{ github.sha }}
           restore-keys: |
-            cargo-macos-v2-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
-            cargo-macos-v2-${{ runner.os }}-
+            cargo-macos-v3-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            cargo-macos-v3-${{ runner.os }}-
       - name: Build macOS nextest archive and doctests
         env:
           CARGO_INCREMENTAL: "0"
@@ -612,11 +600,11 @@ jobs:
           set -euo pipefail
           read -r -a flags <<< "${NEXTEST_FLAGS}"
           rm -f /tmp/ci-macos-artifacts.jsonl
-          cargo build --locked --profile ci-test "${flags[@]}" \
+          cargo build --locked "${flags[@]}" \
             --tests --bins --examples --lib --message-format=json-render-diagnostics \
             | tee /tmp/ci-macos-artifacts.jsonl >/dev/null
-          cargo nextest archive --locked --cargo-profile ci-test "${flags[@]}" --archive-file nextest-archive-macos.tar.zst
-          cargo test --locked --profile ci-test "${flags[@]}" --doc --no-fail-fast
+          cargo nextest archive --locked "${flags[@]}" --archive-file nextest-archive-macos.tar.zst
+          cargo test --locked "${flags[@]}" --doc --no-fail-fast
       - name: Upload macOS nextest archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -624,13 +612,20 @@ jobs:
           path: nextest-archive-macos.tar.zst
           if-no-files-found: error
           retention-days: 1
+      - name: Upload macOS binaries
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos-binaries
+          path: target/debug/pgarbor
+          if-no-files-found: error
+          retention-days: 1
       - name: Prune stale target artifacts before cache save
         if: success()
         shell: bash
-        run: python3 scripts/ci-prune-target.py --target-dir target/ci-test --artifacts-json /tmp/ci-macos-artifacts.jsonl
+        run: python3 scripts/ci-prune-target.py --target-dir target/debug --artifacts-json /tmp/ci-macos-artifacts.jsonl
 
   test-macos:
-    name: macOS tests (shard ${{ matrix.shard }}/2)
+    name: macOS tests (shard ${{ matrix.shard }}/3)
     needs: [changes, build-macos]
     if: needs.changes.outputs.run_engine == 'true' && github.event_name != 'push'
     runs-on: macos-15
@@ -638,7 +633,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -653,6 +648,13 @@ jobs:
         with:
           name: nextest-archive-macos
           path: .
+      - name: Download macOS binaries
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: macos-binaries
+          path: target/debug
+      - name: Mark downloaded binaries executable
+        run: chmod +x target/debug/pgarbor
       - name: Run sharded macOS nextest archive
         env:
           MISE_AUTO_INSTALL: "false"
@@ -660,7 +662,7 @@ jobs:
           cargo-nextest nextest run \
             --profile ci \
             --archive-file nextest-archive-macos.tar.zst \
-            --partition "hash:${{ matrix.shard }}/2" \
+            --partition "hash:${{ matrix.shard }}/3" \
             --no-fail-fast \
             --no-tests=pass \
             --workspace-remap "$GITHUB_WORKSPACE"
@@ -769,7 +771,7 @@ jobs:
 
   platform-smoke:
     name: Platform console build & parallel smoke
-    needs: [changes, wasm-demo]
+    needs: [changes, build-linux, wasm-demo]
     if: needs.changes.outputs.run_platform == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -789,6 +791,11 @@ jobs:
           key: pnpm-console-${{ runner.os }}-${{ hashFiles('console/pnpm-lock.yaml') }}
           restore-keys: |
             pnpm-console-${{ runner.os }}-
+      - name: Download Linux binaries
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: linux-binaries
+          path: target/debug
       - name: Download built WASM package
         uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
         with:
@@ -800,6 +807,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          chmod +x target/debug/pgarbor
           cd console
           env -u PGARBOR_TENANTS pnpm install --frozen-lockfile
           env -u PGARBOR_TENANTS node scripts/runtime.mjs
