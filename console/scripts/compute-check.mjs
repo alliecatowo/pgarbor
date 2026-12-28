@@ -69,3 +69,27 @@ assert.equal(
 console.log(
   "Hosted branch creation, snapshot restore and duplicate rejection passed",
 );
+
+const migrate = (...files) =>
+  run(engine, original, "main", "", true, undefined, files);
+const tested = migrate(
+  "INSERT INTO apples VALUES (21); -- done",
+  "UPDATE apples SET id=id+1",
+);
+assert.equal(tested.steps.length, 2);
+assert.match(tested.steps[1][0], /UPDATE/);
+assert.deepEqual(query(select, false, tested.image).results[0].rows, [["22"]]);
+for (const files of [
+  [write, "SELECT * FROM missing"],
+  ["BEGIN", "COMMIT"],
+  [select + "; ", "select 1;".repeat(16)],
+  [write, "-- empty"],
+]) {
+  const bad = migrate(...files);
+  assert.match(bad.error, /File [12]/);
+  assert.equal(bad.image, undefined);
+}
+assert.deepEqual(query(select).results[0].rows, []);
+console.log(
+  "Ordered file boundaries, transaction isolation, failed batches and candidate image passed",
+);

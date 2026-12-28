@@ -97,3 +97,9 @@ Run `mise exec -- node console/scripts/preview-policy-check.mjs` for workflow au
 Apply migration 0011 before deploying the gateway. Each grant identifies a single accepted membership and preview revision. The reviewer can query all branches with disposable writes and submit a decision. The gateway checks the grant during admission and after compute. Saving the preview deletes the prior grants and feedback. Account activity retains the reviewer, team, preview and branch while the event remains in history.
 
 Run `mise exec -- node console/scripts/team-policy-check.mjs` and `mise exec -- node console/scripts/cloud-sso-check.mjs` from the root for authorization and workplace isolation. With the site and gateway running, use `mise exec -- node console/scripts/cloud-teams-check.mjs http://localhost:8149 --reviews` for the mobile browser flow. Space consecutive browser runs at least a minute apart to stay within the IP request limit.
+
+### Preview migration tests
+
+Deploy the private SQL worker with the migrate method, apply 0013 and deploy the gateway before enabling the console UI. The owner-only POST to /api/free/previews/migrate takes the preview ID, branch and an ordered files array. It uses the existing revision header and one query allowance. Successful tests replace the owner's single temporary database image. SQL text and file names have no dedicated storage. SQL can of course write data into that image.
+
+Send the returned candidate ID in place of files to save without executing SQL again. The update checks owner, branch, live preview, revision and deadline in one statement. Revision changes delete the image and end existing reviews. Expired candidates are inaccessible immediately and swept with previews. Exercise the mobile flow with `mise exec -- node console/scripts/cloud-previews-check.mjs http://localhost:8149 --migrations` from the repository root against a configured local site.

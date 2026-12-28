@@ -11,7 +11,19 @@ export async function cloudQuery(
   editor,
   preview,
   review,
+  files,
 ) {
+  if (
+    files &&
+    (!preview ||
+      editor ||
+      review ||
+      source !== "console" ||
+      input.save ||
+      input.change ||
+      input.sql)
+  )
+    return reject(403);
   if (
     review &&
     (!preview || editor || input?.save !== false || input.change !== undefined)
@@ -68,7 +80,7 @@ export async function cloudQuery(
     .first();
   if (!row) return reject(409);
   const operation =
-    change?.kind ?? (input.save ? "save" : input.sql ? "run" : "open");
+    change?.kind ?? (input.save ? "save" : input.sql || files ? "run" : "open");
   // Use one UTC date and revision for both statements even across midnight.
   const day = new Date().toISOString().slice(0, 10);
   const [events, budgets] = await env.DB.batch([
@@ -81,7 +93,7 @@ export async function cloudQuery(
           operation,
           review?.reviewer ?? null,
           review?.team ?? null,
-          review ? input.branch : null,
+          review || files ? input.branch : null,
           ...keys,
           review?.actor ?? owner,
           day,
@@ -147,13 +159,19 @@ export async function cloudQuery(
     );
   let result;
   try {
-    result = await env.COMPUTE.query(
-      new Uint8Array(row.image),
-      input.branch,
-      input.sql,
-      input.save,
-      change,
-    );
+    result = files
+      ? await env.COMPUTE.migrate(
+          new Uint8Array(row.image),
+          input.branch,
+          files,
+        )
+      : await env.COMPUTE.query(
+          new Uint8Array(row.image),
+          input.branch,
+          input.sql,
+          input.save,
+          change,
+        );
   } catch {
     await finish("unavailable").run();
     return reject(503);
@@ -185,7 +203,7 @@ export async function cloudQuery(
   const rows =
     result.results?.reduce((sum, entry) => sum + entry.total, 0) ?? null;
   let revision = head;
-  if (input.save) {
+  if (input.save || files) {
     if (
       !(result.image instanceof Uint8Array) ||
       !result.image.length ||
@@ -193,6 +211,26 @@ export async function cloudQuery(
     ) {
       await finish("unavailable").run();
       return reject(502);
+    }
+    if (files) {
+      const staged = await env.DB.prepare(
+        `INSERT INTO preview_plan(owner,id,preview,revision,branch,expires,image)
+        SELECT owner,?,id,revision,?,min(expires,unixepoch()+600),? FROM live_preview WHERE ${match}
+        ON CONFLICT(owner) DO UPDATE SET id=excluded.id,preview=excluded.preview,revision=excluded.revision,
+          branch=excluded.branch,expires=excluded.expires,image=excluded.image RETURNING id,expires`,
+      )
+        .bind(crypto.randomUUID(), input.branch, result.image, ...keys)
+        .first();
+      await finish(staged ? "ok" : "conflict").run();
+      if (!staged) return reject(409);
+      return Response.json({
+        candidate: staged.id,
+        expires: staged.expires,
+        remaining,
+        steps: result.steps,
+        before: row.image.byteLength ?? row.image.length,
+        after: result.image.byteLength,
+      });
     }
     // For editor and preview saves only the write trigger can mark success, so a grant
     // expiring between the statements also records a conflict.

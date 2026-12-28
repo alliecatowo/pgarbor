@@ -100,6 +100,18 @@ For example, `studio/api #42` and `studio/web #42` are separate databases. Each 
 
 These copies do not synchronize. To test both migrations together, apply both reviewed SQL batches to one preview. The project’s two slots also include manually created previews. If a job hits the limit, free a slot and run **Sync PGArbor PR database** again.
 
+### Test migrations together
+
+Want to know whether two releases work together? Download the reviewed UTF-8 `.sql` files from both commits. Open one preview as its owner, select a saved branch and choose **Migrations**.
+
+1. **Add SQL files** from each checkout. Expand **Inspect SQL** to check exactly what will run. Use the arrows to put prerequisites first, such as creating a table before loading its rows.
+2. Select **Test files**. Check the command tags for each file and the database size before and after. A failure identifies the file when the engine returns a SQL error. Correct the file locally, remove the old copy and add it again.
+3. Choose **Save tested result** to copy the exact tested database into this preview as one new revision. Saving ends active reviews and clears their feedback. Invite reviewers again once you have verified the result in Cloud SQL.
+
+Testing sends the SQL to hosted compute. File names stay in your browser. The service holds one successful test per account for up to ten minutes, or until the preview ends or changes. A successful test on another preview replaces it. Changing file order requires a fresh test. The source project and other previews stay untouched.
+
+Each test costs one daily request. Use up to eight files, 16 statements and 8,192 characters combined within a 32 KiB JSON request. Finish transactions inside each file. Even if an earlier file commits, a later failure leaves the saved preview unchanged. The result must fit in 1 MiB.
+
 ### Review a preview
 
 Ask a teammate to verify a migration against the exact data you plan to discuss. A review covers all branches of one saved preview revision. Use disposable fixtures. Reviewers can read and copy query results, including sensitive values if you put them in the database.
