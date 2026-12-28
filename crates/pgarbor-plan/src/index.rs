@@ -1764,6 +1764,25 @@ fn direct_scans<'c>(st: &mut PlannerState<'c>, scan: &LogicalScan, table: &Table
     bitmap::direct_scans(st, table, scan.rt_index, &allowed, &scan.quals, &keys, &covers)
 }
 
+/// Adjust cost for pgvector HNSW/IVFFlat KNN scans. Returns `false` if a vector index is offered
+/// without an ordering operator (vector indexes only answer `ORDER BY <op> $1`).
+fn adjust_vector_cost(env: &CatalogEnv, rel: &RelEstimate, d: &Direct, cost: &mut Cost) -> bool {
+    let Some(am) = pgarbor_catalog::index_am::vector_am_of(env, d.index.user_am) else {
+        return true;
+    };
+    if d.search.order_by.is_empty() {
+        return false;
+    }
+    let log_n = rel.tuples.max(2.0).log2();
+    let startup = match am {
+        pgarbor_catalog::index_am::VectorAm::Hnsw => (log_n * 0.5).max(0.01),
+        pgarbor_catalog::index_am::VectorAm::Ivfflat => (rel.tuples.max(1.0).sqrt() * 0.25).max(0.01),
+    };
+    cost.startup = cost.startup.min(startup);
+    cost.total = (cost.startup + rel.tuples.max(1.0) * 0.001).min(cost.total);
+    true
+}
+
 /// Cost of `d`, a scan of an index of another method than btree (`only`: it reads nothing else).
 fn direct_cost(rel: &RelEstimate, d: &Direct, only: bool) -> Cost {
     let search = scan_cost::method_search(rel, d.index, &d.predicate, &d.conds, d.search.order_by.len());
@@ -2019,7 +2038,9 @@ fn best_way<'c>(
         let search = scan_cost::method_search(rel, d.index, &d.predicate, &d.conds, d.search.order_by.len());
         let mut cost = scan_cost::index_scan(rel, &search, &d.left, only.is_some());
         cost.total += search.rows * scan_cost::subplan_eval_cost(subplans, &d.left);
-        offer(options.enable_indexscan, cost, !d.search.order_by.is_empty(), Way::Direct(i));
+        if adjust_vector_cost(env, rel, d, &mut cost) {
+            offer(options.enable_indexscan, cost, !d.search.order_by.is_empty(), Way::Direct(i));
+        }
     }
     if let Some(path) = bitmap {
         let mut cost = path.heap_cost(rel, quals);
@@ -2133,6 +2154,9 @@ fn choices_of<'c>(
         let search = scan_cost::method_search(&rel, d.index, &d.predicate, &d.conds, d.search.order_by.len());
         let mut cost = scan_cost::index_scan(&rel, &search, &d.left, only);
         cost.total += search.rows * scan_cost::subplan_eval_cost(&st.subplans, &d.left);
+        if !adjust_vector_cost(st.ctx.env, &rel, d, &mut cost) {
+            continue;
+        }
         out.push(Choice { order, by, narrows: true, ..plain(Pick::Direct(i), by_index, cost) });
     }
     let columns: Vec<BoundExpr> = (0..table.ncols as usize).map(|i| BoundExpr::column(0, scan.rt_index, (i + 1) as i16, col_type(table, i))).collect();
