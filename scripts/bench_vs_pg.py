@@ -12,6 +12,12 @@ Usage:
         --runs 3 \\
         --json bench-results.json
 
+    # Include durable group-commit TPS benchmarks (fsync=on, synchronous_commit=on):
+    uv run --no-project --with 'psycopg[binary]' python3 scripts/bench_vs_pg.py \\
+        --pgarbor-bin target/release/pgarbor \\
+        --durable \\
+        --runs 3
+
 All benchmark runs disclose hardware, OS, Python/psycopg versions, server versions,
 and live durability settings (SHOW fsync / SHOW synchronous_commit / SHOW full_page_writes)
 per RFC 001 §12.
@@ -47,7 +53,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 @dataclasses.dataclass(frozen=True)
 class BenchSpec:
     name: str
-    unit: str            # "ms" or "qps"
+    unit: str            # "ms", "qps", or "tps"
     higher_is_better: bool
     description: str
     pgarbor_only: bool = False
@@ -70,7 +76,23 @@ BENCH_SPECS: List[BenchSpec] = [
     BenchSpec("branch_create", "ms", False, "Instant branch creation via pgarbor_create_branch", pgarbor_only=True),
 ]
 
+DURABLE_BENCH_SPECS: Tuple[BenchSpec, ...] = (
+    BenchSpec(
+        "commit_1c_durable",
+        "tps",
+        True,
+        "1-client durable single-row INSERT commit TPS (fsync=on, synchronous_commit=on)",
+    ),
+    BenchSpec(
+        "commit_8c_durable",
+        "tps",
+        True,
+        "8-client concurrent durable single-row INSERT commit TPS (fsync=on, synchronous_commit=on)",
+    ),
+)
+
 SPEC_BY_NAME: Dict[str, BenchSpec] = {s.name: s for s in BENCH_SPECS}
+ALL_SPEC_BY_NAME: Dict[str, BenchSpec] = {s.name: s for s in (*BENCH_SPECS, *DURABLE_BENCH_SPECS)}
 
 
 def compute_median(samples: Sequence[float]) -> Optional[float]:
@@ -108,7 +130,7 @@ def interpret_ratio(spec: BenchSpec, ratio: Optional[float]) -> str:
 def fmt_value(val: Optional[float], unit: str) -> str:
     if val is None:
         return "n/a"
-    if unit == "qps":
+    if unit in ("qps", "tps"):
         return f"{val:,.1f}"
     if val >= 100.0:
         return f"{val:,.2f}"
@@ -123,16 +145,28 @@ def fmt_ratio(ratio: Optional[float]) -> str:
     return f"{ratio:.3f}x"
 
 
+def durable_pg_disclosure(settings: Dict[str, str]) -> Optional[str]:
+    """Return a non-apples-to-apples disclosure if PG lacks full durability settings."""
+    fsync = str(settings.get("fsync", "unknown")).strip().lower()
+    sync = str(settings.get("synchronous_commit", "unknown")).strip().lower()
+    fpw = str(settings.get("full_page_writes", "unknown")).strip().lower()
+    if fsync != "on" or sync != "on":
+        return f"NOT apples-to-apples (fsync={fsync}, synchronous_commit={sync}, full_page_writes={fpw})"
+    return None
+
+
 def summarize_results(
     pgarbor_samples: Dict[str, List[float]],
     pg_samples: Dict[str, List[float]],
     pgarbor_notes: Optional[Dict[str, str]] = None,
     pg_notes: Optional[Dict[str, str]] = None,
+    specs: Optional[Sequence[BenchSpec]] = None,
 ) -> List[Dict[str, Any]]:
     pgarbor_notes = pgarbor_notes or {}
     pg_notes = pg_notes or {}
+    active_specs = BENCH_SPECS if specs is None else specs
     rows: List[Dict[str, Any]] = []
-    for spec in BENCH_SPECS:
+    for spec in active_specs:
         pa_raw = pgarbor_samples.get(spec.name, [])
         pg_raw = pg_samples.get(spec.name, [])
         pa_med = compute_median(pa_raw)
@@ -274,15 +308,19 @@ def format_metadata(meta: Dict[str, Any]) -> str:
         f"Hardware:        {hw['cpu_model']} ({cores} cores, {ram} RAM)",
         f"OS / Arch:       {hw['os']} ({hw['machine']})",
         f"Python / Driver: Python {hw['python_version']}, psycopg {meta.get('psycopg_version', 'n/a')}",
-        f"Runs per bench:  {meta['runs']} (median reported; ms lower is better, qps higher is better)",
+        f"Runs per bench:  {meta['runs']} (median reported; ms lower is better, qps/tps higher is better)",
     ]
-    for label in ("pgarbor", "postgres"):
+    for label in ("pgarbor", "pgarbor_durable", "postgres"):
         info = meta.get("servers", {}).get(label)
         if not info:
             continue
         settings = info.get("settings", {})
         s_str = ", ".join(f"{k}={v}" for k, v in settings.items()) or "unavailable"
         lines.append(f"Server [{label}]: version={info.get('server_version', 'unknown')} | {s_str}")
+    if "pgarbor_durable" in meta.get("servers", {}) and "postgres" in meta.get("servers", {}):
+        pg_disc = durable_pg_disclosure(meta["servers"]["postgres"].get("settings", {}))
+        if pg_disc:
+            lines.append(f"Durable note:    postgres is {pg_disc}")
     return "\n".join(lines)
 
 
@@ -364,6 +402,29 @@ def _point_lookup_worker(params: Tuple[str, int, int, float, str, bool]) -> Tupl
             while time.perf_counter() < end_t:
                 wcur.execute(q_sql, (wrng.randint(1, 100_000),), prepare=True).fetchone()
                 local_c += 1
+            elapsed = time.perf_counter() - start_t
+            return local_c, elapsed
+
+
+def _durable_commit_worker(params: Tuple[str, int, int, float, str, bool]) -> Tuple[int, float]:
+    """Top-level picklable worker for durable single-row INSERT commit TPS."""
+    dsn, wid, run_idx, duration, insert_sql, use_global_barrier = params
+    import psycopg as worker_psycopg
+
+    base_id = (wid + 1) * 1_000_000_000 + run_idx * 10_000_000
+    with worker_psycopg.connect(dsn, autocommit=True, connect_timeout=10) as wconn:
+        with wconn.cursor() as wcur:
+            wcur.execute(insert_sql, (base_id,), prepare=True)
+            if use_global_barrier and _WORKER_BARRIER is not None:
+                _WORKER_BARRIER.wait(timeout=15)
+            local_c = 0
+            seq = 1
+            start_t = time.perf_counter()
+            end_t = start_t + duration
+            while time.perf_counter() < end_t:
+                wcur.execute(insert_sql, (base_id + seq,), prepare=True)
+                local_c += 1
+                seq += 1
             elapsed = time.perf_counter() - start_t
             return local_c, elapsed
 
@@ -740,6 +801,107 @@ def run_suite_on_target(
     return samples, notes
 
 
+def run_durable_suite_on_target(
+    psycopg_mod: Any,
+    label: str,
+    dsn: str,
+    runs: int,
+    duration: float,
+    selected: set[str],
+    workers_mode: str = "processes",
+    server_settings: Optional[Dict[str, str]] = None,
+    is_pgarbor: bool = False,
+) -> Tuple[Dict[str, List[float]], Dict[str, str]]:
+    samples: Dict[str, List[float]] = {s.name: [] for s in DURABLE_BENCH_SPECS}
+    notes: Dict[str, str] = {}
+    insert_sql = "INSERT INTO b_dur (id, payload) VALUES (%s, 'dur')"
+
+    disclosure = None if is_pgarbor else durable_pg_disclosure(server_settings or {})
+
+    with psycopg_mod.connect(dsn, autocommit=True, connect_timeout=10) as conn:
+        if "commit_1c_durable" in selected:
+            for r in range(runs):
+                conn.execute("DROP TABLE IF EXISTS b_dur")
+                conn.execute("CREATE TABLE b_dur (id bigint PRIMARY KEY, payload text)")
+                committed, elapsed = _durable_commit_worker((dsn, 0, r, duration, insert_sql, False))
+                samples["commit_1c_durable"].append(committed / max(elapsed, 1e-9))
+            if disclosure:
+                notes["commit_1c_durable"] = disclosure
+            print(
+                f"  [{label}] commit_1c_durable: {fmt_value(compute_median(samples['commit_1c_durable']), 'tps')} tps",
+                flush=True,
+            )
+
+        if "commit_8c_durable" in selected:
+            n_workers = 8
+            for r in range(runs):
+                conn.execute("DROP TABLE IF EXISTS b_dur")
+                conn.execute("CREATE TABLE b_dur (id bigint PRIMARY KEY, payload text)")
+                if workers_mode == "processes":
+                    mp_ctx = multiprocessing.get_context("spawn")
+                    barrier = mp_ctx.Barrier(n_workers)
+                    work_items = [
+                        (dsn, wid, r, duration, insert_sql, True)
+                        for wid in range(n_workers)
+                    ]
+                    with concurrent.futures.ProcessPoolExecutor(
+                        max_workers=n_workers,
+                        mp_context=mp_ctx,
+                        initializer=_point_lookup_worker_init,
+                        initargs=(barrier,),
+                    ) as pool:
+                        results = list(pool.map(_durable_commit_worker, work_items))
+                    total = sum(c for c, _elapsed in results)
+                    max_elapsed = max((elapsed for _c, elapsed in results), default=duration)
+                    samples["commit_8c_durable"].append(total / max(max_elapsed, 1e-9))
+                else:
+                    barrier = threading.Barrier(n_workers)
+                    counts = [0] * n_workers
+                    elapsed_by_worker = [duration] * n_workers
+                    errors: List[Exception] = []
+
+                    def worker(wid: int) -> None:
+                        try:
+                            base_id = (wid + 1) * 1_000_000_000 + r * 10_000_000
+                            with psycopg_mod.connect(dsn, autocommit=True, connect_timeout=10) as wconn:
+                                with wconn.cursor() as wcur:
+                                    wcur.execute(insert_sql, (base_id,), prepare=True)
+                                    barrier.wait(timeout=15)
+                                    local_c = 0
+                                    seq = 1
+                                    start_t = time.perf_counter()
+                                    end_t = start_t + duration
+                                    while time.perf_counter() < end_t:
+                                        wcur.execute(insert_sql, (base_id + seq,), prepare=True)
+                                        local_c += 1
+                                        seq += 1
+                                    elapsed_by_worker[wid] = time.perf_counter() - start_t
+                                    counts[wid] = local_c
+                        except Exception as exc:
+                            errors.append(exc)
+
+                    threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_workers)]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join()
+                    if errors:
+                        raise RuntimeError(f"commit_8c_durable worker error: {errors[0]}")
+                    total = sum(counts)
+                    max_elapsed = max(elapsed_by_worker, default=duration)
+                    samples["commit_8c_durable"].append(total / max(max_elapsed, 1e-9))
+            if disclosure:
+                notes["commit_8c_durable"] = disclosure
+            print(
+                f"  [{label}] commit_8c_durable ({workers_mode}): {fmt_value(compute_median(samples['commit_8c_durable']), 'tps')} tps",
+                flush=True,
+            )
+
+        conn.execute("DROP TABLE IF EXISTS b_dur")
+
+    return samples, notes
+
+
 # ---------------------------------------------------------------------------
 # Self-test (no psycopg or live server required)
 # ---------------------------------------------------------------------------
@@ -833,15 +995,56 @@ def run_self_test() -> int:
     assert resolve_pgarbor_fsync("on", "off") == "on"
     assert resolve_pgarbor_fsync("off", "on") == "off"
     assert pickle.loads(pickle.dumps(_point_lookup_worker)) is _point_lookup_worker
+    assert pickle.loads(pickle.dumps(_durable_commit_worker)) is _durable_commit_worker
+
+    # 8. Durable specs, tps formatting, ratio math, disclosure & CLI parsing
+    assert len(BENCH_SPECS) == 14
+    assert len(DURABLE_BENCH_SPECS) == 2
+    assert [s.name for s in DURABLE_BENCH_SPECS] == ["commit_1c_durable", "commit_8c_durable"]
+    assert all(s.unit == "tps" and s.higher_is_better for s in DURABLE_BENCH_SPECS)
+    assert fmt_value(246.7, "tps") == "246.7"
+    assert fmt_value(1776.7, "tps") == "1,776.7"
+    assert fmt_value(None, "tps") == "n/a"
+    assert interpret_ratio(DURABLE_BENCH_SPECS[0], 2.0) == "2.00x faster"
+    assert interpret_ratio(DURABLE_BENCH_SPECS[1], 0.5) == "2.00x slower"
+    assert durable_pg_disclosure({"fsync": "on", "synchronous_commit": "on", "full_page_writes": "on"}) is None
+    off_disc = durable_pg_disclosure({"fsync": "off", "synchronous_commit": "off", "full_page_writes": "off"})
+    assert off_disc is not None and "NOT apples-to-apples" in off_disc and "fsync=off" in off_disc
+    dur_rows = summarize_results(
+        {"commit_1c_durable": [240.0, 246.7, 250.0], "commit_8c_durable": [1750.0, 1776.7, 1800.0]},
+        {"commit_1c_durable": [200.0, 200.0, 200.0], "commit_8c_durable": [1000.0, 1000.0, 1000.0]},
+        specs=list(BENCH_SPECS) + list(DURABLE_BENCH_SPECS),
+    )
+    assert len(dur_rows) == 16
+    dur_by_name = {r["name"]: r for r in dur_rows}
+    assert abs(dur_by_name["commit_1c_durable"]["ratio_pgarbor_over_pg"] - (246.7 / 200.0)) < 1e-9
+    assert abs(dur_by_name["commit_8c_durable"]["ratio_pgarbor_over_pg"] - (1776.7 / 1000.0)) < 1e-9
+    dur_meta = dict(meta)
+    dur_meta["servers"] = {
+        "pgarbor_durable": {
+            "server_version": "18.7",
+            "settings": {"fsync": "on", "synchronous_commit": "on", "full_page_writes": "on"},
+        },
+        "postgres": {
+            "server_version": "18.7",
+            "settings": {"fsync": "off", "synchronous_commit": "off", "full_page_writes": "off"},
+        },
+    }
+    rendered_dur_meta = format_metadata(dur_meta)
+    assert "Server [pgarbor_durable]" in rendered_dur_meta and "fsync=on" in rendered_dur_meta
+    assert "NOT apples-to-apples" in rendered_dur_meta
+
     parser = build_parser()
     parsed_default = parser.parse_args(["--self-test"])
     assert parsed_default.pgarbor_fsync == "auto"
     assert parsed_default.workers_mode == "processes"
-    parsed_custom = parser.parse_args(["--pgarbor-fsync", "off", "--workers-mode", "threads", "--self-test"])
+    assert parsed_default.durable is False
+    parsed_custom = parser.parse_args(["--pgarbor-fsync", "off", "--workers-mode", "threads", "--durable", "--self-test"])
     assert parsed_custom.pgarbor_fsync == "off"
     assert parsed_custom.workers_mode == "threads"
+    assert parsed_custom.durable is True
 
-    print("bench_vs_pg.py --self-test: PASS (14 specs, stats, ratio, table, metadata, JSON, fsync/workers verified)")
+    print("bench_vs_pg.py --self-test: PASS (14 default + 2 durable specs, stats, ratio, table, metadata, JSON, fsync/workers/durable verified)")
     return 0
 
 
@@ -869,6 +1072,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("threads", "processes"),
         default="processes",
         help="Concurrency driver for point_lookup_8c_prepared (default: processes)",
+    )
+    parser.add_argument(
+        "--durable",
+        action="store_true",
+        default=False,
+        help="Also run durable group-commit TPS benchmarks (fsync=on, synchronous_commit=on)",
     )
     parser.add_argument("--only", help="Comma-separated subset of benchmark names to run")
     parser.add_argument("--json", dest="json_path", help="Optional path to write full JSON results")
@@ -898,13 +1107,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         return 2
 
+    active_specs: List[BenchSpec] = list(BENCH_SPECS)
+    if args.durable:
+        active_specs.extend(DURABLE_BENCH_SPECS)
+    active_by_name: Dict[str, BenchSpec] = {s.name: s for s in active_specs}
+    durable_names = {s.name for s in DURABLE_BENCH_SPECS}
+
     if args.only:
         selected = {item.strip() for item in args.only.split(",") if item.strip()}
-        unknown = sorted(selected - set(SPEC_BY_NAME))
+        unknown = sorted(selected - set(active_by_name))
         if unknown:
             parser.error(f"unknown benchmark(s): {', '.join(unknown)}")
     else:
-        selected = set(SPEC_BY_NAME)
+        selected = set(active_by_name)
+
+    selected_default = selected & set(SPEC_BY_NAME)
+    selected_durable = selected & durable_names
 
     meta: Dict[str, Any] = {
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -926,13 +1144,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     meta["pgarbor_fsync_requested"] = args.pgarbor_fsync
     meta["pgarbor_fsync_effective"] = pgarbor_fsync
     meta["workers_mode"] = args.workers_mode
+    if args.durable:
+        meta["durable_enabled"] = True
 
     pa_samples: Dict[str, List[float]] = {}
     pa_notes: Dict[str, str] = {}
     pg_samples: Dict[str, List[float]] = {}
     pg_notes: Dict[str, str] = {}
 
-    if args.pgarbor_bin:
+    if args.pgarbor_bin and selected_default:
         print(f"Running PGArbor suite ({args.pgarbor_bin}, fsync={pgarbor_fsync}, sync={args.pgarbor_sync}, workers={args.workers_mode})...", flush=True)
         with tempfile.TemporaryDirectory(prefix="pgarbor-bench-run-") as td:
             db_file = os.path.join(td, "bench.pga")
@@ -953,7 +1173,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     pa_dsn,
                     args.runs,
                     args.point_duration,
-                    selected,
+                    selected_default,
                     is_pgarbor=True,
                     pgarbor_bin=args.pgarbor_bin,
                     sync_mode=args.pgarbor_sync,
@@ -963,7 +1183,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             finally:
                 _stop_proc(proc)
 
-    if args.pg_dsn:
+    if args.pgarbor_bin and selected_durable:
+        print(f"Running PGArbor durable suite ({args.pgarbor_bin}, fsync=on, sync=on, workers={args.workers_mode})...", flush=True)
+        with tempfile.TemporaryDirectory(prefix="pgarbor-bench-durable-") as td:
+            db_file = os.path.join(td, "durable.pga")
+            port = _pick_free_port()
+            dur_dsn = f"postgresql://postgres@127.0.0.1:{port}/postgres"
+            subprocess.check_call(
+                [args.pgarbor_bin, "init", db_file],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            proc = _start_pgarbor(args.pgarbor_bin, db_file, port, sync_mode="on", fsync_mode="on")
+            try:
+                _wait_ready(psycopg, dur_dsn, timeout_s=20.0)
+                dur_info = _query_server_info(psycopg, dur_dsn)
+                meta["servers"]["pgarbor_durable"] = dur_info
+                dur_samples, dur_notes = run_durable_suite_on_target(
+                    psycopg,
+                    "pgarbor_durable",
+                    dur_dsn,
+                    args.runs,
+                    args.point_duration,
+                    selected_durable,
+                    workers_mode=args.workers_mode,
+                    server_settings=dur_info.get("settings", {}),
+                    is_pgarbor=True,
+                )
+                pa_samples.update(dur_samples)
+                pa_notes.update(dur_notes)
+            finally:
+                _stop_proc(proc)
+
+    if args.pg_dsn and selected_default:
         print(f"Running PostgreSQL 18.7 suite (workers={args.workers_mode})...", flush=True)
         pg_samples, pg_notes = run_suite_on_target(
             psycopg,
@@ -971,13 +1223,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.pg_dsn,
             args.runs,
             args.point_duration,
-            selected,
+            selected_default,
             is_pgarbor=False,
             workers_mode=args.workers_mode,
         )
 
+    if args.pg_dsn and selected_durable:
+        pg_settings = pg_info.get("settings", {}) if pg_info else {}
+        print(
+            f"Running PostgreSQL 18.7 durable suite (workers={args.workers_mode}, "
+            f"fsync={pg_settings.get('fsync', 'unknown')}, "
+            f"synchronous_commit={pg_settings.get('synchronous_commit', 'unknown')}, "
+            f"full_page_writes={pg_settings.get('full_page_writes', 'unknown')})...",
+            flush=True,
+        )
+        pg_dur_samples, pg_dur_notes = run_durable_suite_on_target(
+            psycopg,
+            "postgres",
+            args.pg_dsn,
+            args.runs,
+            args.point_duration,
+            selected_durable,
+            workers_mode=args.workers_mode,
+            server_settings=pg_settings,
+            is_pgarbor=False,
+        )
+        pg_samples.update(pg_dur_samples)
+        pg_notes.update(pg_dur_notes)
+
     rows = [
-        r for r in summarize_results(pa_samples, pg_samples, pa_notes, pg_notes)
+        r for r in summarize_results(pa_samples, pg_samples, pa_notes, pg_notes, specs=active_specs)
         if r["name"] in selected
     ]
     meta["benchmarks"] = rows
