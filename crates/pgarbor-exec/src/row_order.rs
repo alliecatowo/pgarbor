@@ -26,7 +26,7 @@ use pgarbor_common::rowver::{
     decode_free_slots, encode_free_slots, position_key, position_value, positions_key, split_position, split_vacated, vacated_by, vacated_end,
     vacated_key, vacated_value,
 };
-use pgarbor_common::{Oid, PgError, Result, RowHeader};
+use pgarbor_common::{Oid, Result, RowHeader};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::txn::TxnSnapshot;
 use pgarbor_core::WaitPolicy;

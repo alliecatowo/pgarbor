@@ -72,7 +72,7 @@ use crate::model::stats::index_pages;
 use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, Result};
 use pgarbor_types::context::IoConfig;
-use pgarbor_types::{Datum, TypeEnv};
+use pgarbor_types::Datum;
 use crate::env::CatalogEnv;
 use std::ops::ControlFlow;
 

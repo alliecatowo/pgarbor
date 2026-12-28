@@ -6,16 +6,15 @@
 //! `SystemAttributeByName`), `commands/tablecmds.c` (`DefineRelation` checks), `catalog/pg_type.c`
 //! (`TypeCreate` name clash), `catalog/heap.c` (`heap_create_with_catalog` clash -> 42P07).
 use crate::acl::{self, AclObject, RoleGraph};
-use super::role::{has_createrole, is_admin_of_role};
 use crate::builtin::{BOOTSTRAP_SUPERUSER, INFORMATION_SCHEMA_NAMESPACE, PG_CATALOG_NAMESPACE, PG_TOAST_NAMESPACE};
 use crate::env::CatalogEnv;
 use crate::errors;
 use crate::model::*;
 use crate::naming;
 use crate::ownership;
-use crate::snapshot::{CatalogSnapshot, ClassRef, UserTypeRef};
+use crate::snapshot::UserTypeRef;
 use crate::txn::CatalogTxn;
-use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
+use pgarbor_common::{Oid, Result};
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::names::display_name;
 use pgarbor_types::registry;

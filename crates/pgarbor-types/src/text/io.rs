@@ -25,7 +25,6 @@
 //!   typmod rules as input).
 use crate::context::IoCtx;
 use crate::datum::{Datum, TypeId};
-use crate::io::invalid_binary;
 use crate::oids;
 use crate::text::encoding::{decode_raw_bytes, from_client, has_raw_bytes, server_length, to_client, utf8_display_prefix, UTF8};
 use pgarbor_common::{PgError, Result, SqlState};

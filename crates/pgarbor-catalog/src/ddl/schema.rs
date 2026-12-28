@@ -17,7 +17,6 @@
 //!   `information_schema`: they are builtin (not in the persisted data): 42501
 //!   `permission denied: "pg_catalog" is a system catalog` (`errors::system_catalog_permission`).
 use crate::acl::{aclnewowner, effective_acl, has_privilege, AclObject, RoleGraph};
-use crate::builtin;
 use crate::data::CatalogData;
 use crate::ddl::locale;
 use crate::ddl::spec::{ExprRewriter, NameChange};

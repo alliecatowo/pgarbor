@@ -93,7 +93,7 @@ impl Hstore {
         const MAX_PAIRS: i32 = 44_739_242;
         let short = || PgError::new(SqlState(*b"08P01"), "insufficient data left in message");
         let mut rest = buf;
-        let mut number = |rest: &mut &[u8]| {
+        let number = |rest: &mut &[u8]| {
             let (n, after) = rest.split_first_chunk::<4>().ok_or_else(short)?;
             *rest = after;
             Ok::<i32, PgError>(i32::from_be_bytes(*n))

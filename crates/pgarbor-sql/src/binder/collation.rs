@@ -15,7 +15,7 @@ use pgarbor_common::ids::FIRST_NORMAL_OID;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::AggKind;
 use pgarbor_types::text::locale;
-use pgarbor_types::{oids, Datum, TypeEnv};
+use pgarbor_types::{oids, TypeEnv};
 
 use super::context::Binder;
 use crate::ir::{
@@ -376,7 +376,7 @@ impl Assign<'_, '_> {
             }
             ExprKind::Aggref(a) => {
                 self.apart(a.filter.as_deref_mut())?;
-                let mut inputs = State::None;
+                let mut inputs;
                 match a.kind {
                     AggKind::Normal => {
                         inputs = self.all(&mut a.args)?;

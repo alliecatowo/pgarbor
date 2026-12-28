@@ -41,9 +41,9 @@ use crate::builtin;
 use crate::env::CatalogEnv;
 use crate::errors;
 use crate::model::{acl_mode, Acl, AclItem};
-use crate::snapshot::{CatalogSnapshot, ClassRef, UserTypeRef};
+use crate::snapshot::{CatalogSnapshot, ClassRef};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
-use pgarbor_types::catalog_data::{builtin_proc, builtin_type, BuiltinProc};
+use pgarbor_types::catalog_data::{builtin_proc, BuiltinProc};
 use pgarbor_types::context::RegKind;
 use pgarbor_types::Datum;
 use std::collections::BTreeSet;
@@ -400,12 +400,6 @@ fn column_attnum(env: &CatalogEnv, oid: Oid, name: &str) -> Result<Option<i16>> 
         None => Ok(None),
         Some(_) => Err(errors::column_of_relation_does_not_exist(name, &class_name(snap, oid))),
     }
-}
-
-/// Whether relations of this kind have the system columns (PG `AddNewAttributeTuples`).
-fn has_system_columns(kind: crate::model::RelKind) -> bool {
-    use crate::model::RelKind;
-    !matches!(kind, RelKind::View | RelKind::CompositeType | RelKind::Index | RelKind::PartitionedIndex)
 }
 
 /// Column argument (`name` or `int2` attnum) to attnum; `None` when the table is unknown.

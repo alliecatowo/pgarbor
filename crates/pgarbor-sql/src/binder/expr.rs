@@ -54,7 +54,6 @@
 //! types; `CAST(... FORMAT ...)`/`TRY_CAST`/`SAFE_CAST` -> 42601/0A000.
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::catalog_data::CastContext;
-use pgarbor_types::catalog_data::ProcKind;
 use sqlparser::ast::{BinaryOperator, CastKind, DataType, Expr, Ident, Spanned, UnaryOperator};
 
 use super::context::{Binder, BoundArg, ExprCtx};

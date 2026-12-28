@@ -32,7 +32,6 @@ use std::rc::Rc;
 use crate::build::BuildCtx;
 use crate::dml_inherit::row_identity;
 use crate::error::row_lock_not_available;
-use crate::eval::eval_qual;
 use crate::recheck::Recheck;
 use crate::rowstore::{self, RowLock};
 use crate::runtime::{Executor, Row, RowPosition, RowSource};

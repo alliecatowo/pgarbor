@@ -36,8 +36,6 @@ fn passing(ex: &mut Executor, list: &[(String, BoundExpr)], row: &[Datum]) -> Re
     let mut out = Vec::with_capacity(list.len());
     for (name, e) in list {
         let value = eval(ex, e, row)?;
-        let ctype = ex.se().io_ctx().env.database_text().ctype;
-        let zone = Zone { io: &ex.cx.se.io, use_tz: false, ctype };
         let env = ex.se().io_ctx().env;
         // PG JsonItemFromDatum takes text and varchar as strings; other string-category types
         // (character, name, domains over text) have no item.
@@ -106,7 +104,7 @@ fn soft_jsonpath_input(e: &SqlJsonExpr, err: &PgError) -> bool {
     e.coerce_from.oid == oids::JSONPATH && err.sqlstate == SqlState::SYNTAX_ERROR
 }
 
-pub fn eval_sql_json(ex: &mut Executor, e: &SqlJsonExpr, ty: TypeId, row: &[Datum]) -> Result<Datum> {
+pub fn eval_sql_json(ex: &mut Executor, e: &SqlJsonExpr, _ty: TypeId, row: &[Datum]) -> Result<Datum> {
     let context = eval(ex, &e.context, row)?;
     let path = eval(ex, &e.path, row)?;
     ex.rt.domain_check_raised = false;
@@ -567,7 +565,7 @@ fn level_rows(
                 own[at] = Datum::Int4(i32::try_from(ordinal + 1).unwrap_or(i32::MAX));
                 at += 1;
             }
-            JsonTableColumn::Value { expr, ty, .. } => {
+            JsonTableColumn::Value { expr, .. } => {
                 let path = eval(ex, &expr.path, row)?;
                 let path = path_of(&path)?;
                 check_exists_type(ex, expr)?;

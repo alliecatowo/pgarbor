@@ -51,7 +51,7 @@
 use crate::parser::GROUP_DISTINCT_MARKER;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{PgError, Result, SqlState};
-use pgarbor_types::{ops, TypeEnv, TypeId};
+use pgarbor_types::TypeId;
 use sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, GroupByWithModifier, ObjectNamePart, Value,
 };
@@ -60,7 +60,6 @@ use sqlparser::tokenizer::Span;
 use super::context::{Binder, ExprCtx};
 use super::rule_walk::walk_expr;
 use super::expr::bind_expr;
-use super::order::sort_group_type;
 use super::scope::resolve_column;
 use crate::diag::{self, ExprClause};
 use crate::ir::{

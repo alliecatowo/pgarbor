@@ -10,7 +10,7 @@ use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
 
 use super::initsplan::{Kind, Special};
-use super::pathnodes::{ChildRel, JoinType, PartitionKey, PartitionScheme, Path, PlannerInfo, RelId, RelOptInfo, RelOptKind};
+use super::pathnodes::{ChildRel, PartitionKey, PartitionScheme, Path, PlannerInfo, RelId, RelOptInfo, RelOptKind};
 use super::relids::{NullSets, Relids};
 use crate::context::PlannerState;
 use crate::logical::ScanSource;
@@ -403,16 +403,5 @@ fn set_joinrel_partition_key_exprs(joinrel: &mut RelOptInfo, outer_rel: &RelOptI
         };
         joinrel.partexprs.push(partexpr);
         joinrel.nullable_partexprs.push(nullable_partexpr);
-    }
-}
-
-/// The kind of join that a special join is.
-pub(crate) fn jointype_of(kind: Kind) -> JoinType {
-    match kind {
-        Kind::Inner => JoinType::Inner,
-        Kind::Left => JoinType::Left,
-        Kind::Full => JoinType::Full,
-        Kind::Semi => JoinType::Semi,
-        Kind::Anti => JoinType::Anti,
     }
 }

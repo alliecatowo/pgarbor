@@ -368,13 +368,6 @@ impl CatalogEnv {
         Ok(analyzer)
     }
 
-    fn ts_builtin_namespace(&self, name: &QName) -> Result<bool> {
-        match &name.schema {
-            Some(schema) => Ok(self.namespace_for_use(schema)? == PG_CATALOG_NAMESPACE),
-            None => Ok(true),
-        }
-    }
-
     /// The built-in parser and the transaction-visible ones.
     pub fn ts_parsers(&self) -> impl Iterator<Item = TsParser> + '_ {
         let (oid, name, [start, token, end, headline, lextype]) = DEFAULT_PARSER_ROW;

@@ -9,7 +9,6 @@ use std::collections::HashMap;
 
 use pgarbor_catalog::model::stats::{ColumnStats, ExtendedStats, McvItem, RelationStats};
 use pgarbor_catalog::model::StoredExpr;
-use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::Oid;
 use pgarbor_sql::binder::context::{BindContext, BindSession, Binder, ExprCtx};
 use pgarbor_sql::binder::stored::bind_stored_expr;

@@ -140,7 +140,7 @@ fn have_stats(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     else {
         return Err(PgError::internal("pg_stat_have_stats takes a kind, a database and an object"));
     };
-    let stats = collected(ctx)?;
+    let _ = collected(ctx)?;
     let here = *database == ctx.env.database() || *database == 0;
     let object = Oid::try_from(*object).ok();
     let found = match kind.to_ascii_lowercase().as_str() {

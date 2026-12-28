@@ -45,7 +45,6 @@ use pgarbor_catalog::publication_dml::{check_replica_identity, RowChange};
 use std::rc::Rc;
 
 use pgarbor_catalog::acl::RoleGraph;
-use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_catalog::model::{ConstraintKind, FkAction, FkMatch, IndexMethod, RelKind, StoredExpr, TriggerEvent};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
@@ -69,8 +68,7 @@ use crate::index_maint;
 use crate::rowstore::{self, HeapCursor, RowLock};
 use crate::runtime::Executor;
 use crate::tabledesc::{
-    bind_column_default_text,
-    bind_stored_text, columns_to_input_refs, leaf_partitions, move_referenced_side, table_desc, FkDesc, IndexDesc, TableDesc,
+    bind_column_default_text, columns_to_input_refs, leaf_partitions, move_referenced_side, table_desc, FkDesc, IndexDesc, TableDesc,
 };
 
 /// Queue the foreign-key events of one stored row change (module docs): `old` None = INSERT, `new`

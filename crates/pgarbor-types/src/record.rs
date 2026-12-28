@@ -40,7 +40,6 @@ use crate::tuple;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::HashSet;
 
 /// PG `FirstGenbkiObjectId`: type OIDs below this are built-in.
 const FIRST_GENBKI_OBJECT_ID: Oid = 10000;

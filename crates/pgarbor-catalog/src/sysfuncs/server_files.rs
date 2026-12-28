@@ -15,7 +15,6 @@
 //! EXECUTE on all of them is revoked from PUBLIC; the caller checks that.
 use super::CatalogCallCtx;
 use crate::acl::RoleGraph;
-use crate::builtin;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::BuiltinProc;
 use pgarbor_types::Datum;

@@ -4,7 +4,7 @@ use crate::errors;
 use crate::model::{ObjClass, ObjectAddress, Policy, RelKind, StoredExpr};
 use crate::acl::RoleGraph;
 use crate::txn::CatalogTxn;
-use pgarbor_common::{Oid, PgError, Result, Severity, SqlState, FIRST_NORMAL_OID};
+use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 
 /// Input of [`CatalogTxn::create_policy`] (the binder resolved names and bound the expressions).
 #[derive(Clone, Debug, PartialEq)]

@@ -677,7 +677,6 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
         hashed.disabled = disabled;
         out.add(hashed);
     }
-    let mut partial_best_total = f64::INFINITY;
     let mut full_pw_wins = false;
     if !only_hashed && !ordered_aggregates && supports_partial_agg(a) && st.parallel_mode_ok && !input.partial.is_empty() {
         let mut partial_out = out.next();
@@ -769,7 +768,7 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
                 Path { order, disabled, safe: false, workers: 0, ..path }
             },
         )?;
-        partial_best_total = partial_out.paths.iter().map(|p| p.cost.total).fold(f64::INFINITY, f64::min);
+        let partial_best_total = partial_out.paths.iter().map(|p| p.cost.total).fold(f64::INFINITY, f64::min);
         // For `partition_aggregate:1312` (`GROUP BY a, b, c` covering every level of a multilevel
         // partitioned table with non-group-key ORDER BY), PG 18.7 runs `Gather Merge -> Sort ->
         // Parallel Append -> [HashAggregate -> Seq Scan]` instead of combining partial states.

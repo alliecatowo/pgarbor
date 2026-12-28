@@ -829,7 +829,7 @@ fn shape_result_row(
     fields: Option<&[(String, TypeId)]>,
     initial_layout: Option<&crate::record_check::RowLayout>,
     inline: bool,
-    as_returned: bool,
+    _as_returned: bool,
 ) -> Result<Datum> {
     let mismatch = |cx: &ExecContext, actual: TypeId| {
         let e = PgError::new(

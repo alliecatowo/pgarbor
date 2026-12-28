@@ -48,7 +48,7 @@ use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::record_version;
 use pgarbor_types::range::{range_subtype_of, Range};
 use pgarbor_types::registry::base_type;
-use pgarbor_types::{Datum, TypeEnv, TypeId};
+use pgarbor_types::{Datum, TypeEnv};
 
 use crate::analyze::sizes::{self, BuiltIndex, HeapCount, Origin};
 use crate::constraints;
@@ -813,6 +813,7 @@ mod tests {
     use pgarbor_catalog::model::relation::{GeneratedKind, Persistence};
     use pgarbor_catalog::model::ObjectAddress;
     use pgarbor_catalog::{RelKind, StoredExpr};
+    use pgarbor_types::TypeId;
     use pgarbor_common::SqlState;
     use pgarbor_sql::ir::{AlterRelKeyword, AlterTableCmd, BoundAlterTable};
     use pgarbor_types::context::IoConfig;

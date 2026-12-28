@@ -107,7 +107,7 @@ fn a_prepared_statement_follows_row_security_and_the_catalog() {
 fn a_protocol_statement_follows_the_role() {
     let (_db, mut s) = secured();
     s.parse("q", "SELECT id FROM t ORDER BY id", &[]).expect("parse");
-    let mut run = |s: &mut Session| {
+    let run = |s: &mut Session| {
         s.bind("", "q", &[], &[], &[]).expect("bind");
         let out = s.execute("", 0).expect("execute");
         s.sync().expect("sync");

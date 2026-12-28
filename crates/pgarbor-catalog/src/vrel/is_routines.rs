@@ -57,7 +57,7 @@ use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::acl::{self, RoleGraph};
 use crate::env::CatalogEnv;
 use crate::builtin::{self, relid, SystemRel};
-use crate::model::common::{acl_mode, Acl};
+use crate::model::common::acl_mode;
 use crate::model::function::{FuncKind, FuncVolatility, Function};
 use crate::snapshot::CatalogSnapshot;
 use crate::{ConstraintKind, ObjClass, RelKind};

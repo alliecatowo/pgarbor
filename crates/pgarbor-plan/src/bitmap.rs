@@ -21,7 +21,7 @@ use pgarbor_catalog::{CatalogEnv, Index};
 use pgarbor_common::{Oid, Result, FIRST_NORMAL_OID};
 use pgarbor_sql::binder::context::{BindContext, BindSession, Binder, ExprCtx};
 use pgarbor_sql::binder::stored::bind_stored_expr;
-use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind, OpExpr, OpRef, ScalarArrayOp};
+use pgarbor_sql::ir::{BoundExpr, ExprKind, OpExpr, OpRef, ScalarArrayOp};
 use pgarbor_sql::source::SourceMap;
 use pgarbor_types::context::IoConfig;
 use pgarbor_types::{oids, registry, TypeEnv, TypeId};

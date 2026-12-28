@@ -996,7 +996,6 @@ fn in_array_test(
     // As in PG, the items take the common type before the operator's input type: `varchar_col IN ($1, $2)`
     // types the parameters as varchar even though the operator that compares them takes text.
     for element in elements {
-        let pos = element.pos;
         let expr = coerce_operand(b, element, common)?;
         coerced.push(expr);
     }

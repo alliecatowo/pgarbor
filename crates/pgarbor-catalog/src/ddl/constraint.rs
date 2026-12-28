@@ -61,7 +61,6 @@
 //! table) none are queued.
 use super::common::SYSTEM_COLUMNS;
 use super::spec::*;
-use crate::builtin;
 use crate::data::CatalogData;
 use crate::env::CatalogEnv;
 use crate::index_am;
@@ -71,7 +70,7 @@ use crate::naming::{self, IndexKeySource};
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::ops::{self, OperCandidate};
-use pgarbor_types::catalog_data::{builtin_operator, CastContext};
+use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::{names, oids, registry, TypeEnv};
 
 /// PG `INDEX_MAX_KEYS`.
@@ -511,7 +510,6 @@ impl<'a> CatalogTxn<'a> {
         creating: bool,
     ) -> Result<Vec<Oid>> {
         let rel = self.con_rel(table)?;
-        let snap = self.snapshot()?;
         let env = self.env()?;
         // PG `transformIndexConstraint` reports every check on the index at the constraint's location.
         let at = spec.position;
@@ -1422,7 +1420,6 @@ impl<'a> CatalogTxn<'a> {
                     not_nulls.push((attnum, s));
                 }
                 ConstraintSpecKind::PrimaryKey { .. } => primaries.push(s),
-                ConstraintSpecKind::UsingIndex { .. } => uniques.push(s),
                 ConstraintSpecKind::Unique { .. } => uniques.push(s),
                 ConstraintSpecKind::ForeignKey { .. } => fks.push(s),
             }

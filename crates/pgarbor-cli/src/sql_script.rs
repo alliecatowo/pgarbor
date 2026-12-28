@@ -266,8 +266,8 @@ impl ScriptSplitter {
         self.line_no = self.line_no.saturating_add(1);
         if let Some(data) = &mut self.copy_data {
             if line.trim_end_matches(['\n', '\r']) == "\\." {
-                let bytes = match self.copy_data.take() { Some(bytes) => bytes, None => Vec::new() };
-                let text = match self.copy_sql.take() { Some(text) => text, None => String::new() };
+                let bytes = self.copy_data.take().unwrap_or_default();
+                let text = self.copy_sql.take().unwrap_or_default();
                 self.buf.clear();
                 self.item_no += 1;
                 let mut items = vec![ScriptItem { kind: ItemKind::CopyFromStdin { data: bytes }, text, line: self.start_line, index: self.item_no }];

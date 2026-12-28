@@ -412,7 +412,7 @@ fn an_xid_assigned_after_a_snapshot_is_outside_it() {
     let (sa, sb) = (session(&e, "main"), session(&e, "main"));
     let mut writer = begin(&e, &sa, IsolationLevel::ReadCommitted);
     let mut asker = begin(&e, &sa, IsolationLevel::ReadCommitted);
-    let mut reader = begin(&e, &sb, IsolationLevel::RepeatableRead);
+    let reader = begin(&e, &sb, IsolationLevel::RepeatableRead);
     let snapshot = reader.xid_snapshot();
     assert_eq!(asker.xid(), None);
     let asked = asker.request_xid();

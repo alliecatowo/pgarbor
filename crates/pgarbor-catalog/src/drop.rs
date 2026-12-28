@@ -658,7 +658,6 @@ impl<'a> CatalogTxn<'a> {
                 | ObjClass::Language
                 | ObjClass::Transform
                 | ObjClass::Conversion
-                | ObjClass::EventTrigger
                 | ObjClass::Publication
                 | ObjClass::PublicationRel
                 | ObjClass::PublicationNamespace

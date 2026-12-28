@@ -233,7 +233,7 @@ impl PlannerInfo {
             Kind::Left | Kind::Anti => dummy1 || constant_false(&self.p, true),
             Kind::Full => (dummy1 && dummy2) || constant_false(&self.p, true),
         };
-        let mut both = |s: &mut PlannerInfo, forward: JoinType, backward: JoinType| -> Result<()> {
+        let both = |s: &mut PlannerInfo, forward: JoinType, backward: JoinType| -> Result<()> {
             s.add_paths_to_joinrel(st, joinrel, rel1, rel2, forward, sjinfo, restrictlist)?;
             s.add_paths_to_joinrel(st, joinrel, rel2, rel1, backward, sjinfo, restrictlist)
         };

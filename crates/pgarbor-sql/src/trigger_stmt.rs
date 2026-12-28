@@ -1,7 +1,7 @@
 //! AST of the trigger statements parsed by `parser_trigger` (amendment
 //! triggers-01). Names are kept as written so the binder folds and truncates them; positions are
 //! 1-based character positions.
-use pgarbor_catalog::model::{TriggerEnabled, TriggerEvent, TriggerTiming};
+use pgarbor_catalog::model::{TriggerEvent, TriggerTiming};
 use sqlparser::ast::{Expr, Ident, ObjectName};
 
 /// `CREATE [OR REPLACE] [CONSTRAINT] TRIGGER`.

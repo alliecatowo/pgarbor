@@ -15,9 +15,9 @@ use super::returning::null_unless_row;
 use super::rule_walk::{walk_expr, walk_stmt};
 use super::target_table::DmlKind;
 use crate::ir::{
-    AccessNeeded, Assignment, BoolExpr, BoolOp, BoolTestKind, BooleanTest, BoundCte, BoundExpr, BoundInsert, BoundMerge, BoundQuery,
+    AccessNeeded, Assignment, BoolExpr, BoolOp, BoolTestKind, BooleanTest, BoundCte, BoundExpr, BoundInsert, BoundQuery,
     BoundRewritten, BoundSelect, BoundStatement, BoundValues, ColumnOrigin, CteBody, ExprKind, FromItem, InsertSource,
-    MergeActionKind, OutputColumn, Overriding, PseudoRelation, QueryBody, RangeColumn, RangeEntry, RangeKind, RowExpr, RulePrivilege,
+    OutputColumn, Overriding, PseudoRelation, QueryBody, RangeColumn, RangeEntry, RangeKind, RowExpr, RulePrivilege,
     TargetEntry, TargetTable,
 };
 

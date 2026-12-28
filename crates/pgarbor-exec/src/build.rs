@@ -27,7 +27,7 @@ use pgarbor_types::TypeId;
 
 use crate::trigger_stats::TriggerStats;
 use crate::context::ExecContext;
-use crate::runtime::{Executor, Instrumented, PlanStream, RowSource, Runtime, SubPlanRt};
+use crate::runtime::{Instrumented, PlanStream, RowSource, Runtime, SubPlanRt};
 use crate::store_space::{NodeStores, SharedStore, StoreSpace};
 use crate::tabledesc::{table_desc, TableDesc};
 use crate::{
@@ -292,7 +292,7 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
         pruned => pruned?,
     };
     let plan: &Plan = &pruned;
-    let (root, mut rt, relations, locks_rows, looks_again) = {
+    let (root, rt, relations, locks_rows, looks_again) = {
         let mut b = BuildCtx::new(plan, cx);
         let root = b.child(&plan.root)?;
         let mut rt = Runtime::default();

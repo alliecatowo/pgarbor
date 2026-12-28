@@ -7,8 +7,8 @@ use pgarbor_catalog::index_am::opclass_family;
 use pgarbor_catalog::model::{acl_mode, IndexKey, RelKind};
 use pgarbor_common::{Oid, Result, FIRST_NORMAL_OID};
 use pgarbor_sql::ir::{
-    BoolExpr, BoolOp, BoolTestKind, BoundExpr, BoundMerge, BoundValues, ColumnRef, ExprKind, FromItem, JoinKind, MergeActionKind,
-    MergeMatchKind, NullTest, RangeEntry, RangeKind, RulePrivilege, SubLinkKind,
+    BoolExpr, BoolOp, BoolTestKind, BoundExpr, BoundMerge, BoundValues, ColumnRef, ExprKind, FromItem, MergeActionKind,
+    MergeMatchKind, NullTest, RangeEntry, RulePrivilege, SubLinkKind,
 };
 use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_types::TypeId;
@@ -1067,11 +1067,6 @@ impl Problem {
         self.needed_order.iter().copied().filter(move |(e, _)| relids.has(*e))
     }
 
-    /// Whether the rows of the members have a volatile column.
-    pub fn returns_volatile(&self, relids: Relids) -> bool {
-        relids.iter().filter_map(|id| self.entry(id)).any(|e| e.node.as_ref().is_some_and(crate::join::reads_volatile))
-    }
-
     /// The conditions go to the scans, and what is not a table is planned.
     /// Conditions on entry `id` alone that follow from an `OR` condition joining it with others, when every arm of the
     /// `OR` has some (PG `extract_restriction_or_clauses`). With each, the condition it came from.
@@ -1867,7 +1862,7 @@ pub(crate) fn find_dependent_phvs(p: &Problem, varno: u32, baserels: Relids) -> 
 mod tests {
     use super::*;
     use pgarbor_catalog::model::RelKind;
-    use pgarbor_sql::ir::{AccessNeeded, BoundMergeWhen, JoinItem, JoinKind, RangeEntry, TargetTable};
+    use pgarbor_sql::ir::{AccessNeeded, BoundMergeWhen, JoinItem, JoinKind, RangeEntry, RangeKind, TargetTable};
     use pgarbor_types::Datum;
 
     fn dummy_table() -> TargetTable {

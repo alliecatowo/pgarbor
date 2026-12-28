@@ -71,7 +71,6 @@ use super::expr_ops::make_op;
 use super::literal::bind_typed_string;
 use crate::diag;
 use crate::ir::{
-    QueryBody, RangeKind,
     ColumnRef, ArrayExpr, BoundExpr, CaseArm, CaseExpr, CoercionForm, CollateExpr, ExprKind, FieldSelect, MinMaxExpr,
     NullIfExpr, OpExpr, RowExpr, SubscriptExpr, SubscriptItem,
 };

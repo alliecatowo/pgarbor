@@ -90,6 +90,7 @@ use crate::txn::kv_scan_vec;
 type Entry = (Vec<u8>, Vec<u8>);
 
 /// Attribute numbers (1-based) of the slots flagged in `needed` (`needed[i]` = attnum `i + 1`).
+#[cfg(test)]
 pub(crate) fn needed_attnums(needed: &[bool]) -> Vec<i16> {
     let mut out = Vec::new();
     for (i, flag) in needed.iter().enumerate() {
@@ -722,7 +723,6 @@ struct IndexScanSource {
     with_rowid: bool,
     /// System columns after the identity slot ([`crate::rowver`]).
     system: Vec<i16>,
-    needed: Option<Vec<bool>>,
     /// Position in `td.indexes` of the index whose entries give the rows of an index-only scan.
     entries: Option<usize>,
     /// Counts the rows PostgreSQL would fetch from the heap (EXPLAIN ANALYZE of an index-only scan).
@@ -1406,7 +1406,6 @@ fn index_scan_source(n: &IndexScan, b: &mut BuildCtx) -> Result<IndexScanSource>
         backward: matches!(n.direction, ScanDirection::Backward),
         with_rowid: n.with_rowid,
         system: n.system.clone(),
-        needed: needed_mask(&n.needed),
         entries,
         visibility: None,
         marked: false,

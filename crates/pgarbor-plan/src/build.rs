@@ -67,7 +67,6 @@ use crate::context::PlannerState;
 use crate::cte;
 use crate::join;
 use crate::logical::{LockedTable, LogicalJoin, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, Policy, ScanReads, ScanSource};
-use crate::narrow;
 use crate::row_marks;
 use crate::plan::{FunctionItem, JoinType, OutCol, TableRef};
 use crate::pushdown;

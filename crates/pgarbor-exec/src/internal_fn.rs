@@ -21,7 +21,7 @@ use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::context::ExecContext;
-use crate::eval_call::{with_collated_ctx, with_func_ctx};
+use crate::eval_call::with_collated_ctx;
 use crate::plfunc::CallOutput;
 use crate::runtime::{Executor, Runtime};
 use crate::session_fns;

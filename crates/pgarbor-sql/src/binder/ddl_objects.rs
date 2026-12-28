@@ -439,7 +439,7 @@ pub fn bind_create_sequence(
     options: &[SequenceOptionAst],
 ) -> Result<BoundStatement> {
     let pos = obj_pos(b, name);
-    let (schema, seq_name, qpos) = target_name(b, name)?;
+    let (schema, seq_name, _qpos) = target_name(b, name)?;
     let written = if temporary {
         Persistence::Temp
     } else if unlogged {

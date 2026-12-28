@@ -48,8 +48,6 @@ use std::cmp::Ordering;
 
 const LEASE: &str = "TYP-43";
 
-/// Database encoding id (PG `PG_UTF8`). `getdatabaseencoding()` is always UTF8 in PGArbor.
-
 // Encoding tables generated from PG 18.6 `common/encnames.c`, `common/wchar.c` and `include/mb/pg_wchar.h`.
 /// `pg_enc2name_tbl` (id = enum index in pg_wchar.h): (canonical name, maxmblen).
 pub(crate) const ENCODINGS: [(&str, i32); 42] = [

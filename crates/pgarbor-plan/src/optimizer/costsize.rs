@@ -602,7 +602,6 @@ fn ranges_disjoint(left: &join_size::Values<'_>, right: &join_size::Values<'_>) 
             run_cost,
             numbuckets: size.numbuckets,
             numbatches: size.numbatches,
-            inner_rows_total,
             ..JoinCostWorkspace::default()
         }
     }

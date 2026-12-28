@@ -18,7 +18,7 @@ use crate::builtin;
 use crate::ddl::schema::check_can_set_role;
 use crate::errors;
 use crate::model::*;
-use crate::snapshot::{CatalogSnapshot, UserTypeRef};
+use crate::snapshot::CatalogSnapshot;
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 

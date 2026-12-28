@@ -480,7 +480,7 @@ mod tests {
             notices: Default::default(),
             functions: Default::default(),
         };
-        let mut st = PlannerState::new(&ctx);
+        let st = PlannerState::new(&ctx);
         let key = |expr: BoundExpr| SortKeySpec { expr, descending: false, nulls_first: false, collation: 0, using_op: None };
         let one = BoundExpr::constant(Datum::Int4(1), TypeId::INT4);
         let col = BoundExpr::column(0, 1, 1, TypeId::INT4);

@@ -74,7 +74,7 @@ use crate::model::{
     acl_mode, Acl, Column, FuncKind, IdentityKind, ObjClass, RelKind, Relation, StoredExpr, TypeDef, TypeObj,
 };
 use crate::snapshot::{CatalogSnapshot, UserTypeRef};
-use pgarbor_common::{Oid, PgError, Result, FIRST_NORMAL_OID};
+use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::catalog_data::{self, ProcKind};
 use pgarbor_types::typmod as pgtypmod;
 use pgarbor_types::{names, oids, registry, Datum, TypeEnv};

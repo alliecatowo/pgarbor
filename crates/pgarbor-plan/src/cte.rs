@@ -394,7 +394,6 @@ fn validate_recursive_union(
             parallel_workers: 0,
         };
         crate::optimizer::prepunion::SetOpSubquery {
-            rtindex,
             processed_tlist: tlist.clone(),
             parse_target_list: tlist,
             has_grouping_or_distinct: false,

@@ -30,22 +30,18 @@ use crate::ir::{BoundCreateTablespace, LargeObjectChange, MoveAllInTablespace};
 use pgarbor_catalog::ddl::tablespace::MovedKind;
 use pgarbor_catalog::model::ObjClass;
 use pgarbor_catalog::ddl::alter_column::ColumnAttribute;
-use pgarbor_catalog::ddl::function::FunctionChanges;
 use pgarbor_catalog::ddl::spec::{DomainConstraintSpec, RoleChanges, RoleMembersChange, SeqBound, SequenceOptions};
 use pgarbor_catalog::ddl::typedef::EnumPosition;
-use pgarbor_catalog::model::{FuncKind, FuncVolatility, ObjectAddress, RelKind, TypeDef};
+use pgarbor_catalog::model::{ObjectAddress, RelKind, TypeDef};
 use pgarbor_catalog::snapshot::{ClassRef, UserTypeRef};
 use pgarbor_catalog::{errors, CatalogEnv, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
-use pgarbor_types::catalog_data::ProcKind;
 use pgarbor_types::{oids, Datum, TypeId};
 use sqlparser::ast::{
-    AlterFunctionAction, AlterFunctionKind, AlterFunctionOperation, AlterRoleOperation, AlterSchemaOperation,
-    AlterTypeAddValuePosition, AlterTypeOperation, AlterTypeRename, AlterUser, Expr, FunctionBehavior,
-    FunctionCalledOnNull, FunctionParallel, FunctionSecurity, FunctionSetValue, Ident, ObjectName, ObjectNamePart,
-    Owner, Statement, UnaryOperator, Value, ValueWithSpan,
+    AlterRoleOperation, AlterSchemaOperation, AlterTypeAddValuePosition, AlterTypeOperation, AlterTypeRename,
+    AlterUser, Expr, Ident, ObjectName, ObjectNamePart, Owner, Statement, Value, ValueWithSpan,
 };
-use sqlparser::ast::{ArgMode as AstArgMode, SequenceOptions as AstSequenceOption};
+use sqlparser::ast::SequenceOptions as AstSequenceOption;
 use sqlparser::tokenizer::Span;
 
 use super::context::{Binder, ExprCtx};
@@ -877,21 +873,6 @@ fn bind_name(b: &mut Binder, name: &ObjectName) -> Result<QualName> {
     Ok(qn)
 }
 
-/// Folded text of a dotted object name (`a.b.c`); function-call name parts are not allowed here.
-fn object_name_text(b: &mut Binder, name: &ObjectName) -> Result<String> {
-    let mut parts: Vec<String> = Vec::with_capacity(name.0.len());
-    for p in &name.0 {
-        match p {
-            ObjectNamePart::Identifier(id) => parts.push(b.ident(id)),
-            ObjectNamePart::Function(_) => return Err(unsupported("function call in an object name")),
-        }
-    }
-    if parts.is_empty() {
-        return Err(PgError::syntax("syntax error at end of input", None));
-    }
-    Ok(parts.join("."))
-}
-
 /// `OWNER TO` target: a role name, or CURRENT_USER / CURRENT_ROLE / SESSION_USER.
 fn owner_role(b: &mut Binder, owner: &Owner) -> Result<Oid> {
     match owner {
@@ -929,40 +910,6 @@ fn note_option(seen: &mut Vec<&'static str>, key: &'static str) -> Result<()> {
     }
     seen.push(key);
     Ok(())
-}
-
-/// Text of a literal option value (string, number, boolean, signed number).
-fn literal_text(e: &Expr) -> Option<String> {
-    match e {
-        Expr::Value(ValueWithSpan { value, .. }) => match value {
-            Value::SingleQuotedString(s) => Some(s.clone()),
-            Value::Number(n, _) => Some(n.clone()),
-            Value::Boolean(v) => Some(if *v { "true".to_string() } else { "false".to_string() }),
-            _ => None,
-        },
-        _ => number_text(e),
-    }
-}
-
-/// Text of a numeric literal, optionally with a leading minus sign.
-fn number_text(e: &Expr) -> Option<String> {
-    match e {
-        Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. }) => Some(n.clone()),
-        Expr::UnaryOp { op: UnaryOperator::Minus, expr } => match expr.as_ref() {
-            Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. }) => Some(format!("-{n}")),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn positive_number(e: &Expr, msg: &str) -> Result<f64> {
-    let text = number_text(e).ok_or_else(|| diag::syntax_error_near(&e.to_string(), None))?;
-    let v: f64 = text.parse().map_err(|_| diag::syntax_error_near(&text, None))?;
-    if v <= 0.0 {
-        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, msg));
-    }
-    Ok(v)
 }
 
 /// `timestamptz` input of a VALID UNTIL string, as microseconds since 2000-01-01 UTC.
@@ -1555,6 +1502,19 @@ fn alter_sequence_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlparser::ast::UnaryOperator;
+
+    /// Text of a numeric literal, optionally with a leading minus sign.
+    fn number_text(e: &Expr) -> Option<String> {
+        match e {
+            Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. }) => Some(n.clone()),
+            Expr::UnaryOp { op: UnaryOperator::Minus, expr } => match expr.as_ref() {
+                Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. }) => Some(format!("-{n}")),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 
     #[test]
     fn sequence_defaults_follow_init_params() {

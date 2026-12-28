@@ -36,7 +36,6 @@
 //! A target with inheritance members reads an `Append` of such scans, each under a projection to the target's
 //! layout, or the only one that pruning left: `EpqPolicy::members` has the quals of each member.
 //! MERGE tests a changed row, of the target or a member, with its own join condition (`lock_merge_target`).
-use crate::recheck::Recheck;
 use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 

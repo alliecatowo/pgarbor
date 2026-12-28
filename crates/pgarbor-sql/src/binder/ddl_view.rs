@@ -35,15 +35,14 @@ use std::collections::HashSet;
 use pgarbor_catalog::model::{acl_mode, Persistence};
 use pgarbor_catalog::ddl::spec::{ColumnSpec, ViewSpec};
 use pgarbor_catalog::snapshot::ClassRef;
-use pgarbor_catalog::{ObjClass, ObjectAddress, RelKind, StoredExpr};
-use pgarbor_common::{PgError, Result, SqlState, FIRST_NORMAL_OID};
+use pgarbor_catalog::{ObjClass, RelKind, StoredExpr};
+use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::{oids, TypeId};
 use sqlparser::ast::{CreateTableOptions, CreateView, Expr, ObjectName, Query, SetExpr, SqlOption, Statement, Value};
 
 use super::context::Binder;
-use super::rights::require_maintain;
 use super::select::bind_subselect;
-use crate::deparse::query::{deparse_stored_viewdef, deparse_viewdef, query_casts, query_xml_names, view_dependencies};
+use crate::deparse::query::{deparse_stored_viewdef, query_casts, query_xml_names, view_dependencies};
 use crate::deparse::DeparseOptions;
 use crate::diag;
 use crate::ir::{BoundCreateView, BoundQuery, BoundStatement, DistinctSpec, ExprKind, FromItem, QueryBody, RangeKind};

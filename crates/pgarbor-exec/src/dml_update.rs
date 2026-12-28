@@ -27,7 +27,6 @@
 //! A target row matched by SEVERAL input rows is updated once (first match): the caller
 //! (`modify`) dedups by rowid before calling.
 use std::borrow::Cow;
-use std::rc::Rc;
 
 use pgarbor_sql::ir::WcoKind;
 use pgarbor_common::{PgError, Result, RowHeader, SqlState};
@@ -44,7 +43,6 @@ use crate::after;
 use crate::index_maint;
 use crate::rowstore::{self, RowLock};
 use crate::context::ExecContext;
-use crate::recheck::Recheck;
 use crate::runtime::Executor;
 use crate::tabledesc::TableDesc;
 

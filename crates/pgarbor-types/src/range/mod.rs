@@ -21,9 +21,6 @@ pub(crate) mod funcs;
 pub(crate) mod io;
 pub mod period;
 
-/// Lease ID of range behavior PGArbor does not implement.
-const LEASE: &str = "TYP-RANGE";
-
 /// One end of a range.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]

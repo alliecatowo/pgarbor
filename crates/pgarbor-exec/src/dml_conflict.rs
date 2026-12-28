@@ -25,10 +25,9 @@
 //!      heap write, index update, FK hooks); `state.touched.insert(rowid)`; result `Updated`.
 //! The row lock taken by `find_conflict` is released only at transaction end (PG keeps it too).
 use pgarbor_common::{Oid, PgError, Result};
-use pgarbor_core::IsolationLevel;
 use pgarbor_plan::plan::{ConflictPlanAction, ConflictSpec};
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::Datum;
 use std::collections::{HashMap, HashSet};
 
 use pgarbor_core::locks::LockMode;

@@ -204,7 +204,7 @@ pub(super) fn expand_merge(m: &mut BoundMerge, range_table: &mut [RangeEntry], e
     walk_from(&mut m.source, 0, &mut put)?;
     walk_expr(&mut m.join_condition, 0, &mut put)?;
     for when in &mut m.whens {
-        for e in &mut when.condition {
+        if let Some(e) = &mut when.condition {
             walk_expr(e, 0, &mut put)?;
         }
         match &mut when.action {

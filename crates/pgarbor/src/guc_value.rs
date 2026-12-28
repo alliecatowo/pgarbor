@@ -589,8 +589,6 @@ pub fn normalize(def: &GucDef, text: &str) -> Result<String> {
     }
 }
 
-/// A plain lower-case identifier that needs no quoting in a list value.
-
 /// A numeric literal (`[+-]digits[.digits]`), which passes through unquoted.
 fn is_numeric_literal(s: &str) -> bool {
     let t = s.strip_prefix('-').or_else(|| s.strip_prefix('+')).unwrap_or(s);

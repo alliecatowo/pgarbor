@@ -284,7 +284,7 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         && source_lp.vars.is_empty()
         && !source_lp.rels.iter().any(|rt| st.computed.contains_key(&(level, *rt)))
         && matches!(&source_lp.node, LogicalNode::Scan(s) if matches!(s.source, ScanSource::OneRow) && s.quals.is_empty());
-    let mut input = if bare_one_row {
+    let input = if bare_one_row {
         let target_lp = pushdown::push_down_quals(st, target_lp, quals)?;
         let scan_node = planner::plan_logical(st, &target_lp)?;
         // Wrap the physical scan directly so `ROWID_ATTNUM` appended by `SeqScan`/`IndexScan` is preserved

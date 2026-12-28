@@ -42,7 +42,7 @@
 //! First successful write (TxnKv put/delete) sets `wrote = true` and the session activity
 //! `backend_xid = Some(id)`.
 pub use pgarbor_storage::WriteBatch;
-use crate::engine::{BranchHead, Engine};
+use crate::engine::Engine;
 use crate::error;
 use crate::later::LaterCatalog;
 use crate::locks::mode::LockMode;
@@ -1676,13 +1676,6 @@ fn now_unix_us() -> u64 {
     pgarbor_common::time::SystemTime::now()
         .duration_since(pgarbor_common::time::UNIX_EPOCH)
         .map(|d| d.as_micros() as u64)
-        .unwrap_or(0)
-}
-
-fn now_unix_ms() -> u64 {
-    pgarbor_common::time::SystemTime::now()
-        .duration_since(pgarbor_common::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 

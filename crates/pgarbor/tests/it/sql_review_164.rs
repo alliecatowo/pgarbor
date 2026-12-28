@@ -445,7 +445,7 @@ fn a_user_operator_named_like_a_comparison_bounds_no_index_scan() {
 }
  #[test]
  fn arbiter_predicate_need_only_imply_the_index_predicate() {
-     let db = Database::in_memory().expect("create");
+     let _db = Database::in_memory().expect("create");
 }
 
 #[test]

@@ -13,8 +13,6 @@ use crate::context::ExecContext;
 use crate::cursors::{self, Direction};
 use crate::{spi, Executor};
 
-const LEASE: &str = "w3b-006";
-
 pub fn handles(name: &str) -> bool {
     pgarbor_types::func::XML_MAPPING_PROCS.contains(&name)
 }

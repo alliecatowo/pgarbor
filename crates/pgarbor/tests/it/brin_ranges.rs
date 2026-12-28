@@ -12,7 +12,6 @@ fn count(out: Vec<Vec<Datum>>) -> i64 {
         // The summarize functions return `integer`, `count(*)` returns `bigint`.
         Some(Datum::Int4(n)) => i64::from(*n),
         Some(Datum::Int8(n)) => *n,
-        Some(Datum::Int4(n)) => i64::from(*n),
         other => panic!("not a count: {other:?}"),
     }
 }

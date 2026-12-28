@@ -43,7 +43,6 @@ use pgarbor_types::{Datum, TypeId};
 
 use crate::context::PlannerState;
 use pgarbor_catalog::CatalogEnv;
-use crate::index::strip_collate;
 use crate::logical::{LogicalFilter, LogicalJoin, LogicalNode, LogicalPlan};
 use crate::plan::JoinType;
 use crate::simplify::split_conjuncts;

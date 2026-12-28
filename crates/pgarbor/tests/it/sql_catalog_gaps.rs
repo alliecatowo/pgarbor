@@ -139,7 +139,7 @@ fn toast_relations_keep_their_own_versions() {
     let mut s = session(&db, "main");
     execute(&mut s, "CREATE ROLE r");
     execute(&mut s, "CREATE TABLE t (a text)");
-    let mut versions = |s: &mut _, table: &str| {
+    let versions = |s: &mut _, table: &str| {
         let toast = format!("(SELECT reltoastrelid FROM pg_class WHERE oid = '{table}'::regclass)");
         rows(s, &format!("SELECT xmin::text FROM pg_class WHERE oid = {toast} UNION ALL \
             SELECT c.xmin::text FROM pg_class c, pg_index i WHERE c.oid = i.indexrelid AND i.indrelid = {toast}"))

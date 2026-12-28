@@ -717,7 +717,7 @@ impl PlannerInfo {
     ) -> Result<Path> {
         let (joinrestrictinfo, rows) = self.get_joinrel_parampathinfo(st, joinrel, outer, inner, extra.sjinfo, required_outer, extra.restrictlist.to_vec())?;
         let join = JoinPath { jointype, inner_unique: extra.inner_unique, outer: Rc::clone(outer), inner: Rc::clone(inner), joinrestrictinfo };
-        let node = PathNode::HashJoin(HashPath { join, hashclauses, num_batches: workspace.numbatches });
+        let node = PathNode::HashJoin(HashPath { join, hashclauses });
         let mut path = self.join_path(joinrel, node, required_outer, Vec::new());
         path.parallel_aware = self.rels[joinrel].consider_parallel && parallel_hash;
         path.rows = rows;

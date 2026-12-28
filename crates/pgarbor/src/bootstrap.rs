@@ -332,7 +332,7 @@ fn build_session(
     notices.splice(0..0, collation);
     let user_oid = apply_login_role(&guc, snapshot, role, database).map_err(fatal)?;
     let seed = rng_seed()?;
-    let mut session = Session {
+    let session = Session {
         kept_members: Default::default(),
         db: db.clone(),
         handle,

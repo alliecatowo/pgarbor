@@ -16,7 +16,7 @@
 //! - `mode()` is streaming: sorted input means equal values form runs.
 //! - Hypothetical-set aggregates keep every row (NULLs included, as PG does). The sort direction and
 //!   NULLS placement of each WITHIN GROUP column come from `AggSpec::sort_orders`.
-use super::{AggSpec, AggState, SortOrder};
+use super::{AggSpec, AggState};
 use crate::array::Array;
 use crate::catalog_data::BuiltinAggregate;
 use crate::compare;
@@ -519,6 +519,7 @@ impl AggState for HypoState {
 
 #[cfg(test)]
 mod tests {
+    use super::super::SortOrder;
     use super::*;
     use crate::context::{IoConfig, TestSession};
     use crate::oids;

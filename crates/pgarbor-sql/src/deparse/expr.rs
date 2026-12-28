@@ -72,7 +72,7 @@ use pgarbor_types::resolve::func::{resolve_function, FuncCall};
 use pgarbor_types::resolve::oper::resolve_operator;
 use pgarbor_types::catalog_data::{self, AggKind};
 use pgarbor_types::text::format::quote_identifier;
-use pgarbor_types::{io, names, oids, registry, Datum, IoConfig, IoCtx, TypeId};
+use pgarbor_types::{io, names, oids, registry, Datum, IoCtx, TypeId};
 
 use super::DeparseCtx;
 use crate::ir::{
@@ -1523,6 +1523,7 @@ mod tests {
     use pgarbor_types::cast::{CastContext, CastPlan};
     use pgarbor_catalog::testing;
     use pgarbor_types::catalog_data::Volatility;
+    use pgarbor_types::IoConfig;
 
     fn op(oid: Oid, name: &str) -> OpRef {
         OpRef { op: oid, proc: 0, name: name.to_string(), volatility: Volatility::Immutable, strict: true, collation: 0 }

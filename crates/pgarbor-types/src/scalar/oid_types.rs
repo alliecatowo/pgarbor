@@ -37,7 +37,7 @@ use crate::catalog_data::BuiltinProc;
 use crate::context::{FuncCtx, IoCtx, RegKind, TypeEnv};
 use crate::datum::{type_mismatch, Datum, TypeId};
 use crate::func::{FuncImpl, ScalarFn};
-use crate::io::{invalid_binary, invalid_input_syntax};
+use crate::io::invalid_input_syntax;
 use crate::names;
 use crate::oids;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -737,13 +737,6 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 
 fn read_be_exact<const N: usize>(buf: &[u8]) -> Result<[u8; N]> {
     crate::io::fixed(buf)
-}
-
-fn read_i32_be(buf: &[u8], pos: &mut usize) -> Option<i32> {
-    let end = pos.checked_add(4)?;
-    let bytes: [u8; 4] = buf.get(*pos..end)?.try_into().ok()?;
-    *pos = end;
-    Some(i32::from_be_bytes(bytes))
 }
 
 /// Binary input for int2vector / oidvector: the 1-D array wire format with lower bound 0.

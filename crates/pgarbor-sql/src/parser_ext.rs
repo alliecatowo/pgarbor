@@ -1058,9 +1058,10 @@ pub(super) fn alters_table_options(tokens: &[TokenWithSpan]) -> bool {
     // OPTIONS starts an action, or follows the column of `ALTER [COLUMN] name`. Elsewhere it is a name: a
     // function in a default or USING expression, the type of an added column, and so on.
     let indexed: Vec<usize> = (0..tokens.len()).filter(|&i| !matches!(tokens[i].token, Token::Whitespace(_))).collect();
-    let mut start = crate::foreign_table::first_alter_action(tokens, &indexed);
+    let first = crate::foreign_table::first_alter_action(tokens, &indexed);
+    let mut start = first;
     let mut depth = 0i32;
-    for k in start..sig.len() {
+    for k in first..sig.len() {
         match &sig[k].token {
             Token::LParen => depth += 1,
             Token::RParen => depth -= 1,
@@ -2026,7 +2027,7 @@ fn object_ref(cx: &mut Cx<'_>) -> Result<ObjectRef> {
                 return Err(cx.fail_here());
             }
         }
-        "LANGUAGE" | "PROCEDURAL" | "TRANSFORM"
+        "TRANSFORM"
         | "DATABASE" | "ROLE" => {
             // Consume the rest of the designator loosely; the binder reports 0A000 for these kinds.
             while !is_eof(&cx.peek()) && !is_word(&cx.peek(), "IS") {
@@ -2249,7 +2250,7 @@ fn stats_relation(cx: &mut Cx<'_>) -> Result<StatsFromAst> {
             return Ok(None);
         }
         if !only {
-            p.consume_token(&Token::Mul);
+            let _ = p.consume_token(&Token::Mul);
         }
         let explicit = p.parse_keyword(sqlparser::keywords::Keyword::AS);
         let alias = if explicit {

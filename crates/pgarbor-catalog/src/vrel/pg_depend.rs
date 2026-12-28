@@ -34,7 +34,7 @@ use crate::builtin::{self, relid, SystemRel, POSTGRES_DATABASE};
 use std::sync::OnceLock;
 use crate::depend::{self, DepEntry, DepGraph, SharedDepKind};
 use crate::env::CatalogEnv;
-use crate::model::{class_oid, DependRow, SharedDependRow, DescriptionKey, DepType, ObjClass, ObjectAddress, RelKind};
+use crate::model::{class_oid, DependRow, SharedDependRow, DescriptionKey, DepType, ObjectAddress, RelKind};
 use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, Result, FIRST_NORMAL_OID};
 use std::collections::BTreeSet;

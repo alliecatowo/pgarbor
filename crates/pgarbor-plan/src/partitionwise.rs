@@ -224,10 +224,7 @@ fn implied_single_table_quals(st: &PlannerState, lp: &LogicalPlan, found: &[Tabl
 }
 
 use pgarbor_catalog::index_am;
-use pgarbor_catalog::model::Relation;
-use pgarbor_types::{oids::DEFAULT_COLLATION, TypeEnv};
 use pgarbor_catalog::partition::{keeps_byte_order, key_items, key_orders};
-use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_sql::ir::{BoolOp, BoundExpr, ColumnRef, ExprKind};
 use pgarbor_types::TypeId;

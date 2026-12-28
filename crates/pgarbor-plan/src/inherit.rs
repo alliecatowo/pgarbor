@@ -32,7 +32,7 @@ use crate::index;
 use crate::narrow;
 use crate::partprune::{PartitionBounds, PruneMember, PruneTree};
 use crate::logical::{LogicalPlan, LogicalScan, Policy, ScanReads, ScanSource};
-use crate::plan::{AppendNode, ChangedMember, NodeKind, OutCol, PlanNode, ProjectNode, ResultNode, TableRef, UnscannedRelation};
+use crate::plan::{ChangedMember, NodeKind, OutCol, PlanNode, ProjectNode, ResultNode, TableRef, UnscannedRelation};
 use crate::planner::rowid_slot;
 use crate::proof;
 use crate::prune;
@@ -819,23 +819,6 @@ pub(crate) fn no_rows(st: &PlannerState, vars: Vec<BoundExpr>, out: Vec<OutCol>)
     node.vars = vars;
     node.est.rows = 0.0;
     node
-}
-
-/// All rows of `children`, which stand for the range entries `rels`. One child stands for itself.
-pub(crate) fn append(st: &PlannerState, mut children: Vec<PlanNode>, rels: Vec<u32>, vars: Vec<BoundExpr>, out: Vec<OutCol>) -> Result<PlanNode> {
-    if children.len() == 1 {
-        if let Some(only) = children.pop() {
-            return Ok(only);
-        }
-    }
-    let ests: Vec<_> = children.iter().map(|c| c.est).collect();
-    let rows: f64 = ests.iter().map(|e| e.rows).sum();
-    let width = ests.iter().map(|e| e.width).max().unwrap_or_default();
-    let est = cost::cost_node("append", rows, width, &ests)?;
-    let mut node = st.new_node(NodeKind::Append(AppendNode { children, rels, ..AppendNode::default() }), out);
-    node.vars = vars;
-    node.est = est;
-    Ok(node)
 }
 
 /// The tables that a statement with the range entry `target` as its target changes, with their range entries, as `input`

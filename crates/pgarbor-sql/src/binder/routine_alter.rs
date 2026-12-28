@@ -77,10 +77,9 @@ fn lookup_name(
     Ok(found)
 }
 
-/// A routine named by a command: its OID and the signature to show in messages.
+/// A routine named by a command: its OID.
 pub(super) struct NamedRoutine {
     pub oid: Oid,
-    pub signature: String,
 }
 
 /// PG `LookupFuncWithArgs`. `args` is `None` when no argument list was written.
@@ -149,7 +148,7 @@ pub(super) fn lookup_routine(
     match kind {
         RoutineKind::Function if is_procedure => Err(errors::wrong_routine_kind(&signature, word)),
         RoutineKind::Procedure if !is_procedure => Err(errors::wrong_routine_kind(&signature, word)),
-        _ => Ok(NamedRoutine { oid, signature }),
+        _ => Ok(NamedRoutine { oid }),
     }
 }
 
