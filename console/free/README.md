@@ -16,6 +16,10 @@ Run `mise run wasm` from the root followed by `mise exec -- node console/free/pr
 
 Run `mise exec -- node console/scripts/cloud-sql-check.mjs` from the root against the local pair. This uses disposable accounts and blocks browser WASM to verify server execution. Use `mise run test platform` for engine isolation and quota checks without remote credentials.
 
+## Activity retention
+
+Migration 0003 adds a bounded event table tied to the current workspace. The gateway starts an event and reserves one account request in a D1 batch with the same revision and UTC day. A successful write and its outcome share a second batch. If execution stops before finalization, the pending entry remains unconfirmed. This is operational history, unsuitable for billing or compliance audits. Keep exports private. Event records omit SQL, results, error messages, branch identifiers and credentials.
+
 ## Local verification
 
 From console/free create an ignored .dev.vars file with ORIGIN=http://localhost:8149, a random AUTH_SECRET and a different random GATEWAY. Use local-only credentials. Run these commands in separate terminals after installing console dependencies.

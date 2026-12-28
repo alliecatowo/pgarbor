@@ -15,6 +15,7 @@ import {
 import { AccountSecurity } from "./account-security";
 import CloudSql, { execute } from "./cloud-sql";
 import Console from "./console";
+import CloudActivity from "./cloud-activity";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 type Project = {
@@ -377,6 +378,7 @@ export default function FreeWorkspace() {
                 >
                   Cloud SQL
                 </Button>
+                <CloudActivity owner={user.owner} disabled={busy} />
                 {restored === saved.revision && (
                   <p className="text-sm text-emerald-800" role="status">
                     Restored all branches. Your previous database is in save

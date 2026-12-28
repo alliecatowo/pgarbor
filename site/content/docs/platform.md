@@ -36,6 +36,14 @@ Branch creation, snapshot creation and recovery each save the project immediatel
 
 Each account has 120 Cloud SQL requests per UTC day. Opening the editor loads the branch list and consumes one request. Failed executions also count. The browser editor remains available after the cap. Each batch has a 500 ms CPU budget, 8,192 characters of SQL and up to 16 statement results. The engine returns at most 100 rows per result and rejects large responses before saving. Keep the saved file under 1 MiB. This preview has no persistent Postgres network endpoint.
 
+### Check Cloud SQL activity
+
+Choose **Activity** in Projects or Cloud SQL. The daily request meter follows your account across project deletion and resets at midnight UTC. The file meter covers the current project including its branches and snapshots. A warning appears at 108 of 120 requests. Checking or exporting activity uses no Cloud SQL quota.
+
+The chart shows the current UTC hour and the previous 23 hours. Select a bar to filter by hour. **Errors only** shows failed commands, conflicting writes and unavailable compute. **Refresh** fetches the latest data. **Export JSON** downloads all retained events, including those hidden by your filters. Times in the export are Unix seconds and elapsed durations are milliseconds.
+
+The log keeps up to 240 requests for the current project, starting when activity tracking was enabled. It records operation type, outcome, timing and result row count. SQL text, returned values, error messages and branch names are excluded. A request that started but has no recorded outcome after one minute appears as **Unconfirmed**. Check your saved state before repeating a write. Early rejections such as invalid requests or an already stale revision do not consume compute and stay out of the log. Deleting the project clears its activity.
+
 ### Recover a cloud save
 
 Open **Projects → Save history** to download or restore either of the two previous saves. History starts with the next change to your cloud file. Saving identical bytes leaves history unchanged. Each version contains the whole database, including all branches and snapshots. A dropped table or deleted row can still exist in an earlier save.
