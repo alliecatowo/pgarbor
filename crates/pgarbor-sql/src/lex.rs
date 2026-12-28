@@ -22,7 +22,7 @@ pub enum LexKind {
 
 /// Byte spans of the non-whitespace tokens of `text`, in order.
 pub fn lex_spans(text: &str) -> Vec<(Range<usize>, LexKind)> {
-    let mut tokens = Vec::new();
+    let mut tokens = Vec::with_capacity((text.len() / 4).min(1024));
     let failed = Tokenizer::new(&PostgreSqlDialect {}, text)
         .tokenize_with_location_into_buf(&mut tokens)
         .is_err();
@@ -71,6 +71,7 @@ pub fn lex_spans(text: &str) -> Vec<(Range<usize>, LexKind)> {
 /// Forward-only conversion from the tokenizer's 1-based line/column (in chars) to byte offsets.
 struct Offsets<'a> {
     text: &'a str,
+    is_ascii: bool,
     byte: usize,
     line: u64,
     column: u64,
@@ -78,10 +79,24 @@ struct Offsets<'a> {
 
 impl<'a> Offsets<'a> {
     fn new(text: &'a str) -> Self {
-        Offsets { text, byte: 0, line: 1, column: 1 }
+        Offsets { text, is_ascii: text.is_ascii(), byte: 0, line: 1, column: 1 }
     }
 
     fn byte(&mut self, at: Location) -> usize {
+        if self.is_ascii {
+            let bytes = self.text.as_bytes();
+            while (self.line, self.column) < (at.line, at.column) {
+                let Some(&b) = bytes.get(self.byte) else { break };
+                self.byte += 1;
+                if b == b'\n' {
+                    self.line += 1;
+                    self.column = 1;
+                } else {
+                    self.column += 1;
+                }
+            }
+            return self.byte;
+        }
         while (self.line, self.column) < (at.line, at.column) {
             let Some(ch) = self.text.get(self.byte..).and_then(|rest| rest.chars().next()) else { break };
             self.byte += ch.len_utf8();
