@@ -30,7 +30,7 @@ pub struct Var {
     pub cursor: Option<Rc<CursorDecl>>,
     /// The composite type the value is of, with its definition when the value was assigned: the declared type
     /// of a row variable, that of the value in a record variable. `None` for an anonymous row.
-    pub layout: Option<RowLayout>,
+    pub(crate) layout: Option<RowLayout>,
     /// Retained `(type_oid, natts, version)` of the composite datum last assigned to this variable,
     /// used to detect outdated descriptors on subsequent reassignment (PG `exec_move_row_from_datum`).
     pub retained: Option<(Oid, usize, u64)>,
@@ -170,7 +170,7 @@ impl Interp {
             next.set(id + 1);
             id
         });
-        let mut interp = Interp {
+        let interp = Interp {
             frame_id,
             sig,
             fname,

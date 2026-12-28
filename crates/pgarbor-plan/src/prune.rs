@@ -21,7 +21,6 @@ use crate::plan::{NodeKind, PlanNode};
 use pgarbor_catalog::CatalogEnv;
 use crate::partprune::{self, PartitionBounds, PruneCalls, PruneStep, PruneValue};
 use crate::proof;
-use crate::pushdown::is_volatile;
 use crate::simplify::{fold_call, simplify_expr, simplify_node, split_conjuncts};
 
 /// `pg_collation` row `default`.

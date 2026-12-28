@@ -1,5 +1,4 @@
 //! Statement execution (PG `exec_stmt_*`).
-use std::cell::Cell;
 use std::rc::Rc;
 
 use pgarbor_catalog::model::Function;

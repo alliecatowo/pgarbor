@@ -33,7 +33,7 @@ fn commit_is_refused_in_a_query_loop_that_changes_data() {
         .expect("read-only loop");
     let cursor = "DO $do$ DECLARE c CURSOR FOR WITH d AS (INSERT INTO t VALUES (4) RETURNING a) SELECT * FROM d; \
                   BEGIN FOR r IN c LOOP COMMIT; END LOOP; END $do$";
-    let err = s.simple_query(cursor).expect_err("cursor loop portal writes");
+    let _err = s.simple_query(cursor).expect_err("cursor loop portal writes");
 }
 
 #[test]

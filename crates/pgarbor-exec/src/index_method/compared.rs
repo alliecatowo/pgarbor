@@ -34,7 +34,6 @@ use pgarbor_types::keycodec::{self, KeyColumn};
 use pgarbor_types::{tuple, Datum, TypeId};
 
 use super::{keys_of, query_scan};
-use crate::error;
 use crate::eval_call::call_operator;
 use crate::exclusion;
 use crate::index_key::{self, entry_value, index_prefix, rowid_of_entry_value};

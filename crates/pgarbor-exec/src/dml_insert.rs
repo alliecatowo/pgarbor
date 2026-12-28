@@ -274,7 +274,7 @@ fn match_nextval_default(expr: &BoundExpr) -> Option<(Oid, bool, TypeId)> {
 
 enum BulkDefault {
     Const(usize, Datum),
-    Nextval { slot: usize, seq_oid: Oid, identity: bool, target_ty: TypeId },
+    Nextval { slot: usize, seq_oid: Oid, target_ty: TypeId },
 }
 
 #[derive(Clone, Copy)]
@@ -1027,7 +1027,7 @@ pub(crate) fn insert_rows_bulk(
                 if !ex.txn().lock_relation(seq_oid, LockMode::RowExclusive, WaitPolicy::Block)? {
                     return Ok(None);
                 }
-                defaults.push(BulkDefault::Nextval { slot, seq_oid, identity, target_ty });
+                defaults.push(BulkDefault::Nextval { slot, seq_oid, target_ty });
             }
         }
     }

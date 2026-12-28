@@ -585,7 +585,6 @@ fn rtable_explain_order(
 /// number. Entries are named in query-level (`rtable`) order, then by their place within the level.
 pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
     let root_level = root.level;
-    let mut skip_append_rels: HashSet<*const PlanNode> = HashSet::new();
     let (root_entries, primary, union_all_primary, deferred, cte_entries, subplan_entries) = {
         let mut collector = NameCollector {
             st,
@@ -700,7 +699,6 @@ pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
                 break;
             }
         }
-        skip_append_rels = collector.skip_append_rels;
         (
             collector.root_entries,
             collector.primary,
@@ -710,7 +708,6 @@ pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
             collector.subplan_entries,
         )
     };
-    let _ = skip_append_rels;
     // How often a number was put behind each name.
     let mut names: HashMap<String, u32> = HashMap::new();
     let mut given: HashMap<(u32, u32), String> = HashMap::new();

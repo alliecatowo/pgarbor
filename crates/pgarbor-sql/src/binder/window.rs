@@ -37,7 +37,7 @@
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::resolve::coerce::can_coerce_type;
-use pgarbor_types::{compare, oids, registry, Datum, TypeEnv, TypeId};
+use pgarbor_types::{compare, oids, TypeEnv, TypeId};
 use crate::source::SourceMap;
 use sqlparser::tokenizer::Span;
 use sqlparser::ast::{
@@ -239,7 +239,6 @@ fn find_named_index(b: &Binder, name: &str) -> Result<Option<usize>> {
 pub fn bind_window_clause(b: &mut Binder, named: &[NamedWindowDefinition]) -> Result<()> {
     for def in named {
         let NamedWindowDefinition(name_ident, expr) = def;
-        let name_pos = b.pos_span(name_ident.span);
         let name_span = name_ident.span;
         let name = b.ident(name_ident);
         if find_named_index(b, &name)?.is_some() {

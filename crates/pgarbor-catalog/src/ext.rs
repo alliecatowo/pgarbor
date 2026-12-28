@@ -1498,7 +1498,6 @@ impl CatalogEnv {
 /// `getObjectDescription` for the extensibility classes (and collations/casts/extensions, builtin or
 /// user). `None` when `addr.class` is not one of them; `Some(None)` when the object is missing.
 pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Option<String>>> {
-    use pgarbor_types::names::format_type;
     let oid = addr.oid;
     let s = match addr.class {
         ObjClass::Operator => env.format_operator(oid).map(|o| format!("operator {o}")),

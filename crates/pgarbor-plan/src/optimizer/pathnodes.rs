@@ -378,7 +378,6 @@ pub(crate) struct MergePath {
 pub(crate) struct HashPath {
     pub join: JoinPath,
     pub hashclauses: Vec<usize>,
-    pub num_batches: f64,
 }
 
 impl Path {
@@ -453,7 +452,6 @@ pub(crate) struct JoinCostWorkspace {
     pub inner_skip_rows: f64,
     pub numbuckets: f64,
     pub numbatches: f64,
-    pub inner_rows_total: f64,
 }
 
 /// `PlannerInfo`, for the FROM clause of one query level.

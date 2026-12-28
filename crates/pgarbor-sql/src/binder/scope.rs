@@ -45,7 +45,6 @@
 use pgarbor_catalog::model::RelKind;
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_common::{PgError, Result, SqlState};
-use pgarbor_types::anon_record::record_type;
 use pgarbor_types::cast::{CastContext, CastPlan, CastStep};
 use pgarbor_types::TypeId;
 
@@ -725,7 +724,7 @@ fn finalize(b: &mut Binder, found: Found, pos: Option<u32>) -> Result<ResolvedCo
 }
 
 /// Look `name` up among the columns of one namespace item. `Ok(None)` when absent.
-fn item_column(b: &Binder, scope: &QueryScope, level: usize, item: &NsItem, name: &str, pos: Option<u32>) -> Result<Option<Found>> {
+fn item_column(_b: &Binder, scope: &QueryScope, level: usize, item: &NsItem, name: &str, pos: Option<u32>) -> Result<Option<Found>> {
     let mut hit: Option<(usize, &NsColumn)> = None;
     for (i, col) in item.columns.iter().enumerate() {
         if col.dropped || col.name != name {
@@ -981,7 +980,7 @@ pub(super) fn whole_row_qualified(b: &mut Binder, schema: Option<&str>, name: &s
     let Some((level, ii)) = find_rel_item(b, schema, name, pos)? else {
         return Ok(None);
     };
-    let mut whole_of_wrapped = None;
+    let whole_of_wrapped;
     let (refs, alias, expr, origin) = {
         let scope = scope_at(b, level)?;
         let item = scope.namespace.get(ii).ok_or_else(|| PgError::internal("binder: namespace index out of range"))?;

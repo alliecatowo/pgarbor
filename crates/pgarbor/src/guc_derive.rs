@@ -12,7 +12,7 @@
 //! * [`plan_options`]: `pgarbor_plan::PlanOptions` from `enable_seqscan`, `enable_indexscan`,
 //!   `enable_hashjoin`, `enable_mergejoin`, `enable_nestloop`, `enable_hashagg`, `enable_sort`,
 //!   `enable_material`.
-//! * [`idle_in_transaction_timeout_ms`]: `idle_in_transaction_session_timeout`.
+//! * `idle_in_transaction_timeout_ms`: `idle_in_transaction_session_timeout`.
 //!
 //! Values are read in their SHOW form, which the GUC layer (API-02) has already validated and
 //! normalized on SET, so the parsers here only have to invert that normalization. A stored value that

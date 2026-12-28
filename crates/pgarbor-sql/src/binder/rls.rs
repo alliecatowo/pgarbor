@@ -9,9 +9,9 @@
 //!   reads the table) in front of the WHERE clause ([`target_quals`]);
 //! * INSERT/UPDATE targets get `WITH CHECK` options ([`target_wcos`]) enforced by the executor.
 use pgarbor_catalog::acl::RoleGraph;
-use pgarbor_catalog::model::{Policy, RelKind};
-use pgarbor_catalog::{CatalogEnv, Relation};
-use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
+use pgarbor_catalog::model::Policy;
+use pgarbor_catalog::Relation;
+use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::TypeId;
 
 use super::context::{Binder, ExprCtx};

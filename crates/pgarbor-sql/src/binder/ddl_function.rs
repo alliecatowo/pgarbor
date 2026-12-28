@@ -13,42 +13,28 @@
 //! `bind_do(b, ..)`: `DO [LANGUAGE l] 'code'` -> `BoundStatement::Do(BoundDo{language, code})`
 //! (`language` defaults to `plpgsql`; unknown language 42704).
 use pgarbor_catalog::ext::LanguageEngine;
-use pgarbor_catalog::model::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function};
+use pgarbor_catalog::model::{ArgMode, FuncArg, Function};
 use pgarbor_catalog::{CatalogEnv, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{CastContext, ProcKind};
-use pgarbor_types::oids;
-use pgarbor_types::registry::{is_array_type, is_polymorphic};
+use pgarbor_types::registry::is_polymorphic;
 use pgarbor_types::resolve::coerce::can_coerce_type;
 use pgarbor_types::resolve::func::{resolve_function, signature_string, FuncCall, FuncCandidate, ResolvedFunc};
-use pgarbor_types::resolve::polymorphic::{enforce_generic_type_consistency, undetermined_result_detail};
+use pgarbor_types::resolve::polymorphic::enforce_generic_type_consistency;
 use pgarbor_types::TypeId;
-use sqlparser::ast::{
-    ArgMode as SqlArgMode, CreateFunction, CreateFunctionBody, DataType, Expr, FunctionArg, FunctionArgExpr,
-    FunctionArguments, FunctionBehavior, FunctionCalledOnNull, FunctionDefinitionSetParam, FunctionParallel,
-    FunctionReturnType, FunctionSecurity, FunctionSetValue, Ident, ObjectName, ObjectNamePart,
-    OperateFunctionArg, ProcedureParam, Statement, Value,
-};
+use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, Statement};
 
-use super::coerce::{coerce_strict, coerce_to_specific};
+use super::coerce::coerce_strict;
 use super::routine::find_language;
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr::{bind_arg, bind_expr};
-use super::params::ParamTable;
-use super::select::{bind_query, QueryCtx};
-use super::stored::{bind_ddl_expr, store_expr, table_expr_scope};
-use super::types::resolve_data_type;
-use crate::diag::{syntax_error_near, ExprClause};
+use super::stored::table_expr_scope;
+use crate::diag::ExprClause;
 use super::expr_func::{add_arg_name, is_variadic_marker, variadic_arg_name, variadic_call};
 use crate::diag;
-use crate::ir::{ArrayExpr, BoundCall, BoundCreateFunction, BoundDo, BoundExpr, BoundStatement, CoercionForm, ExprKind, OutputColumn};
+use crate::ir::{BoundCall, BoundDo, BoundExpr, BoundStatement, CoercionForm, OutputColumn};
 use crate::plpgsql::{compile_body, Compile, PlParseError, Routine};
-use crate::parser::{parse, parse_expr_text, Parsed, RawStatement, UNNAMED_PARAM_MARKER};
-
-/// `pg_language` OIDs (builtin::LANGUAGES).
-const LANG_INTERNAL: Oid = 12;
-const LANG_C: Oid = 13;
-const LANG_SQL: Oid = 14;
+use crate::parser::parse_expr_text;
 
 /// SQLSTATE 42P13 `invalid_function_definition`.
 pub(super) const INVALID_FUNCTION_DEFINITION: SqlState = SqlState(*b"42P13");

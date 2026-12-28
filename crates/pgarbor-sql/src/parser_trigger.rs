@@ -2,10 +2,10 @@
 //! shares its token cursor `Cx`. Grammar: PostgreSQL 18.6 `gram.y` (`CreateTrigStmt`,
 //! `CreateEventTrigStmt`, `AlterEventTrigStmt`, and the TRIGGER forms of `RenameStmt`,
 //! `AlterObjectDependsStmt`, `AlterOwnerStmt`, `DropStmt` and `CommentStmt`).
-use super::{is_word, parse_drop_behavior, parse_if_exists, role_spec, Cx};
+use super::{is_word, parse_drop_behavior, parse_if_exists, Cx};
 use crate::diag;
 use crate::trigger_stmt::*;
-use pgarbor_catalog::model::{TriggerEnabled, TriggerEvent, TriggerTiming};
+use pgarbor_catalog::model::{TriggerEvent, TriggerTiming};
 use pgarbor_common::{PgError, Result, SqlState};
 use sqlparser::ast::{Ident, ObjectName};
 use sqlparser::tokenizer::{Token, TokenWithSpan};

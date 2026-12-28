@@ -51,7 +51,7 @@
 //! as grantee or grantor (kind `Acl`).
 use crate::env::CatalogEnv;
 use crate::model::*;
-use crate::snapshot::{CatalogSnapshot, UserTypeRef};
+use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, Result};
 use crate::data::CatalogData;
 use std::collections::{HashMap, HashSet};
@@ -110,7 +110,7 @@ impl DepGraph {
             derive_type(snapshot, t, &mut out);
         }
         for f in data.functions.values() {
-            derive_function(snapshot, f, &mut out);
+            derive_function(f, &mut out);
         }
         for t in data.triggers.values() {
             let addr = ObjectAddress::new(ObjClass::Trigger, t.oid);
@@ -802,7 +802,7 @@ fn push_constructors(out: &mut Vec<DepEntry>, of: ObjectAddress, constructors: &
     }
 }
 
-fn derive_function(snapshot: &CatalogSnapshot, f: &Function, out: &mut Vec<DepEntry>) {
+fn derive_function(f: &Function, out: &mut Vec<DepEntry>) {
     let me = ObjectAddress::proc(f.oid);
     push(out, me, ObjectAddress::namespace(f.namespace), DepType::Normal);
     for e in &f.extensions {

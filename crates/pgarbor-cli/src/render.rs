@@ -24,7 +24,7 @@
 //! `arbitrary_precision` keeps it exact); float4 700 / float8 701 -> number when finite else string
 //! (`"NaN"`, `"Infinity"`); json 114 / jsonb 3802 -> parsed embedded JSON (on parse failure the
 //! string); everything else -> string. NULL -> `Value::Null`.
-use pgarbor::{ColumnInfo, FormatCode, Session, StatementOutput, StatementResult, TxnStatus, TypeId};
+use pgarbor::{ColumnInfo, FormatCode, Session, StatementOutput, StatementResult, TxnStatus};
 use pgarbor_common::{PgError, SqlState};
 use pgarbor::Datum;
 

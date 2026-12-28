@@ -41,7 +41,7 @@ use pgarbor_sql::source::SourceMap;
 use pgarbor_types::keycodec::KeyColumn;
 use pgarbor_types::varlena::Compression;
 use pgarbor_types::physical::StoredColumn;
-use pgarbor_types::{enum_type, oids, Datum, TypeId};
+use pgarbor_types::{enum_type, Datum, TypeId};
 
 use crate::context::{ExecContext, SessionEnv};
 use crate::error::relation_vanished;

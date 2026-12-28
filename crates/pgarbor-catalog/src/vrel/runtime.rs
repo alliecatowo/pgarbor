@@ -513,13 +513,6 @@ pub(crate) fn ssl_column(row: &crate::session::ActivityRow, name: &str) -> Resul
 #[derive(Clone, Copy, Debug)]
 pub struct PgStatSsl;
 
-fn opt_numeric_str(s: Option<&str>) -> Datum {
-    match s.and_then(|text| pgarbor_types::numeric::io::parse_numeric(text).ok()) {
-        Some(n) => Datum::Numeric(n),
-        None => Datum::Null,
-    }
-}
-
 impl VirtualRelation for PgStatSsl {
     fn oid(&self) -> Oid {
         relid::PG_STAT_SSL

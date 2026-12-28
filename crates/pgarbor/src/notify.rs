@@ -13,7 +13,7 @@
 //!   can wake up.
 //! * channel names are identifiers (case folded by the binder); payload max 7999 bytes (PG:
 //!   `payload string too long`, 22023).
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 

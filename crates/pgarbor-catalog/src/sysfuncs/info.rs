@@ -34,7 +34,7 @@ use crate::errors;
 use crate::model::class_oid;
 use crate::model::{ArgMode, DescriptionKey, ObjClass, ObjectAddress, Persistence, RelKind, ReplicaIdentity};
 use crate::snapshot::ClassRef;
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::array::Array;
 use pgarbor_types::catalog_data::{self, BuiltinProc};
 use pgarbor_types::context::RegKind;

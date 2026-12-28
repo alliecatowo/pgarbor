@@ -101,7 +101,6 @@ fn by_name(prosrc: &str) -> Option<ScalarFn> {
         "int2int4_sum" => int_sum,
         "int2_sum" | "int4_sum" => bigint_sum,
         "int8_sum" => numeric_sum,
-        "int4_avg_combine" => |_, _| Err(PgError::internal("aggregate function called in non-aggregate context")),
         // The `xml`/`text` casts called by name.
         "texttoxml" => |a, c| cast_to(a, c, oids::XML),
         "xmltotext" => |a, c| cast_to(a, c, oids::TEXT),

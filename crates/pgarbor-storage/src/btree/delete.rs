@@ -731,7 +731,7 @@ fn cut_runs(sizes: &[usize], header: usize, page_size: u32, skip: usize) -> Vec<
         if n == 0 && skip == 0 {
             return Vec::new();
         }
-        return vec![0..n];
+        return std::iter::once(0..n).collect();
     }
     let full = cap * crate::btree::bulk::BULK_FILL_PERCENT / 100;
     let target = header + total.div_ceil(total.div_ceil(full - header).max(2));

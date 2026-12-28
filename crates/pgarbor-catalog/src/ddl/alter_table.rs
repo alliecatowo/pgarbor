@@ -752,7 +752,6 @@ impl<'a> CatalogTxn<'a> {
     /// ALTER TABLE/VIEW/TYPE RENAME COLUMN (module docs).
     // CONTRACT
     pub fn rename_column(&mut self, rel: Oid, old: &str, new: &str, rewriter: &dyn ExprRewriter) -> Result<()> {
-        let before = self.env()?;
         let snap = self.snapshot()?;
         let class = snap.class(rel).ok_or_else(|| errors::cache_lookup_failed("relation", rel))?;
         if matches!(class, ClassRef::Index(_)) {

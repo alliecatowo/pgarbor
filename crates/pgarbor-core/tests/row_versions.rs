@@ -273,7 +273,7 @@ fn a_commit_holds_no_dead_row_once_its_counts_can_be_read() {
     let xid = t.write_xid();
     insert(&mut t);
     t.stats().changed(1, T, 0, 0, 1);
-    let mut v = begin(&e, &vacuum);
+    let v = begin(&e, &vacuum);
     let scope = (deleter.shared().branch, deleter.shared().database_oid);
     let (release, blocked) = std::sync::mpsc::channel::<()>();
     let (held, holding) = std::sync::mpsc::channel::<()>();
@@ -295,6 +295,6 @@ fn a_commit_holds_no_dead_row_once_its_counts_can_be_read() {
     release.send(()).unwrap();
     blocker.join().unwrap();
     commit.join().unwrap().unwrap();
-    v.rollback();
+    v.rollback().expect("rollback");
     assert!(horizon > xid, "{horizon} {xid}");
 }

@@ -18,7 +18,7 @@ use super::types;
 use crate::diag;
 use crate::ir::{
     BoundExpr, CoercionForm, ExprKind, IsJsonExpr, IsJsonKind, JsonBehavior, JsonCtorExpr, JsonCtorKind, JsonTableColumn,
-    JsonTableExpr, JsonTableLevel, JsonWrapper, RangeColumn, SqlJsonExpr, SqlJsonOp, SubLinkKind,
+    JsonTableExpr, JsonTableLevel, JsonWrapper, RangeColumn, SqlJsonExpr, SqlJsonOp,
 };
 use crate::parser_sqljson::{IS_JSON_MARKER, SQLJSON_MARKER};
 

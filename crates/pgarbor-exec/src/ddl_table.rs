@@ -36,7 +36,6 @@
 //! `SET NOT NULL` over NULLs: 23502 `column "a" of relation "t" contains null values`.
 use pgarbor_catalog::ddl::spec::{ColumnSpec, ConstraintSpecKind, CreateTableSpec};
 use pgarbor_catalog::ddl::ext_spec::StatisticsKey;
-use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::model::constraint::ConstraintKind;
 use pgarbor_catalog::model::relation::{GeneratedKind, Persistence, RelKind};
 use pgarbor_catalog::{CatalogTxn, DropBehavior, FollowUp, ObjectAddress, StoredExpr};
@@ -814,7 +813,6 @@ fn apply_command(
                 ddl.drop_inherit(table, *parent)?;
             }
         }
-        AlterTableCmd::OfType(of_type) => ddl.set_of_type(table, *of_type)?,
         AlterTableCmd::DetachPartition { partition, mode } => {
             match mode {
                 DetachMode::Plain => ddl.detach_partition(table, *partition)?,

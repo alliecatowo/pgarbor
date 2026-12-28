@@ -53,11 +53,10 @@ use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::compare::not_distinct;
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::keycodec::{self, KeyColumn};
-use pgarbor_types::registry::type_info;
 use pgarbor_types::physical::{index_tuple_size, StoredColumn};
 use pgarbor_types::tid::rowid_text;
 use pgarbor_types::varlena::Compression;
-use pgarbor_types::{tuple, Datum, TypeId};
+use pgarbor_types::{tuple, Datum};
 
 use crate::eval;
 use crate::runtime::Executor;
@@ -381,63 +380,6 @@ impl EntryKey {
     /// [`check_entry_size`] before this entry of `row` is stored.
     pub fn check_size(&self, ex: &Executor, idx: &IndexDesc, rowid: u64, row: &[Datum]) -> Result<()> {
         check_entry_size(ex, idx, rowid, &self.values, row, self.key.len() + self.value.len())
-    }
-}
-
-/// Bytes the non-NULL values take in a PostgreSQL tuple, alignment padding included and the tuple
-/// header not (PG `heap_compute_data_size`).
-pub(crate) fn tuple_data_size<'a>(
-    env: &dyn TypeEnv,
-    types: &[TypeId],
-    values: impl IntoIterator<Item = &'a Datum>,
-) -> Result<usize> {
-    let mut data = 0usize;
-    for (ty, v) in types.iter().zip(values) {
-        if v.is_null() {
-            continue;
-        }
-        let info = type_info(env, ty.oid)?;
-        let align = match info.align {
-            b'd' => 8,
-            b'i' => 4,
-            b's' => 2,
-            _ => 1,
-        };
-        if info.len < 0 {
-            let payload = varlena_payload_len(env, *ty, v);
-            if info.storage != b'p' && payload <= 126 {
-                data += payload + 1;
-            } else {
-                data = align_up(data, align) + 4 + payload;
-            }
-        } else {
-            data = align_up(data, align) + usize::try_from(info.len).unwrap_or(0);
-        }
-    }
-    Ok(data)
-}
-
-/// Round `n` up to a multiple of `to` (a power of two).
-fn align_up(n: usize, to: usize) -> usize {
-    (n + to - 1) & !(to - 1)
-}
-
-/// Payload bytes (without the varlena header) of a variable-length datum. Text-like values are
-/// measured directly; other types use their index key encoding as the size estimate, and a type
-/// the key codec cannot encode counts as 0 bytes.
-fn varlena_payload_len(env: &dyn TypeEnv, ty: TypeId, v: &Datum) -> usize {
-    match v {
-        Datum::Text(s) | Datum::Json(s) => s.len(),
-        Datum::Bytea(b) => b.len(),
-        Datum::Bits(bits) => 4 + bits.len().div_ceil(8) as usize,
-        _ => {
-            let mut buf = Vec::new();
-            let col = KeyColumn::asc(ty);
-            match keycodec::encode_key(env, std::slice::from_ref(&col), std::slice::from_ref(v), &mut buf) {
-                Ok(()) => buf.len(),
-                Err(_) => 0,
-            }
-        }
     }
 }
 

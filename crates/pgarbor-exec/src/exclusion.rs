@@ -17,7 +17,7 @@ use std::ops::Bound;
 use pgarbor_common::kv::prefix_upper_bound;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
-use pgarbor_core::{IsolationLevel, WaitPolicy};
+use pgarbor_core::WaitPolicy;
 use pgarbor_types::{Datum, TypeId};
 
 use crate::eval_call::call_operator;
@@ -381,7 +381,7 @@ mod tests {
     use super::*;
     use crate::context::{ExecContext, NoGuc, NoServices, SessionEnv};
     use crate::runtime::Runtime;
-    use pgarbor_core::{Engine, EngineOptions, SessionRequest, TxnKind, TxnOptions};
+    use pgarbor_core::{Engine, EngineOptions, IsolationLevel, SessionRequest, TxnKind, TxnOptions};
     use pgarbor_types::IoConfig;
     use pgarbor_catalog::model::RelKind;
     use pgarbor_common::kv::{KvRead, KvWrite};

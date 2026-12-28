@@ -25,7 +25,7 @@ use crate::paths::{Goal, Path, Rel};
 use crate::plan::{AggStrategy, Estimate, GatherNode, NodeKind, Prop, PropValue, SortKeySpec};
 use crate::relstats::clamp_rows;
 use crate::scan_cost::Cost;
-use crate::wanted::{Equal, RowCount, Share};
+use crate::wanted::{RowCount, Share};
 
 /// Scratch flag key ensuring `parallelModeOK` is evaluated once at the statement root.
 const PARALLEL_MODE_CHECKED: &str = "optimizer.parallel_mode_checked";
@@ -284,6 +284,7 @@ pub(crate) fn apply_scanjoin_target_to_paths(
 
 /// Apply `apply_scanjoin_target_to_paths` semantics to an upper [`Rel`] (projecting `paths` and
 /// `partial`, then generating `Gather` / `Gather Merge` paths when parallel-safe).
+#[cfg(test)]
 pub(crate) fn apply_target_to_rel(
     st: &PlannerState,
     rel: &mut Rel,

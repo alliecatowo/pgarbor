@@ -71,9 +71,7 @@ impl Report {
     }
 }
 
-pub(crate) struct Column {
-    pub name: String,
-}
+pub(crate) struct Column;
 
 pub(crate) enum Outcome {
     /// Rows, described; the tag is that of CommandComplete.
@@ -169,12 +167,11 @@ impl Conn {
         if matches!(to.sslmode.as_str(), "require" | "verify-ca" | "verify-full") && !unix {
             return Ok(Err(format!("{place}: sslmode \"{}\" is not possible: PGArbor's client has no TLS", to.sslmode)));
         }
-        let mut cancel_to = None;
-        let stream = if unix {
+        let (stream, cancel_to) = if unix {
             #[cfg(unix)]
             {
                 match std::os::unix::net::UnixStream::connect(format!("{}/.s.PGSQL.{}", to.host, to.port)) {
-                    Ok(s) => Stream::Unix(s),
+                    Ok(s) => (Stream::Unix(s), None),
                     Err(e) => return Ok(Err(format!("{place}: {e}"))),
                 }
             }
@@ -210,8 +207,7 @@ impl Conn {
                 }
             }
             let Some((s, address)) = found else { return Ok(Err(format!("{place}: {failed}"))) };
-            cancel_to = Some(address);
-            Stream::Tcp(s)
+            (Stream::Tcp(s), Some(address))
         };
         match &stream {
             Stream::Tcp(s) => s.set_read_timeout(Some(POLL)).and_then(|()| s.set_write_timeout(Some(POLL))),
@@ -469,9 +465,9 @@ impl Conn {
                     let count = u16::from_be_bytes(take::<2>(&mut body)?);
                     let mut described = Vec::new();
                     for _ in 0..count {
-                        let name = take_cstr(&mut body)?;
+                        let _name = take_cstr(&mut body)?;
                         take::<18>(&mut body)?;
-                        described.push(Column { name });
+                        described.push(Column);
                     }
                     columns = Some(described);
                 }

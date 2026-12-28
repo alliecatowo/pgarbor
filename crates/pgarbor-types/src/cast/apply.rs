@@ -26,7 +26,7 @@ use crate::datum::{type_mismatch, Datum, TypeId};
 use crate::func;
 use crate::io;
 use crate::names::display_name;
-use crate::registry::{base_type, element_type_of};
+use crate::registry::base_type;
 use crate::oids;
 use crate::typmod;
 use pgarbor_common::{Oid, PgError, Result, SqlState};

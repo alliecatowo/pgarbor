@@ -43,10 +43,9 @@
 //! `ColumnDesc { name, type_id, table_oid, column_attnum }` from `BoundQuery::output` (`origin`).
 use pgarbor_catalog::invalidation::PlanDeps;
 use pgarbor_catalog::{CatalogSnapshot, ConstraintKind, Relation};
-use pgarbor_common::{PgError, Result, FIRST_NORMAL_OID};
+use pgarbor_common::{PgError, Result};
 use pgarbor_sql::binder::rule_walk::walk_expr;
-use pgarbor_sql::ir::{BoolOp, BoundExpr, BoundQuery, BoundStatement, ExprKind, FrameBound, FrameExclusion, FrameUnits, OpExpr, OpRef, TargetEntry};
-use pgarbor_types::resolve::oper::resolve_builtin_operator;
+use pgarbor_sql::ir::{BoolOp, BoundExpr, BoundQuery, BoundStatement, ExprKind, TargetEntry};
 use pgarbor_types::{oids, TypeId};
 
 use std::rc::Rc;
@@ -1302,7 +1301,7 @@ pub(crate) fn scan_conditions(st: &mut PlannerState, level: u32, scan: &LogicalS
             quals = quals.into_iter().map(|q| qual_order::without_own_collations(rel, scan.rt_index, q)).collect::<Result<_>>()?;
         }
     }
-    let mut quals = subplan::process_sublinks_in(st, quals)?;
+    let quals = subplan::process_sublinks_in(st, quals)?;
     let mut quals = qual_order::equalities_last(st.ctx.env, !policies.is_empty(), quals);
     for p in &mut policies {
         if p.merged {
@@ -1398,8 +1397,8 @@ pub(crate) fn decide_null_tests(st: &PlannerState, tables: &[(u32, pgarbor_commo
         ExprKind::Column(c) if c.levels_up == 0 => tables.iter().any(|&(rt, oid)| {
             let snap = st.ctx.env.snapshot();
             c.rt_index == rt
-                && st.ctx.env.snapshot().relation(oid).is_some_and(|rel| {
-                    c.attnum < 0 || not_null_columns(st.ctx.env.snapshot(), rel).any(|attnum| attnum == c.attnum)
+                && snap.relation(oid).is_some_and(|rel| {
+                    c.attnum < 0 || not_null_columns(snap, rel).any(|attnum| attnum == c.attnum)
                 })
         }),
         _ => false,

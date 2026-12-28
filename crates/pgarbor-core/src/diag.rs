@@ -15,8 +15,6 @@ use pgarbor_common::{Result, TxnId};
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Bound;
 
-/// `pg_authid` OID of the bootstrap superuser `postgres` (every v1 session runs as it).
-
 /// Whether a session belongs to the viewer's branch (`None` = no filter, every branch).
 fn in_scope(s: &SessionShared, branch_filter: Option<pgarbor_common::BranchId>) -> bool {
     branch_filter.is_none_or(|b| s.branch == b)

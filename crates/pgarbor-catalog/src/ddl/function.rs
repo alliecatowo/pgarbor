@@ -65,15 +65,13 @@ use crate::snapshot::CatalogSnapshot;
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::context::TypeEnv;
-use pgarbor_types::names::{display_name, format_type};
+use pgarbor_types::names::display_name;
 use pgarbor_types::oids;
 use pgarbor_types::text::format::quote_identifier;
 
 /// Builtin language OIDs (`pg_language`).
 const LANG_INTERNAL: Oid = 12;
 const LANG_C: Oid = 13;
-const LANG_SQL: Oid = 14;
-const LANG_PLPGSQL: Oid = 13647;
 
 /// New attribute values for ALTER FUNCTION (`None` = unchanged).
 // CONTRACT
@@ -830,7 +828,7 @@ impl<'a> CatalogTxn<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::builtin::PUBLIC_NAMESPACE;
+    use crate::builtin::{LANG_SQL, PUBLIC_NAMESPACE};
     use crate::testing;
     use pgarbor_types::oids::{INT4, INT4_ARRAY, TEXT};
 

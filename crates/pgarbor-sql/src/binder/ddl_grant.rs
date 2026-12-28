@@ -35,8 +35,8 @@ use std::collections::BTreeMap;
 
 use pgarbor_catalog::acl::AclObject;
 use pgarbor_catalog::ddl::spec::{DefaultPrivilegesSpec, GrantSpec, GrantTarget, MembershipOption, MembershipSpec, PrivilegeSet};
-use pgarbor_catalog::model::{acl_mode, FuncKind, Function, TypeDef};
-use pgarbor_catalog::snapshot::{ClassRef, UserTypeRef};
+use pgarbor_catalog::model::{acl_mode, FuncKind, Function};
+use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::{errors as cat_errors, CatalogEnv, ObjClass, ObjectAddress, RelKind};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::catalog_data::ProcKind;
@@ -100,7 +100,6 @@ impl ObjType {
             ObjType::ForeignDataWrapper | ObjType::ForeignServer => acl_mode::USAGE,
             ObjType::Tablespace => acl_mode::CREATE,
             ObjType::Type | ObjType::Domain => acl_mode::ALL_TYPE,
-            ObjType::Tablespace => AclObject::Tablespace.all_privileges(),
             ObjType::LargeObject => acl_mode::SELECT | acl_mode::UPDATE,
         }
     }

@@ -116,6 +116,7 @@ impl CatalogEnv {
             && context.session_user == self.session_user
             && context.row_security == self.row_security
             && context.replica_role == self.replica_role
+            && context.restricted_kinds == self.restricted_kinds
     }
 
     /// Resolve `search_path` for `current_user` (its name looked up in the snapshot; an unknown

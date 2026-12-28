@@ -164,11 +164,6 @@ fn user_function_name(bound: &crate::ir::BoundExpr) -> Option<String> {
     found
 }
 
-/// PostgreSQL `MaxHeapAttributeNumber`.
-const MAX_TABLE_COLUMNS: usize = 1600;
-/// 54011 `tables can have at most 1600 columns` (heap.c `MergeAttributes`).
-const TOO_MANY_COLUMNS: SqlState = SqlState(*b"54011");
-
 /// Bind CREATE TABLE (module docs). Errors come in PostgreSQL's order: column definitions and LIKE
 /// clauses, key constraints, the relation itself (`DefineRelation`), then defaults, partitioning, CHECKs
 /// and foreign keys.

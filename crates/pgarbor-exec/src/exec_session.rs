@@ -21,7 +21,6 @@ use pgarbor_catalog::session::{
     ActivityRow, BranchOp, CopyProgressRow, BranchRow, BranchRows, BranchTable, CursorRow, LockRow, PreparedStatementRow, PreparedXactRow, SequenceStateRow, SettingRow,
 };
 use pgarbor_catalog::sysfuncs::CatalogCallCtx;
-use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::sequence::SequenceState;
 use pgarbor_types::catalog_data::BuiltinProc;

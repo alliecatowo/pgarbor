@@ -35,7 +35,6 @@ use crate::wanted::Equal;
 
 use crate::context::PlannerState;
 use crate::subplan;
-use crate::plan::JoinType;
 use crate::logical::{LogicalNode, LogicalPlan, LogicalProject, LogicalWindow};
 use crate::build::append_columns;
 use crate::plan::{FrameSpec, NodeKind, OutCol, PlanNode, SortKeySpec, WindowAggNode, WindowCall};

@@ -8,7 +8,6 @@ pub(crate) mod sizes;
 pub(crate) mod store;
 
 use std::collections::HashSet;
-use std::ops::Range;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -25,13 +24,13 @@ use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_sql::ir::{BoundExpr, BoundVacuum, IndexCleanup};
-use pgarbor_types::physical::{btree_dedup_pages, stored_row, value_size};
+use pgarbor_types::physical::{btree_dedup_pages, value_size};
 use pgarbor_types::{Datum, TypeEnv, TypeId};
 
 use self::column::{column_stats, ColumnSpec};
 use self::extended::Dimension;
 use crate::context::ExecContext;
-use crate::heap_space::{self, stored_columns, Cleanup, HeapSpace, Survey, Vacuumed};
+use crate::heap_space::{self, Cleanup, HeapSpace, Vacuumed};
 use crate::row_order::{self, UsedSlots};
 use crate::index_method::{self, brin, compared};
 use crate::rowstore::HeapCursor;

@@ -50,7 +50,7 @@
 //! removes memberships they hold/granted (not the roles themselves). Owned schemas ARE dropped (as PG
 //! does); the database itself is never dropped. Permission as REASSIGN.
 use crate::ownership;
-use crate::acl::{aclnewowner, revoke_privileges, AclObject, AclRequest, RoleGraph};
+use crate::acl::RoleGraph;
 use crate::builtin;
 use crate::ddl::spec::{GrantSpec, GrantTarget, PrivilegeSet};
 use crate::depend::{self, SharedDepKind};
@@ -507,21 +507,6 @@ impl<'a> CatalogTxn<'a> {
             }
         }
         Ok(())
-    }
-
-    /// Every object that carries an ACL in the working data (schemas, tables/views/matviews,
-    /// sequences, enums/domains, functions, databases).
-    fn acl_bearing_objects(&self) -> Vec<ObjectAddress> {
-        let d = self.data();
-        let mut v = Vec::new();
-        v.extend(d.namespaces.keys().map(|o| ObjectAddress::namespace(*o)));
-        v.extend(d.relations.keys().map(|o| ObjectAddress::relation(*o)));
-        v.extend(d.sequences.keys().map(|o| ObjectAddress::new(ObjClass::Relation, *o)));
-        v.extend(d.types.keys().map(|o| ObjectAddress::type_(*o)));
-        v.extend(d.functions.keys().map(|o| ObjectAddress::proc(*o)));
-        v.extend(d.databases.keys().map(|o| ObjectAddress::new(ObjClass::Database, *o)));
-        v.extend(d.tablespaces.keys().map(|o| ObjectAddress::new(ObjClass::Tablespace, *o)));
-        v
     }
 
     /// The GRANT target of an address that carries an ACL (None: the object went with step 1, or its grants

@@ -45,7 +45,7 @@ use std::rc::Rc;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_plan::explain_fmt::{NodeActual, TriggerReport};
-use pgarbor_plan::plan::{ColumnDesc, OutCol, Plan, PlanKind};
+use pgarbor_plan::plan::{ColumnDesc, OutCol, PlanKind};
 use pgarbor_sql::ir::SubLinkKind;
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::func::FuncHandle;
@@ -114,7 +114,7 @@ pub trait RowSource {
 /// The place of a reader among tuples that are kept: on one of them, counted from 1, before the first (0) or after
 /// the last.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Walk(usize);
+pub struct Walk(usize);
 
 impl Walk {
     pub fn at(place: usize) -> Walk {

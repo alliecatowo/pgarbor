@@ -43,7 +43,7 @@
 //! * `CteRef::levels_up` counts WITH frames (WITH-owning query levels), not query scopes.
 use pgarbor_common::{PgError, Result, SqlState};
 use sqlparser::ast::{
-    Cte, CteAsMaterialized, LimitClause, OrderByKind, ObjectName, Query, SetExpr, SetOperator,
+    Cte, CteAsMaterialized, LimitClause, OrderByKind, Query, SetExpr, SetOperator,
     SetQuantifier, Statement, With,
 };
 
@@ -56,10 +56,7 @@ use super::setop;
 use pgarbor_types::{oids, TypeId};
 
 use crate::diag;
-use crate::ir::{
-    BoundCte, BoundExpr, BoundQuery, BoundStatement, CteBody, ExprKind, FromItem, OutputColumn,
-    QueryBody, RangeEntry, RangeKind, SetOpKind, TargetEntry,
-};
+use crate::ir::{BoundCte, BoundQuery, BoundStatement, CteBody, OutputColumn, TargetEntry};
 
 /// One visible CTE.
 // CONTRACT
@@ -843,7 +840,7 @@ mod tests {
     use super::*;
     use crate::binder::context::{BindContext, BindOutput, BindSession};
     use crate::binder::dispatch::bind_statement;
-    use crate::ir::{QueryBody, RangeKind};
+    use crate::ir::{QueryBody, RangeKind, SetOpKind};
     use pgarbor_catalog::CatalogEnv;
     use pgarbor_types::context::IoConfig;
 

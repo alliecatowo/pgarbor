@@ -37,7 +37,7 @@ use crate::logical::{LogicalDistinct, LogicalNode, LogicalPlan, LogicalSetKind, 
 use crate::append::{Input, Shape};
 use crate::cost::CPU_OPERATOR_COST;
 use crate::paths::{Goal, Path, Rel};
-use crate::plan::{AppendNode, NodeKind, OutCol, PlanNode, ProjectNode, SetOpCmd, SetOpNode, SortKeySpec, SubqueryScan};
+use crate::plan::{NodeKind, OutCol, PlanNode, ProjectNode, SetOpCmd, SetOpNode, SortKeySpec, SubqueryScan};
 use crate::scan_cost::Cost;
 use crate::sort_limit::{has_groups, sortable};
 use crate::wanted::Equal;
@@ -650,7 +650,6 @@ fn matched_paths(st: &mut PlannerState, s: &LogicalSetOp, cmd: SetOpCmd, goal: G
             parallel_workers: 0,
         };
         crate::optimizer::prepunion::SetOpSubquery {
-            rtindex,
             processed_tlist: tlist.clone(),
             parse_target_list: tlist,
             has_grouping_or_distinct: false,

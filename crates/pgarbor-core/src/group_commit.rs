@@ -81,6 +81,7 @@ pub const COMMIT_DELAY_MAX: Duration = Duration::from_micros(1500);
 
 /// Rolling window during which recently committing `SyncMode::Full` sessions count toward the
 /// expected concurrent writer target (bridging the brief `backend_xid = None` round-trip gap).
+#[cfg(not(target_arch = "wasm32"))]
 const RECENT_SYNC_WINDOW: Duration = Duration::from_millis(25);
 
 /// Minimum number of other active writer sessions outside the current batch required to wait

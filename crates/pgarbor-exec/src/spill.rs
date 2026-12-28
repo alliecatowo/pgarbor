@@ -86,10 +86,12 @@ impl SpillDiskUsage {
         self.inner.set(c);
     }
 
+    #[cfg(test)]
     pub(crate) fn current_bytes(&self) -> u64 {
         self.inner.get().current_bytes
     }
 
+    #[cfg(test)]
     pub(crate) fn peak_bytes(&self) -> u64 {
         self.inner.get().peak_bytes
     }
@@ -296,6 +298,7 @@ fn estimate_datum_bytes(d: &Datum) -> usize {
 pub(crate) struct SpillRunWriter {
     writer: Option<BufWriter<SpillStore>>,
     disk: SpillDiskUsage,
+    #[cfg(test)]
     rows: u64,
     bytes: u64,
     random_access: bool,
@@ -307,6 +310,7 @@ impl SpillRunWriter {
         Ok(Self {
             writer: Some(BufWriter::with_capacity(IO_BUF_CAPACITY, store)),
             disk,
+            #[cfg(test)]
             rows: 0,
             bytes: 0,
             random_access,
@@ -325,7 +329,10 @@ impl SpillRunWriter {
             w.write_all(&len_bytes).map_err(spool_error)?;
             written += 4;
         }
-        self.rows += 1;
+        #[cfg(test)]
+        {
+            self.rows += 1;
+        }
         self.bytes += written as u64;
         self.disk.add(written as u64);
         Ok(written)
@@ -338,6 +345,7 @@ impl SpillRunWriter {
         let mut store = w.into_inner().map_err(|e| spool_error(e.into_error()))?;
         store.seek(SeekFrom::Start(0)).map_err(spool_error)?;
         let bytes = self.bytes;
+        #[cfg(test)]
         let rows = self.rows;
         let random_access = self.random_access;
         let disk = self.disk.clone();
@@ -346,6 +354,7 @@ impl SpillRunWriter {
         Ok(SpillRunReader {
             reader: BufReader::with_capacity(IO_BUF_CAPACITY, store),
             disk,
+            #[cfg(test)]
             rows,
             bytes,
             pos: 0,
@@ -369,6 +378,7 @@ impl Drop for SpillRunWriter {
 pub(crate) struct SpillRunReader {
     reader: BufReader<SpillStore>,
     disk: SpillDiskUsage,
+    #[cfg(test)]
     rows: u64,
     bytes: u64,
     pos: u64,
@@ -377,6 +387,7 @@ pub(crate) struct SpillRunReader {
 }
 
 impl SpillRunReader {
+    #[cfg(test)]
     pub(crate) fn rows(&self) -> u64 {
         self.rows
     }
@@ -473,6 +484,7 @@ impl SpillBatchWriter {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn tuples(&self) -> u64 {
         self.tuples
     }

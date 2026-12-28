@@ -787,7 +787,7 @@ impl<'a> CatalogTxn<'a> {
             };
             match found {
                 Some(oid) => {
-                    let info = env.operator_info(oid).ok_or_else(|| errors::cache_lookup_failed("operator", oid))?;
+                    let _info = env.operator_info(oid).ok_or_else(|| errors::cache_lookup_failed("operator", oid))?;
                     let addr = ObjectAddress::new(ObjClass::Operator, oid);
                     if !addr.is_pinned() {
                         self.require_drop(&addr, Written::as_named(&op.name.display()))?;

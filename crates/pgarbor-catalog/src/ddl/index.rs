@@ -53,7 +53,6 @@ use crate::builtin::PG_TOAST_NAMESPACE;
 use crate::model::ToastTable;
 use super::common::system_column_attnum;
 use super::spec::*;
-use crate::partition;
 use crate::builtin;
 use crate::env::CatalogEnv;
 use crate::errors;
@@ -62,7 +61,6 @@ use crate::model::*;
 use crate::naming::{self, IndexKeySource};
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
-use pgarbor_types::names::format_type;
 use pgarbor_types::{TypeEnv, TypeId};
 
 /// Type OIDs of the system columns (`tid`, `xid`, `cid`, `oid`).

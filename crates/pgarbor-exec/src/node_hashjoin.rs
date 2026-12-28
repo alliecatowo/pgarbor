@@ -115,7 +115,8 @@ impl SharedHashTable {
         measure: impl FnOnce(&mut Executor, &[Row]) -> Result<Option<HashTableReport>>,
     ) -> Result<Arc<SharedBuilt>> {
         let finalized = {
-            let mut state = self.state.lock().map_err(|_| hash_worker_failed())?;
+            #[cfg_attr(target_family = "wasm", allow(unused_mut))]
+        let mut state = self.state.lock().map_err(|_| hash_worker_failed())?;
             if state.aborted {
                 ex.check_interrupts()?;
                 return Err(hash_worker_failed());
@@ -148,7 +149,8 @@ impl SharedHashTable {
             };
             let matched = (0..rows.len()).map(|_| AtomicBool::new(false)).collect();
             let built = Arc::new(SharedBuilt { table, rows, matched, report });
-            let mut state = self.state.lock().map_err(|_| hash_worker_failed())?;
+            #[cfg_attr(target_family = "wasm", allow(unused_mut))]
+        let mut state = self.state.lock().map_err(|_| hash_worker_failed())?;
             if state.aborted {
                 ex.check_interrupts()?;
                 return Err(hash_worker_failed());
@@ -157,6 +159,7 @@ impl SharedHashTable {
             self.cond.notify_all();
             return Ok(built);
         }
+        #[cfg_attr(target_family = "wasm", allow(unused_mut))]
         let mut state = self.state.lock().map_err(|_| hash_worker_failed())?;
         loop {
             if state.aborted {
@@ -180,6 +183,7 @@ impl SharedHashTable {
     /// Wait until every participant has finished probing; returns `true` for exactly one
     /// participant (the last to arrive), which emits the unmatched inner rows.
     fn finish_probe(&self, ex: &Executor) -> Result<bool> {
+        #[cfg_attr(target_family = "wasm", allow(unused_mut))]
         let mut state = self.state.lock().map_err(|_| hash_worker_failed())?;
         if state.aborted {
             ex.check_interrupts()?;
@@ -409,6 +413,7 @@ impl HashJoinOp {
     /// Validate the key lists and build the operator. Key types are compared by type OID: keycodec
     /// encodes values by OID only, so a typmod difference (`numeric(10,2)` vs `numeric(12,2)`) cannot
     /// change the key bytes. Callers pass `outer_keys`/`inner_keys` in matching order.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn new(
         join_type: JoinType,
@@ -611,7 +616,7 @@ impl RowSource for HashJoinOp {
             match self.phase {
                 Phase::Done => return Ok(None),
                 Phase::InnerFirst => {
-                    while self.tail_pos < self.data.len() {
+                    if self.tail_pos < self.data.len() {
                         let i = self.tail_pos;
                         self.tail_pos += 1;
                         let inner = self.data.row(i);

@@ -161,7 +161,7 @@ impl PlannerInfo {
         let (mut parent_tuples, mut parent_rows, mut parent_size) = (0.0, 0.0, 0.0);
         let mut consider_parallel = self.rels[parent].consider_parallel;
         for m in tree {
-            let mut scan = inherit::member_scan(st, &root.whole.1, &root.whole.2, m)?;
+            let scan = inherit::member_scan(st, &root.whole.1, &root.whole.2, m)?;
             if crate::planner::is_const_false(&scan.quals) && !scan.with_rowid {
                 continue;
             }
@@ -542,7 +542,7 @@ impl PlannerInfo {
                     cheapest_fractional = Some(found.unwrap_or_else(|| Rc::clone(&cheapest_total)));
                 }
                 startup_neq_total |= !Rc::ptr_eq(&cheapest_startup, &cheapest_total);
-                let mut take = |path: &Rc<Path>, to: &mut Vec<Rc<Path>>| {
+                let take = |path: &Rc<Path>, to: &mut Vec<Rc<Path>>| {
                     if match_partition_order {
                         to.push(get_singleton_append_subpath(path));
                     } else {

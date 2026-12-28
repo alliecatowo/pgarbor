@@ -5,7 +5,7 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use pgarbor::{FormatCode, Session, StatementOutput, StatementResult, TypeId};
+use pgarbor::{FormatCode, Session, StatementOutput, StatementResult};
 use pgarbor_common::PgError;
 
 use crate::cli::FormatArg;

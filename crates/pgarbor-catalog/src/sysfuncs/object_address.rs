@@ -12,7 +12,7 @@ use super::info::{resolve_relation_text, OBJECT_TYPE_WORDS};
 use crate::ddl::ext_spec::QName;
 use crate::env::CatalogEnv;
 use crate::errors;
-use crate::model::{SYSTEM_COLUMNS, ObjClass, ObjectAddress, RelKind};
+use crate::model::{SYSTEM_COLUMNS, ObjClass, RelKind};
 
 /// Words of `pg_get_object_address` that name something PostgreSQL has no address for.
 const UNSUPPORTED_WORDS: &[&str] = &[

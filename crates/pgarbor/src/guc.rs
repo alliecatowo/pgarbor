@@ -1760,7 +1760,7 @@ mod tests {
     #[test]
     fn createrole_self_grant_lists_set_and_inherit() {
         let g = GucTable::new(true);
-        let mut set = |v: &str| g.set("createrole_self_grant", &[v.to_string()], GucScope::Session);
+        let set = |v: &str| g.set("createrole_self_grant", &[v.to_string()], GucScope::Session);
         assert!(set("Set, inherit").is_ok() && set("").is_ok());
         let detail = |r: Result<String>| r.expect_err("rejected").detail.unwrap_or_default();
         assert_eq!(detail(set("set,foo")), "Unrecognized key word: \"foo\".");

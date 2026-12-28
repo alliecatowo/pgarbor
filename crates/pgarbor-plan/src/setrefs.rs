@@ -1568,7 +1568,7 @@ mod tests {
 
     #[test]
     fn native_gather_merge_rewrites_merge_keys() {
-        let mut s = scan(1, 2);
+        let s = scan(1, 2);
         let vars = s.vars.clone();
         let out = s.out.clone();
         let merge = vec![crate::plan::SortKeySpec {

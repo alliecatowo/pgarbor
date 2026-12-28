@@ -49,7 +49,6 @@ use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::{relid, SystemRel};
 use crate::model::{Constraint, ConstraintKind, Index, RelKind};
-use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, Result};
 use pgarbor_types::Datum;
 
@@ -250,7 +249,7 @@ mod tests {
     use super::*;
     use crate::ddl::spec::{ColumnSpec, ConstraintSpec, ConstraintSpecKind, CreateTableSpec};
     use crate::model::{Persistence, RelKind};
-    use crate::snapshot::ClassRef;
+    use crate::snapshot::{CatalogSnapshot, ClassRef};
     use crate::testing;
     use pgarbor_types::TypeId;
 

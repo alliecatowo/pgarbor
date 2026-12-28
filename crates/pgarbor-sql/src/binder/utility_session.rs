@@ -100,14 +100,6 @@ fn object_name_text(b: &mut Binder, name: &ObjectName, pos: Option<u32>) -> Resu
     Ok(out)
 }
 
-/// True when `name` is exactly the unquoted single word `word` (case-insensitive).
-fn is_bare_word(name: &ObjectName, word: &str) -> bool {
-    match name.0.as_slice() {
-        [ObjectNamePart::Identifier(id)] => id.quote_style.is_none() && id.value.eq_ignore_ascii_case(word),
-        _ => false,
-    }
-}
-
 /// True when `parts` is exactly the unquoted word sequence `words` (case-insensitive).
 fn words_match(parts: &[Ident], words: &[&str]) -> bool {
     parts.len() == words.len()

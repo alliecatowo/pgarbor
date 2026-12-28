@@ -1681,7 +1681,7 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
                 }
             }
             v.extend(n.returning.iter());
-            for mg in &n.merge {
+            if let Some(mg) = &n.merge {
                 v.extend(mg.on_condition.iter());
                 for action in &mg.actions {
                     v.extend(action.condition.iter());

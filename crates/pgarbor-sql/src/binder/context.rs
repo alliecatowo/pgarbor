@@ -2,7 +2,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use pgarbor_catalog::CatalogEnv;
-use pgarbor_common::{stack, Oid, PgError, Result, SqlState};
+use pgarbor_common::{stack, Oid, PgError, Result};
 use pgarbor_types::context::{IoConfig, IoCtx};
 use pgarbor_types::names as type_names;
 use pgarbor_types::{TypeEnv, TypeId};

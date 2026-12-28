@@ -334,6 +334,7 @@ fn entry_alias(env: &pgarbor_catalog::CatalogEnv, entry: &RangeEntry) -> String 
 
 /// Unique refnames of a range table (PG `set_rtable_names`): an alias already used by an enclosing level
 /// or an earlier entry gets `_1`, `_2`, ... appended.
+#[cfg(test)]
 fn make_names(rt: &[RangeEntry], alias: impl Fn(&RangeEntry) -> String, enclosing: &[String]) -> Vec<String> {
     make_names_with_joins(rt, alias, enclosing, &mut [])
 }

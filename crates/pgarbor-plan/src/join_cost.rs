@@ -233,8 +233,6 @@ pub(crate) fn merged(outer: Input, inner: Input, spans: [Span; 2], pairs: Pairs,
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Remembered {
     pub input: Input,
-    /// Entries expected to fit into the memory.
-    pub entries: f64,
 }
 
 /// `inner` with a cache in front of it, asked `calls` times for `distinct` values of its parameters
@@ -251,5 +249,5 @@ pub(crate) fn remembered(inner: Input, calls: f64, distinct: f64, memory: f64) -
     total += CPU_TUPLE_COST + CPU_OPERATOR_COST * inner.rows;
     let again = Cost { startup: inner.cost.startup * (1.0 - hits) + CPU_TUPLE_COST, total };
     let cost = Cost { startup: inner.cost.startup + CPU_TUPLE_COST, total: inner.cost.total + CPU_TUPLE_COST };
-    Remembered { input: Input { cost, again, ..inner }, entries }
+    Remembered { input: Input { cost, again, ..inner } }
 }

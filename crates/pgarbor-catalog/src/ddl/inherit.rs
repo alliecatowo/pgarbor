@@ -14,7 +14,7 @@ use crate::env::CatalogEnv;
 use crate::model::*;
 use crate::printer::PrintStyle;
 use crate::txn::CatalogTxn;
-use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::names::format_type;
 use super::alter_column::kind_plural;
 

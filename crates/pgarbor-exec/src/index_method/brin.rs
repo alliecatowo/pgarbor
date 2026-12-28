@@ -31,13 +31,12 @@ use pgarbor_core::alloc::max_rowid;
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_types::context::TypeEnv;
-use pgarbor_types::keycodec::{self, KeyColumn};
 use pgarbor_types::{registry, Datum, TypeId};
 
 use super::{keys_of, query_get, query_scan, rule, Bitmap, Search, SearchTest, Span};
 use crate::ddl_driver::run_ddl;
 use crate::error;
-use crate::index_key::{self, index_prefix};
+use crate::index_key::index_prefix;
 use crate::rowstore::{HeapCursor, SCAN_BATCH};
 use crate::runtime::Executor;
 use crate::tabledesc::{IndexDesc, TableDesc};

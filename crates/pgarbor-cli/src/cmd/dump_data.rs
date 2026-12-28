@@ -29,7 +29,7 @@
 //! Returns the number of rows written.
 use std::io::Write;
 
-use pgarbor::{ColumnInfo, Datum, FormatCode, Session, StatementResult, TypeId};
+use pgarbor::{ColumnInfo, Datum, FormatCode, Session, StatementResult};
 
 use crate::ctx::CliError;
 use crate::sql_script::{ItemKind, ScriptItem};
