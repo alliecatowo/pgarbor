@@ -48,6 +48,8 @@ Ready to bring the row change back? Run `pgarbor branch apply preview --dry-run 
 
 [Create a free account](https://pgarbor.vercel.app/console) for one private development project up to 1 MiB. Choose **Cloud SQL** for short server-side queries on a saved branch, or **Open database** for browser execution. In Cloud SQL, use **New branch** to isolate a change and **New snapshot** to capture a recovery point. In the browser editor, **Save to cloud** preserves the database and all its branches. Download or restore either of the two previous saves from **Projects → Save history**. Use disposable test data and keep a local copy.
 
+[Connect a backend](https://pgarbor.vercel.app/docs/platform/#connect-an-app) with a 24-hour project token. Run SQL over HTTPS from Node.js or Python. Changes are discarded by default. Opt into saves with a revision check to protect concurrent edits.
+
 **Give a pull request its own database.** [Create a preview](https://pgarbor.vercel.app/docs/platform/#database-previews), [import SQL from a pinned GitHub commit](https://pgarbor.vercel.app/docs/platform/#import-files-from-github), [test migrations from several repositories together](https://pgarbor.vercel.app/docs/platform/#test-migrations-together), [ask a teammate to review it](https://pgarbor.vercel.app/docs/platform/#review-a-preview) and take the result home as a `.pga` file with a [migration receipt](https://pgarbor.vercel.app/docs/platform/#verify-a-migration-receipt). [Connect up to three repositories](https://pgarbor.vercel.app/docs/platform/#connect-multiple-repositories) to create and retire previews with your PRs.
 
 [Monitor a cloud project](https://pgarbor.vercel.app/docs/platform/#connect-monitoring) with Prometheus, Grafana or OpenTelemetry. Track SQL latency, retained database sizes and recovery points without exporting query text. [Review 31 days of usage](https://pgarbor.vercel.app/docs/platform/#track-account-usage) or download a CSV.
@@ -66,7 +68,7 @@ One API change, one UI change, one database snapshot. In the [private Next.js pi
 
 [Connect GitHub Actions](https://pgarbor.vercel.app/docs/platform/#connect-github-actions) to test SQL on a disposable cloud copy using short-lived workflow identity.
 
-The playground runs in your browser. Free accounts include 120 Cloud SQL requests per UTC day. Team sharing requires a private deployment. Managed subscriptions are coming soon.
+The playground runs in your browser. Free accounts include 120 Cloud SQL requests per UTC day. [Share a save with a teammate](https://pgarbor.vercel.app/docs/platform/#share-a-save-with-a-teammate) or grant temporary editor access. Managed subscriptions are coming soon.
 
 ## From a checkout
 

@@ -12,6 +12,7 @@ import { previews, sweep } from "./previews.mjs";
 import { manageMetrics, scrape } from "./metrics.mjs";
 import { teams } from "./teams.mjs";
 import { configured, loginOptions, login } from "./login.mjs";
+import { appQuery, manageTokens } from "./tokens.mjs";
 import { job, manage } from "./github.mjs";
 import { activity } from "./activity.mjs";
 import { cloudQuery } from "./query.mjs";
@@ -53,6 +54,7 @@ async function handle(request, env) {
   const workflow = path === "/github/query" || path === "/github/preview";
   if (
     !workflow &&
+    path !== "/sql" &&
     request.method !== "GET" &&
     headers.get("origin") !== env.ORIGIN
   )
@@ -61,6 +63,7 @@ async function handle(request, env) {
   if (env.REQUESTS && !(await env.REQUESTS.limit({ key: ip })).success)
     return reject(429);
   if (path === "/metrics") return scrape(request, env.DB);
+  if (path === "/sql") return appQuery(request, env, cloudQuery);
   if (workflow) return job(request, env, cloudQuery);
   const providers = registry(env);
   const sso = /^\/(login|callback)\/(sso-[a-z-]+)$/.exec(path);
@@ -249,6 +252,8 @@ async function handle(request, env) {
   if (path === "/previews/imports" && request.method === "GET")
     return imports(env.DB, owner);
   if (path === "/previews") return previews(request, env, owner);
+  if (path === "/sql/access")
+    return manageTokens(request, env, owner, auth, "sql");
   if (path === "/metrics/access")
     return manageMetrics(request, env, owner, auth);
   if (path === "/teams") return teams(request, env, owner, auth, workplace);

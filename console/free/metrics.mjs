@@ -1,76 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { totalImages } from "./usage.mjs";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { hash, manageTokens } from "./tokens.mjs";
 const empty = (status) => new Response(null, { status });
-const hash = (value) => createHash("sha256").update(value).digest("hex");
-export async function manageMetrics(request, env, owner, auth) {
-  const sql = (text, ...args) => env.DB.prepare(text).bind(...args);
-  const list = sql(
-    "SELECT id,expires,last_read FROM metrics_key WHERE owner=? AND expires>unixepoch() ORDER BY expires,id",
-    owner,
-  );
-  if (request.method === "GET")
-    return Response.json({ keys: (await list.all()).results });
-  if (request.headers.get("content-type") !== "application/json")
-    return empty(415);
-  const body = await request.json().catch(() => null);
-  if (request.method === "DELETE" && typeof body?.id === "string") {
-    const result = await sql(
-      "DELETE FROM metrics_key WHERE owner=? AND id=?",
-      owner,
-      body.id,
-    ).run();
-    return empty(result.meta.changes ? 204 : 404);
-  }
-  const revision = Number(request.headers.get("x-revision"));
-  if (
-    request.method !== "POST" ||
-    !Number.isSafeInteger(revision) ||
-    revision <= 0 ||
-    typeof body?.password !== "string" ||
-    !body.password ||
-    body.password.length > 128
-  )
-    return empty(400);
-  if (!(await env.LINKS.limit({ key: owner })).success) return empty(429);
-  try {
-    if (
-      !(
-        await auth.api.verifyPassword({
-          headers: request.headers,
-          body: { password: body.password },
-        })
-      ).status
-    )
-      return empty(403);
-  } catch {
-    return empty(403);
-  }
-  const token = "pgam_" + randomBytes(32).toString("hex");
-  const id = randomUUID();
-  const [, created, keys] = await env.DB.batch([
-    sql(
-      "DELETE FROM metrics_key WHERE owner=? AND expires<=unixepoch()",
-      owner,
-    ),
-    sql(
-      `INSERT INTO metrics_key(id,owner,digest)
-      SELECT ?,owner,? FROM workspace WHERE owner=? AND revision=?
-      AND (SELECT count(*) FROM metrics_key WHERE owner=?)<2 RETURNING id`,
-      id,
-      hash(token),
-      owner,
-      revision,
-      owner,
-    ),
-    list,
-  ]);
-  if (!created.results.length) return empty(409);
-  return Response.json(
-    { id, token, keys: keys.results },
-    { headers: { "cache-control": "private, no-store" } },
-  );
-}
+export const manageMetrics = (...args) => manageTokens(...args, "metrics");
 
 // All labels and names are fixed. The collector never receives project or user input.
 function render(info, events) {

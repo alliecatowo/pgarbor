@@ -6,7 +6,7 @@ export const beginActivity =
 export const finishActivity =
   "UPDATE cloud_activity SET outcome=?,elapsed=?,rows=? WHERE owner=? AND id=?";
 export const recentActivity =
-  "SELECT started,operation,source,outcome,elapsed,rows,editor,team,branch,preview,repository FROM cloud_activity WHERE owner=? ORDER BY id DESC LIMIT 240";
+  "SELECT started,operation,source,client_id,outcome,elapsed,rows,editor,team,branch,preview,repository FROM cloud_activity WHERE owner=? ORDER BY id DESC LIMIT 240";
 export async function activity(db, owner) {
   const [summary, events] = await db.batch([
     db
@@ -20,7 +20,9 @@ export async function activity(db, owner) {
   return Response.json({
     ...summary.results[0],
     events: events.results.map(
-      ({ editor, team, branch, preview, repository, ...event }) => {
+      ({ editor, team, branch, preview, repository, client_id, ...event }) => {
+        if (client_id)
+          return { ...event, source: "api", client: client_id, branch };
         if (repository) event.repository = repository;
         return preview
           ? editor

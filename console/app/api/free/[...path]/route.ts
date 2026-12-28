@@ -11,6 +11,7 @@ async function handle(request: Request) {
     request.method === "GET" &&
     /^\/api\/free\/callback\/(github|sso-[a-z-]+)$/.test(url.pathname);
   const job =
+    url.pathname === "/api/free/sql" ||
     url.pathname === "/api/free/github/query" ||
     url.pathname === "/api/free/github/preview";
   const metrics = url.pathname === "/api/free/metrics";
