@@ -112,6 +112,18 @@ Opening Cloud SQL includes the saved branch schema. Switching branches hides unr
 
 Use **Run** to test changes on a disposable copy. Select SQL and press Ctrl or Cmd + Enter to run just that selection. **Run & save** executes the full editor after confirmation. The saved file changes only when the batch succeeds, all transactions finish and the project revision still matches. A failed statement discards the whole batch, even statements before a COMMIT. On a lost connection, reopen Projects and check the saved state before retrying. Use **Open database** for browser execution and session settings that last across queries.
 
+#### Save and reuse SQL
+
+In your own project’s **Cloud SQL** editor, choose **Saved queries**, enter a title and select **Save query**. This stores the full draft, including comments and literals. Keep passwords, credentials and sensitive data out of saved SQL. For a local copy, choose **Download SQL** before leaving the editor. Unsaved drafts disappear when you leave.
+
+- **Reuse a query.** Search by title, inspect the SQL and choose **Load query**. Confirm before replacing a different draft. Check the selected branch and choose **Run** to test. Loading leaves the branch unchanged and clears old results.
+- **Update a query.** Edit the SQL in the main editor, then open **Saved queries** and select the original. Compare the saved text and current draft, edit the title if needed and confirm **Replace saved query**. Choose **New query** to save a separate copy instead. If another tab changed the query, refresh the list before replacing it.
+- **Remove a query.** Select it and choose **Delete query**. Download any SQL you need first. There is no query recycle bin.
+
+The library holds 20 named queries per project, each up to 8,192 characters. It is private to the owner and available across the project’s branches. Team editors, preview reviewers and app tokens have no access. Library actions consume no SQL requests. Only an explicit query save or replacement stores editor text in the library.
+
+Saved queries live separately from the database. Database exports, backups, previews and shared copies exclude them. Restoring a database save leaves the current library intact. Deleting the project or account deletes the library.
+
 #### Compare two branches
 
 Which sales channels gained tickets after a change? With two saved branches, open the updated branch in Cloud SQL and paste the festival query above.
