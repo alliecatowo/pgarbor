@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
+import { startWorker } from "@/lib/browser-engine";
 import { PinLinks, type ReviewOrigin } from "./review-origin";
 import type { Branch } from "./snapshots";
 import { useEffect, useRef, useState } from "react";
@@ -169,7 +170,7 @@ export default function Migration({
         });
       }
     };
-    w.postMessage({ image });
+    startWorker(w, { image });
   }
   return (
     <Dialog

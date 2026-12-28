@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
+import { startWorker } from "@/lib/browser-engine";
 
 import { useEffect, useRef, useState } from "react";
 import { GitBranch, Play } from "lucide-react";
@@ -74,7 +75,7 @@ export default function BackupQuery({
       show({ sql: query, result });
     };
     // Structured cloning keeps the original bytes intact for restore.
-    engine.postMessage({ image });
+    startWorker(engine, { image });
   }
 
   return (

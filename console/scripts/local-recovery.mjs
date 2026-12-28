@@ -55,9 +55,11 @@ try {
     });
     const input = page.getByLabel("Check backup locally");
     await expect(input).toBeVisible();
-    let unexpected = 0;
+    let unexpected = 0,
+      downloads = 0;
     page.context().on("request", (r) => {
       const u = new URL(r.url());
+      if (u.pathname.endsWith(".wasm")) downloads++;
       if (
         r.method() !== "GET" ||
         u.origin !== url.origin ||
@@ -123,6 +125,7 @@ try {
     await expect(page.getByText("Export decrypted database")).toHaveCount(0);
     expect(errors).toEqual([]);
     expect(unexpected).toBe(0);
+    expect(downloads, "one engine load for both files and all queries").toBe(1);
     await page.close();
     console.log(
       width,

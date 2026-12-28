@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
+import { startWorker } from "@/lib/browser-engine";
 import { useState } from "react";
 import { LockKeyhole, Download, HardDrive, Upload } from "lucide-react";
 import dynamic from "next/dynamic";
@@ -70,7 +71,7 @@ async function inspect(file: File): Promise<Check> {
           resolve({ image, hash, branches, filename: file.name });
         }
       };
-      worker.postMessage({ image });
+      startWorker(worker, { image });
     });
   } finally {
     worker.terminate();

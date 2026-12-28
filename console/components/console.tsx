@@ -1,4 +1,5 @@
 "use client";
+import { startWorker } from "@/lib/browser-engine";
 import type { Cloud } from "./free-workspace";
 import type { ReviewOrigin } from "./review-origin";
 import {
@@ -298,7 +299,7 @@ function Workspace({
     if (cloud) job.current = { image: cloud.image, branch: cloud.branch };
     // Skip React's discarded development mount before starting the WASM fetch.
     queueMicrotask(() => {
-      if (worker.current === w) w.postMessage(job.current);
+      if (worker.current === w) startWorker(w, job.current);
     });
     return () => {
       worker.current?.terminate();

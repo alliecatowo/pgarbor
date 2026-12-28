@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
+import { startWorker } from "@/lib/browser-engine";
 import { useState, useEffect } from "react";
 import { createAuthClient } from "better-auth/react";
 import { passkeyClient } from "@better-auth/passkey/client";
@@ -125,7 +126,7 @@ async function createImage(blank: boolean): Promise<ArrayBuffer> {
           resolve(data.image);
         } else worker.postMessage({ save: true });
       };
-      worker.postMessage({ start: true, blank });
+      startWorker(worker, { start: true, blank });
     });
   } finally {
     worker.terminate();
