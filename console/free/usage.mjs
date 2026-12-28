@@ -31,9 +31,9 @@ export async function usage(db, owner) {
   const [account, storage, requests, samples] = await db.batch([
     db
       .prepare(
-        `SELECT date('now') today,unixepoch() now,(SELECT day FROM meter_start WHERE owner=?) since,coalesce((SELECT used FROM query_budget WHERE owner=? AND day=date('now')),0) used`,
+        `SELECT date('now') today,unixepoch() now,(SELECT day FROM meter_start WHERE owner=?) since,(SELECT report_id FROM meter_start WHERE owner=?) report_id,coalesce((SELECT used FROM query_budget WHERE owner=? AND day=date('now')),0) used`,
       )
-      .bind(owner,owner),
+      .bind(owner, owner, owner),
     db
       .prepare(
         `SELECT current_bytes,history_bytes,checkpoint_bytes,preview_bytes,staged_bytes,${totalImages} total_bytes,
@@ -42,7 +42,8 @@ export async function usage(db, owner) {
       .bind(owner),
     db
       .prepare(
-        `SELECT day,scope,sum(units) requests FROM request_meter WHERE owner=? AND day BETWEEN date('now','-30 days') AND date('now') GROUP BY day,scope ORDER BY day,scope`,
+        `SELECT day,scope,sum(units) requests,count(t.admission) timed,sum(t.cpu_ms) cpu_ms,sum(t.wall_ms) wall_ms
+         FROM request_meter m LEFT JOIN sql_timing t ON t.admission=m.id WHERE owner=? AND day BETWEEN date('now','-30 days') AND date('now') GROUP BY day,scope ORDER BY day,scope`,
       )
       .bind(owner),
     db

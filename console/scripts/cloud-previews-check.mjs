@@ -231,6 +231,17 @@ try {
     expect(JSON.stringify(data)).not.toMatch(
       /checkout|Orchard|cloud_test|SELECT|UPDATE/,
     );
+    if (process.argv.includes("--cpu")) {
+      await expect
+        .poll(
+          async () => {
+            const usage = await (await api.get(endpoint, { headers })).json();
+            return usage.requests.reduce((n, r) => n + r.timed, 0);
+          },
+          { timeout: 25000, intervals: [1500, 3000, 5000] },
+        )
+        .toBe(4);
+    }
     await page.keyboard.press("Escape");
     await click("Usage");
     const dialog = page.getByRole("dialog");
@@ -248,6 +259,18 @@ try {
       .trim()
       .split("\r\n");
     expect(csv).toHaveLength(32);
+    if (process.argv.includes("--cpu")) {
+      await expect(dialog.getByText("4 of 4 timed")).toBeVisible();
+      expect(
+        csv[0].endsWith(",timed_requests,sql_cpu_ms,sql_wall_ms,report_id"),
+      ).toBe(true);
+      const [timed, cpu, wall, reportId] = csv.at(-1).split(",").slice(-4);
+      expect(reportId).toMatch(/^meter_[a-f0-9]{32}$/);
+      expect(timed).toBe("4");
+      expect(cpu).toMatch(/^\d+$/);
+      expect(wall).toMatch(/^\d+$/);
+      console.log("Cloud SQL timing receipts", { timed, cpu, wall });
+    }
     expect(csv[1].split(",")[1]).toBe("");
     expect(csv.at(-1).split(",").slice(0, 6)).toEqual([
       data.today,
