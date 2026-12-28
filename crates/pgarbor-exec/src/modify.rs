@@ -649,7 +649,12 @@ impl ModifyTableOp {
                 input_rows.push(row);
             }
         }
-        let order = (!marks.is_empty()).then(|| EventOrder { marks: marks.into_iter(), moved: 0 });
+        let order = (ex.cx.stmt.after.len() > queued).then(|| {
+            if marks.len() < input_rows.len() {
+                marks.resize(input_rows.len(), queued);
+            }
+            EventOrder { marks: marks.into_iter(), moved: 0 }
+        });
 
         if self.op == ModifyOp::Insert
             && !pull
