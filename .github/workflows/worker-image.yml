@@ -5,6 +5,7 @@ on:
     paths:
       - 'console/worker/**'
       - 'console/ops/**'
+      - 'console/scripts/compute.mjs'
       - 'console/scripts/monitor.mjs'
       - 'console/scripts/recovery-monitor.mjs'
       - 'console/scripts/backup-health.mjs'
@@ -40,6 +41,11 @@ jobs:
           version: 2026.11.2
           install_args: rust node pnpm
           cache: false
+      - name: Check the project worker and isolated SQL runner use the same engine
+        run: |
+          engine=$(awk '$1 == "FROM" && $4 == "engine" { print $2 }' console/worker/Dockerfile)
+          [[ "$engine" =~ ^ghcr[.]io/alliecatowo/pgarbor@sha256:[a-f0-9]{64}$ ]]
+          test "$(grep -Eo 'ghcr[.]io/alliecatowo/pgarbor@sha256:[a-f0-9]{64}' console/scripts/compute.mjs)" = "$engine"
       - name: Exercise the packaged worker with an isolated database
         env:
           MISE_AUTO_INSTALL: "false"
