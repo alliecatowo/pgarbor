@@ -85,7 +85,7 @@ pub(crate) fn mark_shown(
                     // (PG `trivial_subqueryscan`).
                     let gated_result = !scan.merged && has_gated_result(input);
                     let lock_rows = !scan.merged && has_lock_rows(input, exprs.len());
-                    let outer_lateral = !scan.merged && has_outer_lateral(input);
+                    let outer_lateral = !scan.merged && has_outer_lateral(input, exprs.len());
                     let rewritten = alias(names, scan) == pgarbor_sql::ir::RULE_ROWS_ALIAS;
                     if filtered || scan.copied || (other || gated_result || lock_rows || outer_lateral) && !rewritten {
                         *shown = Some(ShownProject::Subquery { alias: alias(names, scan) });
@@ -134,7 +134,7 @@ fn has_lock_rows(node: &PlanNode, outer_width: usize) -> bool {
     }
 }
 
-fn has_outer_lateral(node: &PlanNode) -> bool {
+fn has_outer_lateral(node: &PlanNode, outer_width: usize) -> bool {
     let is_outer = |e: &BoundExpr| {
         e.any(&mut |x| match &x.kind {
             ExprKind::OuterRef(_) => true,
@@ -154,7 +154,10 @@ fn has_outer_lateral(node: &PlanNode) -> bool {
                 cur = &f.input;
             }
             NodeKind::Limit(l) => {
-                if cur.vars.iter().any(is_outer) {
+                // PG `trivial_subqueryscan` (setrefs.c:1494): keep Subquery Scan when the parent
+                // drops all columns (e.g. EXISTS) while the child Limit retains outer-param outputs;
+                // do not trigger on an internal ORDER BY distance column in non-empty lateral scans.
+                if outer_width == 0 && !cur.vars.is_empty() && cur.vars.iter().any(is_outer) {
                     return true;
                 }
                 cur = &l.input;
