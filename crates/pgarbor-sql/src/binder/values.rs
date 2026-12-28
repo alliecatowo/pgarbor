@@ -16,8 +16,8 @@
 //!   `transformInsertStmt` does the same for a single-row/multi-row VALUES. The caller passes
 //!   `insert_targets`.
 use pgarbor_common::Result;
-use pgarbor_types::TypeId;
-use sqlparser::ast::{Expr, SelectItemQualifiedWildcardKind, Values};
+use pgarbor_types::{oids, Datum, TypeId};
+use sqlparser::ast::{Expr, SelectItemQualifiedWildcardKind, UnaryOperator, Value, Values};
 
 use super::coerce;
 use super::context::{Binder, BoundArg, ExprCtx};
@@ -187,53 +187,173 @@ impl Cell {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastColKind {
+    Int2,
+    Int4,
+    Int8,
+    Text,
+    Bool,
+    Slow,
+}
+
+fn classify_fast_col(target: &InsertTargetCol) -> FastColKind {
+    if target.indirect.is_some() || target.ty.typmod != -1 {
+        return FastColKind::Slow;
+    }
+    match target.ty.oid {
+        oids::INT2 => FastColKind::Int2,
+        oids::INT4 => FastColKind::Int4,
+        oids::INT8 => FastColKind::Int8,
+        oids::TEXT => FastColKind::Text,
+        oids::BOOL => FastColKind::Bool,
+        _ => FastColKind::Slow,
+    }
+}
+
+#[inline]
+fn parse_ascii_u64(s: &str) -> Option<u64> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 19 {
+        return None;
+    }
+    let mut val = 0u64;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val * 10 + u64::from(b - b'0');
+    }
+    Some(val)
+}
+
+fn try_bind_fast_insert_row(row: &[Expr], targets: &[InsertTargetCol], kinds: &[FastColKind]) -> Option<Vec<BoundExpr>> {
+    if row.len() != targets.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(row.len());
+    for ((expr, target), &kind) in row.iter().zip(targets.iter()).zip(kinds.iter()) {
+        if kind == FastColKind::Slow {
+            return None;
+        }
+        let bound = match expr {
+            Expr::Value(v) => match &v.value {
+                Value::Null => BoundExpr::null(target.ty),
+                Value::Number(s, false) => {
+                    let val = parse_ascii_u64(s)?;
+                    match kind {
+                        FastColKind::Int2 if val <= i16::MAX as u64 => {
+                            BoundExpr::constant(Datum::Int2(val as i16), TypeId::INT2)
+                        }
+                        FastColKind::Int4 if val <= i32::MAX as u64 => {
+                            BoundExpr::constant(Datum::Int4(val as i32), TypeId::INT4)
+                        }
+                        FastColKind::Int8 if val <= i64::MAX as u64 => {
+                            BoundExpr::constant(Datum::Int8(val as i64), TypeId::INT8)
+                        }
+                        _ => return None,
+                    }
+                }
+                Value::SingleQuotedString(s) if kind == FastColKind::Text && !s.as_bytes().contains(&0) => {
+                    BoundExpr::constant(Datum::Text(s.as_str().into()), TypeId::TEXT)
+                }
+                Value::Boolean(val) if kind == FastColKind::Bool => {
+                    BoundExpr::constant(Datum::Bool(*val), TypeId::BOOL)
+                }
+                _ => return None,
+            },
+            Expr::UnaryOp { op: UnaryOperator::Minus, expr: inner } => {
+                let Expr::Value(v) = inner.as_ref() else { return None };
+                let Value::Number(s, false) = &v.value else { return None };
+                let mag = parse_ascii_u64(s)?;
+                match kind {
+                    FastColKind::Int2 if mag <= (i16::MAX as u64) + 1 => {
+                        BoundExpr::constant(Datum::Int2(mag.wrapping_neg() as i16), TypeId::INT2)
+                    }
+                    FastColKind::Int4 if mag <= (i32::MAX as u64) + 1 => {
+                        BoundExpr::constant(Datum::Int4(mag.wrapping_neg() as i32), TypeId::INT4)
+                    }
+                    FastColKind::Int8 if mag <= (i64::MAX as u64) + 1 => {
+                        BoundExpr::constant(Datum::Int8(mag.wrapping_neg() as i64), TypeId::INT8)
+                    }
+                    _ => return None,
+                }
+            }
+            _ if is_default_keyword(expr) => BoundExpr::new(ExprKind::SetToDefault { attnum: target.attnum }, target.ty),
+            _ => return None,
+        };
+        out.push(bound);
+    }
+    Some(out)
+}
+
+fn bind_insert_row_slow(b: &mut Binder, row: &[Expr], targets: &[InsertTargetCol], ctx: ExprCtx) -> Result<Vec<BoundExpr>> {
+    let mut cells: Vec<Cell> = Vec::with_capacity(row.len());
+    for e in row {
+        if let Some(cols) = expand_cell(b, e)? {
+            cells.extend(cols.into_iter().map(Cell::Value));
+        } else if is_default_keyword(e) {
+            cells.push(Cell::Default(b.pos(e)));
+        } else if let (Some(elems), Some(target)) = (expr_misc::row_literal_elems(e), targets.get(cells.len())) {
+            // A ROW literal for a composite column keeps its unknown fields unknown so each one
+            // is coerced to its field type (PG transformRowExpr + coerce_record_to_complex).
+            if is_composite_type(b, target.ty) {
+                let row_expr = expr_misc::bind_composite_row_literal(b, &elems, ctx)?;
+                cells.push(Cell::Value(BoundArg::new(row_expr, b.pos(e))));
+            } else {
+                cells.push(Cell::Value(expr::bind_arg(b, e, ctx)?));
+            }
+        } else {
+            cells.push(Cell::Value(expr::bind_arg(b, e, ctx)?));
+        }
+    }
+    if cells.len() > targets.len() {
+        // Position = first surplus expression (PG `exprLocation(list_nth(exprlist, icolumns))`).
+        let pos = cells.get(targets.len()).and_then(Cell::pos);
+        return Err(diag::insert_too_many_expressions(pos));
+    }
+    if cells.len() < targets.len() {
+        // Position = first target column without an expression (PG `exprLocation` of the
+        // unmatched column in the INSERT column list).
+        return Err(diag::insert_too_many_columns(targets.get(cells.len()).and_then(|t| t.pos)));
+    }
+    let mut out: Vec<BoundExpr> = Vec::with_capacity(cells.len());
+    for (cell, target) in cells.into_iter().zip(targets.iter()) {
+        let bound = match cell {
+            Cell::Default(_) => BoundExpr::new(ExprKind::SetToDefault { attnum: target.attnum }, target.ty),
+            Cell::Value(arg) => match &target.indirect {
+                None => coerce::coerce_assignment(b, &arg, &target.name, target.ty)?,
+                Some(kind) => super::insert_target::coerce_indirect(b, &arg, &target.name, target.ty, kind)?,
+            },
+        };
+        out.push(bound);
+    }
+    Ok(out)
+}
+
 /// INSERT source: per row, bind the cells (DEFAULT allowed), check the cell count against the target
 /// list (PG `transformInsertRow`), then assignment-coerce each cell to its own target column.
 fn bind_insert_source(b: &mut Binder, values: &Values, targets: &[InsertTargetCol]) -> Result<BoundValues> {
     let ctx = if values.rows.len() == 1 { ExprCtx::values_single() } else { ExprCtx::values() };
+    let fast_kinds = if !b.storing_definition && !targets.is_empty() {
+        let kinds: Vec<FastColKind> = targets.iter().map(classify_fast_col).collect();
+        kinds.iter().all(|&k| k != FastColKind::Slow).then_some(kinds)
+    } else {
+        None
+    };
     let mut rows: Vec<Vec<BoundExpr>> = Vec::with_capacity(values.rows.len());
-    for row in &values.rows {
-        let mut cells: Vec<Cell> = Vec::with_capacity(row.content.len());
-        for e in &row.content {
-            if let Some(cols) = expand_cell(b, e)? {
-                cells.extend(cols.into_iter().map(Cell::Value));
-            } else if is_default_keyword(e) {
-                cells.push(Cell::Default(b.pos(e)));
-            } else if let (Some(elems), Some(target)) = (expr_misc::row_literal_elems(e), targets.get(cells.len())) {
-                // A ROW literal for a composite column keeps its unknown fields unknown so each one
-                // is coerced to its field type (PG transformRowExpr + coerce_record_to_complex).
-                if is_composite_type(b, target.ty) {
-                    let row_expr = expr_misc::bind_composite_row_literal(b, &elems, ctx)?;
-                    cells.push(Cell::Value(BoundArg::new(row_expr, b.pos(e))));
-                } else {
-                    cells.push(Cell::Value(expr::bind_arg(b, e, ctx)?));
-                }
-            } else {
-                cells.push(Cell::Value(expr::bind_arg(b, e, ctx)?));
+    if let Some(kinds) = &fast_kinds {
+        for row in &values.rows {
+            if let Some(out) = try_bind_fast_insert_row(&row.content, targets, kinds) {
+                rows.push(out);
+                continue;
             }
+            rows.push(bind_insert_row_slow(b, &row.content, targets, ctx)?);
         }
-        if cells.len() > targets.len() {
-            // Position = first surplus expression (PG `exprLocation(list_nth(exprlist, icolumns))`).
-            let pos = cells.get(targets.len()).and_then(Cell::pos);
-            return Err(diag::insert_too_many_expressions(pos));
+    } else {
+        for row in &values.rows {
+            rows.push(bind_insert_row_slow(b, &row.content, targets, ctx)?);
         }
-        if cells.len() < targets.len() {
-            // Position = first target column without an expression (PG `exprLocation` of the
-            // unmatched column in the INSERT column list).
-            return Err(diag::insert_too_many_columns(targets.get(cells.len()).and_then(|t| t.pos)));
-        }
-        let mut out: Vec<BoundExpr> = Vec::with_capacity(cells.len());
-        for (cell, target) in cells.into_iter().zip(targets.iter()) {
-            let bound = match cell {
-                Cell::Default(_) => BoundExpr::new(ExprKind::SetToDefault { attnum: target.attnum }, target.ty),
-                Cell::Value(arg) => match &target.indirect {
-                    None => coerce::coerce_assignment(b, &arg, &target.name, target.ty)?,
-                    Some(kind) => super::insert_target::coerce_indirect(b, &arg, &target.name, target.ty, kind)?,
-                },
-            };
-            out.push(bound);
-        }
-        rows.push(out);
     }
     let types: Vec<TypeId> = targets.iter().map(|t| t.ty).collect();
     Ok(BoundValues { rows, types })
@@ -354,5 +474,118 @@ mod tests {
         let second = &v.rows[0][1];
         assert!(matches!(second.kind, ExprKind::SetToDefault { attnum: 2 }));
         assert_eq!(second.ty, TypeId::TEXT);
+    }
+
+    #[test]
+    fn fast_insert_row_matches_slow_path_and_fallbacks() {
+        let (_kv, env) = testing::bootstrapped().expect("bootstrap");
+        let targets = [
+            InsertTargetCol { attnum: 1, name: "c2".to_string(), ty: TypeId::INT2, indirect: None, pos: Some(1) },
+            InsertTargetCol { attnum: 2, name: "c4".to_string(), ty: TypeId::INT4, indirect: None, pos: Some(2) },
+            InsertTargetCol { attnum: 3, name: "c8".to_string(), ty: TypeId::INT8, indirect: None, pos: Some(3) },
+            InsertTargetCol { attnum: 4, name: "ct".to_string(), ty: TypeId::TEXT, indirect: None, pos: Some(4) },
+            InsertTargetCol { attnum: 5, name: "cb".to_string(), ty: TypeId::BOOL, indirect: None, pos: Some(5) },
+        ];
+        let kinds: Vec<FastColKind> = targets.iter().map(classify_fast_col).collect();
+        assert_eq!(
+            kinds,
+            vec![FastColKind::Int2, FastColKind::Int4, FastColKind::Int8, FastColKind::Text, FastColKind::Bool]
+        );
+
+        let sql = "values \
+            (-32768, -2147483648, -9223372036854775808, '', false), \
+            (32767, 2147483647, 9223372036854775807, 'hello', true), \
+            (0, 0, 0, 'it''s', true), \
+            (null, null, null, null, null), \
+            (default, default, default, default, default)";
+        let values = values_of(sql);
+        let src = SourceMap::new(sql);
+        let ctx = BindContext {
+            env: &env,
+            session: BindSession { database: "postgres".to_string() },
+            io_config: IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let mut b = Binder::new(&ctx, &src);
+        let ectx = ExprCtx::values();
+
+        for (row_idx, row) in values.rows.iter().enumerate() {
+            let fast = try_bind_fast_insert_row(&row.content, &targets, &kinds)
+                .unwrap_or_else(|| panic!("row {row_idx} should take fast path"));
+            let slow = bind_insert_row_slow(&mut b, &row.content, &targets, ectx).expect("slow path binds");
+            assert_eq!(fast.len(), slow.len());
+            for (col_idx, (f, s)) in fast.iter().zip(slow.iter()).enumerate() {
+                assert_eq!(f.ty, s.ty, "row {row_idx} col {col_idx} ty mismatch");
+                assert_eq!(f.collation, s.collation, "row {row_idx} col {col_idx} collation mismatch");
+                // For int2 and int4-ranged int8, slow wraps Const(Int4) in an implicit Cast; fast
+                // emits the already-typed Const directly (same ty, collation, and integer value).
+                match (col_idx, &f.kind, &s.kind) {
+                    (0, ExprKind::Const(Datum::Int2(fv)), ExprKind::Cast(c)) => {
+                        assert!(matches!(c.arg.kind, ExprKind::Const(Datum::Int4(sv)) if sv == i32::from(*fv)));
+                    }
+                    (2, ExprKind::Const(Datum::Int8(fv)), ExprKind::Cast(c)) => {
+                        assert!(matches!(c.arg.kind, ExprKind::Const(Datum::Int4(sv)) if i64::from(sv) == *fv));
+                    }
+                    _ => assert_eq!(f, s, "row {row_idx} col {col_idx} BoundExpr mismatch"),
+                }
+            }
+        }
+
+        // Fallback cases must return None so the slow path preserves exact PG diagnostics/positions.
+        let one_col = |ty: TypeId, indirect: Option<Indirect>| [InsertTargetCol {
+            attnum: 1,
+            name: "x".to_string(),
+            ty,
+            indirect,
+            pos: Some(1),
+        }];
+        for (sql, ty) in [
+            ("values (2147483648)", TypeId::INT4),
+            ("values (-2147483649)", TypeId::INT4),
+            ("values (32768)", TypeId::INT2),
+            ("values (-32769)", TypeId::INT2),
+            ("values (9223372036854775808)", TypeId::INT8),
+            ("values (-9223372036854775809)", TypeId::INT8),
+            ("values ('1')", TypeId::INT4),
+            ("values (1 + 2)", TypeId::INT4),
+            ("values (1, 2)", TypeId::INT4),
+            ("values (1.5)", TypeId::INT4),
+            ("values (-true)", TypeId::BOOL),
+            ("values ('abc')", TypeId::new(oids::VARCHAR, 9)),
+            ("values ('abc')", TypeId::new(oids::TEXT, 9)),
+        ] {
+            let v = values_of(sql);
+            let t = one_col(ty, None);
+            let k = [classify_fast_col(&t[0])];
+            if ty.typmod != -1 {
+                assert_eq!(k[0], FastColKind::Slow, "expected Slow for {sql} / {ty:?}");
+            }
+            assert!(
+                try_bind_fast_insert_row(&v.rows[0].content, &t, &k).is_none(),
+                "expected fallback for {sql} / {ty:?}"
+            );
+        }
+
+        // Embedded NUL byte in text must fall back to slow path for 22021.
+        let nul_row = [Expr::Value(sqlparser::ast::ValueWithSpan {
+            value: Value::SingleQuotedString("a\0b".to_string()),
+            span: sqlparser::tokenizer::Span::empty(),
+        })];
+        let text_col = one_col(TypeId::TEXT, None);
+        assert!(try_bind_fast_insert_row(&nul_row, &text_col, &[FastColKind::Text]).is_none());
+
+        // Wrong row length (too few columns) must fall back.
+        let short = values_of("values (1, 2)");
+        assert!(try_bind_fast_insert_row(&short.rows[0].content, &targets, &kinds).is_none());
+
+        // Indirect target column must classify as Slow.
+        let ind = one_col(TypeId::INT4, Some(Indirect { kind: IndirectKind::Element, pos: Some(1) }));
+        assert_eq!(classify_fast_col(&ind[0]), FastColKind::Slow);
+
+        // Passing FastColKind::Slow directly must return None.
+        let ok_row = values_of("values (1)");
+        assert!(try_bind_fast_insert_row(&ok_row.rows[0].content, &ind, &[FastColKind::Slow]).is_none());
     }
 }
