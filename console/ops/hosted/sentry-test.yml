@@ -1,0 +1,5 @@
+services:
+  sentry:
+    command: ["node", "--import", "/intake.mjs", "/relay.mjs"]
+    volumes:
+      - ./sentry-intake.mjs:/intake.mjs:ro

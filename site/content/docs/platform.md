@@ -489,6 +489,28 @@ Alertmanager groups by rule, waits five seconds before sending, repeats active a
 
 Run `mise run cloud-monitor check` to simulate failures and verify retries and resolutions for both formats on isolated Docker networks. It uses disposable receivers and does not contact your channel.
 
+### Send alerts to Sentry
+
+Get an issue when Cloud SQL repeatedly fails, a backup stalls or another [monitoring rule](#send-alerts-to-slack-or-a-webhook) fires. The relay runs alongside your local Grafana stack. It sends one fixed error message per firing rule group and repeats every four hours while active. Review Sentry event quotas and notification settings first.
+
+1. Follow [Connect monitoring](#connect-monitoring) to set your metrics file and Grafana password. Create a dedicated Sentry SaaS project for this monitored project. Events group by rule, so sharing a destination combines incidents from different projects.
+2. In Bash, store the project DSN outside the checkout. Use a new file owned by you with mode 600. The relay accepts HTTPS public-key DSNs on Sentry's standard, US and DE ingest hosts.
+
+```bash
+export PGARBOR_SENTRY_DSN_FILE="$HOME/.config/pgarbor/sentry-dsn"
+read -rs -p 'Sentry project DSN: ' dsn && echo
+(umask 077 && printf '%s' "$dsn" > "$PGARBOR_SENTRY_DSN_FILE")
+unset dsn
+mise run cloud-monitor check
+```
+
+3. The check uses isolated receivers. When ready to send a real test event, run `mise run cloud-monitor sentry-test`. Find the printed event ID in Sentry and verify your alert notification. The test runs from your shell. Check container network access separately.
+4. Run `mise run cloud-monitor sentry` to enable delivery. This selects Sentry for the local stack and replaces any Slack or webhook route. For container delivery logs, use `docker logs pgarbor-cloud-sentry-1`. Look for the rule and accepted event ID.
+
+The relay builds a fresh [Sentry envelope](https://develop.sentry.dev/sdk/foundations/envelopes/) with an event ID, time, platform, severity, fixed message, fingerprint and rule tag. It omits SQL, project identifiers, metric values, raw labels and annotation text. Your DSN stays on your machine. Sentry sees the sending IP. Alertmanager retries unconfirmed deliveries. Retries can duplicate events and a prolonged outage or restart can lose them.
+
+**Close the issue manually.** Check Grafana, confirm scrapes still work and verify recovery in **Projects → Activity** or **Backup**. A missing signal can silence alerts. The relay sends firing events only. Re-run the Sentry mode after replacing either credential. Use `mise run cloud-monitor up` to disable delivery or `mise run cloud-monitor down` to stop the stack. Both clear local samples and notification state.
+
 ### Restore from a downloaded backup
 
 **Check a backup without signing in.** Open [local recovery](/console/recovery) and select a trusted `.pga` or `.pga.age` file. For an encrypted backup, select the matching age key. Compare **Encrypted file SHA-256** with the digest from a scheduled export. **Database SHA-256** identifies the decrypted contents. Use **Export decrypted database** to take a plain copy to the CLI. Keep that file private.

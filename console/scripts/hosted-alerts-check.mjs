@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import {
+  realpathSync,
+  mkdtempSync,
+  writeFileSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -15,12 +21,19 @@ const env = {
   PGARBOR_METRICS_UID: String(process.getuid()),
   PGARBOR_ALERT_WEBHOOK_FILE: cwd + "../test-url.txt",
   TEST_DIR: dir,
+  PGARBOR_SENTRY_DSN_FILE: dir + "/dsn",
+  SENTRY_CORE_DIR: realpathSync(cwd + "../../node_modules/@sentry/core"),
+  SENTRY_CONVENTIONS_DIR: realpathSync(
+    realpathSync(cwd + "../../node_modules/@sentry/core") + "/../conventions",
+  ),
   GF_SECURITY_ADMIN_PASSWORD: "unused",
 };
-async function check(slack, backup = false) {
+async function check(slack, backup = false, sentry = false) {
   const alert = backup ? "PGArborBackupMissing" : "PGArborRepeatedFailures";
   const name = "pgarbor-alert-" + randomBytes(6).toString("hex");
-  const files = ["compose", "notify", ...(slack ? ["slack"] : []), "test"];
+  const files = sentry
+    ? ["compose", "sentry", "test", "sentry-test"]
+    : ["compose", "notify", ...(slack ? ["slack"] : []), "test"];
   const compose = (...args) =>
     execFileSync(
       "docker",
@@ -45,14 +58,64 @@ async function check(slack, backup = false) {
   assert(
     !JSON.stringify(config.services.alertmanager).includes(dir + "/token"),
   );
+  if (sentry) {
+    assert(!JSON.stringify(config.services.sentry).includes(dir + "/token"));
+    assert(
+      !JSON.stringify(config.services.alertmanager).includes(dir + "/dsn"),
+    );
+    assert(!config.services.sentry.ports);
+    assert(!config.services.alertmanager.networks.delivery);
+  }
   try {
     compose("up", "-d", "prometheus", "receiver", "alertmanager");
+    if (sentry) {
+      compose(
+        "exec",
+        "-T",
+        "sentry",
+        "node",
+        "--input-type=module",
+        "-e",
+        `
+        for(const [alertname,status] of [["unknown","firing"],["PGArborRepeatedFailures","resolved"]]){
+          const res=await fetch("http://127.0.0.1:8090/alerts",{method:"POST",body:JSON.stringify({groupLabels:{alertname},status})});
+          if(res.status!==400)process.exit(1);
+        }
+      `,
+      );
+    }
     for (let n = 0; n < 50; n++) {
       await delay(2000);
       const logs = compose("logs", "--no-log-prefix", "receiver").trim();
       if (!logs) continue;
       assert(!logs.includes("sample-only"));
       const entries = logs.split("\n").map((line) => JSON.parse(line));
+      if (sentry) {
+        if (entries.length < 2) continue;
+        assert.deepEqual(
+          entries.map((e) => e.code),
+          [503, 200],
+        );
+        for (const { body } of entries) {
+          assert.deepEqual(body.fingerprint, ["pgarbor-cloud", alert]);
+          assert.deepEqual(body.tags, { rule: alert });
+          assert.match(body.message, backup ? /Backup upload/ : /SQL failures/);
+          assert.deepEqual(Object.keys(body).sort(), [
+            "event_id",
+            "fingerprint",
+            "level",
+            "message",
+            "platform",
+            "tags",
+            "timestamp",
+          ]);
+        }
+        const relay = compose("logs", "sentry");
+        assert(!relay.includes("ingest"));
+        assert(!relay.includes("sample-only"));
+        console.log("Sentry", alert, "firing, retry and redaction passed");
+        return;
+      }
       if (entries.length < 3) continue;
       assert.deepEqual(
         entries.map((e) => e.code),
@@ -94,10 +157,32 @@ async function check(slack, backup = false) {
     );
     throw e;
   } finally {
-    compose("down", "-v");
+    compose("down", "-v", "--timeout", "1");
   }
 }
 try {
+  const dsn = "https://" + "a".repeat(32) + "@o123.ingest.us.sentry.io/456";
+  const validate = () =>
+    execFileSync(process.execPath, ["sentry.mjs", "validate"], {
+      env,
+      cwd,
+      stdio: "pipe",
+    });
+  writeFileSync(dir + "/dsn", dsn + ".example.com", { mode: 0o600 });
+  assert.throws(validate);
+  writeFileSync(dir + "/dsn", dsn);
+  validate();
+  const drill = execFileSync(
+    process.execPath,
+    ["--import", "./sentry-intake.mjs", "sentry.mjs", "drill"],
+    { cwd, env: { ...env, DRILL_CHECK: "1" }, encoding: "utf8" },
+  );
+  assert.match(drill, /^Sentry accepted PGArborDeliveryTest [a-f0-9]{32}\n$/);
+  const rules = [
+    ...readFileSync(cwd + "alerts.yml", "utf8").matchAll(/- alert: (\w+)/g),
+  ].map((m) => m[1]);
+  for (const name of rules)
+    assert(readFileSync(cwd + "sentry.mjs", "utf8").includes('"' + name + '"'));
   writeFileSync(dir + "/token", "sample-only", { mode: 0o600 });
   writeFileSync(
     dir + "/prometheus.yml",
@@ -112,6 +197,8 @@ try {
     readFileSync(cwd + "alerts.yml", "utf8").replaceAll("for: 1m", "for: 2s"),
   );
   await Promise.allSettled([
+    check(false, false, true),
+    check(false, true, true),
     check(true),
     check(false),
     check(true, true),

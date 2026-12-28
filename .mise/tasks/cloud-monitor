@@ -4,11 +4,27 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)/console/ops/hosted"
 args=(-p pgarbor-cloud -f compose.yml)
+if [[ ${1:-up} =~ ^(sentry|sentry-test|check)$ ]]; then
+  (cd ../.. && env -u PGARBOR_TENANTS pnpm install --frozen-lockfile)
+  if [[ $1 == sentry-test ]]; then exec node sentry.mjs drill; fi
+  SENTRY_CORE_DIR=$(cd ../../node_modules/@sentry/core && pwd -P)
+  SENTRY_CONVENTIONS_DIR=$(cd "$SENTRY_CORE_DIR/../conventions" && pwd -P)
+  export SENTRY_CORE_DIR SENTRY_CONVENTIONS_DIR
+fi
+# Resolve the optional overlay for teardown even after credentials are gone.
+sentry_teardown() {
+  PGARBOR_SENTRY_DSN_FILE=/dev/null SENTRY_CORE_DIR=/dev/null SENTRY_CONVENTIONS_DIR=/dev/null \
+    PGARBOR_METRICS_FILE=/dev/null GF_SECURITY_ADMIN_PASSWORD=unused \
+    docker compose -p pgarbor-cloud -f compose.yml -f sentry.yml "$@"
+}
 case "${1:-up}" in
-  up|webhook|slack)
+  up|webhook|slack|sentry)
     test -s "${PGARBOR_METRICS_FILE:?Set the absolute path of your metrics token file}"
     export PGARBOR_METRICS_UID=$(id -u)
-    if [[ ${1:-up} != up ]]; then
+    if [[ ${1:-up} == sentry ]]; then
+      node sentry.mjs validate
+      args+=(-f sentry.yml)
+    elif [[ ${1:-up} != up ]]; then
       [[ ${PGARBOR_ALERT_WEBHOOK_FILE:-} == /* && -f $PGARBOR_ALERT_WEBHOOK_FILE ]] || {
         echo "Set PGARBOR_ALERT_WEBHOOK_FILE to an absolute file path" >&2
         exit 2
@@ -17,6 +33,7 @@ case "${1:-up}" in
       args+=(-f notify.yml)
       if [[ $1 == slack ]]; then args+=(-f slack.yml); fi
     fi
+    if [[ ${1:-up} != sentry ]]; then sentry_teardown rm --stop --force sentry; fi
     docker compose "${args[@]}" up -d --force-recreate --wait --wait-timeout 90
     docker compose "${args[@]}" exec -T alertmanager /bin/amtool check-config /etc/alertmanager/alertmanager.yml
     echo "http://127.0.0.1:${PGARBOR_METRICS_PORT:-3002}/d/pgarbor-cloud"
@@ -26,7 +43,7 @@ case "${1:-up}" in
   datadog-check) exec node ../../scripts/hosted-datadog-check.mjs ;;
   check) exec node ../../scripts/hosted-alerts-check.mjs ;;
   down)
-    PGARBOR_ALERT_WEBHOOK_FILE=/dev/null PGARBOR_METRICS_FILE=/dev/null GF_SECURITY_ADMIN_PASSWORD=unused docker compose "${args[@]}" -f notify.yml down
+    sentry_teardown down
     ;;
-  *) echo "usage: mise run cloud-monitor [up|webhook|slack|datadog|datadog-stop|datadog-check|check|down]" >&2; exit 2;;
+  *) echo "usage: mise run cloud-monitor [up|webhook|slack|sentry|sentry-test|datadog|datadog-stop|datadog-check|check|down]" >&2; exit 2;;
 esac
