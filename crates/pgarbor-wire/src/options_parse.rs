@@ -129,6 +129,21 @@ pub fn is_reserved_startup_param(name: &str) -> bool {
     matches!(name, "user" | "database" | "options" | "replication" | "application_name") || name.starts_with("_pq_.")
 }
 
+/// Extract and strip `pgarbor.branch` (case-insensitive) from startup GUCs.
+/// Last occurrence wins; remaining GUCs preserve their original order.
+pub fn take_branch_guc(gucs: Vec<(String, String)>) -> (Option<String>, Vec<(String, String)>) {
+    let mut branch = None;
+    let mut remaining = Vec::with_capacity(gucs.len());
+    for (name, value) in gucs {
+        if name.eq_ignore_ascii_case("pgarbor.branch") {
+            branch = Some(value);
+        } else {
+            remaining.push((name, value));
+        }
+    }
+    (branch, remaining)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,6 +198,25 @@ mod tests {
                 ("statement_timeout".into(), "1s".into()),
                 ("DateStyle".into(), "ISO".into()),
                 ("statement_timeout".into(), "5s".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn take_branch_guc_strips_case_insensitively_and_last_wins() {
+        let gucs = vec![
+            ("statement_timeout".into(), "1s".into()),
+            ("pgarbor.branch".into(), "first".into()),
+            ("work_mem".into(), "8MB".into()),
+            ("PGARBOR.BRANCH".into(), "second".into()),
+        ];
+        let (branch, rest) = take_branch_guc(gucs);
+        assert_eq!(branch.as_deref(), Some("second"));
+        assert_eq!(
+            rest,
+            vec![
+                ("statement_timeout".into(), "1s".into()),
+                ("work_mem".into(), "8MB".into()),
             ]
         );
     }

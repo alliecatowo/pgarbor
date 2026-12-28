@@ -185,8 +185,15 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         crate::cli::AuthArg::Md5 => pgarbor_wire::AuthPolicy::Md5,
         crate::cli::AuthArg::ScramSha256 => pgarbor_wire::AuthPolicy::ScramSha256,
     };
+    if opts.auto_branch && opts.read_only {
+        return Err(CliError::refused(
+            "cannot enable --auto-branch on a --read-only server",
+        ));
+    }
     cfg.max_connections = max_connections;
     cfg.allow_nonloopback = opts.allow_nonloopback;
+    cfg.branch_routing = opts.branch_routing || opts.auto_branch;
+    cfg.auto_branch = opts.auto_branch;
     if !has_ssl_setting {
         match (opts.ssl_cert.as_deref(), opts.ssl_key.as_deref(), opts.ssl_ca.as_deref()) {
             (Some(cert), Some(key), ca) => {

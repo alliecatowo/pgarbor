@@ -1,7 +1,7 @@
 //! `pgarbor mcp`: pure synchronous stdio JSON-RPC 2.0 server implementing the Model Context
 //! Protocol (MCP) for AI coding agents.
 //!
-//! Exposes 9 database tools over line-delimited JSON-RPC 2.0:
+//! Exposes 13 database tools over line-delimited JSON-RPC 2.0:
 //! - `pgarbor_query`: execute SQL and return columns + rows as structured JSON.
 //! - `pgarbor_schema`: list tables, views, indexes, and column types.
 //! - `pgarbor_explain`: return `EXPLAIN` (optionally `ANALYZE`) output.
@@ -11,6 +11,10 @@
 //! - `pgarbor_branch_reset`: reset a branch to another branch's head.
 //! - `pgarbor_vector_search`: read-only pgvector similarity search with optional HNSW iterative scan and hybrid BM25 + RRF reranking.
 //! - `pgarbor_branch_ephemeral_query`: run SQL/DDL on an isolated scratch branch, return results + diff, and always delete the scratch branch.
+//! - `pgarbor_migration_dry_run`: fork an ephemeral branch, run migration SQL, return table/schema diff summary, and unconditionally delete the scratch branch.
+//! - `pgarbor_branch_undo`: safely rewind a branch to a target or prior history point while saving a safety backup branch first.
+//! - `pgarbor_branch_delete`: delete a non-default, non-protected branch cleanly (respects `--read-only`).
+//! - `pgarbor_branch_status`: return rich status for one or all branches (head seq, parent, default/protected flags, expiry, page/diff summary).
 //!
 //! Zero async runtime, zero new dependencies (`serde_json` only).
 
@@ -18,10 +22,12 @@ use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pgarbor::{
-    render_diff, ColumnInfo, Database, Datum, DiffBase, Session, SessionOptions, StatementResult,
+    render_diff, ChangeKind, ColumnInfo, Database, Datum, DiffBase, Session, SessionOptions,
+    StatementResult,
 };
-use pgarbor_branches::{BranchRef, ResetTarget};
-use pgarbor_common::{PgError, SqlState};
+use pgarbor_branches::options::AtTarget;
+use pgarbor_branches::{BranchRef, PurgeFilter, ResetTarget};
+use pgarbor_common::{BranchId, PgError, SqlState};
 use serde_json::{json, Map, Value};
 
 use crate::cli::McpArgs;
@@ -338,6 +344,52 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["sql"]
             }
+        },
+        {
+            "name": "pgarbor_migration_dry_run",
+            "description": "Fork an ephemeral branch, execute migration SQL, compute table/schema diff against the source branch, and unconditionally delete the ephemeral branch.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sql": { "type": "string", "description": "Migration SQL to dry-run." },
+                    "branch": { "type": "string", "description": "Optional source branch name (defaults to default branch)." }
+                },
+                "required": ["sql"]
+            }
+        },
+        {
+            "name": "pgarbor_branch_undo",
+            "description": "Safely rewind a branch to a target timestamp/LSN/snapshot/branch or prior history point while saving a safety backup branch first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "branch": { "type": "string", "description": "Branch to rewind." },
+                    "to": { "type": "string", "description": "Optional timestamp (with offset), LSN, snapshot label, or branch name to rewind to." },
+                    "undo_backup": { "type": "string", "description": "Optional name for the safety backup branch storing the previous head." }
+                },
+                "required": ["branch"]
+            }
+        },
+        {
+            "name": "pgarbor_branch_delete",
+            "description": "Delete a non-default, non-protected branch cleanly (respects --read-only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "branch": { "type": "string", "description": "Name of the branch to delete." }
+                },
+                "required": ["branch"]
+            }
+        },
+        {
+            "name": "pgarbor_branch_status",
+            "description": "Return rich status for one or all branches (head commit seq, parent, default/protected flags, expiry, page and diff summary).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "branch": { "type": "string", "description": "Optional branch name; omit to return status for all active branches." }
+                }
+            }
         }
     ])
 }
@@ -374,6 +426,10 @@ fn handle_tool_call(
         "pgarbor_branch_reset" => call_branch_reset(db, read_only, args),
         "pgarbor_vector_search" => call_vector_search(db, default_branch, args),
         "pgarbor_branch_ephemeral_query" => call_branch_ephemeral_query(db, default_branch, read_only, args),
+        "pgarbor_migration_dry_run" => call_migration_dry_run(db, default_branch, read_only, args),
+        "pgarbor_branch_undo" => call_branch_undo(db, read_only, args),
+        "pgarbor_branch_delete" => call_branch_delete(db, read_only, args),
+        "pgarbor_branch_status" => call_branch_status(db, args),
         _ => {
             return rpc_error(req_id, INVALID_PARAMS, format!("unknown tool: {name}"));
         }
@@ -1269,4 +1325,348 @@ fn call_branch_ephemeral_query(
         "statements": statements,
         "diff": diff_value
     })))
+}
+
+fn delete_and_purge_scratch(db: &Database, scratch: &str) {
+    if let Ok(info) = db.delete_branch(scratch, true) {
+        if let Some(id) = BranchId::parse(&info.id) {
+            let _ = db.engine().branches().purge_deleted(&PurgeFilter::Id(id));
+        }
+    }
+}
+
+fn table_parent_name(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((parent, _)) => parent,
+        None => name,
+    }
+}
+
+fn call_migration_dry_run(
+    db: &Database,
+    default_branch: &str,
+    read_only: bool,
+    args: &Map<String, Value>,
+) -> Result<Value, String> {
+    let sql = req_str(args, "sql")?;
+    let base_branch = opt_str(args, "branch")?.unwrap_or(default_branch);
+    if read_only {
+        return Ok(tool_err(pg_error_value(&PgError::new(
+            SqlState::READ_ONLY_SQL_TRANSACTION,
+            "migration dry run is not permitted in read-only mode",
+        ))));
+    }
+
+    let seq = EPHEMERAL_BRANCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let scratch = format!("__mcp_dryrun_{}_{}", std::process::id(), seq);
+    if let Err(err) = db.create_branch(&scratch, base_branch) {
+        return Ok(tool_err(pg_error_value(&err)));
+    }
+
+    let mut statements_executed = 0usize;
+    let mut error_msg: Option<String> = None;
+    let mut sqlstate: Option<String> = None;
+
+    match open_session(db, &scratch, false) {
+        Ok(mut session) => {
+            let output = session.simple_query_raw(sql);
+            for stmt in &output.statements {
+                for res in stmt.earlier.iter().chain(std::iter::once(&stmt.result)) {
+                    if !matches!(res, StatementResult::Empty) {
+                        statements_executed += 1;
+                    }
+                }
+            }
+            if let Some(err) = output.error {
+                error_msg = Some(err.message.clone());
+                sqlstate = Some(err.sqlstate.code().to_string());
+            }
+            session.close();
+        }
+        Err(err_val) => {
+            delete_and_purge_scratch(db, &scratch);
+            return Ok(err_val);
+        }
+    }
+
+    let mut tables_added = Vec::new();
+    let mut tables_removed = Vec::new();
+    let mut modified_set = std::collections::BTreeSet::new();
+    let mut diff_summary = String::new();
+
+    if error_msg.is_none() {
+        if let Ok(diff) = db.diff_branch(&scratch, &DiffBase::Branch(BranchRef::name(base_branch.to_string()))) {
+            diff_summary = render_diff(&diff.schema);
+            let mut added_set = std::collections::BTreeSet::new();
+            let mut removed_set = std::collections::BTreeSet::new();
+            for change in &diff.schema {
+                if change.object_type == "table" {
+                    match change.kind {
+                        ChangeKind::Added => {
+                            added_set.insert(change.name.clone());
+                        }
+                        ChangeKind::Removed => {
+                            removed_set.insert(change.name.clone());
+                        }
+                        ChangeKind::Modified => {
+                            modified_set.insert(change.name.clone());
+                        }
+                    }
+                }
+            }
+            for change in &diff.schema {
+                if matches!(change.object_type, "column" | "constraint") {
+                    let tbl = table_parent_name(&change.name);
+                    if !added_set.contains(tbl) && !removed_set.contains(tbl) {
+                        modified_set.insert(tbl.to_string());
+                    }
+                }
+            }
+            tables_added = added_set.into_iter().collect();
+            tables_removed = removed_set.into_iter().collect();
+        }
+    }
+
+    // Unconditionally remove the ephemeral branch (even on SQL error).
+    delete_and_purge_scratch(db, &scratch);
+
+    let tables_modified: Vec<String> = modified_set.into_iter().collect();
+    let ok = error_msg.is_none();
+    let mut payload = json!({
+        "ok": ok,
+        "statements_executed": statements_executed,
+        "tables_added": tables_added,
+        "tables_removed": tables_removed,
+        "tables_modified": tables_modified,
+        "diff_summary": diff_summary
+    });
+    if let (Some(err), Some(obj)) = (error_msg, payload.as_object_mut()) {
+        obj.insert("error".into(), json!(err));
+        if let Some(code) = sqlstate {
+            obj.insert("sqlstate".into(), json!(code));
+        }
+    }
+    Ok(tool_ok(payload))
+}
+
+fn default_undo_backup_name(branch: &str) -> String {
+    let suffix = format!(
+        "-undo-{}-{}",
+        crate::humanize::now_unix_ms(),
+        EPHEMERAL_BRANCH_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let max_prefix = pgarbor_branches::name::MAX_NAME_LEN.saturating_sub(suffix.len());
+    let mut prefix = branch.to_string();
+    if prefix.len() > max_prefix {
+        prefix.truncate(max_prefix);
+        prefix = prefix.trim_end_matches(['-', '/']).to_string();
+    }
+    if prefix.is_empty() {
+        format!("undo-{}-{}", crate::humanize::now_unix_ms(), EPHEMERAL_BRANCH_SEQ.fetch_add(1, Ordering::Relaxed))
+    } else {
+        format!("{prefix}{suffix}")
+    }
+}
+
+fn call_branch_undo(
+    db: &Database,
+    read_only: bool,
+    args: &Map<String, Value>,
+) -> Result<Value, String> {
+    let branch = req_str(args, "branch")?;
+    let to_opt = opt_str(args, "to")?;
+    let undo_backup = opt_str(args, "undo_backup")?;
+    if read_only {
+        return Ok(tool_err(pg_error_value(&PgError::new(
+            SqlState::READ_ONLY_SQL_TRANSACTION,
+            "branch undo is not permitted in read-only mode",
+        ))));
+    }
+
+    let mgr = db.engine().branches();
+    let rec = match mgr.get(&BranchRef::name(branch)) {
+        Ok(r) => r,
+        Err(err) => return Ok(tool_err(pg_error_value(&err))),
+    };
+    let backup_name = undo_backup
+        .map(str::to_string)
+        .unwrap_or_else(|| default_undo_backup_name(branch));
+
+    let outcome = match to_opt {
+        Some(target_str) => {
+            if let Ok(at_target) = AtTarget::parse(target_str) {
+                mgr.reset_at(&BranchRef::name(branch), &at_target, &backup_name, false)
+                    .map(|(report, undo)| (target_str.to_string(), report, undo))
+            } else if rec.snapshot(target_str).is_some() {
+                mgr.reset_with_undo(
+                    &BranchRef::name(branch),
+                    &ResetTarget::Snapshot(target_str.to_string()),
+                    &backup_name,
+                    false,
+                )
+                .map(|(report, undo)| (target_str.to_string(), report, undo))
+            } else if mgr.get(&BranchRef::name(target_str)).is_ok() {
+                mgr.reset_with_undo(
+                    &BranchRef::name(branch),
+                    &ResetTarget::Branch(BranchRef::name(target_str)),
+                    &backup_name,
+                    false,
+                )
+                .map(|(report, undo)| (target_str.to_string(), report, undo))
+            } else {
+                Err(PgError::new(
+                    SqlState::UNDEFINED_OBJECT,
+                    format!(
+                        "undo target \"{target_str}\" is not a valid timestamp/LSN, snapshot on \"{branch}\", or active branch"
+                    ),
+                ))
+            }
+        }
+        None => {
+            let points = match mgr.history_points(&BranchRef::name(branch)) {
+                Ok(p) => p,
+                Err(err) => return Ok(tool_err(pg_error_value(&err))),
+            };
+            let Some(prior) = points.iter().rfind(|p| p.commit_seq < rec.head_seq) else {
+                return Ok(tool_err(pg_error_value(
+                    &PgError::new(
+                        SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        format!("branch \"{branch}\" has no prior commit, snapshot, or fork point to undo to"),
+                    )
+                    .with_hint("Pass \"to\" or create a snapshot before making changes."),
+                )));
+            };
+            let at_target = AtTarget::Lsn(prior.lsn);
+            let label = AtTarget::format_lsn(prior.lsn);
+            mgr.reset_at(&BranchRef::name(branch), &at_target, &backup_name, false)
+                .map(|(report, undo)| (label, report, undo))
+        }
+    };
+
+    match outcome {
+        Ok((restored_to, report, undo_rec)) => Ok(tool_ok(json!({
+            "branch": report.branch.name,
+            "restored_to": restored_to,
+            "backup_branch": undo_rec.name,
+            "backup_branch_id": undo_rec.id.to_hyphenated(),
+            "head_seq": report.branch.head_seq.0
+        }))),
+        Err(err) => Ok(tool_err(pg_error_value(&err))),
+    }
+}
+
+fn call_branch_delete(
+    db: &Database,
+    read_only: bool,
+    args: &Map<String, Value>,
+) -> Result<Value, String> {
+    let branch = req_str(args, "branch")?;
+    if read_only {
+        return Ok(tool_err(pg_error_value(&PgError::new(
+            SqlState::READ_ONLY_SQL_TRANSACTION,
+            "branch deletion is not permitted in read-only mode",
+        ))));
+    }
+
+    let mgr = db.engine().branches();
+    let rec = match mgr.get(&BranchRef::name(branch)) {
+        Ok(r) => r,
+        Err(err) => return Ok(tool_err(pg_error_value(&err))),
+    };
+    if let Ok(Some(def)) = mgr.default_branch() {
+        if def.id == rec.id {
+            return Ok(tool_err(pg_error_value(&pgarbor_branches::error::cannot_delete_default(branch))));
+        }
+    }
+    if mgr.is_protected(&rec.id).unwrap_or(false) {
+        return Ok(tool_err(pg_error_value(
+            &PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("cannot delete protected branch \"{branch}\""),
+            )
+            .with_hint(format!("Unprotect it first with: pgarbor branch unprotect {branch}.")),
+        )));
+    }
+    match db.delete_branch(branch, false) {
+        Ok(info) => Ok(tool_ok(json!({
+            "branch": info.name,
+            "id": info.id,
+            "deleted": true,
+            "retained": true
+        }))),
+        Err(err) => Ok(tool_err(pg_error_value(&err))),
+    }
+}
+
+fn call_branch_status(db: &Database, args: &Map<String, Value>) -> Result<Value, String> {
+    let target = opt_str(args, "branch")?;
+    let branches = match db.list_branches(false) {
+        Ok(b) => b,
+        Err(err) => return Ok(tool_err(pg_error_value(&err))),
+    };
+    let mgr = db.engine().branches();
+    let spaces = mgr.space().ok().map(|(s, _)| s);
+
+    let build_status = |info: &pgarbor::BranchInfo| -> Value {
+        let bid = BranchId::parse(&info.id);
+        let protected = bid
+            .as_ref()
+            .and_then(|id| mgr.is_protected(id).ok())
+            .unwrap_or(info.is_default);
+        let dx = bid.as_ref().and_then(|id| mgr.dx_meta(id).ok());
+        let pages = bid.as_ref().and_then(|id| {
+            spaces.as_ref().and_then(|all| {
+                all.iter().find(|s| &s.id == id).map(|s| {
+                    json!({
+                        "pages": s.pages,
+                        "exclusive_pages": s.exclusive_pages,
+                        "bytes": s.bytes,
+                        "exclusive_bytes": s.exclusive_bytes
+                    })
+                })
+            })
+        });
+        let diff_summary = match db.diff_branch(&info.name, &DiffBase::ForkPoint) {
+            Ok(d) => json!({
+                "has_fork_point": true,
+                "base_seq": d.base_seq,
+                "head_seq": d.head_seq,
+                "change_count": d.schema.len(),
+                "rendered": render_diff(&d.schema)
+            }),
+            Err(_) => json!({
+                "has_fork_point": false,
+                "change_count": 0,
+                "rendered": ""
+            }),
+        };
+        json!({
+            "name": info.name,
+            "id": info.id,
+            "parent": info.parent,
+            "is_default": info.is_default,
+            "protected": protected,
+            "head_seq": info.head_seq,
+            "snapshots": info.snapshots,
+            "created_unix_ms": info.created_unix_ms,
+            "updated_unix_ms": info.updated_unix_ms,
+            "expires_unix_ms": dx.as_ref().and_then(|m| m.expires_unix_ms),
+            "ephemeral": dx.as_ref().is_some_and(|m| m.ephemeral),
+            "from_past": dx.as_ref().is_some_and(|m| m.from_past),
+            "last_connected_unix_ms": dx.as_ref().and_then(|m| m.last_connected_unix_ms),
+            "port": dx.as_ref().and_then(|m| m.port),
+            "pages": pages,
+            "diff_summary": diff_summary
+        })
+    };
+
+    if let Some(name) = target {
+        let Some(info) = branches.iter().find(|b| b.name == name) else {
+            return Ok(tool_err(pg_error_value(&pgarbor_branches::error::branch_not_found(name))));
+        };
+        return Ok(tool_ok(build_status(info)));
+    }
+
+    let items: Vec<Value> = branches.iter().map(build_status).collect();
+    Ok(tool_ok(json!({ "branches": items })))
 }

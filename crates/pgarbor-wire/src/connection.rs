@@ -107,7 +107,10 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         command_line_gucs: startup.command_line_gucs,
         converts_text: true,
     };
-    let branch = shared.config.branch_ref();
+    let branch = startup
+        .branch_id
+        .map(pgarbor::BranchRef::id)
+        .unwrap_or_else(|| shared.config.branch_ref());
     let opened = crate::tls::session_stats(io.reader.stream()).and_then(|tls| match tls {
         Some(stats) => shared.db.session_on_tls(&branch, options.clone(), stats),
         None => shared.db.session_on(&branch, options.clone()),

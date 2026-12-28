@@ -86,3 +86,25 @@ fn stored_role_settings_outrank_the_command_line() {
     assert!(bob.simple_query("RESET work_mem").expect("reset").error.is_none());
     assert_eq!(one(&mut bob, "SHOW work_mem"), "1MB");
 }
+
+#[test]
+fn serve_auto_branch_routes_concurrent_clients_to_isolated_cow_branches() {
+    let c = Cli::new();
+    c.init();
+    let (_server, addr) = serve(&c, &["--auto-branch"]);
+    let mut seed = connect(addr).expect("seed");
+    let res = seed
+        .simple_query("CREATE TABLE t (id int PRIMARY KEY, who text NOT NULL); INSERT INTO t VALUES (1, 'main');")
+        .expect("seed sql");
+    assert!(res.error.is_none(), "{:?}", res.error);
+    let _ = seed.terminate();
+
+    let mut a1 = WireClient::connect_tcp(addr, "postgres", "postgres@agent-1", None).expect("agent-1");
+    let mut a2 = WireClient::connect_tcp(addr, "postgres", "postgres@agent-2", None).expect("agent-2");
+    assert!(a1.simple_query("INSERT INTO t VALUES (2, 'a1')").expect("ins a1").error.is_none());
+    assert!(a2.simple_query("INSERT INTO t VALUES (3, 'a2')").expect("ins a2").error.is_none());
+    assert_eq!(one(&mut a1, "SELECT string_agg(who, ',' ORDER BY id) FROM t"), "main,a1");
+    assert_eq!(one(&mut a2, "SELECT string_agg(who, ',' ORDER BY id) FROM t"), "main,a2");
+    let mut main_c = connect(addr).expect("main");
+    assert_eq!(one(&mut main_c, "SELECT string_agg(who, ',' ORDER BY id) FROM t"), "main");
+}

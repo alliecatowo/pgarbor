@@ -123,6 +123,10 @@ pub struct ServerConfig {
     /// Allow binding non-loopback TCP addresses (opt-in, needs a password policy).
     pub allow_nonloopback: bool,
     pub tcp_nodelay: bool,
+    /// Route connections to branches via `database@branch` or `-c pgarbor.branch=NAME`.
+    pub branch_routing: bool,
+    /// When routing is enabled, auto-create missing branches from the server's default branch.
+    pub auto_branch: bool,
     /// Optional post-commit callback invoked with the durable `commit_seq` after a SQL commit.
     pub on_commit: Option<Arc<dyn Fn(u64) + Send + Sync>>,
 }
@@ -148,6 +152,8 @@ impl std::fmt::Debug for ServerConfig {
             .field("shutdown_grace", &self.shutdown_grace)
             .field("allow_nonloopback", &self.allow_nonloopback)
             .field("tcp_nodelay", &self.tcp_nodelay)
+            .field("branch_routing", &self.branch_routing)
+            .field("auto_branch", &self.auto_branch)
             .field("on_commit", &self.on_commit.is_some())
             .finish()
     }
@@ -175,6 +181,8 @@ impl ServerConfig {
             shutdown_grace: Duration::from_secs(5),
             allow_nonloopback: false,
             tcp_nodelay: true,
+            branch_routing: false,
+            auto_branch: false,
             on_commit: None,
         }
     }
@@ -210,6 +218,11 @@ impl ServerConfig {
             Some(id) => BranchRef::id(id),
             None => BranchRef::name(self.branch.as_str()),
         }
+    }
+
+    /// True when connection-time branch routing is enabled (`auto_branch` implies `branch_routing`).
+    pub fn branch_routing_enabled(&self) -> bool {
+        self.branch_routing || self.auto_branch
     }
 
     /// Replace the listener list with one TCP listener.
