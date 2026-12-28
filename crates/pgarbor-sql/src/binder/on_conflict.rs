@@ -230,6 +230,7 @@ pub(super) fn match_arbiters(
             // A partial index arbitrates when the written predicate implies the index predicate.
             let want = settled(b, form_free(want)?);
             let have = form_free(&bind_stored_expr(b, stored, target.oid, ExprCtx::index_expr())?)?;
+            let have = settled(b, have);
             if !implied_by(std::slice::from_ref(&want), &have) {
                 continue;
             }
