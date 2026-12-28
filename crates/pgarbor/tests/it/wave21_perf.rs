@@ -115,3 +115,69 @@ fn alter_foreign_table_guard_and_plain_insert_fast_path() {
         assert_eq!(err.sqlstate.code(), "42809", "expected 42809 for {sql}, got {err:?}");
     }
 }
+
+#[test]
+fn serial_default_fast_path_preserves_values_and_overflow_checks() {
+    let db = Database::in_memory().unwrap();
+    let mut s = db.session("main", SessionOptions::default()).unwrap();
+    s.simple_query(
+        "CREATE TABLE w23_s2 (id smallserial primary key, v int);
+         CREATE TABLE w23_s4 (id serial primary key, v int);
+         CREATE TABLE w23_s8 (id bigserial primary key, v int);
+         CREATE TABLE w23_plain (id int primary key, v text);",
+    )
+    .unwrap();
+
+    // Multi-statement serial inserts inside an explicit transaction hit eval_nextval_default.
+    let mut sql = String::from("BEGIN;");
+    for i in 0..200 {
+        sql.push_str(&format!("INSERT INTO w23_s4 (v) VALUES ({i});"));
+    }
+    sql.push_str("COMMIT;");
+    s.simple_query(&sql).unwrap();
+    assert_eq!(
+        s.query("SELECT count(*), min(id), max(id) FROM w23_s4", &[]).unwrap().rows(),
+        &[vec![Datum::Int8(200), Datum::Int4(1), Datum::Int4(200)]]
+    );
+
+    // Sequence limit checks match PG 2200H for default smallserial/serial max values.
+    s.simple_query("SELECT setval(pg_get_serial_sequence('w23_s2', 'id'), 32767, true)").unwrap();
+    let err = s.simple_query("INSERT INTO w23_s2 (v) VALUES (1)").unwrap_err();
+    assert_eq!(err.sqlstate.code(), "2200H");
+
+    s.simple_query("SELECT setval(pg_get_serial_sequence('w23_s4', 'id'), 2147483647, true)").unwrap();
+    let err = s.simple_query("INSERT INTO w23_s4 (v) VALUES (1)").unwrap_err();
+    assert_eq!(err.sqlstate.code(), "2200H");
+
+    // Narrow cast overflow checks match PG 22003 when a sequence exceeds target integer range.
+    s.simple_query(
+        "CREATE SEQUENCE w23_wide_s2 START 32768;
+         CREATE TABLE w23_cast_s2 (id int2 default nextval('w23_wide_s2'), v int);
+         CREATE SEQUENCE w23_wide_s4 START 2147483648;
+         CREATE TABLE w23_cast_s4 (id int4 default nextval('w23_wide_s4'), v int);",
+    )
+    .unwrap();
+    let err = s.simple_query("INSERT INTO w23_cast_s2 (v) VALUES (1)").unwrap_err();
+    assert_eq!(err.sqlstate.code(), "22003");
+    assert_eq!(err.message, "smallint out of range");
+    let err = s.simple_query("INSERT INTO w23_cast_s4 (v) VALUES (1)").unwrap_err();
+    assert_eq!(err.sqlstate.code(), "22003");
+    assert_eq!(err.message, "integer out of range");
+
+    s.simple_query("INSERT INTO w23_s8 (v) VALUES (10), (20)").unwrap();
+    assert_eq!(
+        s.query("SELECT id, v FROM w23_s8 ORDER BY id", &[]).unwrap().rows(),
+        &[
+            vec![Datum::Int8(1), Datum::Int4(10)],
+            vec![Datum::Int8(2), Datum::Int4(20)],
+        ]
+    );
+
+    // Multi-row VALUES plain insert in explicit transaction still preserves NOT NULL and PK errors.
+    let err = s.simple_query("BEGIN; INSERT INTO w23_plain VALUES (1, 'a'), (1, 'b');").unwrap_err();
+    assert_eq!(err.sqlstate.code(), "23505");
+    s.simple_query("ROLLBACK").unwrap();
+    let err = s.simple_query("BEGIN; INSERT INTO w23_plain VALUES (NULL, 'a');").unwrap_err();
+    assert_eq!(err.sqlstate.code(), "23502");
+    s.simple_query("ROLLBACK").unwrap();
+}
