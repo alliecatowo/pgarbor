@@ -102,15 +102,29 @@ These copies do not synchronize. To test both migrations together, apply both re
 
 ### Test migrations together
 
-Want to know whether two releases work together? Download the reviewed UTF-8 `.sql` files from both commits. Open one preview as its owner, select a saved branch and choose **Migrations**.
+Want to know whether two releases work together? [Import from GitHub](#import-files-from-github) or download the reviewed UTF-8 `.sql` files from both commits. Open one preview as its owner, select a saved branch and choose **Migrations**.
 
 1. **Add SQL files** from each checkout. Expand **Inspect SQL** to check exactly what will run. Use the arrows to put prerequisites first, such as creating a table before loading its rows.
 2. Select **Test files**. Check the command tags for each file and the database size before and after. A failure identifies the file when the engine returns a SQL error. Correct the file locally, remove the old copy and add it again.
 3. Choose **Save tested result** to copy the exact tested database into this preview as one new revision. Saving ends active reviews and clears their feedback. Invite reviewers again once you have verified the result in Cloud SQL.
 
-Testing sends the SQL to hosted compute. File names stay in your browser. The service holds one successful test per account for up to ten minutes, or until the preview ends or changes. A successful test on another preview replaces it. Changing file order requires a fresh test. The source project and other previews stay untouched.
+Testing sends the SQL to hosted compute. Local file names stay in your browser. The service holds one successful test per account for up to ten minutes, or until the preview ends or changes. A successful test on another preview replaces it. Changing file order requires a fresh test. The source project and other previews stay untouched.
 
 Each test costs one daily request. Use up to eight files, 16 statements and 8,192 characters combined within a 32 KiB JSON request. Finish transactions inside each file. Even if an earlier file commits, a later failure leaves the saved preview unchanged. The result must fit in 1 MiB.
+
+### Import files from GitHub
+
+With an active [PR preview](#database-previews), you can send selected migrations from a private or public repository to the project owner. GitHub Actions reads the files. PGArbor never receives your GitHub repository token.
+
+**Set up once per repository.** Verify that the repository variable `PGARBOR_PREVIEWS` points to the intended owner’s connection before sharing private SQL. Restrict the `pgarbor-cloud` environment to main and require a trusted reviewer for sensitive repositories. Install [pgarbor-import.yml](https://github.com/alliecatowo/pgarbor/blob/main/.github/workflows/pgarbor-import.yml) under the same name in `.github/workflows/` on main. It requests read access to contents and pull requests plus an OIDC identity. The connection needs **PR previews** only.
+
+1. Review an open PR from the same repository into main. Copy the full 40-character head commit SHA you reviewed.
+2. In **Actions → Import PGArbor PR migrations → Run workflow**, select main, enter the PR number, paste the SHA and list changed files in order, for example `db/001.sql,db/002.sql`. Use simple relative paths with letters, digits, spaces, dots, dashes and underscores. For larger batches or unsupported paths, use local files instead.
+3. Follow **Open preview** from the run summary. Choose **Migrations → Browse PR files**. Check the repository and commit, add the batch and expand **Inspect SQL**. Add files from a second preview or your local checkout to test changes together. Execution starts only when you choose **Test files**.
+
+The workflow checks the [PR file list](https://docs.github.com/en/rest/pulls/pulls#list-pull-requests-files), reads [contents at the pinned commit](https://docs.github.com/en/rest/repos/contents#get-repository-content) and rechecks the head. If the PR moves, review the new commit before importing it. Previously added files stay pinned in your open editor. Remove them and refresh the picker to switch versions.
+
+Each import replaces the previous batch for that PR preview. PGArbor stores the paths, SQL and commit alongside the preview until replacement or preview deletion. Only the owner can fetch these files. The resulting database changes can be shared with reviewers. Keep credentials and sensitive data out of migrations.
 
 ### Review a preview
 

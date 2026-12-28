@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import "./import-workflow-check.mjs";
 import assert from "node:assert/strict";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { db, env } from "./cloud-test-db.mjs";
+import { imports } from "../free/imports.mjs";
 import { manage } from "../free/github.mjs";
 import { createPreview, sweep } from "../free/previews.mjs";
 import worker from "../free/worker.mjs";
@@ -101,6 +103,56 @@ for (const body of [
 const created = await request({}, {}, "first");
 assert.equal(created.status, 200);
 const { id } = await created.json();
+const upload = {
+  action: "import",
+  commit: "a".repeat(40),
+  files: [{ path: "db/001.sql", sql: "CREATE TABLE imported(id int)" }],
+};
+const manual = {
+  event_name: "workflow_dispatch",
+  workflow_ref:
+    "studio/api/.github/workflows/pgarbor-import.yml@refs/heads/main",
+};
+const listImports = async (owner) =>
+  (await (await imports(env.DB, owner)).json()).imports;
+assert.equal(
+  (await request({ event_name: "workflow_dispatch" }, upload)).status,
+  403,
+);
+assert.equal(
+  (await request({ ...manual, event_name: "workflow_run" }, upload)).status,
+  403,
+);
+assert.equal((await request(manual, { action: "close" })).status, 403);
+assert.equal((await request(manual, { ...upload, number: 99 })).status, 409);
+for (const patch of [
+  { commit: "main" },
+  { files: [] },
+  { files: [...upload.files, ...upload.files] },
+  { files: [{ path: "../other.sql", sql: "SELECT 1" }] },
+  { files: [{ path: "ok.sql", sql: "x".repeat(8193) }] },
+])
+  assert.equal((await request(manual, { ...upload, ...patch })).status, 400);
+assert.equal((await request(manual, upload, "upload")).status, 200);
+assert.equal((await request(manual, upload, "upload")).status, 403);
+assert.deepEqual(await listImports("bob"), []);
+assert.deepEqual(await listImports("alice"), [
+  {
+    repository: "studio/api",
+    name: "pr-42",
+    head: upload.commit,
+    files: upload.files,
+  },
+]);
+assert.equal(
+  (await request(manual, { ...upload, commit: "b".repeat(40) })).status,
+  200,
+);
+assert.deepEqual(
+  (await listImports("alice")).map((r) => r.head),
+  ["b".repeat(40)],
+);
+assert.equal(db.prepare("SELECT count(*) n FROM cloud_activity").get().n, 0);
 assert.equal((await request({}, { action: "close" }, "first")).status, 403);
 assert.equal((await createPreview(env.DB, "alice", 3, "stale")).status, 409);
 assert.equal((await createPreview(env.DB, "alice", 4, "second")).status, 200);
@@ -203,6 +255,11 @@ assert.equal(
     )
     .get().n,
   0,
+);
+assert.deepEqual(await listImports("alice"), []);
+assert.equal(db.prepare("SELECT count(*) n FROM preview_import").get().n, 0);
+console.log(
+  "Manual import workflow pin, isolation, replay, replacement and cascade passed",
 );
 assert.equal((await request()).status, 200);
 db.exec("DELETE FROM github_access");

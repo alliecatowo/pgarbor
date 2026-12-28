@@ -103,3 +103,9 @@ Run `mise exec -- node console/scripts/team-policy-check.mjs` and `mise exec -- 
 Deploy the private SQL worker with the migrate method, apply 0013 and deploy the gateway before enabling the console UI. The owner-only POST to /api/free/previews/migrate takes the preview ID, branch and an ordered files array. It uses the existing revision header and one query allowance. Successful tests replace the owner's single temporary database image. SQL text and file names have no dedicated storage. SQL can of course write data into that image.
 
 Send the returned candidate ID in place of files to save without executing SQL again. The update checks owner, branch, live preview, revision and deadline in one statement. Revision changes delete the image and end existing reviews. Expired candidates are inaccessible immediately and swept with previews. Exercise the mobile flow with `mise exec -- node console/scripts/cloud-previews-check.mjs http://localhost:8149 --migrations` from the repository root against a configured local site.
+
+### GitHub migration imports
+
+Apply migration 0014 before deploying the gateway. Only a manual run of pgarbor-import.yml on main with the configured preview connection can send the import action. The workflow reads specific changed files at the supplied PR head. The gateway authenticates the workflow and trusts its source checks. It cannot independently attest file provenance against a modified workflow. Protect main and the pgarbor-cloud environment, and verify the PGARBOR_PREVIEWS destination before dispatch.
+
+The owner can fetch current imports across both previews at GET /api/free/previews/imports. The response contains SQL. Keep it private and uncached. Replacing a batch leaves existing editor copies and tested candidates intact. Preview deletion cascades to its import. The policy suite runs the workflow script with simulated GitHub responses and tests signed delivery against SQLite.

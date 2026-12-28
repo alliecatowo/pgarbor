@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { validImport, storeImport } from "./imports.mjs";
 import { createPreview } from "./previews.mjs";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 const issuer = "https://token.actions.githubusercontent.com";
@@ -100,6 +101,7 @@ export async function verifyJob(
   origin,
   keys = github,
   preview = false,
+  importing = false,
 ) {
   const audience =
     origin +
@@ -120,7 +122,11 @@ export async function verifyJob(
     const workflow =
       repo +
       "/.github/workflows/" +
-      (preview ? "pgarbor-preview" : "pgarbor-cloud") +
+      (importing
+        ? "pgarbor-import"
+        : preview
+          ? "pgarbor-preview"
+          : "pgarbor-cloud") +
       ".yml@refs/heads/main";
     const subjects = [
       "repo:" + repo,
@@ -141,7 +147,7 @@ export async function verifyJob(
       p.environment !== "pgarbor-cloud" ||
       !subjects.some((s) => p.sub === s + ":environment:pgarbor-cloud") ||
       (p.event_name !== "workflow_dispatch" &&
-        !(preview && p.event_name === "workflow_run")) ||
+        !(preview && !importing && p.event_name === "workflow_run")) ||
       p.ref !== "refs/heads/main" ||
       p.workflow_ref !== workflow ||
       (p.job_workflow_ref !== undefined && p.job_workflow_ref !== workflow) ||
@@ -173,14 +179,19 @@ export async function job(request, env, query) {
   )
     return deny();
   const input = await request.json().catch(() => null);
+  const importing = preview && input?.action === "import";
   if (
     !uuid(input?.connection) ||
     (preview
       ? !Number.isSafeInteger(input.number) ||
         input.number < 1 ||
-        !["open", "close"].includes(input.action) ||
+        (importing
+          ? !validImport(input)
+          : !["open", "close"].includes(input.action)) ||
         Object.keys(input).some(
-          (k) => !["connection", "number", "action"].includes(k),
+          (k) =>
+            !["connection", "number", "action"].includes(k) &&
+            !(importing && ["commit", "files"].includes(k)),
         )
       : typeof input.sql !== "string" ||
         !input.sql.trim() ||
@@ -202,6 +213,7 @@ export async function job(request, env, query) {
     env.ORIGIN,
     github,
     preview,
+    importing,
   );
   if (!proof) return deny();
   const [, receipt] = await db.batch([
@@ -215,6 +227,7 @@ export async function job(request, env, query) {
   if (!receipt.results.length) return deny();
   if (preview) {
     const name = "pr-" + input.number;
+    if (importing) return storeImport(db, rule, name, input);
     if (input.action === "close") {
       await db
         .prepare(
