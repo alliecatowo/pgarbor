@@ -5,6 +5,7 @@ import {
   workplaceLogin,
   workplaceSession,
 } from "./workplace.mjs";
+import { imports } from "./imports.mjs";
 import { plan } from "./plans.mjs";
 import { previews, sweep } from "./previews.mjs";
 import { manageMetrics, scrape } from "./metrics.mjs";
@@ -241,6 +242,8 @@ async function handle(request, env) {
     });
   }
   if (headers.get("x-workspace-owner") !== owner) return reject(409);
+  if (path === "/previews/imports" && request.method === "GET")
+    return imports(env.DB, owner);
   if (path === "/previews") return previews(request, env, owner);
   if (path === "/metrics/access")
     return manageMetrics(request, env, owner, auth);

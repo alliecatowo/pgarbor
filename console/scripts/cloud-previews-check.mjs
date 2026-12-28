@@ -83,18 +83,53 @@ try {
   await expect(page.getByText("Private preview · checkout")).toBeVisible();
   if (process.argv.includes("--migrations")) {
     await click("Migrations");
-    await page.getByLabel("Add SQL files").setInputFiles([
-      {
-        name: "api.sql",
-        mimeType: "text/plain",
-        buffer: Buffer.from("UPDATE cloud_test SET id=id+1;"),
-      },
-      {
-        name: "web.sql",
-        mimeType: "text/plain",
-        buffer: Buffer.from("UPDATE cloud_test SET id=98;"),
-      },
-    ]);
+    await click("Browse PR files");
+    await expect(page.getByText(/No imported files/)).toBeVisible();
+    if (process.argv.includes("--mock-import")) {
+      await page.route("**/api/free/previews/imports", (route) =>
+        route.fulfill({
+          json: {
+            imports: [
+              {
+                repository: "studio/web",
+                name: "pr-31",
+                head: "a".repeat(40),
+                files: [
+                  { path: "db/web.sql", sql: "UPDATE cloud_test SET id=id+1;" },
+                ],
+              },
+            ],
+          },
+        }),
+      );
+      await click("Refresh PR files");
+      await click("Add files from #31");
+      await expect(
+        page.getByRole("link", { name: /studio.web #31/ }),
+      ).toHaveAttribute(
+        "href",
+        "https://github.com/studio/web/blob/" + "a".repeat(40) + "/db/web.sql",
+      );
+      await page
+        .getByLabel("Add SQL files")
+        .setInputFiles({
+          name: "api.sql",
+          mimeType: "text/plain",
+          buffer: Buffer.from("UPDATE cloud_test SET id=98;"),
+        });
+    } else
+      await page.getByLabel("Add SQL files").setInputFiles([
+        {
+          name: "api.sql",
+          mimeType: "text/plain",
+          buffer: Buffer.from("UPDATE cloud_test SET id=id+1;"),
+        },
+        {
+          name: "web.sql",
+          mimeType: "text/plain",
+          buffer: Buffer.from("UPDATE cloud_test SET id=98;"),
+        },
+      ]);
     await click("Test files");
     await expect(page.getByText(/Test passed/)).toBeVisible({ timeout: 20000 });
     expect((await list())[0].revision).toBe(1);

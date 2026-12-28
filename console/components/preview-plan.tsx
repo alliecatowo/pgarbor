@@ -11,7 +11,13 @@ import {
 } from "./ui/dialog";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
-type Script = { name: string; sql: string };
+type Batch = {
+  repository: string;
+  name: string;
+  head: string;
+  files: { path: string; sql: string }[];
+};
+type Script = { name: string; sql: string; source?: string; url?: string };
 type Tested = {
   candidate: string;
   expires: number;
@@ -41,6 +47,7 @@ export function PreviewPlan({
 }) {
   const [open, toggle] = useState(false);
   const [scripts, set] = useState<Script[]>([]);
+  const [batches, load] = useState<Batch[]>();
   const [tested, stage] = useState<Tested>();
   const [error, fail] = useState("");
   const [busy, lock] = useState(false);
@@ -55,6 +62,53 @@ export function PreviewPlan({
     );
     return () => clearTimeout(timer);
   }, [tested]);
+  async function refresh() {
+    lock(true);
+    fail("");
+    load(undefined);
+    try {
+      const response = await fetch("/api/free/previews/imports", {
+        headers: { "x-workspace-owner": owner },
+        cache: "no-store",
+      });
+      if (!response.ok) throw Error();
+      load((await response.json()).imports);
+    } catch {
+      fail("Could not load PR files. Check your session and retry.");
+    } finally {
+      lock(false);
+    }
+  }
+  function appendBatch(batch: Batch) {
+    const next = [
+      ...scripts,
+      ...batch.files.map((f) => ({
+        name: f.path,
+        sql: f.sql,
+        source:
+          batch.repository +
+          " #" +
+          batch.name.slice(3) +
+          " · " +
+          batch.head.slice(0, 12),
+        url:
+          "https://github.com/" +
+          batch.repository +
+          "/blob/" +
+          batch.head +
+          "/" +
+          f.path.split("/").map(encodeURIComponent).join("/"),
+      })),
+    ];
+    if (next.length > 8 || next.reduce((n, f) => n + f.sql.length, 0) > 8192)
+      return fail(
+        "Remove files to fit the eight-file and 8,192-character limits.",
+      );
+    const links = next.flatMap((f) => (f.url ? [f.url] : []));
+    if (new Set(links).size !== links.length)
+      return fail("This commit already has a file in your batch.");
+    update(next);
+  }
   function update(next: Script[]) {
     stage(undefined);
     fail("");
@@ -176,7 +230,10 @@ export function PreviewPlan({
       <Dialog
         open={open}
         onOpenChange={(v) => {
-          if (!busy) toggle(v);
+          if (!busy) {
+            toggle(v);
+            if (!v) load(undefined);
+          }
         }}
       >
         <DialogContent className="max-h-[90dvh] overflow-y-auto grid-cols-1 sm:max-w-2xl">
@@ -191,6 +248,54 @@ export function PreviewPlan({
               Check the order and read each file before testing. One request
               runs the batch on a private copy. Your source stays unchanged.
             </p>
+            <Button
+              variant="outline"
+              disabled={busy}
+              onClick={() => void refresh()}
+            >
+              {batches ? "Refresh PR files" : "Browse PR files"}
+            </Button>
+            {batches?.length === 0 && (
+              <p role="status">
+                No imported files.{" "}
+                <a
+                  className="underline"
+                  href="/docs/platform/#import-files-from-github"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Set up GitHub imports
+                </a>{" "}
+                or add local files below.
+              </p>
+            )}
+            {batches?.map((b) => (
+              <div
+                key={b.repository + b.name}
+                className="min-w-0 rounded-lg border p-3"
+              >
+                <p className="break-all font-medium">
+                  {b.repository} #{b.name.slice(3)}
+                </p>
+                <code className="block break-all text-xs text-muted-foreground">
+                  {b.head}
+                </code>
+                <ul className="my-2">
+                  {b.files.map((f) => (
+                    <li className="break-all" key={f.path}>
+                      {f.path}
+                    </li>
+                  ))}
+                </ul>
+                <Button
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => appendBatch(b)}
+                >
+                  Add files from #{b.name.slice(3)}
+                </Button>
+              </div>
+            ))}
             <label className="grid gap-2 font-medium">
               Add SQL files
               <Input
@@ -209,7 +314,7 @@ export function PreviewPlan({
             </p>
           </div>
           <ol className="grid min-w-0 gap-2">
-            {scripts.map(({ name, sql }, i) => (
+            {scripts.map(({ name, sql, source, url }, i) => (
               <li key={i + name} className="min-w-0 rounded-lg border p-3">
                 <div className="flex flex-wrap items-center gap-1">
                   <strong className="min-w-24 flex-1 break-all text-sm">
@@ -243,6 +348,16 @@ export function PreviewPlan({
                     <Trash2 />
                   </Button>
                 </div>
+                {url && (
+                  <a
+                    className="block break-all font-mono text-xs underline"
+                    href={url}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    {source}
+                  </a>
+                )}
                 <details>
                   <summary className="cursor-pointer text-sm text-muted-foreground">
                     Inspect SQL
