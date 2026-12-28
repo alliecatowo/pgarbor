@@ -113,7 +113,7 @@ export async function verifyJob(
       p.environment !== "pgarbor-cloud" ||
       !subjects.some((s) => p.sub === s + ":environment:pgarbor-cloud") ||
       (p.event_name !== "workflow_dispatch" &&
-        !(preview && p.event_name === "pull_request_target")) ||
+        !(preview && p.event_name === "workflow_run")) ||
       p.ref !== "refs/heads/main" ||
       p.workflow_ref !== workflow ||
       (p.job_workflow_ref !== undefined && p.job_workflow_ref !== workflow) ||
@@ -132,7 +132,7 @@ export async function verifyJob(
     return;
   }
 }
-export async function job(request, env, query, keys = github) {
+export async function job(request, env, query) {
   const preview = new URL(request.url).pathname === "/api/free/github/preview";
   const bearer = request.headers.get("authorization");
   if (
@@ -172,7 +172,7 @@ export async function job(request, env, query, keys = github) {
     bearer.slice(7),
     rule,
     env.ORIGIN,
-    keys,
+    github,
     preview,
   );
   if (!proof) return deny();
