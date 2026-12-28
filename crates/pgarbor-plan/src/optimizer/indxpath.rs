@@ -283,9 +283,30 @@ impl PlannerInfo {
         let own = Relids::one(id);
         let known = own.or(required_outer);
         let joins = self.p.entry(id).map(|e| e.joins.clone()).unwrap_or_default();
+        // `required_outer` holds only base relids; include outer-join relids from PHVs laterally
+        // read by `id` whose base rels lie within `required_outer` so `is_clone` variants nulled
+        // by those joins stay movable (matching PG `join_clause_is_movable_into` with `ph_eval_at`).
+        let mut known_with_ojs = known;
+        if let Some(e) = self.p.entry(id) {
+            for r in &e.reads {
+                let r_relids = self.p.relids(r);
+                let ojs = r_relids.and(self.p.outer);
+                if !ojs.is_empty() && r_relids.and(self.p.base).within(required_outer) {
+                    known_with_ojs = known_with_ojs.or(ojs);
+                }
+            }
+        }
         let mut pclauses: Vec<usize> = joins
             .into_iter()
-            .filter(|c| self.join_clause_is_movable_into(*c, own, known) && !self.redundant_with_ec_const(*c, id, own))
+            .filter(|c| {
+                let clause = &self.p.clauses[*c];
+                let avail = if clause.is_clone && !clause.incompatible.meets(known_with_ojs) {
+                    known_with_ojs
+                } else {
+                    known
+                };
+                self.join_clause_is_movable_into(*c, own, avail) && !self.redundant_with_ec_const(*c, id, own)
+            })
             .collect();
         pclauses.extend(self.p.join_equalities_for(st, child, known, required_outer, own, false));
         pclauses.retain(|c| !self.p.unmovable_plan(*c, own));

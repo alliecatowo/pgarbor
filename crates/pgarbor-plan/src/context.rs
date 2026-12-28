@@ -420,6 +420,8 @@ pub struct PlannerState<'a> {
     pub wanted: Option<Wanted>,
     /// PG `attr_needed` captured by `optimizer::createplan` (in `needed_order`) for `EXPLAIN (VERBOSE)` `Output:` retention.
     pub(crate) attr_needed: std::collections::HashMap<u32, Vec<((u32, i16), crate::optimizer::relids::Relids)>>,
+    /// PG `joinrel->reltarget->exprs` column order captured by `optimizer::createplan` for `EXPLAIN (VERBOSE)`.
+    pub(crate) join_target_orders: std::collections::HashMap<(u32, Vec<u32>), Vec<(u32, i16)>>,
     /// The statement has an `ORDER BY` somewhere.
     pub orders_rows: bool,
 }
@@ -495,6 +497,7 @@ impl<'a> PlannerState<'a> {
             dml_rows: Default::default(),
             changed_scan: None,
             attr_needed: Default::default(),
+            join_target_orders: Default::default(),
         }
     }
     /// The bounds of the partitions of `rel`.
