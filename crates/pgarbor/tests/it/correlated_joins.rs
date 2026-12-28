@@ -1,6 +1,6 @@
 //! References from a sub-query or LATERAL item to the rows around it, read inside a nested loop or a
 //! set operation. Expected values come from PostgreSQL 18.6.
-use pgarbor::{Database, Session, SessionOptions, StatementResult};
+use pgarbor::{Session, StatementResult};
 
 const TABLES: &str = "
     CREATE TABLE a (x int, y int); CREATE TABLE b (p int, q int); CREATE TABLE c (r int, s int);
@@ -9,8 +9,7 @@ const TABLES: &str = "
     INSERT INTO c VALUES (2, 2), (3, 1), (6, 0);";
 
 fn session() -> Session {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(TABLES).expect("tables");
     s
 }

@@ -1,17 +1,13 @@
 //! Catalog values and deparsed text after DDL. Expectations come from PostgreSQL 18.6.
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
-fn text(s: &str) -> Datum {
-    Datum::Text(s.into())
-}
+use crate::support::text_datum as text;
 
 #[test]
 fn like_copies_statistics_and_exclusion_constraints_and_replace_view_resets_options() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int, b int, EXCLUDE USING btree (a WITH =))");
     execute(&mut s, "CREATE STATISTICS s ON a, b FROM t");
     execute(&mut s, "CREATE TABLE l (LIKE t INCLUDING ALL)");
@@ -33,8 +29,7 @@ fn like_copies_statistics_and_exclusion_constraints_and_replace_view_resets_opti
 
 #[test]
 fn pretty_constraint_and_index_definitions_drop_redundant_parentheses() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (f int, CONSTRAINT c CHECK (NOT (f IS NULL AND true)))");
     execute(&mut s, "CREATE INDEX i ON t ((f + 1)) WHERE f > 0 AND f IS NOT NULL");
     assert_eq!(
@@ -50,8 +45,7 @@ fn pretty_constraint_and_index_definitions_drop_redundant_parentheses() {
 
 #[test]
 fn type_change_looks_up_exclusion_operators_again() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (c int, EXCLUDE USING btree (c WITH =))");
     execute(&mut s, "INSERT INTO t VALUES (1), (2)");
     execute(&mut s, "ALTER TABLE t ALTER COLUMN c TYPE numeric(12,4)");
@@ -61,8 +55,7 @@ fn type_change_looks_up_exclusion_operators_again() {
 
 #[test]
 fn stored_expressions_are_printed_as_postgresql_analyzes_them() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (d timestamptz CHECK (d IS DISTINCT FROM NULL), b varchar(10) CHECK (b IN ('a', 'b')))");
     execute(&mut s, "CREATE STATISTICS st ON d, (lower(b::text)) FROM t");
     assert_eq!(
@@ -80,8 +73,7 @@ fn stored_expressions_are_printed_as_postgresql_analyzes_them() {
 
 #[test]
 fn relation_flags_stay_set_until_analyze() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p (a int PRIMARY KEY)");
     execute(&mut s, "CREATE TABLE t (b int REFERENCES p)");
     execute(&mut s, "CREATE INDEX i ON t (b)");
@@ -95,8 +87,7 @@ fn relation_flags_stay_set_until_analyze() {
 
 #[test]
 fn dropped_columns_keep_their_physical_layout() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (x int, a text COMPRESSION lz4)");
     execute(&mut s, "ALTER TABLE t DROP COLUMN a");
     let sql = "SELECT attstorage::text, attcollation::int, attlen::int, attcompression::text FROM pg_attribute \
@@ -106,8 +97,7 @@ fn dropped_columns_keep_their_physical_layout() {
 
 #[test]
 fn index_rows_describe_what_the_index_stores() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int[], b int, s text)");
     execute(&mut s, "CREATE INDEX i ON t (a) INCLUDE (b)");
     execute(&mut s, "CREATE INDEX h ON t USING hash (s)");
@@ -127,8 +117,7 @@ fn index_rows_describe_what_the_index_stores() {
 
 #[test]
 fn stable_defaults_of_added_columns_become_missing_values() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (x int)");
     execute(&mut s, "INSERT INTO t VALUES (1)");
     execute(&mut s, "ALTER TABLE t ADD COLUMN a text DEFAULT current_user, ADD COLUMN c int[] DEFAULT ARRAY[1,2]");
@@ -141,8 +130,7 @@ fn stable_defaults_of_added_columns_become_missing_values() {
 
 #[test]
 fn a_null_default_under_a_length_conversion_is_stored() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE y (f varchar(5)[] DEFAULT NULL, h int DEFAULT NULL)");
     assert_eq!(
         rows(&mut s, "SELECT column_default::text FROM information_schema.columns WHERE table_name = 'y' ORDER BY ordinal_position"),
@@ -152,8 +140,7 @@ fn a_null_default_under_a_length_conversion_is_stored() {
 
 #[test]
 fn domain_view_and_inheritance_catalog_values() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE DOMAIN d AS int[]");
     execute(&mut s, "CREATE TABLE t (b text COLLATE \"C\", a int NOT NULL)");
     execute(&mut s, "CREATE VIEW v AS SELECT b FROM t");

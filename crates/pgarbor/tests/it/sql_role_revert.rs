@@ -16,8 +16,7 @@ fn identity(s: &mut Session) -> (String, String) {
 }
 
 fn setup() -> (Database, Session, String) {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE a");
     execute(&mut s, "CREATE ROLE b");
     let boot = identity(&mut s).0;

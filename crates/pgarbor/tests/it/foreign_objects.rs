@@ -1,20 +1,12 @@
 //! FOREIGN DATA WRAPPER, SERVER and USER MAPPING as catalog objects. Expected values were read from
 //! PostgreSQL 18.6.
-use pgarbor::{Database, Session, SessionOptions, StatementResult};
+use pgarbor::{Session, StatementResult};
 use pgarbor_types::Datum;
 
-fn session(db: &Database) -> Session {
-    db.session("main", SessionOptions::default()).expect("session")
-}
 
-fn run(s: &mut Session, sql: &str) {
-    s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {} {}", e.sqlstate.code(), e.message));
-}
+use crate::support::execute as run;
 
-fn failure(s: &mut Session, sql: &str) -> (String, String) {
-    let e = s.simple_query(sql).err().unwrap_or_else(|| panic!("{sql}: no error"));
-    (e.sqlstate.code().to_string(), e.message.clone())
-}
+use crate::support::error_pair as failure;
 
 fn cell(value: &Datum) -> String {
     match value {
@@ -48,8 +40,7 @@ fn expect(s: &mut Session, sql: &str, code: &str, message: &str) {
 
 #[test]
 fn options_are_added_set_and_dropped() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, "CREATE FOREIGN DATA WRAPPER w1 OPTIONS (a '1', user 'u')");
     run(&mut s, "ALTER FOREIGN DATA WRAPPER w1 OPTIONS (SET a '9', DROP user, ADD b '2', set 'x', \"sel ect\" '')");
     assert_eq!(rows(&mut s, "SELECT fdwoptions::text FROM pg_foreign_data_wrapper"), [r#"{a=9,b=2,set=x,"sel ect="}"#]);
@@ -70,8 +61,7 @@ fn options_are_added_set_and_dropped() {
 
 #[test]
 fn servers_and_mappings_hang_off_their_wrapper() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(
         &mut s,
         "CREATE FOREIGN DATA WRAPPER w1 VALIDATOR postgresql_fdw_validator;
@@ -109,8 +99,7 @@ fn servers_and_mappings_hang_off_their_wrapper() {
 
 #[test]
 fn a_user_validator_runs_before_the_row_is_stored() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(
         &mut s,
         "CREATE TABLE calls (n serial, line text);
@@ -134,8 +123,7 @@ fn a_user_validator_runs_before_the_row_is_stored() {
 
 #[test]
 fn altering_table_options_validates_only_the_lists_it_changes() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(
         &mut s,
         "CREATE TABLE calls (n serial, line text);
@@ -164,8 +152,7 @@ fn altering_table_options_validates_only_the_lists_it_changes() {
 
 #[test]
 fn owners_and_usage_decide_who_may_change_what() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(
         &mut s,
         "CREATE ROLE a;
@@ -213,8 +200,7 @@ fn owners_and_usage_decide_who_may_change_what() {
 
 #[test]
 fn a_foreign_table_without_a_handler_exists_but_cannot_be_read() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(
         &mut s,
         "CREATE FOREIGN DATA WRAPPER fw;
@@ -272,8 +258,7 @@ fn a_foreign_table_without_a_handler_exists_but_cannot_be_read() {
 
 #[test]
 fn foreign_tables_take_part_in_hierarchies_and_refuse_keys() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(
         &mut s,
         "CREATE FOREIGN DATA WRAPPER fw;
@@ -314,8 +299,7 @@ fn foreign_tables_take_part_in_hierarchies_and_refuse_keys() {
 
 #[test]
 fn table_names_that_read_like_clauses() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, "CREATE FOREIGN DATA WRAPPER w; CREATE SERVER server FOREIGN DATA WRAPPER w");
     run(&mut s, "CREATE FOREIGN TABLE public.server (id int) SERVER server");
     run(&mut s, "DROP FOREIGN TABLE server");
@@ -331,8 +315,7 @@ fn table_names_that_read_like_clauses() {
 
 #[test]
 fn a_function_named_options_is_not_an_options_action() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, "CREATE FUNCTION options(int) RETURNS int LANGUAGE sql AS 'select $1'");
     run(&mut s, "CREATE TABLE t (c int, d int)");
     run(&mut s, "ALTER TABLE t ALTER COLUMN c SET DEFAULT options(1)");
@@ -350,8 +333,7 @@ fn a_function_named_options_is_not_an_options_action() {
 
 #[test]
 fn drop_owned_revokes_grants_on_objects_it_does_not_drop() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(
         &mut s,
         "CREATE ROLE g;
@@ -372,8 +354,7 @@ fn drop_owned_revokes_grants_on_objects_it_does_not_drop() {
 
 #[test]
 fn a_validator_rejects_an_action_before_a_later_one_is_applied() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(
         &mut s,
         "CREATE FUNCTION uval(text[], oid) RETURNS void LANGUAGE plpgsql AS $$ BEGIN
@@ -396,8 +377,7 @@ fn a_validator_rejects_an_action_before_a_later_one_is_applied() {
 /// 18.6.
 #[test]
 fn a_validator_that_changes_the_object_stops_the_statement() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(
         &mut s,
         "CREATE FUNCTION uval(text[], oid) RETURNS void LANGUAGE plpgsql AS $$ DECLARE stmt text; BEGIN
@@ -452,8 +432,7 @@ fn a_validator_that_changes_the_object_stops_the_statement() {
 /// the catalog, IF NOT EXISTS or not. Results from PostgreSQL 18.6.
 #[test]
 fn a_validator_that_takes_the_name_stops_the_statement() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(
         &mut s,
         "CREATE FUNCTION uval(text[], oid) RETURNS void LANGUAGE plpgsql AS $$ BEGIN
@@ -488,8 +467,7 @@ fn a_validator_that_takes_the_name_stops_the_statement() {
 /// 18.6.
 #[test]
 fn the_warning_about_a_new_validator_precedes_its_call() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(
         &mut s,
         "CREATE FUNCTION uval(text[], oid) RETURNS void LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'called'; END $$;
@@ -507,8 +485,7 @@ fn the_warning_about_a_new_validator_precedes_its_call() {
 
 #[test]
 fn truncate_over_a_foreign_member_fails_and_keeps_every_row() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(
         &mut s,
         "CREATE FOREIGN DATA WRAPPER fw;
@@ -530,8 +507,7 @@ fn truncate_over_a_foreign_member_fails_and_keeps_every_row() {
 
 #[test]
 fn a_foreign_key_is_not_cloned_onto_a_foreign_partition() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(
         &mut s,
         "CREATE FOREIGN DATA WRAPPER fw;
@@ -556,8 +532,7 @@ fn a_foreign_key_is_not_cloned_onto_a_foreign_partition() {
 
 #[test]
 fn index_and_constraint_commands_leave_foreign_members_alone() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     run(
         &mut s,
         "CREATE FOREIGN DATA WRAPPER fw;
@@ -589,8 +564,7 @@ fn index_and_constraint_commands_leave_foreign_members_alone() {
 
 #[test]
 fn a_foreign_table_takes_comments_and_type_changes_like_postgresql() {
-    let db = pgarbor::Database::in_memory().expect("create");
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "create foreign data wrapper w18",
         "create server s18 foreign data wrapper w18",

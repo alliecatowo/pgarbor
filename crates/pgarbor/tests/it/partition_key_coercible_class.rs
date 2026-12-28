@@ -1,27 +1,17 @@
 //! A partition key whose operator class takes a type that the column's is binary-coercible to (`oid_ops` on `int4`) is
 //! ordered by that class: -1 is the largest value. Results from PostgreSQL 18.7.
 
-use crate::support::{execute, rows, session};
-use pgarbor::{Database, Session};
-use pgarbor_types::Datum;
+use crate::support::execute;
 
-fn lines(s: &mut Session, sql: &str) -> Vec<String> {
-    rows(s, sql).into_iter().map(|r| match &r[0] {
-        Datum::Text(t) => t.to_string(),
-        other => panic!("not text: {other:?}"),
-    }).collect()
-}
+use crate::support::explain_first_col as lines;
 
-fn error(s: &mut Session, sql: &str) -> pgarbor::PgError {
-    s.simple_query(sql).err().unwrap_or_else(|| panic!("{sql}: no error"))
-}
+use crate::support::error_pg as error;
 
 const PLACED: &str = "SELECT tableoid::regclass::text || ' ' || a::text FROM r ORDER BY tableoid::regclass::text, a";
 
 #[test]
 fn range_partitions_of_int4_under_oid_ops() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE r (a int4) PARTITION BY RANGE (a oid_ops);
         CREATE TABLE r1 PARTITION OF r FOR VALUES FROM (0) TO (100);
         CREATE TABLE r2 PARTITION OF r FOR VALUES FROM (100) TO (-100);

@@ -1,12 +1,10 @@
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn textsearch_builtin_dictionary_and_phrase_gap() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     assert_eq!(rows(&mut s, "SELECT to_tsvector('finnish'::regconfig,'kissa'::text)::text"), vec![vec![Datum::text("'kis':1")]]);
     assert_eq!(rows(&mut s, "SELECT ts_lexize('simple','')::text"), vec![vec![Datum::text("{}")]]);
     assert_eq!(rows(&mut s, "SELECT phraseto_tsquery('english','cat ' || repeat('the ',20000) || 'dog')::text"), vec![vec![Datum::text("'cat' <16382> 'dog'")]]);
@@ -14,8 +12,7 @@ fn textsearch_builtin_dictionary_and_phrase_gap() {
 
 #[test]
 fn textsearch_snowball_languages_rust_stemmers_lacks() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for (config, text, vector) in [
         ("armenian", "տուն տներում գրքերի", "'գրքերի':3 'տներ':2 'տուն':1"),
         ("basque", "etxeetan", "'etxe':1"),
@@ -28,8 +25,7 @@ fn textsearch_snowball_languages_rust_stemmers_lacks() {
 
 #[test]
 fn ts_rewrite_empty_query_and_inner_notice() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     assert_eq!(rows(&mut s, "SELECT ts_rewrite(''::tsquery,'SELECT x,y FROM nonexistent')::text"), vec![vec![Datum::text("")]]);
     let out = s.simple_query("SELECT ts_rewrite('a'::tsquery, $$SELECT ''::tsquery, 'b'::tsquery$$)").unwrap();
     assert!(out[0].notices.iter().any(|n| n.message.contains("text-search query doesn't contain lexemes")));
@@ -37,8 +33,7 @@ fn ts_rewrite_empty_query_and_inner_notice() {
 
 #[test]
 fn ts_rewrite_stops_reading_rules_once_the_query_is_empty() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE SEQUENCE read");
     // The row that empties the query is in the first or the second batch of 100 rows; PostgreSQL
     // reads one batch past it.
@@ -55,16 +50,14 @@ fn ts_rewrite_stops_reading_rules_once_the_query_is_empty() {
 
 #[test]
 fn sql_rewrite_does_not_flatten_a_substitution_between_rules() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let sql = "SELECT numnode(ts_rewrite('a & x'::tsquery, $$SELECT a,b FROM (VALUES (1,'x'::tsquery,'b & c'::tsquery),(2,'a & b'::tsquery,'z'::tsquery)) v(i,a,b) ORDER BY i$$))";
     assert_eq!(rows(&mut s, sql), vec![vec![Datum::Int4(5)]]);
 }
 
 #[test]
 fn pg_column_size_distinguishes_expression_and_stored_varlena() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     assert_eq!(rows(&mut s, "SELECT pg_column_size('abc'::text), pg_column_size('abc'::bytea)"), vec![vec![Datum::Int4(7),Datum::Int4(7)]]);
     execute(&mut s, "CREATE TABLE t(v text,b bytea); INSERT INTO t VALUES('abc','abc')");
     assert_eq!(rows(&mut s, "SELECT pg_column_size(v), pg_column_size(b), pg_column_size(v || '') FROM t"), vec![vec![Datum::Int4(4),Datum::Int4(4),Datum::Int4(7)]]);
@@ -72,16 +65,14 @@ fn pg_column_size_distinguishes_expression_and_stored_varlena() {
 
 #[test]
 fn headline_preserves_postgresql_fragment_end_behavior() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let sql = "SELECT ts_headline('simple','alpha beta+123','alpha & beta & ''+123'''::tsquery,'MaxFragments=1,MinWords=1,MaxWords=2')";
     assert_eq!(rows(&mut s, sql), vec![vec![Datum::text("<b>alpha</b> <b>beta</b><b>+123</b>")]]);
 }
 
 #[test]
 fn headline_preserves_and_cover_inside_or_branch() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let sql = "SELECT ts_headline('simple','one two three four five six seven alpha beta','(alpha & beta) | gamma'::tsquery,'MaxFragments=1,MinWords=1,MaxWords=2')";
     assert_eq!(rows(&mut s, sql), vec![vec![Datum::text("<b>alpha</b> <b>beta</b>")]]);
     assert_eq!(rows(&mut s, "SELECT length(ts_headline('simple',repeat('x',2100),'x'::tsquery,'HighlightAll=true'))"), vec![vec![Datum::Int4(0)]]);
@@ -89,8 +80,7 @@ fn headline_preserves_and_cover_inside_or_branch() {
 
 #[test]
 fn textsearch_query_rejects_locking_select() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE docs(doc tsvector); INSERT INTO docs VALUES('word')");
     let err = s.simple_query("SELECT * FROM ts_stat('SELECT doc FROM docs FOR SHARE')").unwrap_err();
     assert_eq!(err.sqlstate.code(), "0A000");
@@ -99,8 +89,7 @@ fn textsearch_query_rejects_locking_select() {
 
 #[test]
 fn deep_tsquery_trees_do_not_overflow_the_stack() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let int = |s: &mut _, sql: &str, n: i32| assert_eq!(rows(s, sql), vec![vec![Datum::Int4(n)]], "{sql}");
     int(&mut s, "SELECT numnode(to_tsquery('simple', repeat('(a) & ',1499)||'(a)'))", 2999);
     int(&mut s, "SELECT length(to_tsquery('simple', repeat('a & ',1000)||'a')::text)", 6003);
@@ -125,8 +114,7 @@ fn deep_tsquery_trees_do_not_overflow_the_stack() {
 
 #[test]
 fn ts_rewrite_output_order_and_matching_follow_postgresql() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let mut check = |call: &str, want: &str| {
         assert_eq!(rows(&mut s, &format!("SELECT {call}::text")), vec![vec![Datum::text(want)]], "{call}");
     };
@@ -149,8 +137,7 @@ fn ts_rewrite_output_order_and_matching_follow_postgresql() {
 
 #[test]
 fn headline_merges_or_matches_instead_of_expanding_them() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let many = "SELECT ts_headline('simple','x alpha y beta z',array_to_string(array_fill('(alpha | beta)'::text,ARRAY[13]),' & ')::tsquery)";
     assert_eq!(rows(&mut s, many), vec![vec![Datum::text("<b>alpha</b> y <b>beta</b>")]]);
     let doc = "'alpha one two three four five six beta c d e f g h i j k l m gamma','(alpha & beta) | gamma'";
@@ -163,8 +150,7 @@ fn headline_merges_or_matches_instead_of_expanding_them() {
 
 #[test]
 fn headline_positions_the_lexemes_of_a_thesaurus_replacement() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TEXT SEARCH DICTIONARY th (template=thesaurus, dictfile=thesaurus_sample, dictionary=simple)");
     execute(&mut s, "CREATE TEXT SEARCH CONFIGURATION c (copy=simple)");
     execute(&mut s, "ALTER TEXT SEARCH CONFIGURATION c ALTER MAPPING FOR asciiword WITH th, simple");

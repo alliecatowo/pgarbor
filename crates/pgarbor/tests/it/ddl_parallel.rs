@@ -4,8 +4,7 @@ use pgarbor::{Database, SessionOptions};
 
 #[test]
 fn two_open_transactions_change_different_objects() {
-    let db = Database::in_memory().expect("database");
-    let mut a = db.session("main", SessionOptions::default()).expect("session a");
+    let (db, mut a) = crate::support::open_main();
     let mut b = db.session("main", SessionOptions::default()).expect("session b");
     // A wait would be a deadlock of this one thread: fail instead.
     b.simple_query("SET lock_timeout = '5s'").expect("lock_timeout");

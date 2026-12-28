@@ -4,16 +4,11 @@ use crate::support;
 
 use pgarbor::{Database, OpenOptions, Session};
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, session};
 
-fn one(s: &mut Session, sql: &str) -> Datum {
-    rows(s, sql).remove(0).remove(0)
-}
+use crate::support::first_datum as one;
 
-fn error(s: &mut Session, sql: &str) -> (String, String) {
-    let e = s.simple_query(sql).expect_err(sql);
-    (e.sqlstate.code().to_string(), e.message.clone())
-}
+use crate::support::error_pair as error;
 
 fn new_session(dir: &tempfile::TempDir) -> (Database, Session) {
     let db = Database::create(&dir.path().join("acl.pga"), OpenOptions::default()).unwrap();

@@ -2,18 +2,14 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
-fn text(s: &str) -> Datum {
-    Datum::Text(s.into())
-}
+use crate::support::text_datum as text;
 
 #[test]
 fn columns_added_under_a_using_join_are_renamed_apart() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE tt7 (x int, y int)");
     execute(&mut s, "CREATE TABLE tt8 (x int, z int)");
     execute(&mut s, "CREATE VIEW v(a,b,c,d,e) AS SELECT * FROM tt7 FULL JOIN tt8 USING (x), tt8 tt8x");
@@ -30,8 +26,7 @@ fn columns_added_under_a_using_join_are_renamed_apart() {
 
 #[test]
 fn column_alias_list_follows_a_dropped_column() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t1 (p int, q int, r int)");
     execute(&mut s, "INSERT INTO t1 VALUES (1, 2, 3)");
     execute(&mut s, "CREATE VIEW v AS SELECT a, c FROM t1 x(a, b, c)");
@@ -42,8 +37,7 @@ fn column_alias_list_follows_a_dropped_column() {
 
 #[test]
 fn attribute_added_to_a_function_row_type_is_not_nameable() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE ct AS (x int, y int)");
     execute(&mut s, "CREATE FUNCTION fr() RETURNS SETOF ct LANGUAGE sql AS 'select 1, 2'");
     execute(&mut s, "CREATE VIEW v AS SELECT * FROM ROWS FROM (fr(), generate_series(1, 1)) WITH ORDINALITY");
@@ -57,8 +51,7 @@ fn attribute_added_to_a_function_row_type_is_not_nameable() {
 
 #[test]
 fn a_column_added_under_an_outer_using_join_is_not_merged() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE tt11 (x int, y int)");
     execute(&mut s, "CREATE TABLE tt12 (x int, z int)");
     execute(&mut s, "CREATE TABLE tt13 (z int, q int)");
@@ -76,8 +69,7 @@ fn a_column_added_under_an_outer_using_join_is_not_merged() {
 
 #[test]
 fn a_sequence_read_by_a_view_is_not_dropped_from_under_it() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE SEQUENCE uv_seq");
     execute(&mut s, "CREATE VIEW v AS SELECT * FROM uv_seq");
     assert!(s.simple_query("DROP SEQUENCE uv_seq").is_err());
@@ -88,8 +80,7 @@ fn a_sequence_read_by_a_view_is_not_dropped_from_under_it() {
 /// A reference to a WITH query keeps its column alias list in the stored view. Text as PostgreSQL 18.6 prints it.
 #[test]
 fn a_renamed_with_query_reference_is_stored_with_its_column_list() {
-    let db = pgarbor::Database::in_memory().expect("create");
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for (name, body) in [
         ("v1", "WITH w AS (SELECT 1 AS n) SELECT * FROM w AS q(z)"),
         ("v2", "WITH w(n) AS (SELECT 1) SELECT * FROM w q(z)"),
@@ -107,8 +98,7 @@ fn a_renamed_with_query_reference_is_stored_with_its_column_list() {
 /// and only `PRETTY_PAREN` leaves `IS DOCUMENT` without parentheses.
 #[test]
 fn xml_literals_and_is_document_print_as_postgres_prints_them() {
-    let db = pgarbor::Database::in_memory().expect("create");
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     crate::support::execute(
         &mut s,
         "CREATE VIEW v AS SELECT xmlelement(name a, xmlattributes('k' AS k), 'x'::text, 'y'), 'q' IS NOT DOCUMENT AS n, \

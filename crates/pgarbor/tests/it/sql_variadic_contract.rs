@@ -1,12 +1,11 @@
 //! VARIADIC call contract (PG `parse_func.c` / `func_get_detail`): `f(VARIADIC arr)` on a
 //! `VARIADIC "any"` builtin unpacks the array, a NULL array gives NULL for the json/concat/num_nulls
 //! family, and VARIADIC is only accepted as the last argument.
-use pgarbor::{Database, SessionOptions, StatementResult};
+use pgarbor::StatementResult;
 use pgarbor_types::Datum;
 
 fn one_value(sql: &str) -> Datum {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let out = s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
     match &out.last().expect("statement").result {
         StatementResult::Rows { rows, .. } => rows[0][0].clone(),
@@ -14,11 +13,7 @@ fn one_value(sql: &str) -> Datum {
     }
 }
 
-fn sqlstate(sql: &str) -> String {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
-    s.simple_query(sql).unwrap_err().sqlstate.code().to_string()
-}
+use crate::support::sqlstate_in_memory as sqlstate;
 
 #[test]
 fn variadic_any_positional_arguments_are_unpacked() {
@@ -47,8 +42,7 @@ fn variadic_must_be_last_argument() {
 
 #[test]
 fn variadic_calls_inside_ddl_expressions() {
-    let db = Database::in_memory().expect("db");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE t(v text DEFAULT concat(VARIADIC ARRAY['a','b'])); INSERT INTO t DEFAULT VALUES; CREATE VIEW v AS SELECT concat(VARIADIC ARRAY[v,'c']) AS x FROM t").expect("DDL expressions");
     let out = s.simple_query("SELECT x FROM v").expect("view");
     match &out[0].result {

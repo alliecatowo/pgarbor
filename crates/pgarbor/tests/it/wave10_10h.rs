@@ -5,20 +5,11 @@
 //! - `join:6163,6217,6990,7020`: Memoize cache keys stay enabled on NULL placeholders and
 //!   tighten `ndistinct` by base-relation row estimates while still skipping non-NULL constants
 //!   (`join:4768`).
-use crate::support::{execute, rows, session};
-use pgarbor::{Database, Session};
+use crate::support::{execute, rows};
+use pgarbor::Session;
 use pgarbor_types::Datum;
 
-fn explain_text(s: &mut Session, sql: &str) -> String {
-    rows(s, sql)
-        .into_iter()
-        .filter_map(|r| match r.into_iter().next() {
-            Some(Datum::Text(line)) => Some(line),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::explain_text_lossy as explain_text;
 
 fn setup_equivclass_aliases(s: &mut Session) {
     execute(
@@ -54,8 +45,7 @@ fn setup_equivclass_aliases(s: &mut Session) {
 
 #[test]
 fn full_join_unmatched_rows_follow_pg_bucket_order() {
-    let db = Database::in_memory().expect("create db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "create table target (tid int, balance int);
@@ -107,8 +97,7 @@ fn full_join_unmatched_rows_follow_pg_bucket_order() {
 
 #[test]
 fn equivclass_user_alias_hash_full_join_plans_and_executes() {
-    let db = Database::in_memory().expect("create db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     setup_equivclass_aliases(&mut s);
     execute(
         &mut s,
@@ -138,8 +127,7 @@ fn equivclass_user_alias_hash_full_join_plans_and_executes() {
 
 #[test]
 fn memoize_keeps_null_placeholders_and_tightens_filtered_base_rel_ndistinct() {
-    let db = Database::in_memory().expect("create db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "create table int4_tbl (f1 int4);

@@ -1,12 +1,10 @@
 //! A read-only transaction may change the contents of temporary tables, and nothing else.
 //! Expected results are PostgreSQL 18.6's.
 use crate::support::{execute, session};
-use pgarbor::Database;
 
 #[test]
 fn read_only_transactions_write_temporary_data_only() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TEMP TABLE t(a serial PRIMARY KEY, b int); CREATE TABLE p(a int)");
     execute(&mut s, "BEGIN READ ONLY; INSERT INTO t(b) VALUES (1); UPDATE t SET b = 2; DELETE FROM t; COMMIT");
     for (sql, command) in [
@@ -24,8 +22,7 @@ fn read_only_transactions_write_temporary_data_only() {
 
 #[test]
 fn temporary_tables_need_temporary_on_the_database() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE r; SET ROLE r; CREATE TEMP TABLE before (x int); RESET ROLE");
     execute(&mut s, "REVOKE TEMP ON DATABASE postgres FROM PUBLIC; SET ROLE r");
     // The session already has its temporary schema: CREATE on it goes with TEMPORARY.
@@ -44,8 +41,7 @@ fn temporary_tables_need_temporary_on_the_database() {
 
 #[test]
 fn a_transaction_that_dropped_a_temporary_table_cannot_be_prepared() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for work in [
         "INSERT INTO t VALUES (1); DROP TABLE t",
         "DROP TABLE t",

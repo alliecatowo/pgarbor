@@ -3,14 +3,12 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn exists_on_a_from_item_beside_a_join_to_the_target() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE b (id int PRIMARY KEY, d text)");
     execute(&mut s, "INSERT INTO b VALUES (1, 'a'), (2, 'b')");
     let exists = "EXISTS (SELECT 1 FROM b t WHERE t.id = v.id) AND b.id = v.id";
@@ -25,8 +23,7 @@ fn exists_on_a_from_item_beside_a_join_to_the_target() {
 /// Rows made unique by a key that is an expression or renames a column's type, then an index looked up by them.
 #[test]
 fn an_index_is_looked_up_by_the_key_that_rows_were_made_unique_by() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE u (x int)");
     execute(&mut s, "INSERT INTO u VALUES (1), (1), (2), (NULL)");
     execute(&mut s, "CREATE TABLE t (id int PRIMARY KEY)");
@@ -51,8 +48,7 @@ fn an_index_is_looked_up_by_the_key_that_rows_were_made_unique_by() {
 /// of a UNION ALL is not `s.x + 1`.
 #[test]
 fn a_column_of_the_inner_side_is_not_taken_for_the_key_of_the_outer_rows() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE one (x int)");
     execute(&mut s, "INSERT INTO one VALUES (1)");
     execute(&mut s, "CREATE TABLE s (x int)");

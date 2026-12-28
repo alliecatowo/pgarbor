@@ -1,11 +1,10 @@
 //! Records of different column counts: `record_cmp` errors only when the columns both have are equal.
-use crate::support::{execute, rows, session};
-use pgarbor::{Database, Datum};
+use crate::support::{execute, rows};
+use pgarbor::Datum;
 
 #[test]
 fn record_operators_compare_common_columns_before_the_column_count() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE testtype1 AS (a int, b int)");
     execute(&mut s, "CREATE TYPE testtype5 AS (a int)");
     let error = s.simple_query("SELECT row(1, 2)::testtype1 < row(1)::testtype5").expect_err("column counts differ");

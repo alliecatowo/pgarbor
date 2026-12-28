@@ -1,7 +1,6 @@
 //! After a concurrent update, `IN` and `EXISTS` conditions of UPDATE and DELETE are joins that are checked again with the
 //! partner the row had. Expectations taken from PostgreSQL 18.6.
 use crate::support::{execute, rows, session};
-use pgarbor::Database;
 use pgarbor_types::Datum;
 use std::time::Duration;
 
@@ -16,8 +15,7 @@ fn a_new_version_is_tested_against_the_partner_the_row_had() {
         ("UPDATE t SET v = v + 1 WHERE k IN (SELECT s.k FROM s, u WHERE u.k = s.k)", &[(1, 5, 0), (2, 2, 1), (3, 3, 0)]),
     ];
     for (statement, expected) in cases {
-        let db = Database::in_memory().expect("create");
-        let mut a = session(&db, "main");
+        let (db, mut a) = crate::support::open_main();
         execute(&mut a, "CREATE TABLE t (id int PRIMARY KEY, k int, v int)");
         execute(&mut a, "CREATE TABLE s (k int)");
         execute(&mut a, "CREATE TABLE u (k int)");
@@ -40,8 +38,7 @@ fn a_new_version_is_tested_against_the_partner_the_row_had() {
 
 #[test]
 fn a_nested_semijoin_is_joined_by_columns_its_rows_have() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (id int PRIMARY KEY, k int)");
     execute(&mut s, "CREATE TABLE s (k int)");
     execute(&mut s, "CREATE TABLE u (k int)");
@@ -58,8 +55,7 @@ fn a_nested_semijoin_is_joined_by_columns_its_rows_have() {
 /// `setup`, then `statement` in a second session while a first one holds `change` uncommitted. The statement's rows
 /// and the table afterwards.
 fn run_beside(setup: &[&str], change: &str, statement: &str) -> (Vec<Vec<Datum>>, Vec<Vec<Datum>>) {
-    let db = Database::in_memory().expect("create");
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     for sql in setup {
         execute(&mut a, sql);
     }
@@ -116,8 +112,7 @@ fn of_several_partners_the_recheck_takes_the_one_the_join_met() {
 
 #[test]
 fn a_recheck_refuses_a_function_row_whose_type_changed() {
-    let db = Database::in_memory().expect("create");
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     for sql in [
         "CREATE TYPE rta_type AS (b bytea)",
         "CREATE FUNCTION rta_func() RETURNS rta_type LANGUAGE plpgsql AS $$ BEGIN RETURN ROW('x'::bytea); END $$",
@@ -146,8 +141,7 @@ fn a_recheck_refuses_a_function_row_whose_type_changed() {
 
 #[test]
 fn a_table_may_name_its_own_row_type() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE rowself_def (a int, b int DEFAULT ('(5,6)'::rowself_def).a)");
     execute(&mut s, "INSERT INTO rowself_def (a) VALUES (1)");
     assert_eq!(rows(&mut s, "SELECT a, b FROM rowself_def"), vec![vec![Datum::Int4(1), Datum::Int4(5)]]);
@@ -164,8 +158,7 @@ fn a_table_may_name_its_own_row_type() {
 
 #[test]
 fn check_and_generated_expressions_may_name_their_row_type() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE cs2 (a int CHECK (a <> ('(5,6)'::cs2).a), b int)");
     execute(&mut s, "CREATE TABLE gs (a int, b int GENERATED ALWAYS AS (a + ('(5,6)'::gs).a) STORED)");
     execute(&mut s, "INSERT INTO cs2 VALUES (1, 2)");

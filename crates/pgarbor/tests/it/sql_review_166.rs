@@ -3,8 +3,7 @@ use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
 
 fn setup() -> (Database, Session) {
-    let db=Database::in_memory().expect("database");
-    let s=session(&db,"main");
+    let (db, s) = crate::support::open_main();
     (db,s)
 }
 
@@ -1203,8 +1202,7 @@ fn column_definitions_inside_rows_from_take_no_alias_name() {
 /// A comma inside `[..]` separates array elements, not FROM items. Results from PostgreSQL 18.6.
 #[test]
 fn array_commas_in_a_join_condition_start_no_from_item() {
-    let db = pgarbor::Database::in_memory().unwrap();
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let one = pgarbor::Datum::Int4(1);
     let from = "SELECT * FROM (VALUES (1)) AS t(x) JOIN (VALUES (1)) AS u(x) ON";
     assert_eq!(

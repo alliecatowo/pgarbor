@@ -1,7 +1,6 @@
 //! A left join is removed only when the unique key and the join compare under agreeing collations. The expected
 //! values were taken from PostgreSQL 18.6.
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
 const SETUP: &str = "
@@ -13,8 +12,7 @@ const SETUP: &str = "
 
 /// The values of the one text column that a query returns, one per row.
 fn column(sql: &str) -> Vec<String> {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, SETUP);
     rows(&mut s, sql)
         .into_iter()

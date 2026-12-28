@@ -8,6 +8,7 @@ mod boolean_key_order;
 mod branch_apply_review;
 mod brin_join;
 mod catalog_text_of_new_objects;
+mod cdc_supabase;
 mod composite_value_versions;
 mod conflict_join_condition;
 mod connect_privileges;

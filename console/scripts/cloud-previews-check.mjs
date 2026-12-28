@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { chromium, expect } from "@playwright/test";
+import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import init, {
+  exec,
+  fork_branch,
+  save_image,
+} from "../../demo/web/pkg/pgarbor_wasm.js";
+const baseURL = process.argv[2] || "http://localhost:8149";
+if (!["http://localhost:8149", "https://pgarbor.vercel.app"].includes(baseURL))
+  throw Error("Unexpected host");
+await init({
+  module_or_path: readFileSync(
+    new URL("../../demo/web/pkg/pgarbor_wasm_bg.wasm", import.meta.url),
+  ),
+});
+expect(
+  JSON.parse(
+    exec("CREATE TABLE cloud_test(id int); INSERT INTO cloud_test VALUES (41)"),
+  ).ok,
+).toBe(true);
+expect(JSON.parse(fork_branch("review", "main")).ok).toBe(true);
+const browser = await chromium.launch({ channel: "chrome" });
+const password = randomBytes(18).toString("hex");
+const origin = { origin: baseURL };
+const clients = [];
+try {
+  async function signup() {
+    const ctx = await browser.newContext({
+      baseURL,
+      viewport: { width: 390, height: 844 },
+    });
+    const api = ctx.request;
+    const signup = await api.post("/api/free/sign-up/email", {
+      headers: origin,
+      data: { username: "sql" + randomBytes(7).toString("hex"), password },
+    });
+    expect(signup.ok()).toBe(true);
+    clients.push(ctx);
+    const { owner } = await (await api.get("/api/free/me")).json();
+    const headers = {
+      ...origin,
+      "x-workspace-owner": owner,
+      "x-revision": "0",
+      "x-project-name": "Orchard",
+    };
+    const saved = await api.put("/api/free/workspace", {
+      headers,
+      data: Buffer.from(save_image()),
+    });
+    expect(saved.status()).toBe(204);
+    headers["x-revision"] = saved.headers()["x-revision"];
+    return { ctx, api, headers };
+  }
+  const { ctx, api, headers } = await signup();
+  const other = await signup();
+  const path = "/api/free/previews";
+  const page = await ctx.newPage();
+  page.setDefaultTimeout(20000);
+  page.on("dialog", (d) => d.accept());
+  await page.goto("/console");
+  const click = (name) =>
+    page.getByRole("button", { name, exact: true }).click();
+  await click("Database previews");
+  await page.getByLabel("Preview name").fill("checkout");
+  await click("Create preview");
+  const open = page.getByRole("button", { name: "Open preview" });
+  await expect(open).toBeVisible();
+  const list = async () =>
+    (await (await api.get(path, { headers })).json()).previews;
+  const [{ id }] = await list();
+  const url = path + "?id=" + id;
+  expect((await other.api.get(url, { headers: other.headers })).status()).toBe(
+    404,
+  );
+  expect(
+    (
+      await other.api.delete(path, { headers: other.headers, data: { id } })
+    ).status(),
+  ).toBe(409);
+  await click("Open preview");
+  await expect(page.getByText("Private preview · checkout")).toBeVisible();
+  await page.locator(".cm-content").click();
+  await page.keyboard.press("ControlOrMeta+a");
+  await page.keyboard.insertText(
+    "UPDATE cloud_test SET id=99; SELECT id FROM cloud_test",
+  );
+  await click("Run & save");
+  await expect(page.locator("td").first()).toHaveText("99");
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    ),
+  ).toBe(true);
+  const data = {
+    branch: "main",
+    sql: "SELECT id FROM cloud_test",
+    save: false,
+  };
+  const query = async (endpoint, opts) =>
+    api.post("/api/free/" + endpoint + "/query", { headers, ...opts });
+  expect(
+    (await query("previews", { data: { ...data, preview: id } })).status(),
+  ).toBe(409);
+  expect(
+    (await query("workspace", { data: { ...data, preview: id } })).status(),
+  ).toBe(400);
+  expect(
+    (await (await query("workspace", { data })).json()).results[0].rows,
+  ).toEqual([["41"]]);
+  expect((await list())[0].revision).toBe(2);
+  await click("Projects");
+  const download = page.waitForEvent("download");
+  await click("Download");
+  const bytes = readFileSync(await (await download).path());
+  const reader = await import("../../demo/web/pkg/pgarbor_wasm.js?download");
+  await reader.default({
+    module_or_path: readFileSync(
+      new URL("../../demo/web/pkg/pgarbor_wasm_bg.wasm", import.meta.url),
+    ),
+  });
+  reader.open_image(bytes);
+  expect(JSON.parse(reader.exec(data.sql)).results[0].rows).toEqual([["99"]]);
+  await click("Delete checkout");
+  await expect(open).toHaveCount(0);
+  expect((await list()).length).toBe(0);
+  expect(
+    (
+      await api.get(url, { headers: { ...headers, "x-revision": "2" } })
+    ).status(),
+  ).toBe(404);
+  console.log(
+    "Mobile Cloud SQL preview, account isolation, private link, stale saves, portable download, source preservation and deletion passed",
+  );
+} finally {
+  try {
+    for (const ctx of clients) {
+      const result = await ctx.request.post("/api/free/delete-user", {
+        headers: origin,
+        data: { password },
+      });
+      console.log("Test account deletion", result.status());
+      expect(result.ok()).toBe(true);
+    }
+  } finally {
+    await browser.close();
+  }
+}

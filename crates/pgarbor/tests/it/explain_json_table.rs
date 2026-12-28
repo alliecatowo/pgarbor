@@ -1,11 +1,10 @@
 //! The EXPLAIN text of a JSON_TABLE call. The values are PostgreSQL 18.6's (oracle).
 
-use pgarbor::{Database, SessionOptions, StatementResult};
+use pgarbor::StatementResult;
 use pgarbor_types::Datum;
 
 fn explain_lines(sql: &str) -> Vec<String> {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let out = s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
     match &out[0].result {
         StatementResult::Rows { rows, .. } => rows

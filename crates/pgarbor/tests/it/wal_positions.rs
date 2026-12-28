@@ -45,8 +45,7 @@ fn the_position_grows_with_each_commit_and_survives_a_restart() {
 
 #[test]
 fn file_names_are_arithmetic_over_the_position() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "DO $$ BEGIN

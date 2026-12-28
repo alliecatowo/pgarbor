@@ -3,25 +3,14 @@
 //! subquery, `Hash Right Semi Join` lateral subquery pull-up, and `Merge Left Join` inner
 //! `Materialize` for `Subquery Scan`.
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
-fn explain_lines(s: &mut pgarbor::Session, sql: &str) -> String {
-    rows(s, sql)
-        .into_iter()
-        .map(|r| match &r[0] {
-            Datum::Text(t) => t.clone(),
-            other => format!("{other:?}"),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::explain_first_col_text as explain_lines;
 
 #[test]
 fn minmax_result_above_merge_append_for_inherited_table() {
-    let db = Database::in_memory().expect("open");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE matest0 (id serial PRIMARY KEY, name text)");
     execute(&mut s, "CREATE TABLE matest1 (id integer PRIMARY KEY) INHERITS (matest0)");
     execute(&mut s, "CREATE TABLE matest2 (id integer PRIMARY KEY) INHERITS (matest0)");
@@ -42,8 +31,7 @@ fn minmax_result_above_merge_append_for_inherited_table() {
 
 #[test]
 fn minmax_union_all_subquery_uses_merge_append_initplan() {
-    let db = Database::in_memory().expect("open");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE ma_u (unique1 int4, unique2 int4)");
     execute(&mut s, "INSERT INTO ma_u SELECT i, 1000 - i FROM generate_series(0, 1000) i");
     execute(&mut s, "CREATE UNIQUE INDEX ma_u_unique1 ON ma_u (unique1)");
@@ -75,8 +63,7 @@ fn minmax_union_all_subquery_uses_merge_append_initplan() {
 
 #[test]
 fn subquery_scan_kept_above_lock_rows() {
-    let db = Database::in_memory().expect("open");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE subselect_tbl (f1 int4, f2 int4, f3 float8)");
     execute(&mut s, "INSERT INTO subselect_tbl VALUES (1,2,3),(2,3,4)");
     let plan = explain_lines(
@@ -101,8 +88,7 @@ fn subquery_scan_kept_above_lock_rows() {
 
 #[test]
 fn lateral_subquery_with_in_sublink_uses_hash_right_semi_join() {
-    let db = Database::in_memory().expect("open");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TEMP TABLE tbl_rs (a int, b int)");
     execute(&mut s, "INSERT INTO tbl_rs SELECT i, i FROM generate_series(1, 10) i");
     execute(&mut s, "ANALYZE tbl_rs");
@@ -126,8 +112,7 @@ fn lateral_subquery_with_in_sublink_uses_hash_right_semi_join() {
 
 #[test]
 fn hash_semi_join_beats_unique_inner_over_limit_subquery() {
-    let db = Database::in_memory().expect("open");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE sp_tenk (two int4, stringu1 text)");
     execute(&mut s, "INSERT INTO sp_tenk SELECT i % 2, CASE WHEN i % 500 = 0 THEN 'MAAAA' ELSE 'BBBB' END FROM generate_series(1, 10000) i");
     execute(&mut s, "ANALYZE sp_tenk");
@@ -145,8 +130,7 @@ fn hash_semi_join_beats_unique_inner_over_limit_subquery() {
 
 #[test]
 fn merge_left_join_materializes_subquery_scan_inner() {
-    let db = Database::in_memory().expect("open");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE mj_t (unique2 int4, hundred int4, thousand int4, twothousand int4, fivethous int4)");
     execute(&mut s, "INSERT INTO mj_t SELECT i, i % 100, i % 1000, i % 2000, i % 5000 FROM generate_series(0, 999) i");
     execute(&mut s, "CREATE UNIQUE INDEX mj_t_unique2 ON mj_t (unique2)");
@@ -162,8 +146,7 @@ fn merge_left_join_materializes_subquery_scan_inner() {
 
 #[test]
 fn non_merged_lateral_subquery_scan_is_retained() {
-    let db = Database::in_memory().expect("open");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE lat_t1 (unique1 int4, two int4)");
     execute(&mut s, "CREATE TABLE lat_t2 (unique1 int4, two int4)");
     execute(&mut s, "INSERT INTO lat_t1 SELECT i, i % 2 FROM generate_series(1, 100) i");

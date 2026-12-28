@@ -2,13 +2,11 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, session};
+use support::execute;
 
 #[test]
 fn mapped_queries_may_not_lock_rows() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int)");
     execute(&mut s, "CREATE TABLE u(b int)");
     execute(&mut s, "CREATE VIEW v AS SELECT * FROM t FOR UPDATE");

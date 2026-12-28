@@ -1,18 +1,9 @@
 //! Whole-row references in CHECK constraints, index and partition key expressions.
-use crate::support;
-use pgarbor::{Database, Session};
-use support::*;
+use pgarbor::Session;
 
-fn run(session: &mut Session, statements: &[&str]) {
-    for sql in statements {
-        session.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-    }
-}
+use crate::support::execute_all as run;
 
-fn assert_rows(session: &mut Session, sql: &str, values: &str) {
-    let expected = format!("{:?}", rows(session, values));
-    assert_eq!(format!("{:?}", rows(session, sql)), expected, "{sql}");
-}
+use crate::support::assert_rows_eq as assert_rows;
 
 fn violation(session: &mut Session, sql: &str) -> String {
     let error = session.simple_query(sql).expect_err(sql);
@@ -22,8 +13,7 @@ fn violation(session: &mut Session, sql: &str) -> String {
 
 #[test]
 fn checks_read_the_whole_row() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, &[
         "CREATE TABLE t (a int, gone int, b int, CHECK (t IS NOT NULL), CONSTRAINT len CHECK (length(t::text) > 3))",
         "ALTER TABLE t DROP COLUMN gone",
@@ -44,8 +34,7 @@ fn checks_read_the_whole_row() {
 
 #[test]
 fn a_function_over_the_row_type_checks_it() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, &[
         "CREATE TABLE t (f1 int)",
         "CREATE FUNCTION positive(t) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT $1.f1 > 0'",
@@ -58,8 +47,7 @@ fn a_function_over_the_row_type_checks_it() {
 
 #[test]
 fn copied_and_generated_expressions_refuse_it() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, &["CREATE TABLE t (a int, CHECK (t IS NOT NULL))"]);
     for sql in ["CREATE TABLE l (LIKE t INCLUDING ALL)", "CREATE TABLE c () INHERITS (t)"] {
         let error = s.simple_query(sql).expect_err(sql);
@@ -78,8 +66,7 @@ fn copied_and_generated_expressions_refuse_it() {
 
 #[test]
 fn a_child_binds_the_check_again() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, &[
         "CREATE TABLE parent (a int)",
         "CREATE TABLE child (parent int) INHERITS (parent)",
@@ -114,8 +101,7 @@ fn a_child_binds_the_check_again() {
 
 #[test]
 fn null_tests_skip_dropped_attributes_and_not_columns_named_like_them() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, &[
         "CREATE TABLE t (\"........pg.dropped.keep\" int, g int GENERATED ALWAYS AS (NULL::int) VIRTUAL)",
         "INSERT INTO t VALUES (1)",

@@ -1,6 +1,5 @@
 //! Wave 5C regression tests covering `opr_sanity`, `alter_table`, and `rowsecurity` diffs.
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
 fn text_rows(s: &mut pgarbor::Session, sql: &str) -> Vec<Vec<Option<String>>> {
@@ -31,8 +30,7 @@ fn plan_lines(s: &mut pgarbor::Session, sql: &str) -> Vec<String> {
 
 #[test]
 fn opr_sanity_aggfinalextra_and_empty_oidvector_dims() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
 
     let mismatches = rows(
         &mut s,
@@ -76,8 +74,7 @@ fn opr_sanity_aggfinalextra_and_empty_oidvector_dims() {
 
 #[test]
 fn alter_table_partitioned_type_rebuild_recreates_oids_and_child_comments() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE at_partitioned (id int, name varchar(64), UNIQUE (id, name)) PARTITION BY HASH (id)",
@@ -166,8 +163,7 @@ fn alter_table_partitioned_type_rebuild_recreates_oids_and_child_comments() {
 
 #[test]
 fn alter_table_storage_toast_removal_and_index_propagation() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE test_storage (a text, c text STORAGE plain)");
     assert_eq!(
         rows(&mut s, "SELECT reltoastrelid <> 0 FROM pg_class WHERE oid = 'test_storage'::regclass"),
@@ -202,8 +198,7 @@ fn alter_table_storage_toast_removal_and_index_propagation() {
 
 #[test]
 fn alter_table_fk_locks_referenced_pkey_in_access_share() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE alterlock (f1 int PRIMARY KEY, f2 text)");
     execute(&mut s, "INSERT INTO alterlock VALUES (1, 'a')");
     execute(&mut s, "CREATE TABLE alterlock2 (f1 int PRIMARY KEY, f2 text)");
@@ -250,8 +245,7 @@ fn alter_table_fk_locks_referenced_pkey_in_access_share() {
 
 #[test]
 fn rowsecurity_outer_join_removal_preserves_initplan() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE USER rls_oj_alice");
     execute(&mut s, "CREATE USER rls_oj_bob");
     execute(&mut s, "CREATE TABLE uaccount (pguser name PRIMARY KEY, seclevel int)");
@@ -283,8 +277,7 @@ fn rowsecurity_outer_join_removal_preserves_initplan() {
 
 #[test]
 fn rowsecurity_sje_respects_check_as_user_and_preserves_initplans() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE USER rls_sje_alice");
     execute(&mut s, "CREATE USER rls_sje_bob");
     execute(&mut s, "CREATE TABLE ref_tbl (a int)");
@@ -330,8 +323,7 @@ fn rowsecurity_sje_respects_check_as_user_and_preserves_initplans() {
 
 #[test]
 fn rowsecurity_insert_subquery_scan_preserves_null_placeholder_output() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE USER rls_ins_alice");
     execute(&mut s, "CREATE SCHEMA regress_rls_schema AUTHORIZATION rls_ins_alice");
     execute(&mut s, "SET SESSION AUTHORIZATION rls_ins_alice");

@@ -1,12 +1,10 @@
 //! The cumulative statistics of tables and functions (expected values from PostgreSQL 18.6).
 use crate::support;
-use pgarbor::Database;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn changes_and_scans_are_counted_and_rollbacks_leave_dead_rows() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE t(a int PRIMARY KEY)");
     execute(s, "INSERT INTO t VALUES (1), (2), (3)");

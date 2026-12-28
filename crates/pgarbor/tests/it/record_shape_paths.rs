@@ -3,7 +3,7 @@
 
 use pgarbor::Database;
 use pgarbor_types::Datum;
-use crate::support::{execute, rows, session};
+use crate::support::{execute, rows};
 
 fn sqlstate(s: &mut pgarbor::Session, sql: &str) -> String {
     match s.simple_query(sql) {
@@ -19,8 +19,7 @@ const WIDENED: &str = "WITH RECURSIVE t(n,r) AS (SELECT 1, row(1) UNION ALL \
 
 #[test]
 fn recursive_cte_columns_drop_shapes_the_recursive_term_changes() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     // Records of the two shapes agree on their first column, so comparing them finds the widths differ.
     assert_eq!(
         rows(&mut s, &format!("{TRIMMED}SELECT count(*) FROM (SELECT DISTINCT r FROM t WHERE n>1) u")),
@@ -51,8 +50,7 @@ fn recursive_cte_columns_drop_shapes_the_recursive_term_changes() {
 
 #[test]
 fn rows_with_unknown_fields_are_not_keys() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     // PG raises 42883 here, and no groups come back.
     for field in ["NULL", "'x'"] {
         let sql = format!("SELECT count(*) FROM (VALUES(1),(1),(2)) t(a) GROUP BY row(a,{field})");
@@ -62,8 +60,7 @@ fn rows_with_unknown_fields_are_not_keys() {
 
 #[test]
 fn comparisons_of_shared_composite_types_are_looked_up_once() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE c0 AS (a int, b int)");
     // 2^40 paths lead to the innermost columns.
     for i in 1..=40 {
@@ -75,8 +72,7 @@ fn comparisons_of_shared_composite_types_are_looked_up_once() {
 
 #[test]
 fn whole_rows_group_by_every_supported_range_entry() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(x int, y text)");
     execute(&mut s, "INSERT INTO t VALUES (1,'a'), (1,'a'), (2,'b')");
     for (from, want) in [
@@ -101,8 +97,7 @@ fn whole_rows_group_by_every_supported_range_entry() {
 
 #[test]
 fn a_rows_from_member_takes_a_column_definition_list() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let got = rows(&mut s, "SELECT * FROM ROWS FROM (json_to_record('{\"a\":1}') AS (a int), generate_series(2,2))");
     assert_eq!(got, vec![vec![Datum::Int4(1), Datum::Int4(2)]]);
 }

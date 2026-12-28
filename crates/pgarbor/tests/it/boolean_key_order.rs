@@ -1,14 +1,12 @@
 //! A boolean key column that a condition fixes keeps its place in the order an index or the partitions give.
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 /// The plans are PostgreSQL 18.6's.
 #[test]
 fn a_fixed_boolean_key_needs_no_sort() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p (b bool, a int) PARTITION BY RANGE (b, a);
         CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (false, 0) TO (false, 1000);
         CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (true, 0) TO (true, 1000);

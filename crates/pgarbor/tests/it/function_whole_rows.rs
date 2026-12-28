@@ -1,13 +1,11 @@
 //! The whole row of a function in FROM has the function's row type (expected values from PostgreSQL 18.7).
-use pgarbor::Database;
 use pgarbor_types::Datum;
 
-use crate::support::{execute, rows, session};
+use crate::support::{execute, rows};
 
 #[test]
 fn view_over_the_whole_row_of_a_composite_function() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TYPE ct AS (a int, b text)");
     execute(s, "CREATE FUNCTION g() RETURNS ct LANGUAGE sql AS 'select 1, ''x'''");
@@ -22,8 +20,7 @@ fn view_over_the_whole_row_of_a_composite_function() {
 /// the view an object that uses the type in an expression.
 #[test]
 fn view_over_the_whole_row_of_a_function_follows_renames() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE tt(x int)");
     execute(s, "INSERT INTO tt VALUES (1)");
@@ -54,8 +51,7 @@ fn view_over_the_whole_row_of_a_function_follows_renames() {
 
 #[test]
 fn view_over_the_whole_row_of_a_function_after_a_column_is_dropped() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE u(x int, y text)");
     execute(s, "INSERT INTO u VALUES (1, 'a')");

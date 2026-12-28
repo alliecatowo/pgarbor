@@ -1,12 +1,9 @@
 //! `currtid2` answers by the kind of relation, with PostgreSQL 18.6's messages.
 
-use crate::support::session;
-use pgarbor::Database;
 
 #[test]
 fn currtid2_follows_the_kind_of_the_relation() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE t (a int); CREATE INDEX i ON t (a); CREATE TABLE p (a int) PARTITION BY RANGE (a); \
          CREATE VIEW v AS SELECT ctid, a FROM t; CREATE VIEW n AS SELECT a FROM t",
@@ -30,8 +27,7 @@ fn currtid2_follows_the_kind_of_the_relation() {
 /// answers currtid2 with the tid of the live row, which is `(0,1)` here.
 #[test]
 fn currtid2_finds_a_row_after_truncate() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE t (a int); INSERT INTO t VALUES (1), (2); TRUNCATE t; INSERT INTO t VALUES (7)")
         .expect("setup");
     let out = s.simple_query("SELECT currtid2('t', '(0,1)')::text").expect("currtid2 of the live row");

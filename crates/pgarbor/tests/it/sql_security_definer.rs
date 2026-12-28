@@ -3,25 +3,16 @@
 use crate::support;
 
 use pgarbor::{Database, Session, SessionOptions};
-use pgarbor_types::Datum;
-use support::{execute, rows};
+use support::execute;
 
 fn session(db: &Database, user: &str) -> Session {
     let options = SessionOptions { user: user.into(), ..Default::default() };
     db.session("main", options).expect("session")
 }
 
-fn error(s: &mut Session, sql: &str) -> (String, String) {
-    let e = s.simple_query(sql).expect_err(sql);
-    (e.sqlstate.code().to_string(), e.message.clone())
-}
+use crate::support::error_pair as error;
 
-fn text(s: &mut Session, sql: &str) -> String {
-    match rows(s, sql).into_iter().next().and_then(|r| r.into_iter().next()) {
-        Some(Datum::Text(t)) => t,
-        other => panic!("expected text, got {other:?}"),
-    }
-}
+use crate::support::text_cell as text;
 
 const WHO: &str = "current_user || ' ' || session_user || ' ' || current_setting('role') || ' ' || current_setting('is_superuser')";
 
@@ -164,8 +155,7 @@ fn a_failed_definer_routine_leaves_neither_its_changes_nor_its_identity() {
 
 #[test]
 fn create_conversion_needs_execute_on_its_function() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let proc = "utf8_to_iso8859_1(integer, integer, cstring, internal, integer, boolean)";
     execute(&mut s, "CREATE ROLE r; CREATE SCHEMA cs; GRANT CREATE ON SCHEMA cs TO r");
     execute(&mut s, &format!("REVOKE EXECUTE ON FUNCTION {proc} FROM PUBLIC; SET ROLE r"));

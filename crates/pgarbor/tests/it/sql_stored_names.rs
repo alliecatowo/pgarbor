@@ -1,19 +1,10 @@
 //! Stored expressions and views keep the objects they were written with, whatever the reader's
 //! search_path is (PostgreSQL stores OIDs).
-use crate::support;
-use pgarbor::{Database, Session};
-use support::*;
+use pgarbor::Session;
 
-fn run(session: &mut Session, statements: &[&str]) {
-    for sql in statements {
-        session.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-    }
-}
+use crate::support::execute_all as run;
 
-fn assert_rows(session: &mut Session, sql: &str, values: &str) {
-    let expected = format!("{:?}", rows(session, values));
-    assert_eq!(format!("{:?}", rows(session, sql)), expected, "{sql}");
-}
+use crate::support::assert_rows_eq as assert_rows;
 
 /// Objects in `public`, same-named decoys in `decoy`, then `search_path` at the decoys.
 fn setup(session: &mut Session, path: &str) {
@@ -40,8 +31,7 @@ fn setup(session: &mut Session, path: &str) {
 #[test]
 fn stored_text_ignores_the_readers_search_path() {
     for path in ["decoy", "pg_catalog"] {
-        let db = Database::in_memory().unwrap();
-        let mut s = session(&db, "main");
+        let (_db, mut s) = crate::support::open_main();
         setup(&mut s, path);
         run(&mut s, &[
             "INSERT INTO public.t (s) VALUES (3)",
@@ -57,8 +47,7 @@ fn stored_text_ignores_the_readers_search_path() {
 
 #[test]
 fn policy_sub_selects_record_and_keep_their_relations() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     run(&mut s, &[
         "CREATE SCHEMA decoy",
         "CREATE TABLE public.allowed (v int)",
@@ -92,8 +81,7 @@ fn policy_sub_selects_record_and_keep_their_relations() {
 #[test]
 fn updatable_views_and_security_definer_functions_keep_their_objects() {
     for path in ["decoy", "''"] {
-        let db = Database::in_memory().unwrap();
-        let mut s = session(&db, "main");
+        let (_db, mut s) = crate::support::open_main();
         setup(&mut s, "public");
         run(&mut s, &[
             "CREATE VIEW public.w AS SELECT a FROM src WHERE f(a) = 2",
@@ -110,8 +98,7 @@ fn updatable_views_and_security_definer_functions_keep_their_objects() {
 
 #[test]
 fn on_conflict_update_follows_a_partitions_own_column_order() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, &[
         "CREATE TABLE p (x int, k int PRIMARY KEY, a int, b int, g int GENERATED ALWAYS AS (a + 1) STORED)
            PARTITION BY LIST (k)",
@@ -125,8 +112,7 @@ fn on_conflict_update_follows_a_partitions_own_column_order() {
 
 #[test]
 fn trigger_conditions_and_renamed_expressions_keep_their_functions() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, &[
         "CREATE SCHEMA decoy",
         "CREATE FUNCTION public.f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'",
@@ -149,8 +135,7 @@ fn trigger_conditions_and_renamed_expressions_keep_their_functions() {
 
 #[test]
 fn sql_standard_bodies_keep_their_objects() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, &[
         "CREATE SCHEMA decoy",
         "CREATE FUNCTION public.f(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'",
@@ -175,8 +160,7 @@ fn sql_standard_bodies_keep_their_objects() {
 #[test]
 fn stored_text_keeps_the_operators_of_an_extension_type() {
     for path in ["public", "decoy", "''"] {
-        let db = Database::in_memory().unwrap();
-        let mut s = session(&db, "main");
+        let (_db, mut s) = crate::support::open_main();
         run(&mut s, &[
             "CREATE SCHEMA decoy",
             "CREATE EXTENSION citext",
@@ -198,8 +182,7 @@ fn stored_text_keeps_the_operators_of_an_extension_type() {
 
 #[test]
 fn stored_text_keeps_its_text_search_objects() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     run(&mut s, &[
         "CREATE SCHEMA decoy",
         "CREATE TEXT SEARCH CONFIGURATION public.cfg (COPY = simple)",
@@ -220,8 +203,7 @@ fn stored_text_keeps_its_text_search_objects() {
 
 #[test]
 fn text_search_names_in_stored_text_keep_the_object_they_meant() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     run(&mut s, &[
         "CREATE SCHEMA mine",
         "CREATE VIEW v AS SELECT to_tsvector('simple', 'the cats')::text AS doc,

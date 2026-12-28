@@ -5,10 +5,10 @@ use std::collections::VecDeque;
 
 use crate::support;
 
-use pgarbor::{CopyChannel, CopyDirection, Database};
+use pgarbor::{CopyChannel, CopyDirection};
 use pgarbor_common::Result;
 use pgarbor_types::Datum;
-use support::{rows, session};
+use support::rows;
 
 struct Input(VecDeque<Vec<u8>>);
 
@@ -26,8 +26,7 @@ impl CopyChannel for Input {
 
 #[test]
 fn on_error_ignore_skips_size_limits_and_missing_schemas() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let long = "a".repeat(3000);
     for (i, (ty, bad, good)) in [
         ("tsquery", long.as_str(), "x"),

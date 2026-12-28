@@ -1,7 +1,6 @@
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 /// `word, ts_lexize, to_tsvector` as PostgreSQL 18.6 returned them with `en_US.dic` and
 /// `en_US.aff` mounted as `english.dict` and `english.affix`.
@@ -9,8 +8,7 @@ const ORACLE: &str = include_str!("../fixtures/ispell_english.tsv");
 
 #[test]
 fn english_ispell_files_read_as_postgresql_reads_them() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TEXT SEARCH CONFIGURATION public.english ( COPY = pg_catalog.english )",
         "CREATE TEXT SEARCH DICTIONARY english_ispell ( TEMPLATE = ispell, DictFile = english, AffFile = english, StopWords = english )",

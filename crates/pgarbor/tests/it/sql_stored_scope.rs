@@ -71,8 +71,7 @@ fn a_with_query_does_not_open_hidden_rows_to_writes() {
 
 #[test]
 fn function_variables_do_not_reach_stored_text() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE r",
         "CREATE TABLE l(k int)",

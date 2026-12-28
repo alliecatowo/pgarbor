@@ -2,11 +2,7 @@ use crate::support::{execute, rows, session};
 use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
 
-fn setup() -> (Database, Session) {
-    let db = Database::in_memory().expect("database");
-    let s = session(&db, "main");
-    (db, s)
-}
+use crate::support::open_main as setup;
 
 #[test]
 fn pinned_routine_drop_checks_owner_before_dependency() {
@@ -288,8 +284,7 @@ fn empty_storage_option_lists_are_syntax_errors() {
 
 #[test]
 fn oids_option_takes_the_boolean_spellings_of_postgresql() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for (i, value) in ["'false'", "'FaLsE'", "$$off$$", r"E'fal\x73e'", r#""FALSE""#, "off", "false", "0", "-0"].iter().enumerate() {
         execute(&mut s, &format!("CREATE TABLE t{i} (a int) WITH (oids = {value})"));
     }
@@ -308,8 +303,7 @@ fn oids_option_takes_the_boolean_spellings_of_postgresql() {
 
 #[test]
 fn table_element_lists_reject_a_trailing_comma() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE src (x int)");
     for elements in ["LIKE src, a int,", "a int, LIKE src,", "a int,", "LIKE src, a int, LIKE src, b int,"] {
         let error = s.simple_query(&format!("CREATE TABLE dst ({elements})")).expect_err(elements);
@@ -408,8 +402,7 @@ fn ordered_set_direct_arguments_are_evaluated_after_the_transitions() {
 
 #[test]
 fn drop_owned_cascades_table_grants_without_cascade() {
-    let db = pgarbor::Database::in_memory().unwrap();
-    let mut s = db.session("main", pgarbor::SessionOptions::default()).unwrap();
+    let (_db, mut s) = crate::support::open_main();
     let mut run = |sql: &str| s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
     for sql in [
         "CREATE ROLE dox_o; CREATE ROLE dox_a; CREATE ROLE dox_b; CREATE ROLE dox_c; CREATE ROLE dox_k",

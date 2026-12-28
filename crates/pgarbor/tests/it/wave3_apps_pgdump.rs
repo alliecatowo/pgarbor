@@ -3,12 +3,8 @@
 //!
 //! Uses only the embedded `pgarbor` API; does not touch shared registry files. Register with
 //! `mod wave3_apps_pgdump;` in `crates/pgarbor/tests/it/main.rs`.
-use pgarbor::{Database, FormatCode, PortalStatus, Session, SessionOptions, StatementResult, TxnStatus};
+use pgarbor::{FormatCode, PortalStatus, Session, StatementResult, TxnStatus};
 use pgarbor_types::Datum;
-
-fn session(db: &Database, branch: &str) -> Session {
-    db.session(branch, SessionOptions::default()).expect("session")
-}
 
 fn execute(s: &mut Session, sql: &str) {
     s.simple_query(sql).unwrap_or_else(|e| panic!("sql failed: {sql}\n{e}"));
@@ -110,8 +106,7 @@ fn setup_orm_schema(s: &mut pgarbor::Session) {
 
 #[test]
 fn orm_introspection_queries_match_expected_catalog_shape() {
-    let db = Database::in_memory().expect("in-memory db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     setup_orm_schema(&mut s);
 
     // psycopg TypeInfo.fetch for enum & composite
@@ -315,8 +310,7 @@ fn orm_introspection_queries_match_expected_catalog_shape() {
 
 #[test]
 fn extended_protocol_65535_params_boundary() {
-    let db = Database::in_memory().expect("in-memory db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE nums(id int)");
 
     // Build a statement using 65,535 parameter placeholders in a single VALUES/IN-like expression:
@@ -384,8 +378,7 @@ fn extended_protocol_65535_params_boundary() {
 
 #[test]
 fn extended_protocol_portals_formats_and_error_recovery() {
-    let db = Database::in_memory().expect("in-memory db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE items(id int PRIMARY KEY, v text, n numeric(10,2));
@@ -519,8 +512,7 @@ fn extended_protocol_portals_formats_and_error_recovery() {
 
 #[test]
 fn dump_roundtrip_invariants_for_options_sequences_and_edge_literals() {
-    let src_db = Database::in_memory().expect("src db");
-    let mut src = session(&src_db, "main");
+    let (_src_db, mut src) = crate::support::open_main();
     execute(
         &mut src,
         "CREATE SCHEMA rt;
@@ -593,8 +585,7 @@ fn dump_roundtrip_invariants_for_options_sequences_and_edge_literals() {
     assert_eq!(seq_called, vec![vec![Some("7".into()), Some("t".into())]]);
 
     // Replay extracted DDL + setval into a fresh destination DB and verify invariants
-    let dst_db = Database::in_memory().expect("dst db");
-    let mut dst = session(&dst_db, "main");
+    let (_dst_db, mut dst) = crate::support::open_main();
     let view_def = query_text_rows(&mut src, "SELECT pg_catalog.pg_get_viewdef('rt.v_opts'::regclass)")[0][0]
         .clone()
         .expect("view def");

@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use pgarbor::row_stream::{RowBatch, RowSink};
-use pgarbor::{Database, SessionOptions, SimpleQueryOutput};
+use pgarbor::SimpleQueryOutput;
 
 #[derive(Default)]
 struct Collect {
@@ -22,8 +22,7 @@ impl RowSink for Collect {
 }
 
 fn run(sql: &str) -> (usize, usize, SimpleQueryOutput) {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let sink = Rc::new(RefCell::new(Collect::default()));
     s.set_row_sink(Some(sink.clone()));
     let out = s.simple_query_raw(sql);

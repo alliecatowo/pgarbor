@@ -1,11 +1,9 @@
 //! `array_in` with an element type OID that has no catalog row. Messages are PostgreSQL 18.6's (oracle).
 
-use pgarbor::{Database, SessionOptions};
 use pgarbor_common::PgError;
 
 fn error_of(sql: &str) -> PgError {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(sql).expect_err("refused")
 }
 

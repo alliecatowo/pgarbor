@@ -1,13 +1,11 @@
 //! `SET (a[1], b, c.y) = ..`: subscripted and field entries of a multiple-column item, from a row or a
 //! sub-SELECT, in UPDATE, ON CONFLICT and MERGE.
 use crate::support;
-use pgarbor::Database;
 use support::*;
 
 #[test]
 fn entries_of_a_multiple_column_item_may_be_indirected() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TYPE c AS (x int, y int)",
         "CREATE TABLE t (k int PRIMARY KEY, a int[], b int, c c)",
@@ -25,8 +23,7 @@ fn entries_of_a_multiple_column_item_may_be_indirected() {
 
 #[test]
 fn merge_insert_takes_parts_of_a_column() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE t (k int, a int[])",
         "MERGE INTO t USING (VALUES (1, 2)) v (k, n) ON t.k = v.k WHEN NOT MATCHED THEN INSERT (a[2], k, a[1]) VALUES (v.n, v.k, 3)",
@@ -39,8 +36,7 @@ fn merge_insert_takes_parts_of_a_column() {
 
 /// Runs `setup`, then checks that each query answers with PostgreSQL's row, written as a SELECT of it.
 fn check(setup: &[&str], queries: &[(&str, &str)]) {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in setup {
         s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
     }
@@ -90,8 +86,7 @@ fn the_sub_select_of_a_multiple_column_item_runs_once() {
 
 #[test]
 fn a_rule_cannot_read_new_of_a_part_that_a_sub_select_assigns() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE w (id int, a int[])",
         "CREATE TABLE log (m text)",
@@ -118,8 +113,7 @@ fn a_rule_cannot_read_new_of_a_part_that_a_sub_select_assigns() {
 
 #[test]
 fn a_prepared_statement_may_assign_to_parts_of_columns() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE t (id int, a int[])",
         "INSERT INTO t VALUES (1, '{1,2}')",
@@ -138,8 +132,7 @@ fn a_prepared_statement_may_assign_to_parts_of_columns() {
 
 #[test]
 fn a_sub_select_of_the_wrong_type_for_a_part_names_the_part() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TYPE kt AS (x int)").unwrap();
     s.simple_query("CREATE TABLE t (k kt, a int[], id int)").unwrap();
     for (sql, message) in [
@@ -153,8 +146,7 @@ fn a_sub_select_of_the_wrong_type_for_a_part_names_the_part() {
 
 #[test]
 fn a_bad_literal_in_a_row_cast_to_a_composite_is_reported_at_the_literal() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TYPE cp AS (a int, b int)").unwrap();
     for (sql, position) in [
         ("SELECT ROW('a','b')::cp", 12),

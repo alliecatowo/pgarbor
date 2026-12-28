@@ -1,12 +1,10 @@
 //! `track_counts` and the live rows of a refreshed materialized view, as PostgreSQL counts them.
 use crate::support;
-use pgarbor::Database;
-use support::{execute, seen, session};
+use support::{execute, seen};
 
 #[test]
 fn nothing_is_counted_without_track_counts() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "SET track_counts = off");
     execute(s, "CREATE TABLE t(a int)");
@@ -18,8 +16,7 @@ fn nothing_is_counted_without_track_counts() {
 
 #[test]
 fn a_refresh_replaces_the_live_rows() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE u(a int PRIMARY KEY)");
     execute(s, "INSERT INTO u VALUES (1), (2), (3)");

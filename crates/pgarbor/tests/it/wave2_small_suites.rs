@@ -1,11 +1,10 @@
 //! Standalone integration tests for Wave 2H remaining small suites (unregistered).
-use crate::support::{execute, rows, session};
-use pgarbor::{Database, Datum};
+use crate::support::{execute, rows};
+use pgarbor::Datum;
 
 #[test]
 fn pg_column_size_of_records_matches_pg18() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     assert_eq!(
         rows(&mut s, "SELECT pg_column_size(row(1, 'a')), pg_column_size(row()), pg_column_size(row(1)), pg_column_size(row(1, 2)), pg_column_size(row('a'::text))"),
         [[Datum::Int4(30), Datum::Int4(24), Datum::Int4(28), Datum::Int4(32), Datum::Int4(26)]]
@@ -30,8 +29,7 @@ fn pg_column_size_of_records_matches_pg18() {
 
 #[test]
 fn hash_record_rejects_unknown_and_unhashable_fields() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let err = s.simple_query("SELECT hash_record(row(1, 'a'))").expect_err("unknown field");
     assert_eq!(err.sqlstate.code(), "42883");
     assert_eq!(err.message, "could not identify a hash function for type unknown");
@@ -55,8 +53,7 @@ fn hash_record_rejects_unknown_and_unhashable_fields() {
 
 #[test]
 fn select_param_target_and_where_reports_inconsistent_types() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let err = s.simple_query("PREPARE p1 AS SELECT $1 WHERE $1 > 0").expect_err("param type mismatch");
     assert_eq!(err.sqlstate.code(), "42P08");
     assert_eq!(err.message, "inconsistent types deduced for parameter $1");
@@ -70,8 +67,7 @@ fn select_param_target_and_where_reports_inconsistent_types() {
 
 #[test]
 fn add_column_existing_name_checks_table_in_use_first() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE u (a int); INSERT INTO u VALUES (1)");
     // Normal duplicate column still reports 42701.
     let err = s.simple_query("ALTER TABLE u ADD COLUMN a int").expect_err("dup col");
@@ -90,8 +86,7 @@ fn add_column_existing_name_checks_table_in_use_first() {
 
 #[test]
 fn refresh_matview_concurrently_accepts_constant_true_predicate() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE mt (a int); INSERT INTO mt VALUES (1), (2)");
     execute(&mut s, "CREATE MATERIALIZED VIEW mv AS SELECT a FROM mt");
     execute(&mut s, "CREATE UNIQUE INDEX mv_u1 ON mv (a) WHERE true");
@@ -116,8 +111,7 @@ fn refresh_matview_concurrently_accepts_constant_true_predicate() {
 
 #[test]
 fn pg_locks_includes_toast_and_indexes_for_alter_table() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE alterlock (f1 int PRIMARY KEY, f2 text); CREATE TABLE alterlock2 (f3 int PRIMARY KEY, f1 int)");
     let query = "SELECT CASE WHEN c.relname LIKE 'pg_toast%' THEN 'pg_toast' ELSE c.relname END, l.mode \
         FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \

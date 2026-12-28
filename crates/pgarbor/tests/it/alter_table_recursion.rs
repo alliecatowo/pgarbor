@@ -1,12 +1,9 @@
 //! ALTER TABLE sub-commands reach partitions and inheritance children (expected values from PostgreSQL 18.6).
 use crate::support;
-use pgarbor::{Database, Session};
-use support::{execute, rows, session};
+use pgarbor::Session;
+use support::{execute, rows};
 
-fn fails(s: &mut Session, sql: &str, code: &str, message: &str) {
-    let err = s.simple_query(sql).expect_err(sql);
-    assert_eq!((err.sqlstate.code(), err.message.as_str()), (code, message), "{sql}");
-}
+use crate::support::assert_fails as fails;
 
 /// The rows of `sql` as text.
 fn one(s: &mut Session, sql: &str) -> String {
@@ -19,8 +16,7 @@ fn same(s: &mut Session, actual: &str, expected: &str) {
 
 #[test]
 fn generation_expressions_follow_the_tree() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE p(a int)");
     execute(s, "CREATE TABLE c(z int) INHERITS (p)");
@@ -44,8 +40,7 @@ fn generation_expressions_follow_the_tree() {
 
 #[test]
 fn identity_is_shared_with_partitions() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE p(a int, b int NOT NULL) PARTITION BY RANGE (a)");
     execute(s, "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)");
@@ -73,8 +68,7 @@ fn identity_is_shared_with_partitions() {
 
 #[test]
 fn column_type_changes_use_each_childs_layout_and_default() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE p(a int)");
     execute(s, "CREATE TABLE c(z int) INHERITS (p)");
@@ -92,8 +86,7 @@ fn column_type_changes_use_each_childs_layout_and_default() {
 
 #[test]
 fn columns_of_two_parents_stay_consistent() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE r1(x int)");
     execute(s, "CREATE TABLE r2(x int)");
@@ -115,8 +108,7 @@ fn columns_of_two_parents_stay_consistent() {
 
 #[test]
 fn only_primary_key_on_a_partitioned_table_is_invalid() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE p(a int) PARTITION BY RANGE (a)");
     execute(s, "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)");

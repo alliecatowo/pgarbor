@@ -3,14 +3,12 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, seen, session};
+use support::{execute, seen};
 
 #[test]
 fn create_table_as_refuses_the_schema_before_the_query_draws_from_a_sequence() {
     // PG creates the table, which checks CREATE on its schema, before the query runs: the sequence is not advanced.
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE writer; CREATE SEQUENCE s; GRANT USAGE ON SEQUENCE s TO writer");
     assert_eq!(seen(&mut s, "SET ROLE writer; CREATE TABLE t AS SELECT nextval('s') AS n"), "42501 permission denied for schema public");
     execute(&mut s, "RESET ROLE");
@@ -21,8 +19,7 @@ fn create_table_as_refuses_the_schema_before_the_query_draws_from_a_sequence() {
 fn partitionwise_join_pairs_only_partitions_whose_keys_share_the_clause_collation() {
     // The clause is a nondeterministic collation, which calls 'a' and 'A' equal, but the keys are partitioned under
     // "C": PG does not join the partitions pairwise, so the rows that match across partitions are all found.
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
@@ -46,8 +43,7 @@ fn partitionwise_join_pairs_only_partitions_whose_keys_share_the_clause_collatio
 fn partitionwise_aggregate_over_a_nested_join_counts_each_group_once() {
     // Both tables are partitioned by k and then by s; the join on both keys is split again, and a grouping by k
     // must not be done per flattened child.
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE p (k int, s int, v int) PARTITION BY RANGE (k);
@@ -74,8 +70,7 @@ fn partitionwise_aggregate_over_a_nested_join_counts_each_group_once() {
 fn upsert_into_a_parent_does_not_check_a_published_inheritance_child() {
     // PG: the upsert changes rows of par only; kid, which publishes updates without a replica identity, is not a
     // result relation of INSERT.
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE par (id int PRIMARY KEY, v int);
@@ -90,8 +85,7 @@ fn upsert_into_a_parent_does_not_check_a_published_inheritance_child() {
 #[test]
 fn dynamic_into_takes_the_first_row_under_too_many_rows_extra_check() {
     // PG `exec_stmt_dynexecute` only checks STRICT; the extra check applies to static statements.
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE FUNCTION fd() RETURNS int LANGUAGE plpgsql AS $$ DECLARE r int; BEGIN EXECUTE 'SELECT 1 UNION ALL SELECT 2' INTO r; RETURN r; END $$;
@@ -104,8 +98,7 @@ fn dynamic_into_takes_the_first_row_under_too_many_rows_extra_check() {
 
 #[test]
 fn whole_row_argument_reports_a_variable_and_a_from_alias_of_the_same_name() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE tt (a int);
@@ -118,8 +111,7 @@ fn whole_row_argument_reports_a_variable_and_a_from_alias_of_the_same_name() {
 
 #[test]
 fn window_function_inside_extract_is_not_a_from_item() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     assert_eq!(
         seen(
             &mut s,
@@ -133,8 +125,7 @@ fn window_function_inside_extract_is_not_a_from_item() {
 fn subscription_failover_is_refused_before_the_publishers_slot_would_need_changing() {
     // PG `AlterSubscription` alters the slot on the publisher for a disabled subscription with a slot: no publisher
     // here, so the change is refused and the catalog keeps its value.
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE SUBSCRIPTION s1 CONNECTION 'dbname=x' PUBLICATION p WITH (connect = false)");
     let e = s.simple_query("ALTER SUBSCRIPTION s1 SET (failover = true)").expect_err("ALTER SUBSCRIPTION s1 SET (failover = true)");
     assert_eq!(e.sqlstate.code(), "0A000");

@@ -1,14 +1,12 @@
 //! Anonymous records (`row(...)`) as grouping, DISTINCT and set-operation keys. Expected values were
 //! taken from PostgreSQL 18.
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
 use crate::support::{execute, rows, session};
 
 #[test]
 fn anonymous_records_group_and_deduplicate() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let text = |t: &str| Datum::Text(t.into());
 
     assert_eq!(
@@ -57,8 +55,7 @@ fn anonymous_records_group_and_deduplicate() {
 /// Field types come from the query, not the values, so each field compares as its own type does.
 #[test]
 fn anonymous_record_fields_keep_their_declared_types() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let one = vec![vec![Datum::Int8(1)]];
     let count = |s: &mut pgarbor::Session, from: &str| rows(s, &format!("SELECT count(*) FROM {from}"));
 
@@ -108,8 +105,7 @@ fn anonymous_record_fields_keep_their_declared_types() {
 
 #[test]
 fn whole_row_keys_follow_the_range_output_order() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     assert_eq!(
         rows(
             &mut s,
@@ -125,8 +121,7 @@ fn whole_row_keys_follow_the_range_output_order() {
 
 #[test]
 fn grouping_nested_records_rejects_json_fields() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let result = s.simple_query(
         "SELECT count(*) FROM (VALUES ('1'::json), ('2'::json)) t(j) GROUP BY row(row(j))",
     );
@@ -136,8 +131,7 @@ fn grouping_nested_records_rejects_json_fields() {
 /// Joins and `IN` compare records with their `=` operator, never by grouping keys.
 #[test]
 fn record_joins_and_sublinks_use_the_comparison_operator() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE FUNCTION f(int) RETURNS record LANGUAGE sql AS 'select row($1,2)'");
     for left in ["row(x,2)", "f(x)"] {
         for sql in [
@@ -162,8 +156,7 @@ fn record_joins_and_sublinks_use_the_comparison_operator() {
 /// Grouping by declared types does not depend on the grouping strategy.
 #[test]
 fn records_group_by_declared_type_without_hash_aggregation() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SET enable_hashagg = off");
     let sql = "SELECT count(*) FROM (VALUES ('a'::char(3), 1), ('a'::char(5), 1), ('b', 1)) t(c, n) \
                GROUP BY row(c, n) ORDER BY 1";
@@ -173,8 +166,7 @@ fn records_group_by_declared_type_without_hash_aggregation() {
 /// Composite fields compare by their declared types, also inside an array of a shaped record.
 #[test]
 fn composite_array_fields_group_by_declared_type() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE c AS (a char(3)[])");
     for key in ["v", "row(v)"] {
         let sql = format!(
@@ -188,8 +180,7 @@ fn composite_array_fields_group_by_declared_type() {
 /// Whole rows of a table with a dropped and a virtual column.
 #[test]
 fn whole_row_of_a_table_with_dropped_and_virtual_columns() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int, gone int, b char(3), v int GENERATED ALWAYS AS (a+1) VIRTUAL)");
     execute(&mut s, "ALTER TABLE t DROP gone");
     execute(&mut s, "INSERT INTO t(a,b) VALUES (1,'x'),(1,'x')");
@@ -202,8 +193,7 @@ fn whole_row_of_a_table_with_dropped_and_virtual_columns() {
 /// The record typmod is internal: clients see -1, and no relation can store it.
 #[test]
 fn record_typmods_are_not_exported() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in ["SELECT row(1,2)", "SELECT ARRAY[row(1,2)]"] {
         let out = s.simple_query(sql).unwrap();
         let pgarbor::StatementResult::Rows { columns, .. } = &out[0].result else { panic!("no rows: {sql}") };
@@ -215,8 +205,7 @@ fn record_typmods_are_not_exported() {
 /// A whole row has the same columns as the range item that emits it.
 #[test]
 fn whole_rows_of_functions_and_other_range_items_are_keys() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE FUNCTION g(OUT x int, OUT y char(2)) RETURNS SETOF record LANGUAGE sql AS \
@@ -238,8 +227,7 @@ fn whole_rows_of_functions_and_other_range_items_are_keys() {
 /// The internal typmod does not reach type names or prepared-statement metadata.
 #[test]
 fn record_type_names_carry_no_typmod() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     assert_eq!(
         rows(&mut s, "SELECT pg_typeof(row(1,2))::text, pg_typeof(ARRAY[row(1,2)])::text"),
         vec![vec![Datum::Text("record".into()), Datum::Text("record[]".into())]]
@@ -257,8 +245,7 @@ fn record_type_names_carry_no_typmod() {
 /// Each session names record shapes in its own registry, also inside SQL run by functions.
 #[test]
 fn record_shapes_belong_to_a_session() {
-    let db = Database::in_memory().unwrap();
-    let mut first = session(&db, "main");
+    let (db, mut first) = crate::support::open_main();
     execute(
         &mut first,
         "CREATE FUNCTION n() RETURNS bigint LANGUAGE plpgsql AS \
@@ -274,8 +261,7 @@ fn record_shapes_belong_to_a_session() {
 
 #[test]
 fn anonymous_records_order_enum_fields_by_enum_order() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE mood AS ENUM ('sad','ok','happy')");
     let text = |t: &str| vec![Datum::Text(t.into())];
     assert_eq!(
@@ -289,8 +275,7 @@ fn anonymous_records_order_enum_fields_by_enum_order() {
 
 #[test]
 fn arrays_of_anonymous_records_compare_enum_fields_by_sort_order() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE e AS ENUM ('z','a')");
     assert_eq!(
         rows(&mut s, "SELECT array[row('z'::e)] < array[row('a'::e)]"),
@@ -304,8 +289,7 @@ fn arrays_of_anonymous_records_compare_enum_fields_by_sort_order() {
 
 #[test]
 fn a_parenthesized_empty_array_takes_the_type_of_its_cast() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SELECT (ARRAY[])::int[], ((ARRAY[]))::int[], CAST((ARRAY[]) AS int[])");
     execute(&mut s, "SELECT 1 = 1 AND (ARRAY[])::int[] = '{}', coalesce((ARRAY[])::int[])");
 }

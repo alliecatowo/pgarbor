@@ -4,27 +4,16 @@
 //! `mod wave2_partition_opclass;`
 use std::cmp::Ordering;
 
-use crate::support::{execute, rows, session};
-use pgarbor::{Database, Session};
+use crate::support::execute;
 use pgarbor_catalog::partition::{
     self, BoundPositions, KeyOrder, RangeDatum, ResolvedBound,
 };
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::{Datum, TypeId};
 
-fn lines(s: &mut Session, sql: &str) -> Vec<String> {
-    rows(s, sql)
-        .into_iter()
-        .map(|r| match &r[0] {
-            Datum::Text(t) => t.to_string(),
-            other => panic!("not text: {other:?}"),
-        })
-        .collect()
-}
+use crate::support::explain_first_col as lines;
 
-fn error(s: &mut Session, sql: &str) -> PgError {
-    s.simple_query(sql).err().unwrap_or_else(|| panic!("{sql}: expected error"))
-}
+use crate::support::error_pg as error;
 
 fn rev_cmp(_proc: Oid, _coll: Oid, _ty: TypeId, a: &Datum, b: &Datum) -> Result<Ordering> {
     match (a, b) {
@@ -44,8 +33,7 @@ fn abs_cmp(_proc: Oid, _coll: Oid, _ty: TypeId, a: &Datum, b: &Datum) -> Result<
 /// `MAXVALUE` / `MINVALUE`.
 #[test]
 fn partial_key_equal_with_maxvalue_and_minvalue_matches_pg187() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE mc2pdmax (a int, b int) PARTITION BY RANGE (a, b);
@@ -110,8 +98,7 @@ fn partial_key_equal_with_maxvalue_and_minvalue_matches_pg187() {
 /// return honest 0A000 until DDL callers pass the executor comparator hook.
 #[test]
 fn custom_btree_opclass_partition_table_and_safe_default_routing() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE FUNCTION my_int4_sort(int4, int4) RETURNS int LANGUAGE sql
@@ -223,8 +210,7 @@ fn partition_bound_checks_and_routing_use_custom_comparator() {
 /// extended hash function (PL/pgSQL) cannot be folded at planning time.
 #[test]
 fn generic_plan_explain_does_not_prune_with_unfoldable_hash_support_proc() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE FUNCTION dummy_hashint4(a int4, seed int8) RETURNS int8 AS

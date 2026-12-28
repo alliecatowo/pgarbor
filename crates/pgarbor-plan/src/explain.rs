@@ -3503,6 +3503,19 @@ fn ann_shown(
                         *slot = unwrapped;
                     }
                 }
+                // A constant `PlaceHolderVar` (`Computed` column) passed as a NestLoopParam keeps
+                // its PHV parentheses inside inner expressions (`join:4757, 4783`: `((1) > t1.f1)`).
+                if !relabeled
+                    && !encloses_whole(slot)
+                    && let ExprKind::Column(c) = &p.kind
+                    && c.levels_up == 0
+                    && st
+                        .computed
+                        .get(&(level, c.rt_index))
+                        .is_some_and(|comp| comp.exprs.iter().any(|(a, e)| *a == c.attnum && matches!(e.kind, ExprKind::Const(_))))
+                {
+                    *slot = format!("({slot})");
+                }
                 if relabeled && !slot.ends_with("::text") {
                     *slot = format!("({slot})::text");
                 }

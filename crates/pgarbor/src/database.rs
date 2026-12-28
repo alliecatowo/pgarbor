@@ -421,3 +421,25 @@ pub fn server_lock_file(db: &std::path::Path) -> std::path::PathBuf {
     name.push(".postmaster.pid");
     name.into()
 }
+
+/// Optional synchronous `pg_cron` scheduler.
+#[path = "cron.rs"]
+pub mod cron;
+
+impl Database {
+    /// Execute any active `cron.job` entries due at `now_unix_secs`, recording runs in
+    /// `cron.job_run_details`. Returns the count of executed jobs.
+    pub fn run_cron_tick(&self, branch: &str, now_unix_secs: i64) -> Result<usize> {
+        cron::run_due_jobs(self, branch, now_unix_secs)
+    }
+
+    /// Start an optional background `pg_cron` scheduler thread on non-`wasm32` targets.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn start_cron_scheduler(
+        &self,
+        branch: impl Into<String>,
+        poll_interval: std::time::Duration,
+    ) -> Result<cron::CronScheduler> {
+        cron::CronScheduler::start(self.clone(), branch, poll_interval)
+    }
+}

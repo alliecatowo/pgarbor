@@ -24,13 +24,7 @@ fn until_one(s: &mut Session, count: &str) {
     }
 }
 
-fn text(s: &mut Session, sql: &str) -> Vec<String> {
-    let cell = |d: &Datum| match d {
-        Datum::Text(t) => t.to_string(),
-        other => panic!("not text: {other:?}"),
-    };
-    rows(s, sql).iter().map(|r| r.iter().map(cell).collect::<Vec<_>>().join(" ")).collect()
-}
+use crate::support::text_rows_space as text;
 
 /// `name ready valid` of every index of `table`.
 fn indexes(s: &mut Session, table: &str) -> Vec<String> {
@@ -239,8 +233,7 @@ fn a_rebuild_has_the_rows_written_meanwhile() {
 
 #[test]
 fn catalog_changes_of_other_sessions_do_not_stop_a_build() {
-    let db = Database::in_memory().expect("create");
-    let mut other = session(&db, "main");
+    let (db, mut other) = crate::support::open_main();
     execute(&mut other, "CREATE TABLE w (a int); INSERT INTO w SELECT generate_series(1, 300)");
     for sql in [
         "CREATE INDEX CONCURRENTLY w_a ON w (a)",

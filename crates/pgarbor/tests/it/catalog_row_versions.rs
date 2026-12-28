@@ -1,9 +1,9 @@
 //! `xmin`, `cmin`, `xmax`, `cmax` and `ctid` of system catalogs and sequences. Expected values were taken
 //! from PostgreSQL 18.6.
 use crate::support;
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 /// The single text value of a query.
 fn text(s: &mut Session, sql: &str) -> String {
@@ -37,8 +37,7 @@ fn writers(s: &mut Session) -> Vec<Option<String>> {
 
 #[test]
 fn each_catalog_row_shows_who_changed_it_last() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "BEGIN");
     execute(&mut s, "CREATE TABLE cv (a int, b int DEFAULT 1)");
     let creator = text(&mut s, "SELECT txid_current()::text");
@@ -73,8 +72,7 @@ fn each_catalog_row_shows_who_changed_it_last() {
 
 #[test]
 fn commands_rollback_and_compiled_in_rows() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let of_class = "SELECT xmin::text || ' ' || xmax::text FROM pg_class WHERE relname = 'pg_class'";
     assert_eq!(text(&mut s, of_class), "1 0");
     execute(&mut s, "BEGIN");
@@ -99,8 +97,7 @@ fn commands_rollback_and_compiled_in_rows() {
 
 #[test]
 fn every_catalog_has_positions_and_writers() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TYPE mood AS ENUM ('sad', 'ok')",
         "CREATE TABLE p (a int PRIMARY KEY, m mood DEFAULT 'ok', CHECK (a > 0)) PARTITION BY RANGE (a)",
@@ -136,8 +133,7 @@ fn every_catalog_has_positions_and_writers() {
 
 #[test]
 fn sequences_have_one_frozen_row_and_views_have_no_system_columns() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE SEQUENCE sq");
     execute(&mut s, "SELECT nextval('sq')");
     let row = "SELECT concat_ws(' ', ctid, xmin, xmax, cmin, cmax, last_value) FROM sq";

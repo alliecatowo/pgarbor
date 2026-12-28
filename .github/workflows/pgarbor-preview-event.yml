@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+name: PGArbor database event
+run-name: ${{ github.event.number }}
+on:
+  pull_request:
+    types: [opened, reopened, closed]
+    branches: [main]
+permissions: {}
+jobs:
+  notify:
+    if: github.event.pull_request.head.repo.id == github.event.repository.id && vars.PGARBOR_PREVIEWS != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - run: echo "Requesting database reconciliation"

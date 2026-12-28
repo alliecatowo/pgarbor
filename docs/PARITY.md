@@ -20,35 +20,49 @@ pass every file in the same setup, because some need its C test library or anoth
 | 2026-12-25 | `e54c867a6` (Wave 3), with the test library | 202 / 235 | 126 / 130 | 6,243 / 166 |
 | 2026-12-25 | `029548278` (Wave 4), with the test library | 202 / 235 | 126 / 130 | 6,240 / 166 |
 | 2026-12-25 | `2f1a54e47` (Wave 5), with the test library | **208 / 235** | **130 / 130** | **6,110 / 0** |
+| 2026-12-27 | `c12fa5be0` (Wave 14), with the test library | **229 / 235** | **130 / 130** | **822 / 0** |
+| 2026-12-27 | `71401f3e0` (Wave 17), with the test library | **229 / 235** | **130 / 130** | **510 / 0** |
 
 The rows marked "with the test library" were built with the cargo feature `regress-library`: PostgreSQL's C test
 functions, written in Rust. Normal builds don't have them.
 
-At Wave 5 (`2f1a54e47`):
-- **Isolation suite: 130 / 130 (100%, 0 diff lines)** — closing `eval-plan-qual`, `eval-plan-qual-dropped-column`,
-  `merge-join`, and `rowtypes-alter` (surpassing PostgreSQL 18.7's 128/130 in the same container setup).
-- **Regression suite: 208 / 235 (6,110 diff lines, 0 lost)** — newly passing in Wave 5: `alter_table`, `create_view`,
-  `opr_sanity`, `rowsecurity`, `sqljson`, `sysviews` (surpassing PostgreSQL 18.7's 203/235 in the same container setup).
-- **3,000-query differential fuzz (`fuzz/rows.py`, 9,000 runs)**: 0 new wrong rows, 0 crashes (1 pre-existing
-  nondeterministic collation ordering case: `seed 99007 #35`).
-- **180s `kill -9` crash-recovery stress test**: 24,549 txns, 2,464 checks, 2,038 vacuums, 720 snapshots, `errors {}`,
-  `BAD 0 []`, **0 differing tables after `kill -9` and reopen**.
+At Wave 17 (`71401f3e0`):
+- **Isolation suite: 130 / 130 (100%, 0 diff lines)** — surpassing PostgreSQL 18.7's 128/130 in the same container setup.
+- **Regression suite: 229 / 235 (510 diff lines, 0 lost)** — down from 822 diff lines in Wave 14 and 6,110 in Wave 5
+  (surpassing PostgreSQL 18.7's 203/235 in the same container setup).
+- **Recorded corpus: 5,826 / 5,837 (macOS)** — 9 quarantined, 0 lost.
+- **Differential fuzz (`fuzz/rows.py`)**: 0 new wrong rows, 0 crashes.
+- **Drop-in & driver matrices**: `tests/apps/supabase_dropin_matrix.py` **37 / 37** (PostgREST introspection,
+  Supabase Auth/Storage/RLS + triggers + JSONB + extensions, `LISTEN`/`NOTIFY`, `psycopg` v3 binary wire, PgBouncer
+  reuse, bidirectional `pg_dump`/`pg_restore`), plus `tests/apps/driver_matrix.py` covering `node-pg`, `drizzle`,
+  `prisma`, and `sqlx` fixtures (with `--docker-pg-container` fallback).
+- **Security & wire TLS**: TLSv1.2/TLSv1.3 via `rustls` (ALPN direct, SCRAM-SHA-256-PLUS channel binding, HBA reload,
+  mTLS, CRL), covered by native Rust `crates/pgarbor-wire/tests/it/tls_enterprise.rs`.
+- **180s `kill -9` crash-recovery stress test (Wave 5)**: 24,549 txns, 2,464 checks, 2,038 vacuums, 720 snapshots,
+  `errors {}`, `BAD 0 []`, **0 differing tables after `kill -9` and reopen**.
 
-## Head-to-head release benchmarks (Wave 5 vs PG 18.7)
+## Head-to-head release benchmarks (Wave 17 vs PG 18.7)
 
-Measured on macOS arm64 against the pinned `pgarbor-oracle-187` container (`fsync=off`, `synchronous_commit=off`,
-`shared_buffers=128MB`).
+Measured on macOS arm64 (3-run median, real disk, `TCP_NODELAY`) against the live PG 18.7 container on
+`127.0.0.1:54321` (`fsync=off`, `full_page_writes=off`, `synchronous_commit=off`). PGArbor `sync=on` performs two real
+macOS `sync_data` barriers per batch.
 
-| Workload | PGArbor baseline | Wave 4 | **Wave 5** | PG 18.7 oracle (`fsync=off`) |
-|---|---:|---:|---:|---:|
-| 50,000 serial inserts (1 txn) | 17.7 s | 0.226 s | **0.2275 s** | 0.0317 s |
-| 200k `ORDER BY id DESC LIMIT 1` | 21–24 ms | 0.252 ms | **0.140 ms** | 0.118 ms |
-| 200k `max(id)` | 21–24 ms | 0.216 ms | **0.098 ms** | 0.084 ms |
-| `SELECT * FROM pg_proc LIMIT 1` | — | — | **0.155 ms** | 0.117 ms |
-| 100k `ADD PRIMARY KEY` | — | 0.114 s | **0.1105 s** | 0.008 s |
-| 200k bulk `DELETE` | 3.0 s | 1.497 s | **1.7078 s** | 0.0266 s |
-| 8-client TPS (`synchronous_commit = on`) | 62–70 TPS | 555.3 TPS | **562.4 TPS** (real fsync, 0 err) | 19,964.4 TPS (`fsync=off`) |
-| 8-client TPS (`synchronous_commit = off`) | — | 525.1 TPS | **14,589.3 TPS** (deferred, 0 err) | 20,461.1 TPS (`fsync=off`) |
+| Workload | **Wave 17** | PG 18.7 oracle (`fsync=off`) | Notes |
+|---|---:|---:|---|
+| `point_read_1c` | **19,704.5 qps** | 10,362.2 qps | **1.90× PG** (up from 6,214.1 qps) |
+| `point_read_8c` | **36,347.4 qps** | 29,361.6 qps | **1.24× PG** (up from 27,234.0 qps) |
+| `oltp_write_1c_sync_off` | **10,512.2 tps** | 8,265.4 tps | **1.27× PG** (up from 6,611.2 tps) |
+| `oltp_write_8c_sync_off` | **26,152.3 tps** | 27,972.9 tps | 0.93× PG (up from 19,063.8 tps) |
+| `oltp_write_1c_sync_on` | **244.9 tps** | 7,756.4 tps* | real fsync |
+| `oltp_write_8c_sync_on` | **1,507.1 tps** | 25,992.5 tps* | real fsync, avg batch 7.84/8 |
+| `bulk_insert_50k` | **178.96 ms** | 36.42 ms | down from 260.20 ms |
+| `serial_insert_5k` | **15.84 ms** | 4.17 ms | down from 24.67 ms |
+| `delete_200k` | **2.61 ms** | 35.06 ms | **13.4× PG** (down from 3.97 ms) |
+| `order_by_desc_limit_1` | **0.094 ms** | 0.177 ms | **1.88× PG** |
+| `add_primary_key_20k` | **1.97 ms** | 3.52 ms | **1.79× PG** (down from 2.73 ms) |
+| `join_agg_20k_x_1k` | **13.20 ms** | 2.31 ms | down from 15.44 ms |
+
+\*PG 18.7 container has `fsync=off`, `full_page_writes=off`.
 
 The files that still differ are listed in issue #188 and in [HANDOFF.md](HANDOFF.md#9-postgresqls-test-files-that-still-differ).
 
@@ -71,6 +85,7 @@ The files that still differ are listed in issue #188 and in [HANDOFF.md](HANDOFF
 | 2026-12-25 | [`eb489a2ed` Linux CI](https://github.com/alliecatowo/pgarbor/actions/runs/51782262760) | 5,827 / 5,837 | 10 | see linked run |
 | 2026-12-25 | `eb489a2ed` macOS arm64 | 5,826 / 5,837 | 11 | corpus only |
 | 2026-12-27 | `c12fa5be0` (Wave 14) | 5,826 / 5,837 (macOS) | 9 | **7,345 / 7,345 pass** (7 skipped); PG 18.7 regress **229 / 235** (822 lines), isolation **130 / 130** |
+| 2026-12-27 | `71401f3e0` (Wave 17) | 5,826 / 5,837 (macOS) | 9 | PG 18.7 regress **229 / 235** (510 lines), isolation **130 / 130**, `supabase_dropin_matrix.py` **37 / 37**, `0` new fuzz wrong rows |
 
 Complete parity (100%) is not reached yet.
 
@@ -109,18 +124,27 @@ The first round of lanes started from these open cases. 30 cases were open in al
 | functions | 85 |
 | security-queries | 188 |
 
+## Wave 17 highlights & remaining gaps
+
+- **33+ bundled extensions** (35 in `crates/pgarbor-catalog/src/ddl/contrib.rs`), including native Rust **`pgvector 0.8`**
+  (`vector`, `halfvec`, `sparsevec`, distance operators `<->`/`<=>`/`<#>`/`<+>`, HNSW and IVFFlat indexes, and
+  `hnsw.iterative_scan` modes `off`/`relaxed_order`/`strict_order`).
+- **Replication**: `crates/pgarbor-repl` extracted cleanly from `pgarbor-wire`; `pgarbor serve --replication-listen`
+  primary streaming replication (`#190`) and PG v3 `pgoutput` logical replication slots/subscriptions (`v1–v4`).
+- **Disk spill**: `HashJoin` multi-batch grace hybrid disk spill (`#238`) alongside external sort, `HashAgg`, and
+  `WindowAgg` disk spill under `work_mem`.
+- **Clients & security**: `tests/apps/supabase_dropin_matrix.py` (**37 / 37**), `tests/apps/driver_matrix.py`
+  (`node-pg`, `drizzle`, `prisma`, `sqlx`), and TLSv1.2/TLSv1.3 via `rustls` (ALPN direct, SCRAM-SHA-256-PLUS, mTLS,
+  CRL, HBA reload).
+- **Remaining gaps**: compiled C extensions (e.g., PostGIS, `#136`), native PG 18 parser (`#236`), and PG physical
+  WAL bridge (`#196`).
+
 ## Numbers that are modelled
 
-`Sort Method`, the `Hash` node's line, `Storage` and `HashAggregate` memory and disk figures in `EXPLAIN ANALYZE` are
-computed from the rows, not measured. PGArbor writes nothing to disk for sorts, hash tables or tuple stores, so a `Disk`
-figure or an external merge is what PostgreSQL would have written.
-Rows are not yet cut down to the columns a query names before they are sorted, hashed or stored, so these figures are
-higher than PostgreSQL's where a table has columns the query does not read.
-
-`EXPLAIN ANALYZE` of hashed grouping shows `Memory Usage` as PostgreSQL's hash table would take it for the same
-groups. It is computed from the real groups and is not memory PGArbor uses; the number of batches is always one.
-The size of that table depends on the planner's estimate of the groups, which does not use column statistics yet, so
-for an analyzed table it can differ from PostgreSQL.
+`HashJoin` multi-batch grace hybrid disk spill (`#238`), external sort, `HashAgg`, and `WindowAgg` now perform real
+disk spill under `work_mem` (with a truthful `HashTableReport` for spilled `HashJoin` batches/buckets/builds). For
+unspilled operations and `EXPLAIN ANALYZE` memory estimates, PGArbor continues to report PostgreSQL's modelled
+`Memory Usage` / row-width figures so plans and `EXPLAIN` output remain comparable to PostgreSQL 18.7.
 
 ## Beyond the corpus
 

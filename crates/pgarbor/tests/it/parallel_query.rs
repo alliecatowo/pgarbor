@@ -1,7 +1,7 @@
 //! Parallel plans run in threads and give what the serial plan gives.
 use crate::support;
-use pgarbor::{Database, Session};
-use support::{execute, rows, session};
+use pgarbor::Session;
+use support::{execute, rows};
 
 fn sqlstate(s: &mut Session, sql: &str) -> String {
     let error = s.simple_query(sql).map(|_| ()).unwrap_err();
@@ -14,8 +14,7 @@ fn text(s: &mut Session, sql: &str) -> String {
 
 #[test]
 fn workers_give_the_rows_of_the_serial_plan() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE t(a int, b int)");
     execute(s, "INSERT INTO t SELECT g, g % 7 FROM generate_series(1, 5000) g");
@@ -68,8 +67,7 @@ fn parallel(s: &mut Session) {
 
 #[test]
 fn bit_string_states_of_all_workers_are_combined() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE bb(k int, v bit(16), w bit(8))");
     execute(
@@ -89,8 +87,7 @@ fn bit_string_states_of_all_workers_are_combined() {
 
 #[test]
 fn a_timeout_or_an_error_stops_every_worker() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE t(a int)");
     execute(s, "INSERT INTO t SELECT g FROM generate_series(1, 5000) g");
@@ -106,8 +103,7 @@ fn a_timeout_or_an_error_stops_every_worker() {
 
 #[test]
 fn rows_beyond_work_mem_are_gathered_in_order() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE t(a int, pad text)");
     execute(s, "INSERT INTO t SELECT g, repeat('x', 100) FROM generate_series(1, 5000) g");
@@ -125,8 +121,7 @@ fn rows_beyond_work_mem_are_gathered_in_order() {
 
 #[test]
 fn a_worker_runs_an_exception_block() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE t(a int)");
     execute(s, "INSERT INTO t SELECT g FROM generate_series(1, 5000) g");
@@ -143,8 +138,7 @@ fn a_worker_runs_an_exception_block() {
 
 #[test]
 fn a_function_behind_an_operator_or_a_domain_keeps_the_plan_serial() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE t(a int)");
     execute(s, "INSERT INTO t SELECT g FROM generate_series(1, 5000) g");
@@ -166,8 +160,7 @@ fn a_function_behind_an_operator_or_a_domain_keeps_the_plan_serial() {
 /// An order that the serial plan gets from an index or a merge is kept under `Gather`.
 #[test]
 fn workers_keep_the_order_that_the_steps_above_read() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE t(a int, b int, c int)");
     execute(s, "INSERT INTO t SELECT g, g % 70, g % 3 FROM generate_series(1, 20000) g");

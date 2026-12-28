@@ -214,6 +214,9 @@ fn has_typmod_coercion(env: &dyn TypeEnv, oid: Oid, depth: u8) -> bool {
     if let Some(row) = cast_row(env, oid, oid) {
         return row.method == CastMethod::Function && row.func != 0;
     }
+    if env.type_info(oid).is_some_and(|t| crate::contrib::vector::is_vector_input(t.input)) {
+        return true;
+    }
     if depth < MAX_DEPTH {
         if let Some(e) = element_type_of(env, oid) {
             return has_typmod_coercion(env, e, depth + 1);

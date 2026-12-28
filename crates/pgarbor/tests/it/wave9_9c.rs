@@ -6,7 +6,6 @@
 //!   `Result`, and source scans of the same partition leaf OID do not keep pruned `Merge on`.
 //! - `select_parallel:156`: `SubPlan 2` (targetlist) renders before `SubPlan 1` (aggregate arg).
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
 use support::*;
 
@@ -23,8 +22,7 @@ fn explain_lines(s: &mut pgarbor::Session, sql: &str) -> String {
 
 #[test]
 fn rangefuncs_1406_keyless_full_join_lateral_matches_pg187() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let got = rows(
         &mut s,
         "SELECT *
@@ -59,8 +57,7 @@ fn rangefuncs_1406_keyless_full_join_lateral_matches_pg187() {
 
 #[test]
 fn merge_1835_subplan_under_hash_join_and_action_order() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE src (a int, b int, c int, d int);
@@ -90,8 +87,7 @@ fn merge_1835_subplan_under_hash_join_and_action_order() {
 
 #[test]
 fn partition_prune_4878_and_4918_merge_source_prunes_one_row_and_target_members() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE FUNCTION stable_one() RETURNS int AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql STABLE;
@@ -132,8 +128,7 @@ fn partition_prune_4878_and_4918_merge_source_prunes_one_row_and_target_members(
 
 #[test]
 fn select_parallel_156_subplan_2_before_subplan_1() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE part_pa_test(a int, b int) PARTITION BY RANGE(a);

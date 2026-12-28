@@ -1,6 +1,6 @@
 //! Objects of the `vector` (`pgvector 0.8.0`) extension.
 
-use super::super::contrib::{cast, f, op, OpClassSpec, Script, TypeSpec};
+use super::super::contrib::{cast, f, f_defaults, op, OpClassSpec, Script, TypeSpec};
 
 pub(crate) static SCRIPTS: &[Script] = &[Script {
     versions: (0, 0),
@@ -157,6 +157,31 @@ pub(crate) static SCRIPTS: &[Script] = &[Script {
         // ---------------- bit distances ----------------
         f("hamming_distance", &[("bit", "", b'i'), ("bit", "", b'i')], "float8", false, "hamming_distance", false, b'i', true, b's'),
         f("jaccard_distance", &[("bit", "", b'i'), ("bit", "", b'i')], "float8", false, "jaccard_distance", false, b'i', true, b's'),
+
+        // ---------------- hybrid search helpers (Reciprocal Rank Fusion) ----------------
+        f(
+            "rrf_score",
+            &[("int8", "rank", b'i')],
+            "float8",
+            false,
+            "rrf_score",
+            false,
+            b'i',
+            false,
+            b's',
+        ),
+        f_defaults(
+            "rrf_score",
+            &[("int8", "rank1", b'i'), ("int8", "rank2", b'i'), ("float8", "k", b'i')],
+            &["60.0"],
+            "float8",
+            false,
+            "rrf_score_pair",
+            false,
+            b'i',
+            false,
+            b's',
+        ),
     ],
     aggregates: &[],
     operators: &[

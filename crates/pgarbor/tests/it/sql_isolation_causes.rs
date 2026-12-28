@@ -1,12 +1,10 @@
 //! Behavior PostgreSQL 18.6's isolation specs rely on.
-use pgarbor::{Database, Session, SessionOptions};
+use pgarbor::{Database, Session};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-fn session(db: &Database) -> Session {
-    db.session("main", SessionOptions::default()).expect("session")
-}
+use crate::support::main_session as session;
 
 fn run(s: &mut Session, sql: &str) -> Option<String> {
     s.simple_query(sql).err().map(|e| e.message.clone())
@@ -16,8 +14,7 @@ fn run(s: &mut Session, sql: &str) -> Option<String> {
 /// before the wait.
 #[test]
 fn notices_are_delivered_before_a_lock_wait() {
-    let db = Database::in_memory().expect("database");
-    let mut holder = session(&db);
+    let (db, mut holder) = crate::support::open_main();
     let mut waiter = session(&db);
     assert_eq!(run(&mut holder, "SELECT pg_advisory_lock(1)"), None);
     let seen = Rc::new(RefCell::new(Vec::new()));
@@ -36,8 +33,7 @@ fn notices_are_delivered_before_a_lock_wait() {
 /// `eval-plan-qual` `delwctefail`: the row one part of a query wrote and a function then wrote again.
 #[test]
 fn a_row_written_again_by_a_nested_command_cannot_be_deleted() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     let setup = "CREATE TABLE a(id int, v int); INSERT INTO a VALUES (1, 0); \
         CREATE FUNCTION bump() RETURNS int LANGUAGE sql AS 'UPDATE a SET v = v + 1 WHERE id = 1 RETURNING v'";
     assert_eq!(run(&mut s, setup), None);
@@ -54,8 +50,7 @@ fn a_row_written_again_by_a_nested_command_cannot_be_deleted() {
 /// `fk-partitioned-2`: a transaction snapshot's FK check locks the partition row it sees.
 #[test]
 fn a_repeatable_read_fk_check_keeps_the_referenced_partition_row() {
-    let db = Database::in_memory().expect("database");
-    let mut a = session(&db);
+    let (db, mut a) = crate::support::open_main();
     let setup = "CREATE TABLE p(a int PRIMARY KEY) PARTITION BY LIST (a); \
         CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1); INSERT INTO p VALUES (1); \
         CREATE TABLE f(a int REFERENCES p)";
@@ -75,8 +70,7 @@ fn a_repeatable_read_fk_check_keeps_the_referenced_partition_row() {
 /// `temp-schema-cleanup`: a session that terminates itself stops at once and drops its temporary table.
 #[test]
 fn a_session_terminating_itself_removes_its_temporary_objects() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (db, mut s) = crate::support::open_main();
     assert_eq!(run(&mut s, "CREATE TEMP TABLE scratch(a int)"), None);
     let got = run(&mut s, "SELECT pg_terminate_backend(pg_backend_pid())");
     assert_eq!(got.as_deref(), Some("terminating connection due to administrator command"));
@@ -152,8 +146,7 @@ fn each_execution_of_a_prepared_statement_locks_its_views() {
 /// `intra-grant-inplace`: a row lock on `pg_class` holds off GRANT, but FOR KEY SHARE does not.
 #[test]
 fn a_row_lock_on_pg_class_holds_off_grant() {
-    let db = Database::in_memory().expect("database");
-    let mut locker = session(&db);
+    let (db, mut locker) = crate::support::open_main();
     let mut writer = session(&db);
     assert_eq!(run(&mut locker, "CREATE TABLE t(c int)"), None);
     let lock = "BEGIN; SELECT relhasindex FROM pg_class WHERE oid = 't'::regclass FOR";
@@ -168,8 +161,7 @@ fn a_row_lock_on_pg_class_holds_off_grant() {
 /// `reindex-concurrently-toast`: TOAST relations can be renamed under `allow_system_table_mods`.
 #[test]
 fn a_toast_table_can_be_renamed_and_reindexed() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db);
+    let (_db, mut s) = crate::support::open_main();
     let setup = "CREATE TABLE w(id int PRIMARY KEY, data text); SET allow_system_table_mods = on; \
         DO $$ DECLARE t text; BEGIN SELECT reltoastrelid::regclass::text INTO t FROM pg_class WHERE relname = 'w'; \
         EXECUTE 'ALTER TABLE ' || t || ' RENAME TO w_toast'; END $$";

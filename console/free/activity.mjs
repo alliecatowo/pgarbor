@@ -2,11 +2,11 @@
 // The event references the current workspace. A late response cannot add
 // history to a replacement database or recreate a deleted account.
 export const beginActivity =
-  "INSERT INTO cloud_activity(owner,operation,source) SELECT owner,?,? FROM workspace WHERE owner=? AND revision=? AND NOT EXISTS (SELECT 1 FROM query_budget WHERE owner=workspace.owner AND day=? AND used>=120) RETURNING id";
+  "INSERT INTO cloud_activity(owner,operation,source,repository) SELECT owner,?,?,? FROM workspace WHERE owner=? AND revision=? AND NOT EXISTS (SELECT 1 FROM query_budget WHERE owner=workspace.owner AND day=? AND used>=120) RETURNING id";
 export const finishActivity =
   "UPDATE cloud_activity SET outcome=?,elapsed=?,rows=? WHERE owner=? AND id=?";
 export const recentActivity =
-  "SELECT started,operation,source,outcome,elapsed,rows,editor,team,branch FROM cloud_activity WHERE owner=? ORDER BY id DESC LIMIT 240";
+  "SELECT started,operation,source,outcome,elapsed,rows,editor,team,branch,preview,repository FROM cloud_activity WHERE owner=? ORDER BY id DESC LIMIT 240";
 export async function activity(db, owner) {
   const [summary, events] = await db.batch([
     db
@@ -19,8 +19,17 @@ export async function activity(db, owner) {
   if (!summary.results.length) return new Response(null, { status: 404 });
   return Response.json({
     ...summary.results[0],
-    events: events.results.map(({ editor, team, branch, ...event }) =>
-      editor ? { ...event, editor, team, branch } : event,
+    events: events.results.map(
+      ({ editor, team, branch, preview, repository, ...event }) => {
+        if (repository) event.repository = repository;
+        return preview
+          ? editor
+            ? { ...event, preview, reviewer: editor, team, branch }
+            : { ...event, preview }
+          : editor
+            ? { ...event, editor, team, branch }
+            : event;
+      },
     ),
   });
 }

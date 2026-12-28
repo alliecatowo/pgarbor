@@ -1,14 +1,13 @@
 //! PostgreSQL 18.6: the statistics import functions write what `pg_class` and `pg_statistic` show, and a
 //! statement without a snapshot sees the shared roles in a database other than `postgres`.
 use crate::support;
-use pgarbor::{Database, SessionOptions};
+use pgarbor::SessionOptions;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn restored_statistics_are_read_back_and_cleared() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (i int)");
     let restore = "SELECT pg_restore_relation_stats('schemaname', 'public', 'relname', 't', \
                    'relpages', 18, 'reltuples', 21::real, 'relallvisible', 24, 'relallfrozen', 27)";
@@ -30,8 +29,7 @@ fn restored_statistics_are_read_back_and_cleared() {
 
 #[test]
 fn session_authorization_in_another_database() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE DATABASE other");
     let opts = SessionOptions { database: "other".to_string(), ..SessionOptions::default() };
     let mut other = db.connect(Some("main"), opts).unwrap();

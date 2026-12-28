@@ -1,13 +1,11 @@
 //! `relname` and `relnamespace` are key columns of `pg_class`: renaming a relation or moving it to another
 //! schema conflicts with FOR KEY SHARE, as in PostgreSQL.
 use crate::support;
-use pgarbor::Database;
 use support::{execute, seen, session, while_waiting};
 
 #[test]
 fn rename_and_set_schema_wait_for_for_key_share() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE a1(x int)");
     execute(&mut s, "CREATE TABLE a2(x int)");
     execute(&mut s, "CREATE SCHEMA s9");

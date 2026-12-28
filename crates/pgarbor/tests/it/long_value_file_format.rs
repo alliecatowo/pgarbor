@@ -42,8 +42,7 @@ fn file_written_before_long_value_headers_opens_with_the_same_rows() {
     std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/long-values-acd39219.pga"), &path).expect("copy");
     let db = Database::open(&path, OpenOptions::default()).expect("open");
     let mut s = db.session("main", SessionOptions::default()).expect("session");
-    let memory = Database::in_memory().expect("create");
-    let mut fresh = memory.session("main", SessionOptions::default()).expect("session");
+    let (_memory, mut fresh) = crate::support::open_main();
     fresh.simple_query(FIXTURE_SQL).expect("fill");
     let expected = rows(&mut fresh, CONTENT);
     assert_eq!(expected.len(), 3);

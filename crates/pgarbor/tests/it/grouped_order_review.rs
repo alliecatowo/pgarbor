@@ -1,14 +1,12 @@
 //! Groups of a partitionwise aggregate split in two steps come out in the order of the Merge Append below, and a hashed
 //! DISTINCT reads all its input first. Results are
 //! those of PostgreSQL 18.6.
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
 #[test]
 fn final_aggregate_over_merge_append_keeps_the_order() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE p (a int, b int) PARTITION BY RANGE (a);
@@ -30,8 +28,7 @@ fn final_aggregate_over_merge_append_keeps_the_order() {
 
 #[test]
 fn hashed_distinct_reads_all_its_input_before_limit() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int); INSERT INTO t SELECT g FROM generate_series(1, 20) g; ANALYZE t");
     let error = s.simple_query("SELECT DISTINCT a FROM t WHERE 100 / (a - 12) > -1000 LIMIT 3").expect_err("division by zero");
     assert_eq!(error.sqlstate.code(), "22012");

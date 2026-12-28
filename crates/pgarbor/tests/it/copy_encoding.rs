@@ -4,10 +4,10 @@ use std::collections::VecDeque;
 
 use crate::support;
 
-use pgarbor::{CopyChannel, CopyDirection, Database};
+use pgarbor::{CopyChannel, CopyDirection};
 use pgarbor_common::Result;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 struct Input(VecDeque<Vec<u8>>);
 
@@ -25,8 +25,7 @@ impl CopyChannel for Input {
 
 #[test]
 fn copy_on_error_ignore_rejects_invalid_encoding() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE c(a text, b int)");
     let cases: [(&str, &[u8], &str); 5] = [
         ("", b"\\377\t1\n", "0xff"),

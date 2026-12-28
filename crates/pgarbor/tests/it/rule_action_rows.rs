@@ -1,12 +1,11 @@
 //! Whole-row OLD and NEW, and a multi-row INSERT, in rule actions (PostgreSQL 18.6).
-use crate::support::{execute, rows, session};
-use pgarbor::{Database, SessionOptions, StatementResult};
+use crate::support::{execute, rows};
+use pgarbor::StatementResult;
 use pgarbor_types::Datum;
 
 #[test]
 fn whole_rows_and_several_values_rows() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "create table r (a int, b text); create table l (t text); \
          create rule u as on update to r do also insert into l values (old::text), (new::text); \
@@ -26,8 +25,7 @@ fn whole_rows_and_several_values_rows() {
 /// row that is about to be inserted.
 #[test]
 fn rules_read_the_system_columns_of_old_and_new() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE t (a int, b text); CREATE TABLE lg (n serial, op text, c text, tb oid, x xid);

@@ -3,7 +3,7 @@
 //! and lock-aware fallbacks.
 
 use crate::support::{self, execute, rows, seen, session, while_waiting};
-use pgarbor::{Database, Datum, SessionOptions, StatementResult};
+use pgarbor::{Datum, StatementResult};
 
 fn scalar(s: &mut pgarbor::Session, sql: &str) -> String {
     seen(s, sql)
@@ -24,8 +24,7 @@ fn err_code(s: &mut pgarbor::Session, sql: &str) -> (String, String, Option<Stri
 
 #[test]
 fn bulk_delete_correctness_mvcc_isolation_and_monotonic_rowid() {
-    let db = Database::in_memory().unwrap();
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     let mut b = session(&db, "main");
 
     execute(&mut a, "CREATE TABLE bd (id int primary key, v text)");
@@ -62,8 +61,7 @@ fn bulk_delete_correctness_mvcc_isolation_and_monotonic_rowid() {
 
 #[test]
 fn bulk_delete_txn_rollback_reinsert_and_fallback_paths() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t1 (id int primary key, v text)");
     execute(&mut s, "INSERT INTO t1 SELECT g, 'r' || g FROM generate_series(1, 200) g");
 
@@ -129,8 +127,7 @@ fn bulk_delete_txn_rollback_reinsert_and_fallback_paths() {
 
 #[test]
 fn bulk_delete_falls_back_when_other_session_holds_row_lock() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE lk (id int primary key, v text)");
     execute(&mut s, "INSERT INTO lk SELECT g, 'v' || g FROM generate_series(1, 50) g");
 
@@ -148,8 +145,7 @@ fn bulk_delete_falls_back_when_other_session_holds_row_lock() {
 
 #[test]
 fn add_primary_key_and_indexes_int4_int8_duplicates_and_mask() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
 
     // Int4 PK on shuffled data with unindexed text column.
     execute(&mut s, "CREATE TABLE pk4 (id int, pad text)");
@@ -229,8 +225,7 @@ fn add_primary_key_and_indexes_int4_int8_duplicates_and_mask() {
 
 #[test]
 fn bulk_serial_inserts_and_fallbacks() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
 
     // Bulk serial INSERT inside 1 txn.
     execute(&mut s, "CREATE TABLE ser (id serial primary key, payload text)");
@@ -307,8 +302,7 @@ fn bulk_serial_inserts_and_fallbacks() {
 
 #[test]
 fn bulk_delete_and_insert_concurrent_session_sanity() {
-    let db = Database::in_memory().unwrap();
-    let mut s = db.session("main", SessionOptions::default()).unwrap();
+    let (db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE conc (id int primary key, v int)");
     execute(&mut s, "INSERT INTO conc SELECT g, g FROM generate_series(1, 100) g");
 

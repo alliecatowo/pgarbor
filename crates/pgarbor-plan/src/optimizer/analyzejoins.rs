@@ -17,10 +17,22 @@ impl PlannerInfo {
                 at += 1;
                 continue;
             };
+            let Some(entry) = self.p.entry(id) else {
+                at += 1;
+                continue;
+            };
+            // PG `analyzejoins.c:509, 609` (`rel_supports_distinctness`): skip semijoin reduction
+            // before calling `join_equalities` when the RHS relation cannot possibly prove uniqueness
+            // (e.g. `VALUES`), so derived EC clauses aren't cached with the wrong operand order
+            // (`subselect:3149`).
+            if !self.rel_supports_distinctness(st, id, entry) {
+                at += 1;
+                continue;
+            }
             // Keep the semijoin if the inner relation itself requires a rowid for recheck/locking.
             // Outer targets with `with_rowid = true` reduce safely because `recheck::Join::look_up_lost`
             // can look up a lost unique inner partner using the pre-write snapshot.
-            if self.p.entry(id).is_some_and(|e| e.scan().is_some_and(|s| s.with_rowid)) {
+            if entry.scan().is_some_and(|s| s.with_rowid) {
                 at += 1;
                 continue;
             }
@@ -44,6 +56,30 @@ impl PlannerInfo {
             }
         }
         Ok(())
+    }
+
+    /// PG `analyzejoins.c:609` (`rel_supports_distinctness`): quick check before calling
+    /// `join_equalities` so we don't derive EC join clauses for relations that cannot prove uniqueness.
+    fn rel_supports_distinctness(&self, st: &PlannerState, id: u32, entry: &super::initsplan::Entry) -> bool {
+        let Some(scan) = entry.scan() else { return false };
+        match &scan.source {
+            crate::logical::ScanSource::Table { table, is_virtual: false } => {
+                let partitioned = st
+                    .ctx
+                    .env
+                    .snapshot()
+                    .relation(table.oid)
+                    .is_some_and(|r| r.kind == pgarbor_catalog::model::RelKind::PartitionedTable);
+                if st.is_inherit_scan(entry.plan.level, id) && !partitioned {
+                    return false;
+                }
+                st.ctx.env.snapshot().indexes_of(table.oid).iter().any(|i| {
+                    i.unique && i.valid && i.immediate && i.predicate.is_none() && !i.key_columns().is_empty()
+                })
+            }
+            crate::logical::ScanSource::Subquery(_) => true,
+            _ => false,
+        }
     }
 }
 

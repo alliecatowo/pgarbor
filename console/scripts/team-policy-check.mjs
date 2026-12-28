@@ -2,6 +2,7 @@
 import { db, env } from "./cloud-test-db.mjs";
 import assert from "node:assert/strict";
 import { cloudQuery } from "../free/query.mjs";
+import { createPreview } from "../free/previews.mjs";
 import { teams } from "../free/teams.mjs";
 const send = (actor, action, body = {}) =>
   teams(
@@ -60,9 +61,77 @@ const grant = {
 db.exec(
   "INSERT INTO workspace(owner,name,revision,image) VALUES('alice','Orchard',1,x'01')",
 );
+const preview = (
+  await (await createPreview(env.DB, "alice", 1, "proposal")).json()
+).id;
+const inviteReview = { ...grant, preview };
+await check(409, "alice", "review", inviteReview);
 await check(409, "alice", "share", grant);
 await check(409, "eve", "accept", grant);
 await check(204, "bob", "accept", grant);
+await check(403, "alice", "review", { ...inviteReview, password: "wrong" });
+await check(409, "eve", "review", inviteReview);
+await check(409, "alice", "review", { ...inviteReview, revision: 2 });
+await check(204, "alice", "review", inviteReview);
+await check(409, "alice", "review", inviteReview);
+const access = async () => (await list("bob")).reviews[0];
+const initial = await access();
+assert.equal(initial.name, "proposal");
+assert.deepEqual((await list("eve")).reviews, []);
+const decision = { target: initial.id, decision: "approved", note: "Checked" };
+for (const user of ["alice", "eve"])
+  await check(409, user, "decision", decision);
+await check(400, "bob", "decision", {
+  ...decision,
+  decision: "changes",
+  note: " ",
+});
+await check(400, "bob", "decision", { ...decision, note: "a".repeat(501) });
+await check(204, "bob", "decision", decision);
+assert.equal((await list("alice")).reviews[0].decision, "approved");
+await check(409, "eve", "end-review", decision);
+const testReview = (id, actor = "bob", save = false) =>
+  cloudQuery(
+    env,
+    "alice",
+    1,
+    { branch: "main", sql: "SELECT 1", save },
+    "console",
+    undefined,
+    preview,
+    { id, actor, reviewer: "bob", team: "QA" },
+  );
+env.COMPUTE = {
+  query: async () => {
+    await check(204, "alice", "end-review", decision);
+    await check(204, "alice", "review", inviteReview);
+    return { results: [{ total: 1 }] };
+  },
+};
+assert.equal((await testReview(initial.id, "eve")).status, 409);
+assert.equal((await testReview(initial.id, "bob", true)).status, 403);
+assert.equal((await testReview(initial.id)).status, 403);
+assert.equal((await testReview(initial.id)).status, 409);
+await check(409, "bob", "decision", decision);
+const next = await access();
+assert.notEqual(initial.id, next.id);
+assert.equal(next.decision, null);
+db.exec("UPDATE query_budget SET used=120 WHERE owner='bob'");
+assert.equal((await testReview(next.id)).status, 429);
+db.exec("UPDATE cloud_preview SET revision=2");
+assert.equal(await access(), undefined);
+assert.equal(db.prepare("SELECT count(*) n FROM preview_review").get().n, 0);
+await check(409, "bob", "decision", { ...decision, target: next.id });
+await check(204, "alice", "review", { ...inviteReview, revision: 2 });
+db.exec("UPDATE cloud_preview SET expires=unixepoch()");
+assert.equal(await access(), undefined);
+db.exec(
+  "DELETE FROM cloud_preview;DELETE FROM query_budget;DELETE FROM cloud_activity",
+);
+console.log(
+  "Reviewer admission, feedback ownership, quota, in-flight revocation, revision pinning and expiry passed",
+);
+
 await check(403, "alice", "share", { ...grant, password: "bad" });
 await check(204, "alice", "share", grant);
 await check(404, "eve", "download", grant);

@@ -3,14 +3,12 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn modes_and_names_do_not_change_which_routine_is_meant() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'select 1'",
         "CREATE FUNCTION f(a int, b int) RETURNS int LANGUAGE sql AS 'select 1'",
@@ -34,8 +32,7 @@ fn modes_and_names_do_not_change_which_routine_is_meant() {
 #[test]
 fn malformed_arguments_are_syntax_errors_and_do_not_grant_the_empty_signature() {
     // PostgreSQL 18.6: `f(IN)` is a syntax error at ")"; the zero-argument `f()` keeps its ACL.
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'select 1'");
     execute(&mut s, "CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'select 1'");
     let err = s.simple_query("GRANT EXECUTE ON FUNCTION f(IN) TO public").unwrap_err();

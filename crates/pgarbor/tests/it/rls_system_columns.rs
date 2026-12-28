@@ -3,13 +3,12 @@
 
 use crate::support;
 
-use pgarbor::{Database, SessionOptions};
-use support::{execute, seen, session};
+use pgarbor::SessionOptions;
+use support::{execute, seen};
 
 #[test]
 fn policies_read_ctid_and_record_their_roles() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE u",
         "CREATE TABLE t(a int)",
@@ -34,8 +33,7 @@ fn policies_read_ctid_and_record_their_roles() {
 
 #[test]
 fn another_database_finds_the_roles_outside_a_snapshot() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE u");
     execute(&mut s, "CREATE DATABASE other");
     let options = SessionOptions { database: "other".to_string(), ..SessionOptions::default() };

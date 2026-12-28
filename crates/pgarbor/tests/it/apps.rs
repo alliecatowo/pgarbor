@@ -1,14 +1,12 @@
 //! What applications and their tools send. Expected values are from PostgreSQL 18.7.
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 /// The primary key lookup of JDBC's `DatabaseMetaData.getPrimaryKeys`.
 #[test]
 fn polymorphic_output_columns_of_a_builtin_have_the_argument_types() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE b (id int PRIMARY KEY, a text)");
     let found = rows(&mut s, "SELECT r.a_attnum, (r.keys).n FROM (SELECT information_schema._pg_expandarray(i.indkey) AS keys, a.attnum AS a_attnum \
         FROM pg_attribute a JOIN pg_index i ON a.attrelid = i.indrelid WHERE i.indrelid = 'b'::regclass) r WHERE r.a_attnum = (r.keys).x");
@@ -19,8 +17,7 @@ fn polymorphic_output_columns_of_a_builtin_have_the_argument_types() {
 
 #[test]
 fn a_loop_over_no_statements_can_be_stopped() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SET statement_timeout = '100ms'");
     for sql in ["DO $$ BEGIN LOOP END LOOP; END $$", "DO $$ BEGIN WHILE true LOOP END LOOP; END $$"] {
         assert_eq!(s.simple_query(sql).unwrap_err().message, "canceling statement due to statement timeout", "{sql}");
@@ -30,8 +27,7 @@ fn a_loop_over_no_statements_can_be_stopped() {
 /// psycopg's server-side cursors: DECLARE, then the protocol's Describe of the portal by name.
 #[test]
 fn a_declared_cursor_is_a_portal_of_the_protocol() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "BEGIN");
     execute(&mut s, "DECLARE c CURSOR FOR SELECT 1 AS a, 'x'::text AS b");
     let described = s.describe_portal("c").unwrap().unwrap();
@@ -42,8 +38,7 @@ fn a_declared_cursor_is_a_portal_of_the_protocol() {
 
 #[test]
 fn on_conflict_follows_a_query_with_only_a_select_list() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p (id int PRIMARY KEY, v text)");
     for sql in [
         "INSERT INTO p(id) SELECT 1 ON CONFLICT (id) DO NOTHING",
@@ -59,8 +54,7 @@ fn on_conflict_follows_a_query_with_only_a_select_list() {
 
 #[test]
 fn a_function_puts_a_setting_back_to_its_default() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE FUNCTION f() RETURNS text LANGUAGE plpgsql AS $$ DECLARE a text; BEGIN SET work_mem = '2MB'; \
@@ -74,8 +68,7 @@ fn a_function_puts_a_setting_back_to_its_default() {
 /// prefix search (PG `collate_is_c`).
 #[test]
 fn a_prefix_pattern_searches_an_index_in_the_builtin_default_collation() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE u (email text UNIQUE)");
     execute(&mut s, "SET enable_seqscan = off");
     execute(&mut s, "SET enable_bitmapscan = off");

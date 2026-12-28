@@ -3,13 +3,11 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{rows, session};
+use support::rows;
 
 #[test]
 fn unused_default_that_does_not_fit_is_no_error() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let found = r#"SELECT JSON_QUERY(jsonb '{"a":"x"}', '$.a' RETURNING char(2) OMIT QUOTES DEFAULT '"bbbb"'::jsonb ON EMPTY)"#;
     assert_eq!(rows(&mut s, found).len(), 1);
     let used = r#"SELECT JSON_QUERY(jsonb '{}', '$.a' RETURNING char(2) DEFAULT '"bb"'::jsonb ON EMPTY)"#;
@@ -23,8 +21,7 @@ fn unused_default_that_does_not_fit_is_no_error() {
 /// PG adds the coercion of a DEFAULT as an explicit cast, so a stored view prints it.
 #[test]
 fn a_stored_view_prints_the_cast_of_a_default() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for (i, (returning, default, printed)) in [
         ("int", "'7'::text", "('7'::text)::integer"),
         ("bigint", "1", "(1)::bigint"),
@@ -46,8 +43,7 @@ fn a_stored_view_prints_the_cast_of_a_default() {
 /// PG prints the alias of a JSON_TABLE whenever one was written, also the default name.
 #[test]
 fn a_written_alias_of_json_table_is_printed() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let table = "json_table(jsonb '1', '$' columns (v int path '$'))";
     for (view, alias, printed) in [("a", " as json_table", r#") "json_table";"#), ("b", "", ");")] {
         s.simple_query(&format!("create view {view} as select v from {table}{alias}")).expect("view");

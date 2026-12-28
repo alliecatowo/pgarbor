@@ -2,9 +2,9 @@
 
 use crate::support;
 
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 fn lines(s: &mut Session, sql: &str) -> Vec<String> {
     rows(s, sql)
@@ -18,8 +18,7 @@ fn lines(s: &mut Session, sql: &str) -> Vec<String> {
 
 #[test]
 fn settings_list_changed_planner_parameters_in_the_order_they_were_set() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let explain = "EXPLAIN (SETTINGS, COSTS OFF) SELECT 1";
     assert_eq!(lines(&mut s, explain), ["Result"]);
     for sql in [
@@ -43,8 +42,7 @@ fn settings_list_changed_planner_parameters_in_the_order_they_were_set() {
 
 #[test]
 fn nodes_used_against_a_switch_are_marked() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int4)");
     execute(&mut s, "SET enable_sort = off");
     assert_eq!(

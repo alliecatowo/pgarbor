@@ -1,4 +1,4 @@
-use pgarbor::{Database, Datum, Session, SessionOptions, StatementResult};
+use pgarbor::{Datum, Session, SessionOptions, StatementResult};
 
 fn value(s: &mut Session) -> i32 {
     let output=s.simple_query("SELECT value FROM t WHERE id=1").expect("read");
@@ -9,8 +9,7 @@ fn value(s: &mut Session) -> i32 {
 }
 #[test]
 fn read_committed_refreshes_between_statements() {
-    let db=Database::in_memory().expect("database");
-    let mut a=db.session("main",SessionOptions::default()).expect("session a");
+    let (db, mut a) = crate::support::open_main();
     let mut b=db.session("main",SessionOptions::default()).expect("session b");
     a.simple_query("CREATE TABLE t(id int primary key,value int); INSERT INTO t VALUES(1,10)").expect("setup");
     a.simple_query("BEGIN ISOLATION LEVEL READ COMMITTED").expect("begin");
@@ -21,8 +20,7 @@ fn read_committed_refreshes_between_statements() {
 }
 #[test]
 fn repeatable_read_retains_first_statement_snapshot() {
-    let db=Database::in_memory().expect("database");
-    let mut a=db.session("main",SessionOptions::default()).expect("session a");
+    let (db, mut a) = crate::support::open_main();
     let mut b=db.session("main",SessionOptions::default()).expect("session b");
     a.simple_query("CREATE TABLE t(id int primary key,value int); INSERT INTO t VALUES(1,10)").expect("setup");
     a.simple_query("BEGIN ISOLATION LEVEL REPEATABLE READ").expect("begin");
@@ -34,8 +32,7 @@ fn repeatable_read_retains_first_statement_snapshot() {
 }
 #[test]
 fn failed_multirow_unique_statement_leaves_no_partial_rows() {
-    let db=Database::in_memory().expect("database");
-    let mut s=db.session("main",SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE t(id int primary key,value int)").expect("setup");
     assert_eq!(s.simple_query("INSERT INTO t VALUES(1,10),(1,20)").unwrap_err().sqlstate.code(),"23505");
     let output=s.simple_query("SELECT id FROM t").expect("recover");
@@ -55,8 +52,7 @@ fn merge_handles_a_target_row_that_stops_joining() {
         (format!("{update} {by_source}"), &["UPDATE,1,9,bysrc"]),
     ];
     for (clauses, expected) in cases {
-        let db=Database::in_memory().expect("database");
-        let mut a=db.session("main",SessionOptions::default()).expect("session a");
+        let (db, mut a) = crate::support::open_main();
         a.simple_query("CREATE TABLE t(id int,k int,v text); CREATE TABLE s(k int); INSERT INTO t VALUES(1,1,'a'); INSERT INTO s VALUES(1)").expect("setup");
         a.simple_query("BEGIN; UPDATE t SET k=9 WHERE id=1").expect("concurrent update");
         let got = std::thread::scope(|scope| {
@@ -148,8 +144,7 @@ fn ddl_sees_the_rows_committed_while_it_waited() {
 /// simple protocol.
 #[test]
 fn a_bound_query_survives_ddl_of_another_session() {
-    let db = Database::in_memory().expect("database");
-    let mut a = db.session("main", SessionOptions::default()).expect("session a");
+    let (db, mut a) = crate::support::open_main();
     let mut b = db.session("main", SessionOptions::default()).expect("session b");
     let mut watcher = db.session("main", SessionOptions::default()).expect("watcher");
     a.simple_query("CREATE TABLE t(a int, b int); INSERT INTO t VALUES (1, 10), (2, 20); CREATE INDEX ix ON t(b)").expect("setup");
@@ -184,8 +179,7 @@ fn a_bound_query_survives_ddl_of_another_session() {
 /// PostgreSQL 18.6: that inserted row is in the transition table too.
 #[test]
 fn merge_puts_in_the_transition_table_the_row_inserted_after_the_target_stops_joining() {
-    let db=Database::in_memory().expect("database");
-    let mut a=db.session("main",SessionOptions::default()).expect("session a");
+    let (db, mut a) = crate::support::open_main();
     a.simple_query("CREATE TABLE t(id int,k int); CREATE TABLE s(k int); CREATE TABLE log(id int); INSERT INTO t VALUES(1,1); INSERT INTO s VALUES(1); \
                     CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO log SELECT id FROM added; RETURN NULL; END'; \
                     CREATE TRIGGER note AFTER INSERT ON t REFERENCING NEW TABLE AS added FOR EACH STATEMENT EXECUTE FUNCTION note()").expect("setup");
@@ -211,8 +205,7 @@ fn merge_puts_in_the_transition_table_the_row_inserted_after_the_target_stops_jo
 /// in RETURNING like any other inserted row.
 #[test]
 fn merge_returns_system_columns_of_the_row_inserted_after_the_target_stops_joining() {
-    let db=Database::in_memory().expect("database");
-    let mut a=db.session("main",SessionOptions::default()).expect("session a");
+    let (db, mut a) = crate::support::open_main();
     a.simple_query("CREATE TABLE t(id int,k int); CREATE TABLE s(k int); INSERT INTO t VALUES(1,1); INSERT INTO s VALUES(1)").expect("setup");
     a.simple_query("BEGIN; UPDATE t SET k=9 WHERE id=1").expect("concurrent update");
     let got = std::thread::scope(|scope| {
@@ -240,8 +233,7 @@ fn merge_returns_system_columns_of_the_row_inserted_after_the_target_stops_joini
 /// PostgreSQL's error instead of waiting forever.
 #[test]
 fn a_ddl_waiting_behind_a_lock_gives_up_at_its_lock_timeout() {
-    let db = Database::in_memory().expect("database");
-    let mut a = db.session("main", SessionOptions::default()).expect("session a");
+    let (db, mut a) = crate::support::open_main();
     let mut b = db.session("main", SessionOptions::default()).expect("session b");
     a.simple_query("CREATE TABLE t(a int)").expect("setup");
     a.simple_query("BEGIN; LOCK TABLE t IN ACCESS SHARE MODE").expect("lock");

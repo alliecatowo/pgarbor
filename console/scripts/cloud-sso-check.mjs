@@ -300,7 +300,39 @@ try {
       (await (await forest.send("/teams")).json()).members.length,
       0,
     );
+    const preview = randomUUID(),
+      review = randomUUID();
+    db.exec(
+      "INSERT INTO workspace(owner,name,revision,image) VALUES('studio','Project',1,x'01')",
+    );
+    db.prepare(
+      "INSERT INTO cloud_preview(id,owner,name,source_revision,image,expires) VALUES(?,'studio','proposal',1,x'01',unixepoch()+600)",
+    ).run(preview);
+    db.prepare(
+      "INSERT INTO preview_review(id,member,preview,recipient,revision) VALUES(?,?,?,?,1)",
+    ).run(review, id, preview, studio.owner);
+    assert.equal(
+      (await (await studio.send("/teams")).json()).reviews[0].name,
+      "proposal",
+    );
+    assert.deepEqual((await (await forest.send("/teams")).json()).reviews, []);
+    assert.equal((await (await studio.send("/me")).json()).pendingReviews, 1);
+    assert.equal((await (await forest.send("/me")).json()).pendingReviews, 0);
+    const feedback = {
+      action: "decision",
+      target: review,
+      decision: "approved",
+      note: "Verified",
+    };
+    assert.equal((await forest.send("/teams", feedback)).status, 409);
+    assert.equal((await studio.send("/teams", feedback)).status, 204);
+    assert.equal(
+      (await studio.send("/teams", { action: "end-review", target: review }))
+        .status,
+      403,
+    );
     env.WORKPLACE_OIDC = JSON.stringify([configs[1]]);
+    assert.equal((await studio.send("/teams", feedback)).status, 401);
     assert.equal((await studio.send("/me")).status, 401);
     assert.equal((await forest.send("/me")).status, 200);
     db.prepare("DELETE FROM cloud_org WHERE id=?").run(tenants[1].org);

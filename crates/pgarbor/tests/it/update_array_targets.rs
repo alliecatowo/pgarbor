@@ -1,13 +1,11 @@
 //! Subscripted `SET` targets below `WITH` and beside multiple-column items (expected values from
 //! PostgreSQL 18.6).
-use pgarbor::Database;
 
-use crate::support::{execute, session};
+use crate::support::execute;
 
 #[test]
 fn subscripted_targets_below_with_and_beside_sub_selects() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE t(a int[], id int)");
     execute(s, "INSERT INTO t VALUES ('{1,2}', 1)");

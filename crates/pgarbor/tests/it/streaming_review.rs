@@ -1,12 +1,11 @@
 use crate::support;
-use pgarbor::{Database, PgError, StatementResult};
+use pgarbor::{PgError, StatementResult};
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn rejected_streaming_output_rolls_back_statement() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(id int)");
     let out = s.simple_query_streaming("INSERT INTO t VALUES(1) RETURNING id", |_,_| Err(PgError::internal("reject output")));
     assert!(out.error.is_some());
@@ -15,8 +14,7 @@ fn rejected_streaming_output_rolls_back_statement() {
 
 #[test]
 fn failed_commit_does_not_publish_statement_completion() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(id int UNIQUE DEFERRABLE INITIALLY DEFERRED); INSERT INTO t VALUES(1)");
     let mut checked = false;
     let mut emitted = false;
@@ -29,8 +27,7 @@ fn failed_commit_does_not_publish_statement_completion() {
 
 #[test]
 fn the_commit_check_receives_the_statement_result() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let mut returned_rows = false;
     let out = s.simple_query_streaming_checked("SELECT 1", |_, result| {
         returned_rows = matches!(result, StatementResult::Rows { .. });

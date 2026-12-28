@@ -12,20 +12,11 @@
 //! 6. `select_parallel:1217`: `Append -> [Gather(InitPlan 1), Gather(InitPlan 2)]` when `UNION ALL`
 //!    branches reference distinct `Limit`/`Gather` `InitPlan`s.
 //! 7. `select_parallel:1254`: `ProjectSet` owns `ARRAY(SubPlan 1)` and `SubPlan 1` above `Gather Merge`.
-use crate::support::{execute, rows, session};
-use pgarbor::{Database, Session};
+use crate::support::{execute, rows};
+use pgarbor::Session;
 use pgarbor_types::Datum;
 
-fn explain(s: &mut Session, sql: &str) -> String {
-    rows(s, sql)
-        .into_iter()
-        .map(|r| match &r[0] {
-            Datum::Text(t) => t.clone(),
-            other => format!("{other:?}"),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::explain_first_col_text as explain;
 
 fn setup_pagg_tab_ml(s: &mut Session) {
     execute(
@@ -50,8 +41,7 @@ fn setup_pagg_tab_ml(s: &mut Session) {
 
 #[test]
 fn partition_agg_multilevel_orders_p3_before_p2_and_splits_parallel_plans() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     setup_pagg_tab_ml(&mut s);
     execute(&mut s, "SET parallel_setup_cost = 0");
 
@@ -126,8 +116,7 @@ fn partition_agg_multilevel_orders_p3_before_p2_and_splits_parallel_plans() {
 
 #[test]
 fn partition_agg_para_pushes_partial_hashagg_below_parallel_append() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE pagg_tab_para(x int, y int) PARTITION BY RANGE(x); \
@@ -178,8 +167,7 @@ fn partition_agg_para_pushes_partial_hashagg_below_parallel_append() {
 
 #[test]
 fn select_parallel_hash_agg_initplans_and_srf_array_subplan() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE tenk1 (unique1 int4, unique2 int4, two int4, ten int4, fivethous int4, tenthous int4, stringu1 name); \

@@ -4,20 +4,10 @@
 //! Register in `crates/pgarbor/tests/it/main.rs`:
 //! `mod wave7_7e;`
 
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
-fn explain_text(s: &mut pgarbor::Session, sql: &str) -> String {
-    rows(s, sql)
-        .into_iter()
-        .filter_map(|r| match r.into_iter().next() {
-            Some(Datum::Text(line)) => Some(line),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::explain_text_lossy as explain_text;
 
 fn notices_of(s: &mut pgarbor::Session, sql: &str) -> Vec<String> {
     s.simple_query(sql)
@@ -30,8 +20,7 @@ fn notices_of(s: &mut pgarbor::Session, sql: &str) -> Vec<String> {
 
 #[test]
 fn rangefuncs_extractq2_2_opt_simplifies_to_seq_scan() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE int8_tbl (q1 int8, q2 int8);
@@ -82,8 +71,7 @@ fn rangefuncs_extractq2_2_opt_simplifies_to_seq_scan() {
 
 #[test]
 fn updatable_views_merge_values_alias_and_snoop_order() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE base_tbl (person text, visibility text);
@@ -136,8 +124,7 @@ fn updatable_views_merge_values_alias_and_snoop_order() {
 
 #[test]
 fn updatable_views_bug_17972_nested_security_barrier_with_rule() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE t1 (a int);

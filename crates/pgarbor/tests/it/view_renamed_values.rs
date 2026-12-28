@@ -1,10 +1,8 @@
 //! A stored VALUES list whose columns have other names than its own prints as a select over it.
-use pgarbor::{Database, SessionOptions};
 
 #[test]
 fn renamed_values_views_print_as_postgresql_prints_them() {
-    let db = Database::in_memory().expect("database");
-    let mut session = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut session) = crate::support::open_main();
     session
         .simple_query("CREATE VIEW a AS VALUES (1,2); ALTER VIEW a RENAME COLUMN column2 TO q2; CREATE VIEW b(x) AS VALUES (1,2)")
         .expect("setup");

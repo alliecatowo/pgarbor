@@ -16,8 +16,7 @@ fn labels(s: &mut pgarbor::Session) -> Vec<Vec<Datum>> {
 
 #[test]
 fn enum_rename_row_rewrite_rolls_back_with_explicit_transaction() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     setup(&mut s);
 
     execute(&mut s, "BEGIN");
@@ -57,8 +56,7 @@ fn enum_rename_rows_and_index_survive_database_reopen() {
 
 #[test]
 fn enum_rename_rejects_concurrent_writes_before_changing_any_table() {
-    let db = Database::in_memory().unwrap();
-    let mut writer = session(&db, "main");
+    let (db, mut writer) = crate::support::open_main();
     let mut ddl = session(&db, "main");
     setup(&mut writer);
     execute(&mut writer, "CREATE TABLE other(v mood)");
@@ -77,8 +75,7 @@ fn enum_rename_rejects_concurrent_writes_before_changing_any_table() {
 
 #[test]
 fn stale_snapshot_cannot_write_the_retired_label() {
-    let db = Database::in_memory().unwrap();
-    let mut writer = session(&db, "main");
+    let (db, mut writer) = crate::support::open_main();
     let mut ddl = session(&db, "main");
     setup(&mut writer);
     execute(&mut writer, "BEGIN ISOLATION LEVEL REPEATABLE READ");
@@ -101,8 +98,7 @@ fn stale_snapshot_cannot_write_the_retired_label() {
 
 #[test]
 fn copy_from_holds_the_writer_lock_until_commit() {
-    let db = Database::in_memory().unwrap();
-    let mut writer = session(&db, "main");
+    let (db, mut writer) = crate::support::open_main();
     let mut ddl = session(&db, "main");
     setup(&mut writer);
     execute(&mut writer, "BEGIN");
@@ -120,8 +116,7 @@ fn copy_from_holds_the_writer_lock_until_commit() {
 
 #[test]
 fn enum_rename_updates_scalar_column_default() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE mood AS ENUM ('ok', 'sad')");
     execute(&mut s, "CREATE TABLE moods(value mood DEFAULT 'ok', note text DEFAULT 'ok')");
     execute(&mut s, "ALTER TYPE mood RENAME VALUE 'ok' TO 'new'");
@@ -134,8 +129,7 @@ fn enum_rename_updates_scalar_column_default() {
 
 #[test]
 fn enum_rename_updates_fast_add_column_missing_value() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE mood AS ENUM ('ok', 'sad')");
     execute(&mut s, "CREATE TABLE moods(id int)");
     execute(&mut s, "INSERT INTO moods VALUES (1), (2)");
@@ -155,8 +149,7 @@ fn enum_rename_updates_fast_add_column_missing_value() {
 
 #[test]
 fn enum_rename_default_rolls_back_and_quotes_labels() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE mood AS ENUM ('ok','sad')");
     execute(&mut s, "CREATE TABLE states(v mood DEFAULT 'ok')");
     execute(&mut s, "BEGIN");
@@ -170,8 +163,7 @@ fn enum_rename_default_rolls_back_and_quotes_labels() {
 
 #[test]
 fn enum_rename_updates_typed_literals_in_expression_defaults_only() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE mood AS ENUM ('ok','sad')");
     execute(&mut s, "CREATE TABLE choices(a mood DEFAULT COALESCE('ok'::mood,'sad'::mood), \
         b mood DEFAULT CASE WHEN true THEN 'ok'::mood ELSE 'sad'::mood END, note text DEFAULT 'ok')");
@@ -183,8 +175,7 @@ fn enum_rename_updates_typed_literals_in_expression_defaults_only() {
 
 #[test]
 fn partition_bounds_follow_a_renamed_label_and_never_fail_a_pg_class_scan() {
-    let db = pgarbor::Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TYPE mood AS ENUM ('a','b')",
         "CREATE TABLE pt(m mood) PARTITION BY LIST(m)",

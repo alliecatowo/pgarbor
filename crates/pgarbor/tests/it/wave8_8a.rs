@@ -11,8 +11,7 @@ use std::sync::Arc;
 
 #[test]
 fn cached_guc_derivation_follows_set_local_reset_and_rollback() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE guc_t (id int PRIMARY KEY, v int)");
     execute(&mut s, "INSERT INTO guc_t VALUES (1, 10)");
 
@@ -52,8 +51,7 @@ fn cached_guc_derivation_follows_set_local_reset_and_rollback() {
 
 #[test]
 fn fresh_session_pg_proc_limit_one_and_login_trigger_work() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     let first = rows(&mut s, "SELECT proname FROM pg_proc LIMIT 1");
     assert_eq!(first.len(), 1);
     drop(s);
@@ -78,8 +76,7 @@ fn fresh_session_pg_proc_limit_one_and_login_trigger_work() {
 
 #[test]
 fn portal_fast_path_respects_params_ddl_and_force_custom_plan() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE pt (id int PRIMARY KEY, v int)");
     execute(&mut s, "INSERT INTO pt SELECT g, g * 10 FROM generate_series(1, 20) g");
 
@@ -109,8 +106,7 @@ fn portal_fast_path_respects_params_ddl_and_force_custom_plan() {
 
 #[test]
 fn single_row_pk_updates_preserve_locking_triggers_and_wide_assignments() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE upd (

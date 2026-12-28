@@ -2,6 +2,10 @@
 
 **Private pilot.** The public Next.js app includes an ephemeral browser playground. The [private stack](../console/STACK.md) supports signed-in team snapshots, disposable SQL runs and an [operator-controlled export window](../console/STACK.md#pause-project-operations). The local dashboard runs on loopback. Public hosted databases, paid signup and a service guarantee remain future work.
 
+## Hosted preview milestone
+
+The free service supports two [private database previews](https://pgarbor.vercel.app/docs/platform/#database-previews) per project. Up to three repositories can provision independent PR copies and retire them on close. SQL access is an independent permission. Owners can request a [review of a pinned revision](https://pgarbor.vercel.app/docs/platform/#review-a-preview) from accepted teammates. Reviewer queries use their own account allowance and discard writes. A new revision clears decisions. Previews last up to one day. Each account can now consume up to 2 MiB more active image storage before provider retention and indexes. Include those bytes and preview creation writes in the cost model. The next gates are reviewed migration import, coordinated changes across repositories and measured cleanup under load.
+
 ## The first thing worth paying for
 
 **Give every pull request a database you can take home.** Start with small teams that need to share a reproducible SQL change with a reviewer, CI job or coding agent. Today a developer can branch a file locally. A managed service earns its keep when a teammate can open the exact branch, check the migration, and download a working file without coordinating a database server.

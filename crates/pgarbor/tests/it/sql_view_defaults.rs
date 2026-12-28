@@ -4,11 +4,10 @@ use crate::support;
 
 use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 fn setup() -> (Database, Session) {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(id int, c int DEFAULT 10)");
     execute(&mut s, "CREATE VIEW v AS SELECT id, c FROM t");
     (db, s)
@@ -44,8 +43,7 @@ fn view_default_applies_to_insert_and_update() {
 
 #[test]
 fn a_view_depends_on_the_types_of_its_xmltable_columns() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE DOMAIN name_text AS text");
     execute(&mut s, "CREATE VIEW x AS SELECT 1 AS one FROM XMLTABLE('/a' PASSING '<a/>' COLUMNS x name_text) r");
     let error = s.simple_query("DROP DOMAIN name_text").expect_err("the view uses it");

@@ -2,18 +2,14 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
-fn text(t: &str) -> Datum {
-    Datum::Text(t.into())
-}
+use crate::support::text_datum as text;
 
 #[test]
 fn zone_names_carry_the_current_offset() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     assert_eq!(
         rows(
             &mut s,
@@ -30,8 +26,7 @@ fn zone_names_carry_the_current_offset() {
 
 #[test]
 fn abbreviations_follow_the_session_zone() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let query = "SELECT abbrev, utc_offset::text, is_dst FROM pg_timezone_abbrevs WHERE abbrev IN ('EST', 'LMT') ORDER BY 1";
     assert_eq!(rows(&mut s, query), [[text("EST"), text("-05:00:00"), Datum::Bool(false)]]);
     execute(&mut s, "SET timezone = 'America/New_York'");

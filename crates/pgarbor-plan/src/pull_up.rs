@@ -97,19 +97,22 @@ fn pull_up_subqueries_filtered(
     allow: impl Fn(u32, &RangeEntry) -> bool,
 ) -> Result<Option<BoundSelect>> {
     pgarbor_common::stack::check()?;
-    let candidate = |e: &RangeEntry| matches!(&e.kind, RangeKind::Subquery { .. } | RangeKind::Values { .. } | RangeKind::Function { .. });
-    if !sel.range_table.iter().any(candidate) {
-        return Ok(None);
-    }
     let mut out: Option<BoundSelect> = None;
+    let mut lifted_sel = sel.clone();
+    if lift_join_whole_rows(&mut lifted_sel)? {
+        out = Some(lifted_sel);
+    }
+    let candidate = |e: &RangeEntry| matches!(&e.kind, RangeKind::Subquery { .. } | RangeKind::Values { .. } | RangeKind::Function { .. });
+    if !out.as_ref().unwrap_or(sel).range_table.iter().any(candidate) {
+        return Ok(out);
+    }
     let mut found = Vec::new();
-    sel.from.iter().for_each(|item| places(item, &Place::default(), &mut found));
+    out.as_ref().unwrap_or(sel).from.iter().for_each(|item| places(item, &Place::default(), &mut found));
     for place in found {
-        let Some(entry) = (place.rt as usize).checked_sub(1).and_then(|i| sel.range_table.get(i)) else {
+        let Some(entry) = (place.rt as usize).checked_sub(1).and_then(|i| out.as_ref().unwrap_or(sel).range_table.get(i)) else {
             return Err(PgError::internal("FROM item without a range table entry"));
         };
-        // An entry pulled up before can have changed what this one refers to.
-        let entry = out.as_ref().and_then(|s| s.range_table.get(place.rt as usize - 1)).unwrap_or(entry).clone();
+        let entry = entry.clone();
         if !allow(place.rt, &entry) {
             continue;
         }
@@ -138,7 +141,7 @@ fn pull_up_subqueries_filtered(
                 false
             });
         }
-        merge(out.get_or_insert_with(|| sel.clone()), part, &place, keep_one_row)?;
+        merge(st.ctx, out.get_or_insert_with(|| sel.clone()), part, &place, keep_one_row)?;
     }
     if let Some(out) = &out {
         let reads = |e: &BoundExpr| e.any(&mut |x| matches!(x.kind, ExprKind::Column(_)));
@@ -325,6 +328,8 @@ struct References<'f> {
     rt: u32,
     /// What is called for each, with the number of query levels around it.
     f: &'f mut dyn FnMut(&mut BoundExpr, u32, Seen) -> Result<bool>,
+    /// Optional callback for an implicit `Cast` wrapping a direct column reference to `self.rt`.
+    cast_f: Option<&'f mut dyn FnMut(&mut BoundExpr, u32, Seen) -> Result<bool>>,
 }
 
 impl References<'_> {
@@ -336,6 +341,16 @@ impl References<'_> {
                 }
             }
             return Ok(false);
+        }
+        if let Some(cast_f) = self.cast_f.as_deref_mut()
+            && let ExprKind::Cast(cast) = &e.kind
+            && cast.form == pgarbor_sql::ir::CoercionForm::Implicit
+            && let ExprKind::Column(c) = &cast.arg.kind
+            && c.levels_up == depth
+            && c.rt_index == self.rt
+            && cast_f(e, depth, at)?
+        {
+            return Ok(true);
         }
         let ExprKind::Column(c) = &e.kind else { return Ok(false) };
         if c.levels_up != depth || c.rt_index != self.rt {
@@ -510,7 +525,7 @@ pub(crate) fn pull_up_merge(st: &mut PlannerState, m: &BoundMerge) -> Result<Opt
     Ok(Some(out))
 }
 /// Put `part` in the place of a range entry of `sel`.
-fn merge(sel: &mut BoundSelect, part: Part, place: &Place, keep_one_row: bool) -> Result<()> {
+fn merge(ctx: &crate::context::PlanContext, sel: &mut BoundSelect, part: Part, place: &Place, keep_one_row: bool) -> Result<()> {
     let rt = place.rt;
     let Part { sel: mut sub, mut outputs, same_level } = part;
     if !same_level {
@@ -560,6 +575,51 @@ fn merge(sel: &mut BoundSelect, part: Part, place: &Place, keep_one_row: bool) -
     entry.lateral = false;
     let by_name = named(sel, rt, &outputs, &members);
     let mut computed: Vec<(i16, BoundExpr)> = Vec::new();
+    let mut cast_computed: Vec<(i16, BoundExpr)> = Vec::new();
+    let mut cast_replace = |e: &mut BoundExpr, depth: u32, at: Seen| -> Result<bool> {
+        let ExprKind::Cast(cast) = &e.kind else { return Ok(false) };
+        let ExprKind::Column(c) = &cast.arg.kind else { return Ok(false) };
+        let Some(idx) = usize::try_from(c.attnum).ok().and_then(|n| n.checked_sub(1)) else { return Ok(false) };
+        let Some(output) = outputs.get(idx) else { return Ok(false) };
+        if !matches!(output.kind, ExprKind::Const(_)) {
+            return Ok(false);
+        }
+        let stays = match at {
+            Seen::Plain => false,
+            Seen::Nulled => by_name.nulled[idx],
+        } || by_name.always[idx];
+        if !stays {
+            return Ok(false);
+        }
+        let cast_expr = BoundExpr {
+            collation: e.collation,
+            ..BoundExpr::new(
+                ExprKind::Cast(Box::new(pgarbor_sql::ir::CastExpr {
+                    arg: output.clone(),
+                    plan: cast.plan.clone(),
+                    form: cast.form,
+                })),
+                e.ty,
+            )
+        };
+        let Ok(folded) = crate::simplify::simplify_node(ctx, cast_expr) else { return Ok(false) };
+        if !matches!(folded.kind, ExprKind::Const(_)) {
+            return Ok(false);
+        }
+        // Keep a separate synthetic PHV attnum for the coerced constant (PG `join:3768, 5752`:
+        // `USING` casts an `int4` const to `'1'::bigint` / `'123'::bigint` while un-cast refs stay `int4`).
+        let attnum = if let Some((a, _)) = cast_computed.iter().find(|(_, ex)| *ex == folded) {
+            *a
+        } else {
+            let base = i16::try_from(outputs.len()).map_err(|_| PgError::internal("too many subquery output columns"))?;
+            let max_used = cast_computed.iter().map(|(a, _)| *a).max().unwrap_or(base).max(base);
+            let next = max_used.checked_add(1).ok_or_else(|| PgError::internal("too many subquery computed columns"))?;
+            cast_computed.push((next, folded.clone()));
+            next
+        };
+        *e = BoundExpr::column(depth, rt, attnum, folded.ty).collated(folded.collation);
+        Ok(true)
+    };
     let mut replace = |e: &mut BoundExpr, depth: u32, at: Seen| {
         let ExprKind::Column(c) = &e.kind else { return Ok(false) };
         let attnum = c.attnum;
@@ -602,11 +662,46 @@ fn merge(sel: &mut BoundSelect, part: Part, place: &Place, keep_one_row: bool) -
         *e = output;
         Ok(true)
     };
-    References { rt, f: &mut replace }.select(sel)?;
+    References { rt, f: &mut replace, cast_f: Some(&mut cast_replace) }.select(sel)?;
+    if !cast_computed.is_empty() {
+        // Place coerced constant PHVs (e.g. `USING` casting `int4` const to `'1'::bigint` /
+        // `'123'::bigint`) at the innermost enclosing join that preserves `rt`, matching PG
+        // `join:3770, 5761`.
+        let join_members = enclosing_preserved_join_members(&sel.from, rt).unwrap_or_else(|| vec![rt]);
+        let fresh_rt = sel.range_table.len() as u32 + 1;
+        sel.range_table.push(RangeEntry {
+            alias: "*PHV*".into(),
+            written_alias: false,
+            visible: false,
+            kind: RangeKind::Computed { exprs: cast_computed, members: join_members },
+            columns: Vec::new(),
+            lateral: false,
+            access: pgarbor_sql::ir::AccessNeeded::default(),
+        });
+        let att_start = i16::try_from(outputs.len()).unwrap_or(i16::MAX);
+        let mut rebind = |e: &mut BoundExpr, depth: u32| {
+            if let ExprKind::Column(c) = &mut e.kind
+                && c.levels_up == depth
+                && c.rt_index == rt
+                && c.attnum > att_start
+            {
+                c.rt_index = fresh_rt;
+            }
+            Ok(false)
+        };
+        for item in &mut sel.from {
+            walk_from(item, 0, &mut rebind)?;
+        }
+        walk_range(&mut sel.range_table, 0, &mut rebind)?;
+        walk_select(sel, 0, &mut rebind)?;
+    }
     let mut conditions = sub.where_.map(split_conjuncts).unwrap_or_default();
     // A sub-query without FROM has one row, which stands by itself only where a join or a value needs it.
     let alone = matches!(sel.from.as_slice(), [FromItem::Range(_)]);
-    if sub.from.is_empty() && !alone && (place.joined || !computed.is_empty() || keep_one_row) {
+    let needed_by_phv = sel.range_table.iter().enumerate().any(|(i, e)| {
+        i + 1 != rt as usize && matches!(&e.kind, RangeKind::Computed { members, .. } if members.contains(&rt))
+    });
+    if sub.from.is_empty() && !alone && (place.joined || !computed.is_empty() || keep_one_row || needed_by_phv) {
         members.push(one_row(sel));
         sub.from = members.iter().map(|r| FromItem::Range(*r)).collect();
     }
@@ -641,8 +736,19 @@ fn merge(sel: &mut BoundSelect, part: Part, place: &Place, keep_one_row: bool) -
         let quals = conjunction(std::mem::take(&mut conditions));
         sub.from = sub.from.into_iter().reduce(|left, right| join(left, right, None)).map(|item| join(item, FromItem::Range(row), quals)).into_iter().collect();
     }
-    if let Some(entry) = sel.range_table.get_mut(rt as usize - 1) {
-        entry.kind = RangeKind::Computed { exprs: computed, members };
+    for (i, entry) in sel.range_table.iter_mut().enumerate() {
+        if i + 1 == rt as usize {
+            entry.kind = RangeKind::Computed { exprs: computed.clone(), members: members.clone() };
+        } else if let RangeKind::Computed { members: other, .. } = &mut entry.kind
+            && let Some(pos) = other.iter().position(|&m| m == rt)
+        {
+            other.remove(pos);
+            for &m in &members {
+                if !other.contains(&m) {
+                    other.push(m);
+                }
+            }
+        }
     }
 
     let mut new = Some((sub.from, conditions));
@@ -666,6 +772,35 @@ fn merge(sel: &mut BoundSelect, part: Part, place: &Place, keep_one_row: bool) -
     Ok(())
 }
 
+fn enclosing_preserved_join_members(from: &[FromItem], rt: u32) -> Option<Vec<u32>> {
+    fn visit(item: &FromItem, rt: u32) -> Option<Vec<u32>> {
+        let FromItem::Join(j) = item else { return None };
+        if let Some(inner) = visit(&j.left, rt).or_else(|| visit(&j.right, rt)) {
+            return Some(inner);
+        }
+        if crate::placeholder::nulled_within(item, rt) == Some(false) {
+            let mut members = Vec::new();
+            collect_range_ids(item, &mut members);
+            return (members.len() > 1).then_some(members);
+        }
+        None
+    }
+    fn collect_range_ids(item: &FromItem, out: &mut Vec<u32>) {
+        match item {
+            FromItem::Range(r) => {
+                if !out.contains(r) {
+                    out.push(*r);
+                }
+            }
+            FromItem::Join(j) => {
+                collect_range_ids(&j.left, out);
+                collect_range_ids(&j.right, out);
+            }
+        }
+    }
+    from.iter().find_map(|item| visit(item, rt))
+}
+
 fn join(left: FromItem, right: FromItem, quals: Option<BoundExpr>) -> FromItem {
     FromItem::Join(Box::new(JoinItem { kind: JoinKind::Inner, left, right, quals, using: Vec::new(), using_alias: None, alias: None }))
 }
@@ -674,6 +809,153 @@ fn join(left: FromItem, right: FromItem, quals: Option<BoundExpr>) -> FromItem {
 fn one_row(sel: &mut BoundSelect) -> u32 {
     sel.range_table.push(crate::one_row::entry());
     sel.range_table.len() as u32
+}
+
+/// Replace `null_unless_join_row` whole-row wrappers (`CASE WHEN (r1.* IS NULL AND r2.* IS NULL ...) THEN NULL::record ELSE ROW(...) END`)
+/// with a `PlaceHolderVar` (`RangeKind::Computed`) evaluated at the join's member rels (`join:3660, 3709, 3804, 3836, 3877`).
+/// Matching PG 18.7, this avoids emitting `CASE WHEN ... IS NOT DISTINCT FROM NULL` wrappers and keeps
+/// join-whole-row evaluation at the join node itself rather than pulling `tableoid` or child rows upward.
+fn lift_join_whole_rows(sel: &mut BoundSelect) -> Result<bool> {
+    let orig_len = sel.range_table.len();
+    let mut added: Vec<RangeEntry> = Vec::new();
+    let mut changed = false;
+    let from_snapshot = sel.from.clone();
+    let mut visit = |e: &mut BoundExpr, depth: u32| -> Result<bool> {
+        let Some((mut present, mut row_expr, alias)) = match_null_unless_join_row(e, depth, orig_len) else {
+            return Ok(false);
+        };
+        if let Some(join_members) = find_join_alias_members(&from_snapshot, &alias, &present) {
+            for m in join_members {
+                if !present.contains(&m) {
+                    present.push(m);
+                }
+            }
+        }
+        if depth > 0 {
+            let mut has_local = false;
+            let _ = walk_expr(&mut row_expr, 0, &mut |x, d| {
+                if let ExprKind::Column(c) = &x.kind {
+                    if c.levels_up >= d && c.levels_up < d + depth {
+                        has_local = true;
+                    }
+                }
+                Ok(false)
+            });
+            if has_local {
+                return Ok(false);
+            }
+            walk_expr(&mut row_expr, 0, &mut |x, d| {
+                if let ExprKind::Column(c) = &mut x.kind && c.levels_up >= d + depth {
+                    c.levels_up -= depth;
+                }
+                Ok(false)
+            })?;
+        }
+        let ph_rt = (orig_len + added.len() + 1) as u32;
+        let row_ty = e.ty;
+        added.push(RangeEntry {
+            kind: RangeKind::Computed { exprs: vec![(1, row_expr)], members: present },
+            alias: String::new(),
+            written_alias: false,
+            columns: vec![pgarbor_sql::ir::RangeColumn {
+                name: String::new(),
+                ty: row_ty,
+                dropped: false,
+                mark: Default::default(),
+            }],
+            lateral: false,
+            visible: false,
+            access: Default::default(),
+        });
+        *e = BoundExpr::column(depth, ph_rt, 1, row_ty);
+        changed = true;
+        Ok(true)
+    };
+    let mut from = std::mem::take(&mut sel.from);
+    for item in &mut from {
+        walk_from(item, 0, &mut visit)?;
+    }
+    let mut range_table = std::mem::take(&mut sel.range_table);
+    walk_range(&mut range_table, 0, &mut visit)?;
+    walk_select(sel, 0, &mut visit)?;
+    sel.from = from;
+    sel.range_table = range_table;
+    sel.range_table.extend(added);
+    Ok(changed)
+}
+
+fn find_join_alias_members(from: &[FromItem], alias: &str, present: &[u32]) -> Option<Vec<u32>> {
+    for item in from {
+        let FromItem::Join(j) = item else { continue };
+        if j.alias.as_ref().is_some_and(|a| a.name == alias) {
+            let mut members = Vec::new();
+            ranges_of(item, &mut members);
+            if present.iter().all(|p| members.contains(p)) {
+                return Some(members);
+            }
+        }
+        if let Some(found) = find_join_alias_members(std::slice::from_ref(&j.left), alias, present)
+            .or_else(|| find_join_alias_members(std::slice::from_ref(&j.right), alias, present))
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn match_null_unless_join_row(e: &BoundExpr, depth: u32, rt_len: usize) -> Option<(Vec<u32>, BoundExpr, String)> {
+    let ExprKind::Case(case) = &e.kind else { return None };
+    if case.arg.is_some() || case.arms.len() != 1 {
+        return None;
+    }
+    let arm = &case.arms[0];
+    if !matches!(&arm.result.kind, ExprKind::Const(pgarbor_types::Datum::Null)) || arm.result.ty != e.ty {
+        return None;
+    }
+    let default = case.default.as_deref()?;
+    let ExprKind::Row(row) = &default.kind else { return None };
+    let alias = row.join_alias.clone()?;
+    if default.ty != e.ty {
+        return None;
+    }
+    let mut present = Vec::new();
+    fn collect_whole_row_nulls(expr: &BoundExpr, depth: u32, rt_len: usize, out: &mut Vec<u32>) -> bool {
+        match &expr.kind {
+            ExprKind::Bool(b) if b.op == pgarbor_sql::ir::BoolOp::And => {
+                b.args.iter().all(|a| collect_whole_row_nulls(a, depth, rt_len, out))
+            }
+            ExprKind::NullTest(nt) if nt.is_null && !nt.row_semantics => {
+                let ExprKind::Column(c) = &nt.arg.kind else { return false };
+                if c.levels_up != depth || c.attnum != 0 || c.rt_index == 0 || c.rt_index as usize > rt_len {
+                    return false;
+                }
+                if !out.contains(&c.rt_index) {
+                    out.push(c.rt_index);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+    if !collect_whole_row_nulls(&arm.cond, depth, rt_len, &mut present) || present.is_empty() {
+        return None;
+    }
+    // Include any same-level range entries referenced by the row's columns so the synthetic PHV
+    // covers every member of the join (e.g. `v CROSS JOIN i8` where `null_unless_join_row` only
+    // tested `v.*`).
+    let mut row_clone = default.clone();
+    let _ = walk_expr(&mut row_clone, 0, &mut |x, d| {
+        if let ExprKind::Column(c) = &x.kind
+            && c.levels_up == d + depth
+            && c.rt_index > 0
+            && (c.rt_index as usize) <= rt_len
+            && !present.contains(&c.rt_index)
+        {
+            present.push(c.rt_index);
+        }
+        Ok(false)
+    });
+    Some((present, default.clone(), alias))
 }
 
 /// Whether a condition of an outer join, or of a join below one, names a relation of a query above (PG
@@ -1093,6 +1375,7 @@ mod tests {
                 hits += 1;
                 Ok(false)
             },
+            cast_f: None,
         };
         refs.visit(&mut grp, 0, Seen::Plain)?;
         assert_eq!(hits, 1);
@@ -1103,6 +1386,7 @@ mod tests {
                 hits += 1;
                 Ok(false)
             },
+            cast_f: None,
         };
         other.visit(&mut grp, 0, Seen::Plain)?;
         assert_eq!(hits, 1);

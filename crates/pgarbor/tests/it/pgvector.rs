@@ -319,3 +319,281 @@ fn cow_branch_with_hnsw_index() {
     assert!(main_top.contains(&10) && main_top.contains(&200));
     assert!(!main_top.contains(&100));
 }
+
+#[test]
+fn typmod_parsing_format_type_and_dimension_enforcement() {
+    let (_db, mut s) = setup_db();
+
+    execute(
+        &mut s,
+        "CREATE TABLE typed_vecs (
+            id int PRIMARY KEY,
+            v vector(3),
+            h halfvec(4),
+            s sparsevec(5),
+            va vector(2)[]
+        )",
+    );
+
+    // format_type(atttypid, atttypmod) reports exact typmods for pg_dump / ORMs / PostgREST.
+    assert_eq!(
+        text_val(
+            &mut s,
+            "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a \
+             WHERE a.attrelid = 'typed_vecs'::regclass AND a.attname = 'v'"
+        ),
+        "vector(3)"
+    );
+    assert_eq!(
+        text_val(
+            &mut s,
+            "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a \
+             WHERE a.attrelid = 'typed_vecs'::regclass AND a.attname = 'h'"
+        ),
+        "halfvec(4)"
+    );
+    assert_eq!(
+        text_val(
+            &mut s,
+            "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a \
+             WHERE a.attrelid = 'typed_vecs'::regclass AND a.attname = 's'"
+        ),
+        "sparsevec(5)"
+    );
+    assert_eq!(
+        text_val(
+            &mut s,
+            "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a \
+             WHERE a.attrelid = 'typed_vecs'::regclass AND a.attname = 'va'"
+        ),
+        "vector(2)[]"
+    );
+
+    // Valid inserts and casts.
+    execute(
+        &mut s,
+        "INSERT INTO typed_vecs VALUES (1, '[1,2,3]', '[1,2,3,4]', '{1:1.5,5:2}/5', ARRAY['[1,2]'::vector(2)])",
+    );
+    assert_eq!(text_val(&mut s, "SELECT v::text FROM typed_vecs WHERE id = 1"), "[1,2,3]");
+    assert_eq!(text_val(&mut s, "SELECT h::text FROM typed_vecs WHERE id = 1"), "[1,2,3,4]");
+    assert_eq!(text_val(&mut s, "SELECT s::text FROM typed_vecs WHERE id = 1"), "{1:1.5,5:2}/5");
+    assert_eq!(text_val(&mut s, "SELECT '[1,2,3]'::vector(3)::text"), "[1,2,3]");
+    assert_eq!(text_val(&mut s, "SELECT '{1:1}/30522'::sparsevec(30522)::text"), "{1:1}/30522");
+
+    // Exact dimension mismatch -> SQLSTATE 22000 "expected N dimensions, not M".
+    for (sql, expected_msg) in [
+        ("INSERT INTO typed_vecs(id, v) VALUES (2, '[1,2]')", "expected 3 dimensions, not 2"),
+        ("INSERT INTO typed_vecs(id, v) VALUES (2, '[1,2,3,4]'::vector)", "expected 3 dimensions, not 4"),
+        ("INSERT INTO typed_vecs(id, v) VALUES (2, ARRAY[1,2]::float4[])", "expected 3 dimensions, not 2"),
+        ("INSERT INTO typed_vecs(id, h) VALUES (2, '[1,2,3]')", "expected 4 dimensions, not 3"),
+        ("INSERT INTO typed_vecs(id, s) VALUES (2, '{1:1}/3')", "expected 5 dimensions, not 3"),
+        ("UPDATE typed_vecs SET v = '[1,2]'::vector WHERE id = 1", "expected 3 dimensions, not 2"),
+        ("SELECT '[1,2]'::vector(3)", "expected 3 dimensions, not 2"),
+        ("SELECT '[1,2]'::vector::vector(3)", "expected 3 dimensions, not 2"),
+        ("SELECT '[1,2,3]'::vector::halfvec(4)", "expected 4 dimensions, not 3"),
+        ("SELECT '[1,2,3]'::vector::sparsevec(5)", "expected 5 dimensions, not 3"),
+    ] {
+        let err = s.simple_query(sql).expect_err(&format!("expected error for: {sql}"));
+        assert_eq!(err.sqlstate.code(), "22000", "wrong sqlstate for {sql}: {err:?}");
+        assert_eq!(err.message, expected_msg, "wrong message for {sql}");
+    }
+
+    // pg_input_is_valid / pg_input_error_info integrate with typmod validation.
+    assert_eq!(text_val(&mut s, "SELECT pg_input_is_valid('[1,2,3]', 'vector(3)')::text"), "true");
+    assert_eq!(text_val(&mut s, "SELECT pg_input_is_valid('[1,2]', 'vector(3)')::text"), "false");
+    assert_eq!(
+        text_val(&mut s, "SELECT (pg_input_error_info('[1,2]', 'vector(3)')).sql_error_code"),
+        "22000"
+    );
+
+    // Typmod range validation -> SQLSTATE 22023.
+    for bad in [
+        "CREATE TABLE bad_v0 (v vector(0))",
+        "CREATE TABLE bad_vbig (v vector(16001))",
+        "CREATE TABLE bad_hbig (h halfvec(16001))",
+        "CREATE TABLE bad_s0 (s sparsevec(0))",
+        "CREATE TABLE bad_sbig (s sparsevec(1000000001))",
+        "CREATE TABLE bad_v2 (v vector(3, 4))",
+    ] {
+        let err = s.simple_query(bad).expect_err(&format!("expected error for: {bad}"));
+        assert_eq!(err.sqlstate.code(), "22023", "wrong sqlstate for {bad}: {err:?}");
+    }
+}
+
+#[test]
+fn vector_index_options_validation_and_am_introspection() {
+    let (_db, mut s) = setup_db();
+    execute(&mut s, "CREATE TABLE opt_t (id int PRIMARY KEY, emb vector(4))");
+    for i in 0..40i32 {
+        execute(
+            &mut s,
+            &format!("INSERT INTO opt_t VALUES ({i}, '[{i},{},{},0]')", i * 2, i % 5),
+        );
+    }
+
+    // Valid HNSW and IVFFlat options.
+    execute(
+        &mut s,
+        "CREATE INDEX opt_hnsw ON opt_t USING hnsw (emb vector_l2_ops) WITH (m = 8, ef_construction = 32)",
+    );
+    execute(
+        &mut s,
+        "CREATE INDEX opt_ivf ON opt_t USING ivfflat (emb vector_l2_ops) WITH (lists = 4)",
+    );
+
+    // pg_indexes / pg_get_indexdef report hnsw/ivfflat and stored WITH options.
+    let hnsw_def = text_val(&mut s, "SELECT indexdef FROM pg_indexes WHERE indexname = 'opt_hnsw'");
+    assert!(hnsw_def.contains("USING hnsw"), "unexpected hnsw indexdef: {hnsw_def}");
+    assert!(hnsw_def.contains("m='8'") || hnsw_def.contains("m=8"), "missing m in: {hnsw_def}");
+    assert!(
+        hnsw_def.contains("ef_construction='32'") || hnsw_def.contains("ef_construction=32"),
+        "missing ef_construction in: {hnsw_def}"
+    );
+    let ivf_def = text_val(&mut s, "SELECT indexdef FROM pg_indexes WHERE indexname = 'opt_ivf'");
+    assert!(ivf_def.contains("USING ivfflat"), "unexpected ivfflat indexdef: {ivf_def}");
+    assert!(ivf_def.contains("lists='4'") || ivf_def.contains("lists=4"), "missing lists in: {ivf_def}");
+
+    // ALTER INDEX SET validates cross-option invariant ef_construction >= 2 * m.
+    let err = s
+        .simple_query("ALTER INDEX opt_hnsw SET (m = 20)")
+        .expect_err("ef_construction 32 < 2 * 20 should fail");
+    assert_eq!(err.sqlstate.code(), "22023");
+    assert_eq!(err.message, "ef_construction must be greater than or equal to 2 * m");
+    execute(&mut s, "ALTER INDEX opt_hnsw SET (m = 12, ef_construction = 48)");
+
+    // Invalid CREATE INDEX options rejected with 22023.
+    for bad in [
+        "CREATE INDEX b1 ON opt_t USING hnsw (emb vector_l2_ops) WITH (m = 1)",
+        "CREATE INDEX b2 ON opt_t USING hnsw (emb vector_l2_ops) WITH (m = 101, ef_construction = 300)",
+        "CREATE INDEX b3 ON opt_t USING hnsw (emb vector_l2_ops) WITH (ef_construction = 3)",
+        "CREATE INDEX b4 ON opt_t USING hnsw (emb vector_l2_ops) WITH (m = 20, ef_construction = 32)",
+        "CREATE INDEX b5 ON opt_t USING hnsw (emb vector_l2_ops) WITH (lists = 4)",
+        "CREATE INDEX b6 ON opt_t USING ivfflat (emb vector_l2_ops) WITH (lists = 0)",
+        "CREATE INDEX b7 ON opt_t USING ivfflat (emb vector_l2_ops) WITH (lists = 32769)",
+        "CREATE INDEX b8 ON opt_t USING ivfflat (emb vector_l2_ops) WITH (m = 8)",
+    ] {
+        let err = s.simple_query(bad).expect_err(&format!("expected error for: {bad}"));
+        assert_eq!(err.sqlstate.code(), "22023", "wrong sqlstate for {bad}: {err:?}");
+    }
+
+    // pg_am reports hnsw and ivfflat cleanly.
+    let ams: Vec<String> = rows(&mut s, "SELECT amname FROM pg_am WHERE amname IN ('hnsw', 'ivfflat') ORDER BY amname")
+        .into_iter()
+        .filter_map(|r| match r.into_iter().next() {
+            Some(Datum::Text(t)) => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ams, vec!["hnsw", "ivfflat"]);
+
+    // pg_indexam_has_property / pg_index_has_property / pg_index_column_has_property report vector AM traits (not gist).
+    assert_eq!(
+        text_val(&mut s, "SELECT pg_indexam_has_property((SELECT oid FROM pg_am WHERE amname = 'hnsw'), 'can_multi_col')::text"),
+        "false"
+    );
+    assert_eq!(
+        text_val(&mut s, "SELECT pg_indexam_has_property((SELECT oid FROM pg_am WHERE amname = 'hnsw'), 'can_include')::text"),
+        "false"
+    );
+    assert_eq!(
+        text_val(&mut s, "SELECT pg_index_has_property('opt_hnsw'::regclass, 'clusterable')::text"),
+        "false"
+    );
+    assert_eq!(
+        text_val(&mut s, "SELECT pg_index_has_property('opt_hnsw'::regclass, 'bitmap_scan')::text"),
+        "false"
+    );
+    assert_eq!(
+        text_val(&mut s, "SELECT pg_index_column_has_property('opt_hnsw'::regclass, 1, 'distance_orderable')::text"),
+        "true"
+    );
+    assert_eq!(
+        text_val(&mut s, "SELECT pg_index_column_has_property('opt_hnsw'::regclass, 1, 'search_nulls')::text"),
+        "false"
+    );
+
+    // amvalidate validates pgvector operator classes cleanly.
+    assert_eq!(
+        text_val(
+            &mut s,
+            "SELECT amvalidate(oid)::text FROM pg_opclass WHERE opcname = 'vector_l2_ops' AND opcmethod = (SELECT oid FROM pg_am WHERE amname = 'hnsw')"
+        ),
+        "true"
+    );
+    assert_eq!(
+        text_val(
+            &mut s,
+            "SELECT amvalidate(oid)::text FROM pg_opclass WHERE opcname = 'vector_cosine_ops' AND opcmethod = (SELECT oid FROM pg_am WHERE amname = 'ivfflat')"
+        ),
+        "true"
+    );
+
+    // pg_relation_size returns realistic positive page-aligned byte sizes for HNSW and IVFFlat indexes.
+    let hnsw_sz = match rows(&mut s, "SELECT pg_relation_size('opt_hnsw'::regclass)")[0][0] {
+        Datum::Int8(v) => v,
+        ref other => panic!("expected int8, got {other:?}"),
+    };
+    let ivf_sz = match rows(&mut s, "SELECT pg_relation_size('opt_ivf'::regclass)")[0][0] {
+        Datum::Int8(v) => v,
+        ref other => panic!("expected int8, got {other:?}"),
+    };
+    assert!(hnsw_sz >= 8192 && hnsw_sz % 8192 == 0, "unexpected hnsw size: {hnsw_sz}");
+    assert!(ivf_sz >= 8192 && ivf_sz % 8192 == 0, "unexpected ivfflat size: {ivf_sz}");
+}
+
+#[test]
+fn hybrid_search_pgvector_fts_and_rrf_score() {
+    let (_db, mut s) = setup_db();
+
+    // Direct RRF function checks (1-rank, 2-rank, default k=60, custom k, NULL ranks).
+    assert!((f8_val(&mut s, "SELECT rrf_score(1)") - 1.0 / 61.0).abs() < 1e-12);
+    assert!((f8_val(&mut s, "SELECT rrf_score(1, 2)") - (1.0 / 61.0 + 1.0 / 62.0)).abs() < 1e-12);
+    assert!((f8_val(&mut s, "SELECT rrf_score(1, 2, 10.0)") - (1.0 / 11.0 + 1.0 / 12.0)).abs() < 1e-12);
+    assert!((f8_val(&mut s, "SELECT rrf_score(NULL, 2)") - 1.0 / 62.0).abs() < 1e-12);
+    assert!((f8_val(&mut s, "SELECT rrf_score(NULL, NULL)") - 0.0).abs() < 1e-12);
+
+    // Hybrid search: pgvector cosine distance + FTS ts_rank fused via Reciprocal Rank Fusion.
+    execute(
+        &mut s,
+        "CREATE TABLE kb (
+            id int PRIMARY KEY,
+            body text,
+            tsv tsvector,
+            emb vector(3)
+        )",
+    );
+    execute(
+        &mut s,
+        "INSERT INTO kb VALUES
+            (1, 'postgres vector search with hnsw index', to_tsvector('english', 'postgres vector search with hnsw index'), '[1,0,0]'),
+            (2, 'hybrid semantic vector search and full text ranking', to_tsvector('english', 'hybrid semantic vector search and full text ranking'), '[0.95,0.3,0]'),
+            (3, 'cats dogs birds pets', to_tsvector('english', 'cats dogs birds pets'), '[0,1,0]'),
+            (4, 'postgres transactions and mvcc durability', to_tsvector('english', 'postgres transactions and mvcc durability'), '[0.7,0.7,0]')",
+    );
+    execute(&mut s, "CREATE INDEX kb_emb_idx ON kb USING hnsw (emb vector_cosine_ops) WITH (m = 8, ef_construction = 32)");
+
+    let fused = ids_from(
+        &mut s,
+        "WITH vec AS (
+            SELECT id, row_number() OVER (ORDER BY emb <=> '[0.98,0.2,0]') AS rnk
+            FROM kb
+            ORDER BY emb <=> '[0.98,0.2,0]'
+            LIMIT 4
+        ),
+        fts AS (
+            SELECT id, row_number() OVER (ORDER BY ts_rank(tsv, plainto_tsquery('english', 'postgres vector search')) DESC) AS rnk
+            FROM kb
+            WHERE tsv @@ plainto_tsquery('english', 'postgres vector search')
+            ORDER BY ts_rank(tsv, plainto_tsquery('english', 'postgres vector search')) DESC
+            LIMIT 4
+        )
+        SELECT coalesce(vec.id, fts.id) AS id
+        FROM vec
+        FULL OUTER JOIN fts ON vec.id = fts.id
+        ORDER BY rrf_score(vec.rnk, fts.rnk) DESC, id ASC
+        LIMIT 3",
+    );
+    assert_eq!(fused.len(), 3);
+    assert!(fused[0] == 1 || fused[0] == 2, "top hybrid hit should be doc 1 or 2, got {fused:?}");
+    assert!(!fused[..2].contains(&3), "irrelevant doc 3 must not outrank hybrid matches: {fused:?}");
+}

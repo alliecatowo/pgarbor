@@ -2,8 +2,7 @@
 //! deparses it as `COLLATION FOR (...)` (PG ruleutils `F_PG_COLLATION_FOR`), not as the folded constant.
 //! Values from PostgreSQL 18.7.
 
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
 fn text_rows(s: &mut pgarbor::Session, sql: &str) -> Vec<Vec<String>> {
@@ -23,8 +22,7 @@ fn text_rows(s: &mut pgarbor::Session, sql: &str) -> Vec<Vec<String>> {
 
 #[test]
 fn collation_for_is_deparsed_and_evaluated_at_run_time() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE cf (t text COLLATE \"C\")");
     execute(&mut s, "INSERT INTO cf VALUES ('a')");
     execute(&mut s, "CREATE VIEW vc AS SELECT COLLATION FOR (t) AS c, COLLATION FOR ('x'::text) AS k FROM cf");
@@ -39,8 +37,7 @@ fn collation_for_is_deparsed_and_evaluated_at_run_time() {
 #[test]
 fn a_non_collatable_argument_is_refused_when_the_call_runs() {
     // PostgreSQL 18.6: CREATE VIEW binds the call; the error comes when a row reaches it, and an empty scan never calls it.
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE src (a int, s int[])");
     execute(&mut s, "CREATE VIEW vc AS SELECT COLLATION FOR (1) AS c");
     assert!(rows(&mut s, "SELECT COLLATION FOR (1) FROM src WHERE false").is_empty());

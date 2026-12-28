@@ -3,8 +3,7 @@
 //! and `FROM` expressions inside subqueries) must re-parse cleanly from catalog text in RLS
 //! policies, CHECK constraints, column DEFAULTs, GENERATED columns, and expression indexes.
 
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
 fn first_text(s: &mut pgarbor::Session, sql: &str) -> String {
@@ -23,8 +22,7 @@ fn first_int(s: &mut pgarbor::Session, sql: &str) -> i32 {
 
 #[test]
 fn stored_trim_in_check_default_generated_index_and_policy() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE trim_t (
         id int PRIMARY KEY,
         raw text DEFAULT trim(both from '  hi  '),
@@ -55,8 +53,7 @@ fn stored_trim_in_check_default_generated_index_and_policy() {
 
 #[test]
 fn stored_at_local_in_default_check_and_policy() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SET TimeZone = 'UTC'");
     // `AT LOCAL` is STABLE (depends on TimeZone), so PG allows it in DEFAULT, CHECK, and POLICY
     // (not in GENERATED columns or expression indexes).
@@ -78,8 +75,7 @@ fn stored_at_local_in_default_check_and_policy() {
 
 #[test]
 fn stored_collation_for_in_default_check_and_policy() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     // `COLLATION FOR (...)` is not IMMUTABLE in PG 18.7, so test it in DEFAULT, CHECK, and POLICY.
     execute(&mut s, "CREATE TABLE coll_t (
         id int PRIMARY KEY,
@@ -99,8 +95,7 @@ fn stored_collation_for_in_default_check_and_policy() {
 
 #[test]
 fn stored_substring_similar_in_default_check_generated_index_and_policy() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE sub_t (
         id int PRIMARY KEY,
         s text NOT NULL,
@@ -123,8 +118,7 @@ fn stored_substring_similar_in_default_check_generated_index_and_policy() {
 
 #[test]
 fn stored_between_symmetric_and_from_expr_in_policy_and_constraints() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE sym_t (
         id int PRIMARY KEY,
         v int NOT NULL,

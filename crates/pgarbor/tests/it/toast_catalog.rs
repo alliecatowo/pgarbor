@@ -2,9 +2,9 @@
 
 use crate::support;
 
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 fn text(s: &mut Session, sql: &str) -> Vec<String> {
     let cell = |d: &Datum| match d {
@@ -30,8 +30,7 @@ fn estimates(s: &mut Session) -> [String; 2] {
 
 #[test]
 fn a_toast_table_is_catalogued_with_its_owner() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE big (id int4 PRIMARY KEY, body text) WITH (toast.vacuum_truncate = off, fillfactor = 90)");
     let names = format!(
         "SELECT replace(c.relname, 'big'::regclass::oid::text, 'N') || ' ' || c.relkind::text || ' ' || c.relnamespace::regnamespace \
@@ -67,8 +66,7 @@ fn a_toast_table_is_catalogued_with_its_owner() {
 
 #[test]
 fn a_toast_table_appears_with_the_first_long_column() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE a (a int)");
     let has = "SELECT (reltoastrelid <> 0)::text FROM pg_class WHERE relname = 'a'";
     assert_eq!(text(&mut s, has), ["false"]);
@@ -80,8 +78,7 @@ fn a_toast_table_appears_with_the_first_long_column() {
 
 #[test]
 fn vacuum_counts_toast_chunks() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE big (id int4 PRIMARY KEY, body text)");
     execute(&mut s, "ALTER TABLE big ALTER body SET STORAGE EXTERNAL");
     execute(&mut s, "INSERT INTO big SELECT g, repeat('x', 5000) FROM generate_series(1, 20) g");
@@ -102,8 +99,7 @@ fn vacuum_counts_toast_chunks() {
 
 #[test]
 fn vacuum_leaves_a_btree_without_dead_entries_uncounted() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE v (a int)");
     execute(&mut s, "CREATE INDEX v_a ON v (a)");
     execute(&mut s, "INSERT INTO v SELECT generate_series(1, 1000)");
@@ -123,8 +119,7 @@ fn vacuum_leaves_a_btree_without_dead_entries_uncounted() {
 
 #[test]
 fn vacuum_and_reindex_accept_a_toast_table() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE big (id int4 PRIMARY KEY, body text)");
     execute(&mut s, "ALTER TABLE big ALTER body SET STORAGE EXTERNAL");
     execute(&mut s, "INSERT INTO big SELECT g, repeat('x', 5000) FROM generate_series(1, 20) g");
@@ -150,8 +145,7 @@ fn vacuum_and_reindex_accept_a_toast_table() {
 
 #[test]
 fn vacuum_full_of_the_toast_table_alone_leaves_the_rows_where_they_are() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE big (id int4, body text)");
     execute(&mut s, "ALTER TABLE big ALTER body SET STORAGE external");
     let size = "SELECT (pg_relation_size(reltoastrelid) / 8192)::text FROM pg_class WHERE oid = 'big'::regclass";
@@ -168,8 +162,7 @@ fn vacuum_full_of_the_toast_table_alone_leaves_the_rows_where_they_are() {
 
 #[test]
 fn only_storage_parameter_lists_read_toast_names() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE FUNCTION reset(int) RETURNS int LANGUAGE sql AS 'select $1 + 1'");
     execute(&mut s, "CREATE TABLE src (x int); INSERT INTO src VALUES (1)");
     execute(&mut s, "CREATE TABLE dst AS SELECT reset(toast.x) AS y FROM src AS toast");
@@ -185,8 +178,7 @@ fn only_storage_parameter_lists_read_toast_names() {
 
 #[test]
 fn a_quoted_toast_namespace_is_the_toast_namespace() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE w (v text) WITH (\"toast\".autovacuum_enabled = false)");
     let options = "SELECT array_to_string(reloptions, ',') FROM pg_class \
                    WHERE oid = (SELECT reltoastrelid FROM pg_class WHERE oid = 'w'::regclass)";

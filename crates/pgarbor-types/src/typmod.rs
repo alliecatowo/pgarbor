@@ -219,7 +219,20 @@ pub fn enforce_typmod(ctx: &FuncCtx, ty: TypeId, value: Datum, explicit: bool) -
             Datum::Interval(v) => Ok(Datum::Interval(apply_interval_typmod(v, typmod)?)),
             other => Err(type_mismatch("interval", &other)),
         },
-        _ => Ok(value),
+        _ => {
+            if let Some(info) = ctx.env.type_info(ty.oid) {
+                if crate::contrib::vector::is_vector_input(info.input) {
+                    return match value {
+                        Datum::Text(s) => {
+                            crate::contrib::vector::check_vector_typmod_text(info.input, &s, typmod)?;
+                            Ok(Datum::Text(s))
+                        }
+                        other => Err(type_mismatch(&info.name, &other)),
+                    };
+                }
+            }
+            Ok(value)
+        }
     }
 }
 

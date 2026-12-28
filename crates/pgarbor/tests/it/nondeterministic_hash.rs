@@ -1,12 +1,10 @@
 //! A string under a nondeterministic collation hashes as PostgreSQL hashes it: the ICU sort key and its NUL.
 use crate::support;
-use pgarbor::Database;
-use support::{execute, seen, session};
+use support::{execute, seen};
 
 #[test]
 fn hashes_and_hash_partitions_are_postgresqls() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)");
     let hashes = "SELECT hashtext(x COLLATE ci) FROM (VALUES ('abc'), ('ABC'), ('def'), ('q'), ('é'), (''), ('ß')) v(x)";

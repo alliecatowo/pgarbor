@@ -1,14 +1,12 @@
 //! `EXPLAIN VERBOSE` of an index-only scan over an index with a column it cannot return. Expected plans
 //! are from PostgreSQL 18.7.
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn only_read_columns_are_listed_when_one_is_not_returnable() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE g (p point)",
         "INSERT INTO g SELECT point(i, i) FROM generate_series(1, 1000) i",

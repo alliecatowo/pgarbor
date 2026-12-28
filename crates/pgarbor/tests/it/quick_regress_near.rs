@@ -1,13 +1,11 @@
 //! Small differences from PostgreSQL 18.7's regression tests (expected values from its expected files).
-use pgarbor::Database;
 use pgarbor_types::Datum;
 
-use crate::support::{execute, rows, session};
+use crate::support::{execute, rows};
 
 #[test]
 fn a_renamed_foreign_data_wrapper_is_listed_after_the_others() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE FOREIGN DATA WRAPPER alt_fdw1");
     execute(s, "CREATE FOREIGN DATA WRAPPER alt_fdw2");
@@ -28,8 +26,7 @@ fn plan(s: &mut pgarbor::Session, query: &str) -> String {
 
 #[test]
 fn a_security_barrier_view_takes_only_conditions_that_read_none_of_its_columns() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE customer (name text, passwd text)");
     execute(s, "CREATE FUNCTION f_leak (text) RETURNS bool LANGUAGE plpgsql COST 0.0000001 \
@@ -50,8 +47,7 @@ fn a_security_barrier_view_takes_only_conditions_that_read_none_of_its_columns()
 
 #[test]
 fn an_index_of_equal_keys_is_as_small_as_with_posting_lists() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE parallel_vacuum_table (a int)");
     execute(s, "INSERT INTO parallel_vacuum_table SELECT i from generate_series(1, 10000) i");
@@ -65,8 +61,7 @@ fn an_index_of_equal_keys_is_as_small_as_with_posting_lists() {
 
 #[test]
 fn a_pattern_whose_automaton_grows_with_its_square_is_too_complex() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let e = s.simple_query("select 'x' ~ repeat('x*y*z*', 1000)").unwrap_err();
     assert_eq!(e.message, "invalid regular expression: regular expression is too complex");
     assert_eq!(rows(&mut s, "select 'xyz' ~ repeat('x*y*z*', 100)"), [[Datum::Bool(true)]]);

@@ -13,8 +13,7 @@ fn text(values: &[&str]) -> Vec<Vec<Datum>> {
 
 #[test]
 fn a_view_records_what_it_names_on_its_return_rule() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (k int PRIMARY KEY, v text)");
     execute(&mut s, "CREATE VIEW w AS SELECT k, v FROM t GROUP BY k");
     let q = "SELECT classid::regclass::text || ' ' || refclassid::regclass::text || ' ' || deptype::text FROM pg_depend \
@@ -24,8 +23,7 @@ fn a_view_records_what_it_names_on_its_return_rule() {
 
 #[test]
 fn partition_bounds_quote_all_but_integer_numeric_and_boolean() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p (a int2, b int8, c numeric, d int4, e bool) PARTITION BY RANGE (a, b, c, d, e)");
     execute(&mut s, "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (1, 2, 3.5, 4, false) TO (2, 3, 4, 5, true)");
     assert_eq!(
@@ -36,8 +34,7 @@ fn partition_bounds_quote_all_but_integer_numeric_and_boolean() {
 
 #[test]
 fn identity_options_choose_the_sequence_persistence() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE UNLOGGED TABLE t (a int GENERATED ALWAYS AS IDENTITY (LOGGED), b int)");
     execute(&mut s, "ALTER TABLE t ALTER COLUMN b SET NOT NULL, ALTER COLUMN b ADD GENERATED ALWAYS AS IDENTITY (UNLOGGED)");
     let q = "SELECT relname || ' ' || relpersistence::text FROM pg_class WHERE relkind = 'S' ORDER BY 1";
@@ -46,8 +43,7 @@ fn identity_options_choose_the_sequence_persistence() {
 
 #[test]
 fn a_foreign_key_added_over_two_partition_levels_is_validated_in_the_leaves() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE pk (a int PRIMARY KEY)",
         "CREATE TABLE fk (a int) PARTITION BY RANGE (a)",
@@ -64,8 +60,7 @@ fn a_foreign_key_added_over_two_partition_levels_is_validated_in_the_leaves() {
 
 #[test]
 fn rule_and_domain_texts_as_pg_dump_writes_them() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE r (a int)");
     execute(&mut s, "CREATE RULE n AS ON DELETE TO r DO NOTIFY gone");
     assert_eq!(

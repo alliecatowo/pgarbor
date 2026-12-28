@@ -1,18 +1,14 @@
 //! Foreign keys declared on, or referencing, partitioned tables are enforced through the
 //! partitions, with PostgreSQL 18.6's constraint and relation names.
 use crate::support;
-use pgarbor::{Database, Datum, Session};
-use support::{execute, rows, session};
+use pgarbor::Datum;
+use support::{execute, rows};
 
-fn fails(s: &mut Session, sql: &str, code: &str, message: &str) {
-    let err = s.simple_query(sql).expect_err(sql);
-    assert_eq!((err.sqlstate.code(), err.message.as_str()), (code, message), "{sql}");
-}
+use crate::support::assert_fails as fails;
 
 #[test]
 fn referencing_partitioned_table() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE r(a int PRIMARY KEY)");
     execute(s, "CREATE TABLE p(b int, a int) PARTITION BY RANGE (b)");
@@ -48,8 +44,7 @@ fn referencing_partitioned_table() {
 
 #[test]
 fn referenced_partitioned_table() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE q(a int PRIMARY KEY) PARTITION BY RANGE (a)");
     execute(s, "CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10)");
@@ -76,8 +71,7 @@ fn referenced_partitioned_table() {
 /// be altered or dropped by itself and becomes the partition's own key on DETACH.
 #[test]
 fn partitions_hold_derived_constraints() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE r(a int PRIMARY KEY)");
     execute(s, "CREATE TABLE p(a int, CONSTRAINT fk FOREIGN KEY (a) REFERENCES r) PARTITION BY RANGE (a)");
@@ -93,8 +87,7 @@ fn partitions_hold_derived_constraints() {
 
 #[test]
 fn detaching_a_referenced_partition_checks_references() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE p(a int PRIMARY KEY) PARTITION BY RANGE (a)");
     execute(s, "CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (10)");
@@ -108,8 +101,7 @@ fn detaching_a_referenced_partition_checks_references() {
 
 #[test]
 fn actions_cascade_between_partitioned_tables() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE q(a int PRIMARY KEY) PARTITION BY RANGE (a)");
     execute(s, "CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10)");
@@ -133,8 +125,7 @@ fn actions_cascade_between_partitioned_tables() {
 
 #[test]
 fn referential_actions_move_rows_between_partitions() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE k(id int PRIMARY KEY)");
     execute(s, "CREATE TABLE r(n int, k int DEFAULT 3 REFERENCES k ON UPDATE CASCADE ON DELETE SET DEFAULT) PARTITION BY RANGE (k)");
@@ -152,8 +143,7 @@ fn referential_actions_move_rows_between_partitions() {
 
 #[test]
 fn set_default_uses_the_default_of_the_declared_table() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE k(id int PRIMARY KEY)");
     execute(s, "CREATE TABLE r(gone int, n int, k int DEFAULT 2 REFERENCES k ON DELETE SET DEFAULT ON UPDATE SET DEFAULT) PARTITION BY LIST (n)");
@@ -174,8 +164,7 @@ fn set_default_uses_the_default_of_the_declared_table() {
 
 #[test]
 fn in_place_cascade_recomputes_generated_columns_of_the_partition() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE k(id int PRIMARY KEY)");
     execute(s, "CREATE TABLE r(k int REFERENCES k ON UPDATE CASCADE, g int GENERATED ALWAYS AS (k * 10) STORED) PARTITION BY RANGE (k)");
@@ -195,8 +184,7 @@ fn in_place_cascade_recomputes_generated_columns_of_the_partition() {
 
 #[test]
 fn moving_a_referenced_row_is_an_update_to_its_foreign_keys() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE m(id int PRIMARY KEY, x int) PARTITION BY RANGE (id)");
     execute(s, "CREATE TABLE mm PARTITION OF m FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (id)");
@@ -240,8 +228,7 @@ fn moving_a_referenced_row_is_an_update_to_its_foreign_keys() {
 
 #[test]
 fn actions_on_a_partitioned_table_without_partitions_fire_statement_triggers() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE log(m text)");
     execute(s, "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS
@@ -270,8 +257,7 @@ fn actions_on_a_partitioned_table_without_partitions_fire_statement_triggers() {
 
 #[test]
 fn detaching_a_partition_ignores_rows_that_referenced_nothing() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE p(a int PRIMARY KEY) PARTITION BY RANGE (a)");
     execute(s, "CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (a)");
@@ -291,8 +277,7 @@ fn detaching_a_partition_ignores_rows_that_referenced_nothing() {
 
 #[test]
 fn detach_checks_the_foreign_keys_that_leave_with_the_partition() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     let refused = |name: &str| format!("removing partition \"c1\" violates foreign key constraint \"{name}\"");
     // The partition's own key to its parent.
@@ -312,8 +297,7 @@ fn detach_checks_the_foreign_keys_that_leave_with_the_partition() {
 
 #[test]
 fn detach_looks_for_departed_keys_in_a_complete_index() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     // The partial index matches the key columns and is older than the index of the constraint.
     execute(s, "CREATE TABLE p(id int UNIQUE) PARTITION BY LIST (id);
@@ -327,8 +311,7 @@ fn detach_looks_for_departed_keys_in_a_complete_index() {
 
 #[test]
 fn attach_reuses_the_constraints_derived_from_an_adopted_key() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE r(a int PRIMARY KEY);
         CREATE TABLE p(a int REFERENCES r, b int) PARTITION BY LIST (b);
@@ -345,8 +328,7 @@ fn attach_reuses_the_constraints_derived_from_an_adopted_key() {
 
 #[test]
 fn detach_follows_a_key_derived_through_an_intermediate_partition() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE r(id int PRIMARY KEY, ref int REFERENCES r) PARTITION BY RANGE (id);
         CREATE TABLE m PARTITION OF r FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (id);
@@ -364,8 +346,7 @@ fn detach_follows_a_key_derived_through_an_intermediate_partition() {
 
 #[test]
 fn truncate_follows_keys_through_partitions() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE p(a int PRIMARY KEY) PARTITION BY RANGE (a)");
     execute(s, "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)");
@@ -376,8 +357,7 @@ fn truncate_follows_keys_through_partitions() {
 
 #[test]
 fn a_key_is_added_to_a_table_partitioned_over_several_levels() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE r(id int PRIMARY KEY) PARTITION BY RANGE (id);
         CREATE TABLE r1 PARTITION OF r FOR VALUES FROM (0) TO (20);
@@ -396,8 +376,7 @@ fn a_key_is_added_to_a_table_partitioned_over_several_levels() {
 
 #[test]
 fn detach_checks_a_partitioned_tables_key_on_the_departing_partition() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE c(id int PRIMARY KEY) PARTITION BY RANGE (id);
         CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (10);
@@ -418,8 +397,7 @@ fn detach_checks_a_partitioned_tables_key_on_the_departing_partition() {
 
 #[test]
 fn referenced_partitions_have_their_own_rows_and_triggers() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE pk(a int PRIMARY KEY) PARTITION BY RANGE (a);
         CREATE TABLE pk1 PARTITION OF pk FOR VALUES FROM (0) TO (10);

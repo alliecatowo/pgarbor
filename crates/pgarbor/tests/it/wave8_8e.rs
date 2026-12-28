@@ -1,31 +1,12 @@
 //! Wave 8 Lane 8e integration tests: pushdown RLS/cross-type EC, correlated SubPlan parallel safety,
 //! and partitionwise non-splittable aggregate correctness.
 use crate::support;
-use pgarbor::{Database, Session};
-use pgarbor_types::Datum;
-use support::{execute, rows, seen, session};
+use pgarbor::Session;
+use support::{execute, seen};
 
-fn plan_text(s: &mut Session, sql: &str) -> String {
-    rows(s, &format!("EXPLAIN (COSTS OFF) {sql}"))
-        .into_iter()
-        .map(|r| match r.as_slice() {
-            [Datum::Text(line)] => line.clone(),
-            other => format!("{other:?}"),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::plan_text;
 
-fn enable_parallel(s: &mut Session) {
-    for setting in [
-        "parallel_setup_cost = 0",
-        "parallel_tuple_cost = 0",
-        "min_parallel_table_scan_size = 0",
-        "max_parallel_workers_per_gather = 4",
-    ] {
-        execute(s, &format!("SET {setting}"));
-    }
-}
+use crate::support::enable_parallel;
 
 fn setup_equivclass(s: &mut Session) {
     for stmt in [
@@ -70,8 +51,7 @@ fn setup_equivclass(s: &mut Session) {
 
 #[test]
 fn equivclass_cross_type_no_premature_dup_and_rls_blocks_non_leakproof() {
-    let db = Database::in_memory().expect("in-memory db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     setup_equivclass(s);
 
@@ -129,8 +109,7 @@ fn equivclass_cross_type_no_premature_dup_and_rls_blocks_non_leakproof() {
 
 #[test]
 fn correlated_subplans_are_not_pushed_into_gather() {
-    let db = Database::in_memory().expect("in-memory db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
 
     // partition_prune:2076
@@ -156,8 +135,7 @@ fn correlated_subplans_are_not_pushed_into_gather() {
 
 #[test]
 fn partitionwise_nonsplittable_aggregate_preserves_exact_rows() {
-    let db = Database::in_memory().expect("in-memory db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "set enable_partitionwise_aggregate = on");
     execute(s, "set max_parallel_workers_per_gather = 2");

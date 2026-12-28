@@ -1,11 +1,9 @@
 //! A GiST search compares bounding boxes, which leaves out points with a NaN coordinate that the operator
 //! itself accepts. The results are those of PostgreSQL 18.7.
-use pgarbor::{Database, SessionOptions};
 
 #[test]
 fn a_gist_scan_leaves_out_what_its_box_test_does() {
-    let db = Database::in_memory().expect("database");
-    let mut session = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut session) = crate::support::open_main();
     session
         .simple_query(
             "CREATE TABLE g(id int, p point); \

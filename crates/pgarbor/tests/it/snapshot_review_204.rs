@@ -11,13 +11,7 @@ use support::{execute, rows, session};
 
 const RR: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ";
 
-fn text(s: &mut Session, sql: &str) -> Vec<String> {
-    let cell = |d: &Datum| match d {
-        Datum::Text(t) => t.to_string(),
-        other => panic!("not text: {other:?}"),
-    };
-    rows(s, sql).iter().map(|r| r.iter().map(cell).collect::<Vec<_>>().join(" ")).collect()
-}
+use crate::support::text_rows_space as text;
 
 /// Wait until some session waits for a lock. False after a while, so that the caller can end the others.
 fn someone_waits(s: &mut Session) -> bool {
@@ -89,8 +83,7 @@ fn a_failed_truncate_while_an_export_waits_fails_the_test_without_hanging() {
 
 #[test]
 fn an_imported_snapshot_keeps_knowing_the_rows_that_were_rekeyed() {
-    let db = Database::in_memory().expect("create");
-    let mut writer = session(&db, "main");
+    let (db, mut writer) = crate::support::open_main();
     let mut exporter = session(&db, "main");
     let mut importer = session(&db, "main");
     execute(&mut writer, "CREATE TABLE p (id int PRIMARY KEY, v int)");
@@ -109,8 +102,7 @@ fn an_imported_snapshot_keeps_knowing_the_rows_that_were_rekeyed() {
 
 #[test]
 fn a_privilege_revoked_while_lock_table_waits_is_refused() {
-    let db = Database::in_memory().expect("create");
-    let mut owner = session(&db, "main");
+    let (db, mut owner) = crate::support::open_main();
     let mut watcher = session(&db, "main");
     execute(&mut owner, "CREATE TABLE t (a int)");
     execute(&mut owner, "CREATE ROLE r");
@@ -136,8 +128,7 @@ fn a_privilege_revoked_while_lock_table_waits_is_refused() {
 
 #[test]
 fn rows_written_after_an_enum_rename_keep_their_labels() {
-    let db = Database::in_memory().expect("create");
-    let mut old = session(&db, "main");
+    let (db, mut old) = crate::support::open_main();
     let mut other = session(&db, "main");
     execute(&mut other, "CREATE TYPE e AS ENUM ('a', 'b')");
     execute(&mut other, "CREATE TABLE en (v e)");
@@ -152,8 +143,7 @@ fn rows_written_after_an_enum_rename_keep_their_labels() {
 
 #[test]
 fn a_concurrent_refresh_after_a_plain_one_adds_nothing_to_older_snapshots() {
-    let db = Database::in_memory().expect("create");
-    let mut old = session(&db, "main");
+    let (db, mut old) = crate::support::open_main();
     let mut other = session(&db, "main");
     execute(&mut other, "CREATE TABLE src (i int)");
     execute(&mut other, "INSERT INTO src VALUES (1)");
@@ -176,8 +166,7 @@ fn a_concurrent_refresh_after_a_plain_one_adds_nothing_to_older_snapshots() {
 
 #[test]
 fn a_deferred_key_freed_before_the_check_is_no_duplicate() {
-    let db = Database::in_memory().expect("create");
-    let mut old = session(&db, "main");
+    let (db, mut old) = crate::support::open_main();
     let mut other = session(&db, "main");
     execute(&mut other, "CREATE TABLE u (k int UNIQUE DEFERRABLE INITIALLY DEFERRED)");
     execute(&mut other, "INSERT INTO u VALUES (1)");
@@ -193,8 +182,7 @@ fn a_deferred_key_freed_before_the_check_is_no_duplicate() {
 
 #[test]
 fn order_by_may_have_several_keys_after_a_variadic_argument() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     // The keys are parsed, and the name is then found to be no aggregate.
     let error = s.simple_query("SELECT concat(VARIADIC ARRAY[1, 2] ORDER BY 1, 2)").expect_err("not an aggregate");
     assert_eq!(error.sqlstate, SqlState::WRONG_OBJECT_TYPE);

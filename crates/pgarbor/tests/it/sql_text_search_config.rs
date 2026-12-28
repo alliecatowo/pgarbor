@@ -1,4 +1,4 @@
-use pgarbor::{Database, Session, SessionOptions, StatementResult};
+use pgarbor::{Session, SessionOptions, StatementResult};
 use pgarbor_types::Datum;
 
 fn count(session: &mut Session, sql: &str) -> i64 {
@@ -21,8 +21,7 @@ const MAPPINGS: &str =
 
 #[test]
 fn text_search_configuration_ddl_uses_the_transaction_snapshot() {
-    let db = Database::in_memory().expect("database");
-    let mut writer = db.session("main", SessionOptions::default()).expect("writer");
+    let (db, mut writer) = crate::support::open_main();
     let mut reader = db.session("main", SessionOptions::default()).expect("reader");
 
     writer.simple_query("BEGIN").unwrap();
@@ -53,8 +52,7 @@ fn text_search_configuration_ddl_uses_the_transaction_snapshot() {
 
 #[test]
 fn text_search_configuration_failures_and_notices() {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     for (sql, state, message) in [
         (
             "CREATE TEXT SEARCH CONFIGURATION c ()",
@@ -121,8 +119,7 @@ fn text_search_configuration_failures_and_notices() {
 
 #[test]
 fn text_search_configuration_moves_with_its_mappings_and_schema_dependency() {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE SCHEMA ts_config_schema;
          CREATE ROLE ts_config_owner;
@@ -180,8 +177,7 @@ fn value(session: &mut Session, sql: &str) -> Datum {
 
 #[test]
 fn user_dictionaries_and_configurations_resolve_by_name() {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE SCHEMA app").unwrap();
     s.simple_query("CREATE TEXT SEARCH DICTIONARY app.stem (template = snowball, language = english, stopwords = english)")
         .unwrap();
@@ -208,8 +204,7 @@ fn user_dictionaries_and_configurations_resolve_by_name() {
 
 #[test]
 fn user_text_search_parsers_and_templates_run_the_built_in_functions() {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TEXT SEARCH PARSER p (start = prsd_start, gettoken = prsd_nexttoken, end = prsd_end, \
          lextypes = prsd_lextype)",

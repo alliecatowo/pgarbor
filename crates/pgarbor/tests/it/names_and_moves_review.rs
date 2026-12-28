@@ -1,17 +1,12 @@
 //! Partition moves, qualified names and ownership checks (expected values from PostgreSQL 18.6).
 use crate::support;
-use pgarbor::{Database, Session};
-use support::{execute, session};
+use support::execute;
 
-fn fails(s: &mut Session, sql: &str, code: &str, message: &str) {
-    let err = s.simple_query(sql).expect_err(sql);
-    assert_eq!((err.sqlstate.code(), err.message.as_str()), (code, message), "{sql}");
-}
+use crate::support::assert_fails as fails;
 
 #[test]
 fn on_conflict_move_names_and_schema_checks() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE p(a int PRIMARY KEY) PARTITION BY LIST (a)");
     execute(s, "CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1)");

@@ -12,25 +12,14 @@
 //!   `merge_source_cte.*`), `ROW_MARK_COPY` `wcte.*` on `DELETE ... USING`, and inheritance
 //!   child column ordering.
 
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
-fn plan_text(s: &mut pgarbor::Session, sql: &str) -> String {
-    rows(s, sql)
-        .into_iter()
-        .map(|r| match r.first() {
-            Some(Datum::Text(t)) => t.clone(),
-            other => format!("{other:?}"),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::explain_first_col_text as plan_text;
 
 #[test]
 fn subselect_inlined_any_test_matches_pg18() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE int8_tbl (q1 int8, q2 int8)");
     execute(&mut s, "INSERT INTO int8_tbl VALUES (123, 456), (123, 4567890123456789)");
     execute(&mut s, "CREATE TABLE inner_text (c1 text)");
@@ -73,8 +62,7 @@ fn subselect_inlined_any_test_matches_pg18() {
 
 #[test]
 fn groupingsets_subplan_args_and_groupagg() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE int8_tbl (q1 int8, q2 int8)");
     execute(&mut s, "INSERT INTO int8_tbl VALUES (123, 456), (456, 789)");
     execute(&mut s, "SET enable_hashagg = false");
@@ -129,8 +117,7 @@ fn groupingsets_subplan_args_and_groupagg() {
 
 #[test]
 fn partition_aggregate_preserves_wholerow_cast_when_live_only() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE pagg_tab1 (x int, y int) PARTITION BY RANGE (x)");
     execute(&mut s, "CREATE TABLE pagg_tab1_p1 PARTITION OF pagg_tab1 FOR VALUES FROM (0) TO (10)");
     execute(&mut s, "CREATE TABLE pagg_tab1_p2 PARTITION OF pagg_tab1 FOR VALUES FROM (10) TO (20)");
@@ -157,8 +144,7 @@ fn partition_aggregate_preserves_wholerow_cast_when_live_only() {
 
 #[test]
 fn with_merge_and_delete_using_outputs_match_pg18() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE m (k int, v text)");
     execute(&mut s, "INSERT INTO m VALUES (1, 'old')");
     execute(&mut s, "CREATE TABLE int8_tbl (q1 int8, q2 int8)");

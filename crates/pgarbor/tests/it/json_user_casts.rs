@@ -1,8 +1,7 @@
 //! The JSON builders call a type's cast function to `json`, at any depth of arrays and composites,
 //! and check EXECUTE on it when they call it. Values from PostgreSQL 18.7.
 
-use crate::support::{execute, rows, session};
-use pgarbor::Database;
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
 fn json_text(s: &mut pgarbor::Session, sql: &str) -> String {
@@ -14,8 +13,7 @@ fn json_text(s: &mut pgarbor::Session, sql: &str) -> String {
 
 #[test]
 fn json_builders_call_user_casts_to_json() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE e AS ENUM ('a')");
     execute(&mut s, "CREATE FUNCTION ej(e) RETURNS json LANGUAGE sql AS $$SELECT json_build_object('v', $1::text)$$");
     execute(&mut s, "CREATE CAST (e AS json) WITH FUNCTION ej(e)");

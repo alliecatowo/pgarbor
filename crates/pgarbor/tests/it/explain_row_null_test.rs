@@ -1,13 +1,11 @@
 //! A test of `ROW(..)` for NULL is one test of each field (PostgreSQL 18.7 `eval_const_expressions`, `rowtypes.out`).
 
 use crate::support::{execute, rows};
-use pgarbor::Database;
 use pgarbor_types::Datum;
 
 #[test]
 fn a_row_test_is_split_by_field() {
-    let db = Database::in_memory().expect("create");
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int, b int)");
     execute(&mut s, "INSERT INTO t VALUES (1, NULL), (NULL, NULL), (2, 3)");
     let plan = rows(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM t WHERE ROW(a, b) IS NULL");

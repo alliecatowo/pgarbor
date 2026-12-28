@@ -1,7 +1,6 @@
 //! Which statements share a query identifier; `=` and `!` are what PostgreSQL 18.7 answers for the pairs.
 
-use crate::support::{rows, session};
-use pgarbor::Database;
+use crate::support::rows;
 
 const PAIRS: [(&str, &str, char); 37] = [
     ("select a from t where c = 1", "select t.a from public.t where c = 2", '='),
@@ -45,8 +44,7 @@ const PAIRS: [(&str, &str, char); 37] = [
 
 #[test]
 fn statements_share_a_query_identifier_as_in_postgresql() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "create table t(a int,b text,c int); create table u(a int,b text,c int); create schema s;
          create table s.t(a int,b text,c int); set compute_query_id = on",

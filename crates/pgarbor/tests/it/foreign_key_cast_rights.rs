@@ -2,12 +2,10 @@
 //! PostgreSQL 18.7 (`ri_CompareWithCast`) checks EXECUTE on that function.
 
 use crate::support::execute;
-use pgarbor::Database;
 
 #[test]
 fn an_update_that_keeps_the_key_needs_execute_on_its_cast() {
-    let db = Database::in_memory().expect("create");
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TYPE e AS ENUM ('one')",
         "CREATE FUNCTION e_to_int4(e) RETURNS int4 AS 'SELECT 1' LANGUAGE sql IMMUTABLE STRICT",

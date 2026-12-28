@@ -11,10 +11,7 @@ fn ints(s: &mut Session, sql: &str) -> Vec<Vec<i32>> {
     rows(s, sql).into_iter().map(|row| row.into_iter().map(int).collect()).collect()
 }
 
-fn fails(s: &mut Session, sql: &str, state: &str, message: &str) {
-    let error = s.simple_query(sql).expect_err(sql);
-    assert_eq!((error.sqlstate.code(), error.message.as_str()), (state, message), "{sql}");
-}
+use crate::support::assert_fails as fails;
 
 fn five_rows(s: &mut Session) {
     execute(s, "CREATE TABLE t(a int PRIMARY KEY, b int)");
@@ -45,8 +42,7 @@ fn a_cursor_locks_only_the_rows_it_has_fetched() {
 
 #[test]
 fn a_cursor_whose_query_failed_cannot_be_run() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     five_rows(s);
     execute(s, "BEGIN; DECLARE c CURSOR FOR SELECT 1 / (a - 2), a FROM t FOR UPDATE");
@@ -62,8 +58,7 @@ fn a_cursor_whose_query_failed_cannot_be_run() {
 
 #[test]
 fn a_write_rolled_back_does_not_hide_a_row() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     five_rows(s);
     execute(s, "BEGIN; DECLARE c CURSOR FOR SELECT a, b FROM t FOR UPDATE");
@@ -75,8 +70,7 @@ fn a_write_rolled_back_does_not_hide_a_row() {
 
 #[test]
 fn procedural_cursors_lock_as_they_fetch() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     five_rows(s);
     execute(s, "CREATE TABLE seen(a int, locked int)");
@@ -94,8 +88,7 @@ fn procedural_cursors_lock_as_they_fetch() {
 
 #[test]
 fn for_update_cursor_skips_rows_rewritten_since_open() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE t(a int PRIMARY KEY, b int)");
     execute(s, "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3), (4, 4)");
@@ -110,8 +103,7 @@ fn for_update_cursor_skips_rows_rewritten_since_open() {
 
 #[test]
 fn set_default_casts_sequence_value_to_column_type() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE SEQUENCE q");
     execute(s, "CREATE TABLE p(a int PRIMARY KEY)");
@@ -125,8 +117,7 @@ fn set_default_casts_sequence_value_to_column_type() {
 /// A row the cursor has not reached yet is not dropped. Results from PostgreSQL 18.6.
 #[test]
 fn for_update_cursor_keeps_rows_a_savepoint_rollback_restores() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE t(a int)");
     execute(s, "INSERT INTO t VALUES (1), (2), (3), (4), (5)");
@@ -149,8 +140,7 @@ fn for_update_cursor_keeps_rows_a_savepoint_rollback_restores() {
 /// A long run of rewritten rows is passed over in one fetch. Results from PostgreSQL 18.6.
 #[test]
 fn for_update_cursor_passes_over_a_long_run_of_rewritten_rows() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE t(a int)");
     execute(s, "INSERT INTO t SELECT generate_series(1, 1000)");
@@ -167,8 +157,7 @@ fn for_update_cursor_passes_over_a_long_run_of_rewritten_rows() {
 
 #[test]
 fn a_cursor_cannot_be_closed_while_its_query_runs() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     five_rows(&mut s);
     execute(&mut s, "CREATE FUNCTION closing(i int) RETURNS int LANGUAGE plpgsql AS $$
         DECLARE c refcursor := 'c'; BEGIN CLOSE c; RETURN i; END $$");

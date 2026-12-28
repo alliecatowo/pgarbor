@@ -4,8 +4,7 @@
 use pgarbor::Session;
 
 fn session_with(setup: &[&str]) -> (pgarbor::Database, Session) {
-    let db = pgarbor::Database::in_memory().unwrap();
-    let mut s = crate::support::session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     for sql in setup {
         crate::support::execute(&mut s, sql);
     }

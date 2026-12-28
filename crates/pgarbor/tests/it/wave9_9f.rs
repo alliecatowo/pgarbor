@@ -3,25 +3,13 @@
 //! and `explain.rs` paren / `Output:` formatting (`groupingsets:572`, `partition_join:1401-1510`,
 //! `subselect:1623`).
 use crate::support;
-use pgarbor::{Database, Session};
-use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
-fn plan_text(s: &mut Session, sql: &str) -> String {
-    rows(s, sql)
-        .into_iter()
-        .map(|row| match row.first() {
-            Some(Datum::Text(line)) => line.clone(),
-            other => format!("{other:?}"),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use crate::support::explain_first_col_text as plan_text;
 
 #[test]
 fn with_search_breadth_first_uses_int8inc_depth_field() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TEMP TABLE graph0(f int, t int, label text);
@@ -63,8 +51,7 @@ fn with_search_breadth_first_uses_int8inc_depth_field() {
 
 #[test]
 fn with_ordered_materialized_cte_propagates_ordering_to_merge_semi_join() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE tenk1 (unique1 int4, c1 text, c2 text, c3 text, c4 text);
@@ -100,8 +87,7 @@ fn with_ordered_materialized_cte_propagates_ordering_to_merge_semi_join() {
 
 #[test]
 fn partition_prune_merges_nested_one_time_filters() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE p (a int, b int, c int) PARTITION BY LIST (a);
@@ -130,8 +116,7 @@ fn partition_prune_merges_nested_one_time_filters() {
 
 #[test]
 fn explain_formats_groupingsets_merge_join_and_subselect_parens() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE i8t (q1 int8, q2 int8);

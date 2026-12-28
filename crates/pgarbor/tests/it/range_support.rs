@@ -2,14 +2,12 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn containment_in_a_constant_range_is_planned_as_comparisons() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE r (i int)");
     execute(&mut s, "SET DateStyle = 'Postgres, MDY'");
     let mut plan = |sql: &str| -> Vec<String> {

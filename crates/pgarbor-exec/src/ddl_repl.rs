@@ -13,16 +13,22 @@ use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_common::{BranchId, Oid, PgError, RelId, Result, Severity, SqlState};
 use pgarbor_core::engine::Engine;
 use pgarbor_core::logical_changes::{
-    LogicalChangeLog, LogicalColumn, LogicalRelation, LogicalReplicaIdentity, WalLevel,
+    LogicalChangeKind, LogicalChangeLog, LogicalColumn, LogicalColumnValue, LogicalRelation,
+    LogicalReplicaIdentity, LogicalTuple, WalLevel,
 };
 use pgarbor_core::logical_slots::{
     inspect_branch_origin, CreateSlotOptions, CreateSlotResult, LogicalSlot, LogicalSlotManager,
     DEFAULT_OUTPUT_PLUGINS,
 };
 use pgarbor_core::SessionHandle;
+use pgarbor_types::context::IoCtx;
+use pgarbor_types::io as type_io;
+use pgarbor_types::Datum;
 
 use crate::context::{ExecContext, GucAccess};
+use crate::runtime::Executor;
 use crate::sub_apply::{BranchOriginInfo, DisableReason};
+use crate::tabledesc::TableDesc;
 
 /// Row representation for `pg_replication_slots` (PostgreSQL 18.7 column set).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -308,4 +314,245 @@ pub fn logical_relation_from_catalog(snap: &CatalogSnapshot, rel_oid: RelId) -> 
         replica_identity,
         columns,
     })
+}
+
+/// Lock-free check for whether the engine has any active logical replication slots.
+pub(crate) fn has_logical_slots(ex: &mut Executor) -> bool {
+    ex.txn().parallel_reader().is_some_and(|txn| txn.engine().has_logical_slots())
+}
+
+/// Lock-free check for whether the engine has any active logical replication slots.
+pub(crate) fn has_logical_slots_ctx(cx: &ExecContext) -> bool {
+    cx.txn.parallel_reader().is_some_and(|txn| txn.engine().has_logical_slots())
+}
+
+fn format_logical_tuple(cx: &ExecContext, rel: &pgarbor_catalog::model::Relation, row: &[Datum]) -> Option<LogicalTuple> {
+    let io_ctx = IoCtx::new(&cx.se.env, &cx.se.io);
+    let mut values = Vec::with_capacity(rel.columns.len());
+    for (idx, col) in rel.columns.iter().enumerate() {
+        if col.dropped {
+            continue;
+        }
+        let datum = row.get(idx).unwrap_or(&Datum::Null);
+        if matches!(datum, Datum::Null) {
+            values.push(LogicalColumnValue::Null);
+        } else {
+            let text = type_io::output(&io_ctx, col.type_id, datum).ok()?;
+            values.push(LogicalColumnValue::Text(text));
+        }
+    }
+    Some(LogicalTuple::new(values))
+}
+
+fn replica_key_tuple(
+    snap: &CatalogSnapshot,
+    rel: &pgarbor_catalog::model::Relation,
+    full_tuple: &LogicalTuple,
+) -> Option<LogicalTuple> {
+    let key_attnums: Vec<i16> = snap
+        .indexes_of(rel.oid)
+        .into_iter()
+        .find(|idx| match rel.replica_identity {
+            ReplicaIdentity::Default => idx.primary && idx.valid && idx.immediate,
+            ReplicaIdentity::Index => idx.replident,
+            ReplicaIdentity::Nothing | ReplicaIdentity::Full => false,
+        })
+        .map(|idx| {
+            idx.keys[..usize::from(idx.n_key_columns).min(idx.keys.len())]
+                .iter()
+                .filter_map(|k| k.column)
+                .collect()
+        })
+        .unwrap_or_default();
+    if key_attnums.is_empty() {
+        return None;
+    }
+    let mut values = Vec::with_capacity(key_attnums.len());
+    let mut live_idx = 0usize;
+    for col in &rel.columns {
+        if col.dropped {
+            continue;
+        }
+        if key_attnums.contains(&col.attnum)
+            && let Some(val) = full_tuple.values.get(live_idx)
+        {
+            values.push(val.clone());
+        }
+        live_idx += 1;
+    }
+    (!values.is_empty()).then_some(LogicalTuple::new(values))
+}
+
+/// Record a row INSERT into the engine's pending logical change buffer when a slot exists.
+pub(crate) fn record_logical_insert(ex: &mut Executor, td: &TableDesc, row: &[Datum]) {
+    if td.oid < 16384 || !has_logical_slots(ex) {
+        return;
+    }
+    let Some(txn) = ex.txn().parallel_reader() else { return };
+    let engine = Arc::clone(txn.engine());
+    let session_id = txn.session().id;
+    let branch = txn.branch();
+    let database = txn.database();
+    let Some(xid) = txn.xid().map(|x| x.0) else { return };
+
+    let snap = ex.cx.se.env.snapshot();
+    let Some(rel) = snap.relation(td.oid) else { return };
+    let Some(logical_rel) = logical_relation_from_catalog(snap, td.oid) else { return };
+    let Some(new_tuple) = format_logical_tuple(ex.cx, rel, row) else { return };
+    engine.record_logical_change(
+        session_id,
+        branch,
+        database,
+        xid,
+        Some(logical_rel),
+        LogicalChangeKind::Insert { rel_id: td.oid, new_tuple },
+    );
+}
+
+/// Record a row UPDATE into the engine's pending logical change buffer when a slot exists.
+pub(crate) fn record_logical_update(
+    ex: &mut Executor,
+    td: &TableDesc,
+    old_row: &[Datum],
+    new_row: &[Datum],
+) {
+    if td.oid < 16384 || !has_logical_slots(ex) {
+        return;
+    }
+    let Some(txn) = ex.txn().parallel_reader() else { return };
+    let engine = Arc::clone(txn.engine());
+    let session_id = txn.session().id;
+    let branch = txn.branch();
+    let database = txn.database();
+    let Some(xid) = txn.xid().map(|x| x.0) else { return };
+
+    let snap = ex.cx.se.env.snapshot();
+    let Some(rel) = snap.relation(td.oid) else { return };
+    let Some(logical_rel) = logical_relation_from_catalog(snap, td.oid) else { return };
+    let Some(new_tuple) = format_logical_tuple(ex.cx, rel, new_row) else { return };
+    let (old_key, old_tuple) = match rel.replica_identity {
+        ReplicaIdentity::Full => (None, format_logical_tuple(ex.cx, rel, old_row)),
+        ReplicaIdentity::Nothing => (None, None),
+        ReplicaIdentity::Default | ReplicaIdentity::Index => {
+            let key = format_logical_tuple(ex.cx, rel, old_row)
+                .and_then(|t| replica_key_tuple(snap, rel, &t));
+            (key, None)
+        }
+    };
+    engine.record_logical_change(
+        session_id,
+        branch,
+        database,
+        xid,
+        Some(logical_rel),
+        LogicalChangeKind::Update {
+            rel_id: td.oid,
+            old_key,
+            old_tuple,
+            new_tuple,
+        },
+    );
+}
+
+/// Record a row DELETE into the engine's pending logical change buffer when a slot exists.
+pub(crate) fn record_logical_delete(ex: &mut Executor, td: &TableDesc, old_row: &[Datum]) {
+    if td.oid < 16384 || !has_logical_slots(ex) {
+        return;
+    }
+    let Some(txn) = ex.txn().parallel_reader() else { return };
+    let engine = Arc::clone(txn.engine());
+    let session_id = txn.session().id;
+    let branch = txn.branch();
+    let database = txn.database();
+    let Some(xid) = txn.xid().map(|x| x.0) else { return };
+
+    let snap = ex.cx.se.env.snapshot();
+    let Some(rel) = snap.relation(td.oid) else { return };
+    let Some(logical_rel) = logical_relation_from_catalog(snap, td.oid) else { return };
+    let old_full = format_logical_tuple(ex.cx, rel, old_row);
+    let (old_key, old_tuple) = match rel.replica_identity {
+        ReplicaIdentity::Full => (None, old_full),
+        _ => {
+            let key = old_full
+                .as_ref()
+                .and_then(|t| replica_key_tuple(snap, rel, t))
+                .or(old_full);
+            (key, None)
+        }
+    };
+    engine.record_logical_change(
+        session_id,
+        branch,
+        database,
+        xid,
+        Some(logical_rel),
+        LogicalChangeKind::Delete {
+            rel_id: td.oid,
+            old_key,
+            old_tuple,
+        },
+    );
+}
+
+/// Record TRUNCATE events for user tables whose storage was replaced and are now empty.
+pub(crate) fn record_logical_truncate_if_empty(cx: &mut ExecContext, tables: &[Oid]) {
+    if !has_logical_slots_ctx(cx) {
+        return;
+    }
+    let Some(txn) = cx.txn.parallel_reader() else { return };
+    let engine = Arc::clone(txn.engine());
+    let session_id = txn.session().id;
+    let branch = txn.branch();
+    let database = txn.database();
+    let Some(xid) = txn.xid().map(|x| x.0) else { return };
+
+    let snap = cx.se.env.snapshot();
+    let mut empty_rels = Vec::new();
+    for &oid in tables {
+        if oid < 16384 {
+            continue;
+        }
+        let Some(rel) = snap.relation(oid) else { continue };
+        if rel.kind != pgarbor_catalog::model::RelKind::Table {
+            continue;
+        }
+        let lo = pgarbor_core::alloc::row_key(oid, 0);
+        let hi = pgarbor_core::alloc::row_key(oid, u64::MAX);
+        let is_empty = cx
+            .txn
+            .scan(std::ops::Bound::Included(&lo[..]), std::ops::Bound::Included(&hi[..]))
+            .ok()
+            .and_then(|mut it| it.next())
+            .is_none();
+        if is_empty {
+            empty_rels.push(oid);
+        }
+    }
+    if empty_rels.is_empty() {
+        return;
+    }
+    for &oid in &empty_rels {
+        if let Some(logical_rel) = logical_relation_from_catalog(snap, oid) {
+            engine.record_logical_change(
+                session_id,
+                branch,
+                database,
+                xid,
+                None,
+                LogicalChangeKind::Relation(logical_rel),
+            );
+        }
+    }
+    engine.record_logical_change(
+        session_id,
+        branch,
+        database,
+        xid,
+        None,
+        LogicalChangeKind::Truncate {
+            rel_ids: empty_rels,
+            cascade: false,
+            restart_identity: false,
+        },
+    );
 }

@@ -3,14 +3,12 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn pruning_a_subquery_keeps_volatile_targets_in_list_order() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE SEQUENCE seq");
     // PostgreSQL evaluates a first (1), then b (2), so the outer query reads 2 and last_value is 2.
     let got = rows(&mut s, "SELECT s.b FROM (SELECT nextval('seq') AS a, nextval('seq') AS b FROM generate_series(1, 1)) s");

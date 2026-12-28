@@ -3,13 +3,11 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, seen, session};
+use support::{execute, seen};
 
 #[test]
 fn data_roles_do_not_reach_large_objects() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE rd",
         "CREATE ROLE wr",
@@ -36,8 +34,7 @@ fn data_roles_do_not_reach_large_objects() {
 
 #[test]
 fn default_privileges_record_shared_dependencies() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in ["CREATE ROLE u2", "CREATE ROLE u3", "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO u2, u3"] {
         execute(&mut s, sql);
     }

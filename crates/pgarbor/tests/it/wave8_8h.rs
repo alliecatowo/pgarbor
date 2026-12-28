@@ -5,25 +5,14 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
-fn explain_lines(s: &mut pgarbor::Session, sql: &str) -> Vec<String> {
-    rows(s, sql)
-        .into_iter()
-        .flatten()
-        .map(|d| match d {
-            Datum::Text(t) => t,
-            other => format!("{other:?}"),
-        })
-        .collect()
-}
+use crate::support::explain_lines_lossy as explain_lines;
 
 #[test]
 fn partition_join_inner_sorts_merged_default_by_matched_range() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "SET enable_partitionwise_join = on;
@@ -63,8 +52,7 @@ fn partition_join_inner_sorts_merged_default_by_matched_range() {
 
 #[test]
 fn partition_join_full_join_group_by_uses_partitionwise_merge_append() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "SET enable_partitionwise_join = on;
@@ -104,8 +92,7 @@ fn partition_join_full_join_group_by_uses_partitionwise_merge_append() {
 
 #[test]
 fn partition_join_lateral_tablesample_is_partitionwise() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "SET enable_partitionwise_join = on;
@@ -130,8 +117,7 @@ fn partition_join_lateral_tablesample_is_partitionwise() {
 
 #[test]
 fn filtered_partitioned_hash_join_hashes_smaller_side() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "SET enable_partitionwise_join = on;

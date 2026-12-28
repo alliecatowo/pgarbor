@@ -2,11 +2,26 @@
 import { beginActivity, finishActivity } from "./activity.mjs";
 import { reserveQuery } from "./budget.mjs";
 const reject = (status) => new Response(null, { status });
-export async function cloudQuery(env, owner, head, input, source, editor) {
+export async function cloudQuery(
+  env,
+  owner,
+  head,
+  input,
+  source,
+  editor,
+  preview,
+  review,
+) {
+  if (
+    review &&
+    (!preview || editor || input?.save !== false || input.change !== undefined)
+  )
+    return reject(403);
   if (!env.COMPUTE) return reject(503);
   if (
     !input ||
-    (editor && !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/.test(input.branch)) ||
+    ((editor || review) &&
+      !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/.test(input.branch)) ||
     typeof input.branch !== "string" ||
     typeof input.sql !== "string" ||
     typeof input.save !== "boolean" ||
@@ -14,6 +29,7 @@ export async function cloudQuery(env, owner, head, input, source, editor) {
     (input.save && !input.sql.trim() && !input.change)
   )
     return reject(400);
+  const repository = source === "console" ? null : source.repository;
   const change = input.change;
   if (change !== undefined) {
     const valid = (value) =>
@@ -30,11 +46,24 @@ export async function cloudQuery(env, owner, head, input, source, editor) {
       return reject(400);
   }
   // Each new grant gets a new ID. Reinviting a user cannot revive an old tab.
-  const match = editor
-    ? "owner=? AND revision=? AND EXISTS(SELECT 1 FROM active_editor e WHERE e.owner=workspace.owner AND e.id=? AND e.recipient=?)"
-    : "owner=? AND revision=?";
-  const keys = editor ? [owner, head, editor.id, editor.actor] : [owner, head];
-  const row = await env.DB.prepare("SELECT image FROM workspace WHERE " + match)
+  const match = review
+    ? "owner=? AND revision=? AND id=? AND EXISTS(SELECT 1 FROM active_review r WHERE r.id=? AND r.recipient=? AND r.preview=live_preview.id)"
+    : preview
+      ? "owner=? AND revision=? AND id=?"
+      : editor
+        ? "owner=? AND revision=? AND EXISTS(SELECT 1 FROM active_editor e WHERE e.owner=workspace.owner AND e.id=? AND e.recipient=?)"
+        : "owner=? AND revision=?";
+  const keys = review
+    ? [owner, head, preview, review.id, review.actor]
+    : preview
+      ? [owner, head, preview]
+      : editor
+        ? [owner, head, editor.id, editor.actor]
+        : [owner, head];
+  const target = preview ? "live_preview" : "workspace";
+  const row = await env.DB.prepare(
+    "SELECT image FROM " + target + " WHERE " + match,
+  )
     .bind(...keys)
     .first();
   if (!row) return reject(409);
@@ -43,30 +72,66 @@ export async function cloudQuery(env, owner, head, input, source, editor) {
   // Use one UTC date and revision for both statements even across midnight.
   const day = new Date().toISOString().slice(0, 10);
   const [events, budgets] = await env.DB.batch([
-    editor
+    preview
       ? env.DB.prepare(
-          `INSERT INTO cloud_activity(owner,operation,source,editor,team,branch)
+          `INSERT INTO cloud_activity(owner,operation,source,preview,editor,team,branch,repository)
+       SELECT owner,?,'console',name,?,?,?,repository FROM live_preview WHERE ${match}
+       AND NOT EXISTS(SELECT 1 FROM query_budget WHERE owner=? AND day=? AND used>=120) RETURNING id`,
+        ).bind(
+          operation,
+          review?.reviewer ?? null,
+          review?.team ?? null,
+          review ? input.branch : null,
+          ...keys,
+          review?.actor ?? owner,
+          day,
+        )
+      : editor
+        ? env.DB.prepare(
+            `INSERT INTO cloud_activity(owner,operation,source,editor,team,branch)
       SELECT w.owner,?,'console',e.actor,e.team,? FROM workspace w JOIN active_editor e ON w.owner=e.owner
       WHERE w.owner=? AND w.revision=? AND e.id=? AND e.recipient=?
       AND NOT EXISTS(SELECT 1 FROM query_budget b WHERE b.owner=e.recipient AND b.day=? AND b.used>=120)
       RETURNING id`,
-        ).bind(operation, input.branch, ...keys, day)
-      : env.DB.prepare(beginActivity).bind(operation, source, owner, head, day),
-    editor
+          ).bind(operation, input.branch, ...keys, day)
+        : env.DB.prepare(beginActivity).bind(
+            operation,
+            repository ? "github" : "console",
+            repository,
+            owner,
+            head,
+            day,
+          ),
+    preview
       ? env.DB.prepare(
-          `INSERT INTO query_budget(owner,day,used) SELECT ?,?,1 FROM workspace WHERE ${match}
+          `INSERT INTO query_budget(owner,day,used) SELECT ?,?,1 FROM live_preview WHERE ${match}
        ON CONFLICT(owner) DO UPDATE SET day=excluded.day,used=CASE WHEN day=excluded.day THEN used+1 ELSE 1 END
        WHERE day<>excluded.day OR used<120 RETURNING used`,
-        ).bind(editor.actor, day, ...keys)
-      : env.DB.prepare(reserveQuery).bind(day, owner, head),
+        ).bind(review?.actor ?? owner, day, ...keys)
+      : editor
+        ? env.DB.prepare(
+            `INSERT INTO query_budget(owner,day,used) SELECT ?,?,1 FROM workspace WHERE ${match}
+       ON CONFLICT(owner) DO UPDATE SET day=excluded.day,used=CASE WHEN day=excluded.day THEN used+1 ELSE 1 END
+       WHERE day<>excluded.day OR used<120 RETURNING used`,
+          ).bind(editor.actor, day, ...keys)
+        : env.DB.prepare(reserveQuery).bind(day, owner, head),
   ]);
   const event = events.results[0],
     budget = budgets.results[0];
   if (!event || !budget) {
-    const current = await env.DB.prepare(
-      "SELECT revision FROM workspace WHERE owner=?",
+    if (
+      review &&
+      !(await env.DB.prepare("SELECT 1 FROM live_preview WHERE " + match)
+        .bind(...keys)
+        .first())
     )
-      .bind(owner)
+      return reject(403);
+    const current = await env.DB.prepare(
+      preview
+        ? "SELECT revision FROM live_preview WHERE owner=? AND id=?"
+        : "SELECT revision FROM workspace WHERE owner=?",
+    )
+      .bind(...(preview ? [owner, preview] : [owner]))
       .first();
     return reject(current?.revision === head ? 429 : 409);
   }
@@ -104,6 +169,15 @@ export async function cloudQuery(env, owner, head, input, source, editor) {
     await finish("conflict").run();
     return reject(403);
   }
+  if (
+    preview &&
+    !(await env.DB.prepare("SELECT 1 FROM live_preview WHERE " + match)
+      .bind(...keys)
+      .first())
+  ) {
+    await finish("conflict").run();
+    return reject(review ? 403 : 409);
+  }
   if (result.error) {
     await finish("failed").run();
     return Response.json({ error: result.error, remaining }, { status: 422 });
@@ -120,12 +194,12 @@ export async function cloudQuery(env, owner, head, input, source, editor) {
       await finish("unavailable").run();
       return reject(502);
     }
-    // For editor saves only the write trigger can mark success, so a grant
+    // For editor and preview saves only the write trigger can mark success, so a grant
     // expiring between the statements also records a conflict.
     const stamp = editor ? ",editor_event=?" : "";
-    const writeKeys = editor ? [event.id, ...keys] : keys;
+    const writeKeys = editor || preview ? [event.id, ...keys] : keys;
     const [, write] = await env.DB.batch([
-      editor
+      editor || preview
         ? finish("conflict", rows)
         : env.DB.prepare(
             `UPDATE cloud_activity SET outcome=CASE WHEN EXISTS(SELECT 1 FROM workspace WHERE ${match}) THEN 'ok' ELSE 'conflict' END,elapsed=?,rows=? WHERE owner=? AND id=?`,
@@ -137,7 +211,9 @@ export async function cloudQuery(env, owner, head, input, source, editor) {
             event.id,
           ),
       env.DB.prepare(
-        `UPDATE workspace SET image=?, revision=revision+1,updated=CURRENT_TIMESTAMP${stamp} WHERE ${match} RETURNING revision`,
+        preview
+          ? `UPDATE cloud_preview SET image=?,revision=revision+1,save_event=? WHERE ${match} AND id IN (SELECT id FROM live_preview WHERE id=cloud_preview.id) RETURNING revision`
+          : `UPDATE workspace SET image=?, revision=revision+1,updated=CURRENT_TIMESTAMP${stamp} WHERE ${match} RETURNING revision`,
       ).bind(result.image, ...writeKeys),
     ]);
     if (!write.results.length) return reject(409);

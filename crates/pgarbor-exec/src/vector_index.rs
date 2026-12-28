@@ -12,7 +12,7 @@ use std::ops::Bound;
 
 use pgarbor_catalog::index_am::{self, VectorAm, VectorMetric};
 use pgarbor_common::kv::prefix_upper_bound;
-use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
 use pgarbor_types::contrib::vector::{
     decode_f32_bytes, decode_index_vector, dense_cosine_distance, dense_dot, dense_l1,
@@ -76,18 +76,35 @@ pub fn info(ex: &Executor, idx: &IndexDesc) -> Option<VectorIndexInfo> {
     let am = index_am::vector_am_of(env, cat_idx.user_am)?;
     let opclass = cat_idx.key_columns().first()?.opclass;
     let metric = index_am::vector_metric_of(env, opclass)?;
-    let m = usize::try_from(index_am::int_option(&cat_idx.options, "m", DEFAULT_HNSW_M as i64).clamp(2, 100))
-        .unwrap_or(DEFAULT_HNSW_M);
-    let ef_construction = usize::try_from(
-        index_am::int_option(&cat_idx.options, "ef_construction", DEFAULT_HNSW_EF_CONSTRUCTION as i64)
-            .clamp(4, 1000),
-    )
-    .unwrap_or(DEFAULT_HNSW_EF_CONSTRUCTION);
-    let lists = usize::try_from(
-        index_am::int_option(&cat_idx.options, "lists", DEFAULT_IVFFLAT_LISTS as i64).clamp(1, 32_768),
-    )
-    .unwrap_or(DEFAULT_IVFFLAT_LISTS);
+    let m_raw = index_am::int_option(&cat_idx.options, "m", DEFAULT_HNSW_M as i64);
+    let ef_raw = index_am::int_option(&cat_idx.options, "ef_construction", DEFAULT_HNSW_EF_CONSTRUCTION as i64);
+    let lists_raw = index_am::int_option(&cat_idx.options, "lists", DEFAULT_IVFFLAT_LISTS as i64);
+    let m = usize::try_from(m_raw.clamp(2, 100)).unwrap_or(DEFAULT_HNSW_M);
+    let ef_construction =
+        usize::try_from(ef_raw.clamp(4, 1000)).unwrap_or(DEFAULT_HNSW_EF_CONSTRUCTION).max(2 * m);
+    let lists = usize::try_from(lists_raw.clamp(1, 32_768)).unwrap_or(DEFAULT_IVFFLAT_LISTS);
     Some(VectorIndexInfo { am, metric, m, ef_construction, lists })
+}
+
+fn validate_build_options(ex: &Executor, idx: &IndexDesc, am: VectorAm) -> Result<()> {
+    let opts = ex
+        .cx
+        .se
+        .env
+        .snapshot()
+        .index(idx.oid)
+        .map(|ci| ci.options.as_slice())
+        .unwrap_or(&[]);
+    if opts.is_empty() {
+        return Ok(());
+    }
+    index_am::validate_vector_options(am, opts).map(|_| ()).map_err(|e| {
+        if e.sqlstate == SqlState::INVALID_PARAMETER_VALUE {
+            e
+        } else {
+            PgError::new(SqlState::INVALID_PARAMETER_VALUE, e.message.clone())
+        }
+    })
 }
 
 /// Whether `vector_index` manages `idx`.
@@ -222,7 +239,7 @@ impl HnswMeta {
     }
 
     fn encode(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(38);
+        let mut buf = Vec::with_capacity(39);
         buf.push(1); // version
         buf.extend_from_slice(&self.m.to_le_bytes());
         buf.extend_from_slice(&self.ef_construction.to_le_bytes());
@@ -830,15 +847,9 @@ impl HnswSearch {
             return Ok(Vec::new());
         }
 
-        // Best-first expansion over the layer-0 graph (supports seamless iterative resumption!).
+        // Best-first expansion over the layer-0 graph (supports seamless iterative resumption).
         let mut batch: Vec<(f64, u64)> = Vec::new();
-        let mut frontier_cap = if self.mode == IterativeScan::StrictOrder {
-            target
-        } else {
-            target
-        };
-        // Wait: ensure we explore at least `target` new nodes when available.
-        while batch.len() < frontier_cap {
+        while batch.len() < target {
             let Some(cur) = self.candidates.pop() else {
                 self.exhausted = true;
                 break;
@@ -866,7 +877,6 @@ impl HnswSearch {
                 self.exhausted = true;
                 break;
             }
-            frontier_cap = target;
         }
         if self.mode == IterativeScan::Off {
             self.exhausted = true;
@@ -1178,6 +1188,7 @@ pub fn build(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<u64> 
     let Some(vi) = info(ex, idx) else {
         return Ok(0);
     };
+    validate_build_options(ex, idx, vi.am)?;
     let prefix = index_key::index_prefix(idx.oid);
     clear_prefix(ex, &prefix)?;
     let mut cursor = HeapCursor::new(td.oid);

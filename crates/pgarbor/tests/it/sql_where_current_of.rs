@@ -2,10 +2,10 @@
 
 use crate::support;
 
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_common::SqlState;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 fn failure(s: &mut Session, sql: &str) -> (SqlState, String) {
     match s.simple_query(sql) {
@@ -30,8 +30,7 @@ fn tables(s: &mut Session) {
 
 #[test]
 fn a_cursor_that_cannot_name_a_row_is_an_error_even_for_an_empty_table() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     tables(&mut s);
     execute(&mut s, "CREATE VIEW ev AS SELECT * FROM e1");
     execute(&mut s, "CREATE TABLE empty (a int)");
@@ -64,8 +63,7 @@ fn a_cursor_that_cannot_name_a_row_is_an_error_even_for_an_empty_table() {
 
 #[test]
 fn the_row_of_a_sorted_locking_cursor_is_the_row_it_shows() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     tables(&mut s);
     execute(&mut s, "BEGIN");
     execute(&mut s, "DECLARE c CURSOR FOR SELECT a FROM e1 ORDER BY a FOR UPDATE");
@@ -84,8 +82,7 @@ fn the_row_of_a_sorted_locking_cursor_is_the_row_it_shows() {
 
 #[test]
 fn plpgsql_cursor_variables_and_loops_name_their_row() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     tables(&mut s);
     execute(&mut s, "DO $$ DECLARE c CURSOR FOR SELECT * FROM e1; BEGIN \
         FOR r IN c LOOP UPDATE e1 SET a = r.a * 10 WHERE CURRENT OF c; END LOOP; \
@@ -99,8 +96,7 @@ fn plpgsql_cursor_variables_and_loops_name_their_row() {
 
 #[test]
 fn columns_named_by_unreserved_statement_keywords_can_be_assigned() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE insert (insert int, merge int)");
     execute(&mut s, "INSERT INTO insert VALUES (1, 1), (2, 2)");
     execute(&mut s, "BEGIN");

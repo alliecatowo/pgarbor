@@ -6,18 +6,14 @@ use pgarbor::{Database, Session, SessionOptions};
 use pgarbor_types::Datum;
 use support::{execute, rows, session};
 
-fn fails(s: &mut Session, sql: &str, state: &str, message: &str) {
-    let error = s.simple_query(sql).expect_err(sql);
-    assert_eq!((error.sqlstate.code(), error.message.as_str()), (state, message), "{sql}");
-}
+use crate::support::assert_fails as fails;
 
 fn int(v: i32) -> Datum {
     Datum::Int4(v)
 }
 
 fn setup() -> (Database, Session) {
-    let db = Database::in_memory().expect("database");
-    let mut main = session(&db, "main");
+    let (db, mut main) = crate::support::open_main();
     execute(&mut main, "CREATE TYPE mood AS ENUM ('ok', 'bad')");
     execute(&mut main, "CREATE TABLE t(id int PRIMARY KEY, m mood)");
     execute(&mut main, "INSERT INTO t VALUES (1, 'ok'), (2, 'bad')");
@@ -226,8 +222,7 @@ fn cancel_interrupts_a_blocked_branch_reader() {
 
 #[test]
 fn reads_the_relation_resolved_during_planning_even_with_other_role_defaults() {
-    let db=Database::in_memory().expect("database");
-    let mut main=session(&db,"main");
+    let (db, mut main) = crate::support::open_main();
     execute(&mut main, "CREATE ROLE reader");
     execute(&mut main, "CREATE SCHEMA shadow; CREATE TABLE public.t(x int); CREATE TABLE shadow.t(x int)");
     execute(&mut main, "INSERT INTO public.t VALUES(1); INSERT INTO shadow.t VALUES(2)");

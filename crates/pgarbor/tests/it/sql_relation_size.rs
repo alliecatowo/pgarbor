@@ -1,6 +1,6 @@
 //! Relation sizes count the pages PostgreSQL would need for the visible rows. Values checked against
 //! PostgreSQL 18.6 where it has no free-space map yet.
-use pgarbor::{Database, Session, SessionOptions, StatementResult};
+use pgarbor::{Session, StatementResult};
 use pgarbor_types::Datum;
 
 fn row(s: &mut Session, sql: &str) -> Vec<Datum> {
@@ -21,8 +21,7 @@ fn sizes(s: &mut Session, sql: &str) -> Vec<i64> {
 
 #[test]
 fn sizes_follow_the_heap_and_btree_page_layout() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE tt(a int, b text); CREATE TABLE tu(a varchar(10)); CREATE SEQUENCE sq;
          CREATE TABLE t(a int, b int); INSERT INTO t SELECT g, g FROM generate_series(1, 1000) g;
@@ -45,8 +44,7 @@ fn sizes_follow_the_heap_and_btree_page_layout() {
 
 #[test]
 fn reload_moves_the_configuration_load_time_and_needs_a_superuser() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     assert_eq!(row(&mut s, "SELECT pg_reload_conf()"), [Datum::Bool(true)]);
     assert_eq!(row(&mut s, "SELECT pg_conf_load_time() >= pg_postmaster_start_time()"), [Datum::Bool(true)]);
     s.simple_query("CREATE ROLE plain; SET ROLE plain").expect("role");
@@ -56,8 +54,7 @@ fn reload_moves_the_configuration_load_time_and_needs_a_superuser() {
 
 #[test]
 fn an_unlogged_relation_has_init_forks() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE UNLOGGED TABLE u(a int PRIMARY KEY, b text, c int[], p point); CREATE INDEX uh ON u USING hash(a);
          CREATE INDEX ugin ON u USING gin(c); CREATE INDEX ugist ON u USING gist(p); CREATE INDEX uspg ON u USING spgist(p);
@@ -81,8 +78,7 @@ fn an_unlogged_relation_has_init_forks() {
 
 #[test]
 fn measuring_an_index_reads_its_entries_and_runs_none_of_its_functions() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE FUNCTION f(text) RETURNS text IMMUTABLE LANGUAGE plpgsql AS 'BEGIN RETURN $1; END';
          CREATE TABLE t(a int, b text, c int[]);
@@ -110,8 +106,7 @@ fn measuring_an_index_reads_its_entries_and_runs_none_of_its_functions() {
 
 #[test]
 fn database_size_needs_connect_or_read_all_stats() {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE ROLE plain; REVOKE CONNECT ON DATABASE postgres FROM public; SET ROLE plain").expect("role");
     let size = "SELECT pg_database_size('postgres')";
     for sql in [size, "SELECT pg_database_size(oid) FROM pg_database WHERE datname = 'postgres'"] {

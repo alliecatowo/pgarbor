@@ -1,11 +1,9 @@
 //! Causes found by PostgreSQL's plpgsql-area test files. Values and errors are PostgreSQL 18.6's.
 use crate::support::*;
-use pgarbor::Database;
 
 #[test]
 fn a_kept_plan_is_dropped_with_the_view_or_regclass_it_names() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int); INSERT INTO t VALUES (2)");
     execute(&mut s, "CREATE VIEW v AS SELECT a FROM t; PREPARE pv AS SELECT * FROM v");
     assert_eq!(seen(&mut s, "EXECUTE pv"), "2");
@@ -19,8 +17,7 @@ fn a_kept_plan_is_dropped_with_the_view_or_regclass_it_names() {
 
 #[test]
 fn a_cursor_of_its_transaction_runs_its_query_as_it_is_fetched() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "BEGIN; DECLARE c CURSOR FOR SELECT 1/(2-x) FROM generate_series(1,3) x");
     assert_eq!(seen(&mut s, "FETCH 1 FROM c"), "1");
     let error = s.simple_query("FETCH 1 FROM c").expect_err("fetch");
@@ -29,8 +26,7 @@ fn a_cursor_of_its_transaction_runs_its_query_as_it_is_fetched() {
 
 #[test]
 fn a_cursor_argument_after_a_named_one_takes_its_own_place() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE FUNCTION f(int, int) RETURNS int LANGUAGE plpgsql AS $$ DECLARE c1 CURSOR (p1 int, p2 int) FOR \
@@ -48,8 +44,7 @@ fn a_cursor_argument_after_a_named_one_takes_its_own_place() {
 
 #[test]
 fn a_regclass_name_in_a_missing_schema_is_a_missing_schema() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let mut error = |sql: &str| {
         let e = s.simple_query(sql).expect_err("regclass");
         (e.sqlstate.code().to_string(), e.message.clone())
@@ -67,8 +62,7 @@ fn a_regclass_name_in_a_missing_schema_is_a_missing_schema() {
 
 #[test]
 fn a_routine_signature_in_a_missing_function_error_names_bpchar_as_character() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE FUNCTION g(text) RETURNS int LANGUAGE sql AS 'SELECT 1'");
     let error = s.simple_query("COMMENT ON FUNCTION g(bpchar, integer) IS 'x'").expect_err("comment");
     assert_eq!(

@@ -1,14 +1,12 @@
 //! A semijoin with at most one row on its right side for each on the left is an inner join (PG 18.7
 //! `reduce_unique_semijoins`).
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
 use support::*;
 
 #[test]
 fn a_semijoin_over_a_unique_key_is_an_inner_join() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE it(a int PRIMARY KEY, b int); CREATE TABLE iu(a int PRIMARY KEY, b int);
          INSERT INTO it SELECT g, g % 7 FROM generate_series(1, 2000) g;
@@ -27,8 +25,7 @@ fn a_semijoin_over_a_unique_key_is_an_inner_join() {
 
 #[test]
 fn uniqueness_is_judged_by_the_collation_of_the_comparison() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
          CREATE TABLE r(a text PRIMARY KEY); INSERT INTO r VALUES ('a'), ('A'), ('b');

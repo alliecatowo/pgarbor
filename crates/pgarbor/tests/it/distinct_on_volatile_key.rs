@@ -3,14 +3,12 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn a_shared_volatile_key_is_computed_once_per_row() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (x int4)");
     execute(&mut s, "INSERT INTO t VALUES (1), (2), (3)");
     execute(&mut s, "CREATE SEQUENCE sq");

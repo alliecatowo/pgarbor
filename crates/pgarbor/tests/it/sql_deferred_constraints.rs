@@ -6,10 +6,7 @@ use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
 use support::{execute, rows, session};
 
-fn code(s: &mut Session, sql: &str) -> (String, String) {
-    let e = s.simple_query(sql).expect_err(sql);
-    (e.sqlstate.code().to_string(), e.message.clone())
-}
+use crate::support::error_pair as code;
 
 fn count(s: &mut Session, sql: &str) -> i64 {
     match rows(s, sql)[0][0] {
@@ -19,8 +16,7 @@ fn count(s: &mut Session, sql: &str) -> i64 {
 }
 
 fn setup() -> (Database, Session) {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE p(id int PRIMARY KEY);
@@ -177,8 +173,7 @@ fn tables_with_pending_events_cannot_be_altered() {
 
 #[test]
 fn naming_a_constraint_takes_no_transaction_snapshot() {
-    let db = pgarbor::Database::in_memory().unwrap();
-    let mut s = crate::support::session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE p(id int primary key)",
         "CREATE TABLE c(id int, CONSTRAINT c_fk FOREIGN KEY (id) REFERENCES p DEFERRABLE)",
@@ -193,8 +188,7 @@ fn naming_a_constraint_takes_no_transaction_snapshot() {
 
 #[test]
 fn a_caught_error_keeps_the_calling_statements_foreign_key_checks() {
-    let db = Database::in_memory().expect("database");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE p(id int PRIMARY KEY);
@@ -219,8 +213,7 @@ fn a_caught_error_keeps_the_calling_statements_foreign_key_checks() {
 
 #[test]
 fn a_key_that_only_compares_equal_still_cascades() {
-    let db = pgarbor::Database::in_memory().expect("create");
-    let mut s = db.session("main", pgarbor::SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE pk(k numeric primary key); CREATE TABLE f(k numeric REFERENCES pk ON UPDATE CASCADE);
          CREATE TABLE ip(k interval primary key); CREATE TABLE i(k interval REFERENCES ip ON UPDATE CASCADE);

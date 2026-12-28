@@ -10,8 +10,7 @@ fn text(s: &mut Session, sql: &str) -> String {
 
 #[test]
 fn acldefault_answers_for_every_object_kind() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for (kind, acl) in [
         ("c", "{}"),
         ("r", "{99999=arwdDxtm/99999}"),
@@ -35,8 +34,7 @@ fn acldefault_answers_for_every_object_kind() {
 
 #[test]
 fn aclitems_compare_by_grantee_grantor_and_privileges() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for (sql, value) in [
         ("makeaclitem(0, 10, 'SELECT', false) = '=r/postgres'::aclitem", "true"),
         ("makeaclitem(0, 10, 'SELECT', true) = '=r/postgres'::aclitem", "false"),

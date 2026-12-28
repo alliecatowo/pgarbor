@@ -2,13 +2,11 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, seen, session};
+use support::{execute, seen};
 
 #[test]
 fn secured_tables_keep_their_columns_and_policies_may_not_recurse() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE ROLE u",
         "CREATE TABLE t(a int PRIMARY KEY, b int, d int, vg int GENERATED ALWAYS AS (a * 3) VIRTUAL)",

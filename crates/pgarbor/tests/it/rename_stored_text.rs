@@ -4,11 +4,10 @@ use crate::support;
 
 use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 fn renamed() -> (Database, pgarbor::Session) {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int, b text CONSTRAINT b_set CHECK (b <> ''))");
     execute(&mut s, "CREATE VIEW v AS SELECT a, b AS b FROM t");
     execute(&mut s, "ALTER TABLE t RENAME COLUMN b TO bb");
@@ -37,8 +36,7 @@ fn column_rename_rewrites_check_constraint() {
 #[test]
 fn column_rename_rewrites_every_stored_expression() {
     let (_db, mut s) = {
-        let db = Database::in_memory().expect("create");
-        let s = session(&db, "main");
+        let (db, s) = crate::support::open_main();
         (db, s)
     };
     execute(&mut s, "CREATE TABLE u(k text)");
@@ -76,8 +74,7 @@ fn policy_sublink_rewrite_survives_from_inside_the_table_name() {
 
 #[test]
 fn domain_check_survives_a_function_rename() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE FUNCTION pos(int) RETURNS bool LANGUAGE sql AS 'SELECT $1 > 0'");
     execute(&mut s, "CREATE DOMAIN d AS int CHECK (pos(VALUE))");
     execute(&mut s, "ALTER FUNCTION pos(int) RENAME TO positive");
@@ -91,8 +88,7 @@ fn domain_check_survives_a_function_rename() {
 
 #[test]
 fn column_rename_keeps_create_table_check_usable() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int CHECK (a > 0), b int, CHECK (a < b))");
     execute(&mut s, "ALTER TABLE t RENAME a TO x");
     execute(&mut s, "INSERT INTO t VALUES (1, 2)");
@@ -106,8 +102,7 @@ fn column_rename_keeps_create_table_check_usable() {
 
 #[test]
 fn column_rename_keeps_create_table_partition_key_usable() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int) PARTITION BY RANGE ((a + 1))");
     execute(&mut s, "CREATE TABLE t1 PARTITION OF t FOR VALUES FROM (0) TO (10)");
     execute(&mut s, "ALTER TABLE t RENAME a TO x");
@@ -118,8 +113,7 @@ fn column_rename_keeps_create_table_partition_key_usable() {
 
 #[test]
 fn partition_key_columns_cannot_be_dropped_or_retyped() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int, b int, c int) PARTITION BY RANGE (c, (a + 1))");
     for column in ["a", "c"] {
         for (verb, action) in [("drop", "DROP COLUMN"), ("alter", "ALTER COLUMN")] {
@@ -138,8 +132,7 @@ fn partition_key_columns_cannot_be_dropped_or_retyped() {
 
 #[test]
 fn column_rename_respects_parents_outside_the_renamed_tree() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE p(a int)");
     execute(&mut s, "CREATE TABLE q(a int)");
     execute(&mut s, "CREATE TABLE c() INHERITS (p, q)");
@@ -162,8 +155,7 @@ fn column_rename_respects_parents_outside_the_renamed_tree() {
 
 #[test]
 fn indexdef_qualifies_an_operator_class_hidden_by_an_earlier_schema() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for schema in ["s1", "s2"] {
         execute(&mut s, &format!("CREATE SCHEMA {schema}"));
         execute(

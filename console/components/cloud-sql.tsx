@@ -3,6 +3,8 @@
 import { useState } from "react";
 import { ArrowLeft, Cloud, GitBranch, Plus, Play, Save } from "lucide-react";
 import dynamic from "next/dynamic";
+import { ReviewDecision, type Review } from "./preview-reviews";
+import { previewLabel, type Preview } from "./cloud-previews";
 import CloudActivity from "./cloud-activity";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -33,9 +35,17 @@ export async function execute(
   save = false,
   change?: Change,
   editor?: string,
+  preview?: string,
+  review?: string,
 ) {
   const response = await fetch(
-    editor ? "/api/free/teams/query" : "/api/free/workspace/query",
+    review
+      ? "/api/free/reviews/query"
+      : preview
+        ? "/api/free/previews/query"
+        : editor
+          ? "/api/free/teams/query"
+          : "/api/free/workspace/query",
     {
       method: "POST",
       headers: {
@@ -43,9 +53,25 @@ export async function execute(
         "x-workspace-owner": owner,
         "x-revision": String(revision),
       },
-      body: JSON.stringify({ branch, sql, save, change, editor }),
+      body: JSON.stringify({
+        branch,
+        sql,
+        save,
+        change,
+        editor,
+        preview,
+        review,
+      }),
     },
   );
+  if (review && [403, 409].includes(response.status))
+    throw Error(
+      "This review ended or the preview changed. Copy your SQL and refresh teams.",
+    );
+  if (preview && response.status === 409)
+    throw Error(
+      "Preview changed or expired. Copy your SQL and reopen Database previews.",
+    );
   if (editor && response.status === 403)
     throw Error("Editing access ended. Copy your SQL before leaving.");
   if (editor && response.status === 409)
@@ -78,12 +104,21 @@ export default function CloudSql({
   name,
   initial,
   shared,
+  preview,
 }: {
-  shared?: { id: string; owner: string; team: string; expires: number };
+  preview?: Preview;
+  shared?: {
+    review?: Review;
+    id: string;
+    owner: string;
+    team: string;
+    expires: number;
+  };
   owner: string;
   name: string;
   initial: State;
 }) {
+  const review = shared?.review;
   const [state, setState] = useState(initial);
   const [branch, pick] = useState("main");
   const [text, edit] = useState(
@@ -104,15 +139,29 @@ export default function CloudSql({
     change?: Change,
     source = branch,
   ) {
-    if (busy || (!change && !sql.trim())) return;
+    if (busy || (review && save) || (!change && !sql.trim())) return;
+    if (
+      preview &&
+      change &&
+      !confirm(
+        "Changing this preview ends any reviews and clears feedback. Continue?",
+      )
+    )
+      return;
     if (
       save &&
       !change &&
       !confirm(
         "Run the full editor and save changes to " +
-          (shared ? shared.owner + " / " + name + " / " : "") +
+          (preview
+            ? previewLabel(preview) + " / "
+            : shared
+              ? shared.owner + " / " + name + " / "
+              : "") +
           branch +
-          "? This may expire the oldest previous save.",
+          (preview
+            ? "? This ends any reviews and clears feedback. Preview saves have no undo."
+            : "? This may expire the oldest previous save."),
       )
     )
       return;
@@ -129,7 +178,9 @@ export default function CloudSql({
         sql,
         save,
         change,
-        shared?.id,
+        review ? undefined : shared?.id,
+        preview?.id,
+        review?.id,
       );
       setState({
         ...state,
@@ -180,7 +231,11 @@ export default function CloudSql({
           <Button
             variant="outline"
             disabled={busy}
-            onClick={() => location.reload()}
+            onClick={() =>
+              location.assign(
+                preview ? "/console?preview=" + preview.id : "/console",
+              )
+            }
           >
             <ArrowLeft />
             Projects
@@ -208,63 +263,67 @@ export default function CloudSql({
               ))}
             </select>
           </label>
-          <Button
-            variant="outline"
-            disabled={busy}
-            onClick={() => {
-              rename("");
-              open(true);
-            }}
-          >
-            <Plus />
-            New branch
-          </Button>
-          <Dialog open={creating} onOpenChange={open}>
-            <DialogContent>
-              <DialogHeader>
-                <DialogTitle>New branch</DialogTitle>
-                <DialogDescription className="break-all">
-                  Start from the last saved state of {branch}. This uses one
-                  request and may expire the oldest save. Editor text carries
-                  over without running.
-                </DialogDescription>
-              </DialogHeader>
-              <form
-                className="grid gap-3"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (busy || duplicate) return;
-                  open(false);
-                  void run("", true, { kind: "fork", name: candidate });
+          {!review && (
+            <>
+              <Button
+                variant="outline"
+                disabled={busy}
+                onClick={() => {
+                  rename("");
+                  open(true);
                 }}
               >
-                <label className="grid gap-2">
-                  Branch name
-                  <Input
-                    required
-                    value={candidate}
-                    onChange={(e) => rename(e.target.value)}
-                    placeholder="ticket-pricing"
-                    maxLength={64}
-                    pattern="[a-zA-Z0-9_][a-zA-Z0-9_.\-]{0,63}"
-                    title="Start with a letter, digit or underscore. Dots and dashes are also allowed after that."
-                  />
-                </label>
-                {duplicate && (
-                  <p role="alert" className="text-destructive">
-                    That branch already exists.
-                  </p>
-                )}
-                <Button
-                  type="submit"
-                  disabled={busy || duplicate || !candidate}
-                >
-                  Create branch
-                </Button>
-              </form>
-            </DialogContent>
-          </Dialog>
-          {!shared && (
+                <Plus />
+                New branch
+              </Button>
+              <Dialog open={creating} onOpenChange={open}>
+                <DialogContent>
+                  <DialogHeader>
+                    <DialogTitle>New branch</DialogTitle>
+                    <DialogDescription className="break-all">
+                      Start from the last saved state of {branch}. This uses one
+                      request{preview ? "" : " and may expire the oldest save"}.
+                      Editor text carries over without running.
+                    </DialogDescription>
+                  </DialogHeader>
+                  <form
+                    className="grid gap-3"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (busy || duplicate) return;
+                      open(false);
+                      void run("", true, { kind: "fork", name: candidate });
+                    }}
+                  >
+                    <label className="grid gap-2">
+                      Branch name
+                      <Input
+                        required
+                        value={candidate}
+                        onChange={(e) => rename(e.target.value)}
+                        placeholder="ticket-pricing"
+                        maxLength={64}
+                        pattern="[a-zA-Z0-9_][a-zA-Z0-9_.\-]{0,63}"
+                        title="Start with a letter, digit or underscore. Dots and dashes are also allowed after that."
+                      />
+                    </label>
+                    {duplicate && (
+                      <p role="alert" className="text-destructive">
+                        That branch already exists.
+                      </p>
+                    )}
+                    <Button
+                      type="submit"
+                      disabled={busy || duplicate || !candidate}
+                    >
+                      Create branch
+                    </Button>
+                  </form>
+                </DialogContent>
+              </Dialog>
+            </>
+          )}
+          {!shared && !preview && (
             <CloudActivity
               revision={state.revision}
               owner={owner}
@@ -275,7 +334,23 @@ export default function CloudSql({
             {state.remaining} requests left today · UTC
           </small>
         </header>
-        {shared && (
+        {preview && (
+          <div className="rounded-lg border border-emerald-300 bg-emerald-50 p-3 text-sm break-all">
+            <b>Private preview · {previewLabel(preview)}</b> · From save{" "}
+            {preview.source_revision}. Changes stay in this copy until{" "}
+            {new Date(preview.expires * 1000).toLocaleString()}. Download it
+            from Database previews before expiry.
+          </div>
+        )}
+        {review && shared && (
+          <div className="rounded-lg border border-indigo-300 bg-indigo-50 p-3 text-sm break-all">
+            <b>Preview review · {shared.team}</b> · {shared.owner} shared
+            revision {review.revision} until{" "}
+            {new Date(shared.expires * 1000).toLocaleString()}. All writes are
+            discarded.
+          </div>
+        )}
+        {shared && !review && (
           <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm break-all">
             <b>Team editor · {shared.team}</b> · {shared.owner} owns this
             project. Saving changes their database. Access ends{" "}
@@ -289,8 +364,9 @@ export default function CloudSql({
               Cloud SQL
             </h1>
             <p className="text-sm text-muted-foreground">
-              Each run starts from the saved branch. Run discards writes. Run
-              &amp; save applies the full editor in one update.
+              {review
+                ? "Test SQL against this revision. Each run starts from a fresh copy."
+                : "Each run starts from the saved branch. Run discards writes. Run & save applies the full editor in one update."}
             </p>
           </div>
           <Editor
@@ -314,13 +390,15 @@ export default function CloudSql({
               <Play />
               Run
             </Button>
-            <Button
-              disabled={busy || !text.trim()}
-              onClick={() => void run(text, true)}
-            >
-              <Save />
-              Run &amp; save
-            </Button>
+            {!review && (
+              <Button
+                disabled={busy || !text.trim()}
+                onClick={() => void run(text, true)}
+              >
+                <Save />
+                Run &amp; save
+              </Button>
+            )}
           </div>
         </div>
         <div className="min-w-0 rounded-xl border bg-white overflow-auto p-4 shadow-sm">
@@ -356,19 +434,23 @@ export default function CloudSql({
             </p>
           )}
         </div>
-        <div className="min-w-0">
-          <Snapshots
-            cloud
-            branches={state.directory}
-            active={branch}
-            disabled={busy}
-            inTransaction={false}
-            save={(name) => void run("", true, { kind: "snapshot", name })}
-            restore={({ branch: source, label }, name) =>
-              void run("", true, { kind: "restore", name, label }, source)
-            }
-          />
-        </div>
+        {review ? (
+          <ReviewDecision owner={owner} review={review} />
+        ) : (
+          <div className="min-w-0">
+            <Snapshots
+              cloud
+              branches={state.directory}
+              active={branch}
+              disabled={busy}
+              inTransaction={false}
+              save={(name) => void run("", true, { kind: "snapshot", name })}
+              restore={({ branch: source, label }, name) =>
+                void run("", true, { kind: "restore", name, label }, source)
+              }
+            />
+          </div>
+        )}
       </section>
     </main>
   );

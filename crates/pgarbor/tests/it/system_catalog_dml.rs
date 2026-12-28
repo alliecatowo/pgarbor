@@ -9,9 +9,7 @@ use pgarbor::{Database, OpenOptions, Session};
 use pgarbor_fault::{FaultPlan, FaultVfs};
 use pgarbor_types::Datum;
 
-fn code(s: &mut Session, sql: &str) -> String {
-    s.simple_query(sql).expect_err(sql).sqlstate.code().to_string()
-}
+use crate::support::error_code as code;
 
 fn count(s: &mut Session, sql: &str) -> usize {
     rows(s, sql).len()
@@ -22,8 +20,7 @@ const VIEW_DEPENDENCY: &str = "DELETE FROM pg_depend WHERE objid = (SELECT oid F
 
 #[test]
 fn a_deleted_dependency_is_not_followed() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int, b int); CREATE VIEW v AS SELECT a, b FROM t");
     assert_eq!(code(&mut s, "ALTER TABLE t DROP COLUMN b"), "2BP01");
     execute(&mut s, "BEGIN");
@@ -49,8 +46,7 @@ fn a_deleted_dependency_is_not_followed() {
 
 #[test]
 fn updated_columns_take_effect_and_bad_values_are_refused() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE ROLE r; CREATE TABLE t (a int NOT NULL); CREATE TYPE e AS ENUM ('x'); \
         CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE INDEX i ON t (a)");
 

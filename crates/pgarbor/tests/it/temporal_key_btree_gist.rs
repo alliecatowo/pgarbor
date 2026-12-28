@@ -1,12 +1,10 @@
 //! `WITHOUT OVERLAPS` keys with scalar columns of `btree_gist` (expected values from PostgreSQL 18.6).
-use pgarbor::Database;
 
-use crate::support::{execute, session};
+use crate::support::execute;
 
 #[test]
 fn scalar_key_column_takes_the_btree_equality_strategy() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE EXTENSION btree_gist");
     execute(s, "CREATE TABLE w(id int, valid int4range, PRIMARY KEY (id, valid WITHOUT OVERLAPS))");

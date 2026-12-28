@@ -1,12 +1,10 @@
 //! The index searches of foreign key checks and of ON CONFLICT count as scans, as in PostgreSQL.
 use crate::support;
-use pgarbor::Database;
-use support::{execute, seen, session};
+use support::{execute, seen};
 
 #[test]
 fn foreign_key_checks_and_arbiters_are_counted() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE pa(id int PRIMARY KEY)");
     execute(s, "CREATE TABLE ch(p int REFERENCES pa)");

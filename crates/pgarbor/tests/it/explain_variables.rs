@@ -1,7 +1,7 @@
 //! Expressions that EXPLAIN reads by position, and columns of generated values that change type. Every expected line is
 //! recorded from PostgreSQL 18.6.
 use crate::support::*;
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
 
 fn lines(s: &mut Session, sql: &str) -> Vec<String> {
@@ -14,8 +14,7 @@ fn lines(s: &mut Session, sql: &str) -> Vec<String> {
 
 #[test]
 fn conflict_filter_names_the_proposed_row() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE it(key int4, fruit text); CREATE UNIQUE INDEX it_key_idx ON it(key)");
     let plan = lines(
         &mut s,
@@ -36,8 +35,7 @@ fn conflict_filter_names_the_proposed_row() {
 
 #[test]
 fn members_of_a_partitioned_table_use_the_names_of_the_query() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE part(a int, b int) PARTITION BY LIST (a);
@@ -60,8 +58,7 @@ fn members_of_a_partitioned_table_use_the_names_of_the_query() {
 
 #[test]
 fn a_generated_column_changes_type_but_takes_no_using() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE g(a int, x int GENERATED ALWAYS AS (a * 2) STORED); INSERT INTO g(a) VALUES (3)");
     execute(&mut s, "ALTER TABLE g ALTER COLUMN x TYPE numeric");
     assert_eq!(rows(&mut s, "SELECT x::text FROM g"), [[Datum::Text("6".into())]]);

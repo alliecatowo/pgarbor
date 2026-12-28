@@ -3,13 +3,11 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, seen, session};
+use support::{execute, seen};
 
 #[test]
 fn rows_are_routed_by_the_row_of_the_partitioned_table() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "create table wr(a int, b int) partition by range ((wr))");
     execute(&mut s, "create table wr1 partition of wr for values from ('(0,0)') to ('(10,0)')");
     execute(&mut s, "create table wr2(b int, a int)");
@@ -36,8 +34,7 @@ fn rows_are_routed_by_the_row_of_the_partitioned_table() {
 
 #[test]
 fn a_whole_row_inside_a_key_expression_is_the_parent_row() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "create table n(a int, b int) partition by list ((n is null))");
     execute(&mut s, "create table nt(b int, a int)");
     execute(&mut s, "alter table n attach partition nt for values in (true)");
@@ -50,8 +47,7 @@ fn a_whole_row_inside_a_key_expression_is_the_parent_row() {
 
 #[test]
 fn bounds_of_rows_follow_added_and_dropped_columns() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "create table wl(a int, b int, c int) partition by list ((wl))");
     execute(&mut s, "create table wl1 partition of wl for values in ('(1,2,3)', '(,,)', null)");
     execute(&mut s, "alter table wl drop column b");
@@ -70,8 +66,7 @@ fn bounds_of_rows_follow_added_and_dropped_columns() {
 
 #[test]
 fn a_detached_partition_keeps_its_bound_as_a_check_constraint() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "create table wr(a int, b int) partition by range ((wr))");
     execute(&mut s, "create table wr1(b int, a int)");
     execute(&mut s, "alter table wr attach partition wr1 for values from ('(0,0)') to ('(10,0)')");
@@ -86,8 +81,7 @@ fn a_detached_partition_keeps_its_bound_as_a_check_constraint() {
 
 #[test]
 fn a_null_test_of_a_row_key_prunes_as_in_postgresql() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "create table wl(a int, b int) partition by list ((wl))");
     execute(&mut s, "create table wl1 partition of wl for values in ('(,)')");
     execute(&mut s, "create table wl2 partition of wl for values in (null)");
@@ -98,8 +92,7 @@ fn a_null_test_of_a_row_key_prunes_as_in_postgresql() {
 
 #[test]
 fn the_whole_row_of_a_partition_is_read_as_a_row_of_the_table_queried() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "create table p(a int, b int) partition by list (a)");
     execute(&mut s, "create table p1(b int, a int)");
     execute(&mut s, "alter table p attach partition p1 for values in (1)");
@@ -117,8 +110,7 @@ fn the_whole_row_of_a_partition_is_read_as_a_row_of_the_table_queried() {
 
 #[test]
 fn a_cast_of_a_converted_whole_row_reads_the_converted_row() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "create table t(a int, b text, c int) partition by list (a)");
     execute(&mut s, "create table t1(c int, b text, a int)");
     execute(&mut s, "alter table t attach partition t1 for values in (1, 2)");
@@ -135,8 +127,7 @@ fn a_cast_of_a_converted_whole_row_reads_the_converted_row() {
 
 #[test]
 fn whole_rows_convert_from_every_level_and_from_either_parent() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "create table q1(a int, b text)");
     execute(&mut s, "create table q2(b text, d int)");
     execute(&mut s, "create table ch(e int) inherits (q1, q2)");

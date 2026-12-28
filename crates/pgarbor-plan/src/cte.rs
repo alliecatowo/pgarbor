@@ -38,7 +38,7 @@
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::binder::rule_walk;
 use pgarbor_sql::ir::{
-    BoundCte, BoundExpr, BoundQuery, CteBody, ExprKind, FrameBound, FromItem, OutputColumn, QueryBody,
+    BoundCte, BoundExpr, BoundQuery, BoundSelect, CteBody, ExprKind, FrameBound, FromItem, OutputColumn, QueryBody,
     RangeKind, SetOpKind,
 };
 use pgarbor_types::catalog_data::Volatility;
@@ -260,6 +260,52 @@ pub fn plan_cte_reference(st: &mut PlannerState, kind: &RangeKind) -> Result<(Sc
             }
         }
     }
+}
+
+/// Replace `RangeKind::Cte` entries whose CTE decision is `Decision::Inline` and whose body is a
+/// self-contained `SELECT` (no outer column references, no nested CTE references) with
+/// `RangeKind::Subquery`, matching PG 18.7 `inline_cte` running before `pull_up_subqueries`.
+pub(crate) fn inline_simple_ctes(st: &PlannerState, sel: &BoundSelect) -> Option<BoundSelect> {
+    if st.cte_scopes.is_empty() {
+        return None;
+    }
+    let n = st.cte_scopes.len();
+    let mut out: Option<BoundSelect> = None;
+    for (idx, entry) in sel.range_table.iter().enumerate() {
+        let RangeKind::Cte { cte_index, levels_up, recursive_self: false, .. } = &entry.kind else {
+            continue;
+        };
+        let lu = *levels_up as usize;
+        if lu >= n {
+            continue;
+        }
+        let depth = n - 1 - lu;
+        let scope = &st.cte_scopes[depth].ctes;
+        let Some(cte) = scope.get(*cte_index as usize) else {
+            continue;
+        };
+        if decide(cte) != Decision::Inline {
+            continue;
+        }
+        let CteBody::Query(body) = &cte.body else {
+            continue;
+        };
+        if !matches!(&body.body, QueryBody::Select(s) if s.from.is_empty()) || !body.ctes.is_empty() || reads_outer(body) || has_cte_ref(body) {
+            continue;
+        }
+        let target = out.get_or_insert_with(|| sel.clone());
+        target.range_table[idx].kind = RangeKind::Subquery { query: Box::new(body.as_ref().clone()) };
+    }
+    out
+}
+
+fn has_cte_ref(q: &BoundQuery) -> bool {
+    if let QueryBody::Select(sel) = &q.body {
+        if sel.range_table.iter().any(|rte| matches!(rte.kind, RangeKind::Cte { .. })) {
+            return true;
+        }
+    }
+    child_queries(q).into_iter().any(has_cte_ref)
 }
 
 // ---------------------------------------------------------------------------------------------

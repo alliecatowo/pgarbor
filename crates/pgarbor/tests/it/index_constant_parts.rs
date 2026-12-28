@@ -1,10 +1,8 @@
 //! What is constant in an index expression or predicate is evaluated when the index is created.
-use pgarbor::{Database, SessionOptions};
 
 #[test]
 fn create_index_evaluates_constant_parts_without_rows() {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE TABLE t(id int); CREATE FUNCTION boom() RETURNS bool IMMUTABLE LANGUAGE plpgsql \
          AS $$ BEGIN RAISE EXCEPTION 'boom'; END $$",
@@ -27,8 +25,7 @@ fn create_index_evaluates_constant_parts_without_rows() {
 /// the index does not run them as superuser, and an unqualified call of a user function does not resolve.
 #[test]
 fn create_index_runs_user_functions_as_the_owner_restricted() {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query(
         "CREATE ROLE zz_rv_alice; CREATE TABLE t(id int); ALTER TABLE t OWNER TO zz_rv_alice; \
          CREATE FUNCTION grab() RETURNS void LANGUAGE sql AS 'ALTER ROLE zz_rv_alice SUPERUSER'; \
@@ -45,8 +42,7 @@ fn create_index_runs_user_functions_as_the_owner_restricted() {
 /// A simple `CASE` operand is the value of `CaseTestValue` inside its arms, not a `CaseTestValue` outside a CASE.
 #[test]
 fn create_index_simple_case_reads_its_own_operand() {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE t(id int)").expect("setup");
     for sql in [
         "CREATE INDEX ON t((CASE id WHEN 1 THEN 2 ELSE 3 END))",
@@ -63,8 +59,7 @@ fn create_index_simple_case_reads_its_own_operand() {
 /// COALESCE, and a domain coercion (`CoerceToDomain` is checked at execution, not at index creation).
 #[test]
 fn create_index_does_not_evaluate_what_pg_does_not_fold() {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE t(id int); CREATE DOMAIN pos AS int CHECK (value > 0)").expect("setup");
     for sql in [
         "CREATE INDEX ON t(id) WHERE id > 1 OR true OR id = 1/0",
@@ -78,8 +73,7 @@ fn create_index_does_not_evaluate_what_pg_does_not_fold() {
 /// A constant arm that is TRUE is taken, and its result is folded even when no row is there.
 #[test]
 fn create_index_folds_the_arm_that_is_always_taken() {
-    let db = Database::in_memory().expect("database");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE t(id int)").expect("setup");
     let error = s.simple_query("CREATE INDEX ON t((CASE WHEN true THEN 1/0 ELSE id END))").err().expect("taken arm");
     assert_eq!(error.sqlstate.code(), "22012");

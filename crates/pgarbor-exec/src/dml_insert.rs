@@ -174,6 +174,7 @@ pub(crate) fn store_new_row_with(
     constraints::check_routed_wco_system(ex, td)?;
     constraints::check_stored_wco(ex, td, rowid, row, WcoKind::ViewCheck)?;
     ex.cx.stmt.rows_modified += 1;
+    crate::ddl_repl::record_logical_insert(ex, td, row);
     Ok(rowid)
 }
 
@@ -213,6 +214,7 @@ pub(crate) fn store_speculative_row(
     constraints::check_routed_wco_system(ex, td)?;
     constraints::check_stored_wco(ex, td, rowid, row, WcoKind::ViewCheck)?;
     ex.cx.stmt.rows_modified += 1;
+    crate::ddl_repl::record_logical_insert(ex, td, row);
     Ok(Some(rowid))
 }
 
@@ -993,7 +995,7 @@ pub(crate) fn insert_rows_bulk(
     if n == 0 {
         return Ok(Some(0));
     }
-    if n < BULK_INSERT_MIN {
+    if n < BULK_INSERT_MIN || crate::ddl_repl::has_logical_slots(ex) {
         return Ok(None);
     }
     // Check concurrent key locks on the table and every index prefix before touching sequences.

@@ -1,11 +1,10 @@
 //! CREATE TABLE ... LIKE behavior the recorded cases do not reach (checked against PostgreSQL 18.6).
 
-use pgarbor::{Database, SessionOptions, StatementResult};
+use pgarbor::StatementResult;
 use pgarbor_types::Datum;
 
 fn last_rows(sql: &str) -> Vec<Vec<Datum>> {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     let out = s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
     match out.last().map(|r| &r.result) {
         Some(StatementResult::Rows { rows, .. }) => rows.clone(),
@@ -49,8 +48,7 @@ fn excluded_options_copy_only_columns() {
 
 #[test]
 fn clause_errors_and_if_not_exists() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE s (x int PRIMARY KEY); CREATE TABLE t (y int); CREATE ROLE bob; GRANT CREATE ON SCHEMA public TO bob")
         .expect("setup");
     // The existing table is reported before the missing source is looked up.

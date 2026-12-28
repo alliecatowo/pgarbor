@@ -2,14 +2,12 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn null_and_prefix_conditions_return_the_filtered_rows() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a text COLLATE \"C\", b int)");
     execute(&mut s, "INSERT INTO t VALUES ('ab', 1), ('abc', 2), ('ac', 3), (NULL, 4)");
     execute(&mut s, "CREATE INDEX ON t(a)");
@@ -20,8 +18,7 @@ fn null_and_prefix_conditions_return_the_filtered_rows() {
 
 #[test]
 fn arbiter_predicate_need_only_imply_the_index_predicate() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a int, b int)");
     execute(&mut s, "CREATE UNIQUE INDEX ON t(a) WHERE b > 0");
     execute(&mut s, "INSERT INTO t VALUES (1, 10)");
@@ -31,8 +28,7 @@ fn arbiter_predicate_need_only_imply_the_index_predicate() {
 
 #[test]
 fn a_user_operator_named_like_a_pattern_match_bounds_no_index_scan() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(a text COLLATE \"C\")");
     execute(&mut s, "INSERT INTO t VALUES ('abc'), ('xyz')");
     execute(&mut s, "CREATE INDEX ON t(a)");

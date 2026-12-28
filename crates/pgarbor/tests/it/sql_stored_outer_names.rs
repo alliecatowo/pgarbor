@@ -8,8 +8,7 @@ use pgarbor_types::Datum;
 use support::{execute, rows, session};
 
 fn database(setup: &[&str]) -> (Database, Session) {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     for sql in setup {
         execute(&mut s, sql);
     }
@@ -32,12 +31,7 @@ fn ints(s: &mut Session, sql: &str) -> Vec<Vec<i64>> {
     rows(s, sql).iter().map(|r| r.iter().map(int).collect()).collect()
 }
 
-fn text(s: &mut Session, sql: &str) -> String {
-    match &rows(s, sql)[0][0] {
-        Datum::Text(t) => t.to_string(),
-        other => panic!("{sql}: {other:?}"),
-    }
-}
+use crate::support::text_cell as text;
 
 #[test]
 fn views_keep_the_qualifier_of_outer_columns() {

@@ -1,12 +1,11 @@
 //! The rows a rule's action reads show in `EXPLAIN` as in PostgreSQL 18.7, which has no sub-query of OLD and NEW.
 
-use pgarbor::{Database, SessionOptions, StatementResult};
+use pgarbor::StatementResult;
 use pgarbor_types::Datum;
 
 #[test]
 fn a_rule_action_names_no_sub_query_of_its_own() {
-    let db = Database::in_memory().unwrap();
-    let mut s = db.session("main", SessionOptions::default()).unwrap();
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("create table hd(n text primary key, c text); create view hats as select * from hd").unwrap();
     s.simple_query("create rule up as on insert to hats do instead insert into hd values (new.n, new.c) on conflict (n) do nothing returning *").unwrap();
     let mut rows = |sql: &str| {

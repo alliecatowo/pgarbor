@@ -1,16 +1,10 @@
 //! Rows looked up by ctid. The plans are recorded from PostgreSQL 18.6.
 use crate::support;
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_types::Datum;
 use support::*;
 
-fn plan(s: &mut Session, sql: &str) -> Vec<String> {
-    let text = |row: &Vec<Datum>| match row.first() {
-        Some(Datum::Text(line)) => line.to_string(),
-        other => format!("{other:?}"),
-    };
-    rows(s, sql).iter().map(text).collect()
-}
+use crate::support::explain_first_col_lossy as plan;
 
 fn ints(s: &mut Session, sql: &str) -> Vec<Datum> {
     rows(s, sql).into_iter().flatten().collect()
@@ -18,8 +12,7 @@ fn ints(s: &mut Session, sql: &str) -> Vec<Datum> {
 
 #[test]
 fn conditions_on_ctid_become_a_tid_scan() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE tt(a int, b int); INSERT INTO tt SELECT g, g FROM generate_series(1, 1000) g").expect("table");
     let plans: [(&str, &[&str]); 6] = [
         ("ctid = '(0,1)' AND b = 2", &["Tid Scan on tt", "  TID Cond: (ctid = '(0,1)'::tid)", "  Filter: (b = 2)"]),
@@ -56,8 +49,7 @@ fn conditions_on_ctid_become_a_tid_scan() {
 
 #[test]
 fn a_tid_scan_finds_rows_that_were_updated() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE tt(a int, b int); INSERT INTO tt SELECT g, g FROM generate_series(1, 1000) g").expect("table");
     s.simple_query("UPDATE tt SET b = 0 WHERE a IN (3, 5); DELETE FROM tt WHERE a = 4").expect("changes");
     for a in [1, 3, 5, 1000] {
@@ -76,8 +68,7 @@ fn a_tid_scan_finds_rows_that_were_updated() {
 
 #[test]
 fn current_of_is_a_tid_scan() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE c(a int PRIMARY KEY, b int); INSERT INTO c VALUES (1, 1), (2, 2)").expect("table");
     s.simple_query("BEGIN; DECLARE k CURSOR FOR SELECT * FROM c; FETCH k; SET LOCAL enable_tidscan = off").expect("cursor");
     assert_eq!(

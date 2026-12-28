@@ -12,7 +12,7 @@ const label = (value) =>
 export async function teams(request, env, actor, auth, workplace) {
   const sql = (query, ...args) => env.DB.prepare(query).bind(...args);
   if (request.method === "GET") {
-    const [org, groups, members, checkpoint] = await env.DB.batch([
+    const [org, groups, members, checkpoint, reviews] = await env.DB.batch([
       sql("SELECT id,name FROM cloud_org WHERE owner=?", actor),
       sql(
         "SELECT t.id,t.name FROM cloud_team t JOIN cloud_org o ON o.id=t.org WHERE o.owner=? ORDER BY t.name",
@@ -32,12 +32,18 @@ export async function teams(request, env, actor, auth, workplace) {
         actor,
       ),
       sql("SELECT id,created FROM editor_checkpoint WHERE owner=?", actor),
+      sql(
+        "SELECT id,member,preview,revision,name,expires,decision,note,reviewed,team,reviewer FROM active_review WHERE owner=? OR recipient=? ORDER BY name,team,reviewer",
+        actor,
+        actor,
+      ),
     ]);
     return Response.json({
       checkpoint: checkpoint.results[0] ?? null,
       org: org.results[0] ?? null,
       teams: groups.results,
       members: members.results,
+      reviews: reviews.results,
     });
   }
   if (request.method !== "POST") return empty(405);
@@ -46,7 +52,10 @@ export async function teams(request, env, actor, auth, workplace) {
   const body = await request.json().catch(() => null);
   if (!body || typeof body !== "object") return empty(400);
   const { action, name, target, code, revision, password } = body;
-  if (workplace && !["code", "accept", "remove", "download"].includes(action))
+  if (
+    workplace &&
+    !["code", "accept", "remove", "download", "decision"].includes(action)
+  )
     return empty(403);
   const uuid = () => crypto.randomUUID();
   const change = async (statement) =>
@@ -138,6 +147,35 @@ export async function teams(request, env, actor, auth, workplace) {
         actor,
       ),
     );
+  if (action === "end-review")
+    return change(
+      sql(
+        "DELETE FROM preview_review WHERE id=? AND preview IN (SELECT id FROM cloud_preview WHERE owner=?)",
+        target,
+        actor,
+      ),
+    );
+  if (action === "decision") {
+    const { decision, note } = body;
+    if (
+      !["approved", "changes"].includes(decision) ||
+      typeof note !== "string" ||
+      note.length > 500 ||
+      note.includes("\u0000") ||
+      (decision === "changes" && !note.trim())
+    )
+      return empty(400);
+    return change(
+      sql(
+        `UPDATE preview_review SET decision=?, note=?, reviewed=unixepoch()
+    WHERE id=? AND recipient=? AND EXISTS(SELECT 1 FROM active_review WHERE id=preview_review.id)`,
+        decision,
+        note.trim(),
+        target,
+        actor,
+      ),
+    );
+  }
   if (action === "end-edit")
     return change(
       sql("DELETE FROM cloud_editor WHERE id=? AND owner=?", target, actor),
@@ -163,7 +201,7 @@ export async function teams(request, env, actor, auth, workplace) {
       sql("DELETE FROM cloud_org WHERE id=? AND owner=?", target, actor),
     );
   if (!Number.isSafeInteger(revision) || revision <= 0) return empty(400);
-  if (action === "share" || action === "edit") {
+  if (action === "share" || action === "edit" || action === "review") {
     if (typeof password !== "string" || !password || password.length > 128)
       return empty(400);
     if (!(await env.LINKS.limit({ key: actor })).success) return empty(429);
@@ -179,6 +217,22 @@ export async function teams(request, env, actor, auth, workplace) {
         return empty(403);
     } catch {
       return empty(403);
+    }
+    if (action === "review") {
+      if (!id(body.preview)) return empty(400);
+      return change(
+        sql(
+          `INSERT INTO preview_review(id,member,preview,recipient,revision)
+      SELECT ?,m.id,p.id,m.recipient,p.revision ${joins} JOIN live_preview p ON p.owner=o.owner
+      WHERE o.owner=? AND m.id=? AND m.accepted=1 AND p.id=? AND p.revision=?
+      ON CONFLICT DO NOTHING`,
+          uuid(),
+          actor,
+          target,
+          body.preview,
+          revision,
+        ),
+      );
     }
     if (action === "edit")
       return change(

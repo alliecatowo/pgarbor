@@ -1,11 +1,10 @@
 //! `Group Key` is printed in the sequence the planner takes the keys in (PostgreSQL 18.7).
 
-use pgarbor::{Database, SessionOptions, StatementResult};
+use pgarbor::StatementResult;
 
 #[test]
 fn group_keys_are_printed_in_the_order_of_the_input() {
-    let db = Database::in_memory().unwrap();
-    let mut s = db.session("main", SessionOptions::default()).unwrap();
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE btg (x int, y int)",
         "CREATE INDEX btg_x_y_idx ON btg (x, y)",

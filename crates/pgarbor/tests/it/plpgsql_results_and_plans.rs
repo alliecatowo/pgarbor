@@ -3,10 +3,10 @@
 
 use crate::support;
 
-use pgarbor::{Database, Session};
+use pgarbor::Session;
 use pgarbor_common::{PgError, SqlState};
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 fn failure(s: &mut Session, sql: &str) -> PgError {
     match s.simple_query(sql) {
@@ -22,8 +22,7 @@ fn define(s: &mut Session, returns: &str, body: &str) {
 
 #[test]
 fn returned_rows_must_have_the_result_types_by_position() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE p AS (a int, b text)");
     execute(&mut s, "CREATE TYPE pv AS (a int, b varchar(3))");
     let returned = "returned record type does not match expected record type";
@@ -61,8 +60,7 @@ fn returned_rows_must_have_the_result_types_by_position() {
 
 #[test]
 fn a_returned_record_must_have_the_type_modifiers_the_caller_declares() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE c AS (a varchar(5))");
     execute(&mut s, "CREATE TYPE cn AS (a varchar)");
     let returned = "returned record type does not match expected record type";
@@ -89,8 +87,7 @@ fn a_returned_record_must_have_the_type_modifiers_the_caller_declares() {
 
 #[test]
 fn domain_fields_of_a_returned_record_keep_their_type() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE DOMAIN mid AS int");
     for body in ["BEGIN RETURN row(1::mid); END", "DECLARE r record; BEGIN SELECT 1::mid AS a INTO r; RETURN r; END"] {
         define(&mut s, "record", body);
@@ -106,8 +103,7 @@ fn domain_fields_of_a_returned_record_keep_their_type() {
 
 #[test]
 fn each_trigger_of_a_function_keeps_its_own_statements() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int)");
     execute(&mut s, "CREATE TABLE log (op text, at timestamptz, started timestamptz)");
     execute(&mut s, "CREATE FUNCTION stamp() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x timestamptz; BEGIN \
@@ -128,8 +124,7 @@ fn each_trigger_of_a_function_keeps_its_own_statements() {
 
 #[test]
 fn a_kept_statement_keeps_its_constants_and_follows_catalog_and_variable_changes() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE log (who text, at timestamp)");
     execute(&mut s, "CREATE FUNCTION note(who text) RETURNS void LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log VALUES (who, 'now'); END $$");
     execute(&mut s, "CREATE FUNCTION total() RETURNS text LANGUAGE plpgsql AS $$ DECLARE n text; BEGIN SELECT count(*) || '/' || min(who) INTO n FROM log; RETURN n; END $$");
@@ -166,8 +161,7 @@ fn a_kept_statement_keeps_its_constants_and_follows_catalog_and_variable_changes
 /// the one that keeps its `transform_null_equals`.
 #[test]
 fn a_statement_analysed_again_after_a_rollback_keeps_that_setting() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (n int)");
     execute(&mut s, "INSERT INTO t VALUES (NULL)");
     execute(&mut s, "CREATE FUNCTION q() RETURNS text LANGUAGE plpgsql AS $$ DECLARE b bool; BEGIN SELECT n = NULL INTO b FROM t; RETURN coalesce(b::text, '-'); END $$");
@@ -186,8 +180,7 @@ fn a_statement_analysed_again_after_a_rollback_keeps_that_setting() {
 /// analysed again, a change to another does not.
 #[test]
 fn a_statement_over_a_transition_table_depends_on_the_triggers_table() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE t (n int)",
         "CREATE TABLE seen (id int GENERATED ALWAYS AS IDENTITY, c int)",
@@ -210,8 +203,7 @@ fn a_statement_over_a_transition_table_depends_on_the_triggers_table() {
 /// MERGE and a data change inside WITH depend on every table they read.
 #[test]
 fn a_kept_data_change_is_analysed_again_after_a_change_to_its_source() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE src (n int)",
         "INSERT INTO src VALUES (NULL)",

@@ -1,12 +1,10 @@
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn quoted_fillfactor_is_read_as_its_value() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE MATERIALIZED VIEW m1 WITH (fillfactor = '70') AS SELECT 1 AS n");
     execute(&mut s, "CREATE MATERIALIZED VIEW m2 WITH (fillfactor = $$71$$) AS SELECT 1 AS n");
     execute(&mut s, "CREATE MATERIALIZED VIEW m3 WITH (fillfactor = E'7\\062') AS SELECT 1 AS n");

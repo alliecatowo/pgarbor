@@ -29,6 +29,9 @@ const outcomes = {
 };
 type Event = {
   editor?: string;
+  reviewer?: string;
+  preview?: string;
+  repository?: string;
   team?: string;
   branch?: string;
   started: number;
@@ -250,6 +253,21 @@ export default function CloudActivity({
                       </b>
                       <div className="text-muted-foreground">
                         {timestamp(e.started)} UTC
+                        {e.repository && (
+                          <small className="block break-all">
+                            Repository · {e.repository}
+                          </small>
+                        )}
+                        {e.preview && (
+                          <small className="block break-all">
+                            Preview · {e.preview}
+                          </small>
+                        )}
+                        {e.reviewer && (
+                          <div className="break-all">
+                            Reviewer · {e.reviewer} · {e.team} / {e.branch}
+                          </div>
+                        )}
                         {e.editor && (
                           <div className="break-all">
                             Editor · {e.editor} · {e.team} / {e.branch}

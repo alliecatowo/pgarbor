@@ -38,8 +38,7 @@ fn the_first_query_after_lock_table_takes_the_snapshot() {
 
 #[test]
 fn a_lock_that_waited_sees_what_the_holder_committed() {
-    let db = Database::in_memory().unwrap();
-    let mut holder = session(&db, "main");
+    let (db, mut holder) = crate::support::open_main();
     let begin = "BEGIN ISOLATION LEVEL REPEATABLE READ";
     execute(&mut holder, "CREATE TABLE c(a int)");
     execute(&mut holder, "BEGIN");
@@ -62,8 +61,7 @@ fn a_lock_that_waited_sees_what_the_holder_committed() {
 
 #[test]
 fn lock_table_locks_what_its_name_stands_for_after_the_wait() {
-    let db = Database::in_memory().unwrap();
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     execute(&mut a, "CREATE SCHEMA s1; CREATE SCHEMA s2; CREATE TABLE s2.lk(x int)");
     execute(&mut a, "BEGIN; LOCK TABLE s2.lk");
     let waiter = [

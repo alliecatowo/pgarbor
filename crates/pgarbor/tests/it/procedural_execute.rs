@@ -1,13 +1,11 @@
 //! SQL `EXECUTE` run by PL/pgSQL (expected values from PostgreSQL 18.6).
-use pgarbor::Database;
 use pgarbor_types::Datum;
 
-use crate::support::{execute, rows, session};
+use crate::support::{execute, rows};
 
 #[test]
 fn procedural_code_executes_prepared_statements() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE t(a int)");
     execute(s, "INSERT INTO t VALUES (1), (2)");

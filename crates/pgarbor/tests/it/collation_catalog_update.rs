@@ -1,18 +1,13 @@
 //! A superuser's `UPDATE pg_collation SET collversion`. Expected errors are PostgreSQL 18.6's.
 
-use crate::support::{execute, rows, session};
-use pgarbor::{Database, Session};
+use crate::support::{execute, rows};
 use pgarbor_types::Datum;
 
-fn error(s: &mut Session, sql: &str) -> (String, String) {
-    let e = s.simple_query(sql).expect_err(sql);
-    (e.sqlstate.code().to_string(), e.message.clone())
-}
+use crate::support::error_pair as error;
 
 #[test]
 fn only_a_superuser_changes_the_stored_version() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE COLLATION c (provider = icu, locale = 'und'); CREATE ROLE r");
     let version = "SELECT collversion FROM pg_collation WHERE collname = 'c'";
     let updated = rows(&mut s, "UPDATE pg_collation SET collversion = '1.2' WHERE collname = 'c' RETURNING collversion");
@@ -33,8 +28,7 @@ fn only_a_superuser_changes_the_stored_version() {
 /// Writes to the other catalogs and to TOAST tables: who may do them, and `pg_database.datacl`.
 #[test]
 fn a_superuser_writes_catalogs_and_nobody_writes_toast_tables() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     // CREATE DATABASE cannot share a query string: that string is one transaction block.
     for sql in ["CREATE ROLE r", "CREATE DATABASE d", "GRANT ALL ON pg_class TO r"] {
         execute(&mut s, sql);

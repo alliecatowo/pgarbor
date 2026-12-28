@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { createPreview } from "./previews.mjs";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 const issuer = "https://token.actions.githubusercontent.com";
 const github = createRemoteJWKSet(new URL(issuer + "/.well-known/jwks"), {
@@ -11,14 +12,18 @@ const uuid = (value) =>
   typeof value === "string" &&
   /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
 export const connectionSQL =
-  "SELECT id,repository,repository_id,repository_owner_id,expires FROM github_access WHERE owner=?";
+  "SELECT id,repository,repository_id,repository_owner_id,expires,previews,queries FROM github_access WHERE owner=? AND expires>unixepoch() ORDER BY expires,id";
 export const consumeSQL =
   "INSERT INTO github_delivery(connection,token_id,expires) SELECT id,?,? FROM github_access WHERE id=? AND expires>unixepoch() AND (SELECT count(*) FROM github_delivery WHERE connection=github_access.id)<240 ON CONFLICT DO NOTHING RETURNING connection";
 export async function manage(request, db, owner, auth) {
-  if (request.method === "GET")
+  if (request.method === "GET") {
+    const { results } = await db.prepare(connectionSQL).bind(owner).all();
+    // Older consoles expect a single connection.
     return Response.json({
-      connection: await db.prepare(connectionSQL).bind(owner).first(),
+      connection: results[0] ?? null,
+      connections: results,
     });
+  }
   if (request.headers.get("content-type") !== "application/json")
     return deny(415);
   const body = await request.json().catch(() => null);
@@ -29,10 +34,22 @@ export async function manage(request, db, owner, auth) {
       .run();
     return deny(result.meta.changes ? 204 : 409);
   }
+  const previews = body?.previews === true || body?.previews === "on";
+  // Support the original query-only form, which sent neither permission field.
+  const queries =
+    body?.queries === true ||
+    (body?.queries === undefined && body?.previews === undefined);
   if (
     request.method !== "POST" ||
+    (!queries && !previews) ||
+    !body ||
+    (body.queries !== undefined && typeof body.queries !== "boolean") ||
+    (body.previews !== undefined &&
+      body.previews !== "on" &&
+      typeof body.previews !== "boolean") ||
     typeof body?.repository !== "string" ||
     !/^[a-zA-Z0-9-]{1,39}\/[a-zA-Z0-9_.-]{1,100}$/.test(body.repository) ||
+    [".", ".."].includes(body.repository.split("/")[1]) ||
     !numeric(body.repository_id) ||
     !numeric(body.repository_owner_id) ||
     typeof body.password !== "string" ||
@@ -49,23 +66,47 @@ export async function manage(request, db, owner, auth) {
   } catch {
     return deny();
   }
-  const result = await db
-    .prepare(
-      "INSERT INTO github_access(owner,id,repository,repository_id,repository_owner_id) SELECT owner,?,?,?,? FROM workspace WHERE owner=? AND revision=? ON CONFLICT DO NOTHING",
-    )
-    .bind(
-      crypto.randomUUID(),
-      body.repository,
-      body.repository_id,
-      body.repository_owner_id,
-      owner,
-      Number(request.headers.get("x-revision")),
-    )
-    .run();
-  return deny(result.meta.changes ? 204 : 409);
+  const revision = Number(request.headers.get("x-revision"));
+  if (!Number.isSafeInteger(revision) || revision < 1) return deny(400);
+  const [, result] = await db.batch([
+    db
+      .prepare(
+        "DELETE FROM github_access WHERE owner=? AND expires<=unixepoch()",
+      )
+      .bind(owner),
+    db
+      .prepare(
+        `INSERT INTO github_access(owner,id,repository,repository_id,repository_owner_id,previews,queries)
+      SELECT owner,?,?,?,?,?,? FROM workspace WHERE owner=? AND revision=?
+      AND (SELECT count(*) FROM github_access WHERE owner=workspace.owner)<3
+      ON CONFLICT DO NOTHING RETURNING id`,
+      )
+      .bind(
+        crypto.randomUUID(),
+        body.repository,
+        body.repository_id,
+        body.repository_owner_id,
+        Number(previews),
+        Number(queries),
+        owner,
+        revision,
+      ),
+  ]);
+  return deny(result.results.length ? 204 : 409);
 }
-export async function verifyJob(token, rule, origin, keys = github) {
-  const audience = origin + "/api/free/github/query#" + rule.id;
+export async function verifyJob(
+  token,
+  rule,
+  origin,
+  keys = github,
+  preview = false,
+) {
+  const audience =
+    origin +
+    "/api/free/github/" +
+    (preview ? "preview" : "query") +
+    "#" +
+    rule.id;
   try {
     const { payload: p } = await jwtVerify(token, keys, {
       issuer,
@@ -77,7 +118,10 @@ export async function verifyJob(token, rule, origin, keys = github) {
     const repo = rule.repository;
     const [owner, name] = repo.split("/");
     const workflow =
-      repo + "/.github/workflows/pgarbor-cloud.yml@refs/heads/main";
+      repo +
+      "/.github/workflows/" +
+      (preview ? "pgarbor-preview" : "pgarbor-cloud") +
+      ".yml@refs/heads/main";
     const subjects = [
       "repo:" + repo,
       "repo:" +
@@ -96,7 +140,8 @@ export async function verifyJob(token, rule, origin, keys = github) {
       p.repository_owner_id !== rule.repository_owner_id ||
       p.environment !== "pgarbor-cloud" ||
       !subjects.some((s) => p.sub === s + ":environment:pgarbor-cloud") ||
-      p.event_name !== "workflow_dispatch" ||
+      (p.event_name !== "workflow_dispatch" &&
+        !(preview && p.event_name === "workflow_run")) ||
       p.ref !== "refs/heads/main" ||
       p.workflow_ref !== workflow ||
       (p.job_workflow_ref !== undefined && p.job_workflow_ref !== workflow) ||
@@ -116,6 +161,7 @@ export async function verifyJob(token, rule, origin, keys = github) {
   }
 }
 export async function job(request, env, query) {
+  const preview = new URL(request.url).pathname === "/api/free/github/preview";
   const bearer = request.headers.get("authorization");
   if (
     request.method !== "POST" ||
@@ -129,10 +175,17 @@ export async function job(request, env, query) {
   const input = await request.json().catch(() => null);
   if (
     !uuid(input?.connection) ||
-    typeof input.sql !== "string" ||
-    !input.sql.trim() ||
-    input.sql.length > 8192 ||
-    Object.keys(input).some((k) => !["connection", "sql"].includes(k))
+    (preview
+      ? !Number.isSafeInteger(input.number) ||
+        input.number < 1 ||
+        !["open", "close"].includes(input.action) ||
+        Object.keys(input).some(
+          (k) => !["connection", "number", "action"].includes(k),
+        )
+      : typeof input.sql !== "string" ||
+        !input.sql.trim() ||
+        input.sql.length > 8192 ||
+        Object.keys(input).some((k) => !["connection", "sql"].includes(k)))
   )
     return deny(400);
   const db = env.DB;
@@ -142,8 +195,14 @@ export async function job(request, env, query) {
     )
     .bind(input.connection)
     .first();
-  if (!rule) return deny();
-  const proof = await verifyJob(bearer.slice(7), rule, env.ORIGIN);
+  if (!rule || !(preview ? rule.previews : rule.queries)) return deny();
+  const proof = await verifyJob(
+    bearer.slice(7),
+    rule,
+    env.ORIGIN,
+    github,
+    preview,
+  );
   if (!proof) return deny();
   const [, receipt] = await db.batch([
     db
@@ -154,11 +213,24 @@ export async function job(request, env, query) {
     db.prepare(consumeSQL).bind(proof.id, proof.expires, rule.id),
   ]);
   if (!receipt.results.length) return deny();
+  if (preview) {
+    const name = "pr-" + input.number;
+    if (input.action === "close") {
+      await db
+        .prepare(
+          "DELETE FROM cloud_preview WHERE owner=? AND connection=? AND name=?",
+        )
+        .bind(rule.owner, rule.id, name)
+        .run();
+      return deny(204);
+    }
+    return createPreview(db, rule.owner, rule.revision, name, rule.id);
+  }
   return query(
     env,
     rule.owner,
     rule.revision,
     { sql: input.sql, branch: "main", save: false },
-    "github",
+    { repository: rule.repository },
   );
 }

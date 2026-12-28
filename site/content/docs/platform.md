@@ -25,7 +25,7 @@ The hosted preview supports operator-configured OpenID Connect providers. **Sign
 1. Sign out of any personal account and open [the console](/console). Choose **Sign in with SSO** and enter your organization’s code.
 2. Confirm you’re at your identity provider before entering credentials. Your first successful login creates a separate work profile. A matching email address never joins it to a personal account.
 3. Open **Organizations & teams → Join & review**. Generate a code and send it privately to the project owner. Verify the team and owner before accepting their invitation.
-4. Download an explicitly shared save or open **Shared Cloud SQL** with editor access. Work profiles have no personal project, password, GitHub login or passkeys. An editor uses their own request allowance.
+4. Download an explicitly shared save, [review a preview](#review-a-preview), or open **Shared Cloud SQL** with editor access. Work profiles have no personal project, password, GitHub login or passkeys. An editor uses their own request allowance.
 
 Work sessions last up to an hour. Sign out of your provider separately on shared devices. **Delete work profile** is available within ten minutes of sign-in. It removes team memberships. To return, sign in again and request another invitation.
 
@@ -77,19 +77,57 @@ Branch creation, snapshot creation and recovery each save the project immediatel
 
 Each account has 120 Cloud SQL requests per UTC day. Opening the editor loads the branch list and consumes one request. Failed executions also count. The browser editor remains available after the cap. Each batch has a 500 ms CPU budget, 8,192 characters of SQL and up to 16 statement results. The engine returns at most 100 rows per result and rejects large responses before saving. Keep the saved file under 1 MiB. This preview has no persistent Postgres network endpoint.
 
+### Database previews
+
+Try a migration on a private copy of your last cloud save. Each preview includes every saved branch and snapshot. A preview has its own 1 MiB limit. Only the owner can save or download it. The owner can invite a [team reviewer](#review-a-preview) to query a specific revision. A link selects the copy after sign-in and grants no permissions.
+
+1. Open [Projects](/console) → **Database previews**. Name a preview `checkout-migration` and choose **Create preview**. The prefix `pr-` is reserved for GitHub.
+2. Choose **Open preview**. Check the green banner and select a branch. **Run & save** persists changes in this copy. The source and its save history stay unchanged. Preview saves have no undo.
+3. Choose **Projects → Download** to keep the full file. Open it locally with the [dashboard](/docs/dashboard/). Check the branch before running queries.
+4. Delete the preview when finished. You can keep two at once. Access ends after 24 hours or on project deletion. There is no automatic merge back into the source.
+
+**Automate it for pull requests.** [Connect GitHub Actions](#connect-github-actions) with **PR previews** selected. Leave **SQL access** off if you only need automatic copies. Copy the [PR notification](https://github.com/alliecatowo/pgarbor/blob/main/.github/workflows/pgarbor-preview-event.yml) and [preview workflow](https://github.com/alliecatowo/pgarbor/blob/main/.github/workflows/pgarbor-preview.yml) into `.github/workflows/` on main. Keep both filenames and workflow names unchanged. Open **Configure PR previews** under the repository and use **Copy command** to set the GitHub repository variable `PGARBOR_PREVIEWS` to its connection ID. The command replaces that variable if it exists. Keep the environment restricted to main. The preview workflow can create and retire copies. Only connections with **SQL access** allow the separate SQL workflow to read the source.
+
+Opening or reopening a same-repository PR into main creates a private copy identified by repository and PR number. Follow the link in the Actions run summary. Closing the PR deletes its copy after the workflow runs. If environment approval is required, approve cleanup too. Connection expiry or revocation also ends access. Run **Sync PGArbor PR database** manually with the PR number to retry a failed job or recreate an expired preview. Repeated runs preserve an active copy and its original deadline. If both slots are full, download and remove an unused copy first.
+
+The notification job has no token permissions. The second workflow runs from the default branch and checks current PR state through the GitHub API. It never checks out PR code, imports migrations or refreshes your changes on push. Keep untrusted code out of this [privileged workflow](https://docs.github.com/en/actions/reference/security/secure-use). Apply reviewed SQL in the preview editor. Requests share the owner's daily Cloud SQL allowance.
+
+### Connect multiple repositories
+
+One free project supports three repository connections and two active previews in total. To test an API change alongside a frontend change, connect each repository under **Projects → GitHub Actions → Add repository**. Install the preview workflows in each one and set its own connection ID.
+
+For example, `studio/api #42` and `studio/web #42` are separate databases. Each starts from the latest project save when its PR opens. Check **From save** before comparing them. You can follow a PR link from **Database previews**, run SQL on either copy, and request a review on the exact revision you tested. Reviewers see the repository name. Closing or revoking one repository’s preview leaves the other intact.
+
+These copies do not synchronize. To test both migrations together, apply both reviewed SQL batches to one preview. The project’s two slots also include manually created previews. If a job hits the limit, free a slot and run **Sync PGArbor PR database** again.
+
+### Review a preview
+
+Ask a teammate to verify a migration against the exact data you plan to discuss. A review covers all branches of one saved preview revision. Use disposable fixtures. Reviewers can read and copy query results, including sensitive values if you put them in the database.
+
+1. **Owner** — [Invite a teammate](#share-a-save-with-a-teammate). After they accept, open **Database previews → Team reviews** on the relevant copy. Choose their username and team, enter your PGArbor password and choose **Request review**. Check the revision before sharing.
+2. **Reviewer** — Open [Projects](/console) and select the pending review button, or open **Organizations & teams → Join & review**. Verify the owner, team, preview and revision. Choose **Review preview**.
+3. Select a branch and run SQL. Each run starts from the pinned save and consumes your own daily allowance. You can test a write and query it in the same batch. PGArbor discards the write when the batch ends. Review access gives you no file download, save, or source project permissions.
+4. Choose **Approve revision** or leave a note and **Request changes**. Feedback is visible to the owner and reviewer. Keep secrets and query results out of notes. The decision has no effect on GitHub merge checks.
+5. **Owner** — Choose **Refresh reviews** to read the decision. **End review** revokes access and clears feedback. Saving any change to the preview, including a new branch or snapshot, ends all reviews on the prior revision. Request a new review after making changes.
+
+Removing a member, deleting their team or retiring the preview also ends access. An expired or revoked grant cannot run another query. Results already displayed or copied remain with the reviewer. A separate project editor or file-sharing grant stays independent.
+
 ### Connect GitHub Actions
 
-Use a short-lived GitHub Actions identity to check schema changes against a disposable copy of your current cloud database. The workflow starts on `main` and can read project data. Anyone able to modify and run that workflow can potentially read that data. Use test data only. Protect the repository's main branch and the `pgarbor-cloud` environment. Require reviews and restrict deployments to main before connecting.
+Choose what each repository can do with a short-lived GitHub Actions identity. Protect the main branch and restrict the `pgarbor-cloud` environment to main. Require reviews before deployment. Use test data only.
 
-1. Copy the [workflow template](https://github.com/alliecatowo/pgarbor/blob/main/.github/workflows/pgarbor-cloud.yml) to `.github/workflows/pgarbor-cloud.yml` on `main`. Keep the exact file name, manual trigger, environment and job permission for issuing GitHub identities.
+- **PR previews** is selected by default. The [preview workflows](#database-previews) can create or retire copies for this repository. Opening a link still requires the project owner's account.
+- **SQL access** allows `pgarbor-cloud.yml` to run a disposable batch against the saved main branch. Anyone who can change and run that workflow could read project data. Enable it only for trusted repositories.
+
+1. For SQL access, copy the [workflow template](https://github.com/alliecatowo/pgarbor/blob/main/.github/workflows/pgarbor-cloud.yml) to `.github/workflows/pgarbor-cloud.yml` on `main`. Keep the exact file name, manual trigger, environment and job permission for issuing GitHub identities. For previews, install the [two preview workflows](#database-previews).
 2. In your repository, get the canonical name, repository ID and owner ID with the GitHub CLI.
 
 ```sh
 gh api 'repos/{owner}/{repo}' --jq '[.full_name, .id, .owner.id] | @tsv'
 ```
 
-3. In [Projects](/console), open **GitHub Actions**. Enter those three values in order and confirm with your PGArbor password. Copy the connection ID. It identifies the project and grants no access by itself.
-4. Run the workflow from the Actions tab on main, or use the command below. Approve the environment deployment if required.
+3. In [Projects](/console), open **GitHub Actions**. Enter those three values, select the permissions and confirm with your PGArbor password. The connection ID identifies this repository and grants no access by itself. For previews, follow [the setup steps](#database-previews).
+4. For SQL access, run the workflow from the Actions tab on main, or use the command below. Approve the environment deployment if required.
 
 ```sh
 gh workflow run pgarbor-cloud.yml --ref main -f connection=YOUR_CONNECTION_ID
@@ -97,7 +135,7 @@ gh workflow run pgarbor-cloud.yml --ref main -f connection=YOUR_CONNECTION_ID
 
 The example checks a SQL result and verifies that a second use of the token fails. To check your own migration, edit the fixed SQL and assertion together on a reviewed branch. Keep untrusted code, inputs and PR checkouts out of the job. Never print credentials or customer data. Each batch consumes one Cloud SQL request and appears under **Activity** as **GitHub Actions**. Changes are discarded, including committed transactions. The job cannot save, change branches, download a database image or administer the account.
 
-One connection per project lasts 30 days. **Revoke access** stops new requests. Already admitted requests can finish. Project deletion removes the connection. To change repositories or renew, revoke and reconnect. Sign-out alone leaves the connection active.
+Each connection lasts 30 days. **Revoke access** stops new requests and deletes that connection’s previews and reviews. Already admitted requests can finish. Project deletion removes all connections. To change permissions or renew, download any previews you need, revoke and reconnect. Update the repository variable with the new ID. Signing out leaves connections active.
 
 The endpoint accepts only a JSON POST to `https://pgarbor.vercel.app/api/free/github/query` with `connection` and `sql`. Send a fresh [GitHub OIDC token](https://docs.github.com/en/actions/reference/security/oidc) as a Bearer token with audience equal to the endpoint followed by `#` and the connection ID. Each token is single-use. Custom issuers or custom subject templates outside the standard repository and environment formats are unsupported.
 
@@ -107,7 +145,7 @@ Choose **Activity** in Projects or Cloud SQL. The daily request meter follows yo
 
 The chart shows the current UTC hour and the previous 23 hours. Select a bar to filter by hour. **Errors only** shows failed commands, conflicting writes and unavailable compute. **Refresh** fetches the latest data. **Export JSON** downloads all retained events, including those hidden by your filters. Times in the export are Unix seconds and elapsed durations are milliseconds.
 
-The log keeps up to 240 requests for the current project, starting when activity tracking was enabled. It records operation type, outcome, timing and result row count. For team editor requests it also records the editor username, team and source branch. SQL text, returned values and error messages are excluded. A request that started but has no recorded outcome after one minute appears as **Unconfirmed**. Check your saved state before repeating a write. Early rejections such as invalid requests or an already stale revision do not consume compute and stay out of the log. Deleting the project clears its activity.
+The log keeps up to 240 requests for the current project, starting when activity tracking was enabled. It records operation type, outcome, timing and result row count. For GitHub checks and PR previews it includes the repository name. Preview names remain in activity after the copy expires. For team edits and preview reviews it also records the username, team and source branch. SQL text, returned values and error messages are excluded. A request that started but has no recorded outcome after one minute appears as **Unconfirmed**. Check your saved state before repeating a write. Early rejections such as invalid requests or an already stale revision do not consume compute and stay out of the log. Deleting the project clears its activity.
 
 ### Connect monitoring
 

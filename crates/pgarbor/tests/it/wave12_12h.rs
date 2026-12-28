@@ -7,25 +7,14 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
-fn explain_lines(s: &mut pgarbor::Session, sql: &str) -> Vec<String> {
-    rows(s, sql)
-        .into_iter()
-        .flatten()
-        .map(|d| match d {
-            Datum::Text(t) => t,
-            other => format!("{other:?}"),
-        })
-        .collect()
-}
+use crate::support::explain_lines_lossy as explain_lines;
 
 #[test]
 fn negated_regex_selectivity_plans_materialize() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE text_tbl (f1 text);
@@ -71,8 +60,7 @@ fn negated_regex_selectivity_plans_materialize() {
 
 #[test]
 fn matest2_uses_bitmap_heap_scan_under_merge_append() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE matest0 (id serial primary key, name text);
@@ -104,8 +92,7 @@ fn matest2_uses_bitmap_heap_scan_under_merge_append() {
 
 #[test]
 fn union_all_branch_prefers_seq_scan_under_loops() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TYPE int8alias1;
@@ -162,8 +149,7 @@ fn union_all_branch_prefers_seq_scan_under_loops() {
 
 #[test]
 fn tablesample_system_costs_and_memoizes_nullable_unique_keys() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE sj (a int UNIQUE, b int, c int UNIQUE);
@@ -195,8 +181,7 @@ fn tablesample_system_costs_and_memoizes_nullable_unique_keys() {
 
 #[test]
 fn memoize_allows_nonvolatile_subplan_and_computed_phv_cap() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(
         &mut s,
         "CREATE TABLE int4_tbl (f1 int4);

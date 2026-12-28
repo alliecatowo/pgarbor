@@ -1,13 +1,10 @@
 //! Review findings on the parity change; the expected values are PostgreSQL 18.6's.
 
 use crate::support;
-use pgarbor::Database;
 use pgarbor_types::Datum;
 use support::*;
 
-fn text(s: &str) -> Datum {
-    Datum::Text(s.into())
-}
+use crate::support::text_datum as text;
 
 fn ints(values: &[i32]) -> Vec<Datum> {
     values.iter().map(|v| Datum::Int4(*v)).collect()
@@ -21,8 +18,7 @@ fn refused(s: &mut pgarbor::Session, sql: &str, sqlstate: &[u8; 5], message: &st
 
 #[test]
 fn a_column_of_a_view_keeps_its_dependency_on_its_type() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TYPE e AS ENUM ('a')");
     execute(&mut s, "CREATE VIEW v AS SELECT 'a'::e AS c");
     let sql = "SELECT pg_describe_object(classid, objid, objsubid) FROM pg_depend \
@@ -32,8 +28,7 @@ fn a_column_of_a_view_keeps_its_dependency_on_its_type() {
 
 #[test]
 fn a_tablespace_with_a_moved_information_schema_table_is_not_empty() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "SET allow_in_place_tablespaces = on");
     execute(&mut s, "CREATE TABLESPACE ts LOCATION ''");
     execute(&mut s, "ALTER TABLE information_schema.sql_sizing SET TABLESPACE ts");
@@ -44,8 +39,7 @@ fn a_tablespace_with_a_moved_information_schema_table_is_not_empty() {
 
 #[test]
 fn a_table_column_address_names_system_and_sequence_columns() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t(id int)");
     execute(&mut s, "CREATE SEQUENCE sq");
     for (relation, column, subid) in [("t", "ctid", -1), ("sq", "last_value", 1), ("sq", "is_called", 3), ("sq", "ctid", -1)] {
@@ -60,8 +54,7 @@ fn a_table_column_address_names_system_and_sequence_columns() {
 
 #[test]
 fn a_view_over_a_using_join_reads_back_after_the_key_is_renamed() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE TABLE a(k int, x int)",
         "CREATE TABLE b(k int, y int)",
@@ -87,8 +80,7 @@ fn a_view_over_a_using_join_reads_back_after_the_key_is_renamed() {
 
 #[test]
 fn record_in_takes_only_composite_types() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for input in ["5", "(1)"] {
         let sql = format!("SELECT record_in('{input}', 'int4'::regtype, -1)");
         refused(&mut s, &sql, b"42809", "type integer is not composite");
@@ -97,8 +89,7 @@ fn record_in_takes_only_composite_types() {
 
 #[test]
 fn internal_type_names_take_a_modifier_like_any_name() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for name in ["int2", "int4", "int8", "float4", "float8", "bool"] {
         let message = format!("type modifier is not allowed for type \"{name}\"");
         refused(&mut s, &format!("SELECT to_regtype('{name}(A)')"), b"42601", &message);
@@ -107,8 +98,7 @@ fn internal_type_names_take_a_modifier_like_any_name() {
 
 #[test]
 fn an_ordering_operator_error_points_at_the_operator() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "SELECT 1 ORDER BY (1) USING =",
         "SELECT 'a'::text ORDER BY CAST('a' AS text) USING =",
@@ -122,8 +112,7 @@ fn an_ordering_operator_error_points_at_the_operator() {
 
 #[test]
 fn set_unlogged_rewrites_the_latest_rows_under_a_transaction_snapshot() {
-    let db = Database::in_memory().expect("db");
-    let mut a = session(&db, "main");
+    let (db, mut a) = crate::support::open_main();
     let mut b = session(&db, "main");
     execute(&mut a, "CREATE TABLE t(id int PRIMARY KEY, v int)");
     execute(&mut a, "INSERT INTO t VALUES (1, 1), (2, 2)");
@@ -141,8 +130,7 @@ fn set_unlogged_rewrites_the_latest_rows_under_a_transaction_snapshot() {
 
 #[test]
 fn a_type_string_error_is_placed_as_the_call_is_made() {
-    let db = Database::in_memory().expect("db");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     // At run time the offset inside the string; for a literal of the statement, the literal.
     for (sql, position) in [
         ("SELECT      to_regtype('syntax error ((')", 8),

@@ -4,13 +4,11 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{execute, seen, session};
+use support::{execute, seen};
 
 #[test]
 fn retyped_exclusion_keeps_operator_schema() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE SCHEMA ext",
         "CREATE EXTENSION cube SCHEMA ext",
@@ -32,8 +30,7 @@ fn retyped_exclusion_keeps_operator_schema() {
 
 #[test]
 fn refresh_matview_read_only_before_lookup() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "BEGIN READ ONLY");
     assert_eq!(
         seen(&mut s, "REFRESH MATERIALIZED VIEW nope"),
@@ -45,8 +42,7 @@ fn refresh_matview_read_only_before_lookup() {
 
 #[test]
 fn sql_function_parameter_yields_to_schema_qualified_row() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     for sql in [
         "CREATE SCHEMA s",
         "CREATE TABLE s.t(a int)",
@@ -61,8 +57,7 @@ fn sql_function_parameter_yields_to_schema_qualified_row() {
 
 #[test]
 fn a_not_enforced_key_alone_does_not_stop_truncate() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE k(a int PRIMARY KEY)");
     execute(&mut s, "CREATE TABLE r(a int REFERENCES k NOT ENFORCED)");
     execute(&mut s, "TRUNCATE k");
@@ -80,8 +75,7 @@ fn a_not_enforced_key_alone_does_not_stop_truncate() {
 
 #[test]
 fn the_extra_checks_apply_to_creating_a_routine_only() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let body = "$$ DECLARE a int; BEGIN DECLARE a int; BEGIN RETURN 1; END; END $$";
     execute(&mut s, &format!("CREATE FUNCTION ex() RETURNS int LANGUAGE plpgsql AS {body}"));
     execute(&mut s, "SET plpgsql.extra_errors = 'shadowed_variables'");

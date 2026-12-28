@@ -2,14 +2,13 @@
 //! Before the fix, a database other than OID 5 read its catalog from its own tree alone, so it
 //! saw no role made elsewhere, and `SET ROLE` of such a role failed with "does not exist".
 
-use crate::support::{execute, rows, session};
-use pgarbor::{Database, SessionOptions};
+use crate::support::{execute, rows};
+use pgarbor::SessionOptions;
 use pgarbor_types::Datum;
 
 #[test]
 fn a_role_made_in_one_database_is_set_in_another() {
-    let db = Database::in_memory().expect("create");
-    let mut main = session(&db, "main");
+    let (db, mut main) = crate::support::open_main();
     execute(&mut main, "CREATE ROLE r1");
     execute(&mut main, "CREATE DATABASE d");
     let options = SessionOptions { database: "d".into(), ..SessionOptions::default() };

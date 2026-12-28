@@ -2,14 +2,12 @@
 
 use crate::support;
 
-use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{execute, rows, session};
+use support::{execute, rows};
 
 #[test]
 fn bloom_and_multi_minmax_indexes_search_and_describe_themselves() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     execute(&mut s, "CREATE TABLE t (a int4, b text)");
     execute(&mut s, "INSERT INTO t SELECT i % 500, 'v' || i FROM generate_series(1, 2000) i");
     execute(

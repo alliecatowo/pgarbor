@@ -22,6 +22,111 @@ pub const VECTOR_MAX_DIM: usize = 16_000;
 pub const HALFVEC_MAX_DIM: usize = 16_000;
 pub const SPARSEVEC_MAX_DIM: i32 = 1_000_000_000;
 pub const SPARSEVEC_MAX_NNZ: usize = 16_000;
+pub const DEFAULT_RRF_K: f64 = 60.0;
+
+/// Whether `symbol` is the `typinput` routine of a `pgvector` type (`vector`, `halfvec`,
+/// or `sparsevec`).
+pub fn is_vector_input(symbol: &str) -> bool {
+    matches!(symbol, "vector_in" | "halfvec_in" | "sparsevec_in")
+}
+
+/// Display name of the `pgvector` type corresponding to its `typinput` symbol.
+fn vector_type_name(input_symbol: &str) -> &'static str {
+    match input_symbol {
+        "halfvec_in" => "halfvec",
+        "sparsevec_in" => "sparsevec",
+        _ => "vector",
+    }
+}
+
+/// Validate and encode a `vector(n)` / `halfvec(n)` / `sparsevec(n)` type modifier.
+/// Matches `pgvector 0.8`: `typmod == dim` directly (no `VARHDRSZ` offset).
+pub fn vector_typmod_in(input_symbol: &str, mods: &[i32]) -> Result<i32> {
+    let ty = vector_type_name(input_symbol);
+    let max: i32 = match input_symbol {
+        "sparsevec_in" => SPARSEVEC_MAX_DIM,
+        _ => VECTOR_MAX_DIM as i32,
+    };
+    let &[dim] = mods else {
+        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "invalid type modifier"));
+    };
+    if dim < 1 {
+        return Err(PgError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            format!("dimensions for type {ty} must be at least 1"),
+        ));
+    }
+    if dim > max {
+        return Err(PgError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            format!("dimensions for type {ty} cannot exceed {max}"),
+        ));
+    }
+    Ok(dim)
+}
+
+/// Format a `vector` / `halfvec` / `sparsevec` typmod suffix (e.g. `(3)`).
+pub fn vector_typmod_out(typmod: i32) -> String {
+    if typmod >= 0 { format!("({typmod})") } else { String::new() }
+}
+
+/// Verify that `actual` matches an explicit `typmod` dimension (SQLSTATE `22000`).
+pub fn check_vector_dim(expected: i32, actual: usize) -> Result<()> {
+    if expected >= 0 && actual != expected as usize {
+        return Err(data_err(format!("expected {expected} dimensions, not {actual}")));
+    }
+    Ok(())
+}
+
+/// Verify that a canonical text representation of a `vector`, `halfvec`, or `sparsevec` matches
+/// `typmod` dimensions without allocating a dense buffer for large `sparsevec` values.
+pub fn check_vector_typmod_text(input_symbol: &str, s: &str, typmod: i32) -> Result<()> {
+    if typmod < 0 {
+        return Ok(());
+    }
+    let actual = if input_symbol == "sparsevec_in" {
+        let (_, dim_s) = s
+            .trim()
+            .rsplit_once('/')
+            .ok_or_else(|| syntax_err(format!("invalid input syntax for type sparsevec: \"{s}\"")))?;
+        dim_s
+            .trim()
+            .parse::<i32>()
+            .map_err(|_| syntax_err(format!("invalid input syntax for type sparsevec: \"{s}\"")))?
+            as usize
+    } else {
+        let ty = vector_type_name(input_symbol);
+        let inner = s
+            .trim()
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .ok_or_else(|| syntax_err(format!("invalid input syntax for type {ty}: \"{s}\"")))?
+            .trim();
+        if inner.is_empty() {
+            0
+        } else {
+            inner.bytes().filter(|&b| b == b',').count() + 1
+        }
+    };
+    check_vector_dim(typmod, actual)
+}
+
+/// Estimate the binary payload size in bytes for a canonical `vector`, `halfvec`, or `sparsevec`
+/// text datum (used for `pg_relation_size` on HNSW/IVFFlat indexes).
+pub fn indexed_byte_size(text: &str) -> Option<usize> {
+    let t = text.trim();
+    if let Some(inner) = t.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+        let inner = inner.trim();
+        let dim = if inner.is_empty() { 0 } else { inner.bytes().filter(|&b| b == b',').count() + 1 };
+        return Some(4 + dim * 4);
+    }
+    if let Some((body, _)) = t.rsplit_once('/') {
+        let inner = body.trim().strip_prefix('{').and_then(|r| r.strip_suffix('}'))?.trim();
+        let nnz = if inner.is_empty() { 0 } else { inner.bytes().filter(|&b| b == b',').count() + 1 };
+        return Some(12 + nnz * 8);
+    }
+    None
+}
 
 fn data_err(msg: impl Into<String>) -> PgError {
     PgError::new(SqlState::DATA_EXCEPTION, msg.into())
@@ -654,16 +759,34 @@ impl Sparsevec {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Distance math (dense & sparse)
+// Distance math (dense & sparse) — 4-way loop-unrolled, zero unsafe, autovectorizable, wasm32-clean
 // ---------------------------------------------------------------------------------------------
 
 pub fn dense_l2_squared(a: &[f32], b: &[f32]) -> f64 {
-    let mut sum = 0.0f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        let d = f64::from(x) - f64::from(y);
-        sum += d * d;
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let mut s0 = 0.0f64;
+    let mut s1 = 0.0f64;
+    let mut s2 = 0.0f64;
+    let mut s3 = 0.0f64;
+    let mut ac = a.chunks_exact(4);
+    let mut bc = b.chunks_exact(4);
+    for (x, y) in ac.by_ref().zip(bc.by_ref()) {
+        let d0 = f64::from(x[0]) - f64::from(y[0]);
+        let d1 = f64::from(x[1]) - f64::from(y[1]);
+        let d2 = f64::from(x[2]) - f64::from(y[2]);
+        let d3 = f64::from(x[3]) - f64::from(y[3]);
+        s0 += d0 * d0;
+        s1 += d1 * d1;
+        s2 += d2 * d2;
+        s3 += d3 * d3;
     }
-    sum
+    let mut rem = 0.0f64;
+    for (&x, &y) in ac.remainder().iter().zip(bc.remainder().iter()) {
+        let d = f64::from(x) - f64::from(y);
+        rem += d * d;
+    }
+    (s0 + s1) + (s2 + s3) + rem
 }
 
 pub fn dense_l2(a: &[f32], b: &[f32]) -> f64 {
@@ -671,27 +794,68 @@ pub fn dense_l2(a: &[f32], b: &[f32]) -> f64 {
 }
 
 pub fn dense_dot(a: &[f32], b: &[f32]) -> f64 {
-    let mut dot = 0.0f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        dot += f64::from(x) * f64::from(y);
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let mut s0 = 0.0f64;
+    let mut s1 = 0.0f64;
+    let mut s2 = 0.0f64;
+    let mut s3 = 0.0f64;
+    let mut ac = a.chunks_exact(4);
+    let mut bc = b.chunks_exact(4);
+    for (x, y) in ac.by_ref().zip(bc.by_ref()) {
+        s0 += f64::from(x[0]) * f64::from(y[0]);
+        s1 += f64::from(x[1]) * f64::from(y[1]);
+        s2 += f64::from(x[2]) * f64::from(y[2]);
+        s3 += f64::from(x[3]) * f64::from(y[3]);
     }
-    dot
+    let mut rem = 0.0f64;
+    for (&x, &y) in ac.remainder().iter().zip(bc.remainder().iter()) {
+        rem += f64::from(x) * f64::from(y);
+    }
+    (s0 + s1) + (s2 + s3) + rem
 }
 
 pub fn dense_norm(a: &[f32]) -> f64 {
-    let mut sum = 0.0f64;
-    for &x in a {
-        let fx = f64::from(x);
-        sum += fx * fx;
+    let mut s0 = 0.0f64;
+    let mut s1 = 0.0f64;
+    let mut s2 = 0.0f64;
+    let mut s3 = 0.0f64;
+    let mut ac = a.chunks_exact(4);
+    for x in ac.by_ref() {
+        let (x0, x1, x2, x3) = (f64::from(x[0]), f64::from(x[1]), f64::from(x[2]), f64::from(x[3]));
+        s0 += x0 * x0;
+        s1 += x1 * x1;
+        s2 += x2 * x2;
+        s3 += x3 * x3;
     }
-    sum.sqrt()
+    let mut rem = 0.0f64;
+    for &x in ac.remainder() {
+        let fx = f64::from(x);
+        rem += fx * fx;
+    }
+    ((s0 + s1) + (s2 + s3) + rem).sqrt()
 }
 
 pub fn dense_cosine_distance(a: &[f32], b: &[f32]) -> f64 {
-    let mut dot = 0.0f64;
-    let mut na = 0.0f64;
-    let mut nb = 0.0f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let (mut d0, mut d1, mut d2, mut d3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut a0, mut a1, mut a2, mut a3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut b0, mut b1, mut b2, mut b3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let mut ac = a.chunks_exact(4);
+    let mut bc = b.chunks_exact(4);
+    for (x, y) in ac.by_ref().zip(bc.by_ref()) {
+        let (x0, y0) = (f64::from(x[0]), f64::from(y[0]));
+        let (x1, y1) = (f64::from(x[1]), f64::from(y[1]));
+        let (x2, y2) = (f64::from(x[2]), f64::from(y[2]));
+        let (x3, y3) = (f64::from(x[3]), f64::from(y[3]));
+        d0 += x0 * y0; a0 += x0 * x0; b0 += y0 * y0;
+        d1 += x1 * y1; a1 += x1 * x1; b1 += y1 * y1;
+        d2 += x2 * y2; a2 += x2 * x2; b2 += y2 * y2;
+        d3 += x3 * y3; a3 += x3 * x3; b3 += y3 * y3;
+    }
+    let (mut dot, mut na, mut nb) = ((d0 + d1) + (d2 + d3), (a0 + a1) + (a2 + a3), (b0 + b1) + (b2 + b3));
+    for (&x, &y) in ac.remainder().iter().zip(bc.remainder().iter()) {
         let (fx, fy) = (f64::from(x), f64::from(y));
         dot += fx * fy;
         na += fx * fx;
@@ -706,11 +870,64 @@ pub fn dense_cosine_distance(a: &[f32], b: &[f32]) -> f64 {
 }
 
 pub fn dense_l1(a: &[f32], b: &[f32]) -> f64 {
-    let mut sum = 0.0f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        sum += (f64::from(x) - f64::from(y)).abs();
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let mut s0 = 0.0f64;
+    let mut s1 = 0.0f64;
+    let mut s2 = 0.0f64;
+    let mut s3 = 0.0f64;
+    let mut ac = a.chunks_exact(4);
+    let mut bc = b.chunks_exact(4);
+    for (x, y) in ac.by_ref().zip(bc.by_ref()) {
+        s0 += (f64::from(x[0]) - f64::from(y[0])).abs();
+        s1 += (f64::from(x[1]) - f64::from(y[1])).abs();
+        s2 += (f64::from(x[2]) - f64::from(y[2])).abs();
+        s3 += (f64::from(x[3]) - f64::from(y[3])).abs();
     }
-    sum
+    let mut rem = 0.0f64;
+    for (&x, &y) in ac.remainder().iter().zip(bc.remainder().iter()) {
+        rem += (f64::from(x) - f64::from(y)).abs();
+    }
+    (s0 + s1) + (s2 + s3) + rem
+}
+
+/// Validate smoothing constant `k` and compute single-list Reciprocal Rank Fusion score
+/// `1.0 / (k + rank)` (`0.0` when `rank` is `None` or `<= 0`).
+pub fn rrf_score(rank: Option<i64>, k: f64) -> Result<f64> {
+    if k.is_nan() || k.is_infinite() || k < 0.0 {
+        return Err(PgError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "rrf_score parameter k must be finite and non-negative",
+        ));
+    }
+    match rank {
+        Some(r) if r > 0 => Ok(1.0 / (k + r as f64)),
+        _ => Ok(0.0),
+    }
+}
+
+/// Compute two-list Reciprocal Rank Fusion score `rrf_score(rank1, k) + rrf_score(rank2, k)`.
+pub fn rrf_score_pair(rank1: Option<i64>, rank2: Option<i64>, k: f64) -> Result<f64> {
+    Ok(rrf_score(rank1, k)? + rrf_score(rank2, k)?)
+}
+
+fn opt_rank(args: &[Datum], i: usize) -> Result<Option<i64>> {
+    match args.get(i) {
+        None | Some(Datum::Null) => Ok(None),
+        Some(Datum::Int8(n)) => Ok(Some(*n)),
+        Some(Datum::Int4(n)) => Ok(Some(i64::from(*n))),
+        Some(Datum::Int2(n)) => Ok(Some(i64::from(*n))),
+        Some(_) => Err(PgError::internal("rrf_score rank argument is not an integer")),
+    }
+}
+
+fn opt_rrf_k(args: &[Datum], i: usize) -> Result<f64> {
+    match args.get(i) {
+        None | Some(Datum::Null) => Ok(DEFAULT_RRF_K),
+        Some(Datum::Float8(v)) => Ok(*v),
+        Some(Datum::Float4(v)) => Ok(f64::from(*v)),
+        Some(_) => Err(PgError::internal("rrf_score k argument is not a floating point number")),
+    }
 }
 
 pub fn sparse_l2_squared(a: &Sparsevec, b: &Sparsevec) -> f64 {
@@ -1323,6 +1540,19 @@ pub fn call(symbol: &str, args: &[Datum]) -> Result<Option<Output>> {
         "hamming_distance" => scalar(Datum::Float8(hamming(bits_arg(args, 0)?, bits_arg(args, 1)?)?)),
         "jaccard_distance" => scalar(Datum::Float8(jaccard(bits_arg(args, 0)?, bits_arg(args, 1)?)?)),
 
+        // ---------------- hybrid search helpers (Reciprocal Rank Fusion) ----------------
+        "rrf_score" => {
+            let rank = opt_rank(args, 0)?;
+            let k = opt_rrf_k(args, 1)?;
+            scalar(Datum::Float8(rrf_score(rank, k)?))
+        }
+        "rrf_score_pair" => {
+            let rank1 = opt_rank(args, 0)?;
+            let rank2 = opt_rank(args, 1)?;
+            let k = opt_rrf_k(args, 2)?;
+            scalar(Datum::Float8(rrf_score_pair(rank1, rank2, k)?))
+        }
+
         // Convenience unused helper guard
         "vector_has_eq" => boolean(true),
 
@@ -1402,5 +1632,54 @@ mod tests {
         assert!((dense_dot(&a, &b) - 0.0).abs() < 1e-12);
         assert!((dense_l1(&a, &b) - 2.0).abs() < 1e-12);
         assert!(dense_cosine_distance(&[0.0, 0.0], &a).is_nan());
+    }
+
+    #[test]
+    fn unrolled_kernels_match_scalar_across_tail_lengths() {
+        for len in [1usize, 2, 3, 4, 5, 7, 8, 13, 64, 1536] {
+            let a: Vec<f32> = (0..len).map(|i| (i as f32 * 0.37 + 0.25).sin()).collect();
+            let b: Vec<f32> = (0..len).map(|i| (i as f32 * 0.53 + 0.15).cos()).collect();
+            let l2sq: f64 = a.iter().zip(&b).map(|(&x, &y)| { let d = f64::from(x) - f64::from(y); d * d }).sum();
+            let dot: f64 = a.iter().zip(&b).map(|(&x, &y)| f64::from(x) * f64::from(y)).sum();
+            let na: f64 = a.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+            let nb: f64 = b.iter().map(|&y| f64::from(y) * f64::from(y)).sum();
+            let l1: f64 = a.iter().zip(&b).map(|(&x, &y)| (f64::from(x) - f64::from(y)).abs()).sum();
+            assert!((dense_l2_squared(&a, &b) - l2sq).abs() < 1e-10, "len={len}");
+            assert!((dense_dot(&a, &b) - dot).abs() < 1e-10, "len={len}");
+            assert!((dense_norm(&a) - na.sqrt()).abs() < 1e-10, "len={len}");
+            assert!((dense_cosine_distance(&a, &b) - (1.0 - (dot / (na * nb).sqrt()).clamp(-1.0, 1.0))).abs() < 1e-10, "len={len}");
+            assert!((dense_l1(&a, &b) - l1).abs() < 1e-10, "len={len}");
+        }
+    }
+
+    #[test]
+    fn typmod_validation_and_rrf_score() {
+        assert_eq!(vector_typmod_in("vector_in", &[3]).unwrap(), 3);
+        assert_eq!(vector_typmod_in("halfvec_in", &[16_000]).unwrap(), 16_000);
+        assert_eq!(vector_typmod_in("sparsevec_in", &[1_000_000_000]).unwrap(), 1_000_000_000);
+        assert_eq!(vector_typmod_in("vector_in", &[0]).unwrap_err().sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        assert_eq!(vector_typmod_in("vector_in", &[16_001]).unwrap_err().sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        assert_eq!(vector_typmod_in("halfvec_in", &[16_001]).unwrap_err().sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        assert_eq!(vector_typmod_in("sparsevec_in", &[1_000_000_001]).unwrap_err().sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        assert_eq!(vector_typmod_in("vector_in", &[3, 4]).unwrap_err().sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        assert_eq!(vector_typmod_out(3), "(3)");
+        assert_eq!(vector_typmod_out(-1), "");
+
+        check_vector_typmod_text("vector_in", "[1,2,3]", 3).unwrap();
+        let err = check_vector_typmod_text("vector_in", "[1,2]", 3).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::DATA_EXCEPTION);
+        assert_eq!(err.message, "expected 3 dimensions, not 2");
+        check_vector_typmod_text("sparsevec_in", "{1:2.5}/30522", 30522).unwrap();
+        let serr = check_vector_typmod_text("sparsevec_in", "{1:2.5}/5", 30522).unwrap_err();
+        assert_eq!(serr.sqlstate, SqlState::DATA_EXCEPTION);
+        assert_eq!(serr.message, "expected 30522 dimensions, not 5");
+
+        assert!((rrf_score(Some(1), 60.0).unwrap() - 1.0 / 61.0).abs() < 1e-12);
+        assert_eq!(rrf_score(None, 60.0).unwrap(), 0.0);
+        assert_eq!(rrf_score(Some(0), 60.0).unwrap(), 0.0);
+        assert!((rrf_score_pair(Some(1), Some(2), 60.0).unwrap() - (1.0 / 61.0 + 1.0 / 62.0)).abs() < 1e-12);
+        assert!((rrf_score_pair(None, Some(2), 60.0).unwrap() - 1.0 / 62.0).abs() < 1e-12);
+        assert!(rrf_score(Some(1), -1.0).is_err());
+        assert!(rrf_score(Some(1), f64::NAN).is_err());
     }
 }

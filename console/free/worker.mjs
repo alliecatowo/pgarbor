@@ -5,6 +5,7 @@ import {
   workplaceLogin,
   workplaceSession,
 } from "./workplace.mjs";
+import { previews, sweep } from "./previews.mjs";
 import { manageMetrics, scrape } from "./metrics.mjs";
 import { teams } from "./teams.mjs";
 import { configured, loginOptions, login } from "./login.mjs";
@@ -46,8 +47,9 @@ async function handle(request, env) {
   const path = url.pathname.slice(base.length);
   const headers = new Headers(request.headers);
   headers.delete("x-pgarbor-gateway");
+  const workflow = path === "/github/query" || path === "/github/preview";
   if (
-    path !== "/github/query" &&
+    !workflow &&
     request.method !== "GET" &&
     headers.get("origin") !== env.ORIGIN
   )
@@ -56,7 +58,7 @@ async function handle(request, env) {
   if (env.REQUESTS && !(await env.REQUESTS.limit({ key: ip })).success)
     return reject(429);
   if (path === "/metrics") return scrape(request, env.DB);
-  if (path === "/github/query") return job(request, env, cloudQuery);
+  if (workflow) return job(request, env, cloudQuery);
   const providers = registry(env);
   const sso = /^\/(login|callback)\/(sso-[a-z-]+)$/.exec(path);
   const provider = providers.get(sso?.[2]);
@@ -192,7 +194,15 @@ async function handle(request, env) {
         out.append("set-cookie", cookie);
       return new Response(null, { status: 401, headers: out });
     }
-    if (!["/me", "/teams", "/teams/query", "/leave-workplace"].includes(path))
+    if (
+      ![
+        "/me",
+        "/teams",
+        "/teams/query",
+        "/reviews/query",
+        "/leave-workplace",
+      ].includes(path)
+    )
       return reject(403);
     if (path === "/leave-workplace" && request.method === "POST") {
       if (
@@ -209,15 +219,19 @@ async function handle(request, env) {
     }
   }
   if (path === "/me" && request.method === "GET") {
-    const [current, history] = await env.DB.batch([
+    const [current, history, pending] = await env.DB.batch([
       env.DB.prepare(
         "SELECT name,revision,updated,length(image) AS bytes,(SELECT count(*) FROM active_editor e WHERE e.owner=workspace.owner) AS editors,EXISTS(SELECT 1 FROM editor_checkpoint c WHERE c.owner=workspace.owner) AS protectedSave FROM workspace WHERE owner=?",
       ).bind(owner),
       env.DB.prepare(
         "SELECT revision,updated,length(image) AS bytes FROM workspace_history WHERE owner=? ORDER BY revision DESC LIMIT 2",
       ).bind(owner),
+      env.DB.prepare(
+        "SELECT count(*) AS requests FROM active_review WHERE recipient=? AND decision IS NULL",
+      ).bind(owner),
     ]);
     return Response.json({
+      pendingReviews: pending.results[0].requests,
       username: session.user.name,
       workplace,
       owner,
@@ -226,6 +240,7 @@ async function handle(request, env) {
     });
   }
   if (headers.get("x-workspace-owner") !== owner) return reject(409);
+  if (path === "/previews") return previews(request, env, owner);
   if (path === "/metrics/access")
     return manageMetrics(request, env, owner, auth);
   if (path === "/teams") return teams(request, env, owner, auth, workplace);
@@ -285,7 +300,10 @@ async function handle(request, env) {
     });
   }
   if (
-    (path === "/workspace/query" || path === "/teams/query") &&
+    (path === "/workspace/query" ||
+      path === "/previews/query" ||
+      path === "/reviews/query" ||
+      path === "/teams/query") &&
     request.method === "POST"
   ) {
     if (!env.COMPUTE) return reject(503);
@@ -297,6 +315,38 @@ async function handle(request, env) {
     )
       return reject(400);
     const input = await request.json().catch(() => null);
+    if (path === "/reviews/query") {
+      if (
+        typeof input?.review !== "string" ||
+        !/^[0-9a-f-]{36}$/.test(input.review) ||
+        Object.keys(input).some(
+          (k) => !["branch", "sql", "save", "review"].includes(k),
+        )
+      )
+        return reject(400);
+      const access = await env.DB.prepare(
+        "SELECT owner,preview,reviewer,team FROM active_review WHERE id=? AND recipient=? AND revision=?",
+      )
+        .bind(input.review, owner, head)
+        .first();
+      if (!access) return reject(403);
+      return cloudQuery(
+        env,
+        access.owner,
+        head,
+        input,
+        "console",
+        undefined,
+        access.preview,
+        {
+          id: input.review,
+          actor: owner,
+          reviewer: access.reviewer,
+          team: access.team,
+        },
+      );
+    }
+    if (input?.review !== undefined) return reject(400);
     if (path === "/teams/query") {
       if (
         typeof input?.editor !== "string" ||
@@ -315,6 +365,23 @@ async function handle(request, env) {
       });
     }
     if (input?.editor !== undefined) return reject(400);
+    if (path === "/previews/query") {
+      if (
+        typeof input?.preview !== "string" ||
+        !/^[a-f0-9-]{36}$/.test(input.preview)
+      )
+        return reject(400);
+      return cloudQuery(
+        env,
+        owner,
+        head,
+        input,
+        "console",
+        undefined,
+        input.preview,
+      );
+    }
+    if (input?.preview !== undefined) return reject(400);
     return cloudQuery(env, owner, head, input, "console");
   }
   if (path === "/workspace/history") {
@@ -400,6 +467,9 @@ async function handle(request, env) {
     : reject(409);
 }
 const worker = {
+  async scheduled(_event, env) {
+    await sweep(env.DB);
+  },
   async fetch(request, env) {
     try {
       return await handle(request, env);

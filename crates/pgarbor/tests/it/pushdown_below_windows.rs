@@ -3,8 +3,7 @@
 /// The rows of PostgreSQL 18.7.
 #[test]
 fn a_condition_is_not_checked_before_grouping_sets_or_windows() {
-    let db = pgarbor::Database::in_memory().unwrap();
-    let mut s = db.session("main", pgarbor::SessionOptions::default()).unwrap();
+    let (_db, mut s) = crate::support::open_main();
     s.simple_query("CREATE TABLE pw (a bool)").unwrap();
     s.simple_query("INSERT INTO pw VALUES (true), (false), (NULL)").unwrap();
     let mut count = |sql: &str| {

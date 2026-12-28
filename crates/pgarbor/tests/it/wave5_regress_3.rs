@@ -26,8 +26,7 @@ fn datum_i64(d: &Datum) -> i64 {
 
 #[test]
 fn stats_pg_shdescription_tracked_and_reset() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "BEGIN");
     execute(s, "COMMENT ON DATABASE postgres IS 'This is a test comment'");
@@ -46,8 +45,7 @@ fn stats_pg_shdescription_tracked_and_reset() {
 
 #[test]
 fn stats_table_fillfactor_row_estimate() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE table_fillfactor (n char(1000)) WITH (fillfactor=10, autovacuum_enabled=off)");
     execute(s, "INSERT INTO table_fillfactor SELECT 'x' FROM generate_series(1, 1000)");
@@ -110,8 +108,7 @@ fn stats_pg_stat_io_temp_relation_real_counters() {
 #[cfg(feature = "regress-library")]
 #[test]
 fn rowtypes_expanded_record_typmod_default_flag() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TYPE expanded_comp AS (a int, b text)");
     execute(s, "CREATE FUNCTION expanded_record_info(record) RETURNS text AS 'regress', 'expanded_record_info' LANGUAGE c STRICT");
@@ -127,8 +124,7 @@ fn rowtypes_expanded_record_typmod_default_flag() {
 
 #[test]
 fn rowtypes_values_row_is_null_expands() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     let plan = explain(
         s,
@@ -145,8 +141,7 @@ fn rowtypes_values_row_is_null_expands() {
 
 #[test]
 fn rowtypes_cte_false_folds_to_result() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     let cte = explain(
         s,
@@ -162,8 +157,7 @@ fn rowtypes_cte_false_folds_to_result() {
 
 #[test]
 fn select_distinct_parallel_constant_key() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE t_dist(four int, hundred int, x int, y int)");
     execute(s, "INSERT INTO t_dist SELECT i % 4, i % 100, i, i FROM generate_series(1, 10000) i");

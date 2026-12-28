@@ -1,12 +1,10 @@
 //! View check options over system columns (expected values from PostgreSQL 18.6).
-use pgarbor::Database;
 
-use crate::support::{execute, seen, session};
+use crate::support::{execute, seen};
 
 #[test]
 fn check_option_reads_stored_rows_and_refuses_routed_ones() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
+    let (_db, mut s) = crate::support::open_main();
     let s = &mut s;
     execute(s, "CREATE TABLE u(a int)");
     execute(s, "CREATE VIEW v AS SELECT * FROM u WHERE xmin = pg_current_xact_id()::xid AND xmax = '0' WITH CHECK OPTION");

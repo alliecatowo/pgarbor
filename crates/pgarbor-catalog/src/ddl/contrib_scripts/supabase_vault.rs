@@ -1,0 +1,147 @@
+//! Objects of the `supabase_vault` extension (`supabase_vault--0.3.1.sql`).
+
+use super::super::contrib::{f, Script};
+
+/// Version index 0 = `"0.3.1"`.
+pub(crate) static SCRIPTS: &[Script] = &[Script {
+    versions: (0, 0),
+    types: &[],
+    functions: &[
+        f(
+            "pg_vault_generate_key",
+            &[],
+            "bytea",
+            false,
+            "pg_vault_generate_key",
+            false,
+            b'v',
+            true,
+            b'r',
+        ),
+        f(
+            "pg_vault_master_key",
+            &[("bytea", "db_seed", b'i')],
+            "bytea",
+            false,
+            "pg_vault_master_key",
+            false,
+            b's',
+            true,
+            b'r',
+        ),
+        f(
+            "pg_vault_encrypt_b64",
+            &[("text", "plaintext", b'i'), ("uuid", "key_id", b'i'), ("bytea", "master_key", b'i')],
+            "text",
+            false,
+            "pg_vault_encrypt_b64",
+            false,
+            b'v',
+            true,
+            b'r',
+        ),
+        f(
+            "pg_vault_decrypt_b64",
+            &[("text", "ciphertext_b64", b'i'), ("uuid", "key_id", b'i'), ("bytea", "master_key", b'i')],
+            "text",
+            false,
+            "pg_vault_decrypt_b64",
+            false,
+            b's',
+            true,
+            b'r',
+        ),
+    ],
+    aggregates: &[],
+    operators: &[],
+    casts: &[],
+    opclasses: &[],
+}];
+
+/// Follow-up SQL installing schema `vault`, tables, decrypted view, and helper functions.
+/// Every secret is encrypted with AES-256-CTR + HMAC-SHA256 using a per-secret `key_id` and
+/// a fresh CSPRNG nonce derived from either `vault.encryption_key` GUC or the per-DB random seed.
+pub(crate) static SQL: &[&str] = &[
+    "CREATE SCHEMA IF NOT EXISTS vault",
+    "CREATE TABLE IF NOT EXISTS vault._config (
+        id integer PRIMARY KEY,
+        key_seed bytea NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now()
+    )",
+    "REVOKE ALL ON TABLE vault._config FROM PUBLIC",
+    "INSERT INTO vault._config (id, key_seed)
+     VALUES (1, pg_vault_generate_key())
+     ON CONFLICT (id) DO NOTHING",
+    "CREATE TABLE IF NOT EXISTS vault.secrets (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        name text,
+        description text NOT NULL DEFAULT '',
+        secret text NOT NULL,
+        key_id uuid NOT NULL DEFAULT gen_random_uuid(),
+        nonce bytea,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+    )",
+    "CREATE UNIQUE INDEX IF NOT EXISTS vault_secrets_name_idx
+     ON vault.secrets (name) WHERE name IS NOT NULL",
+    "CREATE OR REPLACE VIEW vault.decrypted_secrets AS
+     SELECT
+         s.id,
+         s.name,
+         s.description,
+         s.secret,
+         pg_vault_decrypt_b64(
+             s.secret,
+             s.key_id,
+             pg_vault_master_key((SELECT c.key_seed FROM vault._config c WHERE c.id = 1))
+         ) AS decrypted_secret,
+         s.key_id,
+         s.nonce,
+         s.created_at,
+         s.updated_at
+     FROM vault.secrets s",
+    "CREATE OR REPLACE FUNCTION vault.create_secret(
+        new_secret text,
+        new_name text DEFAULT NULL,
+        new_description text DEFAULT ''
+    ) RETURNS uuid
+    LANGUAGE sql
+    AS $$
+        WITH kid AS (SELECT gen_random_uuid() AS id)
+        INSERT INTO vault.secrets (name, description, secret, key_id)
+        SELECT
+            new_name,
+            COALESCE(new_description, ''),
+            pg_vault_encrypt_b64(
+                new_secret,
+                kid.id,
+                pg_vault_master_key((SELECT c.key_seed FROM vault._config c WHERE c.id = 1))
+            ),
+            kid.id
+        FROM kid
+        RETURNING id
+    $$",
+    "CREATE OR REPLACE FUNCTION vault.update_secret(
+        secret_id uuid,
+        new_secret text DEFAULT NULL,
+        new_name text DEFAULT NULL,
+        new_description text DEFAULT NULL
+    ) RETURNS void
+    LANGUAGE sql
+    AS $$
+        UPDATE vault.secrets s
+        SET
+            secret = CASE
+                WHEN new_secret IS NULL THEN s.secret
+                ELSE pg_vault_encrypt_b64(
+                    new_secret,
+                    s.key_id,
+                    pg_vault_master_key((SELECT c.key_seed FROM vault._config c WHERE c.id = 1))
+                )
+            END,
+            name = COALESCE(new_name, s.name),
+            description = COALESCE(new_description, s.description),
+            updated_at = now()
+        WHERE s.id = secret_id
+    $$",
+];
