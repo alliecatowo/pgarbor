@@ -517,6 +517,10 @@ impl Engine {
     pub fn stats(&self) -> &pgarbor_common::relstats::StatsStore {
         &self.stats
     }
+    /// Snapshot of group-commit batching counters.
+    pub fn group_commit_stats(&self) -> crate::group_commit::GroupCommitStats {
+        self.group_commit.stats()
+    }
     pub fn locks(&self) -> &LockManager {
         &self.locks
     }

@@ -15,6 +15,7 @@ members = [
   "crates/pgarbor-exec",
   "crates/pgarbor",
   "crates/pgarbor-wire",
+  "crates/pgarbor-repl",
   "crates/pgarbor-cli",
   "crates/pgarbor-ffi",
   "crates/pgarbor-wasm",
@@ -42,6 +43,7 @@ pgarbor-exec = { path = "crates/pgarbor-exec" }
 pgarbor-regress = { path = "crates/pgarbor-regress" }
 pgarbor = { path = "crates/pgarbor" }
 pgarbor-wire = { path = "crates/pgarbor-wire" }
+pgarbor-repl = { path = "crates/pgarbor-repl" }
 sqlparser = { version = "=0.63.0", default-features = false, features = ["std"] }
 bigdecimal = "=0.4.11"
 num-bigint = "0.4"

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::Args;
 use pgarbor::VerifyLevel;
-use pgarbor_wire::replication_stream::{hex16, promote_file};
+use pgarbor_repl::{hex16, promote_file};
 
 use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;

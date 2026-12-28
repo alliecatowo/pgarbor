@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
 
 use crate::suggest::closest;
 
@@ -410,22 +409,6 @@ fn write_message(ctx: &mut Ctx, message: &str) {
     let label = if ctx.at.is_empty() { "" } else { "error: " };
     let _ = writeln!(ctx.err, "{}{label}{message}", ctx.at);
     let _ = ctx.err.flush();
-}
-
-fn run_query(ctx: &mut Ctx, session: &mut Session, sql: &str, settings: &ShellSettings) -> Result<MetaOutcome, CliError> {
-    let started = Instant::now();
-    let output = session.simple_query_raw(sql);
-    let format = settings.format.unwrap_or(FormatArg::Table);
-    for statement in &output.statements {
-        crate::render::print_result_with(ctx, session, statement, format, &settings.display)?;
-    }
-    if let Some(error) = output.error {
-        crate::render::print_error_in(ctx, session, sql, &error)?;
-    }
-    if settings.timing {
-        ctx.out_line(&crate::cmd::shell::timing_line(started.elapsed().as_secs_f64() * 1000.0));
-    }
-    Ok(MetaOutcome::Continue)
 }
 
 

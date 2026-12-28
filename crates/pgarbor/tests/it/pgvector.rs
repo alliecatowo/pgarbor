@@ -1,0 +1,321 @@
+//! Native Rust `pgvector 0.8` integration tests: types, binary send/recv, operators, scalar
+//! functions, casts, aggregates, HNSW + IVFFlat indexes, iterative scan with WHERE/RLS filters,
+//! DML maintenance, and zero-copy CoW branching.
+
+use crate::support;
+
+use pgarbor::{Database, Session, SessionOptions};
+use pgarbor_types::contrib::vector::{Halfvec, Sparsevec, Vector};
+use pgarbor_types::Datum;
+use support::{execute, rows};
+
+fn session(db: &Database, branch: &str, user: &str) -> Session {
+    let options = SessionOptions { user: user.into(), ..Default::default() };
+    db.session(branch, options).expect("session")
+}
+
+fn text_val(s: &mut Session, sql: &str) -> String {
+    match rows(s, sql).into_iter().next().and_then(|r| r.into_iter().next()) {
+        Some(Datum::Text(t)) => t,
+        other => panic!("expected text, got {other:?} for: {sql}"),
+    }
+}
+
+fn f8_val(s: &mut Session, sql: &str) -> f64 {
+    match rows(s, sql).into_iter().next().and_then(|r| r.into_iter().next()) {
+        Some(Datum::Float8(v)) => v,
+        other => panic!("expected float8, got {other:?} for: {sql}"),
+    }
+}
+
+fn i4_val(s: &mut Session, sql: &str) -> i32 {
+    match rows(s, sql).into_iter().next().and_then(|r| r.into_iter().next()) {
+        Some(Datum::Int4(v)) => v,
+        other => panic!("expected int4, got {other:?} for: {sql}"),
+    }
+}
+
+fn ids_from(s: &mut Session, sql: &str) -> Vec<i32> {
+    rows(s, sql)
+        .into_iter()
+        .map(|r| match r.into_iter().next() {
+            Some(Datum::Int4(v)) => v,
+            other => panic!("expected int4 id, got {other:?} for: {sql}"),
+        })
+        .collect()
+}
+
+fn explain_text(s: &mut Session, sql: &str) -> String {
+    rows(s, sql)
+        .into_iter()
+        .map(|r| match r.into_iter().next() {
+            Some(Datum::Text(t)) => t,
+            other => format!("{other:?}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn setup_db() -> (Database, Session) {
+    let db = Database::in_memory().expect("in-memory db");
+    let mut s = session(&db, "main", "postgres");
+    execute(&mut s, "CREATE EXTENSION vector");
+    (db, s)
+}
+
+#[test]
+fn extension_metadata_and_types() {
+    let (_db, mut s) = setup_db();
+    assert_eq!(text_val(&mut s, "SELECT extversion FROM pg_extension WHERE extname = 'vector'"), "0.8.0");
+    assert_eq!(text_val(&mut s, "SELECT ' [ 1.0, 2.5, -0.0 ] '::vector::text"), "[1,2.5,0]");
+    assert_eq!(text_val(&mut s, "SELECT '[1, 2.5, -0.5]'::halfvec::text"), "[1,2.5,-0.5]");
+    assert_eq!(text_val(&mut s, "SELECT '{3:2.0, 1:1.5, 2:0}/5'::sparsevec::text"), "{1:1.5,3:2}/5");
+    assert_eq!(text_val(&mut s, "SELECT '{}/5'::sparsevec::text"), "{}/5");
+
+    // NaN / Inf / empty / overdim rejections.
+    for bad in [
+        "SELECT '[]'::vector",
+        "SELECT '[NaN,1]'::vector",
+        "SELECT '[inf,1]'::vector",
+        "SELECT '[-inf,1]'::vector",
+        "SELECT '[70000]'::halfvec",
+        "SELECT '{0:1}/5'::sparsevec",
+        "SELECT '{6:1}/5'::sparsevec",
+        "SELECT '{1:1,1:2}/5'::sparsevec",
+        "SELECT '[1,2]'::vector <-> '[1,2,3]'::vector",
+        "SELECT '[1,2]'::halfvec <=> '[1,2,3]'::halfvec",
+        "SELECT '{1:1}/2'::sparsevec <+> '{1:1}/3'::sparsevec",
+    ] {
+        assert!(s.simple_query(bad).is_err(), "expected error for: {bad}");
+    }
+}
+
+#[test]
+fn binary_wire_send_recv_roundtrips() {
+    // vector: u16 BE dim, u16 BE unused=0, [f32 BE; dim]
+    let v = Vector::parse("[1,-2.5,3.25]").expect("parse vector");
+    let vb = v.send();
+    assert_eq!(vb.len(), 4 + 3 * 4);
+    assert_eq!(&vb[..4], &[0, 3, 0, 0]);
+    assert_eq!(Vector::receive(&vb).expect("recv vector").to_text(), "[1,-2.5,3.25]");
+
+    // halfvec: u16 BE dim, u16 BE unused=0, [f16 BE; dim]
+    let h = Halfvec::parse("[1,2.5,-0.5]").expect("parse halfvec");
+    let hb = h.send();
+    assert_eq!(hb.len(), 4 + 3 * 2);
+    assert_eq!(&hb[..4], &[0, 3, 0, 0]);
+    assert_eq!(Halfvec::receive(&hb).expect("recv halfvec").to_text(), "[1,2.5,-0.5]");
+
+    // sparsevec: i32 BE dim, i32 BE nnz, i32 BE unused=0, [i32 BE; nnz] (0-based), [f32 BE; nnz]
+    let sp = Sparsevec::parse("{1:1.5,4:2.5}/5").expect("parse sparsevec");
+    let sb = sp.send();
+    assert_eq!(sb.len(), 12 + 2 * 8);
+    assert_eq!(&sb[0..4], &5i32.to_be_bytes());
+    assert_eq!(&sb[4..8], &2i32.to_be_bytes());
+    assert_eq!(&sb[8..12], &0i32.to_be_bytes());
+    assert_eq!(&sb[12..16], &0i32.to_be_bytes());
+    assert_eq!(&sb[16..20], &3i32.to_be_bytes());
+    assert_eq!(Sparsevec::receive(&sb).expect("recv sparsevec").to_text(), "{1:1.5,4:2.5}/5");
+}
+
+#[test]
+fn distance_operators_functions_casts_and_aggregates() {
+    let (_db, mut s) = setup_db();
+
+    // Distance operators (vector)
+    assert!((f8_val(&mut s, "SELECT '[0,0]'::vector <-> '[3,4]'::vector") - 5.0).abs() < 1e-9);
+    assert!((f8_val(&mut s, "SELECT '[1,0]'::vector <=> '[0,1]'::vector") - 1.0).abs() < 1e-9);
+    // <#> is NEGATIVE inner product for ORDER BY ASC
+    assert!((f8_val(&mut s, "SELECT '[1,2]'::vector <#> '[3,4]'::vector") - (-11.0)).abs() < 1e-9);
+    assert!((f8_val(&mut s, "SELECT inner_product('[1,2]'::vector, '[3,4]'::vector)") - 11.0).abs() < 1e-9);
+    assert!((f8_val(&mut s, "SELECT '[1,2]'::vector <+> '[4,-2]'::vector") - 7.0).abs() < 1e-9);
+
+    // Distance operators (halfvec & sparsevec)
+    assert!((f8_val(&mut s, "SELECT '[0,0]'::halfvec <-> '[3,4]'::halfvec") - 5.0).abs() < 1e-6);
+    assert!((f8_val(&mut s, "SELECT '[1,2]'::halfvec <#> '[3,4]'::halfvec") - (-11.0)).abs() < 1e-6);
+    assert!((f8_val(&mut s, "SELECT '{1:3,2:4}/5'::sparsevec <-> '{}/5'::sparsevec") - 5.0).abs() < 1e-9);
+    assert!((f8_val(&mut s, "SELECT '{1:1,3:2}/5'::sparsevec <#> '{1:3,3:4}/5'::sparsevec") - (-11.0)).abs() < 1e-9);
+    assert!((f8_val(&mut s, "SELECT '{1:1,3:2}/5'::sparsevec <+> '{1:4,3:-2}/5'::sparsevec") - 7.0).abs() < 1e-9);
+
+    // Bit distances & binary_quantize
+    assert!((f8_val(&mut s, "SELECT B'1010' <~> B'1100'") - 2.0).abs() < 1e-9);
+    assert!((f8_val(&mut s, "SELECT B'1010' <%> B'1100'") - (2.0 / 3.0)).abs() < 1e-9);
+    assert_eq!(text_val(&mut s, "SELECT binary_quantize('[1,-2,3,0]'::vector)::text"), "1010");
+
+    // Arithmetic & concat & comparisons
+    assert_eq!(text_val(&mut s, "SELECT ('[1,2]'::vector + '[3,4]'::vector)::text"), "[4,6]");
+    assert_eq!(text_val(&mut s, "SELECT ('[5,3]'::vector - '[1,2]'::vector)::text"), "[4,1]");
+    assert_eq!(text_val(&mut s, "SELECT ('[2,3]'::vector * '[4,5]'::vector)::text"), "[8,15]");
+    assert_eq!(text_val(&mut s, "SELECT ('[1,2]'::vector || '[3,4]'::vector)::text"), "[1,2,3,4]");
+    assert_eq!(i4_val(&mut s, "SELECT vector_cmp('[1,2]'::vector, '[1,3]'::vector)"), -1);
+    assert_eq!(text_val(&mut s, "SELECT ('[1,2]'::vector < '[1,3]'::vector)::text"), "true");
+
+    // Scalar functions
+    assert_eq!(i4_val(&mut s, "SELECT vector_dims('[1,2,3]'::vector)"), 3);
+    assert!((f8_val(&mut s, "SELECT vector_norm('[3,4]'::vector)") - 5.0).abs() < 1e-9);
+    assert!((f8_val(&mut s, "SELECT vector_norm(l2_normalize('[3,4]'::vector))") - 1.0).abs() < 1e-6);
+    assert_eq!(text_val(&mut s, "SELECT subvector('[1,2,3,4,5]'::vector, 2, 3)::text"), "[2,3,4]");
+    assert_eq!(i4_val(&mut s, "SELECT halfvec_dims('[1,2,3]'::halfvec)"), 3);
+    assert!((f8_val(&mut s, "SELECT halfvec_norm('[3,4]'::halfvec)") - 5.0).abs() < 1e-6);
+    assert_eq!(i4_val(&mut s, "SELECT sparsevec_dims('{1:1}/5'::sparsevec)"), 5);
+    assert!((f8_val(&mut s, "SELECT l2_norm('{1:3,2:4}/5'::sparsevec)") - 5.0).abs() < 1e-9);
+
+    // Casts
+    assert_eq!(text_val(&mut s, "SELECT ARRAY[1,2,3]::float4[]::vector::text"), "[1,2,3]");
+    assert_eq!(text_val(&mut s, "SELECT ARRAY[1,2,3]::float8[]::vector::text"), "[1,2,3]");
+    assert_eq!(text_val(&mut s, "SELECT ARRAY[1,2,3]::numeric[]::vector::text"), "[1,2,3]");
+    assert_eq!(text_val(&mut s, "SELECT '[1,2,3]'::vector::float4[]::text"), "{1,2,3}");
+    assert_eq!(text_val(&mut s, "SELECT '[1,0,3]'::vector::halfvec::text"), "[1,0,3]");
+    assert_eq!(text_val(&mut s, "SELECT '[1,0,3]'::vector::sparsevec::text"), "{1:1,3:3}/3");
+    assert_eq!(text_val(&mut s, "SELECT '{1:1,3:3}/3'::sparsevec::vector::text"), "[1,0,3]");
+    assert_eq!(text_val(&mut s, "SELECT '{1:1,3:3}/3'::sparsevec::halfvec::text"), "[1,0,3]");
+    assert_eq!(text_val(&mut s, "SELECT '[1,0,3]'::halfvec::sparsevec::text"), "{1:1,3:3}/3");
+
+    // Aggregates
+    execute(&mut s, "CREATE TABLE aggs (v vector, h halfvec)");
+    execute(&mut s, "INSERT INTO aggs VALUES ('[1,2]', '[1,2]'), ('[3,6]', '[3,6]')");
+    assert_eq!(text_val(&mut s, "SELECT avg(v)::text FROM aggs"), "[2,4]");
+    assert_eq!(text_val(&mut s, "SELECT sum(v)::text FROM aggs"), "[4,8]");
+    assert_eq!(text_val(&mut s, "SELECT avg(h)::text FROM aggs"), "[2,4]");
+    assert_eq!(text_val(&mut s, "SELECT sum(h)::text FROM aggs"), "[4,8]");
+}
+
+#[test]
+fn hnsw_index_explain_recall_iterative_scan_rls_and_dml() {
+    let (_db, mut s) = setup_db();
+    execute(&mut s, "CREATE TABLE items (id int PRIMARY KEY, cat text, emb vector)");
+
+    // Seed 120 vectors on a 2D unit-ish circle, with only every 12th row in category 'rare'.
+    for i in 0..120i32 {
+        let angle = (i as f64) * 2.0 * std::f64::consts::PI / 120.0;
+        let x = angle.cos();
+        let y = angle.sin();
+        let cat = if i % 12 == 0 { "rare" } else { "common" };
+        execute(
+            &mut s,
+            &format!("INSERT INTO items VALUES ({i}, '{cat}', '[{x:.6},{y:.6}]')"),
+        );
+    }
+
+    execute(&mut s, "CREATE INDEX items_emb_hnsw ON items USING hnsw (emb vector_cosine_ops)");
+
+    // EXPLAIN must choose Index Scan using items_emb_hnsw.
+    let plan = explain_text(
+        &mut s,
+        "EXPLAIN SELECT id FROM items ORDER BY emb <=> '[1,0]' LIMIT 5",
+    );
+    assert!(
+        plan.contains("Index Scan using items_emb_hnsw"),
+        "expected HNSW Index Scan in EXPLAIN, got:\n{plan}"
+    );
+
+    // Unfiltered KNN recall vs exact.
+    execute(&mut s, "SET hnsw.ef_search = 64");
+    let hnsw_ids = ids_from(&mut s, "SELECT id FROM items ORDER BY emb <=> '[1,0]' LIMIT 5");
+    assert_eq!(hnsw_ids.len(), 5);
+    assert_eq!(hnsw_ids[0], 0, "exact nearest neighbor should be id 0");
+
+    // Filtered KNN with iterative_scan = relaxed_order returns full k=5 rare rows.
+    execute(&mut s, "SET hnsw.ef_search = 10");
+    execute(&mut s, "SET hnsw.iterative_scan = relaxed_order");
+    let rare = ids_from(
+        &mut s,
+        "SELECT id FROM items WHERE cat = 'rare' ORDER BY emb <=> '[1,0]' LIMIT 5",
+    );
+    assert_eq!(rare.len(), 5, "iterative_scan must return full 5 rare rows, got {rare:?}");
+    assert!(rare.iter().all(|id| id % 12 == 0));
+
+    // Strict order mode also returns full k=5 rare rows.
+    execute(&mut s, "SET hnsw.iterative_scan = strict_order");
+    let strict_rare = ids_from(
+        &mut s,
+        "SELECT id FROM items WHERE cat = 'rare' ORDER BY emb <=> '[1,0]' LIMIT 5",
+    );
+    assert_eq!(strict_rare.len(), 5);
+
+    // DML maintenance: DELETE id=0, UPDATE id=1 to far side, INSERT id=200 right on query.
+    execute(&mut s, "DELETE FROM items WHERE id = 0");
+    execute(&mut s, "UPDATE items SET emb = '[-1,0]' WHERE id = 1");
+    execute(&mut s, "INSERT INTO items VALUES (200, 'rare', '[1,0]')");
+    let after_dml = ids_from(&mut s, "SELECT id FROM items ORDER BY emb <=> '[1,0]' LIMIT 3");
+    assert_eq!(after_dml[0], 200);
+    assert!(!after_dml.contains(&0));
+}
+
+#[test]
+fn hnsw_iterative_scan_with_rls() {
+    let (_db, mut s) = setup_db();
+    execute(&mut s, "CREATE ROLE reader LOGIN");
+    execute(&mut s, "CREATE TABLE docs (id int PRIMARY KEY, owner text, emb vector)");
+    execute(&mut s, "GRANT SELECT ON docs TO reader");
+    for i in 0..80i32 {
+        let angle = (i as f64) * 2.0 * std::f64::consts::PI / 80.0;
+        let owner = if i % 10 == 0 { "reader" } else { "other" };
+        execute(
+            &mut s,
+            &format!("INSERT INTO docs VALUES ({i}, '{owner}', '[{:.6},{:.6}]')", angle.cos(), angle.sin()),
+        );
+    }
+    execute(&mut s, "ALTER TABLE docs ENABLE ROW LEVEL SECURITY");
+    execute(&mut s, "CREATE POLICY docs_own ON docs FOR SELECT USING (owner = current_user)");
+    execute(&mut s, "CREATE INDEX docs_emb_hnsw ON docs USING hnsw (emb vector_cosine_ops)");
+
+    execute(&mut s, "SET ROLE reader");
+    execute(&mut s, "SET hnsw.ef_search = 8");
+    execute(&mut s, "SET hnsw.iterative_scan = relaxed_order");
+    let visible = ids_from(&mut s, "SELECT id FROM docs ORDER BY emb <=> '[1,0]' LIMIT 5");
+    assert_eq!(visible.len(), 5, "RLS + iterative_scan should return 5 visible rows, got {visible:?}");
+    assert!(visible.iter().all(|id| id % 10 == 0));
+}
+
+#[test]
+fn ivfflat_index_recall_and_dml() {
+    let (_db, mut s) = setup_db();
+    execute(&mut s, "CREATE TABLE pts (id int PRIMARY KEY, emb vector)");
+    for i in 0..60i32 {
+        let x = i as f64;
+        execute(&mut s, &format!("INSERT INTO pts VALUES ({i}, '[{x},0]')"));
+    }
+    execute(&mut s, "CREATE INDEX pts_ivf ON pts USING ivfflat (emb vector_l2_ops)");
+    execute(&mut s, "SET ivfflat.probes = 100");
+    let nearest = ids_from(&mut s, "SELECT id FROM pts ORDER BY emb <-> '[30,0]' LIMIT 3");
+    assert_eq!(nearest[0], 30);
+    assert!(nearest.contains(&29) && nearest.contains(&31));
+
+    // DELETE & INSERT maintenance
+    execute(&mut s, "DELETE FROM pts WHERE id = 30");
+    execute(&mut s, "INSERT INTO pts VALUES (999, '[30,0]')");
+    let after = ids_from(&mut s, "SELECT id FROM pts ORDER BY emb <-> '[30,0]' LIMIT 2");
+    assert_eq!(after[0], 999);
+    assert!(!after.contains(&30));
+}
+
+#[test]
+fn cow_branch_with_hnsw_index() {
+    let (db, mut main_s) = setup_db();
+    execute(&mut main_s, "CREATE TABLE emb_t (id int PRIMARY KEY, emb vector)");
+    for i in 0..40i32 {
+        let x = i as f64;
+        execute(&mut main_s, &format!("INSERT INTO emb_t VALUES ({i}, '[{x},0]')"));
+    }
+    execute(&mut main_s, "CREATE INDEX emb_t_hnsw ON emb_t USING hnsw (emb vector_l2_ops)");
+
+    // Zero-copy CoW branch.
+    db.create_branch("child", "main").expect("create branch");
+
+    // Diverge on child and main independently.
+    let mut child_s = session(&db, "child", "postgres");
+    execute(&mut child_s, "INSERT INTO emb_t VALUES (100, '[10,0]')");
+    execute(&mut child_s, "DELETE FROM emb_t WHERE id = 10");
+
+    execute(&mut main_s, "INSERT INTO emb_t VALUES (200, '[10,0]')");
+
+    let child_top = ids_from(&mut child_s, "SELECT id FROM emb_t ORDER BY emb <-> '[10,0]' LIMIT 2");
+    assert_eq!(child_top[0], 100);
+    assert!(!child_top.contains(&10));
+    assert!(!child_top.contains(&200));
+
+    let main_top = ids_from(&mut main_s, "SELECT id FROM emb_t ORDER BY emb <-> '[10,0]' LIMIT 2");
+    assert!(main_top.contains(&10) && main_top.contains(&200));
+    assert!(!main_top.contains(&100));
+}

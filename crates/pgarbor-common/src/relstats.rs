@@ -422,7 +422,15 @@ impl Maintenance {
                 s.count_vacuum(auto, elapsed_us);
             }
             Maintenance::Analyze { live, dead, elapsed_us } => {
-                (s.live_tuples, s.dead_tuples, s.mod_since_analyze) = (live, dead, 0);
+                if auto && s.dead_tuples > dead {
+                    // Concurrent DML committed after this autoanalyze's snapshot;
+                    // keep the newer dead-tuple count so autovacuum still vacuums it.
+                    let concurrent_dead = s.dead_tuples - dead;
+                    s.live_tuples = (live - concurrent_dead).max(0);
+                    s.mod_since_analyze = concurrent_dead;
+                } else {
+                    (s.live_tuples, s.dead_tuples, s.mod_since_analyze) = (live, dead, 0);
+                }
                 let (last, count, total) = if auto {
                     (&mut s.last_autoanalyze, &mut s.autoanalyze_count, &mut s.total_autoanalyze_us)
                 } else {
@@ -1127,5 +1135,37 @@ mod tests {
         tx.finish(true);
         assert_eq!(store.server().database(scope).xact_commit, 1);
         assert!(store.changed_relations().is_empty());
+    }
+
+    #[test]
+    fn autoanalyze_preserves_concurrent_dead_tuples() {
+        let store = Arc::new(StatsStore::default());
+        let scope = (BranchId([6; 16]), 5);
+        let rel = 16385;
+        store.server().session_started(scope, 1000);
+        store.server().session_started(scope, 1001);
+        store.set_autovacuum_backend(1001, true);
+
+        let ins = TxnStats::new(Arc::clone(&store), scope);
+        ins.set_backend(1000);
+        ins.changed(0, rel, 1000, 0, 0);
+        ins.finish(true);
+
+        // Autovacuum snapshots the table before concurrent deletes commit.
+        let av = TxnStats::new(Arc::clone(&store), scope);
+        av.set_backend(1001);
+        av.analyzed(rel, 1000, 0, 10);
+
+        let del = TxnStats::new(Arc::clone(&store), scope);
+        del.set_backend(1000);
+        del.changed(0, rel, 0, 0, 499);
+        del.finish(true);
+
+        av.finish(true);
+        let s = store.relation(scope, rel).expect("relation stats");
+        assert_eq!(s.dead_tuples, 499);
+        assert_eq!(s.live_tuples, 501);
+        assert_eq!(s.mod_since_analyze, 499);
+        assert_eq!(s.autoanalyze_count, 1);
     }
 }

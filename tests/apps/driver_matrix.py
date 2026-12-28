@@ -189,36 +189,69 @@ def check_advisory_locks(args: argparse.Namespace) -> None:
     print("PASS advisory locks")
 
 
+def _resolve_pg_tool(tool: str, docker_container: str | None) -> tuple[list[str], bool]:
+    local = shutil.which(tool)
+    if local:
+        return [local], False
+    if docker_container and shutil.which("docker"):
+        return ["docker", "exec", "-i", docker_container, tool], True
+    return [], False
+
+
+def _docker_rewrite_host(dsn: str) -> str:
+    return dsn.replace("@127.0.0.1:", "@host.docker.internal:").replace("@localhost:", "@host.docker.internal:")
+
+
 def check_pg_dump_roundtrip(args: argparse.Namespace) -> None:
-    pg_dump = shutil.which("pg_dump")
-    psql = shutil.which("psql")
-    if not pg_dump or not psql:
+    pg_dump_base, dump_docker = _resolve_pg_tool("pg_dump", args.docker_pg_container)
+    psql_base, psql_docker = _resolve_pg_tool("psql", args.docker_pg_container)
+    if not pg_dump_base or not psql_base:
         print("SKIP pg_dump roundtrip (pg_dump/psql not found in PATH)")
         return
 
+    def run_pg_cmd(base: list[str], via_docker: bool, cmd_args: list[str], env_extra: dict[str, str], stdin_bytes: bytes | None = None) -> bytes:
+        cmd = list(base)
+        if via_docker:
+            docker_prefix = base[:-1]
+            bin_name = base[-1]
+            env_flags: list[str] = []
+            for k, v in env_extra.items():
+                env_flags.extend(["-e", f"{k}={v}"])
+            cmd = [*docker_prefix[:2], *env_flags, *docker_prefix[2:], bin_name]
+        cmd.extend(cmd_args)
+        env = {**__import__("os").environ, **env_extra} if not via_docker else __import__("os").environ.copy()
+        proc = subprocess.run(cmd, input=stdin_bytes, capture_output=True, env=env)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"{base[-1]} failed (rc={proc.returncode}): {proc.stderr.decode('utf-8', 'replace')}"
+            )
+        return proc.stdout
+
     env = {"PGPASSWORD": args.password} if args.password is not None else {}
     if args.sslrootcert:
-        env["PGSSLROOTCERT"] = str(args.sslrootcert)
-        env["PGSSLMODE"] = "verify-full"
+        if not dump_docker and not psql_docker:
+            env["PGSSLROOTCERT"] = str(args.sslrootcert)
+            env["PGSSLMODE"] = "verify-full"
+        else:
+            env["PGSSLMODE"] = "require"
     else:
         env["PGSSLMODE"] = "require"
 
     src_dsn = f"postgresql://{args.user}@{args.host}:{args.port}/{args.dbname}"
+    src_cmd_dsn = _docker_rewrite_host(src_dsn) if dump_docker else src_dsn
     with tempfile.TemporaryDirectory() as tmpdir:
-        dump_file = Path(tmpdir) / "dm.sql"
-        subprocess.run(
-            [pg_dump, "--no-owner", "--no-privileges", "-t", "dm_items", "-t", "dm_copy", "-f", str(dump_file), src_dsn],
-            check=True,
-            env={**__import__("os").environ, **env},
+        dump_bytes = run_pg_cmd(
+            pg_dump_base,
+            dump_docker,
+            ["--no-owner", "--no-privileges", "-t", "dm_items", "-t", "dm_copy", src_cmd_dsn],
+            env,
         )
-        assert dump_file.stat().st_size > 0, "pg_dump produced empty dump"
+        assert len(dump_bytes) > 0, "pg_dump produced empty dump"
+        _ = tmpdir
 
         target_dsn = args.oracle_dsn or src_dsn
-        target_env = {**__import__("os").environ, **env}
-        if args.oracle_dsn:
-            target_env.pop("PGSSLMODE", None)
-            target_env.pop("PGSSLROOTCERT", None)
-            target_env.pop("PGPASSWORD", None)
+        target_cmd_dsn = _docker_rewrite_host(target_dsn) if psql_docker else target_dsn
+        target_env = {} if args.oracle_dsn else env
         with psycopg.connect(args.oracle_dsn) if args.oracle_dsn else psycopg.connect(
             **make_conninfo(args, "verify-full" if args.sslrootcert else "require", include_rootcert=bool(args.sslrootcert))
         ) as tconn:
@@ -226,17 +259,14 @@ def check_pg_dump_roundtrip(args: argparse.Namespace) -> None:
                 cur.execute("DROP TABLE IF EXISTS dm_items")
                 cur.execute("DROP TABLE IF EXISTS dm_copy")
             tconn.commit()
-        subprocess.run(
-            [psql, "-v", "ON_ERROR_STOP=1", "-f", str(dump_file), target_dsn],
-            check=True,
-            env=target_env,
-        )
+        run_pg_cmd(psql_base, psql_docker, ["-v", "ON_ERROR_STOP=1", target_cmd_dsn], target_env, stdin_bytes=dump_bytes)
         if args.oracle_dsn:
-            oracle_dump = Path(tmpdir) / "oracle.sql"
-            subprocess.run(
-                [pg_dump, "--no-owner", "--no-privileges", "-t", "dm_items", "-t", "dm_copy", "-f", str(oracle_dump), args.oracle_dsn],
-                check=True,
-                env={**__import__("os").environ},
+            oracle_cmd_dsn = _docker_rewrite_host(args.oracle_dsn) if dump_docker else args.oracle_dsn
+            oracle_dump = run_pg_cmd(
+                pg_dump_base,
+                dump_docker,
+                ["--no-owner", "--no-privileges", "-t", "dm_items", "-t", "dm_copy", oracle_cmd_dsn],
+                {},
             )
             with psycopg.connect(
                 **make_conninfo(args, "verify-full" if args.sslrootcert else "require", include_rootcert=bool(args.sslrootcert))
@@ -245,11 +275,8 @@ def check_pg_dump_roundtrip(args: argparse.Namespace) -> None:
                     cur.execute("DROP TABLE IF EXISTS dm_items")
                     cur.execute("DROP TABLE IF EXISTS dm_copy")
                 sconn.commit()
-            subprocess.run(
-                [psql, "-v", "ON_ERROR_STOP=1", "-f", str(oracle_dump), src_dsn],
-                check=True,
-                env={**__import__("os").environ, **env},
-            )
+            src_restore_dsn = _docker_rewrite_host(src_dsn) if psql_docker else src_dsn
+            run_pg_cmd(psql_base, psql_docker, ["-v", "ON_ERROR_STOP=1", src_restore_dsn], env, stdin_bytes=oracle_dump)
             print("PASS bidirectional pg_dump roundtrip (PGArbor <-> oracle)")
         else:
             print("PASS pg_dump roundtrip (PGArbor -> PGArbor)")
@@ -266,6 +293,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--sslcert", type=Path, default=None)
     p.add_argument("--sslkey", type=Path, default=None)
     p.add_argument("--oracle-dsn", default=None, help="Optional PG 18.7 DSN for bidirectional pg_dump roundtrip")
+    p.add_argument(
+        "--docker-pg-container",
+        default=None,
+        help="Optional Docker container to invoke pg_dump/psql from when not installed locally",
+    )
     return p.parse_args()
 
 

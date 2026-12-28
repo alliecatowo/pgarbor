@@ -150,9 +150,6 @@ pub fn is_unknown_literal(e: &BoundExpr) -> bool {
     e.ty.oid == pgarbor_types::oids::UNKNOWN && matches!(e.kind, crate::ir::ExprKind::Const(_))
 }
 
-#[allow(dead_code)]
-fn _value_marker(_: &Value) {}
-
 // ---------------------------------------------------------------------------------------------
 // Helpers: source access and string values
 // ---------------------------------------------------------------------------------------------

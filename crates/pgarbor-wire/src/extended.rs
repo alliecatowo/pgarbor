@@ -128,6 +128,7 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
             send(ctx, Backend::CloseComplete)
         }
         Frontend::Sync => {
+            let before_head = crate::logical_repl::capture_before_head(ctx.shared, session);
             let result = session.sync();
             let codec = session.text_codec()?;
             let notices = session.take_client_notices();
@@ -160,6 +161,7 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
             if status == pgarbor::TxnStatus::Idle {
                 ctx.portal_formats.clear();
             }
+            crate::logical_repl::after_sql_statement(ctx.shared, session, before_head, "");
             crate::notify_out::queue(&mut io, session)?;
             result_encode::finish_cycle(&mut io, &mut ctx.reporter, status)
         }

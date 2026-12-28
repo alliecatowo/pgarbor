@@ -159,6 +159,7 @@ pub mod tablespace;
 pub mod tabledesc;
 pub mod txn;
 pub mod utility;
+pub mod vector_index;
 mod visible;
 pub mod window_funcs;
 

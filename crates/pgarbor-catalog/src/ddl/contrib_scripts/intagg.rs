@@ -52,9 +52,6 @@ pub(crate) static SCRIPTS: &[Script] = &[Script {
 }];
 
 /// Follow-up SQL statement from `contrib/intagg/intagg--1.1.sql`.
-/// Note: `AggSpec` in `contrib.rs` does not support `STYPE = internal` or `FINALFUNC`, so the
-/// aggregate definition must run via `Control::sql`.
-#[allow(dead_code)]
 pub(crate) static SQL: &[&str] = &[
     "CREATE AGGREGATE int_array_aggregate(int4) (SFUNC = int_agg_state, STYPE = internal, FINALFUNC = int_agg_final_array, PARALLEL = SAFE)",
 ];
