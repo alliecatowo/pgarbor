@@ -93,3 +93,20 @@ assert.deepEqual(query(select).results[0].rows, []);
 console.log(
   "Ordered file boundaries, transaction isolation, failed batches and candidate image passed",
 );
+const ticketFiles = ["001-events.sql", "002-tickets.sql"].map((name) =>
+  readFileSync(new URL("../examples/" + name, import.meta.url), "utf8"),
+);
+const reversed = migrate(...[...ticketFiles].reverse());
+assert.match(reversed.error, /File 1/);
+assert.equal(reversed.image, undefined);
+const ticketPreview = migrate(...ticketFiles);
+assert.deepEqual(
+  query(
+    "SELECT e.name, count(*), sum(t.price_usd) FROM arbor_events e JOIN arbor_tickets t ON t.event_id=e.id GROUP BY e.name",
+    false,
+    ticketPreview.image,
+  ).results[0].rows,
+  [["Moonlight Sessions", "3", "85"]],
+);
+assert.match(query("SELECT * FROM arbor_events").error, /42P01/);
+console.log("Ticketing example order, revenue and source isolation passed");
