@@ -15,6 +15,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "./ui/dialog";
+import { ReviewAccess } from "./preview-reviews";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 export type Preview = {
@@ -252,6 +253,7 @@ export function CloudPreviews({
                   <Trash2 />
                 </Button>
               </div>
+              <ReviewAccess owner={owner} preview={p} />
             </section>
           ))}
           {items && items.length < 2 && (

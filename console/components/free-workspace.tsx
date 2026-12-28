@@ -32,6 +32,7 @@ type Project = {
   protectedSave?: number;
 };
 type Account = {
+  pendingReviews?: number;
   workplace?: { slug: string; name: string };
   username: string;
   owner: string;
@@ -614,6 +615,7 @@ export default function FreeWorkspace() {
               owner={user.owner}
               project={user.project}
               workplace={!!user.workplace}
+              pending={user.pendingReviews ?? 0}
               edit={async (access) => {
                 const data = await execute(
                   user.owner,
@@ -622,7 +624,9 @@ export default function FreeWorkspace() {
                   "",
                   false,
                   undefined,
-                  access.id,
+                  access.review ? undefined : access.id,
+                  undefined,
+                  access.review?.id,
                 );
                 if (data.error) throw Error(data.error);
                 setShared(access);

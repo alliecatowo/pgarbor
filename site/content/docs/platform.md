@@ -25,7 +25,7 @@ The hosted preview supports operator-configured OpenID Connect providers. **Sign
 1. Sign out of any personal account and open [the console](/console). Choose **Sign in with SSO** and enter your organization’s code.
 2. Confirm you’re at your identity provider before entering credentials. Your first successful login creates a separate work profile. A matching email address never joins it to a personal account.
 3. Open **Organizations & teams → Join & review**. Generate a code and send it privately to the project owner. Verify the team and owner before accepting their invitation.
-4. Download an explicitly shared save or open **Shared Cloud SQL** with editor access. Work profiles have no personal project, password, GitHub login or passkeys. An editor uses their own request allowance.
+4. Download an explicitly shared save, [review a preview](#review-a-preview), or open **Shared Cloud SQL** with editor access. Work profiles have no personal project, password, GitHub login or passkeys. An editor uses their own request allowance.
 
 Work sessions last up to an hour. Sign out of your provider separately on shared devices. **Delete work profile** is available within ten minutes of sign-in. It removes team memberships. To return, sign in again and request another invitation.
 
@@ -79,7 +79,7 @@ Each account has 120 Cloud SQL requests per UTC day. Opening the editor loads th
 
 ### Database previews
 
-Try a migration on a private copy of your last cloud save. Each preview includes every saved branch and snapshot. A preview has its own 1 MiB limit. Only the project owner can open or download it. A link selects the copy after sign-in and grants no permissions.
+Try a migration on a private copy of your last cloud save. Each preview includes every saved branch and snapshot. A preview has its own 1 MiB limit. Only the owner can save or download it. The owner can invite a [team reviewer](#review-a-preview) to query a specific revision. A link selects the copy after sign-in and grants no permissions.
 
 1. Open [Projects](/console) → **Database previews**. Name a preview `checkout-migration` and choose **Create preview**. The prefix `pr-` is reserved for GitHub.
 2. Choose **Open preview**. Check the green banner and select a branch. **Run & save** persists changes in this copy. The source and its save history stay unchanged. Preview saves have no undo.
@@ -91,6 +91,18 @@ Try a migration on a private copy of your last cloud save. Each preview includes
 Opening or reopening a same-repository PR into main creates a private copy named after its number. Follow the link in the Actions run summary. Closing the PR deletes its copy after the workflow runs. If environment approval is required, approve cleanup too. Connection expiry or revocation also ends access. Run **Sync PGArbor PR database** manually with the PR number to retry a failed job or recreate an expired preview. Repeated runs preserve an active copy and its original deadline. If both slots are full, download and remove an unused copy first.
 
 The notification job has no token permissions. The second workflow runs from the default branch and checks current PR state through the GitHub API. It never checks out PR code, imports migrations or refreshes your changes on push. Keep untrusted code out of this [privileged workflow](https://docs.github.com/en/actions/reference/security/secure-use). Apply reviewed SQL in the preview editor. Requests share the owner's daily Cloud SQL allowance.
+
+### Review a preview
+
+Ask a teammate to verify a migration against the exact data you plan to discuss. A review covers all branches of one saved preview revision. Use disposable fixtures. Reviewers can read and copy query results, including sensitive values if you put them in the database.
+
+1. **Owner** — [Invite a teammate](#share-a-save-with-a-teammate). After they accept, open **Database previews → Team reviews** on the relevant copy. Choose their username and team, enter your PGArbor password and choose **Request review**. Check the revision before sharing.
+2. **Reviewer** — Open [Projects](/console) and select the pending review button, or open **Organizations & teams → Join & review**. Verify the owner, team, preview and revision. Choose **Review preview**.
+3. Select a branch and run SQL. Each run starts from the pinned save and consumes your own daily allowance. You can test a write and query it in the same batch. PGArbor discards the write when the batch ends. Review access gives you no file download, save, or source project permissions.
+4. Choose **Approve revision** or leave a note and **Request changes**. Feedback is visible to the owner and reviewer. Keep secrets and query results out of notes. The decision has no effect on GitHub merge checks.
+5. **Owner** — Choose **Refresh reviews** to read the decision. **End review** revokes access and clears feedback. Saving any change to the preview, including a new branch or snapshot, ends all reviews on the prior revision. Request a new review after making changes.
+
+Removing a member, deleting their team or retiring the preview also ends access. An expired or revoked grant cannot run another query. Results already displayed or copied remain with the reviewer. A separate project editor or file-sharing grant stays independent.
 
 ### Connect GitHub Actions
 
@@ -122,7 +134,7 @@ Choose **Activity** in Projects or Cloud SQL. The daily request meter follows yo
 
 The chart shows the current UTC hour and the previous 23 hours. Select a bar to filter by hour. **Errors only** shows failed commands, conflicting writes and unavailable compute. **Refresh** fetches the latest data. **Export JSON** downloads all retained events, including those hidden by your filters. Times in the export are Unix seconds and elapsed durations are milliseconds.
 
-The log keeps up to 240 requests for the current project, starting when activity tracking was enabled. It records operation type, outcome, timing and result row count. For preview requests it includes the preview name even after the copy expires. For team editor requests it also records the editor username, team and source branch. SQL text, returned values and error messages are excluded. A request that started but has no recorded outcome after one minute appears as **Unconfirmed**. Check your saved state before repeating a write. Early rejections such as invalid requests or an already stale revision do not consume compute and stay out of the log. Deleting the project clears its activity.
+The log keeps up to 240 requests for the current project, starting when activity tracking was enabled. It records operation type, outcome, timing and result row count. For preview requests it includes the preview name even after the copy expires. For team edits and preview reviews it also records the username, team and source branch. SQL text, returned values and error messages are excluded. A request that started but has no recorded outcome after one minute appears as **Unconfirmed**. Check your saved state before repeating a write. Early rejections such as invalid requests or an already stale revision do not consume compute and stay out of the log. Deleting the project clears its activity.
 
 ### Connect monitoring
 

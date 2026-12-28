@@ -21,7 +21,9 @@ export async function activity(db, owner) {
     ...summary.results[0],
     events: events.results.map(({ editor, team, branch, preview, ...event }) =>
       preview
-        ? { ...event, preview }
+        ? editor
+          ? { ...event, preview, reviewer: editor, team, branch }
+          : { ...event, preview }
         : editor
           ? { ...event, editor, team, branch }
           : event,

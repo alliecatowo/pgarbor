@@ -101,7 +101,103 @@ try {
   expect((await b.post(share)).status()).toBe(409);
   await a.click("Refresh teams");
   await a.page.getByText("Share Orchard", { exact: true }).click();
-  if (process.argv.includes("--editing")) {
+  if (process.argv.includes("--reviews")) {
+    await a.page.keyboard.press("Escape");
+    await a.click("Database previews");
+    await a.page.getByLabel("Preview name").fill("checkout");
+    await a.click("Create preview");
+    await a.click("Team reviews");
+    await a.page.getByLabel("Reviewer", { exact: true }).selectOption(target);
+    await a.page.getByLabel("Review password").fill(password);
+    await a.click("Request review");
+    await expect(a.page.getByText("Awaiting review")).toBeVisible();
+    await b.page.reload();
+    await b.click("1 preview needs review");
+    const [review] = (await b.list()).reviews;
+    expect(review.name).toBe("checkout");
+    const data = {
+      review: review.id,
+      branch: "review",
+      sql: "SELECT * FROM cloud_test",
+      save: false,
+    };
+    const headers = { ...b.headers, "x-revision": "1" };
+    const query = (extra = {}) =>
+      b.api.post("/api/free/reviews/query", {
+        headers,
+        data: { ...data, ...extra },
+      });
+    expect((await query({ save: true })).status()).toBe(403);
+    expect((await query({ preview: review.preview })).status()).toBe(400);
+    expect(
+      (
+        await b.api.get("/api/free/previews?id=" + review.preview, { headers })
+      ).status(),
+    ).toBe(404);
+    await b.click("Review preview");
+    await expect(
+      b.page.getByText(/Preview review · Orchard Labs/),
+    ).toBeVisible();
+    for (const name of ["Run & save", "New branch", "New snapshot"])
+      await expect(
+        b.page.getByRole("button", { name, exact: true }),
+      ).toHaveCount(0);
+    await b.page.getByLabel("Cloud branch").selectOption("review");
+    await b.page.locator(".cm-content").click();
+    await b.page.keyboard.press("ControlOrMeta+a");
+    await b.page.keyboard.insertText(
+      "UPDATE cloud_test SET id=99; SELECT * FROM cloud_test",
+    );
+    await b.click("Run");
+    await expect(b.page.locator("td").first()).toHaveText("99");
+    const response = await query();
+    expect(response.status()).toBe(200);
+    const check = await response.json();
+    expect(check.results[0].rows).toEqual([["41"]]);
+    expect(check.remaining).toBe(117);
+    const activity = await (
+      await a.api.get("/api/free/activity", { headers: a.headers })
+    ).json();
+    expect(activity.used).toBe(0);
+    expect(activity.events[0]).toMatchObject({
+      preview: "checkout",
+      reviewer: review.reviewer,
+      team: "QA",
+      branch: "review",
+    });
+    await b.page.getByLabel("Feedback for the owner").fill("Check the index");
+    await b.click("Request changes");
+    await expect(
+      b.page.getByText("Revision 1 · Changes requested"),
+    ).toBeVisible();
+    await a.click("Refresh reviews");
+    await expect(a.page.getByText("Check the index")).toBeVisible();
+    await b.page
+      .getByLabel("Feedback for the owner")
+      .fill("Verified the query");
+    await b.click("Approve revision");
+    await expect(b.page.getByText("Revision 1 · Approved")).toBeVisible();
+    await a.click("Refresh reviews");
+    await expect(a.page.getByText("Verified the query")).toBeVisible();
+    for (const page of [a.page, b.page])
+      expect(
+        await page.evaluate(
+          () =>
+            document.documentElement.scrollWidth <= innerWidth &&
+            Array.from(document.querySelectorAll("[role=dialog]")).every(
+              (el) => el.scrollWidth <= el.clientWidth + 1,
+            ),
+        ),
+      ).toBe(true);
+    await a.click("End review");
+    await expect(a.page.getByText("Verified the query")).toHaveCount(0);
+    expect((await query()).status()).toBe(403);
+    await b.click("Run");
+    await expect(b.page.getByText(/This review ended/)).toBeVisible();
+    console.log(
+      "Mobile team review, disposable writes, quota attribution, decisions, feedback and revocation passed",
+    );
+  } else if (process.argv.includes("--editing")) {
     await a.page.getByLabel("Confirm sharing password").fill(password);
     await a.click("Grant editor access");
     await expect(a.page.getByText("Revoke editing")).toBeVisible();

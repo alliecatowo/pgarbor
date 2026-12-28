@@ -19,8 +19,10 @@ import {
 } from "./ui/dialog";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
+import type { Review } from "./preview-reviews";
 type Group = { id: string; name: string };
 export type SharedProject = {
+  review?: Review;
   id: string;
   name: string;
   team: string;
@@ -45,7 +47,8 @@ type Member = {
   revision: number | null;
   expires: number | null;
 };
-type Directory = {
+export type Directory = {
+  reviews: Review[];
   checkpoint: { id: number; created: number } | null;
   org: Group | null;
   teams: Group[];
@@ -67,7 +70,9 @@ export function CloudTeams({
   disabled,
   edit,
   workplace,
+  pending,
 }: {
+  pending: number;
   workplace: boolean;
   edit: (access: SharedProject) => Promise<void>;
   owner: string;
@@ -86,7 +91,7 @@ export function CloudTeams({
   const [code, show] = useState("");
   const [copied, mark] = useState(false);
   const [tab, select] = useState<"manage" | "join">(
-    workplace ? "join" : "manage",
+    workplace || pending ? "join" : "manage",
   );
   const headers = {
     "x-workspace-owner": owner,
@@ -205,8 +210,36 @@ export function CloudTeams({
   const protectedSave = directory
     ? directory.checkpoint
     : project?.protectedSave;
+  async function enter(m: Member, review?: Review) {
+    lock(true);
+    fail("");
+    try {
+      await edit({
+        id: review?.id ?? m.editor!,
+        owner: m.owner,
+        name: review?.name ?? m.liveName!,
+        revision: review?.revision ?? m.liveRevision!,
+        team: m.orgName + " / " + m.teamName,
+        expires: review?.expires ?? m.editorExpires!,
+        review,
+      });
+    } catch (e) {
+      fail(
+        e instanceof Error
+          ? e.message
+          : "Could not open the project. Refresh teams.",
+      );
+    } finally {
+      lock(false);
+    }
+  }
   const org = directory?.org;
   const inbox = directory?.members.filter((m) => !m.manager) ?? [];
+  const waiting = directory
+    ? directory.reviews.filter(
+        (r) => !r.decision && inbox.some((m) => m.id === r.member),
+      ).length
+    : pending;
   return (
     <>
       <Button
@@ -222,6 +255,21 @@ export function CloudTeams({
         <Users />
         Organizations & teams
       </Button>
+      {waiting > 0 && (
+        <Button
+          variant="secondary"
+          disabled={disabled || busy}
+          onClick={() => {
+            select("join");
+            show("");
+            toggle(true);
+            void sync();
+          }}
+        >
+          <Inbox />
+          {waiting} preview {waiting === 1 ? "needs" : "previews need"} review
+        </Button>
+      )}
       {!!project && (!!editors || !!protectedSave) && (
         <div className="text-sm rounded-lg border border-amber-300 bg-amber-50 p-3">
           {!!editors && (
@@ -591,6 +639,29 @@ export function CloudTeams({
                       {m.orgName} / {m.teamName}
                     </strong>
                     <span className="break-all">Owner · {m.owner}</span>
+                    {directory?.reviews
+                      .filter((r) => r.member === m.id)
+                      .map((r) => (
+                        <div
+                          key={r.id}
+                          className="grid gap-2 rounded-lg border bg-muted p-3 break-all"
+                        >
+                          <strong>
+                            Preview · {r.name} · revision {r.revision}
+                          </strong>
+                          <small>
+                            Until {new Date(r.expires * 1000).toLocaleString()}.
+                            Runs use your allowance. The owner sees your
+                            username, team, branch and activity.
+                          </small>
+                          <Button
+                            disabled={busy}
+                            onClick={() => void enter(m, r)}
+                          >
+                            Review preview
+                          </Button>
+                        </div>
+                      ))}
                     {m.editor ? (
                       <>
                         <p className="break-all">
@@ -602,30 +673,7 @@ export function CloudTeams({
                           your allowance. The owner sees your username, team,
                           branch and action.
                         </small>
-                        <Button
-                          onClick={async () => {
-                            lock(true);
-                            fail("");
-                            try {
-                              await edit({
-                                id: m.editor!,
-                                owner: m.owner,
-                                name: m.liveName!,
-                                revision: m.liveRevision!,
-                                team: m.orgName + " / " + m.teamName,
-                                expires: m.editorExpires!,
-                              });
-                            } catch (e) {
-                              fail(
-                                e instanceof Error
-                                  ? e.message
-                                  : "Could not open the project. Refresh teams.",
-                              );
-                            } finally {
-                              lock(false);
-                            }
-                          }}
-                        >
+                        <Button onClick={() => void enter(m)}>
                           Open shared Cloud SQL
                         </Button>
                       </>
