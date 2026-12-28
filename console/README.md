@@ -773,7 +773,7 @@ mise run platform reconcile-reviews console.example.org TEAM_ID
 mise run platform reconcile-reviews console.example.org TEAM_ID --apply
 ```
 
-The first command is read-only. The second takes a fresh inventory, asks GitHub about each distinct PR once and retires a review if any pinned head changed or closed. Every pin must still match the team policy and have a conclusive GitHub response. The check requests no file contents and reads neither snapshot bytes nor attached SQL. Owner and operator organization pauses block the operation. Suspend scheduled checks during a stack-wide maintenance freeze.
+The first command is read-only. The second takes a fresh inventory, asks GitHub about each distinct PR once and retires a review if any pinned head changed or closed. Every pin must still match the team policy and have a conclusive GitHub response. The check requests no file contents and reads neither snapshot bytes nor attached SQL. Owner and operator organization pauses and a tenant setting of `PGARBOR_EXPORT_ONLY=1` block the operation. Suspend scheduled checks during a stack-wide maintenance freeze.
 
 Only counts appear in the report. For example, two reviews share two PRs and one link now points at an older commit.
 

@@ -235,6 +235,17 @@ export async function checkGitHubApp({
       reconcileReviews(web, process.env, team.id, apply, lookup);
     // A review created before installing the App has a different policy.
     // It must survive the scan without using the new credentials.
+    const beforeFreeze = issued;
+    await assert.rejects(
+      reconcileReviews(
+        web,
+        { ...process.env, PGARBOR_EXPORT_ONLY: "1" },
+        team.id,
+        true,
+        github,
+      ),
+    );
+    assert.equal(issued, beforeFreeze);
     const baseline = await scan();
     assert.deepEqual(baseline, {
       apply: false,

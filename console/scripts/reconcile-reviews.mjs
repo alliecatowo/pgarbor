@@ -46,6 +46,7 @@ export async function reconcileReviews(
   apply = false,
   lookup = fetch,
 ) {
+  if (settings.PGARBOR_EXPORT_ONLY === "1") throw Error();
   const {
     rows: [scope],
   } = await pool.query(
