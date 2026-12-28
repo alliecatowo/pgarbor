@@ -3,10 +3,10 @@
 import argparse
 from collections import defaultdict
 import json
-import re
 import subprocess
 
-PROJECT = "prj_PIz1a6Mn55zShIULqgYKgVjRUs7H"
+from preview_guard import PROJECT, matches, preview
+
 SCOPE = "allie-juan-studios"
 
 
@@ -30,14 +30,8 @@ def deployments():
 def candidates(items, get_pr):
     groups = defaultdict(list)
     for row in items:
-        meta = row.get("meta") or {}
-        number = meta.get("pgarborPR", "")
-        if (row.get("target") not in (None, "preview") or row.get("name") != "pgarbor-previews"
-                or row.get("projectId") != PROJECT or not re.fullmatch(r"[1-9][0-9]*", str(number))
-                or not re.fullmatch(r"[a-f0-9]{40}", meta.get("revision", ""))
-                or not re.fullmatch(r"dpl_[A-Za-z0-9]+", row["uid"])):
-            continue
-        groups[int(number)].append(row)
+        if preview(row):
+            groups[int(row["meta"]["pgarborPR"])].append(row)
     for number, rows in groups.items():
         pr = get_pr(number)
         snapshot = (pr["state"],pr["head"]["sha"],pr.get("updated_at"))
@@ -60,18 +54,19 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
-    for item, snapshot in candidates(list(deployments()), get_pr):
+    selected = list(candidates(list(deployments()), get_pr))
+    if not selected:
+        print("No obsolete tagged previews found.")
+    for item, snapshot in selected:
         uid = item["uid"]
         if args.apply:
             # Recheck the deployment target immediately before deletion.
             current = vercel("/v13/deployments/" + uid)
-            if (current["projectId"] != PROJECT or current.get("target") not in (None, "preview")
-                    or current.get("meta", {}).get("pgarborPR") != item["meta"]["pgarborPR"]):
-                continue
+            if not matches(current, uid, item["meta"]["pgarborPR"], item["meta"]["revision"]):
+                raise RuntimeError("Preview identity changed. Run the inventory again.")
             pr = get_pr(int(item["meta"]["pgarborPR"]))
             if (pr["state"],pr["head"]["sha"],pr.get("updated_at")) != snapshot:
-                continue
-            response = vercel("/v13/deployments/" + uid, "-X", "DELETE", "--dangerously-skip-permissions")
-            if response.get("state") != "DELETED":
-                raise RuntimeError("Vercel did not confirm deletion")
+                raise RuntimeError("PR changed. Run the inventory again.")
+            subprocess.run(["vercel", "remove", uid, "--scope", SCOPE,
+                            "--confirm-name", uid], timeout=60, check=True)
         print("Retired" if args.apply else "Would retire", uid)

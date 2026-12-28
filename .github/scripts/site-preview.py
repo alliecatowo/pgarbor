@@ -8,10 +8,16 @@ import subprocess
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from preview_guard import PROJECT, matches, preview
+
 env = os.environ
+# Keep deletion credentials out of the deploy CLI and GitHub subprocesses.
+retire_token = env.pop("VERCEL_PREVIEW_RETIRE_TOKEN", None)
 number = int(env["PR"])
 project = env["VERCEL_PROJECT_ID"]
 team = env["VERCEL_ORG_ID"]
+if project != PROJECT:
+    raise RuntimeError("Unexpected preview project")
 
 
 def live():
@@ -21,8 +27,8 @@ def live():
 
 def api(route, method="GET", **params):
     url = "https://api.vercel.com/" + route + "?" + urlencode(dict(teamId=team, **params))
-    key = "VERCEL_PREVIEW_RETIRE_TOKEN" if method == "DELETE" else "VERCEL_TOKEN"
-    req = Request(url, method=method, headers={"Authorization": "Bearer " + env[key]})
+    token = retire_token if method == "DELETE" else env["VERCEL_TOKEN"]
+    req = Request(url, method=method, headers={"Authorization": "Bearer " + token})
     with urlopen(req, timeout=30) as response:
         return json.loads(response.read() or b"{}")
 
@@ -32,8 +38,8 @@ def previous():
     while True:
         page = api("v6/deployments", **params)
         for item in page["deployments"]:
-            if item.get("target") != "production" and (item.get("meta") or {}).get("pgarborPR") == str(number):
-                yield item["uid"]
+            if preview(item) and item["meta"]["pgarborPR"] == str(number):
+                yield item["uid"], item["meta"]["revision"]
         cursor = page.get("pagination", {}).get("next")
         if not cursor:
             break
@@ -95,10 +101,10 @@ elif (pr["head"]["sha"] == env["HEAD_REV"] and pr["head"]["repo"]["full_name"] =
     latest = live()
     expected = latest
     if latest["state"] == "closed":
-        obsolete.append(deployment["id"])
+        obsolete.append((deployment["id"], env["HEAD_REV"]))
     elif latest["head"]["sha"] != env["HEAD_REV"]:
         # Keep the last usable preview until a newer build actually succeeds.
-        obsolete = [deployment["id"]]
+        obsolete = [(deployment["id"], env["HEAD_REV"])]
     else:
         url = deployment["url"]
         if not url.startswith("https://"):
@@ -109,14 +115,35 @@ elif (pr["head"]["sha"] == env["HEAD_REV"] and pr["head"]["repo"]["full_name"] =
             print(f"[Preview PR #{number}]({url})", file=summary)
 else:
     obsolete = []
-for uid in set(obsolete):
-    if not env.get("VERCEL_PREVIEW_RETIRE_TOKEN"):
-        print("Pending operator reconciliation", uid)
-        continue
-    now = live()
-    if (now["state"], now["head"]["sha"], now["updated_at"]) != (
-            expected["state"], expected["head"]["sha"], expected["updated_at"]):
-        print("PR changed, deferring retirement", uid)
-        break
-    api("v13/deployments/" + uid, method="DELETE")
-    print("Retired", uid)
+
+def report(message, warning=False):
+    if warning:
+        print("::warning title=Preview cleanup deferred::" + message)
+    with open(env["GITHUB_STEP_SUMMARY"], "a") as summary:
+        print("\n### Preview retirement\n\n" + message, file=summary)
+
+
+pending = set(obsolete)
+if not pending:
+    report(f"No obsolete previews found for PR #{number}.")
+elif not retire_token:
+    report(f"{len(pending)} preview(s) for PR #{number} remain pending. "
+           "Immediate cleanup needs VERCEL_PREVIEW_RETIRE_TOKEN in the site-preview environment. "
+           "Vercel retention exceptions apply. Run `mise run preview-cleanup` for a private inventory.", True)
+else:
+    retired = 0
+    for uid, revision in sorted(pending):
+        route = "v13/deployments/" + uid
+        if not matches(api(route), uid, number, revision):
+            raise RuntimeError("Preview identity changed. Refusing deletion.")
+        now = live()
+        if (now["state"], now["head"]["sha"], now["updated_at"]) != (
+                expected["state"], expected["head"]["sha"], expected["updated_at"]):
+            report(f"PR #{number} changed. Recheck {len(pending) - retired} remaining preview(s).", True)
+            break
+        result = api(route, method="DELETE")
+        if result.get("state") != "DELETED" or result.get("uid") != uid:
+            raise RuntimeError("Vercel did not confirm preview deletion")
+        retired += 1
+    else:
+        report(f"Retired {retired} obsolete preview(s) for PR #{number}.")

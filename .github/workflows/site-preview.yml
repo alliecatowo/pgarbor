@@ -54,6 +54,8 @@ jobs:
           version: 2026.11.2
           install_args: node npm:vercel python gh
           cache: false
+      - name: Exercise preview cleanup against local fixtures
+        run: python3 .github/scripts/test-retire.py
       - uses: vercel/authenticate-cli-action@1d60c0e74a487523ecfe0345df7d8045e187d70a
         with:
           team: team_aqruW6CkmRHM5opqXItzth55
