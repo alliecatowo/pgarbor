@@ -17,6 +17,7 @@ import {
 } from "./ui/dialog";
 import { MigrationReceipt, type Receipt } from "./migration-receipt";
 import TokenAccess from "./token-access";
+import { checkCommand } from "@/lib/preview-check";
 import { ReviewAccess } from "./preview-reviews";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -289,9 +290,7 @@ export function CloudPreviews({
                     disabled={busy}
                     onClick={() =>
                       perform(async () => {
-                        await navigator.clipboard.writeText(
-                          `gh workflow run pgarbor-check.yml --repo ${p.repository} --ref main -f connection=${p.check_connection} -f number=${p.name.slice(3)} -f preview=${p.id} -f revision=${p.revision}`,
-                        );
+                        await navigator.clipboard.writeText(checkCommand(p));
                         mark("check-" + p.id);
                       })
                     }

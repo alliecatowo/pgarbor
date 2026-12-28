@@ -3,6 +3,28 @@ import { receipt } from "./receipts.mjs";
 import { beginActivity, finishActivity } from "./activity.mjs";
 import { reserveQuery, reserveSuffix } from "./budget.mjs";
 const reject = (status) => new Response(null, { status });
+// Reuse the same predicate for image selection, quota reservation and the
+// final access check. The server-generated receipt describes this save only.
+const approvedMigration = `
+  AND json_extract(receipt,'$.format')='pgarbor-migration-v1'
+  AND json_extract(receipt,'$.preview')=live_preview.id
+  AND json_extract(receipt,'$.revision')=live_preview.revision
+  AND json_extract(receipt,'$.branch')='main'
+  AND json_array_length(receipt,'$.files')>0
+  AND NOT EXISTS (
+    SELECT 1 FROM json_each(live_preview.receipt,'$.files') f
+    WHERE json_extract(f.value,'$.repository') IS NOT live_preview.repository
+       OR ('pr-' || json_extract(f.value,'$.pr')) IS NOT live_preview.name
+       OR json_extract(f.value,'$.commit') IS NOT ?
+  )
+  AND EXISTS (
+    SELECT 1 FROM active_review r JOIN preview_review g ON g.id=r.id
+    WHERE r.preview=live_preview.id AND r.decision='approved' AND g.share_receipt=1
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM active_review r
+    WHERE r.preview=live_preview.id AND r.decision IS NOT 'approved'
+  )`;
 export async function cloudQuery(
   env,
   owner,
@@ -88,7 +110,7 @@ export async function cloudQuery(
             : editor
               ? "owner=? AND revision=? AND EXISTS(SELECT 1 FROM active_editor e WHERE e.owner=workspace.owner AND e.id=? AND e.recipient=?)"
               : "owner=? AND revision=?";
-  const match = repository
+  let match = repository
     ? criteria + " AND owner NOT IN (SELECT owner FROM integration_pause)"
     : criteria;
   const keys = source.check
@@ -104,6 +126,11 @@ export async function cloudQuery(
             : editor
               ? [owner, head, editor.id, editor.actor]
               : [owner, head];
+  if (source.approvedHead !== undefined) {
+    if (!source.check || input.branch !== "main") return reject(403);
+    match += approvedMigration;
+    keys.push(source.approvedHead);
+  }
   const target = preview ? "live_preview" : "workspace";
   const row = await env.DB.prepare(
     "SELECT image,date('now') today FROM " + target + " WHERE " + match,
@@ -365,5 +392,6 @@ export async function cloudQuery(
     directory: result.directory,
     catalog: source === "console" ? result.catalog : undefined,
     results: result.results,
+    approvedHead: source.approvedHead,
   });
 }
