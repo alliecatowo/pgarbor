@@ -10,11 +10,18 @@ export async function cloudQuery(
   source,
   editor,
   preview,
+  review,
 ) {
+  if (
+    review &&
+    (!preview || editor || input?.save !== false || input.change !== undefined)
+  )
+    return reject(403);
   if (!env.COMPUTE) return reject(503);
   if (
     !input ||
-    (editor && !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/.test(input.branch)) ||
+    ((editor || review) &&
+      !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/.test(input.branch)) ||
     typeof input.branch !== "string" ||
     typeof input.sql !== "string" ||
     typeof input.save !== "boolean" ||
@@ -38,16 +45,20 @@ export async function cloudQuery(
       return reject(400);
   }
   // Each new grant gets a new ID. Reinviting a user cannot revive an old tab.
-  const match = preview
-    ? "owner=? AND revision=? AND id=?"
-    : editor
-      ? "owner=? AND revision=? AND EXISTS(SELECT 1 FROM active_editor e WHERE e.owner=workspace.owner AND e.id=? AND e.recipient=?)"
-      : "owner=? AND revision=?";
-  const keys = preview
-    ? [owner, head, preview]
-    : editor
-      ? [owner, head, editor.id, editor.actor]
-      : [owner, head];
+  const match = review
+    ? "owner=? AND revision=? AND id=? AND EXISTS(SELECT 1 FROM active_review r WHERE r.id=? AND r.recipient=? AND r.preview=live_preview.id)"
+    : preview
+      ? "owner=? AND revision=? AND id=?"
+      : editor
+        ? "owner=? AND revision=? AND EXISTS(SELECT 1 FROM active_editor e WHERE e.owner=workspace.owner AND e.id=? AND e.recipient=?)"
+        : "owner=? AND revision=?";
+  const keys = review
+    ? [owner, head, preview, review.id, review.actor]
+    : preview
+      ? [owner, head, preview]
+      : editor
+        ? [owner, head, editor.id, editor.actor]
+        : [owner, head];
   const target = preview ? "live_preview" : "workspace";
   const row = await env.DB.prepare(
     "SELECT image FROM " + target + " WHERE " + match,
@@ -62,10 +73,18 @@ export async function cloudQuery(
   const [events, budgets] = await env.DB.batch([
     preview
       ? env.DB.prepare(
-          `INSERT INTO cloud_activity(owner,operation,source,preview)
-       SELECT owner,?,'console',name FROM live_preview WHERE ${match}
-       AND NOT EXISTS(SELECT 1 FROM query_budget WHERE owner=live_preview.owner AND day=? AND used>=120) RETURNING id`,
-        ).bind(operation, ...keys, day)
+          `INSERT INTO cloud_activity(owner,operation,source,preview,editor,team,branch)
+       SELECT owner,?,'console',name,?,?,? FROM live_preview WHERE ${match}
+       AND NOT EXISTS(SELECT 1 FROM query_budget WHERE owner=? AND day=? AND used>=120) RETURNING id`,
+        ).bind(
+          operation,
+          review?.reviewer ?? null,
+          review?.team ?? null,
+          review ? input.branch : null,
+          ...keys,
+          review?.actor ?? owner,
+          day,
+        )
       : editor
         ? env.DB.prepare(
             `INSERT INTO cloud_activity(owner,operation,source,editor,team,branch)
@@ -83,10 +102,10 @@ export async function cloudQuery(
           ),
     preview
       ? env.DB.prepare(
-          `INSERT INTO query_budget(owner,day,used) SELECT owner,?,1 FROM live_preview WHERE ${match}
+          `INSERT INTO query_budget(owner,day,used) SELECT ?,?,1 FROM live_preview WHERE ${match}
        ON CONFLICT(owner) DO UPDATE SET day=excluded.day,used=CASE WHEN day=excluded.day THEN used+1 ELSE 1 END
        WHERE day<>excluded.day OR used<120 RETURNING used`,
-        ).bind(day, ...keys)
+        ).bind(review?.actor ?? owner, day, ...keys)
       : editor
         ? env.DB.prepare(
             `INSERT INTO query_budget(owner,day,used) SELECT ?,?,1 FROM workspace WHERE ${match}
@@ -98,6 +117,13 @@ export async function cloudQuery(
   const event = events.results[0],
     budget = budgets.results[0];
   if (!event || !budget) {
+    if (
+      review &&
+      !(await env.DB.prepare("SELECT 1 FROM live_preview WHERE " + match)
+        .bind(...keys)
+        .first())
+    )
+      return reject(403);
     const current = await env.DB.prepare(
       preview
         ? "SELECT revision FROM live_preview WHERE owner=? AND id=?"
@@ -148,7 +174,7 @@ export async function cloudQuery(
       .first())
   ) {
     await finish("conflict").run();
-    return reject(409);
+    return reject(review ? 403 : 409);
   }
   if (result.error) {
     await finish("failed").run();

@@ -4,7 +4,7 @@
 
 ## Hosted preview milestone
 
-The free service supports two [private database previews](https://pgarbor.vercel.app/docs/platform/#database-previews) per project. A trusted workflow can provision a copy when a PR opens and retire it on close. Owner-only access, a one-day lifetime and a shared daily compute allowance limit exposure. Each account can now consume up to 2 MiB more active image storage before provider retention and indexes. Include those bytes and preview creation writes in the cost model. The next gates are scoped team review, reviewed migration import, multiple repositories and measured cleanup under load.
+The free service supports two [private database previews](https://pgarbor.vercel.app/docs/platform/#database-previews) per project. A trusted workflow can provision a copy when a PR opens and retire it on close. Owners can request a [review of a pinned revision](https://pgarbor.vercel.app/docs/platform/#review-a-preview) from accepted teammates. Reviewer queries use their own account allowance and discard writes. A new revision clears decisions. Previews last up to one day. Each account can now consume up to 2 MiB more active image storage before provider retention and indexes. Include those bytes and preview creation writes in the cost model. The next gates are reviewed migration import, multiple repositories and measured cleanup under load.
 
 ## The first thing worth paying for
 

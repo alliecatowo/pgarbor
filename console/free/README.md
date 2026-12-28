@@ -89,3 +89,9 @@ Run `mise exec -- node console/scripts/metrics-policy-check.mjs` from the reposi
 Apply migration 0010 before deploying the gateway. The live_preview view rejects expired copies even if garbage collection is delayed. The scheduled handler runs every ten minutes and deletes up to 100 expired rows per invocation. Project deletion cascades to previews and revoking a workflow removes its PR copies. D1 recovery retention is independent of application deletion. A job summary link contains a preview UUID and no credentials.
 
 Run `mise exec -- node console/scripts/preview-policy-check.mjs` for workflow authentication and lifecycle checks. With the local Worker and site running, `mise exec -- node console/scripts/cloud-previews-check.mjs` verifies two accounts, private links, persistent edits, source isolation and download portability in Chrome. Pass https://pgarbor.vercel.app to run against production with disposable accounts.
+
+### Team review of database previews
+
+Apply migration 0011 before deploying the gateway. Each grant identifies a single accepted membership and preview revision. The reviewer can query all branches with disposable writes and submit a decision. The gateway checks the grant during admission and after compute. Saving the preview deletes the prior grants and feedback. Account activity retains the reviewer, team, preview and branch while the event remains in history.
+
+Run `mise exec -- node console/scripts/team-policy-check.mjs` and `mise exec -- node console/scripts/cloud-sso-check.mjs` from the root for authorization and workplace isolation. With the site and gateway running, use `mise exec -- node console/scripts/cloud-teams-check.mjs http://localhost:8149 --reviews` for the mobile browser flow. Space consecutive browser runs at least a minute apart to stay within the IP request limit.

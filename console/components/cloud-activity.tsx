@@ -29,6 +29,7 @@ const outcomes = {
 };
 type Event = {
   editor?: string;
+  reviewer?: string;
   preview?: string;
   team?: string;
   branch?: string;
@@ -255,6 +256,11 @@ export default function CloudActivity({
                           <small className="block break-all">
                             Preview · {e.preview}
                           </small>
+                        )}
+                        {e.reviewer && (
+                          <div className="break-all">
+                            Reviewer · {e.reviewer} · {e.team} / {e.branch}
+                          </div>
                         )}
                         {e.editor && (
                           <div className="break-all">
