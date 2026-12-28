@@ -193,6 +193,8 @@ pub struct GucInner {
     placeholders: std::collections::BTreeMap<String, Placeholder>,
     /// Prefixes of loaded libraries: no custom parameter may be made under them.
     pub(crate) reserved_prefixes: Vec<String>,
+    /// True after `LOAD 'auto_explain'` has registered `auto_explain.*` GUCs.
+    auto_explain_loaded: bool,
     /// Slots whose value does not come from the built-in default, oldest first (PG `guc_nondef_list`).
     nondefault: Vec<usize>,
     /// The session has accessed a temporary table.
@@ -304,8 +306,8 @@ impl GucTable {
         if is_placeholder_name(name) {
             check_new_custom_name(inner, name)?;
             let su = ParameterRights { superuser: true, granted: Vec::new() };
-            check_library_value_as(name, Some(value), &su)?;
-            let stored = normalize_library_value(name, value);
+            check_library_value_as(inner.auto_explain_loaded, name, Some(value), &su)?;
+            let stored = normalize_library_value(inner.auto_explain_loaded, name, value)?;
             inner.placeholders.insert(name.to_ascii_lowercase(), Placeholder {
                 value: stored.clone(),
                 reset: stored,
@@ -422,7 +424,7 @@ impl GucTable {
             check_new_custom_name(inner, name)?;
             let value = values.join(", ");
             check_library_value(inner, name, Some(&value))?;
-            let value = normalize_library_value(name, &value);
+            let value = normalize_library_value(inner.auto_explain_loaded, name, &value)?;
             assign_placeholder(inner, name, value.clone(), scope);
             return Ok(value);
         }
@@ -552,6 +554,16 @@ impl GucTable {
             .filter(|s| !is_hidden(s.def))
             .map(|s| (s.def.name.to_string(), display_value(&inner.slots, s), s.def.short_desc.to_string()))
             .collect();
+        if inner.auto_explain_loaded {
+            for def in AUTO_EXPLAIN_DEFS {
+                let setting = inner
+                    .placeholders
+                    .get(def.name)
+                    .map(|p| p.value.clone())
+                    .unwrap_or_else(|| def.boot_val.to_string());
+                rows.push((def.name.to_string(), setting, def.short_desc.to_string()));
+            }
+        }
         rows.sort_by(|a, b| name_cmp(&a.0, &b.0));
         Ok(rows)
     }
@@ -560,7 +572,74 @@ impl GucTable {
     pub fn setting_rows(&self) -> Result<Vec<SettingRow>> {
         let inner = self.inner.borrow();
         let archive_off = !archive_active(&inner.slots);
-        Ok(inner.slots.iter().filter(|s| !is_hidden(s.def)).map(|s| setting_row(s, archive_off)).collect())
+        let mut rows: Vec<SettingRow> = inner
+            .slots
+            .iter()
+            .filter(|s| !is_hidden(s.def))
+            .map(|s| setting_row(s, archive_off))
+            .collect();
+        if inner.auto_explain_loaded {
+            for def in AUTO_EXPLAIN_DEFS {
+                let (val, reset_val) = inner
+                    .placeholders
+                    .get(def.name)
+                    .map(|p| (p.value.clone(), p.reset.clone()))
+                    .unwrap_or_else(|| (def.boot_val.to_string(), def.boot_val.to_string()));
+                let source = if val == reset_val { GucSource::Default } else { GucSource::Session };
+                let slot = GucSlot { def, value: val, source, reset_val, reset_source: GucSource::Default };
+                rows.push(setting_row(&slot, archive_off));
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Return the active `auto_explain` configuration when loaded and enabled (`log_min_duration >= 0`
+    /// and `sample_rate > 0`). Returns `None` immediately when not loaded or disabled.
+    pub(crate) fn auto_explain_config(&self) -> Option<AutoExplainConfig> {
+        let inner = self.inner.borrow();
+        if !inner.auto_explain_loaded {
+            return None;
+        }
+        let get = |name: &str, default: &'static str| {
+            inner.placeholders.get(name).map(|p| p.value.as_str()).unwrap_or(default)
+        };
+        let min_dur_def = find_auto_explain_def("auto_explain.log_min_duration")?;
+        let log_min_duration_ms = guc_value::parse_int(min_dur_def, get(min_dur_def.name, min_dur_def.boot_val)).ok()?;
+        if log_min_duration_ms < 0 {
+            return None;
+        }
+        let sample_def = find_auto_explain_def("auto_explain.sample_rate")?;
+        let sample_rate = guc_value::parse_real(sample_def, get(sample_def.name, sample_def.boot_val)).ok()?;
+        if sample_rate <= 0.0 {
+            return None;
+        }
+        let log_analyze = get("auto_explain.log_analyze", "off") == "on";
+        let log_verbose = get("auto_explain.log_verbose", "off") == "on";
+        let log_buffers = get("auto_explain.log_buffers", "off") == "on";
+        let log_nested_statements = get("auto_explain.log_nested_statements", "off") == "on";
+        let log_format = match get("auto_explain.log_format", "text") {
+            "xml" => "xml",
+            "json" => "json",
+            "yaml" => "yaml",
+            _ => "text",
+        };
+        let log_level = match get("auto_explain.log_level", "log") {
+            "notice" => Severity::Notice,
+            "warning" => Severity::Warning,
+            "info" => Severity::Info,
+            "debug1" | "debug2" | "debug3" | "debug4" | "debug5" => Severity::Debug,
+            _ => Severity::Log,
+        };
+        Some(AutoExplainConfig {
+            log_min_duration_ms,
+            log_analyze,
+            log_verbose,
+            log_buffers,
+            log_format,
+            log_nested_statements,
+            sample_rate,
+            log_level,
+        })
     }
 
     /// Open the transaction level (BEGIN / implicit transaction start). Idempotent per transaction.
@@ -846,6 +925,7 @@ impl pgarbor_exec::GucAccess for GucTable {
     fn reserve_prefix(&self, prefix: &str) -> Vec<PgError> {
         let mut guard = self.inner.borrow_mut();
         let inner: &mut GucInner = &mut guard;
+        let is_auto_explain = prefix.eq_ignore_ascii_case("auto_explain");
         if inner.reserved_prefixes.iter().any(|p| p.eq_ignore_ascii_case(prefix)) {
             return Vec::new();
         }
@@ -853,7 +933,7 @@ impl pgarbor_exec::GucAccess for GucTable {
         let under = format!("{}.", prefix.to_ascii_lowercase());
         let removed: Vec<String> = inner.placeholders.keys().filter(|k| k.starts_with(&under) && !is_library_setting(k)).cloned().collect();
         inner.saved.retain(|e| !removed.contains(&e.name));
-        removed
+        let mut warnings: Vec<PgError> = removed
             .iter()
             .map(|name| {
                 inner.placeholders.remove(name);
@@ -862,7 +942,38 @@ impl pgarbor_exec::GucAccess for GucTable {
                 warning.message.push_str(", removing it");
                 warning.with_severity(Severity::Warning).with_detail(format!("\"{prefix}\" is now a reserved prefix."))
             })
-            .collect()
+            .collect();
+        if is_auto_explain {
+            inner.auto_explain_loaded = true;
+            for def in AUTO_EXPLAIN_DEFS {
+                let boot = if matches!(def.vartype, GucType::Int | GucType::Real) {
+                    guc_value::normalize(def, def.boot_val).unwrap_or_else(|_| def.boot_val.to_string())
+                } else {
+                    def.boot_val.to_string()
+                };
+                match inner.placeholders.get_mut(def.name) {
+                    Some(existing) => match guc_value::normalize(def, &existing.value) {
+                        Ok(normalized) => {
+                            existing.value = normalized;
+                            existing.reset = boot;
+                        }
+                        Err(err) => {
+                            existing.value = boot.clone();
+                            existing.reset = boot;
+                            warnings.push(err.with_severity(Severity::Warning));
+                        }
+                    },
+                    None => {
+                        inner.placeholders.insert(
+                            def.name.to_string(),
+                            Placeholder { value: boot.clone(), reset: boot },
+                        );
+                    }
+                }
+            }
+            inner.generation = inner.generation.wrapping_add(1);
+        }
+        warnings
     }
 
     fn define_placeholder(&self, name: &str) -> Result<()> {
@@ -942,7 +1053,146 @@ fn check_new_custom_name(inner: &GucInner, name: &str) -> Result<()> {
     }
 }
 
-/// The settings PL/pgSQL defines (PG `_PG_init` of `pl_handler.c`): reserving its prefix keeps their values,
+/// Active `auto_explain` runtime settings read by `Session::run_statement`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AutoExplainConfig {
+    pub(crate) log_min_duration_ms: i64,
+    pub(crate) log_analyze: bool,
+    pub(crate) log_verbose: bool,
+    pub(crate) log_buffers: bool,
+    pub(crate) log_format: &'static str,
+    #[allow(dead_code)]
+    pub(crate) log_nested_statements: bool,
+    pub(crate) sample_rate: f64,
+    pub(crate) log_level: Severity,
+}
+
+const AUTO_EXPLAIN_FORMATS: &[&str] = &["text", "xml", "json", "yaml"];
+const AUTO_EXPLAIN_LEVELS: &[&str] = &[
+    "debug5", "debug4", "debug3", "debug2", "debug1", "info", "notice", "warning", "log",
+];
+
+/// PostgreSQL 18.7 `contrib/auto_explain` custom GUCs registered by `LOAD 'auto_explain'`.
+const AUTO_EXPLAIN_DEFS: &[GucDef] = &[
+    GucDef {
+        name: "auto_explain.log_min_duration",
+        category: "Customized Options",
+        short_desc: "Sets the minimum execution time above which plans will be logged.",
+        extra_desc: "",
+        context: GucContext::Superuser,
+        vartype: GucType::Int,
+        unit: "ms",
+        min_val: "-1",
+        max_val: "2147483647",
+        enumvals: &[],
+        boot_val: "-1",
+        report: false,
+    },
+    GucDef {
+        name: "auto_explain.log_analyze",
+        category: "Customized Options",
+        short_desc: "Use EXPLAIN ANALYZE for plan logging.",
+        extra_desc: "",
+        context: GucContext::Superuser,
+        vartype: GucType::Bool,
+        unit: "",
+        min_val: "",
+        max_val: "",
+        enumvals: &[],
+        boot_val: "off",
+        report: false,
+    },
+    GucDef {
+        name: "auto_explain.log_verbose",
+        category: "Customized Options",
+        short_desc: "Use EXPLAIN VERBOSE for plan logging.",
+        extra_desc: "",
+        context: GucContext::Superuser,
+        vartype: GucType::Bool,
+        unit: "",
+        min_val: "",
+        max_val: "",
+        enumvals: &[],
+        boot_val: "off",
+        report: false,
+    },
+    GucDef {
+        name: "auto_explain.log_buffers",
+        category: "Customized Options",
+        short_desc: "Log buffers usage.",
+        extra_desc: "",
+        context: GucContext::Superuser,
+        vartype: GucType::Bool,
+        unit: "",
+        min_val: "",
+        max_val: "",
+        enumvals: &[],
+        boot_val: "off",
+        report: false,
+    },
+    GucDef {
+        name: "auto_explain.log_format",
+        category: "Customized Options",
+        short_desc: "EXPLAIN format to be used for plan logging.",
+        extra_desc: "",
+        context: GucContext::Superuser,
+        vartype: GucType::Enum,
+        unit: "",
+        min_val: "",
+        max_val: "",
+        enumvals: AUTO_EXPLAIN_FORMATS,
+        boot_val: "text",
+        report: false,
+    },
+    GucDef {
+        name: "auto_explain.log_nested_statements",
+        category: "Customized Options",
+        short_desc: "Log nested statements.",
+        extra_desc: "",
+        context: GucContext::Superuser,
+        vartype: GucType::Bool,
+        unit: "",
+        min_val: "",
+        max_val: "",
+        enumvals: &[],
+        boot_val: "off",
+        report: false,
+    },
+    GucDef {
+        name: "auto_explain.sample_rate",
+        category: "Customized Options",
+        short_desc: "Fraction of queries to process.",
+        extra_desc: "",
+        context: GucContext::Superuser,
+        vartype: GucType::Real,
+        unit: "",
+        min_val: "0",
+        max_val: "1",
+        enumvals: &[],
+        boot_val: "1",
+        report: false,
+    },
+    GucDef {
+        name: "auto_explain.log_level",
+        category: "Customized Options",
+        short_desc: "Log level for the plan.",
+        extra_desc: "",
+        context: GucContext::Superuser,
+        vartype: GucType::Enum,
+        unit: "",
+        min_val: "",
+        max_val: "",
+        enumvals: AUTO_EXPLAIN_LEVELS,
+        boot_val: "log",
+        report: false,
+    },
+];
+
+fn find_auto_explain_def(name: &str) -> Option<&'static GucDef> {
+    AUTO_EXPLAIN_DEFS.iter().find(|d| d.name.eq_ignore_ascii_case(name))
+}
+
+/// The settings PL/pgSQL and `auto_explain` define: reserving their prefix keeps their values,
 /// and they can still be set.
 fn is_library_setting(name: &str) -> bool {
     const PLPGSQL: [&str; 5] = [
@@ -952,34 +1202,46 @@ fn is_library_setting(name: &str) -> bool {
         "plpgsql.print_strict_params",
         "plpgsql.variable_conflict",
     ];
-    PLPGSQL.iter().any(|known| known.eq_ignore_ascii_case(name))
+    PLPGSQL.iter().any(|known| known.eq_ignore_ascii_case(name)) || find_auto_explain_def(name).is_some()
 }
 
-/// What pgcrypto says about its one setting when it defines it: only a superuser sets it, to one of three words.
+/// What pgcrypto and loaded `auto_explain` require when setting their custom GUCs.
 fn check_library_value(inner: &GucInner, name: &str, value: Option<&str>) -> Result<()> {
-    check_library_value_as(name, value, &inner.rights)
+    check_library_value_as(inner.auto_explain_loaded, name, value, &inner.rights)
 }
 
-fn check_library_value_as(name: &str, value: Option<&str>, rights: &ParameterRights) -> Result<()> {
-    if !name.eq_ignore_ascii_case("pgcrypto.builtin_crypto_enabled") {
-        return Ok(());
-    }
-    check_superuser_context(name, rights)?;
-    match value {
-        Some(value) if !["on", "off", "fips"].iter().any(|word| word.eq_ignore_ascii_case(value)) => {
-            let message = format!("invalid value for parameter \"{name}\": \"{value}\"");
-            Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, message).with_hint("Available values: on, off, fips."))
-        }
-        _ => Ok(()),
-    }
-}
-
-fn normalize_library_value(name: &str, value: &str) -> String {
+fn check_library_value_as(auto_explain_loaded: bool, name: &str, value: Option<&str>, rights: &ParameterRights) -> Result<()> {
     if name.eq_ignore_ascii_case("pgcrypto.builtin_crypto_enabled") {
-        value.to_ascii_lowercase()
-    } else {
-        value.to_string()
+        check_superuser_context(name, rights)?;
+        return match value {
+            Some(value) if !["on", "off", "fips"].iter().any(|word| word.eq_ignore_ascii_case(value)) => {
+                let message = format!("invalid value for parameter \"{name}\": \"{value}\"");
+                Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, message).with_hint("Available values: on, off, fips."))
+            }
+            _ => Ok(()),
+        };
     }
+    if auto_explain_loaded {
+        if let Some(def) = find_auto_explain_def(name) {
+            check_superuser_context(def.name, rights)?;
+            if let Some(value) = value {
+                guc_value::normalize(def, value)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn normalize_library_value(auto_explain_loaded: bool, name: &str, value: &str) -> Result<String> {
+    if name.eq_ignore_ascii_case("pgcrypto.builtin_crypto_enabled") {
+        return Ok(value.to_ascii_lowercase());
+    }
+    if auto_explain_loaded {
+        if let Some(def) = find_auto_explain_def(name) {
+            return guc_value::normalize(def, value);
+        }
+    }
+    Ok(value.to_string())
 }
 
 fn invalid_reserved_name(name: &str) -> PgError {
@@ -1112,8 +1374,8 @@ fn check_superuser_context(name: &str, rights: &ParameterRights) -> Result<()> {
 fn apply_startup_as(inner: &mut GucInner, name: &str, value: &str, source: GucSource, rights: &ParameterRights) -> Result<()> {
     if is_placeholder_name(name) {
         check_new_custom_name(inner, name)?;
-        check_library_value_as(name, Some(value), rights)?;
-        let value = normalize_library_value(name, value);
+        check_library_value_as(inner.auto_explain_loaded, name, Some(value), rights)?;
+        let value = normalize_library_value(inner.auto_explain_loaded, name, value)?;
         inner.placeholders.insert(name.to_ascii_lowercase(), Placeholder {
             value: value.clone(),
             reset: value,
