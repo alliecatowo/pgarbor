@@ -367,6 +367,14 @@ function Report({ data }: { data: Usage }) {
         >
           How usage works
         </a>
+        <a
+          className="underline"
+          href="/docs/platform/#export-usage-to-databricks"
+          target="_blank"
+          rel="noreferrer"
+        >
+          Export to Databricks ↗
+        </a>
         <Button
           disabled={data.recorded_today !== used}
           variant="outline"

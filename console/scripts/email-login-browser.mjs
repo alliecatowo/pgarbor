@@ -83,6 +83,7 @@ try {
   for (const [script, ...args] of [
     ["cloud-recovery-check.mjs", "--history"],
     ["cloud-metrics-check.mjs"],
+    ["cloud-onboarding.mjs"],
   ]) {
     const drill = spawn(
       process.execPath,

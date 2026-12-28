@@ -763,6 +763,7 @@ jobs:
           chmod +x target/debug/pgarbor
           export PGARBOR_BIN="${GITHUB_WORKSPACE}/target/debug/pgarbor"
           mise install postgres@18.7 age@1.4.0 rclone@1.76.1
+          mise run cloud-databricks check
           cd console
           env -u PGARBOR_TENANTS pnpm install --frozen-lockfile
           env -u PGARBOR_TENANTS node scripts/runtime.mjs

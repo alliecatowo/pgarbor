@@ -365,6 +365,39 @@ Open **Projects → Usage** in the [console](/console). Check how many of your 1
 
 Deleting a project clears its activity. Account-level counts and sampled sizes remain in the rolling 31-day report, including when you create another project. Deleting the account removes its usage records.
 
+### Export usage to Databricks
+
+Compare daily SQL activity, response bytes and sampled storage with your own operational data. This is a manual export. PGArbor never receives your Databricks credentials. Your workspace may charge for storage and SQL compute.
+
+1. In the [console](/console), open **Projects → Usage → Export 31 days**. Use the original CSV. If today is your first measured day, export again after midnight UTC.
+2. From a PGArbor checkout with mise installed, replace the date in the filename and prepare a private copy locally.
+
+```bash
+csv="$HOME/Downloads/pgarbor-usage-YYYY-MM-DD.csv"
+output=$(mktemp -d)
+mise run cloud-databricks prepare "$output" "$csv"
+cat "$output"/pgarbor-usage-*.json
+```
+
+Review the JSON Lines before sharing it. Each row contains a closed UTC day, usage counters, a format version and a stable account pseudonym. Keep it private. The export excludes SQL text, database contents, names and the original reporting ID. Missing measurements stay null. The export day and blank days before measurement began are skipped.
+
+You can supply up to 31 CSVs from one account. Identical days count once. If two reports disagree, check for late measurements and choose the corrected report before retrying.
+
+3. Choose a dedicated private Unity Catalog volume directory where you can read and write files. Replace the workspace host and volume path below. Run the local check to install the pinned CLI and test against a loopback server. Then [sign in with a named profile](https://docs.databricks.com/aws/en/dev-tools/cli/reference/auth-commands) and confirm the workspace before uploading.
+
+```bash
+mise run cloud-databricks check
+mise exec databricks-cli@1.33.0 -- databricks auth login --host https://YOUR-WORKSPACE --profile pgarbor
+mise exec databricks-cli@1.33.0 -- databricks auth describe --profile pgarbor
+mise run cloud-databricks upload pgarbor dbfs:/Volumes/main/usage/pgarbor "$csv"
+```
+
+Upload rebuilds the file from the same CSV inputs. Keep them unchanged. Use letters, digits, underscores and hyphens for path components. The [CLI](https://docs.databricks.com/aws/en/dev-tools/cli/reference/fs-commands) writes a content-addressed file without overwriting and reads it back for a byte comparison. A matching file makes a retry safe. If verification fails, check the profile, permissions and existing file before retrying.
+
+4. Edit the volume path in the [SQL template](https://github.com/alliecatowo/pgarbor/blob/main/console/ops/hosted/usage.sql) and run its statements in order in one Databricks SQL session. The [read_files function](https://docs.databricks.com/aws/en/sql/language-manual/functions/read_files) reads every matching batch. Inspect the exceptions before using the summary. Conflicting versions of an account day are excluded. Compare reported days with your expected dates, timed requests with total requests and full transfer days with reported days. Gaps can understate totals. These measurements are for analysis only.
+
+Deleting your PGArbor account leaves copies in your downloads, local output directory and warehouse. Manage their retention separately.
+
 ### Check Cloud SQL activity
 
 Choose **Activity** in Projects or Cloud SQL. The daily request meter follows your account across project deletion and resets at midnight UTC. The file meter covers the current project including its branches and snapshots. A warning appears at 108 of 120 requests. Checking or exporting activity uses no Cloud SQL quota.

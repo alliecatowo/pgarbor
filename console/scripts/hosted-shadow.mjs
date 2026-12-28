@@ -50,7 +50,7 @@ function collect(text, reportId, month, now, days) {
     // The last row is the export day and can change until UTC midnight.
     if (
       index === 30 ||
-      !day.startsWith(month + "-") ||
+      (month !== null && !day.startsWith(month + "-")) ||
       row.slice(1, 15).every((v) => v === "")
     )
       continue;
@@ -78,6 +78,44 @@ function collect(text, reportId, month, now, days) {
     );
     days.set(day, { requests, timed, samples, cpu, line, full, bytes });
   }
+}
+
+// Reuse the cost reconciliation parser for warehouse handoff. Retain nulls
+// for dates without transfer, timing or size observations.
+export function closedUsage(exports, now = Date.now()) {
+  check(
+    exports.length >= 1 && exports.length <= 31,
+    "Choose 1 to 31 account CSVs",
+  );
+  const reportId = exports[0].split(/\r?\n/)[1]?.split(",")[15];
+  check(
+    /^meter_[a-f0-9]{32}$/.test(reportId ?? ""),
+    "Missing usage reporting ID",
+  );
+  const days = new Map();
+  for (const csv of exports) {
+    check(
+      csv.split(/\r?\n/, 1)[0] === expanded,
+      "Use the current 22-column Usage export",
+    );
+    collect(csv, reportId, null, now, days);
+  }
+  check(
+    days.size > 0,
+    "No closed usage days. Export again after UTC midnight.",
+  );
+  const fields = expanded.split(",");
+  const rows = [...days.keys()].sort().map((day) => {
+    const values = days.get(day).line.split(",");
+    return Object.fromEntries(
+      fields.flatMap((field, i) => {
+        if (field === "report_id") return [];
+        if (field === "day_utc") return [[field, day]];
+        return [[field, values[i] === "" ? null : count(values[i])]];
+      }),
+    );
+  });
+  return { reportId, rows };
 }
 
 export function hostedShadow(evidence, exports, now = Date.now()) {
