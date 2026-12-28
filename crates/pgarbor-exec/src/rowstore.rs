@@ -58,6 +58,15 @@ pub fn rowid_of_key(key: &[u8]) -> Result<u64> {
     Ok(u64::from_be_bytes(b))
 }
 
+#[inline]
+fn rowid_of_key_arr(key: &[u8]) -> Result<(u64, [u8; 12])> {
+    let arr: [u8; 12] = key
+        .try_into()
+        .map_err(|_| PgError::corruption(format!("invalid heap key of length {}", key.len())))?;
+    let rowid = u64::from_be_bytes([arr[4], arr[5], arr[6], arr[7], arr[8], arr[9], arr[10], arr[11]]);
+    Ok((rowid, arr))
+}
+
 /// Encode the values of a complete table row (`td.ncols()` values; dropped slots must be `Null`),
 /// without the version header. A row of the
 /// wrong width is XX000 (executor bug), never silently padded.
@@ -99,16 +108,40 @@ fn encode_for_storage(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Resul
 pub fn decode_row(td: &TableDesc, bytes: &[u8], needed: Option<&[bool]>) -> Result<Vec<Datum>> {
     // The row id only fills in the header of a row stored without one.
     let (header, tuple) = RowHeader::split(0, bytes)?;
-    decode_tuple(td, &header, tuple, needed)
+    decode_tuple(td, Some(&header), tuple, needed)
 }
 
 /// [`decode_row`] of the bytes after the version header.
-fn decode_tuple(td: &TableDesc, header: &RowHeader, bytes: &[u8], needed: Option<&[bool]>) -> Result<Vec<Datum>> {
+#[inline]
+fn decode_tuple(td: &TableDesc, header: Option<&RowHeader>, bytes: &[u8], needed: Option<&[bool]>) -> Result<Vec<Datum>> {
     let mut row = stored_values(td, bytes, needed)?;
     if let Some(renamed) = &td.renamed_labels {
-        renamed.apply(td, header.xmin, &mut row)?;
+        let xmin = header.map_or(0, |h| h.xmin);
+        renamed.apply(td, xmin, &mut row)?;
     }
     Ok(row)
+}
+
+/// Fast header skip when callers only need the tuple payload bytes (never `RowHeader` fields)
+/// and already know whether the row is moved. Handles the dominant unmarked-fresh case (`0xA8`
+/// + 1-byte varint `xmin`) and frozen legacy rows (`< 0x88`) in a branch; falls back to
+/// `RowHeader::split` for all other headers and corruption checks.
+#[inline]
+fn split_tuple_fast(rowid: u64, value: &[u8]) -> Result<(bool, &[u8])> {
+    let Some(&b0) = value.first() else {
+        return Ok((false, value));
+    };
+    if b0 == 0xA8 {
+        if let Some(&b1) = value.get(1)
+            && b1 & 0x80 == 0
+        {
+            return Ok((false, &value[2..]));
+        }
+    } else if b0 < 0x88 {
+        return Ok((false, value));
+    }
+    let (version, tuple) = RowHeader::split(rowid, value)?;
+    Ok((version.moved, tuple))
 }
 
 /// Read unsigned LEB128 varint (minimal length) from `bytes` starting at `*pos`.
@@ -139,6 +172,101 @@ fn take_varint_fast(bytes: &[u8], pos: &mut usize) -> Option<u64> {
         shift += 7;
     }
     None
+}
+
+/// Skip one v1 tuple datum starting at `*pos` (zero allocation, zero UTF-8 validation).
+#[inline]
+fn skip_v1_datum(bytes: &[u8], pos: &mut usize) -> Option<()> {
+    let tag = *bytes.get(*pos)?;
+    *pos += 1;
+    match tag {
+        0x00 | 0x01 | 0x02 => {}
+        0x03 => *pos = pos.checked_add(2)?,
+        0x04 | 0x06 | 0x0C | 0x15 => *pos = pos.checked_add(4)?,
+        0x05 | 0x07 | 0x0D | 0x0F | 0x10 => *pos = pos.checked_add(8)?,
+        0x09 | 0x0A | 0x12 => {
+            let len = usize::try_from(take_varint_fast(bytes, pos)?).ok()?;
+            *pos = pos.checked_add(len)?;
+        }
+        0x0E => *pos = pos.checked_add(12)?,
+        0x0B | 0x11 => *pos = pos.checked_add(16)?,
+        0x16 => *pos = pos.checked_add(1)?,
+        _ => return None,
+    }
+    if *pos <= bytes.len() { Some(()) } else { None }
+}
+
+/// Decode a single fixed-width scalar column from a plain v1 tuple directly into `(tag, bits)`
+/// with zero allocation and zero memcpy of unprojected columns. Still verifies exact tuple end.
+#[inline]
+fn decode_v1_single_scalar(bytes: &[u8], ncols: usize, col: usize) -> Option<(u8, u64)> {
+    if bytes.first().copied()? != 0x01 {
+        return None;
+    }
+    let mut pos = 1usize;
+    let stored_n = usize::try_from(take_varint_fast(bytes, &mut pos)?).ok()?;
+    if col >= stored_n || stored_n > ncols || stored_n > bytes.len().saturating_sub(pos) {
+        return None;
+    }
+    for _ in 0..col {
+        skip_v1_datum(bytes, &mut pos)?;
+    }
+    let tag = *bytes.get(pos)?;
+    pos += 1;
+    let bits = match tag {
+        0x00 | 0x01 | 0x02 => 0u64,
+        0x03 => {
+            let end = pos.checked_add(2)?;
+            let s = bytes.get(pos..end)?;
+            pos = end;
+            u64::from(u16::from_le_bytes([s[0], s[1]]))
+        }
+        0x04 | 0x06 | 0x0C | 0x15 => {
+            let end = pos.checked_add(4)?;
+            let s = bytes.get(pos..end)?;
+            pos = end;
+            u64::from(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        }
+        0x05 | 0x07 | 0x0D | 0x0F | 0x10 => {
+            let end = pos.checked_add(8)?;
+            let s = bytes.get(pos..end)?;
+            pos = end;
+            u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+        }
+        0x16 => {
+            let b = *bytes.get(pos)?;
+            pos += 1;
+            u64::from(b)
+        }
+        _ => return None,
+    };
+    for _ in (col + 1)..stored_n {
+        skip_v1_datum(bytes, &mut pos)?;
+    }
+    if pos != bytes.len() {
+        return None;
+    }
+    Some((tag, bits))
+}
+
+#[inline]
+fn datum_from_scalar(tag: u8, bits: u64) -> Datum {
+    match tag {
+        0x01 => Datum::Bool(false),
+        0x02 => Datum::Bool(true),
+        0x03 => Datum::Int2(bits as u16 as i16),
+        0x04 => Datum::Int4(bits as u32 as i32),
+        0x05 => Datum::Int8(bits as i64),
+        0x06 => Datum::Float4(f32::from_bits(bits as u32)),
+        0x07 => Datum::Float8(f64::from_bits(bits)),
+        0x0C => Datum::Date(bits as u32 as i32),
+        0x0D => Datum::Time(bits as i64),
+        0x0F => Datum::Timestamp(bits as i64),
+        0x10 => Datum::TimestampTz(bits as i64),
+        0x15 => Datum::Oid(bits as u32),
+        0x16 => Datum::Char(bits as u8),
+        _ => Datum::Null,
+    }
 }
 
 /// Fast-path single-pass decoder for plain v1 tuples with optional column projection.
@@ -659,7 +787,7 @@ pub fn get_row_for_query(ex: &mut Executor, td: &TableDesc, rowid: u64) -> Resul
     };
     let Some(value) = value else { return Ok(None) };
     let (header, tuple) = RowHeader::split(rowid, &value)?;
-    Ok(Some((header, decode_tuple(td, &header, tuple, None)?)))
+    Ok(Some((header, decode_tuple(td, Some(&header), tuple, None)?)))
 }
 
 /// Whether a command nested in the running query (a trigger's or a volatile function's) wrote the row
@@ -868,14 +996,14 @@ pub fn renumber_rows(ex: &mut Executor, relid: Oid, stored_as: Option<&TableDesc
         let key = row_key(relid, rowid);
         let Some(value) = ex.txn().get(&key)? else { continue };
         let (old, tuple) = RowHeader::split(rowid, &value)?;
-        let row = decode_tuple(td, &old, tuple, None)?;
+        let row = decode_tuple(td, Some(&old), tuple, None)?;
         let size = tuple_len(ex, td, &row)?;
         let slot = placed_slot(ex, td, size)?;
         let new = RowHeader { moved: !in_place, ..RowHeader::new(old.xmin, old.cid, slot) };
         let values = if tuple.len() < toast::MAYBE_LONG {
             Vec::new()
         } else {
-            toast::moved_values(ex, td, &decode_tuple(td, &old, tuple, None)?, tuple.len(), RowHeader::long_values(&value)?)?
+            toast::moved_values(ex, td, &decode_tuple(td, Some(&old), tuple, None)?, tuple.len(), RowHeader::long_values(&value)?)?
         };
         if new != old || !values.is_empty() {
             ex.txn().put(&key, &stored(&new, rowid, &values, tuple))?;
@@ -1023,7 +1151,7 @@ fn classify_with_header(ex: &mut Executor, td: &TableDesc, rowid: u64, read: Lat
         LatestRead::Locked { value: None, .. } => Ok((RowLock::Gone, None)),
         LatestRead::Locked { value: Some(bytes), changed } => {
             let (header, tuple) = RowHeader::split(rowid, &bytes)?;
-            let row = decode_tuple(td, &header, tuple, None)?;
+            let row = decode_tuple(td, Some(&header), tuple, None)?;
             ex.rt.versions.locked(td.oid, rowid, header);
             if changed {
                 Ok((RowLock::Changed(row), Some(header)))
@@ -1077,11 +1205,11 @@ fn lock_row_key_share(ex: &mut Executor, td: &TableDesc, rowid: u64, policy: Wai
     if let Some(bytes) = &latest {
         let (header, tuple) = RowHeader::split(rowid, bytes)?;
         ex.rt.versions.locked(td.oid, rowid, header);
-        let row = decode_tuple(td, &header, tuple, None)?;
+        let row = decode_tuple(td, Some(&header), tuple, None)?;
         // A row this transaction changed itself has its own rules, and they are the callers'.
         let read = read.filter(|(version, _)| *version != header && !ex.cx.txn.is_own_xid(header.xmin));
         if let Some((version, tuple)) = read {
-            let old = decode_tuple(td, &version, tuple, None)?;
+            let old = decode_tuple(td, Some(&version), tuple, None)?;
             // The version read, and those between it and the newest one.
             let key_kept = ex.cx.txn.version_replaced(td.oid, &version).is_none_or(|r| r.key_kept)
                 && !ex.cx.txn.rekeyed_since_snapshot(td.oid, rowid);
@@ -1210,16 +1338,40 @@ fn delete_keys_of(ex: &mut Executor, relid: Oid) -> Result<u64> {
     Ok(deleted)
 }
 
+/// Maximum adaptive batch size for sequential raw scans after the initial `SCAN_BATCH`.
+/// Kept modest so `raw_bytes` + `raw_ends` + `raw_rowids` remain L1/L2-hot while cutting B+tree
+/// re-descents by 4x on large scans.
+const MAX_SCAN_BATCH: usize = 1024;
+/// Byte cap for `raw_bytes` per refill so wide rows stay cache-friendly.
+const MAX_SCAN_BATCH_BYTES: usize = 32 * 1024;
+
 /// Resumable sequential scan of one table (module docs). Rows come in their physical order.
 // CONTRACT
 #[derive(Debug)]
 pub struct HeapCursor {
     relid: Oid,
     /// Last key returned (exclusive lower bound of the next refill); `None` = start of the table.
-    last_key: Option<Vec<u8>>,
-    /// Fetched but not yet returned.
+    last_key: Option<[u8; 12]>,
+    /// Fetched but not yet returned (`StoredRow` path for callers needing raw bytes / `long_values`).
     buf: VecDeque<StoredRow>,
-    /// The last refill returned fewer than `SCAN_BATCH` rows: no more data.
+    /// Packed tuple bytes for the current `next_for_scan` batch (reused across refills).
+    raw_bytes: Vec<u8>,
+    /// Exclusive end offsets into `raw_bytes` (start of row `i` is `0` for `i == 0`, else `raw_ends[i - 1]`).
+    raw_ends: Vec<u32>,
+    /// Row ids for the current raw batch (parallel to `raw_ends` or length `raw_count`).
+    raw_rowids: Vec<u64>,
+    /// Row headers for the current raw batch (populated ONLY when `need_version == true`).
+    raw_versions: Vec<RowHeader>,
+    /// Single projected scalar column decoded directly from pinned leaf pages (zero `raw_bytes`
+    /// copy and zero tuple re-parse).
+    raw_scalars: Vec<(u8, u64)>,
+    raw_scalar_col: Option<usize>,
+    /// Row count in the current zero-copy batch when no tuple bytes are needed (e.g. `count(*)`).
+    raw_count: usize,
+    raw_pos: usize,
+    /// Adaptive fetch limit for `refill_raw` (starts at `SCAN_BATCH`, ramps to `MAX_SCAN_BATCH`).
+    batch_limit: usize,
+    /// The last refill returned fewer than the requested batch size: no more data.
     exhausted: bool,
     /// [`HeapCursor::for_query`].
     query: bool,
@@ -1241,6 +1393,15 @@ impl HeapCursor {
             relid,
             last_key: None,
             buf: VecDeque::new(),
+            raw_bytes: Vec::new(),
+            raw_ends: Vec::new(),
+            raw_rowids: Vec::new(),
+            raw_versions: Vec::new(),
+            raw_scalars: Vec::new(),
+            raw_scalar_col: None,
+            raw_count: 0,
+            raw_pos: 0,
+            batch_limit: SCAN_BATCH,
             exhausted: false,
             query: false,
             last_rowid: None,
@@ -1265,13 +1426,16 @@ impl HeapCursor {
     /// Continue with the rows `lo..=hi` in the order of their row ids.
     pub fn seek(&mut self, lo: u64, hi: u64) {
         self.reset();
-        self.last_key = lo.checked_sub(1).map(|before| row_key(self.relid, before).to_vec());
+        self.last_key = lo.checked_sub(1).map(|before| row_key(self.relid, before));
         self.last_rowid = Some(hi);
         self.moved = None;
     }
 
     /// Rowid of the next row in the order of the row ids, without decoding or consuming it.
     pub fn first_rowid(&mut self, ex: &Executor) -> Result<Option<u64>> {
+        if let Some(&rowid) = self.raw_rowids.get(self.raw_pos) {
+            return Ok(Some(rowid));
+        }
         if self.buf.is_empty() && !self.exhausted {
             self.refill(ex)?;
         }
@@ -1285,13 +1449,31 @@ impl HeapCursor {
         self.moved = self.moved.is_some().then(MovedRows::default);
         self.no_moved = false;
         self.buf.clear();
+        self.raw_bytes.clear();
+        self.raw_ends.clear();
+        self.raw_rowids.clear();
+        self.raw_versions.clear();
+        self.raw_scalars.clear();
+        self.raw_scalar_col = None;
+        self.raw_count = 0;
+        self.raw_pos = 0;
+        self.batch_limit = SCAN_BATCH;
         self.exhausted = false;
     }
 
-    /// True when the next call to [`Self::next_for_scan`] is guaranteed not to perform KV I/O.
+    /// True when the next call to [`Self::next_for_scan`] / [`Self::next_row_fast`] is guaranteed
+    /// not to perform KV I/O.
     #[inline]
     pub(crate) fn buffered_without_io(&self) -> bool {
-        !self.buf.is_empty() && (self.moved.is_none() || self.no_moved)
+        (self.raw_pos < self.raw_count || !self.buf.is_empty())
+            && (self.moved.is_none() || self.no_moved)
+    }
+
+    /// Ultra-fast check for the plain unshared sequential path (`raw_count > 0` implies
+    /// `share.is_none() && (moved.is_none() || no_moved)`).
+    #[inline]
+    pub(crate) fn has_raw_buffered(&self) -> bool {
+        self.raw_pos < self.raw_count
     }
 
     pub fn relid(&self) -> Oid {
@@ -1324,12 +1506,113 @@ impl HeapCursor {
         }
         let Some(row) = self.next_stored(ex)? else { return Ok(None) };
         self.long_values = row.long_values()?;
-        let values = decode_tuple(td, &row.version, row.tuple(), needed)?;
+        let values = decode_tuple(td, Some(&row.version), row.tuple(), needed)?;
         Ok(Some((row.rowid, row.version, values)))
     }
 
+    /// Rowid of a heap key (inline fast path for `refill_raw` without copying a `[u8; 12]`).
+    #[inline]
+    fn rowid_only(key: &[u8]) -> Result<u64> {
+        let arr: &[u8; 12] = key
+            .try_into()
+            .map_err(|_| PgError::corruption(format!("invalid heap key of length {}", key.len())))?;
+        Ok(u64::from_be_bytes([arr[4], arr[5], arr[6], arr[7], arr[8], arr[9], arr[10], arr[11]]))
+    }
+
+    /// Pop one decoded row from the current raw batch (without consuming a `RowHeader` when
+    /// `need_version == false`).
+    #[inline]
+    fn take_raw_row(&mut self, td: &TableDesc, needed: Option<&[bool]>, need_version: bool) -> Result<(u64, Option<RowHeader>, Vec<Datum>)> {
+        let idx = self.raw_pos;
+        self.raw_pos = idx + 1;
+        let rowid = self.raw_rowids[idx];
+        let version = if need_version { self.raw_versions.get(idx).copied() } else { None };
+        let values = if let Some(col) = self.raw_scalar_col {
+            let (tag, bits) = self.raw_scalars[idx];
+            let mut row = vec![Datum::Null; td.ncols()];
+            if let Some(slot) = row.get_mut(col) {
+                *slot = datum_from_scalar(tag, bits);
+            }
+            row
+        } else if self.raw_ends.is_empty() {
+            vec![Datum::Null; td.ncols()]
+        } else {
+            let start = if idx == 0 { 0 } else { self.raw_ends[idx - 1] as usize };
+            let end = self.raw_ends[idx] as usize;
+            let tuple = self.raw_bytes.get(start..end).unwrap_or_default();
+            decode_tuple(td, version.as_ref(), tuple, needed)?
+        };
+        Ok((rowid, version, values))
+    }
+
+    /// Ultra-fast single-row pop when `self.has_raw_buffered()` is already true and the caller
+    /// does not need `RowHeader` fields.
+    #[inline]
+    pub(crate) fn next_buffered_fast(
+        &mut self,
+        td: &TableDesc,
+        needed: Option<&[bool]>,
+        need_version: bool,
+    ) -> Result<(u64, Vec<Datum>)> {
+        let (rowid, _, values) = self.take_raw_row(td, needed, need_version)?;
+        Ok((rowid, values))
+    }
+
+    /// Fast path for plain sequential scans that do not need `RowHeader` fields (`system` columns
+    /// or `TABLESAMPLE`). Skips storing/decoding `RowHeader`s and skips copying tuple bytes when
+    /// no columns are projected (`SELECT count(*)`).
+    #[inline]
+    pub(crate) fn next_row_fast(
+        &mut self,
+        ex: &mut Executor,
+        td: &TableDesc,
+        needed: Option<&[bool]>,
+        need_version: bool,
+        need_tuple: bool,
+        single_col: Option<usize>,
+    ) -> Result<Option<(u64, Vec<Datum>)>> {
+        if td.oid != self.relid {
+            return Err(PgError::internal(format!(
+                "heap cursor over relation {} used with table descriptor of relation {}",
+                self.relid, td.oid
+            )));
+        }
+        if self.share.is_none() && (self.moved.is_none() || self.no_moved) {
+            if self.raw_pos < self.raw_count {
+                let (rowid, _, values) = self.take_raw_row(td, needed, need_version)?;
+                return Ok(Some((rowid, values)));
+            }
+            if !self.buf.is_empty() {
+                let Some(row) = self.buf.pop_front() else { return Ok(None) };
+                let values = decode_tuple(td, Some(&row.version), row.tuple(), needed)?;
+                return Ok(Some((row.rowid, values)));
+            }
+            while !self.exhausted {
+                self.refill_raw(ex, td.ncols(), need_version, need_tuple, single_col)?;
+                if self.raw_pos < self.raw_count {
+                    let (rowid, _, values) = self.take_raw_row(td, needed, need_version)?;
+                    return Ok(Some((rowid, values)));
+                }
+            }
+            return Ok(None);
+        }
+        // Check whether `moved` is empty before allocating `StoredRow` buffers on batch 1.
+        if self.share.is_none() && self.buf.is_empty() && !self.exhausted {
+            if let Some(moved) = &mut self.moved {
+                if moved.peek(ex, self.relid, self.query)?.is_none() {
+                    self.no_moved = true;
+                    return self.next_row_fast(ex, td, needed, need_version, need_tuple, single_col);
+                }
+            }
+        }
+        let Some(row) = self.next_stored(ex)? else { return Ok(None) };
+        let values = decode_tuple(td, Some(&row.version), row.tuple(), needed)?;
+        Ok(Some((row.rowid, values)))
+    }
+
     /// Next `(rowid, version, completed row)` without reparsing `long_values` (for scans that do
-    /// not read `cursor.long_values`).
+    /// not read `cursor.long_values`). Uses zero-copy borrowed leaf slicing via
+    /// `ExecTxn::visit_range_in_view` into a compact SoA reusable batch buffer.
     #[inline]
     pub(crate) fn next_for_scan(
         &mut self,
@@ -1343,8 +1626,40 @@ impl HeapCursor {
                 self.relid, td.oid
             )));
         }
+        if self.share.is_none() && (self.moved.is_none() || self.no_moved) {
+            if self.raw_pos < self.raw_count && !self.raw_versions.is_empty() {
+                let (rowid, version, values) = self.take_raw_row(td, needed, true)?;
+                if let Some(version) = version {
+                    return Ok(Some((rowid, version, values)));
+                }
+            }
+            if !self.buf.is_empty() {
+                let Some(row) = self.buf.pop_front() else { return Ok(None) };
+                let values = decode_tuple(td, Some(&row.version), row.tuple(), needed)?;
+                return Ok(Some((row.rowid, row.version, values)));
+            }
+            while !self.exhausted {
+                self.refill_raw(ex, td.ncols(), true, true, None)?;
+                if self.raw_pos < self.raw_count {
+                    let (rowid, version, values) = self.take_raw_row(td, needed, true)?;
+                    if let Some(version) = version {
+                        return Ok(Some((rowid, version, values)));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        // Check whether `moved` is empty before allocating `StoredRow` buffers on batch 1.
+        if self.share.is_none() && self.buf.is_empty() && !self.exhausted {
+            if let Some(moved) = &mut self.moved {
+                if moved.peek(ex, self.relid, self.query)?.is_none() {
+                    self.no_moved = true;
+                    return self.next_for_scan(ex, td, needed);
+                }
+            }
+        }
         let Some(row) = self.next_stored(ex)? else { return Ok(None) };
-        let values = decode_tuple(td, &row.version, row.tuple(), needed)?;
+        let values = decode_tuple(td, Some(&row.version), row.tuple(), needed)?;
         Ok(Some((row.rowid, row.version, values)))
     }
 
@@ -1402,6 +1717,144 @@ impl HeapCursor {
         }
     }
 
+    /// Fetch the next batch of tuple bytes into a compact reusable SoA buffer (`raw_bytes` +
+    /// `raw_ends` + `raw_rowids`, `raw_scalars` for single-scalar projections, and `raw_versions`
+    /// only when `need_version == true`) with zero per-row `Vec<u8>` key/value heap allocations.
+    fn refill_raw(
+        &mut self,
+        ex: &Executor,
+        ncols: usize,
+        need_version: bool,
+        need_tuple: bool,
+        single_col: Option<usize>,
+    ) -> Result<()> {
+        ex.check_interrupts()?;
+        let prefix = self.relid.to_be_bytes();
+        let next = self.relid.checked_add(1).map(|r| r.to_be_bytes());
+        let last = self.last_rowid.map(|rowid| row_key(self.relid, rowid));
+        let upper: Bound<&[u8]> = match (&last, &next) {
+            (Some(k), _) => Bound::Included(&k[..]),
+            (None, Some(b)) => Bound::Excluded(&b[..]),
+            (None, None) => Bound::Unbounded,
+        };
+        let lower: Bound<&[u8]> = match &self.last_key {
+            Some(k) => Bound::Excluded(&k[..]),
+            None => Bound::Included(&prefix[..]),
+        };
+        let view = ex.cx.stmt.view.as_ref().filter(|_| self.query);
+        let skip_moved = self.moved.is_some();
+        self.raw_bytes.clear();
+        self.raw_ends.clear();
+        self.raw_rowids.clear();
+        self.raw_versions.clear();
+        self.raw_scalars.clear();
+        self.raw_scalar_col = None;
+        self.raw_count = 0;
+        self.raw_pos = 0;
+
+        if !need_version
+            && let Some(col) = single_col
+        {
+            let limit = self.batch_limit.max(2048);
+            let mut last_rowid_seen: Option<u64> = None;
+            let mut n = 0usize;
+            let mut fallback = false;
+            let raw_rowids = &mut self.raw_rowids;
+            let raw_scalars = &mut self.raw_scalars;
+            ex.cx.txn.visit_range_in_view(view, lower, upper, limit, &mut |k, v| {
+                let rowid = Self::rowid_only(k)?;
+                let (moved, tuple) = split_tuple_fast(rowid, v)?;
+                if !skip_moved || !moved {
+                    let Some(sc) = decode_v1_single_scalar(tuple, ncols, col) else {
+                        fallback = true;
+                        return Ok(false);
+                    };
+                    raw_rowids.push(rowid);
+                    raw_scalars.push(sc);
+                }
+                last_rowid_seen = Some(rowid);
+                n += 1;
+                Ok(true)
+            })?;
+            if !fallback || !self.raw_scalars.is_empty() {
+                self.raw_scalar_col = Some(col);
+                self.raw_count = self.raw_rowids.len();
+                if let Some(rowid) = last_rowid_seen {
+                    self.last_key = Some(row_key(self.relid, rowid));
+                }
+                if !fallback && n < limit {
+                    self.exhausted = true;
+                } else {
+                    self.batch_limit = (self.batch_limit * 2).min(MAX_SCAN_BATCH);
+                }
+                return Ok(());
+            }
+            self.raw_rowids.clear();
+            self.raw_scalars.clear();
+        }
+
+        let limit = if need_tuple { self.batch_limit } else { self.batch_limit.max(4096) };
+        let mut last_rowid_seen: Option<u64> = None;
+        let mut n = 0usize;
+        let raw_bytes = &mut self.raw_bytes;
+        let raw_ends = &mut self.raw_ends;
+        let raw_rowids = &mut self.raw_rowids;
+        let raw_versions = &mut self.raw_versions;
+        let mut byte_capped = false;
+        ex.cx.txn.visit_range_in_view(view, lower, upper, limit, &mut |k, v| {
+            let rowid = Self::rowid_only(k)?;
+            if need_version {
+                let (version, tuple) = RowHeader::split(rowid, v)?;
+                if !skip_moved || !version.moved {
+                    raw_rowids.push(rowid);
+                    raw_versions.push(version);
+                    if need_tuple {
+                        raw_bytes.extend_from_slice(tuple);
+                        let end = u32::try_from(raw_bytes.len())
+                            .map_err(|_| PgError::internal("scan batch buffer overflow"))?;
+                        raw_ends.push(end);
+                        if raw_bytes.len() >= MAX_SCAN_BATCH_BYTES {
+                            last_rowid_seen = Some(rowid);
+                            n += 1;
+                            byte_capped = true;
+                            return Ok(false);
+                        }
+                    }
+                }
+            } else {
+                let (moved, tuple) = split_tuple_fast(rowid, v)?;
+                if !skip_moved || !moved {
+                    raw_rowids.push(rowid);
+                    if need_tuple {
+                        raw_bytes.extend_from_slice(tuple);
+                        let end = u32::try_from(raw_bytes.len())
+                            .map_err(|_| PgError::internal("scan batch buffer overflow"))?;
+                        raw_ends.push(end);
+                        if raw_bytes.len() >= MAX_SCAN_BATCH_BYTES {
+                            last_rowid_seen = Some(rowid);
+                            n += 1;
+                            byte_capped = true;
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            last_rowid_seen = Some(rowid);
+            n += 1;
+            Ok(true)
+        })?;
+        self.raw_count = self.raw_rowids.len();
+        if let Some(rowid) = last_rowid_seen {
+            self.last_key = Some(row_key(self.relid, rowid));
+        }
+        if n < limit && !byte_capped {
+            self.exhausted = true;
+        } else {
+            self.batch_limit = (self.batch_limit * 2).min(MAX_SCAN_BATCH);
+        }
+        Ok(())
+    }
+
     /// Fetch the next batch into `buf`.
     fn refill(&mut self, ex: &Executor) -> Result<()> {
         ex.check_interrupts()?;
@@ -1413,22 +1866,26 @@ impl HeapCursor {
             (None, Some(b)) => Bound::Excluded(&b[..]),
             (None, None) => Bound::Unbounded,
         };
-        let batch = {
-            let lower: Bound<&[u8]> = match &self.last_key {
-                Some(k) => Bound::Excluded(k.as_slice()),
-                None => Bound::Included(&prefix[..]),
-            };
-            row_order::read_range(ex, self.query, lower, upper, SCAN_BATCH)?
+        let lower: Bound<&[u8]> = match &self.last_key {
+            Some(k) => Bound::Excluded(&k[..]),
+            None => Bound::Included(&prefix[..]),
         };
-        let n = batch.len();
-        self.buf.reserve(n);
-        for (k, v) in batch {
-            let row = StoredRow::new(rowid_of_key(&k)?, v)?;
-            if self.moved.is_none() || !row.version.moved {
-                self.buf.push_back(row);
+        let view = ex.cx.stmt.view.as_ref().filter(|_| self.query);
+        let skip_moved = self.moved.is_some();
+        let mut last_key = self.last_key;
+        let mut n = 0usize;
+        let buf = &mut self.buf;
+        ex.cx.txn.visit_range_in_view(view, lower, upper, SCAN_BATCH, &mut |k, v| {
+            let (rowid, arr) = rowid_of_key_arr(k)?;
+            let (version, _) = RowHeader::split(rowid, v)?;
+            if !skip_moved || !version.moved {
+                buf.push_back(StoredRow::new(rowid, v.to_vec())?);
             }
-            self.last_key = Some(k);
-        }
+            last_key = Some(arr);
+            n += 1;
+            Ok(true)
+        })?;
+        self.last_key = last_key;
         if n < SCAN_BATCH {
             self.exhausted = true;
         }

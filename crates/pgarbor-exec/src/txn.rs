@@ -337,6 +337,43 @@ pub trait ExecTxn: KvWrite {
         Ok(false)
     }
 
+    /// Borrowed range scan under `view` (when `Some`) or the transaction's current view (when
+    /// `None`), visiting up to `limit` `(key, value)` pairs in ascending bytewise order without
+    /// forcing per-entry heap allocations. Callback returns `Ok(true)` to continue or `Ok(false)`
+    /// to stop early.
+    fn visit_range_in_view(
+        &self,
+        view: Option<&ReadView>,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+        limit: usize,
+        f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        if limit == 0 {
+            return Ok(());
+        }
+        match view {
+            Some(view) => {
+                for (k, v) in self.view_scan_vec(view, lower, upper, limit)? {
+                    if !f(&k, &v)? {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+            None => {
+                let mut seen = 0usize;
+                self.visit_range(lower, upper, &mut |k, v| {
+                    seen += 1;
+                    if !f(k, v)? {
+                        return Ok(false);
+                    }
+                    Ok(seen < limit)
+                })
+            }
+        }
+    }
+
     /// Count live keys in half-open `[start, end)` without decoding tuples.
     fn count_prefix_range(&self, start: &[u8], end: &[u8]) -> Result<u64> {
         let mut count = 0u64;
@@ -1018,6 +1055,16 @@ macro_rules! read_methods {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         self.inner().scan_in(view, lower, upper, limit)
+    }
+    fn visit_range_in_view(
+        &self,
+        view: Option<&ReadView>,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+        limit: usize,
+        f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        self.txn().visit_range_in(view, lower, upper, limit, f)
     }
     fn view_scan_rev_vec(
         &self,
@@ -1797,6 +1844,14 @@ impl KvRead for Reader<'_> {
     fn scan<'a>(&'a self, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>) -> Result<KvIter<'a>> {
         self.kv.scan(lower, upper)
     }
+    fn visit_range(
+        &self,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+        f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        self.kv.txn().visit_range(lower, upper, f)
+    }
     fn scan_rev<'a>(&'a self, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>) -> Result<KvIter<'a>> {
         self.kv.scan_rev(lower, upper)
     }
@@ -2014,6 +2069,14 @@ impl KvRead for ExecCatalogStore<'_> {
     }
     fn scan<'b>(&'b self, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>) -> Result<KvIter<'b>> {
         self.txn.scan(lower, upper)
+    }
+    fn visit_range(
+        &self,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+        f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        self.txn.visit_range(lower, upper, f)
     }
     fn scan_rev<'b>(&'b self, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>) -> Result<KvIter<'b>> {
         self.txn.scan_rev(lower, upper)

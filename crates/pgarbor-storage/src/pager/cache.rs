@@ -20,11 +20,36 @@
 //! - Stats counters are `AtomicU64` (Relaxed).
 use crate::format::page::PageRef;
 use pgarbor_common::{PageId, Result};
+use std::cell::RefCell;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::RwLock;
 
 pub const SHARDS: usize = 16;
+
+/// Small direct-mapped per-thread L1 cache for immutable committed pages, avoiding shared
+/// `RwLock::read()` cache-line bouncing on hot B-tree root and internal pages across cores.
+const L1_SLOTS: usize = 64;
+
+static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Default)]
+struct L1Entry {
+    cache_id: u64,
+    epoch: u64,
+    page_id: u64,
+    page: Option<PageRef>,
+}
+
+thread_local! {
+    static L1_CACHE: RefCell<Box<[L1Entry]>> =
+        RefCell::new(vec![L1Entry::default(); L1_SLOTS].into_boxed_slice());
+}
+
+#[inline]
+fn l1_slot(page_id: u64) -> usize {
+    (page_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize & (L1_SLOTS - 1)
+}
 
 /// Cacheline-padded per-thread-stripe hit/miss counters to avoid bouncing a single atomic across
 /// all reader cores on every page lookup.
@@ -110,21 +135,21 @@ pub(crate) struct Shard {
 
 impl Shard {
     /// Insert `page` under `id` into this shard, evicting by CLOCK when full.
-    /// Returns `true` if an existing entry was evicted to make room.
-    fn insert(&mut self, id: u64, page: PageRef) -> bool {
+    /// Returns `(evicted, replaced)`.
+    fn insert(&mut self, id: u64, page: PageRef) -> (bool, bool) {
         if self.capacity == 0 {
-            return false;
+            return (false, false);
         }
         if let Some(&slot_idx) = self.index.get(&id) {
             // Replace the page in place; the slot keeps its referenced bit.
             self.slots[slot_idx].page = page;
-            return false;
+            return (false, true);
         }
         if self.slots.len() < self.capacity {
             let idx = self.slots.len();
             self.slots.push(Slot { id, page, referenced: AtomicBool::new(false) });
             self.index.insert(id, idx);
-            return false;
+            return (false, false);
         }
         // CLOCK sweep. Every referenced slot is cleared at most once per sweep, so at most
         // `2 * capacity` steps are needed before an unreferenced victim is found.
@@ -141,7 +166,7 @@ impl Shard {
             *slot = Slot { id, page, referenced: AtomicBool::new(false) };
             self.index.remove(&old_id);
             self.index.insert(id, idx);
-            return true;
+            return (true, false);
         }
     }
 }
@@ -155,6 +180,8 @@ pub(crate) struct AlignedShard(pub(crate) RwLock<Shard>);
 /// Thread-safe page cache. `Send + Sync`.
 #[derive(Debug)]
 pub struct PageCache {
+    pub(crate) cache_id: u64,
+    pub(crate) epoch: AtomicU64,
     pub(crate) shards: Vec<AlignedShard>,
     pub(crate) capacity: usize,
     pub(crate) stripes: Vec<StatStripe>,
@@ -167,6 +194,8 @@ impl PageCache {
     pub fn new(capacity_pages: usize) -> PageCache {
         let per = if capacity_pages == 0 { 0 } else { capacity_pages.div_ceil(SHARDS).max(1) };
         PageCache {
+            cache_id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            epoch: AtomicU64::new(0),
             shards: (0..SHARDS)
                 .map(|_| AlignedShard(RwLock::new(Shard { capacity: per, ..Shard::default() })))
                 .collect(),
@@ -190,6 +219,25 @@ impl PageCache {
     /// Returns `Ok(None)` on miss. `Err` never happens for valid use; it exists so the body can be
     /// leased.
     pub fn get(&self, id: PageId) -> Result<Option<PageRef>> {
+        if self.capacity == 0 {
+            self.stripes[current_stripe()].misses.fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let l1_hit = L1_CACHE.with(|cell| {
+            let slots = cell.borrow();
+            let entry = &slots[l1_slot(id.0)];
+            if entry.cache_id == self.cache_id && entry.epoch == epoch && entry.page_id == id.0 {
+                entry.page.clone()
+            } else {
+                None
+            }
+        });
+        if let Some(page) = l1_hit {
+            self.stripes[current_stripe()].hits.fetch_add(1, Ordering::Relaxed);
+            pgarbor_common::iocounts::note(|c| c.hits += 1);
+            return Ok(Some(page));
+        }
         let shard = self.shard_for(id).read().unwrap_or_else(|e| e.into_inner());
         let found = shard.index.get(&id.0).copied();
         if let Some(slot_idx) = found {
@@ -199,6 +247,19 @@ impl PageCache {
             }
             let page = slot.page.clone();
             drop(shard);
+            // Re-check epoch only after reading L2 so a concurrent replace/clear never gets masked.
+            let after_epoch = self.epoch.load(Ordering::Acquire);
+            if after_epoch == epoch {
+                L1_CACHE.with(|cell| {
+                    let mut slots = cell.borrow_mut();
+                    slots[l1_slot(id.0)] = L1Entry {
+                        cache_id: self.cache_id,
+                        epoch,
+                        page_id: id.0,
+                        page: Some(page.clone()),
+                    };
+                });
+            }
             self.stripes[current_stripe()].hits.fetch_add(1, Ordering::Relaxed);
             pgarbor_common::iocounts::note(|c| c.hits += 1);
             Ok(Some(page))
@@ -218,7 +279,11 @@ impl PageCache {
         let id = page.id.0;
         let evicted = {
             let mut shard = self.shard_for(page.id).write().unwrap_or_else(|e| e.into_inner());
-            shard.insert(id, page)
+            let (evicted, replaced) = shard.insert(id, page);
+            if replaced {
+                self.epoch.fetch_add(1, Ordering::Release);
+            }
+            evicted
         };
         self.inserts.fetch_add(1, Ordering::Relaxed);
         if evicted {
@@ -238,14 +303,19 @@ impl PageCache {
         let mut evicted = 0u64;
         for page in pages {
             let id = page.id.0;
-            let did_evict = {
+            let (did_evict, did_replace) = {
                 let mut shard = self.shard_for(page.id).write().unwrap_or_else(|e| e.into_inner());
-                shard.insert(id, page.clone())
+                let res = shard.insert(id, page.clone());
+                if res.1 {
+                    self.epoch.fetch_add(1, Ordering::Release);
+                }
+                res
             };
             inserted += 1;
             if did_evict {
                 evicted += 1;
             }
+            let _ = did_replace;
         }
         if inserted > 0 {
             self.inserts.fetch_add(inserted, Ordering::Relaxed);
@@ -265,6 +335,7 @@ impl PageCache {
             shard.slots.clear();
             shard.hand = 0;
         }
+        self.epoch.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -422,6 +493,26 @@ mod tests {
         assert_eq!(s.hits, 8);
         assert_eq!(s.resident, 8);
         assert_eq!(s.evictions, 0);
+    }
+
+    #[test]
+    fn l1_cache_invalidates_on_replace_and_clear() {
+        let c = PageCache::new(64);
+        let p1 = page(42);
+        c.insert(p1.clone()).unwrap();
+        // First get misses L1, hits L2, populates L1.
+        assert!(Arc::ptr_eq(&c.get(PageId(42)).unwrap().unwrap(), &p1));
+        // Second get hits L1 and returns the exact same Arc.
+        assert!(Arc::ptr_eq(&c.get(PageId(42)).unwrap().unwrap(), &p1));
+        // Replacing invalidates L1 via epoch bump.
+        let p2 = page(42);
+        c.insert(p2.clone()).unwrap();
+        assert!(Arc::ptr_eq(&c.get(PageId(42)).unwrap().unwrap(), &p2));
+        // Clearing invalidates L1 via epoch bump.
+        c.clear().unwrap();
+        assert!(c.get(PageId(42)).unwrap().is_none());
+        let s = c.stats().unwrap();
+        assert_eq!((s.hits, s.misses, s.inserts), (3, 1, 2));
     }
 
     #[test]

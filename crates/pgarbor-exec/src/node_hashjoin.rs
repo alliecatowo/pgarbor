@@ -679,6 +679,98 @@ enum Phase {
     Done,
 }
 
+/// Pre-computed direct output slot descriptor so `HashJoin` can emit a final projected row
+/// without allocating an intermediate `outer ++ inner` row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProjSlot {
+    FromOuter(usize),
+    FromInner(usize),
+}
+
+impl ProjSlot {
+    /// Build a projection plan from output expressions if every expression is an `InputRef`
+    /// referencing either `0..outer_width` or `outer_width..(outer_width + inner_width)`.
+    /// Returns `None` for non-trivial expressions or out-of-range references.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn compile(exprs: &[BoundExpr], outer_width: usize, inner_width: usize) -> Option<Vec<Self>> {
+        let mut plan = Vec::with_capacity(exprs.len());
+        for expr in exprs {
+            let ExprKind::InputRef(slot) = expr.kind else {
+                return None;
+            };
+            let idx = slot as usize;
+            if idx < outer_width {
+                plan.push(Self::FromOuter(idx));
+            } else if idx - outer_width < inner_width {
+                plan.push(Self::FromInner(idx - outer_width));
+            } else {
+                return None;
+            }
+        }
+        Some(plan)
+    }
+
+    #[inline]
+    fn project_match(plan: &[Self], outer: &[Datum], inner: &[Datum]) -> Row {
+        let mut row = Vec::with_capacity(plan.len());
+        for &slot in plan {
+            row.push(match slot {
+                Self::FromOuter(i) => outer[i].clone(),
+                Self::FromInner(i) => inner[i].clone(),
+            });
+        }
+        row
+    }
+
+    #[inline]
+    fn project_outer_padded(plan: &[Self], outer: &[Datum]) -> Row {
+        let mut row = Vec::with_capacity(plan.len());
+        for &slot in plan {
+            row.push(match slot {
+                Self::FromOuter(i) => outer[i].clone(),
+                Self::FromInner(_) => Datum::Null,
+            });
+        }
+        row
+    }
+
+    #[inline]
+    fn project_inner_padded(plan: &[Self], inner: &[Datum]) -> Row {
+        let mut row = Vec::with_capacity(plan.len());
+        for &slot in plan {
+            row.push(match slot {
+                Self::FromOuter(_) => Datum::Null,
+                Self::FromInner(i) => inner[i].clone(),
+            });
+        }
+        row
+    }
+
+    #[inline]
+    fn project_outer_only(plan: &[Self], outer: &[Datum]) -> Row {
+        let mut row = Vec::with_capacity(plan.len());
+        for &slot in plan {
+            row.push(match slot {
+                Self::FromOuter(i) => outer[i].clone(),
+                Self::FromInner(_) => Datum::Null,
+            });
+        }
+        row
+    }
+
+    #[inline]
+    fn project_inner_only(plan: &[Self], inner: &[Datum]) -> Row {
+        let mut row = Vec::with_capacity(plan.len());
+        for &slot in plan {
+            row.push(match slot {
+                Self::FromInner(i) => inner[i].clone(),
+                Self::FromOuter(_) => Datum::Null,
+            });
+        }
+        row
+    }
+}
+
 /// The hash join operator. Owns both children and copies of every expression it needs.
 struct HashJoinOp {
     join_type: JoinType,
@@ -691,8 +783,12 @@ struct HashJoinOp {
     qual: Option<BoundExpr>,
     outer_width: usize,
     inner_width: usize,
+    /// Optional direct output projection plan (`FromOuter(i)` / `FromInner(i)`).
+    proj: Option<Vec<ProjSlot>>,
     /// Right/Full/RightAnti: NULL-key inner rows are kept in `entries` for the unmatched tail.
     need_tail: bool,
+    /// Track `matched` flag on inner rows (only needed by Right/Full/RightSemi/RightAnti).
+    track_matched: bool,
     /// The table in `data` is valid (built and not invalidated by a rescan).
     built: bool,
     /// `Executor::epoch()` observed when the table was built.
@@ -843,7 +939,9 @@ impl HashJoinOp {
             qual,
             outer_width,
             inner_width,
+            proj: None,
             need_tail: matches!(join_type, JoinType::Right | JoinType::Full | JoinType::RightAnti),
+            track_matched: matches!(join_type, JoinType::Right | JoinType::Full | JoinType::RightSemi | JoinType::RightAnti),
             built: false,
             built_epoch: 0,
             data: TableData::empty(),
@@ -1450,6 +1548,9 @@ impl RowSource for HashJoinOp {
                         let i = self.tail_pos;
                         self.tail_pos += 1;
                         let inner = self.data.row(i);
+                        if let Some(plan) = &self.proj {
+                            return Ok(Some(ProjSlot::project_inner_padded(plan, inner)));
+                        }
                         let mut row = vec![Datum::Null; self.outer_width];
                         row.extend(inner.iter().cloned());
                         return Ok(Some(row));
@@ -1466,7 +1567,13 @@ impl RowSource for HashJoinOp {
                         if !self.data.is_matched(i) {
                             let inner = self.data.row(i);
                             if self.join_type == JoinType::RightAnti {
+                                if let Some(plan) = &self.proj {
+                                    return Ok(Some(ProjSlot::project_inner_only(plan, inner)));
+                                }
                                 return Ok(Some(inner.to_vec()));
+                            }
+                            if let Some(plan) = &self.proj {
+                                return Ok(Some(ProjSlot::project_inner_padded(plan, inner)));
                             }
                             let mut row = vec![Datum::Null; self.outer_width];
                             row.extend(inner.iter().cloned());
@@ -1559,10 +1666,13 @@ impl RowSource for HashJoinOp {
                     let mut keep = true;
                     self.removed += u64::from(!is_match);
                     if is_match {
-                        let first_match = self.data.mark_matched(idx);
+                        let first_match = if self.track_matched { self.data.mark_matched(idx) } else { false };
                         probe.matched = true;
                         match self.join_type {
                             JoinType::Semi => {
+                                if let Some(plan) = &self.proj {
+                                    return Ok(Some(ProjSlot::project_outer_only(plan, &probe.row)));
+                                }
                                 return Ok(Some(probe.row));
                             }
                             JoinType::Anti => {
@@ -1572,7 +1682,11 @@ impl RowSource for HashJoinOp {
                             JoinType::RightSemi => {
                                 // Emit each matching inner row at most once, even across parallel workers.
                                 if first_match {
-                                    let out = self.data.row(idx).to_vec();
+                                    let inner = self.data.row(idx);
+                                    let out = match &self.proj {
+                                        Some(plan) => ProjSlot::project_inner_only(plan, inner),
+                                        None => inner.to_vec(),
+                                    };
                                     self.probe = Some(probe);
                                     return Ok(Some(out));
                                 }
@@ -1581,6 +1695,13 @@ impl RowSource for HashJoinOp {
                                 // Keep scanning the bucket so every matching inner row gets marked.
                             }
                             _ => {
+                                if let Some(plan) = &self.proj {
+                                    let row = ProjSlot::project_match(plan, &probe.row, self.data.row(idx));
+                                    if !(probe.int_cand == NO_NEXT && matches!(self.data, TableData::LocalInt { .. })) {
+                                        self.probe = Some(probe);
+                                    }
+                                    return Ok(Some(row));
+                                }
                                 if probe.int_cand == NO_NEXT && matches!(self.data, TableData::LocalInt { .. }) {
                                     let mut row = probe.row;
                                     row.extend(self.data.row(idx).iter().cloned());
@@ -1601,11 +1722,19 @@ impl RowSource for HashJoinOp {
                     if !probe.matched {
                         match self.join_type {
                             JoinType::Left | JoinType::Full => {
+                                if let Some(plan) = &self.proj {
+                                    return Ok(Some(ProjSlot::project_outer_padded(plan, &probe.row)));
+                                }
                                 let mut row = probe.row;
                                 row.extend(std::iter::repeat_n(Datum::Null, self.inner_width));
                                 return Ok(Some(row));
                             }
-                            JoinType::Anti => return Ok(Some(probe.row)),
+                            JoinType::Anti => {
+                                if let Some(plan) = &self.proj {
+                                    return Ok(Some(ProjSlot::project_outer_only(plan, &probe.row)));
+                                }
+                                return Ok(Some(probe.row));
+                            }
                             _ => {}
                         }
                     }
@@ -2623,6 +2752,70 @@ mod tests {
         assert!(report.batches >= 4, "expected >= 4 batches, got {}", report.batches);
         assert_eq!(sorted_rows(got), sorted_rows(want));
         assert_eq!(spilled.spill.as_ref().map(|s| s.disk.current_bytes()), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn direct_projection_matches_full_join_and_spill_semantics() -> Result<()> {
+        let outer = vec![int_row(Some(1), 10), int_row(Some(1), 11), int_row(Some(3), 12), int_row(None, 13)];
+        let inner = vec![int_row(Some(1), 20), int_row(Some(1), 21), int_row(Some(2), 22), int_row(None, 23)];
+
+        // Project (inner.payload [slot 3], outer.payload [slot 1]).
+        let proj_both = ProjSlot::compile(
+            &[BoundExpr::input_ref(3, TypeId::INT4), BoundExpr::input_ref(1, TypeId::INT4)],
+            2,
+            2,
+        )
+        .expect("proj_both");
+        assert_eq!(proj_both, vec![ProjSlot::FromInner(1), ProjSlot::FromOuter(1)]);
+        // Out-of-range or non-InputRef falls back to None.
+        assert!(ProjSlot::compile(&[BoundExpr::input_ref(4, TypeId::INT4)], 2, 2).is_none());
+        assert!(ProjSlot::compile(&[BoundExpr::bool_const(true)], 2, 2).is_none());
+
+        for jt in [JoinType::Inner, JoinType::Left, JoinType::Right, JoinType::Full] {
+            let mut full_op = join(jt, outer.clone(), inner.clone(), None)?;
+            let want: Vec<Row> = with_executor(|ex| drain(&mut full_op, ex))?
+                .into_iter()
+                .map(|r| vec![r[3].clone(), r[1].clone()])
+                .collect();
+            let mut proj_op = join(jt, outer.clone(), inner.clone(), None)?;
+            proj_op.proj = Some(proj_both.clone());
+            let got = with_executor(|ex| drain(&mut proj_op, ex))?;
+            assert_eq!(got, want, "direct projection mismatch for {jt:?}");
+        }
+
+        // Semi and Anti project from outer slots only.
+        let proj_outer = ProjSlot::compile(&[BoundExpr::input_ref(1, TypeId::INT4)], 2, 2).expect("proj_outer");
+        for jt in [JoinType::Semi, JoinType::Anti] {
+            let mut full_op = join(jt, outer.clone(), inner.clone(), None)?;
+            let want: Vec<Row> = with_executor(|ex| drain(&mut full_op, ex))?
+                .into_iter()
+                .map(|r| vec![r[1].clone()])
+                .collect();
+            let mut proj_op = join(jt, outer.clone(), inner.clone(), None)?;
+            proj_op.proj = Some(proj_outer.clone());
+            let got = with_executor(|ex| drain(&mut proj_op, ex))?;
+            assert_eq!(got, want, "direct projection mismatch for {jt:?}");
+        }
+
+        // Multi-batch disk spill with direct projection.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (so, si) = spill_dataset();
+            let mut unproj = join(JoinType::Inner, so.clone(), si.clone(), None)?;
+            unproj.hash_mem_limit = Some(64 << 20);
+            let want: Vec<Row> = with_executor(|ex| drain(&mut unproj, ex))?
+                .into_iter()
+                .map(|r| vec![r[3].clone(), r[1].clone()])
+                .collect();
+
+            let mut spilled = join(JoinType::Inner, so, si, None)?;
+            spilled.proj = Some(proj_both);
+            let got = with_work_mem("64kB", "1.0", |ex| drain(&mut spilled, ex))?;
+            assert!(spilled.scan_counters().hash_table.expect("report").batches > 1);
+            assert_eq!(sorted_rows(got), sorted_rows(want));
+            assert_eq!(spilled.spill.as_ref().map(|s| s.disk.current_bytes()), Some(0));
+        }
         Ok(())
     }
 }

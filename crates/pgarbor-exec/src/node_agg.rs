@@ -815,24 +815,211 @@ impl Hasher for FastIntHasher {
     }
 }
 
+/// Unboxed binary arithmetic operator supported directly inside [`FastAggSpec`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastBinOp {
+    Add,
+    Sub,
+    Mul,
+}
+
+/// Argument source for [`FastAggSpec`]: either a direct input slot or a strict checked binary
+/// arithmetic expression over two input slots with exact PG 18.7 overflow/underflow/NULL semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastArg {
+    Col(usize),
+    Int4Op { op: FastBinOp, lhs: usize, rhs: usize },
+    Int8Op { op: FastBinOp, lhs: usize, rhs: usize },
+    Float8Op { op: FastBinOp, lhs: usize, rhs: usize },
+}
+
+impl FastArg {
+    fn from_expr(expr: &BoundExpr, is_default_acl: &impl Fn(Oid) -> bool) -> Option<Self> {
+        match &expr.kind {
+            ExprKind::InputRef(slot) => Some(Self::Col(*slot as usize)),
+            ExprKind::Op(op) => {
+                if op.args.len() != 2
+                    || !op.op.strict
+                    || op.op.collation != 0
+                    || op.op.proc >= crate::eval_call::FIRST_USER_OID
+                    || !is_default_acl(op.op.proc)
+                {
+                    return None;
+                }
+                let (ExprKind::InputRef(lhs), ExprKind::InputRef(rhs)) = (&op.args[0].kind, &op.args[1].kind) else {
+                    return None;
+                };
+                let (lhs, rhs) = (*lhs as usize, *rhs as usize);
+                let l_oid = op.args[0].ty.oid;
+                let r_oid = op.args[1].ty.oid;
+                let res_oid = expr.ty.oid;
+                let prosrc = builtin_proc(op.op.proc)?.prosrc;
+                match (prosrc, l_oid, r_oid, res_oid) {
+                    ("int4pl", oids::INT4, oids::INT4, oids::INT4) => {
+                        Some(Self::Int4Op { op: FastBinOp::Add, lhs, rhs })
+                    }
+                    ("int4mi", oids::INT4, oids::INT4, oids::INT4) => {
+                        Some(Self::Int4Op { op: FastBinOp::Sub, lhs, rhs })
+                    }
+                    ("int4mul", oids::INT4, oids::INT4, oids::INT4) => {
+                        Some(Self::Int4Op { op: FastBinOp::Mul, lhs, rhs })
+                    }
+                    ("int8pl", oids::INT8, oids::INT8, oids::INT8) => {
+                        Some(Self::Int8Op { op: FastBinOp::Add, lhs, rhs })
+                    }
+                    ("int8mi", oids::INT8, oids::INT8, oids::INT8) => {
+                        Some(Self::Int8Op { op: FastBinOp::Sub, lhs, rhs })
+                    }
+                    ("int8mul", oids::INT8, oids::INT8, oids::INT8) => {
+                        Some(Self::Int8Op { op: FastBinOp::Mul, lhs, rhs })
+                    }
+                    ("float8pl", oids::FLOAT8, oids::FLOAT8, oids::FLOAT8) => {
+                        Some(Self::Float8Op { op: FastBinOp::Add, lhs, rhs })
+                    }
+                    ("float8mi", oids::FLOAT8, oids::FLOAT8, oids::FLOAT8) => {
+                        Some(Self::Float8Op { op: FastBinOp::Sub, lhs, rhs })
+                    }
+                    ("float8mul", oids::FLOAT8, oids::FLOAT8, oids::FLOAT8) => {
+                        Some(Self::Float8Op { op: FastBinOp::Mul, lhs, rhs })
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn eval_int4(self, row: &[Datum]) -> Result<Option<i32>> {
+        match self {
+            Self::Col(col) => match row.get(col) {
+                Some(Datum::Int4(v)) => Ok(Some(*v)),
+                Some(Datum::Null) | None => Ok(None),
+                Some(other) => Err(PgError::internal(format!("expected Int4, got {other:?}"))),
+            },
+            Self::Int4Op { op, lhs, rhs } => {
+                let (Some(Datum::Int4(a)), Some(Datum::Int4(b))) = (row.get(lhs), row.get(rhs)) else {
+                    return if matches!(row.get(lhs), Some(Datum::Null) | None)
+                        || matches!(row.get(rhs), Some(Datum::Null) | None)
+                    {
+                        Ok(None)
+                    } else {
+                        Err(PgError::internal("expected Int4 operands for fast aggregate op"))
+                    };
+                };
+                let r = match op {
+                    FastBinOp::Add => a.checked_add(*b),
+                    FastBinOp::Sub => a.checked_sub(*b),
+                    FastBinOp::Mul => a.checked_mul(*b),
+                };
+                r.map(Some)
+                    .ok_or_else(|| PgError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "integer out of range"))
+            }
+            _ => Err(PgError::internal("mismatched fast aggregate argument kind (expected Int4)")),
+        }
+    }
+
+    #[inline]
+    fn eval_int8(self, row: &[Datum]) -> Result<Option<i64>> {
+        match self {
+            Self::Col(col) => match row.get(col) {
+                Some(Datum::Int8(v)) => Ok(Some(*v)),
+                Some(Datum::Null) | None => Ok(None),
+                Some(other) => Err(PgError::internal(format!("expected Int8, got {other:?}"))),
+            },
+            Self::Int8Op { op, lhs, rhs } => {
+                let (Some(Datum::Int8(a)), Some(Datum::Int8(b))) = (row.get(lhs), row.get(rhs)) else {
+                    return if matches!(row.get(lhs), Some(Datum::Null) | None)
+                        || matches!(row.get(rhs), Some(Datum::Null) | None)
+                    {
+                        Ok(None)
+                    } else {
+                        Err(PgError::internal("expected Int8 operands for fast aggregate op"))
+                    };
+                };
+                let r = match op {
+                    FastBinOp::Add => a.checked_add(*b),
+                    FastBinOp::Sub => a.checked_sub(*b),
+                    FastBinOp::Mul => a.checked_mul(*b),
+                };
+                r.map(Some)
+                    .ok_or_else(|| PgError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "bigint out of range"))
+            }
+            _ => Err(PgError::internal("mismatched fast aggregate argument kind (expected Int8)")),
+        }
+    }
+
+    #[inline]
+    fn eval_float8(self, row: &[Datum]) -> Result<Option<f64>> {
+        match self {
+            Self::Col(col) => match row.get(col) {
+                Some(Datum::Float8(v)) => Ok(Some(*v)),
+                Some(Datum::Null) | None => Ok(None),
+                Some(other) => Err(PgError::internal(format!("expected Float8, got {other:?}"))),
+            },
+            Self::Float8Op { op, lhs, rhs } => {
+                let (Some(Datum::Float8(a)), Some(Datum::Float8(b))) = (row.get(lhs), row.get(rhs)) else {
+                    return if matches!(row.get(lhs), Some(Datum::Null) | None)
+                        || matches!(row.get(rhs), Some(Datum::Null) | None)
+                    {
+                        Ok(None)
+                    } else {
+                        Err(PgError::internal("expected Float8 operands for fast aggregate op"))
+                    };
+                };
+                let (a, b) = (*a, *b);
+                let r = match op {
+                    FastBinOp::Add => a + b,
+                    FastBinOp::Sub => a - b,
+                    FastBinOp::Mul => a * b,
+                };
+                if r.is_infinite() && !a.is_infinite() && !b.is_infinite() {
+                    return Err(PgError::new(
+                        SqlState::NUMERIC_VALUE_OUT_OF_RANGE,
+                        "value out of range: overflow",
+                    ));
+                }
+                if matches!(op, FastBinOp::Mul) && r == 0.0 && a != 0.0 && b != 0.0 {
+                    return Err(PgError::new(
+                        SqlState::NUMERIC_VALUE_OUT_OF_RANGE,
+                        "value out of range: underflow",
+                    ));
+                }
+                Ok(Some(r))
+            }
+            _ => Err(PgError::internal("mismatched fast aggregate argument kind (expected Float8)")),
+        }
+    }
+
+    #[inline]
+    fn eval_is_non_null(self, row: &[Datum]) -> Result<bool> {
+        match self {
+            Self::Col(col) => Ok(row.get(col).is_some_and(|d| !matches!(d, Datum::Null))),
+            Self::Int4Op { .. } => Ok(self.eval_int4(row)?.is_some()),
+            Self::Int8Op { .. } => Ok(self.eval_int8(row)?.is_some()),
+            Self::Float8Op { .. } => Ok(self.eval_float8(row)?.is_some()),
+        }
+    }
+}
+
 /// Unboxed scalar aggregate specification for common non-DISTINCT, non-FILTER, non-ORDER-BY
-/// aggregates reading directly from an input column slot.
+/// aggregates reading directly from an input column slot or checked binary arithmetic expression.
 #[derive(Clone, Copy, Debug)]
 enum FastAggSpec {
     CountStar,
-    CountCol { col: usize },
-    SumInt4 { col: usize },
-    SumInt8 { col: usize },
-    SumFloat8 { col: usize },
-    AvgInt4 { col: usize },
-    AvgInt8 { col: usize },
-    AvgFloat8 { col: usize },
-    MinInt4 { col: usize },
-    MaxInt4 { col: usize },
-    MinInt8 { col: usize },
-    MaxInt8 { col: usize },
-    MinFloat8 { col: usize },
-    MaxFloat8 { col: usize },
+    CountCol { arg: FastArg },
+    SumInt4 { arg: FastArg },
+    SumInt8 { arg: FastArg },
+    SumFloat8 { arg: FastArg },
+    AvgInt4 { arg: FastArg },
+    AvgInt8 { arg: FastArg },
+    AvgFloat8 { arg: FastArg },
+    MinInt4 { arg: FastArg },
+    MaxInt4 { arg: FastArg },
+    MinInt8 { arg: FastArg },
+    MaxInt8 { arg: FastArg },
+    MinFloat8 { arg: FastArg },
+    MaxFloat8 { arg: FastArg },
 }
 
 /// Unboxed scalar aggregate accumulator preserving exact PG 18.7 NULL/overflow/numeric/NaN/-0.0 semantics.
@@ -852,7 +1039,7 @@ enum FastAgg {
 }
 
 impl FastAggSpec {
-    fn from_call(c: &AggCallRt) -> Option<Self> {
+    fn from_call(c: &AggCallRt, is_default_acl: impl Fn(Oid) -> bool) -> Option<Self> {
         if c.catalog.is_some()
             || c.share_from.is_some()
             || c.call.filter.is_some()
@@ -872,25 +1059,22 @@ impl FastAggSpec {
         if c.call.args.len() != 1 || c.call.arg_types.len() != 1 {
             return None;
         }
-        let ExprKind::InputRef(slot) = c.call.args[0].kind else {
-            return None;
-        };
-        let col = slot as usize;
-        let arg = c.call.arg_types[0].oid;
-        match (name, arg, res) {
-            ("count", _, oids::INT8) => Some(Self::CountCol { col }),
-            ("sum", oids::INT4, oids::INT8) => Some(Self::SumInt4 { col }),
-            ("sum", oids::INT8, oids::NUMERIC) => Some(Self::SumInt8 { col }),
-            ("sum", oids::FLOAT8, oids::FLOAT8) => Some(Self::SumFloat8 { col }),
-            ("avg", oids::INT4, oids::NUMERIC) => Some(Self::AvgInt4 { col }),
-            ("avg", oids::INT8, oids::NUMERIC) => Some(Self::AvgInt8 { col }),
-            ("avg", oids::FLOAT8, oids::FLOAT8) => Some(Self::AvgFloat8 { col }),
-            ("min", oids::INT4, oids::INT4) => Some(Self::MinInt4 { col }),
-            ("max", oids::INT4, oids::INT4) => Some(Self::MaxInt4 { col }),
-            ("min", oids::INT8, oids::INT8) => Some(Self::MinInt8 { col }),
-            ("max", oids::INT8, oids::INT8) => Some(Self::MaxInt8 { col }),
-            ("min", oids::FLOAT8, oids::FLOAT8) => Some(Self::MinFloat8 { col }),
-            ("max", oids::FLOAT8, oids::FLOAT8) => Some(Self::MaxFloat8 { col }),
+        let arg = FastArg::from_expr(&c.call.args[0], &is_default_acl)?;
+        let arg_ty = c.call.arg_types[0].oid;
+        match (name, arg_ty, res) {
+            ("count", _, oids::INT8) => Some(Self::CountCol { arg }),
+            ("sum", oids::INT4, oids::INT8) => Some(Self::SumInt4 { arg }),
+            ("sum", oids::INT8, oids::NUMERIC) => Some(Self::SumInt8 { arg }),
+            ("sum", oids::FLOAT8, oids::FLOAT8) => Some(Self::SumFloat8 { arg }),
+            ("avg", oids::INT4, oids::NUMERIC) => Some(Self::AvgInt4 { arg }),
+            ("avg", oids::INT8, oids::NUMERIC) => Some(Self::AvgInt8 { arg }),
+            ("avg", oids::FLOAT8, oids::FLOAT8) => Some(Self::AvgFloat8 { arg }),
+            ("min", oids::INT4, oids::INT4) => Some(Self::MinInt4 { arg }),
+            ("max", oids::INT4, oids::INT4) => Some(Self::MaxInt4 { arg }),
+            ("min", oids::INT8, oids::INT8) => Some(Self::MinInt8 { arg }),
+            ("max", oids::INT8, oids::INT8) => Some(Self::MaxInt8 { arg }),
+            ("min", oids::FLOAT8, oids::FLOAT8) => Some(Self::MinFloat8 { arg }),
+            ("max", oids::FLOAT8, oids::FLOAT8) => Some(Self::MaxFloat8 { arg }),
             _ => None,
         }
     }
@@ -917,60 +1101,49 @@ impl FastAggSpec {
     fn step(self, acc: &mut FastAgg, row: &[Datum]) -> Result<()> {
         match (self, acc) {
             (Self::CountStar, FastAgg::Count { n }) => *n += 1,
-            (Self::CountCol { col }, FastAgg::Count { n }) => {
-                if let Some(d) = row.get(col) {
-                    if !matches!(d, Datum::Null) {
-                        *n += 1;
+            (Self::CountCol { arg }, FastAgg::Count { n }) => {
+                if arg.eval_is_non_null(row)? {
+                    *n += 1;
+                }
+            }
+            (Self::SumInt4 { arg }, FastAgg::SumInt4 { sum, has }) => {
+                if let Some(v) = arg.eval_int4(row)? {
+                    *sum += i128::from(v);
+                    *has = true;
+                }
+            }
+            (Self::SumInt8 { arg }, FastAgg::SumInt8 { sum, has, overflow }) => {
+                if let Some(v) = arg.eval_int8(row)? {
+                    *has = true;
+                    if let Some(num) = overflow.as_mut() {
+                        **num = arith::add(num, &Numeric::from_i64(v))?;
+                    } else if let Some(s) = sum.checked_add(i128::from(v)) {
+                        *sum = s;
+                    } else {
+                        *overflow = Some(Box::new(arith::add(&Numeric::from_i128(*sum), &Numeric::from_i64(v))?));
                     }
                 }
             }
-            (Self::SumInt4 { col }, FastAgg::SumInt4 { sum, has }) => match row.get(col) {
-                Some(Datum::Int4(v)) => {
-                    *sum += i128::from(*v);
-                    *has = true;
-                }
-                Some(Datum::Null) | None => {}
-                Some(other) => return Err(PgError::internal(format!("expected Int4, got {other:?}"))),
-            },
-            (Self::SumInt8 { col }, FastAgg::SumInt8 { sum, has, overflow }) => match row.get(col) {
-                Some(Datum::Int8(v)) => {
-                    *has = true;
-                    if let Some(num) = overflow.as_mut() {
-                        **num = arith::add(num, &Numeric::from_i64(*v))?;
-                    } else if let Some(s) = sum.checked_add(i128::from(*v)) {
-                        *sum = s;
-                    } else {
-                        *overflow = Some(Box::new(arith::add(&Numeric::from_i128(*sum), &Numeric::from_i64(*v))?));
-                    }
-                }
-                Some(Datum::Null) | None => {}
-                Some(other) => return Err(PgError::internal(format!("expected Int8, got {other:?}"))),
-            },
-            (Self::AvgInt4 { col }, FastAgg::AvgInt { sum, n, .. }) => match row.get(col) {
-                Some(Datum::Int4(v)) => {
-                    *sum += i128::from(*v);
+            (Self::AvgInt4 { arg }, FastAgg::AvgInt { sum, n, .. }) => {
+                if let Some(v) = arg.eval_int4(row)? {
+                    *sum += i128::from(v);
                     *n += 1;
                 }
-                Some(Datum::Null) | None => {}
-                Some(other) => return Err(PgError::internal(format!("expected Int4, got {other:?}"))),
-            },
-            (Self::AvgInt8 { col }, FastAgg::AvgInt { sum, n, overflow }) => match row.get(col) {
-                Some(Datum::Int8(v)) => {
+            }
+            (Self::AvgInt8 { arg }, FastAgg::AvgInt { sum, n, overflow }) => {
+                if let Some(v) = arg.eval_int8(row)? {
                     *n += 1;
                     if let Some(num) = overflow.as_mut() {
-                        **num = arith::add(num, &Numeric::from_i64(*v))?;
-                    } else if let Some(s) = sum.checked_add(i128::from(*v)) {
+                        **num = arith::add(num, &Numeric::from_i64(v))?;
+                    } else if let Some(s) = sum.checked_add(i128::from(v)) {
                         *sum = s;
                     } else {
-                        *overflow = Some(Box::new(arith::add(&Numeric::from_i128(*sum), &Numeric::from_i64(*v))?));
+                        *overflow = Some(Box::new(arith::add(&Numeric::from_i128(*sum), &Numeric::from_i64(v))?));
                     }
                 }
-                Some(Datum::Null) | None => {}
-                Some(other) => return Err(PgError::internal(format!("expected Int8, got {other:?}"))),
-            },
-            (Self::SumFloat8 { col }, FastAgg::SumFloat8 { cur }) => match row.get(col) {
-                Some(Datum::Float8(v)) => {
-                    let v = *v;
+            }
+            (Self::SumFloat8 { arg }, FastAgg::SumFloat8 { cur }) => {
+                if let Some(v) = arg.eval_float8(row)? {
                     *cur = Some(match *cur {
                         None => v,
                         Some(s) => {
@@ -985,12 +1158,9 @@ impl FastAggSpec {
                         }
                     });
                 }
-                Some(Datum::Null) | None => {}
-                Some(other) => return Err(PgError::internal(format!("expected Float8, got {other:?}"))),
-            },
-            (Self::AvgFloat8 { col }, FastAgg::AvgFloat8 { n, sx, sxx }) => match row.get(col) {
-                Some(Datum::Float8(v)) => {
-                    let v = *v;
+            }
+            (Self::AvgFloat8 { arg }, FastAgg::AvgFloat8 { n, sx, sxx }) => {
+                if let Some(v) = arg.eval_float8(row)? {
                     let prev_n = *n as f64;
                     let next_n = prev_n + 1.0;
                     let next_sx = *sx + v;
@@ -1014,48 +1184,37 @@ impl FastAggSpec {
                     *sx = next_sx;
                     *sxx = next_sxx;
                 }
-                Some(Datum::Null) | None => {}
-                Some(other) => return Err(PgError::internal(format!("expected Float8, got {other:?}"))),
-            },
-            (Self::MinInt4 { col }, FastAgg::MinInt4 { cur }) => match row.get(col) {
-                Some(Datum::Int4(v)) => {
-                    if cur.is_none_or(|c| *v <= c) {
-                        *cur = Some(*v);
+            }
+            (Self::MinInt4 { arg }, FastAgg::MinInt4 { cur }) => {
+                if let Some(v) = arg.eval_int4(row)? {
+                    if cur.is_none_or(|c| v <= c) {
+                        *cur = Some(v);
                     }
                 }
-                Some(Datum::Null) | None => {}
-                Some(other) => return Err(PgError::internal(format!("expected Int4, got {other:?}"))),
-            },
-            (Self::MaxInt4 { col }, FastAgg::MaxInt4 { cur }) => match row.get(col) {
-                Some(Datum::Int4(v)) => {
-                    if cur.is_none_or(|c| *v >= c) {
-                        *cur = Some(*v);
+            }
+            (Self::MaxInt4 { arg }, FastAgg::MaxInt4 { cur }) => {
+                if let Some(v) = arg.eval_int4(row)? {
+                    if cur.is_none_or(|c| v >= c) {
+                        *cur = Some(v);
                     }
                 }
-                Some(Datum::Null) | None => {}
-                Some(other) => return Err(PgError::internal(format!("expected Int4, got {other:?}"))),
-            },
-            (Self::MinInt8 { col }, FastAgg::MinInt8 { cur }) => match row.get(col) {
-                Some(Datum::Int8(v)) => {
-                    if cur.is_none_or(|c| *v <= c) {
-                        *cur = Some(*v);
+            }
+            (Self::MinInt8 { arg }, FastAgg::MinInt8 { cur }) => {
+                if let Some(v) = arg.eval_int8(row)? {
+                    if cur.is_none_or(|c| v <= c) {
+                        *cur = Some(v);
                     }
                 }
-                Some(Datum::Null) | None => {}
-                Some(other) => return Err(PgError::internal(format!("expected Int8, got {other:?}"))),
-            },
-            (Self::MaxInt8 { col }, FastAgg::MaxInt8 { cur }) => match row.get(col) {
-                Some(Datum::Int8(v)) => {
-                    if cur.is_none_or(|c| *v >= c) {
-                        *cur = Some(*v);
+            }
+            (Self::MaxInt8 { arg }, FastAgg::MaxInt8 { cur }) => {
+                if let Some(v) = arg.eval_int8(row)? {
+                    if cur.is_none_or(|c| v >= c) {
+                        *cur = Some(v);
                     }
                 }
-                Some(Datum::Null) | None => {}
-                Some(other) => return Err(PgError::internal(format!("expected Int8, got {other:?}"))),
-            },
-            (Self::MinFloat8 { col }, FastAgg::MinFloat8 { cur }) => match row.get(col) {
-                Some(Datum::Float8(v)) => {
-                    let v = *v;
+            }
+            (Self::MinFloat8 { arg }, FastAgg::MinFloat8 { cur }) => {
+                if let Some(v) = arg.eval_float8(row)? {
                     let replace = match *cur {
                         None => true,
                         Some(c) => {
@@ -1070,12 +1229,9 @@ impl FastAggSpec {
                         *cur = Some(v);
                     }
                 }
-                Some(Datum::Null) | None => {}
-                Some(other) => return Err(PgError::internal(format!("expected Float8, got {other:?}"))),
-            },
-            (Self::MaxFloat8 { col }, FastAgg::MaxFloat8 { cur }) => match row.get(col) {
-                Some(Datum::Float8(v)) => {
-                    let v = *v;
+            }
+            (Self::MaxFloat8 { arg }, FastAgg::MaxFloat8 { cur }) => {
+                if let Some(v) = arg.eval_float8(row)? {
                     let replace = match *cur {
                         None => true,
                         Some(c) => v.is_nan() || (!c.is_nan() && v >= c),
@@ -1084,9 +1240,7 @@ impl FastAggSpec {
                         *cur = Some(v);
                     }
                 }
-                Some(Datum::Null) | None => {}
-                Some(other) => return Err(PgError::internal(format!("expected Float8, got {other:?}"))),
-            },
+            }
             _ => return Err(PgError::internal("mismatched fast aggregate spec and accumulator")),
         }
         Ok(())
@@ -1379,7 +1533,11 @@ pub fn build_aggregate(_node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) ->
         && sets.len() == 1
         && memory.is_none()
     {
-        calls.iter().map(FastAggSpec::from_call).collect()
+        let snap = b.cx.se.env.snapshot();
+        calls
+            .iter()
+            .map(|c| FastAggSpec::from_call(c, |oid| snap.builtin_routine_acl(oid).is_none()))
+            .collect()
     } else {
         None
     };
@@ -3302,7 +3460,7 @@ mod tests {
         assert_eq!(s4.finalize().unwrap(), Datum::Int8(6_442_450_941));
 
         // sum(int8) -> numeric handles i128 overflow seamlessly.
-        let spec8 = FastAggSpec::SumInt8 { col: 0 };
+        let spec8 = FastAggSpec::SumInt8 { arg: FastArg::Col(0) };
         let mut s8 = FastAgg::SumInt8 { sum: i128::MAX - 2, has: true, overflow: None };
         spec8.step(&mut s8, &[Datum::Int8(10)]).unwrap();
         assert!(matches!(s8, FastAgg::SumInt8 { overflow: Some(_), .. }));
@@ -3310,7 +3468,7 @@ mod tests {
         assert_eq!(s8.finalize().unwrap(), Datum::Numeric(want));
 
         // avg(int8) -> numeric handles i128 overflow seamlessly.
-        let spec_a8 = FastAggSpec::AvgInt8 { col: 0 };
+        let spec_a8 = FastAggSpec::AvgInt8 { arg: FastArg::Col(0) };
         let mut a8 = FastAgg::AvgInt { sum: i128::MAX, n: 1, overflow: None };
         spec_a8.step(&mut a8, &[Datum::Int8(1)]).unwrap();
         let want_avg = arith::div(
@@ -3321,8 +3479,8 @@ mod tests {
         assert_eq!(a8.finalize().unwrap(), Datum::Numeric(want_avg));
 
         // min/max(float8): NaN > +Inf, NaN ties replace, -0.0 / +0.0 ties replace.
-        let min_f8 = FastAggSpec::MinFloat8 { col: 0 };
-        let max_f8 = FastAggSpec::MaxFloat8 { col: 0 };
+        let min_f8 = FastAggSpec::MinFloat8 { arg: FastArg::Col(0) };
+        let max_f8 = FastAggSpec::MaxFloat8 { arg: FastArg::Col(0) };
         let f8 = |d: Datum| match d {
             Datum::Float8(v) => v,
             other => panic!("expected Float8, got {other:?}"),
@@ -3343,5 +3501,118 @@ mod tests {
         assert!(f8(mx.finalize().unwrap()).is_nan());
         max_f8.step(&mut mx, &[Datum::Float8(1.0)]).unwrap();
         assert!(f8(mx.finalize().unwrap()).is_nan());
+    }
+
+    #[test]
+    fn fast_agg_binary_expr_arithmetic_null_and_overflow() {
+        // int4: sum/avg/min/max/count over (col0 + col1), (col0 - col1), (col0 * col1).
+        let add_i4 = FastArg::Int4Op { op: FastBinOp::Add, lhs: 0, rhs: 1 };
+        let sub_i4 = FastArg::Int4Op { op: FastBinOp::Sub, lhs: 0, rhs: 1 };
+        let mul_i4 = FastArg::Int4Op { op: FastBinOp::Mul, lhs: 0, rhs: 1 };
+
+        let spec_sum = FastAggSpec::SumInt4 { arg: add_i4 };
+        let spec_cnt = FastAggSpec::CountCol { arg: add_i4 };
+        let spec_min = FastAggSpec::MinInt4 { arg: sub_i4 };
+        let spec_max = FastAggSpec::MaxInt4 { arg: mul_i4 };
+        let spec_avg = FastAggSpec::AvgInt4 { arg: add_i4 };
+
+        let mut a_sum = spec_sum.init();
+        let mut a_cnt = spec_cnt.init();
+        let mut a_min = spec_min.init();
+        let mut a_max = spec_max.init();
+        let mut a_avg = spec_avg.init();
+
+        // NULL propagation must NOT raise overflow even when the non-null operand is i32::MAX.
+        for row in [
+            [Datum::Null, Datum::Int4(i32::MAX)],
+            [Datum::Int4(i32::MAX), Datum::Null],
+            [Datum::Null, Datum::Null],
+        ] {
+            spec_sum.step(&mut a_sum, &row).unwrap();
+            spec_cnt.step(&mut a_cnt, &row).unwrap();
+            spec_min.step(&mut a_min, &row).unwrap();
+            spec_max.step(&mut a_max, &row).unwrap();
+            spec_avg.step(&mut a_avg, &row).unwrap();
+        }
+        assert_eq!(a_sum.finalize().unwrap(), Datum::Null);
+        assert_eq!(a_cnt.finalize().unwrap(), Datum::Int8(0));
+        assert_eq!(a_min.finalize().unwrap(), Datum::Null);
+        assert_eq!(a_max.finalize().unwrap(), Datum::Null);
+        assert_eq!(a_avg.finalize().unwrap(), Datum::Null);
+
+        for row in [
+            [Datum::Int4(10), Datum::Int4(3)],
+            [Datum::Int4(-4), Datum::Int4(6)],
+            [Datum::Int4(7), Datum::Null],
+        ] {
+            spec_sum.step(&mut a_sum, &row).unwrap();
+            spec_cnt.step(&mut a_cnt, &row).unwrap();
+            spec_min.step(&mut a_min, &row).unwrap();
+            spec_max.step(&mut a_max, &row).unwrap();
+            spec_avg.step(&mut a_avg, &row).unwrap();
+        }
+        assert_eq!(a_sum.finalize().unwrap(), Datum::Int8(15));
+        assert_eq!(a_cnt.finalize().unwrap(), Datum::Int8(2));
+        assert_eq!(a_min.finalize().unwrap(), Datum::Int4(-10));
+        assert_eq!(a_max.finalize().unwrap(), Datum::Int4(30));
+        assert_eq!(
+            a_avg.finalize().unwrap(),
+            Datum::Numeric(arith::div(&Numeric::from_i128(15), &Numeric::from_i64(2)).unwrap())
+        );
+
+        // int4 overflow raises 22003 "integer out of range" (including count(a + b)).
+        for (arg, row) in [
+            (add_i4, [Datum::Int4(i32::MAX), Datum::Int4(1)]),
+            (sub_i4, [Datum::Int4(i32::MIN), Datum::Int4(1)]),
+            (mul_i4, [Datum::Int4(i32::MAX), Datum::Int4(2)]),
+        ] {
+            let s = FastAggSpec::SumInt4 { arg };
+            let err = s.step(&mut s.init(), &row).unwrap_err();
+            assert_eq!(err.sqlstate.code(), "22003");
+            assert_eq!(err.message, "integer out of range");
+
+            let c = FastAggSpec::CountCol { arg };
+            let err = c.step(&mut c.init(), &row).unwrap_err();
+            assert_eq!(err.sqlstate.code(), "22003");
+            assert_eq!(err.message, "integer out of range");
+        }
+
+        // int8 overflow raises 22003 "bigint out of range", NULL skips overflow.
+        let add_i8 = FastArg::Int8Op { op: FastBinOp::Add, lhs: 0, rhs: 1 };
+        let sub_i8 = FastArg::Int8Op { op: FastBinOp::Sub, lhs: 0, rhs: 1 };
+        let mul_i8 = FastArg::Int8Op { op: FastBinOp::Mul, lhs: 0, rhs: 1 };
+        let s8 = FastAggSpec::SumInt8 { arg: add_i8 };
+        let mut a8 = s8.init();
+        s8.step(&mut a8, &[Datum::Int8(i64::MAX), Datum::Null]).unwrap();
+        assert_eq!(a8.finalize().unwrap(), Datum::Null);
+        for (arg, row) in [
+            (add_i8, [Datum::Int8(i64::MAX), Datum::Int8(1)]),
+            (sub_i8, [Datum::Int8(i64::MIN), Datum::Int8(1)]),
+            (mul_i8, [Datum::Int8(i64::MAX), Datum::Int8(2)]),
+        ] {
+            let spec = FastAggSpec::SumInt8 { arg };
+            let err = spec.step(&mut spec.init(), &row).unwrap_err();
+            assert_eq!(err.sqlstate.code(), "22003");
+            assert_eq!(err.message, "bigint out of range");
+        }
+
+        // float8 overflow and mul underflow raise exact PG 18.7 22003 messages; NULL skips errors.
+        let add_f8 = FastArg::Float8Op { op: FastBinOp::Add, lhs: 0, rhs: 1 };
+        let mul_f8 = FastArg::Float8Op { op: FastBinOp::Mul, lhs: 0, rhs: 1 };
+        let sf8 = FastAggSpec::SumFloat8 { arg: add_f8 };
+        let mut af8 = sf8.init();
+        sf8.step(&mut af8, &[Datum::Float8(f64::MAX), Datum::Null]).unwrap();
+        assert_eq!(af8.finalize().unwrap(), Datum::Null);
+        let err = sf8.step(&mut af8, &[Datum::Float8(f64::MAX), Datum::Float8(f64::MAX)]).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "22003");
+        assert_eq!(err.message, "value out of range: overflow");
+
+        let mf8 = FastAggSpec::SumFloat8 { arg: mul_f8 };
+        let err = mf8.step(&mut mf8.init(), &[Datum::Float8(1e-200), Datum::Float8(1e-200)]).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "22003");
+        assert_eq!(err.message, "value out of range: underflow");
+        // Inf + Inf is Inf (not overflow).
+        sf8.step(&mut af8, &[Datum::Float8(f64::INFINITY), Datum::Float8(f64::INFINITY)]).unwrap();
+        assert_eq!(af8.finalize().unwrap(), Datum::Float8(f64::INFINITY));
     }
 }
