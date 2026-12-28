@@ -37,7 +37,12 @@ export default async function Pricing() {
                 <Link href="/docs/platform/#database-previews">
                   database previews
                 </Link>{" "}
-                and .pga downloads. Limited to 100 accounts.
+                and .pga downloads. Limited to 100 accounts. Already using
+                PGArbor?{" "}
+                <Link href="/docs/platform/#plan-capacity-from-your-history">
+                  Estimate from your usage
+                </Link>{" "}
+                in the console.
               </p>
             </div>
             <Link href="/console">Start free →</Link>

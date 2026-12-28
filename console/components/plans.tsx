@@ -33,9 +33,15 @@ const display = (n: number) =>
     ? "<0.001"
     : n.toLocaleString("en-US", { maximumFractionDigits: 3 });
 
-export default function Plans({ observed }: { observed?: Values }) {
+export default function Plans({
+  observed,
+  scenario,
+}: {
+  observed?: Values;
+  scenario?: typeof defaults;
+}) {
   const [annual, setAnnual] = useState(false);
-  const [inputs, setInputs] = useState(defaults);
+  const [inputs, setInputs] = useState(scenario ?? defaults);
   const values = fields.map(([key, label, step]) => {
     const n = Number(inputs[key]);
     const valid =
@@ -72,19 +78,32 @@ export default function Plans({ observed }: { observed?: Values }) {
   return (
     <section
       aria-label="Plan comparison"
-      className={observed ? "mt-5 border-y py-5" : "panel p-4 sm:p-7"}
+      className={
+        scenario
+          ? "min-w-0"
+          : observed
+            ? "mt-5 border-y py-5"
+            : "panel p-4 sm:p-7"
+      }
     >
       <div className="flex flex-wrap items-center gap-2">
         <h2>
-          <Layers3 /> {observed ? "Capacity today" : "Plan a shared workspace"}
+          <Layers3 />{" "}
+          {scenario
+            ? "Compare proposed plans"
+            : observed
+              ? "Capacity today"
+              : "Plan a shared workspace"}
         </h2>
         <Badge variant="secondary">Coming soon</Badge>
       </div>
-      <p className="my-3 max-w-2xl text-sm text-muted-foreground">
-        {observed
-          ? "Seats include everyone in this organization. Other meters cover your visible pilot teams only. Each active review link counts once, even across repositories."
-          : "Start with a sample month. Change the numbers to see when a second developer or more parallel PRs would put you on Team. Your sandbox stays in this tab."}
-      </p>
+      {!scenario && (
+        <p className="my-3 max-w-2xl text-sm text-muted-foreground">
+          {observed
+            ? "Seats include everyone in this organization. Other meters cover your visible pilot teams only. Each active review link counts once, even across repositories."
+            : "Start with a sample month. Change the numbers to see when a second developer or more parallel PRs would put you on Team. Your sandbox stays in this tab."}
+        </p>
+      )}
       {!observed && (
         <div className="my-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {values.map(({ key, label, step, value }) => (
@@ -128,16 +147,16 @@ export default function Plans({ observed }: { observed?: Values }) {
             size="sm"
             variant="ghost"
             onClick={() => {
-              setInputs(defaults);
+              setInputs(scenario ?? defaults);
               setAnnual(false);
             }}
           >
             <RotateCcw />
-            Reset example
+            {scenario ? "Reset estimates" : "Reset example"}
           </Button>
         )}
       </div>
-      <div className="grid gap-3 md:grid-cols-2">
+      <div className="grid min-w-0 gap-3 md:grid-cols-2">
         {options.map(({ id, plan, metrics }) => (
           <article
             key={id}
@@ -214,7 +233,9 @@ export default function Plans({ observed }: { observed?: Values }) {
         {unknown
           ? observed
             ? "Build or SQL timing is incomplete. Plan fit is unknown."
-            : "Enter valid amounts. Use whole counts and at least one member."
+            : scenario
+              ? "Fill in missing estimates to compare plans. Use whole counts and at least one member."
+              : "Enter valid amounts. Use whole counts and at least one member."
           : fit
             ? (fit.id === "builder" ? "Builder" : "Team") +
               " fits " +
