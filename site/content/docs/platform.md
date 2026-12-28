@@ -455,6 +455,18 @@ Open **Projects → Usage** in the [console](/console). Check how many of your 1
 
 Deleting a project clears its activity. Account-level counts and sampled sizes remain in the rolling 31-day report, including when you create another project. Deleting the account removes its usage records.
 
+#### Plan capacity from your history
+
+Choose **Usage → Plan capacity** to compare proposed [Builder and Team plans](/pricing/) against a month of traffic. This runs in your browser. There is no checkout, subscription change or overage charge.
+
+1. Choose **2×** to model twice the traffic. Check the busiest day and how many days would exceed the Free request limit. The multiplier resets your edits. A day with 75 requests would reach 150 at 2×, exceeding the free allowance by 30.
+2. Adjust the member, project and concurrent preview counts for the whole team. The planner starts with one member and your current projects and previews. Storage starts at the higher of current retained bytes and the largest hourly sample in your report. Growth in requests does not automatically multiply stored data.
+3. Check the compute and outbound estimates. Fill in missing values or replace them with your own figures. Choose **Monthly** or **Yearly** to compare proposed workspace prices. The displayed fit only covers the six inputs. Confirm your backup retention needs separately.
+
+The planner uses up to 30 complete UTC days, excluding the first tracking date and today. It includes idle days. It scales daily averages to 30 days and applies the selected traffic multiplier. SQL uses elapsed Worker hours. If any included request lacks timing, compute stays blank. Outbound uses its own tracking dates and uncompressed response bytes. A GB is one billion bytes. New accounts can enter estimates immediately.
+
+These are planning estimates. A daily cap can hide unmet demand, short-lived copies can fall between storage samples, and timing and transfer records can arrive late. Account data excludes requests charged to teammates. Closing or refreshing usage clears your edits.
+
 ### Export usage to Databricks
 
 Compare daily SQL activity, response bytes and sampled storage with your own operational data. This is a manual export. PGArbor never receives your Databricks credentials. Your workspace may charge for storage and SQL compute.
