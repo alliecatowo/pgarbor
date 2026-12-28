@@ -201,16 +201,21 @@ pub(crate) fn filter(st: &PlannerState, quals: Vec<BoundExpr>) -> Option<BoundEx
     make_and(in_order(st, &[], quals))
 }
 
-/// Move parameterized join equalities (`Op` with a mergeable btree equality referencing `OuterRef`
-/// or another relation `rt_index != scan_rt`, without `SubPlan`) ahead of `IS NOT NULL` tests on
-/// the same operand in an `IndexScan`'s `index_cond`, updating `tested` indices accordingly. This
-/// matches PG 18.7 `indxpath.c` (`partition_join:777`: `Index Cond: ((a = t4_1.a) AND (a IS NOT NULL))`)
-/// without altering `Seq Scan` `Filter:` ordering (`memoize:184`).
+/// Move parameterized join equalities (`Op` with a mergeable btree equality referencing
+/// another relation `rt_index != scan_rt`, or `OuterRef` when `allow_outer_ref` is true —
+/// distinguishing `NestLoopParam` join clauses from correlated subquery `OuterRef`s like
+/// `join:2389`), without `SubPlan`, ahead of restriction `IS NOT NULL` tests and btree range
+/// inequalities on the same operand in an `IndexScan`'s `index_cond`, updating `tested` indices
+/// accordingly. This matches PG 18.7 `indxpath.c` (`partition_join:777`:
+/// `Index Cond: ((a = t4_1.a) AND (a IS NOT NULL))`, `join:4353,4474`:
+/// `Index Cond: ((unique2 = (11)) AND (unique2 < 42))`) without altering `Seq Scan` `Filter:`
+/// ordering (`memoize:184`).
 pub(crate) fn order_index_cond(
     env: &CatalogEnv,
     scan_rt: u32,
     index_cond: &mut Vec<BoundExpr>,
     tested: &mut [usize],
+    allow_outer_ref: bool,
 ) {
     if index_cond.len() < 2 {
         return;
@@ -226,7 +231,7 @@ pub(crate) fn order_index_cond(
         }
         let refs_outer = |x: &BoundExpr| {
             x.any(&mut |n| {
-                matches!(&n.kind, ExprKind::OuterRef(_))
+                (allow_outer_ref && matches!(&n.kind, ExprKind::OuterRef(_)))
                     || matches!(&n.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index != scan_rt)
             })
         };
@@ -238,6 +243,18 @@ pub(crate) fn order_index_cond(
             None
         }
     };
+    let is_restriction_on = |e: &BoundExpr, target_arg: &BoundExpr| -> bool {
+        match &e.kind {
+            ExprKind::NullTest(nt) => !nt.is_null && !nt.row_semantics && nt.arg == *target_arg,
+            ExprKind::Op(o) if o.args.len() == 2 => {
+                let is_ineq = matches!(pgarbor_catalog::index_am::btree_strategy(o.op.op), Some(1 | 2 | 4 | 5));
+                is_ineq
+                    && o.args[0] == *target_arg
+                    && matches!(&o.args[1].kind, ExprKind::Const(_))
+            }
+            _ => false,
+        }
+    };
     let mut order: Vec<usize> = (0..index_cond.len()).collect();
     let mut changed = false;
     let mut i = 0;
@@ -246,9 +263,7 @@ pub(crate) fn order_index_cond(
             i += 1;
             continue;
         };
-        if let Some(nn_pos) = (0..i).find(|&j| {
-            matches!(&index_cond[order[j]].kind, ExprKind::NullTest(nt) if !nt.is_null && !nt.row_semantics && nt.arg == target_arg)
-        }) {
+        if let Some(nn_pos) = (0..i).find(|&j| is_restriction_on(&index_cond[order[j]], &target_arg)) {
             let moved = order.remove(i);
             order.insert(nn_pos, moved);
             changed = true;
@@ -309,7 +324,7 @@ mod tests {
 
         let mut conds = vec![lead_eq.clone(), is_not_null.clone(), param_eq.clone()];
         let mut tested = vec![1usize, 2usize];
-        order_index_cond(&env, 1, &mut conds, &mut tested);
+        order_index_cond(&env, 1, &mut conds, &mut tested, true);
         assert_eq!(conds, vec![lead_eq, param_eq, is_not_null]);
         assert_eq!(tested, vec![2, 1]);
     }

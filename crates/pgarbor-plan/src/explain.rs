@@ -1519,6 +1519,16 @@ struct Pending {
     gather_sort_order: Vec<BoundExpr>,
     /// Outer child of a `NestedLoop`: PG uses `use_physical_tlist` for an unfiltered `SeqScan`.
     is_nl_outer: bool,
+    /// Columns referenced as `SubPlan::args` by a different `SubPlan` at an ancestor `Aggregate`
+    /// (e.g. `groupingsets:599,632`), so a `SeqScan` owning its own `SubPlan` does not emit
+    /// unused argument columns (`join:7106..7218`).
+    ancestor_subplan_cols: Vec<BoundExpr>,
+    /// Whole-row `NestLoopParam` columns passed from a `NestedLoop`'s outer `SeqScan` to its inner
+    /// side (e.g. `join:10153`: `Output: i.f1, i.*`).
+    nl_outer_whole_rows: Vec<BoundExpr>,
+    /// Inside the inner subtree of a `NestedLoop`: distinguishes `NestLoopParam` `OuterRef`s from
+    /// correlated subquery `OuterRef`s (`join:2389` vs `partition_join:777`).
+    in_nestloop_inner: bool,
 }
 
 /// A sub-select's scan that is not shown: its columns `vars` have the values `exprs`, terms of the level `within`.
@@ -3429,6 +3439,51 @@ fn ann_shown(
         _ => Vec::new(),
     };
     let is_nl = matches!(&node.kind, NodeKind::NestedLoop(_));
+    let nl_outer_whole_rows: Vec<BoundExpr> = match &node.kind {
+        NodeKind::NestedLoop(n) => n
+            .inner_params
+            .iter()
+            .filter(|p| matches!(&p.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum == 0))
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mut agg_subplan_cols = pend.ancestor_subplan_cols.clone();
+    if let NodeKind::Aggregate(a) = &node.kind {
+        let mut collect = |e: &BoundExpr| {
+            e.walk(&mut |x: &BoundExpr| {
+                if let ExprKind::SubPlan(sp) = &x.kind {
+                    for arg in &sp.args {
+                        if matches!(&arg.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum > 0)
+                            && !agg_subplan_cols.contains(arg)
+                        {
+                            agg_subplan_cols.push(arg.clone());
+                        }
+                    }
+                }
+                true
+            });
+        };
+        if let Some((exprs, _)) = &pend.output {
+            for e in exprs {
+                collect(e);
+            }
+        }
+        for key in &a.group_keys {
+            collect(key);
+        }
+        for agg in &a.aggs {
+            for arg in &agg.args {
+                collect(arg);
+            }
+            if let Some(f) = &agg.filter {
+                collect(f);
+            }
+        }
+        if let Some(f) = &a.having {
+            collect(f);
+        }
+    }
     let mut under: Vec<Known> = Vec::new();
     let mut input = Given::default();
     for (i, child) in node.children_mut().into_iter().enumerate() {
@@ -3456,6 +3511,11 @@ fn ann_shown(
         }
         let mut child_pend = Pending::default();
         child_pend.is_nl_outer = i == 0 && is_nl;
+        child_pend.ancestor_subplan_cols = agg_subplan_cols.clone();
+        child_pend.in_nestloop_inner = (is_nl && i == 1) || pend.in_nestloop_inner;
+        if i == 0 && is_nl {
+            child_pend.nl_outer_whole_rows = nl_outer_whole_rows.clone();
+        }
         if i == 0 {
             if let Some((_, _, _, _, _, Some((merge_out, join_cols, partitioned)), _)) = &dml {
                 child_pend.output = Some((merge_out.clone(), terms_level(child)));
@@ -4121,20 +4181,20 @@ fn node_props(
                 }
                 if let NodeKind::SeqScan(s) = &node.kind && !pend.row_change {
                     let mut extra_cols: Vec<BoundExpr> = Vec::new();
-                    for e in exprs.iter().filter(|e| !crate::index::is_unread(e) && **e != mask) {
-                        e.walk(&mut |x: &BoundExpr| {
-                            if let ExprKind::SubPlan(sp) = &x.kind && sp.kind != SubLinkKind::Row {
-                                for arg in &sp.args {
-                                    if matches!(&arg.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum > 0)
-                                        && !extra_cols.contains(arg)
-                                        && !exprs.contains(arg)
-                                    {
-                                        extra_cols.push(arg.clone());
-                                    }
-                                }
+                    for col in &pend.ancestor_subplan_cols {
+                        if !extra_cols.contains(col) && !exprs.contains(col) && node.vars.contains(col) {
+                            extra_cols.push(col.clone());
+                        }
+                    }
+                    if let Some((_, scan_rt)) = crate::explain_names::scanned_table(node) {
+                        for col in &pend.nl_outer_whole_rows {
+                            if matches!(&col.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum == 0 && c.rt_index == scan_rt)
+                                && !extra_cols.contains(col)
+                                && !exprs.contains(col)
+                            {
+                                extra_cols.push(col.clone());
                             }
-                            true
-                        });
+                        }
                     }
                     for col in extra_cols {
                         let text = render_with_windows(st, &col, scope, windows.to_vec())?;
@@ -4334,7 +4394,7 @@ fn node_props(
             if !s.index_cond.is_empty() {
                 let mut conds = s.index_cond.clone();
                 if let Some((_, scan_rt)) = crate::explain_names::scanned_table(node) {
-                    crate::qual_order::order_index_cond(st.ctx.env, scan_rt, &mut conds, &mut []);
+                    crate::qual_order::order_index_cond(st.ctx.env, scan_rt, &mut conds, &mut [], pend.in_nestloop_inner);
                 }
                 // PG `equivclass.c:578`: `canonicalize_ec_expression` wraps a `text` Var/Column
                 // equated to a `name` Var/Column (`nameeqtext`, op 254) in a `RelabelType` to
