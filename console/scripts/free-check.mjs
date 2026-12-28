@@ -39,6 +39,7 @@ try {
   await page.getByLabel("Username").fill(username);
   await page.getByLabel("Password", { exact: true }).fill(password);
   await click("Create free account");
+  await click("Account security");
   await click("Add a passkey");
   await expect(page.getByText("Passkey added")).toBeVisible();
   await page.getByLabel("Project name").fill("Orchard");
@@ -49,6 +50,10 @@ try {
     console.log("Secondary", error.message.slice(0, 100)),
   );
   stale.setDefaultTimeout(4500);
+  await stale.bringToFront();
+  stale.on("requestfailed", (r) =>
+    console.log("Request failed", new URL(r.url()).pathname),
+  );
   await stale.goto("/console");
   await stale.getByRole("button", { name: "Open database" }).click();
   await expect(stale.getByRole("heading", { name: "Orchard" })).toBeVisible();
@@ -107,6 +112,21 @@ try {
         })
       ).ok(),
     ).toBe(true);
+  for (const [method, path] of [
+    ["GET", "security"],
+    ["POST", "revoke-other-sessions"],
+    ["POST", "change-password"],
+    ["POST", "passkey/delete-passkey"],
+  ]) {
+    expect(
+      (
+        await other.request.fetch("/api/free/" + path, {
+          method,
+          headers: { ...origin, "x-workspace-owner": data.owner },
+        })
+      ).status(),
+    ).toBe(409);
+  }
   await erase(other);
   page.on("dialog", (d) => d.accept());
   await click("Projects");
@@ -122,15 +142,56 @@ try {
   await page.getByLabel("Username").fill(username);
   await page.getByLabel("Password", { exact: true }).fill(password);
   await click("Sign in");
+  const second = await browser.newContext({ baseURL });
+  const login = async (secret) =>
+    second.request.post("/api/free/sign-in/email", {
+      headers: origin,
+      data: { username, password: secret },
+    });
+  expect(await (await login(password)).json()).toEqual({ success: true });
+  await click("Account security");
+  await expect(page.getByText("Active sessions (2)")).toBeVisible();
+  const settings = await (
+    await context.request.get("/api/free/security", {
+      headers: { "x-workspace-owner": data.owner },
+    })
+  ).json();
+  expect(settings.sessions.filter((s) => s.current)).toHaveLength(1);
+  for (const session of settings.sessions)
+    expect(Object.keys(session).sort()).toEqual([
+      "createdAt",
+      "current",
+      "expiresAt",
+    ]);
+  expect(settings.passkeys).toHaveLength(1);
+  await click("Sign out other sessions");
+  await expect(page.getByText("Active sessions (1)")).toBeVisible();
+  expect((await second.request.get("/api/free/me")).status()).toBe(401);
+  expect((await login(password)).ok()).toBe(true);
+  const replacement = randomBytes(18).toString("hex");
+  await page.getByLabel("Current password").fill(password);
+  await page.getByLabel("New password").fill(replacement);
+  await click("Change password");
+  await expect(page.getByText(/Password changed/)).toBeVisible();
+  expect((await second.request.get("/api/free/me")).status()).toBe(401);
+  // Respect Better Auth's three sign-ins per ten seconds per IP.
+  await new Promise((resolve) => setTimeout(resolve, 11000));
+  expect((await login(password)).status()).toBe(401);
+  expect((await login(replacement)).ok()).toBe(true);
+  await click("Remove");
+  await expect(page.getByText("Passkey removed")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Remove", exact: true }),
+  ).toHaveCount(0);
   await click("Delete cloud copy");
   await expect(page.getByLabel("Project name")).toBeVisible();
   await page.getByText("Delete account", { exact: true }).click();
-  await page.getByLabel("Confirm password").fill(password);
+  await page.getByLabel("Confirm password").fill(replacement);
   await click("Delete account permanently");
   await expect(page.getByText("Create free account")).toBeVisible();
   expect((await context.request.get("/api/free/me")).status()).toBe(401);
   console.log(
-    "Password signup, passkey, branch persistence, stale write, tenant isolation, password login and deletion passed",
+    "Password signup, passkey, branch persistence, stale write, tenant isolation, session revocation, password rotation, passkey removal and deletion passed",
   );
 } finally {
   await browser.close();

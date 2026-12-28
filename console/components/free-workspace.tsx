@@ -5,6 +5,7 @@ import { createAuthClient } from "better-auth/react";
 import { passkeyClient } from "@better-auth/passkey/client";
 import Image from "next/image";
 import { Database, Fingerprint, ArrowRight } from "lucide-react";
+import { AccountSecurity } from "./account-security";
 import Console from "./console";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -99,7 +100,7 @@ export default function FreeWorkspace() {
   const [error, fail] = useState("");
   const [signUp, register] = useState(true);
   const [workspace, open] = useState<Cloud | null>(null);
-  const [added, mark] = useState(false);
+
   useEffect(() => {
     let alive = true;
     me()
@@ -371,21 +372,19 @@ export default function FreeWorkspace() {
                 </Button>
               </form>
             )}
-            <Button
-              variant="outline"
-              disabled={busy || added}
-              onClick={() =>
-                perform(async () => {
-                  const result = await keys().passkey.addPasskey();
-                  if (result.error)
-                    throw Error("Passkey registration did not complete.");
-                  mark(true);
-                })
-              }
-            >
-              <Fingerprint />
-              {added ? "Passkey added" : "Add a passkey"}
-            </Button>
+            <AccountSecurity
+              key={user.owner}
+              owner={user.owner}
+              busy={busy}
+              perform={perform}
+              add={async () => {
+                const result = await keys().passkey.addPasskey();
+                if (result.error)
+                  throw Error(
+                    "Passkey registration did not complete. Sign in again and retry.",
+                  );
+              }}
+            />
             <Button
               variant="ghost"
               disabled={busy}
@@ -399,7 +398,6 @@ export default function FreeWorkspace() {
                   if (!res.ok) throw Error("Could not sign out.");
                   setUser(null);
                   register(false);
-                  mark(false);
                 })
               }
             >
@@ -432,7 +430,6 @@ export default function FreeWorkspace() {
                       );
                     setUser(null);
                     register(true);
-                    mark(false);
                   });
                 }}
               >
