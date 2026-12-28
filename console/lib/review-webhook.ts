@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { verify } from "@octokit/webhooks-methods";
 import type { Pool } from "pg";
-import { numeric, resolve, type Pin } from "./review-github.ts";
+import { numeric, inspectPull, type Pin } from "./review-github.ts";
 import { policy } from "./reviews.ts";
 
 const reply = (status = 204) =>
@@ -102,7 +102,8 @@ export async function webhook(
   if (!matches.length) return reply();
   let current;
   try {
-    current = await resolve(pin, lookup, settings);
+    current = await inspectPull(pin, lookup, settings);
+    if (!current) return reply(503);
   } catch {
     return reply(503);
   }
@@ -111,7 +112,7 @@ export async function webhook(
       (p) =>
         p.repository === pin.repository &&
         p.number === number &&
-        p.sha !== current?.sha,
+        (!current.open || p.sha !== current.sha),
     ),
   );
   // Only retire IDs seen before the network call. The receipt, deletion and

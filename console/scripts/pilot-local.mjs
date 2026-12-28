@@ -677,6 +677,28 @@ export async function check({
       origin + "/api/teams/" + team.id + "/reviews",
     );
     expect((await list.json()).reviews).toHaveLength(0);
+    const reconcile = (host) =>
+      execFileSync(
+        process.execPath,
+        ["scripts/reconcile-reviews.mjs", new URL(host).host, team.id],
+        {
+          env: {
+            PATH: process.env.PATH,
+            PGARBOR_TENANTS: process.env.PGARBOR_TENANTS,
+          },
+          stdio: "pipe",
+          encoding: "utf8",
+        },
+      );
+    expect(JSON.parse(reconcile(origin))).toEqual({
+      apply: false,
+      reviews: 0,
+      pulls: 0,
+      stale: 0,
+      unresolved: 0,
+      retired: 0,
+    });
+    expect(() => reconcile(secondOrigin)).toThrow();
     console.log("Next GitHub App review and signed closure passed");
     await onboarding({
       browser,

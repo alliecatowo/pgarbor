@@ -5,6 +5,7 @@ import { sign } from "@octokit/webhooks-methods";
 import { jwtVerify } from "jose";
 import { reviews } from "../lib/reviews.ts";
 import { webhook } from "../lib/review-webhook.ts";
+import { reconcileReviews } from "./reconcile-reviews.mjs";
 import { config, pull } from "./reviews.mjs";
 
 export async function checkGitHubApp({
@@ -15,6 +16,7 @@ export async function checkGitHubApp({
   actor,
   id,
   worker,
+  windowMode,
 }) {
   const { publicKey, privateKey } = generateKeyPairSync("rsa", {
     modulusLength: 2048,
@@ -206,7 +208,7 @@ export async function checkGitHubApp({
     assert.equal(await alive(second), 0);
     state = "open";
     const expired = await link();
-    const active = await link();
+    const active = (await (await call(pinned)).json()).id;
     await pool.query("UPDATE pga_reviews SET expires=now() WHERE id=$1", [
       expired,
     ]);
@@ -228,6 +230,84 @@ export async function checkGitHubApp({
     assert.equal(
       (await pool.query("SELECT 1 FROM pga_review_deliveries")).rowCount,
       2,
+    );
+    const scan = (apply = false, lookup = github) =>
+      reconcileReviews(web, process.env, team.id, apply, lookup);
+    // A review created before installing the App has a different policy.
+    // It must survive the scan without using the new credentials.
+    const beforeFreeze = issued;
+    await assert.rejects(
+      reconcileReviews(
+        web,
+        { ...process.env, PGARBOR_EXPORT_ONLY: "1" },
+        team.id,
+        true,
+        github,
+      ),
+    );
+    assert.equal(issued, beforeFreeze);
+    const baseline = await scan();
+    assert.deepEqual(baseline, {
+      apply: false,
+      reviews: 2,
+      pulls: 2,
+      stale: 0,
+      unresolved: 1,
+      retired: 0,
+    });
+    const initialReads = fileReads;
+    sha = "e".repeat(40);
+    const replacement = await link();
+    const requests = issued;
+    assert.deepEqual(await scan(), { ...baseline, reviews: 3, stale: 1 });
+    assert.equal(issued, requests + 1);
+    assert.equal(await alive(active), 1);
+    await assert.rejects(
+      reconcileReviews(web, process.env, other.id, true, github),
+    );
+    offline = true;
+    assert.equal((await scan(true)).unresolved, 3);
+    offline = false;
+    state = "unknown";
+    assert.equal(await send(), 503);
+    assert.equal((await call({ action: "open", id: active })).status, 503);
+    assert.equal((await scan(true)).unresolved, 3);
+    assert.equal(await alive(active), 1);
+    state = "open";
+    let paused = false;
+    await assert.rejects(
+      scan(true, async (url, options) => {
+        if (!paused) {
+          windowMode("export-only");
+          paused = true;
+        }
+        return github(url, options);
+      }),
+    );
+    assert.ok(paused);
+    await assert.rejects(scan(true));
+    windowMode("active");
+    assert.equal(await alive(active), 1);
+    assert.equal((await scan(true)).retired, 1);
+    assert.equal(await alive(active), 0);
+    assert.equal(await alive(replacement), 1);
+    assert.equal((await scan(true)).retired, 0);
+    state = "closed";
+    const concurrent = await Promise.all([scan(true), scan(true)]);
+    assert.equal(concurrent[0].retired + concurrent[1].retired, 1);
+    assert.equal(await alive(replacement), 0);
+    assert.equal(fileReads, initialReads);
+    assert.equal(
+      (
+        await pool.query(
+          "SELECT FROM pga_events WHERE actor='review-reconciler' AND action='review-stale' AND team=$1",
+          [team.id],
+        )
+      ).rowCount,
+      2,
+    );
+    console.log(
+      "Missed PR delivery, dry run, policy drift, ambiguous heads, pause race and atomic review retirement passed",
     );
     console.log(
       "App token scope, webhook retirement, redelivery and worker expiration passed",
