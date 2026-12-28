@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+#MISE description="Build and publish the current main commit to PGArbor production, then verify it"
+set -euo pipefail
+if [[ $# != 1 || "$1" != "$(git rev-parse HEAD)" || "$(git branch --show-current)" != main ]]; then
+  echo 'Run on main with mise run site-publish FULL_MERGED_COMMIT_SHA' >&2
+  exit 2
+fi
+verify_source() {
+  git fetch origin main
+  if [[ "$(git rev-parse origin/main)" != "$1" || "$(git rev-parse HEAD)" != "$1" || -n "$(git status --porcelain)" ]]; then
+    echo "Expected a clean checkout at the requested origin/main commit" >&2
+    exit 1
+  fi
+}
+verify_source "$1"
+mise run site
+out="$(mise run site-package)"
+printf '%s\n' '{"framework":"nextjs","build":{"env":{"PGARBOR_SURFACE":"site"}},"env":{"PGARBOR_SURFACE":"site"}}' > "$out/vercel.json"
+verify_source "$1"
+vercel deploy "$out" --project pgarbor --scope allie-juan-studios --prod --yes --meta "revision=$1"
+base=https://pgarbor.vercel.app
+for asset in runtime/demo/pkg/pgarbor_wasm_bg.wasm arbor.png; do
+  curl -fsSL --compressed --max-time 120 "$base/$asset" | cmp - "console/public/$asset"
+  echo "Verified $asset against $1"
+done
+mise run site-smoke "$base"
