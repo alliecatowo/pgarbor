@@ -1,0 +1,40 @@
+{
+  "tag": "v0.1.0-pre-alpha.4",
+  "assets": {
+    "linux": {
+      "name": "pgarbor-linux-x64.tar.gz",
+      "bytes": 48048212,
+      "sha256": "c754d1446604cecdbcee2412f3e0f5c6c9658216584bf68ab3ecc297e48d845c"
+    },
+    "mac": {
+      "name": "pgarbor-darwin-arm64.tar.gz",
+      "bytes": 44592587,
+      "sha256": "aab2eb395abe3e952a0d1304f546d3e45a0878cc80daf4029823f36ba899b327"
+    },
+    "linuxNode": {
+      "name": "pgarbor-node-linux-x64.tgz",
+      "bytes": 21445957,
+      "sha256": "67506c71a66abcc8a65f4b5801d3886673c58753d67b7a8c1852ea2384b100b8"
+    },
+    "macNode": {
+      "name": "pgarbor-node-darwin-arm64.tgz",
+      "bytes": 20390594,
+      "sha256": "875f45cceb4088b46043dfcfd2b8672da7237e9d795e6d4e8fccda33b3ab056a"
+    },
+    "docker": {
+      "name": "pgarbor-image-linux-x64.tar.gz",
+      "bytes": 78417913,
+      "sha256": "5eb8eccb5efbea331d323afdd76d4bbfbbecf4a5cafb47720f8d7003b0a907b1"
+    },
+    "linuxPython": {
+      "name": "pgarbor-0.1.0a4-py3-none-linux_x86_64.whl",
+      "bytes": 21209336,
+      "sha256": "b9b69128540adb82b8d93f498c532e19fec17f7a24b8f7870c9a7c491a0f2144"
+    },
+    "macPython": {
+      "name": "pgarbor-0.1.0a4-py3-none-macosx_11_0_arm64.whl",
+      "bytes": 19645137,
+      "sha256": "8b47d8d637caba02673ac24f14fd4ea73dd8d9bc4ca52db6e94b731233424623"
+    }
+  }
+}

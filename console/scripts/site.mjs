@@ -3,6 +3,9 @@ import { chromium, expect } from "@playwright/test";
 import { readFileSync } from "node:fs";
 const base = new URL(process.argv[2] || "http://127.0.0.1:8149");
 const docs = JSON.parse(readFileSync("docs.json", "utf8"));
+const release = JSON.parse(
+  readFileSync("app/(site)/install/release.json", "utf8"),
+);
 const browser = await chromium.launch({
   channel: process.env.CHROME_CHANNEL || "chrome",
 });
@@ -28,6 +31,61 @@ try {
           .some(({ name }) => name.includes(".wasm")),
       ),
     ).toBe(false);
+    await page.getByRole("link", { name: "Install locally" }).click();
+    const packages = page.getByRole("navigation", { name: "Choose a package" });
+    const picker = page.getByLabel("Verify your download");
+    const snippet = page.locator(".snippet code");
+    for (const [name, asset] of [
+      ["CLI", "linux"],
+      ["Node.js", "linuxNode"],
+      ["Python", "linuxPython"],
+      ["Docker", "docker"],
+      ["Go", null],
+      ["Rust", null],
+    ]) {
+      await packages.getByRole("link", { name, exact: true }).click();
+      await expect(
+        packages.getByRole("link", { name, exact: true }),
+      ).toHaveAttribute("aria-current", "page");
+      if (asset) {
+        const check = async (key) => {
+          const file = release.assets[key];
+          await expect(
+            page.getByRole("link", { name: /^Download / }),
+          ).toHaveAttribute(
+            "href",
+            "https://github.com/alliecatowo/pgarbor/releases/download/" +
+              release.tag +
+              "/" +
+              file.name,
+          );
+          await expect(snippet).toContainText(file.sha256 + "  " + file.name);
+          await layout();
+        };
+        await check(asset);
+        if (name !== "Docker") {
+          await page.getByRole("link", { name: /Apple Silicon/ }).click();
+          await check(asset.replace("linux", "mac"));
+          if (name === "CLI") {
+            await picker.setInputFiles({
+              name: "wrong.tgz",
+              mimeType: "application/octet-stream",
+              buffer: Buffer.alloc(release.assets.mac.bytes),
+            });
+            await expect(page.getByRole("status")).toContainText(
+              "File mismatch",
+            );
+          }
+          await page.getByRole("link", { name: /Linux · x64/ }).click();
+          await check(asset);
+          await expect(page.getByRole("status")).toBeEmpty();
+        }
+      } else {
+        await expect(picker).toHaveCount(0);
+        await expect(snippet).toContainText(release.tag);
+      }
+      await layout();
+    }
     await page.getByRole("button", { name: "Search docs" }).click();
     await page.getByLabel("Search the guides").fill("Keycloak");
     await page.getByRole("dialog").getByRole("link").first().click();
@@ -89,7 +147,7 @@ try {
     await page.close();
     console.log(
       width,
-      "home, search, all guides, 404, pricing and console passed",
+      "home, install, search, all guides, 404, pricing and console passed",
     );
   }
 } finally {

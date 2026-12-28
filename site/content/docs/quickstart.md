@@ -3,7 +3,7 @@ title = "Install and quickstart"
 weight = 10
 +++
 
-Check [GitHub releases](https://github.com/alliecatowo/pgarbor/releases) for CLI archives, Python wheels, Node tarballs and Docker images. See the [installation guide](https://github.com/alliecatowo/pgarbor/tree/main/packaging) for checksums, architecture selection and container setup. To build from source you need
+Choose your platform on the [install page](/install/) to download the CLI, Python wheel, Node.js tarball or Docker image. Check the file in your browser or use the checksum command before installing. See the [installation guide](https://github.com/alliecatowo/pgarbor/tree/main/packaging) for checksums, architecture selection and container setup. To build from source you need
 [Rust](https://rustup.rs) 1.97 or newer and a C toolchain. Linux and macOS are tested in CI.
 
 ## Install the CLI
