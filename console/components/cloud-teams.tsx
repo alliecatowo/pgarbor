@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
+import Link from "next/link";
 import { useState } from "react";
 import {
   Users,
@@ -65,7 +66,9 @@ export function CloudTeams({
   project,
   disabled,
   edit,
+  workplace,
 }: {
+  workplace: boolean;
   edit: (access: SharedProject) => Promise<void>;
   owner: string;
   project: {
@@ -82,7 +85,9 @@ export function CloudTeams({
   const [error, fail] = useState("");
   const [code, show] = useState("");
   const [copied, mark] = useState(false);
-  const [tab, select] = useState<"manage" | "join">("manage");
+  const [tab, select] = useState<"manage" | "join">(
+    workplace ? "join" : "manage",
+  );
   const headers = {
     "x-workspace-owner": owner,
     "content-type": "application/json",
@@ -235,20 +240,23 @@ export function CloudTeams({
           <DialogHeader>
             <DialogTitle>Organizations & teams</DialogTitle>
             <DialogDescription>
-              Give a teammate a copy of one save or let them edit the live
-              project.
+              {workplace
+                ? "Accept invitations and open projects from your organization."
+                : "Give a teammate a copy of one save or let them edit the live project."}
             </DialogDescription>
           </DialogHeader>
           <div className="flex flex-wrap gap-1 border-b pb-2">
-            <Button
-              size="sm"
-              variant={tab === "manage" ? "default" : "ghost"}
-              aria-pressed={tab === "manage"}
-              onClick={() => select("manage")}
-            >
-              <Building2 />
-              Manage
-            </Button>
+            {!workplace && (
+              <Button
+                size="sm"
+                variant={tab === "manage" ? "default" : "ghost"}
+                aria-pressed={tab === "manage"}
+                onClick={() => select("manage")}
+              >
+                <Building2 />
+                Manage
+              </Button>
+            )}
             <Button
               size="sm"
               variant={tab === "join" ? "default" : "ghost"}
@@ -344,6 +352,23 @@ export function CloudTeams({
                       Up to five teams with ten people each. Ask your teammate
                       for a code from Join & review.
                     </p>
+                    <details>
+                      <summary className="cursor-pointer">
+                        Organization SSO
+                      </summary>
+                      <p className="mt-2 text-muted-foreground">
+                        Use this organization ID when registering your identity
+                        provider with the operator. Only share client secrets
+                        through your secret manager.
+                      </p>
+                      <code className="break-all select-all">{org.id}</code>
+                      <Link
+                        className="block underline mt-2"
+                        href="/docs/platform/#organization-sign-in"
+                      >
+                        SSO setup guide
+                      </Link>
+                    </details>
                     {directory.teams.length < 5 &&
                       entry("Team name", "Create team", "team", org.id)}
                   </div>
@@ -495,7 +520,7 @@ export function CloudTeams({
                   ))}
                   {remove(
                     "Delete organization",
-                    "Remove this organization, all teams and all access grants? Personal projects and existing copies will remain.",
+                    "Remove this organization, all work profiles, teams and access grants? Personal projects and existing copies will remain.",
                     org.id,
                     "delete-org",
                   )}
@@ -615,7 +640,7 @@ export function CloudTeams({
                           stay with you after access ends.
                         </small>
                         <div className="flex flex-wrap gap-2">
-                          {!project && (
+                          {!workplace && !project && (
                             <Button
                               onClick={() =>
                                 void sync({

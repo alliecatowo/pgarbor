@@ -8,7 +8,8 @@ async function handle(request: Request) {
   const url = new URL(request.url);
   const origin = request.headers.get("origin");
   const callback =
-    request.method === "GET" && url.pathname === "/api/free/callback/github";
+    request.method === "GET" &&
+    /^\/api\/free\/callback\/(github|sso-[a-z-]+)$/.test(url.pathname);
   const job = url.pathname === "/api/free/github/query";
   if (
     job &&
@@ -98,7 +99,9 @@ async function handle(request: Request) {
           "/console" +
           (res.headers.get("location") === config.origin + "/console"
             ? ""
-            : "?login=failed"),
+            : url.pathname.endsWith("/github")
+              ? "?login=failed"
+              : "?login=sso"),
       );
       return new Response(null, { status: 303, headers: out });
     }

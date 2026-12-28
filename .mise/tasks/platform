@@ -159,6 +159,7 @@ case "${1:-dev}" in
     node scripts/run-plan-check.mjs
     node scripts/restore-record-check.mjs
     if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+      node scripts/cloud-sso-check.mjs
       recovery_tools node scripts/projects.mjs recovery browser
     fi
     # Restore public settings after the signed-in fixture build.

@@ -18,6 +18,19 @@ If you joined through GitHub, save your PGArbor username (`gh.` followed by your
 
 The pilot accepts up to 100 accounts. Each account can store one project of up to 1 MiB. No card or automatic charges. Use the download button to keep your own .pga backup. For larger files, use the [local editor](/console?local=1) or [CLI](/install).
 
+### Organization sign-in
+
+The hosted preview supports operator-configured OpenID Connect providers. **Sign in with SSO** appears when a provider has been configured. Ask your administrator for the organization sign-in code. A team invitation code serves a different purpose and expires after 15 minutes.
+
+1. Sign out of any personal account and open [the console](/console). Choose **Sign in with SSO** and enter your organization’s code.
+2. Confirm you’re at your identity provider before entering credentials. Your first successful login creates a separate work profile. A matching email address never joins it to a personal account.
+3. Open **Organizations & teams → Join & review**. Generate a code and send it privately to the project owner. Verify the team and owner before accepting their invitation.
+4. Download an explicitly shared save or open **Shared Cloud SQL** with editor access. Work profiles have no personal project, password, GitHub login or passkeys. An editor uses their own request allowance.
+
+Work sessions last up to an hour. Sign out of your provider separately on shared devices. **Delete work profile** is available within ten minutes of sign-in. It removes team memberships. To return, sign in again and request another invitation.
+
+**For owners.** Find your organization ID in **Manage → Organization SSO**. Have the operator register the provider using the [hosted SSO setup guide](https://github.com/alliecatowo/pgarbor/tree/main/console/free#hosted-organization-sso). You can still invite personal accounts. The preview does not enforce SSO on every member, import directory groups or sync offboarding. Remove a departing member from all teams immediately. Deleting an organization deletes its work profiles.
+
 ### Share a save with a teammate
 
 Use **Projects → Organizations & teams** in the [free console](/console) to review a migration together. Each owner can create one organization with five teams and ten people per team, including pending invitations. Names are labels. Confirm the owner’s username with your teammate.

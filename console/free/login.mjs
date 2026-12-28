@@ -3,39 +3,40 @@ const deny = (status) => new Response(null, { status });
 export const configured = (env) =>
   Boolean(env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET);
 export function loginOptions(env) {
-  if (!configured(env)) return {};
   return {
-    socialProviders: {
-      github: {
-        clientId: env.GITHUB_CLIENT_ID,
-        clientSecret: env.GITHUB_CLIENT_SECRET,
-        disableDefaultScope: true,
-        disableImplicitSignUp: true,
-        async getUserInfo({ accessToken }) {
-          if (!accessToken) return null;
-          const res = await fetch("https://api.github.com/user", {
-            redirect: "error",
-            headers: {
-              authorization: "Bearer " + accessToken,
-              "user-agent": "PGArbor Login",
+    socialProviders: configured(env)
+      ? {
+          github: {
+            clientId: env.GITHUB_CLIENT_ID,
+            clientSecret: env.GITHUB_CLIENT_SECRET,
+            disableDefaultScope: true,
+            disableImplicitSignUp: true,
+            async getUserInfo({ accessToken }) {
+              if (!accessToken) return null;
+              const res = await fetch("https://api.github.com/user", {
+                redirect: "error",
+                headers: {
+                  authorization: "Bearer " + accessToken,
+                  "user-agent": "PGArbor Login",
+                },
+                signal: AbortSignal.timeout(6000),
+              });
+              if (!res.ok) return null;
+              const { id } = await res.json();
+              if (!Number.isSafeInteger(id) || id <= 0) return null;
+              const name = "gh." + id;
+              return {
+                data: { id },
+                user: {
+                  name,
+                  email: name + "@users.pgarbor.invalid",
+                  emailVerified: false,
+                },
+              };
             },
-            signal: AbortSignal.timeout(6000),
-          });
-          if (!res.ok) return null;
-          const { id } = await res.json();
-          if (!Number.isSafeInteger(id) || id <= 0) return null;
-          const name = "gh." + id;
-          return {
-            data: { id },
-            user: {
-              name,
-              email: name + "@users.pgarbor.invalid",
-              emailVerified: false,
-            },
-          };
-        },
-      },
-    },
+          },
+        }
+      : {},
     account: {
       updateAccountOnSignIn: false,
       accountLinking: {
@@ -49,7 +50,8 @@ export function loginOptions(env) {
       account: {
         create: {
           before: async (account) =>
-            account.providerId === "github"
+            account.providerId === "github" ||
+            account.providerId.startsWith("sso-")
               ? {
                   data: {
                     ...account,
@@ -69,8 +71,6 @@ export async function login(request, env, auth, path, headers) {
   const root = env.ORIGIN + "/api/free";
   const success = env.ORIGIN + "/console";
   const failure = success + "?login=failed";
-  if (path === "/providers" && request.method === "GET")
-    return Response.json({ github: configured(env) });
   if (path === "/callback/github" && request.method === "GET") {
     const out = new Headers({ location: failure });
     if (configured(env)) {
@@ -95,6 +95,7 @@ export async function login(request, env, auth, path, headers) {
   if (!["signup", "signin", "link", "unlink"].includes(body?.action))
     return deny(400);
   const session = await auth.api.getSession({ headers });
+  if (session?.user.name.startsWith("work.")) return deny(403);
   const linking = body.action === "link" || body.action === "unlink";
   if (linking) {
     if (!session || headers.get("x-workspace-owner") !== session.user.id)
