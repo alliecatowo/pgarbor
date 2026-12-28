@@ -59,6 +59,36 @@ assert.equal(snapshot.directory[0].snapshots[0].label, "before");
 const updated = query(write, true, snapshot.image);
 const fork = change(updated.image, "main", { kind: "fork", name: "canary" });
 assert.equal(fork.directory.find((b) => b.name === "canary").from, "main");
+assert.deepEqual(fork.catalog, {
+  branch: "canary",
+  entries: [["apples", "id", "integer", "YES"]],
+  limited: false,
+});
+const varied = run(
+  engine,
+  fork.image,
+  "canary",
+  'CREATE TABLE "Mixed.Table" ("key" int PRIMARY KEY, value text)',
+  true,
+);
+const canary = run(engine, varied.image, "canary", "", false);
+assert.equal(canary.catalog.branch, "canary");
+assert.ok(
+  canary.catalog.entries.some(
+    ([table, col, , nullable]) =>
+      table === "Mixed.Table" && col === "key" && nullable === "NO",
+  ),
+);
+assert.deepEqual(run(engine, varied.image, "main", "", false).catalog.entries, [
+  ["apples", "id", "integer", "YES"],
+]);
+assert.equal(
+  run(engine, varied.image, "unknown", "", false).catalog,
+  undefined,
+);
+console.log(
+  "Hosted catalogs follow saved branches and preserve quoted names and nullability",
+);
 const recovered = change(fork.image, "main", {
   kind: "restore",
   name: "rollback",

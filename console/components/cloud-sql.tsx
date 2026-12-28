@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
-import { useState } from "react";
+import { useState, useMemo } from "react";
 import { ArrowLeft, Cloud, GitBranch, Plus, Play, Save } from "lucide-react";
 import dynamic from "next/dynamic";
 import { PreviewPlan } from "./preview-plan";
 import { ReviewDecision, type Review } from "./preview-reviews";
 import { previewLabel, type Preview } from "./cloud-previews";
+import CloudCatalog, { completions, type Catalog } from "./cloud-catalog";
 import CloudActivity from "./cloud-activity";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -22,6 +23,7 @@ import type { Recovery } from "./recover-rows";
 const RecoverRows = dynamic(() => import("./recover-rows"));
 const Editor = dynamic(() => import("./editor"), { ssr: false });
 type State = {
+  catalog?: Catalog;
   revision: number;
   remaining: number;
   branches: string[];
@@ -128,6 +130,9 @@ export default function CloudSql({
   const review = shared?.review;
   const [state, setState] = useState(initial);
   const [branch, pick] = useState(initialBranch);
+  const catalog = state.catalog?.branch === branch ? state.catalog : undefined;
+  const schema = useMemo(() => completions(catalog), [catalog]);
+  const [sample, setSample] = useState("");
   const [text, edit] = useState(
     "SELECT table_name FROM information_schema.tables\nWHERE table_schema = 'public' ORDER BY table_name;",
   );
@@ -145,8 +150,9 @@ export default function CloudSql({
     save = false,
     change?: Change,
     source = branch,
+    action?: "catalog" | "sample",
   ) {
-    if (busy || (review && save) || (!change && !sql.trim())) return;
+    if (busy || (review && save) || (!change && !sql.trim() && !action)) return;
     if (
       preview &&
       change &&
@@ -175,7 +181,8 @@ export default function CloudSql({
     lock(true);
     fail("");
     report("");
-    show([]);
+    if (action !== "catalog") show([]);
+    if (action !== "catalog") setSample(action === "sample" ? sql : "");
     const start = performance.now();
     try {
       const data = await execute(
@@ -192,11 +199,24 @@ export default function CloudSql({
       setState({
         ...state,
         remaining: data.remaining,
+        catalog:
+          data.catalog ??
+          (data.revision !== undefined && data.revision !== state.revision
+            ? undefined
+            : state.catalog),
         directory: data.directory ?? state.directory,
         branches: data.branches ?? state.branches,
         revision: data.revision ?? state.revision,
       });
       if (data.error) throw Error(data.error);
+      if (action === "catalog") {
+        if (data.catalog?.branch !== branch)
+          throw Error(
+            "Schema unavailable. Query information_schema.columns for this branch.",
+          );
+        report("Loaded schema for " + branch);
+        return;
+      }
       if (change) {
         if (change.kind === "snapshot")
           report("Saved " + change.name + " on " + source);
@@ -283,7 +303,7 @@ export default function CloudSql({
                 setState((prev) => ({ ...prev, remaining }))
               }
               onSaved={(revision) => {
-                setState((prev) => ({ ...prev, revision }));
+                setState((prev) => ({ ...prev, revision, catalog: undefined }));
                 show([]);
                 fail("");
                 report(
@@ -389,95 +409,114 @@ export default function CloudSql({
             {new Date(shared.expires * 1000).toLocaleString()}.
           </div>
         )}
-        <div className="min-w-0 overflow-hidden rounded-xl border bg-white shadow-sm">
-          <div className="p-4 border-b">
-            <h1 className="flex gap-2 items-center text-lg font-semibold">
-              <Cloud />
-              Cloud SQL
-            </h1>
-            <p className="text-sm text-muted-foreground">
-              {review
-                ? "Test SQL against this revision. Each run starts from a fresh copy."
-                : "Each run starts from the saved branch. Run discards writes. Run & save applies the full editor in one update."}
-            </p>
-          </div>
-          <Editor
-            value={text}
-            onRun={(sql) => void run(sql)}
-            onChange={edit}
-            schema={{}}
+        <div className="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-[16rem_minmax(0,1fr)]">
+          <CloudCatalog
+            key={branch + ":" + state.revision}
+            catalog={catalog}
+            branch={branch}
+            busy={busy}
+            load={() => void run("", false, undefined, branch, "catalog")}
+            preview={(query) =>
+              void run(query, false, undefined, branch, "sample")
+            }
           />
-          <div className="flex flex-wrap gap-2 items-center border-t p-3">
-            <span
-              className="mr-auto min-w-0 basis-full sm:basis-auto text-sm wrap-anywhere empty:hidden"
-              role="status"
-            >
-              {busy ? "Running on PGArbor…" : status}
-            </span>
-            <Button
-              variant="outline"
-              disabled={busy || !text.trim()}
-              onClick={() => void run(text)}
-            >
-              <Play />
-              Run
-            </Button>
-            {!review && (
-              <Button
-                disabled={busy || !text.trim()}
-                onClick={() => void run(text, true)}
-              >
-                <Save />
-                Run &amp; save
-              </Button>
-            )}
-          </div>
-        </div>
-        <div className="min-w-0 rounded-xl border bg-white overflow-auto p-4 shadow-sm">
-          {error ? (
-            <p role="alert" className="break-words text-red-700">
-              {error}
-            </p>
-          ) : result ? (
-            <>
-              <div className="flex flex-wrap gap-2 items-center pb-3">
-                {results.map((entry, i) => (
-                  <Button
-                    key={i}
-                    size="sm"
-                    variant={i === index ? "secondary" : "ghost"}
-                    onClick={() => select(i)}
-                  >
-                    {i + 1} · {entry.tag}
-                  </Button>
-                ))}
-                <small>
-                  {result.rows.length} of {result.total} rows
-                </small>
+          <div className="grid min-w-0 content-start gap-4">
+            <div className="min-w-0 overflow-hidden rounded-xl border bg-white shadow-sm">
+              <div className="p-4 border-b">
+                <h1 className="flex gap-2 items-center text-lg font-semibold">
+                  <Cloud />
+                  Cloud SQL
+                </h1>
+                <p className="text-sm text-muted-foreground">
+                  {review
+                    ? "Test SQL against this revision. Each run starts from a fresh copy."
+                    : "Each run starts from the saved branch. Run discards writes. Run & save applies the full editor in one update."}
+                </p>
               </div>
-              {recovery &&
-                preview &&
-                !shared &&
-                result.rows.length > 0 &&
-                result.columns.length > 0 && (
-                  <RecoverRows
-                    key={index}
-                    name={name}
-                    recovery={recovery}
-                    result={result}
-                    source={branch}
-                  />
+              <Editor
+                value={text}
+                onRun={(sql) => void run(sql)}
+                onChange={edit}
+                schema={schema}
+              />
+              <div className="flex flex-wrap gap-2 items-center border-t p-3">
+                <span
+                  className="mr-auto min-w-0 basis-full sm:basis-auto text-sm wrap-anywhere empty:hidden"
+                  role="status"
+                >
+                  {busy ? "Running on PGArbor…" : status}
+                </span>
+                <Button
+                  variant="outline"
+                  disabled={busy || !text.trim()}
+                  onClick={() => void run(text)}
+                >
+                  <Play />
+                  Run
+                </Button>
+                {!review && (
+                  <Button
+                    disabled={busy || !text.trim()}
+                    onClick={() => void run(text, true)}
+                  >
+                    <Save />
+                    Run &amp; save
+                  </Button>
                 )}
-              {result.columns.length > 0 && (
-                <ResultView key={index} result={result} />
+              </div>
+            </div>
+            <div className="min-w-0 rounded-xl border bg-white overflow-auto p-4 shadow-sm">
+              {error ? (
+                <p role="alert" className="break-words text-red-700">
+                  {error}
+                </p>
+              ) : result ? (
+                <>
+                  {sample && (
+                    <code className="mb-2 block break-all text-xs">
+                      {sample}
+                    </code>
+                  )}
+                  <div className="flex flex-wrap gap-2 items-center pb-3">
+                    {results.map((entry, i) => (
+                      <Button
+                        key={i}
+                        size="sm"
+                        variant={i === index ? "secondary" : "ghost"}
+                        onClick={() => select(i)}
+                      >
+                        {i + 1} · {entry.tag}
+                      </Button>
+                    ))}
+                    <small>
+                      {result.rows.length} of {result.total} rows
+                    </small>
+                  </div>
+                  {recovery &&
+                    preview &&
+                    !shared &&
+                    result.rows.length > 0 &&
+                    result.columns.length > 0 && (
+                      <RecoverRows
+                        key={"recover-" + index}
+                        name={name}
+                        recovery={recovery}
+                        result={result}
+                        source={branch}
+                      />
+                    )}
+                  {result.columns.length > 0 && (
+                    <ResultView key={"result-" + index} result={result} />
+                  )}
+                </>
+              ) : (
+                <p className="text-sm text-muted-foreground">
+                  Results appear here. Use ⌘ or Ctrl + Enter to run selected SQL
+                  without saving.
+                </p>
               )}
-            </>
-          ) : (
-            <p className="text-sm text-muted-foreground">
-              Results appear here. Use ⌘ or Ctrl + Enter to run selected SQL
-              without saving.
-            </p>
-          )}
+            </div>
+          </div>
         </div>
         {review ? (
           <ReviewDecision owner={owner} review={review} />

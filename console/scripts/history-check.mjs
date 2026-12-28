@@ -88,7 +88,10 @@ export async function checkHistory({ page, api, headers }) {
     return data.results.at(-1).rows;
   };
   expect(await query("SELECT id FROM cloud_test")).toEqual([["42"]]);
-  await query("UPDATE cloud_test SET id=77", true);
+  await query(
+    `UPDATE cloud_test SET id=77; CREATE TABLE "Orders ""international"" fulfillment status by region" ("Vendor name" text NOT NULL); INSERT INTO "Orders ""international"" fulfillment status by region" VALUES ('Maple')`,
+    true,
+  );
   expect(await query("SELECT id FROM cloud_test")).toEqual([["77"]]);
   expect((await read()).equals(current)).toBe(true);
   const stale = { ...headers };
@@ -113,15 +116,61 @@ export async function checkHistory({ page, api, headers }) {
     page.getByRole("button", { name, exact: true }).click();
   await click("Database previews");
   await click("Open preview");
+  const catalog = page.getByRole("complementary", { name: "Public schema" });
+  await expect(
+    catalog.getByRole("button", { name: "Columns of cloud_test" }),
+  ).toBeVisible();
+  const editor = page.getByLabel("SQL query");
+  await editor.fill("SELECT * FROM cloud_te");
+  await editor.press("End");
+  await editor.press("Control+Space");
+  await expect(page.locator(".cm-tooltip-autocomplete")).toContainText(
+    "cloud_test",
+  );
+  await editor.press("Escape");
   await page.getByLabel("Cloud branch").selectOption("review");
+  await expect(
+    catalog.getByRole("button", { name: "Columns of cloud_test" }),
+  ).toHaveCount(0);
+  await click("Load schema");
+  await catalog.getByLabel("Search tables and columns").fill("vendor");
+  await expect(catalog.getByText("text · required")).toBeVisible();
+  await click(
+    'Preview rows from Orders "international" fulfillment status by region',
+  );
+  await expect(page.locator("td").first()).toHaveText("Maple", {
+    timeout: 12000,
+  });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    320,
+  );
+  await catalog.getByLabel("Search tables and columns").fill("id");
+  await expect(catalog.getByText("integer", { exact: true })).toBeVisible();
+  await click("Preview rows from cloud_test");
+  await expect(page.locator("td").first()).toHaveText("77", { timeout: 12000 });
+  await expect(editor).toHaveText("SELECT * FROM cloud_te");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    320,
+  );
+  console.log(
+    "Saved schema, completion, branch switch, column search and draft-preserving row preview passed",
+  );
   await page
     .getByLabel("SQL query")
     .fill(
       "SELECT id, 'O''Brien; $1' AS note FROM cloud_test UNION ALL SELECT 78,NULL UNION ALL SELECT 79, 'omit' ORDER BY id",
     );
   await click("Run");
+  await expect(
+    page.getByRole("button", { name: "Recover rows" }),
+  ).toBeVisible();
+  await editor.fill("SELECT * FROM cloud_te");
+  await editor.press("End");
+  await editor.press("Control+Space");
+  await expect(page.locator(".cm-tooltip-autocomplete")).toBeVisible();
   const start = async () => {
     await click("Recover rows");
+    await expect(page.locator(".cm-tooltip-autocomplete")).toBeHidden();
     await dialog.getByLabel("Destination branch").selectOption("main");
     await dialog.getByLabel("Table in public").fill("cloud_test");
     await dialog.getByLabel("Recover row 1").check();

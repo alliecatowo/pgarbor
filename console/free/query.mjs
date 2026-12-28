@@ -349,6 +349,7 @@ export async function cloudQuery(
     remaining,
     branches: result.branches,
     directory: result.directory,
+    catalog: source === "console" ? result.catalog : undefined,
     results: result.results,
   });
 }
