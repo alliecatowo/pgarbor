@@ -112,11 +112,22 @@ Opening Cloud SQL includes the saved branch schema. Switching branches hides unr
 
 Use **Run** to test changes on a disposable copy. Select SQL and press Ctrl or Cmd + Enter to run just that selection. **Run & save** executes the full editor after confirmation. The saved file changes only when the batch succeeds, all transactions finish and the project revision still matches. A failed statement discards the whole batch, even statements before a COMMIT. On a lost connection, reopen Projects and check the saved state before retrying. Use **Open database** for browser execution and session settings that last across queries.
 
+#### Compare two branches
+
+Which sales channels gained tickets after a change? With two saved branches, open the updated branch in Cloud SQL and paste the festival query above.
+
+1. Choose **Compare branches** next to the branch picker. Set the baseline on the left to the original branch.
+2. Check the draft and choose **Run on both**. PGArbor runs the entire editor on separate temporary copies at the same saved revision. Each branch uses one request. Even writes are discarded.
+3. Under **Match by**, select `channel`. Each changed channel gets a before and after row with the changed total highlighted. The key must be unique and non-null on each side. **Entire row** counts duplicates and ignores row order.
+4. For a schema check, choose **Public columns → Compare columns**. This reads the saved schemas without running the editor. It matches table and column names and checks data types and nullability. Constraints, indexes and column order are outside this comparison.
+
+For a batch, choose a statement result. Include `RETURNING` or a final `SELECT` to see what a write did. Results compare text values, with SQL nulls distinct from strings. Use matching column names in the same order. Narrow results above 100 rows per branch or schemas above 512 public columns with a filtered query. A comparison only covers the rows your query returns.
+
 #### Try a migration on a new branch
 
 1. Pick your saved source branch and choose **New branch**. Name it `ticket-pricing`. The editor switches to the new branch and keeps your SQL text without executing it.
 2. Choose **New snapshot** and name it `before-pricing`. PGArbor saves committed data and schema for the postgres database.
-3. Use **Run & save** to apply a change on `ticket-pricing`. Switch back to the source to compare the original data.
+3. Use **Run & save** to apply a change on `ticket-pricing`. Replace the draft with a query and choose **Compare branches** to check the result against the source.
 4. Under **Snapshots**, find `before-pricing` and choose **Restore as branch**. Enter a new name and choose **Restore and switch**. The snapshot's source branch keeps its changes even if a different branch was selected when you started recovery.
 
 Branch creation, snapshot creation and recovery each save the project immediately and consume one request. They share the 1 MiB limit and can expire the oldest entry in save history. Use a named snapshot for branch recovery or **Projects → Save history** to replace the whole project.
