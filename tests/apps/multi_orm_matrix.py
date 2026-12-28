@@ -123,414 +123,414 @@ GO_PGX_MAIN = textwrap.dedent(
     package main
 
     import (
-    	"context"
-    	"encoding/json"
-    	"errors"
-    	"fmt"
-    	"math/big"
-    	"os"
-    	"sync"
-    	"time"
+        "context"
+        "encoding/json"
+        "errors"
+        "fmt"
+        "math/big"
+        "os"
+        "sync"
+        "time"
 
-    	"github.com/jackc/pgx/v5"
-    	"github.com/jackc/pgx/v5/pgconn"
-    	"github.com/jackc/pgx/v5/pgtype"
-    	"github.com/jackc/pgx/v5/pgxpool"
+        "github.com/jackc/pgx/v5"
+        "github.com/jackc/pgx/v5/pgconn"
+        "github.com/jackc/pgx/v5/pgtype"
+        "github.com/jackc/pgx/v5/pgxpool"
     )
 
     type CheckResult struct {
-    	Name     string `json:"name"`
-    	Status   string `json:"status"`
-    	Detail   string `json:"detail"`
-    	SQLState string `json:"sqlstate,omitempty"`
-    	SQL      string `json:"sql,omitempty"`
+        Name     string `json:"name"`
+        Status   string `json:"status"`
+        Detail   string `json:"detail"`
+        SQLState string `json:"sqlstate,omitempty"`
+        SQL      string `json:"sql,omitempty"`
     }
 
     type Report struct {
-    	Version string        `json:"version"`
-    	Checks  []CheckResult `json:"checks"`
+        Version string        `json:"version"`
+        Checks  []CheckResult `json:"checks"`
     }
 
     func extractPG(err error) (string, string) {
-    	var pgErr *pgconn.PgError
-    	if errors.As(err, &pgErr) {
-    		return pgErr.Code, pgErr.Message
-    	}
-    	return "", err.Error()
+        var pgErr *pgconn.PgError
+        if errors.As(err, &pgErr) {
+            return pgErr.Code, pgErr.Message
+        }
+        return "", err.Error()
     }
 
     func runCheck(name string, sqlHint string, fn func() (string, error)) CheckResult {
-    	detail, err := fn()
-    	if err != nil {
-    		code, msg := extractPG(err)
-    		return CheckResult{
-    			Name:     name,
-    			Status:   "FAIL",
-    			Detail:   msg,
-    			SQLState: code,
-    			SQL:      sqlHint,
-    		}
-    	}
-    	return CheckResult{Name: name, Status: "PASS", Detail: detail}
+        detail, err := fn()
+        if err != nil {
+            code, msg := extractPG(err)
+            return CheckResult{
+                Name:     name,
+                Status:   "FAIL",
+                Detail:   msg,
+                SQLState: code,
+                SQL:      sqlHint,
+            }
+        }
+        return CheckResult{Name: name, Status: "PASS", Detail: detail}
     }
 
     func main() {
-    	dsn := os.Getenv("DATABASE_URL")
-    	if dsn == "" {
-    		fmt.Fprintln(os.Stderr, "DATABASE_URL is required")
-    		os.Exit(2)
-    	}
-    	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-    	defer cancel()
+        dsn := os.Getenv("DATABASE_URL")
+        if dsn == "" {
+            fmt.Fprintln(os.Stderr, "DATABASE_URL is required")
+            os.Exit(2)
+        }
+        ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+        defer cancel()
 
-    	report := Report{Version: "pgx/v5"}
+        report := Report{Version: "pgx/v5"}
 
-    	poolCfg, err := pgxpool.ParseConfig(dsn)
-    	if err != nil {
-    		report.Checks = append(report.Checks, CheckResult{
-    			Name:   "pgxpool_concurrent_queries",
-    			Status: "FAIL",
-    			Detail: err.Error(),
-    		})
-    		_ = json.NewEncoder(os.Stdout).Encode(report)
-    		os.Exit(1)
-    	}
-    	poolCfg.MaxConns = 6
-    	poolCfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement
+        poolCfg, err := pgxpool.ParseConfig(dsn)
+        if err != nil {
+            report.Checks = append(report.Checks, CheckResult{
+                Name:   "pgxpool_concurrent_queries",
+                Status: "FAIL",
+                Detail: err.Error(),
+            })
+            _ = json.NewEncoder(os.Stdout).Encode(report)
+            os.Exit(1)
+        }
+        poolCfg.MaxConns = 6
+        poolCfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement
 
-    	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
-    	if err != nil {
-    		report.Checks = append(report.Checks, CheckResult{
-    			Name:   "pgxpool_concurrent_queries",
-    			Status: "FAIL",
-    			Detail: err.Error(),
-    		})
-    		_ = json.NewEncoder(os.Stdout).Encode(report)
-    		os.Exit(1)
-    	}
-    	defer pool.Close()
+        pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+        if err != nil {
+            report.Checks = append(report.Checks, CheckResult{
+                Name:   "pgxpool_concurrent_queries",
+                Status: "FAIL",
+                Detail: err.Error(),
+            })
+            _ = json.NewEncoder(os.Stdout).Encode(report)
+            os.Exit(1)
+        }
+        defer pool.Close()
 
-    	setupSQL := `
-    		CREATE SCHEMA IF NOT EXISTS orm_pgx;
-    		DROP TABLE IF EXISTS orm_pgx.types_t;
-    		DROP TABLE IF EXISTS orm_pgx.copy_t;
-    		DROP TABLE IF EXISTS orm_pgx.tx_t;
-    		CREATE TABLE orm_pgx.types_t (
-    			id int4 PRIMARY KEY,
-    			s int2 NOT NULL,
-    			b int8 NOT NULL,
-    			f float8 NOT NULL,
-    			n numeric(12, 2) NOT NULL,
-    			ok bool NOT NULL,
-    			u uuid NOT NULL,
-    			j jsonb NOT NULL,
-    			raw bytea NOT NULL,
-    			tags text[] NOT NULL,
-    			ts timestamptz NOT NULL
-    		);
-    		CREATE TABLE orm_pgx.copy_t (
-    			id int4 PRIMARY KEY,
-    			label text NOT NULL,
-    			amt int8 NOT NULL
-    		);
-    		CREATE TABLE orm_pgx.tx_t (
-    			id int4 PRIMARY KEY,
-    			note text NOT NULL UNIQUE
-    		);
-    	`
-    	if _, err := pool.Exec(ctx, setupSQL); err != nil {
-    		code, msg := extractPG(err)
-    		report.Checks = append(report.Checks, CheckResult{
-    			Name:     "pgxpool_concurrent_queries",
-    			Status:   "FAIL",
-    			Detail:   "setup failed: " + msg,
-    			SQLState: code,
-    			SQL:      setupSQL,
-    		})
-    		_ = json.NewEncoder(os.Stdout).Encode(report)
-    		os.Exit(1)
-    	}
+        setupSQL := `
+            CREATE SCHEMA IF NOT EXISTS orm_pgx;
+            DROP TABLE IF EXISTS orm_pgx.types_t;
+            DROP TABLE IF EXISTS orm_pgx.copy_t;
+            DROP TABLE IF EXISTS orm_pgx.tx_t;
+            CREATE TABLE orm_pgx.types_t (
+                id int4 PRIMARY KEY,
+                s int2 NOT NULL,
+                b int8 NOT NULL,
+                f float8 NOT NULL,
+                n numeric(12, 2) NOT NULL,
+                ok bool NOT NULL,
+                u uuid NOT NULL,
+                j jsonb NOT NULL,
+                raw bytea NOT NULL,
+                tags text[] NOT NULL,
+                ts timestamptz NOT NULL
+            );
+            CREATE TABLE orm_pgx.copy_t (
+                id int4 PRIMARY KEY,
+                label text NOT NULL,
+                amt int8 NOT NULL
+            );
+            CREATE TABLE orm_pgx.tx_t (
+                id int4 PRIMARY KEY,
+                note text NOT NULL UNIQUE
+            );
+        `
+        if _, err := pool.Exec(ctx, setupSQL); err != nil {
+            code, msg := extractPG(err)
+            report.Checks = append(report.Checks, CheckResult{
+                Name:     "pgxpool_concurrent_queries",
+                Status:   "FAIL",
+                Detail:   "setup failed: " + msg,
+                SQLState: code,
+                SQL:      setupSQL,
+            })
+            _ = json.NewEncoder(os.Stdout).Encode(report)
+            os.Exit(1)
+        }
 
-    	// 1. pgxpool concurrent queries
-    	report.Checks = append(report.Checks, runCheck("pgxpool_concurrent_queries", "SELECT $1::int4, ($1::int4 * 10)", func() (string, error) {
-    		const n = 12
-    		var wg sync.WaitGroup
-    		errCh := make(chan error, n)
-    		for i := 1; i <= n; i++ {
-    			wg.Add(1)
-    			go func(v int32) {
-    				defer wg.Done()
-    				var a, b int32
-    				if err := pool.QueryRow(ctx, "SELECT $1::int4, ($1::int4 * 10)", v).Scan(&a, &b); err != nil {
-    					errCh <- err
-    					return
-    				}
-    				if a != v || b != v*10 {
-    					errCh <- fmt.Errorf("unexpected result (%d, %d) for %d", a, b, v)
-    				}
-    			}(int32(i))
-    		}
-    		wg.Wait()
-    		close(errCh)
-    		for e := range errCh {
-    			return "", e
-    		}
-    		return fmt.Sprintf("%d concurrent goroutines over max_conns=6", n), nil
-    	}))
+        // 1. pgxpool concurrent queries
+        report.Checks = append(report.Checks, runCheck("pgxpool_concurrent_queries", "SELECT $1::int4, ($1::int4 * 10)", func() (string, error) {
+            const n = 12
+            var wg sync.WaitGroup
+            errCh := make(chan error, n)
+            for i := 1; i <= n; i++ {
+                wg.Add(1)
+                go func(v int32) {
+                    defer wg.Done()
+                    var a, b int32
+                    if err := pool.QueryRow(ctx, "SELECT $1::int4, ($1::int4 * 10)", v).Scan(&a, &b); err != nil {
+                        errCh <- err
+                        return
+                    }
+                    if a != v || b != v*10 {
+                        errCh <- fmt.Errorf("unexpected result (%d, %d) for %d", a, b, v)
+                    }
+                }(int32(i))
+            }
+            wg.Wait()
+            close(errCh)
+            for e := range errCh {
+                return "", e
+            }
+            return fmt.Sprintf("%d concurrent goroutines over max_conns=6", n), nil
+        }))
 
-    	// 2. Binary extended protocol types roundtrip
-    	typesSQL := "INSERT/SELECT orm_pgx.types_t (binary QueryExecModeCacheStatement)"
-    	report.Checks = append(report.Checks, runCheck("binary_extended_protocol_types", typesSQL, func() (string, error) {
-    		conn, err := pool.Acquire(ctx)
-    		if err != nil {
-    			return "", err
-    		}
-    		defer conn.Release()
+        // 2. Binary extended protocol types roundtrip
+        typesSQL := "INSERT/SELECT orm_pgx.types_t (binary QueryExecModeCacheStatement)"
+        report.Checks = append(report.Checks, runCheck("binary_extended_protocol_types", typesSQL, func() (string, error) {
+            conn, err := pool.Acquire(ctx)
+            if err != nil {
+                return "", err
+            }
+            defer conn.Release()
 
-    		inUUID := pgtype.UUID{Bytes: [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, Valid: true}
-    		inNum := pgtype.Numeric{Int: big.NewInt(123456), Exp: -2, Valid: true}
-    		inJSON := map[string]any{"k": "v", "n": float64(42), "arr": []any{"x", "y"}}
-    		inRaw := []byte{0x00, 0x01, 0xfe, 0xff, 0x41}
-    		inTags := []string{"alpha", "beta", "gamma"}
-    		inTS := time.Date(2026, 12, 28, 12, 34, 56, 123000000, time.UTC)
+            inUUID := pgtype.UUID{Bytes: [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, Valid: true}
+            inNum := pgtype.Numeric{Int: big.NewInt(123456), Exp: -2, Valid: true}
+            inJSON := map[string]any{"k": "v", "n": float64(42), "arr": []any{"x", "y"}}
+            inRaw := []byte{0x00, 0x01, 0xfe, 0xff, 0x41}
+            inTags := []string{"alpha", "beta", "gamma"}
+            inTS := time.Date(2026, 12, 28, 12, 34, 56, 123000000, time.UTC)
 
-    		if _, err := conn.Exec(
-    			ctx,
-    			"INSERT INTO orm_pgx.types_t (id, s, b, f, n, ok, u, j, raw, tags, ts) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
-    			int32(1), int16(321), int64(9000000000123), float64(3.25), inNum, true, inUUID, inJSON, inRaw, inTags, inTS,
-    		); err != nil {
-    			return "", err
-    		}
+            if _, err := conn.Exec(
+                ctx,
+                "INSERT INTO orm_pgx.types_t (id, s, b, f, n, ok, u, j, raw, tags, ts) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+                int32(1), int16(321), int64(9000000000123), float64(3.25), inNum, true, inUUID, inJSON, inRaw, inTags, inTS,
+            ); err != nil {
+                return "", err
+            }
 
-    		var (
-    			outID   int32
-    			outS    int16
-    			outB    int64
-    			outF    float64
-    			outNum  pgtype.Numeric
-    			outOK   bool
-    			outUUID pgtype.UUID
-    			outJSON map[string]any
-    			outRaw  []byte
-    			outTags []string
-    			outTS   time.Time
-    		)
-    		// Query twice to exercise statement caching.
-    		for iter := 0; iter < 2; iter++ {
-    			err = conn.QueryRow(
-    				ctx,
-    				"SELECT id, s, b, f, n, ok, u, j, raw, tags, ts FROM orm_pgx.types_t WHERE id = $1",
-    				int32(1),
-    			).Scan(&outID, &outS, &outB, &outF, &outNum, &outOK, &outUUID, &outJSON, &outRaw, &outTags, &outTS)
-    			if err != nil {
-    				return "", err
-    			}
-    		}
-    		if outS != 321 || outB != 9000000000123 || outF != 3.25 || !outOK {
-    			return "", fmt.Errorf("scalar mismatch: s=%d b=%d f=%v ok=%v", outS, outB, outF, outOK)
-    		}
-    		if !outNum.Valid || outNum.Exp != -2 || outNum.Int.Cmp(big.NewInt(123456)) != 0 {
-    			return "", fmt.Errorf("numeric mismatch: %+v", outNum)
-    		}
-    		if outUUID != inUUID {
-    			return "", fmt.Errorf("uuid mismatch: %+v != %+v", outUUID, inUUID)
-    		}
-    		if outJSON["k"] != "v" || outJSON["n"] != float64(42) {
-    			return "", fmt.Errorf("jsonb mismatch: %+v", outJSON)
-    		}
-    		if string(outRaw) != string(inRaw) {
-    			return "", fmt.Errorf("bytea mismatch: %x != %x", outRaw, inRaw)
-    		}
-    		if len(outTags) != 3 || outTags[0] != "alpha" || outTags[2] != "gamma" {
-    			return "", fmt.Errorf("text[] mismatch: %+v", outTags)
-    		}
-    		if !outTS.UTC().Equal(inTS) {
-    			return "", fmt.Errorf("timestamptz mismatch: %v != %v", outTS.UTC(), inTS)
-    		}
-    		return "int2/int4/int8/float8/numeric/bool/uuid/jsonb/bytea/text[]/timestamptz binary roundtrip", nil
-    	}))
+            var (
+                outID   int32
+                outS    int16
+                outB    int64
+                outF    float64
+                outNum  pgtype.Numeric
+                outOK   bool
+                outUUID pgtype.UUID
+                outJSON map[string]any
+                outRaw  []byte
+                outTags []string
+                outTS   time.Time
+            )
+            // Query twice to exercise statement caching.
+            for iter := 0; iter < 2; iter++ {
+                err = conn.QueryRow(
+                    ctx,
+                    "SELECT id, s, b, f, n, ok, u, j, raw, tags, ts FROM orm_pgx.types_t WHERE id = $1",
+                    int32(1),
+                ).Scan(&outID, &outS, &outB, &outF, &outNum, &outOK, &outUUID, &outJSON, &outRaw, &outTags, &outTS)
+                if err != nil {
+                    return "", err
+                }
+            }
+            if outS != 321 || outB != 9000000000123 || outF != 3.25 || !outOK {
+                return "", fmt.Errorf("scalar mismatch: s=%d b=%d f=%v ok=%v", outS, outB, outF, outOK)
+            }
+            if !outNum.Valid || outNum.Exp != -2 || outNum.Int.Cmp(big.NewInt(123456)) != 0 {
+                return "", fmt.Errorf("numeric mismatch: %+v", outNum)
+            }
+            if outUUID != inUUID {
+                return "", fmt.Errorf("uuid mismatch: %+v != %+v", outUUID, inUUID)
+            }
+            if outJSON["k"] != "v" || outJSON["n"] != float64(42) {
+                return "", fmt.Errorf("jsonb mismatch: %+v", outJSON)
+            }
+            if string(outRaw) != string(inRaw) {
+                return "", fmt.Errorf("bytea mismatch: %x != %x", outRaw, inRaw)
+            }
+            if len(outTags) != 3 || outTags[0] != "alpha" || outTags[2] != "gamma" {
+                return "", fmt.Errorf("text[] mismatch: %+v", outTags)
+            }
+            if !outTS.UTC().Equal(inTS) {
+                return "", fmt.Errorf("timestamptz mismatch: %v != %v", outTS.UTC(), inTS)
+            }
+            return "int2/int4/int8/float8/numeric/bool/uuid/jsonb/bytea/text[]/timestamptz binary roundtrip", nil
+        }))
 
-    	// 3. CopyFrom (binary COPY IN)
-    	report.Checks = append(report.Checks, runCheck("copy_from_binary", "COPY orm_pgx.copy_t (id, label, amt) FROM STDIN BINARY", func() (string, error) {
-    		rows := make([][]any, 0, 50)
-    		for i := 1; i <= 50; i++ {
-    			rows = append(rows, []any{int32(i), fmt.Sprintf("row-%d", i), int64(i * 100)})
-    		}
-    		copied, err := pool.CopyFrom(
-    			ctx,
-    			pgx.Identifier{"orm_pgx", "copy_t"},
-    			[]string{"id", "label", "amt"},
-    			pgx.CopyFromRows(rows),
-    		)
-    		if err != nil {
-    			return "", err
-    		}
-    		if copied != 50 {
-    			return "", fmt.Errorf("expected 50 rows copied, got %d", copied)
-    		}
-    		var cnt int64
-    		var sum int64
-    		if err := pool.QueryRow(ctx, "SELECT count(*), sum(amt) FROM orm_pgx.copy_t").Scan(&cnt, &sum); err != nil {
-    			return "", err
-    		}
-    		if cnt != 50 || sum != 127500 {
-    			return "", fmt.Errorf("verify mismatch cnt=%d sum=%d", cnt, sum)
-    		}
-    		return "50 rows via CopyFrom binary protocol", nil
-    	}))
+        // 3. CopyFrom (binary COPY IN)
+        report.Checks = append(report.Checks, runCheck("copy_from_binary", "COPY orm_pgx.copy_t (id, label, amt) FROM STDIN BINARY", func() (string, error) {
+            rows := make([][]any, 0, 50)
+            for i := 1; i <= 50; i++ {
+                rows = append(rows, []any{int32(i), fmt.Sprintf("row-%d", i), int64(i * 100)})
+            }
+            copied, err := pool.CopyFrom(
+                ctx,
+                pgx.Identifier{"orm_pgx", "copy_t"},
+                []string{"id", "label", "amt"},
+                pgx.CopyFromRows(rows),
+            )
+            if err != nil {
+                return "", err
+            }
+            if copied != 50 {
+                return "", fmt.Errorf("expected 50 rows copied, got %d", copied)
+            }
+            var cnt int64
+            var sum int64
+            if err := pool.QueryRow(ctx, "SELECT count(*), sum(amt) FROM orm_pgx.copy_t").Scan(&cnt, &sum); err != nil {
+                return "", err
+            }
+            if cnt != 50 || sum != 127500 {
+                return "", fmt.Errorf("verify mismatch cnt=%d sum=%d", cnt, sum)
+            }
+            return "50 rows via CopyFrom binary protocol", nil
+        }))
 
-    	// 4. pgx.Batch pipeline
-    	report.Checks = append(report.Checks, runCheck("batch_pipeline", "pgx.Batch INSERT/UPDATE/SELECT", func() (string, error) {
-    		batch := &pgx.Batch{}
-    		batch.Queue("INSERT INTO orm_pgx.tx_t (id, note) VALUES ($1, $2)", 1, "b1")
-    		batch.Queue("INSERT INTO orm_pgx.tx_t (id, note) VALUES ($1, $2)", 2, "b2")
-    		batch.Queue("UPDATE orm_pgx.tx_t SET note = $2 WHERE id = $1", 2, "b2-updated")
-    		batch.Queue("SELECT id, note FROM orm_pgx.tx_t ORDER BY id")
+        // 4. pgx.Batch pipeline
+        report.Checks = append(report.Checks, runCheck("batch_pipeline", "pgx.Batch INSERT/UPDATE/SELECT", func() (string, error) {
+            batch := &pgx.Batch{}
+            batch.Queue("INSERT INTO orm_pgx.tx_t (id, note) VALUES ($1, $2)", 1, "b1")
+            batch.Queue("INSERT INTO orm_pgx.tx_t (id, note) VALUES ($1, $2)", 2, "b2")
+            batch.Queue("UPDATE orm_pgx.tx_t SET note = $2 WHERE id = $1", 2, "b2-updated")
+            batch.Queue("SELECT id, note FROM orm_pgx.tx_t ORDER BY id")
 
-    		br := pool.SendBatch(ctx, batch)
-    		defer br.Close()
+            br := pool.SendBatch(ctx, batch)
+            defer br.Close()
 
-    		if _, err := br.Exec(); err != nil {
-    			return "", err
-    		}
-    		if _, err := br.Exec(); err != nil {
-    			return "", err
-    		}
-    		if _, err := br.Exec(); err != nil {
-    			return "", err
-    		}
-    		rows, err := br.Query()
-    		if err != nil {
-    			return "", err
-    		}
-    		var got []string
-    		for rows.Next() {
-    			var id int32
-    			var note string
-    			if err := rows.Scan(&id, &note); err != nil {
-    				rows.Close()
-    				return "", err
-    			}
-    			got = append(got, fmt.Sprintf("%d:%s", id, note))
-    		}
-    		rows.Close()
-    		if err := rows.Err(); err != nil {
-    			return "", err
-    		}
-    		if len(got) != 2 || got[0] != "1:b1" || got[1] != "2:b2-updated" {
-    			return "", fmt.Errorf("unexpected batch rows: %v", got)
-    		}
-    		return "4-op pipelined batch", nil
-    	}))
+            if _, err := br.Exec(); err != nil {
+                return "", err
+            }
+            if _, err := br.Exec(); err != nil {
+                return "", err
+            }
+            if _, err := br.Exec(); err != nil {
+                return "", err
+            }
+            rows, err := br.Query()
+            if err != nil {
+                return "", err
+            }
+            var got []string
+            for rows.Next() {
+                var id int32
+                var note string
+                if err := rows.Scan(&id, &note); err != nil {
+                    rows.Close()
+                    return "", err
+                }
+                got = append(got, fmt.Sprintf("%d:%s", id, note))
+            }
+            rows.Close()
+            if err := rows.Err(); err != nil {
+                return "", err
+            }
+            if len(got) != 2 || got[0] != "1:b1" || got[1] != "2:b2-updated" {
+                return "", fmt.Errorf("unexpected batch rows: %v", got)
+            }
+            return "4-op pipelined batch", nil
+        }))
 
-    	// 5. pgx.Tx + nested savepoints
-    	report.Checks = append(report.Checks, runCheck("tx_nested_savepoints", "BEGIN -> SAVEPOINT -> ROLLBACK TO SAVEPOINT -> COMMIT", func() (string, error) {
-    		tx, err := pool.Begin(ctx)
-    		if err != nil {
-    			return "", err
-    		}
-    		defer func() { _ = tx.Rollback(ctx) }()
+        // 5. pgx.Tx + nested savepoints
+        report.Checks = append(report.Checks, runCheck("tx_nested_savepoints", "BEGIN -> SAVEPOINT -> ROLLBACK TO SAVEPOINT -> COMMIT", func() (string, error) {
+            tx, err := pool.Begin(ctx)
+            if err != nil {
+                return "", err
+            }
+            defer func() { _ = tx.Rollback(ctx) }()
 
-    		if _, err := tx.Exec(ctx, "INSERT INTO orm_pgx.tx_t (id, note) VALUES ($1, $2)", 10, "outer"); err != nil {
-    			return "", err
-    		}
-    		sp, err := tx.Begin(ctx)
-    		if err != nil {
-    			return "", err
-    		}
-    		if _, err := sp.Exec(ctx, "INSERT INTO orm_pgx.tx_t (id, note) VALUES ($1, $2)", 11, "inner-rolled-back"); err != nil {
-    			return "", err
-    		}
-    		if err := sp.Rollback(ctx); err != nil {
-    			return "", err
-    		}
-    		sp2, err := tx.Begin(ctx)
-    		if err != nil {
-    			return "", err
-    		}
-    		if _, err := sp2.Exec(ctx, "INSERT INTO orm_pgx.tx_t (id, note) VALUES ($1, $2)", 12, "inner-committed"); err != nil {
-    			return "", err
-    		}
-    		if err := sp2.Commit(ctx); err != nil {
-    			return "", err
-    		}
-    		if err := tx.Commit(ctx); err != nil {
-    			return "", err
-    		}
+            if _, err := tx.Exec(ctx, "INSERT INTO orm_pgx.tx_t (id, note) VALUES ($1, $2)", 10, "outer"); err != nil {
+                return "", err
+            }
+            sp, err := tx.Begin(ctx)
+            if err != nil {
+                return "", err
+            }
+            if _, err := sp.Exec(ctx, "INSERT INTO orm_pgx.tx_t (id, note) VALUES ($1, $2)", 11, "inner-rolled-back"); err != nil {
+                return "", err
+            }
+            if err := sp.Rollback(ctx); err != nil {
+                return "", err
+            }
+            sp2, err := tx.Begin(ctx)
+            if err != nil {
+                return "", err
+            }
+            if _, err := sp2.Exec(ctx, "INSERT INTO orm_pgx.tx_t (id, note) VALUES ($1, $2)", 12, "inner-committed"); err != nil {
+                return "", err
+            }
+            if err := sp2.Commit(ctx); err != nil {
+                return "", err
+            }
+            if err := tx.Commit(ctx); err != nil {
+                return "", err
+            }
 
-    		var cOuter, cRolled, cInner int64
-    		if err := pool.QueryRow(ctx, "SELECT count(*) FROM orm_pgx.tx_t WHERE id = 10").Scan(&cOuter); err != nil {
-    			return "", err
-    		}
-    		if err := pool.QueryRow(ctx, "SELECT count(*) FROM orm_pgx.tx_t WHERE id = 11").Scan(&cRolled); err != nil {
-    			return "", err
-    		}
-    		if err := pool.QueryRow(ctx, "SELECT count(*) FROM orm_pgx.tx_t WHERE id = 12").Scan(&cInner); err != nil {
-    			return "", err
-    		}
-    		if cOuter != 1 || cRolled != 0 || cInner != 1 {
-    			return "", fmt.Errorf("unexpected counts outer=%d rolled=%d inner=%d", cOuter, cRolled, cInner)
-    		}
-    		return "nested savepoint rollback + release + commit", nil
-    	}))
+            var cOuter, cRolled, cInner int64
+            if err := pool.QueryRow(ctx, "SELECT count(*) FROM orm_pgx.tx_t WHERE id = 10").Scan(&cOuter); err != nil {
+                return "", err
+            }
+            if err := pool.QueryRow(ctx, "SELECT count(*) FROM orm_pgx.tx_t WHERE id = 11").Scan(&cRolled); err != nil {
+                return "", err
+            }
+            if err := pool.QueryRow(ctx, "SELECT count(*) FROM orm_pgx.tx_t WHERE id = 12").Scan(&cInner); err != nil {
+                return "", err
+            }
+            if cOuter != 1 || cRolled != 0 || cInner != 1 {
+                return "", fmt.Errorf("unexpected counts outer=%d rolled=%d inner=%d", cOuter, cRolled, cInner)
+            }
+            return "nested savepoint rollback + release + commit", nil
+        }))
 
-    	// 6. LISTEN / NOTIFY
-    	report.Checks = append(report.Checks, runCheck("listen_notify", "LISTEN pgx_chan / NOTIFY pgx_chan, 'hello-pgx'", func() (string, error) {
-    		listener, err := pgx.Connect(ctx, dsn)
-    		if err != nil {
-    			return "", err
-    		}
-    		defer listener.Close(ctx)
+        // 6. LISTEN / NOTIFY
+        report.Checks = append(report.Checks, runCheck("listen_notify", "LISTEN pgx_chan / NOTIFY pgx_chan, 'hello-pgx'", func() (string, error) {
+            listener, err := pgx.Connect(ctx, dsn)
+            if err != nil {
+                return "", err
+            }
+            defer listener.Close(ctx)
 
-    		sender, err := pgx.Connect(ctx, dsn)
-    		if err != nil {
-    			return "", err
-    		}
-    		defer sender.Close(ctx)
+            sender, err := pgx.Connect(ctx, dsn)
+            if err != nil {
+                return "", err
+            }
+            defer sender.Close(ctx)
 
-    		if _, err := listener.Exec(ctx, "LISTEN pgx_chan"); err != nil {
-    			return "", err
-    		}
-    		waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
-    		defer waitCancel()
+            if _, err := listener.Exec(ctx, "LISTEN pgx_chan"); err != nil {
+                return "", err
+            }
+            waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
+            defer waitCancel()
 
-    		errCh := make(chan error, 1)
-    		go func() {
-    			time.Sleep(100 * time.Millisecond)
-    			_, e := sender.Exec(waitCtx, "NOTIFY pgx_chan, 'hello-pgx'")
-    			errCh <- e
-    		}()
+            errCh := make(chan error, 1)
+            go func() {
+                time.Sleep(100 * time.Millisecond)
+                _, e := sender.Exec(waitCtx, "NOTIFY pgx_chan, 'hello-pgx'")
+                errCh <- e
+            }()
 
-    		notif, err := listener.WaitForNotification(waitCtx)
-    		if err != nil {
-    			return "", err
-    		}
-    		if e := <-errCh; e != nil {
-    			return "", e
-    		}
-    		if notif.Channel != "pgx_chan" || notif.Payload != "hello-pgx" {
-    			return "", fmt.Errorf("unexpected notification: %s=%s", notif.Channel, notif.Payload)
-    		}
-    		return "received pgx_chan='hello-pgx'", nil
-    	}))
+            notif, err := listener.WaitForNotification(waitCtx)
+            if err != nil {
+                return "", err
+            }
+            if e := <-errCh; e != nil {
+                return "", e
+            }
+            if notif.Channel != "pgx_chan" || notif.Payload != "hello-pgx" {
+                return "", fmt.Errorf("unexpected notification: %s=%s", notif.Channel, notif.Payload)
+            }
+            return "received pgx_chan='hello-pgx'", nil
+        }))
 
-    	// 7. SQLSTATE 23505
-    	report.Checks = append(report.Checks, runCheck("unique_violation_sqlstate", "INSERT INTO orm_pgx.tx_t (id, note) VALUES (99, 'b1')", func() (string, error) {
-    		_, err := pool.Exec(ctx, "INSERT INTO orm_pgx.tx_t (id, note) VALUES (99, 'b1')")
-    		if err == nil {
-    			return "", errors.New("expected unique violation 23505, got nil")
-    		}
-    		var pgErr *pgconn.PgError
-    		if !errors.As(err, &pgErr) {
-    			return "", fmt.Errorf("expected *pgconn.PgError, got %T: %v", err, err)
-    		}
-    		if pgErr.Code != "23505" {
-    			return "", fmt.Errorf("expected SQLSTATE 23505, got %s (%s)", pgErr.Code, pgErr.Message)
-    		}
-    		return "SQLSTATE 23505 surfaced via *pgconn.PgError", nil
-    	}))
+        // 7. SQLSTATE 23505
+        report.Checks = append(report.Checks, runCheck("unique_violation_sqlstate", "INSERT INTO orm_pgx.tx_t (id, note) VALUES (99, 'b1')", func() (string, error) {
+            _, err := pool.Exec(ctx, "INSERT INTO orm_pgx.tx_t (id, note) VALUES (99, 'b1')")
+            if err == nil {
+                return "", errors.New("expected unique violation 23505, got nil")
+            }
+            var pgErr *pgconn.PgError
+            if !errors.As(err, &pgErr) {
+                return "", fmt.Errorf("expected *pgconn.PgError, got %T: %v", err, err)
+            }
+            if pgErr.Code != "23505" {
+                return "", fmt.Errorf("expected SQLSTATE 23505, got %s (%s)", pgErr.Code, pgErr.Message)
+            }
+            return "SQLSTATE 23505 surfaced via *pgconn.PgError", nil
+        }))
 
-    	_ = json.NewEncoder(os.Stdout).Encode(report)
+        _ = json.NewEncoder(os.Stdout).Encode(report)
     }
     """
 ).lstrip()
