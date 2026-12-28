@@ -32,9 +32,70 @@ use super::context::{Binder, BoundArg, ExprCtx};
 use super::ddl_index::{resolve_table_opclass, IndexAm};
 use super::stored;
 use crate::diag::{self, ExprClause};
-use crate::ir::ExprKind;
+use crate::ir::{BoundExpr, ExprKind};
 use crate::names::QualName;
 use crate::table_layout::TableLayout;
+
+/// PG `MaxAllocSize` (`memutils.h`): largest single `palloc` request (1 GiB - 1).
+const MAX_ALLOC_SIZE: u64 = 0x3fff_ffff;
+
+/// Match PG `create_hash_bounds` (`partbounds.c`): `palloc(greatest_modulus * sizeof(int))`
+/// when `RelationGetPartitionDesc(parent, true)` builds bounds for existing hash partitions.
+/// Because every hash partition modulus must divide the next larger one, `greatest_modulus`
+/// equals the maximum modulus across non-detached hash partitions.
+fn check_existing_hash_bounds(env: &CatalogEnv, parent: &Relation) -> Result<()> {
+    let snap = env.snapshot();
+    let mut greatest = 0u64;
+    for (oid, bound) in partition::all_partitions_of(snap, parent.oid)? {
+        if snap.relation(oid).is_some_and(|r| r.detach_pending) {
+            continue;
+        }
+        if let PartitionBound::Hash { modulus, .. } = bound {
+            greatest = greatest.max(u64::from(modulus));
+        }
+    }
+    let size = greatest.saturating_mul(4);
+    if size > MAX_ALLOC_SIZE {
+        return Err(PgError::internal(format!("invalid memory alloc request size {size}")));
+    }
+    Ok(())
+}
+
+/// Like `ddl_alter::fold_bound_value`, also folding constant `ROW(...)` / composite expressions
+/// (including nested rows, casts, collations, and unconstrained domains).
+fn fold_bound_expr(b: &Binder, e: &BoundExpr) -> Result<Option<Datum>> {
+    match &e.kind {
+        ExprKind::Row(row) => {
+            let mut fields = Vec::with_capacity(row.args.len());
+            for arg in &row.args {
+                match fold_bound_expr(b, arg)? {
+                    Some(v) => fields.push(v),
+                    None => return Ok(None),
+                }
+            }
+            Ok(Some(Datum::Record(pgarbor_types::record_version::planned(b.env, e.ty, row.version, fields))))
+        }
+        ExprKind::Collate(c) => fold_bound_expr(b, &c.arg),
+        ExprKind::CoerceToDomain(c) if !domain_is_constrained(b.env, c.domain) => fold_bound_expr(b, &c.arg),
+        ExprKind::Cast(c) if c.plan.user_functions().is_empty() => {
+            let Some(v) = fold_bound_expr(b, &c.arg)? else { return Ok(None) };
+            let ts = pgarbor_types::context::TestSession {
+                now: b.ctx.statement_timestamp,
+                ..pgarbor_types::context::TestSession::default()
+            };
+            let ctx = pgarbor_types::context::FuncCtx {
+                env: b.env,
+                io: &b.ctx.io_config,
+                session: &ts,
+                arg_types: &[],
+                result_type: e.ty,
+                collation: 0,
+            };
+            Ok(Some(pgarbor_types::cast::apply_cast(&c.plan, v, &ctx)?))
+        }
+        _ => super::ddl_alter::fold_bound_value(b, e),
+    }
+}
 
 /// Parents of the table being created.
 pub(super) struct Hierarchy<'r> {
@@ -499,8 +560,8 @@ fn bound_value(b: &mut Binder, e: &Expr, col_name: &str, ty: TypeId) -> Result<O
             _ => break,
         }
     }
-    // Built from constants and built-in functions (`2 + 1`, `current_timestamp`): PG evaluates it now.
-    match super::ddl_alter::fold_bound_value(b, &coerced)? {
+    // Built from constants, built-in functions (`2 + 1`, `current_timestamp`), or `ROW(...)`: PG evaluates it now.
+    match fold_bound_expr(b, &coerced)? {
         Some(d) if d.is_null() => Ok(None),
         Some(d) => Ok(Some(datum_text(env, ty, &d)?)),
         None => Err(at(PgError::unimplemented("SQL-30", "non-constant partition bound expressions"), pos)),
@@ -532,7 +593,10 @@ pub(super) fn bind_partition_bound(b: &mut Binder, parent: &Relation, fv: &ForVa
     let types = partition::key_types(parent);
     let names = partition::key_names(b.env, parent);
     let strategy = key.strategy;
+    // PG `DefineRelation` (`tablecmds.c`) calls `RelationGetPartitionDesc(parent, true)` before
+    // `transformPartitionBound`, which builds bounds over existing hash partitions.
     if strategy == b'h' {
+        check_existing_hash_bounds(b.env, parent)?;
         partition::hash_procs(b.env, parent)?;
     }
     let bound = match fv {

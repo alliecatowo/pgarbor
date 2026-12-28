@@ -21,6 +21,8 @@ pub struct SourceMap {
     marks: Vec<usize>,
     /// Characters in the text.
     chars: usize,
+    /// Every byte is ASCII (1 byte per char), so byte and char offsets are identical.
+    ascii: bool,
 }
 
 const MARK: usize = 64;
@@ -28,6 +30,16 @@ const MARK: usize = 64;
 impl SourceMap {
     pub fn new(text: &str) -> SourceMap {
         let mut lines = vec![(0usize, 0usize)];
+        if text.is_ascii() {
+            let bytes = text.as_bytes();
+            let mut off = 0usize;
+            while let Some(rel) = bytes[off..].iter().position(|&b| b == b'\n') {
+                let next = off + rel + 1;
+                lines.push((next, next));
+                off = next;
+            }
+            return SourceMap { text: text.to_string(), lines, encoding: UTF8, marks: Vec::new(), chars: bytes.len(), ascii: true };
+        }
         let mut marks = Vec::with_capacity(text.len() / MARK + 1);
         let mut chars = 0usize;
         for (byte, ch) in text.char_indices() {
@@ -39,7 +51,7 @@ impl SourceMap {
                 lines.push((chars, byte + ch.len_utf8()));
             }
         }
-        SourceMap { text: text.to_string(), lines, encoding: UTF8, marks, chars }
+        SourceMap { text: text.to_string(), lines, encoding: UTF8, marks, chars, ascii: false }
     }
 
     /// The text belongs to a database with the encoding `encoding` (`pg_enc` number).
@@ -81,6 +93,9 @@ impl SourceMap {
         // A column past the end of the line is the line break, or the end of the text.
         let line_end = self.lines.get(line + 1).map_or(self.chars, |(next, _)| next - 1);
         let at = char_start.saturating_add(loc.column as usize - 1).min(line_end);
+        if self.ascii {
+            return Some(at);
+        }
         let mark = self.marks.get(at / MARK).copied().unwrap_or(self.text.len());
         Some(self.text[mark..].char_indices().nth(at % MARK).map_or(self.text.len(), |(off, _)| mark + off))
     }
@@ -93,6 +108,9 @@ impl SourceMap {
     /// Convert a byte offset into a 1-based character position.
     pub fn pos_of_byte(&self, byte: usize) -> u32 {
         let byte = byte.min(self.text.len());
+        if self.ascii {
+            return (byte + 1) as u32;
+        }
         // Characters that start before `byte`: whole marks, then the rest one by one.
         let mark = self.marks.partition_point(|m| *m < byte).saturating_sub(1);
         let start = self.marks.get(mark).copied().unwrap_or(0);
@@ -158,5 +176,66 @@ mod tests {
     fn slice_is_boundary_safe() {
         let m = SourceMap::new("aé;");
         assert_eq!(m.slice(0, 2), "aé");
+    }
+
+    #[test]
+    fn ascii_fast_path_matches_full_scan() {
+        let cases = [
+            ("", true),
+            ("SELECT 1", true),
+            ("INSERT INTO t (id, val) VALUES (1,'a'),(2,'b')", true),
+            ("SELECT 1;\nSELECT 2;\n\nSELECT 3\n", true),
+            ("a\nb\nc", true),
+            ("select 1;\nselect é, 2;\nselect '🚀'", false),
+        ];
+        for (text, expect_ascii) in cases {
+            let m = SourceMap::new(text);
+            assert_eq!(m.ascii, expect_ascii, "ascii flag for {text:?}");
+            assert_eq!(m.marks.is_empty(), expect_ascii, "marks empty for {text:?}");
+            assert_eq!(m.end_pos() as usize, text.chars().count() + 1, "end_pos for {text:?}");
+            assert_eq!(m.char_pos(loc(0, 1)), None);
+            assert_eq!(m.char_pos(loc(1, 0)), None);
+            assert_eq!(m.byte_offset(loc(0, 1)), None);
+            assert_eq!(m.byte_offset(loc(1, 0)), None);
+
+            // Build the reference UTF-8 SourceMap unconditionally to prove exact parity.
+            let mut ref_lines = vec![(0usize, 0usize)];
+            let mut ref_marks = Vec::with_capacity(text.len() / MARK + 1);
+            let mut ref_chars = 0usize;
+            for (byte, ch) in text.char_indices() {
+                if ref_chars % MARK == 0 {
+                    ref_marks.push(byte);
+                }
+                ref_chars += 1;
+                if ch == '\n' {
+                    ref_lines.push((ref_chars, byte + ch.len_utf8()));
+                }
+            }
+            let reference = SourceMap {
+                text: text.to_string(),
+                lines: ref_lines,
+                encoding: UTF8,
+                marks: ref_marks,
+                chars: ref_chars,
+                ascii: false,
+            };
+
+            assert_eq!(m.end_pos(), reference.end_pos());
+            for byte in 0..=text.len() + 2 {
+                assert_eq!(m.pos_of_byte(byte), reference.pos_of_byte(byte), "pos_of_byte({byte}) for {text:?}");
+            }
+            for line in 1..=reference.lines.len() as u64 + 1 {
+                for col in 1..=text.len() as u64 + 3 {
+                    let l = loc(line, col);
+                    assert_eq!(m.char_pos(l), reference.char_pos(l), "char_pos({l:?}) for {text:?}");
+                    assert_eq!(m.byte_offset(l), reference.byte_offset(l), "byte_offset({l:?}) for {text:?}");
+                }
+            }
+            for start in 0..=text.len() + 1 {
+                for end in start..=text.len() + 1 {
+                    assert_eq!(m.slice(start, end), reference.slice(start, end), "slice({start},{end}) for {text:?}");
+                }
+            }
+        }
     }
 }

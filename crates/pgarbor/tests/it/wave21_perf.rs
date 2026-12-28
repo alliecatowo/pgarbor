@@ -1125,3 +1125,109 @@ fn wave28_bulk_insert_50k_breakdown() {
          exec_est={exec_est_ms:.2}ms total={total_ms:.2}ms"
     );
 }
+
+#[test]
+fn wave29_next_into_pipeline_and_hash_join_all_types() {
+    let db = Database::in_memory().unwrap();
+    let mut s = db.session("main", SessionOptions::default()).unwrap();
+    s.simple_query(
+        "CREATE TABLE w29_a (id int, grp int, flag bool);
+         CREATE TABLE w29_b (a_id int, val int, flag bool);
+         INSERT INTO w29_a VALUES
+           (1, 10, true), (1, 10, false), (2, 20, true), (3, 30, false), (NULL, 40, true);
+         INSERT INTO w29_b VALUES
+           (1, 100, true), (1, 200, false), (2, 300, false), (4, 400, true), (NULL, 500, false);
+         SET enable_nestloop = off;
+         SET enable_mergejoin = off;",
+    )
+    .unwrap();
+
+    // INNER JOIN (duplicates, NULLs) through Filter -> Project -> HashAgg (next_into).
+    assert_eq!(
+        s.query(
+            "SELECT count(*), sum(b.val) FROM w29_a a JOIN w29_b b ON a.id = b.a_id",
+            &[],
+        )
+        .unwrap()
+        .rows(),
+        &[vec![Datum::Int8(5), Datum::Int8(900)]]
+    );
+    assert_eq!(
+        s.query(
+            "SELECT a.grp, count(*), sum(b.val)
+             FROM w29_a a JOIN w29_b b ON a.id = b.a_id AND b.flag
+             WHERE a.flag
+             GROUP BY a.grp ORDER BY a.grp",
+            &[],
+        )
+        .unwrap()
+        .rows(),
+        &[vec![Datum::Int4(10), Datum::Int8(1), Datum::Int8(100)]]
+    );
+
+    // LEFT / RIGHT / FULL / SEMI / ANTI with duplicate keys, NULLs, and residual quals.
+    assert_eq!(
+        s.query(
+            "SELECT a.id, b.val FROM w29_a a LEFT JOIN w29_b b ON a.id = b.a_id AND b.flag
+             ORDER BY a.id NULLS LAST, b.val NULLS LAST",
+            &[],
+        )
+        .unwrap()
+        .rows(),
+        &[
+            vec![Datum::Int4(1), Datum::Int4(100)],
+            vec![Datum::Int4(1), Datum::Int4(100)],
+            vec![Datum::Int4(2), Datum::Null],
+            vec![Datum::Int4(3), Datum::Null],
+            vec![Datum::Null, Datum::Null],
+        ]
+    );
+    assert_eq!(
+        s.query(
+            "SELECT a.id, b.val FROM w29_a a RIGHT JOIN w29_b b ON a.id = b.a_id AND a.flag
+             ORDER BY b.val",
+            &[],
+        )
+        .unwrap()
+        .rows(),
+        &[
+            vec![Datum::Int4(1), Datum::Int4(100)],
+            vec![Datum::Int4(1), Datum::Int4(200)],
+            vec![Datum::Int4(2), Datum::Int4(300)],
+            vec![Datum::Null, Datum::Int4(400)],
+            vec![Datum::Null, Datum::Int4(500)],
+        ]
+    );
+    assert_eq!(
+        s.query(
+            "SELECT count(*), count(a.id), count(b.val)
+             FROM w29_a a FULL JOIN w29_b b ON a.id = b.a_id AND a.flag AND b.flag",
+            &[],
+        )
+        .unwrap()
+        .rows(),
+        &[vec![Datum::Int8(9), Datum::Int8(4), Datum::Int8(5)]]
+    );
+    assert_eq!(
+        s.query(
+            "SELECT a.id, count(*) FROM w29_a a
+             WHERE EXISTS (SELECT 1 FROM w29_b b WHERE a.id = b.a_id AND b.flag)
+             GROUP BY a.id ORDER BY a.id",
+            &[],
+        )
+        .unwrap()
+        .rows(),
+        &[vec![Datum::Int4(1), Datum::Int8(2)]]
+    );
+    assert_eq!(
+        s.query(
+            "SELECT a.id, count(*) FROM w29_a a
+             WHERE NOT EXISTS (SELECT 1 FROM w29_b b WHERE a.id = b.a_id)
+             GROUP BY a.id ORDER BY a.id NULLS LAST",
+            &[],
+        )
+        .unwrap()
+        .rows(),
+        &[vec![Datum::Int4(3), Datum::Int8(1)], vec![Datum::Null, Datum::Int8(1)]]
+    );
+}
