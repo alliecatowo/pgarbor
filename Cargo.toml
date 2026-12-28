@@ -100,6 +100,15 @@ incremental = false
 [profile.release]
 lto = "thin"
 codegen-units = 1
+strip = "symbols"
+
+[profile.release-small]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
 
 # Optimized so that page-level tests and the recorded corpus do not wait on debug B-tree code.
 [profile.dev.package.pgarbor-storage]

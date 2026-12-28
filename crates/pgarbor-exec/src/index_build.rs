@@ -15,6 +15,12 @@ use pgarbor_common::page::ROWS_PER_BLOCK;
 use pgarbor_common::{Oid, Result, RowHeader};
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
 use pgarbor_types::physical::{max_align, LINE_POINTER, PAGE_HEADER, PAGE_SIZE, TUPLE_HEADER};
+use pgarbor_types::tuple::{
+    skip_bytes, skip_simple_value as skip_value, take_varint, TUPLE_FORMAT_V1 as TUPLE_V1,
+    TUPLE_FORMAT_V2 as TUPLE_V2, T_BYTEA, T_CHAR, T_DATE, T_FALSE, T_FLOAT4, T_FLOAT8, T_INT2,
+    T_INT4, T_INT8, T_NULL, T_OID, T_TEXT, T_TIME, T_TIMESTAMP, T_TIMESTAMPTZ, T_TIMETZ, T_TRUE,
+    T_UUID,
+};
 use pgarbor_types::{oids, Datum};
 
 use crate::analyze::sizes;
@@ -25,92 +31,12 @@ use crate::rowstore::{self, HeapCursor};
 use crate::runtime::Executor;
 use crate::tabledesc::{IndexDesc, TableDesc};
 
-const TUPLE_V1: u8 = 0x01;
-const TUPLE_V2: u8 = 0x02;
 const HEAP_CAPACITY: usize = PAGE_SIZE - PAGE_HEADER;
 const MAX_HEAP_TUPLE: usize = PAGE_SIZE - 32;
 const NEARLY_EMPTY: usize = MAX_HEAP_TUPLE - (291 / 8) * 4;
 const TOAST_THRESHOLD: usize = 2032;
 const ROWVER_MARKER_VALUES: u8 = 0x88;
 const ROWVER_FLAGS_MASK: u8 = 0x57;
-const T_NULL: u8 = 0x00;
-const T_FALSE: u8 = 0x01;
-const T_TRUE: u8 = 0x02;
-const T_INT2: u8 = 0x03;
-const T_INT4: u8 = 0x04;
-const T_INT8: u8 = 0x05;
-const T_FLOAT4: u8 = 0x06;
-const T_FLOAT8: u8 = 0x07;
-const T_NUMERIC: u8 = 0x08;
-const T_TEXT: u8 = 0x09;
-const T_BYTEA: u8 = 0x0A;
-const T_UUID: u8 = 0x0B;
-const T_DATE: u8 = 0x0C;
-const T_TIME: u8 = 0x0D;
-const T_TIMETZ: u8 = 0x0E;
-const T_TIMESTAMP: u8 = 0x0F;
-const T_TIMESTAMPTZ: u8 = 0x10;
-const T_INTERVAL: u8 = 0x11;
-const T_JSON: u8 = 0x12;
-const T_OID: u8 = 0x15;
-const T_CHAR: u8 = 0x16;
-
-fn take_varint(buf: &mut &[u8]) -> Option<u64> {
-    let mut v = 0u64;
-    for shift in (0..64).step_by(7) {
-        let (&b, rest) = buf.split_first()?;
-        *buf = rest;
-        let bits = u64::from(b & 0x7f);
-        if shift == 63 && bits > 1 {
-            return None;
-        }
-        v |= bits << shift;
-        if b & 0x80 == 0 {
-            return Some(v);
-        }
-    }
-    None
-}
-
-fn skip_bytes(buf: &mut &[u8], n: usize) -> Option<()> {
-    if buf.len() < n {
-        return None;
-    }
-    *buf = &buf[n..];
-    Some(())
-}
-
-fn skip_value(buf: &mut &[u8]) -> Option<()> {
-    let (&tag, rest) = buf.split_first()?;
-    *buf = rest;
-    match tag {
-        T_NULL | T_FALSE | T_TRUE => Some(()),
-        T_CHAR => skip_bytes(buf, 1),
-        T_INT2 => skip_bytes(buf, 2),
-        T_INT4 | T_FLOAT4 | T_DATE | T_OID => skip_bytes(buf, 4),
-        T_INT8 | T_FLOAT8 | T_TIME | T_TIMESTAMP | T_TIMESTAMPTZ => skip_bytes(buf, 8),
-        T_TIMETZ => skip_bytes(buf, 12),
-        T_UUID | T_INTERVAL => skip_bytes(buf, 16),
-        T_TEXT | T_BYTEA | T_JSON => {
-            let len = usize::try_from(take_varint(buf)?).ok()?;
-            skip_bytes(buf, len)
-        }
-        T_NUMERIC => {
-            let (&kind, rest) = buf.split_first()?;
-            *buf = rest;
-            match kind {
-                0 => {
-                    let _scale = take_varint(buf)?;
-                    let len = usize::try_from(take_varint(buf)?).ok()?;
-                    skip_bytes(buf, len)
-                }
-                1..=3 => Some(()),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
 
 /// Extract the value of column `col_idx` (0-based) directly from raw stored row bytes if the
 /// tuple header and preceding columns match simple encodings. Returns `None` to fall back to the

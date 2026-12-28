@@ -66,29 +66,29 @@ pub const TUPLE_FORMAT_V1: u8 = 0x01;
 /// stack: 512 overflowed in debug builds before the recursive arms were split out of line.
 const MAX_DEPTH: usize = 128;
 
-const T_NULL: u8 = 0x00;
-const T_FALSE: u8 = 0x01;
-const T_TRUE: u8 = 0x02;
-const T_INT2: u8 = 0x03;
-const T_INT4: u8 = 0x04;
-const T_INT8: u8 = 0x05;
-const T_FLOAT4: u8 = 0x06;
-const T_FLOAT8: u8 = 0x07;
-const T_NUMERIC: u8 = 0x08;
-const T_TEXT: u8 = 0x09;
-const T_BYTEA: u8 = 0x0A;
-const T_UUID: u8 = 0x0B;
-const T_DATE: u8 = 0x0C;
-const T_TIME: u8 = 0x0D;
-const T_TIMETZ: u8 = 0x0E;
-const T_TIMESTAMP: u8 = 0x0F;
-const T_TIMESTAMPTZ: u8 = 0x10;
-const T_INTERVAL: u8 = 0x11;
-const T_JSON: u8 = 0x12;
+pub const T_NULL: u8 = 0x00;
+pub const T_FALSE: u8 = 0x01;
+pub const T_TRUE: u8 = 0x02;
+pub const T_INT2: u8 = 0x03;
+pub const T_INT4: u8 = 0x04;
+pub const T_INT8: u8 = 0x05;
+pub const T_FLOAT4: u8 = 0x06;
+pub const T_FLOAT8: u8 = 0x07;
+pub const T_NUMERIC: u8 = 0x08;
+pub const T_TEXT: u8 = 0x09;
+pub const T_BYTEA: u8 = 0x0A;
+pub const T_UUID: u8 = 0x0B;
+pub const T_DATE: u8 = 0x0C;
+pub const T_TIME: u8 = 0x0D;
+pub const T_TIMETZ: u8 = 0x0E;
+pub const T_TIMESTAMP: u8 = 0x0F;
+pub const T_TIMESTAMPTZ: u8 = 0x10;
+pub const T_INTERVAL: u8 = 0x11;
+pub const T_JSON: u8 = 0x12;
 const T_JSONB: u8 = 0x13;
 const T_ARRAY: u8 = 0x14;
-const T_OID: u8 = 0x15;
-const T_CHAR: u8 = 0x16;
+pub const T_OID: u8 = 0x15;
+pub const T_CHAR: u8 = 0x16;
 const T_RECORD: u8 = 0x17;
 const T_BITS: u8 = 0x18;
 /// Text search values hold their length-prefixed binary wire format (amendment types-tsearch).
@@ -103,7 +103,69 @@ const T_GEO: u8 = 0x1C;
 const T_INET: u8 = 0x19;
 const T_MACADDR: u8 = 0x1A;
 const T_MACADDR8: u8 = 0x1B;
-const TUPLE_FORMAT_V2: u8 = 2;
+/// Tuple format used for rows containing version 2 values.
+pub const TUPLE_FORMAT_V2: u8 = 2;
+
+/// Decode an unsigned LEB128 varint from `buf`, returning `None` on truncation or overflow.
+pub fn take_varint(buf: &mut &[u8]) -> Option<u64> {
+    let mut v = 0u64;
+    for shift in (0..64).step_by(7) {
+        let (&b, rest) = buf.split_first()?;
+        *buf = rest;
+        let bits = u64::from(b & 0x7f);
+        if shift == 63 && bits > 1 {
+            return None;
+        }
+        v |= bits << shift;
+        if b & 0x80 == 0 {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Advance `buf` past `n` bytes, returning `None` if fewer than `n` bytes remain.
+pub fn skip_bytes(buf: &mut &[u8], n: usize) -> Option<()> {
+    if buf.len() < n {
+        return None;
+    }
+    *buf = &buf[n..];
+    Some(())
+}
+
+/// Advance `buf` past one non-nested tuple v1 value, returning `None` for compound/v2 tags or
+/// malformed input so callers can fall back to the full decoder.
+pub fn skip_simple_value(buf: &mut &[u8]) -> Option<()> {
+    let (&tag, rest) = buf.split_first()?;
+    *buf = rest;
+    match tag {
+        T_NULL | T_FALSE | T_TRUE => Some(()),
+        T_CHAR => skip_bytes(buf, 1),
+        T_INT2 => skip_bytes(buf, 2),
+        T_INT4 | T_FLOAT4 | T_DATE | T_OID => skip_bytes(buf, 4),
+        T_INT8 | T_FLOAT8 | T_TIME | T_TIMESTAMP | T_TIMESTAMPTZ => skip_bytes(buf, 8),
+        T_TIMETZ => skip_bytes(buf, 12),
+        T_UUID | T_INTERVAL => skip_bytes(buf, 16),
+        T_TEXT | T_BYTEA | T_JSON => {
+            let len = usize::try_from(take_varint(buf)?).ok()?;
+            skip_bytes(buf, len)
+        }
+        T_NUMERIC => {
+            let (&kind, rest) = buf.split_first()?;
+            *buf = rest;
+            match kind {
+                0 => {
+                    let _scale = take_varint(buf)?;
+                    let len = usize::try_from(take_varint(buf)?).ok()?;
+                    skip_bytes(buf, len)
+                }
+                1..=3 => Some(()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
 
 fn bad(what: &str) -> PgError {
     PgError::corruption(format!("invalid tuple encoding: {what}"))

@@ -392,7 +392,6 @@ struct JoinSide<'a> {
 }
 
 /// Offer every way to join with `outer` as the outer side (PG `add_paths_to_joinrel`).
-#[allow(clippy::too_many_arguments)]
 fn join_ways(
     st: &mut PlannerState,
     join: JoinType,
@@ -918,7 +917,6 @@ fn finish_join(st: &PlannerState, j: &LogicalJoin, node: PlanNode, swapped: bool
 }
 
 /// Build a NestedLoop node over physical inputs (layout and estimate filled in).
-#[allow(clippy::too_many_arguments)]
 fn build_nested_loop(
     st: &PlannerState,
     jt: JoinType,
