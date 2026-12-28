@@ -33,7 +33,10 @@ export async function teams(request, env, actor, auth, workplace) {
       ),
       sql("SELECT id,created FROM editor_checkpoint WHERE owner=?", actor),
       sql(
-        "SELECT id,member,preview,revision,name,expires,decision,note,reviewed,team,reviewer FROM active_review WHERE owner=? OR recipient=? ORDER BY name,team,reviewer",
+        `SELECT r.id,r.member,r.preview,r.revision,r.name,r.expires,r.decision,r.note,r.reviewed,r.team,r.reviewer,
+        CASE WHEN g.share_receipt=1 THEN p.receipt END AS receipt FROM active_review r
+        JOIN preview_review g ON g.id=r.id JOIN cloud_preview p ON p.id=r.preview
+        WHERE r.owner=? OR r.recipient=? ORDER BY r.name,r.team,r.reviewer`,
         actor,
         actor,
       ),
@@ -43,7 +46,10 @@ export async function teams(request, env, actor, auth, workplace) {
       org: org.results[0] ?? null,
       teams: groups.results,
       members: members.results,
-      reviews: reviews.results,
+      reviews: reviews.results.map((row) => ({
+        ...row,
+        receipt: row.receipt ? JSON.parse(row.receipt) : null,
+      })),
     });
   }
   if (request.method !== "POST") return empty(405);
@@ -222,11 +228,12 @@ export async function teams(request, env, actor, auth, workplace) {
       if (!id(body.preview)) return empty(400);
       return change(
         sql(
-          `INSERT INTO preview_review(id,member,preview,recipient,revision)
-      SELECT ?,m.id,p.id,m.recipient,p.revision ${joins} JOIN live_preview p ON p.owner=o.owner
+          `INSERT INTO preview_review(id,member,preview,recipient,revision,share_receipt)
+      SELECT ?,m.id,p.id,m.recipient,p.revision,? ${joins} JOIN live_preview p ON p.owner=o.owner
       WHERE o.owner=? AND m.id=? AND m.accepted=1 AND p.id=? AND p.revision=?
       ON CONFLICT DO NOTHING`,
           uuid(),
+          Number(body.shareReceipt === true),
           actor,
           target,
           body.preview,

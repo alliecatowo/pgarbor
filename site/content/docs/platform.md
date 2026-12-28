@@ -143,13 +143,23 @@ The workflow checks the [PR file list](https://docs.github.com/en/rest/pulls/pul
 
 Each import replaces the previous batch for that PR preview. PGArbor stores the paths, SQL and commit alongside the preview until replacement or preview deletion. Only the owner can fetch these files. The resulting database changes can be shared with reviewers. Keep credentials and sensitive data out of migrations.
 
+### Verify a migration receipt
+
+After **Save tested result**, return to **Projects → Database previews** and expand **Migration receipt** on the saved copy. It describes the last batch on the named branch. Files appear in execution order. A GitHub link appears only when the submitted SQL matches that owner’s current imported path and commit at test time. If an import changes before testing, remove the old files and refresh the picker. Files without a linked import appear as **Unlinked SQL**.
+
+1. Choose **Download** for the database and **Export receipt** for the matching JSON. Keep the two files together.
+2. Select the downloaded `.pga` under **Check a downloaded .pga locally**. The browser compares its size and SHA-256 with the recorded output without uploading the file.
+3. For an offline check, run `shasum -a 256 checkout.pga` with your actual filename. Compare the result with `imageSha256` in the JSON. The `inputSha256` field identifies the database before the batch. Each file digest covers the UTF-8 SQL sent for execution, after decoding any leading byte order mark.
+
+The checksum helps detect a mismatched copy. The JSON is unsigned and describes a single revision. A later save clears or replaces the receipt. A receipt can retain commit references after the source PR closes, including when you combine files in another preview. Keep exported receipts private.
+
 ### Review a preview
 
 Ask a teammate to verify a migration against the exact data you plan to discuss. A review covers all branches of one saved preview revision. Use disposable fixtures. Reviewers can read and copy query results, including sensitive values if you put them in the database.
 
-1. **Owner** — [Invite a teammate](#share-a-save-with-a-teammate). After they accept, open **Database previews → Team reviews** on the relevant copy. Choose their username and team, enter your PGArbor password and choose **Request review**. Check the revision before sharing.
+1. **Owner** — [Invite a teammate](#share-a-save-with-a-teammate). After they accept, open **Database previews → Team reviews** on the relevant copy. Choose their username and team, enter your PGArbor password and choose **Request review**. Check the revision before sharing. To include [the migration receipt](#verify-a-migration-receipt), tick **Share the migration receipt**. This lets that reviewer export checksums, repository names, paths and commits across the entire batch. Leave it unchecked to keep these details private.
 2. **Reviewer** — Open [Projects](/console) and select the pending review button, or open **Organizations & teams → Join & review**. Verify the owner, team, preview and revision. Choose **Review preview**.
-3. Select a branch and run SQL. Each run starts from the pinned save and consumes your own daily allowance. You can test a write and query it in the same batch. PGArbor discards the write when the batch ends. Review access gives you no file download, save, or source project permissions.
+3. Select a branch and run SQL. Each run starts from the pinned save and consumes your own daily allowance. You can test a write and query it in the same batch. PGArbor discards the write when the batch ends. Review access gives you no database download, save, or source project permissions.
 4. Choose **Approve revision** or leave a note and **Request changes**. Feedback is visible to the owner and reviewer. Keep secrets and query results out of notes. The decision has no effect on GitHub merge checks.
 5. **Owner** — Choose **Refresh reviews** to read the decision. **End review** revokes access and clears feedback. Saving any change to the preview, including a new branch or snapshot, ends all reviews on the prior revision. Request a new review after making changes.
 

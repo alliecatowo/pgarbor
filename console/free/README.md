@@ -109,3 +109,9 @@ Send the returned candidate ID in place of files to save without executing SQL a
 Apply migration 0014 before deploying the gateway. Only a manual run of pgarbor-import.yml on main with the configured preview connection can send the import action. The workflow reads specific changed files at the supplied PR head. The gateway authenticates the workflow and trusts its source checks. It cannot independently attest file provenance against a modified workflow. Protect main and the pgarbor-cloud environment, and verify the PGARBOR_PREVIEWS destination before dispatch.
 
 The owner can fetch current imports across both previews at GET /api/free/previews/imports. The response contains SQL. Keep it private and uncached. Replacing a batch leaves existing editor copies and tested candidates intact. Preview deletion cascades to its import. The policy suite runs the workflow script with simulated GitHub responses and tests signed delivery against SQLite.
+
+### Migration receipts
+
+Apply 0015 before deploying the gateway. Each candidate stores a JSON receipt alongside its exact output image. Promotion copies both in the guarded revision update. A subsequent ordinary save clears the receipt. The owner sees it in the preview list and can opt in to sharing it independently per review. Reviewer responses omit receipt data unless that grant requested it.
+
+The gateway resolves each linked file against an active owner import at test time. A stale path, changed SQL or different commit returns HTTP 412. Receipts contain no raw SQL or local file names. Repository metadata and digests may still be sensitive. They can survive source import deletion on a different target preview, or indefinitely in an exported JSON file. Receipts are unsigned. They rely on the trusted import workflow and do not enforce merge decisions.

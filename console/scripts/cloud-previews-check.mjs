@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { chromium, expect } from "@playwright/test";
-import { randomBytes } from "node:crypto";
+import { randomBytes, createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import init, {
   exec,
@@ -110,26 +110,22 @@ try {
         "href",
         "https://github.com/studio/web/blob/" + "a".repeat(40) + "/db/web.sql",
       );
-      await page
-        .getByLabel("Add SQL files")
-        .setInputFiles({
-          name: "api.sql",
-          mimeType: "text/plain",
-          buffer: Buffer.from("UPDATE cloud_test SET id=98;"),
-        });
-    } else
-      await page.getByLabel("Add SQL files").setInputFiles([
-        {
-          name: "api.sql",
-          mimeType: "text/plain",
-          buffer: Buffer.from("UPDATE cloud_test SET id=id+1;"),
-        },
-        {
-          name: "web.sql",
-          mimeType: "text/plain",
-          buffer: Buffer.from("UPDATE cloud_test SET id=98;"),
-        },
-      ]);
+      await click("Test files");
+      await expect(page.getByText(/An import changed/)).toBeVisible();
+      await click("Remove file 1");
+    }
+    await page.getByLabel("Add SQL files").setInputFiles([
+      {
+        name: "api.sql",
+        mimeType: "text/plain",
+        buffer: Buffer.from("UPDATE cloud_test SET id=id+1;"),
+      },
+      {
+        name: "web.sql",
+        mimeType: "text/plain",
+        buffer: Buffer.from("UPDATE cloud_test SET id=98;"),
+      },
+    ]);
     await click("Test files");
     await expect(page.getByText(/Test passed/)).toBeVisible({ timeout: 20000 });
     expect((await list())[0].revision).toBe(1);
@@ -173,6 +169,43 @@ try {
   const download = page.waitForEvent("download");
   await click("Download");
   const bytes = readFileSync(await (await download).path());
+  if (process.argv.includes("--migrations")) {
+    await page.getByText(/Migration receipt · main · r2/).click();
+    const file = page.waitForEvent("download");
+    await click("Export receipt");
+    const raw = readFileSync(await (await file).path(), "utf8");
+    expect(raw).not.toContain("UPDATE");
+    expect(raw).not.toContain("api.sql");
+    const receipt = JSON.parse(raw);
+    expect(receipt.imageSha256).toBe(
+      createHash("sha256").update(bytes).digest("hex"),
+    );
+    expect(receipt.files.map((f) => f.sha256)).toEqual(
+      ["UPDATE cloud_test SET id=98;", "UPDATE cloud_test SET id=id+1;"].map(
+        (sql) => createHash("sha256").update(sql).digest("hex"),
+      ),
+    );
+    const verify = page.getByLabel("Check a downloaded");
+    const wrong = Buffer.from(bytes);
+    wrong[0] ^= 1;
+    for (const buffer of [wrong, bytes]) {
+      await verify.setInputFiles({
+        name: "checkout.pga",
+        mimeType: "application/octet-stream",
+        buffer,
+      });
+      await expect(
+        page.getByText(
+          buffer === bytes
+            ? "File matches this revision."
+            : "File differs from this revision.",
+        ),
+      ).toBeVisible();
+    }
+    console.log(
+      "Receipt download, ordered hashes and local database verification passed",
+    );
+  }
   const reader = await import("../../demo/web/pkg/pgarbor_wasm.js?download");
   await reader.default({
     module_or_path: readFileSync(

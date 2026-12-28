@@ -15,10 +15,12 @@ import {
   DialogHeader,
   DialogTitle,
 } from "./ui/dialog";
+import { MigrationReceipt, type Receipt } from "./migration-receipt";
 import { ReviewAccess } from "./preview-reviews";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 export type Preview = {
+  receipt?: Receipt | null;
   id: string;
   repository?: string | null;
   name: string;
@@ -278,6 +280,13 @@ export function CloudPreviews({
                   <Trash2 />
                 </Button>
               </div>
+              {p.receipt && (
+                <MigrationReceipt
+                  key={p.receipt.imageSha256}
+                  receipt={p.receipt}
+                  owner
+                />
+              )}
               <ReviewAccess owner={owner} preview={p} />
             </section>
           ))}

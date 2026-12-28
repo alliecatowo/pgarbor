@@ -64,6 +64,8 @@ db.exec(
 const preview = (
   await (await createPreview(env.DB, "alice", 1, "proposal")).json()
 ).id;
+const receipt = { revision: 1, files: [{ repository: "private/example" }] };
+db.prepare("UPDATE cloud_preview SET receipt=?").run(JSON.stringify(receipt));
 const inviteReview = { ...grant, preview };
 await check(409, "alice", "review", inviteReview);
 await check(409, "alice", "share", grant);
@@ -77,6 +79,7 @@ await check(409, "alice", "review", inviteReview);
 const access = async () => (await list("bob")).reviews[0];
 const initial = await access();
 assert.equal(initial.name, "proposal");
+assert.equal(initial.receipt, null);
 assert.deepEqual((await list("eve")).reviews, []);
 const decision = { target: initial.id, decision: "approved", note: "Checked" };
 for (const user of ["alice", "eve"])
@@ -104,7 +107,11 @@ const testReview = (id, actor = "bob", save = false) =>
 env.COMPUTE = {
   query: async () => {
     await check(204, "alice", "end-review", decision);
-    await check(204, "alice", "review", inviteReview);
+    await check(204, "alice", "review", {
+      ...inviteReview,
+      shareReceipt: true,
+    });
+    assert.deepEqual((await access()).receipt, receipt);
     return { results: [{ total: 1 }] };
   },
 };
@@ -119,6 +126,10 @@ assert.equal(next.decision, null);
 db.exec("UPDATE query_budget SET used=120 WHERE owner='bob'");
 assert.equal((await testReview(next.id)).status, 429);
 db.exec("UPDATE cloud_preview SET revision=2");
+assert.equal(
+  db.prepare("SELECT receipt FROM cloud_preview").get().receipt,
+  null,
+);
 assert.equal(await access(), undefined);
 assert.equal(db.prepare("SELECT count(*) n FROM preview_review").get().n, 0);
 await check(409, "bob", "decision", { ...decision, target: next.id });

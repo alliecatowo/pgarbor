@@ -17,7 +17,13 @@ type Batch = {
   head: string;
   files: { path: string; sql: string }[];
 };
-type Script = { name: string; sql: string; source?: string; url?: string };
+type Script = {
+  ref?: { repository: string; name: string; head: string; path: string };
+  name: string;
+  sql: string;
+  source?: string;
+  url?: string;
+};
 type Tested = {
   candidate: string;
   expires: number;
@@ -84,6 +90,12 @@ export function PreviewPlan({
       ...scripts,
       ...batch.files.map((f) => ({
         name: f.path,
+        ref: {
+          repository: batch.repository,
+          name: batch.name,
+          head: batch.head,
+          path: f.path,
+        },
         sql: f.sql,
         source:
           batch.repository +
@@ -177,9 +189,18 @@ export function PreviewPlan({
           branch,
           ...(tested
             ? { candidate: tested.candidate }
-            : { files: scripts.map((f) => f.sql) }),
+            : {
+                files: scripts.map((f) => f.sql),
+                sources: scripts.some((f) => f.ref)
+                  ? scripts.map((f) => f.ref ?? null)
+                  : undefined,
+              }),
         }),
       });
+      if (response.status === 412)
+        throw Error(
+          "An import changed or expired. Remove the old files and refresh PR files before testing.",
+        );
       if (response.status === 409) {
         stage(undefined);
         throw Error(
