@@ -1,5 +1,9 @@
 //! Text search behavior the recorded cases do not cover. Expected values come from PostgreSQL 18.6.
-use pgarbor_types::tsearch::parser::parse;
+use pgarbor_types::tslex::parser::parse as parse_res;
+
+fn parse(input: &str) -> Vec<pgarbor_types::tslex::Token<'_>> {
+    parse_res(input).unwrap()
+}
 
 fn tokens(input: &str) -> String {
     parse(input).iter().map(|t| format!("{}:[{}]", t.kind, t.text)).collect::<Vec<_>>().join(" ")
