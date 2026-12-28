@@ -126,6 +126,8 @@ Run `mise exec -- node console/scripts/preview-policy-check.mjs` for workflow au
 
 ### Team review of database previews
 
+The optional approved migration check requires the receipt fields from migration 0015. The GitHub check audience appends `/approved/<commit>` when the request includes `approvedHead`. The Worker checks the current receipt and active decisions at admission and after execution. GitHub verifies the open same-repository PR head on both sides of the request. Keep the workflow protected on main. Test the signed requests and extracted workflow script with `mise exec -- node console/scripts/preview-policy-check.mjs`. The ordinary SQL check still works without an approval.
+
 Apply migration 0011 before deploying the gateway. Each grant identifies a single accepted membership and preview revision. The reviewer can query all branches with disposable writes and submit a decision. The gateway checks the grant during admission and after compute. Saving the preview deletes the prior grants and feedback. Account activity retains the reviewer, team, preview and branch while the event remains in history.
 
 Run `mise exec -- node console/scripts/team-policy-check.mjs` and `mise exec -- node console/scripts/cloud-sso-check.mjs` from the root for authorization and workplace isolation. With the site and gateway running, use `mise exec -- node console/scripts/cloud-teams-check.mjs http://localhost:8149 --reviews` for the mobile browser flow. Space consecutive browser runs at least a minute apart to stay within the IP request limit.

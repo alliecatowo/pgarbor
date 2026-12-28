@@ -288,6 +288,17 @@ Enable **PR previews** and **Preview SQL checks** when connecting the repository
 A changed revision, closed preview or expired connection fails the check. Refresh the preview list and copy a fresh command after saving changes. Each admitted check uses one request from the owner’s daily allowance.
 
 
+#### Check approved migrations
+
+Use this optional check to catch a push after review. Update [pgarbor-check.yml](https://github.com/alliecatowo/pgarbor/blob/main/.github/workflows/pgarbor-check.yml) on trusted main first. The workflow reads PR metadata and requests a single-use identity. It never checks out PR code.
+
+1. [Import SQL files](#import-files-from-github) from one commit of the open PR. In its preview, test and save those files on the database branch `main`. Local files or files from other commits or PRs make the batch ineligible.
+2. [Request a review](#review-a-preview). Share the migration receipt with at least one reviewer. All active reviewers must approve this revision.
+3. In **Database previews → Team reviews**, refresh reviews and choose **Copy approval check**. Run the command in your terminal. It includes the full commit as `approved_head`. Leaving that input empty runs the ordinary SQL check without verifying approval.
+4. Look for **Verified team approval** in the Actions log. The workflow checks the PR head before and after SQL. A closed PR, fork, changed head, pending decision or missing approval fails the approved check. After a push, import and test the new files on a fresh preview and request review again.
+
+This is a point-in-time check of the last saved migration batch. Earlier changes, unimported files and later pushes fall outside its scope. Owners can end reviews, which removes those decisions from the active set. This manual run does not enforce a GitHub merge rule or a required reviewer list.
+
 ### Connect a preview app
 
 Run a staging backend or an agent against one disposable copy. A preview token covers all branches in that copy, including later changes. It cannot address the source database, sibling previews, account settings or downloads. The copy starts with the source data, so use sanitized fixtures and trusted apps.
@@ -381,7 +392,7 @@ Ask a teammate to verify a migration against the exact data you plan to discuss.
    Choose **Copy review link** next to the assigned reviewer and send it to them privately. The link identifies one review. Forwarding it grants no access. **Owner link** in Database previews remains private to the owner.
 2. **Reviewer** — Follow the review link and sign in with your invited account. If sign-in completes in a different tab, reopen the link there. You can also open [Projects](/console) and select the pending review button, or open **Organizations & teams → Join & review**. Verify the owner, team, preview and revision. Checking the link uses no SQL requests. Choosing **Review preview** uses one.
 3. Select a branch and run SQL. Each run starts from the pinned save and consumes your own daily allowance. You can test a write and query it in the same batch. PGArbor discards the write when the batch ends. Review access gives you no database download, save, or source project permissions.
-4. Choose **Approve revision** or leave a note and **Request changes**. Feedback is visible to the owner and reviewer. Keep secrets and query results out of notes. The decision has no effect on GitHub merge checks.
+4. Choose **Approve revision** or leave a note and **Request changes**. Feedback is visible to the owner and reviewer. Keep secrets and query results out of notes. Owners can [check approved migrations](#check-approved-migrations) in GitHub Actions. Your decision does not automatically block a merge.
 5. **Owner** — Choose **Refresh reviews** to read the decision. **End review** revokes access and clears feedback. Saving any change to the preview, including a new branch or snapshot, ends all reviews on the prior revision. Request a new review after making changes.
 
 Removing a member, deleting their team or retiring the preview also ends access. An expired or revoked grant cannot run another query. Results already displayed or copied remain with the reviewer. A separate project editor or file-sharing grant stays independent.
