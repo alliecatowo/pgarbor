@@ -8,7 +8,17 @@ import {
   TableRow,
   TableCell,
 } from "@/components/ui/table";
-import { ChartBar, Table2, Search, X } from "lucide-react";
+import { numeric, orderedRows, type Sort } from "@/lib/result-data";
+import ResultExport from "./result-export";
+import {
+  ChartBar,
+  Table2,
+  Search,
+  X,
+  ArrowUpDown,
+  ArrowUp,
+  ArrowDown,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
@@ -18,14 +28,6 @@ export type Result = {
   tag: string;
   total: number;
 };
-
-function numeric(value: string | null) {
-  return (
-    value !== null &&
-    /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value) &&
-    Number.isFinite(Number(value))
-  );
-}
 
 export default function ResultView({ result }: { result: Result }) {
   const { columns, rows } = result;
@@ -42,13 +44,12 @@ export default function ResultView({ result }: { result: Result }) {
   );
   const [filter, setFilter] = useState("");
   const search = filter.trim().toLowerCase();
-  const visible = rows
-    .map((row, i) => ({ row, i }))
-    .filter(
-      ({ row }) =>
-        !search ||
-        row.some((cell) => String(cell).toLowerCase().includes(search)),
-    );
+  const [sort, order] = useState<Sort | null>(null);
+  const visible = orderedRows(rows, sort).filter(
+    ({ row }) =>
+      !search ||
+      row.some((cell) => String(cell).toLowerCase().includes(search)),
+  );
   const values = visible.map(({ row }) => Number(row[metric]));
   // Normalize first to keep the span finite even for very large exponents.
   const scale = Math.max(...values.map(Math.abs)) || 1;
@@ -58,6 +59,14 @@ export default function ResultView({ result }: { result: Result }) {
   const zero = percent(0);
   return (
     <>
+      {rows.length === 0 && (
+        <ResultExport
+          result={result}
+          visible={[]}
+          filtered={false}
+          sorted={false}
+        />
+      )}
       {rows.length > 0 && (
         <div className="result-tools">
           {metrics.length > 0 && (
@@ -82,6 +91,12 @@ export default function ResultView({ result }: { result: Result }) {
               </Button>
             </>
           )}
+          <ResultExport
+            result={result}
+            visible={visible.map((v) => v.row)}
+            filtered={!!search}
+            sorted={!!sort}
+          />
           <div className="relative ml-auto min-w-28 flex-1 max-w-60">
             <Search className="absolute top-2 left-2 size-4 text-muted-foreground" />
             <Input
@@ -103,6 +118,20 @@ export default function ResultView({ result }: { result: Result }) {
               </Button>
             )}
           </div>
+          {sort && (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="max-w-full"
+              onClick={() => order(null)}
+            >
+              <span className="truncate">
+                {columns[sort.index].name} · {sort.direction}
+              </span>
+              <X className="shrink-0" />
+              <span className="sr-only">Clear sort</span>
+            </Button>
+          )}
           {search && (
             <span>
               {visible.length} of {rows.length} loaded
@@ -182,7 +211,40 @@ export default function ResultView({ result }: { result: Result }) {
           <TableHeader>
             <TableRow>
               {columns.map((c, i) => (
-                <TableHead key={i}>{c.name}</TableHead>
+                <TableHead
+                  key={i}
+                  aria-sort={sort?.index === i ? sort.direction : "none"}
+                >
+                  <button
+                    type="button"
+                    className="inline-flex items-center gap-1 hover:underline"
+                    aria-label={
+                      "Sort loaded rows by " +
+                      c.name +
+                      " (column " +
+                      (i + 1) +
+                      ")"
+                    }
+                    onClick={() =>
+                      order(
+                        sort?.index !== i
+                          ? { index: i, direction: "ascending" }
+                          : sort.direction === "ascending"
+                            ? { index: i, direction: "descending" }
+                            : null,
+                      )
+                    }
+                  >
+                    {c.name}
+                    {sort?.index !== i ? (
+                      <ArrowUpDown size={13} />
+                    ) : sort.direction === "ascending" ? (
+                      <ArrowUp size={13} />
+                    ) : (
+                      <ArrowDown size={13} />
+                    )}
+                  </button>
+                </TableHead>
               ))}
             </TableRow>
           </TableHeader>

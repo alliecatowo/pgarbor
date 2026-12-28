@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import "./result-data-check.mjs";
+import { readFile } from "node:fs/promises";
 import { chromium, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -67,6 +69,57 @@ try {
     await page.keyboard.press("Control+Enter");
     await expect(result.locator("td").first()).toHaveText("287");
     await expect(editor).toContainText("SELECT 1/0;");
+    await editor.fill(
+      "SELECT 10 AS sale, 'hide' AS secret, 'keep' AS tag UNION ALL SELECT 2, 'private', 'keep' UNION ALL SELECT 8, 'private', 'skip'",
+    );
+    await button("Run SQL").click();
+    const sort = button("Sort loaded rows by sale");
+    await sort.click();
+    await expect(result.locator("td").first()).toHaveText("2");
+    await page.getByLabel("Filter loaded rows").fill("keep");
+    await button("Chart").click();
+    await button("Export rows").click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("2 · secret").uncheck();
+    await expect(dialog).toContainText("2 rows × 2 columns");
+    expect(
+      await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+    ).toBe(true);
+    async function download(name) {
+      const [file] = await Promise.all([
+        page.waitForEvent("download"),
+        button(name).click(),
+      ]);
+      const text = await readFile(await file.path(), "utf8");
+      await file.delete();
+      return text;
+    }
+    const exported = JSON.parse(await download("Download JSON"));
+    expect(exported.rows).toEqual([
+      ["2", "keep"],
+      ["10", "keep"],
+    ]);
+    expect(exported.total).toBe(3);
+    expect(exported.columns.map((c) => c.name)).toEqual(["sale", "tag"]);
+    await dialog.getByLabel(/All loaded in original order/).check();
+    expect(await download("Download CSV")).toBe(
+      '"sale","tag"\r\n"10","keep"\r\n"2","keep"\r\n"8","skip"\r\n',
+    );
+    await page.keyboard.press("Escape");
+    await editor.fill(
+      "SELECT a.id FROM sales a CROSS JOIN sales b CROSS JOIN stages c",
+    );
+    await button("Run SQL").click();
+    await expect(result).toContainText("100 of 300");
+    await button("Export rows").click();
+    await expect(dialog).toContainText("Partial result. Only 100 of 300");
+    await button("Clear columns").click();
+    await expect(button("Download CSV")).toBeDisabled();
+    await page.keyboard.press("Escape");
+    console.log(
+      width,
+      "sorted and filtered chart export, omitted columns and truncated results passed",
+    );
     if (url.pathname.replace(/\/$/, "") === "/demo") {
       await button("Examples").click();
       await page.getByRole("menuitem", { name: "Blank query" }).click();

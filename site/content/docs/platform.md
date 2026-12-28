@@ -112,6 +112,10 @@ Opening Cloud SQL includes the saved branch schema. Switching branches hides unr
 
 Use **Run** to test changes on a disposable copy. Select SQL and press Ctrl or Cmd + Enter to run just that selection. **Run & save** executes the full editor after confirmation. The saved file changes only when the batch succeeds, all transactions finish and the project revision still matches. A failed statement discards the whole batch, even statements before a COMMIT. On a lost connection, reopen Projects and check the saved state before retrying. Use **Open database** for browser execution and session settings that last across queries.
 
+#### Export query results
+
+Select a column heading to sort, filter the loaded rows, then choose **Export rows** to [pick columns and download JSON or CSV](/docs/playground/#sort-and-export-results). The browser creates the file from the current result without spending another SQL request. If the dialog warns that the result is partial, narrow your SQL query before downloading.
+
 #### Save and reuse SQL
 
 In your own project’s **Cloud SQL** editor, choose **Saved queries**, enter a title and select **Save query**. This stores the full draft, including comments and literals. Keep passwords, credentials and sensitive data out of saved SQL. For a local copy, choose **Download SQL** before leaving the editor. Unsaved drafts disappear when you leave.

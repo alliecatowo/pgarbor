@@ -33,6 +33,17 @@ ORDER BY sold DESC;
 
 **New branch** creates a named copy-on-write branch from your current branch and switches to it. Switching and comparing open fresh sessions. Commit or roll back first. Row comparisons require matching columns and types and at most 500 rows per table. A changed row appears as a removal and an addition. Duplicate counts matter and row order does not.
 
+## Sort and export results
+
+Select a column heading once for ascending order, again for descending order, and a third time to return to query order. Nulls stay last. Columns containing only decimal numbers and nulls sort numerically. Other columns use English text order. The chart follows the table’s sort and filter.
+
+**Export rows** starts with the current view. Uncheck any columns you want to leave out and check the row and column counts before downloading. **All loaded in original order** ignores the filter and sort but keeps your column choices.
+
+- **JSON** stores column names separately from row arrays so duplicate names survive. Values are strings or `null`, keeping empty strings distinct. Compare `total`, `loaded` and `exported` to see how much of the result you have.
+- **CSV** leaves nulls blank and adds an apostrophe before formula-like text, including headings. Import untrusted data as text to reduce the risk of [spreadsheet formula execution](https://owasp.org/www-community/attacks/CSV_Injection).
+
+Only the first 100 rows per statement are available. A filename containing `partial` means more rows matched the SQL. To find the ten highest sales across the full dataset, put `ORDER BY sold DESC LIMIT 10` in the query before running it.
+
 ## Share a query
 
 Choose **Open in playground** above to review the genre query, then **Load into editor** and **Run SQL**. To share your own example, choose **Share SQL** beside the copy icon and review the entire editor before choosing **Copy link**.
@@ -50,4 +61,4 @@ Choose **Files → Open a trusted .pga file**. The playground checks a separate 
 
 ## Limits
 
-SQL results and JSON exports include up to 100 rows per statement. The catalog refreshes outside transactions. Run `ROLLBACK` alone after a failed transaction. Reset restarts it and discards every branch and query. Reloading also clears the workspace. For persistent data, use the [local dashboard](/docs/dashboard/).
+SQL results and exports include up to 100 rows per statement. The catalog refreshes outside transactions. Run `ROLLBACK` alone after a failed transaction. Reset restarts it and discards every branch and query. Reloading also clears the workspace. For persistent data, use the [local dashboard](/docs/dashboard/).
