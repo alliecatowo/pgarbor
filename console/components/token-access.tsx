@@ -40,6 +40,7 @@ export default function TokenAccess({
     : app
       ? "/api/free/sql/access"
       : "/api/free/metrics/access";
+  const [reservation, reserve] = useState<string>();
   const [federated, federate] = useState(false);
   const [open, toggle] = useState(false);
   const [keys, set] = useState<Key[]>();
@@ -81,6 +82,11 @@ export default function TokenAccess({
         set((keys) => keys?.filter((k) => k.id !== id));
       } else {
         const data = await res.json();
+        if (data.reservation) {
+          reserve(data.reservation);
+          return;
+        }
+        reserve(undefined);
         set(data.keys);
         if (method === "POST" && data.token)
           show({ id: data.id, token: data.token });
@@ -347,7 +353,13 @@ export default function TokenAccess({
                 void sync(
                   "POST",
                   app
-                    ? { password, vercel, writable: form.has("save") }
+                    ? {
+                        password,
+                        vercel,
+                        writable: form.has("save"),
+                        reservation:
+                          preview && vercel ? reservation : undefined,
+                      }
                     : { password },
                 );
               }}
@@ -377,6 +389,41 @@ export default function TokenAccess({
                           Setup guide ↗
                         </Link>
                       </p>
+                      {preview && (
+                        <div className="grid min-w-0 gap-2 rounded-md border p-3">
+                          <strong>1. Configure the preview</strong>
+                          {reservation ? (
+                            <label>
+                              Reserved audience
+                              <Input
+                                readOnly
+                                value={
+                                  "https://pgarbor.vercel.app/api/free/sql/" +
+                                  reservation
+                                }
+                                onFocus={(e) => e.currentTarget.select()}
+                              />
+                            </label>
+                          ) : (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              disabled={busy || disabled}
+                              onClick={() =>
+                                void sync("POST", { reserve: true })
+                              }
+                            >
+                              Reserve audience
+                            </Button>
+                          )}
+                          <p>
+                            Set PGARBOR_AUDIENCE for this deployment and deploy
+                            your app. Reserving again returns the same unused
+                            value. Access stays off until you authorize.
+                          </p>
+                          <strong>2. Authorize the deployed app</strong>
+                        </div>
+                      )}
                       <label>
                         Team slug
                         <Input
@@ -435,7 +482,14 @@ export default function TokenAccess({
                 placeholder="PGArbor password"
                 required
               />
-              <Button type="submit" disabled={busy || disabled}>
+              <Button
+                type="submit"
+                disabled={
+                  busy ||
+                  disabled ||
+                  Boolean(preview && federated && !reservation)
+                }
+              >
                 {federated
                   ? "Authorize Vercel"
                   : app

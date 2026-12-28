@@ -28,6 +28,15 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
   const url = baseURL + "/api/free/sql";
   const federate = async (preview) => {
     await page.getByLabel("Use Vercel identity").check();
+    let reserved;
+    if (preview) {
+      await expect(
+        page.getByRole("button", { name: "Authorize Vercel" }),
+      ).toBeDisabled();
+      await click("Reserve audience");
+      reserved = await page.getByLabel("Reserved audience").inputValue();
+      await expect(page.getByLabel("OIDC audience")).toHaveCount(0);
+    }
     await page.getByLabel("Team slug").fill("studio");
     await page.getByLabel("Team ID", { exact: true }).fill("team_0123456789");
     await page.getByLabel("Project ID", { exact: true }).fill("prj_0123456789");
@@ -36,6 +45,7 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
     await click("Authorize Vercel");
     const audience = page.getByLabel("OIDC audience");
     await expect(audience).toBeVisible();
+    if (preview) await expect(audience).toHaveValue(reserved);
     expect(await audience.inputValue()).toMatch(
       /^https:\/\/pgarbor\.vercel\.app\/api\/free\/sql\/[a-f0-9-]{36}$/,
     );

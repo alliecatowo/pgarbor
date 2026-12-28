@@ -50,7 +50,47 @@ export async function manageTokens(request, env, owner, auth, kind) {
   if (
     request.method !== "POST" ||
     !Number.isSafeInteger(revision) ||
-    revision <= 0 ||
+    revision <= 0
+  )
+    return empty(400);
+  // Vercel needs the audience at deploy time, before it assigns a deployment ID.
+  // Repeated requests (including concurrent tabs) return the same unused ID.
+  if (body?.reserve !== undefined) {
+    if (!scoped || body.reserve !== true || Object.keys(body).length !== 1)
+      return empty(400);
+    if (!(await env.LINKS.limit({ key: "reserve:" + owner })).success)
+      return empty(429);
+    const [, reserved] = await env.DB.batch([
+      sql(
+        `INSERT OR IGNORE INTO preview_audience(preview,id)
+          SELECT id,? FROM live_preview WHERE owner=? AND id=? AND revision=?`,
+        randomUUID(),
+        owner,
+        preview,
+        revision,
+      ),
+      sql(
+        `SELECT a.id FROM preview_audience a JOIN live_preview p ON a.preview=p.id
+          WHERE p.owner=? AND p.id=? AND p.revision=?`,
+        owner,
+        preview,
+        revision,
+      ),
+    ]);
+    return reserved.results.length
+      ? Response.json(
+          { reservation: reserved.results[0].id },
+          { headers: { "cache-control": "private, no-store" } },
+        )
+      : empty(409);
+  }
+  const reservation = body?.reservation;
+  if (
+    (reservation !== undefined &&
+      (!scoped ||
+        !body.vercel ||
+        typeof reservation !== "string" ||
+        !/^[0-9a-f-]{36}$/.test(reservation))) ||
     typeof body?.password !== "string" ||
     !body.password ||
     body.password.length > 128 ||
@@ -76,7 +116,7 @@ export async function manageTokens(request, env, owner, auth, kind) {
   const token = body.vercel
     ? undefined
     : (app ? "pgas_" : "pgam_") + randomBytes(32).toString("hex");
-  const id = randomUUID();
+  const id = reservation ?? randomUUID();
   const digest = token ? hash(token) : "vercel:" + id;
   const rule = body.vercel ? JSON.stringify(body.vercel) : null;
   const statements = scoped
@@ -91,7 +131,9 @@ export async function manageTokens(request, env, owner, auth, kind) {
         sql(
           `INSERT INTO preview_sql_key(id,preview,digest,writable,vercel,expires)
       SELECT ?,id,?,?,?,min(expires,unixepoch()+86400) FROM live_preview
-      WHERE owner=? AND id=? AND revision=? AND (SELECT count(*) FROM preview_sql_key WHERE preview=?)<2 RETURNING id`,
+      WHERE owner=? AND id=? AND revision=? AND (SELECT count(*) FROM preview_sql_key WHERE preview=?)<2
+      AND (? IS NULL OR EXISTS (SELECT 1 FROM preview_audience WHERE preview=? AND id=?))
+      RETURNING id`,
           id,
           digest,
           Number(body.writable),
@@ -100,6 +142,9 @@ export async function manageTokens(request, env, owner, auth, kind) {
           preview,
           revision,
           preview,
+          reservation ?? null,
+          preview,
+          id,
         ),
         list,
       ]

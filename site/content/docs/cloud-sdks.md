@@ -136,7 +136,7 @@ fn main() -> Result<(), pgarbor_cloud::Error> {
 
 ## Vercel identity
 
-On Vercel you can skip the SQL token. [Authorize a Vercel project or preview](/docs/platform/#connect-vercel-without-a-stored-token) and set `PGARBOR_AUDIENCE` in your server configuration. Production connections last 30 days and trust every production deployment and build of the project. A preview connection trusts one deployment ID and expires with its database preview.
+On Vercel you can skip the SQL token. **For previews, reserve the audience before deploying**, then authorize the exact deployment ID. [Authorize a Vercel project or preview](/docs/platform/#connect-vercel-without-a-stored-token) and set `PGARBOR_AUDIENCE` in your server configuration. Production connections last 30 days and trust every production deployment and build of the project. A preview connection trusts one deployment ID and expires with its database preview.
 
 For Node.js, install `@vercel/oidc@6.0.8` alongside the SDK. Call this from a server function.
 

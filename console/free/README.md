@@ -2,6 +2,10 @@
 
 The Next.js console at /console opens personal projects only on the configured production host. The playground and /console?local=1 use local data. Public PR previews have no gateway credentials. The private workforce directory, organization roles and team SQL runners remain independent.
 
+## Preview workload identity
+
+Apply migration 0030 before deploying the gateway and console. Each live preview can reserve one audience before the deployment ID exists. A reservation has no access and never enters the SQL key views. The owner confirms the password and deployment ID to create a grant. A trigger consumes the reservation on successful insertion. Removing a preview cascades to any unused reservation. See [Connect Vercel](../../site/content/docs/platform.md#connect-vercel-without-a-stored-token).
+
 ## Runtime
 
 Deploy the Worker separately from Next.js with the pinned Better Auth dependencies in the console lockfile. Use a dedicated D1 database. Apply schema.sql once to an empty database. For both new and existing databases, review pending migrations with `mise exec -- wrangler d1 migrations list pgarbor-free --remote` from console/free. Apply reviewed changes with `mise exec -- wrangler d1 migrations apply pgarbor-free --remote` before deploying the Worker and then Next.js. The auth tables come from Better Auth 1.7.32 with passkeys and database rate limiting. Review schema changes before upgrading. The pilot cap is enforced by a database trigger. Each account holds at most 1 MiB of current data plus two prior images and one editor checkpoint, up to 400 MiB across the pilot before metadata and storage overhead. Migration 0001 starts history on the next changed save. The trigger runs within the update. A failed archive aborts the write. Leave the migration in place if rolling back the Worker. The authenticated user ID scopes every operation and a conditional revision check prevents stale replacement.
