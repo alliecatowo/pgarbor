@@ -1363,8 +1363,10 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
             exprs.extend(v.filter.iter());
         }
         NodeKind::ValuesScan(v) => {
-            for row in &v.rows {
-                exprs.extend(row.iter());
+            if !v.all_const {
+                for row in &v.rows {
+                    exprs.extend(row.iter());
+                }
             }
             exprs.extend(v.filter.iter());
         }

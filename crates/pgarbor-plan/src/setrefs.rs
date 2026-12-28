@@ -560,8 +560,10 @@ pub(crate) fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Resu
             each_opt(&mut n.filter, Scope::Own, f)?;
         }
         NodeKind::ValuesScan(n) => {
-            for row in n.rows.iter_mut() {
-                each_vec(row, Scope::NoRow, f)?;
+            if !n.all_const {
+                for row in n.rows.iter_mut() {
+                    each_vec(row, Scope::NoRow, f)?;
+                }
             }
             each_opt(&mut n.filter, Scope::Own, f)?;
         }
@@ -801,8 +803,10 @@ pub(crate) fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>
             out.extend(n.filter.iter());
         }
         NodeKind::ValuesScan(n) => {
-            for row in &n.rows {
-                out.extend(row.iter());
+            if !n.all_const {
+                for row in &n.rows {
+                    out.extend(row.iter());
+                }
             }
             out.extend(n.filter.iter());
         }
