@@ -645,3 +645,35 @@ label select {
     justify-content: space-between;
   }
 }
+.free-page {
+  display: grid;
+  place-items: center;
+  min-height: 100dvh;
+  padding: 20px;
+  background:
+    radial-gradient(ellipse at top left, #dfefe5, transparent 65%), #f6f8f7;
+}
+.free-card {
+  display: grid;
+  gap: 18px;
+  width: min(100%, 440px);
+  background: white;
+  padding: clamp(20px, 5vw, 36px);
+  border: 1px solid #d9e3db;
+  border-radius: 20px;
+  box-shadow: 0 16px 50px #1b4e3010;
+}
+.free-card h1 {
+  font-size: 26px;
+  font-weight: 630;
+  letter-spacing: -1px;
+}
+.free-card label {
+  display: grid;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 500;
+}
+.free-card input {
+  height: 40px;
+}

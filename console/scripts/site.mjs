@@ -125,10 +125,20 @@ try {
     await expect(page.locator("#results li").first()).toContainText("Open");
     await layout();
     await page.goto("/pricing");
-    await expect(page.getByText(/PGArbor Cloud · Coming soon/)).toBeVisible();
+    await expect(
+      page.getByText(/PGArbor Cloud · Paid plans coming soon/),
+    ).toBeVisible();
     await layout();
     await page.getByRole("link", { name: "Console", exact: true }).click();
-    await expect(page.locator(".cm-content")).toBeVisible();
+    const cloud = await page
+      .getByRole("heading", { name: "Create your account" })
+      .or(page.locator(".cm-content"))
+      .first();
+    await expect(cloud).toBeVisible();
+    if (base.hostname === "pgarbor.vercel.app")
+      await expect(
+        page.getByRole("button", { name: "Create free account" }),
+      ).toBeEnabled();
     await layout();
     await expect(page.getByRole("button", { name: "Share SQL" })).toHaveCount(
       0,

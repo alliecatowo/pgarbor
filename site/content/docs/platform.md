@@ -3,7 +3,18 @@ title = "From local to production"
 weight = 18
 +++
 
-**Use disposable development data today.** PGArbor is pre-alpha. Hosted environments are in development. Keep production data in a supported database with tested recovery.
+**Use disposable development data today.** PGArbor is pre-alpha. The free preview hosts personal database files. Managed compute remains in development. Keep production data in a supported database with tested recovery.
+
+## Create a free cloud project
+
+1. [Create an account](/console) with a username and a password of at least 15 characters. Keep your password in a password manager. Add a passkey for another way to sign in. There is no email recovery yet.
+2. Choose a project name and start empty or load **Canopy Festival**. Create a branch from the picker in the top left and run a change there.
+3. Select **Save to cloud** before leaving. This uploads one database file with all branches, snapshots and historical pages. SQL runs locally in this tab. The editor buffer, query history and open transaction are outside the saved project.
+4. Open **Projects**, sign out and sign back in. Open the database and use the branch picker to return to your work. If another tab saved first, download your edits before reopening. A stale tab cannot replace the newer version.
+
+The pilot accepts up to 100 accounts. Each account can store one project of up to 1 MiB. No card or automatic charges. Use the download button to keep your own .pga backup. For larger files, use the [local editor](/console?local=1) or [CLI](/install).
+
+**Data and deletion.** Requests pass through Vercel to a Cloudflare Worker. Cloudflare D1 stores account details, password hashes, passkey registrations, session information and the saved database. Do not upload sensitive or production data. **Delete cloud copy** removes the active database. **Delete account** requires your password and removes the account and associated project. Provider backups and logs can outlive deletion. Previously downloaded copies remain on your devices.
 
 ## One change, four environments
 
@@ -18,7 +29,7 @@ The useful handoff is a reproducible fixture. A reviewer should be able to downl
 
 ## Try the web console
 
-Open the [PGArbor console](/console). Create a branch called `ticket-price`. Under **Examples**, choose **Raise one ticket price**, then run the SQL. Choose **Compare**, select `main` and the `shows` table. The two rows show the old and new prices. The SQL runs in your browser. Refreshing clears the session.
+Open the [PGArbor console](/console?local=1). Create a branch called `ticket-price`. Under **Examples**, choose **Raise one ticket price**, then run the SQL. Choose **Compare**, select `main` and the `shows` table. The two rows show the old and new prices. The SQL runs in your browser. Refreshing clears the session.
 
 Choose **Files → Save .pga copy** before reloading to keep both branches. Verify the download and query it with the CLI.
 
@@ -69,7 +80,7 @@ Resuming removes only the project pause. The [operator's GitHub Actions rule](ht
 
 ## Review a migration before sharing
 
-Open the [SQL console](/console/) in a fresh tab and choose **Preview SQL**. Replace the example with this script to test a festival pricing change.
+Open the [SQL console](/console?local=1) in a fresh tab and choose **Preview SQL**. Replace the example with this script to test a festival pricing change.
 
 ```sql
 ALTER TABLE shows ALTER COLUMN price SET DEFAULT 17;

@@ -16,3 +16,4 @@ demo/web/pkg/
 
 # Per-machine dependency resolution for mise installations
 /.mise/locks/
+.wrangler/

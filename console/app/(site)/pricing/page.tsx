@@ -1,12 +1,15 @@
+import { headers } from "next/headers";
+import { freeOrigin } from "@/lib/free";
 import Plans from "@/components/plans";
 import Link from "next/link";
 import { Frame } from "../frame";
 export const metadata = { title: "Pricing" };
-export default function Pricing() {
+export default async function Pricing() {
+  const free = !!freeOrigin((await headers()).get("host"));
   return (
     <Frame>
       <div className="bound rates">
-        <p className="kicker">PGArbor Cloud · Coming soon</p>
+        <p className="kicker">PGArbor Cloud · Paid plans coming soon</p>
         <h1>
           Price the way
           <br />
@@ -23,6 +26,19 @@ export default function Pricing() {
           </div>
           <Link href="/install/">Install PGArbor →</Link>
         </section>
+        {free && (
+          <section className="local">
+            <div>
+              <b>Free cloud preview · $0</b>
+              <p>
+                One private project, up to 1 MiB including branches. Browser
+                SQL, manual cloud saves and .pga downloads. Limited to 100
+                accounts.
+              </p>
+            </div>
+            <Link href="/console">Start free →</Link>
+          </section>
+        )}
         <Plans />
         <div className="prose">
           <h2>What happens at the limit?</h2>

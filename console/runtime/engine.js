@@ -163,7 +163,7 @@ self.onmessage = async ({data}) => {
     }
     if (data.start) {
       await init()
-      check(exec(seed))
+      if (!data.blank) check(exec(seed))
     }
     if ((data.snapshot || data.fork || data.branch || data.compare) && transaction_status() !== 'I') {
       throw Error('Commit or roll back before changing or comparing branches.')
