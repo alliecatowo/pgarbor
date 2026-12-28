@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { ShieldCheck, Fingerprint } from "lucide-react";
 import { Button } from "./ui/button";
+import SecurityHistory from "./security-history";
 import { RecoverySettings } from "./account-recovery";
 import { LoginAddress } from "./email-login";
 import { LoginMethods } from "./github-login";
@@ -104,6 +105,7 @@ export function AccountSecurity({
               {message}
             </p>
           )}
+          <SecurityHistory owner={owner} disabled={busy} />
           <div className="grid gap-2">
             <h2 className="font-semibold">Passkeys</h2>
             {info.passkeys.map((key, i) => (

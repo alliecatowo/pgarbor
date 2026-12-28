@@ -277,6 +277,17 @@ async function handle(request, env, attribute, ctx) {
   if (headers.get("x-workspace-owner") !== owner) return reject(409);
   if (path === "/integrations")
     return integrations(request, env, auth, session);
+  if (path === "/security/events" && request.method === "GET") {
+    const { results } = await env.DB.prepare(
+      "SELECT event,strftime('%Y-%m-%dT%H:%M:%SZ',occurred,'unixepoch') AS utc,area,action,ref FROM security_event WHERE owner=? ORDER BY seq DESC LIMIT 200",
+    )
+      .bind(owner)
+      .all();
+    return Response.json(
+      { version: 1, events: results },
+      { headers: { "cache-control": "private, no-store" } },
+    );
+  }
   if (path === "/security/session" && request.method === "POST") {
     if (headers.get("content-type") !== "application/json") return reject(415);
     const body = await request.json().catch(() => null);

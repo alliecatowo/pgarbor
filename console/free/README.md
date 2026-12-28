@@ -10,6 +10,12 @@ Set independent random Worker secrets AUTH_SECRET and GATEWAY. Set PGARBOR_FREE_
 
 Usernames are mapped to internal addresses under users.pgarbor.invalid. Never deliver email to those addresses or auto-link another identity by username. Optional email sign-in keeps a separate, explicitly verified address on personal accounts. Existing workplace OIDC is configured in the [tenant guide](../README.md). Issuing Login with PGArbor tokens to third-party apps still requires client registration, consent, revocation and a separate issuer.
 
+## Personal security history
+
+Apply migration 0028 before deploying the gateway and console. Database triggers record changes in the source transaction and retain 200 rows per personal owner. The account owns the history across project deletion. The session-scoped GET at `/api/free/security/events` also requires the workspace owner header. Its public projection omits global sequence numbers and owner IDs. Keep action labels fixed. Never copy credential values, names or untrusted content into them.
+
+Run `mise exec -- node console/scripts/security-history-check.mjs` to check storage, authorization, isolation, cascade handling and pruning. Run the mobile export test with the local gateway through `mise exec -- node console/scripts/email-login-browser.mjs` after `mise run site`. A gateway rollback leaves recording active. This history has no independent retention or tamper evidence.
+
 ## Integration incident response
 
 Apply migration 0027 before deploying the gateway and site. The [owner workflow](../../site/content/docs/platform.md#pause-integrations-during-an-incident) blocks external SQL, monitoring, GitHub workflow access and backup delivery. A pause belongs to the saved workspace. Its review ID changes on every new grant. Deleting the workspace clears the pause along with its credentials. Browser and team authorization remain separate.

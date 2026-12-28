@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { chromium, expect } from "@playwright/test";
 import { randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { cleanup } from "./cloud-test-cleanup.mjs";
 const baseURL = process.argv[2] || "http://localhost:8149";
 if (!["http://localhost:8149", "https://pgarbor.vercel.app"].includes(baseURL))
@@ -64,7 +65,50 @@ try {
   await click("Sign in");
   await click("Account security");
   await page.getByText(/No active code/).waitFor();
-  console.log("Mobile recovery, signed-out reset and fresh sign-in passed");
+  await click("Security history");
+  const history = page.getByRole("dialog");
+  await expect(
+    history.getByText("Password changed", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    history.getByText("Session started", { exact: true }).first(),
+  ).toBeVisible();
+  await history.getByLabel("Filter security history").selectOption("Identity");
+  await expect(
+    history.getByText("Session started", { exact: true }),
+  ).toHaveCount(0);
+  expect(
+    await history.evaluate((d) => d.scrollWidth <= d.clientWidth + 1),
+  ).toBe(true);
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    history.getByRole("button", { name: /Export JSON/ }).click(),
+  ]);
+  const raw = await readFile(await download.path(), "utf8");
+  await download.delete();
+  const report = JSON.parse(raw);
+  expect(report.area).toBe("Identity");
+  expect(report.events.every((row) => row.area === "Identity")).toBe(true);
+  expect(report.events.map((row) => row.action)).toEqual(
+    expect.arrayContaining([
+      "Password changed",
+      "Recovery code added",
+      "Recovery code removed",
+    ]),
+  );
+  for (const secret of [username, code, password, newPassword])
+    expect(raw.includes(secret)).toBe(false);
+  const [guide] = await Promise.all([
+    page.waitForEvent("popup"),
+    history.getByRole("link", { name: /investigate/ }).click(),
+  ]);
+  await expect(guide.locator("#review-security-history")).toHaveText(
+    "Review security history",
+  );
+  await guide.close();
+  console.log(
+    "Mobile recovery, fresh sign-in, filtered security history and private export passed",
+  );
 } finally {
   try {
     if (created) {

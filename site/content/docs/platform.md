@@ -40,6 +40,26 @@ Passkeys, linked sign-in methods, app tokens and automation credentials keep wor
 
 **Lost the code too?** Try an enrolled passkey, linked GitHub account or another active session to download your database. A backup can be [opened locally](/console/recovery) without the password to your PGArbor account. The recovery code cannot decrypt encrypted backups. Keep the separate age key.
 
+### Review security history
+
+Open [Projects](/console) → **Account security → Security history** to investigate a change to your personal account. The newest event appears first. Choose **Refresh** for current records. Times are in UTC. Select a category to narrow the list.
+
+| Category | Changes recorded |
+| --- | --- |
+| Identity | Password setup and changes, recovery codes, passkeys, GitHub linking and verified email sign-in |
+| Sessions | Browser sessions created or removed, including rotation during password changes |
+| Integrations | Pauses, resumes and changes to project or preview SQL access, Vercel grants, monitoring tokens, GitHub workflows and scheduled backup connections |
+| Sharing | Changes to organizations and teams you own, invitations, editor grants, shared saves and preview review access |
+| Project | Creation and deletion of your cloud project |
+
+**Investigate an unfamiliar event.** Compare a grant’s eight-character reference with the prefix in **Integrations**. A reference identifies a grant for comparison and cannot authenticate a request. If necessary, [pause integrations](#pause-integrations-during-an-incident) before rotating credentials. Check **Active sessions**, sign out unfamiliar devices and review linked accounts. For sharing changes, inspect current membership in **Organizations & teams**. Check **Activity** separately for recent Cloud SQL outcomes.
+
+**Export JSON** saves all matching retained events, including older entries you haven’t expanded. Select **All** first for a complete copy. Each event includes a stable random event ID, UTC timestamp, category, action and optional short reference. Use the event ID to deduplicate overlapping downloads. Keep exports private.
+
+The rolling history retains up to 200 events per personal account starting when recording was enabled. It survives project deletion. Deleting your account clears its history. Downloaded copies remain with you. Cleanup can remove several grants at once, and removal time can differ from expiry. A project deletion can clear multiple grants with one project event.
+
+History records successful state changes. It omits failed attempts, actor attribution, email addresses, token values, IP addresses, repository names and SQL text. It cannot establish who performed an action or serve as an immutable compliance archive. Workplace sign-in records belong with your identity provider.
+
 ### Organization sign-in
 
 The hosted preview supports operator-configured OpenID Connect providers. **Sign in with SSO** appears when a provider has been configured. Ask your administrator for the organization sign-in code. A team invitation code serves a different purpose and expires after 15 minutes.
@@ -109,7 +129,7 @@ Open **Projects → Integrations** in the [console](/console) to review external
 
 1. **Contain access.** Select **Pause integrations**, enter your PGArbor password and choose **Confirm pause**. Look for **Paused since**. The pause persists across sign-outs and new saves. If the project changed, reload Projects and check the status before trying again.
 2. **Review credentials.** Revoke suspect SQL tokens, Vercel grants and monitoring tokens in the panel. Check **GitHub Actions** and **Back up & verify** for repository and backup access. Revoking a repository deletes its linked PR previews. Download any previews you need first. You can replace grants during a pause.
-3. **Review people separately.** Browser sessions and team access remain active. Check **Account security** for unfamiliar sessions and sign-in methods. Inspect **Organizations & teams** for unexpected members. If needed, [reset your password](#recover-a-forgotten-password). Password changes alone leave integrations configured.
+3. **Review people separately.** Check [security history](#review-security-history) for unfamiliar access changes. Browser sessions and team access remain active. Check **Account security** for unfamiliar sessions and sign-in methods. Inspect **Organizations & teams** for unexpected members. If needed, [reset your password](#recover-a-forgotten-password). Password changes alone leave integrations configured.
 4. **Restore access.** Choose **Refresh access**. Confirm each remaining grant, select **Resume integrations** and enter your password. A new grant added after your review requires another refresh. All unexpired grants resume together. Revoked grants stay revoked.
 
 | During a pause | What to expect |
