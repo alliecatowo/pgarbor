@@ -448,6 +448,9 @@ fn eval_hashed_any(ex: &mut Executor, sp: &SubPlanRef, args: Vec<Datum>, test: &
     if complete && rows.full.contains(&key) {
         return Ok(Datum::Bool(true));
     }
+    if sp.unknown_eq_false {
+        return Ok(Datum::Bool(false));
+    }
     // No row is equal; the result is NULL when a NULL is all that keeps some row from being equal. A
     // complete row can only be such a row when the test value itself has a NULL (PG `findPartialMatch`).
     let unknown = rows.partial.iter().any(|r| may_equal(&key, r))
@@ -554,7 +557,8 @@ fn eval_quantified(
     } else {
         drive_subplan(ex, idx, args, |ex, r| quant_step(ex, sp, &tys, &test, &r, is_all, &mut st))?;
     }
-    Ok(quant_result(&st, is_all))
+    let result = quant_result(&st, is_all);
+    Ok(if sp.unknown_eq_false && result.is_null() { Datum::Bool(false) } else { result })
 }
 
 #[cfg(test)]
@@ -621,7 +625,7 @@ mod tests {
     }
 
     fn sub_ref(kind: SubLinkKind) -> SubPlanRef {
-        SubPlanRef { plan_id: 0, kind, test: None, ops: Vec::new(), eq_ops: Vec::new(), args: Vec::new(), use_hash: false }
+        SubPlanRef { plan_id: 0, kind, test: None, ops: Vec::new(), eq_ops: Vec::new(), args: Vec::new(), use_hash: false, unknown_eq_false: false }
     }
 
     /// Run `f` with a fresh executor over an in-memory transaction and the bootstrapped catalog.
@@ -828,6 +832,7 @@ mod tests {
             eq_ops: Vec::new(),
             args: Vec::new(),
             use_hash: false,
+            unknown_eq_false: false,
         };
         let (a, b, c) = with_exec(|ex| {
             ex.rt.subplans.push(sub_rt(
@@ -870,6 +875,7 @@ mod tests {
             eq_ops: Vec::new(),
             args: Vec::new(),
             use_hash: false,
+            unknown_eq_false: false,
         };
         let r = with_exec(|ex| {
             ex.rt.subplans.push(sub_rt(RowsOp::boxed(Vec::new(), &pulled, &rescans), SubLinkKind::All, false, Volatility::Volatile));
@@ -898,6 +904,7 @@ mod tests {
             eq_ops: Vec::new(),
             args: Vec::new(),
             use_hash: false,
+            unknown_eq_false: false,
         };
         with_exec(|ex| {
             ex.rt.subplans.push(sub_rt(

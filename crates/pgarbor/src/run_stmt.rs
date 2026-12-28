@@ -383,6 +383,19 @@ impl Session {
         let queued = self.pending_notices.len();
         let result = loop {
             attempt += 1;
+            // After repeated optimistic retries under heavy concurrent DDL churn, take the
+            // database DDL lock for this attempt before beginning the statement snapshot so a
+            // slower bind/plan cycle (such as CTAS with GROUP BY CUBE) cannot be starved out by
+            // fast unrelated DDL commits.
+            if attempt >= 8
+                && self.block == BlockState::Started
+                && self.read_committed()
+                && statement_needs_snapshot(raw)
+                && self.txn.as_ref().is_some_and(|t| !t.holds_key(catalog_lock_keys()[0]))
+            {
+                let key = catalog_lock_keys()[0];
+                self.live_txn()?.lock_key(key, LockMode::ForUpdate, WaitPolicy::Block)?;
+            }
             // Only the last attempt's notices are reported.
             notices.clear();
             self.pending_notices.truncate(queued);

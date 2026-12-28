@@ -97,13 +97,23 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
     // the rows inserted so far; a query that calls one runs beside the inserts (`insert_beside_nested`).
     let before = cx.se.env.snapshot().clone();
     let beside = plan.is_some_and(|p| calls_volatile_function(cx, p));
-    let spooled = match plan {
-        Some(p) if bound.with_data && !existed && !beside => Some(spool_query_rows(&mut *cx, p)?),
-        _ => None,
+    let spooled = if let Some(p) = plan.filter(|_| bound.with_data && !existed && !beside) {
+        // Lock the source relations before creating the target table (preserving the DDL lock order),
+        // then create the target table before spooling query rows so concurrent unrelated DDL cannot
+        // repeatedly force a full restart of an expensive query (PG `intorel_startup`).
+        lock_ctas_query_relations(&mut *cx, p)?;
+        ddl_table::exec_create_table(&mut *cx, spec)?;
+        let after = cx.se.env.snapshot().clone();
+        cx.se.env = cx.se.env.with_snapshot(before.clone());
+        let spool = spool_query_rows(&mut *cx, p);
+        cx.se.env = cx.se.env.with_snapshot(after);
+        Some(spool?)
+    } else {
+        // Creates the table, or (IF NOT EXISTS and already present) skips it and queues the NOTICE. Any
+        // other existing relation fails here with 42P07.
+        ddl_table::exec_create_table(&mut *cx, spec)?;
+        None
     };
-    // Creates the table, or (IF NOT EXISTS and already present) skips it and queues the NOTICE. Any
-    // other existing relation fails here with 42P07.
-    ddl_table::exec_create_table(&mut *cx, spec)?;
     if existed {
         return Ok(ExecResult::command("CREATE TABLE AS"));
     }
@@ -566,6 +576,37 @@ fn insert_query_rows(
 fn calls_volatile_function(cx: &ExecContext, plan: &Plan) -> bool {
     let snapshot = cx.se.env.snapshot();
     plan.deps.functions.iter().any(|f| snapshot.function(*f).is_some_and(|f| f.volatility == FuncVolatility::Volatile))
+}
+
+/// Acquire `AccessShare` locks on every user relation (and its live indexes) referenced by `plan`
+/// before creating the CTAS target table, keeping tables before indexes to match the global lock order.
+fn lock_ctas_query_relations(cx: &mut ExecContext, plan: &Plan) -> Result<()> {
+    let snap = cx.se.env.snapshot().clone();
+    let mut table_oids: Vec<Oid> = plan
+        .deps
+        .relations
+        .iter()
+        .chain(&plan.partitioned)
+        .copied()
+        .filter(|&oid| oid >= pgarbor_common::FIRST_NORMAL_OID && snap.relation(oid).is_some())
+        .collect();
+    table_oids.sort_unstable();
+    table_oids.dedup();
+    for oid in &table_oids {
+        crate::rel_locks::lock_relation(cx, *oid, pgarbor_core::locks::LockMode::AccessShare)?;
+    }
+    let mut index_oids: Vec<Oid> = table_oids
+        .iter()
+        .flat_map(|&oid| snap.indexes_of(oid))
+        .filter(|i| i.state != pgarbor_catalog::model::IndexState::Dead)
+        .map(|i| i.oid)
+        .collect();
+    index_oids.sort_unstable();
+    index_oids.dedup();
+    for oid in index_oids {
+        crate::rel_locks::lock_relation(cx, oid, pgarbor_core::locks::LockMode::AccessShare)?;
+    }
+    Ok(())
 }
 
 /// [`insert_query_rows`] into a relation this command has just made. The query keeps reading the catalog

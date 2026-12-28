@@ -686,4 +686,5 @@ mod wave14_14f;
 mod wave14_14g;
 mod wave14_14h;
 mod wave19_cic_perf;
+mod wave20_ctas_prune;
 mod pgvector;

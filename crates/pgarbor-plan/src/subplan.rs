@@ -425,10 +425,11 @@ fn plan_one_sublink_with_top(
     // A sub-plan whose parameters all come from enclosing levels is still an InitPlan (indirectly correlated).
     let unrelated = corr.args.iter().all(|a| matches!(&a.kind, ExprKind::Column(c) if c.levels_up > 0));
     let is_initplan = unrelated;
-    // PG `make_subplan` + `convert_EXISTS_to_ANY`: for a simple correlated EXISTS in a top-level qual
-    // context where NULL and FALSE are interchangeable, also evaluate converting it to an uncorrelated
-    // hashed ANY subplan and pick the cheaper one (preserving PG's SubPlan numbering when ANY wins).
-    if kind == SubLinkKind::Exists && top_qual && !is_initplan {
+    // PG `make_subplan` + `convert_EXISTS_to_ANY`: for a simple correlated EXISTS, also evaluate
+    // converting it to an uncorrelated hashed ANY subplan with `unknown_eq_false = true` (NULL
+    // behaves as FALSE, matching EXISTS even outside top-level quals) and pick the cheaper one
+    // (preserving PG's SubPlan numbering when ANY wins).
+    if kind == SubLinkKind::Exists && !is_initplan {
         if let Some(simple_exists) = &tested {
             if let Some(hashed_any) = try_exists_to_any(
                 st,
@@ -536,7 +537,7 @@ fn plan_one_sublink_with_top(
         is_initplan,
         volatility: corr.volatility,
     });
-    let sub = SubPlanRef { plan_id: id, kind, test, ops, eq_ops, args: corr.args, use_hash };
+    let sub = SubPlanRef { plan_id: id, kind, test, ops, eq_ops, args: corr.args, use_hash, unknown_eq_false: false };
     Ok(BoundExpr::new(ExprKind::SubPlan(Box::new(sub)), ty))
 }
 
@@ -1011,6 +1012,7 @@ fn try_exists_to_any(
         eq_ops: Vec::new(),
         args: Vec::new(),
         use_hash: true,
+        unknown_eq_false: true,
     };
     Ok(Some(BoundExpr::new(ExprKind::SubPlan(Box::new(sub)), ty)))
 }
@@ -1446,6 +1448,7 @@ mod tests {
                 eq_ops: Vec::new(),
                 args: vec![col(2, 5, 3)],
                 use_hash: false,
+                unknown_eq_false: false,
             })),
             TypeId::BOOL,
         );
@@ -1684,7 +1687,7 @@ mod tests {
     }
 
     #[test]
-    fn not_exists_is_never_converted_to_hashed_any() -> PgResult<()> {
+    fn not_exists_converts_to_hashed_any_with_unknown_eq_false() -> PgResult<()> {
         let env = two_tables()?;
         let q = bind_query(&env, "select a from t where not exists(select 1 from u where u.a = t.d)")?;
         let w = match q.as_select().and_then(|s| s.where_.clone()) {
@@ -1700,9 +1703,10 @@ mod tests {
             Some(sp) => sp,
             None => return Err(PgError::internal("no SubPlan produced")),
         };
-        assert_eq!(sp.kind, SubLinkKind::Exists);
-        assert!(!sp.use_hash);
-        assert_eq!(st.subplans[0].plan_num, 0);
+        assert_eq!(sp.kind, SubLinkKind::Any);
+        assert!(sp.use_hash);
+        assert!(sp.unknown_eq_false);
+        assert_eq!(st.subplans[0].plan_num, 1);
         Ok(())
     }
 

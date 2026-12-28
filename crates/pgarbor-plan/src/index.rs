@@ -2679,6 +2679,7 @@ mod tests {
                 eq_ops: Vec::new(),
                 args,
                 use_hash: false,
+                unknown_eq_false: false,
             };
             BoundExpr::new(ExprKind::SubPlan(Box::new(sub)), TypeId::INT4)
         };
@@ -2697,6 +2698,7 @@ mod tests {
                 eq_ops: Vec::new(),
                 args: vec![outer_col],
                 use_hash: false,
+                unknown_eq_false: false,
             })),
             TypeId::BOOL,
         );

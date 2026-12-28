@@ -1193,6 +1193,7 @@ mod tests {
                     eq_ops: Vec::new(),
                     args,
                     use_hash: false,
+                    unknown_eq_false: false,
                 })),
                 TypeId::INT4,
             )
