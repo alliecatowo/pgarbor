@@ -360,6 +360,21 @@ GROUP BY e.name;
 
 Expect one row for **Moonlight Sessions** with **3 tickets** and **$85** in revenue. Invite a reviewer to verify the total or delete the preview when you finish.
 
+#### Review a refund migration
+
+Start with the two ticket files above saved in a development project. Open a new PR that adds [003-refunds.sql](https://raw.githubusercontent.com/alliecatowo/pgarbor/main/console/examples/003-refunds.sql) to your repository. The file records one full refund against ticket 101 and keeps the original sale.
+
+[Import the file](#import-files-from-github) from that PR into its preview. Test and save it on `main`, then request a team review with the receipt included. Ask the reviewer to run this reconciliation query.
+
+```sql
+SELECT count(*) AS tickets, sum(t.price_usd) AS net_usd
+FROM arbor_tickets t
+LEFT JOIN arbor_refunds r ON r.ticket_id = t.id
+WHERE r.ticket_id IS NULL;
+```
+
+Expect **2 tickets** and **$60** after the $25 refund. The original sales table still holds all three purchases. Try inserting another refund for ticket 101. The primary key rejects a second refund. After approval, [check the reviewed commit](#check-approved-migrations) before merging. The sample GitHub check verifies the receipt, team decisions and a SQL probe. To enforce the $60 total in CI, put this query and its expected values in the trusted workflow on main.
+
 ### Import files from GitHub
 
 With an active [PR preview](#database-previews), you can send selected migrations from a private or public repository to the project owner. GitHub Actions reads the files. PGArbor never receives your GitHub repository token.
