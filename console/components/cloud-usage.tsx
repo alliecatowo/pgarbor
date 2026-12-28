@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
 import { useState } from "react";
+import CloudCapacity from "./cloud-capacity";
 import { ChartColumn, Download, RefreshCw } from "lucide-react";
 import { Button } from "./ui/button";
 import {
@@ -408,6 +409,7 @@ export default function CloudUsage({
 }) {
   const [open, toggle] = useState(false);
   const [data, set] = useState<Usage>();
+  const [planning, plan] = useState(false);
   const [error, fail] = useState(false);
   const [busy, lock] = useState(false);
   async function refresh() {
@@ -428,6 +430,7 @@ export default function CloudUsage({
         variant="outline"
         disabled={disabled || busy}
         onClick={() => {
+          plan(false);
           toggle(true);
           void refresh();
         }}
@@ -443,21 +446,57 @@ export default function CloudUsage({
               Free plan · $0 due · Daily reset at midnight UTC
             </DialogDescription>
           </DialogHeader>
-          <Button
-            className="justify-self-start"
-            size="sm"
-            variant="ghost"
-            disabled={busy}
-            onClick={() => void refresh()}
+          <div
+            role="group"
+            aria-label="Usage view"
+            className="flex gap-1 flex-wrap"
           >
-            <RefreshCw />
-            Refresh usage
-          </Button>
+            <Button
+              size="sm"
+              variant={planning ? "outline" : "default"}
+              aria-pressed={!planning}
+              onClick={() => plan(false)}
+            >
+              History
+            </Button>
+            <Button
+              size="sm"
+              variant={planning ? "default" : "outline"}
+              aria-pressed={planning}
+              onClick={() => plan(true)}
+            >
+              Plan capacity
+            </Button>
+          </div>
+          {(!planning || error) && (
+            <Button
+              className="justify-self-start"
+              size="sm"
+              variant="ghost"
+              disabled={busy}
+              onClick={() => void refresh()}
+            >
+              <RefreshCw />
+              Refresh usage
+            </Button>
+          )}
           {busy && <p role="status">Loading usage…</p>}
           {error && (
             <p role="alert">Could not load usage. Refresh or sign in again.</p>
           )}
-          {data && <Report data={data} />}
+          {data && (
+            <>
+              <div
+                hidden={planning}
+                className={planning ? "hidden" : "grid grid-cols-1 gap-4"}
+              >
+                <Report data={data} />
+              </div>
+              <div hidden={!planning}>
+                <CloudCapacity data={data} />
+              </div>
+            </>
+          )}
         </DialogContent>
       </Dialog>
     </>

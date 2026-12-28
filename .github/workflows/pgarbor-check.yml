@@ -19,6 +19,10 @@ on:
         description: Saved preview revision
         required: true
         type: string
+      approved_head:
+        description: Optional full PR SHA to require a team-approved migration receipt
+        required: false
+        type: string
 permissions: {}
 jobs:
   query:
@@ -28,9 +32,12 @@ jobs:
     timeout-minutes: 3
     permissions:
       id-token: write
+      pull-requests: read
     steps:
       - name: Test an isolated SQL batch and verify single-use access
         env:
+          APPROVED_HEAD: ${{ inputs.approved_head }}
+          GH_TOKEN: ${{ github.token }}
           NUMBER: ${{ inputs.number }}
           PREVIEW: ${{ inputs.preview }}
           REVISION: ${{ inputs.revision }}
@@ -45,9 +52,23 @@ jobs:
           if (![number, revision].every(n => Number.isSafeInteger(n) && n > 0) ||
               !/^[a-f0-9-]{36}$/.test(preview)) throw Error("Invalid preview target");
           if (!/^[a-f0-9-]{36}$/.test(connection)) throw Error("Invalid connection ID");
+          const approvedHead = process.env.APPROVED_HEAD || undefined;
+          if (approvedHead && !/^[a-f0-9]{40}$/.test(approvedHead)) throw Error("Use the full approved PR head SHA");
+          async function confirmHead() {
+            if (!approvedHead) return;
+            const response = await fetch("https://api.github.com/repos/" + process.env.GITHUB_REPOSITORY + "/pulls/" + number, {
+              headers: { authorization: "Bearer " + process.env.GH_TOKEN }, redirect: "error"
+            });
+            if (!response.ok) throw Error("Could not read the PR");
+            const { base, head, state } = await response.json();
+            if (state !== "open" || base.ref !== "main" || String(base.repo.id) !== process.env.GITHUB_REPOSITORY_ID ||
+                head.repo?.id !== base.repo.id || head.sha !== approvedHead)
+              throw Error("Expected the open same-repository PR to main at the approved commit");
+          }
+          await confirmHead();
           const endpoint = "https://pgarbor.vercel.app/api/free/github/check";
           const url = new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL);
-          url.searchParams.set("audience", endpoint + "#" + [connection, number, preview, revision].join("/"));
+          url.searchParams.set("audience", endpoint + "#" + [connection, number, preview, revision].join("/") + (approvedHead ? "/approved/" + approvedHead : ""));
           const identity = await fetch(url, {
             headers: { authorization: "Bearer " + process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN },
             redirect: "error"
@@ -59,12 +80,16 @@ jobs:
           const send = () => fetch(endpoint, {
             method: "POST", redirect: "error",
             headers: { authorization: "Bearer " + value, "content-type": "application/json" },
-            body: JSON.stringify({ connection, number, preview, revision, sql })
+            body: JSON.stringify({ connection, number, preview, revision, sql, approvedHead })
           });
           const result = await send();
+          if (approvedHead && result.status === 409)
+            throw Error("Check the preview revision, receipt commit, active approvals and connection.");
           if (!result.ok) throw Error("Cloud SQL returned HTTP " + result.status);
           const data = await result.json();
-          if (data.revision !== revision || data.results.at(-1)?.rows?.[0]?.[0] !== "42") throw Error("Wrong SQL result");
+          if (data.approvedHead !== approvedHead || data.revision !== revision || data.results.at(-1)?.rows?.[0]?.[0] !== "42") throw Error("Wrong SQL result");
           if ((await send()).status !== 403) throw Error("Expected token reuse to fail");
+          await confirmHead();
+          if (approvedHead) console.log("Verified team approval for PR #" + number + " at " + approvedHead + " on preview revision " + revision);
           console.log("Cloud SQL succeeded and rejected token reuse.");
           JS

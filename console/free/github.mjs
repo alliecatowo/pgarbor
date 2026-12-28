@@ -124,7 +124,13 @@ export async function verifyJob(
     rule.id +
     (backup === "confirm" ? "/confirm" : "") +
     (check
-      ? "/" + check.number + "/" + check.preview + "/" + check.revision
+      ? "/" +
+        check.number +
+        "/" +
+        check.preview +
+        "/" +
+        check.revision +
+        (check.approvedHead ? "/approved/" + check.approvedHead : "")
       : "");
   try {
     const { payload: p } = await jwtVerify(token, keys, {
@@ -223,6 +229,9 @@ export async function job(request, env, query, attribute) {
         input.sql.length > 8192 ||
         (check &&
           (!uuid(input.preview) ||
+            (input.approvedHead !== undefined &&
+              (typeof input.approvedHead !== "string" ||
+                !/^[0-9a-f]{40}$/.test(input.approvedHead))) ||
             !Number.isSafeInteger(input.revision) ||
             input.revision < 1 ||
             !Number.isSafeInteger(input.number) ||
@@ -230,7 +239,10 @@ export async function job(request, env, query, attribute) {
         Object.keys(input).some(
           (k) =>
             !["connection", "sql"].includes(k) &&
-            !(check && ["number", "preview", "revision"].includes(k)),
+            !(
+              check &&
+              ["number", "preview", "revision", "approvedHead"].includes(k)
+            ),
         ))
   )
     return deny(400);
@@ -293,6 +305,7 @@ export async function job(request, env, query, attribute) {
       repository: rule.repository,
       connection: rule.id,
       check: check ? rule.id : undefined,
+      approvedHead: check ? input.approvedHead : undefined,
       number: input.number,
     },
     undefined,

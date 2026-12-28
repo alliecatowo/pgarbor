@@ -2,6 +2,8 @@
 "use client";
 import { useState } from "react";
 import { MessageSquare, RefreshCw } from "lucide-react";
+import { approvalCheck } from "@/lib/preview-check";
+import { CopyReviewLink } from "./review-link";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import type { Directory } from "./cloud-teams";
@@ -75,6 +77,7 @@ export function ReviewAccess({
     data?.reviews.filter(
       (r) => r.preview === preview.id && r.revision === preview.revision,
     ) ?? [];
+  const check = approvalCheck(preview, reviews);
   const members =
     data?.members.filter(
       (m) =>
@@ -119,6 +122,23 @@ export function ReviewAccess({
             They can copy results. Saving any change ends all reviews and
             removes feedback.
           </p>
+          {check && (
+            <div className="grid gap-2 min-w-0 rounded-lg border bg-slate-50 p-3">
+              <strong>Check approved migrations</strong>
+              <span>{check.message}</span>
+              {check.command && (
+                <ApprovedCommand key={check.command} command={check.command} />
+              )}
+              <a
+                className="underline"
+                target="_blank"
+                rel="noreferrer"
+                href="/docs/platform/#check-approved-migrations"
+              >
+                Set up the GitHub check ↗
+              </a>
+            </div>
+          )}
           {reviews.map((r) => (
             <div
               key={r.id}
@@ -134,6 +154,7 @@ export function ReviewAccess({
                   ? " · " + new Date(r.reviewed * 1000).toLocaleString()
                   : ""}
               </span>
+              <CopyReviewLink review={r} />
               {r.note && <p className="whitespace-pre-wrap">{r.note}</p>}
               <Button
                 variant="outline"
@@ -290,5 +311,28 @@ export function ReviewDecision({
         </p>
       )}
     </section>
+  );
+}
+
+function ApprovedCommand({ command }: { command: string }) {
+  const [label, set] = useState("Copy approval check");
+  return (
+    <>
+      <code className="break-all text-xs">{command}</code>
+      <Button
+        size="sm"
+        variant="outline"
+        onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(command);
+            set("Command copied");
+          } catch {
+            set("Select the command above");
+          }
+        }}
+      >
+        {label}
+      </Button>
+    </>
   );
 }

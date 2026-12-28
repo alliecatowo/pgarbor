@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import "./capacity-check.mjs";
 import { chromium, expect } from "@playwright/test";
 import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -52,6 +53,31 @@ try {
   await page.getByRole("link", { name: "Workspace", exact: true }).click();
   await click("Usage");
   await expect(page.getByRole("dialog")).toContainText("118 of 120");
+  await click("Plan capacity");
+  const planner = page.getByRole("region", { name: "Capacity planner" });
+  await expect(planner).toContainText("No full UTC days yet");
+  await expect(planner).toContainText("Fill in missing estimates");
+  await expect(planner.getByLabel("Compute hours")).toHaveValue("");
+  await planner.getByLabel("Compute hours").fill("2");
+  await planner.getByLabel("Outbound (GB)").fill("0.5");
+  await expect(planner).toContainText("Builder fits this scenario");
+  await planner.getByLabel("Organization members").fill("3");
+  await click("Yearly");
+  await expect(planner).toContainText("Team fits this scenario");
+  await expect(planner).toContainText("$290");
+  await expect(planner).toContainText("Checkout is disabled");
+  expect(
+    await page
+      .getByRole("dialog")
+      .evaluate((d) => d.scrollWidth <= d.clientWidth + 1),
+  ).toBe(true);
+  await click("Reset estimates");
+  await expect(planner.getByLabel("Compute hours")).toHaveValue("");
+  await click("History");
+  await expect(planner).toBeHidden();
+  console.log(
+    "Mobile capacity estimates, plan fit, annual prices and reset passed",
+  );
   const [report] = await Promise.all([
     page.waitForEvent("download"),
     click("Export 31 days"),
@@ -70,6 +96,50 @@ try {
     "Export usage to Databricks",
   );
   await guide.close();
+  if (baseURL === "http://localhost:8149") {
+    // Replay a prior month locally without changing the disposable user's ledger.
+    await page.route("**/api/free/usage", async (route) => {
+      const original = await route.fetch();
+      const json = await original.json();
+      await route.fulfill({
+        response: original,
+        json: {
+          ...json,
+          today: "2028-03-03",
+          since: "2028-02-01",
+          transfer_start: "2028-02-01",
+          used: 0,
+          recorded_today: 0,
+          requests: [
+            {
+              day: "2028-02-29",
+              scope: "project",
+              requests: 75,
+              timed: 75,
+              wall_ms: 36000,
+              cpu_ms: 1200,
+            },
+          ],
+          transfers: [{ day: "2028-02-29", scope: "file", bytes: 500000000 }],
+          samples: [],
+        },
+      });
+    });
+    await click("Refresh usage");
+    await click("Plan capacity");
+    await expect(planner).toContainText("No sampled day exceeds");
+    await expect(planner.getByLabel("Compute hours")).toHaveValue("0.01");
+    await click("2×");
+    await expect(planner).toContainText("1 of 30 days would exceed");
+    await expect(planner.getByLabel("Compute hours")).toHaveValue("0.02");
+    await expect(planner.getByLabel("Outbound (GB)")).toHaveValue("1");
+    await click("10×");
+    await expect(planner).toContainText("Team fits this scenario");
+    await expect(planner.getByLabel("Outbound (GB)")).toHaveValue("5");
+    console.log(
+      "Mobile historical usage replay, free cap pressure and projected plan change passed",
+    );
+  }
   await page.keyboard.press("Escape");
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
     320,

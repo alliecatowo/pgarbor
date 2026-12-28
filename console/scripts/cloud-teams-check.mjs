@@ -22,7 +22,9 @@ expect(
   ).ok,
 ).toBe(true);
 expect(JSON.parse(fork_branch("review", "main")).ok).toBe(true);
-const browser = await chromium.launch({ channel: "chrome" });
+const browser = await chromium.launch({
+  channel: process.env.CHROME_CHANNEL || "chrome",
+});
 const password = randomBytes(18).toString("hex");
 const origin = { origin: baseURL };
 const clients = [];
@@ -33,9 +35,10 @@ try {
       viewport: { width: 390, height: 844 },
     });
     const api = ctx.request;
+    const username = "sql" + randomBytes(7).toString("hex");
     const signup = await api.post("/api/free/sign-up/email", {
       headers: origin,
-      data: { username: "sql" + randomBytes(7).toString("hex"), password },
+      data: { username, password },
     });
     expect(signup.ok()).toBe(true);
     clients.push(ctx);
@@ -56,7 +59,7 @@ try {
     const post = (data) => api.post("/api/free/teams", { headers, data });
     const list = async () =>
       (await api.get("/api/free/teams", { headers })).json();
-    return { page, api, click, headers, post, list };
+    return { page, api, click, headers, post, list, username };
   }
   const a = await signup(),
     b = await signup();
@@ -151,6 +154,41 @@ try {
         await b.api.get("/api/free/previews?id=" + review.preview, { headers })
       ).status(),
     ).toBe(404);
+    await a.page.evaluate(() => {
+      Object.defineProperty(navigator, "clipboard", {
+        value: {
+          writeText: async (text) => {
+            window.reviewLink = text;
+          },
+        },
+      });
+    });
+    await a.click("Copy review link");
+    const link = await a.page.evaluate(() => window.reviewLink);
+    expect(link).toBe(baseURL + "/console#review=" + review.id);
+    const wrong = await a.page.context().newPage();
+    await wrong.goto(link);
+    await expect(wrong.getByText(/This review ended or belongs/)).toBeVisible();
+    await expect(wrong.getByText("checkout")).toHaveCount(0);
+    await wrong.close();
+    await b.page.context().clearCookies();
+    await b.page.goto("about:blank");
+    await b.page.goto(link);
+    await expect(
+      b.page.getByRole("heading", { name: "Sign in to review" }),
+    ).toBeVisible();
+    await b.page.getByLabel("Username", { exact: true }).fill(b.username);
+    await b.page.getByLabel("Password", { exact: true }).fill(password);
+    await b.click("Sign in");
+    await expect(b.page.getByText("Migration receipt included")).toBeVisible();
+    await expect(b.page.getByText("Revision 2", { exact: true })).toBeVisible();
+    await expect(b.page.getByText("Orchard Labs / QA")).toBeVisible();
+    expect(
+      await b.page.evaluate(() =>
+        sessionStorage.getItem("pgarbor.pending-review"),
+      ),
+    ).toBeNull();
+    await b.page.reload();
     await b.click("Review preview");
     await expect(
       b.page.getByText(/Preview review · Orchard Labs/),
@@ -218,6 +256,18 @@ try {
     expect((await query()).status()).toBe(403);
     await b.click("Run");
     await expect(b.page.getByText(/This review ended/)).toBeVisible();
+    await b.page.goto("about:blank");
+    await b.page.goto(link);
+    await expect(
+      b.page.getByText(/This review ended or belongs/),
+    ).toBeVisible();
+    await b.click("Back to projects");
+    await expect(
+      b.page.getByRole("button", { name: "Organizations & teams" }),
+    ).toBeVisible();
+    console.log(
+      "Private review link, sign-in, wrong account and revoked link passed",
+    );
     console.log(
       "Mobile team review, disposable writes, quota attribution, decisions, feedback and revocation passed",
     );

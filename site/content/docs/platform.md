@@ -112,11 +112,22 @@ Opening Cloud SQL includes the saved branch schema. Switching branches hides unr
 
 Use **Run** to test changes on a disposable copy. Select SQL and press Ctrl or Cmd + Enter to run just that selection. **Run & save** executes the full editor after confirmation. The saved file changes only when the batch succeeds, all transactions finish and the project revision still matches. A failed statement discards the whole batch, even statements before a COMMIT. On a lost connection, reopen Projects and check the saved state before retrying. Use **Open database** for browser execution and session settings that last across queries.
 
+#### Compare two branches
+
+Which sales channels gained tickets after a change? With two saved branches, open the updated branch in Cloud SQL and paste the festival query above.
+
+1. Choose **Compare branches** next to the branch picker. Set the baseline on the left to the original branch.
+2. Check the draft and choose **Run on both**. PGArbor runs the entire editor on separate temporary copies at the same saved revision. Each branch uses one request. Even writes are discarded.
+3. Under **Match by**, select `channel`. Each changed channel gets a before and after row with the changed total highlighted. The key must be unique and non-null on each side. **Entire row** counts duplicates and ignores row order.
+4. For a schema check, choose **Public columns → Compare columns**. This reads the saved schemas without running the editor. It matches table and column names and checks data types and nullability. Constraints, indexes and column order are outside this comparison.
+
+For a batch, choose a statement result. Include `RETURNING` or a final `SELECT` to see what a write did. Results compare text values, with SQL nulls distinct from strings. Use matching column names in the same order. Narrow results above 100 rows per branch or schemas above 512 public columns with a filtered query. A comparison only covers the rows your query returns.
+
 #### Try a migration on a new branch
 
 1. Pick your saved source branch and choose **New branch**. Name it `ticket-pricing`. The editor switches to the new branch and keeps your SQL text without executing it.
 2. Choose **New snapshot** and name it `before-pricing`. PGArbor saves committed data and schema for the postgres database.
-3. Use **Run & save** to apply a change on `ticket-pricing`. Switch back to the source to compare the original data.
+3. Use **Run & save** to apply a change on `ticket-pricing`. Replace the draft with a query and choose **Compare branches** to check the result against the source.
 4. Under **Snapshots**, find `before-pricing` and choose **Restore as branch**. Enter a new name and choose **Restore and switch**. The snapshot's source branch keeps its changes even if a different branch was selected when you started recovery.
 
 Branch creation, snapshot creation and recovery each save the project immediately and consume one request. They share the 1 MiB limit and can expire the oldest entry in save history. Use a named snapshot for branch recovery or **Projects → Save history** to replace the whole project.
@@ -277,6 +288,17 @@ Enable **PR previews** and **Preview SQL checks** when connecting the repository
 A changed revision, closed preview or expired connection fails the check. Refresh the preview list and copy a fresh command after saving changes. Each admitted check uses one request from the owner’s daily allowance.
 
 
+#### Check approved migrations
+
+Use this optional check to catch a push after review. Update [pgarbor-check.yml](https://github.com/alliecatowo/pgarbor/blob/main/.github/workflows/pgarbor-check.yml) on trusted main first. The workflow reads PR metadata and requests a single-use identity. It never checks out PR code.
+
+1. [Import SQL files](#import-files-from-github) from one commit of the open PR. In its preview, test and save those files on the database branch `main`. Local files or files from other commits or PRs make the batch ineligible.
+2. [Request a review](#review-a-preview). Share the migration receipt with at least one reviewer. All active reviewers must approve this revision.
+3. In **Database previews → Team reviews**, refresh reviews and choose **Copy approval check**. Run the command in your terminal. It includes the full commit as `approved_head`. Leaving that input empty runs the ordinary SQL check without verifying approval.
+4. Look for **Verified team approval** in the Actions log. The workflow checks the PR head before and after SQL. A closed PR, fork, changed head, pending decision or missing approval fails the approved check. After a push, import and test the new files on a fresh preview and request review again.
+
+This is a point-in-time check of the last saved migration batch. Earlier changes, unimported files and later pushes fall outside its scope. Owners can end reviews, which removes those decisions from the active set. This manual run does not enforce a GitHub merge rule or a required reviewer list.
+
 ### Connect a preview app
 
 Run a staging backend or an agent against one disposable copy. A preview token covers all branches in that copy, including later changes. It cannot address the source database, sibling previews, account settings or downloads. The copy starts with the source data, so use sanitized fixtures and trusted apps.
@@ -338,6 +360,21 @@ GROUP BY e.name;
 
 Expect one row for **Moonlight Sessions** with **3 tickets** and **$85** in revenue. Invite a reviewer to verify the total or delete the preview when you finish.
 
+#### Review a refund migration
+
+Start with the two ticket files above saved in a development project. Open a new PR that adds [003-refunds.sql](https://raw.githubusercontent.com/alliecatowo/pgarbor/main/console/examples/003-refunds.sql) to your repository. The file records one full refund against ticket 101 and keeps the original sale.
+
+[Import the file](#import-files-from-github) from that PR into its preview. Test and save it on `main`, then request a team review with the receipt included. Ask the reviewer to run this reconciliation query.
+
+```sql
+SELECT count(*) AS tickets, sum(t.price_usd) AS net_usd
+FROM arbor_tickets t
+LEFT JOIN arbor_refunds r ON r.ticket_id = t.id
+WHERE r.ticket_id IS NULL;
+```
+
+Expect **2 tickets** and **$60** after the $25 refund. The original sales table still holds all three purchases. Try inserting another refund for ticket 101. The primary key rejects a second refund. After approval, [check the reviewed commit](#check-approved-migrations) before merging. The sample GitHub check verifies the receipt, team decisions and a SQL probe. To enforce the $60 total in CI, put this query and its expected values in the trusted workflow on main.
+
 ### Import files from GitHub
 
 With an active [PR preview](#database-previews), you can send selected migrations from a private or public repository to the project owner. GitHub Actions reads the files. PGArbor never receives your GitHub repository token.
@@ -367,9 +404,10 @@ The checksum helps detect a mismatched copy. The JSON is unsigned and describes 
 Ask a teammate to verify a migration against the exact data you plan to discuss. A review covers all branches of one saved preview revision. Use disposable fixtures. Reviewers can read and copy query results, including sensitive values if you put them in the database.
 
 1. **Owner** — [Invite a teammate](#share-a-save-with-a-teammate). After they accept, open **Database previews → Team reviews** on the relevant copy. Choose their username and team, enter your PGArbor password and choose **Request review**. Check the revision before sharing. To include [the migration receipt](#verify-a-migration-receipt), tick **Share the migration receipt**. This lets that reviewer export checksums, repository names, paths and commits across the entire batch. Leave it unchecked to keep these details private.
-2. **Reviewer** — Open [Projects](/console) and select the pending review button, or open **Organizations & teams → Join & review**. Verify the owner, team, preview and revision. Choose **Review preview**.
+   Choose **Copy review link** next to the assigned reviewer and send it to them privately. The link identifies one review. Forwarding it grants no access. **Owner link** in Database previews remains private to the owner.
+2. **Reviewer** — Follow the review link and sign in with your invited account. If sign-in completes in a different tab, reopen the link there. You can also open [Projects](/console) and select the pending review button, or open **Organizations & teams → Join & review**. Verify the owner, team, preview and revision. Checking the link uses no SQL requests. Choosing **Review preview** uses one.
 3. Select a branch and run SQL. Each run starts from the pinned save and consumes your own daily allowance. You can test a write and query it in the same batch. PGArbor discards the write when the batch ends. Review access gives you no database download, save, or source project permissions.
-4. Choose **Approve revision** or leave a note and **Request changes**. Feedback is visible to the owner and reviewer. Keep secrets and query results out of notes. The decision has no effect on GitHub merge checks.
+4. Choose **Approve revision** or leave a note and **Request changes**. Feedback is visible to the owner and reviewer. Keep secrets and query results out of notes. Owners can [check approved migrations](#check-approved-migrations) in GitHub Actions. Your decision does not automatically block a merge.
 5. **Owner** — Choose **Refresh reviews** to read the decision. **End review** revokes access and clears feedback. Saving any change to the preview, including a new branch or snapshot, ends all reviews on the prior revision. Request a new review after making changes.
 
 Removing a member, deleting their team or retiring the preview also ends access. An expired or revoked grant cannot run another query. Results already displayed or copied remain with the reviewer. A separate project editor or file-sharing grant stays independent.
@@ -416,6 +454,18 @@ Open **Projects → Usage** in the [console](/console). Check how many of your 1
 **Export 31 days** downloads a CSV in UTC. Columns include timed requests, SQL CPU and elapsed milliseconds, and a stable reporting ID for matching exports. Keep it private. Five response-byte columns follow the reporting ID and the `transfer_full_day` flag. Blank transfer fields predate measurement. The first measurement day and today have flag 0. Flag 1 means the measurement window spans that closed day. Individual records can still be missing. If there are no timed requests, both durations are blank. A recorded zero is possible at millisecond precision. Blank rows before metering began have no usage measurements. Earlier requests on the rollout day count toward the allowance even when their source is unknown. The storage columns show the sample count and the mean and highest observed logical sizes in bytes. Sampling runs once per hour while a cloud project exists. A blank size means there was no sample. Short-lived previews may fall between samples. These figures exclude infrastructure overhead, provider backups and metadata.
 
 Deleting a project clears its activity. Account-level counts and sampled sizes remain in the rolling 31-day report, including when you create another project. Deleting the account removes its usage records.
+
+#### Plan capacity from your history
+
+Choose **Usage → Plan capacity** to compare proposed [Builder and Team plans](/pricing/) against a month of traffic. This runs in your browser. There is no checkout, subscription change or overage charge.
+
+1. Choose **2×** to model twice the traffic. Check the busiest day and how many days would exceed the Free request limit. The multiplier resets your edits. A day with 75 requests would reach 150 at 2×, exceeding the free allowance by 30.
+2. Adjust the member, project and concurrent preview counts for the whole team. The planner starts with one member and your current projects and previews. Storage starts at the higher of current retained bytes and the largest hourly sample in your report. Growth in requests does not automatically multiply stored data.
+3. Check the compute and outbound estimates. Fill in missing values or replace them with your own figures. Choose **Monthly** or **Yearly** to compare proposed workspace prices. The displayed fit only covers the six inputs. Confirm your backup retention needs separately.
+
+The planner uses up to 30 complete UTC days, excluding the first tracking date and today. It includes idle days. It scales daily averages to 30 days and applies the selected traffic multiplier. SQL uses elapsed Worker hours. If any included request lacks timing, compute stays blank. Outbound uses its own tracking dates and uncompressed response bytes. A GB is one billion bytes. New accounts can enter estimates immediately.
+
+These are planning estimates. A daily cap can hide unmet demand, short-lived copies can fall between storage samples, and timing and transfer records can arrive late. Account data excludes requests charged to teammates. Closing or refreshing usage clears your edits.
 
 ### Export usage to Databricks
 

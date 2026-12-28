@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import "./import-workflow-check.mjs";
+import "./approved-workflow-check.mjs";
 import assert from "node:assert/strict";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { db, env } from "./cloud-test-db.mjs";
@@ -362,6 +363,83 @@ assert.equal(
     .source,
   "github",
 );
+{
+  const approvedHead = "a".repeat(40);
+  const aud =
+    checkURL + "#" + connection + "/42/" + id + "/1/approved/" + approvedHead;
+  const approved = () => check({ aud }, { approvedHead });
+  assert.equal((await check({ aud })).status, 403);
+  assert.equal((await check({}, { approvedHead })).status, 403);
+  assert.equal(
+    (await check({ aud }, { approvedHead: "b".repeat(40) })).status,
+    403,
+  );
+  assert.equal((await check({ aud }, { approvedHead: "" })).status, 400);
+  assert.equal((await approved()).status, 409);
+  const batch = {
+    format: "pgarbor-migration-v1",
+    preview: id,
+    revision: 1,
+    branch: "main",
+  };
+  const file = {
+    repository: "studio/api",
+    pr: 42,
+    commit: approvedHead,
+    path: "001.sql",
+  };
+  const receipt = (override = {}) =>
+    db
+      .prepare("UPDATE cloud_preview SET receipt=? WHERE id=?")
+      .run(JSON.stringify({ ...batch, files: [file], ...override }), id);
+  receipt();
+  assert.equal((await approved()).status, 409);
+  db.exec(`INSERT INTO cloud_org VALUES('org','alice','Studio');
+    INSERT INTO cloud_team VALUES('team','org','QA');
+    INSERT INTO team_member(id,team,recipient,accepted) VALUES('member','team','bob',1),('other','team','eve',1);`);
+  const invite = db.prepare(
+    "INSERT INTO preview_review(id,member,preview,recipient,revision) VALUES(?,?,?,?,1)",
+  );
+  invite.run("first", "member", id, "bob");
+  db.exec("UPDATE preview_review SET decision='approved'");
+  assert.equal((await approved()).status, 409);
+  db.exec("UPDATE preview_review SET share_receipt=1");
+  invite.run("second", "other", id, "eve");
+  assert.equal((await approved()).status, 409);
+  db.exec("UPDATE preview_review SET decision='changes' WHERE id='second'");
+  assert.equal((await approved()).status, 409);
+  db.exec("UPDATE preview_review SET decision='approved'");
+  for (const bad of [
+    { branch: "other" },
+    { files: [] },
+    { files: [file, {}] },
+    { files: [{ ...file, commit: "b".repeat(40) }] },
+    { files: [{ ...file, repository: "studio/web" }] },
+    { files: [{ ...file, pr: 41 }] },
+  ]) {
+    receipt(bad);
+    assert.equal((await approved()).status, 409);
+  }
+  receipt();
+  const passed = await approved();
+  assert.equal(passed.status, 200);
+  assert.equal((await passed.json()).approvedHead, approvedHead);
+  const original = env.COMPUTE;
+  env.COMPUTE = {
+    query: async () => {
+      db.exec("DELETE FROM preview_review WHERE id='first'");
+      return { results: [] };
+    },
+  };
+  assert.equal((await approved()).status, 409);
+  env.COMPUTE = original;
+  db.exec(
+    "DELETE FROM cloud_org WHERE id='org'; UPDATE cloud_preview SET receipt=NULL",
+  );
+  console.log(
+    "Signed approval mode, receipt scope, pending decisions and mid-query revocation passed",
+  );
+}
 const compute = env.COMPUTE;
 env.COMPUTE = {
   query: async () => {
