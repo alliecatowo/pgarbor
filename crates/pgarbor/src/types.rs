@@ -254,9 +254,18 @@ impl OpenOptions {
 
     /// The core engine options these map to.
     pub fn to_engine_options(&self) -> pgarbor_core::EngineOptions {
+        let mut sync = self.sync;
+        if let Some((_, value)) = self.settings.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("fsync")) {
+            let norm = value.trim().to_ascii_lowercase();
+            match norm.as_str() {
+                "off" | "false" | "0" | "no" | "f" | "n" => sync = SyncMode::Off,
+                "on" | "true" | "1" | "yes" | "t" | "y" if self.vfs.is_none() => sync = self.sync,
+                _ => {}
+            }
+        }
         pgarbor_core::EngineOptions {
             vfs: self.vfs.clone(),
-            sync: self.sync,
+            sync,
             cache_pages: self.cache_pages,
             read_only: self.read_only,
             verify: self.verify,
@@ -400,5 +409,15 @@ mod tests {
         let o = OpenOptions::in_memory();
         assert!(o.vfs.is_some());
         assert_eq!(o.sync, SyncMode::Off);
+    }
+
+    #[test]
+    fn fsync_setting_controls_engine_sync_mode() {
+        let mut o = OpenOptions::default();
+        assert_eq!(o.to_engine_options().sync, SyncMode::Full);
+        o.settings.push(("fsync".into(), "off".into()));
+        assert_eq!(o.to_engine_options().sync, SyncMode::Off);
+        o.settings.push(("FSYNC".into(), "on".into()));
+        assert_eq!(o.to_engine_options().sync, SyncMode::Full);
     }
 }

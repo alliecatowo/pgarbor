@@ -14,8 +14,10 @@ if [[ "$suite" != platform ]]; then
   cargo test --locked --workspace --doc --no-fail-fast || status=1
 fi
 if [[ "$suite" != rust ]]; then
-  cargo build --locked -p pgarbor-cli
-  export PGARBOR_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/pgarbor"
+  if [[ "${PGARBOR_PREBUILT_BIN:-}" != 1 || -z "${PGARBOR_BIN:-}" || ! -x "${PGARBOR_BIN:-}" ]]; then
+    cargo build --locked -p pgarbor-cli
+    export PGARBOR_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/pgarbor"
+  fi
   if [[ "$PGARBOR_BIN" != /* ]]; then export PGARBOR_BIN="$PWD/$PGARBOR_BIN"; fi
   node plugins/pgarbor/test.mjs
   (cd bindings/go && go test ./...)

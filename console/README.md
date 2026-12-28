@@ -2,6 +2,8 @@
 
 [Open the console](https://pgarbor.vercel.app/console) · [Platform plan](../docs/PLATFORM.md) · [Private worker tools](../cloud/)
 
+[Free cloud preview](free/README.md) · [Account and storage guide](../site/content/docs/platform.md#create-a-free-cloud-project)
+
 The Next.js app uses shadcn/ui, CodeMirror and PGArbor compiled to WebAssembly. The sandbox runs SQL locally in a dedicated worker. Each tab starts with a fresh festival database. Refreshing or resetting the page discards it. Results show up to 100 rows per statement. Comparisons cover tables of up to 500 rows each.
 
 [Run a private team workspace](STACK.md) with `mise run stack`. Test sign-in, project creation and restart with `mise run stack check`.
@@ -10,7 +12,7 @@ For a ready team project, [run SQL on the private server](STACK.md#run-sql-on-th
 
 ### Explore the festival
 
-The [playground link](https://pgarbor.vercel.app/demo) starts on a private `preview` branch and runs **Sales by stage**. Select **Examples → Raise ticket prices** and run it to compare changes against `main`. Cmd/Ctrl + Enter runs the selection or the entire query when no text is selected. The normal console URL starts on `main` with revenue by artist. The launcher accepts only the named festival preset. The examples come from [the shared catalog](runtime/festival.js), copied alongside the engine by `mise run platform`.
+The [playground link](https://pgarbor.vercel.app/demo) starts on a private `preview` branch and runs **Sales by stage**. Select **Examples → Raise ticket prices** and run it to compare changes against `main`. Cmd/Ctrl + Enter runs the selection or the entire query when no text is selected. The [local editor](https://pgarbor.vercel.app/console?local=1) starts on `main` with revenue by artist. The launcher accepts only the named festival preset. The examples come from [the shared catalog](runtime/festival.js), copied alongside the engine by `mise run platform`.
 
 To verify the handoff from a running site, run `cd console && mise exec -- node scripts/playground.mjs http://127.0.0.1:3000 http://127.0.0.1:8149` with both apps running and the CLI built. The test downloads a file, checks both branches in the CLI and compares them in the console.
 

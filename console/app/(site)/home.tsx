@@ -1,3 +1,5 @@
+import { headers } from "next/headers";
+import { freeOrigin } from "@/lib/free";
 import { connection } from "next/server";
 import Image from "next/image";
 import Link from "next/link";
@@ -22,6 +24,7 @@ async function latestRelease() {
 
 export default async function Home() {
   await connection();
+  const free = !!freeOrigin((await headers()).get("host"));
   const release = await latestRelease();
   return (
     <Frame>
@@ -40,13 +43,18 @@ export default async function Home() {
             <em>database.</em>
           </h1>
           <p className="lede">
-            One file for your data and every branch. Try a migration, give an
-            agent its own copy, and take the exact result home.
+            {free
+              ? "Create a database, test a migration on a branch and take every branch home in one file. Start free with a private 1 MiB database and two previous saves."
+              : "One file for your data and every branch. Try a migration, give an agent its own copy, and take the exact result home."}
           </p>
           <div className="actions">
-            <Link prefetch={false} href="/demo/" className="cta">
+            <Link
+              prefetch={false}
+              href={free ? "/console" : "/demo/"}
+              className="cta"
+            >
               <Terminal size={18} />
-              Try live SQL
+              {free ? "Start free" : "Try live SQL"}
             </Link>
             <Link href="/install/">
               Install locally <ArrowRight size={17} />

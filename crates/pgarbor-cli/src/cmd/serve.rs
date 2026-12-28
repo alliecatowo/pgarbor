@@ -326,6 +326,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
 
 /// Server-level settings that serve applies itself (`command_line_settings`, `run_serve`).
 const SERVED_SERVER_SETTINGS: &[&str] = &[
+    "fsync",
     "max_connections",
     "max_prepared_transactions",
     "listen_addresses",

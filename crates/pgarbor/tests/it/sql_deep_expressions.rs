@@ -54,25 +54,47 @@ fn long_operator_chains() {
     assert_eq!((state.as_str(), message.as_str()), ("42601", "syntax error at or near \")\""));
 }
 
-#[test]
-fn nested_expressions() {
+fn check_nested_expr(open: &str, inner: &str, close: &str, n: usize, expected: Datum) {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");
-    for (open, inner, close, n, expected) in [
-        ("(", "1", ")", 9_000, Datum::Int4(1)),
-        ("(1+", "1", ")", 3_000, Datum::Int4(3_001)),
-        ("abs(", "1", ")", 2_000, Datum::Int4(1)),
-        ("coalesce(", "1", ")", 2_000, Datum::Int4(1)),
-        ("greatest(1,", "1", ")", 1_000, Datum::Int4(1)),
-        ("case when true then ", "1", " end", 1_000, Datum::Int4(1)),
-        ("not ", "true", "", 3_000, Datum::Bool(true)),
-        ("- ", "1", "", 4_500, Datum::Int4(1)),
-        ("", "1", "::int8::int4", 1_000, Datum::Int4(1)),
-        ("", "true", " is true", 3_000, Datum::Bool(true)),
-    ] {
-        assert_eq!(value(&mut s, &format!("select {}", nest(open, inner, close, n))), expected, "{open}{close}");
-        assert_eq!(error(&mut s, &format!("select {}", nest(open, inner, close, 30_000))), too_deep(), "{open}{close}");
-    }
+    assert_eq!(value(&mut s, &format!("select {}", nest(open, inner, close, n))), expected, "{open}{close}");
+    assert_eq!(error(&mut s, &format!("select {}", nest(open, inner, close, 30_000))), too_deep(), "{open}{close}");
+}
+
+#[test]
+fn nested_expressions_parens() { check_nested_expr("(", "1", ")", 9_000, Datum::Int4(1)); }
+
+#[test]
+fn nested_expressions_add() { check_nested_expr("(1+", "1", ")", 3_000, Datum::Int4(3_001)); }
+
+#[test]
+fn nested_expressions_abs() { check_nested_expr("abs(", "1", ")", 2_000, Datum::Int4(1)); }
+
+#[test]
+fn nested_expressions_coalesce() { check_nested_expr("coalesce(", "1", ")", 2_000, Datum::Int4(1)); }
+
+#[test]
+fn nested_expressions_greatest() { check_nested_expr("greatest(1,", "1", ")", 1_000, Datum::Int4(1)); }
+
+#[test]
+fn nested_expressions_case() { check_nested_expr("case when true then ", "1", " end", 1_000, Datum::Int4(1)); }
+
+#[test]
+fn nested_expressions_not() { check_nested_expr("not ", "true", "", 3_000, Datum::Bool(true)); }
+
+#[test]
+fn nested_expressions_neg() { check_nested_expr("- ", "1", "", 4_500, Datum::Int4(1)); }
+
+#[test]
+fn nested_expressions_cast() { check_nested_expr("", "1", "::int8::int4", 1_000, Datum::Int4(1)); }
+
+#[test]
+fn nested_expressions_is_true() { check_nested_expr("", "true", " is true", 3_000, Datum::Bool(true)); }
+
+#[test]
+fn nested_expressions_xml() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
     let xml = nest("xmlconcat(", "'<a/>'", ")", 1_500);
     assert_eq!(value(&mut s, &format!("select {xml}::text")), Datum::Text("<a/>".into()));
     // What finds the operands of these is quadratic in the nesting, so it stops before PG does.

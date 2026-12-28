@@ -1,0 +1,23 @@
+{
+  "name": "pgarbor-free",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "preview_urls": false,
+  "ratelimits": [
+    {
+      "name": "REQUESTS",
+      "namespace_id": "35901",
+      "simple": { "limit": 90, "period": 60 },
+    },
+  ],
+  "vars": { "ORIGIN": "https://pgarbor.vercel.app" },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "pgarbor-free",
+      "database_id": "9cabd28c-3319-4ded-a678-48a889a4af7d",
+    },
+  ],
+}

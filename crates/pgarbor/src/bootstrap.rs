@@ -331,6 +331,9 @@ fn build_session(
     let mut notices = apply_startup_gucs(&guc, &opts, snapshot, role, database).map_err(fatal)?;
     notices.splice(0..0, collation);
     let user_oid = apply_login_role(&guc, snapshot, role, database).map_err(fatal)?;
+    let sync_commit_str = guc.show("synchronous_commit").map_err(fatal)?;
+    let sync_commit = pgarbor_core::durability::SynchronousCommit::parse(&sync_commit_str).map_err(fatal)?;
+    db.inner.engine.set_session_synchronous_commit(handle.id(), sync_commit);
     let seed = rng_seed()?;
     let session = Session {
         kept_members: Default::default(),

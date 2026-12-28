@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+"use client";
+import { useState } from "react";
+import { ShieldCheck, Fingerprint } from "lucide-react";
+import { Button } from "./ui/button";
+import { Input } from "./ui/input";
+
+type Security = {
+  sessions: { current: boolean; createdAt: string; expiresAt: string }[];
+  passkeys: { id: string; name: string | null; createdAt: string | null }[];
+};
+
+export function AccountSecurity({
+  owner,
+  busy,
+  perform,
+  add,
+}: {
+  owner: string;
+  busy: boolean;
+  perform: (action: () => Promise<void>) => Promise<void>;
+  add: () => Promise<void>;
+}) {
+  const [info, setInfo] = useState<Security | null>(null);
+  const [message, setMessage] = useState("");
+  const headers = {
+    "x-workspace-owner": owner,
+    "content-type": "application/json",
+  };
+  async function refresh() {
+    const res = await fetch("/api/free/security", {
+      headers,
+      cache: "no-store",
+    });
+    if (!res.ok)
+      throw Error(
+        "Could not load account security. Refresh and sign in again.",
+      );
+    setInfo(await res.json());
+  }
+  function update(action: () => Promise<void>, success: string) {
+    void perform(async () => {
+      setMessage("");
+      await action();
+      setMessage(success);
+      await refresh();
+    });
+  }
+  async function post(path: string, body: object = {}) {
+    const res = await fetch("/api/free/" + path, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+    });
+    if (res.status === 429)
+      throw Error("Too many attempts. Wait a minute and retry.");
+    if (!res.ok)
+      throw Error(
+        path === "change-password" && res.status === 400
+          ? "Check your current password and choose a different new one."
+          : "Could not update your account. Refresh and sign in again.",
+      );
+  }
+  return (
+    <>
+      <Button
+        variant="outline"
+        disabled={busy}
+        aria-expanded={!!info}
+        onClick={() => {
+          setMessage("");
+          if (info) setInfo(null);
+          else void perform(refresh);
+        }}
+      >
+        <ShieldCheck />
+        Account security
+      </Button>
+      {info && (
+        <section className="grid gap-4 text-sm" aria-label="Account security">
+          {message && (
+            <p role="status" className="text-emerald-800">
+              {message}
+            </p>
+          )}
+          <div className="grid gap-2">
+            <h2 className="font-semibold">Passkeys</h2>
+            {info.passkeys.map((key, i) => (
+              <div
+                className="flex items-center justify-between gap-2"
+                key={key.id}
+              >
+                <div className="min-w-0 break-all">
+                  {key.name || "Passkey " + (i + 1)}
+                  {key.createdAt && (
+                    <div className="text-xs text-muted-foreground">
+                      Added {new Date(key.createdAt).toLocaleString()}
+                    </div>
+                  )}
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() => {
+                    if (
+                      confirm(
+                        "Remove this passkey? You can still sign in with your password.",
+                      )
+                    )
+                      update(
+                        () => post("passkey/delete-passkey", { id: key.id }),
+                        "Passkey removed",
+                      );
+                  }}
+                >
+                  Remove
+                </Button>
+              </div>
+            ))}
+            <Button
+              variant="outline"
+              disabled={busy}
+              onClick={() => update(add, "Passkey added")}
+            >
+              <Fingerprint />
+              Add a passkey
+            </Button>
+          </div>
+          <div className="grid gap-2 border-t pt-3">
+            <h2 className="font-semibold">
+              Active sessions ({info.sessions.length})
+            </h2>
+            <ul className="grid gap-2 max-h-40 overflow-auto">
+              {info.sessions.map((s, i) => (
+                <li key={i}>
+                  {s.current ? "This session" : "Other session"} ·{" "}
+                  {new Date(s.createdAt).toLocaleString()}
+                  <div className="text-xs text-muted-foreground">
+                    Expires {new Date(s.expiresAt).toLocaleString()}
+                  </div>
+                </li>
+              ))}
+            </ul>
+            <Button
+              variant="outline"
+              disabled={busy || !info.sessions.some((s) => !s.current)}
+              onClick={() =>
+                update(
+                  () => post("revoke-other-sessions"),
+                  "Other sessions signed out",
+                )
+              }
+            >
+              Sign out other sessions
+            </Button>
+          </div>
+          <form
+            className="grid gap-3 border-t pt-3"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const form = event.currentTarget;
+              const data = new FormData(form);
+              update(async () => {
+                await post("change-password", Object.fromEntries(data));
+                form.reset();
+              }, "Password changed. Other sessions signed out.");
+            }}
+          >
+            <label>
+              Current password
+              <Input
+                required
+                type="password"
+                name="currentPassword"
+                autoComplete="current-password"
+                maxLength={128}
+              />
+            </label>
+            <label>
+              New password
+              <Input
+                required
+                type="password"
+                name="newPassword"
+                autoComplete="new-password"
+                minLength={15}
+                maxLength={128}
+              />
+            </label>
+            <small>
+              Use at least 15 characters. Changing your password signs out all
+              other sessions.
+            </small>
+            <Button disabled={busy} type="submit">
+              Change password
+            </Button>
+          </form>
+        </section>
+      )}
+    </>
+  );
+}
