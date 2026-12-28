@@ -286,22 +286,16 @@ fn parse_bracket_floats(s: &str, ty: &str) -> Result<Vec<f32>> {
     if inner.is_empty() {
         return Err(syntax_err(format!("{ty} must have at least 1 dimension")));
     }
-    let mut out = Vec::new();
+    let est = inner.bytes().filter(|&b| b == b',').count().saturating_add(1).min(VECTOR_MAX_DIM);
+    let mut out = Vec::with_capacity(est);
     for part in inner.split(',') {
         let tok = part.trim();
         if tok.is_empty() {
             return Err(syntax_err(format!("invalid input syntax for type {ty}: \"{s}\"")));
         }
         let v: f32 = tok
-            .parse::<f64>()
-            .ok()
-            .filter(|x| {
-                // Reject rust-accepted non-PG tokens like "inf" only after explicit check below.
-                let _ = x;
-                true
-            })
-            .map(|x| x as f32)
-            .ok_or_else(|| syntax_err(format!("invalid input syntax for type {ty}: \"{s}\"")))?;
+            .parse::<f32>()
+            .map_err(|_| syntax_err(format!("invalid input syntax for type {ty}: \"{s}\"")))?;
         if v.is_nan() {
             return Err(syntax_err(format!("NaN not allowed in {ty}")));
         }

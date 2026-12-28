@@ -7,7 +7,7 @@
 //! - Synchronous execution compatible with `wasm32-unknown-unknown`.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -20,6 +20,7 @@ use pgarbor_sql::ir::{BoundExpr, ExprKind};
 use pgarbor_types::contrib::vector::{
     bit_hamming_bytes, bit_jaccard_bytes, decode_f32_bytes, decode_index_vector,
     dense_cosine_distance, dense_dot, dense_l1, dense_l2_squared, encode_f32_bytes,
+    sparse_cosine_distance, sparse_dot, sparse_l1, sparse_l2_squared, Sparsevec, VECTOR_MAX_DIM,
 };
 use pgarbor_types::Datum;
 
@@ -139,12 +140,19 @@ fn mask_trailing_bits(bit_len: u32, bytes: &mut [u8]) {
     }
 }
 
+/// Sentinel header word marking a sparse-encoded vector payload in KV index records.
+/// Dense vectors always have `dim <= VECTOR_MAX_DIM` (`16_000`) and bit vectors have
+/// `bit_len <= MAX_PACKED_BIT_LEN` (`0x00FF_FFFF`), so `u32::MAX` never collides.
+const SPARSE_ELEM_TAG: u32 = u32::MAX;
+
 /// Internal element representation stored in HNSW/IVFFlat graphs.
 /// Dense vectors use `f32` slices (100% compatible with existing KV layout);
+/// high-dimensional `sparsevec` (`dim > VECTOR_MAX_DIM`) stores compact sorted sparse pairs;
 /// binary-quantized bit vectors use MSB-first packed bytes with exact popcount distances.
 #[derive(Clone, Debug, PartialEq)]
-enum Elem {
+pub enum Elem {
     Dense(Vec<f32>),
+    Sparse(Sparsevec),
     Bits { bit_len: u32, bytes: Vec<u8> },
 }
 
@@ -152,7 +160,30 @@ impl Elem {
     fn encode_bytes(&self) -> Vec<u8> {
         match self {
             Elem::Dense(v) => encode_f32_bytes(v),
+            Elem::Sparse(sp) => encode_sparse_bytes(sp),
             Elem::Bits { bit_len, bytes } => encode_bit_bytes(*bit_len, bytes),
+        }
+    }
+
+    fn encode_into(&self, out: &mut Vec<u8>) {
+        match self {
+            Elem::Dense(v) => {
+                out.reserve(4 + v.len() * 4);
+                out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                for &x in v {
+                    out.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            Elem::Sparse(sp) => encode_sparse_into(sp, out),
+            Elem::Bits { bit_len, bytes } => encode_bit_into(*bit_len, bytes, out),
+        }
+    }
+
+    fn encoded_len(&self) -> usize {
+        match self {
+            Elem::Dense(v) => 4 + v.len() * 4,
+            Elem::Sparse(sp) => 12 + sp.indices.len() * 8,
+            Elem::Bits { bit_len, .. } => 4 + (*bit_len as usize).div_ceil(8),
         }
     }
 
@@ -160,23 +191,84 @@ impl Elem {
         if is_bit {
             let (bit_len, bytes) = decode_bit_bytes(buf)?;
             Ok(Elem::Bits { bit_len, bytes })
+        } else if buf.len() >= 4 && u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) == SPARSE_ELEM_TAG {
+            Ok(Elem::Sparse(decode_sparse_bytes(buf)?))
         } else {
             Ok(Elem::Dense(decode_f32_bytes(buf)?))
         }
     }
 }
 
+fn encode_sparse_bytes(sp: &Sparsevec) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + sp.indices.len() * 8);
+    encode_sparse_into(sp, &mut out);
+    out
+}
+
+fn encode_sparse_into(sp: &Sparsevec, out: &mut Vec<u8>) {
+    out.reserve(12 + sp.indices.len() * 8);
+    out.extend_from_slice(&SPARSE_ELEM_TAG.to_le_bytes());
+    out.extend_from_slice(&sp.dim.to_le_bytes());
+    out.extend_from_slice(&(sp.indices.len() as u32).to_le_bytes());
+    for &idx in &sp.indices {
+        out.extend_from_slice(&idx.to_le_bytes());
+    }
+    for &v in &sp.values {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn decode_sparse_bytes(buf: &[u8]) -> Result<Sparsevec> {
+    if buf.len() < 12 {
+        return Err(PgError::internal("truncated sparse vector index bytes"));
+    }
+    let dim = i32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    let nnz = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
+    let body = nnz.checked_mul(8).ok_or_else(|| PgError::internal("sparse vector index size overflow"))?;
+    let expected = 12usize.checked_add(body).ok_or_else(|| PgError::internal("sparse vector index size overflow"))?;
+    if dim < 1 || buf.len() != expected {
+        return Err(PgError::internal("corrupt sparse vector index bytes"));
+    }
+    let mut indices = Vec::with_capacity(nnz);
+    let mut values = Vec::with_capacity(nnz);
+    let mut pos = 12usize;
+    for _ in 0..nnz {
+        let idx = i32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
+        if idx < 0 || idx >= dim {
+            return Err(PgError::internal("corrupt sparse vector index coordinate"));
+        }
+        indices.push(idx);
+        pos += 4;
+    }
+    for _ in 0..nnz {
+        let v = f32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
+        if !v.is_finite() {
+            return Err(PgError::internal("corrupt sparse vector index value"));
+        }
+        values.push(v);
+        pos += 4;
+    }
+    Ok(Sparsevec { dim, indices, values })
+}
+
 fn encode_bit_bytes(bit_len: u32, bytes: &[u8]) -> Vec<u8> {
     let nbytes = (bit_len as usize).div_ceil(8);
     let mut out = Vec::with_capacity(4 + nbytes);
+    encode_bit_into(bit_len, bytes, &mut out);
+    out
+}
+
+fn encode_bit_into(bit_len: u32, bytes: &[u8], out: &mut Vec<u8>) {
+    let nbytes = (bit_len as usize).div_ceil(8);
+    let base = out.len();
+    out.reserve(4 + nbytes);
     out.extend_from_slice(&bit_len.to_le_bytes());
     let take = bytes.len().min(nbytes);
     out.extend_from_slice(&bytes[..take]);
     if take < nbytes {
-        out.resize(4 + nbytes, 0);
+        out.resize(base + 4 + nbytes, 0);
     }
-    mask_trailing_bits(bit_len, &mut out[4..]);
-    out
+    mask_trailing_bits(bit_len, &mut out[base + 4..base + 4 + nbytes]);
 }
 
 fn decode_bit_bytes(buf: &[u8]) -> Result<(u32, Vec<u8>)> {
@@ -277,6 +369,20 @@ fn elem_from_query_f32(metric: VectorMetric, query: &[f32]) -> Result<Elem> {
     }
 }
 
+fn decode_text_elem(s: &str) -> Result<Elem> {
+    let t = s.trim();
+    if t.starts_with('{') {
+        let sp = Sparsevec::parse(t)?;
+        if (sp.dim as usize) <= VECTOR_MAX_DIM {
+            Ok(Elem::Dense(sp.to_dense()?))
+        } else {
+            Ok(Elem::Sparse(sp))
+        }
+    } else {
+        Ok(Elem::Dense(decode_index_vector(t)?))
+    }
+}
+
 fn elem_distance(metric: VectorMetric, a: &Elem, b: &Elem) -> f64 {
     match (metric, a, b) {
         (VectorMetric::L2, Elem::Dense(x), Elem::Dense(y)) => {
@@ -305,6 +411,34 @@ fn elem_distance(metric: VectorMetric, a: &Elem, b: &Elem) -> f64 {
                 return f64::INFINITY;
             }
             let d = dense_l1(x, y);
+            if d.is_nan() { f64::INFINITY } else { d }
+        }
+        (VectorMetric::L2, Elem::Sparse(x), Elem::Sparse(y)) => {
+            if x.dim != y.dim {
+                return f64::INFINITY;
+            }
+            let d = sparse_l2_squared(x, y);
+            if d.is_nan() { f64::INFINITY } else { d }
+        }
+        (VectorMetric::Cosine, Elem::Sparse(x), Elem::Sparse(y)) => {
+            if x.dim != y.dim {
+                return f64::INFINITY;
+            }
+            let d = sparse_cosine_distance(x, y);
+            if d.is_nan() { f64::INFINITY } else { d }
+        }
+        (VectorMetric::InnerProduct, Elem::Sparse(x), Elem::Sparse(y)) => {
+            if x.dim != y.dim {
+                return f64::INFINITY;
+            }
+            let d = -sparse_dot(x, y);
+            if d.is_nan() { f64::INFINITY } else { d }
+        }
+        (VectorMetric::L1, Elem::Sparse(x), Elem::Sparse(y)) => {
+            if x.dim != y.dim {
+                return f64::INFINITY;
+            }
+            let d = sparse_l1(x, y);
             if d.is_nan() { f64::INFINITY } else { d }
         }
         (
@@ -513,15 +647,8 @@ impl HnswNode {
             return Err(PgError::internal("corrupt HNSW node"));
         }
         let level = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-        let len_hdr = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
-        let payload_body = if is_bit {
-            len_hdr.div_ceil(8)
-        } else {
-            len_hdr.checked_mul(4).ok_or_else(|| PgError::internal("HNSW node dim overflow"))?
-        };
-        let vec_end = 8usize
-            .checked_add(payload_body)
-            .ok_or_else(|| PgError::internal("HNSW node size overflow"))?;
+        let len_hdr = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        let vec_end = hnsw_payload_end(buf, len_hdr, is_bit)?;
         if buf.len() < vec_end + 4 {
             return Err(PgError::internal("truncated HNSW node"));
         }
@@ -685,7 +812,7 @@ fn extract_row_elem(ex: &mut Executor, idx: &IndexDesc, metric: VectorMetric, ro
     } else {
         match val {
             Datum::Null => Ok(None),
-            Datum::Text(s) => Ok(Some(Elem::Dense(decode_index_vector(s)?))),
+            Datum::Text(s) => Ok(Some(decode_text_elem(s)?)),
             _ => Err(PgError::internal("vector index key is not a vector value")),
         }
     }
@@ -884,9 +1011,28 @@ fn select_neighbors_heuristic(
     })
 }
 
+fn hnsw_payload_end(buf: &[u8], len_hdr: u32, is_bit: bool) -> Result<usize> {
+    if is_bit {
+        let payload_body = (len_hdr as usize).div_ceil(8);
+        8usize.checked_add(payload_body).ok_or_else(|| PgError::internal("HNSW node size overflow"))
+    } else if len_hdr == SPARSE_ELEM_TAG {
+        if buf.len() < 16 {
+            return Err(PgError::internal("truncated sparse HNSW node"));
+        }
+        let nnz = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]) as usize;
+        let body = nnz.checked_mul(8).ok_or_else(|| PgError::internal("HNSW sparse size overflow"))?;
+        16usize.checked_add(body).ok_or_else(|| PgError::internal("HNSW sparse size overflow"))
+    } else {
+        let payload_body = (len_hdr as usize)
+            .checked_mul(4)
+            .ok_or_else(|| PgError::internal("HNSW node dim overflow"))?;
+        8usize.checked_add(payload_body).ok_or_else(|| PgError::internal("HNSW node size overflow"))
+    }
+}
+
 /// In-crate SIMD-friendly 8-way unrolled `f32` dot product (no cross-crate call, auto-vectorizes
 /// to NEON/AVX/WASM-SIMD).
-#[inline]
+#[inline(always)]
 fn fast_dot_f32(a: &[f32], b: &[f32]) -> f32 {
     let mut s0 = 0.0f32;
     let mut s1 = 0.0f32;
@@ -915,8 +1061,8 @@ fn fast_dot_f32(a: &[f32], b: &[f32]) -> f32 {
     ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7)) + rem
 }
 
-/// In-crate SIMD-friendly 8-way unrolled `f32` squared L2 distance.
-#[inline]
+/// In-crate SIMD-friendly 4-way unrolled `f32` squared L2 distance.
+#[inline(always)]
 fn fast_l2_sq_f32(a: &[f32], b: &[f32]) -> f32 {
     let mut s0 = 0.0f32;
     let mut s1 = 0.0f32;
@@ -943,7 +1089,7 @@ fn fast_l2_sq_f32(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// In-crate SIMD-friendly 4-way unrolled `f32` L1 distance.
-#[inline]
+#[inline(always)]
 fn fast_l1_f32(a: &[f32], b: &[f32]) -> f32 {
     let mut s0 = 0.0f32;
     let mut s1 = 0.0f32;
@@ -978,6 +1124,9 @@ struct MemVecStore {
     flat_f32: Vec<f32>,
     /// Marks zero/invalid vectors when `metric == Cosine` and `flat_dim > 0`.
     is_zero: Vec<bool>,
+    /// True when all rows fit in the branch-free `f32` distance fast path (no zero vectors for
+    /// Cosine, no magnitudes >= 1e15 for L2/IP/L1).
+    safe_f32: bool,
 }
 
 impl MemVecStore {
@@ -985,6 +1134,7 @@ impl MemVecStore {
         let mut flat_dim = 0usize;
         let mut flat_f32 = Vec::new();
         let mut is_zero = Vec::new();
+        let mut safe_f32 = false;
 
         if !metric.is_bit() {
             if let Some(Elem::Dense(first)) = elems.first() {
@@ -993,6 +1143,8 @@ impl MemVecStore {
                     if let Some(total) = elems.len().checked_mul(dim) {
                         flat_dim = dim;
                         flat_f32 = Vec::with_capacity(total);
+                        let mut any_zero = false;
+                        let mut max_abs = 0.0f32;
                         if metric == VectorMetric::Cosine {
                             is_zero = Vec::with_capacity(elems.len());
                         }
@@ -1009,18 +1161,32 @@ impl MemVecStore {
                                     } else {
                                         flat_f32.resize(flat_f32.len() + dim, 0.0);
                                         is_zero.push(true);
+                                        any_zero = true;
                                     }
                                 } else {
-                                    flat_f32.extend_from_slice(v);
+                                    for &x in v {
+                                        let ax = x.abs();
+                                        if ax > max_abs {
+                                            max_abs = ax;
+                                        }
+                                        flat_f32.push(x);
+                                    }
                                 }
                             }
                         }
+                        safe_f32 = match metric {
+                            VectorMetric::Cosine => !any_zero,
+                            VectorMetric::L2 | VectorMetric::InnerProduct | VectorMetric::L1 => {
+                                max_abs.is_finite() && max_abs < 1e15
+                            }
+                            _ => false,
+                        };
                     }
                 }
             }
         }
 
-        Self { metric, elems, flat_dim, flat_f32, is_zero }
+        Self { metric, elems, flat_dim, flat_f32, is_zero, safe_f32 }
     }
 
     #[inline]
@@ -1237,6 +1403,828 @@ fn hnsw_search_layer_idx(
     out_cands.extend(results.drain().map(|r| (r.dist, r.id)));
 }
 
+const METRIC_L2: u8 = 0;
+const METRIC_COSINE: u8 = 1;
+const METRIC_IP: u8 = 2;
+const METRIC_L1: u8 = 3;
+
+#[inline(always)]
+fn metric_dist_f32<const M: u8>(a: &[f32], b: &[f32]) -> f32 {
+    match M {
+        METRIC_COSINE => 1.0 - fast_dot_f32(a, b),
+        METRIC_L2 => fast_l2_sq_f32(a, b),
+        METRIC_IP => -fast_dot_f32(a, b),
+        _ => fast_l1_f32(a, b),
+    }
+}
+
+#[inline(always)]
+fn row_slice(flat: &[f32], dim: usize, idx: u32) -> &[f32] {
+    let start = (idx as usize) * dim;
+    &flat[start..start + dim]
+}
+
+/// Layer-0 greedy descent on flat `f32` vectors and flat CSR/fixed-stride `u32` upper layers.
+#[inline]
+fn search_upper_greedy_f32<const M: u8>(
+    flat: &[f32],
+    dim: usize,
+    upper_slot: &[u32],
+    upper_nodes: &[Vec<Vec<u32>>],
+    query_idx: u32,
+    mut cur_id: u32,
+    mut cur_dist: f32,
+    top_layer: usize,
+    bottom_layer: usize,
+) -> (u32, f32) {
+    let q = row_slice(flat, dim, query_idx);
+    for layer in (bottom_layer..=top_layer).rev() {
+        loop {
+            let slot = upper_slot[cur_id as usize];
+            if slot == u32::MAX {
+                break;
+            }
+            let Some(nbs) = upper_nodes[slot as usize].get(layer - 1) else {
+                break;
+            };
+            let mut improved = false;
+            for &nb_id in nbs {
+                let d = metric_dist_f32::<M>(q, row_slice(flat, dim, nb_id));
+                if d < cur_dist {
+                    cur_dist = d;
+                    cur_id = nb_id;
+                    improved = true;
+                }
+            }
+            if !improved {
+                break;
+            }
+        }
+    }
+    (cur_id, cur_dist)
+}
+
+/// Zero-alloc layer-0 beam search using flat contiguous `l0_edges`, `u32` node IDs,
+/// generation-stamped `visited`, and `f32` pre-normalized distances.
+#[allow(clippy::too_many_arguments)]
+fn search_layer0_f32<const M: u8>(
+    flat: &[f32],
+    dim: usize,
+    l0_edges: &[u32],
+    l0_len: &[u8],
+    m0: usize,
+    query_idx: u32,
+    entry_id: u32,
+    entry_dist: f32,
+    ef: usize,
+    visited: &mut [u32],
+    visit_gen: &mut u32,
+    candidates: &mut BinaryHeap<MinDistF32>,
+    results: &mut BinaryHeap<MaxDistF32>,
+    out_cands: &mut Vec<(f32, u32)>,
+) {
+    let ef = ef.max(1);
+    *visit_gen = visit_gen.wrapping_add(1);
+    if *visit_gen == 0 {
+        visited.fill(0);
+        *visit_gen = 1;
+    }
+    let stamp = *visit_gen;
+    candidates.clear();
+    results.clear();
+
+    let entry_key = f32_to_ord_key(entry_dist);
+    visited[entry_id as usize] = stamp;
+    candidates.push(MinDistF32 { key: entry_key, id: entry_id });
+    results.push(MaxDistF32 { key: entry_key, id: entry_id });
+
+    let q = row_slice(flat, dim, query_idx);
+    while let Some(cur) = candidates.pop() {
+        let worst = results.peek().map_or(u32::MAX, |w| w.key);
+        if cur.key > worst && results.len() >= ef {
+            break;
+        }
+        let cid = cur.id as usize;
+        let deg = l0_len[cid] as usize;
+        let base = cid * m0;
+        for &nb_id in &l0_edges[base..base + deg] {
+            let ni = nb_id as usize;
+            if visited[ni] == stamp {
+                continue;
+            }
+            visited[ni] = stamp;
+            let d = metric_dist_f32::<M>(q, row_slice(flat, dim, nb_id));
+            let k = f32_to_ord_key(d);
+            let worst = results.peek().map_or(u32::MAX, |w| w.key);
+            if results.len() < ef || k < worst {
+                candidates.push(MinDistF32 { key: k, id: nb_id });
+                results.push(MaxDistF32 { key: k, id: nb_id });
+                if results.len() > ef {
+                    results.pop();
+                }
+            }
+        }
+    }
+
+    out_cands.clear();
+    out_cands.extend(results.drain().map(|r| (ord_key_to_f32(r.key), r.id)));
+}
+
+#[inline(always)]
+fn ord_key_to_f32(key: u32) -> f32 {
+    let bits = if (key & 0x8000_0000) != 0 { key ^ 0x8000_0000 } else { !key };
+    f32::from_bits(bits)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_upper_layer_f32<const M: u8>(
+    flat: &[f32],
+    dim: usize,
+    upper_slot: &[u32],
+    upper_nodes: &[Vec<Vec<u32>>],
+    query_idx: u32,
+    entry_id: u32,
+    entry_dist: f32,
+    ef: usize,
+    layer: usize,
+    visited: &mut [u32],
+    visit_gen: &mut u32,
+    candidates: &mut BinaryHeap<MinDistF32>,
+    results: &mut BinaryHeap<MaxDistF32>,
+    out_cands: &mut Vec<(f32, u32)>,
+) {
+    let ef = ef.max(1);
+    *visit_gen = visit_gen.wrapping_add(1);
+    if *visit_gen == 0 {
+        visited.fill(0);
+        *visit_gen = 1;
+    }
+    let stamp = *visit_gen;
+    candidates.clear();
+    results.clear();
+
+    let entry_key = f32_to_ord_key(entry_dist);
+    visited[entry_id as usize] = stamp;
+    candidates.push(MinDistF32 { key: entry_key, id: entry_id });
+    results.push(MaxDistF32 { key: entry_key, id: entry_id });
+
+    let q = row_slice(flat, dim, query_idx);
+    while let Some(cur) = candidates.pop() {
+        let worst = results.peek().map_or(u32::MAX, |w| w.key);
+        if cur.key > worst && results.len() >= ef {
+            break;
+        }
+        let slot = upper_slot[cur.id as usize];
+        if slot == u32::MAX {
+            continue;
+        }
+        let Some(nbs) = upper_nodes[slot as usize].get(layer - 1) else {
+            continue;
+        };
+        for &nb_id in nbs {
+            let ni = nb_id as usize;
+            if visited[ni] == stamp {
+                continue;
+            }
+            visited[ni] = stamp;
+            let d = metric_dist_f32::<M>(q, row_slice(flat, dim, nb_id));
+            let k = f32_to_ord_key(d);
+            let worst = results.peek().map_or(u32::MAX, |w| w.key);
+            if results.len() < ef || k < worst {
+                candidates.push(MinDistF32 { key: k, id: nb_id });
+                results.push(MaxDistF32 { key: k, id: nb_id });
+                if results.len() > ef {
+                    results.pop();
+                }
+            }
+        }
+    }
+
+    out_cands.clear();
+    out_cands.extend(results.drain().map(|r| (ord_key_to_f32(r.key), r.id)));
+}
+
+#[inline(always)]
+fn cmp_dist_id_f32(a: &(f32, u32), b: &(f32, u32)) -> Ordering {
+    f32_to_ord_key(a.0).cmp(&f32_to_ord_key(b.0)).then_with(|| a.1.cmp(&b.1))
+}
+
+/// Forward-pass Algorithm 4 heuristic over `f32` candidates. Returns survivors in ascending
+/// `(dist, id)` order alongside exact `(sel_mask, tested_mask)` bitmasks (valid when `max_m <= 63`).
+#[allow(clippy::too_many_arguments)]
+fn select_neighbors_forward_f32<const M: u8>(
+    flat: &[f32],
+    dim: usize,
+    candidates: &mut Vec<(f32, u32)>,
+    max_m: usize,
+    selected: &mut Vec<u32>,
+    discarded: &mut Vec<usize>,
+    keep_flags: &mut Vec<u8>,
+    out_pairs: &mut Vec<(f32, u32)>,
+) -> (u64, u64) {
+    out_pairs.clear();
+    if max_m == 0 || candidates.is_empty() {
+        return (0, 0);
+    }
+    candidates.sort_unstable_by(cmp_dist_id_f32);
+    if candidates.len() <= max_m {
+        out_pairs.extend_from_slice(candidates);
+        return (0, 0);
+    }
+
+    let track_masks = max_m <= 62;
+    keep_flags.clear();
+    keep_flags.resize(candidates.len(), 0u8);
+    selected.clear();
+    discarded.clear();
+
+    for (pos, &(d_qe, e_id)) in candidates.iter().enumerate() {
+        if selected.len() >= max_m {
+            break;
+        }
+        let e_row = row_slice(flat, dim, e_id);
+        let is_closer = selected
+            .iter()
+            .all(|&r_id| metric_dist_f32::<M>(e_row, row_slice(flat, dim, r_id)) > d_qe);
+        if is_closer {
+            selected.push(e_id);
+            keep_flags[pos] = 2; // selected & tested
+        } else {
+            discarded.push(pos);
+            keep_flags[pos] = 1; // discarded & tested
+        }
+    }
+
+    if selected.len() < max_m {
+        let need = max_m - selected.len();
+        for &pos in discarded.iter().take(need) {
+            keep_flags[pos] |= 4; // kept from discarded
+        }
+    }
+
+    let mut sel_mask = 0u64;
+    let mut tested_mask = 0u64;
+    for (pos, &flag) in keep_flags.iter().enumerate() {
+        if (flag & (2 | 4)) != 0 {
+            if track_masks {
+                let bit = 1u64 << out_pairs.len();
+                if (flag & 2) != 0 {
+                    sel_mask |= bit;
+                    tested_mask |= bit;
+                } else if (flag & 1) != 0 {
+                    tested_mask |= bit;
+                }
+            }
+            out_pairs.push(candidates[pos]);
+        }
+    }
+    (sel_mask, tested_mask)
+}
+
+/// Insert `(d_new, new_id)` into neighbor `nb`'s layer-0 adjacency list in exact ascending
+/// `(dist, id)` order, applying mathematically exact incremental Algorithm 4 pruning when full.
+#[allow(clippy::too_many_arguments)]
+fn add_reverse_edge_l0_f32<const M: u8>(
+    flat: &[f32],
+    dim: usize,
+    l0_edges: &mut [u32],
+    l0_dists: &mut [f32],
+    l0_len: &mut [u8],
+    l0_sel_mask: &mut [u64],
+    l0_tested_mask: &mut [u64],
+    m0: usize,
+    nb_id: u32,
+    new_id: u32,
+    d_new: f32,
+    selected: &mut Vec<u32>,
+    discarded: &mut Vec<usize>,
+    merged_ids: &mut Vec<u32>,
+    merged_dists: &mut Vec<f32>,
+) {
+    let nb = nb_id as usize;
+    let base = nb * m0;
+    let len = l0_len[nb] as usize;
+    let new_key = f32_to_ord_key(d_new);
+
+    // Find exact sorted insertion slot `p` in `0..=len`.
+    let mut p = len;
+    for i in 0..len {
+        let ek = f32_to_ord_key(l0_dists[base + i]);
+        if new_key < ek || (new_key == ek && new_id < l0_edges[base + i]) {
+            p = i;
+            break;
+        }
+    }
+
+    if len < m0 {
+        // Shift tail right by 1 and insert without pruning.
+        if p < len {
+            l0_edges.copy_within(base + p..base + len, base + p + 1);
+            l0_dists.copy_within(base + p..base + len, base + p + 1);
+        }
+        l0_edges[base + p] = new_id;
+        l0_dists[base + p] = d_new;
+        l0_len[nb] = (len + 1) as u8;
+        l0_sel_mask[nb] = 0;
+        l0_tested_mask[nb] = 0;
+        return;
+    }
+
+    // Full (`len == m0`): check O(1) exact reject when all `m0` existing edges are already diverse.
+    let track_masks = m0 <= 62;
+    let old_sel = if track_masks { l0_sel_mask[nb] } else { 0 };
+    let old_tested = if track_masks { l0_tested_mask[nb] } else { 0 };
+    if track_masks && p == m0 && old_sel.count_ones() as usize == m0 {
+        return;
+    }
+
+    // Build merged sorted list of length `m0 + 1` in scratch buffers (zero dot products!).
+    merged_ids.clear();
+    merged_dists.clear();
+    merged_ids.extend_from_slice(&l0_edges[base..base + p]);
+    merged_dists.extend_from_slice(&l0_dists[base..base + p]);
+    merged_ids.push(new_id);
+    merged_dists.push(d_new);
+    merged_ids.extend_from_slice(&l0_edges[base + p..base + m0]);
+    merged_dists.extend_from_slice(&l0_dists[base + p..base + m0]);
+
+    let total = m0 + 1;
+    let mut new_sel = 0u64;
+    let mut new_tested = 0u64;
+    let mut idx_added = false;
+    let mut changed = false;
+    selected.clear();
+    discarded.clear();
+
+    for i in 0..total {
+        if selected.len() >= m0 {
+            break;
+        }
+        let e_id = merged_ids[i];
+        let d_qe = merged_dists[i];
+        let is_closer = if track_masks && i < p && ((old_tested >> i) & 1) != 0 {
+            ((old_sel >> i) & 1) != 0
+        } else if i == p {
+            let e_row = row_slice(flat, dim, e_id);
+            let ok = selected
+                .iter()
+                .all(|&r_id| metric_dist_f32::<M>(e_row, row_slice(flat, dim, r_id)) > d_qe);
+            if ok {
+                idx_added = true;
+            }
+            ok
+        } else if track_masks && i > p && !idx_added && ((old_tested >> (i - 1)) & 1) != 0 {
+            ((old_sel >> (i - 1)) & 1) != 0
+        } else if track_masks && i > p && idx_added && !changed && ((old_tested >> (i - 1)) & 1) != 0 {
+            if ((old_sel >> (i - 1)) & 1) == 0 {
+                false
+            } else {
+                let ok = metric_dist_f32::<M>(
+                    row_slice(flat, dim, e_id),
+                    row_slice(flat, dim, new_id),
+                ) > d_qe;
+                if !ok {
+                    changed = true;
+                }
+                ok
+            }
+        } else {
+            if i > p && idx_added {
+                changed = true;
+            }
+            let e_row = row_slice(flat, dim, e_id);
+            selected
+                .iter()
+                .all(|&r_id| metric_dist_f32::<M>(e_row, row_slice(flat, dim, r_id)) > d_qe)
+        };
+
+        if track_masks {
+            new_tested |= 1u64 << i;
+        }
+        if is_closer {
+            selected.push(e_id);
+            if track_masks {
+                new_sel |= 1u64 << i;
+            }
+        } else {
+            discarded.push(i);
+        }
+    }
+
+    // Exactly 1 index out of `total = m0 + 1` is dropped.
+    let mut dropped = total - 1;
+    if track_masks {
+        let mut need = m0 - selected.len();
+        for &pos in discarded.iter() {
+            if need == 0 {
+                dropped = pos;
+                break;
+            }
+            need -= 1;
+        }
+        if selected.len() == m0 {
+            // Find the single index not in `new_sel`.
+            let full_mask = (1u64 << total) - 1;
+            let missing = (!new_sel) & full_mask;
+            if missing != 0 {
+                dropped = missing.trailing_zeros() as usize;
+            }
+        }
+    } else {
+        let mut flags = vec![0u8; total];
+        let mut w = 0usize;
+        for i in 0..total {
+            if selected.contains(&merged_ids[i]) {
+                flags[i] = 1;
+            }
+        }
+        let need = m0 - selected.len();
+        for &pos in discarded.iter().take(need) {
+            flags[pos] = 1;
+        }
+        for i in 0..total {
+            if flags[i] != 0 && w < m0 {
+                l0_edges[base + w] = merged_ids[i];
+                l0_dists[base + w] = merged_dists[i];
+                w += 1;
+            }
+        }
+        return;
+    }
+
+    // Compact surviving `m0` entries in sorted ascending order and shift bitmasks down past `dropped`.
+    let mut w = 0usize;
+    let mut out_sel = 0u64;
+    let mut out_tested = 0u64;
+    for i in 0..total {
+        if i == dropped {
+            continue;
+        }
+        l0_edges[base + w] = merged_ids[i];
+        l0_dists[base + w] = merged_dists[i];
+        if ((new_sel >> i) & 1) != 0 {
+            out_sel |= 1u64 << w;
+        }
+        if ((new_tested >> i) & 1) != 0 {
+            out_tested |= 1u64 << w;
+        }
+        w += 1;
+    }
+    l0_sel_mask[nb] = out_sel;
+    l0_tested_mask[nb] = out_tested;
+}
+
+/// Dense `f32` monomorphized HNSW bulk builder: flat contiguous vectors, flat `u32` layer-0
+/// adjacency + distances, exact incremental Algorithm 4 reverse pruning, and generation-stamped
+/// `visited` array.
+fn hnsw_build_dense_f32<const M: u8>(
+    ex: &mut Executor,
+    idx_oid: Oid,
+    meta: &mut HnswMeta,
+    rowids: &[u64],
+    elems: &[Elem],
+    flat: &[f32],
+    dim: usize,
+    is_fresh: bool,
+) -> Result<u64> {
+    let n = rowids.len();
+    let m = meta.m as usize;
+    let m0 = m.saturating_mul(2);
+    let ef_c = meta.ef_construction as usize;
+
+    let mut levels: Vec<u32> = Vec::with_capacity(n);
+    let mut l0_edges: Vec<u32> = vec![0u32; n.saturating_mul(m0)];
+    let mut l0_dists: Vec<f32> = vec![0.0f32; n.saturating_mul(m0)];
+    let mut l0_len: Vec<u8> = vec![0u8; n];
+    let mut l0_sel_mask: Vec<u64> = if m0 <= 62 { vec![0u64; n] } else { Vec::new() };
+    let mut l0_tested_mask: Vec<u64> = if m0 <= 62 { vec![0u64; n] } else { Vec::new() };
+    let mut upper_slot: Vec<u32> = vec![u32::MAX; n];
+    let mut upper_nodes: Vec<Vec<Vec<u32>>> = Vec::new();
+
+    let mut visited: Vec<u32> = vec![0u32; n];
+    let mut visit_gen: u32 = 0;
+    let mut candidates: BinaryHeap<MinDistF32> = BinaryHeap::with_capacity(ef_c.saturating_mul(2));
+    let mut results: BinaryHeap<MaxDistF32> = BinaryHeap::with_capacity(ef_c + 1);
+    let mut cands_buf: Vec<(f32, u32)> = Vec::with_capacity(ef_c + 1);
+    let mut chosen_buf: Vec<(f32, u32)> = Vec::with_capacity(m0);
+    let mut upper_scored: Vec<(f32, u32)> = Vec::with_capacity(m + 1);
+    let mut upper_out_tmp: Vec<(f32, u32)> = Vec::with_capacity(m);
+    let mut selected_buf: Vec<u32> = Vec::with_capacity(m0 + 1);
+    let mut discarded_buf: Vec<usize> = Vec::with_capacity(ef_c + 1);
+    let mut keep_flags_buf: Vec<u8> = Vec::with_capacity(ef_c + 1);
+    let mut merged_ids: Vec<u32> = Vec::with_capacity(m0 + 1);
+    let mut merged_dists: Vec<f32> = Vec::with_capacity(m0 + 1);
+
+    let mut ep_idx: Option<u32> = None;
+    let mut ticks = 0u32;
+
+    for idx_usize in 0..n {
+        ex.tick(&mut ticks)?;
+        let idx = idx_usize as u32;
+        let level = random_level(m, &mut meta.rng_state);
+        levels.push(level);
+        if level > 0 {
+            upper_slot[idx_usize] = upper_nodes.len() as u32;
+            upper_nodes.push(vec![Vec::new(); level as usize]);
+        }
+
+        let Some(entry_idx) = ep_idx else {
+            ep_idx = Some(idx);
+            meta.entry_point = Some(rowids[idx_usize]);
+            meta.max_level = level;
+            meta.count = 1;
+            continue;
+        };
+
+        let mut cur_id = entry_idx;
+        let mut cur_dist = metric_dist_f32::<M>(
+            row_slice(flat, dim, idx),
+            row_slice(flat, dim, entry_idx),
+        );
+
+        // Phase 1: greedy descent on upper layers strictly above `level`.
+        if meta.max_level > level {
+            let (next_id, next_dist) = search_upper_greedy_f32::<M>(
+                flat,
+                dim,
+                &upper_slot,
+                &upper_nodes,
+                idx,
+                cur_id,
+                cur_dist,
+                meta.max_level as usize,
+                (level + 1) as usize,
+            );
+            cur_id = next_id;
+            cur_dist = next_dist;
+        }
+
+        // Phase 2: beam search and connect on upper layers `min(level, max_level)` down to 1.
+        let top_connect = level.min(meta.max_level);
+        if top_connect >= 1 {
+            for lc in (1..=top_connect).rev() {
+                let layer = lc as usize;
+                search_upper_layer_f32::<M>(
+                    flat,
+                    dim,
+                    &upper_slot,
+                    &upper_nodes,
+                    idx,
+                    cur_id,
+                    cur_dist,
+                    ef_c,
+                    layer,
+                    &mut visited,
+                    &mut visit_gen,
+                    &mut candidates,
+                    &mut results,
+                    &mut cands_buf,
+                );
+                let _ = select_neighbors_forward_f32::<M>(
+                    flat,
+                    dim,
+                    &mut cands_buf,
+                    m,
+                    &mut selected_buf,
+                    &mut discarded_buf,
+                    &mut keep_flags_buf,
+                    &mut chosen_buf,
+                );
+                if let Some(&(d, id)) = cands_buf.first() {
+                    cur_id = id;
+                    cur_dist = d;
+                }
+                let my_slot = upper_slot[idx_usize] as usize;
+                upper_nodes[my_slot][layer - 1].extend(chosen_buf.iter().map(|&(_, id)| id));
+
+                for &(d_nb, nb_id) in &chosen_buf {
+                    let nb_slot = upper_slot[nb_id as usize] as usize;
+                    let nb_list = &mut upper_nodes[nb_slot][layer - 1];
+                    nb_list.push(idx);
+                    if nb_list.len() > m {
+                        let nb_row = row_slice(flat, dim, nb_id);
+                        upper_scored.clear();
+                        for &other_id in nb_list.iter() {
+                            let d = if other_id == idx {
+                                d_nb
+                            } else {
+                                metric_dist_f32::<M>(nb_row, row_slice(flat, dim, other_id))
+                            };
+                            upper_scored.push((d, other_id));
+                        }
+                        let _ = select_neighbors_forward_f32::<M>(
+                            flat,
+                            dim,
+                            &mut upper_scored,
+                            m,
+                            &mut selected_buf,
+                            &mut discarded_buf,
+                            &mut keep_flags_buf,
+                            &mut upper_out_tmp,
+                        );
+                        nb_list.clear();
+                        nb_list.extend(upper_out_tmp.iter().map(|&(_, id)| id));
+                    }
+                }
+            }
+        }
+
+        // Phase 3: layer 0 beam search + flat contiguous adjacency + exact incremental prune.
+        search_layer0_f32::<M>(
+            flat,
+            dim,
+            &l0_edges,
+            &l0_len,
+            m0,
+            idx,
+            cur_id,
+            cur_dist,
+            ef_c,
+            &mut visited,
+            &mut visit_gen,
+            &mut candidates,
+            &mut results,
+            &mut cands_buf,
+        );
+        let (sel_mask, tested_mask) = select_neighbors_forward_f32::<M>(
+            flat,
+            dim,
+            &mut cands_buf,
+            m0,
+            &mut selected_buf,
+            &mut discarded_buf,
+            &mut keep_flags_buf,
+            &mut chosen_buf,
+        );
+        let my_base = idx_usize * m0;
+        for (j, &(d, nb_id)) in chosen_buf.iter().enumerate() {
+            l0_edges[my_base + j] = nb_id;
+            l0_dists[my_base + j] = d;
+        }
+        l0_len[idx_usize] = chosen_buf.len() as u8;
+        if m0 <= 62 {
+            l0_sel_mask[idx_usize] = sel_mask;
+            l0_tested_mask[idx_usize] = tested_mask;
+        }
+
+        let sel_slice: &mut [u64] = &mut l0_sel_mask;
+        let tested_slice: &mut [u64] = &mut l0_tested_mask;
+        for &(d_nb, nb_id) in &chosen_buf {
+            add_reverse_edge_l0_f32::<M>(
+                flat,
+                dim,
+                &mut l0_edges,
+                &mut l0_dists,
+                &mut l0_len,
+                sel_slice,
+                tested_slice,
+                m0,
+                nb_id,
+                idx,
+                d_nb,
+                &mut selected_buf,
+                &mut discarded_buf,
+                &mut merged_ids,
+                &mut merged_dists,
+            );
+        }
+
+        if level > meta.max_level {
+            ep_idx = Some(idx);
+            meta.entry_point = Some(rowids[idx_usize]);
+            meta.max_level = level;
+        }
+        meta.count = meta.count.saturating_add(1);
+    }
+
+    flush_hnsw_flat(
+        ex,
+        idx_oid,
+        meta,
+        rowids,
+        elems,
+        &levels,
+        &l0_edges,
+        &l0_len,
+        m0,
+        &upper_slot,
+        &upper_nodes,
+        is_fresh,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_hnsw_node_flat_into(
+    buf: &mut Vec<u8>,
+    level: u32,
+    elem: &Elem,
+    l0_nbs: &[u32],
+    upper_layers: Option<&[Vec<u32>]>,
+    rowids: &[u64],
+) {
+    let n_layers = 1 + upper_layers.map_or(0, <[Vec<u32>]>::len);
+    buf.extend_from_slice(&level.to_le_bytes());
+    elem.encode_into(buf);
+    buf.extend_from_slice(&(n_layers as u32).to_le_bytes());
+    buf.extend_from_slice(&(l0_nbs.len() as u32).to_le_bytes());
+    for &nb_idx in l0_nbs {
+        buf.extend_from_slice(&rowids[nb_idx as usize].to_le_bytes());
+    }
+    if let Some(layers) = upper_layers {
+        for layer in layers {
+            buf.extend_from_slice(&(layer.len() as u32).to_le_bytes());
+            for &nb_idx in layer {
+                buf.extend_from_slice(&rowids[nb_idx as usize].to_le_bytes());
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_hnsw_flat(
+    ex: &mut Executor,
+    idx_oid: Oid,
+    meta: &HnswMeta,
+    rowids: &[u64],
+    elems: &[Elem],
+    levels: &[u32],
+    l0_edges: &[u32],
+    l0_len: &[u8],
+    m0: usize,
+    upper_slot: &[u32],
+    upper_nodes: &[Vec<Vec<u32>>],
+    is_fresh: bool,
+) -> Result<u64> {
+    let n = rowids.len();
+    let mut ticks = 0u32;
+    let avg_node_bytes = elems.first().map_or(64, Elem::encoded_len) + 12 + m0 * 8;
+    if is_fresh && ex.txn().can_bulk_insert() {
+        let mut key_offsets = Vec::with_capacity(n + 2);
+        let mut val_offsets = Vec::with_capacity(n + 2);
+        let mut keys = Vec::with_capacity(5 + n * 13);
+        let mut vals = Vec::with_capacity(39 + n.saturating_mul(avg_node_bytes));
+        key_offsets.push(0u32);
+        val_offsets.push(0u32);
+
+        // TAG_META ('M') < TAG_NODE ('N') so the entire index flush is one strictly ascending run.
+        let pfx = index_key::index_prefix(idx_oid);
+        keys.extend_from_slice(&pfx);
+        keys.push(TAG_META);
+        vals.extend_from_slice(&meta.encode());
+        key_offsets.push(keys.len() as u32);
+        val_offsets.push(vals.len() as u32);
+
+        for i in 0..n {
+            ex.tick(&mut ticks)?;
+            let k = node_key_stack(idx_oid, rowids[i]);
+            keys.extend_from_slice(&k);
+            let deg = l0_len[i] as usize;
+            let base = i * m0;
+            let u_layers = if upper_slot[i] == u32::MAX {
+                None
+            } else {
+                Some(upper_nodes[upper_slot[i] as usize].as_slice())
+            };
+            encode_hnsw_node_flat_into(
+                &mut vals,
+                levels[i],
+                &elems[i],
+                &l0_edges[base..base + deg],
+                u_layers,
+                rowids,
+            );
+            key_offsets.push(keys.len() as u32);
+            val_offsets.push(vals.len() as u32);
+        }
+        ex.txn().put_sorted_packed(key_offsets, val_offsets, keys, vals)?;
+        return Ok(n as u64);
+    }
+
+    let mut encode_buf: Vec<u8> = Vec::with_capacity(avg_node_bytes);
+    for i in 0..n {
+        ex.tick(&mut ticks)?;
+        encode_buf.clear();
+        let deg = l0_len[i] as usize;
+        let base = i * m0;
+        let u_layers = if upper_slot[i] == u32::MAX {
+            None
+        } else {
+            Some(upper_nodes[upper_slot[i] as usize].as_slice())
+        };
+        encode_hnsw_node_flat_into(
+            &mut encode_buf,
+            levels[i],
+            &elems[i],
+            &l0_edges[base..base + deg],
+            u_layers,
+            rowids,
+        );
+        ex.txn().put(&node_key_stack(idx_oid, rowids[i]), &encode_buf)?;
+    }
+    save_hnsw_meta(ex, idx_oid, meta)?;
+    Ok(n as u64)
+}
+
 /// Bulk-build the entire multi-layer HNSW graph in memory (Algorithm 4 with
 /// `keep_pruned_connections = true`), using dense node indices and a generation-stamped
 /// visited table for zero-hashing graph construction, then flush all `TAG_NODE` and `TAG_META`
@@ -1246,6 +2234,7 @@ fn hnsw_build_from_rows(
     idx_oid: Oid,
     info: VectorIndexInfo,
     rows: Vec<(u64, Elem)>,
+    is_fresh: bool,
 ) -> Result<u64> {
     let mut meta = HnswMeta::new(info);
     if rows.is_empty() {
@@ -1253,31 +2242,69 @@ fn hnsw_build_from_rows(
         return Ok(0);
     }
 
-    // Deduplicate by rowid keeping last occurrence (matches idempotent insert semantics).
-    let mut unique_rows: Vec<(u64, Elem)> = Vec::with_capacity(rows.len());
-    let mut seen: HashMap<u64, usize> = HashMap::with_capacity(rows.len());
-    for (rowid, elem) in rows {
-        if let Some(&pos) = seen.get(&rowid) {
-            unique_rows[pos] = (rowid, elem);
-        } else {
-            seen.insert(rowid, unique_rows.len());
-            unique_rows.push((rowid, elem));
+    // Fast path: HeapCursor yields strictly ascending unique rowids, avoiding HashMap dedup and sort.
+    let strictly_sorted = rows.windows(2).all(|w| w[0].0 < w[1].0);
+    let (rowids, elems): (Vec<u64>, Vec<Elem>) = if strictly_sorted {
+        let mut r = Vec::with_capacity(rows.len());
+        let mut e = Vec::with_capacity(rows.len());
+        for (rowid, elem) in rows {
+            r.push(rowid);
+            e.push(elem);
         }
-    }
-    drop(seen);
+        (r, e)
+    } else {
+        // Deduplicate by rowid keeping last occurrence, then sort ascending by rowid.
+        let mut unique_rows: Vec<(u64, Elem)> = Vec::with_capacity(rows.len());
+        let mut seen: HashMap<u64, usize> = HashMap::with_capacity(rows.len());
+        for (rowid, elem) in rows {
+            if let Some(&pos) = seen.get(&rowid) {
+                unique_rows[pos] = (rowid, elem);
+            } else {
+                seen.insert(rowid, unique_rows.len());
+                unique_rows.push((rowid, elem));
+            }
+        }
+        unique_rows.sort_unstable_by_key(|(id, _)| *id);
+        let mut r = Vec::with_capacity(unique_rows.len());
+        let mut e = Vec::with_capacity(unique_rows.len());
+        for (rowid, elem) in unique_rows {
+            r.push(rowid);
+            e.push(elem);
+        }
+        (r, e)
+    };
 
-    let n = unique_rows.len();
-    let mut rowids: Vec<u64> = Vec::with_capacity(n);
-    let mut elems: Vec<Elem> = Vec::with_capacity(n);
-    for (rowid, elem) in unique_rows {
-        rowids.push(rowid);
-        elems.push(elem);
+    let n = rowids.len();
+    let store = MemVecStore::new(info.metric, elems);
+    if store.safe_f32 && n <= u32::MAX as usize {
+        match info.metric {
+            VectorMetric::L2 => {
+                return hnsw_build_dense_f32::<METRIC_L2>(
+                    ex, idx_oid, &mut meta, &rowids, &store.elems, &store.flat_f32, store.flat_dim, is_fresh,
+                );
+            }
+            VectorMetric::Cosine => {
+                return hnsw_build_dense_f32::<METRIC_COSINE>(
+                    ex, idx_oid, &mut meta, &rowids, &store.elems, &store.flat_f32, store.flat_dim, is_fresh,
+                );
+            }
+            VectorMetric::InnerProduct => {
+                return hnsw_build_dense_f32::<METRIC_IP>(
+                    ex, idx_oid, &mut meta, &rowids, &store.elems, &store.flat_f32, store.flat_dim, is_fresh,
+                );
+            }
+            VectorMetric::L1 => {
+                return hnsw_build_dense_f32::<METRIC_L1>(
+                    ex, idx_oid, &mut meta, &rowids, &store.elems, &store.flat_f32, store.flat_dim, is_fresh,
+                );
+            }
+            VectorMetric::Hamming | VectorMetric::Jaccard => {}
+        }
     }
 
     let m = meta.m as usize;
     let m0 = m.saturating_mul(2);
     let ef_c = meta.ef_construction as usize;
-    let store = MemVecStore::new(info.metric, elems);
     let mut levels: Vec<u32> = Vec::with_capacity(n);
     let mut neighbors: Vec<Vec<Vec<usize>>> = Vec::with_capacity(n);
     let mut visited: Vec<u32> = vec![0u32; n];
@@ -1385,11 +2412,36 @@ fn hnsw_build_from_rows(
         meta.count = meta.count.saturating_add(1);
     }
 
-    // Flush all TAG_NODE records once in ascending rowid order for sequential B+tree locality.
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_unstable_by_key(|&i| rowids[i]);
-    let mut encode_buf: Vec<u8> = Vec::with_capacity(256);
-    for i in order {
+    // Flush all TAG_NODE records once in ascending rowid order (rowids is already sorted ascending).
+    let avg_node_bytes = store.elems.first().map_or(64, Elem::encoded_len) + 12 + m0 * 8;
+    if is_fresh && ex.txn().can_bulk_insert() {
+        let mut key_offsets = Vec::with_capacity(n + 2);
+        let mut val_offsets = Vec::with_capacity(n + 2);
+        let mut keys = Vec::with_capacity(5 + n * 13);
+        let mut vals = Vec::with_capacity(39 + n.saturating_mul(avg_node_bytes));
+        key_offsets.push(0u32);
+        val_offsets.push(0u32);
+
+        let pfx = index_key::index_prefix(idx_oid);
+        keys.extend_from_slice(&pfx);
+        keys.push(TAG_META);
+        vals.extend_from_slice(&meta.encode());
+        key_offsets.push(keys.len() as u32);
+        val_offsets.push(vals.len() as u32);
+
+        for i in 0..n {
+            ex.tick(&mut ticks)?;
+            keys.extend_from_slice(&node_key_stack(idx_oid, rowids[i]));
+            encode_hnsw_node_into(&mut vals, levels[i], &store.elems[i], &neighbors[i], &rowids);
+            key_offsets.push(keys.len() as u32);
+            val_offsets.push(vals.len() as u32);
+        }
+        ex.txn().put_sorted_packed(key_offsets, val_offsets, keys, vals)?;
+        return Ok(n as u64);
+    }
+
+    let mut encode_buf: Vec<u8> = Vec::with_capacity(avg_node_bytes);
+    for i in 0..n {
         ex.tick(&mut ticks)?;
         encode_buf.clear();
         encode_hnsw_node_into(
@@ -1399,7 +2451,7 @@ fn hnsw_build_from_rows(
             &neighbors[i],
             &rowids,
         );
-        ex.txn().put(&node_key(idx_oid, rowids[i]), &encode_buf)?;
+        ex.txn().put(&node_key_stack(idx_oid, rowids[i]), &encode_buf)?;
     }
     save_hnsw_meta(ex, idx_oid, &meta)?;
     Ok(n as u64)
@@ -1412,10 +2464,9 @@ fn encode_hnsw_node_into(
     layers: &[Vec<usize>],
     rowids: &[u64],
 ) {
-    let payload = elem.encode_bytes();
-    buf.reserve(4 + payload.len() + 4 + layers.len() * 16);
+    buf.reserve(4 + elem.encoded_len() + 4 + layers.len() * 16);
     buf.extend_from_slice(&level.to_le_bytes());
-    buf.extend_from_slice(&payload);
+    elem.encode_into(buf);
     buf.extend_from_slice(&(layers.len() as u32).to_le_bytes());
     for layer in layers {
         buf.extend_from_slice(&(layer.len() as u32).to_le_bytes());
@@ -1657,6 +2708,7 @@ pub struct HnswSearch {
 enum PreparedQuery {
     CosineUnit { unit: Vec<f32>, is_zero: bool, orig: Vec<f32> },
     Dense(Vec<f32>),
+    Sparse(Sparsevec),
     Bits { bit_len: u32, bytes: Vec<u8> },
 }
 
@@ -1675,6 +2727,7 @@ impl PreparedQuery {
                 }
             }
             (_, Elem::Dense(v)) => Self::Dense(v),
+            (_, Elem::Sparse(sp)) => Self::Sparse(sp),
             (_, Elem::Bits { bit_len, bytes }) => Self::Bits { bit_len, bytes },
         }
     }
@@ -1707,6 +2760,34 @@ impl PreparedQuery {
                     return f64::INFINITY;
                 }
                 let d = dense_l1(x, y);
+                if d.is_nan() { f64::INFINITY } else { d }
+            }
+            (VectorMetric::L2, Self::Sparse(x), Elem::Sparse(y)) => {
+                if x.dim != y.dim {
+                    return f64::INFINITY;
+                }
+                let d = sparse_l2_squared(x, y);
+                if d.is_nan() { f64::INFINITY } else { d }
+            }
+            (VectorMetric::Cosine, Self::Sparse(x), Elem::Sparse(y)) => {
+                if x.dim != y.dim {
+                    return f64::INFINITY;
+                }
+                let d = sparse_cosine_distance(x, y);
+                if d.is_nan() { f64::INFINITY } else { d }
+            }
+            (VectorMetric::InnerProduct, Self::Sparse(x), Elem::Sparse(y)) => {
+                if x.dim != y.dim {
+                    return f64::INFINITY;
+                }
+                let d = -sparse_dot(x, y);
+                if d.is_nan() { f64::INFINITY } else { d }
+            }
+            (VectorMetric::L1, Self::Sparse(x), Elem::Sparse(y)) => {
+                if x.dim != y.dim {
+                    return f64::INFINITY;
+                }
+                let d = sparse_l1(x, y);
                 if d.is_nan() { f64::INFINITY } else { d }
             }
             (
@@ -1783,6 +2864,12 @@ impl PreparedQuery {
                 }
                 let d = f64::from(fast_l1_f32_le(q, data));
                 if d.is_nan() { f64::INFINITY } else { d }
+            }
+            (_, Self::Sparse(_)) => {
+                let Ok(elem) = Elem::decode_bytes(payload, false) else {
+                    return f64::INFINITY;
+                };
+                self.dist_to_elem(metric, &elem)
             }
             (VectorMetric::Hamming, Self::Bits { bit_len: la, bytes: ba }) => {
                 let Some((lb, bb)) = raw_bit_parts(payload) else {
@@ -1950,15 +3037,8 @@ fn split_hnsw_node_raw(buf: &[u8], is_bit: bool) -> Result<(&[u8], &[u8])> {
     if buf.len() < 8 {
         return Err(PgError::internal("corrupt HNSW node"));
     }
-    let len_hdr = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
-    let payload_body = if is_bit {
-        len_hdr.div_ceil(8)
-    } else {
-        len_hdr.checked_mul(4).ok_or_else(|| PgError::internal("HNSW node dim overflow"))?
-    };
-    let vec_end = 8usize
-        .checked_add(payload_body)
-        .ok_or_else(|| PgError::internal("HNSW node size overflow"))?;
+    let len_hdr = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    let vec_end = hnsw_payload_end(buf, len_hdr, is_bit)?;
     if buf.len() < vec_end + 4 {
         return Err(PgError::internal("truncated HNSW node"));
     }
@@ -2426,7 +3506,17 @@ impl CachedHnswGraph {
             let idx = rowids.len() as u32;
 
             if flat_ok {
-                if let Some((dim, data)) = raw_dense_parts(payload) {
+                if payload.len() >= 4
+                    && u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) == SPARSE_ELEM_TAG
+                {
+                    if flat_dim > 0 {
+                        // Mixed dense and sparse encountered: bail out to uncached cleanly.
+                        return Ok(false);
+                    }
+                    flat_ok = false;
+                    fallback_elems.reserve(cap);
+                    fallback_elems.push(Elem::decode_bytes(payload, false)?);
+                } else if let Some((dim, data)) = raw_dense_parts(payload) {
                     if dim > 0 && (flat_dim == 0 || dim == flat_dim) {
                         if flat_dim == 0 {
                             flat_dim = dim;
@@ -2632,6 +3722,7 @@ impl CachedHnswGraph {
             .iter()
             .map(|e| match e {
                 Elem::Dense(v) => std::mem::size_of::<Elem>() + v.len() * 4,
+                Elem::Sparse(sp) => std::mem::size_of::<Elem>() + sp.indices.len() * 8,
                 Elem::Bits { bytes, .. } => std::mem::size_of::<Elem>() + bytes.len(),
             })
             .sum();
@@ -2716,6 +3807,36 @@ fn acquire_cached_hnsw_graph(
 }
 
 impl HnswSearch {
+    pub fn new_elem(ex: &Executor, idx_oid: Oid, info: VectorIndexInfo, query: Elem) -> Self {
+        let ef = ex
+            .se()
+            .guc
+            .get("hnsw.ef_search")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_HNSW_EF_SEARCH)
+            .clamp(1, 1000);
+        let mode = IterativeScan::from_guc(ex.se().guc.get("hnsw.iterative_scan").as_deref());
+        let query = Ok(PreparedQuery::from_elem(info.metric, query));
+        Self {
+            idx_oid,
+            metric: info.metric,
+            query,
+            mode,
+            ef,
+            cached_graph: None,
+            cached_visited: Vec::new(),
+            cached_emitted: Vec::new(),
+            cached_candidates: BinaryHeap::new(),
+            emitted: FastU64Set::new(),
+            visited: FastU64Set::new(),
+            candidates: BinaryHeap::new(),
+            node_l0_cache: HashMap::new(),
+            initialized: false,
+            exhausted: false,
+            scanned: 0,
+        }
+    }
+
     pub fn new(ex: &Executor, idx_oid: Oid, info: VectorIndexInfo, query: Vec<f32>) -> Self {
         let ef = ex
             .se()
@@ -3297,6 +4418,48 @@ fn ivfflat_build_from_rows(
                 }
             }
         }
+        Elem::Sparse(first_sp) => {
+            let dim = first_sp.dim;
+            for _ in 0..MAX_LLOYD_ITERS {
+                let mut changed = false;
+                let mut sums: Vec<BTreeMap<i32, f64>> = vec![BTreeMap::new(); k];
+                let mut counts = vec![0usize; k];
+                for (i, (_, el)) in rows.iter().enumerate() {
+                    let Elem::Sparse(sp) = el else { continue };
+                    if sp.dim != dim {
+                        continue;
+                    }
+                    let cid = nearest_centroid(info.metric, &centroids, el);
+                    if assign[i] != cid {
+                        assign[i] = cid;
+                        changed = true;
+                    }
+                    counts[cid as usize] += 1;
+                    let map = &mut sums[cid as usize];
+                    for (&idx, &val) in sp.indices.iter().zip(sp.values.iter()) {
+                        *map.entry(idx).or_insert(0.0) += f64::from(val);
+                    }
+                }
+                for c in 0..k {
+                    if counts[c] > 0 {
+                        let inv = 1.0 / (counts[c] as f64);
+                        let mut indices = Vec::with_capacity(sums[c].len());
+                        let mut values = Vec::with_capacity(sums[c].len());
+                        for (&idx, &s) in &sums[c] {
+                            let v = (s * inv) as f32;
+                            if v != 0.0 && v.is_finite() {
+                                indices.push(idx);
+                                values.push(v);
+                            }
+                        }
+                        centroids[c] = Elem::Sparse(Sparsevec { dim, indices, values });
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
         Elem::Bits { bit_len, .. } => {
             let blen = *bit_len;
             let nbytes = (blen as usize).div_ceil(8);
@@ -3360,65 +4523,197 @@ fn ivfflat_build_from_rows(
     Ok(rows.len() as u64)
 }
 
+/// Stateful IVFFlat search supporting `ivfflat.probes`, `ivfflat.max_probes`, and
+/// `ivfflat.iterative_scan` (`off` / `relaxed_order` / `strict_order`).
+pub struct IvfflatSearch {
+    idx_oid: Oid,
+    metric: VectorMetric,
+    q_elem: Elem,
+    mode: IterativeScan,
+    probes: usize,
+    max_probes_guc: Option<usize>,
+    ranked_lists: Vec<u32>,
+    next_rank: usize,
+    max_probes: usize,
+    batch_lists: usize,
+    last_batch_dists: HashMap<u64, f64>,
+    emitted_watermark: Option<f64>,
+    initialized: bool,
+    exhausted: bool,
+    scanned: usize,
+}
+
+impl IvfflatSearch {
+    pub fn new_elem(ex: &Executor, idx_oid: Oid, info: VectorIndexInfo, q_elem: Elem) -> Self {
+        let probes = ex
+            .se()
+            .guc
+            .get("ivfflat.probes")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_IVFFLAT_PROBES)
+            .max(1);
+        let max_probes_guc = ex
+            .se()
+            .guc
+            .get("ivfflat.max_probes")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|v| v.max(1));
+        let mode = IterativeScan::from_guc(ex.se().guc.get("ivfflat.iterative_scan").as_deref());
+        Self {
+            idx_oid,
+            metric: info.metric,
+            q_elem,
+            mode,
+            probes,
+            max_probes_guc,
+            ranked_lists: Vec::new(),
+            next_rank: 0,
+            max_probes: 0,
+            batch_lists: probes,
+            last_batch_dists: HashMap::new(),
+            emitted_watermark: None,
+            initialized: false,
+            exhausted: false,
+            scanned: 0,
+        }
+    }
+
+    /// Record that `rowid` passed downstream filters so `strict_order` enforces monotonic
+    /// non-decreasing distances across expanded centroid batches without letting filtered-out rows
+    /// raise the watermark.
+    pub fn note_emitted(&mut self, rowid: u64) {
+        if self.mode == IterativeScan::StrictOrder {
+            if let Some(&d) = self.last_batch_dists.get(&rowid) {
+                self.emitted_watermark = Some(self.emitted_watermark.map_or(d, |w| w.max(d)));
+            }
+        }
+    }
+
+    fn init(&mut self, ex: &mut Executor) -> Result<()> {
+        self.initialized = true;
+        let is_bit = self.metric.is_bit();
+        let Some(meta) = load_ivfflat_meta(ex, self.idx_oid)? else {
+            self.exhausted = true;
+            return Ok(());
+        };
+        if meta.n_lists == 0 {
+            self.exhausted = true;
+            return Ok(());
+        }
+        let n_lists = meta.n_lists as usize;
+        let probes = self.probes.clamp(1, n_lists);
+        self.probes = probes;
+        self.batch_lists = probes;
+        self.max_probes = if self.mode == IterativeScan::Off {
+            probes
+        } else {
+            self.max_probes_guc.unwrap_or(n_lists).clamp(probes, n_lists)
+        };
+
+        let centroids = load_centroids(ex, self.idx_oid, meta.n_lists, is_bit)?;
+        let mut ranked: Vec<(f64, u32)> = centroids
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (elem_distance(self.metric, &self.q_elem, c), i as u32))
+            .collect();
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        self.ranked_lists = ranked.into_iter().map(|(_, id)| id).collect();
+        if self.ranked_lists.is_empty() {
+            self.exhausted = true;
+        }
+        Ok(())
+    }
+
+    /// Return the next batch of candidate rowids sorted ascending by `(distance, rowid)`.
+    /// Returns an empty `Vec` once `ivfflat.probes` (when `iterative_scan = off`),
+    /// `ivfflat.max_probes`, or `MAX_SCAN_TUPLES` is reached.
+    pub fn next_batch(&mut self, ex: &mut Executor) -> Result<Vec<u64>> {
+        if self.exhausted {
+            return Ok(Vec::new());
+        }
+        if !self.initialized {
+            self.init(ex)?;
+            if self.exhausted {
+                return Ok(Vec::new());
+            }
+        }
+        let limit_lists = self.max_probes.min(self.ranked_lists.len());
+        if self.next_rank >= limit_lists || self.scanned >= MAX_SCAN_TUPLES {
+            self.exhausted = true;
+            return Ok(Vec::new());
+        }
+        let is_bit = self.metric.is_bit();
+        let start_rank = self.next_rank;
+        let end_rank = start_rank.saturating_add(self.batch_lists).min(limit_lists);
+        self.next_rank = end_rank;
+        // Double step size on subsequent expansions to avoid many tiny scans under selective WHERE/RLS.
+        if self.mode != IterativeScan::Off {
+            self.batch_lists = self.batch_lists.saturating_mul(2).max(1);
+        }
+
+        let mut found: Vec<(f64, u64)> = Vec::new();
+        for &list_id in &self.ranked_lists[start_rank..end_rank] {
+            let lp = list_prefix(self.idx_oid, list_id);
+            let upper = prefix_upper_bound(&lp);
+            let upper_b = upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+            let mut after: Option<Vec<u8>> = None;
+            loop {
+                let start = match &after {
+                    Some(k) => Bound::Excluded(k.as_slice()),
+                    None => Bound::Included(lp.as_slice()),
+                };
+                let batch = kv_scan_vec(&*ex.txn(), start, upper_b, 256)?;
+                if batch.is_empty() {
+                    break;
+                }
+                for (k, v) in &batch {
+                    if k.len() == 17 {
+                        let rowid = u64::from_be_bytes([
+                            k[9], k[10], k[11], k[12], k[13], k[14], k[15], k[16],
+                        ]);
+                        let elem = Elem::decode_bytes(v, is_bit)?;
+                        let d = elem_distance(self.metric, &self.q_elem, &elem);
+                        if self.mode == IterativeScan::StrictOrder {
+                            if let Some(wm) = self.emitted_watermark {
+                                if d < wm {
+                                    continue;
+                                }
+                            }
+                        }
+                        found.push((d, rowid));
+                    }
+                }
+                after = batch.last().map(|(k, _)| k.clone());
+            }
+        }
+        self.scanned = self.scanned.saturating_add(found.len());
+        if self.mode == IterativeScan::Off
+            || self.next_rank >= limit_lists
+            || self.scanned >= MAX_SCAN_TUPLES
+        {
+            self.exhausted = true;
+        }
+        found.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        if self.mode == IterativeScan::StrictOrder {
+            self.last_batch_dists.clear();
+            self.last_batch_dists.reserve(found.len());
+            for &(d, id) in &found {
+                self.last_batch_dists.insert(id, d);
+            }
+        }
+        Ok(found.into_iter().map(|(_, id)| id).collect())
+    }
+}
+
 pub fn ivfflat_search(
     ex: &mut Executor,
     idx_oid: Oid,
     info: VectorIndexInfo,
     query: &[f32],
 ) -> Result<Vec<u64>> {
-    let is_bit = info.metric.is_bit();
     let q_elem = elem_from_query_f32(info.metric, query)?;
-    let Some(meta) = load_ivfflat_meta(ex, idx_oid)? else {
-        return Ok(Vec::new());
-    };
-    if meta.n_lists == 0 {
-        return Ok(Vec::new());
-    }
-    let probes = ex
-        .se()
-        .guc
-        .get("ivfflat.probes")
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(DEFAULT_IVFFLAT_PROBES)
-        .clamp(1, meta.n_lists as usize);
-
-    let centroids = load_centroids(ex, idx_oid, meta.n_lists, is_bit)?;
-    let mut ranked: Vec<(f64, u32)> = centroids
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (elem_distance(info.metric, &q_elem, c), i as u32))
-        .collect();
-    ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-    let mut found: Vec<(f64, u64)> = Vec::new();
-    for &(_, list_id) in ranked.iter().take(probes) {
-        let lp = list_prefix(idx_oid, list_id);
-        let upper = prefix_upper_bound(&lp);
-        let upper_b = upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-        let mut after: Option<Vec<u8>> = None;
-        loop {
-            let start = match &after {
-                Some(k) => Bound::Excluded(k.as_slice()),
-                None => Bound::Included(lp.as_slice()),
-            };
-            let batch = kv_scan_vec(&*ex.txn(), start, upper_b, 256)?;
-            if batch.is_empty() {
-                break;
-            }
-            for (k, v) in &batch {
-                if k.len() == 17 {
-                    let rowid = u64::from_be_bytes([
-                        k[9], k[10], k[11], k[12], k[13], k[14], k[15], k[16],
-                    ]);
-                    let elem = Elem::decode_bytes(v, is_bit)?;
-                    found.push((elem_distance(info.metric, &q_elem, &elem), rowid));
-                }
-            }
-            after = batch.last().map(|(k, _)| k.clone());
-        }
-    }
-    found.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    Ok(found.into_iter().map(|(_, id)| id).collect())
+    let mut search = IvfflatSearch::new_elem(ex, idx_oid, info, q_elem);
+    search.next_batch(ex)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3473,7 +4768,12 @@ pub fn build(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<u64> 
     };
     validate_build_options(ex, idx, vi.am)?;
     let prefix = index_key::index_prefix(idx.oid);
-    clear_prefix(ex, &prefix)?;
+    let upper = prefix_upper_bound(&prefix);
+    let upper_b = upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+    let is_fresh = kv_scan_vec(&*ex.txn(), Bound::Included(prefix.as_slice()), upper_b, 1)?.is_empty();
+    if !is_fresh {
+        clear_prefix(ex, &prefix)?;
+    }
     let mut cursor = HeapCursor::new(td.oid);
     let mut rows: Vec<(u64, Elem)> = Vec::new();
     let mut ticks = 0u32;
@@ -3484,8 +4784,37 @@ pub fn build(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<u64> 
         }
     }
     match vi.am {
-        VectorAm::Hnsw => hnsw_build_from_rows(ex, idx.oid, vi, rows),
+        VectorAm::Hnsw => hnsw_build_from_rows(ex, idx.oid, vi, rows, is_fresh),
         VectorAm::Ivfflat => ivfflat_build_from_rows(ex, idx.oid, vi, &rows),
+    }
+}
+
+/// Evaluate the query element directly from `order_by[0]` (`col <op> query_expr`), preserving
+/// bit strings and high-dimensional `sparsevec` values without intermediate packing.
+pub fn eval_query_elem(ex: &mut Executor, order_by: &[BoundExpr], metric: VectorMetric) -> Result<Option<Elem>> {
+    let Some(first) = order_by.first() else {
+        return Ok(None);
+    };
+    let ExprKind::Op(o) = &first.kind else {
+        return Ok(None);
+    };
+    let Some(rhs) = o.args.get(1) else {
+        return Ok(None);
+    };
+    let val = eval(ex, rhs, &[])?;
+    match val {
+        Datum::Null => Ok(None),
+        Datum::Bits(bs) if metric.is_bit() => {
+            let mut bytes = bs.bytes().to_vec();
+            mask_trailing_bits(bs.len(), &mut bytes);
+            Ok(Some(Elem::Bits { bit_len: bs.len(), bytes }))
+        }
+        Datum::Bits(bs) => {
+            let packed = pack_bits_to_f32(bs.len(), bs.bytes())?;
+            Ok(Some(elem_from_query_f32(metric, &packed)?))
+        }
+        Datum::Text(s) => Ok(Some(decode_text_elem(&s)?)),
+        _ => Ok(None),
     }
 }
 

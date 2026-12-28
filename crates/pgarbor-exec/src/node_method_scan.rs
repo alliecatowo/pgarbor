@@ -48,6 +48,11 @@ enum Rows {
         search: Box<crate::vector_index::HnswSearch>,
         batch: std::vec::IntoIter<u64>,
     },
+    /// Iterative pgvector IVFFlat scan (expands probed centroid lists when filtered rows fall short of LIMIT k).
+    Ivfflat {
+        search: Box<crate::vector_index::IvfflatSearch>,
+        batch: std::vec::IntoIter<u64>,
+    },
 }
 
 struct MethodScanSource {
@@ -93,18 +98,19 @@ impl MethodScanSource {
             let td = self.td.clone();
             let idx = td.indexes.get(self.index).ok_or_else(|| PgError::internal("an index scan lost its index"))?;
             if let Some(vi) = crate::vector_index::info(ex, idx) {
-                let Some(query) = crate::vector_index::eval_query_vector(ex, &self.order_by)? else {
+                let Some(query) = crate::vector_index::eval_query_elem(ex, &self.order_by, vi.metric)? else {
                     return Ok(Rows::ByDistance(Vec::new().into_iter()));
                 };
                 return match vi.am {
                     pgarbor_catalog::index_am::VectorAm::Hnsw => {
-                        let mut search = Box::new(crate::vector_index::HnswSearch::new(ex, idx.oid, vi, query));
+                        let mut search = Box::new(crate::vector_index::HnswSearch::new_elem(ex, idx.oid, vi, query));
                         let first = search.next_batch(ex)?;
                         Ok(Rows::Hnsw { search, batch: first.into_iter() })
                     }
                     pgarbor_catalog::index_am::VectorAm::Ivfflat => {
-                        let ids = crate::vector_index::ivfflat_search(ex, idx.oid, vi, &query)?;
-                        Ok(Rows::ByDistance(ids.into_iter()))
+                        let mut search = Box::new(crate::vector_index::IvfflatSearch::new_elem(ex, idx.oid, vi, query));
+                        let first = search.next_batch(ex)?;
+                        Ok(Rows::Ivfflat { search, batch: first.into_iter() })
                     }
                 };
             }
@@ -197,6 +203,25 @@ impl MethodScanSource {
                     }
                 }
                 Some(Rows::Hnsw { search, batch }) => {
+                    let rowid = match batch.next() {
+                        Some(id) => id,
+                        None => {
+                            let next_ids = search.next_batch(ex)?;
+                            if next_ids.is_empty() {
+                                return Ok(None);
+                            }
+                            *batch = next_ids.into_iter();
+                            match batch.next() {
+                                Some(id) => id,
+                                None => return Ok(None),
+                            }
+                        }
+                    };
+                    if let Some((version, row)) = rowstore::get_row_for_query(ex, &self.td, rowid)? {
+                        return Ok(Some((rowid, Some(version), row, false)));
+                    }
+                }
+                Some(Rows::Ivfflat { search, batch }) => {
                     let rowid = match batch.next() {
                         Some(id) => id,
                         None => {
@@ -362,6 +387,9 @@ impl RowSource for MethodScanSource {
                 crate::toast::add_stored_forms(ex, &mut row, &self.td, rowid, &self.system)?;
             }
             if eval_opt_qual(ex, &self.filter, &row)? {
+                if let Some(Rows::Ivfflat { search, .. }) = &mut self.rows {
+                    search.note_emitted(rowid);
+                }
                 self.last = Some(rowid);
                 return Ok(Some(row));
             }
