@@ -410,3 +410,126 @@ fn vacuum_checks_rights_of_each_partition_and_of_the_database_owner() {
     assert_eq!(messages(&mut s, "VACUUM par, solo"), Vec::<String>::new());
     assert_eq!(messages(&mut s, "VACUUM pg_authid"), ["permission denied to vacuum \"pg_authid\", skipping it"]);
 }
+
+fn explain_lines(s: &mut pgarbor::Session, sql: &str) -> Vec<String> {
+    rows(s, sql)
+        .into_iter()
+        .map(|mut r| match r.remove(0) {
+            Datum::Text(t) => t,
+            other => panic!("expected text EXPLAIN line, got {other:?}"),
+        })
+        .collect()
+}
+
+fn shared_buffers(lines: &[String]) -> u64 {
+    lines
+        .iter()
+        .filter_map(|l| l.trim().strip_prefix("Buffers: shared "))
+        .next()
+        .map(|rest| {
+            let mut total = 0u64;
+            for part in rest.split_whitespace() {
+                if let Some(n) = part.strip_prefix("hit=").or_else(|| part.strip_prefix("read=")) {
+                    total += n.parse::<u64>().unwrap_or(0);
+                }
+            }
+            total
+        })
+        .unwrap_or(0)
+}
+
+#[test]
+fn index_only_scan_after_single_update_uses_incremental_visibility() {
+    let (_db, mut s) = crate::support::open_main();
+    execute(&mut s, "CREATE TABLE ios(id int PRIMARY KEY, v text)");
+    execute(&mut s, "INSERT INTO ios SELECT g, 'x' FROM generate_series(1, 5000) g");
+    execute(&mut s, "VACUUM ANALYZE ios");
+    execute(&mut s, "UPDATE ios SET v = 'y' WHERE id = 1");
+
+    // id 10..20 share heap page 0 with updated row id=1, so PG fetches all 11 (but still avoids full survey).
+    let dirty_plan = explain_lines(
+        &mut s,
+        "EXPLAIN (ANALYZE, BUFFERS) SELECT id FROM ios WHERE id BETWEEN 10 AND 20",
+    );
+    let dirty_text = dirty_plan.join("\n");
+    assert!(dirty_text.contains("Index Only Scan"), "{dirty_text}");
+    let dirty_buffers = shared_buffers(&dirty_plan);
+    assert!(dirty_buffers < 30, "expected < 30 buffers (was 107), got {dirty_buffers}:\n{dirty_text}");
+
+    // id 1000..1010 sit on an untouched all-visible page: Heap Fetches: 0 and far fewer than 107 buffers
+    // (16 hits = 5 minimal B+tree lookups: index range, spc:, vis:, dirty row 1, new-row probe >= 5001).
+    let clean_plan = explain_lines(
+        &mut s,
+        "EXPLAIN (ANALYZE, BUFFERS) SELECT id FROM ios WHERE id BETWEEN 1000 AND 1010",
+    );
+    let clean_text = clean_plan.join("\n");
+    assert!(clean_text.contains("Index Only Scan"), "{clean_text}");
+    assert!(clean_text.contains("Heap Fetches: 0"), "{clean_text}");
+    let clean_buffers = shared_buffers(&clean_plan);
+    assert!(clean_buffers <= 20, "expected <= 20 buffers (was 107), got {clean_buffers}:\n{clean_text}");
+
+    // Full index-only scan must still upgrade `Incremental` to compute exact dead/dirty heap fetches.
+    execute(&mut s, "SET enable_seqscan = off; SET enable_bitmapscan = off");
+    let full_plan = explain_lines(&mut s, "EXPLAIN (ANALYZE, BUFFERS) SELECT id FROM ios");
+    let full_text = full_plan.join("\n");
+    let fetches: u64 = full_plan
+        .iter()
+        .find_map(|l| l.trim().strip_prefix("Heap Fetches: "))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("missing Heap Fetches in:\n{full_text}"));
+    assert!(fetches > 0, "expected full IOS to report dirty page heap fetches:\n{full_text}");
+}
+
+#[test]
+fn selective_gist_index_only_scan_short_circuits_null_and_presence() {
+    let (_db, mut s) = crate::support::open_main();
+    execute(&mut s, "CREATE TABLE geo(id int, p point)");
+    execute(
+        &mut s,
+        "INSERT INTO geo SELECT g, CASE WHEN g = 1 THEN NULL ELSE point(g, g) END FROM generate_series(1, 2000) g",
+    );
+    execute(&mut s, "CREATE INDEX geo_p ON geo USING gist (p)");
+    execute(&mut s, "VACUUM ANALYZE geo");
+    execute(&mut s, "SET enable_seqscan = off; SET enable_bitmapscan = off");
+
+    let full_plan = explain_lines(&mut s, "EXPLAIN (ANALYZE, BUFFERS) SELECT p FROM geo");
+    let full_bufs = shared_buffers(&full_plan);
+
+    // Strict operator with runtime NULL operand (InitPlan prevents constant folding) returns 0 rows
+    // without scanning index entries.
+    let null_op_sql = "SELECT p FROM geo WHERE p <@ (SELECT NULL::box)";
+    assert_eq!(rows(&mut s, null_op_sql), Vec::<Vec<Datum>>::new());
+    let null_op_plan = explain_lines(&mut s, &format!("EXPLAIN (ANALYZE, BUFFERS) {null_op_sql}"));
+    assert!(
+        null_op_plan.iter().any(|l| l.contains("Index Only Scan")),
+        "{null_op_plan:#?}"
+    );
+    let null_op_bufs = shared_buffers(&null_op_plan);
+    assert!(
+        null_op_bufs < full_bufs,
+        "expected NULL operand IOS ({null_op_bufs}) < full scan ({full_bufs}):\n{}",
+        null_op_plan.join("\n")
+    );
+
+    // IS NULL narrows `HeldRows` to `ABSENT` entries only.
+    let is_null_sql = "SELECT p FROM geo WHERE p IS NULL";
+    assert_eq!(rows(&mut s, is_null_sql), vec![vec![Datum::Null]]);
+    let is_null_plan = explain_lines(&mut s, &format!("EXPLAIN (ANALYZE, BUFFERS) {is_null_sql}"));
+    assert!(
+        is_null_plan.iter().any(|l| l.contains("Index Only Scan")),
+        "{is_null_plan:#?}"
+    );
+    let is_null_bufs = shared_buffers(&is_null_plan);
+    assert!(
+        is_null_bufs < full_bufs,
+        "expected IS NULL IOS ({is_null_bufs}) < full scan ({full_bufs}):\n{}",
+        is_null_plan.join("\n")
+    );
+
+    // Hash index lookup remains exact.
+    execute(&mut s, "CREATE TABLE h(k int, v text)");
+    execute(&mut s, "INSERT INTO h SELECT g, 'v' || g FROM generate_series(1, 200) g");
+    execute(&mut s, "CREATE INDEX h_k ON h USING hash (k)");
+    execute(&mut s, "VACUUM ANALYZE h");
+    assert_eq!(rows(&mut s, "SELECT v FROM h WHERE k = 42"), vec![vec![Datum::text("v42")]]);
+}
