@@ -19,5 +19,8 @@ globalThis.fetch = async (url, options) => {
 };
 const options = { params: ["a", null], save: true };
 const { revision } = await db.query("SELECT $1,$2", options);
-await assert.rejects(db.save("SELECT $1,$2", revision, options), e => e instanceof CloudError && e.status === 409);
+await assert.rejects(
+  db.save("SELECT $1,$2", revision, options),
+  (e) => e instanceof CloudError && e.status === 409,
+);
 assert.equal(calls, 2);

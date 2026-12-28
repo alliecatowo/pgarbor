@@ -79,6 +79,8 @@ Each account has 120 Cloud SQL requests per UTC day. Opening the editor loads th
 
 ### Connect an app
 
+[Install a Cloud SQL SDK](/docs/cloud-sdks/) for Node.js, TypeScript, Python, Go or Rust, or use the HTTP examples below.
+
 Run a batch of SQL from a trusted backend against your saved project. Each HTTPS request opens an independent copy of the selected branch. You can try migrations and inspect results without changing the save. For a GitHub Actions job, use [workflow identity](#connect-github-actions) instead of storing a token.
 
 1. In [Projects](/console), open **Connect an app**. Leave **Allow saves** unchecked. Confirm your PGArbor password and choose **Create SQL token**. If you joined through GitHub, first add a password in **Account security**.
