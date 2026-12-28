@@ -64,9 +64,9 @@ export async function check(token, valid = true) {
         if (valid && !target.expr.includes("compute_p95"))
           assert.equal(data.result.length, 1, panel.title);
       }
-    assert.equal((await proxy("rules")).data.groups[0].rules.length, 4);
+    assert.equal((await proxy("rules")).data.groups[0].rules.length, 5);
     console.log(
-      "Grafana loaded all eleven panels and four rules. Scrape up =",
+      "Grafana loaded all eleven panels and five rules. Scrape up =",
       Number(valid),
     );
   } finally {

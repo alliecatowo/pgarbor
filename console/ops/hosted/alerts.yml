@@ -19,3 +19,8 @@ groups:
         for: 1m
         annotations:
           summary: Check Activity and the current save before retrying a write
+      - alert: PGArborRepeatedFailures
+        expr: pgarbor_cloud_failed_15m{job="pgarbor-cloud"} >= 5
+        for: 1m
+        annotations:
+          summary: Five or more failed requests in 15 minutes. Check recent errors in Activity.

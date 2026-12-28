@@ -12,3 +12,7 @@ scrape_configs:
       credentials_file: /run/secrets/metrics_token
     static_configs:
       - targets: [pgarbor.vercel.app]
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: [alertmanager:9093]

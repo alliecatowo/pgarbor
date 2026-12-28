@@ -237,7 +237,33 @@ Open [project health](http://127.0.0.1:3002/d/pgarbor-cloud) as **admin** with t
 
 **Use your own infrastructure.** Copy the [Prometheus job, Grafana dashboard and alert rules](https://github.com/alliecatowo/pgarbor/tree/main/console/ops/hosted) or use the OpenTelemetry Collector Contrib configuration with `PGARBOR_OTLP_ENDPOINT` set to your TLS OTLP gRPC destination. Mount a readable token at `/run/secrets/metrics_token`. Use a separate token for each collector. Send a bearer header over HTTPS to `https://pgarbor.vercel.app/api/free/metrics` without browser cookies, origin or query parameters. A 401 means the token is missing or invalid. A 429 means slow down. Allow at least 15 seconds between reads and prefer one minute.
 
-Prometheus evaluates four alerts covering failed scrapes for two minutes, expiry within three days, 90% daily usage and interrupted compute. Connect your own Alertmanager for notifications. For interrupted requests, check the latest save before retrying writes.
+### Send alerts to Slack or a webhook
+
+The local monitor evaluates five rules. Delivery is off by default. Run the monitor on a machine that stays online. For a production on-call rotation, monitor that machine independently.
+
+| Alert | When it fires | First check |
+|---|---|---|
+| Scrape failed | Two minutes without a successful scrape | Check network access and token revocation. |
+| Token expiring | Less than three days left | Rotate the token and verify the new scrape. |
+| Daily budget | At least 90% used | Check **Usage** before launching more jobs. |
+| Compute interrupted | An unavailable or unconfirmed request in the last 15 minutes persists in the metrics for a minute | Check the latest save before retrying a write. |
+| Repeated failures | At least five failed requests in 15 minutes for a full minute | Open **Activity → Errors only** and inspect recent changes. |
+
+With the metrics file and Grafana password still set, store a dedicated Slack incoming webhook or Alertmanager-compatible HTTPS destination outside the checkout. Treat that URL as a secret. Use a private channel. The generic payload includes alert labels, timestamps, annotations and internal source links. Slack receives the rule name, status, summary and a console link. Neither includes SQL or row data.
+
+```bash
+export PGARBOR_ALERT_WEBHOOK_FILE="$HOME/.config/pgarbor/alert-url"
+read -rs -p 'Webhook URL: ' url && echo
+(umask 077 && printf '%s' "$url" > "$PGARBOR_ALERT_WEBHOOK_FILE")
+unset url
+mise run cloud-monitor slack
+```
+
+For an Alertmanager JSON receiver, use `mise run cloud-monitor webhook` instead. Use the same mode when updating a token. Running `mise run cloud-monitor up` disables delivery. Restarting clears local samples and notification state, so ongoing incidents may alert again.
+
+Alertmanager groups by rule, waits five seconds before sending, repeats active alerts every four hours and sends a resolution when the rule clears. A resolution can also mean that a metric disappeared. Check scrape health before closing an incident. Redirects are disabled. Restrict outbound network access to trusted destinations.
+
+Run `mise run cloud-monitor check` to simulate failures and verify retries and resolutions for both formats on isolated Docker networks. It uses disposable receivers and does not contact your channel.
 
 ### Restore from a downloaded backup
 

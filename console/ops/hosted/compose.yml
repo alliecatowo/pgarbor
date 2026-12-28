@@ -1,5 +1,6 @@
 services:
   prometheus:
+    networks: [default, alerts]
     image: prom/prometheus@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
     user: "${PGARBOR_METRICS_UID:-65534}:65534"
     read_only: true
@@ -23,3 +24,17 @@ services:
       - ../datasources.yaml:/etc/grafana/provisioning/datasources/pgarbor.yaml:ro
       - ../dashboards.yaml:/etc/grafana/provisioning/dashboards/pgarbor.yaml:ro
       - ./dashboard.json:/var/lib/pgarbor/cloud.json:ro
+  alertmanager:
+    extends: { file: ../services.yml, service: alertmanager }
+    user: "${PGARBOR_METRICS_UID:-65534}:65534"
+    read_only: true
+    networks: [alerts]
+    volumes:
+      - type: tmpfs
+        target: /alertmanager
+        tmpfs:
+          size: 16777216
+          mode: 0o1777
+networks:
+  alerts:
+    internal: true
