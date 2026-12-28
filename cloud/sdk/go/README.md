@@ -25,4 +25,6 @@ func main() {
 
 `Query` discards changes. To persist a statement with a writable token, call `db.Save(ctx, q, reply.Revision)`. Use the Branch field to select a branch and pass text pointers or nil in positional order. Leave Params nil for static batches. Check `*cloud.CloudError` for HTTP status. On 409 or a timeout, inspect the current save before retrying.
 
+For [Vercel workload identity](https://pgarbor.vercel.app/docs/cloud-sdks/#vercel-identity), configure the connection audience on your server. Use `cloud.NewVercel(audience, provider)` with a `func(context.Context, string) (string, error)` that returns a JWT for the supplied audience. Each query or save calls the provider and rejects a mismatched audience before sending SQL.
+
 [API guide](https://pgarbor.vercel.app/docs/platform/#connect-an-app) · Pre-alpha, disposable projects only · PolyForm Small Business 1.0.0

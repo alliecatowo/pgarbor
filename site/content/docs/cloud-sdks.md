@@ -5,6 +5,8 @@ weight = 19
 
 Query a hosted branch from Node.js, Python, Go or Rust. These clients use [Cloud SQL over HTTPS](/docs/platform/#connect-an-app). They work without a local PGArbor engine. To embed a database file in your app, see [Embedding](/docs/embedding/).
 
+Using Vercel? Skip token setup and [use workload identity](#vercel-identity) after installing your SDK.
+
 ## Get a token
 
 For a staging backend, [issue a preview token](/docs/platform/#connect-a-preview-app) instead. All four clients use the same configuration. A preview token targets one copy and expires with it.
@@ -20,10 +22,10 @@ export PGARBOR_SQL_TOKEN
 
 ## Install from GitHub
 
-Download the [Cloud SDK prerelease](https://github.com/alliecatowo/pgarbor/releases/tag/cloud-v0.1.0-alpha.1) into your app directory and verify the assets before using them. The Node tarball, Python wheel, Go source and Rust crate are distributed on GitHub. Review the [PolyForm Small Business terms](https://github.com/alliecatowo/pgarbor/blob/main/LICENSING.md).
+Download the [Cloud SDK prerelease](https://github.com/alliecatowo/pgarbor/releases/tag/cloud-v0.1.0-alpha.2) into your app directory and verify the assets before using them. The Node tarball, Python wheel, Go source and Rust crate are distributed on GitHub. Review the [PolyForm Small Business terms](https://github.com/alliecatowo/pgarbor/blob/main/LICENSING.md).
 
 ```bash
-gh release download cloud-v0.1.0-alpha.1 -R alliecatowo/pgarbor -D cloud-packages
+gh release download cloud-v0.1.0-alpha.2 -R alliecatowo/pgarbor -D cloud-packages
 (cd cloud-packages && shasum -a 256 -c SHA256SUMS)
 ```
 
@@ -34,7 +36,7 @@ Each example asks the server to add one to 41 and returns the result as text. Re
 Install with Node 20 or newer. The ESM package includes TypeScript declarations.
 
 ```bash
-npm install ./cloud-packages/pgarbor-cloud-0.1.0-alpha.1.tgz
+npm install ./cloud-packages/pgarbor-cloud-0.1.0-alpha.2.tgz
 ```
 
 ```js
@@ -52,7 +54,7 @@ console.log(reply.results[0].rows[0][0], reply.revision)
 Install in a Python 3.10+ virtual environment.
 
 ```bash
-python -m pip install ./cloud-packages/pgarbor_cloud-0.1.0a1-py3-none-any.whl
+python -m pip install ./cloud-packages/pgarbor_cloud-0.1.0a2-py3-none-any.whl
 ```
 
 ```python
@@ -68,7 +70,7 @@ print(reply["results"][0]["rows"][0][0], reply["revision"])
 In a Go 1.22+ module, use the tagged module.
 
 ```bash
-go get github.com/alliecatowo/pgarbor/cloud/sdk/go@v0.1.0-alpha.1
+go get github.com/alliecatowo/pgarbor/cloud/sdk/go@v0.1.0-alpha.2
 ```
 
 ```go
@@ -98,8 +100,8 @@ func main() {
 Extract the crate and add it as a local dependency. The client uses blocking HTTP. Run it outside async runtimes.
 
 ```bash
-tar xzf cloud-packages/pgarbor-cloud-0.1.0-alpha.1.crate -C cloud-packages
-cargo add --path cloud-packages/pgarbor-cloud-0.1.0-alpha.1
+tar xzf cloud-packages/pgarbor-cloud-0.1.0-alpha.2.crate -C cloud-packages
+cargo add --path cloud-packages/pgarbor-cloud-0.1.0-alpha.2
 ```
 
 ```rust
@@ -116,9 +118,35 @@ fn main() -> Result<(), pgarbor_cloud::Error> {
 }
 ```
 
+## Vercel identity
+
+On Vercel you can skip the SQL token. [Authorize a Vercel project or preview](/docs/platform/#connect-vercel-without-a-stored-token) and set `PGARBOR_AUDIENCE` in your server configuration. Production connections last 30 days and trust every production deployment and build of the project. A preview connection trusts one deployment ID and expires with its database preview.
+
+For Node.js, install `@vercel/oidc@6.0.8` alongside the SDK. Call this from a server function.
+
+```js
+import { Client } from "@pgarbor/cloud"
+import { getVercelOidcToken } from "@vercel/oidc"
+
+const audience = process.env.PGARBOR_AUDIENCE
+if (!audience) throw new Error("Set PGARBOR_AUDIENCE")
+const db = Client.vercel(audience, getVercelOidcToken)
+const reply = await db.query("SELECT $1::int + 1 AS answer", { params: ["41"] })
+```
+
+For other runtimes, supply a trusted server function that obtains a Vercel JWT for the exact audience it receives. The default team token has a different audience. Keep credentials out of logs and client bundles.
+
+| SDK | Constructor | Provider |
+|---|---|---|
+| Python | `Client.vercel(audience, provider)` | `(str) -> str` |
+| Go | `cloud.NewVercel(audience, provider)` | `func(context.Context, string) (string, error)` |
+| Rust | `Client::vercel(audience, provider)` | `Fn(&str) -> Option<String> + Send + Sync + 'static` |
+
+Each query or save calls the provider. The SDK checks the audience before sending the token. PGArbor verifies the signature, issuer, expiry, deployment permissions and connection status. A failed exchange or a 401 stops the request without falling back to a stored token or replaying a save.
+
 ## Save changes
 
-Queries discard changes, even when the SQL contains a commit. To persist a change, create a save-enabled token, read the project revision and pass it to the save method. For example, run this once with the JavaScript client on an empty test project.
+Queries discard changes, even when the SQL contains a commit. To persist a change, authorize saves on your connection, read the project revision and pass it to the save method. For example, run this once with the JavaScript client on an empty test project.
 
 ```js
 const { revision } = await db.query("SELECT 1")

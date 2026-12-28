@@ -12,4 +12,6 @@ print(reply["results"][0]["rows"], reply["revision"])
 
 `query` discards changes. To persist a statement with a writable token, use `db.save(sql, reply["revision"], branch=branch, params=params)`. Use strings or None in positional order. Omit params for static batches. Check `CloudError.status` for HTTP failures. On 409 or a timeout, inspect the current save before retrying.
 
+For [Vercel workload identity](https://pgarbor.vercel.app/docs/cloud-sdks/#vercel-identity), configure the connection audience on your server. Use `Client.vercel(audience, provider)` with a callable that takes an audience string and returns a JWT string. Each query or save calls the provider and rejects a mismatched audience before sending SQL.
+
 [API guide](https://pgarbor.vercel.app/docs/platform/#connect-an-app) · Pre-alpha, disposable projects only · PolyForm Small Business 1.0.0

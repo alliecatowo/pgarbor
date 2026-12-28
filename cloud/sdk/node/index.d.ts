@@ -19,6 +19,10 @@ export class CloudError extends Error {
 }
 export class Client {
   constructor(token?: string);
+  static vercel(
+    audience: string,
+    provider: (options: { audience: string }) => Promise<string> | string,
+  ): Client;
   query(sql: string, options?: Options): Promise<Reply>;
   save(sql: string, revision: number, options?: Options): Promise<Reply>;
 }

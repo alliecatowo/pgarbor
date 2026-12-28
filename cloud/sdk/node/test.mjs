@@ -24,3 +24,48 @@ await assert.rejects(
   (e) => e instanceof CloudError && e.status === 409,
 );
 assert.equal(calls, 2);
+
+const audience =
+  "https://pgarbor.vercel.app/api/free/sql/12345678-1234-4321-8123-123456789abc";
+const jwt = (aud, n) =>
+  "test." +
+  Buffer.from(JSON.stringify({ aud })).toString("base64url") +
+  "." +
+  n;
+let requests = 0,
+  issued = 0;
+globalThis.fetch = async (url, init) => {
+  assert.equal(
+    init.headers.authorization,
+    "Bearer " + jwt(audience, ++requests),
+  );
+  return new Response(null, { status: 401 });
+};
+const rotating = Client.vercel(audience, async ({ audience: aud }) =>
+  jwt(aud, ++issued),
+);
+for (const call of [
+  () => rotating.query("SELECT 1"),
+  () => rotating.save("SELECT 2", 2),
+]) {
+  await assert.rejects(
+    call,
+    (e) => e instanceof CloudError && e.status === 401,
+  );
+}
+assert.equal(issued, 2);
+for (const invalid of [
+  () => jwt("other", 1),
+  () => jwt([audience], 1),
+  () => token,
+  () => jwt(audience, 1) + "\r\n",
+  () => {
+    throw Error("sensitive");
+  },
+])
+  await assert.rejects(
+    Client.vercel(audience, invalid).query("SELECT 1"),
+    /identity unavailable/,
+  );
+assert.throws(() => Client.vercel("https://example.invalid", () => token));
+assert.equal(requests, 2);
