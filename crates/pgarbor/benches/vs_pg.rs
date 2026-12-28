@@ -9,6 +9,7 @@
 //! 6. Commit bytes and fsync share of commit wall time (`synchronous_commit=on` vs `off`).
 //! 7. GiST R-tree & SP-GiST quadtree/radix pruned traversal node counts.
 //! 8. Lazy `pg_catalog` virtual relation `LIMIT 1` row production count.
+//! 9. 8-client concurrent OLTP writes on a real disk file (`synchronous_commit=on` and `off`).
 //!
 //! Run with:
 //! `CARGO_PROFILE_DEV_INCREMENTAL=true MISE_AUTO_INSTALL=false mise exec -- cargo test --release -p pgarbor --bench vs_pg -- --nocapture`
@@ -254,6 +255,79 @@ fn bench_speed_suite_summary() {
     assert_eq!(got.len(), 1);
     assert_eq!(produced, 1);
 
+    // 8. 8-client concurrent OLTP writes on a real disk file (sync=on and sync=off).
+    let mc_dir = tempfile::tempdir().unwrap();
+    let mc_path = mc_dir.path().join("mc_bench.pga");
+    let mc_timer = Arc::new(SyncTimer::default());
+    let mc_vfs: Arc<dyn Vfs> = Arc::new(TimedVfs {
+        inner: Arc::new(pgarbor_storage::OsVfs),
+        timer: Arc::clone(&mc_timer),
+    });
+    let mc_db = Database::open_or_create(
+        &mc_path,
+        OpenOptions { vfs: Some(mc_vfs), sync: SyncMode::Full, ..OpenOptions::default() },
+    )
+    .unwrap();
+    {
+        let mut init_s = mc_db.session("main", SessionOptions::default()).unwrap();
+        init_s.simple_query("SET synchronous_commit = off").unwrap();
+        init_s.simple_query("CREATE TABLE mc_w (id int primary key, v text)").unwrap();
+        let mut sql = String::from("BEGIN;");
+        for i in 0..8_000usize {
+            sql.push_str(&format!("INSERT INTO mc_w VALUES ({i}, 'init-{i}');"));
+        }
+        sql.push_str("COMMIT;");
+        init_s.simple_query(&sql).unwrap();
+    }
+    let run_mc = |sync_commit: &str, per_client: usize| -> (f64, u64, u64, pgarbor_core::group_commit::GroupCommitStats) {
+        let clients = 8usize;
+        let barrier = Arc::new(std::sync::Barrier::new(clients));
+        let stats_before = mc_db.engine().group_commit_stats();
+        let syncs_before = mc_timer.sync_calls.load(Ordering::Relaxed);
+        let bytes_before = mc_timer.bytes_written.load(Ordering::Relaxed);
+        let t0 = Arc::new(std::sync::Mutex::new(None::<Instant>));
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(clients);
+            for cid in 0..clients {
+                let db_ref = &mc_db;
+                let bar = Arc::clone(&barrier);
+                let t0_ref = Arc::clone(&t0);
+                handles.push(scope.spawn(move || {
+                    let mut s = db_ref.session("main", SessionOptions::default()).unwrap();
+                    s.simple_query(&format!("SET synchronous_commit = {sync_commit}")).unwrap();
+                    let base = cid * 1000;
+                    bar.wait();
+                    if cid == 0 {
+                        *t0_ref.lock().unwrap() = Some(Instant::now());
+                    }
+                    for i in 0..per_client {
+                        let k = base + (i % 1000);
+                        s.simple_query(&format!("UPDATE mc_w SET v = 'v-{cid}-{i}' WHERE id = {k}")).unwrap();
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        let elapsed = t0.lock().unwrap().unwrap().elapsed();
+        let stats_after = mc_db.engine().group_commit_stats();
+        let syncs = mc_timer.sync_calls.load(Ordering::Relaxed) - syncs_before;
+        let bytes = mc_timer.bytes_written.load(Ordering::Relaxed) - bytes_before;
+        let delta = pgarbor_core::group_commit::GroupCommitStats {
+            batches: stats_after.batches.saturating_sub(stats_before.batches),
+            commits: stats_after.commits.saturating_sub(stats_before.commits),
+            max_batch: stats_after.max_batch,
+            isolated_errors: stats_after.isolated_errors.saturating_sub(stats_before.isolated_errors),
+        };
+        ((clients * per_client) as f64 / elapsed.as_secs_f64(), syncs, bytes, delta)
+    };
+    let (mc_on_tps, mc_on_syncs, mc_on_bytes, mc_on_gc) = run_mc("on", 50);
+    let (mc_off_tps, mc_off_syncs, mc_off_bytes, mc_off_gc) = run_mc("off", 250);
+    let avg_batch = |g: &pgarbor_core::group_commit::GroupCommitStats| {
+        if g.batches == 0 { 0.0 } else { g.commits as f64 / g.batches as f64 }
+    };
+
     eprintln!("=== PGArbor Wave 4F Speed Benchmark Summary ===");
     eprintln!("bulk_insert_{n_rows}      : {} (wal_bytes={})", fmt_ms(bulk_elapsed), bulk_io.wal_bytes);
     eprintln!("serial_insert_2000        : {}", fmt_ms(serial_elapsed));
@@ -267,4 +341,16 @@ fn bench_speed_suite_summary() {
         cw_io.wal_bytes
     );
     eprintln!("pg_proc_limit_1_produced  : {produced} row(s)");
+    eprintln!(
+        "8c_oltp_write_sync_on     : {mc_on_tps:.1} tps (sync_calls={mc_on_syncs}, bytes={mc_on_bytes}, batches={}, avg_batch={:.2}, max_batch={})",
+        mc_on_gc.batches,
+        avg_batch(&mc_on_gc),
+        mc_on_gc.max_batch
+    );
+    eprintln!(
+        "8c_oltp_write_sync_off    : {mc_off_tps:.1} tps (sync_calls={mc_off_syncs}, bytes={mc_off_bytes}, batches={}, avg_batch={:.2}, max_batch={})",
+        mc_off_gc.batches,
+        avg_batch(&mc_off_gc),
+        mc_off_gc.max_batch
+    );
 }
