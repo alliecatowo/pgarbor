@@ -341,6 +341,13 @@ pub struct PlannerState<'a> {
     pub(crate) computed: std::collections::HashMap<(u32, u32), std::rc::Rc<crate::placeholder::Computed>>,
     /// Which `LATERAL` entries read which values of merged sub-queries that are computed at one entry: `(level, value, reader)`.
     pub(crate) value_readers: Vec<(u32, u32, u32)>,
+    /// Outer columns referenced inside a `LATERAL` subquery before `pull_up_subqueries` may drop
+    /// unused tableless subqueries (PG `find_lateral_references` inspects the raw subquery).
+    pub(crate) lateral_reads: std::collections::HashMap<(u32, u32), Vec<pgarbor_sql::ir::BoundExpr>>,
+    /// Branch query levels of `LATERAL` `UNION ALL` subqueries (PG `flatten_simple_union_all` makes
+    /// their branches appendrel children at the enclosing level, so `levels_up == 1` params are
+    /// local `SubPlan` params rather than `InitPlan`s; `join:7239`).
+    pub(crate) lateral_setop_branches: std::collections::HashSet<u32>,
     /// Some `FROM` clause has the row of a sub-query without one ([`crate::one_row`]).
     pub(crate) has_one_rows: bool,
     /// Parent query level for resolving correlated references across derived-table boundaries.
@@ -459,6 +466,8 @@ impl<'a> PlannerState<'a> {
             range_tables: Default::default(),
             computed: Default::default(),
             value_readers: Vec::new(),
+            lateral_reads: Default::default(),
+            lateral_setop_branches: Default::default(),
             has_one_rows: false,
             level_parents: Vec::new(),
             setop_levels: Vec::new(),

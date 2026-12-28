@@ -780,6 +780,8 @@ def run_suite(dsn: str, pgarbor_bin: str | None, db_path: str | None, runner: Ru
                     "pgarbor_branch_create",
                     "pgarbor_branch_diff",
                     "pgarbor_branch_reset",
+                    "pgarbor_vector_search",
+                    "pgarbor_branch_ephemeral_query",
                 ]
                 assert tool_names == expected_tools, tool_names
 
@@ -824,13 +826,21 @@ def run_suite(dsn: str, pgarbor_bin: str | None, db_path: str | None, runner: Ru
                 assert reset, reset
                 diff_after = call_tool(13, "pgarbor_branch_diff", {"from": main_branch, "to": "feat"})
                 assert "note" not in json.dumps(diff_after), diff_after
+                eph = call_tool(
+                    14,
+                    "pgarbor_branch_ephemeral_query",
+                    {"sql": "CREATE TABLE scratch_ok(x int); INSERT INTO scratch_ok VALUES (7); SELECT x FROM scratch_ok"},
+                )
+                assert eph, eph
+                bl_after = call_tool(15, "pgarbor_branch_list", {})
+                assert len(bl_after["branches"]) == len(bl["branches"]) + 1, bl_after
             finally:
                 if proc.stdin:
                     proc.stdin.close()
                 proc.wait(timeout=5)
-        return "7/7 MCP tools verified over stdio JSON-RPC 2.0"
+        return "9/9 MCP tools listed & verified over stdio JSON-RPC 2.0"
 
-    runner.run("mcp", "stdio_jsonrpc_all_7_tools", check_mcp_stdio_all_7_tools)
+    runner.run("mcp", "stdio_jsonrpc_all_9_tools", check_mcp_stdio_all_7_tools)
 
 
 def main() -> int:

@@ -1217,31 +1217,89 @@ fn bits_arg(args: &[Datum], i: usize) -> Result<&BitString> {
     }
 }
 
+/// Exact Hamming distance over bit-packed MSB-first byte slices of length `bit_len` bits.
+/// Unused trailing bits in the final byte are masked out before counting.
+pub fn bit_hamming_bytes(a: &[u8], b: &[u8], bit_len: u32) -> f64 {
+    let nbytes = (bit_len as usize).div_ceil(8);
+    if nbytes == 0 || a.len() < nbytes || b.len() < nbytes {
+        return if nbytes == 0 { 0.0 } else { f64::INFINITY };
+    }
+    let a = &a[..nbytes];
+    let b = &b[..nbytes];
+    let rem_bits = (bit_len % 8) as usize;
+    let last_mask = if rem_bits == 0 { 0xFFu8 } else { 0xFFu8 << (8 - rem_bits) };
+    let full = if rem_bits == 0 { nbytes } else { nbytes - 1 };
+
+    let mut dist = 0u64;
+    let mut i = 0usize;
+    while i + 8 <= full {
+        let xa = u64::from_le_bytes([a[i], a[i + 1], a[i + 2], a[i + 3], a[i + 4], a[i + 5], a[i + 6], a[i + 7]]);
+        let xb = u64::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3], b[i + 4], b[i + 5], b[i + 6], b[i + 7]]);
+        dist += (xa ^ xb).count_ones() as u64;
+        i += 8;
+    }
+    while i < full {
+        dist += (a[i] ^ b[i]).count_ones() as u64;
+        i += 1;
+    }
+    if rem_bits != 0 {
+        dist += ((a[full] ^ b[full]) & last_mask).count_ones() as u64;
+    }
+    dist as f64
+}
+
+/// Exact Jaccard distance (`1 - |A ∩ B| / |A ∪ B|`) over bit-packed MSB-first byte slices of
+/// length `bit_len` bits. Returns `0.0` when both bit strings are all zeros.
+pub fn bit_jaccard_bytes(a: &[u8], b: &[u8], bit_len: u32) -> f64 {
+    let nbytes = (bit_len as usize).div_ceil(8);
+    if nbytes == 0 || a.len() < nbytes || b.len() < nbytes {
+        return if nbytes == 0 { 0.0 } else { f64::INFINITY };
+    }
+    let a = &a[..nbytes];
+    let b = &b[..nbytes];
+    let rem_bits = (bit_len % 8) as usize;
+    let last_mask = if rem_bits == 0 { 0xFFu8 } else { 0xFFu8 << (8 - rem_bits) };
+    let full = if rem_bits == 0 { nbytes } else { nbytes - 1 };
+
+    let mut inter = 0u64;
+    let mut union = 0u64;
+    let mut i = 0usize;
+    while i + 8 <= full {
+        let xa = u64::from_le_bytes([a[i], a[i + 1], a[i + 2], a[i + 3], a[i + 4], a[i + 5], a[i + 6], a[i + 7]]);
+        let xb = u64::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3], b[i + 4], b[i + 5], b[i + 6], b[i + 7]]);
+        inter += (xa & xb).count_ones() as u64;
+        union += (xa | xb).count_ones() as u64;
+        i += 8;
+    }
+    while i < full {
+        inter += (a[i] & b[i]).count_ones() as u64;
+        union += (a[i] | b[i]).count_ones() as u64;
+        i += 1;
+    }
+    if rem_bits != 0 {
+        let xa = a[full] & last_mask;
+        let xb = b[full] & last_mask;
+        inter += (xa & xb).count_ones() as u64;
+        union += (xa | xb).count_ones() as u64;
+    }
+    if union == 0 {
+        return 0.0;
+    }
+    1.0 - (inter as f64) / (union as f64)
+}
+
 fn hamming(a: &BitString, b: &BitString) -> Result<f64> {
     if a.len() != b.len() {
         return Err(data_err(format!("different bit lengths {} and {}", a.len(), b.len())));
     }
-    let mut dist = 0u64;
-    for (&x, &y) in a.bytes().iter().zip(b.bytes().iter()) {
-        dist += (x ^ y).count_ones() as u64;
-    }
-    Ok(dist as f64)
+    Ok(bit_hamming_bytes(a.bytes(), b.bytes(), a.len()))
 }
 
 fn jaccard(a: &BitString, b: &BitString) -> Result<f64> {
     if a.len() != b.len() {
         return Err(data_err(format!("different bit lengths {} and {}", a.len(), b.len())));
     }
-    let mut inter = 0u64;
-    let mut union = 0u64;
-    for (&x, &y) in a.bytes().iter().zip(b.bytes().iter()) {
-        inter += (x & y).count_ones() as u64;
-        union += (x | y).count_ones() as u64;
-    }
-    if union == 0 {
-        return Ok(0.0);
-    }
-    Ok(1.0 - (inter as f64) / (union as f64))
+    Ok(bit_jaccard_bytes(a.bytes(), b.bytes(), a.len()))
 }
 
 fn binary_quantize_f32(data: &[f32]) -> Result<Datum> {

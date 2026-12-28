@@ -60,6 +60,20 @@ fn one_row(plan: &LogicalPlan) -> Option<u32> {
     }
 }
 
+/// Like [`one_row`], also accepting a filtered `OneRow` scan (for `JOIN_SEMI` folding where its
+/// quals become filter quals on the LHS; `join:4915`).
+fn one_row_with_quals(plan: &LogicalPlan) -> Option<(u32, Vec<BoundExpr>)> {
+    match &plan.node {
+        LogicalNode::Scan(s) if matches!(s.source, ScanSource::OneRow) && s.rt_index != 0 => Some((s.rt_index, s.quals.clone())),
+        LogicalNode::Filter(f) => {
+            let (rt, mut qs) = one_row_with_quals(&f.input)?;
+            qs.extend(f.quals.iter().cloned());
+            Some((rt, qs))
+        }
+        _ => None,
+    }
+}
+
 /// The values that can be computed for the row `rt` alone.
 fn values_of(st: &PlannerState, level: u32, rt: u32) -> Vec<u32> {
     st.computed.iter().filter(|((l, _), c)| *l == level && c.members == [rt]).map(|((_, s), _)| *s).collect()
@@ -137,6 +151,8 @@ fn reduce(st: &mut PlannerState, plan: LogicalPlan, gone: &mut Vec<u32>) -> Resu
             j.left = reduce(st, j.left, gone)?;
             j.right = reduce(st, j.right, gone)?;
             let (left, right) = (one_row(&j.left), one_row(&j.right));
+            let semi_right = if j.join_type == JoinType::Semi { one_row_with_quals(&j.right) } else { None };
+            let mut extra_quals = Vec::new();
             let goes = match (j.join_type, left, right) {
                 (JoinType::Inner, Some(rt), _) => {
                     let values = values_of(st, level, rt);
@@ -145,8 +161,17 @@ fn reduce(st: &mut PlannerState, plan: LogicalPlan, gone: &mut Vec<u32>) -> Resu
                 }
                 (JoinType::Inner, _, Some(rt)) => Some((rt, false, true)),
                 // A row of the other side has this one as its partner or none: either way it is there once.
-                (JoinType::Left, _, Some(rt)) if j.quals.is_empty() || values_of(st, level, rt).is_empty() => Some((rt, false, false)),
-                (JoinType::Right, Some(rt), _) if j.quals.is_empty() || values_of(st, level, rt).is_empty() => Some((rt, true, false)),
+                (JoinType::Left, _, Some(rt)) if j.quals.iter().all(|q| matches!(q.kind, ExprKind::Const(pgarbor_types::Datum::Bool(true)))) || values_of(st, level, rt).is_empty() => Some((rt, false, false)),
+                (JoinType::Right, Some(rt), _) if j.quals.iter().all(|q| matches!(q.kind, ExprKind::Const(pgarbor_types::Datum::Bool(true)))) || values_of(st, level, rt).is_empty() => Some((rt, true, false)),
+                // PG `prepjointree.c:4050` (`case JOIN_SEMI`): a semijoin to an `RTE_RESULT` drops the RHS
+                // and turns its join qual (and any pushed-down RHS filter) into a filter on the LHS.
+                (JoinType::Semi, _, _) => match semi_right {
+                    Some((rt, qs)) => {
+                        extra_quals = qs;
+                        Some((rt, false, true))
+                    }
+                    None => None,
+                },
                 _ => None,
             };
             if let Some((rt, is_left, tests)) = goes {
@@ -154,11 +179,12 @@ fn reduce(st: &mut PlannerState, plan: LogicalPlan, gone: &mut Vec<u32>) -> Resu
                 let rest = if is_left { j.right } else { j.left };
                 let there: Vec<u32> = rest.rels.iter().copied().filter(|r| !gone.contains(r)).collect();
                 moved(st, level, rt, &there);
-                if !tests || j.quals.is_empty() {
+                extra_quals.extend(j.quals);
+                if !tests || extra_quals.is_empty() {
                     return Ok(rest);
                 }
                 let (vars, out, rels) = (rest.vars.clone(), rest.out.clone(), rest.rels.clone());
-                let node = LogicalNode::Filter(Box::new(LogicalFilter { input: rest, quals: j.quals, above: None }));
+                let node = LogicalNode::Filter(Box::new(LogicalFilter { input: rest, quals: extra_quals, above: None }));
                 return Ok(LogicalPlan { node, vars, out, rels, level });
             }
             LogicalNode::Join(j)

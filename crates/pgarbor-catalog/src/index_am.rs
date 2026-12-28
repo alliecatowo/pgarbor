@@ -211,6 +211,15 @@ pub enum VectorMetric {
     Cosine,
     InnerProduct,
     L1,
+    Hamming,
+    Jaccard,
+}
+
+impl VectorMetric {
+    /// Whether this metric operates on binary-quantized `bit` strings (`<~>`, `<%>`).
+    pub fn is_bit(self) -> bool {
+        matches!(self, VectorMetric::Hamming | VectorMetric::Jaccard)
+    }
 }
 
 /// Return the [`VectorAm`] implemented by access method `am`, if it is `hnsw` or `ivfflat`.
@@ -240,6 +249,8 @@ pub fn vector_metric_of(env: &CatalogEnv, opclass: Oid) -> Option<VectorMetric> 
         "<=>" => Some(VectorMetric::Cosine),
         "<#>" => Some(VectorMetric::InnerProduct),
         "<+>" => Some(VectorMetric::L1),
+        "<~>" => Some(VectorMetric::Hamming),
+        "<%>" => Some(VectorMetric::Jaccard),
         _ => None,
     }
 }

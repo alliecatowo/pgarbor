@@ -961,11 +961,14 @@ pub struct ProjectNode {
     pub scan: Option<Box<SubqueryScan>>,
     /// How EXPLAIN shows it; `None` makes it part of the node below, and leaves the executor free to drop it.
     pub shown: Option<ShownProject>,
+    /// Keep all original input columns across `narrow::cut_plan` (used for `NestLoopParam` PHV wrappers,
+    /// matching PG `createplan.c:4489-4543` appending PHVs to `outer->targetlist` without dropping base cols).
+    pub keep_input: bool,
 }
 
 impl ProjectNode {
     pub fn new(input: PlanNode, exprs: Vec<BoundExpr>) -> ProjectNode {
-        ProjectNode { input, exprs, scan: None, shown: None }
+        ProjectNode { input, exprs, scan: None, shown: None, keep_input: false }
     }
 }
 

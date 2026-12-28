@@ -17,7 +17,7 @@ weight = 20
 | `compact` | Rewrite the file keeping only reachable pages |
 | `dump`, `import` | Write and replay plain SQL |
 | `branch ...` | [Branch management](/docs/branching/) |
-| `mcp FILE` | Run the built-in stdio JSON-RPC 2.0 MCP server (7 tools) |
+| `mcp FILE` | Run the built-in stdio JSON-RPC 2.0 MCP server (9 tools) |
 | `version` | Version and build information |
 
 ## Which database and branch
@@ -206,6 +206,8 @@ statements and branch mutations, or `--create` to initialize a missing database 
 | `pgarbor_branch_create` | Create an instant zero-copy copy-on-write branch |
 | `pgarbor_branch_diff` | Compare schema changes between two branches |
 | `pgarbor_branch_reset` | Reset a branch head to match another branch |
+| `pgarbor_vector_search` | Run a read-only `pgvector` similarity search (`l2`/`cosine`/`ip`/`l1`) with optional `filter`, `iterative_scan`, and hybrid `bm25_score` + `rrf_score` reranking |
+| `pgarbor_branch_ephemeral_query` | Run SQL/DDL on a unique scratch branch, return results + schema diff, and always delete the scratch branch (refused in `--read-only` mode) |
 
 Add PGArbor to Claude Code (`.mcp.json`) or Cursor (`.cursor/mcp.json`):
 
@@ -232,6 +234,24 @@ Use `--read-only` in shared or inspection-only agent configurations:
   }
 }
 ```
+
+## Auto-explain (`LOAD 'auto_explain'`)
+
+PGArbor supports PostgreSQL 18.7's `auto_explain` custom GUCs when loaded in a superuser session:
+
+```sql
+LOAD 'auto_explain';
+SET auto_explain.log_min_duration = 0;
+SET auto_explain.log_level = 'notice';
+SET auto_explain.log_format = 'json'; -- text | xml | json | yaml
+SET auto_explain.log_analyze = on;
+SELECT * FROM notes WHERE id = 1;
+```
+
+Supported parameters: `auto_explain.log_min_duration` (default `-1`), `auto_explain.log_analyze` (`off`),
+`auto_explain.log_verbose` (`off`), `auto_explain.log_buffers` (`off`), `auto_explain.log_format` (`text`),
+`auto_explain.log_nested_statements` (`off`), `auto_explain.sample_rate` (`1`), and `auto_explain.log_level` (`log`).
+`LOAD 'pgoutput'` and `LOAD 'pg_stat_statements'` are also accepted as built-ins.
 
 ## Dump and import
 

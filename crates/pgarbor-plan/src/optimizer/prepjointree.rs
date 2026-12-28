@@ -1204,6 +1204,16 @@ impl Problem {
                     }
                 }
             }
+            if let Some(extra) = st.lateral_reads.get(&(self.level, id)) {
+                for e in extra {
+                    if let ExprKind::Column(c) = &e.kind
+                        && of_outer(c.rt_index)
+                        && !reads.contains(e)
+                    {
+                        reads.push(e.clone());
+                    }
+                }
+            }
             if let Some(entry) = self.entry_mut(id) {
                 (entry.plan, entry.rows, entry.node, entry.reads) = (plan, clamp_rows(rows), node, reads);
                 (entry.others, entry.partial, entry.inherits) = (others, partial, inherits);

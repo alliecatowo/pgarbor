@@ -571,9 +571,15 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
                 st.note_relation(table.oid)?;
             }
             let (policies, quals) = scan_conditions(st, lp.level, scan)?;
+            let in_subplan = st.scratch.contains_key(crate::subplan::IN_SUBPLAN);
             let (gate_quals, quals): (Vec<_>, Vec<_>) = quals.into_iter().partition(|q| {
-                !policies.iter().any(|p| p.qual == *q)
-                    && crate::gating::is_initplan_gate(&st.subplans, q)
+                if policies.iter().any(|p| p.qual == *q) {
+                    return false;
+                }
+                let subplan_outer_gate = in_subplan
+                    && crate::gating::is_gate(q)
+                    && q.any(&mut |e: &BoundExpr| matches!(&e.kind, ExprKind::Column(c) if c.levels_up > 0));
+                subplan_outer_gate || crate::gating::is_initplan_gate(&st.subplans, q)
             });
             let scan_with_quals = LogicalScan {
                 rt_index: scan.rt_index,

@@ -334,6 +334,7 @@ impl Session {
         let (entry, guc_snap) = self.lookup_simple_plan_with_guc(sql)?;
         if guc_snap.discard_caches > 0
             || guc_snap.force_custom_plan
+            || self.guc.auto_explain_config().is_some()
             || entry.planner_guc_epoch != guc_snap.planner_guc_epoch
             || entry.search_path_raw != guc_snap.search_path_raw
             || entry.current_user != self.user_oid
@@ -530,7 +531,10 @@ impl Session {
         check_output: &mut impl FnMut(&Session, &StatementOutput) -> Result<()>,
     ) -> Option<std::result::Result<StatementOutput, StepFailure>> {
         let guc_snap = self.plan_cache_guc_snapshot();
-        if guc_snap.discard_caches > 0 || guc_snap.force_custom_plan {
+        if guc_snap.discard_caches > 0
+            || guc_snap.force_custom_plan
+            || self.guc.auto_explain_config().is_some()
+        {
             return None;
         }
         let begins = self.block == BlockState::Idle;

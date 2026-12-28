@@ -60,7 +60,7 @@ pub(crate) fn mark_shown(
         NodeKind::Limit(l) => mark_shown(names, &mut l.input, false, None, returned),
         NodeKind::Distinct(d) => mark_shown(names, &mut d.input, false, None, returned),
         NodeKind::Project(p) => {
-            let ProjectNode { input, exprs, scan, shown } = p.as_mut();
+            let ProjectNode { input, exprs, scan, shown, .. } = p.as_mut();
             // A projection that hands every column on passes the resjunk ones on too.
             let same = |(at, e): (usize, &BoundExpr)| matches!(&e.kind, ExprKind::InputRef(slot) if *slot as usize == at);
             let through = returned.filter(|_| scan.is_none() && exprs.len() == input.width() && exprs.iter().enumerate().all(same));
