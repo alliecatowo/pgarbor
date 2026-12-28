@@ -530,15 +530,37 @@ fn include_script(
             return Ok(MetaOutcome::Continue);
         }
     };
+    let was_disconnected = settings.disconnected;
+    let slice = if was_disconnected { first_line_when_disconnected(&text) } else { &text };
     let name = path.display().to_string();
     let previous = settings.current_script.replace(path);
     settings.include_depth += 1;
-    let result = crate::cmd::shell::run_lines(ctx, session, settings, branch, &text, Some(&name));
+    let result = crate::cmd::shell::run_lines(ctx, session, settings, branch, slice, Some(&name));
     settings.include_depth -= 1;
     settings.current_script = previous;
-    // A script stopped by ON_ERROR_STOP stops the script that included it.
-    ctx.failed = matches!(result, Ok(crate::cmd::shell::Flow::Stop));
+    // A script stopped by ON_ERROR_STOP stops the script that included it. While disconnected,
+    // preserve the single command's failure flag as well.
+    let failed = ctx.failed;
+    ctx.failed = matches!(result, Ok(crate::cmd::shell::Flow::Stop)) || (was_disconnected && failed);
     result.map(|_| MetaOutcome::Continue)
+}
+
+/// When a session has no connection, `psql`'s `\i` stops after the first non-empty line:
+/// leading blank lines are skipped, a backslash command or complete statement runs once, and an
+/// incomplete line (such as a comment or unfinished query) is discarded without sending it.
+fn first_line_when_disconnected(text: &str) -> &str {
+    let mut end = 0;
+    for line in text.split_inclusive('\n') {
+        end += line.len();
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            if trimmed.starts_with('\\') || trimmed.ends_with(';') {
+                return &text[..end];
+            }
+            return "";
+        }
+    }
+    text
 }
 
 /// The file a `\i` or `\ir` names. Only `\ir` with a relative name looks next to the running script.
@@ -1072,5 +1094,83 @@ mod interpolation_tests {
         assert_eq!(interpolate("/* outer /* inner */ :v */ SELECT :v", &vars), "/* outer /* inner */ :v */ SELECT 1");
         // A name that ends in e is an identifier, so the quote after it is a standard string.
         assert_eq!(interpolate("SELECT ne':v', :v", &vars), "SELECT ne':v', 1");
+    }
+
+    #[test]
+    fn include_stops_after_first_command_when_disconnected() {
+        use super::{first_line_when_disconnected, run_meta, ShellSettings};
+        use crate::ctx::Ctx;
+        use std::sync::{Arc, Mutex};
+
+        assert_eq!(first_line_when_disconnected("SELECT 1;\n\\echo after\n"), "SELECT 1;\n");
+        assert_eq!(first_line_when_disconnected("\n\\echo one\n\\echo two\n"), "\n\\echo one\n");
+        assert_eq!(first_line_when_disconnected("\\dt\n\\echo after\n"), "\\dt\n");
+        assert_eq!(first_line_when_disconnected("-- comment\n\\echo one\n"), "");
+        assert_eq!(first_line_when_disconnected("SELECT\n1;\n\\echo after\n"), "");
+
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if let Ok(mut b) = self.0.lock() {
+                    b.extend_from_slice(data);
+                }
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let text_of = |b: &Buf| {
+            String::from_utf8_lossy(&b.0.lock().expect("lock").clone()).into_owned()
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("test.pgarbor");
+        let db = pgarbor::Database::create(&db_path, pgarbor::OpenOptions::default()).expect("create db");
+        let mut session = db.session("main", pgarbor::SessionOptions::default()).expect("session");
+
+        // SQL statement in \i while disconnected prints error once and skips the rest.
+        let sql_file = dir.path().join("sql.sql");
+        std::fs::write(&sql_file, "SELECT 1;\n\\echo AFTER_SQL\nSELECT 2;\n").expect("write sql");
+        let (out, err) = (Buf::default(), Buf::default());
+        let mut ctx = Ctx::with_sinks(false, Box::new(out.clone()), Box::new(err.clone()));
+        let mut settings = ShellSettings { disconnected: true, interactive: true, ..ShellSettings::default() };
+        run_meta(&mut ctx, &mut session, &mut settings, "main", &format!("\\i {}", sql_file.display())).expect("run_meta");
+        assert!(ctx.failed);
+        assert!(!text_of(&out).contains("AFTER_SQL"), "stdout: {}", text_of(&out));
+        assert_eq!(text_of(&err).matches(super::NOT_CONNECTED).count(), 1, "stderr: {}", text_of(&err));
+
+        // Database meta-command in \i while disconnected prints error once and skips the rest.
+        let meta_file = dir.path().join("meta.sql");
+        std::fs::write(&meta_file, "\\dt\n\\echo AFTER_DT\n").expect("write meta");
+        let (out, err) = (Buf::default(), Buf::default());
+        let mut ctx = Ctx::with_sinks(false, Box::new(out.clone()), Box::new(err.clone()));
+        let mut settings = ShellSettings { disconnected: true, interactive: true, ..ShellSettings::default() };
+        run_meta(&mut ctx, &mut session, &mut settings, "main", &format!("\\i {}", meta_file.display())).expect("run_meta");
+        assert!(ctx.failed);
+        assert!(!text_of(&out).contains("AFTER_DT"), "stdout: {}", text_of(&out));
+        assert_eq!(text_of(&err).matches(super::NOT_CONNECTED).count(), 1, "stderr: {}", text_of(&err));
+
+        // First line \echo runs once and stops before the second line.
+        let echo_file = dir.path().join("echo.sql");
+        std::fs::write(&echo_file, "\\echo ONE\n\\echo TWO\n").expect("write echo");
+        let (out, err) = (Buf::default(), Buf::default());
+        let mut ctx = Ctx::with_sinks(false, Box::new(out.clone()), Box::new(err.clone()));
+        let mut settings = ShellSettings { disconnected: true, interactive: true, ..ShellSettings::default() };
+        run_meta(&mut ctx, &mut session, &mut settings, "main", &format!("\\i {}", echo_file.display())).expect("run_meta");
+        assert!(!ctx.failed);
+        assert_eq!(text_of(&out), "ONE\n");
+        assert_eq!(text_of(&err), "");
+
+        // Failed \c inside \i disconnects and stops before later lines.
+        let dc_file = dir.path().join("dc.sql");
+        std::fs::write(&dc_file, "\\c no_such_branch\n\\echo AFTER_C\nSELECT 1;\n").expect("write dc");
+        let (out, err) = (Buf::default(), Buf::default());
+        let mut ctx = Ctx::with_sinks(false, Box::new(out.clone()), Box::new(err.clone()));
+        let mut settings = ShellSettings { interactive: true, ..ShellSettings::default() };
+        run_meta(&mut ctx, &mut session, &mut settings, "main", &format!("\\i {}", dc_file.display())).expect("run_meta");
+        assert!(settings.disconnected);
+        assert!(!text_of(&out).contains("AFTER_C"), "stdout: {}", text_of(&out));
     }
 }

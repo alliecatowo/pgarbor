@@ -408,6 +408,8 @@ struct SeqScanSource {
     removed: u64,
     /// Where the rows read are counted for the cumulative statistics.
     reads: Option<std::sync::Arc<pgarbor_common::relstats::ScanCounter>>,
+    /// Batched `returned` increments flushed to `reads` on EOF, rescan, or drop.
+    returned_pending: i64,
     /// Total pages (hit + read) counted during this scan pass.
     pages_counted: u64,
     /// Cold pages consumed from a prior rewrite (tablespace move / VACUUM FULL) for this scan.
@@ -416,8 +418,25 @@ struct SeqScanSource {
     trail: Option<Trail<u64>>,
 }
 
+impl Drop for SeqScanSource {
+    fn drop(&mut self) {
+        self.flush_returned();
+    }
+}
+
 impl SeqScanSource {
+    #[inline]
+    fn flush_returned(&mut self) {
+        if self.returned_pending != 0 {
+            if let Some(counter) = &self.reads {
+                counter.returned.fetch_add(self.returned_pending, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.returned_pending = 0;
+        }
+    }
+
     /// The row the scan makes of a stored one, unless its filter rejects that.
+    #[inline]
     fn output(&mut self, ex: &mut Executor, rowid: u64, version: &RowHeader, mut row: Row) -> Result<Option<Row>> {
         if let Some(pin) = &mut self.pin {
             pin.move_to(rowid)?;
@@ -425,14 +444,20 @@ impl SeqScanSource {
         if self.with_rowid {
             row.push(tid::from_rowid(rowid)?);
         }
-        ex.push_system_columns(&mut row, self.td.oid, version, &self.system)?;
-        crate::toast::add_stored_forms(ex, &mut row, &self.td, rowid, &self.system)?;
-        if eval_opt_qual(ex, &self.filter, &row)? {
-            self.last = Some(rowid);
-            return Ok(Some(row));
+        if !self.system.is_empty() {
+            ex.push_system_columns(&mut row, self.td.oid, version, &self.system)?;
+            crate::toast::add_stored_forms(ex, &mut row, &self.td, rowid, &self.system)?;
         }
-        self.removed += u64::from(self.filter.is_some());
-        Ok(None)
+        if let Some(filter) = &self.filter {
+            if eval_qual(ex, filter, &row)? {
+                self.last = Some(rowid);
+                return Ok(Some(row));
+            }
+            self.removed += 1;
+            return Ok(None);
+        }
+        self.last = Some(rowid);
+        Ok(Some(row))
     }
 
     /// [`Self::output`] of a row the scan has read before.
@@ -533,31 +558,39 @@ impl RowSource for SeqScanSource {
         }
         loop {
             ex.tick(&mut self.counter)?;
-            let before_io = pgarbor_common::iocounts::current();
-            let before_pages = before_io.hits + before_io.local_hits + before_io.reads + before_io.local_reads;
-            let item = if let Some(sample) = self.sample.as_mut().filter(|s| s.uses_block_sampling()) {
-                let pages = crate::stat_counts::mark_pages();
-                let next = sample.next_block_row(ex, &self.td)?;
-                pages.count(&self.reads, Some(&self.td));
-                next
+            let item = if self.found.is_none()
+                && !self.sample.as_ref().is_some_and(Sampler::uses_block_sampling)
+                && self.cursor.buffered_without_io()
+            {
+                self.cursor.next_for_scan(ex, &self.td, self.needed.as_deref())?
             } else {
-                let pages = crate::stat_counts::mark_pages();
-                let next = match &mut self.found {
-                    Some(found) => match found.pop_front() {
-                        Some(rowid) => match rowstore::get_row_for_query(ex, &self.td, rowid)? {
-                            Some((version, row)) => Some((rowid, version, row)),
-                            None => continue,
+                let before_io = pgarbor_common::iocounts::current();
+                let before_pages = before_io.hits + before_io.local_hits + before_io.reads + before_io.local_reads;
+                let item = if let Some(sample) = self.sample.as_mut().filter(|s| s.uses_block_sampling()) {
+                    let pages = crate::stat_counts::mark_pages();
+                    let next = sample.next_block_row(ex, &self.td)?;
+                    pages.count(&self.reads, Some(&self.td));
+                    next
+                } else {
+                    let pages = crate::stat_counts::mark_pages();
+                    let next = match &mut self.found {
+                        Some(found) => match found.pop_front() {
+                            Some(rowid) => match rowstore::get_row_for_query(ex, &self.td, rowid)? {
+                                Some((version, row)) => Some((rowid, version, row)),
+                                None => continue,
+                            },
+                            None => None,
                         },
-                        None => None,
-                    },
-                    None => self.cursor.next_version(ex, &self.td, self.needed.as_deref())?,
+                        None => self.cursor.next_for_scan(ex, &self.td, self.needed.as_deref())?,
+                    };
+                    pages.count(&self.reads, Some(&self.td));
+                    next
                 };
-                pages.count(&self.reads, Some(&self.td));
-                next
+                let after_io = pgarbor_common::iocounts::current();
+                let after_pages = after_io.hits + after_io.local_hits + after_io.reads + after_io.local_reads;
+                self.pages_counted = self.pages_counted.saturating_add(after_pages.saturating_sub(before_pages));
+                item
             };
-            let after_io = pgarbor_common::iocounts::current();
-            let after_pages = after_io.hits + after_io.local_hits + after_io.reads + after_io.local_reads;
-            self.pages_counted = self.pages_counted.saturating_add(after_pages.saturating_sub(before_pages));
             let (rowid, version, row) = match item {
                 Some(item) => item,
                 None => {
@@ -608,6 +641,7 @@ impl RowSource for SeqScanSource {
                             }
                         }
                     }
+                    self.flush_returned();
                     self.pin.iter_mut().for_each(TempPin::release);
                     self.done = true;
                     self.trail.iter_mut().for_each(Trail::end);
@@ -619,7 +653,7 @@ impl RowSource for SeqScanSource {
                     continue;
                 }
             }
-            crate::stat_counts::add(&self.reads, |c| &c.returned);
+            self.returned_pending += 1;
             if let Some(trail) = &mut self.trail {
                 trail.add(rowid);
             }
@@ -634,6 +668,7 @@ impl RowSource for SeqScanSource {
     }
 
     fn rescan(&mut self, _ex: &mut Executor, _params: &[Datum]) -> Result<()> {
+        self.flush_returned();
         self.cursor.reset();
         if let Some(sample) = &mut self.sample {
             sample.reset();
@@ -764,6 +799,7 @@ pub fn build_seq_scan(node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result<
         counter: 0,
         removed: 0,
         reads: None,
+        returned_pending: 0,
         pages_counted: 0,
         cold_pages: 0,
         trail: None,

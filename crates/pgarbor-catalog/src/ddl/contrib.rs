@@ -554,6 +554,42 @@ pub(crate) static CONTROLS: &[Control] = &[
         ..NOTHING
     },
     Control {
+        name: "pg_prewarm",
+        versions: &["1.2"],
+        comment: "prewarm relation data",
+        trusted: false,
+        scripts: scripts::pg_prewarm::SCRIPTS,
+        sql: scripts::pg_prewarm::SQL,
+        ..NOTHING
+    },
+    Control {
+        name: "pgrowlocks",
+        versions: &["1.2"],
+        comment: "show row-level locking information",
+        trusted: false,
+        scripts: scripts::pgrowlocks::SCRIPTS,
+        sql: scripts::pgrowlocks::SQL,
+        ..NOTHING
+    },
+    Control {
+        name: "pgstattuple",
+        versions: &["1.5"],
+        comment: "show tuple-level statistics",
+        trusted: false,
+        scripts: scripts::pgstattuple::SCRIPTS,
+        sql: scripts::pgstattuple::SQL,
+        ..NOTHING
+    },
+    Control {
+        name: "sslinfo",
+        versions: &["1.2"],
+        comment: "information about SSL certificates",
+        trusted: false,
+        scripts: scripts::sslinfo::SCRIPTS,
+        sql: scripts::sslinfo::SQL,
+        ..NOTHING
+    },
+    Control {
         name: "xml2",
         versions: &["1.1", "1.2"],
         comment: "XPath querying and XSLT",

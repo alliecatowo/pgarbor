@@ -26,18 +26,21 @@ pass every file in the same setup, because some need its C test library or anoth
 | 2026-12-28 | Wave 20+21, with the test library | **232 / 235** | **130 / 130** | **150 / 0** |
 | 2026-12-28 | `9d23e3ae9` (Wave 22), with the test library | **232 / 235** | **130 / 130** | **68 / 0** |
 | 2026-12-28 | `ed2befe55` (Wave 23, PR `#406`), with the test library | **233 / 235** | **130 / 130** | **30 / 0** |
+| 2026-12-28 | `cde6c260b` (Wave 24, PR `#411`), with the test library | **234 / 235** | **130 / 130** | **16 / 0** |
 
 The rows marked "with the test library" were built with the cargo feature `regress-library`: PostgreSQL's C test
 functions, written in Rust. Normal builds don't have them.
 
-At Wave 23 (`ed2befe55`, PR `#406`):
+At Wave 24 (`cde6c260b`, PR `#411`):
 - **Isolation suite: 130 / 130 (100%, 0 diff lines)** — surpassing PostgreSQL 18.7's 128/130 in the same container setup.
-- **Regression suite: 233 / 235 (`join.sql` PASS, 30 total diff lines: `stats:14`, `misc_functions:16`)** — measured with
-  `--features regress-library`, down from 68 diff lines in Wave 22, 150 in Wave 20+21, 275 in Wave 19, 510 in Wave 17,
-  822 in Wave 14, 6,110 in Wave 5, and 8,049 baseline (surpassing PostgreSQL 18.7's 203/235 in the same container setup).
+- **Regression suite: 234 / 235 (`stats.sql` PASS, `brin.sql` PASS, `LOST: none`, 16 total diff lines — ONLY
+  `misc_functions:16`)** — measured with `--features regress-library`, down from 30 diff lines in Wave 23, 68 in
+  Wave 22, 150 in Wave 20+21, 275 in Wave 19, 510 in Wave 17, 822 in Wave 14, 6,110 in Wave 5, and 8,049 baseline
+  (surpassing PostgreSQL 18.7's 203/235 in the same container setup).
 - **Recorded corpus: 5,826 / 5,837 (macOS)** — 9 quarantined, 0 lost.
-- **Rust tests (nextest): 7,445 / 7,445 passing (`48.3s`).**
-- **Differential fuzz (`fuzz/rows.py`)**: 3,000 queries (**0 new wrong rows**), 0 crashes.
+- **Rust tests (nextest): 7,446 / 7,446 passing (`50.1s`, 9 skipped).**
+- **Differential fuzz (`fuzz/rows.py`)**: 3,000 queries / 9,000 runs (**0 new wrong rows**; only pre-existing ICU
+  nondeterministic `seed 99007 #35`).
 - **Drop-in & driver matrices**:
   - `tests/apps/orm_dropin_matrix.py`: **13 / 13 PASS** (SQLAlchemy 2.1.10, `psycopg` 3.3.11, official `pgvector`
     0.5.1 binary wire roundtrip, and built-in **9-tool** `pgarbor mcp` stdio JSON-RPC 2.0 including
@@ -52,7 +55,15 @@ At Wave 23 (`ed2befe55`, PR `#406`):
   on 1,000 vectors, **40 / 40 exact recall** on the near-parallel cosine reproducer, and **1.0000 recall@8** on
   binary-quantized `bit` HNSW/IVFFlat (`bit_hamming_ops` `<~>` / `bit_jaccard_ops` `<%>`) including expression HNSW
   indexes on `binary_quantize(embedding)::bit(n)`. Wave 23 in-memory Algorithm 4 bulk build is **7.03× faster**
-  (`1,752.07 → 249.27 ms` on 2,000×64-d cosine, `search_avg` `0.996 → 0.805 ms/q`, **`recall@10 = 1.0000`**, 500/500).
+  (`1,752.07 → 249.27 ms` on 2,000×64-d cosine); Wave 24 adds a snapshot-keyed HNSW CSR cache + fast `f32` beam
+  search (**`search_avg` `1.498 → 0.233 ms/q` [`6.43×`]**, `warm_ef100` **`0.079 ms/q` [`18.96×`]**, `warm_ef40`
+  **`0.059 ms/q`**, kernel **`37.6 µs/q`**, **`recall@10 = 1.0000`** across all 5 metrics).
+- **Wave 24 parity, performance & debloat**: real `pg_stat_io` + `pg_statio_user_tables` (`stats.sql` PASS),
+  `FastCursor` multi-row ASCII `INSERT ... VALUES` (`parse_bulk_50k` `621.93 → 7.85 ms` [`79.2×`], `exec_bulk_50k`
+  `576.70 → 62.33 ms` [`9.25×`], `parse_nl_50k` `554.54 → 7.59 ms` [`73.1×`], `exec_nl_50k` `714.08 → 198.40 ms`
+  [`3.60×`], `parse_ser_5k` `33.85 → 0.49 ms` [`69.1×`], `exec_ser_5k` `31.57 → 4.43 ms` [`7.13×`], embedded
+  `Database::in_memory()`), `pgarbor-plan` debloat (`-432` net LOC, `0` `#[allow(dead_code)]` / `#[allow(unused)]`),
+  and BRIN concurrent-DDL `VACUUM` retry fix (`brin.sql` PASS).
 - **Wave 23 parity & extensions**: `join.sql` PASS (`information_schema.column_udt_usage` builtin view expansion,
   PHV preprocessing & output ordering), native zero-dep **`amcheck 1.5`** (`bt_index_check`, `bt_index_parent_check`,
   `gin_index_check`, `verify_heapam`), **`isn`** 13-digit types (`isbn13_in`, `ismn13_in`, `issn13_in`) + `isn.weak`,
@@ -133,6 +144,7 @@ The files that still differ are listed in issue #188 and in [HANDOFF.md](HANDOFF
 | 2026-12-28 | Wave 20+21 | 5,826 / 5,837 (macOS) | 9 | **7,431 / 7,431 pass**; PG 18.7 regress **232 / 235** (150 lines: `stats:14`, `misc_functions:16`, `join:120`), isolation **130 / 130**, `orm_dropin_matrix.py` **13 / 13**, `supabase_dropin_matrix.py` **46 / 46**, `bulk_insert_50k` **21.1×** faster (`21,495 → 1,018 ms`), `serial_insert_5k` **2.20×** faster (`400 → 182 ms`) |
 | 2026-12-28 | `9d23e3ae9` (Wave 22) | 5,826 / 5,837 (macOS) | 9 | **7,439 / 7,439 pass**; PG 18.7 regress **232 / 235** (**68** lines: `stats:14`, `misc_functions:16`, `join:38`, down from 8,049), isolation **130 / 130**, `orm_dropin_matrix.py` **13 / 13**, `supabase_dropin_matrix.py` **48 / 48**, binary-quantized `pgvector 0.8` HNSW/IVFFlat (**1.0000 recall@8**), `pg_jsonschema 0.3.3`, `LOAD 'auto_explain'`, **9** MCP tools, Wave 22 low-contention `bulk_insert_50k` **889 ms** / `serial_insert_5k` **168 ms** |
 | 2026-12-28 | `ed2befe55` (Wave 23, PR `#406`) | 5,826 / 5,837 (macOS) | 9 | **7,445 / 7,445 pass** (`48.3s`); PG 18.7 regress **233 / 235** (`join.sql` PASS, **30** lines: `stats:14`, `misc_functions:16`), isolation **130 / 130** (**0** lines), `fuzz` 3,000 queries (**0** new wrong rows), `supabase_dropin_matrix.py` **48 / 48**, `orm_dropin_matrix.py` **13 / 13** (9/9 MCP tools), **7.03×** faster HNSW bulk build (`1,752.07 → 249.27 ms` on 2,000×64-d cosine, `search_avg` `0.996 → 0.805 ms/q`), `amcheck 1.5`, `isn` 13-digit + `isn.weak`, `BEGIN` timestamp parity, `shell_pty` flake fix, zero-alloc plain row encode (`eval_cast` `2.70% → 0.00%`) |
+| 2026-12-28 | `cde6c260b` (Wave 24, PR `#411`) | 5,826 / 5,837 (macOS) | 9 | **7,446 / 7,446 pass** (`50.1s`, 9 skipped); PG 18.7 regress **234 / 235** (`stats.sql` PASS, `brin.sql` PASS, `LOST: none`, **16** lines — ONLY `misc_functions:16`), isolation **130 / 130** (**0** lines), `fuzz` 3,000 queries / 9,000 runs (**0** new wrong rows; only pre-existing ICU nondeterministic `seed 99007 #35`), `supabase_dropin_matrix.py` **48 / 48**, `orm_dropin_matrix.py` **13 / 13** (9/9 MCP tools), real `pg_stat_io` + `pg_statio_user_tables`, `FastCursor` multi-row ASCII `INSERT ... VALUES` (`parse_bulk_50k` **79.2×**, `exec_bulk_50k` **9.25×**, `Database::in_memory()`), HNSW CSR cache + fast `f32` beam search (`search_avg` **6.43×** `1.498 → 0.233 ms/q`, `warm_ef100` `0.079 ms/q`, `warm_ef40` `0.059 ms/q`, kernel `37.6 µs/q`, `recall@10 = 1.0000` across all 5 metrics), `pgarbor-plan` debloat (`-432` net LOC), BRIN concurrent-DDL `VACUUM` retry fix |
 
 Complete parity (100%) is not reached yet.
 
@@ -171,17 +183,19 @@ The first round of lanes started from these open cases. 30 cases were open in al
 | functions | 85 |
 | security-queries | 188 |
 
-## Wave 20–23 highlights & remaining gaps
+## Wave 20–24 highlights & remaining gaps
 
 - **41 bundled extensions** (41 in `crates/pgarbor-catalog/src/ddl/contrib.rs`), including:
   - Native Rust **`pgvector 0.8`** (`vector(n)`, `halfvec(n)`, `sparsevec(n)` with exact typmod validation and
     `format_type`, distance operators `<->`/`<=>`/`<#>`/`<+>`/`<~>`/`<%>`, HNSW Algorithm 4 `select_neighbors_heuristic`
     (**1.0000 recall@10** on 1,000 vectors; **40 / 40 exact recall** on near-parallel cosine reproducer; Wave 23
-    in-memory bulk build **7.03× faster**, `1,752.07 → 249.27 ms` on 2,000×64-d cosine, `search_avg`
-    `0.996 → 0.805 ms/q`), binary-quantized `bit` HNSW/IVFFlat (`bit_hamming_ops` `<~>` / `bit_jaccard_ops` `<%>`,
-    **1.0000 recall@8**, expression HNSW index on `binary_quantize(embedding)::bit(n)`), IVFFlat indexes with option
-    validation, `hnsw.iterative_scan` modes `off`/`relaxed_order`/`strict_order`, hybrid **`rrf_score`**, and pure-Rust
-    Okapi **`bm25_score`**).
+    in-memory bulk build **7.03× faster**, `1,752.07 → 249.27 ms` on 2,000×64-d cosine; Wave 24 snapshot-keyed HNSW
+    CSR cache + fast `f32` beam search: `search_avg` `1.498 → 0.233 ms/q` [**6.43×**], `warm_ef100` `0.079 ms/q`
+    [**18.96×**], `warm_ef40` `0.059 ms/q`, kernel `37.6 µs/q`, `recall@10 = 1.0000` across all 5 metrics),
+    binary-quantized `bit` HNSW/IVFFlat (`bit_hamming_ops` `<~>` / `bit_jaccard_ops` `<%>`, **1.0000 recall@8**,
+    expression HNSW index on `binary_quantize(embedding)::bit(n)`), IVFFlat indexes with option validation,
+    `hnsw.iterative_scan` modes `off`/`relaxed_order`/`strict_order`, hybrid **`rrf_score`**, and pure-Rust Okapi
+    **`bm25_score`**).
   - Native zero-dep **`amcheck 1.5`** (`bt_index_check`, `bt_index_parent_check`, `gin_index_check`, `verify_heapam`)
     and **`isn`** 13-digit types (`isbn13_in`, `ismn13_in`, `issn13_in`) + `isn.weak`.
   - Native zero-dep **`pg_jsonschema 0.3.3`** (`json_matches_schema`, `jsonb_matches_schema`, `jsonschema_is_valid`,
@@ -189,6 +203,13 @@ The first round of lanes started from these open cases. 30 cases were open in al
   - Supabase stack: **`pgjwt`** (0.2.0, HS256/HS384/HS512 sign & constant-time verify), **`supabase_vault`** (0.3.1,
     AES-256-CTR + HMAC-SHA256 authenticated secrets), **`pg_cron`** (1.6, 5-field cron schedules & job API), and
     **`pg_net`** (0.14.0, safe queue-backed HTTP API with zero in-transaction network calls).
+- **Wave 24 stats, fast-path insert, HNSW CSR & debloat**: real `pg_stat_io` + `pg_statio_user_tables` (`stats.sql`
+  PASS), `FastCursor` multi-row ASCII `INSERT ... VALUES` (`parse_bulk_50k` `621.93 → 7.85 ms` [`79.2×`],
+  `exec_bulk_50k` `576.70 → 62.33 ms` [`9.25×`], `parse_nl_50k` `554.54 → 7.59 ms` [`73.1×`], `exec_nl_50k`
+  `714.08 → 198.40 ms` [`3.60×`], `parse_ser_5k` `33.85 → 0.49 ms` [`69.1×`], `exec_ser_5k` `31.57 → 4.43 ms`
+  [`7.13×`], embedded `Database::in_memory()`), snapshot-keyed HNSW CSR cache + fast `f32` beam search,
+  `pgarbor-plan` debloat (`-432` net LOC, `0` `#[allow(dead_code)]` / `#[allow(unused)]`), and BRIN concurrent-DDL
+  `VACUUM` retry fix (`brin.sql` PASS).
 - **Wave 23 planner, transaction, and CLI parity**: `join.sql` PASS (`information_schema.column_udt_usage` builtin
   view expansion, PHV preprocessing & output ordering), `BEGIN; SELECT now() = statement_timestamp();` parity,
   `shell_pty` `ctrl_r` flake fix, and zero-alloc plain row encode (`eval_cast` `2.70% → 0.00%` on serial inserts).

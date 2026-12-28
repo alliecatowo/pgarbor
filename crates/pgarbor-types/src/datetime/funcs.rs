@@ -103,7 +103,6 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
 }
 
 /// 0A000 for a DatetimeFuncs-module proc without implementation.
-#[allow(dead_code)]
 pub(crate) fn unsupported(proc: &BuiltinProc) -> PgError {
     PgError::unimplemented("TYP-30", format!("function {}", proc.name))
 }
