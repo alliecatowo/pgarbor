@@ -27,7 +27,9 @@ expect(JSON.parse(fork_branch("review", "main")).ok).toBe(true);
 expect(JSON.parse(create_snapshot("main", "original")).ok).toBe(true);
 expect(JSON.parse(switch_branch("review")).ok).toBe(true);
 expect(JSON.parse(exec("UPDATE cloud_test SET id=42")).ok).toBe(true);
-const browser = await chromium.launch({ channel: "chrome" });
+const browser = await chromium.launch({
+  channel: process.env.CHROME_CHANNEL || "chrome",
+});
 const password = randomBytes(18).toString("hex");
 const origin = { origin: baseURL };
 const clients = [];
@@ -63,7 +65,10 @@ try {
   const page = await ctx.newPage();
   page.setDefaultTimeout(15000);
   page.on("dialog", (d) => d.accept());
-  if (process.argv[3] === "--sdk") {
+  if (process.argv[3] === "--history") {
+    const { checkHistory } = await import("./history-check.mjs");
+    await checkHistory({ page, api, headers });
+  } else if (process.argv[3] === "--sdk") {
     if (baseURL !== "https://pgarbor.vercel.app")
       throw Error("Only disposable hosted accounts support this drill");
     const { spawnSync } = await import("node:child_process");

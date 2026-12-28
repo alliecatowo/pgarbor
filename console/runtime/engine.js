@@ -61,7 +61,7 @@ function connect(name) {
   active = name
 }
 
-// Only the migration worker asks for definitions. Compare clean sessions so
+// Migration and recovery workers ask for definitions. Compare clean sessions so
 // script-local search paths and formatting settings cannot change the diff.
 function inspectSchema() {
   connect(active)
@@ -106,7 +106,7 @@ function minus(left, right) {
   })
 }
 
-// Only the disposable migration worker holds row values. Never send them in
+// Only disposable comparison workers hold row values. Never send them in
 // inspection messages, and release the baseline before adopting the worker.
 let baseline
 function inventory() {
@@ -183,6 +183,24 @@ self.onmessage = async ({data}) => {
       await startEngine(data.modulePort)
       const branches = open_image(new Uint8Array(data.image))
       if (data.branch && data.branch !== active) connect(data.branch)
+      if (data.historyPort) {
+        // Each file needs its own WASM instance. Exchange bounded row data
+        // directly between disposable workers, never through the UI thread.
+        const port = data.historyPort
+        const inspection = inspectSchema()
+        if (data.head) {
+          port.postMessage(inventory())
+        } else {
+          baseline = await new Promise((resolve, reject) => {
+            port.onmessage = event => resolve(event.data)
+            port.onmessageerror = () => reject(Error('Could not compare saves.'))
+          })
+          inspection.impact = rowImpact('after')
+        }
+        port.close()
+        postMessage({directory:directory(), active, inspection})
+        return
+      }
       const schema = check(exec(catalog))[0].rows
       postMessage({branches, directory: directory(), schema, active, txn: transaction_status()})
       return

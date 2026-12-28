@@ -17,6 +17,7 @@ import {
   Download,
   Undo2,
 } from "lucide-react";
+import dynamic from "next/dynamic";
 import ProjectOverview from "./project-overview";
 import { RequestEmail } from "./email-login";
 import { WorkplaceLogin } from "./workplace-login";
@@ -57,6 +58,7 @@ export type Cloud = {
   save: (data: ArrayBuffer) => Promise<void>;
   leave: () => void;
 };
+const HistoryReview = dynamic(() => import("./history-review"));
 const api = "/api/free";
 function keys() {
   return createAuthClient({
@@ -143,6 +145,13 @@ export default function FreeWorkspace() {
   const [busy, setBusy] = useState(true);
   const [error, fail] = useState("");
   const [verified, setVerified] = useState<number>();
+  const [comparison, compare] = useState<{
+    owner: string;
+    head: number;
+    source: number;
+    current: ArrayBuffer;
+    previous: ArrayBuffer;
+  }>();
   const [restored, setRestored] = useState<number>();
   const [email, enableEmail] = useState(false);
   const [sso, enableSso] = useState(false);
@@ -201,12 +210,17 @@ export default function FreeWorkspace() {
       setBusy(false);
     }
   }
-  async function version(account: Account, source: number, restore: boolean) {
+  async function version(
+    account: Account,
+    source: number,
+    action: "download" | "restore" | "compare",
+  ) {
     if (!account.project) return;
+    const restore = action === "restore";
     if (
       restore &&
       !confirm(
-        "Restore every branch from this save? Active editors will still have access. Your current database will move into history. The oldest previous save may expire.",
+        `Restore every branch from revision ${source}? Active editors will still have access. Your current database will move into history. The oldest previous save may expire.`,
       )
     )
       return;
@@ -230,6 +244,19 @@ export default function FreeWorkspace() {
           ? account.project.revision + 1
           : undefined,
       );
+      return;
+    }
+    if (action === "compare") {
+      if (Number(res.headers.get("x-revision")) !== source)
+        throw Error("Save changed. Refresh Projects and try again.");
+      const current = await project(account, "GET");
+      compare({
+        owner: account.owner,
+        head: account.project.revision,
+        source,
+        current: await current.arrayBuffer(),
+        previous: await res.arrayBuffer(),
+      });
       return;
     }
     const link = document.createElement("a");
@@ -653,15 +680,28 @@ export default function FreeWorkspace() {
                           {Math.ceil(item.bytes / 1024)} KiB
                         </strong>
                         <span className="text-xs text-muted-foreground">
-                          {item.updated} UTC
+                          Revision {item.revision} · {item.updated} UTC
                         </span>
                         <div className="flex flex-wrap gap-2 mt-1">
+                          <Button
+                            size="sm"
+                            disabled={busy}
+                            onClick={() =>
+                              perform(() =>
+                                version(user, item.revision, "compare"),
+                              )
+                            }
+                          >
+                            Compare
+                          </Button>
                           <Button
                             size="sm"
                             variant="outline"
                             disabled={busy}
                             onClick={() =>
-                              perform(() => version(user, item.revision, false))
+                              perform(() =>
+                                version(user, item.revision, "download"),
+                              )
                             }
                           >
                             <Download />
@@ -672,13 +712,24 @@ export default function FreeWorkspace() {
                             variant="outline"
                             disabled={busy}
                             onClick={() =>
-                              perform(() => version(user, item.revision, true))
+                              perform(() =>
+                                version(user, item.revision, "restore"),
+                              )
                             }
                           >
                             <Undo2 />
                             Restore
                           </Button>
                         </div>
+                        {comparison?.owner === user.owner &&
+                          comparison.head === saved.revision &&
+                          comparison.source === item.revision && (
+                            <HistoryReview
+                              key={item.revision}
+                              {...comparison}
+                              close={() => compare(undefined)}
+                            />
+                          )}
                       </li>
                     ))}
                   </ol>

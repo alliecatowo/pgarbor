@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 // Runs only against loopback with an in-memory mailbox, database and gateway.
+import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { once } from "node:events";
@@ -66,6 +67,17 @@ try {
     if (ready?.email) break;
     await delay(200);
   }
+  // Exercise save history against the same isolated Next and gateway stack.
+  const drill = spawn(
+    process.execPath,
+    [
+      fileURLToPath(new URL("./cloud-recovery-check.mjs", import.meta.url)),
+      env.ORIGIN,
+      "--history",
+    ],
+    { stdio: "inherit" },
+  );
+  if ((await once(drill, "exit"))[0] !== 0) throw Error("History drill failed");
   browser = await chromium.launch({
     channel: process.env.CHROME_CHANNEL || "chrome",
   });
