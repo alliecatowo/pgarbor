@@ -125,6 +125,8 @@ assert.doesNotMatch(
 const other = await report("bob");
 assert.equal(other.storage.total_bytes, 11);
 assert.deepEqual(other.requests, []);
+const { checkCollection } = await import("./hosted-usage-check.mjs");
+await checkCollection(db, initial, other);
 db.exec(`INSERT INTO image_sample VALUES('alice',unixepoch()/3600-800,1);
 INSERT INTO request_meter(owner,day,scope,units) VALUES('alice',date('now','-31 days'),'project',1);
 DELETE FROM workspace WHERE owner='alice';`);

@@ -2,7 +2,7 @@
 "use client";
 import { useState } from "react";
 import CloudCapacity from "./cloud-capacity";
-import { ChartColumn, Download, RefreshCw } from "lucide-react";
+import { ChartColumn, Copy, Download, RefreshCw } from "lucide-react";
 import { Button } from "./ui/button";
 import {
   Dialog,
@@ -12,143 +12,35 @@ import {
   DialogTitle,
 } from "./ui/dialog";
 
-const scopes = {
-  project: "My project",
-  preview: "Preview SQL",
-  migration: "Migration tests",
-  github: "GitHub Actions",
-  editor: "Editing another project",
-  review: "Reviewing another preview",
-  unclassified: "Earlier requests",
-};
-const channels = {
-  sql: "SQL results and errors",
-  file: "Database downloads",
-  backup: "Encrypted GitHub exports",
-  monitor: "Monitoring scrapes",
-  api: "Other account API",
-};
-type Channel = keyof typeof channels;
-const channelKeys = Object.keys(channels) as Channel[];
-const parts = {
-  current_bytes: ["Current file", "bg-emerald-600"],
-  history_bytes: ["Save history", "bg-sky-600"],
-  checkpoint_bytes: ["Protected checkpoint", "bg-violet-500"],
-  preview_bytes: ["Database previews", "bg-amber-500"],
-  staged_bytes: ["Tested migration", "bg-rose-500"],
-};
-type Scope = keyof typeof scopes;
+import {
+  scopes,
+  channels,
+  parts,
+  usageCsv,
+  usageDays,
+  type Usage,
+} from "@/lib/usage-csv";
+export type { Usage } from "@/lib/usage-csv";
 type Part = keyof typeof parts;
-export type Usage = {
-  today: string;
-  report_id: string;
-  since: string;
-  transfer_start?: string;
-  transfers?: { day: string; scope: Channel; bytes: number }[];
-  daily_limit: number;
-  recorded_today: number;
-  used: number;
-  storage: null | Record<Part | "total_bytes" | "active_previews", number>;
-  requests: {
-    day: string;
-    scope: Scope;
-    requests: number;
-    timed: number;
-    cpu_ms: number | null;
-    wall_ms: number | null;
-  }[];
-  samples: {
-    day: string;
-    mean_bytes: number;
-    peak_bytes: number;
-    samples: number;
-  }[];
-};
 const size = (bytes: number) =>
   bytes < 1024
     ? bytes + " B"
     : bytes < 1048576
       ? (bytes / 1024).toFixed(1) + " KiB"
       : (bytes / 1048576).toFixed(2) + " MiB";
-const categories = Object.keys(scopes) as Scope[];
 const images = Object.keys(parts) as Part[];
 function Report({ data }: { data: Usage }) {
   const { today, storage, used, daily_limit: limit } = data;
+  const [message, notify] = useState("");
   const [period, range] = useState(7);
   const [selected, pick] = useState(today);
-  const days = Array.from({ length: 31 }, (_, i) => {
-    const day = new Date(Date.parse(today) + (i - 30) * 86400000)
-      .toISOString()
-      .slice(0, 10);
-    const requests = data.requests.filter((r) => r.day === day);
-    const transfers = data.transfers?.filter((t) => t.day === day) ?? [];
-    const measured = Boolean(data.transfer_start && day >= data.transfer_start);
-    const responseBytes = transfers.reduce((sum, t) => sum + t.bytes, 0);
-    const total = requests.reduce((n, r) => n + r.requests, 0);
-    const sample = data.samples.find((s) => s.day === day);
-    const timed = requests.reduce((n, r) => n + r.timed, 0);
-    const cpu = requests.reduce((n, r) => n + (r.cpu_ms ?? 0), 0);
-    const wall = requests.reduce((n, r) => n + (r.wall_ms ?? 0), 0);
-    return {
-      day,
-      total,
-      requests,
-      sample,
-      timed,
-      cpu,
-      wall,
-      transfers,
-      measured,
-      responseBytes,
-      covered: day >= data.since,
-    };
-  });
+  const days = usageDays(data);
   const visible = days.slice(-period);
   const focus = visible.find((d) => d.day === selected) ?? days[30];
   function exportCsv() {
-    const rows = [
-      [
-        "day_utc",
-        "requests",
-        ...categories,
-        "storage_samples",
-        "mean_image_bytes",
-        "peak_image_bytes",
-        "timed_requests",
-        "sql_cpu_ms",
-        "sql_wall_ms",
-        "report_id",
-        "transfer_full_day",
-        ...channelKeys.map((k) => k + "_response_bytes"),
-      ],
-      ...days.map((d) => [
-        d.day,
-        d.covered ? d.total : "",
-        ...categories.map((k) =>
-          !d.covered
-            ? ""
-            : (d.requests.find((r) => r.scope === k)?.requests ?? 0),
-        ),
-        d.covered ? (d.sample?.samples ?? 0) : "",
-        d.sample?.mean_bytes ?? "",
-        d.sample?.peak_bytes ?? "",
-        d.covered ? d.timed : "",
-        d.timed ? d.cpu : "",
-        d.timed ? d.wall : "",
-        data.report_id,
-        d.measured
-          ? Number(d.day !== data.transfer_start && d.day !== today)
-          : "",
-        ...channelKeys.map((k) =>
-          d.measured
-            ? (d.transfers.find((t) => t.scope === k)?.bytes ?? 0)
-            : "",
-        ),
-      ]),
-    ];
     const a = document.createElement("a");
     a.href = URL.createObjectURL(
-      new Blob([rows.map((row) => row.join(",")).join("\r\n") + "\r\n"], {
+      new Blob([usageCsv(data)], {
         type: "text/csv",
       }),
     );
@@ -355,10 +247,39 @@ function Report({ data }: { data: Usage }) {
           </small>
         </section>
       )}
-      <small>
-        The CSV includes a stable reporting ID for matching exports from this
-        account. Share it only with trusted recipients.
-      </small>
+      <details className="min-w-0 rounded-lg border p-3 text-sm">
+        <summary className="cursor-pointer font-medium">
+          Usage reporting ID
+        </summary>
+        <p className="my-2 text-xs">
+          This stable ID links usage exports for your account. It grants no
+          access. Share it only with trusted recipients.
+        </p>
+        <code className="block break-all select-all text-xs mb-2">
+          {data.report_id}
+        </code>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(data.report_id);
+              notify("Reporting ID copied.");
+            } catch {
+              notify("Select the ID above and copy it manually.");
+            }
+          }}
+        >
+          <Copy />
+          Copy reporting ID
+        </Button>
+        {message && (
+          <p className="text-xs mt-2" role="status">
+            {message}
+          </p>
+        )}
+      </details>
+      <small>The CSV includes your reporting ID. Keep the file private.</small>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <a
           className="underline"

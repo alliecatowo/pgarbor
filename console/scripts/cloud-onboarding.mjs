@@ -144,6 +144,35 @@ try {
   ]);
   const csv = await readFile(await report.path(), "utf8");
   await report.delete();
+  const reportingId = csv.split("\n")[1].split(",")[15];
+  expect(reportingId).toMatch(/^meter_[a-f0-9]{32}$/);
+  const code = page.getByText(reportingId, { exact: true });
+  await expect(code).toBeHidden();
+  await page.getByText("Usage reporting ID", { exact: true }).click();
+  await expect(code).toBeVisible();
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (value) => {
+          window.copiedReport = value;
+        },
+      },
+    });
+  });
+  await click("Copy reporting ID");
+  await expect(page.getByText("Reporting ID copied.")).toBeVisible();
+  expect(await page.evaluate(() => window.copiedReport)).toBe(reportingId);
+  await page.evaluate(() => {
+    delete navigator.clipboard;
+    delete window.copiedReport;
+  });
+  await expect(page.getByRole("dialog")).toBeVisible();
+  expect(
+    await page
+      .getByRole("dialog")
+      .evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+  ).toBe(true);
   // A brand-new account has only today's two requests. Its export must
   // pass schema validation without publishing an open day.
   expect(csv.trimEnd().split("\n").at(-1).split(",")[1]).toBe("2");
