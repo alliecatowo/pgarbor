@@ -280,11 +280,6 @@ fn starts_cursor_command(text: &str) -> bool {
     ["DECLARE", "FETCH", "MOVE", "CLOSE"].iter().any(|k| word.eq_ignore_ascii_case(k))
 }
 
-/// Plan choice (module docs): delegates to [`crate::plancache::choose_custom_plan`].
-pub(crate) fn wants_generic(mode: &str, custom_plans: i64, param_count: usize) -> bool {
-    !crate::plancache::choose_custom_plan(mode, param_count, custom_plans, 0.0, None)
-}
-
 impl PreparedStatement {
     /// Whether `choose_custom_plan` selects a generic plan under `mode`.
     pub(crate) fn uses_generic(&self, mode: &str) -> bool {
@@ -1084,6 +1079,9 @@ mod tests {
 
     #[test]
     fn plan_choice_follows_auto_rules_and_force_settings() {
+        let wants_generic = |mode, custom_plans, param_count| {
+            !crate::plancache::choose_custom_plan(mode, param_count, custom_plans, 0.0, None)
+        };
         assert!(wants_generic("auto", 0, 0));
         assert!(!wants_generic("auto", 0, 1));
         assert!(!wants_generic("auto", 4, 1));

@@ -15,7 +15,6 @@
 //!
 //! ## Options
 //! `DeparseOptions` mirror the ruleutils flags the tests exercise.
-use pgarbor_common::Result;
 use pgarbor_types::{IoConfig, TypeEnv};
 
 use crate::ir::{ColumnRef, OuterRef};
@@ -244,9 +243,4 @@ impl ColumnNamer for RangeColumns {
     fn outer_ref(&self, _outer: &OuterRef) -> Option<String> {
         None
     }
-}
-
-#[allow(dead_code)]
-fn _result_marker() -> Result<()> {
-    Ok(())
 }
