@@ -1,0 +1,32 @@
+services:
+  alertmanager:
+    depends_on:
+      sentry:
+        condition: service_healthy
+    networks: [relay]
+    volumes:
+      - ./sentry-config.yml:/etc/alertmanager/alertmanager.yml:ro
+  sentry:
+    image: node:24.22.2-bookworm-slim@sha256:01d566e8d94d8c619591d78652babfccd3c6992a3dffa9ed5ab39e11cf6c70e9
+    user: "${PGARBOR_METRICS_UID:-65534}:65534"
+    networks: [relay, delivery]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    command: ["node", "/relay.mjs"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8090/health').then(r=>process.exit(r.ok?0:1))"]
+      interval: 15s
+      start_interval: 2s
+      start_period: 10s
+      timeout: 3s
+    volumes:
+      - ./sentry.mjs:/relay.mjs:ro
+      - ${PGARBOR_SENTRY_DSN_FILE:?Set the Sentry DSN file path}:/run/secrets/dsn:ro
+      - ${SENTRY_CORE_DIR:?Missing Sentry core}:/node_modules/@sentry/core:ro
+      - ${SENTRY_CONVENTIONS_DIR:?Missing Sentry conventions}:/node_modules/@sentry/conventions:ro
+networks:
+  relay:
+    internal: true
+  delivery: {}

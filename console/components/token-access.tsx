@@ -193,6 +193,16 @@ export default function TokenAccess({
               Set up the Datadog US1 relay ↗
             </Link>
           )}
+          {!app && (
+            <Link
+              className="underline"
+              href="/docs/platform/#send-alerts-to-sentry"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Send alerts to Sentry ↗
+            </Link>
+          )}
           {app && (
             <Link
               className="underline"
