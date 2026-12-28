@@ -1,0 +1,493 @@
+name: Publish packages and containers
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      publish_ghcr:
+        description: Build and publish GHCR images (pgarbor + pgarbor-postgres-dropin)
+        type: boolean
+        default: false
+      publish_github_npm:
+        description: Stage and publish @alliecatowo/pgarbor and @alliecatowo/pgarbor-wasm to GitHub Packages npm
+        type: boolean
+        default: false
+      publish_pypi:
+        description: Build wheel and publish to PyPI via OIDC Trusted Publishing
+        type: boolean
+        default: false
+      publish_npmjs:
+        description: Publish Node package to npmjs.org with --provenance
+        type: boolean
+        default: false
+      publish_crates:
+        description: Publish workspace crates to crates.io in topological order
+        type: boolean
+        default: false
+      dry_run:
+        description: Validate and build without pushing to registries
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: pgarbor-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_MAIN: ghcr.io/alliecatowo/pgarbor
+  IMAGE_DROPIN: ghcr.io/alliecatowo/pgarbor-postgres-dropin
+  NPM_SCOPE: '@alliecatowo'
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      pep440_version: ${{ steps.meta.outputs.pep440_version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+      publish_ghcr: ${{ steps.meta.outputs.publish_ghcr }}
+      publish_github_npm: ${{ steps.meta.outputs.publish_github_npm }}
+      publish_pypi: ${{ steps.meta.outputs.publish_pypi }}
+      publish_npmjs: ${{ steps.meta.outputs.publish_npmjs }}
+      publish_crates: ${{ steps.meta.outputs.publish_crates }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Run publishing readiness checks and self-tests
+        run: |
+          python3 scripts/check_publish_readiness.py --self-test
+          python3 scripts/check_publish_readiness.py
+          python3 packaging/npm-ghpkg.py --self-test
+      - id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_GHCR: ${{ inputs.publish_ghcr }}
+          INPUT_GH_NPM: ${{ inputs.publish_github_npm }}
+          INPUT_PYPI: ${{ inputs.publish_pypi }}
+          INPUT_NPMJS: ${{ inputs.publish_npmjs }}
+          INPUT_CRATES: ${{ inputs.publish_crates }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          version = Path("packaging/VERSION").read_text(encoding="utf-8").strip()
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", version):
+              raise SystemExit(f"Invalid packaging/VERSION: {version!r}")
+          tag = f"v{version}"
+          if os.environ["EVENT_NAME"] == "push" and os.environ["REF_NAME"] != tag:
+              raise SystemExit(f"Tag {os.environ['REF_NAME']!r} does not match packaging/VERSION ({tag!r})")
+
+          pre = re.fullmatch(r"([0-9]+\.[0-9]+\.[0-9]+)-pre-alpha\.([1-9][0-9]*)", version)
+          if pre:
+              pep440 = f"{pre.group(1)}a{pre.group(2)}"
+              is_prerelease = "true"
+          elif "-" in version:
+              pep440 = version
+              is_prerelease = "true"
+          else:
+              pep440 = version
+              is_prerelease = "false"
+
+          if os.environ["EVENT_NAME"] == "push":
+              flags = {
+                  "dry_run": "false",
+                  "publish_ghcr": "true",
+                  "publish_github_npm": "true",
+                  "publish_pypi": "true",
+                  "publish_npmjs": "true",
+                  "publish_crates": "true",
+              }
+          else:
+              flags = {
+                  "dry_run": "true" if os.environ.get("INPUT_DRY_RUN", "true") != "false" else "false",
+                  "publish_ghcr": "true" if os.environ.get("INPUT_GHCR") == "true" else "false",
+                  "publish_github_npm": "true" if os.environ.get("INPUT_GH_NPM") == "true" else "false",
+                  "publish_pypi": "true" if os.environ.get("INPUT_PYPI") == "true" else "false",
+                  "publish_npmjs": "true" if os.environ.get("INPUT_NPMJS") == "true" else "false",
+                  "publish_crates": "true" if os.environ.get("INPUT_CRATES") == "true" else "false",
+              }
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+              out.write(f"tag={tag}\n")
+              out.write(f"pep440_version={pep440}\n")
+              out.write(f"is_prerelease={is_prerelease}\n")
+              for key, val in flags.items():
+                  out.write(f"{key}={val}\n")
+          PY
+
+  ghcr-dropin:
+    needs: validate
+    if: needs.validate.outputs.publish_ghcr == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    env:
+      TAG: ${{ needs.validate.outputs.tag }}
+      IS_PRERELEASE: ${{ needs.validate.outputs.is_prerelease }}
+      DRY_RUN: ${{ needs.validate.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build and test main image
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          docker build \
+            -f Dockerfile \
+            --label "org.opencontainers.image.version=$TAG" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=https://github.com/$REPO" \
+            -t "$IMAGE_MAIN:$TAG" \
+            .
+          packaging/test-image.sh "$IMAGE_MAIN:$TAG"
+      - name: Build and smoke-test postgres drop-in image
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          docker build \
+            -f Dockerfile.postgres-dropin \
+            --label "org.opencontainers.image.version=$TAG" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=https://github.com/$REPO" \
+            -t "$IMAGE_DROPIN:$TAG" \
+            .
+          docker run --rm --entrypoint postgres "$IMAGE_DROPIN:$TAG" --version
+          docker run --rm --entrypoint initdb "$IMAGE_DROPIN:$TAG" --version
+      - name: Push images to GHCR
+        if: needs.validate.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE_MAIN:$TAG"
+          docker push "$IMAGE_DROPIN:$TAG"
+          if [ "$IS_PRERELEASE" != "true" ]; then
+            docker tag "$IMAGE_MAIN:$TAG" "$IMAGE_MAIN:latest"
+            docker tag "$IMAGE_DROPIN:$TAG" "$IMAGE_DROPIN:latest"
+            docker push "$IMAGE_MAIN:latest"
+            docker push "$IMAGE_DROPIN:latest"
+          fi
+      - name: Dry-run notice
+        if: needs.validate.outputs.dry_run == 'true'
+        run: |
+          echo "dry_run=true: built and tested $IMAGE_MAIN:$TAG and $IMAGE_DROPIN:$TAG; skipped docker push."
+
+  github-npm:
+    needs: validate
+    if: needs.validate.outputs.publish_github_npm == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
+      DRY_RUN: ${{ needs.validate.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          version: 2026.11.2
+          install_args: rust node github:wasm-bindgen/wasm-bindgen
+          cache: false
+      - name: Build native library and WASM bundle
+        env:
+          MISE_AUTO_INSTALL: "false"
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p pgarbor-ffi
+          rustup target add wasm32-unknown-unknown
+          sh demo/build.sh
+      - name: Stage scoped packages for GitHub Packages
+        env:
+          MISE_AUTO_INSTALL: "false"
+        run: |
+          set -euo pipefail
+          python3 packaging/npm-ghpkg.py \
+            --scope "$NPM_SCOPE" \
+            --version "$VERSION" \
+            --native-lib target/release/libpgarbor_ffi.so \
+            --os linux \
+            --cpu x64 \
+            --wasm-dir demo/web/pkg \
+            --out-dir dist/ghpkg
+      - name: Publish scoped packages to npm.pkg.github.com
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          npmrc="$RUNNER_TEMP/ghpkg.npmrc"
+          {
+            echo "${NPM_SCOPE}:registry=https://npm.pkg.github.com"
+            echo "//npm.pkg.github.com/:_authToken=\${NODE_AUTH_TOKEN}"
+          } > "$npmrc"
+          for pkg in dist/ghpkg/pgarbor dist/ghpkg/pgarbor-wasm; do
+            if [ "$DRY_RUN" = "true" ]; then
+              npm --userconfig "$npmrc" publish "$pkg" --dry-run
+            else
+              npm --userconfig "$npmrc" publish "$pkg"
+            fi
+          done
+
+  pypi:
+    needs: validate
+    if: needs.validate.outputs.publish_pypi == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          version: 2026.11.2
+          install_args: rust node python uv
+          cache: false
+      - name: Build Python wheel via packaging/native.py
+        env:
+          MISE_AUTO_INSTALL: "false"
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p pgarbor-cli -p pgarbor-ffi
+          python3 packaging/native.py target/release dist/pypi
+          mkdir -p dist/pypi-wheels
+          cp dist/pypi/*.whl dist/pypi-wheels/
+          ls -la dist/pypi-wheels/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pypi-wheels
+          path: dist/pypi-wheels/*.whl
+          if-no-files-found: error
+          retention-days: 3
+      - name: Verify wheel metadata before PyPI upload
+        env:
+          DRY_RUN: ${{ needs.validate.outputs.dry_run }}
+        run: |
+          python3 - <<'PY'
+          import os, sys, zipfile
+          from pathlib import Path
+
+          wheels = sorted(Path("dist/pypi-wheels").glob("*.whl"))
+          if not wheels:
+              raise SystemExit("No wheels found in dist/pypi-wheels")
+          for wheel in wheels:
+              with zipfile.ZipFile(wheel) as zf:
+                  meta_names = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")]
+                  if not meta_names:
+                      raise SystemExit(f"Wheel missing METADATA: {wheel}")
+                  metadata = zf.read(meta_names[0]).decode("utf-8")
+                  if "Classifier: Private :: Do Not Upload" in metadata:
+                      msg = (
+                          f"{wheel.name} contains 'Private :: Do Not Upload' classifier; "
+                          "remove it from bindings/python/pyproject.toml before live PyPI upload."
+                      )
+                      if os.environ.get("DRY_RUN") == "true":
+                          print(f"WARN: {msg}")
+                      else:
+                          print(f"ERROR: {msg}", file=sys.stderr)
+                          raise SystemExit(1)
+          PY
+      - name: Publish wheel to PyPI via OIDC Trusted Publishing
+        if: needs.validate.outputs.dry_run != 'true'
+        uses: pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b # v1.14.0
+        with:
+          packages-dir: dist/pypi-wheels
+
+  npmjs:
+    needs: validate
+    if: needs.validate.outputs.publish_npmjs == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
+      DRY_RUN: ${{ needs.validate.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          version: 2026.11.2
+          install_args: rust node python uv
+          cache: false
+      - name: Build and stage npmjs package
+        env:
+          MISE_AUTO_INSTALL: "false"
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p pgarbor-cli -p pgarbor-ffi
+          python3 packaging/native.py target/release dist/npmjs
+          mkdir -p dist/npmjs-stage
+          tar -xzf dist/npmjs/pgarbor-node-*.tgz -C dist/npmjs-stage
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          pkg_path = Path("dist/npmjs-stage/package/package.json")
+          pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
+          pkg.pop("private", None)
+          pkg_path.write_text(json.dumps(pkg, indent=2) + "\n", encoding="utf-8")
+          PY
+      - name: Publish to npmjs.org with provenance
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "$DRY_RUN" = "true" ]; then
+            npm publish dist/npmjs-stage/package --access public --dry-run
+          else
+            if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+              echo "ERROR: NPM_TOKEN secret is not set in GitHub Environment 'npm'. See docs/PUBLISHING.md." >&2
+              exit 1
+            fi
+            npmrc="$RUNNER_TEMP/npmjs.npmrc"
+            {
+              echo "registry=https://registry.npmjs.org/"
+              echo "//registry.npmjs.org/:_authToken=\${NODE_AUTH_TOKEN}"
+            } > "$npmrc"
+            npm --userconfig "$npmrc" publish dist/npmjs-stage/package --provenance --access public
+          fi
+
+  crates:
+    needs: validate
+    if: needs.validate.outputs.publish_crates == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: crates
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      DRY_RUN: ${{ needs.validate.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          version: 2026.11.2
+          install_args: rust
+          cache: false
+      - name: Detect crates.io authentication mode
+        id: auth_mode
+        env:
+          HAS_SECRET: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
+        run: |
+          if [ "$HAS_SECRET" = "true" ]; then
+            echo "use_oidc=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "use_oidc=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Authenticate with crates.io via OIDC Trusted Publishing
+        id: auth
+        if: needs.validate.outputs.dry_run != 'true' && steps.auth_mode.outputs.use_oidc == 'true'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish crates in topological order
+        env:
+          MISE_AUTO_INSTALL: "false"
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
+        run: |
+          set -euo pipefail
+          mapfile -t crates < <(python3 scripts/check_publish_readiness.py --print-crate-order)
+          echo "Topological publish order (${#crates[@]} crates): ${crates[*]}"
+          if [ "$DRY_RUN" != "true" ] && [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "ERROR: Neither CARGO_REGISTRY_TOKEN nor OIDC token is available in Environment 'crates'. See docs/PUBLISHING.md." >&2
+            exit 1
+          fi
+          total="${#crates[@]}"
+          i=0
+          for crate in "${crates[@]}"; do
+            i=$((i + 1))
+            echo "[$i/$total] Publishing $crate"
+            if [ "$DRY_RUN" = "true" ]; then
+              cargo publish --dry-run --locked -p "$crate"
+            else
+              cargo publish --locked -p "$crate"
+              if [ "$i" -lt "$total" ]; then
+                sleep 15
+              fi
+            fi
+          done
+
+  homebrew:
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
+      TAG: ${{ needs.validate.outputs.tag }}
+      REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Render Homebrew formula template
+        run: |
+          set -euo pipefail
+          mkdir -p dist/homebrew
+          darwin_sha="REPLACE_WITH_DARWIN_ARM64_SHA256"
+          linux_sha="REPLACE_WITH_LINUX_X64_SHA256"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if gh release download "$TAG" --pattern SHA256SUMS --dir "$RUNNER_TEMP" --clobber; then
+              d=$(grep 'pgarbor-darwin-arm64\.tar\.gz$' "$RUNNER_TEMP/SHA256SUMS" | awk '{print $1}' | head -n1 || true)
+              l=$(grep 'pgarbor-linux-x64\.tar\.gz$' "$RUNNER_TEMP/SHA256SUMS" | awk '{print $1}' | head -n1 || true)
+              [ -n "$d" ] && darwin_sha="$d"
+              [ -n "$l" ] && linux_sha="$l"
+            fi
+          fi
+          DARWIN_SHA="$darwin_sha" LINUX_SHA="$linux_sha" python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          text = Path("packaging/homebrew/pgarbor.rb.tmpl").read_text(encoding="utf-8")
+          replacements = {
+              "{{VERSION}}": os.environ["VERSION"],
+              "{{TAG}}": os.environ["TAG"],
+              "{{REPO}}": os.environ["REPO"],
+              "{{DARWIN_ARM64_SHA256}}": os.environ["DARWIN_SHA"],
+              "{{LINUX_X64_SHA256}}": os.environ["LINUX_SHA"],
+          }
+          for key, value in replacements.items():
+              text = text.replace(key, value)
+          Path("dist/homebrew/pgarbor.rb").write_text(text, encoding="utf-8")
+          PY
+          cat dist/homebrew/pgarbor.rb
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: homebrew-formula
+          path: dist/homebrew/pgarbor.rb
+          if-no-files-found: error
+          retention-days: 14
