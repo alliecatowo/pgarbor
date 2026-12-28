@@ -343,7 +343,9 @@ impl PlannerInfo {
     /// Condition `clause` in a scan of entry `id`, or of the member `rt` of it that is looked at: the columns of outer rows
     /// are marked, and are those of the range entries that the query names.
     pub(crate) fn marked(&self, clause: usize, id: u32, rt: u32, required_outer: Relids) -> Result<BoundExpr> {
-        let e = self.p.spread(&self.p.clauses[clause].expr, &|c| c.at.within(required_outer))?.transform(&mut |mut e: BoundExpr| {
+        let e = self.p.spread(&self.p.clauses[clause].expr, &|c| {
+            c.at.within(required_outer) || (!c.at.has(id) && c.at.and(self.p.base).within(required_outer))
+        })?.transform(&mut |mut e: BoundExpr| {
             if let ExprKind::Column(c) = &mut e.kind {
                 if c.levels_up == 0 && c.rt_index != id {
                     c.levels_up = MARK_LEVEL;

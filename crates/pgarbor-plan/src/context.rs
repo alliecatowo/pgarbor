@@ -411,6 +411,8 @@ pub struct PlannerState<'a> {
     /// What the nodes above the one that is planned next want of its rows. Taken by the first node that decides
     /// itself what it reads.
     pub wanted: Option<Wanted>,
+    /// PG `attr_needed` captured by `optimizer::createplan` (in `needed_order`) for `EXPLAIN (VERBOSE)` `Output:` retention.
+    pub(crate) attr_needed: std::collections::HashMap<u32, Vec<((u32, i16), crate::optimizer::relids::Relids)>>,
     /// The statement has an `ORDER BY` somewhere.
     pub orders_rows: bool,
 }
@@ -483,6 +485,7 @@ impl<'a> PlannerState<'a> {
             scan_terms: Default::default(),
             dml_rows: Default::default(),
             changed_scan: None,
+            attr_needed: Default::default(),
         }
     }
     /// The bounds of the partitions of `rel`.

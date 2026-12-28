@@ -181,6 +181,17 @@ impl PlannerInfo {
     pub(crate) fn create_plan(&mut self, st: &mut PlannerState, best_path: &Path) -> Result<PlanNode> {
         st.below = Below::default();
         let level = self.p.level;
+        if st.ctx.options.for_explain && st.ctx.options.verbose && !self.p.needed.is_empty() {
+            let entry = st.attr_needed.entry(level).or_default();
+            for &col in &self.p.needed_order {
+                let Some(&at) = self.p.needed.get(&col) else { continue };
+                if let Some((_, existing)) = entry.iter_mut().find(|(c, _)| *c == col) {
+                    *existing = existing.or(at);
+                } else {
+                    entry.push((col, at));
+                }
+            }
+        }
         crate::planner::at_level(st, level, |st| self.create_plan_recurse(st, best_path))
     }
 

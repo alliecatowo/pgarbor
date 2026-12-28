@@ -30,7 +30,7 @@ mod placeholder;
 pub(crate) mod planner;
 mod prepjointree;
 pub(crate) mod prepunion;
-mod relids;
+pub(crate) mod relids;
 mod relnode;
 
 use std::cell::RefCell;

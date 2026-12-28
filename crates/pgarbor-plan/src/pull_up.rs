@@ -765,11 +765,47 @@ fn merge(ctx: &crate::context::PlanContext, sel: &mut BoundSelect, part: Part, p
             new = None;
             continue;
         }
+        if let Some((items, _)) = &mut new
+            && items.len() > 2
+            && !matches!(item, FromItem::Range(r) if r == rt)
+        {
+            group_computed_lists(&sel.range_table, items);
+        }
         from.extend(put(item, rt, &mut new, &mut quals));
     }
     sel.from = from;
     sel.where_ = conjunction(quals);
     Ok(())
+}
+
+/// Nest contiguous FROM items belonging to a pulled-up subquery's `RangeKind::Computed` member list
+/// (inner lists first) before `put` folds a pulled-up subquery into a join tree, preserving
+/// `from_collapse_limit` boundaries (`join:4642, 4651`).
+fn group_computed_lists(entries: &[RangeEntry], items: &mut Vec<FromItem>) {
+    let mut lists: Vec<&Vec<u32>> = entries
+        .iter()
+        .filter_map(|e| match &e.kind {
+            RangeKind::Computed { members, .. } if members.len() >= 2 => Some(members),
+            _ => None,
+        })
+        .collect();
+    lists.sort_by_key(|members| members.len());
+    for members in lists {
+        let inside = |item: &FromItem| {
+            let mut rels = Vec::new();
+            ranges_of(item, &mut rels);
+            !rels.is_empty() && rels.iter().all(|r| members.contains(r))
+        };
+        let Some(start) = items.iter().position(inside) else { continue };
+        let count = items.iter().skip(start).take_while(|item| inside(item)).count();
+        if count < 2 || count == items.len() {
+            continue;
+        }
+        let part: Vec<FromItem> = items.drain(start..start + count).collect();
+        if let Some(nested) = part.into_iter().reduce(|left, right| join(left, right, None)) {
+            items.insert(start, nested);
+        }
+    }
 }
 
 fn enclosing_preserved_join_members(from: &[FromItem], rt: u32) -> Option<Vec<u32>> {
