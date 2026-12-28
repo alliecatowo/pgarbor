@@ -536,114 +536,27 @@ fn arg_vec(args: &[Datum], i: usize) -> Result<&Array> {
 }
 
 // ---------------------------------------------------------------------------
-// Hashing: PG common/hashfn.c (Bob Jenkins lookup3 variant), ported to Rust
+// Hashing: delegates to crate::compare's PG common/hashfn.c (Jenkins lookup3)
 // ---------------------------------------------------------------------------
-
-/// PG `mix`: reversible mixing of three 32-bit words.
-fn hash_mix(mut a: u32, mut b: u32, mut c: u32) -> (u32, u32, u32) {
-    a = a.wrapping_sub(c);
-    a ^= c.rotate_left(4);
-    c = c.wrapping_add(b);
-    b = b.wrapping_sub(a);
-    b ^= a.rotate_left(6);
-    a = a.wrapping_add(c);
-    c = c.wrapping_sub(b);
-    c ^= b.rotate_left(8);
-    b = b.wrapping_add(a);
-    a = a.wrapping_sub(c);
-    a ^= c.rotate_left(16);
-    c = c.wrapping_add(b);
-    b = b.wrapping_sub(a);
-    b ^= a.rotate_left(19);
-    a = a.wrapping_add(c);
-    c = c.wrapping_sub(b);
-    c ^= b.rotate_left(4);
-    b = b.wrapping_add(a);
-    (a, b, c)
-}
-
-/// PG `final`: final avalanche of (a, b, c); the result is in `c` (and `b` for the 64-bit variants).
-fn hash_final(mut a: u32, mut b: u32, mut c: u32) -> (u32, u32, u32) {
-    c ^= b;
-    c = c.wrapping_sub(b.rotate_left(14));
-    a ^= c;
-    a = a.wrapping_sub(c.rotate_left(11));
-    b ^= a;
-    b = b.wrapping_sub(a.rotate_left(25));
-    c ^= b;
-    c = c.wrapping_sub(b.rotate_left(16));
-    a ^= c;
-    a = a.wrapping_sub(c.rotate_left(4));
-    b ^= a;
-    b = b.wrapping_sub(a.rotate_left(14));
-    c ^= b;
-    c = c.wrapping_sub(b.rotate_left(24));
-    (a, b, c)
-}
-
-fn le32(s: &[u8]) -> u32 {
-    u32::from_le_bytes([s[0], s[1], s[2], s[3]])
-}
-
-/// `hash_bytes` / `hash_bytes_extended` over arbitrary bytes. Returns the final (a, b, c).
-/// The byte-wise little-endian packing equals PG's aligned and unaligned paths on LE hosts.
-fn hash_bytes_state(k: &[u8], seed: u64, seeded: bool) -> (u32, u32, u32) {
-    let len = k.len() as u32;
-    let init = 0x9e37_79b9u32.wrapping_add(len).wrapping_add(3_923_095);
-    let (mut a, mut b, mut c) = (init, init, init);
-    if seeded && seed != 0 {
-        a = a.wrapping_add((seed >> 32) as u32);
-        b = b.wrapping_add(seed as u32);
-        (a, b, c) = hash_mix(a, b, c);
-    }
-    let mut rest = k;
-    while rest.len() >= 12 {
-        a = a.wrapping_add(le32(&rest[0..4]));
-        b = b.wrapping_add(le32(&rest[4..8]));
-        c = c.wrapping_add(le32(&rest[8..12]));
-        (a, b, c) = hash_mix(a, b, c);
-        rest = &rest[12..];
-    }
-    // Last 0..=11 bytes, zero padded (adding zero bytes changes nothing). The lowest byte of c is
-    // reserved for the length, so bytes 8..=10 land in bits 8..=31 of c.
-    let mut t = [0u8; 12];
-    t[..rest.len()].copy_from_slice(rest);
-    a = a.wrapping_add(u32::from_le_bytes([t[0], t[1], t[2], t[3]]));
-    b = b.wrapping_add(u32::from_le_bytes([t[4], t[5], t[6], t[7]]));
-    c = c.wrapping_add(u32::from_le_bytes([0, t[8], t[9], t[10]]));
-    hash_final(a, b, c)
-}
 
 /// PG `hash_bytes`.
 pub(crate) fn hash_bytes(k: &[u8]) -> u32 {
-    hash_bytes_state(k, 0, false).2
+    crate::compare::hash_bytes_u32(k)
 }
 
 /// PG `hash_bytes_extended`.
 pub(crate) fn hash_bytes_ext(k: &[u8], seed: u64) -> u64 {
-    let (_, b, c) = hash_bytes_state(k, seed, true);
-    (u64::from(b) << 32) | u64::from(c)
+    crate::compare::hash_bytes_u64(k, seed)
 }
 
 /// PG `hash_bytes_uint32` (same as `hash_bytes` of the 4 little-endian bytes).
 fn hash_uint32(k: u32) -> u32 {
-    let init = 0x9e37_79b9u32.wrapping_add(4).wrapping_add(3_923_095);
-    let a = init.wrapping_add(k);
-    hash_final(a, init, init).2
+    crate::compare::hash_u32_raw(k)
 }
 
 /// PG `hash_bytes_uint32_extended`.
 fn hash_uint32_ext(k: u32, seed: u64) -> u64 {
-    let init = 0x9e37_79b9u32.wrapping_add(4).wrapping_add(3_923_095);
-    let (mut a, mut b, mut c) = (init, init, init);
-    if seed != 0 {
-        a = a.wrapping_add((seed >> 32) as u32);
-        b = b.wrapping_add(seed as u32);
-        (a, b, c) = hash_mix(a, b, c);
-    }
-    a = a.wrapping_add(k);
-    let (_, b, c) = hash_final(a, b, c);
-    (u64::from(b) << 32) | u64::from(c)
+    crate::compare::hash_u32_ext_raw(k, seed)
 }
 
 /// PG `hashint8`: fold the two halves so that equal values hash like int4/int2.

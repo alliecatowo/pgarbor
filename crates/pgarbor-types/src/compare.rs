@@ -1169,30 +1169,46 @@ fn hash_u32_core(v: u32, seed: u64) -> (u32, u32) {
     (f.1, f.2)
 }
 
+pub(crate) fn hash_bytes_u32(k: &[u8]) -> u32 {
+    hash_bytes_core(k, 0).1
+}
+
+pub(crate) fn hash_bytes_u64(k: &[u8], seed: u64) -> u64 {
+    let (b, c) = hash_bytes_core(k, seed);
+    ((b as u64) << 32) | c as u64
+}
+
+pub(crate) fn hash_u32_raw(v: u32) -> u32 {
+    hash_u32_core(v, 0).1
+}
+
+pub(crate) fn hash_u32_ext_raw(v: u32, seed: u64) -> u64 {
+    let (b, c) = hash_u32_core(v, seed);
+    ((b as u64) << 32) | c as u64
+}
+
 /// PG `hash_bytes_uint32(v)` (Bob Jenkins lookup3 as in `src/common/hashfn.c`) as i32 bits.
 // CONTRACT
 pub fn pg_hash_uint32(v: u32) -> Result<u32> {
-    Ok(hash_u32_core(v, 0).1)
+    Ok(hash_u32_raw(v))
 }
 
 /// PG `hash_bytes(k, len)`.
 // CONTRACT
 pub fn pg_hash_bytes(k: &[u8]) -> Result<u32> {
-    Ok(hash_bytes_core(k, 0).1)
+    Ok(hash_bytes_u32(k))
 }
 
 /// PG `hash_bytes_uint32_extended(v, seed)`.
 // CONTRACT
 pub fn pg_hash_uint32_extended(v: u32, seed: u64) -> Result<u64> {
-    let (b, c) = hash_u32_core(v, seed);
-    Ok(((b as u64) << 32) | c as u64)
+    Ok(hash_u32_ext_raw(v, seed))
 }
 
 /// PG `hash_bytes_extended(k, len, seed)`.
 // CONTRACT
 pub fn pg_hash_bytes_extended(k: &[u8], seed: u64) -> Result<u64> {
-    let (b, c) = hash_bytes_core(k, seed);
-    Ok(((b as u64) << 32) | c as u64)
+    Ok(hash_bytes_u64(k, seed))
 }
 
 #[cfg(test)]

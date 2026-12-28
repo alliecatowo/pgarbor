@@ -297,8 +297,8 @@ fn relkind_word(kind: RelKind) -> &'static str {
     }
 }
 
-/// Word for a non-relation, non-type object class (ownership error text).
-fn class_word(class: ObjClass) -> &'static str {
+/// Word for a non-relation, non-type object class (ownership error text and shared display table).
+pub(crate) fn class_word(class: ObjClass) -> &'static str {
     match class {
         ObjClass::Relation | ObjClass::Rewrite => "table",
         ObjClass::Type => "type",
