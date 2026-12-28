@@ -22,7 +22,9 @@ expect(
   ).ok,
 ).toBe(true);
 expect(JSON.parse(fork_branch("review", "main")).ok).toBe(true);
-const browser = await chromium.launch({ channel: "chrome" });
+const browser = await chromium.launch({
+  channel: process.env.CHROME_CHANNEL || "chrome",
+});
 const password = randomBytes(18).toString("hex");
 const origin = { origin: baseURL };
 const clients = [];
@@ -64,9 +66,18 @@ try {
     page.getByRole("button", { name, exact: true }).click();
   await click("Activity");
   await click("Connect monitoring");
-  await expect(
-    page.getByRole("link", { name: /Datadog US1 relay/ }),
-  ).toHaveAttribute("href", "/docs/platform/#send-metrics-to-datadog");
+  const [guide] = await Promise.all([
+    page.waitForEvent("popup"),
+    page.getByRole("link", { name: /Datadog US1 relay/ }).click(),
+  ]);
+  await expect(guide.locator("#send-metrics-to-datadog")).toHaveText(
+    "Send metrics to Datadog",
+  );
+  const destination = new URL(guide.url());
+  expect(destination.origin).toBe(baseURL);
+  expect(destination.pathname.replace(/\/$/, "")).toBe("/docs/platform");
+  expect(destination.hash).toBe("#send-metrics-to-datadog");
+  await guide.close();
   await page.getByLabel("Monitoring password").fill(password);
   await click("Create metrics token");
   const token = await page.getByLabel("New metrics token").inputValue();
