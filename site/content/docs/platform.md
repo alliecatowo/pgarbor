@@ -12,6 +12,10 @@ weight = 18
 3. Select **Save to cloud** before leaving. This uploads one database file with all branches, snapshots and historical pages. SQL runs locally in this tab. The editor buffer, query history and open transaction are outside the saved project.
 4. Open **Projects**, sign out and sign back in. Open the database and use the branch picker to return to your work. If another tab saved first, download your edits before reopening. A stale tab cannot replace the newer version.
 
+When GitHub sign-in is enabled, choose **Continue with GitHub** for a new account. Already have a project? Sign in with your existing method and choose **Projects → Account security → Link GitHub**. Confirm your password to keep the same project. PGArbor uses your numeric GitHub ID and requests no repository access.
+
+If you joined through GitHub, save your PGArbor username (`gh.` followed by your GitHub ID). Add a password in **Account security** within ten minutes of signing in. You’ll need it to connect workflows, unlink GitHub or delete the account. Unlinking leaves existing sessions active.
+
 The pilot accepts up to 100 accounts. Each account can store one project of up to 1 MiB. No card or automatic charges. Use the download button to keep your own .pga backup. For larger files, use the [local editor](/console?local=1) or [CLI](/install).
 
 ### Run SQL in the cloud

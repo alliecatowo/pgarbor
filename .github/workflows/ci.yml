@@ -764,6 +764,8 @@ jobs:
           node scripts/runtime-check.mjs
           node scripts/cloud-history-check.mjs
           node scripts/github-cloud-check.mjs
+          node scripts/github-login-check.mjs
+          node scripts/setup-github-login-check.mjs
           node free/prepare-sql.mjs
           node scripts/compute-check.mjs
           node scripts/directory.mjs

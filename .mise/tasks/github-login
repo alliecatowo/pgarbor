@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+#MISE description="Register PGArbor Login with GitHub and configure the production Worker"
+set -euo pipefail
+exec node console/scripts/setup-github-login.mjs
