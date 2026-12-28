@@ -762,6 +762,9 @@ jobs:
           env -u PGARBOR_TENANTS node scripts/runtime.mjs
           pnpm lint
           node scripts/runtime-check.mjs
+          node scripts/cloud-history-check.mjs
+          node free/prepare-sql.mjs
+          node scripts/compute-check.mjs
           node scripts/directory.mjs
           node scripts/drill-history-check.mjs
           node scripts/run-plan-check.mjs

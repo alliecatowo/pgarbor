@@ -32,8 +32,8 @@ export default async function Pricing() {
               <b>Free cloud preview · $0</b>
               <p>
                 One private project, up to 1 MiB including branches. Browser
-                SQL, two previous saves and .pga downloads. Limited to 100
-                accounts.
+                SQL, 120 Cloud SQL requests per UTC day, two previous saves and
+                .pga downloads. Limited to 100 accounts.
               </p>
             </div>
             <Link href="/console">Start free →</Link>

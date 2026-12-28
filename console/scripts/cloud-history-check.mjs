@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { reserveQuery } from "../free/budget.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
@@ -16,6 +17,13 @@ for (const id of ["alice", "bob"]) {
   ).run(id, id, Buffer.alloc(1048576));
 }
 apply("migrations/0001_history.sql");
+apply("migrations/0002_queries.sql");
+const reserve = db.prepare(reserveQuery);
+for (let i = 1; i <= 120; i++) assert.equal(reserve.get("alice").used, i);
+assert.equal(reserve.get("alice"), undefined);
+assert.equal(reserve.get("bob").used, 1);
+db.exec("UPDATE query_budget SET day=date('now','-1 day') WHERE owner='alice'");
+assert.equal(reserve.get("alice").used, 1);
 const save = db.prepare(
   "UPDATE workspace SET revision=revision+1,image=? WHERE owner=? AND revision=?",
 );
