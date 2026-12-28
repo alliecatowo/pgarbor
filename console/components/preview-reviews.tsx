@@ -5,9 +5,11 @@ import { MessageSquare, RefreshCw } from "lucide-react";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import type { Directory } from "./cloud-teams";
+import { MigrationReceipt, type Receipt } from "./migration-receipt";
 import type { Preview } from "./cloud-previews";
 
 export type Review = {
+  receipt?: Receipt | null;
   id: string;
   member: string;
   preview: string;
@@ -124,6 +126,7 @@ export function ReviewAccess({
             >
               <strong>
                 {r.reviewer} · {r.team}
+                {r.receipt ? " · Receipt shared" : ""}
               </strong>
               <span>
                 {label(r.decision)}
@@ -154,6 +157,7 @@ export function ReviewAccess({
                 e.currentTarget.reset();
                 void sync({
                   action: "review",
+                  shareReceipt: form.has("receipt"),
                   preview: preview.id,
                   revision: preview.revision,
                   target: form.get("member"),
@@ -180,6 +184,14 @@ export function ReviewAccess({
                   ))}
                 </select>
               </label>
+              {preview.receipt && (
+                <label className="flex items-start gap-2 text-sm">
+                  <input type="checkbox" name="receipt" className="mt-1" />
+                  Share the migration receipt, including private repository
+                  names, paths, commits and checksums. The reviewer can export
+                  it.
+                </label>
+              )}
               <Input
                 type="password"
                 name="password"
@@ -244,6 +256,7 @@ export function ReviewDecision({
       <strong role="status">
         Revision {review.revision} · {label(decision)}
       </strong>
+      {review.receipt && <MigrationReceipt receipt={review.receipt} />}
       <label className="grid gap-1">
         Feedback for the owner
         <textarea

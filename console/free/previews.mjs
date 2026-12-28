@@ -74,11 +74,16 @@ export async function previews(request, env, owner) {
     }
     const { results } = await db
       .prepare(
-        "SELECT id,name,repository,source_revision,revision,length(image) bytes,expires FROM live_preview WHERE owner=? ORDER BY expires,id",
+        "SELECT id,name,repository,source_revision,revision,length(image) bytes,expires,receipt FROM live_preview WHERE owner=? ORDER BY expires,id",
       )
       .bind(owner)
       .all();
-    return Response.json({ previews: results });
+    return Response.json({
+      previews: results.map((row) => ({
+        ...row,
+        receipt: row.receipt ? JSON.parse(row.receipt) : null,
+      })),
+    });
   }
   if (request.headers.get("content-type") !== "application/json")
     return empty(415);

@@ -228,17 +228,47 @@ db.exec("UPDATE preview_plan SET expires=unixepoch()");
 assert.equal((await testPlan(ticket)).status, 409);
 await sweep(env.DB);
 assert.equal(db.prepare("SELECT count(*) n FROM preview_plan").get().n, 0);
-const next = await stage();
+const ref = {
+  repository: "studio/api",
+  name: "pr-42",
+  head: "b".repeat(40),
+  path: upload.files[0].path,
+};
+const imported = {
+  files: [upload.files[0].sql, "SELECT 1"],
+  sources: [ref, null],
+};
+for (const patch of [
+  { sources: [ref] },
+  { sources: [{ ...ref, head: upload.commit }, null] },
+  { files: ["SELECT 2", "SELECT 1"] },
+])
+  assert.equal((await testPlan({ ...imported, ...patch })).status, 412);
+assert.equal((await testPlan(imported, "bob")).status, 412);
+const next = await (await testPlan(imported)).json();
+assert.equal((await request(manual, upload)).status, 200);
 assert.equal((await testPlan({ candidate: next.candidate })).status, 200);
 assert.equal(
   db.prepare("SELECT image FROM cloud_preview WHERE id=?").get(id).image[0],
   3,
 );
+const readReceipt = () =>
+  JSON.parse(
+    db.prepare("SELECT receipt FROM cloud_preview WHERE id=?").get(id).receipt,
+  );
+const receipt = readReceipt();
+assert.equal(receipt.revision, 3);
+assert.equal(receipt.files[0].commit, ref.head);
+assert.equal(receipt.files[0].path, ref.path);
+assert.equal(receipt.files[0].pr, 42);
+assert.deepEqual(Object.keys(receipt.files[1]), ["sha256"]);
+assert(!JSON.stringify(receipt).includes(upload.files[0].sql));
 assert.equal(calls, 3);
 assert.equal((await testPlan({ candidate: next.candidate })).status, 409);
 assert.equal(lastOutcome(), "ok");
 assert.equal((await testPlan({ files: ["SELECT 1"] }, "alice", 3)).status, 200);
 assert.equal((await query("alice", 3)).status, 200);
+assert.equal(readReceipt(), null);
 assert.equal(db.prepare("SELECT count(*) n FROM preview_plan").get().n, 0);
 console.log(
   "Candidate ownership, replacement, expiry, exact promotion, replay and invalidation passed",

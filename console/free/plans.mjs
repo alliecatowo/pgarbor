@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { resolveFiles } from "./receipts.mjs";
 import { cloudQuery } from "./query.mjs";
 
 export async function plan(env, owner, head, input) {
@@ -19,7 +20,7 @@ export async function plan(env, owner, head, input) {
     // Promotion copies the tested image, even for volatile SQL. The revision
     // trigger consumes the candidate and retires review grants atomically.
     const saved = await env.DB.prepare(
-      `UPDATE cloud_preview SET image=p.image,revision=cloud_preview.revision+1,save_event=NULL
+      `UPDATE cloud_preview SET image=p.image,receipt=p.receipt,revision=cloud_preview.revision+1,save_event=NULL
       FROM preview_plan p WHERE p.id=? AND p.owner=? AND p.preview=? AND p.revision=? AND p.branch=?
       AND p.expires>unixepoch() AND cloud_preview.id=p.preview AND cloud_preview.owner=p.owner
       AND cloud_preview.revision=p.revision AND p.preview IN (SELECT id FROM live_preview)
@@ -34,11 +35,17 @@ export async function plan(env, owner, head, input) {
     !files.length ||
     files.length > 8 ||
     files.some(
-      (sql) => typeof sql !== "string" || !sql.trim() || sql.includes("\0"),
+      (sql) =>
+        typeof sql !== "string" ||
+        !sql.trim() ||
+        !sql.isWellFormed() ||
+        sql.includes("\0"),
     ) ||
     files.join("").length > 8192
   )
     return invalid();
+  const entries = await resolveFiles(env.DB, owner, files, input.sources);
+  if (!entries) return new Response(null, { status: 412 });
   return cloudQuery(
     env,
     owner,
@@ -49,5 +56,6 @@ export async function plan(env, owner, head, input) {
     preview,
     undefined,
     files,
+    entries,
   );
 }

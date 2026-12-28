@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { receipt } from "./receipts.mjs";
 import { beginActivity, finishActivity } from "./activity.mjs";
 import { reserveQuery } from "./budget.mjs";
 const reject = (status) => new Response(null, { status });
@@ -12,10 +13,12 @@ export async function cloudQuery(
   preview,
   review,
   files,
+  entries,
 ) {
   if (
     files &&
-    (!preview ||
+    (!entries ||
+      !preview ||
       editor ||
       review ||
       source !== "console" ||
@@ -214,12 +217,25 @@ export async function cloudQuery(
     }
     if (files) {
       const staged = await env.DB.prepare(
-        `INSERT INTO preview_plan(owner,id,preview,revision,branch,expires,image)
-        SELECT owner,?,id,revision,?,min(expires,unixepoch()+600),? FROM live_preview WHERE ${match}
+        `INSERT INTO preview_plan(owner,id,preview,revision,branch,expires,image,receipt)
+        SELECT owner,?,id,revision,?,min(expires,unixepoch()+600),?,? FROM live_preview WHERE ${match}
         ON CONFLICT(owner) DO UPDATE SET id=excluded.id,preview=excluded.preview,revision=excluded.revision,
-          branch=excluded.branch,expires=excluded.expires,image=excluded.image RETURNING id,expires`,
+          branch=excluded.branch,expires=excluded.expires,image=excluded.image,receipt=excluded.receipt RETURNING id,expires`,
       )
-        .bind(crypto.randomUUID(), input.branch, result.image, ...keys)
+        .bind(
+          crypto.randomUUID(),
+          input.branch,
+          result.image,
+          receipt(
+            preview,
+            head,
+            input.branch,
+            entries,
+            row.image,
+            result.image,
+          ),
+          ...keys,
+        )
         .first();
       await finish(staged ? "ok" : "conflict").run();
       if (!staged) return reject(409);
@@ -250,7 +266,7 @@ export async function cloudQuery(
           ),
       env.DB.prepare(
         preview
-          ? `UPDATE cloud_preview SET image=?,revision=revision+1,save_event=? WHERE ${match} AND id IN (SELECT id FROM live_preview WHERE id=cloud_preview.id) RETURNING revision`
+          ? `UPDATE cloud_preview SET image=?,receipt=NULL,revision=revision+1,save_event=? WHERE ${match} AND id IN (SELECT id FROM live_preview WHERE id=cloud_preview.id) RETURNING revision`
           : `UPDATE workspace SET image=?, revision=revision+1,updated=CURRENT_TIMESTAMP${stamp} WHERE ${match} RETURNING revision`,
       ).bind(result.image, ...writeKeys),
     ]);

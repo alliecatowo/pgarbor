@@ -106,7 +106,23 @@ try {
     await a.click("Database previews");
     await a.page.getByLabel("Preview name").fill("checkout");
     await a.click("Create preview");
+    await a.click("Open preview");
+    await a.click("Migrations");
+    await a.page
+      .getByLabel("Add SQL files")
+      .setInputFiles({
+        name: "private.sql",
+        mimeType: "text/plain",
+        buffer: Buffer.from("CREATE TABLE venue(id int);"),
+      });
+    await a.page.getByRole("button", { name: "Test files" }).click();
+    await a.page.getByRole("button", { name: "Save tested result" }).click();
+    await expect(a.page.getByText(/Saved tested migrations/)).toBeVisible();
+    await a.click("Projects");
     await a.click("Team reviews");
+    const include = a.page.getByLabel(/Share the migration receipt/);
+    await expect(include).not.toBeChecked();
+    await include.check();
     await a.page.getByLabel("Reviewer", { exact: true }).selectOption(target);
     await a.page.getByLabel("Review password").fill(password);
     await a.click("Request review");
@@ -115,13 +131,15 @@ try {
     await b.click("1 preview needs review");
     const [review] = (await b.list()).reviews;
     expect(review.name).toBe("checkout");
+    expect(review.receipt.revision).toBe(2);
+    expect(JSON.stringify(review.receipt)).not.toContain("private.sql");
     const data = {
       review: review.id,
       branch: "review",
       sql: "SELECT * FROM cloud_test",
       save: false,
     };
-    const headers = { ...b.headers, "x-revision": "1" };
+    const headers = { ...b.headers, "x-revision": "2" };
     const query = (extra = {}) =>
       b.api.post("/api/free/reviews/query", {
         headers,
@@ -138,6 +156,13 @@ try {
     await expect(
       b.page.getByText(/Preview review · Orchard Labs/),
     ).toBeVisible();
+    await b.page.getByText(/Migration receipt · main · r2/).click();
+    await expect(b.page.getByText(/Unlinked SQL/)).toBeVisible();
+    const exported = b.page.waitForEvent("download");
+    await b.page.getByRole("button", { name: "Export receipt" }).click();
+    expect(
+      JSON.parse(readFileSync(await (await exported).path(), "utf8")),
+    ).toEqual(review.receipt);
     for (const name of ["Run & save", "New branch", "New snapshot"])
       await expect(
         b.page.getByRole("button", { name, exact: true }),
@@ -158,7 +183,7 @@ try {
     const activity = await (
       await a.api.get("/api/free/activity", { headers: a.headers })
     ).json();
-    expect(activity.used).toBe(0);
+    expect(activity.used).toBe(2);
     expect(activity.events[0]).toMatchObject({
       preview: "checkout",
       reviewer: review.reviewer,
@@ -168,7 +193,7 @@ try {
     await b.page.getByLabel("Feedback for the owner").fill("Check the index");
     await b.click("Request changes");
     await expect(
-      b.page.getByText("Revision 1 · Changes requested"),
+      b.page.getByText("Revision 2 · Changes requested"),
     ).toBeVisible();
     await a.click("Refresh reviews");
     await expect(a.page.getByText("Check the index")).toBeVisible();
@@ -176,7 +201,7 @@ try {
       .getByLabel("Feedback for the owner")
       .fill("Verified the query");
     await b.click("Approve revision");
-    await expect(b.page.getByText("Revision 1 · Approved")).toBeVisible();
+    await expect(b.page.getByText("Revision 2 · Approved")).toBeVisible();
     await a.click("Refresh reviews");
     await expect(a.page.getByText("Verified the query")).toBeVisible();
     for (const page of [a.page, b.page])
