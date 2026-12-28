@@ -371,7 +371,13 @@ impl PlannerInfo {
         }
         let est = input.est;
         let vars = exprs.clone();
-        let mut proj = st.new_node(NodeKind::Project(Box::new(ProjectNode::new(input, exprs))), out);
+        // PG `createplan.c:6492` (`prepare_sort_from_pathkeys`): Append is not projection-capable,
+        // so adding a non-Var sort key inserts a visible Result node above it.
+        let mut pnode = ProjectNode::new(input, exprs);
+        if matches!(&pnode.input.kind, NodeKind::Append(_)) {
+            pnode.shown = Some(crate::plan::ShownProject::Result);
+        }
+        let mut proj = st.new_node(NodeKind::Project(Box::new(pnode)), out);
         proj.vars = vars;
         proj.est = est;
         (proj, true)

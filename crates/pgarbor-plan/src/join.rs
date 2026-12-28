@@ -1196,19 +1196,32 @@ pub(crate) fn rewrite_nestloop_params(
     let level = node.level;
     {
         let mut rewrite = |x: BoundExpr| -> Result<(BoundExpr, bool)> {
-            if !outer_exprs.is_empty()
-                && level == owner
-                && outer_exprs.iter().any(|cand| cand == &x)
-            {
-                let ty = x.ty;
-                let index = match params.iter().position(|(p, _)| *p == x) {
-                    Some(i) => i,
-                    None => {
-                        params.push((x, ty));
-                        params.len() - 1
-                    }
+            if !outer_exprs.is_empty() && level == owner {
+                let has_mark = x.any(&mut |n| matches!(&n.kind, ExprKind::Column(c) if c.levels_up >= MARK_LEVEL));
+                let matched = if has_mark {
+                    let local = x.clone().transform(&mut |mut n| {
+                        if let ExprKind::Column(c) = &mut n.kind
+                            && c.levels_up >= MARK_LEVEL
+                        {
+                            c.levels_up = 0;
+                        }
+                        Ok::<_, PgError>(n)
+                    })?;
+                    outer_exprs.iter().find(|cand| **cand == local).cloned()
+                } else {
+                    outer_exprs.iter().find(|cand| **cand == x).cloned()
                 };
-                return Ok((BoundExpr::new(ExprKind::OuterRef(OuterRef { levels_up: loops, index: index as u32 }), ty), false));
+                if let Some(local) = matched {
+                    let ty = local.ty;
+                    let index = match params.iter().position(|(p, _)| *p == local) {
+                        Some(i) => i,
+                        None => {
+                            params.push((local, ty));
+                            params.len() - 1
+                        }
+                    };
+                    return Ok((BoundExpr::new(ExprKind::OuterRef(OuterRef { levels_up: loops, index: index as u32 }), ty), false));
+                }
             }
             match &x.kind {
                 ExprKind::Column(c)
