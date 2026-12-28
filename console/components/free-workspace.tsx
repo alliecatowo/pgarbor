@@ -31,7 +31,7 @@ import CloudSql, { execute } from "./cloud-sql";
 import Console from "./console";
 import { GithubAccess } from "./github-access";
 import TokenAccess from "./token-access";
-import CloudBackup from "./cloud-backup";
+import CloudBackup, { type Check } from "./cloud-backup";
 import { digest } from "./review-origin";
 import CloudUsage from "./cloud-usage";
 import { CloudIntegrations } from "./cloud-integrations";
@@ -81,7 +81,7 @@ async function project(
   method: string,
   name = "",
   image?: ArrayBuffer,
-  recovery = false,
+  recovery: boolean | "backup" = false,
 ) {
   const result = await fetch(api + "/workspace", {
     method,
@@ -103,9 +103,11 @@ async function project(
       Number(result.headers.get("x-revision")) !== user.project?.revision)
   )
     throw Error(
-      recovery
-        ? "Project or session changed. Reopen the preview from Projects and check the destination again."
-        : "The cloud copy changed. Download your edits using Download .pga before reopening.",
+      recovery === "backup"
+        ? "Project or session changed. Refresh Projects and compare the backup again."
+        : recovery
+          ? "Project or session changed. Reopen the preview from Projects and check the destination again."
+          : "The cloud copy changed. Download your edits using Download .pga before reopening.",
     );
   if (result.status === 413)
     throw Error(
@@ -233,6 +235,26 @@ export default function FreeWorkspace() {
     } finally {
       setBusy(false);
     }
+  }
+  async function restoreBackup(user: Account, name: string, backup: Check) {
+    const result = await project(user, "PUT", name, backup.image, "backup");
+    const revision = Number(result.headers.get("x-revision"));
+    const latest = await me();
+    setUser(latest);
+    if (
+      !latest ||
+      latest.owner !== user.owner ||
+      latest.project?.revision !== revision
+    )
+      throw Error(
+        "Backup saved but the session or revision changed. Refresh Projects to check it.",
+      );
+    const bytes = await (await project(latest, "GET")).arrayBuffer();
+    if ((await digest(bytes)) !== backup.hash)
+      throw Error(
+        "The saved bytes differ from your backup. Keep your original file and check Projects.",
+      );
+    setVerified(revision);
   }
   async function version(
     account: Account,
@@ -800,6 +822,8 @@ export default function FreeWorkspace() {
                   owner={user.owner}
                   revision={saved.revision}
                   source={saved.name + "-" + saved.revision}
+                  projectName={saved.name}
+                  replace={(backup) => restoreBackup(user, saved.name, backup)}
                   read={async () => (await project(user, "GET")).arrayBuffer()}
                   disabled={busy}
                   perform={perform}
@@ -976,33 +1000,7 @@ export default function FreeWorkspace() {
                   source={null}
                   disabled={busy}
                   perform={perform}
-                  restore={async (name, backup) => {
-                    const result = await project(
-                      user,
-                      "PUT",
-                      name,
-                      backup.image,
-                    );
-                    const revision = Number(result.headers.get("x-revision"));
-                    const latest = await me();
-                    setUser(latest);
-                    if (
-                      !latest ||
-                      latest.owner !== user.owner ||
-                      latest.project?.revision !== revision
-                    )
-                      throw Error(
-                        "Project created but the session or revision changed. Refresh Projects to check it.",
-                      );
-                    const bytes = await (
-                      await project(latest, "GET")
-                    ).arrayBuffer();
-                    if ((await digest(bytes)) !== backup.hash)
-                      throw Error(
-                        "The saved bytes differ from your backup. Keep your original file and check Projects.",
-                      );
-                    setVerified(revision);
-                  }}
+                  restore={(name, backup) => restoreBackup(user, name, backup)}
                 />
               )}
             </section>
