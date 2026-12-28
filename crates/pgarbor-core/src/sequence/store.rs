@@ -166,7 +166,6 @@ impl SequenceStore {
     ///
     /// Note: callers outside this module that insert `pending_persist: Some(..)` directly through
     /// `lock_entries()` must call [`Self::mark_pending`] before releasing the guard.
-    #[allow(dead_code)]
     pub(crate) fn has_any_pending(&self) -> bool {
         self.has_any_pending.load(Ordering::Acquire)
     }

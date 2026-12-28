@@ -575,7 +575,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
     relation_privileges.extend(super::dump_extras::default_privileges(s,&mut blockers)?);
     relation_privileges.extend(foreign_after);
     relation_privileges.extend(super::dump_extras::conversions(s)?);
-    relation_privileges.extend(super::dump_extras::routine_privileges(s,&mut blockers)?);
+    let routine_privileges=super::dump_extras::routine_privileges(s,&mut blockers)?;
     relation_privileges.extend(super::dump_extras::language_privileges(s,&mut blockers)?);
     let (large_creates,large_contents,large_definitions)=super::dump_extras::large_objects(s,&mut blockers,args.data_only)?;
     // A sequence outside the inventory is not created, so nothing that names it can be reloaded.
@@ -942,7 +942,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
     if !args.data_only {text.push_str(&super::dump_extras::routine_owners(s,&deferred,false)?.concat());}
     let aggregates=super::dump_extras::aggregates(s,&mut blockers)?;
     let operators=super::dump_extras::operators(s,&mut blockers)?;
-    if !args.data_only {text.push_str(&operators);text.push_str(&super::dump_extras::casts(s)?);text.push_str(&aggregates);blockers.extend(write_late_routines(late,&mut text));text.push_str(&super::dump_extras::routine_owners(s,&deferred,true)?.concat());}
+    if !args.data_only {text.push_str(&operators);text.push_str(&super::dump_extras::casts(s)?);text.push_str(&aggregates);blockers.extend(write_late_routines(late,&mut text));text.push_str(&super::dump_extras::routine_owners(s,&deferred,true)?.concat());text.push_str(&routine_privileges.concat());}
     if !blockers.is_empty() {
         let mut seen=std::collections::HashSet::new();
         blockers.retain(|b|seen.insert(b.clone()));

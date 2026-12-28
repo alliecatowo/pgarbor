@@ -22,8 +22,7 @@
 //! in_range_timetz_interval`; SQL-language `interval_pl_time` (oid 1848) and `interval_pl_timetz` (2547).
 //!
 //! Notes on the implementation:
-//! - `interval_time` (oid 1419) is generated with `ImplModule::Interval`, so it is not routed here;
-//!   its body is provided as `interval_time_value` for the interval module.
+//! - `interval_time` (oid 1419) is generated with `ImplModule::Interval`, so it is not routed here.
 //! - Session-zone lookups for a fixed or UTC zone are exact without date context. For a named (IANA)
 //!   zone the date anchor comes from the transaction timestamp (`0` = 2000-01-01 when absent); named
 //!   zones are unsupported in v1 and fail inside `tz`.
@@ -469,19 +468,6 @@ fn strip_fraction_zeros(s: &str) -> String {
     } else {
         s.to_string()
     }
-}
-
-/// Interval → time-of-day, modulo one day (PG `interval_time`). Used by the interval module.
-#[allow(dead_code)]
-pub(crate) fn interval_time_value(span: &Interval) -> Result<i64> {
-    if span.is_infinite() {
-        return Err(PgError::new(SqlState::DATETIME_VALUE_OUT_OF_RANGE, "cannot convert infinite interval to time"));
-    }
-    let mut r = span.micros % USECS_PER_DAY;
-    if r < 0 {
-        r += USECS_PER_DAY;
-    }
-    Ok(r)
 }
 
 // ---------------------------------------------------------------------------------------------

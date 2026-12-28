@@ -7,7 +7,7 @@
 //! 3. Empty overlay and no database operation (read-only work) → NO storage write at all (no `begin_write`, no fsync, no
 //!    CommitSeq bump): `ssi` finish, `release_all()` → `Committed{seq: None}`.
 //! 4. `w = container.begin_write()` (the container's single writer; held briefly). Then
-//!    `apply_commit(&mut w, ..)`:
+//!    `apply_commit_with_pending(&txn, &[], &mut w)`:
 //!    a. `rec = directory::load_record(&w.tree(dir) .. )` — read the CURRENT branch record inside
 //!    the write txn (heads may have moved since our snapshot; keys we wrote are locked by us,
 //!    so applying our overlay to the newer head loses no update).
@@ -304,11 +304,6 @@ fn flush_and_apply_owned(
     }
     let (map, range_deletes, sorted_runs) = txn.overlay.take_committed_parts();
     apply_parts_with_pending(txn, map, range_deletes, sorted_runs, pending, w).map(|_| ())
-}
-
-#[allow(dead_code)]
-pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_common::PageId> {
-    apply_commit_with_pending(txn, &[], w)
 }
 
 pub(crate) fn apply_commit_with_pending(

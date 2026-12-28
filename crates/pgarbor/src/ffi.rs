@@ -625,9 +625,6 @@ pub fn version() -> &'static str {
     pgarbor_common::PG_VERSION
 }
 
-#[allow(dead_code)]
-fn _result_alias(_: Result<()>) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;

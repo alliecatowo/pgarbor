@@ -111,9 +111,181 @@ fn decode_tuple(td: &TableDesc, header: &RowHeader, bytes: &[u8], needed: Option
     Ok(row)
 }
 
+/// Read unsigned LEB128 varint (minimal length) from `bytes` starting at `*pos`.
+#[inline]
+fn take_varint_fast(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+    let b0 = *bytes.get(*pos)?;
+    if b0 & 0x80 == 0 {
+        *pos += 1;
+        return Some(u64::from(b0));
+    }
+    let mut v = u64::from(b0 & 0x7f);
+    *pos += 1;
+    let mut shift = 7u32;
+    for _ in 1..10u32 {
+        let b = *bytes.get(*pos)?;
+        *pos += 1;
+        let low = u64::from(b & 0x7f);
+        if shift == 63 && low > 1 {
+            return None;
+        }
+        v |= low << shift;
+        if b & 0x80 == 0 {
+            if b == 0 {
+                return None;
+            }
+            return Some(v);
+        }
+        shift += 7;
+    }
+    None
+}
+
+/// Fast-path single-pass decoder for plain v1 tuples with optional column projection.
+/// Skips unwanted columns (including `text`/`bytea`/`json`) with zero UTF-8 validation and zero
+/// allocation. Returns `None` on v2 tuples, complex tags, surplus columns, or malformed bytes so
+/// callers fall back cleanly to the canonical `tuple` decoder (and its exact XX001 errors).
+#[inline]
+fn decode_v1_projected(td: &TableDesc, bytes: &[u8], needed: Option<&[bool]>) -> Option<Vec<Datum>> {
+    if bytes.first().copied()? != 0x01 {
+        return None;
+    }
+    let mut pos = 1usize;
+    let stored_n = usize::try_from(take_varint_fast(bytes, &mut pos)?).ok()?;
+    let ncols = td.ncols();
+    if stored_n > ncols || stored_n > bytes.len().saturating_sub(pos) {
+        return None;
+    }
+    if let Some(flags) = needed {
+        if flags.len() != ncols {
+            return None;
+        }
+    }
+    let mut out = Vec::with_capacity(ncols);
+    for i in 0..stored_n {
+        let want = !td.cols[i].dropped && needed.is_none_or(|f| f[i]);
+        let tag = *bytes.get(pos)?;
+        pos += 1;
+        if !want {
+            match tag {
+                0x00 | 0x01 | 0x02 => {}
+                0x03 => pos = pos.checked_add(2)?,
+                0x04 | 0x06 | 0x0C | 0x15 => pos = pos.checked_add(4)?,
+                0x05 | 0x07 | 0x0D | 0x0F | 0x10 => pos = pos.checked_add(8)?,
+                0x09 | 0x0A | 0x12 => {
+                    let len = usize::try_from(take_varint_fast(bytes, &mut pos)?).ok()?;
+                    pos = pos.checked_add(len)?;
+                }
+                0x0E => pos = pos.checked_add(12)?,
+                0x0B | 0x11 => pos = pos.checked_add(16)?,
+                0x16 => pos = pos.checked_add(1)?,
+                _ => return None,
+            }
+            if pos > bytes.len() {
+                return None;
+            }
+            out.push(Datum::Null);
+            continue;
+        }
+        let d = match tag {
+            0x00 => Datum::Null,
+            0x01 => Datum::Bool(false),
+            0x02 => Datum::Bool(true),
+            0x03 => {
+                let end = pos.checked_add(2)?;
+                let s = bytes.get(pos..end)?;
+                pos = end;
+                Datum::Int2(i16::from_le_bytes([s[0], s[1]]))
+            }
+            0x04 => {
+                let end = pos.checked_add(4)?;
+                let s = bytes.get(pos..end)?;
+                pos = end;
+                Datum::Int4(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+            }
+            0x05 => {
+                let end = pos.checked_add(8)?;
+                let s = bytes.get(pos..end)?;
+                pos = end;
+                Datum::Int8(i64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+            }
+            0x06 => {
+                let end = pos.checked_add(4)?;
+                let s = bytes.get(pos..end)?;
+                pos = end;
+                Datum::Float4(f32::from_bits(u32::from_le_bytes([s[0], s[1], s[2], s[3]])))
+            }
+            0x07 => {
+                let end = pos.checked_add(8)?;
+                let s = bytes.get(pos..end)?;
+                pos = end;
+                Datum::Float8(f64::from_bits(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])))
+            }
+            0x09 => {
+                let len = usize::try_from(take_varint_fast(bytes, &mut pos)?).ok()?;
+                let end = pos.checked_add(len)?;
+                let s = std::str::from_utf8(bytes.get(pos..end)?).ok()?;
+                pos = end;
+                Datum::Text(s.to_owned())
+            }
+            0x0C => {
+                let end = pos.checked_add(4)?;
+                let s = bytes.get(pos..end)?;
+                pos = end;
+                Datum::Date(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+            }
+            0x0D => {
+                let end = pos.checked_add(8)?;
+                let s = bytes.get(pos..end)?;
+                pos = end;
+                Datum::Time(i64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+            }
+            0x0F => {
+                let end = pos.checked_add(8)?;
+                let s = bytes.get(pos..end)?;
+                pos = end;
+                Datum::Timestamp(i64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+            }
+            0x10 => {
+                let end = pos.checked_add(8)?;
+                let s = bytes.get(pos..end)?;
+                pos = end;
+                Datum::TimestampTz(i64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+            }
+            0x15 => {
+                let end = pos.checked_add(4)?;
+                let s = bytes.get(pos..end)?;
+                pos = end;
+                Datum::Oid(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+            }
+            0x16 => {
+                let b = *bytes.get(pos)?;
+                pos += 1;
+                Datum::Char(b)
+            }
+            _ => return None,
+        };
+        out.push(d);
+    }
+    if pos != bytes.len() {
+        return None;
+    }
+    for (i, c) in td.cols.iter().enumerate().skip(stored_n) {
+        if c.dropped || needed.is_some_and(|f| !f[i]) {
+            out.push(Datum::Null);
+        } else {
+            out.push(c.missing.clone().unwrap_or(Datum::Null));
+        }
+    }
+    Some(out)
+}
+
 /// The values as they are stored, which is what a row no snapshot shows yet was written with: the bytes after the
 /// version header, or what [`encode_row`] makes.
 pub(crate) fn stored_values(td: &TableDesc, bytes: &[u8], needed: Option<&[bool]>) -> Result<Vec<Datum>> {
+    if let Some(row) = decode_v1_projected(td, bytes, needed) {
+        return Ok(row);
+    }
     let flags = match needed {
         None => {
             let stored = tuple::decode_row(bytes)?;
@@ -1057,6 +1229,8 @@ pub struct HeapCursor {
     pub long_values: Vec<LongValue>,
     /// The rows that are not where their row id is, which `buf` then leaves out; `None` = order by row id.
     moved: Option<MovedRows>,
+    /// True once `moved` has been checked and found permanently empty for this scan pass.
+    no_moved: bool,
     /// The rows come from a scan shared with other participants of a parallel plan.
     share: Option<crate::node_gather::Share>,
 }
@@ -1071,6 +1245,7 @@ impl HeapCursor {
             query: false,
             last_rowid: None,
             moved: Some(MovedRows::default()),
+            no_moved: false,
             long_values: Vec::new(),
             share: None,
         }
@@ -1108,8 +1283,15 @@ impl HeapCursor {
         self.last_rowid = None;
         self.last_key = None;
         self.moved = self.moved.is_some().then(MovedRows::default);
+        self.no_moved = false;
         self.buf.clear();
         self.exhausted = false;
+    }
+
+    /// True when the next call to [`Self::next_for_scan`] is guaranteed not to perform KV I/O.
+    #[inline]
+    pub(crate) fn buffered_without_io(&self) -> bool {
+        !self.buf.is_empty() && (self.moved.is_none() || self.no_moved)
     }
 
     pub fn relid(&self) -> Oid {
@@ -1146,6 +1328,26 @@ impl HeapCursor {
         Ok(Some((row.rowid, row.version, values)))
     }
 
+    /// Next `(rowid, version, completed row)` without reparsing `long_values` (for scans that do
+    /// not read `cursor.long_values`).
+    #[inline]
+    pub(crate) fn next_for_scan(
+        &mut self,
+        ex: &mut Executor,
+        td: &TableDesc,
+        needed: Option<&[bool]>,
+    ) -> Result<Option<(u64, RowHeader, Vec<Datum>)>> {
+        if td.oid != self.relid {
+            return Err(PgError::internal(format!(
+                "heap cursor over relation {} used with table descriptor of relation {}",
+                self.relid, td.oid
+            )));
+        }
+        let Some(row) = self.next_stored(ex)? else { return Ok(None) };
+        let values = decode_tuple(td, &row.version, row.tuple(), needed)?;
+        Ok(Some((row.rowid, row.version, values)))
+    }
+
     /// Move the next `n` rows of this cursor, which other scans share, into the buffer of `to`. False at the end.
     pub(crate) fn hand_over(&mut self, ex: &Executor, to: &mut HeapCursor, n: usize) -> Result<bool> {
         for _ in 0..n {
@@ -1171,7 +1373,7 @@ impl HeapCursor {
             }
             return Ok(self.buf.pop_front());
         }
-        if self.moved.is_none() {
+        if self.moved.is_none() || self.no_moved {
             while self.buf.is_empty() && !self.exhausted {
                 self.refill(ex)?;
             }
@@ -1181,6 +1383,9 @@ impl HeapCursor {
         loop {
             let Some(moved) = &mut self.moved else { return Ok(None) };
             let next = moved.peek(ex, relid, query)?.map(|row| row.version.slot);
+            if next.is_none() {
+                self.no_moved = true;
+            }
             match (self.buf.front().map(|row| row.version.slot), next) {
                 (Some(in_place), Some(slot)) if slot <= in_place => return Ok(moved.pop()),
                 (Some(in_place), _) => {
@@ -1216,6 +1421,7 @@ impl HeapCursor {
             row_order::read_range(ex, self.query, lower, upper, SCAN_BATCH)?
         };
         let n = batch.len();
+        self.buf.reserve(n);
         for (k, v) in batch {
             let row = StoredRow::new(rowid_of_key(&k)?, v)?;
             if self.moved.is_none() || !row.version.moved {

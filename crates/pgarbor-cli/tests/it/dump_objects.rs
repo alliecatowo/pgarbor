@@ -509,3 +509,55 @@ fn a_reload_sets_the_owner_of_an_aggregate_after_creating_it() {
         &["SELECT p.proowner::regrole::text FROM pg_proc p WHERE p.proname = 's_sum'"],
     );
 }
+
+#[test]
+fn dump_writes_collation_comments_and_reloads_them() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "CREATE COLLATION c_doc (provider = libc, locale = 'C'); COMMENT ON COLLATION c_doc IS 'custom sort'"));
+    let dump = c.dir.path().join("dump.sql");
+    ok(c.run(&["dump", path(&c.db), "--output", path(&dump)]));
+    let text = std::fs::read_to_string(&dump).unwrap();
+    assert!(text.contains("COMMENT ON COLLATION public.c_doc IS 'custom sort';"), "{text}");
+    reloads_alike(
+        "CREATE COLLATION c_doc (provider = libc, locale = 'C'); COMMENT ON COLLATION c_doc IS 'custom sort'",
+        &["SELECT d.description FROM pg_description d JOIN pg_collation c ON c.oid = d.objoid AND d.classoid = 'pg_collation'::regclass WHERE c.collname = 'c_doc'"],
+    );
+}
+
+#[test]
+fn dump_grants_function_execute_before_expression_index_using_it() {
+    let c = Cli::new();
+    c.init();
+    let globals = "CREATE ROLE fn_owner; CREATE ROLE idx_owner";
+    let setup = "GRANT USAGE, CREATE ON SCHEMA public TO fn_owner, idx_owner; \
+                 SET ROLE fn_owner; \
+                 CREATE FUNCTION public.norm_name(text) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT lower($1) $$; \
+                 REVOKE ALL ON FUNCTION public.norm_name(text) FROM PUBLIC; \
+                 GRANT EXECUTE ON FUNCTION public.norm_name(text) TO idx_owner; \
+                 RESET ROLE; \
+                 SET ROLE idx_owner; \
+                 CREATE TABLE public.items(id int PRIMARY KEY, name text); \
+                 CREATE INDEX items_norm_idx ON public.items (public.norm_name(name)); \
+                 INSERT INTO public.items VALUES (1, 'Foo'); \
+                 RESET ROLE";
+    json_ok(c.sql("main", globals));
+    json_ok(c.sql("main", setup));
+    let dump = c.dir.path().join("dump.sql");
+    ok(c.run(&["dump", path(&c.db), "--output", path(&dump)]));
+    let text = std::fs::read_to_string(&dump).unwrap();
+    let at = |line: &str| text.find(line).unwrap_or_else(|| panic!("missing `{line}` in:\n{text}"));
+    assert!(
+        at("GRANT EXECUTE ON FUNCTION public.norm_name(text) TO idx_owner;") < at("CREATE INDEX items_norm_idx"),
+        "expected function GRANT before expression index:\n{text}"
+    );
+    reloads_alike_into(
+        globals,
+        setup,
+        &[
+            "SELECT id, name FROM public.items ORDER BY id",
+            "SELECT proacl::text FROM pg_proc WHERE proname = 'norm_name'",
+            "SELECT indexrelid::regclass::text, indisvalid FROM pg_index WHERE indexrelid = 'items_norm_idx'::regclass",
+        ],
+    );
+}
