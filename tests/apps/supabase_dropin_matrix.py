@@ -30,6 +30,7 @@ import json
 import math
 import os
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -883,6 +884,458 @@ def run_pgvector_ai_checks(runner: Runner, pgarbor_dsn: str) -> None:
 
     runner.run("ai_pgvector", "hnsw_iterative_scan_where_and_rls", check_hnsw_iterative_scan_and_rls)
 
+    def check_vector_typmod_hnsw_opts_and_rrf() -> str:
+        with psycopg.connect(pgarbor_dsn) as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
+                    cur.execute(f"DROP TABLE IF EXISTS {TEST_SCHEMA}.vec3_docs CASCADE")
+                    cur.execute(f"CREATE TABLE {TEST_SCHEMA}.vec3_docs (id int PRIMARY KEY, emb vector(3))")
+                    cur.execute(
+                        f"SELECT format_type(a.atttypid, a.atttypmod) "
+                        f"FROM pg_attribute a "
+                        f"JOIN pg_class c ON c.oid = a.attrelid "
+                        f"JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        f"WHERE n.nspname = '{TEST_SCHEMA}' AND c.relname = 'vec3_docs' AND a.attname = 'emb'"
+                    )
+                    fmt = cur.fetchone()
+                    assert fmt == ("vector(3)",), f"expected format_type 'vector(3)', got {fmt!r}"
+
+                    cur.execute(
+                        f"INSERT INTO {TEST_SCHEMA}.vec3_docs (id, emb) VALUES "
+                        f"(1, '[1,0,0]'::vector), (2, '[0,1,0]'::vector), (3, '[0,0,1]'::vector)"
+                    )
+                    # Dimension mismatch must fail with SQLSTATE 22000.
+                    dim_err: str | None = None
+                    try:
+                        with conn.transaction():
+                            cur.execute(
+                                f"INSERT INTO {TEST_SCHEMA}.vec3_docs (id, emb) VALUES (4, '[1,2]'::vector)"
+                            )
+                    except psycopg.Error as exc:
+                        dim_err = exc.sqlstate
+                    assert dim_err == "22000", f"expected SQLSTATE 22000 on dim mismatch, got {dim_err!r}"
+
+                    cur.execute(
+                        f"CREATE INDEX vec3_docs_hnsw ON {TEST_SCHEMA}.vec3_docs "
+                        f"USING hnsw (emb vector_cosine_ops) WITH (m = 8, ef_construction = 32)"
+                    )
+                    cur.execute(
+                        "SELECT rrf_score(1::bigint), rrf_score(1::bigint, 2::bigint), "
+                        "rrf_score(1::bigint, 2::bigint, 10.0)"
+                    )
+                    r1, r_pair, r_k10 = cur.fetchone()
+                    assert math.isclose(r1, 1.0 / 61.0, abs_tol=1e-9), f"bad rrf_score(1): {r1}"
+                    assert math.isclose(r_pair, 1.0 / 61.0 + 1.0 / 62.0, abs_tol=1e-9), f"bad rrf_score(1,2): {r_pair}"
+                    assert math.isclose(r_k10, 1.0 / 11.0 + 1.0 / 12.0, abs_tol=1e-9), f"bad rrf_score(1,2,10): {r_k10}"
+                conn.rollback()
+            except Exception:
+                conn.rollback()
+                raise
+        return "vector(3) format_type + 22000 mismatch + HNSW (m=8,ef_construction=32) + rrf_score OK"
+
+    runner.run("ai_pgvector", "typmod_hnsw_options_and_rrf", check_vector_typmod_hnsw_opts_and_rrf)
+
+
+def run_supabase_platform_extensions(runner: Runner, pgarbor_dsn: str) -> None:
+    """Verify PGArbor built-in Supabase extensions: pgjwt, supabase_vault, pg_cron, pg_net."""
+
+    def check_pgjwt() -> str:
+        with psycopg.connect(pgarbor_dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute("CREATE EXTENSION IF NOT EXISTS pgjwt")
+                cur.execute("SELECT sign('{\"sub\":\"u1\",\"role\":\"authenticated\"}'::json, 'w19-secret', 'HS256')")
+                token = cur.fetchone()[0]
+                assert token.count(".") == 2, f"unexpected JWT format: {token!r}"
+                cur.execute("SELECT payload::text, valid FROM verify(%s, 'w19-secret', 'HS256')", (token,))
+                payload, valid = cur.fetchone()
+                assert valid is True and "authenticated" in payload, f"verify failed: {(payload, valid)!r}"
+                cur.execute("SELECT valid FROM verify(%s, 'wrong-secret', 'HS256')", (token,))
+                assert cur.fetchone() == (False,), "wrong secret must fail verification"
+                parts = token.split(".")
+                cur.execute("SELECT url_encode('{\"sub\":\"u1\",\"role\":\"service_role\"}'::bytea)")
+                forged = cur.fetchone()[0]
+                tampered = f"{parts[0]}.{forged}.{parts[2]}"
+                cur.execute("SELECT valid FROM verify(%s, 'w19-secret', 'HS256')", (tampered,))
+                assert cur.fetchone() == (False,), "tampered JWT must fail verification"
+            conn.commit()
+        return "sign/verify/tamper-reject OK"
+
+    runner.run("supabase_ext", "pgjwt", check_pgjwt)
+
+    def check_vault() -> str:
+        with psycopg.connect(pgarbor_dsn) as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("CREATE EXTENSION IF NOT EXISTS supabase_vault")
+                    plain1 = "sk_live_w19_secret_alpha"
+                    name = f"w19_key_{uuid.uuid4().hex[:8]}"
+                    cur.execute("SELECT vault.create_secret(%s, %s, 'w19 test')::text", (plain1, name))
+                    sid = cur.fetchone()[0]
+                    cur.execute("SELECT secret FROM vault.secrets WHERE id = %s::uuid", (sid,))
+                    cipher1 = cur.fetchone()[0]
+                    assert cipher1 != plain1 and "sk_live" not in cipher1, "vault stored plaintext!"
+                    cur.execute("SELECT decrypted_secret FROM vault.decrypted_secrets WHERE id = %s::uuid", (sid,))
+                    assert cur.fetchone() == (plain1,), "vault decrypt mismatch"
+                    plain2 = "sk_live_w19_secret_beta"
+                    cur.execute("SELECT vault.update_secret(%s::uuid, %s, NULL, 'rotated')", (sid, plain2))
+                    cur.execute("SELECT secret FROM vault.secrets WHERE id = %s::uuid", (sid,))
+                    cipher2 = cur.fetchone()[0]
+                    assert cipher2 != plain2 and cipher2 != cipher1, "vault update did not re-encrypt"
+                    cur.execute("SELECT decrypted_secret, description FROM vault.decrypted_secrets WHERE id = %s::uuid", (sid,))
+                    assert cur.fetchone() == (plain2, "rotated"), "vault updated decrypt mismatch"
+                conn.rollback()
+            except Exception:
+                conn.rollback()
+                raise
+        return "create_secret/update_secret/decrypted_secrets (AES-CTR+HMAC) OK"
+
+    runner.run("supabase_ext", "supabase_vault", check_vault)
+
+    def check_pg_cron() -> str:
+        with psycopg.connect(pgarbor_dsn) as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("CREATE EXTENSION IF NOT EXISTS pg_cron")
+                    bad_ok = False
+                    try:
+                        with conn.transaction():
+                            cur.execute("SELECT cron.schedule('60 * * * *', 'SELECT 1')")
+                    except psycopg.errors.InvalidParameterValue:
+                        bad_ok = True
+                    assert bad_ok, "invalid cron expression was not rejected"
+                    jname = f"w19_job_{uuid.uuid4().hex[:8]}"
+                    cur.execute("SELECT cron.schedule(%s, '*/5 * * * *', 'SELECT 1')", (jname,))
+                    jid = cur.fetchone()[0]
+                    cur.execute("SELECT cron.alter_job(%s, schedule := '0 4 * * *', active := false)", (jid,))
+                    cur.execute("SELECT schedule, active FROM cron.job WHERE jobid = %s", (jid,))
+                    assert cur.fetchone() == ("0 4 * * *", False), "cron.alter_job did not update job"
+                    cur.execute("SELECT cron.unschedule(%s)", (jid,))
+                    assert cur.fetchone() == (True,), "cron.unschedule(id) returned false"
+                    cur.execute("SELECT cron.unschedule(%s)", (jid,))
+                    assert cur.fetchone() == (False,), "second cron.unschedule(id) should return false"
+                conn.rollback()
+            except Exception:
+                conn.rollback()
+                raise
+        return "schedule/alter_job/unschedule/invalid-cron OK"
+
+    runner.run("supabase_ext", "pg_cron", check_pg_cron)
+
+    def check_pg_net() -> str:
+        with psycopg.connect(pgarbor_dsn) as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("CREATE EXTENSION IF NOT EXISTS pg_net")
+                    cur.execute("SELECT extversion FROM pg_extension WHERE extname = 'pg_net'")
+                    ver = cur.fetchone()
+                    assert ver == ("0.14.0",), f"unexpected pg_net version: {ver!r}"
+                    bad_ok = False
+                    try:
+                        with conn.transaction():
+                            cur.execute("SELECT net.http_get('ftp://example.com/nope')")
+                    except psycopg.errors.InvalidParameterValue:
+                        bad_ok = True
+                    assert bad_ok, "pg_net failed to reject ftp:// URL"
+                    cur.execute(
+                        "SELECT net.http_get('https://api.example.com/v1', '{\"q\":\"a b\"}'::jsonb, '{\"X-Id\":\"1\"}'::jsonb, 4000)"
+                    )
+                    gid = cur.fetchone()[0]
+                    cur.execute(
+                        "SELECT net.http_post('https://api.example.com/hook', '{\"ev\":\"ok\"}'::jsonb)"
+                    )
+                    pid = cur.fetchone()[0]
+                    cur.execute("SELECT net.http_delete('https://api.example.com/v1/1')")
+                    did = cur.fetchone()[0]
+                    assert pid == gid + 1 and did == pid + 1, f"non-sequential queue ids: {(gid, pid, did)}"
+                    cur.execute(
+                        "SELECT method, url FROM net.http_request_queue WHERE id IN (%s, %s, %s) ORDER BY id",
+                        (gid, pid, did),
+                    )
+                    rows = cur.fetchall()
+                    assert rows == [
+                        ("GET", "https://api.example.com/v1?q=a%20b"),
+                        ("POST", "https://api.example.com/hook"),
+                        ("DELETE", "https://api.example.com/v1/1"),
+                    ], f"unexpected queued rows: {rows!r}"
+                    cur.execute("SELECT status FROM net.http_collect_response(%s)", (gid,))
+                    assert cur.fetchone() == ("PENDING",), "expected PENDING status for queued request"
+                conn.rollback()
+            except Exception:
+                conn.rollback()
+                raise
+        return "pg_net 0.14.0 http_get/http_post/http_delete/http_collect_response OK"
+
+    runner.run("supabase_ext", "pg_net", check_pg_net)
+
+
+def _wire_recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("unexpected EOF on PG wire replication socket")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _wire_read_msg(sock: socket.socket) -> tuple[bytes, bytes]:
+    hdr = _wire_recv_exact(sock, 5)
+    tag = hdr[:1]
+    length = struct.unpack(">I", hdr[1:5])[0]
+    body = _wire_recv_exact(sock, length - 4) if length > 4 else b""
+    return tag, body
+
+
+def _wire_write_msg(sock: socket.socket, tag: bytes, body: bytes) -> None:
+    sock.sendall(tag + struct.pack(">I", len(body) + 4) + body)
+
+
+def _wire_read_until_ready(sock: socket.socket) -> list[tuple[bytes, bytes]]:
+    out: list[tuple[bytes, bytes]] = []
+    while True:
+        tag, body = _wire_read_msg(sock)
+        out.append((tag, body))
+        if tag == b"Z":
+            return out
+
+
+def _wire_decode_datarow(body: bytes) -> list[str | None]:
+    ncols = struct.unpack_from(">h", body, 0)[0]
+    pos = 2
+    row: list[str | None] = []
+    for _ in range(ncols):
+        n = struct.unpack_from(">i", body, pos)[0]
+        pos += 4
+        if n < 0:
+            row.append(None)
+        else:
+            row.append(body[pos : pos + n].decode("utf-8"))
+            pos += n
+    return row
+
+
+def _wire_cstr(data: bytes, pos: int) -> tuple[str, int]:
+    end = data.index(0, pos)
+    return data[pos:end].decode("utf-8"), end + 1
+
+
+def _decode_pgoutput_tuple(data: bytes, pos: int) -> tuple[list[str | None], int]:
+    ncols = struct.unpack_from(">H", data, pos)[0]
+    pos += 2
+    vals: list[str | None] = []
+    for _ in range(ncols):
+        kind = data[pos : pos + 1]
+        pos += 1
+        if kind == b"n":
+            vals.append(None)
+        elif kind == b"u":
+            vals.append("<unchanged>")
+        elif kind in (b"t", b"b"):
+            n = struct.unpack_from(">i", data, pos)[0]
+            pos += 4
+            raw = data[pos : pos + n]
+            pos += n
+            vals.append(raw.decode("utf-8") if kind == b"t" else raw.hex())
+        else:
+            raise AssertionError(f"unknown pgoutput tuple value kind: {kind!r}")
+    return vals, pos
+
+
+def _decode_pgoutput_msg(data: bytes) -> tuple[str, dict[str, Any]]:
+    tag = data[:1]
+    if tag == b"B":
+        final_lsn, commit_time_us, xid = struct.unpack_from(">qqI", data, 1)
+        return "Begin", {"final_lsn": final_lsn, "commit_time_us": commit_time_us, "xid": xid}
+    if tag == b"C":
+        flags, commit_lsn, end_lsn, commit_time_us = struct.unpack_from(">Bqqq", data, 1)
+        return "Commit", {"flags": flags, "commit_lsn": commit_lsn, "end_lsn": end_lsn, "commit_time_us": commit_time_us}
+    if tag == b"R":
+        rel_id = struct.unpack_from(">I", data, 1)[0]
+        ns, pos = _wire_cstr(data, 5)
+        name, pos = _wire_cstr(data, pos)
+        replica_id = data[pos]
+        pos += 1
+        ncols = struct.unpack_from(">H", data, pos)[0]
+        pos += 2
+        cols = []
+        for _ in range(ncols):
+            flags = data[pos]
+            pos += 1
+            cname, pos = _wire_cstr(data, pos)
+            type_oid, type_mod = struct.unpack_from(">Ii", data, pos)
+            pos += 8
+            cols.append((cname, flags, type_oid, type_mod))
+        return "Relation", {"rel_id": rel_id, "namespace": ns, "name": name, "replica_id": replica_id, "columns": cols}
+    if tag == b"I":
+        rel_id = struct.unpack_from(">I", data, 1)[0]
+        assert data[5:6] == b"N", f"expected 'N' in Insert, got {data[5:6]!r}"
+        vals, _ = _decode_pgoutput_tuple(data, 6)
+        return "Insert", {"rel_id": rel_id, "new": vals}
+    if tag == b"U":
+        rel_id = struct.unpack_from(">I", data, 1)[0]
+        pos = 5
+        old = None
+        if data[pos : pos + 1] in (b"K", b"O"):
+            pos += 1
+            old, pos = _decode_pgoutput_tuple(data, pos)
+        assert data[pos : pos + 1] == b"N", f"expected 'N' in Update, got {data[pos:pos+1]!r}"
+        new_vals, _ = _decode_pgoutput_tuple(data, pos + 1)
+        return "Update", {"rel_id": rel_id, "old": old, "new": new_vals}
+    if tag == b"D":
+        rel_id = struct.unpack_from(">I", data, 1)[0]
+        key_kind = data[5:6]
+        assert key_kind in (b"K", b"O"), f"expected 'K' or 'O' in Delete, got {key_kind!r}"
+        old, _ = _decode_pgoutput_tuple(data, 6)
+        return "Delete", {"rel_id": rel_id, "old": old}
+    raise AssertionError(f"unexpected pgoutput message tag: {tag!r}")
+
+
+def run_live_wire_cdc(runner: Runner, dsn: str, label: str = "pgarbor") -> None:
+    """Open a raw PG wire replication=database + pgoutput stream and verify live INSERT/UPDATE/DELETE."""
+
+    def check_cdc() -> str:
+        u = urllib.parse.urlparse(dsn)
+        host = u.hostname or "127.0.0.1"
+        port = u.port or 5432
+        user = urllib.parse.unquote(u.username) if u.username else "postgres"
+        dbname = (u.path or "/postgres").lstrip("/") or "postgres"
+        password = urllib.parse.unquote(u.password) if u.password is not None else ""
+
+        table = f"{TEST_SCHEMA}.cdc_items"
+        pub = "w19_pub"
+        slot = "w19_slot"
+
+        with psycopg.connect(dsn, autocommit=True) as sql_conn:
+            sql_conn.execute(f"DROP PUBLICATION IF EXISTS {pub}")
+            sql_conn.execute(f"DROP TABLE IF EXISTS {table}")
+            sql_conn.execute(f"CREATE TABLE {table} (id int PRIMARY KEY, label text)")
+            sql_conn.execute(f"CREATE PUBLICATION {pub} FOR TABLE {table}")
+            try:
+                sock = socket.create_connection((host, port), timeout=10.0)
+                sock.settimeout(10.0)
+                try:
+                    # StartupMessage v3.0 with replication=database
+                    params = [("user", user), ("database", dbname), ("replication", "database")]
+                    body = struct.pack(">I", 196_608)
+                    for k, v in params:
+                        body += k.encode("utf-8") + b"\x00" + v.encode("utf-8") + b"\x00"
+                    body += b"\x00"
+                    sock.sendall(struct.pack(">I", len(body) + 4) + body)
+
+                    # Handle AuthOk (0) or AuthCleartextPassword (3) before ReadyForQuery.
+                    while True:
+                        tag, mbody = _wire_read_msg(sock)
+                        if tag == b"R":
+                            auth_code = struct.unpack_from(">I", mbody, 0)[0]
+                            if auth_code == 0:
+                                continue
+                            if auth_code == 3:
+                                _wire_write_msg(sock, b"p", password.encode("utf-8") + b"\x00")
+                                continue
+                            raise SkipCheck(f"{label} requires unsupported auth code {auth_code} for raw socket CDC")
+                        if tag == b"E":
+                            raise RuntimeError(f"{label} replication startup error: {mbody!r}")
+                        if tag == b"Z":
+                            break
+
+                    # IDENTIFY_SYSTEM
+                    _wire_write_msg(sock, b"Q", b"IDENTIFY_SYSTEM\x00")
+                    id_msgs = _wire_read_until_ready(sock)
+                    assert not any(t == b"E" for t, _ in id_msgs), f"IDENTIFY_SYSTEM error: {id_msgs!r}"
+                    id_row = next(_wire_decode_datarow(b) for t, b in id_msgs if t == b"D")
+                    assert len(id_row) == 4 and id_row[1] == "1" and id_row[3] == dbname, (
+                        f"unexpected IDENTIFY_SYSTEM row: {id_row!r}"
+                    )
+
+                    # CREATE_REPLICATION_SLOT
+                    _wire_write_msg(
+                        sock,
+                        b"Q",
+                        f"CREATE_REPLICATION_SLOT {slot} TEMPORARY LOGICAL pgoutput\x00".encode("utf-8"),
+                    )
+                    slot_msgs = _wire_read_until_ready(sock)
+                    assert not any(t == b"E" for t, _ in slot_msgs), f"CREATE_REPLICATION_SLOT error: {slot_msgs!r}"
+                    slot_row = next(_wire_decode_datarow(b) for t, b in slot_msgs if t == b"D")
+                    assert slot_row[0] == slot and slot_row[3] == "pgoutput", f"bad slot row: {slot_row!r}"
+
+                    # START_REPLICATION -> CopyBothResponse ('W')
+                    start_cmd = (
+                        f"START_REPLICATION SLOT {slot} LOGICAL 0/0 "
+                        f"(proto_version '1', publication_names '{pub}')\x00"
+                    )
+                    _wire_write_msg(sock, b"Q", start_cmd.encode("utf-8"))
+                    cb_tag, cb_body = _wire_read_msg(sock)
+                    assert cb_tag == b"W", f"expected CopyBothResponse ('W'), got {cb_tag!r} body={cb_body!r}"
+
+                    # Execute real DML on second normal SQL connection (plus a rolled-back INSERT).
+                    sql_conn.execute(f"INSERT INTO {table} VALUES (1, 'alpha')")
+                    sql_conn.execute(f"UPDATE {table} SET label = 'beta' WHERE id = 1")
+                    sql_conn.execute(f"DELETE FROM {table} WHERE id = 1")
+                    with sql_conn.transaction(force_rollback=True):
+                        sql_conn.execute(f"INSERT INTO {table} VALUES (99, 'ghost')")
+
+                    # Read XLogData ('w') frames and decode pgoutput messages.
+                    decoded: list[tuple[str, dict[str, Any]]] = []
+                    last_end_lsn = 0
+                    while len(decoded) < 10:
+                        tag, dbody = _wire_read_msg(sock)
+                        if tag == b"d":
+                            inner_tag = dbody[:1]
+                            if inner_tag == b"w":
+                                _wal_start, wal_end, _srv_ts = struct.unpack_from(">qqq", dbody, 1)
+                                last_end_lsn = max(last_end_lsn, wal_end)
+                                decoded.append(_decode_pgoutput_msg(dbody[25:]))
+                            elif inner_tag == b"k":
+                                continue
+                            else:
+                                raise AssertionError(f"unexpected CopyBoth sub-tag: {inner_tag!r}")
+                        else:
+                            raise AssertionError(f"expected CopyData ('d'), got {tag!r} body={dbody!r}")
+
+                    kinds = [k for k, _ in decoded]
+                    assert kinds == [
+                        "Begin",
+                        "Relation",
+                        "Insert",
+                        "Commit",
+                        "Begin",
+                        "Update",
+                        "Commit",
+                        "Begin",
+                        "Delete",
+                        "Commit",
+                    ], f"unexpected pgoutput sequence: {kinds!r}"
+                    rel = decoded[1][1]
+                    assert rel["namespace"] == TEST_SCHEMA and rel["name"] == "cdc_items", f"bad relation: {rel!r}"
+                    assert decoded[2][1]["new"] == ["1", "alpha"], f"bad insert: {decoded[2]!r}"
+                    assert decoded[5][1]["new"] == ["1", "beta"], f"bad update: {decoded[5]!r}"
+                    assert decoded[8][1]["old"] == ["1"], f"bad delete: {decoded[8]!r}"
+
+                    # Send StandbyStatusUpdate ('r') with reply_requested=1 and wait for PrimaryKeepalive ('k').
+                    ssu = struct.pack(">BqqqqB", ord("r"), last_end_lsn, last_end_lsn, last_end_lsn, 0, 1)
+                    _wire_write_msg(sock, b"d", ssu)
+                    while True:
+                        ktag, kbody = _wire_read_msg(sock)
+                        assert ktag == b"d", f"expected CopyData keepalive, got {ktag!r}"
+                        if kbody[:1] == b"k":
+                            k_wal_end = struct.unpack_from(">q", kbody, 1)[0]
+                            assert k_wal_end >= last_end_lsn, f"keepalive wal_end {k_wal_end} < {last_end_lsn}"
+                            break
+
+                    # Send CopyDone ('c') and Terminate ('X').
+                    _wire_write_msg(sock, b"c", b"")
+                    _wire_read_until_ready(sock)
+                    _wire_write_msg(sock, b"X", b"")
+                finally:
+                    sock.close()
+            finally:
+                sql_conn.execute(f"DROP PUBLICATION IF EXISTS {pub}")
+                sql_conn.execute(f"DROP TABLE IF EXISTS {table}")
+        return f"IDENTIFY_SYSTEM + Begin/Relation/Insert/Update/Delete/Commit + StandbyStatusUpdate OK ({label})"
+
+    runner.run("cdc", f"live_wire_pgoutput_{label}", check_cdc)
+
 
 def run_listen_notify(runner: Runner, pgarbor_dsn: str) -> None:
     def check() -> str:
@@ -1173,17 +1626,19 @@ def main() -> int:
             run_postgrest_introspection(runner, pg, ora)
             run_supabase_rls_and_extensions(runner, pg, ora)
             run_pgvector_ai_checks(runner, args.pgarbor_dsn)
+            run_supabase_platform_extensions(runner, args.pgarbor_dsn)
         finally:
             if not args.keep:
                 cleanup_fixture(pg)
                 cleanup_fixture(ora)
 
-    # Re-create fixture briefly for driver reuse & bidirectional pg_dump checks.
+    # Re-create fixture briefly for driver reuse, live CDC & bidirectional pg_dump checks.
     with psycopg.connect(args.pgarbor_dsn) as pg, psycopg.connect(args.oracle_dsn) as ora:
         try:
             setup_fixture(pg, is_oracle=False)
             setup_fixture(ora, is_oracle=True)
             run_listen_notify(runner, args.pgarbor_dsn)
+            run_live_wire_cdc(runner, args.pgarbor_dsn, label="pgarbor")
             run_driver_wire_checks(runner, args.pgarbor_dsn, args.oracle_dsn)
             run_bidirectional_pg_dump(runner, args.pgarbor_dsn, args.oracle_dsn, args.docker_pg_container)
         finally:
