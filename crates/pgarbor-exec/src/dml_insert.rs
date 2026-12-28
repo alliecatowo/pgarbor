@@ -44,7 +44,7 @@ use crate::index_maint;
 use crate::index_method;
 use crate::perm;
 use crate::row_size;
-use crate::rowstore;
+use crate::rowstore::{self, put_varint};
 use crate::runtime::Executor;
 use crate::tabledesc::{IndexDesc, TableDesc};
 use crate::toast;
@@ -73,6 +73,53 @@ fn slot_index(td: &TableDesc, attnum: i16) -> Result<usize> {
     Ok(attnum as usize - 1)
 }
 
+/// Evaluate a `nextval('seq'::regclass)` default (with optional integer cast) without traversing
+/// the full `eval` -> `eval_cast` -> `eval_func_call` -> `session_fns::call` dispatch chain.
+/// Returns `Ok(None)` when the sequence is absent so the caller falls back to `eval::eval` for
+/// the exact PostgreSQL error message.
+fn eval_nextval_default(
+    ex: &mut Executor,
+    seq_oid: Oid,
+    identity: bool,
+    target_ty: TypeId,
+) -> Result<Option<Datum>> {
+    crate::temp::check_not_other_temp(&ex.se().env, seq_oid, "access")?;
+    let (params, is_temp) = {
+        let snap = ex.se().env.snapshot();
+        let Some(seq) = snap.sequence(seq_oid) else {
+            return Ok(None);
+        };
+        let params = pgarbor_core::SequenceParams {
+            name: seq.name.clone(),
+            increment: seq.increment,
+            min_value: seq.min,
+            max_value: seq.max,
+            start: seq.start,
+            cache: seq.cache,
+            cycle: seq.cycle,
+        };
+        (params, seq.persistence == Persistence::Temp)
+    };
+    if !identity {
+        perm::require_sequence_privilege(ex.se(), seq_oid, acl_mode::USAGE | acl_mode::UPDATE)?;
+    }
+    let prev_temp = ex.txn().set_temp_writes(is_temp);
+    let res = ex.txn().seq_nextval(seq_oid, &params);
+    ex.txn().set_temp_writes(prev_temp);
+    let v = res?;
+    let datum = match target_ty.oid {
+        oids::INT8 => Datum::Int8(v),
+        oids::INT4 => i32::try_from(v)
+            .map(Datum::Int4)
+            .map_err(|_| PgError::new(pgarbor_common::SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "integer out of range"))?,
+        oids::INT2 => i16::try_from(v)
+            .map(Datum::Int2)
+            .map_err(|_| PgError::new(pgarbor_common::SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "smallint out of range"))?,
+        _ => return Ok(None),
+    };
+    Ok(Some(datum))
+}
+
 /// Build the full `ncols` row of an INSERT (module docs, "assemble_row").
 pub fn assemble_row(ex: &mut Executor, td: &TableDesc, spec: &InsertSpec, input: &[Datum]) -> Result<Vec<Datum>> {
     if input.len() != spec.columns.len() {
@@ -89,19 +136,41 @@ pub fn assemble_row(ex: &mut Executor, td: &TableDesc, spec: &InsertSpec, input:
     }
     // Defaults are evaluated over no input row; they overwrite supplied values for OVERRIDING USER
     // VALUE columns. Deferred domain checks of supplied values run between them, in attnum order.
-    let mut checks = spec.supplied_checks.iter().peekable();
-    for (attnum, expr) in spec.defaults.iter() {
-        while let Some((checked, check)) = checks.next_if(|(c, _)| c < attnum) {
+    if spec.supplied_checks.is_empty() {
+        for (attnum, expr) in spec.defaults.iter() {
+            let slot = slot_index(td, *attnum)?;
+            let value = if let Some((seq_oid, identity, target_ty)) = match_nextval_default(expr) {
+                match eval_nextval_default(ex, seq_oid, identity, target_ty)? {
+                    Some(v) => v,
+                    None => eval::eval(ex, expr, &[])?,
+                }
+            } else {
+                eval::eval(ex, expr, &[])?
+            };
+            row[slot] = value;
+        }
+    } else {
+        let mut checks = spec.supplied_checks.iter().peekable();
+        for (attnum, expr) in spec.defaults.iter() {
+            while let Some((checked, check)) = checks.next_if(|(c, _)| c < attnum) {
+                let slot = slot_index(td, *checked)?;
+                row[slot] = eval::eval(ex, check, &row)?;
+            }
+            let slot = slot_index(td, *attnum)?;
+            let value = if let Some((seq_oid, identity, target_ty)) = match_nextval_default(expr) {
+                match eval_nextval_default(ex, seq_oid, identity, target_ty)? {
+                    Some(v) => v,
+                    None => eval::eval(ex, expr, &[])?,
+                }
+            } else {
+                eval::eval(ex, expr, &[])?
+            };
+            row[slot] = value;
+        }
+        for (checked, check) in checks {
             let slot = slot_index(td, *checked)?;
             row[slot] = eval::eval(ex, check, &row)?;
         }
-        let slot = slot_index(td, *attnum)?;
-        let value = eval::eval(ex, expr, &[])?;
-        row[slot] = value;
-    }
-    for (checked, check) in checks {
-        let slot = slot_index(td, *checked)?;
-        row[slot] = eval::eval(ex, check, &row)?;
     }
     // Dropped slots are always NULL.
     for (slot, col) in td.cols.iter().enumerate() {
@@ -111,7 +180,8 @@ pub fn assemble_row(ex: &mut Executor, td: &TableDesc, spec: &InsertSpec, input:
     }
     // Stored generated columns see the full row built so far (attnum order). BEFORE ROW triggers run
     // first and may change it, so with those they wait for [`before_insert`].
-    if td.kind != pgarbor_catalog::model::RelKind::PartitionedTable
+    if !spec.generated.is_empty()
+        && td.kind != pgarbor_catalog::model::RelKind::PartitionedTable
         && !crate::triggers::has_row_before(ex.cx, td.oid, TriggerEvent::Insert)
     {
         for (attnum, expr) in spec.generated.iter() {
@@ -170,9 +240,17 @@ pub(crate) fn store_new_row_with(
     let rowid = rowstore::insert_heap(ex, td, row)?;
     crate::stat_counts::changed(ex, td, [1, 0, 0]);
     let rechecks = index_maint::insert_entries_with(ex, td, rowid, row, ready)?;
-    after::queue_row_events(ex, td, rowid, None, Some(row), &rechecks, &[])?;
-    constraints::check_routed_wco_system(ex, td)?;
-    constraints::check_stored_wco(ex, td, rowid, row, WcoKind::ViewCheck)?;
+    if !rechecks.is_empty()
+        || !td.fks_out.is_empty()
+        || !td.fks_in.is_empty()
+        || ex.cx.se.env.snapshot().triggers_of(td.oid).next().is_some()
+    {
+        after::queue_row_events(ex, td, rowid, None, Some(row), &rechecks, &[])?;
+    }
+    if !ex.cx.stmt.wco.is_empty() {
+        constraints::check_routed_wco_system(ex, td)?;
+        constraints::check_stored_wco(ex, td, rowid, row, WcoKind::ViewCheck)?;
+    }
     ex.cx.stmt.rows_modified += 1;
     crate::ddl_repl::record_logical_insert(ex, td, row);
     Ok(rowid)
@@ -366,7 +444,7 @@ fn encode_plain_row_from_sources(
                 }
             }
             SlotSource::Input(in_idx) => {
-                if !encode_plain_datum_and_size(&input[in_idx], ty, col.storage, slab, &mut has_null, &mut data) {
+                if !rowstore::encode_plain_datum_and_size(&input[in_idx], ty, col.storage, slab, &mut has_null, &mut data) {
                     slab.truncate(start);
                     return None;
                 }
@@ -376,7 +454,7 @@ fn encode_plain_row_from_sources(
                     slab.truncate(start);
                     return None;
                 };
-                if !encode_plain_datum_and_size(d, ty, col.storage, slab, &mut has_null, &mut data) {
+                if !rowstore::encode_plain_datum_and_size(d, ty, col.storage, slab, &mut has_null, &mut data) {
                     slab.truncate(start);
                     return None;
                 }
@@ -399,65 +477,6 @@ fn encode_plain_row_from_sources(
         return None;
     }
     Some(size as u32)
-}
-
-#[inline]
-fn encode_plain_datum_and_size(
-    d: &Datum,
-    ty: Oid,
-    storage: Option<u8>,
-    slab: &mut Vec<u8>,
-    has_null: &mut bool,
-    data: &mut usize,
-) -> bool {
-    match d {
-        Datum::Null => {
-            slab.push(0x00);
-            *has_null = true;
-            true
-        }
-        Datum::Bool(b) if ty == oids::BOOL => {
-            slab.push(if *b { 0x02 } else { 0x01 });
-            *data += 1;
-            true
-        }
-        Datum::Int2(v) if ty == oids::INT2 => {
-            slab.push(0x03);
-            slab.extend_from_slice(&v.to_le_bytes());
-            *data = data.next_multiple_of(2) + 2;
-            true
-        }
-        Datum::Int4(v) if ty == oids::INT4 => {
-            slab.push(0x04);
-            slab.extend_from_slice(&v.to_le_bytes());
-            *data = data.next_multiple_of(4) + 4;
-            true
-        }
-        Datum::Oid(v) if ty == oids::OID => {
-            slab.push(0x15);
-            slab.extend_from_slice(&v.to_le_bytes());
-            *data = data.next_multiple_of(4) + 4;
-            true
-        }
-        Datum::Int8(v) if ty == oids::INT8 => {
-            slab.push(0x05);
-            slab.extend_from_slice(&v.to_le_bytes());
-            *data = data.next_multiple_of(8) + 8;
-            true
-        }
-        Datum::Text(s)
-            if matches!(ty, oids::TEXT | oids::VARCHAR | oids::BPCHAR)
-                && s.len() <= 126
-                && storage != Some(b'p') =>
-        {
-            slab.push(0x09);
-            put_varint(slab, s.len() as u64);
-            slab.extend_from_slice(s.as_bytes());
-            *data += 1 + s.len();
-            true
-        }
-        _ => false,
-    }
 }
 
 /// Encode all rows in a batch directly from `sources` into one contiguous byte slab + offsets,
@@ -1511,20 +1530,6 @@ pub(crate) fn insert_rows_bulk(
     Ok(Some(n as u64))
 }
 
-fn put_varint(out: &mut Vec<u8>, mut v: u64) {
-    loop {
-        let mut b = (v & 0x7f) as u8;
-        v >>= 7;
-        if v != 0 {
-            b |= 0x80;
-        }
-        out.push(b);
-        if v == 0 {
-            break;
-        }
-    }
-}
-
 /// Fast zero-allocation tuple v1 encoder matching `pgarbor_types::tuple::encode_row` byte-for-byte
 /// for common scalar columns (`Null`, `Bool`, `Int2`, `Int4`, `Int8`, `Text`). Returns `false`
 /// (leaving `out` unchanged) if any value has another type.
@@ -1614,6 +1619,29 @@ pub fn insert_input_row(
     input: &[Datum],
     conflict_state: &mut ConflictState,
 ) -> Result<Option<InsertedRow>> {
+    // Fast path for plain positional table inserts with no defaults, checks, generated columns,
+    // dropped columns, or ON CONFLICT: avoids zero-initializing a row buffer with Datum::Null and
+    // per-column slot lookups before borrowing `input` for the constraint/store pipeline.
+    if td.kind == RelKind::Table
+        && spec.on_conflict.is_none()
+        && spec.defaults.is_empty()
+        && spec.supplied_checks.is_empty()
+        && spec.generated.is_empty()
+        && input.len() == td.ncols()
+        && spec.columns.len() == input.len()
+        && spec.columns.iter().enumerate().all(|(i, &a)| a >= 1 && a as usize == i + 1)
+        && td.cols.iter().all(|c| !c.dropped)
+    {
+        if !crate::triggers::has_row_before(ex.cx, td.oid, TriggerEvent::Insert) {
+            let rowid = insert_row_ref(ex, td, input, WcoKind::RlsInsert)?;
+            return Ok(Some(InsertedRow { table: td.oid, rowid, old: None, row: input.to_vec() }));
+        }
+        let Some(row) = crate::triggers::before_row_computing(ex.cx, td, TriggerEvent::Insert, None, input.to_vec(), &[])? else {
+            return Ok(None);
+        };
+        let rowid = insert_row_ref(ex, td, &row, WcoKind::RlsInsert)?;
+        return Ok(Some(InsertedRow { table: td.oid, rowid, old: None, row }));
+    }
     let row = assemble_row(ex, td, spec, input)?;
     // Tuple routing (partitioned target): store into the leaf, report the row in the target layout.
     if td.kind == pgarbor_catalog::model::RelKind::PartitionedTable {

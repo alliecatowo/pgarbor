@@ -630,11 +630,14 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
         Err(e) => return Err(at(e, pos)),
     };
     // Virtual system views (oid < FIRST_NORMAL_OID) are served by their vrel producer; their stored
-    // definition is for pg_get_viewdef only (vrel/mod.rs).
+    // definition is for pg_get_viewdef only (vrel/mod.rs). Expand `information_schema.column_udt_usage`
+    // (oid 13376) from its stored PG 18.7 SQL view definition so planner PHVs preserve references to its
+    // underlying base relations (e.g. `c.relname`).
     // Text that is only stored (a view's query, `keep_virtual_columns`) names the views it reads: they are expanded when
     // it is read, so making a view costs the same whatever is below it.
+    const IS_COLUMN_UDT_USAGE: Oid = 13376;
     let stored_only = b.storing_definition || b.keep_virtual_columns;
-    if rel.kind == RelKind::View && !rel.is_virtual() && !stored_only {
+    if rel.kind == RelKind::View && (!rel.is_virtual() || rel.oid == IS_COLUMN_UDT_USAGE) && !stored_only {
         return expand_view(b, rel, alias_name, alias, pos);
     }
     if rel.kind == RelKind::CompositeType {

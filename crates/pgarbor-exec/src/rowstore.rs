@@ -156,10 +156,213 @@ fn stored(header: &RowHeader, rowid: u64, values: &[LongValue], tuple: &[u8]) ->
     value
 }
 
+thread_local! {
+    static HEAP_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct ScratchBuf(Vec<u8>);
+
+impl ScratchBuf {
+    fn take() -> Self {
+        let mut buf = HEAP_SCRATCH
+            .try_with(|c| c.try_borrow_mut().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default())
+            .unwrap_or_default();
+        buf.clear();
+        ScratchBuf(buf)
+    }
+}
+
+impl Drop for ScratchBuf {
+    fn drop(&mut self) {
+        if self.0.capacity() <= 4096 {
+            let buf = std::mem::take(&mut self.0);
+            let _ = HEAP_SCRATCH.try_with(|c| {
+                if let Ok(mut slot) = c.try_borrow_mut()
+                    && slot.capacity() < buf.capacity()
+                {
+                    *slot = buf;
+                }
+            });
+        }
+    }
+}
+
+/// Write unsigned LEB128 varint into `out`.
+#[inline]
+pub(crate) fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+/// Encode a single plain scalar datum into `out` while updating `has_null` and physical `data`
+/// size (matching `tuple::encode_row` v1 and `row_size::tuple_len` byte-for-byte).
+#[inline]
+pub(crate) fn encode_plain_datum_and_size(
+    d: &Datum,
+    ty: pgarbor_common::Oid,
+    storage: Option<u8>,
+    out: &mut Vec<u8>,
+    has_null: &mut bool,
+    data: &mut usize,
+) -> bool {
+    use pgarbor_types::oids;
+    match d {
+        Datum::Null => {
+            out.push(0x00);
+            *has_null = true;
+            true
+        }
+        Datum::Bool(b) if ty == oids::BOOL => {
+            out.push(if *b { 0x02 } else { 0x01 });
+            *data += 1;
+            true
+        }
+        Datum::Int2(v) if ty == oids::INT2 => {
+            out.push(0x03);
+            out.extend_from_slice(&v.to_le_bytes());
+            *data = data.next_multiple_of(2) + 2;
+            true
+        }
+        Datum::Int4(v) if ty == oids::INT4 => {
+            out.push(0x04);
+            out.extend_from_slice(&v.to_le_bytes());
+            *data = data.next_multiple_of(4) + 4;
+            true
+        }
+        Datum::Oid(v) if ty == oids::OID => {
+            out.push(0x15);
+            out.extend_from_slice(&v.to_le_bytes());
+            *data = data.next_multiple_of(4) + 4;
+            true
+        }
+        Datum::Int8(v) if ty == oids::INT8 => {
+            out.push(0x05);
+            out.extend_from_slice(&v.to_le_bytes());
+            *data = data.next_multiple_of(8) + 8;
+            true
+        }
+        Datum::Text(s)
+            if matches!(ty, oids::TEXT | oids::VARCHAR | oids::BPCHAR)
+                && s.len() <= 126
+                && storage != Some(b'p') =>
+        {
+            out.push(0x09);
+            put_varint(out, s.len() as u64);
+            out.extend_from_slice(s.as_bytes());
+            *data += 1 + s.len();
+            true
+        }
+        _ => false,
+    }
+}
+
+const HEADER_RESERVE: usize = 48;
+
+/// Single-pass encoder + physical size calculator for plain short scalar rows.
+/// Appends tuple v1 bytes directly into `out` and returns `Some(size)` (matching `encode_row` v1
+/// and `row_size::tuple_len` byte-for-byte, guaranteeing no TOAST and no composite stamps).
+/// Returns `None` (leaving `out` truncated to its starting length) on any error condition or
+/// non-plain datum so callers fall back cleanly to the general path.
+fn encode_plain_row_to_buf(td: &TableDesc, row: &[Datum], out: &mut Vec<u8>) -> Option<u32> {
+    use pgarbor_types::physical::{max_align, TUPLE_HEADER};
+    let ncols = td.ncols();
+    if row.len() != ncols {
+        return None;
+    }
+    let start = out.len();
+    out.push(0x01);
+    put_varint(out, ncols as u64);
+    let mut has_null = false;
+    let mut data = 0usize;
+    for (col, d) in td.cols.iter().zip(row.iter()) {
+        if col.dropped && !matches!(d, Datum::Null) {
+            out.truncate(start);
+            return None;
+        }
+        if !encode_plain_datum_and_size(d, col.ty.oid, col.storage, out, &mut has_null, &mut data) {
+            out.truncate(start);
+            return None;
+        }
+        if data > 2032 {
+            out.truncate(start);
+            return None;
+        }
+    }
+    if out.len() - start >= toast::MAYBE_LONG {
+        out.truncate(start);
+        return None;
+    }
+    let bitmap = if has_null { ncols.div_ceil(8) } else { 0 };
+    let size = max_align(TUPLE_HEADER + bitmap) + data;
+    if size > 2032 {
+        out.truncate(start);
+        return None;
+    }
+    Some(size as u32)
+}
+
+/// Write a pre-encoded plain tuple stored at `scratch.0[HEADER_RESERVE..tuple_end]` (no TOAST,
+/// no stamps) by encoding the `RowHeader` directly in front of it with zero extra allocation or
+/// tuple copy.
+fn put_plain_heap(
+    ex: &mut Executor,
+    td: &TableDesc,
+    rowid: u64,
+    slot: u64,
+    moved: bool,
+    cid: u32,
+    scratch: &mut Vec<u8>,
+    tuple_end: usize,
+) -> Result<()> {
+    let header = RowHeader { moved, ..RowHeader::new(ex.txn().write_xid(), cid, slot) };
+    header.encode_with(rowid, &[], scratch);
+    let hdr_len = scratch.len() - tuple_end;
+    if hdr_len <= HEADER_RESERVE {
+        let start = HEADER_RESERVE - hdr_len;
+        scratch.copy_within(tuple_end..tuple_end + hdr_len, start);
+        ex.txn().put_fresh(&row_key(td.oid, rowid), &scratch[start..tuple_end])?;
+    } else {
+        let hdr = scratch[tuple_end..].to_vec();
+        let mut value = Vec::with_capacity(hdr.len() + (tuple_end - HEADER_RESERVE));
+        value.extend_from_slice(&hdr);
+        value.extend_from_slice(&scratch[HEADER_RESERVE..tuple_end]);
+        ex.txn().put_fresh(&row_key(td.oid, rowid), &value)?;
+    }
+    if moved {
+        row_order::place(ex.cx, td.oid, rowid, &header)?;
+    }
+    ex.rt.versions.wrote(td.oid, rowid, header);
+    Ok(())
+}
+
 /// Insert a NEW row: allocate a rowid, `put_fresh` the key. Returns the rowid. Does NOT touch
 /// indexes, constraints or foreign keys (`dml_insert` orchestrates those).
 pub fn insert_heap(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<u64> {
     // Encode first so that a malformed row burns no row id.
+    let mut scratch = ScratchBuf::take();
+    if scratch.0.len() < HEADER_RESERVE {
+        scratch.0.resize(HEADER_RESERVE, 0);
+    } else {
+        scratch.0.truncate(HEADER_RESERVE);
+    }
+    if let Some(size) = encode_plain_row_to_buf(td, row, &mut scratch.0) {
+        let tuple_end = scratch.0.len();
+        let cid = ex.output_command()?;
+        let new = ex.txn().alloc_rows(td.oid, &[size], td.fill_reserve)?;
+        let &(rowid, slot, moved) = new.rows.first().ok_or_else(|| PgError::internal("no row id was allocated"))?;
+        put_plain_heap(ex, td, rowid, slot, moved, cid, &mut scratch.0, tuple_end)?;
+        return Ok(rowid);
+    }
+    drop(scratch);
     let tuple = encode_for_storage(ex, td, row)?;
     let values = toast::long_values(ex, td, row, tuple.len(), None, &[])?;
     let cid = ex.output_command()?;
@@ -168,7 +371,9 @@ pub fn insert_heap(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<u
     let &(rowid, slot, moved) = new.rows.first().ok_or_else(|| PgError::internal("no row id was allocated"))?;
     let header = RowHeader { moved, ..RowHeader::new(ex.txn().write_xid(), cid, slot) };
     ex.txn().put_fresh(&row_key(td.oid, rowid), &stored(&header, rowid, &values, &tuple))?;
-    row_order::place(ex.cx, td.oid, rowid, &header)?;
+    if moved {
+        row_order::place(ex.cx, td.oid, rowid, &header)?;
+    }
     ex.rt.versions.wrote(td.oid, rowid, header);
     Ok(rowid)
 }
@@ -182,12 +387,26 @@ pub(crate) fn insert_heap_allocated(
     slot: u64,
     moved: bool,
 ) -> Result<()> {
+    let mut scratch = ScratchBuf::take();
+    if scratch.0.len() < HEADER_RESERVE {
+        scratch.0.resize(HEADER_RESERVE, 0);
+    } else {
+        scratch.0.truncate(HEADER_RESERVE);
+    }
+    if encode_plain_row_to_buf(td, row, &mut scratch.0).is_some() {
+        let tuple_end = scratch.0.len();
+        let cid = ex.output_command()?;
+        return put_plain_heap(ex, td, rowid, slot, moved, cid, &mut scratch.0, tuple_end);
+    }
+    drop(scratch);
     let tuple = encode_for_storage(ex, td, row)?;
     let values = toast::long_values(ex, td, row, tuple.len(), None, &[])?;
     let cid = ex.output_command()?;
     let header = RowHeader { moved, ..RowHeader::new(ex.txn().write_xid(), cid, slot) };
     ex.txn().put_fresh(&row_key(td.oid, rowid), &stored(&header, rowid, &values, &tuple))?;
-    row_order::place(ex.cx, td.oid, rowid, &header)?;
+    if moved {
+        row_order::place(ex.cx, td.oid, rowid, &header)?;
+    }
     ex.rt.versions.wrote(td.oid, rowid, header);
     Ok(())
 }
@@ -1268,6 +1487,53 @@ mod tests {
             let mut cur = HeapCursor::new(RELID);
             assert!(cur.next(ex, &other, None).is_err());
             assert!(cur.next(ex, &td, None).unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn plain_buf_encoder_matches_encode_row_and_tuple_len() {
+        use pgarbor_types::oids;
+        let mut c_bool = col(1, "b", false, None);
+        c_bool.ty = TypeId::of(oids::BOOL);
+        let mut c_i2 = col(2, "s", false, None);
+        c_i2.ty = TypeId::of(oids::INT2);
+        let c_i4 = col(3, "i", false, None);
+        let mut c_oid = col(4, "o", false, None);
+        c_oid.ty = TypeId::of(oids::OID);
+        let mut c_i8 = col(5, "l", false, None);
+        c_i8.ty = TypeId::of(oids::INT8);
+        let mut c_txt = col(6, "t", false, None);
+        c_txt.ty = TypeId::of(oids::TEXT);
+        let c_drop = col(7, "gone", true, None);
+        let td = table(vec![c_bool, c_i2, c_i4, c_oid, c_i8, c_txt, c_drop]);
+        let row = vec![
+            Datum::Bool(true),
+            Datum::Int2(-12),
+            Datum::Int4(42),
+            Datum::Oid(99),
+            Datum::Int8(1234567890123),
+            Datum::text("payload-00000001"),
+            Datum::Null,
+        ];
+        let mut txn = MemTxn::new();
+        with_ex(&mut txn, |ex| {
+            let mut buf = Vec::new();
+            let size = encode_plain_row_to_buf(&td, &row, &mut buf).expect("plain row");
+            assert_eq!(buf.as_slice(), encode_row(&td, &row).unwrap().as_slice());
+            assert_eq!(size, tuple_len(ex, &td, &row).unwrap());
+
+            // Wrong width, non-null dropped slot, and long text must fall back cleanly.
+            buf.clear();
+            assert!(encode_plain_row_to_buf(&td, &row[..3], &mut buf).is_none());
+            assert!(buf.is_empty());
+            let mut bad_drop = row.clone();
+            bad_drop[6] = Datum::Int4(1);
+            assert!(encode_plain_row_to_buf(&td, &bad_drop, &mut buf).is_none());
+            assert!(buf.is_empty());
+            let mut long_txt = row.clone();
+            long_txt[5] = Datum::Text("x".repeat(127));
+            assert!(encode_plain_row_to_buf(&td, &long_txt, &mut buf).is_none());
+            assert!(buf.is_empty());
         });
     }
 }

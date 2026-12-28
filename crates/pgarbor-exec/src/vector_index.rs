@@ -814,12 +814,11 @@ fn hnsw_search_layer(
 /// Accepts candidate `e` iff for every already-selected neighbor `r`, `dist(e, r) > dist(q, e)`
 /// (ties are pushed to `discarded` so diverse directions are prioritized). Any remaining slots
 /// up to `max_m` are filled from `discarded` in ascending distance order.
-fn select_neighbors_heuristic(
+fn select_neighbors_heuristic_with<'a>(
     metric: VectorMetric,
     mut candidates: Vec<(f64, u64)>,
     max_m: usize,
-    elems: &HashMap<u64, Elem>,
-    extra: Option<(u64, &Elem)>,
+    lookup: impl Fn(u64) -> Option<&'a Elem>,
 ) -> Vec<u64> {
     if max_m == 0 || candidates.is_empty() {
         return Vec::new();
@@ -828,15 +827,6 @@ fn select_neighbors_heuristic(
     if candidates.len() <= max_m {
         return candidates.into_iter().map(|(_, id)| id).collect();
     }
-
-    let lookup = |id: u64| -> Option<&Elem> {
-        if let Some((eid, ev)) = extra {
-            if id == eid {
-                return Some(ev);
-            }
-        }
-        elems.get(&id)
-    };
 
     let mut selected: Vec<(u64, &Elem)> = Vec::with_capacity(max_m);
     let mut discarded: Vec<u64> = Vec::new();
@@ -865,6 +855,564 @@ fn select_neighbors_heuristic(
         out.extend(discarded.into_iter().take(need));
     }
     out
+}
+
+fn select_neighbors_heuristic(
+    metric: VectorMetric,
+    candidates: Vec<(f64, u64)>,
+    max_m: usize,
+    elems: &HashMap<u64, Elem>,
+    extra: Option<(u64, &Elem)>,
+) -> Vec<u64> {
+    select_neighbors_heuristic_with(metric, candidates, max_m, |id| {
+        if let Some((eid, ev)) = extra {
+            if id == eid {
+                return Some(ev);
+            }
+        }
+        elems.get(&id)
+    })
+}
+
+/// In-crate SIMD-friendly 8-way unrolled `f32` dot product (no cross-crate call, auto-vectorizes
+/// to NEON/AVX/WASM-SIMD).
+#[inline]
+fn fast_dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let mut s4 = 0.0f32;
+    let mut s5 = 0.0f32;
+    let mut s6 = 0.0f32;
+    let mut s7 = 0.0f32;
+    let mut ac = a.chunks_exact(8);
+    let mut bc = b.chunks_exact(8);
+    for (x, y) in ac.by_ref().zip(bc.by_ref()) {
+        s0 += x[0] * y[0];
+        s1 += x[1] * y[1];
+        s2 += x[2] * y[2];
+        s3 += x[3] * y[3];
+        s4 += x[4] * y[4];
+        s5 += x[5] * y[5];
+        s6 += x[6] * y[6];
+        s7 += x[7] * y[7];
+    }
+    let mut rem = 0.0f32;
+    for (&x, &y) in ac.remainder().iter().zip(bc.remainder().iter()) {
+        rem += x * y;
+    }
+    ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7)) + rem
+}
+
+/// In-crate SIMD-friendly 8-way unrolled `f32` squared L2 distance.
+#[inline]
+fn fast_l2_sq_f32(a: &[f32], b: &[f32]) -> f32 {
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let mut ac = a.chunks_exact(4);
+    let mut bc = b.chunks_exact(4);
+    for (x, y) in ac.by_ref().zip(bc.by_ref()) {
+        let d0 = x[0] - y[0];
+        let d1 = x[1] - y[1];
+        let d2 = x[2] - y[2];
+        let d3 = x[3] - y[3];
+        s0 += d0 * d0;
+        s1 += d1 * d1;
+        s2 += d2 * d2;
+        s3 += d3 * d3;
+    }
+    let mut rem = 0.0f32;
+    for (&x, &y) in ac.remainder().iter().zip(bc.remainder().iter()) {
+        let d = x - y;
+        rem += d * d;
+    }
+    (s0 + s1) + (s2 + s3) + rem
+}
+
+/// In-crate SIMD-friendly 4-way unrolled `f32` L1 distance.
+#[inline]
+fn fast_l1_f32(a: &[f32], b: &[f32]) -> f32 {
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let mut ac = a.chunks_exact(4);
+    let mut bc = b.chunks_exact(4);
+    for (x, y) in ac.by_ref().zip(bc.by_ref()) {
+        s0 += (x[0] - y[0]).abs();
+        s1 += (x[1] - y[1]).abs();
+        s2 += (x[2] - y[2]).abs();
+        s3 += (x[3] - y[3]).abs();
+    }
+    let mut rem = 0.0f32;
+    for (&x, &y) in ac.remainder().iter().zip(bc.remainder().iter()) {
+        rem += (x - y).abs();
+    }
+    (s0 + s1) + (s2 + s3) + rem
+}
+
+/// Dense-index in-memory distance evaluator for bulk HNSW construction.
+/// For `VectorMetric::Cosine`, pre-normalizes copies into a flat `f32` buffer so each distance
+/// check is a single SIMD-friendly dot product while exact original `Elem` values are stored
+/// untouched in the final KV flush.
+struct MemVecStore {
+    metric: VectorMetric,
+    elems: Vec<Elem>,
+    /// Fixed dimension when all dense rows share the same length (enables flat contiguous layout).
+    flat_dim: usize,
+    /// Flat row-major `f32` buffer (`elems.len() * flat_dim`) when `flat_dim > 0`.
+    /// For `Cosine`, rows are unit-normalized (with `is_zero[i] == true` for zero/invalid vectors).
+    flat_f32: Vec<f32>,
+    /// Marks zero/invalid vectors when `metric == Cosine` and `flat_dim > 0`.
+    is_zero: Vec<bool>,
+}
+
+impl MemVecStore {
+    fn new(metric: VectorMetric, elems: Vec<Elem>) -> Self {
+        let mut flat_dim = 0usize;
+        let mut flat_f32 = Vec::new();
+        let mut is_zero = Vec::new();
+
+        if !metric.is_bit() {
+            if let Some(Elem::Dense(first)) = elems.first() {
+                let dim = first.len();
+                if dim > 0 && elems.iter().all(|e| matches!(e, Elem::Dense(v) if v.len() == dim)) {
+                    if let Some(total) = elems.len().checked_mul(dim) {
+                        flat_dim = dim;
+                        flat_f32 = Vec::with_capacity(total);
+                        if metric == VectorMetric::Cosine {
+                            is_zero = Vec::with_capacity(elems.len());
+                        }
+                        for e in &elems {
+                            if let Elem::Dense(v) = e {
+                                if metric == VectorMetric::Cosine {
+                                    let norm = dense_dot(v, v).sqrt();
+                                    if norm > 0.0 && norm.is_finite() {
+                                        let inv = 1.0 / norm;
+                                        for &x in v {
+                                            flat_f32.push((f64::from(x) * inv) as f32);
+                                        }
+                                        is_zero.push(false);
+                                    } else {
+                                        flat_f32.resize(flat_f32.len() + dim, 0.0);
+                                        is_zero.push(true);
+                                    }
+                                } else {
+                                    flat_f32.extend_from_slice(v);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Self { metric, elems, flat_dim, flat_f32, is_zero }
+    }
+
+    #[inline]
+    fn dist(&self, a: usize, b: usize) -> f64 {
+        if self.flat_dim > 0 {
+            let dim = self.flat_dim;
+            let xa = &self.flat_f32[a * dim..(a + 1) * dim];
+            let xb = &self.flat_f32[b * dim..(b + 1) * dim];
+            let d = match self.metric {
+                VectorMetric::Cosine => {
+                    if self.is_zero[a] || self.is_zero[b] {
+                        return f64::INFINITY;
+                    }
+                    let dot = f64::from(fast_dot_f32(xa, xb));
+                    if dot.is_finite() {
+                        1.0 - dot.clamp(-1.0, 1.0)
+                    } else {
+                        elem_distance(self.metric, &self.elems[a], &self.elems[b])
+                    }
+                }
+                VectorMetric::L2 => {
+                    let v = f64::from(fast_l2_sq_f32(xa, xb));
+                    if v.is_finite() { v } else { elem_distance(self.metric, &self.elems[a], &self.elems[b]) }
+                }
+                VectorMetric::InnerProduct => {
+                    let v = -f64::from(fast_dot_f32(xa, xb));
+                    if v.is_finite() { v } else { elem_distance(self.metric, &self.elems[a], &self.elems[b]) }
+                }
+                VectorMetric::L1 => {
+                    let v = f64::from(fast_l1_f32(xa, xb));
+                    if v.is_finite() { v } else { elem_distance(self.metric, &self.elems[a], &self.elems[b]) }
+                }
+                _ => elem_distance(self.metric, &self.elems[a], &self.elems[b]),
+            };
+            if d.is_nan() { f64::INFINITY } else { d }
+        } else {
+            elem_distance(self.metric, &self.elems[a], &self.elems[b])
+        }
+    }
+}
+
+/// Algorithm 4 (`SELECT-NEIGHBORS-HEURISTIC` with `keepPrunedConnections = true`) over dense
+/// in-memory node indices (`usize`), matching `select_neighbors_heuristic_with` exactly.
+fn select_neighbors_heuristic_idx(
+    store: &MemVecStore,
+    candidates: &mut Vec<(f64, usize)>,
+    max_m: usize,
+    discarded: &mut Vec<usize>,
+    selected: &mut Vec<usize>,
+    out: &mut Vec<usize>,
+) {
+    out.clear();
+    if max_m == 0 || candidates.is_empty() {
+        return;
+    }
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    if candidates.len() <= max_m {
+        out.extend(candidates.iter().map(|&(_, id)| id));
+        return;
+    }
+
+    selected.clear();
+    discarded.clear();
+
+    for &(d_qe, e_id) in candidates.iter() {
+        if selected.len() >= max_m {
+            break;
+        }
+        // Match pgvector CheckElementCloser: reject e if any r in selected has dist(e, r) <= dist(q, e).
+        let is_closer = selected.iter().all(|&r_id| store.dist(e_id, r_id) > d_qe);
+        if is_closer {
+            selected.push(e_id);
+        } else {
+            discarded.push(e_id);
+        }
+    }
+
+    out.extend(selected.iter().copied());
+    if out.len() < max_m {
+        let need = max_m - out.len();
+        out.extend(discarded.iter().copied().take(need));
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MinDistIdx {
+    dist: f64,
+    id: usize,
+}
+impl PartialEq for MinDistIdx {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.dist.to_bits() == other.dist.to_bits()
+    }
+}
+impl Eq for MinDistIdx {}
+impl PartialOrd for MinDistIdx {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for MinDistIdx {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.dist.total_cmp(&self.dist).then_with(|| other.id.cmp(&self.id))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MaxDistIdx {
+    dist: f64,
+    id: usize,
+}
+impl PartialEq for MaxDistIdx {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.dist.to_bits() == other.dist.to_bits()
+    }
+}
+impl Eq for MaxDistIdx {}
+impl PartialOrd for MaxDistIdx {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for MaxDistIdx {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.dist.total_cmp(&other.dist).then_with(|| self.id.cmp(&other.id))
+    }
+}
+
+/// In-memory greedy search for the single nearest neighbor at `layer` over dense node indices.
+fn hnsw_search_layer_greedy_idx(
+    store: &MemVecStore,
+    neighbors: &[Vec<Vec<usize>>],
+    query_idx: usize,
+    mut cur_id: usize,
+    mut cur_dist: f64,
+    layer: usize,
+) -> (usize, f64) {
+    loop {
+        let Some(nbs) = neighbors[cur_id].get(layer) else {
+            break;
+        };
+        let mut improved = false;
+        for &nb_id in nbs {
+            let d = store.dist(query_idx, nb_id);
+            if d < cur_dist {
+                cur_dist = d;
+                cur_id = nb_id;
+                improved = true;
+            }
+        }
+        if !improved {
+            break;
+        }
+    }
+    (cur_id, cur_dist)
+}
+
+/// In-memory beam search at `layer` using generation-stamped `visited` array (O(1), zero hashing).
+#[allow(clippy::too_many_arguments)]
+fn hnsw_search_layer_idx(
+    store: &MemVecStore,
+    neighbors: &[Vec<Vec<usize>>],
+    query_idx: usize,
+    entry_id: usize,
+    entry_dist: f64,
+    ef: usize,
+    layer: usize,
+    visited: &mut [u32],
+    visit_gen: &mut u32,
+    candidates: &mut BinaryHeap<MinDistIdx>,
+    results: &mut BinaryHeap<MaxDistIdx>,
+    out_cands: &mut Vec<(f64, usize)>,
+) {
+    let ef = ef.max(1);
+    *visit_gen = visit_gen.wrapping_add(1);
+    if *visit_gen == 0 {
+        visited.fill(0);
+        *visit_gen = 1;
+    }
+    let stamp = *visit_gen;
+    candidates.clear();
+    results.clear();
+
+    visited[entry_id] = stamp;
+    candidates.push(MinDistIdx { dist: entry_dist, id: entry_id });
+    results.push(MaxDistIdx { dist: entry_dist, id: entry_id });
+
+    while let Some(cur) = candidates.pop() {
+        let worst = results.peek().map_or(f64::INFINITY, |w| w.dist);
+        if cur.dist > worst && results.len() >= ef {
+            break;
+        }
+        let Some(nbs) = neighbors[cur.id].get(layer) else {
+            continue;
+        };
+        for &nb_id in nbs {
+            if visited[nb_id] == stamp {
+                continue;
+            }
+            visited[nb_id] = stamp;
+            let d = store.dist(query_idx, nb_id);
+            let worst = results.peek().map_or(f64::INFINITY, |w| w.dist);
+            if results.len() < ef || d < worst {
+                candidates.push(MinDistIdx { dist: d, id: nb_id });
+                results.push(MaxDistIdx { dist: d, id: nb_id });
+                if results.len() > ef {
+                    results.pop();
+                }
+            }
+        }
+    }
+
+    out_cands.clear();
+    out_cands.extend(results.drain().map(|r| (r.dist, r.id)));
+}
+
+/// Bulk-build the entire multi-layer HNSW graph in memory (Algorithm 4 with
+/// `keep_pruned_connections = true`), using dense node indices and a generation-stamped
+/// visited table for zero-hashing graph construction, then flush all `TAG_NODE` and `TAG_META`
+/// records once into the persistent CoW B+tree in ascending `rowid` order.
+fn hnsw_build_from_rows(
+    ex: &mut Executor,
+    idx_oid: Oid,
+    info: VectorIndexInfo,
+    rows: Vec<(u64, Elem)>,
+) -> Result<u64> {
+    let mut meta = HnswMeta::new(info);
+    if rows.is_empty() {
+        save_hnsw_meta(ex, idx_oid, &meta)?;
+        return Ok(0);
+    }
+
+    // Deduplicate by rowid keeping last occurrence (matches idempotent insert semantics).
+    let mut unique_rows: Vec<(u64, Elem)> = Vec::with_capacity(rows.len());
+    let mut seen: HashMap<u64, usize> = HashMap::with_capacity(rows.len());
+    for (rowid, elem) in rows {
+        if let Some(&pos) = seen.get(&rowid) {
+            unique_rows[pos] = (rowid, elem);
+        } else {
+            seen.insert(rowid, unique_rows.len());
+            unique_rows.push((rowid, elem));
+        }
+    }
+    drop(seen);
+
+    let n = unique_rows.len();
+    let mut rowids: Vec<u64> = Vec::with_capacity(n);
+    let mut elems: Vec<Elem> = Vec::with_capacity(n);
+    for (rowid, elem) in unique_rows {
+        rowids.push(rowid);
+        elems.push(elem);
+    }
+
+    let m = meta.m as usize;
+    let m0 = m.saturating_mul(2);
+    let ef_c = meta.ef_construction as usize;
+    let store = MemVecStore::new(info.metric, elems);
+    let mut levels: Vec<u32> = Vec::with_capacity(n);
+    let mut neighbors: Vec<Vec<Vec<usize>>> = Vec::with_capacity(n);
+    let mut visited: Vec<u32> = vec![0u32; n];
+    let mut visit_gen: u32 = 0;
+    let mut candidates: BinaryHeap<MinDistIdx> = BinaryHeap::with_capacity(ef_c.saturating_mul(2));
+    let mut results: BinaryHeap<MaxDistIdx> = BinaryHeap::with_capacity(ef_c + 1);
+    let mut cands_buf: Vec<(f64, usize)> = Vec::with_capacity(ef_c + 1);
+    let mut scored_buf: Vec<(f64, usize)> = Vec::with_capacity(m0 + 1);
+    let mut discarded_buf: Vec<usize> = Vec::with_capacity(ef_c + 1);
+    let mut selected_buf: Vec<usize> = Vec::with_capacity(m0 + 1);
+    let mut chosen_buf: Vec<usize> = Vec::with_capacity(m0);
+    let mut pruned_buf: Vec<usize> = Vec::with_capacity(m0);
+    let mut ep_idx: Option<usize> = None;
+    let mut ticks = 0u32;
+
+    for idx in 0..n {
+        ex.tick(&mut ticks)?;
+        let level = random_level(m, &mut meta.rng_state);
+        levels.push(level);
+        neighbors.push(vec![Vec::new(); (level as usize) + 1]);
+
+        let Some(entry_idx) = ep_idx else {
+            ep_idx = Some(idx);
+            meta.entry_point = Some(rowids[idx]);
+            meta.max_level = level;
+            meta.count = 1;
+            continue;
+        };
+
+        let mut cur_id = entry_idx;
+        let mut cur_dist = store.dist(idx, entry_idx);
+
+        // Phase 1: greedy descent on upper layers above `level`.
+        if meta.max_level > level {
+            for lc in ((level + 1)..=meta.max_level).rev() {
+                let (next_id, next_dist) =
+                    hnsw_search_layer_greedy_idx(&store, &neighbors, idx, cur_id, cur_dist, lc as usize);
+                cur_id = next_id;
+                cur_dist = next_dist;
+            }
+        }
+
+        // Phase 2: beam search and connect on layers `min(level, max_level)` down to 0.
+        let top_connect = level.min(meta.max_level);
+        for lc in (0..=top_connect).rev() {
+            let layer = lc as usize;
+            let max_m = if layer == 0 { m0 } else { m };
+            hnsw_search_layer_idx(
+                &store,
+                &neighbors,
+                idx,
+                cur_id,
+                cur_dist,
+                ef_c,
+                layer,
+                &mut visited,
+                &mut visit_gen,
+                &mut candidates,
+                &mut results,
+                &mut cands_buf,
+            );
+            select_neighbors_heuristic_idx(
+                &store,
+                &mut cands_buf,
+                max_m,
+                &mut discarded_buf,
+                &mut selected_buf,
+                &mut chosen_buf,
+            );
+            if let Some(&(d, id)) = cands_buf.first() {
+                cur_id = id;
+                cur_dist = d;
+            }
+            neighbors[idx][layer].extend_from_slice(&chosen_buf);
+
+            for &nb_id in &chosen_buf {
+                let nb_list = &mut neighbors[nb_id][layer];
+                if !nb_list.contains(&idx) {
+                    nb_list.push(idx);
+                }
+                if nb_list.len() > max_m {
+                    scored_buf.clear();
+                    for &other_id in nb_list.iter() {
+                        scored_buf.push((store.dist(nb_id, other_id), other_id));
+                    }
+                    select_neighbors_heuristic_idx(
+                        &store,
+                        &mut scored_buf,
+                        max_m,
+                        &mut discarded_buf,
+                        &mut selected_buf,
+                        &mut pruned_buf,
+                    );
+                    nb_list.clear();
+                    nb_list.extend_from_slice(&pruned_buf);
+                }
+            }
+        }
+
+        if level > meta.max_level {
+            ep_idx = Some(idx);
+            meta.entry_point = Some(rowids[idx]);
+            meta.max_level = level;
+        }
+        meta.count = meta.count.saturating_add(1);
+    }
+
+    // Flush all TAG_NODE records once in ascending rowid order for sequential B+tree locality.
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_unstable_by_key(|&i| rowids[i]);
+    let mut encode_buf: Vec<u8> = Vec::with_capacity(256);
+    for i in order {
+        ex.tick(&mut ticks)?;
+        encode_buf.clear();
+        encode_hnsw_node_into(
+            &mut encode_buf,
+            levels[i],
+            &store.elems[i],
+            &neighbors[i],
+            &rowids,
+        );
+        ex.txn().put(&node_key(idx_oid, rowids[i]), &encode_buf)?;
+    }
+    save_hnsw_meta(ex, idx_oid, &meta)?;
+    Ok(n as u64)
+}
+
+fn encode_hnsw_node_into(
+    buf: &mut Vec<u8>,
+    level: u32,
+    elem: &Elem,
+    layers: &[Vec<usize>],
+    rowids: &[u64],
+) {
+    let payload = elem.encode_bytes();
+    buf.reserve(4 + payload.len() + 4 + layers.len() * 16);
+    buf.extend_from_slice(&level.to_le_bytes());
+    buf.extend_from_slice(&payload);
+    buf.extend_from_slice(&(layers.len() as u32).to_le_bytes());
+    for layer in layers {
+        buf.extend_from_slice(&(layer.len() as u32).to_le_bytes());
+        for &nb_idx in layer {
+            buf.extend_from_slice(&rowids[nb_idx].to_le_bytes());
+        }
+    }
 }
 
 fn hnsw_insert_elem(
@@ -1582,15 +2130,7 @@ pub fn build(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<u64> 
         }
     }
     match vi.am {
-        VectorAm::Hnsw => {
-            let meta = HnswMeta::new(vi);
-            save_hnsw_meta(ex, idx.oid, &meta)?;
-            for (rowid, elem) in rows.iter() {
-                ex.tick(&mut ticks)?;
-                hnsw_insert_elem(ex, idx.oid, vi, *rowid, elem.clone())?;
-            }
-            Ok(rows.len() as u64)
-        }
+        VectorAm::Hnsw => hnsw_build_from_rows(ex, idx.oid, vi, rows),
         VectorAm::Ivfflat => ivfflat_build_from_rows(ex, idx.oid, vi, &rows),
     }
 }

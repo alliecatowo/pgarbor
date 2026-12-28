@@ -206,8 +206,11 @@ statements and branch mutations, or `--create` to initialize a missing database 
 | `pgarbor_branch_create` | Create an instant zero-copy copy-on-write branch |
 | `pgarbor_branch_diff` | Compare schema changes between two branches |
 | `pgarbor_branch_reset` | Reset a branch head to match another branch |
-| `pgarbor_vector_search` | Run a read-only `pgvector` similarity search (`l2`/`cosine`/`ip`/`l1`) with optional `filter`, `iterative_scan`, and hybrid `bm25_score` + `rrf_score` reranking |
+| `pgarbor_vector_search` | Run a read-only `pgvector` similarity search (`l2`/`cosine`/`ip`/`l1`) with optional `filter`, `iterative_scan` (`off`/`relaxed_order`/`strict_order`), and hybrid `bm25_score` + `rrf_score` reranking |
 | `pgarbor_branch_ephemeral_query` | Run SQL/DDL on a unique scratch branch, return results + schema diff, and always delete the scratch branch (refused in `--read-only` mode) |
+
+Verified in Wave 22 (`tests/apps/orm_dropin_matrix.py` **13 / 13 PASS** across SQLAlchemy 2.1.10, `psycopg` 3.3.11,
+official `pgvector` 0.5.1 binary wire, and all 9 MCP tools).
 
 Add PGArbor to Claude Code (`.mcp.json`) or Cursor (`.cursor/mcp.json`):
 
@@ -251,7 +254,15 @@ SELECT * FROM notes WHERE id = 1;
 Supported parameters: `auto_explain.log_min_duration` (default `-1`), `auto_explain.log_analyze` (`off`),
 `auto_explain.log_verbose` (`off`), `auto_explain.log_buffers` (`off`), `auto_explain.log_format` (`text`),
 `auto_explain.log_nested_statements` (`off`), `auto_explain.sample_rate` (`1`), and `auto_explain.log_level` (`log`).
-`LOAD 'pgoutput'` and `LOAD 'pg_stat_statements'` are also accepted as built-ins.
+`LOAD 'pgoutput'` and `LOAD 'pg_stat_statements'` are also accepted as built-ins (zero overhead when unloaded or when
+`auto_explain.log_min_duration = -1`).
+
+## Built-in AI & JSON extensions
+
+Wave 22 ships 40 bundled extensions including native Rust `pgvector 0.8` (dense `vector`/`halfvec`/`sparsevec` plus
+binary-quantized `bit_hamming_ops` `<~>` and `bit_jaccard_ops` `<%>` HNSW/IVFFlat indexes and expression HNSW indexes)
+and zero-dep `pg_jsonschema 0.3.3` (Draft 4/7/2020-12 validation and `CHECK` constraints). See
+[Compatibility](/docs/compatibility/) for verified recall and suite results.
 
 ## Dump and import
 

@@ -193,6 +193,17 @@ impl PlannerInfo {
                     entry.push((col, at));
                 }
             }
+            for c in &self.p.computed {
+                let at = c.needed.and(base_and_top);
+                if !at.is_empty() {
+                    let col = (c.entry, c.attnum);
+                    if let Some((_, existing)) = entry.iter_mut().find(|(k, _)| *k == col) {
+                        *existing = existing.or(at);
+                    } else {
+                        entry.push((col, at));
+                    }
+                }
+            }
         }
         crate::planner::at_level(st, level, |st| self.create_plan_recurse(st, best_path))
     }
@@ -790,13 +801,66 @@ impl PlannerInfo {
         }
     }
 
+    /// Record PG `joinrel->reltarget->exprs` column order for `EXPLAIN (VERBOSE)` output ordering.
+    fn note_join_target_order(&self, st: &mut PlannerState, best_path: &Path) {
+        if st.ctx.options.for_explain && st.ctx.options.verbose {
+            let order = &self.rels[best_path.parent].target_order;
+            if !order.is_empty() {
+                let rts: Vec<u32> = best_path.relids.and(self.p.base).iter().collect();
+                st.join_target_orders.entry((self.p.level, rts)).or_insert_with(|| order.clone());
+            }
+        }
+    }
+
     /// `extract_actual_join_clauses`: the conditions that decide about partners, and those on the joined rows, but for the
     /// `keys` of the join.
     fn split(&self, join: &JoinPath, joinrel: Relids, keys: &[usize]) -> Result<(Vec<BoundExpr>, Vec<BoundExpr>)> {
-        self.split_with_vars(join, joinrel, keys, &[])
+        self.split_with_vars(join, joinrel, keys, &[], None)
     }
 
-    fn split_with_vars(&self, join: &JoinPath, joinrel: Relids, keys: &[usize], outer_vars: &[BoundExpr]) -> Result<(Vec<BoundExpr>, Vec<BoundExpr>)> {
+    /// Find an earlier plain-Var EC member in `ec_id` of the same type that is actually present in
+    /// `side_vars` (matching PG `generate_join_implied_equalities_normal` when an earlier member
+    /// from a uniqueified semijoin RHS survives into the join input, e.g. `join:9273`).
+    fn earlier_ec_member(&self, ec_id: usize, arg: &BoundExpr, side_relids: Relids, side_vars: &[BoundExpr]) -> Option<BoundExpr> {
+        let bare = strip_relabel(arg);
+        let ExprKind::Column(c) = &bare.kind else { return None };
+        let rt = super::relids::NullSets::entry(c.rt_index);
+        if self.p.computed(rt, c.attnum).is_some() {
+            return None;
+        }
+        let class = self.p.classes.get(ec_id);
+        let cur_idx = class.members.iter().position(|m| {
+            !m.constant && m.ty == arg.ty.oid && strip_relabel(&m.expr) == bare
+        })?;
+        for m in &class.members[..cur_idx] {
+            if m.constant
+                || m.ty != arg.ty.oid
+                || !m.relids.within(side_relids)
+                || !m.relids.and(self.p.outer).is_empty()
+            {
+                continue;
+            }
+            let Ok(plain) = self.p.plain(&m.expr) else { continue };
+            let bare_m = strip_relabel(&plain);
+            let ExprKind::Column(mc) = &bare_m.kind else { continue };
+            if self.p.computed(mc.rt_index, mc.attnum).is_some() {
+                continue;
+            }
+            if side_vars.iter().any(|v| strip_relabel(v) == bare_m) {
+                return Some(plain);
+            }
+        }
+        None
+    }
+
+    fn split_with_vars(
+        &self,
+        join: &JoinPath,
+        joinrel: Relids,
+        keys: &[usize],
+        outer_vars: &[BoundExpr],
+        side_vars: Option<(&[BoundExpr], &[BoundExpr])>,
+    ) -> Result<(Vec<BoundExpr>, Vec<BoundExpr>)> {
         let (mut joinclauses, mut otherclauses) = (Vec::new(), Vec::new());
         // One with only a part of its members here has the others as outer rows.
         // A PHV already placed into `outer_vars` (e.g. as a NestLoopParam) can be referenced directly.
@@ -808,8 +872,26 @@ impl PlannerInfo {
         };
         for id in join.joinrestrictinfo.iter().filter(|id| !keys.contains(id)) {
             let c = &self.p.clauses[*id];
-            let e = self.p.spread(&c.expr, &there)?;
-            let e = if self.p.view.is_some() { self.p.in_view(&e)? } else { e };
+            let mut e = self.p.spread(&c.expr, &there)?;
+            e = if self.p.view.is_some() { self.p.in_view(&e)? } else { e };
+            if let (Some(ec_id), Some((ovars, ivars))) = (c.made_for, side_vars)
+                && c.hashes
+                && let ExprKind::Op(ref mut op_expr) = e.kind
+                && op_expr.args.len() == 2
+            {
+                for arg in &mut op_expr.args {
+                    let arg_relids = self.p.relids(arg);
+                    if arg_relids.within(join.outer.relids) {
+                        if let Some(better) = self.earlier_ec_member(ec_id, arg, join.outer.relids, ovars) {
+                            *arg = better;
+                        }
+                    } else if arg_relids.within(join.inner.relids) {
+                        if let Some(better) = self.earlier_ec_member(ec_id, arg, join.inner.relids, ivars) {
+                            *arg = better;
+                        }
+                    }
+                }
+            }
             if matches!(&e.kind, ExprKind::Const(pgarbor_types::Datum::Bool(true))) {
                 continue;
             }
@@ -874,6 +956,7 @@ impl PlannerInfo {
 
     /// PG `create_nestloop_plan`.
     fn create_nestloop_plan(&mut self, st: &mut PlannerState, join: &JoinPath, best_path: &Path) -> Result<PlanNode> {
+        self.note_join_target_order(st, best_path);
         let (mut outer, mut inner) = self.sides(st, join, false)?;
         super::allpaths::simplify_never_null_gates(&self.p, &mut inner);
         // PG `replace_nestloop_params`, `identify_current_nestloop_params`.
@@ -953,7 +1036,8 @@ impl PlannerInfo {
             (wrapped.vars, wrapped.est, wrapped.ordering) = (vars, est, ordering);
             outer = wrapped;
         }
-        let (own, above) = self.split_with_vars(join, best_path.relids, &[], &outer.vars)?;
+        self.note_join_target_order(st, best_path);
+        let (own, above) = self.split_with_vars(join, best_path.relids, &[], &outer.vars, Some((&outer.vars, &inner.vars)))?;
         let join_type = join.jointype.executed();
         let layout = crate::join::join_layout(&outer, &inner, join_type);
         let (gates, own): (Vec<BoundExpr>, Vec<BoundExpr>) = if join.jointype == JoinType::Inner {
@@ -1036,6 +1120,7 @@ impl PlannerInfo {
     /// PG `create_hashjoin_plan`.
     fn create_hashjoin_plan(&mut self, st: &mut PlannerState, hash: &HashPath, best_path: &Path) -> Result<PlanNode> {
         let join = &hash.join;
+        self.note_join_target_order(st, best_path);
         let (outer, inner) = self.sides(st, join, best_path.parallel_aware)?;
         let (own, above) = self.split(join, best_path.relids, &hash.hashclauses)?;
         let wrap_collate = !join.jointype.plain().is_outer_join();
@@ -1051,6 +1136,7 @@ impl PlannerInfo {
     /// PG `create_mergejoin_plan`.
     fn create_mergejoin_plan(&mut self, st: &mut PlannerState, merge: &MergePath, best_path: &Path) -> Result<PlanNode> {
         let join = &merge.join;
+        self.note_join_target_order(st, best_path);
         let (mut outer, mut inner) = self.sides(st, join, false)?;
         let (own, above) = self.split(join, best_path.relids, &merge.mergeclauses)?;
         let (outer_keys, inner_keys, _) = self.get_switched_clauses(st, join, &merge.mergeclauses, true)?;

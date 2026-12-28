@@ -3867,7 +3867,12 @@ fn ann_shown(
         if let Some(items) = ordered_inner {
             props.push(Prop { key: HASH_OUTPUT.into(), value: PropValue::List(items) });
         } else {
-            props.extend(hash_output(st, &h.inner, scope, pend.dml_cols.is_some() || pend.merge_cols.is_some())?);
+            let mut inner_n = &h.inner;
+            while let NodeKind::Project(p) = &inner_n.kind && p.shown.is_none() {
+                inner_n = &p.input;
+            }
+            let inner_is_join = matches!(&inner_n.kind, NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_));
+            props.extend(hash_output(st, &h.inner, scope, pend.dml_cols.is_some() || pend.merge_cols.is_some() || inner_is_join)?);
         }
     }
     // Preserve internal planner-to-parallelize marker props across EXPLAIN annotation.
@@ -4316,17 +4321,20 @@ fn collect_output_rts(
     }
 }
 
-/// Return PG 18.7 `attr_needed` columns that belong to `node`'s subtree, are still needed at a
-/// higher join (excluding final targetlist bit 0), and were pruned from `node.vars` by `narrow::cut_plan`.
+/// Return PG 18.7 `attr_needed` columns that belong to `node`'s subtree (or are projected there as
+/// a PHV `PlaceHolderVar`), are still needed at a higher join (excluding final targetlist bit 0),
+/// and were pruned from `node.vars` by `narrow::cut_plan`. The boolean is `true` when the column is
+/// a PHV sourced from outside `node`'s own base rels (e.g. `(t1.f1)` on `Sort` in `join:10765`).
 fn attr_needed_extras(
     st: &PlannerState<'_>,
     node: &PlanNode,
     level: u32,
     existing: &[BoundExpr],
+    outer_names: &[Vec<String>],
     has_parent: bool,
-) -> Vec<BoundExpr> {
+) -> (Vec<(BoundExpr, bool)>, Option<Vec<(u32, i16)>>) {
     if !has_parent {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let eligible = matches!(
         &node.kind,
@@ -4341,22 +4349,27 @@ fn attr_needed_extras(
     ) || matches!(&node.kind, NodeKind::IndexScan(s) if s.index_only.is_none())
         || matches!(&node.kind, NodeKind::Aggregate(a) if a.strategy == AggStrategy::Hashed && a.aggs.is_empty() && a.grouping_sets.is_none());
     if !eligible {
-        return Vec::new();
-    }
-    let Some(needed) = st.attr_needed.get(&level) else { return Vec::new() };
-    let max_rt = st.range_names.get(level as usize).map_or(0, |v| v.len() as u32);
-    if max_rt == 0 {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let mut rts = crate::optimizer::relids::Relids::EMPTY;
     let mut covered = crate::optimizer::relids::Relids::EMPTY;
     let mut available = Vec::new();
     collect_output_rts(st, node, level, &mut rts, &mut covered, &mut available);
-    if rts.is_empty() {
-        return Vec::new();
+    let base_covered = covered;
+    let is_join_or_hidden_join = matches!(&node.kind, NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_))
+        || matches!(&node.kind, NodeKind::Project(p) if p.shown.is_none() && matches!(&p.input.kind, NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_)));
+    let join_order = if is_join_or_hidden_join && !base_covered.is_empty() {
+        let key: Vec<u32> = base_covered.iter().collect();
+        st.join_target_orders.get(&(level, key)).cloned()
+    } else {
+        None
+    };
+    let Some(needed) = st.attr_needed.get(&level) else { return (Vec::new(), join_order) };
+    let max_rt = st.range_names.get(level as usize).map_or(0, |v| v.len() as u32);
+    if max_rt == 0 || rts.is_empty() {
+        return (Vec::new(), join_order);
     }
     // Include outer-join parent rels from `append_rels` so partition-child references resolve as covered.
-    let base_covered = covered;
     for (&(lvl, _child_rt), ar) in &st.append_rels {
         if lvl == level && base_covered.has(ar.parent) {
             covered = covered.with(_child_rt);
@@ -4364,14 +4377,52 @@ fn attr_needed_extras(
     }
     let mut extras = Vec::new();
     for &((rt, attnum), at) in needed {
-        if attnum <= 0 || st.computed.contains_key(&(level, rt)) || at.is_empty() {
-            continue;
-        }
-        if !rts.has(rt) {
+        if attnum <= 0 || at.is_empty() {
             continue;
         }
         let needed_at_higher_join = at.iter().any(|r| r != 0 && r <= max_rt && !covered.has(r));
         if !needed_at_higher_join {
+            continue;
+        }
+        // PG 18.7 retains a PlaceHolderVar (`st.computed`) in `Sort` / `Nested Loop` output when
+        // it is needed at a higher join and `narrow::cut_plan` kept only a compound expression
+        // (such as a `MergeJoin` sort key) computed from its underlying column (`join:10765`).
+        if let Some(comp) = st.computed.get(&(level, rt)) {
+            if !comp.members.is_empty()
+                && comp.members.iter().all(|&m| base_covered.has(m))
+                && let Some((_, phv_expr)) = comp.exprs.iter().find(|(a, _)| *a == attnum)
+                && let ExprKind::Column(pc) = &pgarbor_sql::predicate::strip_relabel(phv_expr).kind
+                && pc.levels_up == 0
+                && pc.attnum > 0
+                && !base_covered.has(pc.rt_index)
+            {
+                let phv_col = (pc.rt_index, pc.attnum);
+                let phv_bound = BoundExpr::column(0, phv_col.0, phv_col.1, TypeId::of(0));
+                let phv_text = render_one(st, &phv_bound, Scope { level, qualify: multi_relation(st), outer: outer_names, below: &[], reads: false }).ok();
+                let in_compound = existing.iter().any(|e| {
+                    !matches!(&pgarbor_sql::predicate::strip_relabel(e).kind, ExprKind::Column(_))
+                        && e.any(&mut |x| match &x.kind {
+                            ExprKind::Column(c) => {
+                                c.levels_up == 0 && ((c.rt_index == rt && c.attnum == attnum) || (c.rt_index == phv_col.0 && c.attnum == phv_col.1))
+                            }
+                            ExprKind::OuterRef(o) => {
+                                phv_text.as_deref().is_some_and(|t| {
+                                    outer_names.get(o.levels_up as usize).and_then(|v| v.get(o.index as usize)).map(String::as_str) == Some(t)
+                                })
+                            }
+                            _ => false,
+                        })
+                });
+                let already = existing.iter().any(|e| {
+                    matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && ((c.rt_index == rt && c.attnum == attnum) || (c.rt_index == phv_col.0 && c.attnum == phv_col.1)))
+                });
+                if in_compound && !already {
+                    extras.push((phv_bound, true));
+                }
+            }
+            continue;
+        }
+        if !rts.has(rt) {
             continue;
         }
         if !available.contains(&(rt, attnum)) {
@@ -4381,9 +4432,42 @@ fn attr_needed_extras(
         if already {
             continue;
         }
-        extras.push(BoundExpr::column(0, rt, attnum, TypeId::of(0)));
+        extras.push((BoundExpr::column(0, rt, attnum, TypeId::of(0)), false));
     }
-    extras
+    (extras, join_order)
+}
+
+fn reorder_join_output_items(
+    items: &mut [String],
+    item_cols: &[Option<(u32, i16)>],
+    join_order: &[(u32, i16)],
+) {
+    if items.len() < 2 || items.len() != item_cols.len() {
+        return;
+    }
+    // Only reorder plain-Var slots when no non-Var/PHV expression precedes a plain Var, so
+    // PHVs emitted inline by `build_joinrel_tlist` keep their relative position (`subselect:2604`,
+    // `join:5758, 10896`).
+    if item_cols.iter().skip_while(|c| c.is_some()).any(|c| c.is_some()) {
+        return;
+    }
+    let prefix = item_cols.iter().take_while(|c| c.is_some()).count();
+    let mut paired: Vec<(usize, String)> = items[..prefix]
+        .iter()
+        .cloned()
+        .zip(item_cols[..prefix].iter().copied())
+        .enumerate()
+        .map(|(orig_idx, (text, col))| {
+            let pos = col
+                .and_then(|c| join_order.iter().position(|o| *o == c))
+                .unwrap_or(join_order.len() + orig_idx);
+            (pos, text)
+        })
+        .collect();
+    paired.sort_by_key(|(pos, _)| *pos);
+    for (dst, (_, src)) in items[..prefix].iter_mut().zip(paired) {
+        *dst = src;
+    }
 }
 
 /// For a pushed-down `Filter:` evaluated after an outer join nulls one or both inputs, do not
@@ -4728,46 +4812,57 @@ fn node_props(
                         *item = format!("({item})");
                     }
                 }
-                let attr_extras = if pend.dml_cols.is_none() && pend.merge_cols.is_none() && !pend.row_change {
-                    attr_needed_extras(st, node, lvl, exprs, pend.has_parent)
+                let (attr_extras, join_order) = if pend.dml_cols.is_none() && pend.merge_cols.is_none() && !pend.row_change {
+                    attr_needed_extras(st, node, lvl, exprs, scope.outer, pend.has_parent)
                 } else {
-                    Vec::new()
+                    (Vec::new(), None)
                 };
+                // Track `(rt_index, attnum)` of each base-column item for insertion and join targetlist ordering.
+                let mut item_cols: Vec<Option<(u32, i16)>> = exprs
+                    .iter()
+                    .filter(|e| !crate::index::is_unread(e) && **e != mask)
+                    .map(|e| match &e.kind {
+                        ExprKind::Column(c) if c.levels_up == 0 && !st.computed.contains_key(&(lvl, c.rt_index)) => Some((c.rt_index, c.attnum)),
+                        _ => None,
+                    })
+                    .collect();
+                item_cols.resize(items.len(), None);
                 if !attr_extras.is_empty() {
-                    // Track the `rt_index` of each existing base-column item so extras are inserted in
-                    // ascending `rt_index` order before trailing non-Var/PHV expressions.
-                    let mut item_rts: Vec<Option<u32>> = exprs
-                        .iter()
-                        .filter(|e| !crate::index::is_unread(e) && **e != mask)
-                        .map(|e| match &e.kind {
-                            ExprKind::Column(c) if c.levels_up == 0 && !st.computed.contains_key(&(lvl, c.rt_index)) => Some(c.rt_index),
-                            _ => None,
-                        })
-                        .collect();
-                    item_rts.resize(items.len(), None);
-                    for col in &attr_extras {
-                        let text = render_with_windows(st, col, scope, windows.to_vec())?;
-                        if items.iter().any(|it| *it == text) {
+                    for (col, is_phv) in &attr_extras {
+                        let rendered = render_with_windows(st, col, scope, windows.to_vec())?;
+                        let text = if *is_phv && matches!(&node.kind, NodeKind::Sort(_)) {
+                            format!("({rendered})")
+                        } else {
+                            rendered.clone()
+                        };
+                        if items.iter().any(|it| *it == text || *it == rendered) {
                             continue;
                         }
-                        let col_rt = match &col.kind {
-                            ExprKind::Column(c) => Some(c.rt_index),
-                            _ => None,
+                        let col_key = if *is_phv {
+                            None
+                        } else {
+                            match &col.kind {
+                                ExprKind::Column(c) => Some((c.rt_index, c.attnum)),
+                                _ => None,
+                            }
                         };
-                        let insert_at = if let Some(rt) = col_rt {
-                            item_rts
+                        let insert_at = if let Some((rt, _)) = col_key {
+                            item_cols
                                 .iter()
                                 .position(|r| match r {
-                                    Some(existing_rt) => *existing_rt > rt,
+                                    Some((existing_rt, _)) => *existing_rt > rt,
                                     None => true,
                                 })
                                 .unwrap_or(items.len())
                         } else {
-                            item_rts.iter().position(Option::is_none).unwrap_or(items.len())
+                            item_cols.iter().position(Option::is_none).unwrap_or(items.len())
                         };
                         items.insert(insert_at, text);
-                        item_rts.insert(insert_at, col_rt);
+                        item_cols.insert(insert_at, col_key);
                     }
+                }
+                if let Some(order) = &join_order {
+                    reorder_join_output_items(&mut items, &item_cols, order);
                 }
                 props.push(prop_list("Output", items));
             } else if let NodeKind::Project(p) = &node.kind
@@ -4797,14 +4892,28 @@ fn node_props(
                     props.push(prop_list("Output", sub_items));
                 }
             } else if pend.dml_cols.is_none() && pend.merge_cols.is_none() && !pend.row_change {
-                let attr_extras = attr_needed_extras(st, node, lvl, exprs, pend.has_parent);
+                let (attr_extras, join_order) = attr_needed_extras(st, node, lvl, exprs, scope.outer, pend.has_parent);
                 if !attr_extras.is_empty() {
                     let mut extra_items = Vec::with_capacity(attr_extras.len());
-                    for col in &attr_extras {
-                        let text = render_with_windows(st, col, scope, windows.to_vec())?;
+                    let mut extra_cols = Vec::with_capacity(attr_extras.len());
+                    for (col, is_phv) in &attr_extras {
+                        let rendered = render_with_windows(st, col, scope, windows.to_vec())?;
+                        let text = if *is_phv && matches!(&node.kind, NodeKind::Sort(_)) {
+                            format!("({rendered})")
+                        } else {
+                            rendered
+                        };
                         if !extra_items.contains(&text) {
+                            let col_key = match &col.kind {
+                                ExprKind::Column(c) if !is_phv => Some((c.rt_index, c.attnum)),
+                                _ => None,
+                            };
                             extra_items.push(text);
+                            extra_cols.push(col_key);
                         }
+                    }
+                    if let Some(order) = &join_order {
+                        reorder_join_output_items(&mut extra_items, &extra_cols, order);
                     }
                     if !extra_items.is_empty() {
                         props.push(prop_list("Output", extra_items));
@@ -4812,7 +4921,7 @@ fn node_props(
                 }
             }
         } else if pend.dml_cols.is_none() && pend.merge_cols.is_none() && !pend.row_change {
-            let attr_extras = attr_needed_extras(st, node, level, &[], pend.has_parent);
+            let (attr_extras, join_order) = attr_needed_extras(st, node, level, &[], sc_up.outer, pend.has_parent);
             if !attr_extras.is_empty() {
                 let scope = Scope {
                     level,
@@ -4820,11 +4929,25 @@ fn node_props(
                     ..sc_up
                 };
                 let mut extra_items = Vec::with_capacity(attr_extras.len());
-                for col in &attr_extras {
-                    let text = render_with_windows(st, col, scope, windows.to_vec())?;
+                let mut extra_cols = Vec::with_capacity(attr_extras.len());
+                for (col, is_phv) in &attr_extras {
+                    let rendered = render_with_windows(st, col, scope, windows.to_vec())?;
+                    let text = if *is_phv && matches!(&node.kind, NodeKind::Sort(_)) {
+                        format!("({rendered})")
+                    } else {
+                        rendered
+                    };
                     if !extra_items.contains(&text) {
+                        let col_key = match &col.kind {
+                            ExprKind::Column(c) if !is_phv => Some((c.rt_index, c.attnum)),
+                            _ => None,
+                        };
                         extra_items.push(text);
+                        extra_cols.push(col_key);
                     }
+                }
+                if let Some(order) = &join_order {
+                    reorder_join_output_items(&mut extra_items, &extra_cols, order);
                 }
                 if !extra_items.is_empty() {
                     props.push(prop_list("Output", extra_items));
