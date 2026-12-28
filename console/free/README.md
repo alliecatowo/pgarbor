@@ -60,7 +60,9 @@ Verify `/api/free/providers` includes `"github":true`. Test a sign-in and a pass
 
 ## GitHub workload identity
 
-Apply migration 0004 before the new gateway. The browser management route requires a session, an owner match and password verification for connection creation. The separate GitHub query route rejects cookies and browser origins. It uses the fixed GitHub issuer and key set, an exact connection audience, immutable repository and owner IDs, the workflow path, main ref, manual event and environment. Each accepted token ID is consumed once in D1. Tokens, passwords and SQL stay out of activity records. See the [operator workflow](../../site/content/docs/platform.md#connect-github-actions). This connection does not sign people in to PGArbor.
+Apply through migration 0012 before deploying the gateway. The migration replaces the connection and preview uniqueness constraints while preserving delivery receipts, files, revision IDs, permissions and reviews. Keep the gateway on a build that enforces the queries flag after issuing preview-only grants. Earlier builds implicitly allowed queries. Revoking a connection cascades to its copies and reviews. The API returns an array in `connections` plus the first active connection in `connection` for older clients. Run `scripts/cloud-history-check.mjs` for a populated migration test and `scripts/preview-policy-check.mjs` for signed cross-repository tests.
+
+The browser management route requires a session, an owner match and password verification for connection creation. The separate GitHub query route rejects cookies and browser origins. It uses the fixed GitHub issuer and key set, an exact connection audience, immutable repository and owner IDs, the workflow path, main ref, manual event and environment. Each accepted token ID is consumed once in D1. Tokens, passwords and SQL stay out of activity records. See the [operator workflow](../../site/content/docs/platform.md#connect-github-actions). This connection does not sign people in to PGArbor.
 
 ## Activity retention
 

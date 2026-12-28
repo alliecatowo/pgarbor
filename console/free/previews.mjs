@@ -72,7 +72,7 @@ export async function previews(request, env, owner) {
     }
     const { results } = await db
       .prepare(
-        "SELECT id,name,source_revision,revision,length(image) bytes,expires FROM live_preview WHERE owner=? ORDER BY expires,id",
+        "SELECT id,name,repository,source_revision,revision,length(image) bytes,expires FROM live_preview WHERE owner=? ORDER BY expires,id",
       )
       .bind(owner)
       .all();

@@ -12,14 +12,18 @@ const uuid = (value) =>
   typeof value === "string" &&
   /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
 export const connectionSQL =
-  "SELECT id,repository,repository_id,repository_owner_id,expires,previews FROM github_access WHERE owner=?";
+  "SELECT id,repository,repository_id,repository_owner_id,expires,previews,queries FROM github_access WHERE owner=? AND expires>unixepoch() ORDER BY expires,id";
 export const consumeSQL =
   "INSERT INTO github_delivery(connection,token_id,expires) SELECT id,?,? FROM github_access WHERE id=? AND expires>unixepoch() AND (SELECT count(*) FROM github_delivery WHERE connection=github_access.id)<240 ON CONFLICT DO NOTHING RETURNING connection";
 export async function manage(request, db, owner, auth) {
-  if (request.method === "GET")
+  if (request.method === "GET") {
+    const { results } = await db.prepare(connectionSQL).bind(owner).all();
+    // Older consoles expect a single connection.
     return Response.json({
-      connection: await db.prepare(connectionSQL).bind(owner).first(),
+      connection: results[0] ?? null,
+      connections: results,
     });
+  }
   if (request.headers.get("content-type") !== "application/json")
     return deny(415);
   const body = await request.json().catch(() => null);
@@ -30,10 +34,22 @@ export async function manage(request, db, owner, auth) {
       .run();
     return deny(result.meta.changes ? 204 : 409);
   }
+  const previews = body?.previews === true || body?.previews === "on";
+  // Support the original query-only form, which sent neither permission field.
+  const queries =
+    body?.queries === true ||
+    (body?.queries === undefined && body?.previews === undefined);
   if (
     request.method !== "POST" ||
+    (!queries && !previews) ||
+    !body ||
+    (body.queries !== undefined && typeof body.queries !== "boolean") ||
+    (body.previews !== undefined &&
+      body.previews !== "on" &&
+      typeof body.previews !== "boolean") ||
     typeof body?.repository !== "string" ||
     !/^[a-zA-Z0-9-]{1,39}\/[a-zA-Z0-9_.-]{1,100}$/.test(body.repository) ||
+    [".", ".."].includes(body.repository.split("/")[1]) ||
     !numeric(body.repository_id) ||
     !numeric(body.repository_owner_id) ||
     typeof body.password !== "string" ||
@@ -50,21 +66,33 @@ export async function manage(request, db, owner, auth) {
   } catch {
     return deny();
   }
-  const result = await db
-    .prepare(
-      "INSERT INTO github_access(owner,id,repository,repository_id,repository_owner_id,previews) SELECT owner,?,?,?,?,? FROM workspace WHERE owner=? AND revision=? ON CONFLICT DO NOTHING",
-    )
-    .bind(
-      crypto.randomUUID(),
-      body.repository,
-      body.repository_id,
-      body.repository_owner_id,
-      Number(body.previews === "on"),
-      owner,
-      Number(request.headers.get("x-revision")),
-    )
-    .run();
-  return deny(result.meta.changes ? 204 : 409);
+  const revision = Number(request.headers.get("x-revision"));
+  if (!Number.isSafeInteger(revision) || revision < 1) return deny(400);
+  const [, result] = await db.batch([
+    db
+      .prepare(
+        "DELETE FROM github_access WHERE owner=? AND expires<=unixepoch()",
+      )
+      .bind(owner),
+    db
+      .prepare(
+        `INSERT INTO github_access(owner,id,repository,repository_id,repository_owner_id,previews,queries)
+      SELECT owner,?,?,?,?,?,? FROM workspace WHERE owner=? AND revision=?
+      AND (SELECT count(*) FROM github_access WHERE owner=workspace.owner)<3
+      ON CONFLICT DO NOTHING RETURNING id`,
+      )
+      .bind(
+        crypto.randomUUID(),
+        body.repository,
+        body.repository_id,
+        body.repository_owner_id,
+        Number(previews),
+        Number(queries),
+        owner,
+        revision,
+      ),
+  ]);
+  return deny(result.results.length ? 204 : 409);
 }
 export async function verifyJob(
   token,
@@ -167,7 +195,7 @@ export async function job(request, env, query) {
     )
     .bind(input.connection)
     .first();
-  if (!rule || (preview && !rule.previews)) return deny();
+  if (!rule || !(preview ? rule.previews : rule.queries)) return deny();
   const proof = await verifyJob(
     bearer.slice(7),
     rule,
@@ -203,6 +231,6 @@ export async function job(request, env, query) {
     rule.owner,
     rule.revision,
     { sql: input.sql, branch: "main", save: false },
-    "github",
+    { repository: rule.repository },
   );
 }

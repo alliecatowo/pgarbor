@@ -111,6 +111,56 @@ try {
       })
     ).status(),
   ).toBe(403);
+  const connections = async () =>
+    (await (await api.get(access, { headers })).json()).connections;
+  expect((await connections())[0]).toMatchObject({
+    previews: 1,
+    queries: 0,
+    repository: "alliecatowo/pgarbor",
+  });
+  await page.getByText("Configure PR previews").click();
+  await expect(page.locator("details code")).toContainText(
+    "--repo='alliecatowo/pgarbor'",
+  );
+  await click("Add repository");
+  await page
+    .getByLabel("Repository", { exact: true })
+    .fill("pgarbor-fixture/web");
+  await page.getByLabel("Repository ID").fill("99999999999999999999");
+  await page.getByLabel("Owner ID").fill("99999999999999999998");
+  await page.getByLabel("Account password").fill(password);
+  await page.getByRole("checkbox", { name: /PR previews/ }).uncheck();
+  await expect(
+    page.getByRole("button", { name: "Connect repository" }),
+  ).toBeDisabled();
+  await page.getByRole("checkbox", { name: /SQL access/ }).check();
+  await click("Connect repository");
+  const second = page.getByRole("region", { name: "pgarbor-fixture/web" });
+  await expect(second).toBeVisible();
+  await expect(second.getByText("SQL access")).toBeVisible();
+  const repos = await connections();
+  expect(repos).toHaveLength(2);
+  const web = repos.find((r) => r.repository === "pgarbor-fixture/web");
+  expect(web).toMatchObject({ previews: 0, queries: 1 });
+  expect(
+    (
+      await other.api.delete(access, {
+        headers: other.headers,
+        data: { id: web.id },
+      })
+    ).status(),
+  ).toBe(409);
+  expect(
+    await page
+      .getByRole("dialog")
+      .evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+  ).toBe(true);
+  await second.getByRole("button", { name: "Revoke access" }).click();
+  await expect(second).toHaveCount(0);
+  expect((await connections()).map((r) => r.id)).toEqual([connection]);
+  console.log(
+    "Independent GitHub permissions, repository setup, mobile layout and scoped revocation passed",
+  );
   await click("Revoke access");
   await expect(page.getByLabel("Account password")).toBeVisible();
   expect(

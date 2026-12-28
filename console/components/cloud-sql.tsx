@@ -4,7 +4,7 @@ import { useState } from "react";
 import { ArrowLeft, Cloud, GitBranch, Plus, Play, Save } from "lucide-react";
 import dynamic from "next/dynamic";
 import { ReviewDecision, type Review } from "./preview-reviews";
-import type { Preview } from "./cloud-previews";
+import { previewLabel, type Preview } from "./cloud-previews";
 import CloudActivity from "./cloud-activity";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -154,7 +154,7 @@ export default function CloudSql({
       !confirm(
         "Run the full editor and save changes to " +
           (preview
-            ? preview.name + " / "
+            ? previewLabel(preview) + " / "
             : shared
               ? shared.owner + " / " + name + " / "
               : "") +
@@ -336,7 +336,7 @@ export default function CloudSql({
         </header>
         {preview && (
           <div className="rounded-lg border border-emerald-300 bg-emerald-50 p-3 text-sm break-all">
-            <b>Private preview · {preview.name}</b> · From save{" "}
+            <b>Private preview · {previewLabel(preview)}</b> · From save{" "}
             {preview.source_revision}. Changes stay in this copy until{" "}
             {new Date(preview.expires * 1000).toLocaleString()}. Download it
             from Database previews before expiry.
