@@ -17,31 +17,48 @@ export async function createPreview(
   revision,
   name,
   connection = null,
+  historical = null,
 ) {
+  if (
+    historical !== null &&
+    (connection !== null || !Number.isSafeInteger(historical) || historical < 1)
+  )
+    return empty(400);
   const [, created] = await db.batch([
     db
       .prepare(
         "DELETE FROM cloud_preview WHERE owner=? AND expires<=unixepoch()",
       )
       .bind(owner),
-    db
-      .prepare(
-        `INSERT INTO cloud_preview(id,owner,connection,name,source_revision,image,expires)
+    historical !== null
+      ? db
+          .prepare(
+            `INSERT INTO cloud_preview(id,owner,name,source_revision,image,expires)
+       SELECT ?,w.owner,?,h.revision,h.image,unixepoch()+86400
+       FROM workspace w JOIN workspace_history h ON h.owner=w.owner
+       WHERE w.owner=? AND w.revision=? AND h.revision=?
+       AND (SELECT count(*) FROM cloud_preview WHERE owner=w.owner)<2
+       ON CONFLICT DO NOTHING RETURNING id`,
+          )
+          .bind(crypto.randomUUID(), name, owner, revision, historical)
+      : db
+          .prepare(
+            `INSERT INTO cloud_preview(id,owner,connection,name,source_revision,image,expires)
  SELECT ?,w.owner,?,?,w.revision,w.image,min(unixepoch()+86400,coalesce(g.expires,unixepoch()+86400))
  FROM workspace w LEFT JOIN github_access g ON g.owner=w.owner AND g.id=? AND g.previews=1 AND g.expires>unixepoch()
  WHERE w.owner=? AND w.revision=? AND (? IS NULL OR g.id IS NOT NULL)
  AND (SELECT count(*) FROM cloud_preview WHERE owner=w.owner)<2
  ON CONFLICT DO NOTHING RETURNING id`,
-      )
-      .bind(
-        crypto.randomUUID(),
-        connection,
-        name,
-        connection,
-        owner,
-        revision,
-        connection,
-      ),
+          )
+          .bind(
+            crypto.randomUUID(),
+            connection,
+            name,
+            connection,
+            owner,
+            revision,
+            connection,
+          ),
   ]);
   const row =
     created.results[0] ??
@@ -55,7 +72,8 @@ export async function createPreview(
       : null);
   return row ? Response.json({ id: row.id }) : empty(409);
 }
-export async function previews(request, env, owner) {
+export async function previews(request, env, owner, history = false) {
+  if (history && request.method !== "POST") return empty(405);
   const db = env.DB;
   if (request.method === "GET") {
     const id = new URL(request.url).searchParams.get("id");
@@ -105,6 +123,9 @@ export async function previews(request, env, owner) {
     request.method !== "POST" ||
     !Number.isSafeInteger(revision) ||
     revision < 1 ||
+    (history
+      ? !Number.isSafeInteger(body?.source) || body.source < 1
+      : body?.source !== undefined) ||
     typeof body?.name !== "string" ||
     !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}$/.test(body.name) ||
     /^pr-/i.test(body.name)
@@ -112,5 +133,12 @@ export async function previews(request, env, owner) {
     return empty(400);
   if (!(await env.LINKS.limit({ key: "preview:" + owner })).success)
     return empty(429);
-  return createPreview(db, owner, revision, body.name);
+  return createPreview(
+    db,
+    owner,
+    revision,
+    body.name,
+    null,
+    history ? body.source : null,
+  );
 }

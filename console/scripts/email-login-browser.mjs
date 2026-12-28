@@ -9,6 +9,18 @@ import { randomBytes } from "node:crypto";
 import { chromium, expect } from "@playwright/test";
 import worker from "../free/worker.mjs";
 import { env } from "./email-login-fixture.mjs";
+import { readFileSync } from "node:fs";
+await import("../free/prepare-sql.mjs");
+const { run } = await import("../free/compute/run.mjs");
+const engine = new WebAssembly.Module(
+  readFileSync(
+    new URL("../free/.wrangler/engine/engine.wasm", import.meta.url),
+  ),
+);
+env.COMPUTE = {
+  query: (bytes, branch, sql, save, change) =>
+    run(engine, bytes, branch, sql, save, change),
+};
 const inbox = [];
 env.ORIGIN = "http://localhost:8149";
 env.GATEWAY = randomBytes(32).toString("hex");
