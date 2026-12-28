@@ -117,11 +117,55 @@ try {
     await page.goto("/console");
     const click = (text) => page.getByText(text, { exact: true }).click();
     await click("Back up & verify");
+    const downloadFile = async (label) => {
+      const pending = page.waitForEvent("download");
+      await click(label);
+      return (await pending).path();
+    };
+    let sentKey = false;
+    page.on("request", (req) => {
+      if (
+        req.url().includes("AGE-SECRET-KEY-") ||
+        req.postDataBuffer()?.includes("AGE-SECRET-KEY-")
+      )
+        sentKey = true;
+    });
+    const wrongKey = await downloadFile("Download new recovery key");
+    const key = await downloadFile("Download new recovery key");
+    const encrypted = readFileSync(
+      await downloadFile("Download encrypted backup"),
+    );
+    await click("Unencrypted export");
     const pending = page.waitForEvent("download");
     await click("Download cloud backup");
     const download = await pending;
     const data = readFileSync(await download.path());
-    const input = page.getByLabel("Check a trusted .pga locally");
+    const input = page.getByLabel("Check backup locally");
+    const unlock = async (buffer, identity) => {
+      await input.setInputFiles({
+        name: "backup.pga.age",
+        mimeType: "application/octet-stream",
+        buffer,
+      });
+      await page.getByLabel(/Recovery key for/).setInputFiles(identity);
+    };
+    expect(encrypted.equals(data)).toBe(false);
+    const { spawnSync } = await import("node:child_process");
+    const recovered = spawnSync("age", ["-d", "-i", key], {
+      input: encrypted,
+      maxBuffer: 2 * 1048576,
+    });
+    expect(recovered.status, "age CLI decrypt").toBe(0);
+    expect(recovered.stdout.equals(data)).toBe(true);
+    await unlock(encrypted, wrongKey);
+    await expect(page.getByText(/Cannot unlock backup/)).toBeVisible();
+    await unlock(encrypted.subarray(0, -1), key);
+    await expect(page.getByText(/Cannot unlock backup/)).toBeVisible();
+    await unlock(encrypted, key);
+    await expect(page.getByText("Matches this cloud save")).toBeVisible();
+    console.log(
+      "Encrypted backup, age CLI interoperability, wrong key and truncation passed",
+    );
     const check = (buffer) =>
       input.setInputFiles({
         name: "backup.pga",
@@ -139,7 +183,7 @@ try {
     await expect(page.getByText(/Could not open every branch/)).toBeVisible();
     await check(Buffer.alloc(1048577));
     await expect(page.getByText(/Choose a nonempty/)).toBeVisible();
-    await check(data);
+    await unlock(encrypted, key);
     await expect(page.getByText("Ready to restore")).toBeVisible();
     expect(uploads).toBe(0);
     expect(
@@ -179,6 +223,7 @@ try {
       });
       expect((await result.json()).results[0].rows).toEqual([[value]]);
     }
+    expect(sentKey).toBe(false);
     console.log(
       "Verified mobile download, invalid files, concurrent create, deletion and branch data recovery in",
       Date.now() - start,

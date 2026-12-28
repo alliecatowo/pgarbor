@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
 import { useState } from "react";
-import { Download, HardDrive, Upload } from "lucide-react";
+import { LockKeyhole, Download, HardDrive, Upload } from "lucide-react";
 import { digest } from "./review-origin";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -67,6 +67,36 @@ async function inspect(file: File): Promise<Check> {
     worker.terminate();
   }
 }
+function download(name: string, blob: Blob) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+async function unlock(file: File, key: File) {
+  if (!key.size || key.size > 16384)
+    throw Error("Choose a single age identity file up to 16 KiB.");
+  const { Decrypter } = await import("age-encryption");
+  try {
+    const identities = (await key.text())
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith("#"));
+    if (identities.length !== 1 || !identities[0].startsWith("AGE-SECRET-KEY-"))
+      throw Error();
+    const reader = new Decrypter();
+    reader.addIdentity(identities[0]);
+    const bytes = await reader.decrypt(
+      new Uint8Array(await file.arrayBuffer()),
+    );
+    return new File([new Uint8Array(bytes)], file.name);
+  } catch {
+    throw Error("Cannot unlock backup. Check the age key and file integrity.");
+  }
+}
+
 type Props = {
   disabled: boolean;
   perform: (action: () => Promise<void>) => Promise<void>;
@@ -78,6 +108,31 @@ export default function CloudBackup(props: Props) {
   const [checked, setChecked] = useState<Check>();
   const [current, setCurrent] = useState<string>();
   const [checking, setChecking] = useState(false);
+  const [recipient, setRecipient] = useState("");
+  const [locked, setLocked] = useState<File>();
+  function verify(file: File, key?: File) {
+    setChecked(undefined);
+    setCurrent(undefined);
+    void props.perform(async () => {
+      if (!key && file.name.toLowerCase().endsWith(".age")) {
+        if (!file.size || file.size > 1048576 + 8192)
+          throw Error(
+            "Choose an encrypted PGArbor backup up to 1 MiB plus the age header.",
+          );
+        setLocked(file);
+        return;
+      }
+      setChecking(true);
+      try {
+        const result = await inspect(key ? await unlock(file, key) : file);
+        setChecked(result);
+        setLocked(undefined);
+        if (props.source !== null) setCurrent(await digest(await props.read()));
+      } finally {
+        setChecking(false);
+      }
+    });
+  }
   return (
     <details className="min-w-0 border-y py-3 text-sm">
       <summary className="cursor-pointer font-medium">
@@ -86,55 +141,130 @@ export default function CloudBackup(props: Props) {
       </summary>
       <div className="mt-3 grid min-w-0 gap-3">
         {props.source !== null && (
-          <Button
-            variant="outline"
-            disabled={props.disabled}
-            onClick={() =>
-              props.perform(async () => {
-                const bytes = await props.read();
-                setCurrent(await digest(bytes));
-                const a = document.createElement("a");
-                a.href = URL.createObjectURL(new Blob([bytes]));
-                a.download = props.source + ".pga";
-                a.click();
-                setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-              })
-            }
-          >
-            <Download />
-            Download cloud backup
-          </Button>
+          <>
+            <p className="text-xs text-muted-foreground">
+              Encrypt all saved branches and snapshots in this browser. Keep the
+              secret key separate from your backup. PGArbor cannot recover a
+              lost key.
+            </p>
+            <Button
+              variant="outline"
+              disabled={props.disabled}
+              onClick={() =>
+                props.perform(async () => {
+                  const age = await import("age-encryption");
+                  const key = await age.generateIdentity();
+                  const address = await age.identityToRecipient(key);
+                  download(
+                    "pgarbor-" + crypto.randomUUID().slice(0, 8) + ".key",
+                    new Blob(["# public key: " + address + "\n" + key + "\n"], {
+                      type: "text/plain",
+                    }),
+                  );
+                  setRecipient(address);
+                })
+              }
+            >
+              Download new recovery key
+            </Button>
+            <label>
+              Public age recipient
+              <Input
+                value={recipient}
+                maxLength={3000}
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="age1…"
+                disabled={props.disabled}
+                onChange={(e) => setRecipient(e.target.value.trim())}
+              />
+            </label>
+            <Button
+              disabled={props.disabled || !recipient}
+              onClick={() =>
+                props.perform(async () => {
+                  const { Encrypter } = await import("age-encryption");
+                  const writer = new Encrypter();
+                  try {
+                    if (!recipient.startsWith("age1")) throw Error();
+                    writer.addRecipient(recipient);
+                  } catch {
+                    throw Error(
+                      "Enter a valid public age recipient beginning with age1.",
+                    );
+                  }
+                  const bytes = await props.read();
+                  const encrypted = await writer.encrypt(new Uint8Array(bytes));
+                  download(
+                    props.source + ".pga.age",
+                    new Blob([new Uint8Array(encrypted)]),
+                  );
+                })
+              }
+            >
+              <LockKeyhole />
+              Download encrypted backup
+            </Button>
+            <details>
+              <summary className="cursor-pointer">Unencrypted export</summary>
+              <p className="my-2 text-xs">
+                Anyone with the .pga file can read the database.
+              </p>
+              <Button
+                variant="outline"
+                disabled={props.disabled}
+                onClick={() =>
+                  props.perform(async () =>
+                    download(
+                      props.source + ".pga",
+                      new Blob([await props.read()]),
+                    ),
+                  )
+                }
+              >
+                <Download />
+                Download cloud backup
+              </Button>
+            </details>
+          </>
         )}
         <p className="text-xs text-muted-foreground">
-          All saved branches and snapshots. Keep the unencrypted file private.
-          Save history and access settings stay in the cloud.
+          Check a trusted .pga or .pga.age file here before relying on it.
+          Backups exclude save history and access settings.
         </p>
         <label>
-          Check a trusted .pga locally
+          Check backup locally
           <Input
             type="file"
-            accept=".pga"
+            accept=".pga,.age"
             disabled={props.disabled}
             onChange={(e) => {
               const file = e.target.files?.[0];
               e.target.value = "";
+              setLocked(undefined);
               setChecked(undefined);
-              if (file)
-                void props.perform(async () => {
-                  setChecking(true);
-                  try {
-                    const result = await inspect(file);
-                    setCurrent(undefined);
-                    setChecked(result);
-                    if (props.source !== null)
-                      setCurrent(await digest(await props.read()));
-                  } finally {
-                    setChecking(false);
-                  }
-                });
+              if (file) verify(file);
             }}
           />
         </label>
+        {locked && (
+          <label className="break-all">
+            Recovery key for {locked.name}
+            <Input
+              type="file"
+              disabled={props.disabled}
+              onChange={(e) => {
+                const key = e.target.files?.[0];
+                e.target.value = "";
+                if (key) verify(locked, key);
+              }}
+            />
+            <span className="text-xs text-muted-foreground">
+              Unlocks locally. Only the decrypted database is uploaded when you
+              confirm a restore.
+            </span>
+          </label>
+        )}
         {checking && <span role="status">Opening branches locally…</span>}
         {checked && (
           <div className="grid gap-2 min-w-0">

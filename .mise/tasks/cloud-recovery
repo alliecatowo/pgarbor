@@ -2,4 +2,6 @@
 # SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 #MISE description="Drill backup and restore with a disposable PGArbor account"
 set -euo pipefail
-exec node console/scripts/cloud-recovery-check.mjs "$@"
+export MISE_LOCKFILE=false
+mise install age@1.4.0 >&2
+exec mise exec age@1.4.0 -- node console/scripts/cloud-recovery-check.mjs "$@"
