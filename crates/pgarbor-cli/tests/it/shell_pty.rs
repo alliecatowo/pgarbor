@@ -141,9 +141,9 @@ fn ctrl_r_searches_the_history() {
     pty.expect("(1 row)", WAIT).unwrap();
     pty.expect(PROMPT, WAIT).unwrap();
     pty.send("\u{12}").unwrap();
-    pty.send("ctrl_r_m").unwrap();
     pty.expect("(reverse-i-search)", WAIT).unwrap();
-    pty.send("\r").unwrap();
+    pty.send("ctrl_r_m").unwrap();
+    pty.expect("ctrl_r_marker", WAIT).unwrap();
     pty.send("\r").unwrap();
     pty.expect("(1 row)", WAIT).unwrap();
     pty.expect(PROMPT, WAIT).unwrap();

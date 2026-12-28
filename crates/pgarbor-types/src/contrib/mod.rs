@@ -251,7 +251,14 @@ fn call_io(session: &Session, symbol: &str, args: &[Datum]) -> Result<Option<Out
     let Some((base, which)) = symbol.rsplit_once('_').filter(|_| io_name(symbol).is_some()) else { return Ok(None) };
     let of_input = format!("{base}_in");
     match which {
-        "in" => scalar(input(symbol, base, text(args, 0)?)?),
+        "in" => {
+            if matches!(symbol, "ean13_in" | "isbn13_in" | "ismn13_in" | "issn13_in" | "isbn_in" | "ismn_in" | "issn_in" | "upc_in") {
+                let weak = (session.setting)("isn.weak")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"));
+                return scalar(Datum::Text(isn::encode(isn::parse(symbol, text(args, 0)?, weak)?)));
+            }
+            scalar(input(symbol, base, text(args, 0)?)?)
+        }
         "out" => scalar(Datum::Text(output(&of_input, text(args, 0)?, session.io)?)),
         "send" => scalar(Datum::Bytea(send(&of_input, base, text(args, 0)?)?)),
         _ => Ok(None),

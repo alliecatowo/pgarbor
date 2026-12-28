@@ -232,6 +232,15 @@ const NOTHING: Control = Control {
 
 pub(crate) static CONTROLS: &[Control] = &[
     Control {
+        name: "amcheck",
+        versions: &["1.5"],
+        comment: "functions for verifying relation integrity",
+        trusted: false,
+        scripts: scripts::amcheck::SCRIPTS,
+        sql: scripts::amcheck::SQL,
+        ..NOTHING
+    },
+    Control {
         name: "btree_gin",
         versions: &["1.0", "1.1", "1.2", "1.3"],
         comment: "support for indexing common datatypes in GIN",
