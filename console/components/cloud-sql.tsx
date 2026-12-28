@@ -7,6 +7,7 @@ import { PreviewPlan } from "./preview-plan";
 import { ReviewDecision, type Review } from "./preview-reviews";
 import { previewLabel, type Preview } from "./cloud-previews";
 import CloudCatalog, { completions, type Catalog } from "./cloud-catalog";
+import CloudCompare from "./cloud-compare";
 import CloudActivity from "./cloud-activity";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -290,6 +291,34 @@ export default function CloudSql({
               ))}
             </select>
           </label>
+          {state.directory.length > 1 && (
+            <CloudCompare
+              key={branch + ":" + state.revision}
+              active={branch}
+              branches={state.directory}
+              draft={text}
+              disabled={busy}
+              query={async (source, sql) => {
+                const data = await execute(
+                  owner,
+                  state.revision,
+                  source,
+                  sql,
+                  false,
+                  undefined,
+                  review ? undefined : shared?.id,
+                  preview?.id,
+                  review?.id,
+                );
+                if (Number.isSafeInteger(data.remaining))
+                  setState((prev) => ({ ...prev, remaining: data.remaining }));
+                if (data.error) throw Error(data.error);
+                if (data.revision !== state.revision)
+                  throw Error("Save changed. Reopen Cloud SQL.");
+                return data;
+              }}
+            />
+          )}
           {preview && !shared && (
             <PreviewPlan
               key={preview.id + ":" + branch + ":" + state.revision}

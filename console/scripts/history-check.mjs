@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import "./branch-compare-check.mjs";
 import { expect } from "@playwright/test";
 import {
   exec,
@@ -154,6 +155,45 @@ export async function checkHistory({ page, api, headers }) {
   );
   console.log(
     "Saved schema, completion, branch switch, column search and draft-preserving row preview passed",
+  );
+  const beforeComparison = await api.get(previews + "?id=" + id, {
+    headers: previewHeaders,
+  });
+  expect(beforeComparison.status()).toBe(200);
+  const draft =
+    "UPDATE cloud_test SET id=id+1; SELECT 1 AS k, id FROM cloud_test";
+  await editor.fill(draft);
+  await click("Compare branches");
+  await expect(dialog.getByLabel("Baseline branch")).toHaveValue("main");
+  await click("Run on both");
+  await dialog
+    .getByLabel("Statement result")
+    .selectOption("1", { timeout: 15000 });
+  await dialog.getByLabel("Match by").selectOption("0");
+  await expect(dialog.getByText("1 changed")).toBeVisible();
+  await expect(dialog.locator("mark")).toHaveText(['"42"', '"78"']);
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+    true,
+  );
+  await click("Public columns");
+  await expect(dialog.locator("mark")).toHaveCount(0);
+  await click("Compare columns");
+  await expect(dialog.getByText("1 added")).toBeVisible({ timeout: 15000 });
+  await expect(dialog.getByText(/Vendor name/)).toBeVisible();
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+    true,
+  );
+  await page.keyboard.press("Escape");
+  await expect(editor).toHaveText(draft);
+  await expect(page.locator("td").first()).toHaveText("77");
+  const saved = await api.get(previews + "?id=" + id, {
+    headers: previewHeaders,
+  });
+  expect(saved.status()).toBe(200);
+  expect((await saved.body()).equals(await beforeComparison.body())).toBe(true);
+  expect(await query("SELECT id FROM cloud_test")).toEqual([["77"]]);
+  console.log(
+    "Branch comparison with temporary updates, keyed changes and public columns passed",
   );
   await page
     .getByLabel("SQL query")
