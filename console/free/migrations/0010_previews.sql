@@ -7,6 +7,7 @@ CREATE TABLE cloud_preview (
   connection TEXT REFERENCES github_access(id) ON DELETE CASCADE,
   name TEXT NOT NULL,
   source_revision INTEGER NOT NULL,
+  save_event INTEGER,
   revision INTEGER NOT NULL DEFAULT 1,
   image BLOB NOT NULL CHECK(length(image) BETWEEN 1 AND 1048576),
   expires INTEGER NOT NULL,
@@ -19,3 +20,9 @@ CREATE VIEW live_preview AS
     SELECT 1 FROM github_access g WHERE g.owner=p.owner AND g.id=p.connection
       AND g.previews=1 AND g.expires>unixepoch()
   ));
+
+CREATE TRIGGER confirm_preview_save AFTER UPDATE OF save_event ON cloud_preview
+WHEN NEW.save_event IS NOT NULL
+BEGIN
+  UPDATE cloud_activity SET outcome='ok' WHERE owner=NEW.owner AND id=NEW.save_event;
+END;

@@ -92,6 +92,27 @@ const query = (owner = "alice", revision = 1) =>
 env.COMPUTE = { query: async () => ({ image: new Uint8Array([3]) }) };
 assert.equal((await query("bob")).status, 409);
 assert.equal((await query()).status, 200);
+const lastOutcome = () =>
+  db
+    .prepare("SELECT outcome FROM cloud_activity ORDER BY id DESC LIMIT 1")
+    .get().outcome;
+assert.equal(lastOutcome(), "ok");
+const prepare = env.DB.prepare;
+// Expire the preview between the authorization check and the actual update.
+env.DB.prepare = (text) => {
+  if (text.startsWith("UPDATE cloud_preview SET image"))
+    db.prepare("UPDATE cloud_preview SET expires=unixepoch() WHERE id=?").run(
+      id,
+    );
+  return prepare(text);
+};
+assert.equal((await query("alice", 2)).status, 409);
+assert.equal(lastOutcome(), "conflict");
+env.DB.prepare = prepare;
+db.prepare("UPDATE cloud_preview SET expires=unixepoch()+600 WHERE id=?").run(
+  id,
+);
+
 assert.equal((await query()).status, 409);
 assert.equal(
   (await (await request({ event_name: "workflow_dispatch" })).json()).id,

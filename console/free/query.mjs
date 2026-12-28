@@ -166,15 +166,15 @@ export async function cloudQuery(
       await finish("unavailable").run();
       return reject(502);
     }
-    // For editor saves only the write trigger can mark success, so a grant
+    // For editor and preview saves only the write trigger can mark success, so a grant
     // expiring between the statements also records a conflict.
     const stamp = editor ? ",editor_event=?" : "";
-    const writeKeys = editor ? [event.id, ...keys] : keys;
+    const writeKeys = editor || preview ? [event.id, ...keys] : keys;
     const [, write] = await env.DB.batch([
-      editor
+      editor || preview
         ? finish("conflict", rows)
         : env.DB.prepare(
-            `UPDATE cloud_activity SET outcome=CASE WHEN EXISTS(SELECT 1 FROM ${target} WHERE ${match}) THEN 'ok' ELSE 'conflict' END,elapsed=?,rows=? WHERE owner=? AND id=?`,
+            `UPDATE cloud_activity SET outcome=CASE WHEN EXISTS(SELECT 1 FROM workspace WHERE ${match}) THEN 'ok' ELSE 'conflict' END,elapsed=?,rows=? WHERE owner=? AND id=?`,
           ).bind(
             ...keys,
             Math.max(0, Date.now() - started),
@@ -184,7 +184,7 @@ export async function cloudQuery(
           ),
       env.DB.prepare(
         preview
-          ? `UPDATE cloud_preview SET image=?,revision=revision+1 WHERE ${match} AND expires>unixepoch() RETURNING revision`
+          ? `UPDATE cloud_preview SET image=?,revision=revision+1,save_event=? WHERE ${match} AND id IN (SELECT id FROM live_preview WHERE id=cloud_preview.id) RETURNING revision`
           : `UPDATE workspace SET image=?, revision=revision+1,updated=CURRENT_TIMESTAMP${stamp} WHERE ${match} RETURNING revision`,
       ).bind(result.image, ...writeKeys),
     ]);
