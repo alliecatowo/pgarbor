@@ -758,10 +758,35 @@ Use this option for private repositories or automatic retirement on PR changes. 
 [{"organization":"org_id","team":"team_id","repository":"studio/api","repository_id":"123","repository_owner_id":"789","installation_id":"51"}]
 ```
 
-The **GitHub App** badge identifies a configured rule. Octokit requests a [short-lived installation token](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app) restricted to one repository and read access to PRs. Removing or changing the binding blocks old links. Rules without installation IDs use the public API and check on open only.
+The **GitHub App** badge identifies a configured rule. Octokit requests a [short-lived installation token](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app) restricted to one repository and read access to PRs. Removing or changing the binding blocks old links. Rules without installation IDs use the public API on creation, opening and optional reconciliation.
 
 The handler [verifies the signature](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries) over the original payload (1 MiB limit). For matching synchronize and closed events, it checks GitHub again before retiring old revisions. A late event leaves a review of the current open head intact. Receipt, retirement and audit share one database statement. After a 503, redeliver the event from GitHub. The check on open stays in force even when deliveries fail.
 
 For periodic deletion, set `PGARBOR_REVIEW_CLEANUP=true` on all workers for the installation. Every 15 minutes the worker removes expired reviews for its enabled teams and prunes installation-wide delivery receipts older than seven days. Expiry is enforced on access even if the scheduler is down.
+
+### Recover missed GitHub events
+
+The private operator can check all active reviews for one enabled team in a [bound tenant](#identity-setup-for-a-private-deployment). Use the web service's trusted environment with `PGARBOR_TENANTS` from the secret manager. The hostname must exactly match a configured host, including any port. Replace both example arguments. Never give installation credentials to a project worker.
+
+```sh
+mise run platform reconcile-reviews console.example.org TEAM_ID
+mise run platform reconcile-reviews console.example.org TEAM_ID --apply
+```
+
+The first command is read-only. The second takes a fresh inventory, asks GitHub about each distinct PR once and retires a review if any pinned head changed or closed. Every pin must still match the team policy and have a conclusive GitHub response. The check requests no file contents and reads neither snapshot bytes nor attached SQL. Owner and operator organization pauses block the operation. Suspend scheduled checks during a stack-wide maintenance freeze.
+
+Only counts appear in the report. For example, two reviews share two PRs and one link now points at an older commit.
+
+```json
+{"apply":true,"reviews":2,"pulls":2,"stale":1,"unresolved":0,"retired":1}
+```
+
+A nonzero exit signals unresolved links, unapplied changes, a concurrent retirement or a failed check. Retry after checking app access, rate limits, repository bindings and organization status. A retry can safely overlap a webhook. Each deletion writes one **Review out of date** event in the same transaction. Already opened tabs and downloaded snapshots remain local.
+
+For recurring checks, install dependencies once on a trusted host and run the following from the repository root with a private scheduler. Start with hourly checks per team, stagger jobs and skip overlapping runs. Allow for up to 25 PR lookups and one installation token request per private lookup. Route nonzero exits to the operator. Keep the expiry worker enabled independently.
+
+```sh
+mise exec -- node console/scripts/reconcile-reviews.mjs console.example.org TEAM_ID --apply
+```
 
 To verify a deployment, create a link for an approved test PR, update the head and check for a successful delivery and a review-stale activity entry before opening the link. Create a fresh link, redeliver the earlier event, then check the new link still opens. Never run untrusted PR code with installation credentials.

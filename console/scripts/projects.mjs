@@ -462,7 +462,16 @@ try {
   assert.equal(events.filter((e) => e.github_run).length, 2);
   assert.ok(events.every((e) => !("actor" in e)));
   await checkReviews({ web, pool, team, actor, sam, id, clone, windowMode });
-  await checkGitHubApp({ web, pool, team, other, actor, id, worker });
+  await checkGitHubApp({
+    web,
+    pool,
+    team,
+    other,
+    actor,
+    id,
+    worker,
+    windowMode,
+  });
   const revokedActivity = await checkActivity({
     web,
     pool,

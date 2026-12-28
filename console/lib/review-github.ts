@@ -68,7 +68,7 @@ async function authorization(
     throw Error("Unexpected installation scope");
   return { Authorization: "Bearer " + result.token };
 }
-export async function resolve(
+export async function inspectPull(
   pin: Pin,
   request: typeof fetch,
   settings: Record<string, string | undefined> = process.env,
@@ -91,17 +91,32 @@ export async function resolve(
   const repo = pull.base?.repo;
   if (
     pull.number !== pin.number ||
-    pull.state !== "open" ||
     repo?.full_name?.toLowerCase() !== pin.repository ||
     String(repo.id) !== pin.repository_id ||
     String(repo.owner?.id) !== pin.repository_owner_id ||
     pull.head?.repo?.id !== repo.id ||
     typeof pull.head.sha !== "string" ||
     !/^([0-9a-f]{40})$/.test(pull.head.sha) ||
-    (pin.sha && pin.sha !== pull.head.sha)
+    (pull.state !== "open" && pull.state !== "closed")
   )
     return null;
-  return { ...pin, sha: pull.head.sha };
+  return { open: pull.state === "open", sha: pull.head.sha as string };
+}
+
+export async function resolve(
+  pin: Pin,
+  request: typeof fetch,
+  settings: Record<string, string | undefined> = process.env,
+) {
+  const current = await inspectPull(pin, request, settings);
+  if (!current) {
+    // Only new pins can be rejected as unsupported. Existing reviews must
+    // survive ambiguous upstream responses, including webhook redelivery.
+    if (pin.sha) throw Error("Cannot confirm pull request identity");
+    return null;
+  }
+  if (!current.open || (pin.sha && pin.sha !== current.sha)) return null;
+  return { ...pin, sha: current.sha };
 }
 
 // Compare locally. Never forward uploaded SQL to GitHub or return repository
