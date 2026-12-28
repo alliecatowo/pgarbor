@@ -1,0 +1,461 @@
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+"use client";
+import { useState, useEffect } from "react";
+import { createAuthClient } from "better-auth/react";
+import { passkeyClient } from "@better-auth/passkey/client";
+import Image from "next/image";
+import { Database, Fingerprint, ArrowRight } from "lucide-react";
+import Console from "./console";
+import { Button } from "./ui/button";
+import { Input } from "./ui/input";
+type Project = {
+  name: string;
+  revision: number;
+  updated: string;
+  bytes: number;
+};
+type Account = { username: string; owner: string; project: Project | null };
+export type Cloud = {
+  name: string;
+  image: ArrayBuffer;
+  save: (data: ArrayBuffer) => Promise<void>;
+  leave: () => void;
+};
+const api = "/api/free";
+function keys() {
+  return createAuthClient({
+    baseURL: location.origin + api,
+    plugins: [passkeyClient()],
+  });
+}
+async function me(): Promise<Account | null> {
+  const res = await fetch(api + "/me", { cache: "no-store" });
+  if (res.status === 401) return null;
+  if (!res.ok) throw Error("Could not load your account. Try again.");
+  return res.json();
+}
+async function project(
+  user: Account,
+  method: string,
+  name = "",
+  image?: ArrayBuffer,
+) {
+  const result = await fetch(api + "/workspace", {
+    method,
+    headers: {
+      "x-workspace-owner": user.owner,
+      "x-revision": String(user.project?.revision ?? 0),
+      "x-project-name": name,
+    },
+    body: image,
+    cache: "no-store",
+  });
+  if (
+    result.status === 409 ||
+    (method === "GET" &&
+      Number(result.headers.get("x-revision")) !== user.project?.revision)
+  )
+    throw Error(
+      "The cloud copy changed. Download your edits using Download .pga before reopening.",
+    );
+  if (result.status === 413)
+    throw Error(
+      "Free projects are limited to 1 MiB. Save a local copy using Download .pga.",
+    );
+  if (!result.ok)
+    throw Error("Could not access your project. Check your session and retry.");
+  return result;
+}
+async function createImage(blank: boolean): Promise<ArrayBuffer> {
+  const worker = new Worker("/runtime/engine.js", { type: "module" });
+  try {
+    return await new Promise((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(Error("Database startup timed out.")),
+        30000,
+      );
+      worker.onerror = () => {
+        clearTimeout(timer);
+        reject(Error("Database startup failed."));
+      };
+      worker.onmessage = ({ data }) => {
+        if (data.error) {
+          clearTimeout(timer);
+          reject(Error("Database startup failed."));
+        } else if (data.image) {
+          clearTimeout(timer);
+          resolve(data.image);
+        } else worker.postMessage({ save: true });
+      };
+      worker.postMessage({ start: true, blank });
+    });
+  } finally {
+    worker.terminate();
+  }
+}
+export default function FreeWorkspace() {
+  const [user, setUser] = useState<Account | null>(null);
+  const [busy, setBusy] = useState(true);
+  const [error, fail] = useState("");
+  const [signUp, register] = useState(true);
+  const [workspace, open] = useState<Cloud | null>(null);
+  const [added, mark] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    me()
+      .then((data) => {
+        if (alive) setUser(data);
+      })
+      .catch(() => {
+        if (alive) fail("Could not load your account. Refresh to retry.");
+      })
+      .finally(() => {
+        if (alive) setBusy(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+  async function perform(action: () => Promise<void>) {
+    if (busy) return;
+    setBusy(true);
+    fail("");
+    try {
+      await action();
+    } catch (e) {
+      fail(e instanceof Error ? e.message : "Could not complete this action.");
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function enter(account: Account, initial?: ArrayBuffer) {
+    if (!account.project)
+      throw Error("Project unavailable. Refresh and retry.");
+    const image =
+      initial ?? (await (await project(account, "GET")).arrayBuffer());
+    let current = account;
+    const name = account.project.name;
+    open({
+      image,
+      name,
+      leave: () => {
+        if (
+          window.confirm(
+            "Return to projects? Unsaved changes in this tab will be lost.",
+          )
+        )
+          location.reload();
+      },
+      save: async (data) => {
+        const res = await project(current, "PUT", name, data);
+        current = {
+          ...current,
+          project: {
+            name,
+            revision: Number(res.headers.get("x-revision")),
+            bytes: data.byteLength,
+            updated: "",
+          },
+        };
+      },
+    });
+  }
+  if (workspace)
+    return <Console cloud={workspace} identity={null} pilot={false} />;
+  const saved = user?.project;
+  return (
+    <main className="free-page">
+      <section className="free-card">
+        <div className="flex items-center justify-between gap-3">
+          <strong className="flex items-center gap-2 text-lg">
+            <Image src="/icon.svg" width={26} height={26} alt="" /> PGArbor
+          </strong>
+          <span className="rounded-full bg-emerald-100 px-3 py-1 text-xs font-medium text-emerald-950">
+            Free preview
+          </span>
+        </div>
+        <h1>
+          {user
+            ? saved
+              ? "Your project"
+              : "Create a project"
+            : signUp
+              ? "Create your account"
+              : "Welcome back"}
+        </h1>
+        <p className="text-sm text-muted-foreground">
+          {user ? "Signed in as " + user.username + ". " : ""}One private
+          database, up to 1 MiB across branches. Run SQL in your browser and
+          save a copy to the cloud. Use test data only.
+        </p>
+        {error && (
+          <p role="alert" className="text-sm text-red-700">
+            {error}
+          </p>
+        )}
+        {!user ? (
+          <form
+            className="grid gap-4"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const data = new FormData(e.currentTarget);
+              void perform(async () => {
+                const res = await fetch(
+                  api + (signUp ? "/sign-up/email" : "/sign-in/email"),
+                  {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                      username: String(data.get("username")).toLowerCase(),
+                      password: data.get("password"),
+                    }),
+                  },
+                );
+                if (!res.ok)
+                  throw Error(
+                    res.status === 429
+                      ? "Too many attempts. Wait a minute."
+                      : signUp
+                        ? "Could not register. Try another username or try again later."
+                        : "Check your username and password.",
+                  );
+                const account = await me();
+                if (!account) throw Error("Enable cookies and try signing in.");
+                setUser(account);
+              });
+            }}
+          >
+            <label>
+              Username
+              <Input
+                name="username"
+                required
+                pattern="[a-zA-Z][a-zA-Z0-9_\-]{2,31}"
+                autoComplete="username"
+                placeholder="alex"
+                title="3–32 characters, starting with a letter. Letters, numbers, underscores and hyphens."
+              />
+            </label>
+            <label>
+              Password
+              <Input
+                name="password"
+                type="password"
+                minLength={15}
+                maxLength={128}
+                autoComplete={signUp ? "new-password" : "current-password"}
+                required
+              />
+            </label>
+            {signUp && (
+              <small>
+                Use at least 15 characters. Save your password and add a passkey
+                after signup. Email recovery is unavailable.
+              </small>
+            )}
+            <Button disabled={busy} type="submit" size="lg">
+              {signUp ? "Create free account" : "Sign in"}
+              <ArrowRight />
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={busy}
+              onClick={() =>
+                perform(async () => {
+                  const result = await keys().signIn.passkey();
+                  if (result.error)
+                    throw Error("Passkey sign-in did not complete.");
+                  setUser(await me());
+                })
+              }
+            >
+              <Fingerprint />
+              Sign in with passkey
+            </Button>
+            <Button
+              type="button"
+              variant="link"
+              onClick={() => {
+                fail("");
+                register(!signUp);
+              }}
+            >
+              {signUp ? "Already registered? Sign in" : "Create an account"}
+            </Button>
+          </form>
+        ) : (
+          <>
+            {saved ? (
+              <div className="grid gap-3 rounded-xl border p-4">
+                <b className="break-all flex gap-2">
+                  <Database size={18} />
+                  {saved.name}
+                </b>
+                <small>
+                  {Math.ceil(saved.bytes / 1024)} KiB · Saved {saved.updated}{" "}
+                  UTC
+                </small>
+                <Button
+                  disabled={busy}
+                  onClick={() => perform(() => enter(user))}
+                >
+                  Open database
+                  <ArrowRight />
+                </Button>
+                <Button
+                  disabled={busy}
+                  variant="ghost"
+                  onClick={() =>
+                    perform(async () => {
+                      if (
+                        confirm(
+                          "Delete your cloud database and all its branches? This cannot be undone.",
+                        )
+                      ) {
+                        await project(user, "DELETE");
+                        setUser(await me());
+                      }
+                    })
+                  }
+                >
+                  Delete cloud copy
+                </Button>
+              </div>
+            ) : (
+              <form
+                className="grid gap-4"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const data = new FormData(e.currentTarget);
+                  void perform(async () => {
+                    const name = String(data.get("name")).trim();
+                    const image = await createImage(
+                      data.get("template") === "blank",
+                    );
+                    const res = await project(user, "PUT", name, image);
+                    await enter(
+                      {
+                        ...user,
+                        project: {
+                          name,
+                          revision: Number(res.headers.get("x-revision")),
+                          updated: "",
+                          bytes: image.byteLength,
+                        },
+                      },
+                      image,
+                    );
+                  });
+                }}
+              >
+                <label>
+                  Project name
+                  <Input
+                    required
+                    name="name"
+                    placeholder="My first database"
+                    maxLength={48}
+                    pattern="[a-zA-Z0-9][a-zA-Z0-9 ._\-]{0,47}"
+                  />
+                </label>
+                <label>
+                  Start with
+                  <select name="template">
+                    <option value="blank">Empty database</option>
+                    <option value="festival">Canopy Festival · 4 tables</option>
+                  </select>
+                </label>
+                <Button type="submit" disabled={busy}>
+                  Create project <ArrowRight />
+                </Button>
+              </form>
+            )}
+            <Button
+              variant="outline"
+              disabled={busy || added}
+              onClick={() =>
+                perform(async () => {
+                  const result = await keys().passkey.addPasskey();
+                  if (result.error)
+                    throw Error("Passkey registration did not complete.");
+                  mark(true);
+                })
+              }
+            >
+              <Fingerprint />
+              {added ? "Passkey added" : "Add a passkey"}
+            </Button>
+            <Button
+              variant="ghost"
+              disabled={busy}
+              onClick={() =>
+                perform(async () => {
+                  const res = await fetch(api + "/sign-out", {
+                    method: "POST",
+                    headers: { "content-type": "application/json" },
+                    body: "{}",
+                  });
+                  if (!res.ok) throw Error("Could not sign out.");
+                  setUser(null);
+                  register(false);
+                  mark(false);
+                })
+              }
+            >
+              Sign out
+            </Button>
+            <details className="text-sm">
+              <summary>Delete account</summary>
+              <form
+                className="mt-3 grid gap-3"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  const password = new FormData(event.currentTarget).get(
+                    "password",
+                  );
+                  if (
+                    !confirm(
+                      "Permanently delete this account and every cloud branch?",
+                    )
+                  )
+                    return;
+                  void perform(async () => {
+                    const response = await fetch(api + "/delete-user", {
+                      method: "POST",
+                      headers: { "content-type": "application/json" },
+                      body: JSON.stringify({ password }),
+                    });
+                    if (!response.ok)
+                      throw Error(
+                        "Could not delete this account. Check your password.",
+                      );
+                    setUser(null);
+                    register(true);
+                    mark(false);
+                  });
+                }}
+              >
+                <label>
+                  Confirm password
+                  <Input
+                    required
+                    type="password"
+                    autoComplete="current-password"
+                    name="password"
+                  />
+                </label>
+                <Button variant="destructive" type="submit" disabled={busy}>
+                  Delete account permanently
+                </Button>
+              </form>
+            </details>
+          </>
+        )}
+        <a className="text-center text-xs underline" href="/demo">
+          Try the playground without an account
+        </a>
+      </section>
+    </main>
+  );
+}

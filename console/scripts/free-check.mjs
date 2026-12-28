@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { chromium, expect } from "@playwright/test";
+import { randomBytes } from "node:crypto";
+const baseURL = process.argv[2] || "http://localhost:8149";
+if (!["http://localhost:8149", "https://pgarbor.vercel.app"].includes(baseURL))
+  throw Error("Unexpected test host");
+const browser = await chromium.launch({ channel: "chrome" });
+try {
+  const username = "pga" + randomBytes(6).toString("hex"),
+    password = randomBytes(18).toString("hex");
+  const context = await browser.newContext({
+    baseURL,
+    viewport: { width: 390, height: 844 },
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(10000);
+  const cdp = await context.newCDPSession(page);
+  await cdp.send("WebAuthn.enable");
+  await cdp.send("WebAuthn.addVirtualAuthenticator", {
+    options: {
+      protocol: "ctap2",
+      transport: "internal",
+      hasResidentKey: true,
+      hasUserVerification: true,
+      isUserVerified: true,
+      automaticPresenceSimulation: true,
+    },
+  });
+  page.on("pageerror", (e) =>
+    console.log("Browser error", e.message.slice(0, 120)),
+  );
+  page.on("response", (r) => {
+    if (r.url().includes("/api/free"))
+      console.log(new URL(r.url()).pathname, r.status());
+  });
+  const click = (name) =>
+    page.getByRole("button", { name, exact: true }).click();
+  await page.goto("/console");
+  await page.getByLabel("Username").fill(username);
+  await page.getByLabel("Password", { exact: true }).fill(password);
+  await click("Create free account");
+  await click("Add a passkey");
+  await expect(page.getByText("Passkey added")).toBeVisible();
+  await page.getByLabel("Project name").fill("Orchard");
+  await click("Create project");
+  await expect(page.getByRole("heading", { name: "Orchard" })).toBeVisible();
+  const stale = await context.newPage();
+  stale.on("pageerror", (error) =>
+    console.log("Secondary", error.message.slice(0, 100)),
+  );
+  stale.setDefaultTimeout(4500);
+  await stale.goto("/console");
+  await stale.getByRole("button", { name: "Open database" }).click();
+  await expect(stale.getByRole("heading", { name: "Orchard" })).toBeVisible();
+  await expect(
+    stale.getByRole("button", { name: "Save to cloud" }),
+  ).toBeEnabled({ timeout: 20000 });
+  await page.bringToFront();
+  await click("New branch");
+  await page.getByLabel("Branch name").fill("release");
+  await click("Create branch");
+  const run = async (sql) => {
+    await page.locator(".cm-content").click();
+    await page.keyboard.press("ControlOrMeta+a");
+    await page.keyboard.insertText(sql);
+    await page.getByRole("button", { name: /Run SQL/ }).click();
+  };
+  await run(
+    "CREATE TABLE apples (id int); INSERT INTO apples VALUES(31); SELECT * FROM apples;",
+  );
+  await expect(page.locator("td").first()).toHaveText("31");
+  await click("Save to cloud");
+  await expect(page.getByText("All branches saved")).toBeVisible();
+  await stale.bringToFront();
+  await stale.getByRole("button", { name: "Save to cloud" }).click();
+  await expect(stale.getByText(/cloud copy changed/)).toBeVisible();
+  await stale.close();
+  await page.bringToFront();
+  const data = await (await context.request.get("/api/free/me")).json();
+  const other = await browser.newContext({ baseURL });
+  const origin = { origin: baseURL };
+  expect(
+    (
+      await other.request.post("/api/free/sign-up/email", {
+        headers: origin,
+        data: { username: username + "b", password },
+      })
+    ).ok(),
+  ).toBe(true);
+  for (const method of ["GET", "DELETE", "PUT"]) {
+    const res = await other.request.fetch("/api/free/workspace", {
+      method,
+      headers: {
+        ...origin,
+        "x-workspace-owner": data.owner,
+        "x-revision": String(data.project.revision),
+      },
+    });
+    expect(res.status()).toBe(409);
+  }
+  const erase = async (ctx) =>
+    expect(
+      (
+        await ctx.request.post("/api/free/delete-user", {
+          headers: origin,
+          data: { password },
+        })
+      ).ok(),
+    ).toBe(true);
+  await erase(other);
+  page.on("dialog", (d) => d.accept());
+  await click("Projects");
+  await click("Sign out");
+  await click("Sign in with passkey");
+  await click("Open database");
+  await click("Switch branch, current branch main");
+  await page.getByRole("menuitem", { name: /^release/ }).click();
+  await run("SELECT * FROM apples;");
+  await expect(page.locator("td").first()).toHaveText("31");
+  await click("Projects");
+  await click("Sign out");
+  await page.getByLabel("Username").fill(username);
+  await page.getByLabel("Password", { exact: true }).fill(password);
+  await click("Sign in");
+  await click("Delete cloud copy");
+  await expect(page.getByLabel("Project name")).toBeVisible();
+  await page.getByText("Delete account", { exact: true }).click();
+  await page.getByLabel("Confirm password").fill(password);
+  await click("Delete account permanently");
+  await expect(page.getByText("Create free account")).toBeVisible();
+  expect((await context.request.get("/api/free/me")).status()).toBe(401);
+  console.log(
+    "Password signup, passkey, branch persistence, stale write, tenant isolation, password login and deletion passed",
+  );
+} finally {
+  await browser.close();
+}

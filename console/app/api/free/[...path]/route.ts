@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { freeOrigin } from "@/lib/free";
+const empty = (status: number) =>
+  new Response(null, { status, headers: { "cache-control": "no-store" } });
+async function handle(request: Request) {
+  const config = freeOrigin(request.headers.get("host"));
+  if (!config) return empty(404);
+  const url = new URL(request.url);
+  const origin = request.headers.get("origin");
+  if (
+    (request.method !== "GET" && origin !== config.origin) ||
+    (origin && origin !== config.origin) ||
+    request.headers.get("sec-fetch-site") === "cross-site"
+  )
+    return empty(403);
+  if (!/^\/api\/free\/[a-z-]+(?:\/[a-z-]+)?$/.test(url.pathname))
+    return empty(404);
+  const headers = new Headers({
+    "x-pgarbor-gateway": config.key,
+    "x-pgarbor-client":
+      request.headers.get("x-vercel-forwarded-for")?.split(",")[0].trim() ||
+      "127.0.0.1",
+  });
+  for (const name of [
+    "content-type",
+    "origin",
+    "x-revision",
+    "x-project-name",
+    "x-workspace-owner",
+  ]) {
+    const value = request.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  const cookies = request.headers
+    .get("cookie")
+    ?.split(/;\s*/)
+    .filter((c) => /^(?:__Secure-)?pgarbor-free\./.test(c));
+  if (cookies?.length) headers.set("cookie", cookies.join("; "));
+  let body;
+  if (request.body) {
+    const limit = request.method === "PUT" ? 1048576 : 32768;
+    const reader = request.body.getReader();
+    const parts: Uint8Array[] = [];
+    let size = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > limit) {
+        await reader.cancel();
+        return empty(413);
+      }
+      parts.push(value);
+    }
+    body = Buffer.concat(parts);
+  }
+  try {
+    const res = await fetch(config.upstream + url.pathname + url.search, {
+      method: request.method,
+      headers,
+      body,
+      cache: "no-store",
+      redirect: "manual",
+      signal: AbortSignal.timeout(15000),
+    });
+    const out = new Headers({
+      "cache-control": "private, no-store",
+      "x-content-type-options": "nosniff",
+    });
+    for (const name of ["content-type", "x-revision", "retry-after"]) {
+      const value = res.headers.get(name);
+      if (value) out.set(name, value);
+    }
+    for (const cookie of res.headers.getSetCookie())
+      out.append("set-cookie", cookie);
+    return new Response(res.body, { status: res.status, headers: out });
+  } catch {
+    return empty(503);
+  }
+}
+export { handle as GET, handle as PUT, handle as POST, handle as DELETE };

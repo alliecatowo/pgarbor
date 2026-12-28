@@ -1,4 +1,5 @@
 "use client";
+import type { Cloud } from "./free-workspace";
 import type { ReviewOrigin } from "./review-origin";
 import {
   useState,
@@ -10,6 +11,7 @@ import {
 import { festival } from "../public/runtime/festival.js";
 import dynamic from "next/dynamic";
 import Image from "next/image";
+import Link from "next/link";
 import {
   GitBranch,
   TerminalSquare,
@@ -30,7 +32,6 @@ import {
   RotateCcw,
   ChevronRight,
   ChevronDown,
-  Layers3,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -48,10 +49,10 @@ import {
   DropdownMenuTrigger,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
 } from "@/components/ui/dropdown-menu";
 import { Toaster, toast } from "sonner";
 import { ShareSql } from "./share-sql";
-import Ridge from "./ridge";
 import Migration, { type Preview } from "./migration";
 import Snapshots, { type Branch } from "./snapshots";
 import Files, { type Opened } from "./files";
@@ -89,6 +90,8 @@ type Response = {
 type Job = {
   snapshot?: string;
   restore?: { branch: string; label: string };
+  image?: ArrayBuffer;
+  upload?: boolean;
   save?: boolean;
   preview?: boolean;
   sql?: string;
@@ -106,10 +109,12 @@ const subscribeNavigation = (change: () => void) => {
   return () => window.removeEventListener("popstate", change);
 };
 export default function Console({
+  cloud,
   demo = false,
   identity,
   pilot,
 }: {
+  cloud?: Cloud;
   demo?: boolean;
   identity: "github" | "workforce" | "vercel" | null;
   pilot: boolean;
@@ -118,6 +123,7 @@ export default function Console({
   return (
     <Workspace
       key={epoch}
+      cloud={cloud}
       demo={demo}
       identity={identity}
       pilot={pilot}
@@ -126,11 +132,13 @@ export default function Console({
   );
 }
 function Workspace({
+  cloud,
   demo,
   identity,
   pilot,
   reset,
 }: {
+  cloud?: Cloud;
   demo?: boolean;
   identity: "github" | "workforce" | "vercel" | null;
   pilot: boolean;
@@ -156,7 +164,22 @@ function Workspace({
     { name: "main", from: "", snapshots: [] },
   ]);
   const [schema, setSchema] = useState<string[][]>([]);
-  const [text, edit] = useState(starter);
+  const [text, edit] = useState(
+    cloud
+      ? "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name;"
+      : starter,
+  );
+  const [saving, setSaving] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  useEffect(() => {
+    if (!cloud || !dirty) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [cloud, dirty]);
   const [results, show] = useState<Result[]>([]);
   const [history, log] = useState<
     { job: Job; branch: string; ms: string; error?: string }[]
@@ -188,6 +211,20 @@ function Workspace({
       const task = job.current;
       inFlight.current = false;
       setBusy(false);
+      if (task.upload && cloud && d.image) {
+        setSaving(true);
+        cloud
+          .save(d.image)
+          .then(
+            () => {
+              setDirty(false);
+              toast.success("All branches saved");
+            },
+            (e) => toast.error(e.message || "Cloud save failed"),
+          )
+          .finally(() => setSaving(false));
+        return;
+      }
       if (task.save) {
         if (d.image && task.preview) {
           if (d.image.byteLength > 16 * 1024 * 1024)
@@ -250,9 +287,16 @@ function Workspace({
         sql: festival["Sales by stage"],
       };
     }
-    w.postMessage(job.current);
-    return () => worker.current?.terminate();
-  }, [identity]);
+    if (cloud) job.current = { image: cloud.image };
+    // Skip React's discarded development mount before starting the WASM fetch.
+    queueMicrotask(() => {
+      if (worker.current === w) w.postMessage(job.current);
+    });
+    return () => {
+      worker.current?.terminate();
+      worker.current = null;
+    };
+  }, [identity, cloud]);
   const [origin, setOrigin] = useState<ReviewOrigin>();
   function replace(
     candidate: Worker,
@@ -314,10 +358,12 @@ function Workspace({
     setError("");
     expand("");
     stage(null);
+    if (cloud) setDirty(true);
     toast.success("Switched to " + data.active);
   }
   function run(task: Job) {
-    if (inFlight.current || fatal || !worker.current) return;
+    if (saving || inFlight.current || fatal || !worker.current) return;
+    if (cloud && (task.sql || task.snapshot || task.fork)) setDirty(true);
     job.current = task;
     inFlight.current = true;
     setBusy(true);
@@ -330,7 +376,7 @@ function Workspace({
     edit(sql);
     run({ sql });
   }
-  const locked = busy || fatal;
+  const locked = saving || busy || fatal;
   const branchLocked = locked || txn !== "I";
   const result = results[index];
   return (
@@ -339,52 +385,125 @@ function Workspace({
         <Toaster position="bottom-right" />
       </div>
       <header className="topbar">
-        <div className="brand">
+        <Link className="brand" href="/" aria-label="PGArbor home">
           <Image src="/icon.svg" width={27} height={27} alt="" />
-          PGArbor
-        </div>
-        <span className="crumb">
+          <span>PGArbor</span>
+        </Link>
+        <div className="crumb">
           <ChevronRight />
-          Console
-        </span>
+          <span className="truncate">
+            {cloud?.name || filename || "Canopy Festival"}
+          </span>
+          <ChevronRight />
+        </div>
+        <DropdownMenu>
+          <DropdownMenuTrigger
+            render={
+              <Button
+                className="branch-switch"
+                aria-label={"Switch branch, current branch " + active}
+                title={active}
+                variant="outline"
+                disabled={branchLocked}
+              />
+            }
+          >
+            <GitBranch />
+            <span className="truncate">{active}</span>
+            <ChevronsUpDown />
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="start" className="w-64 max-w-[90vw]">
+            <div className="px-2 py-1.5 text-xs text-muted-foreground truncate">
+              {cloud?.name || filename || "Canopy Festival"} · {branches.length}{" "}
+              {branches.length === 1 ? "branch" : "branches"}
+            </div>
+            <DropdownMenuSeparator />
+            {branches.map((b) => (
+              <DropdownMenuItem
+                key={b.name}
+                onClick={() => {
+                  if (b.name !== active) run({ branch: b.name });
+                }}
+              >
+                <GitBranch />
+                <span className="grid min-w-0 flex-1">
+                  <span className="break-all font-mono text-xs">{b.name}</span>
+                  <small className="truncate">
+                    {b.from ? "From " + b.from : "Original branch"} ·{" "}
+                    {b.snapshots.length}{" "}
+                    {b.snapshots.length === 1 ? "snapshot" : "snapshots"}
+                  </small>
+                </span>
+                {b.name === active && <Check />}
+              </DropdownMenuItem>
+            ))}
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onClick={() => open("branch")}>
+              <Plus />
+              New branch
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={() => go("Branches")}>
+              <GitBranch />
+              Manage branches
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
         <div className="grow" />
-        <a href="/docs" target="_blank" rel="noreferrer">
+        <a href="/docs" target="_blank" rel="noreferrer" aria-label="Docs">
           <BookOpen />
-          Docs
+          <span>Docs</span>
           <ArrowUpRight />
         </a>
-        <Button variant="outline" onClick={() => open("reset")}>
-          <RotateCcw />
-          Reset
-        </Button>
+        {cloud ? (
+          <Button variant="outline" onClick={cloud.leave} disabled={saving}>
+            Projects
+          </Button>
+        ) : (
+          <Button
+            variant="ghost"
+            aria-label="Reset"
+            onClick={() => open("reset")}
+          >
+            <RotateCcw />
+            <span>Reset</span>
+          </Button>
+        )}
       </header>
       <aside>
-        <div className="label">Project</div>
+        <div className="label">Workspace</div>
         <div className="project">
           <div className="mark">
             <Database />
           </div>
           <div>
             <span className="block max-w-36 truncate">
-              {filename || "Canopy Festival"}
+              {cloud?.name || filename || "Canopy Festival"}
             </span>
-            <small>{filename ? "Local file" : "Browser sandbox"}</small>
+            <small>
+              {cloud
+                ? "Private · Free"
+                : filename
+                  ? "Local copy"
+                  : "Sample database"}
+            </small>
           </div>
         </div>
         <nav>
-          {nav.map(([name, Icon]) => (
-            <button
-              key={name}
-              aria-current={name === page ? "page" : undefined}
-              onClick={() => go(name)}
-            >
-              <Icon />
-              {name}
-              {name === "Branches" && (
-                <span className="count">{branches.length}</span>
-              )}
-            </button>
-          ))}
+          {nav
+            .filter(([name]) => !cloud || name !== "Teams")
+            .map(([name, Icon]) => (
+              <button
+                key={name}
+                aria-current={name === page ? "page" : undefined}
+                onClick={() => go(name)}
+              >
+                <Icon />
+                {name}
+                {name === "Branches" && (
+                  <span className="count">{branches.length}</span>
+                )}
+              </button>
+            ))}
         </nav>
         <div className="tree">
           <div className="label">
@@ -425,49 +544,59 @@ function Workspace({
       </aside>
       <main>
         <div className="canvas">
-          <div className="hero">
-            <Ridge />
-            <div className="relative">
-              <div className="eyebrow">
-                <Layers3 /> {filename ? "LOCAL COPY" : "BROWSER SANDBOX"}
-              </div>
-              <h1 className="truncate">{filename || "Canopy Festival"}</h1>
-              <p>
-                {filename
-                  ? "Save a copy before refreshing. The original file stays unchanged."
-                  : "Try a migration on a branch. Refreshing clears this session."}
-              </p>
-            </div>
-          </div>
           <div className="toolbar">
-            <h2>{page}</h2>
+            <div className="workspace-title">
+              <h1 className="truncate">
+                {cloud && page === "SQL editor"
+                  ? cloud.name
+                  : filename && page === "SQL editor"
+                    ? filename
+                    : page}
+              </h1>
+              <small>
+                {cloud ? (
+                  saving ? (
+                    "Saving…"
+                  ) : dirty ? (
+                    "Changes in this tab · Save all branches before leaving"
+                  ) : (
+                    "Private cloud copy · SQL runs in this tab"
+                  )
+                ) : (
+                  <>
+                    {filename ? "Local copy" : "In this tab"} · Save a .pga file
+                    before leaving
+                  </>
+                )}
+              </small>
+            </div>
             <div className="grow" />
-            <Files
-              pilot={!!identity && pilot && !preview}
-              disabled={branchLocked}
-              save={() => run({ save: true })}
-              replace={replace}
-            />
-            <DropdownMenu>
-              <DropdownMenuTrigger
-                render={<Button variant="outline" disabled={branchLocked} />}
-              >
-                <GitBranch />
-                {active}
-                <ChevronsUpDown />
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                {branches.map((b) => (
-                  <DropdownMenuItem
-                    key={b.name}
-                    onClick={() => run({ branch: b.name })}
-                  >
-                    {b.name}
-                    {b.name === active && <Check />}
-                  </DropdownMenuItem>
-                ))}
-              </DropdownMenuContent>
-            </DropdownMenu>
+            {cloud ? (
+              <>
+                <Button
+                  variant="outline"
+                  size="icon"
+                  aria-label="Download .pga"
+                  disabled={branchLocked}
+                  onClick={() => run({ save: true })}
+                >
+                  <Download />
+                </Button>
+                <Button
+                  disabled={branchLocked}
+                  onClick={() => run({ save: true, upload: true })}
+                >
+                  Save to cloud
+                </Button>
+              </>
+            ) : (
+              <Files
+                pilot={!!identity && pilot && !preview}
+                disabled={branchLocked}
+                save={() => run({ save: true })}
+                replace={replace}
+              />
+            )}
             <Button
               disabled={branchLocked}
               variant="outline"
@@ -494,7 +623,7 @@ function Workspace({
                       <ChevronDown />
                     </DropdownMenuTrigger>
                     <DropdownMenuContent>
-                      {filename ? (
+                      {filename || cloud ? (
                         <DropdownMenuItem
                           onClick={() =>
                             edit("SELECT current_database(), version();")
@@ -809,7 +938,7 @@ function Workspace({
                 ? "New branch"
                 : dialog === "compare"
                   ? "Compare rows"
-                  : "Reset sandbox?"}
+                  : "Reset this workspace?"}
             </DialogTitle>
             <DialogDescription>
               {dialog === "branch"

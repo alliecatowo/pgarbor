@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { betterAuth } from "better-auth";
+import { passkey } from "@better-auth/passkey";
+import { timingSafeEqual } from "node:crypto";
+
+const base = "/api/free";
+const reject = (status) => new Response(null, { status });
+const endpoints = new Set([
+  "POST /sign-in/email",
+  "POST /sign-up/email",
+  "POST /sign-out",
+  "POST /delete-user",
+  "GET /passkey/generate-register-options",
+  "POST /passkey/verify-registration",
+  "GET /passkey/generate-authenticate-options",
+  "POST /passkey/verify-authentication",
+  "GET /passkey/list-user-passkeys",
+  "POST /passkey/delete-passkey",
+]);
+
+async function handle(request, env) {
+  const key = request.headers.get("x-pgarbor-gateway");
+  if (
+    !env.AUTH_SECRET ||
+    !env.GATEWAY ||
+    !key ||
+    Buffer.byteLength(key) !== Buffer.byteLength(env.GATEWAY) ||
+    !timingSafeEqual(Buffer.from(key), Buffer.from(env.GATEWAY))
+  )
+    return reject(404);
+  const url = new URL(request.url);
+  if (!url.pathname.startsWith(base + "/")) return reject(404);
+  const path = url.pathname.slice(base.length);
+  const headers = new Headers(request.headers);
+  headers.delete("x-pgarbor-gateway");
+  if (request.method !== "GET" && headers.get("origin") !== env.ORIGIN)
+    return reject(403);
+  const ip = headers.get("x-pgarbor-client") || "unknown";
+  if (env.REQUESTS && !(await env.REQUESTS.limit({ key: ip })).success)
+    return reject(429);
+  const auth = betterAuth({
+    user: { deleteUser: { enabled: true } },
+    baseURL: env.ORIGIN,
+    basePath: base,
+    secret: env.AUTH_SECRET,
+    database: env.DB,
+    logger: { disabled: true },
+    advanced: {
+      cookiePrefix: "pgarbor-free",
+      ipAddress: { ipAddressHeaders: ["x-pgarbor-client"] },
+    },
+    trustedOrigins: [env.ORIGIN],
+    rateLimit: { enabled: true, storage: "database", window: 60, max: 90 },
+    emailAndPassword: {
+      enabled: true,
+      minPasswordLength: 15,
+      maxPasswordLength: 128,
+    },
+    plugins: [
+      passkey({
+        rpID: new URL(env.ORIGIN).hostname,
+        rpName: "PGArbor",
+        origin: env.ORIGIN,
+      }),
+    ],
+  });
+  if (endpoints.has(request.method + " " + path)) {
+    let body;
+    if (request.method === "POST") {
+      if (headers.get("content-type")?.split(";")[0] !== "application/json")
+        return reject(415);
+      body = await request.text();
+      if (body.length > 32768) return reject(413);
+      if (path === "/delete-user") {
+        const { password } = JSON.parse(body);
+        if (typeof password !== "string" || !password.length)
+          return reject(400);
+        body = JSON.stringify({ password });
+      }
+      if (path.endsWith("/email")) {
+        const { username, password } = JSON.parse(body);
+        if (
+          typeof username !== "string" ||
+          !/^[a-z][a-z0-9_-]{2,31}$/.test(username) ||
+          typeof password !== "string"
+        )
+          return reject(400);
+        body = JSON.stringify({
+          name: username,
+          email: username + "@users.pgarbor.invalid",
+          password,
+        });
+      }
+    }
+    headers.delete("content-length");
+    return auth.handler(
+      new Request(env.ORIGIN + url.pathname + url.search, {
+        method: request.method,
+        headers,
+        body,
+      }),
+    );
+  }
+  const session = await auth.api.getSession({ headers });
+  if (!session) return reject(401);
+  const owner = session.user.id;
+  if (path === "/me" && request.method === "GET") {
+    const project = await env.DB.prepare(
+      "SELECT name,revision,updated,length(image) AS bytes FROM workspace WHERE owner=?",
+    )
+      .bind(owner)
+      .first();
+    return Response.json({ username: session.user.name, owner, project });
+  }
+  if (headers.get("x-workspace-owner") !== owner) return reject(409);
+  if (path !== "/workspace") return reject(404);
+  if (request.method === "GET") {
+    const row = await env.DB.prepare(
+      "SELECT revision,image FROM workspace WHERE owner=?",
+    )
+      .bind(owner)
+      .first();
+    if (!row) return reject(404);
+    return new Response(new Uint8Array(row.image), {
+      headers: {
+        "content-type": "application/octet-stream",
+        "x-revision": String(row.revision),
+      },
+    });
+  }
+  const revision = Number(headers.get("x-revision") ?? "invalid");
+  if (!Number.isSafeInteger(revision) || revision < 0) return reject(400);
+  if (request.method === "DELETE" && revision > 0) {
+    const { meta } = await env.DB.prepare(
+      "DELETE FROM workspace WHERE owner=? AND revision=?",
+    )
+      .bind(owner, revision)
+      .run();
+    return reject(meta.changes ? 204 : 409);
+  }
+  if (request.method !== "PUT") return reject(405);
+  const name = headers.get("x-project-name") || "";
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9 ._-]{0,47}$/.test(name)) return reject(400);
+  const image = await request.arrayBuffer();
+  if (!image.byteLength || image.byteLength > 1048576) return reject(413);
+  const nextRevision =
+    revision === 0
+      ? crypto.getRandomValues(new Uint32Array(1))[0] + 1
+      : revision + 1;
+  const result =
+    revision === 0
+      ? await env.DB.prepare(
+          "INSERT INTO workspace(owner,name,image,revision) VALUES(?,?,?,?) ON CONFLICT(owner) DO NOTHING",
+        )
+          .bind(owner, name, image, nextRevision)
+          .run()
+      : await env.DB.prepare(
+          "UPDATE workspace SET name=?,image=?,revision=revision+1,updated=CURRENT_TIMESTAMP WHERE owner=? AND revision=?",
+        )
+          .bind(name, image, owner, revision)
+          .run();
+  return result.meta.changes
+    ? new Response(null, {
+        status: 204,
+        headers: { "x-revision": String(nextRevision) },
+      })
+    : reject(409);
+}
+const worker = {
+  async fetch(request, env) {
+    try {
+      return await handle(request, env);
+    } catch {
+      return reject(500);
+    }
+  },
+};
+
+export default worker;
