@@ -1,6 +1,6 @@
 //! A scan in physical order reads no further than its next row. Row order taken from PostgreSQL 18.6.
 use crate::support;
-use pgarbor::{Database, Session};
+use pgarbor::{Database, OpenOptions, Session};
 use pgarbor_types::Datum;
 use support::{execute, rows, session};
 
@@ -23,7 +23,10 @@ fn read(db: &Database, s: &mut Session, sql: &str) -> (u64, Vec<i32>) {
 
 #[test]
 fn a_limit_over_moved_rows_does_not_read_the_table() {
-    let db = Database::in_memory().unwrap();
+    // Disable background autovacuum so a slow run cannot wake it at 60s and perturb global pager stats.
+    let mut options = OpenOptions::in_memory();
+    options.settings.push(("autovacuum".into(), "off".into()));
+    let db = Database::create("row_order_pages.pga", options).unwrap();
     let mut s = session(&db, "main");
     execute(&mut s, "CREATE TABLE t (i int, p text)");
     execute(&mut s, "INSERT INTO t SELECT g, repeat('x', 50) FROM generate_series(1, 20000) g");
