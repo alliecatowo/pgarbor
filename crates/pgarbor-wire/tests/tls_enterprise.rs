@@ -275,6 +275,22 @@ fn make_expired_crl_pem(issuer: &GeneratedCa) -> String {
 fn generate_openssl_rsa_cert(dir: &Path, name: &str, digest_flag: &str) -> (PathBuf, PathBuf, String, Vec<u8>) {
     let cert_path = dir.join(format!("{name}.crt"));
     let key_path = dir.join(format!("{name}.key"));
+    let cnf_path = dir.join(format!("{name}.cnf"));
+    std::fs::write(
+        &cnf_path,
+        "[req]\n\
+         distinguished_name = dn\n\
+         x509_extensions = v3_ext\n\
+         prompt = no\n\
+         \n\
+         [dn]\n\
+         CN = localhost\n\
+         \n\
+         [v3_ext]\n\
+         basicConstraints = critical,CA:FALSE\n\
+         subjectAltName = DNS:localhost,IP:127.0.0.1\n",
+    )
+    .expect("write minimal openssl config");
     let output = Command::new("openssl")
         .args([
             "req",
@@ -287,14 +303,10 @@ fn generate_openssl_rsa_cert(dir: &Path, name: &str, digest_flag: &str) -> (Path
             "1",
             "-set_serial",
             "1",
-            "-subj",
-            "/CN=localhost",
-            "-addext",
-            "subjectAltName=DNS:localhost,IP:127.0.0.1",
-            "-addext",
-            "basicConstraints=critical,CA:FALSE",
-            "-out",
+            "-config",
         ])
+        .arg(&cnf_path)
+        .arg("-out")
         .arg(&cert_path)
         .arg("-keyout")
         .arg(&key_path)
