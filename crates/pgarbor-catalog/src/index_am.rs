@@ -161,20 +161,107 @@ pub fn builtin_opclass(oid: Oid) -> Option<&'static BuiltinOpclass> {
 
 /// The builtin method behind access method `am`: itself, or the one whose handler function a user
 /// index access method names. `None` for a table access method or a handler of another library.
+///
+/// pgvector's `hnsw` and `ivfflat` access methods are registered via `CREATE ACCESS METHOD` and
+/// routed through `IndexMethod::Gist` here so existing planner/executor KNN paths pick them up
+/// without modifying exhaustive `IndexMethod` matches outside the vector lane; callers distinguish
+/// them with [`vector_am_of`].
 pub fn method_of(env: &CatalogEnv, am: Oid) -> Option<IndexMethod> {
     if let Some(a) = builtin::ACCESS_METHODS.iter().find(|a| a.oid == am) {
         return IndexMethod::from_name(a.name);
     }
     let user = env.snapshot().user_access_methods().into_iter().find(|a| a.oid == am && a.index)?;
-    Some(match env.internal_symbol(user.handler)? {
+    let sym = env
+        .internal_symbol(user.handler)
+        .or_else(|| env.snapshot().function(user.handler).map(|f| f.body.as_str()))?;
+    Some(match sym {
         "bthandler" => IndexMethod::Btree,
         "hashhandler" => IndexMethod::Hash,
-        "gisthandler" => IndexMethod::Gist,
+        "gisthandler" | "hnswhandler" | "ivfflathandler" => IndexMethod::Gist,
         "ginhandler" => IndexMethod::Gin,
         "brinhandler" => IndexMethod::Brin,
         "spghandler" => IndexMethod::SpGist,
         _ => return None,
     })
+}
+
+/// Which `pgvector` index access method `am` represents, if any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VectorAm {
+    Hnsw,
+    Ivfflat,
+}
+
+/// Distance metric of a `pgvector` operator class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VectorMetric {
+    L2,
+    Cosine,
+    InnerProduct,
+    L1,
+}
+
+/// Return the [`VectorAm`] implemented by access method `am`, if it is `hnsw` or `ivfflat`.
+pub fn vector_am_of(env: &CatalogEnv, am: Oid) -> Option<VectorAm> {
+    let user = env.snapshot().user_access_methods().into_iter().find(|a| a.oid == am && a.index)?;
+    let sym = env.snapshot().function(user.handler).map(|f| f.body.as_str())?;
+    match sym {
+        "hnswhandler" => Some(VectorAm::Hnsw),
+        "ivfflathandler" => Some(VectorAm::Ivfflat),
+        _ => None,
+    }
+}
+
+/// Determine the [`VectorMetric`] of a `pgvector` operator class from its ORDER BY operator (strategy 1).
+pub fn vector_metric_of(env: &CatalogEnv, opclass: Oid) -> Option<VectorMetric> {
+    let class = env.snapshot().user_opclass(opclass)?;
+    vector_am_of(env, class.method)?;
+    let family = opclass_family(env, opclass)?;
+    let op_oid = env
+        .family_operators(family)
+        .into_iter()
+        .find(|o| o.purpose == b'o' && o.strategy == 1)
+        .map(|o| o.operator)?;
+    let op_info = env.operator_info(op_oid)?;
+    match op_info.name.as_str() {
+        "<->" => Some(VectorMetric::L2),
+        "<=>" => Some(VectorMetric::Cosine),
+        "<#>" => Some(VectorMetric::InnerProduct),
+        "<+>" => Some(VectorMetric::L1),
+        _ => None,
+    }
+}
+
+/// Validate `WITH (...)` options for `pgvector` `hnsw` / `ivfflat` indexes.
+pub fn validate_vector_options(am: VectorAm, opts: &[String]) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::with_capacity(opts.len());
+    let mut seen: Vec<&str> = Vec::with_capacity(opts.len());
+    if let Some((namespace, _)) = opts.iter().find_map(|o| split_option(o).0.split_once('.')) {
+        return Err(errors::unrecognized_parameter_namespace(namespace));
+    }
+    for raw in opts {
+        let (name, value) = split_option(raw);
+        let (min, max) = match (am, name) {
+            (VectorAm::Hnsw, "m") => (2i64, 100i64),
+            (VectorAm::Hnsw, "ef_construction") => (4i64, 1000i64),
+            (VectorAm::Ivfflat, "lists") => (1i64, 32_768i64),
+            _ => return Err(errors::unrecognized_parameter(name)),
+        };
+        if seen.contains(&name) {
+            return Err(PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                format!("parameter \"{name}\" specified more than once"),
+            ));
+        }
+        seen.push(name);
+        let v = value.unwrap_or("true");
+        let n = i64::from(parse_reloption_int(v).ok_or_else(|| bad_value("integer", name, v))?);
+        if !(min..=max).contains(&n) {
+            return Err(errors::option_out_of_bounds(v, name, &min.to_string(), &max.to_string()));
+        }
+        out.push(format!("{name}={v}"));
+    }
+    Ok(out)
 }
 
 /// Support function `procnum` of `opclass` for its input type (PG `get_opfamily_proc`).
@@ -344,7 +431,16 @@ pub fn check_support_procs(env: &CatalogEnv, opclass: Oid, method: IndexMethod, 
     if builtin_opclass(opclass).is_some() {
         return Ok(());
     }
-    match required_procs(method).iter().find(|n| support_proc(env, opclass, **n).is_none()) {
+    let required: &[i16] = if env
+        .snapshot()
+        .user_opclass(opclass)
+        .is_some_and(|c| vector_am_of(env, c.method).is_some())
+    {
+        &[1]
+    } else {
+        required_procs(method)
+    };
+    match required.iter().find(|n| support_proc(env, opclass, **n).is_none()) {
         Some(n) => Err(PgError::internal(format!("missing support function {n} for attribute {attno} of index \"{index}\""))),
         None => Ok(()),
     }

@@ -34,3 +34,4 @@ pub(super) mod pg_stat_statements;
 pub(super) mod bloom;
 pub(super) mod intagg;
 pub(super) mod postgres_fdw;
+pub(super) mod vector;
