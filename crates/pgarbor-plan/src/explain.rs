@@ -1529,6 +1529,8 @@ struct Pending {
     /// Inside the inner subtree of a `NestedLoop`: distinguishes `NestLoopParam` `OuterRef`s from
     /// correlated subquery `OuterRef`s (`join:2389` vs `partition_join:777`).
     in_nestloop_inner: bool,
+    /// True when this node sits below a shown parent node at the same query level.
+    has_parent: bool,
 }
 
 /// A sub-select's scan that is not shown: its columns `vars` have the values `exprs`, terms of the level `within`.
@@ -1960,8 +1962,23 @@ fn ann(
                     reads: given.reads,
                 };
                 given.out = if merged {
-                    let known = |v: &BoundExpr| given.out.iter().find(|k| k.level == within && k.expr == *v).cloned();
-                    node.vars.iter().filter_map(known).collect()
+                    let mut out = Vec::new();
+                    for v in &node.vars {
+                        if let Some(known) = given.out.iter().find(|k| k.level == within && k.expr == *v) {
+                            out.push(known.clone());
+                        } else if !matches!(v.kind, ExprKind::Column(_) | ExprKind::InputRef(_)) {
+                            // A hidden `Project` under a merged `SubqueryScan` may compute a
+                            // `Const`, `OuterRef`, or compound expression (`join:9631, 10620, 10671`).
+                            let (bare, qualified) = both_texts(st, v, scope, &given.windows)?;
+                            out.push(Known {
+                                level: within,
+                                expr: v.clone(),
+                                bare: format!("({bare})"),
+                                qualified: format!("({qualified})"),
+                            });
+                        }
+                    }
+                    out
                 } else {
                     let mut out = Vec::new();
                     for (v, e) in named {
@@ -3526,6 +3543,7 @@ fn ann_shown(
         child_pend.is_nl_outer = i == 0 && is_nl;
         child_pend.ancestor_subplan_cols = agg_subplan_cols.clone();
         child_pend.in_nestloop_inner = (is_nl && i == 1) || pend.in_nestloop_inner;
+        child_pend.has_parent = terms_level(child) == level;
         if i == 0 && is_nl {
             child_pend.nl_outer_whole_rows = nl_outer_whole_rows.clone();
         }
@@ -3865,7 +3883,9 @@ fn ann_shown(
     let computed = |v: &BoundExpr| match &node.kind {
         NodeKind::Sort(s) => s.keys.iter().any(|k| k.expr == *v),
         NodeKind::WindowAgg(w) => w.partition_by.iter().chain(w.order_by.iter().map(|k| &k.expr)).any(|e| e == v),
-        NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) => false,
+        NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) => {
+            matches!(&v.kind, ExprKind::Column(c) if scan_term(st, level, c).is_some_and(|t| !t.simple) && !under.iter().any(|k| k.level == level && k.expr == *v))
+        }
         NodeKind::Materialize(_) | NodeKind::Memoize(_) => false,
         _ => true,
     };
@@ -4049,6 +4069,353 @@ fn note_terms(st: &mut PlannerState<'_>, scan: &HiddenScan, scope: Scope<'_>, wi
     }
     st.scan_terms.insert((scan.level, scan.rt_index), terms);
     Ok(())
+}
+
+/// Resolve a leaf scan's `rt_index`, falling back to a unique alias match in `range_names[level]`
+/// for zero-column tables (e.g. `onerow()`) whose scans have empty `vars`.
+fn leaf_scan_rt(st: &PlannerState<'_>, node: &PlanNode, level: u32) -> Option<u32> {
+    if let Some((_, rt)) = crate::explain_names::scanned_table(node) {
+        return Some(rt);
+    }
+    let table = match &node.kind {
+        NodeKind::SeqScan(s) => &s.table,
+        NodeKind::IndexScan(s) => &s.table,
+        NodeKind::BitmapHeapScan(s) => &s.table,
+        NodeKind::ForeignScan(s) => &s.table,
+        NodeKind::VirtualScan(s) => &s.table,
+        _ => return None,
+    };
+    if table.alias.is_empty() {
+        return None;
+    }
+    let names = st.range_names.get(level as usize)?;
+    let mut found: Option<u32> = None;
+    for (idx, (alias, _)) in names.iter().enumerate() {
+        if alias == &table.alias {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(idx as u32 + 1);
+        }
+    }
+    found
+}
+
+/// Collect base `rt_index`es evaluated anywhere in `node`'s subtree (including zero-column scans
+/// and dropped `Semi`/`Anti` sides) so `attr_needed_extras` treats them as covered.
+fn collect_covered_rts(
+    st: &PlannerState<'_>,
+    node: &PlanNode,
+    level: u32,
+    covered: &mut crate::optimizer::relids::Relids,
+) {
+    match &node.kind {
+        NodeKind::SeqScan(_)
+        | NodeKind::IndexScan(_)
+        | NodeKind::BitmapHeapScan(_)
+        | NodeKind::ValuesScan(_)
+        | NodeKind::FunctionScan(_)
+        | NodeKind::CteScan(_)
+        | NodeKind::WorkTableScan(_)
+        | NodeKind::ForeignScan(_)
+        | NodeKind::VirtualScan(_) => {
+            if node.level == level {
+                if let Some(rt) = leaf_scan_rt(st, node, level) {
+                    *covered = covered.with(rt);
+                }
+                for v in &node.vars {
+                    if let ExprKind::Column(c) = &v.kind && c.levels_up == 0 && c.attnum > 0 {
+                        *covered = covered.with(c.rt_index);
+                    }
+                }
+            }
+        }
+        NodeKind::Project(p) => {
+            if let Some(scan) = &p.scan {
+                if matches!(p.shown, Some(ShownProject::Subquery { .. })) || !scan.merged {
+                    if scan.level == level {
+                        *covered = covered.with(scan.rt_index);
+                    }
+                    return;
+                }
+            }
+            collect_covered_rts(st, &p.input, level, covered);
+        }
+        NodeKind::NestedLoop(n) => {
+            collect_covered_rts(st, &n.outer, level, covered);
+            collect_covered_rts(st, &n.inner, level, covered);
+        }
+        NodeKind::HashJoin(h) => {
+            collect_covered_rts(st, &h.outer, level, covered);
+            collect_covered_rts(st, &h.inner, level, covered);
+        }
+        NodeKind::MergeJoin(m) => {
+            collect_covered_rts(st, &m.left, level, covered);
+            collect_covered_rts(st, &m.right, level, covered);
+        }
+        NodeKind::Append(a) => {
+            for &rt in &a.rels {
+                *covered = covered.with(rt);
+            }
+            for child in &a.children {
+                collect_covered_rts(st, child, level, covered);
+            }
+        }
+        NodeKind::Aggregate(a) => collect_covered_rts(st, &a.input, level, covered),
+        NodeKind::Sort(s) => collect_covered_rts(st, &s.input, level, covered),
+        NodeKind::Materialize(m) => collect_covered_rts(st, &m.input, level, covered),
+        NodeKind::Memoize(m) => collect_covered_rts(st, &m.input, level, covered),
+        NodeKind::Filter(f) => collect_covered_rts(st, &f.input, level, covered),
+        _ => {}
+    }
+}
+
+/// Collect base `rt_index`es produced by `node`'s subtree (excluding dropped `Semi`/`Anti` sides and
+/// stopping at unmerged `Subquery Scan` / aggregating boundaries) plus `(rt, attnum)` columns seen in `vars`.
+fn collect_output_rts(
+    st: &PlannerState<'_>,
+    node: &PlanNode,
+    level: u32,
+    rts: &mut crate::optimizer::relids::Relids,
+    covered: &mut crate::optimizer::relids::Relids,
+    available: &mut Vec<(u32, i16)>,
+) {
+    if node.level == level {
+        for v in &node.vars {
+            if let ExprKind::Column(c) = &v.kind && c.levels_up == 0 && c.attnum > 0 {
+                let col = (c.rt_index, c.attnum);
+                if !available.contains(&col) {
+                    available.push(col);
+                }
+            }
+        }
+    }
+    match &node.kind {
+        NodeKind::SeqScan(_)
+        | NodeKind::IndexScan(_)
+        | NodeKind::BitmapHeapScan(_)
+        | NodeKind::ValuesScan(_)
+        | NodeKind::FunctionScan(_)
+        | NodeKind::CteScan(_)
+        | NodeKind::WorkTableScan(_)
+        | NodeKind::ForeignScan(_)
+        | NodeKind::VirtualScan(_) => {
+            if node.level == level {
+                if let Some(rt) = leaf_scan_rt(st, node, level) {
+                    *covered = covered.with(rt);
+                }
+                for v in &node.vars {
+                    if let ExprKind::Column(c) = &v.kind && c.levels_up == 0 && c.attnum > 0 {
+                        *rts = rts.with(c.rt_index);
+                        *covered = covered.with(c.rt_index);
+                    }
+                }
+            }
+        }
+        NodeKind::Project(p) => {
+            if let Some(scan) = &p.scan {
+                if matches!(p.shown, Some(ShownProject::Subquery { .. })) || !scan.merged {
+                    if scan.level == level {
+                        *rts = rts.with(scan.rt_index);
+                        *covered = covered.with(scan.rt_index);
+                    }
+                    return;
+                }
+            }
+            collect_output_rts(st, &p.input, level, rts, covered, available);
+        }
+        NodeKind::NestedLoop(n) => {
+            match n.join_type {
+                JoinType::Semi | JoinType::Anti => {
+                    collect_output_rts(st, &n.outer, level, rts, covered, available);
+                    collect_covered_rts(st, &n.inner, level, covered);
+                }
+                JoinType::RightSemi | JoinType::RightAnti => {
+                    collect_covered_rts(st, &n.outer, level, covered);
+                    collect_output_rts(st, &n.inner, level, rts, covered, available);
+                }
+                _ => {
+                    collect_output_rts(st, &n.outer, level, rts, covered, available);
+                    collect_output_rts(st, &n.inner, level, rts, covered, available);
+                }
+            }
+        }
+        NodeKind::HashJoin(h) => {
+            match h.join_type {
+                JoinType::Semi | JoinType::Anti => {
+                    collect_output_rts(st, &h.outer, level, rts, covered, available);
+                    collect_covered_rts(st, &h.inner, level, covered);
+                }
+                JoinType::RightSemi | JoinType::RightAnti => {
+                    collect_covered_rts(st, &h.outer, level, covered);
+                    collect_output_rts(st, &h.inner, level, rts, covered, available);
+                }
+                _ => {
+                    collect_output_rts(st, &h.outer, level, rts, covered, available);
+                    collect_output_rts(st, &h.inner, level, rts, covered, available);
+                }
+            }
+        }
+        NodeKind::MergeJoin(m) => {
+            match m.join_type {
+                JoinType::Semi | JoinType::Anti => {
+                    collect_output_rts(st, &m.left, level, rts, covered, available);
+                    collect_covered_rts(st, &m.right, level, covered);
+                }
+                JoinType::RightSemi | JoinType::RightAnti => {
+                    collect_covered_rts(st, &m.left, level, covered);
+                    collect_output_rts(st, &m.right, level, rts, covered, available);
+                }
+                _ => {
+                    collect_output_rts(st, &m.left, level, rts, covered, available);
+                    collect_output_rts(st, &m.right, level, rts, covered, available);
+                }
+            }
+        }
+        NodeKind::Aggregate(a) if a.strategy == AggStrategy::Hashed && a.aggs.is_empty() && a.grouping_sets.is_none() => {
+            collect_output_rts(st, &a.input, level, rts, covered, available);
+        }
+        NodeKind::Append(a) => {
+            if !a.rels.is_empty() {
+                for &rt in &a.rels {
+                    *rts = rts.with(rt);
+                    *covered = covered.with(rt);
+                }
+                for child in &a.children {
+                    if child.level == level {
+                        for v in &child.vars {
+                            if let ExprKind::Column(c) = &v.kind && c.levels_up == 0 && c.attnum > 0 {
+                                let col = (c.rt_index, c.attnum);
+                                if !available.contains(&col) {
+                                    available.push(col);
+                                }
+                            }
+                        }
+                    }
+                    // Map partition-child columns onto the parent RTE via `append_rels`.
+                    if let Some((_, scan_rt)) = crate::explain_names::scanned_table(child)
+                        && let Some(ar) = st.append_rels.get(&(level, scan_rt))
+                    {
+                        for v in &child.vars {
+                            if let ExprKind::Column(c) = &v.kind && c.levels_up == 0 && c.attnum > 0 && c.rt_index == scan_rt {
+                                let col = (ar.parent, c.attnum);
+                                if !available.contains(&col) {
+                                    available.push(col);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        NodeKind::Sort(s) => collect_output_rts(st, &s.input, level, rts, covered, available),
+        NodeKind::Materialize(m) => collect_output_rts(st, &m.input, level, rts, covered, available),
+        NodeKind::Memoize(m) => collect_output_rts(st, &m.input, level, rts, covered, available),
+        NodeKind::Filter(f) => collect_output_rts(st, &f.input, level, rts, covered, available),
+        _ => {}
+    }
+}
+
+/// Return PG 18.7 `attr_needed` columns that belong to `node`'s subtree, are still needed at a
+/// higher join (excluding final targetlist bit 0), and were pruned from `node.vars` by `narrow::cut_plan`.
+fn attr_needed_extras(
+    st: &PlannerState<'_>,
+    node: &PlanNode,
+    level: u32,
+    existing: &[BoundExpr],
+    has_parent: bool,
+) -> Vec<BoundExpr> {
+    if !has_parent {
+        return Vec::new();
+    }
+    let eligible = matches!(
+        &node.kind,
+        NodeKind::SeqScan(_)
+            | NodeKind::NestedLoop(_)
+            | NodeKind::HashJoin(_)
+            | NodeKind::MergeJoin(_)
+            | NodeKind::Sort(_)
+            | NodeKind::Materialize(_)
+            | NodeKind::Memoize(_)
+            | NodeKind::Project(_)
+    ) || matches!(&node.kind, NodeKind::IndexScan(s) if s.index_only.is_none())
+        || matches!(&node.kind, NodeKind::Aggregate(a) if a.strategy == AggStrategy::Hashed && a.aggs.is_empty() && a.grouping_sets.is_none());
+    if !eligible {
+        return Vec::new();
+    }
+    let Some(needed) = st.attr_needed.get(&level) else { return Vec::new() };
+    let max_rt = st.range_names.get(level as usize).map_or(0, |v| v.len() as u32);
+    if max_rt == 0 {
+        return Vec::new();
+    }
+    let mut rts = crate::optimizer::relids::Relids::EMPTY;
+    let mut covered = crate::optimizer::relids::Relids::EMPTY;
+    let mut available = Vec::new();
+    collect_output_rts(st, node, level, &mut rts, &mut covered, &mut available);
+    if rts.is_empty() {
+        return Vec::new();
+    }
+    // Include outer-join parent rels from `append_rels` so partition-child references resolve as covered.
+    let base_covered = covered;
+    for (&(lvl, _child_rt), ar) in &st.append_rels {
+        if lvl == level && base_covered.has(ar.parent) {
+            covered = covered.with(_child_rt);
+        }
+    }
+    let mut extras = Vec::new();
+    for &((rt, attnum), at) in needed {
+        if attnum <= 0 || st.computed.contains_key(&(level, rt)) || at.is_empty() {
+            continue;
+        }
+        if !rts.has(rt) {
+            continue;
+        }
+        let needed_at_higher_join = at.iter().any(|r| r != 0 && r <= max_rt && !covered.has(r));
+        if !needed_at_higher_join {
+            continue;
+        }
+        if !available.contains(&(rt, attnum)) {
+            continue;
+        }
+        let already = existing.iter().any(|e| matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == rt && c.attnum == attnum));
+        if already {
+            continue;
+        }
+        extras.push(BoundExpr::column(0, rt, attnum, TypeId::of(0)));
+    }
+    extras
+}
+
+/// For a pushed-down `Filter:` evaluated after an outer join nulls one or both inputs, do not
+/// reuse non-`Var` expressions computed below the join on the nullable side (`join:6592`:
+/// `COALESCE(b.q1, '1'::bigint) > 0`), while preserving `PlaceHolderVar` `Column` entries.
+fn outer_join_filter_scope<'a>(
+    join_type: JoinType,
+    sc_up: Scope<'a>,
+    outer_out: &[Known],
+    buf: &'a mut Vec<Known>,
+) -> Scope<'a> {
+    if !matches!(join_type, JoinType::Left | JoinType::Right | JoinType::Full) {
+        return sc_up;
+    }
+    *buf = sc_up
+        .below
+        .iter()
+        .filter(|k| {
+            if matches!(k.expr.kind, ExprKind::Column(_)) {
+                return true;
+            }
+            let from_outer = outer_out.iter().any(|o| o.level == k.level && o.expr == k.expr);
+            match join_type {
+                JoinType::Left => from_outer,
+                JoinType::Right => !from_outer,
+                JoinType::Full => false,
+                _ => true,
+            }
+        })
+        .cloned()
+        .collect();
+    Scope { below: buf.as_slice(), ..sc_up }
 }
 
 /// The properties of a shown node, in PG `ExplainNode` order: `Output` (VERBOSE), then the node's own
@@ -4353,15 +4720,115 @@ fn node_props(
                             || from_gs_sort_const
                             || (from_term && matches!(&node.kind, NodeKind::Project(p) if p.shown == Some(ShownProject::Result)))
                             || (matches!(target.kind, ExprKind::Const(_))
-                                && sc_keys.below.iter().any(|k| {
-                                    k.level == sc_keys.level
+                                && sc_keys.below.iter().chain(sc_up.below.iter()).any(|k| {
+                                    k.level == sc_up.level
                                         && pgarbor_sql::predicate::strip_relabel(key_expr(st, &k.expr)) == target
                                 })))
                     {
                         *item = format!("({item})");
                     }
                 }
+                let attr_extras = if pend.dml_cols.is_none() && pend.merge_cols.is_none() && !pend.row_change {
+                    attr_needed_extras(st, node, lvl, exprs, pend.has_parent)
+                } else {
+                    Vec::new()
+                };
+                if !attr_extras.is_empty() {
+                    // Track the `rt_index` of each existing base-column item so extras are inserted in
+                    // ascending `rt_index` order before trailing non-Var/PHV expressions.
+                    let mut item_rts: Vec<Option<u32>> = exprs
+                        .iter()
+                        .filter(|e| !crate::index::is_unread(e) && **e != mask)
+                        .map(|e| match &e.kind {
+                            ExprKind::Column(c) if c.levels_up == 0 && !st.computed.contains_key(&(lvl, c.rt_index)) => Some(c.rt_index),
+                            _ => None,
+                        })
+                        .collect();
+                    item_rts.resize(items.len(), None);
+                    for col in &attr_extras {
+                        let text = render_with_windows(st, col, scope, windows.to_vec())?;
+                        if items.iter().any(|it| *it == text) {
+                            continue;
+                        }
+                        let col_rt = match &col.kind {
+                            ExprKind::Column(c) => Some(c.rt_index),
+                            _ => None,
+                        };
+                        let insert_at = if let Some(rt) = col_rt {
+                            item_rts
+                                .iter()
+                                .position(|r| match r {
+                                    Some(existing_rt) => *existing_rt > rt,
+                                    None => true,
+                                })
+                                .unwrap_or(items.len())
+                        } else {
+                            item_rts.iter().position(Option::is_none).unwrap_or(items.len())
+                        };
+                        items.insert(insert_at, text);
+                        item_rts.insert(insert_at, col_rt);
+                    }
+                }
                 props.push(prop_list("Output", items));
+            } else if let NodeKind::Project(p) = &node.kind
+                && matches!(p.shown, Some(ShownProject::Subquery { .. }))
+                && let Some(scan) = &p.scan
+                && !pend.filters.is_empty()
+            {
+                let mut sub_cols: Vec<BoundExpr> = Vec::new();
+                for (f, f_lvl) in &pend.filters {
+                    if *f_lvl != lvl {
+                        continue;
+                    }
+                    f.walk(&mut |x: &BoundExpr| {
+                        if matches!(&x.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == scan.rt_index && c.attnum > 0)
+                            && !sub_cols.contains(x)
+                        {
+                            sub_cols.push(x.clone());
+                        }
+                        true
+                    });
+                }
+                if !sub_cols.is_empty() {
+                    let mut sub_items = Vec::with_capacity(sub_cols.len());
+                    for col in &sub_cols {
+                        sub_items.push(render_with_windows(st, col, scope, windows.to_vec())?);
+                    }
+                    props.push(prop_list("Output", sub_items));
+                }
+            } else if pend.dml_cols.is_none() && pend.merge_cols.is_none() && !pend.row_change {
+                let attr_extras = attr_needed_extras(st, node, lvl, exprs, pend.has_parent);
+                if !attr_extras.is_empty() {
+                    let mut extra_items = Vec::with_capacity(attr_extras.len());
+                    for col in &attr_extras {
+                        let text = render_with_windows(st, col, scope, windows.to_vec())?;
+                        if !extra_items.contains(&text) {
+                            extra_items.push(text);
+                        }
+                    }
+                    if !extra_items.is_empty() {
+                        props.push(prop_list("Output", extra_items));
+                    }
+                }
+            }
+        } else if pend.dml_cols.is_none() && pend.merge_cols.is_none() && !pend.row_change {
+            let attr_extras = attr_needed_extras(st, node, level, &[], pend.has_parent);
+            if !attr_extras.is_empty() {
+                let scope = Scope {
+                    level,
+                    qualify: multi_relation(st) && !st.scratch.contains_key(DUMMY_SINGLE_REL),
+                    ..sc_up
+                };
+                let mut extra_items = Vec::with_capacity(attr_extras.len());
+                for col in &attr_extras {
+                    let text = render_with_windows(st, col, scope, windows.to_vec())?;
+                    if !extra_items.contains(&text) {
+                        extra_items.push(text);
+                    }
+                }
+                if !extra_items.is_empty() {
+                    props.push(prop_list("Output", extra_items));
+                }
             }
         }
     }
@@ -4505,7 +4972,9 @@ fn node_props(
             if let Some(q) = &n.qual {
                 props.push(prop_text("Join Filter", render_one(st, q, sc_up)?));
             }
-            push_filter(st, &mut props, "Filter", None, pend_all, sc_up)?;
+            let mut filtered_below = Vec::new();
+            let sc_filter = outer_join_filter_scope(n.join_type, sc_up, &input.out, &mut filtered_below);
+            push_filter(st, &mut props, "Filter", None, pend_all, sc_filter)?;
         }
         NodeKind::HashJoin(h) => {
             if let Some(cond) = hash_cond_text(st, h, sc_up)? {
@@ -4514,7 +4983,9 @@ fn node_props(
             if let Some(q) = &h.qual {
                 props.push(prop_text("Join Filter", render_one(st, q, sc_up)?));
             }
-            push_filter(st, &mut props, "Filter", None, pend_all, sc_up)?;
+            let mut filtered_below = Vec::new();
+            let sc_filter = outer_join_filter_scope(h.join_type, sc_up, &input.out, &mut filtered_below);
+            push_filter(st, &mut props, "Filter", None, pend_all, sc_filter)?;
         }
         NodeKind::MergeJoin(m) => {
             if let Some(cond) = merge_cond_text(st, m, sc_up)? {
@@ -4523,7 +4994,9 @@ fn node_props(
             if let Some(q) = &m.qual {
                 props.push(prop_text("Join Filter", render_one(st, q, sc_up)?));
             }
-            push_filter(st, &mut props, "Filter", None, pend_all, sc_up)?;
+            let mut filtered_below = Vec::new();
+            let sc_filter = outer_join_filter_scope(m.join_type, sc_up, &input.out, &mut filtered_below);
+            push_filter(st, &mut props, "Filter", None, pend_all, sc_filter)?;
         }
         NodeKind::Aggregate(a) => {
             // When a single partitioned table is pruned to a dummy Result (`One-Time Filter: false`),
