@@ -663,14 +663,21 @@ impl Session {
         // A generic plan (EXPLAIN EXECUTE under force_generic_plan) shows `$n`, not the supplied values.
         let plan_values: &[Datum] = if generic_explain.is_some() { &[] } else { &values };
         let pgss = crate::pg_stat_statements::global();
-        let plan_t0 = pgss.is_enabled().then(Instant::now);
+        let plan_t0 = (pgss.is_enabled() || self.guc.auto_explain_config().is_some()).then(Instant::now);
         let plan = self.plan_statement(&statement, &types, plan_values)?;
-        if let (Some(t0), Some(_)) = (plan_t0, plan.as_ref()) {
-            let plan_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let text = raw.source.text();
-            let qid = pgarbor_sql::jumble::query_id(&statement);
-            pgss.record_plan(self.user_oid, self.database_oid, qid, true, text, plan_ms);
+        let plan_ms = plan_t0.map(|t0| t0.elapsed().as_secs_f64() * 1000.0);
+        if let (Some(ms), Some(_)) = (plan_ms, plan.as_ref()) {
+            if pgss.is_enabled() {
+                let text = raw.source.text();
+                let qid = pgarbor_sql::jumble::query_id(&statement);
+                pgss.record_plan(self.user_oid, self.database_oid, qid, true, text, ms);
+            }
         }
+        let auto_cfg = if statement.is_plannable() && !matches!(statement, BoundStatement::Explain(_)) {
+            self.guc.auto_explain_config().filter(|cfg| should_sample_auto_explain(cfg.sample_rate))
+        } else {
+            None
+        };
         let env = self
             .env
             .clone()
@@ -696,21 +703,59 @@ impl Session {
         let mut source = None;
         let takes_rows = self.rule_results.is_some() && matches!(statement, BoundStatement::Rewritten(_));
         let mut rule_rows = takes_rows.then(Vec::new);
+        let auto_analyze_direct = auto_cfg.is_some_and(|cfg| cfg.log_analyze)
+            && plan.is_some()
+            && !for_cursor
+            && outlet.is_none()
+            && !takes_rows
+            && matches!(
+                statement,
+                BoundStatement::Query(_)
+                    | BoundStatement::Insert(_)
+                    | BoundStatement::Update(_)
+                    | BoundStatement::Delete(_)
+                    | BoundStatement::Merge(_)
+            );
+        let mut auto_actuals: Option<Vec<pgarbor_plan::explain_fmt::NodeActual>> = None;
+        let auto_t0 = auto_cfg.map(|_| Instant::now());
         let executed = self.with_exec(command, &env, values, types.clone(), |cx| {
             cx.stmt.for_cursor = for_cursor;
             cx.stmt.rule_rows = rule_rows.take();
             cx.stmt.generic_plan = generic_explain;
             cx.se.notices.borrow_mut().append(&mut earlier);
             cx.stmt.outlet = outlet.as_ref().map(crate::row_stream::as_exec);
-            let mut result = match channel.as_deref_mut() {
-                Some(chan) => execute_with_channel(&statement, plan.as_ref(), cx, &mut Watched { chan, used: &mut copied }),
-                None => execute_with_channel(&statement, plan.as_ref(), cx, &mut NoCopyChannel),
+            let mut result = if auto_analyze_direct {
+                if let Some(p) = plan.as_ref() {
+                    cx.se.options.collect_stats = true;
+                    let run = (|| -> Result<ExecResult> {
+                        let mut stream = pgarbor_exec::open_plan(p, cx)?;
+                        let rows = stream.fetch(cx, None)?;
+                        let tag = stream.command_tag();
+                        auto_actuals = stream.actuals();
+                        let has_result = matches!(p.kind, pgarbor_plan::plan::PlanKind::Select) || !p.output.is_empty();
+                        if has_result {
+                            Ok(ExecResult::Rows { desc: p.output.clone(), rows, tag })
+                        } else {
+                            Ok(ExecResult::Command { tag })
+                        }
+                    })();
+                    cx.se.options.collect_stats = false;
+                    run
+                } else {
+                    execute_with_channel(&statement, plan.as_ref(), cx, &mut NoCopyChannel)
+                }
+            } else {
+                match channel.as_deref_mut() {
+                    Some(chan) => execute_with_channel(&statement, plan.as_ref(), cx, &mut Watched { chan, used: &mut copied }),
+                    None => execute_with_channel(&statement, plan.as_ref(), cx, &mut NoCopyChannel),
+                }
             };
             crate::row_stream::put_last(outlet.as_ref(), cx, &mut result);
             source = cx.stmt.cursor_source.take();
             rule_rows = cx.stmt.rule_rows.take();
             result
         });
+        let auto_elapsed_ms = auto_t0.map(|t0| t0.elapsed().as_secs_f64() * 1000.0);
         // Put the COPY channel back on success and on error alike.
         self.copy_channel = channel;
         self.rows_left |= outlet.as_ref().is_some_and(|o| o.borrow().sent);
@@ -718,6 +763,21 @@ impl Session {
         notices.append(&mut earlier);
         let (exec_result, side) = executed?;
         notices.extend(side.notices);
+        if let (Some(cfg), Some(plan_ref), Some(elapsed_ms)) = (auto_cfg, plan.as_ref(), auto_elapsed_ms) {
+            if elapsed_ms >= cfg.log_min_duration_ms as f64 {
+                if let Some(notice) = format_auto_explain_notice(
+                    cfg,
+                    raw.source.text(),
+                    plan_ref,
+                    plan_ms.unwrap_or(0.0),
+                    elapsed_ms,
+                    auto_actuals,
+                    self.identifies_queries().then(|| pgarbor_sql::jumble::query_id(&statement)),
+                ) {
+                    notices.push(notice);
+                }
+            }
+        }
         self.set_rule_results(&env, rule_rows)?;
         // Enable in-process `pg_stat_statements` collection once the extension is loaded.
         if let BoundStatement::Ext(ext) = &statement {
@@ -1142,6 +1202,115 @@ fn now_unix_us() -> u64 {
 
 fn now_unix_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Lightweight wasm32-clean sampling decision for `auto_explain.sample_rate`.
+fn should_sample_auto_explain(rate: f64) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    if rate <= 0.0 {
+        return false;
+    }
+    if rate >= 1.0 {
+        return true;
+    }
+    static COUNTER: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+    let mut x = COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x = x ^ (x >> 31);
+    let frac = (x as f64) / ((u64::MAX as f64) + 1.0);
+    frac < rate
+}
+
+fn json_escape_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn format_auto_explain_notice(
+    cfg: crate::guc::AutoExplainConfig,
+    query_text: &str,
+    plan: &Plan,
+    planning_ms: f64,
+    elapsed_ms: f64,
+    actuals: Option<Vec<pgarbor_plan::explain_fmt::NodeActual>>,
+    query_id: Option<i64>,
+) -> Option<PgError> {
+    use pgarbor_plan::explain_fmt::{render_analyze, ActualStats, ExplainSession, PlanningUsage, TriggerReport};
+    use pgarbor_sql::ir::{ExplainFormat, ExplainOptions};
+
+    let format = match cfg.log_format {
+        "xml" => ExplainFormat::Xml,
+        "json" => ExplainFormat::Json,
+        "yaml" => ExplainFormat::Yaml,
+        _ => ExplainFormat::Text,
+    };
+    let use_analyze = cfg.log_analyze && actuals.is_some();
+    let opts = ExplainOptions {
+        analyze: use_analyze,
+        verbose: cfg.log_verbose,
+        costs: true,
+        buffers: cfg.log_buffers,
+        timing: use_analyze,
+        summary: use_analyze,
+        format,
+        ..ExplainOptions::default()
+    };
+    let explain_session = ExplainSession {
+        query_id: if cfg.log_verbose { query_id } else { None },
+        planning: PlanningUsage { ms: planning_ms, ..PlanningUsage::default() },
+        ..ExplainSession::default()
+    };
+    let lines = match actuals {
+        Some(nodes) if use_analyze => {
+            let actual = ActualStats {
+                nodes,
+                triggers: TriggerReport::default(),
+                execution_ms: elapsed_ms,
+                serialization: None,
+            };
+            render_analyze(plan, &opts, &explain_session, &actual).ok()?
+        }
+        _ => pgarbor_plan::explain_plan(plan, &opts, &explain_session).ok()?,
+    };
+    let body = match format {
+        ExplainFormat::Json => {
+            let joined = lines.join("\n");
+            let trimmed = joined.trim();
+            let inner = trimmed
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .map(str::trim)
+                .unwrap_or(trimmed);
+            let qjson = json_escape_string(query_text);
+            if let Some(rest) = inner.strip_prefix('{') {
+                format!("{{\n  \"Query Text\": {qjson},{rest}")
+            } else {
+                inner.to_string()
+            }
+        }
+        ExplainFormat::Xml => lines.join("\n"),
+        ExplainFormat::Text | ExplainFormat::Yaml => {
+            format!("Query Text: {query_text}\n{}", lines.join("\n"))
+        }
+    };
+    let message = format!("duration: {elapsed_ms:.3} ms  plan:\n{body}");
+    Some(PgError::new(SqlState::SUCCESSFUL_COMPLETION, message).with_severity(cfg.log_level))
 }
 
 #[cfg(test)]

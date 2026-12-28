@@ -103,7 +103,7 @@ fn mcp_end_to_end_lifecycle_tools_and_branching() {
     let bad_tool = mcp.call("tools/call", json!({ "name": "pgarbor_does_not_exist" }));
     assert_eq!(bad_tool["error"]["code"], -32602);
 
-    // 3. tools/list advertises all 7 tools.
+    // 3. tools/list advertises all 9 tools.
     let list = mcp.call("tools/list", json!({}));
     let tool_names: Vec<&str> = list["result"]["tools"]
         .as_array()
@@ -111,6 +111,7 @@ fn mcp_end_to_end_lifecycle_tools_and_branching() {
         .iter()
         .map(|t| t["name"].as_str().expect("tool name"))
         .collect();
+    assert_eq!(tool_names.len(), 9, "expected 9 MCP tools, got {tool_names:?}");
     for expected in [
         "pgarbor_query",
         "pgarbor_schema",
@@ -119,6 +120,8 @@ fn mcp_end_to_end_lifecycle_tools_and_branching() {
         "pgarbor_branch_create",
         "pgarbor_branch_diff",
         "pgarbor_branch_reset",
+        "pgarbor_vector_search",
+        "pgarbor_branch_ephemeral_query",
     ] {
         assert!(tool_names.contains(&expected), "missing tool {expected} in {tool_names:?}");
     }
@@ -199,6 +202,148 @@ fn mcp_end_to_end_lifecycle_tools_and_branching() {
     assert!(!is_err);
     assert_eq!(feat_after["rows"][0][0], 2);
 
+    // 8b. pgarbor_vector_search: cosine, l2, filter, iterative_scan, hybrid BM25+RRF, and mutation rejection.
+    let (is_err, setup) = mcp.tool(
+        "pgarbor_query",
+        json!({
+            "sql": "CREATE EXTENSION vector; \
+                    CREATE TABLE docs (id int PRIMARY KEY, tag text NOT NULL, content text NOT NULL, emb vector(3)); \
+                    INSERT INTO docs VALUES \
+                      (1, 'db', 'postgres vector search hnsw index', '[1,0,0]'), \
+                      (2, 'db', 'relational sql joins transactions', '[0.9,0.1,0]'), \
+                      (3, 'ml', 'neural embedding cosine similarity', '[0,1,0]'), \
+                      (4, 'db', 'hybrid bm25 rrf ranking search', '[0,0,1]'); \
+                    CREATE INDEX docs_emb_hnsw ON docs USING hnsw (emb vector_cosine_ops);"
+        }),
+    );
+    assert!(!is_err, "vector setup failed: {setup}");
+
+    let (is_err, vs_cos) = mcp.tool(
+        "pgarbor_vector_search",
+        json!({
+            "table": "docs",
+            "vector_column": "emb",
+            "query_vector": [1.0, 0.0, 0.0],
+            "limit": 2,
+            "metric": "cosine",
+            "filter": "tag = 'db'",
+            "iterative_scan": "relaxed_order"
+        }),
+    );
+    assert!(!is_err, "cosine vector search failed: {vs_cos}");
+    assert_eq!(vs_cos["row_count"], 2);
+    assert_eq!(vs_cos["rows"][0][0], 1, "closest doc must be id=1: {vs_cos}");
+    assert_eq!(vs_cos["hybrid"], false);
+
+    let (is_err, vs_l2) = mcp.tool(
+        "pgarbor_vector_search",
+        json!({
+            "table": "public.docs",
+            "vector_column": "emb",
+            "query_vector": [0.0, 1.0, 0.0],
+            "limit": 1,
+            "metric": "l2"
+        }),
+    );
+    assert!(!is_err, "l2 vector search failed: {vs_l2}");
+    assert_eq!(vs_l2["rows"][0][0], 3, "closest l2 doc must be id=3: {vs_l2}");
+
+    let (is_err, vs_hybrid) = mcp.tool(
+        "pgarbor_vector_search",
+        json!({
+            "table": "docs",
+            "vector_column": "emb",
+            "query_vector": [1.0, 0.0, 0.0],
+            "limit": 4,
+            "metric": "cosine",
+            "text_column": "content",
+            "text_query": "hybrid bm25 rrf"
+        }),
+    );
+    assert!(!is_err, "hybrid vector search failed: {vs_hybrid}");
+    assert_eq!(vs_hybrid["hybrid"], true);
+    assert_eq!(vs_hybrid["row_count"], 4);
+    let col_names: Vec<&str> = vs_hybrid["columns"]
+        .as_array()
+        .expect("columns")
+        .iter()
+        .map(|c| c["name"].as_str().expect("col name"))
+        .collect();
+    assert!(
+        col_names.contains(&"distance") && col_names.contains(&"bm25_score") && col_names.contains(&"rrf_score"),
+        "expected hybrid score columns in {col_names:?}"
+    );
+
+    // Mutating filter must be rejected.
+    let (is_err, bad_filter) = mcp.tool(
+        "pgarbor_vector_search",
+        json!({
+            "table": "docs",
+            "vector_column": "emb",
+            "query_vector": [1.0, 0.0, 0.0],
+            "filter": "true; DROP TABLE docs"
+        }),
+    );
+    assert!(is_err, "mutating filter must fail: {bad_filter}");
+    assert_eq!(bad_filter["sqlstate"], "25006");
+
+    let (is_err, bad_kw) = mcp.tool(
+        "pgarbor_vector_search",
+        json!({
+            "table": "docs",
+            "vector_column": "emb",
+            "query_vector": [1.0, 0.0, 0.0],
+            "filter": "id IN (DELETE FROM docs RETURNING id)"
+        }),
+    );
+    assert!(is_err, "DELETE keyword in filter must fail: {bad_kw}");
+    assert_eq!(bad_kw["sqlstate"], "25006");
+
+    // 8c. pgarbor_branch_ephemeral_query: runs DDL/DML, captures results + diff, always deletes scratch branch.
+    let (is_err, before_list) = mcp.tool("pgarbor_branch_list", json!({}));
+    assert!(!is_err);
+    let before_count = before_list["branches"].as_array().expect("branches").len();
+
+    let (is_err, eph) = mcp.tool(
+        "pgarbor_branch_ephemeral_query",
+        json!({
+            "from": "main",
+            "sql": "CREATE TABLE sandbox_tbl (k int PRIMARY KEY, v text); INSERT INTO sandbox_tbl VALUES (42, 'ok'); SELECT k, v FROM sandbox_tbl"
+        }),
+    );
+    assert!(!is_err, "ephemeral query failed: {eph}");
+    assert_eq!(eph["deleted"], true);
+    assert_eq!(eph["base_branch"], "main");
+    assert_eq!(eph["rows"], json!([[42, "ok"]]));
+    assert!(
+        eph["diff"]["rendered"].as_str().unwrap_or("").contains("sandbox_tbl"),
+        "expected sandbox_tbl in ephemeral diff: {eph}"
+    );
+
+    // Scratch branch must be deleted and main must remain untouched.
+    let (is_err, after_list) = mcp.tool("pgarbor_branch_list", json!({}));
+    assert!(!is_err);
+    assert_eq!(
+        after_list["branches"].as_array().expect("branches").len(),
+        before_count,
+        "scratch branch leaked: {after_list}"
+    );
+    let (is_err, main_missing) = mcp.tool("pgarbor_query", json!({ "branch": "main", "sql": "SELECT * FROM sandbox_tbl" }));
+    assert!(is_err);
+    assert_eq!(main_missing["sqlstate"], "42P01");
+
+    // Even on SQL error, scratch branch must still be deleted.
+    let (is_err, eph_err) = mcp.tool(
+        "pgarbor_branch_ephemeral_query",
+        json!({ "sql": "SELECT * FROM nonexistent_sandbox" }),
+    );
+    assert!(is_err);
+    assert_eq!(eph_err["deleted"], true);
+    assert_eq!(eph_err["sqlstate"], "42P01");
+    let (is_err, after_err_list) = mcp.tool("pgarbor_branch_list", json!({}));
+    assert!(!is_err);
+    assert_eq!(after_err_list["branches"].as_array().expect("branches").len(), before_count);
+
     mcp.finish();
 
     // 9. Read-only mode enforcement.
@@ -220,6 +365,18 @@ fn mcp_end_to_end_lifecycle_tools_and_branching() {
     let (is_err, ro_reset) = ro.tool("pgarbor_branch_reset", json!({ "name": "feat", "to": "main" }));
     assert!(is_err, "read-only branch reset must fail: {ro_reset}");
     assert_eq!(ro_reset["sqlstate"], "25006");
+
+    let (is_err, ro_eph) = ro.tool("pgarbor_branch_ephemeral_query", json!({ "sql": "SELECT 1" }));
+    assert!(is_err, "read-only ephemeral branch query must fail: {ro_eph}");
+    assert_eq!(ro_eph["sqlstate"], "25006");
+
+    // Vector search stays allowed in read-only mode.
+    let (is_err, ro_vs) = ro.tool(
+        "pgarbor_vector_search",
+        json!({ "table": "docs", "vector_column": "emb", "query_vector": [1.0, 0.0, 0.0], "limit": 1 }),
+    );
+    assert!(!is_err, "read-only vector search should succeed: {ro_vs}");
+    assert_eq!(ro_vs["rows"][0][0], 1);
 
     ro.finish();
 }

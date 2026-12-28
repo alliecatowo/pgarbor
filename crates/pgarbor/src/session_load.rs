@@ -13,8 +13,8 @@ use crate::StatementResult;
 /// Libraries of a PostgreSQL 18 installation (besides the extensions in `CONTRIB_EXTENSIONS`) whose
 /// feature PGArbor does not have.
 const ABSENT_LIBRARIES: &[&str] = &[
-    "auth_delay", "auto_explain", "basebackup_to_shell", "basic_archive", "dict_snowball", "libpqwalreceiver",
-    "llvmjit", "passwordcheck", "pgoutput",
+    "auth_delay", "basebackup_to_shell", "basic_archive", "dict_snowball", "libpqwalreceiver",
+    "llvmjit", "passwordcheck",
 ];
 
 impl Session {
@@ -33,6 +33,14 @@ impl Session {
             for warning in self.guc.reserve_prefix("plpgsql") {
                 self.pending_notices.push(warning);
             }
+        } else if name == "auto_explain" {
+            for warning in self.guc.reserve_prefix("auto_explain") {
+                self.pending_notices.push(warning);
+            }
+        } else if name == "pgoutput" {
+            return Ok(StatementResult::Command { tag: "LOAD".into() });
+        } else if name == "pg_stat_statements" {
+            crate::pg_stat_statements::global().set_enabled(true);
         } else if ABSENT_LIBRARIES.contains(&name) || pgarbor_catalog::ddl::ext_misc::is_contrib_extension(name) {
             return Err(PgError::unimplemented("SQL-14", format!("LOAD '{file}'")));
         } else if names_a_file(file) {
