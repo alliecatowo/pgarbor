@@ -28,9 +28,9 @@ use crate::session_loop::SessionCtx;
 pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> WireResult<()> {
     // COPY shares the connection I/O through its channel. Never retain a RefCell borrow while the
     // session executes; the sink below runs only between statements.
-    let io = ctx.io.clone();
-    let copy = ctx.copy.clone();
-    let streamed = ctx.rows.clone();
+    let io = &ctx.io;
+    let copy = ctx.copy.as_ref();
+    let streamed = ctx.rows.as_ref();
     let reporter = &mut ctx.reporter;
     let mut transport_error = None;
     let prepared = std::cell::RefCell::new(None);
@@ -40,12 +40,18 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> Wir
         Ok(())
     }, |session, statement| {
         let sent = (|| {
-            io.borrow_mut().codec = session.text_codec()?;
-            if let Some(copy) = &copy {
-                copy.finish_statement(true, &io)?;
+            let codec = session.text_codec()?;
+            {
+                let mut io_ref = io.borrow_mut();
+                if io_ref.codec != codec {
+                    io_ref.codec = codec;
+                }
+            }
+            if let Some(copy) = copy {
+                copy.finish_statement(true, io)?;
             }
             let rows = prepared.borrow_mut().take().ok_or_else(|| WireError::Pg(PgError::internal("missing checked result")))?;
-            if streamed.as_ref().is_some_and(|s| s.borrow_mut().take_header_sent()) {
+            if streamed.is_some_and(|s| s.borrow_mut().take_header_sent()) {
                 // Its RowDescription and rows are on the way: only the end is left.
                 return crate::result_encode::send_streamed_end(&mut io.borrow_mut(), reporter, &statement);
             }
@@ -62,38 +68,42 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> Wir
             }
         }
     });
-    if let Some(sink) = &ctx.rows {
-        // A failed statement leaves its mark behind.
-        sink.borrow_mut().take_header_sent();
+    if out.error.is_some() || transport_error.is_some() {
+        if let Some(sink) = streamed {
+            // A failed statement leaves its mark behind.
+            sink.borrow_mut().take_header_sent();
+        }
     }
     if let Some(e) = transport_error {
         return Err(e);
     }
-    if let Some(copy) = &copy {
-        copy.finish_statement(false, &io)?;
+    if let Some(copy) = copy {
+        copy.finish_statement(false, io)?;
     }
 
-    ctx.io.borrow_mut().codec = session.text_codec()?;
+    let codec = session.text_codec()?;
+    let mut io_ref = io.borrow_mut();
+    if io_ref.codec != codec {
+        io_ref.codec = codec;
+    }
     if let Some(err) = &out.error {
-        let mut io = ctx.io.borrow_mut();
         if matches!(err.severity, Severity::Fatal | Severity::Panic) {
-            crate::result_encode::send_notices(&mut io, &out.error_notices)?;
+            crate::result_encode::send_notices(&mut io_ref, &out.error_notices)?;
             return Err(WireError::Pg(err.clone()));
         }
         crate::result_encode::send_error_cycle(
-            &mut io,
-            &mut ctx.reporter,
+            &mut io_ref,
+            reporter,
             &out.error_notices,
             err,
             &out.error_param_status,
         )?;
-        if let Some(copy) = &copy {
+        if let Some(copy) = copy {
             copy.check_sync()?;
         }
     }
 
-    let mut io = ctx.io.borrow_mut();
     crate::logical_repl::after_sql_statement(ctx.shared, session, before_head, sql);
-    crate::notify_out::queue(&mut io, session)?;
-    crate::result_encode::finish_cycle(&mut io, &mut ctx.reporter, out.status)
+    crate::notify_out::queue(&mut io_ref, session)?;
+    crate::result_encode::finish_cycle(&mut io_ref, reporter, out.status)
 }

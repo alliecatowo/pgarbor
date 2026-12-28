@@ -37,12 +37,22 @@ pub fn parse_simple(sql: &str) -> Result<Vec<SimpleStatement>> {
 
 /// [`parse_simple`] under the session's lexing settings; lexer warnings are appended to `warnings`.
 pub fn parse_simple_client(sql: &str, lexing: Lexing, warnings: &mut Vec<PgError>) -> Result<Vec<SimpleStatement>> {
+    if let Some(stmts) = try_fast_parse_simple(sql, lexing) {
+        return Ok(stmts);
+    }
     let src = Arc::new(SourceMap::new(sql).with_encoding(lexing.encoding));
     let tokens = tokenize_client(sql, &src, lexing, warnings)?;
-    let mut staged = Vec::new();
-    for (start, end) in split_statements(&tokens) {
-        let cmd = bare_word(&tokens[start].token);
-        let Some(cmd @ ("DECLARE" | "FETCH" | "MOVE" | "CLOSE")) = cmd.as_deref() else {
+    let ranges = split_statements(&tokens);
+    if ranges.len() == 1 {
+        let (start, end) = ranges[0];
+        if cursor_command(&tokens[start].token).is_none() {
+            let raw = stage_statement(&src, &tokens, start, end)?.finish(&src, 0)?;
+            return Ok(vec![SimpleStatement::Ordinary(raw)]);
+        }
+    }
+    let mut staged = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        let Some(cmd) = cursor_command(&tokens[start].token) else {
             staged.push(StagedSimple::Ordinary(stage_statement(&src, &tokens, start, end)?));
             continue;
         };
@@ -81,11 +91,546 @@ pub fn parse_simple_client(sql: &str, lexing: Lexing, warnings: &mut Vec<PgError
     }).collect()
 }
 
+#[inline]
+fn is_kw(token: &Token, kw: &str) -> bool {
+    matches!(token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(kw))
+}
+
+#[inline]
+fn cursor_command(token: &Token) -> Option<&'static str> {
+    let Token::Word(w) = token else { return None };
+    if w.quote_style.is_some() {
+        return None;
+    }
+    if w.value.eq_ignore_ascii_case("DECLARE") {
+        Some("DECLARE")
+    } else if w.value.eq_ignore_ascii_case("FETCH") {
+        Some("FETCH")
+    } else if w.value.eq_ignore_ascii_case("MOVE") {
+        Some("MOVE")
+    } else if w.value.eq_ignore_ascii_case("CLOSE") {
+        Some("CLOSE")
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn first_significant_is_explain(tokens: &[TokenWithSpan], start: usize, end: usize) -> bool {
+    tokens[start..end]
+        .iter()
+        .find(|t| !matches!(t.token, Token::Whitespace(_)))
+        .is_some_and(|t| is_kw(&t.token, "EXPLAIN"))
+}
+
+// ---------------------------------------------------------------------------
+// Zero-tokenizer, zero-sqlparser fast path for trivial ASCII single-line DML,
+// point SELECTs, and bare BEGIN/COMMIT/ROLLBACK. Falls back to the full parser
+// on any deviation, guaranteeing identical ASTs and PostgreSQL diagnostics.
+// ---------------------------------------------------------------------------
+
+struct FastCursor<'a> {
+    sql: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> FastCursor<'a> {
+    #[inline]
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b' ' | b'\t') {
+            self.pos += 1;
+        }
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    #[inline]
+    fn span(&self, start: usize, end: usize) -> Span {
+        Span::new(
+            sqlparser::tokenizer::Location::new(1, (start + 1) as u64),
+            sqlparser::tokenizer::Location::new(1, (end + 1) as u64),
+        )
+    }
+
+    #[inline]
+    fn eat_byte(&mut self, b: u8) -> Option<Span> {
+        self.skip_ws();
+        if self.peek() == Some(b) {
+            let start = self.pos;
+            self.pos += 1;
+            Some(self.span(start, self.pos))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn eat_kw(&mut self, kw: &str) -> Option<(usize, usize)> {
+        self.skip_ws();
+        let kb = kw.as_bytes();
+        let end = self.pos + kb.len();
+        if end > self.bytes.len() {
+            return None;
+        }
+        if !self.bytes[self.pos..end].eq_ignore_ascii_case(kb) {
+            return None;
+        }
+        if end < self.bytes.len()
+            && (self.bytes[end].is_ascii_alphanumeric() || self.bytes[end] == b'_' || self.bytes[end] == b'$')
+        {
+            return None;
+        }
+        let start = self.pos;
+        self.pos = end;
+        Some((start, end))
+    }
+
+    #[inline]
+    fn kw_attached(&self, start: usize, end: usize, keyword: sqlparser::keywords::Keyword) -> sqlparser::ast::helpers::attached_token::AttachedToken {
+        let tok = Token::Word(sqlparser::tokenizer::Word {
+            value: self.sql[start..end].to_string(),
+            quote_style: None,
+            keyword,
+        });
+        sqlparser::ast::helpers::attached_token::AttachedToken::from(
+            TokenWithSpan::new(tok, self.span(start, end)),
+        )
+    }
+
+    #[inline]
+    fn ch_attached(&self, ch_span: Span, tok: Token) -> sqlparser::ast::helpers::attached_token::AttachedToken {
+        sqlparser::ast::helpers::attached_token::AttachedToken::from(TokenWithSpan::new(tok, ch_span))
+    }
+
+    #[inline]
+    fn parse_ident(&mut self) -> Option<sqlparser::ast::Ident> {
+        self.skip_ws();
+        let start = self.pos;
+        let first = *self.bytes.get(start)?;
+        if !(first.is_ascii_alphabetic() || first == b'_') {
+            return None;
+        }
+        let mut i = start + 1;
+        while i < self.bytes.len() && (self.bytes[i].is_ascii_alphanumeric() || self.bytes[i] == b'_') {
+            i += 1;
+        }
+        // Reject `$` (dollar-quoted or PG ident continuation), `.` (schema qualified), or > 63 bytes.
+        let len = i - start;
+        if len == 0 || len > 63 {
+            return None;
+        }
+        if i < self.bytes.len() && matches!(self.bytes[i], b'$' | b'.' | b'\'') {
+            return None;
+        }
+        let mut lower = [0u8; 63];
+        for (dst, &src_b) in lower.iter_mut().zip(&self.bytes[start..i]) {
+            *dst = src_b.to_ascii_lowercase();
+        }
+        let lower_str = std::str::from_utf8(&lower[..len]).ok()?;
+        if len > 17
+            || (strict_check::NON_COLID_KEYWORDS.binary_search(&lower_str).is_err()
+                && !matches!(
+                    lower_str,
+                    "set" | "values" | "row" | "rows" | "update" | "insert" | "delete"
+                        | "begin" | "commit" | "rollback" | "merge" | "interval"
+                        | "only" | "returning" | "overriding" | "conflict" | "system"
+                        | "local" | "global" | "next" | "prior" | "first" | "last"
+                        | "default" | "current" | "top" | "prewhere" | "qualify" | "window"
+                ))
+        {
+            self.pos = i;
+            Some(sqlparser::ast::Ident {
+                value: self.sql[start..i].to_string(),
+                quote_style: None,
+                span: self.span(start, i),
+            })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn parse_literal(&mut self) -> Option<sqlparser::ast::Expr> {
+        self.skip_ws();
+        let start = self.pos;
+        let first = *self.bytes.get(start)?;
+        if first == b'\'' {
+            let mut i = start + 1;
+            while i < self.bytes.len() {
+                let b = self.bytes[i];
+                if b == b'\'' {
+                    // Reject doubled quotes (`''`) and keep trivial literals only.
+                    if self.bytes.get(i + 1) == Some(&b'\'') {
+                        return None;
+                    }
+                    let val = self.sql[start + 1..i].to_string();
+                    let end = i + 1;
+                    self.pos = end;
+                    return Some(sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
+                        value: sqlparser::ast::Value::SingleQuotedString(val),
+                        span: self.span(start, end),
+                    }));
+                }
+                if b < 0x20 || b >= 0x7f || b == b'\\' {
+                    return None;
+                }
+                i += 1;
+            }
+            None
+        } else if first.is_ascii_digit() {
+            let mut i = start + 1;
+            while i < self.bytes.len() && self.bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            // Reject leading zeros (except "0"), floats, hex, trailing letters/operators.
+            let len = i - start;
+            if len > 18 || (len > 1 && first == b'0') {
+                return None;
+            }
+            if i < self.bytes.len()
+                && (self.bytes[i].is_ascii_alphabetic() || matches!(self.bytes[i], b'.' | b'_' | b'$'))
+            {
+                return None;
+            }
+            let val = self.sql[start..i].to_string();
+            self.pos = i;
+            Some(sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
+                value: sqlparser::ast::Value::Number(val, false),
+                span: self.span(start, i),
+            }))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn at_stmt_end(&mut self) -> bool {
+        self.skip_ws();
+        self.pos >= self.bytes.len() || self.bytes[self.pos] == b';'
+    }
+
+    #[inline]
+    fn plain_table_factor(&self, table: sqlparser::ast::Ident) -> sqlparser::ast::TableWithJoins {
+        sqlparser::ast::TableWithJoins {
+            relation: sqlparser::ast::TableFactor::Table {
+                name: sqlparser::ast::ObjectName::from(vec![table]),
+                alias: None,
+                args: None,
+                with_hints: Vec::new(),
+                version: None,
+                with_ordinality: false,
+                partitions: Vec::new(),
+                json_path: None,
+                sample: None,
+                index_hints: Vec::new(),
+            },
+            joins: Vec::new(),
+        }
+    }
+
+    fn parse_one_stmt(&mut self) -> Option<(usize, usize, Statement)> {
+        self.skip_ws();
+        let stmt_start = self.pos;
+        let b = self.bytes.get(stmt_start)?.to_ascii_uppercase();
+        let stmt = match b {
+            b'I' => self.parse_insert()?,
+            b'U' => self.parse_update()?,
+            b'S' => self.parse_select()?,
+            b'B' => {
+                self.eat_kw("BEGIN")?;
+                Statement::StartTransaction {
+                    modes: Vec::new(),
+                    begin: true,
+                    transaction: None,
+                    modifier: None,
+                    statements: Vec::new(),
+                    exception: None,
+                    has_end_keyword: false,
+                }
+            }
+            b'C' => {
+                self.eat_kw("COMMIT")?;
+                Statement::Commit { chain: false, end: false, modifier: None }
+            }
+            b'R' => {
+                self.eat_kw("ROLLBACK")?;
+                Statement::Rollback { chain: false, savepoint: None }
+            }
+            _ => return None,
+        };
+        let stmt_end = self.pos;
+        if !self.at_stmt_end() {
+            return None;
+        }
+        Some((stmt_start, stmt_end, stmt))
+    }
+
+    fn parse_insert(&mut self) -> Option<Statement> {
+        let (is, ie) = self.eat_kw("INSERT")?;
+        self.eat_kw("INTO")?;
+        let table = self.parse_ident()?;
+        let mut columns = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'(') {
+            self.pos += 1;
+            loop {
+                columns.push(sqlparser::ast::ObjectName::from(vec![self.parse_ident()?]));
+                if self.eat_byte(b',').is_some() {
+                    continue;
+                }
+                self.eat_byte(b')')?;
+                break;
+            }
+        }
+        self.eat_kw("VALUES")?;
+        let lparen = self.eat_byte(b'(')?;
+        let mut row = Vec::new();
+        let rparen = loop {
+            row.push(self.parse_literal()?);
+            if self.eat_byte(b',').is_some() {
+                continue;
+            }
+            break self.eat_byte(b')')?;
+        };
+        let values = sqlparser::ast::Values {
+            explicit_row: false,
+            value_keyword: false,
+            rows: vec![sqlparser::ast::Parens {
+                opening_token: self.ch_attached(lparen, Token::LParen),
+                content: row,
+                closing_token: self.ch_attached(rparen, Token::RParen),
+            }],
+        };
+        let query = sqlparser::ast::Query {
+            with: None,
+            body: Box::new(sqlparser::ast::SetExpr::Values(values)),
+            order_by: None,
+            limit_clause: None,
+            fetch: None,
+            locks: Vec::new(),
+            for_clause: None,
+            settings: None,
+            format_clause: None,
+            pipe_operators: Vec::new(),
+        };
+        Some(Statement::Insert(sqlparser::ast::Insert {
+            insert_token: self.kw_attached(is, ie, sqlparser::keywords::Keyword::INSERT),
+            optimizer_hints: Vec::new(),
+            or: None,
+            ignore: false,
+            into: true,
+            table: sqlparser::ast::TableObject::TableName(sqlparser::ast::ObjectName::from(vec![table])),
+            table_alias: None,
+            columns,
+            overwrite: false,
+            source: Some(Box::new(query)),
+            assignments: Vec::new(),
+            partitioned: None,
+            after_columns: Vec::new(),
+            has_table_keyword: false,
+            on: None,
+            returning: None,
+            output: None,
+            replace_into: false,
+            priority: None,
+            insert_alias: None,
+            settings: None,
+            format_clause: None,
+            multi_table_insert_type: None,
+            multi_table_into_clauses: Vec::new(),
+            multi_table_when_clauses: Vec::new(),
+            multi_table_else_clause: None,
+        }))
+    }
+
+    fn parse_update(&mut self) -> Option<Statement> {
+        let (us, ue) = self.eat_kw("UPDATE")?;
+        let table = self.parse_ident()?;
+        self.eat_kw("SET")?;
+        let mut assignments = Vec::new();
+        loop {
+            let col = self.parse_ident()?;
+            self.eat_byte(b'=')?;
+            let val = self.parse_literal()?;
+            assignments.push(sqlparser::ast::Assignment {
+                target: sqlparser::ast::AssignmentTarget::ColumnName(sqlparser::ast::ObjectName::from(vec![col])),
+                value: val,
+            });
+            if self.eat_byte(b',').is_some() {
+                continue;
+            }
+            break;
+        }
+        self.eat_kw("WHERE")?;
+        let where_col = self.parse_ident()?;
+        self.eat_byte(b'=')?;
+        let where_val = self.parse_literal()?;
+        Some(Statement::Update(sqlparser::ast::Update {
+            update_token: self.kw_attached(us, ue, sqlparser::keywords::Keyword::UPDATE),
+            optimizer_hints: Vec::new(),
+            table: self.plain_table_factor(table),
+            assignments,
+            from: None,
+            selection: Some(sqlparser::ast::Expr::BinaryOp {
+                left: Box::new(sqlparser::ast::Expr::Identifier(where_col)),
+                op: sqlparser::ast::BinaryOperator::Eq,
+                right: Box::new(where_val),
+            }),
+            returning: None,
+            output: None,
+            or: None,
+            order_by: Vec::new(),
+            limit: None,
+        }))
+    }
+
+    fn parse_select(&mut self) -> Option<Statement> {
+        let (ss, se) = self.eat_kw("SELECT")?;
+        let mut projection = Vec::new();
+        loop {
+            let col = self.parse_ident()?;
+            projection.push(sqlparser::ast::SelectItem::UnnamedExpr(sqlparser::ast::Expr::Identifier(col)));
+            if self.eat_byte(b',').is_some() {
+                continue;
+            }
+            break;
+        }
+        self.eat_kw("FROM")?;
+        let table = self.parse_ident()?;
+        self.eat_kw("WHERE")?;
+        let where_col = self.parse_ident()?;
+        self.eat_byte(b'=')?;
+        let where_val = self.parse_literal()?;
+        let select = sqlparser::ast::Select {
+            select_token: self.kw_attached(ss, se, sqlparser::keywords::Keyword::SELECT),
+            optimizer_hints: Vec::new(),
+            distinct: None,
+            select_modifiers: None,
+            top: None,
+            top_before_distinct: false,
+            projection,
+            exclude: None,
+            into: None,
+            from: vec![self.plain_table_factor(table)],
+            lateral_views: Vec::new(),
+            prewhere: None,
+            selection: Some(sqlparser::ast::Expr::BinaryOp {
+                left: Box::new(sqlparser::ast::Expr::Identifier(where_col)),
+                op: sqlparser::ast::BinaryOperator::Eq,
+                right: Box::new(where_val),
+            }),
+            connect_by: Vec::new(),
+            group_by: sqlparser::ast::GroupByExpr::Expressions(Vec::new(), Vec::new()),
+            cluster_by: Vec::new(),
+            distribute_by: Vec::new(),
+            sort_by: Vec::new(),
+            having: None,
+            named_window: Vec::new(),
+            qualify: None,
+            window_before_qualify: false,
+            value_table_mode: None,
+            flavor: sqlparser::ast::SelectFlavor::Standard,
+        };
+        Some(Statement::Query(Box::new(sqlparser::ast::Query {
+            with: None,
+            body: Box::new(sqlparser::ast::SetExpr::Select(Box::new(select))),
+            order_by: None,
+            limit_clause: None,
+            fetch: None,
+            locks: Vec::new(),
+            for_clause: None,
+            settings: None,
+            format_clause: None,
+            pipe_operators: Vec::new(),
+        })))
+    }
+}
+
+fn try_fast_parse_simple(sql: &str, lexing: Lexing) -> Option<Vec<SimpleStatement>> {
+    if !lexing.standard_conforming_strings || lexing.encoding != pgarbor_types::text::encoding::UTF8 {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    // Every byte accepted by FastCursor is printable ASCII (plus space/tab), guaranteeing exact
+    // Location(1, byte_offset + 1) parity and zero encoding/escape/comment/newline edge cases.
+    let mut c = FastCursor { sql, bytes, pos: 0 };
+    c.skip_ws();
+    while c.peek() == Some(b';') {
+        c.pos += 1;
+        c.skip_ws();
+    }
+    if c.pos >= bytes.len() {
+        return None;
+    }
+    let first = c.parse_one_stmt()?;
+    c.skip_ws();
+    while c.peek() == Some(b';') {
+        c.pos += 1;
+        c.skip_ws();
+    }
+    let make_raw = |src: &Arc<SourceMap>, index: usize, (byte_start, byte_end, stmt): (usize, usize, Statement)| {
+        SimpleStatement::Ordinary(RawStatement {
+            parsed: Parsed::Ast(Box::new(stmt)),
+            text: sql[byte_start..byte_end].to_string(),
+            identity_groups: Vec::new(),
+            fk_set_groups: Vec::new(),
+            view_trailer: None,
+            index_opclass_opts: Vec::new(),
+            overriding: None,
+            cte_overriding: Vec::new(),
+            table_layout: None,
+            schema_elements: Vec::new(),
+            explained_cursor: None,
+            byte_start,
+            byte_end,
+            pos: (byte_start + 1) as u32,
+            index,
+            source: Arc::clone(src),
+        })
+    };
+    if c.pos >= bytes.len() {
+        let src = Arc::new(SourceMap::new(sql).with_encoding(lexing.encoding));
+        return Some(vec![make_raw(&src, 0, first)]);
+    }
+    let mut parsed_list = vec![first];
+    loop {
+        if c.pos >= bytes.len() {
+            break;
+        }
+        parsed_list.push(c.parse_one_stmt()?);
+        c.skip_ws();
+        if c.pos < bytes.len() {
+            if bytes[c.pos] != b';' {
+                return None;
+            }
+            while c.peek() == Some(b';') || matches!(c.peek(), Some(b' ' | b'\t')) {
+                c.pos += 1;
+            }
+        }
+    }
+    let src = Arc::new(SourceMap::new(sql).with_encoding(lexing.encoding));
+    let mut out = Vec::with_capacity(parsed_list.len());
+    for (index, item) in parsed_list.into_iter().enumerate() {
+        out.push(make_raw(&src, index, item));
+    }
+    Some(out)
+}
+
 /// PG `ExplainableStmt`: after `EXPLAIN [options]` only a query, DML, DECLARE, CREATE TABLE AS / MATERIALIZED
 /// VIEW, REFRESH or EXECUTE may follow. Any other word is a syntax error at that word (`EXPLAIN PREPARE
 /// TRANSACTION 'x'` and `EXPLAIN COMMIT PREPARED 'x'` fail at PREPARE and COMMIT). `None` when the statement
 /// is not an EXPLAIN or its body can be explained.
 pub(super) fn explain_grammar_error(src: &SourceMap, tokens: &[TokenWithSpan], start: usize, end: usize) -> Option<PgError> {
+    if !first_significant_is_explain(tokens, start, end) {
+        return None;
+    }
     let sig: VecDeque<usize> = (start..end).filter(|&i| !matches!(tokens[i].token, Token::Whitespace(_))).collect();
     let mut p = Header { src, tokens, indices: sig, end };
     if !p.eat("EXPLAIN") {
@@ -129,6 +674,9 @@ pub(super) fn stage_explained(
     start: usize,
     end: usize,
 ) -> Result<Option<Staged>> {
+    if !first_significant_is_explain(tokens, start, end) {
+        return Ok(None);
+    }
     let sig: VecDeque<usize> = (start..end).filter(|&i| !matches!(tokens[i].token, Token::Whitespace(_))).collect();
     let mut p = Header { src, tokens, indices: sig, end };
     if !p.eat("EXPLAIN") {
@@ -190,7 +738,7 @@ impl Header<'_> {
     }
 
     fn eat(&mut self, word: &str) -> bool {
-        if self.peek().and_then(bare_word).as_deref() != Some(word) { return false; }
+        if !self.peek().is_some_and(|t| is_kw(t, word)) { return false; }
         self.indices.pop_front();
         true
     }
@@ -255,8 +803,9 @@ impl Header<'_> {
         if (hold || self.eat("WITHOUT")) && !self.eat("HOLD") { return Err(self.error()); }
         if !self.eat("FOR") { return Err(self.error()); }
         let start = self.indices.front().copied().ok_or_else(|| self.error())?;
-        if !matches!(self.peek().and_then(bare_word).as_deref(), Some("SELECT" | "VALUES" | "TABLE" | "WITH"))
-            && !matches!(self.peek(), Some(Token::LParen)) {
+        if !self.peek().is_some_and(|t| {
+            is_kw(t, "SELECT") || is_kw(t, "VALUES") || is_kw(t, "TABLE") || is_kw(t, "WITH")
+        }) && !matches!(self.peek(), Some(Token::LParen)) {
             return Err(self.error());
         }
         let lock = self.locks();
@@ -289,14 +838,18 @@ impl Header<'_> {
 
     /// Strength of the first row-locking clause at any query level.
     fn locks(&self) -> Option<&'static str> {
-        let word = |i: usize| self.indices.get(i).and_then(|&at| bare_word(&self.tokens[at].token));
-        (0..self.indices.len()).filter(|&i| word(i).as_deref() == Some("FOR")).find_map(|i| {
-            match (word(i + 1).as_deref(), word(i + 2).as_deref(), word(i + 3).as_deref()) {
-                (Some("UPDATE"), ..) => Some("UPDATE"),
-                (Some("SHARE"), ..) => Some("SHARE"),
-                (Some("KEY"), Some("SHARE"), _) => Some("KEY SHARE"),
-                (Some("NO"), Some("KEY"), Some("UPDATE")) => Some("NO KEY UPDATE"),
-                _ => None,
+        let kw_eq = |i: usize, kw: &str| self.indices.get(i).is_some_and(|&at| is_kw(&self.tokens[at].token, kw));
+        (0..self.indices.len()).filter(|&i| kw_eq(i, "FOR")).find_map(|i| {
+            if kw_eq(i + 1, "UPDATE") {
+                Some("UPDATE")
+            } else if kw_eq(i + 1, "SHARE") {
+                Some("SHARE")
+            } else if kw_eq(i + 1, "KEY") && kw_eq(i + 2, "SHARE") {
+                Some("KEY SHARE")
+            } else if kw_eq(i + 1, "NO") && kw_eq(i + 2, "KEY") && kw_eq(i + 3, "UPDATE") {
+                Some("NO KEY UPDATE")
+            } else {
+                None
             }
         })
     }
@@ -450,5 +1003,85 @@ mod declare_option_tests {
             .expect("parses");
         assert!(matches!(&batch[0], SimpleStatement::Declare { binary: true, scroll: None, .. }));
         assert!(matches!(&batch[1], SimpleStatement::Declare { binary: false, scroll: Some(false), .. }));
+    }
+
+    #[test]
+    fn fast_simple_parse_matches_full_parser_exactly() {
+        // Guarantee NON_COLID_KEYWORDS is strictly sorted lowercase for binary_search.
+        assert!(
+            strict_check::NON_COLID_KEYWORDS.windows(2).all(|w| w[0] < w[1]),
+            "NON_COLID_KEYWORDS must be sorted"
+        );
+        let slow_parse = |sql: &str| -> Vec<RawStatement> {
+            let mut warnings = Vec::new();
+            let lexing = Lexing::default();
+            let src = Arc::new(SourceMap::new(sql).with_encoding(lexing.encoding));
+            let tokens = tokenize_client(sql, &src, lexing, &mut warnings).expect("slow tokenize");
+            let ranges = split_statements(&tokens);
+            let mut staged = Vec::with_capacity(ranges.len());
+            for (s, e) in ranges {
+                staged.push(stage_statement(&src, &tokens, s, e).expect("slow stage"));
+            }
+            staged
+                .into_iter()
+                .enumerate()
+                .map(|(i, st)| st.finish(&src, i).expect("slow finish"))
+                .collect()
+        };
+        for sql in [
+            "INSERT INTO bench_bulk VALUES (0, 'payload-00000000')",
+            "insert into bench_ser (v) values (42);",
+            "INSERT INTO t (a, b) VALUES (123, 'hello world');",
+            "UPDATE bench_kv SET v = 'u-5-1234' WHERE id = 5234",
+            "update bench_kv set a = 1, b = 'ok', data = 'x', name = 'n', value = 7 where id = 0;",
+            "SELECT v FROM bench_kv WHERE id = 5234",
+            "select a, b, id, v, items, key, text from tbl_1 where id = 99;",
+            "BEGIN; INSERT INTO bench_bulk VALUES (1, 'x'); COMMIT; ROLLBACK;",
+            "  ;  BEGIN ; INSERT INTO t VALUES (1, 'a') ; COMMIT ;  ",
+        ] {
+            let fast = try_fast_parse_simple(sql, Lexing::default())
+                .expect(sql)
+                .into_iter()
+                .map(|s| match s {
+                    SimpleStatement::Ordinary(r) => r,
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect::<Vec<_>>();
+            let slow = slow_parse(sql);
+            assert_eq!(fast.len(), slow.len(), "len mismatch for {sql}");
+            for (f, s) in fast.iter().zip(slow.iter()) {
+                assert_eq!(f, s, "RawStatement mismatch for {sql}");
+                assert_eq!(format!("{f:?}"), format!("{s:?}"), "Debug/span mismatch for {sql}");
+            }
+        }
+        // Must fall back cleanly on any non-trivial syntax, keyword ident, escape, or non-SCS.
+        for sql in [
+            "",
+            "; ;",
+            "SELECT * FROM t WHERE id = 1",
+            "SELECT v FROM t WHERE id = -1",
+            "SELECT v FROM t WHERE id = 01",
+            "SELECT v FROM t WHERE id = 1.0",
+            "SELECT v FROM t WHERE id = 1234567890123456789",
+            "SELECT v FROM t WHERE v = E'abc'",
+            "SELECT v FROM t WHERE v = 'a''b'",
+            "SELECT v FROM t WHERE v = 'a\\b'",
+            "SELECT v FROM t WHERE v = 'café'",
+            "SELECT v FROM t WHERE id = 1\n",
+            "SELECT user FROM t WHERE id = 1",
+            "SELECT v FROM public.t WHERE id = 1",
+            "INSERT INTO t VALUES (1, 'a'), (2, 'b')",
+            "INSERT INTO t VALUES (1, NULL)",
+            "UPDATE t SET v = 'a'",
+            "UPDATE t SET v = 'a' WHERE id = 1 RETURNING v",
+            "SELECT v FROM t WHERE id = 1; DROP TABLE t",
+            "BEGIN WORK",
+            "COMMIT AND CHAIN",
+            "ROLLBACK TO p",
+        ] {
+            assert!(try_fast_parse_simple(sql, Lexing::default()).is_none(), "should fallback: {sql}");
+        }
+        let non_scs = Lexing { standard_conforming_strings: false, ..Lexing::default() };
+        assert!(try_fast_parse_simple("SELECT v FROM t WHERE id = 1", non_scs).is_none());
     }
 }
