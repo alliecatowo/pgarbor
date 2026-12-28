@@ -44,7 +44,7 @@ export default async function Home() {
           </h1>
           <p className="lede">
             {free
-              ? "Create a database, test a migration on a branch and take every branch home in one file. Start free with 1 MiB of private cloud storage."
+              ? "Create a database, test a migration on a branch and take every branch home in one file. Start free with a private 1 MiB database and two previous saves."
               : "One file for your data and every branch. Try a migration, give an agent its own copy, and take the exact result home."}
           </p>
           <div className="actions">

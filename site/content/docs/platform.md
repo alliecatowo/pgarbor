@@ -14,9 +14,17 @@ weight = 18
 
 The pilot accepts up to 100 accounts. Each account can store one project of up to 1 MiB. No card or automatic charges. Use the download button to keep your own .pga backup. For larger files, use the [local editor](/console?local=1) or [CLI](/install).
 
+### Recover a cloud save
+
+Open **Projects → Save history** to download or restore either of the two previous saves. History starts with the next change to your cloud file. Saving identical bytes leaves history unchanged. Each version contains the whole database, including all branches and snapshots. A dropped table or deleted row can still exist in an earlier save.
+
+**Restore** replaces the entire cloud database and puts the displaced version first in history. Restore that first entry to undo the change. The oldest entry can expire during a restore. Download any version you want to keep first. Reopen the database in other tabs before editing again. Stale tabs cannot overwrite the restored version.
+
+History shares storage with your project. Keep a separate local backup for longer retention or recovery after deletion.
+
 **Account security.** Return to **Projects** after saving. Open **Account security** to add or remove a passkey, review session start and expiry times, or sign out other sessions. Changing your password requires the current password and signs out other sessions. Registered passkeys still work after a password change. Remove any you no longer control. Signing out cannot erase a database already loaded in another browser.
 
-**Data and deletion.** Requests pass through Vercel to a Cloudflare Worker. Cloudflare D1 stores account details, password hashes, passkey registrations, session information and the saved database. Do not upload sensitive or production data. **Delete cloud copy** removes the active database. **Delete account** requires your password and removes the account and associated project. Provider backups and logs can outlive deletion. Previously downloaded copies remain on your devices.
+**Data and deletion.** Requests pass through Vercel to a Cloudflare Worker. Cloudflare D1 stores account details, password hashes, passkey registrations, session information and the saved database. Do not upload sensitive or production data. **Delete cloud copy** removes the active database and its save history. **Delete account** requires your password and removes the account and associated project. Provider backups and logs can outlive deletion. Previously downloaded copies remain on your devices.
 
 ## One change, four environments
 
