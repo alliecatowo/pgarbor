@@ -28,6 +28,7 @@ type Connection = {
   expires: number;
   previews: number;
   queries: number;
+  preview_checks: number;
 };
 export function GithubAccess({
   owner,
@@ -41,6 +42,7 @@ export function GithubAccess({
   const [connections, set] = useState<Connection[]>();
   const [adding, add] = useState(false);
   const [previews, allowPreviews] = useState(true);
+  const [checks, allowChecks] = useState(false);
   const [queries, allowQueries] = useState(false);
   const [busy, lock] = useState(false);
   const [open, toggle] = useState(false);
@@ -57,6 +59,7 @@ export function GithubAccess({
   function reset() {
     add(false);
     allowQueries(false);
+    allowChecks(false);
     allowPreviews(true);
   }
   const headers = {
@@ -180,6 +183,9 @@ export function GithubAccess({
                               PR previews
                             </span>
                           )}
+                          {!!c.preview_checks && (
+                            <span>Preview SQL checks</span>
+                          )}
                           {!!c.queries && (
                             <span className="inline-flex items-center gap-1 rounded bg-amber-50 px-2 py-1 text-xs font-medium text-amber-900">
                               <Database size={14} />
@@ -288,7 +294,12 @@ export function GithubAccess({
                     e.currentTarget.querySelector<HTMLInputElement>(
                       "input[type=password]",
                     )!.value = "";
-                    void sync("POST", { ...data, queries, previews });
+                    void sync("POST", {
+                      ...data,
+                      queries,
+                      previews,
+                      preview_checks: previews && checks,
+                    });
                   }}
                 >
                   <label>
@@ -337,13 +348,30 @@ export function GithubAccess({
                       <input
                         type="checkbox"
                         checked={previews}
-                        onChange={(e) => allowPreviews(e.target.checked)}
+                        onChange={(e) => {
+                          allowPreviews(e.target.checked);
+                          if (!e.target.checked) allowChecks(false);
+                        }}
                         className="mt-1 self-start"
                       />
                       <span>
                         <b className="block">PR previews</b>Create and retire
                         copies for this repository. The workflow receives a
                         private link and cannot query data.
+                      </span>
+                    </label>
+                    <label className="flex gap-3 rounded-lg border p-3 has-checked:border-amber-600">
+                      <input
+                        type="checkbox"
+                        checked={previews && checks}
+                        disabled={!previews}
+                        onChange={(e) => allowChecks(e.target.checked)}
+                        className="mt-1 self-start"
+                      />
+                      <span>
+                        <b className="block">Preview SQL checks</b>Let trusted
+                        jobs on main read this repository’s PR copies. Changes
+                        are discarded. Protect the pgarbor-cloud environment.
                       </span>
                     </label>
                     <label className="flex gap-3 rounded-lg border p-3 has-checked:border-amber-600">

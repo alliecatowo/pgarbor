@@ -75,6 +75,7 @@ export async function previews(request, env, owner) {
     const { results } = await db
       .prepare(
         `SELECT id,name,repository,source_revision,revision,length(image) bytes,expires,receipt,
+        (SELECT g.id FROM github_access g WHERE g.id=live_preview.connection AND g.preview_checks=1) check_connection,
         (SELECT count(*) FROM preview_sql_key k WHERE k.preview=live_preview.id AND k.expires>unixepoch()) token_count
         FROM live_preview WHERE owner=? ORDER BY expires,id`,
       )

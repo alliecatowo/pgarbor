@@ -13,7 +13,7 @@ const uuid = (value) =>
   typeof value === "string" &&
   /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
 export const connectionSQL =
-  "SELECT id,repository,repository_id,repository_owner_id,expires,previews,queries FROM github_access WHERE owner=? AND expires>unixepoch() ORDER BY expires,id";
+  "SELECT id,repository,repository_id,repository_owner_id,expires,previews,queries,preview_checks FROM github_access WHERE owner=? AND expires>unixepoch() ORDER BY expires,id";
 export const consumeSQL =
   "INSERT INTO github_delivery(connection,token_id,expires) SELECT id,?,? FROM github_access WHERE id=? AND expires>unixepoch() AND (SELECT count(*) FROM github_delivery WHERE connection=github_access.id)<240 ON CONFLICT DO NOTHING RETURNING connection";
 export async function manage(request, db, owner, auth) {
@@ -43,6 +43,9 @@ export async function manage(request, db, owner, auth) {
   if (
     request.method !== "POST" ||
     (!queries && !previews) ||
+    (body?.preview_checks !== undefined &&
+      typeof body.preview_checks !== "boolean") ||
+    (body?.preview_checks && !previews) ||
     !body ||
     (body.queries !== undefined && typeof body.queries !== "boolean") ||
     (body.previews !== undefined &&
@@ -77,8 +80,8 @@ export async function manage(request, db, owner, auth) {
       .bind(owner),
     db
       .prepare(
-        `INSERT INTO github_access(owner,id,repository,repository_id,repository_owner_id,previews,queries)
-      SELECT owner,?,?,?,?,?,? FROM workspace WHERE owner=? AND revision=?
+        `INSERT INTO github_access(owner,id,repository,repository_id,repository_owner_id,previews,queries,preview_checks)
+      SELECT owner,?,?,?,?,?,?,? FROM workspace WHERE owner=? AND revision=?
       AND (SELECT count(*) FROM github_access WHERE owner=workspace.owner)<3
       ON CONFLICT DO NOTHING RETURNING id`,
       )
@@ -89,6 +92,7 @@ export async function manage(request, db, owner, auth) {
         body.repository_owner_id,
         Number(previews),
         Number(queries),
+        Number(body.preview_checks === true),
         owner,
         revision,
       ),
@@ -102,13 +106,17 @@ export async function verifyJob(
   keys = github,
   preview = false,
   importing = false,
+  check,
 ) {
   const audience =
     origin +
     "/api/free/github/" +
-    (preview ? "preview" : "query") +
+    (check ? "check" : preview ? "preview" : "query") +
     "#" +
-    rule.id;
+    rule.id +
+    (check
+      ? "/" + check.number + "/" + check.preview + "/" + check.revision
+      : "");
   try {
     const { payload: p } = await jwtVerify(token, keys, {
       issuer,
@@ -122,11 +130,13 @@ export async function verifyJob(
     const workflow =
       repo +
       "/.github/workflows/" +
-      (importing
-        ? "pgarbor-import"
-        : preview
-          ? "pgarbor-preview"
-          : "pgarbor-cloud") +
+      (check
+        ? "pgarbor-check"
+        : importing
+          ? "pgarbor-import"
+          : preview
+            ? "pgarbor-preview"
+            : "pgarbor-cloud") +
       ".yml@refs/heads/main";
     const subjects = [
       "repo:" + repo,
@@ -167,7 +177,10 @@ export async function verifyJob(
   }
 }
 export async function job(request, env, query) {
-  const preview = new URL(request.url).pathname === "/api/free/github/preview";
+  const path = new URL(request.url).pathname;
+  const preview = path === "/api/free/github/preview";
+  const check = path === "/api/free/github/check";
+  if (!preview && !check && path !== "/api/free/github/query") return deny();
   const bearer = request.headers.get("authorization");
   if (
     request.method !== "POST" ||
@@ -196,7 +209,17 @@ export async function job(request, env, query) {
       : typeof input.sql !== "string" ||
         !input.sql.trim() ||
         input.sql.length > 8192 ||
-        Object.keys(input).some((k) => !["connection", "sql"].includes(k)))
+        (check &&
+          (!uuid(input.preview) ||
+            !Number.isSafeInteger(input.revision) ||
+            input.revision < 1 ||
+            !Number.isSafeInteger(input.number) ||
+            input.number < 1)) ||
+        Object.keys(input).some(
+          (k) =>
+            !["connection", "sql"].includes(k) &&
+            !(check && ["number", "preview", "revision"].includes(k)),
+        ))
   )
     return deny(400);
   const db = env.DB;
@@ -206,7 +229,15 @@ export async function job(request, env, query) {
     )
     .bind(input.connection)
     .first();
-  if (!rule || !(preview ? rule.previews : rule.queries)) return deny();
+  if (
+    !rule ||
+    !(check
+      ? rule.previews && rule.preview_checks
+      : preview
+        ? rule.previews
+        : rule.queries)
+  )
+    return deny();
   const proof = await verifyJob(
     bearer.slice(7),
     rule,
@@ -214,6 +245,7 @@ export async function job(request, env, query) {
     github,
     preview,
     importing,
+    check ? input : undefined,
   );
   if (!proof) return deny();
   const [, receipt] = await db.batch([
@@ -242,8 +274,14 @@ export async function job(request, env, query) {
   return query(
     env,
     rule.owner,
-    rule.revision,
+    check ? input.revision : rule.revision,
     { sql: input.sql, branch: "main", save: false },
-    { repository: rule.repository },
+    {
+      repository: rule.repository,
+      check: check ? rule.id : undefined,
+      number: input.number,
+    },
+    undefined,
+    check ? input.preview : undefined,
   );
 }

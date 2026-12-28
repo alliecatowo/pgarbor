@@ -173,6 +173,17 @@ Opening or reopening a same-repository PR into main creates a private copy ident
 
 The notification job has no token permissions. The second workflow runs from the default branch and checks current PR state through the GitHub API. It never checks out PR code, imports migrations or refreshes your changes on push. Keep untrusted code out of this [privileged workflow](https://docs.github.com/en/actions/reference/security/secure-use). Apply reviewed SQL in the preview editor. Requests share the owner's daily Cloud SQL allowance.
 
+### Test a saved PR preview in GitHub Actions
+
+Enable **PR previews** and **Preview SQL checks** when connecting the repository. Leave **SQL access** off to keep the source project private. Existing connections keep their original permissions. To reconnect, download any previews you need first. Revoking the connection deletes its previews.
+
+1. Protect `main` and the `pgarbor-cloud` environment. Commit [pgarbor-check.yml](https://github.com/alliecatowo/pgarbor/blob/main/.github/workflows/pgarbor-check.yml) under `.github/workflows/` on main. Anyone who can change that workflow and run it can read the repository’s preview data.
+2. Save your migration in the PR preview. Open **Database previews → Copy check command** and run the command with GitHub CLI. GitHub issues a single-use identity scoped to this connection, PR, preview and revision.
+3. Check the Actions run and PGArbor Activity. The sample writes two rows and verifies their sum on an isolated copy of the preview’s `main` branch. The writes disappear after the run. Replace the SQL and assertion on trusted main to check your own schema. Keep PR code, arbitrary SQL inputs and query results out of workflow logs.
+
+A changed revision, closed preview or expired connection fails the check. Refresh the preview list and copy a fresh command after saving changes. Each admitted check uses one request from the owner’s daily allowance.
+
+
 ### Connect a preview app
 
 Run a staging backend or an agent against one disposable copy. A preview token covers all branches in that copy, including later changes. It cannot address the source database, sibling previews, account settings or downloads. The copy starts with the source data, so use sanitized fixtures and trusted apps.

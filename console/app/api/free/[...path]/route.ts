@@ -13,6 +13,7 @@ async function handle(request: Request) {
   const job =
     url.pathname === "/api/free/sql" ||
     url.pathname === "/api/free/github/query" ||
+    url.pathname === "/api/free/github/check" ||
     url.pathname === "/api/free/github/preview";
   const metrics = url.pathname === "/api/free/metrics";
   if (
