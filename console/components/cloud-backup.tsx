@@ -2,6 +2,7 @@
 "use client";
 import { useState } from "react";
 import { LockKeyhole, Download, HardDrive, Upload } from "lucide-react";
+import { BackupSchedule } from "./backup-schedule";
 import { digest } from "./review-origin";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -101,7 +102,12 @@ type Props = {
   disabled: boolean;
   perform: (action: () => Promise<void>) => Promise<void>;
 } & (
-  | { source: string; read: () => Promise<ArrayBuffer> }
+  | {
+      source: string;
+      owner: string;
+      revision: number;
+      read: () => Promise<ArrayBuffer>;
+    }
   | { source: null; restore: (name: string, backup: Check) => Promise<void> }
 );
 export default function CloudBackup(props: Props) {
@@ -205,6 +211,13 @@ export default function CloudBackup(props: Props) {
               <LockKeyhole />
               Download encrypted backup
             </Button>
+            <BackupSchedule
+              owner={props.owner}
+              revision={props.revision}
+              recipient={recipient}
+              disabled={props.disabled}
+              perform={props.perform}
+            />
             <details>
               <summary className="cursor-pointer">Unencrypted export</summary>
               <p className="my-2 text-xs">

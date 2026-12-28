@@ -132,7 +132,7 @@ try {
     });
     const wrongKey = await downloadFile("Download new recovery key");
     const key = await downloadFile("Download new recovery key");
-    const encrypted = readFileSync(
+    let encrypted = readFileSync(
       await downloadFile("Download encrypted backup"),
     );
     await click("Unencrypted export");
@@ -176,6 +176,34 @@ try {
     await expect(page.getByText("Matches this cloud save")).toBeVisible();
     await expect(page.getByText(/1 public table · 1 snapshot$/)).toBeVisible();
     await expect(page.getByText("review", { exact: true })).toBeVisible();
+    await click("Daily backups with GitHub");
+    await page
+      .getByLabel("Backup repository", { exact: true })
+      .fill("alliecatowo/pgarbor");
+    await page.getByLabel("Backup repository ID").fill("1421069850");
+    await page.getByLabel("Backup owner ID").fill("98134425");
+    await page.getByLabel("Confirm backup password").fill(password);
+    await click("Authorize encrypted backups");
+    await expect(page.getByText("No backup sent yet.")).toBeVisible();
+    const status = async () =>
+      (await (await api.get("/api/free/backups", { headers })).json()).backup;
+    const active = await status();
+    expect(
+      active.recipient ===
+        (await page.getByLabel("Public age recipient").inputValue()),
+    ).toBe(true);
+    if (process.argv.includes("--archive")) {
+      if (baseURL !== "https://pgarbor.vercel.app")
+        throw Error("Use the production origin for a GitHub delivery drill");
+      const { checkArchive } = await import("./archive-delivery.mjs");
+      encrypted = await checkArchive(active.id, key, data, status);
+      await click("Refresh backup status");
+      await expect(page.getByText(/Verify artifact/)).toBeVisible();
+    }
+    await click("Revoke backup access");
+    await expect(page.getByLabel("Backup repository ID")).toBeVisible();
+    expect(await status()).toBeNull();
+    console.log("Backup-only authorization and revocation passed");
     await click("Delete cloud copy");
     const start = Date.now();
     await click("Restore from backup");
