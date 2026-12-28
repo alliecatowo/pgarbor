@@ -118,6 +118,78 @@ mod tests {
         assert_eq!(qualified_name("Odd Schema", "t").expect("qualify"), "\"Odd Schema\".t");
         assert_eq!(relkind_name("S"), "sequence");
     }
+
+    #[test]
+    fn table_grant_target_skips_quoted_privileges_and_reads_qualified_name() {
+        assert_eq!(table_grant_target("REVOKE ALL ON TABLE public.t FROM PUBLIC, r;\n"), Some("public.t"));
+        assert_eq!(table_grant_target("GRANT SELECT ON TABLE \"Odd\".\"a TO b\" TO r;\n"), Some("\"Odd\".\"a TO b\""));
+        assert_eq!(table_grant_target("GRANT SELECT(\" ON TABLE \") ON TABLE public.v TO r;\n"), Some("public.v"));
+        assert_eq!(table_grant_target("GRANT SELECT(\"a\"\"b\") ON TABLE \"s.1\".\"v\"\"2\" TO r;\n"), Some("\"s.1\".\"v\"\"2\""));
+        assert_eq!(table_grant_target("REVOKE ALL ON SEQUENCE public.s FROM PUBLIC, r;\n"), None);
+    }
+}
+
+/// For a `GRANT ... ON TABLE <schema.name> ...` or `REVOKE ... ON TABLE <schema.name> ...`
+/// statement emitted by `dump_extras`, return the target `<schema.name>` slice.
+fn table_grant_target(stmt: &str) -> Option<&str> {
+    let bytes = stmt.as_bytes();
+    let mut i = 0;
+    let mut prev_word_is_on = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        if bytes.get(i) == Some(&b'"') { i += 1; } else { break; }
+                    } else {
+                        i += 1;
+                    }
+                }
+                prev_word_is_on = false;
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
+                    i += 1;
+                }
+                let word = &stmt[start..i];
+                if prev_word_is_on && word.eq_ignore_ascii_case("TABLE") {
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
+                    let target_start = i;
+                    let read_ident = |pos: &mut usize| -> bool {
+                        if bytes.get(*pos) == Some(&b'"') {
+                            *pos += 1;
+                            while *pos < bytes.len() {
+                                if bytes[*pos] == b'"' {
+                                    *pos += 1;
+                                    if bytes.get(*pos) == Some(&b'"') { *pos += 1; } else { return true; }
+                                } else {
+                                    *pos += 1;
+                                }
+                            }
+                            false
+                        } else {
+                            let s = *pos;
+                            while *pos < bytes.len() && (bytes[*pos].is_ascii_alphanumeric() || matches!(bytes[*pos], b'_' | b'$')) {
+                                *pos += 1;
+                            }
+                            *pos > s
+                        }
+                    };
+                    if !read_ident(&mut i) || bytes.get(i) != Some(&b'.') { return None; }
+                    i += 1;
+                    if !read_ident(&mut i) { return None; }
+                    return Some(&stmt[target_start..i]);
+                }
+                prev_word_is_on = word.eq_ignore_ascii_case("ON");
+            }
+            b if b.is_ascii_whitespace() => { i += 1; }
+            _ => { prev_word_is_on = false; i += 1; }
+        }
+    }
+    None
 }
 
 
@@ -568,10 +640,20 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
     // With --no-comments no COMMENT statement is written, so no comment can block the dump.
     let comments=if args.no_comments {Vec::new()} else {super::dump_extras::comments(s,&mut blockers)?};
     let rules=super::dump_extras::rules(s,&mut blockers)?;
-    let mut relation_privileges=super::dump_extras::schema_privileges(s,&mut blockers)?;
+    let mut early_privileges=super::dump_extras::schema_privileges(s,&mut blockers)?;
     let access=super::dump_extras::relation_privileges(s,&mut blockers)?;
-    relation_privileges.extend(access.privileges);
-    relation_privileges.extend(super::dump_extras::column_privileges(s,&mut blockers)?);
+    let view_names:std::collections::HashSet<String>=relations.iter()
+        .filter(|r|matches!(r.get(3).and_then(|v|v.as_deref()),Some("v"|"m")))
+        .map(|r|qualified_name(required(r,1)?,required(r,2)?))
+        .collect::<CliResult<_>>()?;
+    let mut relation_privileges=Vec::new();
+    for stmt in access.privileges.into_iter().chain(super::dump_extras::column_privileges(s,&mut blockers)?) {
+        if table_grant_target(&stmt).is_some_and(|target|view_names.contains(target)) {
+            relation_privileges.push(stmt);
+        } else {
+            early_privileges.push(stmt);
+        }
+    }
     relation_privileges.extend(super::dump_extras::default_privileges(s,&mut blockers)?);
     relation_privileges.extend(foreign_after);
     relation_privileges.extend(super::dump_extras::conversions(s)?);
@@ -949,8 +1031,10 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
         return Err(refuse(&blockers));
     }
     // Index builds and refreshes run as the owner, so owners are set before any of them. An owned
-    // sequence follows its table, so the tables change owner after OWNED BY.
-    if !args.data_only {for ddl in owned.into_iter().chain(delayed_defaults).chain(access.owners) {text.push_str(&ddl);}}
+    // sequence follows its table, so the tables change owner after OWNED BY. Schema, table,
+    // sequence, and table-column privileges are restored before any index build runs under its
+    // owner (while view privileges wait until after views are created).
+    if !args.data_only {for ddl in owned.into_iter().chain(delayed_defaults).chain(access.owners).chain(early_privileges) {text.push_str(&ddl);}}
     let mut rows=0;
     // Rows that name an index or an index-backed constraint only load once it exists, so such a dump
     // builds them all before its rows. A row type may hold such a name in any of its fields.

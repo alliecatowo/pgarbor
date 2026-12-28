@@ -496,3 +496,25 @@ fn echo_reads_backslash_escapes_inside_single_quotes_as_psql_does() {
     assert_eq!(code, 0);
     assert_eq!(out, "a\nb x\\y q'r cAd A\n");
 }
+
+#[test]
+fn shell_tracks_standard_conforming_strings_when_splitting_quotes() {
+    let (code, out, err) = shell(
+        "SET standard_conforming_strings = off;\n\
+         SELECT 'it\\'s' AS a, 'a\\\\' AS b, $$it\\'s$$ AS c;\n\
+         SET standard_conforming_strings = on;\n\
+         SELECT 'a\\' AS d;\n",
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    assert_eq!(
+        out,
+        "SET\n  a   | b  |   c   \n------+----+-------\n it's | a\\ | it\\'s\n(1 row)\n\nSET\n d  \n----\n a\\\n(1 row)\n\n",
+        "stderr={err}"
+    );
+    assert!(!err.contains("unterminated"), "stderr={err}");
+
+    let (code, out, err) = shell("SET standard_conforming_strings = off; SELECT 'it\\'s' AS a;\nSELECT 2 AS b;\n");
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(out.contains("it's") && out.contains(" 2\n"), "stdout={out}\nstderr={err}");
+    assert!(!err.contains("unterminated"), "stderr={err}");
+}
