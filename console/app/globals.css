@@ -413,7 +413,13 @@ kbd {
   margin-left: 3px;
   font-family: inherit;
 }
+/* Keep CodeMirror's fixed completion list below modal portals, including
+   during an asynchronous completion that arrives after focus moves. */
+[data-base-ui-inert] .cm-tooltip {
+  display: none;
+}
 .cm-editor {
+  isolation: isolate;
   font:
     14px/1.68 var(--font-geist-mono),
     monospace;

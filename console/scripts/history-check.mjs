@@ -161,8 +161,16 @@ export async function checkHistory({ page, api, headers }) {
       "SELECT id, 'O''Brien; $1' AS note FROM cloud_test UNION ALL SELECT 78,NULL UNION ALL SELECT 79, 'omit' ORDER BY id",
     );
   await click("Run");
+  await expect(
+    page.getByRole("button", { name: "Recover rows" }),
+  ).toBeVisible();
+  await editor.fill("SELECT * FROM cloud_te");
+  await editor.press("End");
+  await editor.press("Control+Space");
+  await expect(page.locator(".cm-tooltip-autocomplete")).toBeVisible();
   const start = async () => {
     await click("Recover rows");
+    await expect(page.locator(".cm-tooltip-autocomplete")).toBeHidden();
     await dialog.getByLabel("Destination branch").selectOption("main");
     await dialog.getByLabel("Table in public").fill("cloud_test");
     await dialog.getByLabel("Recover row 1").check();
