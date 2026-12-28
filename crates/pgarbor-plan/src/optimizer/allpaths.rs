@@ -608,17 +608,43 @@ impl PlannerInfo {
         let mut ppi_clauses = Vec::new();
         let mut node = self.p.entry(id).and_then(|e| e.node.clone());
         if !required_outer.is_empty() {
-            let (plan, checks) = self.with_checks(st, id, required_outer)?;
-            if !checks.is_empty() {
-                if let Some(prev) = node.take()
-                    && let Some(filtered) = self.attach_checks_without_replan(st, id, required_outer, &checks, prev)?
-                {
-                    node = Some(filtered);
-                } else {
-                    node = Some(crate::planner::plan_logical(st, &plan)?);
+            // PG `allpaths.c:4006` (`qual_is_pushdown_safe`): do not push parameterized join quals
+            // referencing outer rels into a `SetOp` (`UNION ALL`) subquery that reads tables (`join:10090`),
+            // while keeping pushdown into FROM-less `Result` branches (`join:9993, 10027`).
+            fn logical_reads_table(plan: &LogicalPlan) -> bool {
+                match &plan.node {
+                    LogicalNode::Scan(s) => !matches!(s.source, ScanSource::OneRow),
+                    LogicalNode::Join(j) => logical_reads_table(&j.left) || logical_reads_table(&j.right),
+                    LogicalNode::Filter(f) => logical_reads_table(&f.input),
+                    LogicalNode::Project(p) => logical_reads_table(&p.input),
+                    LogicalNode::SetOp(s) => logical_reads_table(&s.left) || logical_reads_table(&s.right),
+                    _ => true,
                 }
             }
-            ppi_clauses = checks;
+            let is_setop = self
+                .p
+                .entry(id)
+                .and_then(|e| e.scan())
+                .is_some_and(|s| match &s.source {
+                    ScanSource::Subquery(q) => {
+                        let is_union = matches!(q.node, LogicalNode::SetOp(_)) || crate::append::is_append_rel(st, q);
+                        is_union && logical_reads_table(q)
+                    }
+                    _ => false,
+                });
+            if !is_setop {
+                let (plan, checks) = self.with_checks(st, id, required_outer)?;
+                if !checks.is_empty() {
+                    if let Some(prev) = node.take()
+                        && let Some(filtered) = self.attach_checks_without_replan(st, id, required_outer, &checks, prev)?
+                    {
+                        node = Some(filtered);
+                    } else {
+                        node = Some(crate::planner::plan_logical(st, &plan)?);
+                    }
+                }
+                ppi_clauses = checks;
+            }
         }
         let Some(node) = node else { return Ok(()) };
         let r = &self.rels[rel];
@@ -664,6 +690,15 @@ impl PlannerInfo {
         checks: &[usize],
         mut prev: crate::plan::PlanNode,
     ) -> Result<Option<crate::plan::PlanNode>> {
+        let node_has_subplan = |n: &crate::plan::PlanNode| -> bool {
+            fn walk(node: &crate::plan::PlanNode) -> bool {
+                let mut exprs = Vec::new();
+                crate::setrefs::collect_exprs(&node.kind, &mut exprs);
+                exprs.iter().any(|e| e.any(&mut |x| matches!(x.kind, ExprKind::SubPlan(_))))
+                    || node.children().into_iter().any(walk)
+            }
+            walk(n)
+        };
         let can_attach = matches!(&prev.kind, crate::plan::NodeKind::ValuesScan(_))
             || match &prev.kind {
                 crate::plan::NodeKind::Project(p) if p.scan.is_some() => {
@@ -671,7 +706,29 @@ impl PlannerInfo {
                     while let crate::plan::NodeKind::Project(inner) = &cur.kind && inner.shown.is_none() {
                         cur = &inner.input;
                     }
-                    matches!(&cur.kind, crate::plan::NodeKind::Result(_))
+                    let is_result = matches!(&cur.kind, crate::plan::NodeKind::Result(_));
+                    let sub_barrier = node_has_subplan(&p.input)
+                        && (crate::join::reads_volatile(&p.input)
+                            || st.subplans.iter().any(|sp| {
+                                sp.volatility == pgarbor_types::catalog_data::Volatility::Volatile
+                                    && {
+                                        let mut found = false;
+                                        fn uses(n: &crate::plan::PlanNode, id: u32, found: &mut bool) {
+                                            let mut exprs = Vec::new();
+                                            crate::setrefs::collect_exprs(&n.kind, &mut exprs);
+                                            if exprs.iter().any(|e| e.any(&mut |x| matches!(&x.kind, ExprKind::SubPlan(s) if s.plan_id == id))) {
+                                                *found = true;
+                                                return;
+                                            }
+                                            for c in n.children() {
+                                                uses(c, id, found);
+                                            }
+                                        }
+                                        uses(&p.input, sp.id, &mut found);
+                                        found
+                                    }
+                            }));
+                    is_result || sub_barrier
                 }
                 _ => false,
             };
