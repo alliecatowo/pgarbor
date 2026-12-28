@@ -20,6 +20,8 @@ const engine = new WebAssembly.Module(
 env.COMPUTE = {
   migrate: (bytes, branch, files) =>
     run(engine, bytes, branch, "", true, undefined, files),
+  queryParams: (bytes, branch, sql, params, save) =>
+    run(engine, bytes, branch, sql, save, undefined, undefined, params),
   query: (bytes, branch, sql, save, change) =>
     run(engine, bytes, branch, sql, save, change),
 };

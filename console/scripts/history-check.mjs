@@ -122,6 +122,19 @@ export async function checkHistory({ page, api, headers }) {
     catalog.getByRole("button", { name: "Columns of cloud_test" }),
   ).toBeVisible();
   const editor = page.getByLabel("SQL query");
+  await editor.fill("SELECT $1::text AS guest, $2::int IS NULL AS empty_value");
+  await click("Use in app");
+  const sdk = page.getByRole("dialog", { name: "Use in app" });
+  await sdk
+    .getByLabel("Parameters (JSON)")
+    .fill(JSON.stringify(["O'Brien · 🌳", null]));
+  await click("Test query");
+  await expect(sdk.locator("td").first()).toHaveText("O'Brien · 🌳");
+  await expect(sdk.locator("td").last()).toHaveText("t");
+  await page.keyboard.press("Escape");
+  console.log(
+    "Preview SDK query bound Unicode, quotes and NULL on a disposable copy",
+  );
   await editor.fill("SELECT * FROM cloud_te");
   await editor.press("End");
   await editor.press("Control+Space");

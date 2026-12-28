@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { sdkSource } from "../lib/sdk-source.ts";
 import { chromium, expect } from "@playwright/test";
 import { pasteRepository, checkPatch } from "./repository-setup-check.mjs";
 import { cleanup } from "./cloud-test-cleanup.mjs";
@@ -206,6 +207,51 @@ try {
     name: "SQL query",
     exact: true,
   });
+  const testSql = "UPDATE cloud_test SET id=$1::int RETURNING id";
+  for (const [params, save] of [
+    [[22], false],
+    [["22"], true],
+  ]) {
+    const bad = await api.post("/api/free/workspace/query", {
+      headers,
+      data: { branch: "main", sql: testSql, params, save },
+    });
+    expect(bad.status()).toBe(400);
+  }
+  await tabEditor.fill(testSql);
+  await click("Use in app");
+  const sdk = page.getByRole("dialog", { name: "Use in app" });
+  const parameters = sdk.getByLabel("Parameters (JSON)");
+  await parameters.fill("[22]");
+  await expect(sdk.getByRole("button", { name: "Test query" })).toBeDisabled();
+  await parameters.fill('["22"]');
+  await click("Test query");
+  await expect(sdk.locator("td").first()).toHaveText("22");
+  await expect(sdk.getByText(/Changes discarded/)).toBeVisible();
+  const bindings = ["O'Brien · 🌳", null];
+  await parameters.fill(JSON.stringify(bindings));
+  await expect(sdk.locator("td")).toHaveCount(0);
+  for (const language of ["node", "python", "go", "rust", "vercel"]) {
+    await sdk.getByLabel("Server SDK").selectOption(language);
+    const [download] = await Promise.all([
+      page.waitForEvent("download"),
+      click("Download code"),
+    ]);
+    expect(readFileSync(await download.path(), "utf8")).toBe(
+      sdkSource(language, "main", testSql, bindings),
+    );
+    await download.delete();
+    expect(await sdk.evaluate((d) => d.scrollWidth <= d.clientWidth + 1)).toBe(
+      true,
+    );
+  }
+  await page.keyboard.press("Escape");
+  await click("Use in app");
+  await expect(parameters).toHaveValue("");
+  await page.keyboard.press("Escape");
+  console.log(
+    "Bound query test, blocked writes, invalid values, cleared inputs and five code downloads passed",
+  );
   await tabEditor.fill(select);
   await click("Run");
   await expect(page.locator("td").first()).toHaveText("41");

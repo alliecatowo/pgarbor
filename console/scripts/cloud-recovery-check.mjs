@@ -79,6 +79,24 @@ try {
     expect(issued.status()).toBe(200);
     const { token } = await issued.json();
     for (const [cmd, ...args] of [
+      ["node", "generated.mjs"],
+      [".venv/bin/python", "generated.py"],
+      ["./generated-go"],
+      ["./generated-rust"],
+    ]) {
+      const result = spawnSync(cmd, args, {
+        cwd: process.argv[4],
+        env: { PATH: process.env.PATH, PGARBOR_SQL_TOKEN: token },
+        timeout: 90000,
+        encoding: "utf8",
+      });
+      expect(result.status, cmd + " generated example").toBe(0);
+      expect(result.stdout.trim().split(/\s+/)[0]).toBe(headers["x-revision"]);
+    }
+    console.log(
+      "Generated Node, Python, Go and Rust examples queried a live branch with bound text and NULL",
+    );
+    for (const [cmd, ...args] of [
       ["node", "app.mjs"],
       [".venv/bin/python", "app.py"],
       ["./app-go"],

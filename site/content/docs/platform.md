@@ -182,6 +182,8 @@ A pause cannot recall data already delivered. Requests admitted before the pause
 
 ### Connect an app
 
+In Cloud SQL, choose **Use in app** to [test parameters and generate server code](/docs/cloud-sdks/#generate-code-from-cloud-sql) for the active tab and branch. Owners can test a project or preview before creating credentials.
+
 [Install a Cloud SQL SDK](/docs/cloud-sdks/) for Node.js, TypeScript, Python, Go or Rust, or use the HTTP examples below.
 
 Run a batch of SQL from a trusted backend against your saved project. Each HTTPS request opens an independent copy of the selected branch. You can try migrations and inspect results without changing the save. For a Vercel deployment, use [Vercel identity](#connect-vercel-without-a-stored-token). For a GitHub Actions job, use [workflow identity](#connect-github-actions) instead of storing a token.

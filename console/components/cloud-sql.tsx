@@ -8,6 +8,7 @@ import { ReviewDecision, type Review } from "./preview-reviews";
 import { previewLabel, type Preview } from "./cloud-previews";
 import CloudCatalog, { completions, type Catalog } from "./cloud-catalog";
 import { DownloadSql, SavedQueries } from "./saved-queries";
+import QuerySdk from "./query-sdk";
 import QueryTabs, { useQueryTabs } from "./query-tabs";
 import CloudCompare from "./cloud-compare";
 import CloudActivity from "./cloud-activity";
@@ -46,6 +47,7 @@ export async function execute(
   editor?: string,
   preview?: string,
   review?: string,
+  params?: (string | null)[],
 ) {
   const response = await fetch(
     review
@@ -70,6 +72,7 @@ export async function execute(
         editor,
         preview,
         review,
+        params,
       }),
     },
   );
@@ -495,6 +498,35 @@ export default function CloudSql({
                         sample: "",
                         status: "Query loaded. Review before running.",
                       });
+                    }}
+                  />
+                )}
+                {!shared && (
+                  <QuerySdk
+                    key={current.id}
+                    sql={text}
+                    branch={branch}
+                    preview={!!preview}
+                    disabled={busy}
+                    test={async (params) => {
+                      const data = await execute(
+                        owner,
+                        state.revision,
+                        branch,
+                        text,
+                        false,
+                        undefined,
+                        undefined,
+                        preview?.id,
+                        undefined,
+                        params,
+                      );
+                      if (data.remaining !== undefined)
+                        setState((prev) => ({
+                          ...prev,
+                          remaining: data.remaining,
+                        }));
+                      return data;
                     }}
                   />
                 )}

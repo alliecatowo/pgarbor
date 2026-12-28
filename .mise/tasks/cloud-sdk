@@ -21,6 +21,8 @@ out="$(mktemp -d "$root/target/cloud-sdk-XXXXXXXX")"
   cp "$root/console/public/openapi.json" "$out/"
   (cd "$out" && shasum -a 256 *.tgz *.whl *.crate *.tar.gz openapi.json >SHA256SUMS)
   bash check/install.sh "$out" "$check"
+  node "$root/console/scripts/sdk-example-check.mjs" "$check"
+  cp "$CARGO_TARGET_DIR/debug/generated" "$check/generated-rust"
   if [[ ${1:-} == live ]]; then
     cd "$root"
     node console/scripts/cloud-recovery-check.mjs https://pgarbor.vercel.app --sdk "$check"

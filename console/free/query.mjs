@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { validParameters } from "./parameters.mjs";
 import { receipt } from "./receipts.mjs";
 import { beginActivity, finishActivity } from "./activity.mjs";
 import { reserveQuery, reserveSuffix } from "./budget.mjs";
@@ -81,6 +82,21 @@ export async function cloudQuery(
     return reject(403);
   if (client && (editor || input.change !== undefined || files || review))
     return reject(403);
+  // Owners may test bound values on a disposable project or preview copy.
+  // Only the app endpoint supports saving a parameterized statement.
+  if (
+    input.params !== undefined &&
+    (!validParameters(input.params) ||
+      !input.sql.trim() ||
+      (!client &&
+        (source !== "console" ||
+          editor ||
+          review ||
+          files ||
+          input.save ||
+          input.change !== undefined)))
+  )
+    return reject(400);
   const change = input.change;
   if (change !== undefined) {
     const valid = (value) =>
@@ -248,7 +264,7 @@ export async function cloudQuery(
           files,
           budget.trace,
         )
-      : client && input.params !== undefined
+      : input.params !== undefined
         ? await env.COMPUTE.queryParams(
             new Uint8Array(row.image),
             input.branch,

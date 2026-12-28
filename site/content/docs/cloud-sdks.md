@@ -7,6 +7,22 @@ Query a hosted branch from Node.js, Python, Go or Rust. These clients use [Cloud
 
 Using Vercel? Skip token setup and [use workload identity](#vercel-identity) after installing your SDK.
 
+## Generate code from Cloud SQL
+
+Open a project or database preview you own in [Cloud SQL](/console). Select the branch your app will use and paste this query into a tab.
+
+```sql
+SELECT $1::text AS guest, $2::int IS NULL AS empty_value
+```
+
+1. Choose **Use in app** and enter `["O'Brien · 🌳", null]` in the parameters field. PGArbor binds each value separately. Keep the placeholders unquoted.
+2. Choose **Test query**. Expect the guest name and a true value. Each test runs the whole draft on a disposable copy, uses one request and shows the last result (up to 100 rows). It discards changes. The test uses your console session, so it cannot verify an app's permissions.
+3. Choose Node.js, Python, Go or Rust. Copy or download the code, [install the SDK](#install-from-github) and configure a [server token](#get-a-token) for the same project or preview. For **Node.js · Vercel identity**, [configure the audience](#vercel-identity) and call `queryBranch()` from a server function.
+
+The example includes the selected branch, SQL and parameter values. Use sample data and check the file for secrets before sharing. PGArbor adds no credentials. Closing the dialog clears the parameters. Generating code never runs the query.
+
+Leave parameters blank for a SQL batch. An array, even `[]`, selects a single statement with up to 128 strings or SQL nulls. Send numbers as strings and cast them in SQL. The dialog accepts up to 8,192 SQL characters and reserves 32,000 bytes for the encoded query, branch and parameters.
+
 ## Get a token
 
 For a staging backend, [issue a preview token](/docs/platform/#connect-a-preview-app) instead. All four clients use the same configuration. A preview token targets one copy and expires with it.
