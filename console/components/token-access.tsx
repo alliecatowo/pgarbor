@@ -158,8 +158,8 @@ export default function TokenAccess({
           ) : (
             <p>
               Send project health, backup timing and account usage to
-              Prometheus, Grafana or OpenTelemetry. Tokens last 30 days. Keep
-              two during rotation.
+              Prometheus, Grafana, OpenTelemetry or Datadog US1. Tokens last 30
+              days. Keep two during rotation.
             </p>
           )}
           <div className="rounded-lg bg-muted p-3 break-all text-xs">
@@ -183,6 +183,16 @@ export default function TokenAccess({
               ? "SQL API examples and limits ↗"
               : "Scrape configuration, dashboard and alerts ↗"}
           </Link>
+          {!app && (
+            <Link
+              className="underline"
+              href="/docs/platform/#send-metrics-to-datadog"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Set up the Datadog US1 relay ↗
+            </Link>
+          )}
           {app && (
             <Link
               className="underline"

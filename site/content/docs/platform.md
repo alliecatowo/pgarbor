@@ -396,6 +396,36 @@ Open [project health](http://127.0.0.1:3002/d/pgarbor-cloud) as **admin** with t
 
 **Use your own infrastructure.** Copy the [Prometheus job, Grafana dashboard and alert rules](https://github.com/alliecatowo/pgarbor/tree/main/console/ops/hosted) or use the OpenTelemetry Collector Contrib configuration with `PGARBOR_OTLP_ENDPOINT` set to your TLS OTLP gRPC destination. Mount a readable token at `/run/secrets/metrics_token`. Use a separate token for each collector. Send a bearer header over HTTPS to `https://pgarbor.vercel.app/api/free/metrics` without browser cookies, origin or query parameters. A 401 means the token is missing or invalid. A 429 means slow down. Allow at least 15 seconds between reads and prefer one minute.
 
+### Send metrics to Datadog
+
+Run a dedicated OpenTelemetry Collector on a machine you control. Once per minute it reads your hosted metrics and forwards up to 24 gauges to the [Datadog US1 OTLP intake](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest/metrics/). It runs independently of Grafana. Check your Datadog plan for custom metrics charges before enabling it.
+
+The [relay configuration](https://github.com/alliecatowo/pgarbor/blob/main/console/ops/hosted/datadog.yaml) allows project health, backup and token timing, storage, and account usage. It strips metric labels and sets the service name to `pgarbor-cloud`. Pick a unique, opaque alias for each project. Avoid customer names and personal data. SQL, row values, branch names and repository names stay out of this feed.
+
+1. Install Docker Compose and mise. Run `mise run cloud-monitor datadog-check` from the checkout to exercise the collector with disposable credentials on an isolated Docker network.
+2. Create a dedicated token in **Projects → Activity → Connect monitoring**. Use a separate token from any other collector. Obtain a dedicated Datadog API key for your US1 organization.
+3. In Bash, choose a new alias and save the credentials outside the checkout. Keep both files private. The relay reads them through read-only mounts. PGArbor never receives your Datadog API key.
+
+```bash
+export PGARBOR_DD_SITE=datadoghq.com
+export PGARBOR_DD_ALIAS=project-01
+private="$HOME/.config/pgarbor/$PGARBOR_DD_ALIAS"
+mkdir -p -m 700 "$private"
+export PGARBOR_METRICS_FILE="$private/metrics-token"
+export PGARBOR_DD_API_KEY_FILE="$private/datadog-key"
+read -rs -p 'New PGArbor metrics token: ' token && echo
+(umask 077 && printf '%s' "$token" > "$PGARBOR_METRICS_FILE")
+unset token
+read -rs -p 'Datadog US1 API key: ' key && echo
+(umask 077 && printf '%s' "$key" > "$PGARBOR_DD_API_KEY_FILE")
+unset key
+mise run cloud-monitor datadog
+```
+
+Check the token’s last read in the console, then find `pgarbor_cloud_requests_today` in Datadog Metrics Explorer. Compare it with **Usage**. A successful scrape alone cannot confirm delivery. Configure a missing-data alert on a gauge that is always present, such as `pgarbor_cloud_daily_limit`. The relay retries transient failures for up to 30 seconds with a 12-batch memory queue. Restarts and prolonged outages can lose samples.
+
+**Stop or rotate.** Keep the same alias and run `mise run cloud-monitor datadog-stop`. The Grafana stack’s `down` command leaves this independent relay running. Replace the files and restart before the 30-day metrics token expires. Revoke old credentials at both services. The two-token limit includes other collectors, so you may need to stop one during rotation.
+
 ### Send alerts to Slack or a webhook
 
 The local monitor evaluates seven rules. Delivery is off by default. Run the monitor on a machine that stays online. For a production on-call rotation, monitor that machine independently.
