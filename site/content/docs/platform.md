@@ -112,6 +112,23 @@ Testing sends the SQL to hosted compute. Local file names stay in your browser. 
 
 Each test costs one daily request. Use up to eight files, 16 statements and 8,192 characters combined within a 32 KiB JSON request. Finish transactions inside each file. Even if an earlier file commits, a later failure leaves the saved preview unchanged. The result must fit in 1 MiB.
 
+#### Try it with three ticket sales
+
+Use a fresh preview that has no `arbor_events` or `arbor_tickets` tables. Download [001-events.sql](https://raw.githubusercontent.com/alliecatowo/pgarbor/main/console/examples/001-events.sql) and [002-tickets.sql](https://raw.githubusercontent.com/alliecatowo/pgarbor/main/console/examples/002-tickets.sql) or copy both into a PR in your connected repository.
+
+1. Add both files to **Migrations**. Put the tickets file first and choose **Test files**. File 1 fails because it references the events table before it exists. The preview revision stays the same.
+2. Move the events file to the top, test again and save the result. This time the three tickets have a valid event.
+3. In the same preview branch, run this report.
+
+```sql
+SELECT e.name, count(*) AS tickets, sum(t.price_usd) AS revenue_usd
+FROM arbor_events e
+JOIN arbor_tickets t ON t.event_id = e.id
+GROUP BY e.name;
+```
+
+Expect one row for **Moonlight Sessions** with **3 tickets** and **$85** in revenue. Invite a reviewer to verify the total or delete the preview when you finish.
+
 ### Import files from GitHub
 
 With an active [PR preview](#database-previews), you can send selected migrations from a private or public repository to the project owner. GitHub Actions reads the files. PGArbor never receives your GitHub repository token.
