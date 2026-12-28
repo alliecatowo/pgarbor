@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { validParameters } from "./parameters.mjs";
 import { lookupVercel, validVercel, verifyVercel } from "./vercel.mjs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 const empty = (status) => new Response(null, { status });
@@ -154,14 +155,7 @@ export async function appQuery(request, env, query, attribute) {
     typeof input?.sql !== "string" ||
     !input.sql.trim() ||
     input.sql.length > 8192 ||
-    (input.params !== undefined &&
-      (!Array.isArray(input.params) ||
-        input.params.length > 128 ||
-        input.params.some(
-          (v) =>
-            v !== null &&
-            (typeof v !== "string" || v.includes("\0") || !v.isWellFormed()),
-        ))) ||
+    (input.params !== undefined && !validParameters(input.params)) ||
     (input.branch !== undefined &&
       (typeof input.branch !== "string" ||
         !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/.test(input.branch))) ||
