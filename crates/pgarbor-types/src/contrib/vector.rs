@@ -17,12 +17,16 @@ use crate::array::Array;
 use crate::datum::{BitString, Datum};
 use crate::numeric::Numeric;
 use crate::oids;
+use crate::tsearch::query::{Node as TsQueryNode, Operand as TsQueryOperand, TsQuery};
+use crate::tsearch::vector::{weight_of as tsv_weight_of, TsVector};
 
 pub const VECTOR_MAX_DIM: usize = 16_000;
 pub const HALFVEC_MAX_DIM: usize = 16_000;
 pub const SPARSEVEC_MAX_DIM: i32 = 1_000_000_000;
 pub const SPARSEVEC_MAX_NNZ: usize = 16_000;
 pub const DEFAULT_RRF_K: f64 = 60.0;
+pub const DEFAULT_BM25_K1: f64 = 1.2;
+pub const DEFAULT_BM25_B: f64 = 0.75;
 
 /// Whether `symbol` is the `typinput` routine of a `pgvector` type (`vector`, `halfvec`,
 /// or `sparsevec`).
@@ -930,6 +934,141 @@ fn opt_rrf_k(args: &[Datum], i: usize) -> Result<f64> {
     }
 }
 
+/// Relative BM25 term-frequency boost for PostgreSQL `tsvector` weights:
+/// `D` (default/unweighted) = 1.0, `C` = 1.5, `B` = 2.0, `A` = 4.0.
+fn bm25_weight_factor(weight: u16) -> f64 {
+    match weight {
+        3 => 4.0,
+        2 => 2.0,
+        1 => 1.5,
+        _ => 1.0,
+    }
+}
+
+/// Collect positive (non-negated) query operands iteratively without recursion.
+fn positive_query_operands<'a>(query: &'a TsQuery) -> Vec<&'a TsQueryOperand> {
+    let Some(root) = query.root.as_ref() else {
+        return Vec::new();
+    };
+    let mut stack: Vec<(&'a TsQueryNode, bool)> = vec![(root, false)];
+    let mut out = Vec::new();
+    while let Some((node, negated)) = stack.pop() {
+        match node {
+            TsQueryNode::Val(op) => {
+                if !negated {
+                    out.push(op);
+                }
+            }
+            TsQueryNode::Not(inner) => {
+                stack.push((inner, !negated));
+            }
+            TsQueryNode::And(a, b) | TsQueryNode::Or(a, b) | TsQueryNode::Phrase(a, b, _) => {
+                stack.push((b, negated));
+                stack.push((a, negated));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.word.cmp(&b.word).then_with(|| a.prefix.cmp(&b.prefix)).then_with(|| a.weight.cmp(&b.weight)));
+    out.dedup();
+    out
+}
+
+/// Compute Okapi BM25 term-frequency and length-normalization score over a `tsvector` and
+/// `tsquery` (IDF = 1.0 per matched term; callers can apply corpus IDF externally or rank directly):
+/// `sum_t (tf(t, doc) * (k1 + 1)) / (tf(t, doc) + k1 * (1 - b + b * doc_len / avg_doc_len))`.
+///
+/// Honors `tsvector` positions/weights (`D=1.0, C=1.5, B=2.0, A=4.0`), `tsquery` prefix matching,
+/// operand weight masks, and skips negated operands (`!term`).
+pub fn bm25_score(
+    doc: &TsVector,
+    query: &TsQuery,
+    doc_len: i32,
+    avg_doc_len: f64,
+    k1: f64,
+    b: f64,
+) -> Result<f64> {
+    if k1.is_nan() || k1.is_infinite() || k1 < 0.0 {
+        return Err(PgError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "bm25_score parameter k1 must be finite and non-negative",
+        ));
+    }
+    if b.is_nan() || b.is_infinite() || !(0.0..=1.0).contains(&b) {
+        return Err(PgError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "bm25_score parameter b must be finite and between 0 and 1",
+        ));
+    }
+    if avg_doc_len.is_nan() || avg_doc_len.is_infinite() || avg_doc_len < 0.0 {
+        return Err(PgError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "bm25_score parameter avg_doc_len must be finite and non-negative",
+        ));
+    }
+    if doc_len < 0 {
+        return Err(PgError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "bm25_score parameter doc_len must be non-negative",
+        ));
+    }
+    if doc_len == 0 || avg_doc_len == 0.0 || doc.is_empty() || query.root.is_none() {
+        return Ok(0.0);
+    }
+
+    let ops = positive_query_operands(query);
+    if ops.is_empty() {
+        return Ok(0.0);
+    }
+
+    let len_norm = k1 * (1.0 - b + b * (f64::from(doc_len) / avg_doc_len));
+    let mut score = 0.0f64;
+    for op in ops {
+        let mut tf = 0.0f64;
+        for lexeme in doc.matching(&op.word, op.prefix) {
+            if lexeme.positions.is_empty() {
+                if op.weight == 0 {
+                    tf += 1.0;
+                }
+            } else {
+                for &pos in &lexeme.positions {
+                    let w = tsv_weight_of(pos);
+                    if op.weight != 0 && (op.weight & (1u8 << w)) == 0 {
+                        continue;
+                    }
+                    tf += bm25_weight_factor(w);
+                }
+            }
+        }
+        if tf > 0.0 {
+            score += (tf * (k1 + 1.0)) / (tf + len_norm);
+        }
+    }
+    Ok(score)
+}
+
+fn tsvector_arg(args: &[Datum], i: usize) -> Result<&TsVector> {
+    match arg(args, i)? {
+        Datum::TsVector(v) => Ok(v.as_ref()),
+        _ => Err(PgError::internal("bm25_score doc argument is not a tsvector")),
+    }
+}
+
+fn tsquery_arg(args: &[Datum], i: usize) -> Result<&TsQuery> {
+    match arg(args, i)? {
+        Datum::TsQuery(q) => Ok(q.as_ref()),
+        _ => Err(PgError::internal("bm25_score query argument is not a tsquery")),
+    }
+}
+
+fn opt_bm25_float(args: &[Datum], i: usize, default: f64, name: &str) -> Result<f64> {
+    match args.get(i) {
+        None | Some(Datum::Null) => Ok(default),
+        Some(Datum::Float8(v)) => Ok(*v),
+        Some(Datum::Float4(v)) => Ok(f64::from(*v)),
+        Some(_) => Err(PgError::internal(format!("bm25_score {name} argument is not a floating point number"))),
+    }
+}
+
 pub fn sparse_l2_squared(a: &Sparsevec, b: &Sparsevec) -> f64 {
     let mut sum = 0.0f64;
     let (mut i, mut j) = (0usize, 0usize);
@@ -1540,7 +1679,7 @@ pub fn call(symbol: &str, args: &[Datum]) -> Result<Option<Output>> {
         "hamming_distance" => scalar(Datum::Float8(hamming(bits_arg(args, 0)?, bits_arg(args, 1)?)?)),
         "jaccard_distance" => scalar(Datum::Float8(jaccard(bits_arg(args, 0)?, bits_arg(args, 1)?)?)),
 
-        // ---------------- hybrid search helpers (Reciprocal Rank Fusion) ----------------
+        // ---------------- hybrid search helpers (Reciprocal Rank Fusion & BM25) ----------------
         "rrf_score" => {
             let rank = opt_rank(args, 0)?;
             let k = opt_rrf_k(args, 1)?;
@@ -1551,6 +1690,15 @@ pub fn call(symbol: &str, args: &[Datum]) -> Result<Option<Output>> {
             let rank2 = opt_rank(args, 1)?;
             let k = opt_rrf_k(args, 2)?;
             scalar(Datum::Float8(rrf_score_pair(rank1, rank2, k)?))
+        }
+        "bm25_score" => {
+            let doc = tsvector_arg(args, 0)?;
+            let query = tsquery_arg(args, 1)?;
+            let doc_len = int4(args, 2)?;
+            let avg_doc_len = opt_bm25_float(args, 3, 0.0, "avg_doc_len")?;
+            let k1 = opt_bm25_float(args, 4, DEFAULT_BM25_K1, "k1")?;
+            let b = opt_bm25_float(args, 5, DEFAULT_BM25_B, "b")?;
+            scalar(Datum::Float8(bm25_score(doc, query, doc_len, avg_doc_len, k1, b)?))
         }
 
         // Convenience unused helper guard
@@ -1681,5 +1829,74 @@ mod tests {
         assert!((rrf_score_pair(None, Some(2), 60.0).unwrap() - 1.0 / 62.0).abs() < 1e-12);
         assert!(rrf_score(Some(1), -1.0).is_err());
         assert!(rrf_score(Some(1), f64::NAN).is_err());
+    }
+
+    #[test]
+    fn bm25_score_properties_and_validation() {
+        let doc = TsVector::parse("'postgres':1 'vector':2 'search':3").unwrap();
+        let q_single = TsQuery::parse("postgres").unwrap();
+        let q_two = TsQuery::parse("postgres | vector").unwrap();
+        let q_neg = TsQuery::parse("postgres & !vector").unwrap();
+        let q_prefix = TsQuery::parse("post:*").unwrap();
+
+        // Exact 1.0 when tf=1, doc_len == avg_doc_len, k1=1.2, b=0.75.
+        let s1 = bm25_score(&doc, &q_single, 10, 10.0, DEFAULT_BM25_K1, DEFAULT_BM25_B).unwrap();
+        assert!((s1 - 1.0).abs() < 1e-12, "got {s1}");
+
+        // Multiple matching terms sum their BM25 contributions.
+        let s2 = bm25_score(&doc, &q_two, 10, 10.0, DEFAULT_BM25_K1, DEFAULT_BM25_B).unwrap();
+        assert!((s2 - 2.0).abs() < 1e-12, "got {s2}");
+
+        // Negated terms do not contribute positively.
+        let s_neg = bm25_score(&doc, &q_neg, 10, 10.0, DEFAULT_BM25_K1, DEFAULT_BM25_B).unwrap();
+        assert!((s_neg - 1.0).abs() < 1e-12, "got {s_neg}");
+
+        // Prefix query matches 'postgres'.
+        let s_pre = bm25_score(&doc, &q_prefix, 10, 10.0, DEFAULT_BM25_K1, DEFAULT_BM25_B).unwrap();
+        assert!((s_pre - 1.0).abs() < 1e-12, "got {s_pre}");
+
+        // Length normalization: shorter doc scores higher than longer doc when b > 0.
+        let short_s = bm25_score(&doc, &q_single, 5, 10.0, 1.2, 0.75).unwrap();
+        let long_s = bm25_score(&doc, &q_single, 20, 10.0, 1.2, 0.75).unwrap();
+        assert!(short_s > s1 && s1 > long_s, "short={short_s} mid={s1} long={long_s}");
+
+        // When b = 0, doc_len has no effect.
+        let b0_short = bm25_score(&doc, &q_single, 2, 10.0, 1.2, 0.0).unwrap();
+        let b0_long = bm25_score(&doc, &q_single, 100, 10.0, 1.2, 0.0).unwrap();
+        assert!((b0_short - b0_long).abs() < 1e-12);
+
+        // When k1 = 0, any match saturates to 1.0.
+        let doc_rep = TsVector::parse("'postgres':1,2,3").unwrap();
+        let k0 = bm25_score(&doc_rep, &q_single, 10, 10.0, 0.0, 0.75).unwrap();
+        assert!((k0 - 1.0).abs() < 1e-12);
+
+        // Higher term frequency and higher weight (A vs D) increase score.
+        let doc_a = TsVector::parse("'postgres':1A").unwrap();
+        let doc_d = TsVector::parse("'postgres':1D").unwrap();
+        let sa = bm25_score(&doc_a, &q_single, 10, 10.0, 1.2, 0.75).unwrap();
+        let sd = bm25_score(&doc_d, &q_single, 10, 10.0, 1.2, 0.75).unwrap();
+        assert!(sa > sd, "weight A ({sa}) must outscore weight D ({sd})");
+
+        // Parameter filtering in tsquery ('postgres':A).
+        let q_a = TsQuery::parse("postgres:A").unwrap();
+        assert!(bm25_score(&doc_a, &q_a, 10, 10.0, 1.2, 0.75).unwrap() > 0.0);
+        assert_eq!(bm25_score(&doc_d, &q_a, 10, 10.0, 1.2, 0.75).unwrap(), 0.0);
+
+        // Zero-length or empty document/query returns 0.0.
+        assert_eq!(bm25_score(&doc, &q_single, 0, 10.0, 1.2, 0.75).unwrap(), 0.0);
+        assert_eq!(bm25_score(&doc, &q_single, 10, 0.0, 1.2, 0.75).unwrap(), 0.0);
+
+        // Invalid parameters rejected with 22023.
+        for res in [
+            bm25_score(&doc, &q_single, 10, 10.0, -0.1, 0.75),
+            bm25_score(&doc, &q_single, 10, 10.0, f64::NAN, 0.75),
+            bm25_score(&doc, &q_single, 10, 10.0, 1.2, -0.01),
+            bm25_score(&doc, &q_single, 10, 10.0, 1.2, 1.01),
+            bm25_score(&doc, &q_single, 10, 10.0, 1.2, f64::INFINITY),
+            bm25_score(&doc, &q_single, -1, 10.0, 1.2, 0.75),
+            bm25_score(&doc, &q_single, 10, -1.0, 1.2, 0.75),
+        ] {
+            assert_eq!(res.unwrap_err().sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        }
     }
 }

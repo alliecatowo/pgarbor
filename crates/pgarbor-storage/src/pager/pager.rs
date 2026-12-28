@@ -185,21 +185,50 @@ impl Pager {
     }
     /// Pin committed deferred pages in memory without encoding or issuing `pwrite`.
     /// Callers must finish staging before publishing the superblock that references these pages.
-    pub fn stage_deferred(&self, pages: HashMap<u64, PageRef>) -> u64 {
+    pub fn stage_deferred<S: std::hash::BuildHasher>(&self, pages: HashMap<u64, PageRef, S>) -> u64 {
         if pages.is_empty() {
             return self.deferred_bytes();
         }
         let ps = u64::from(self.page_size);
-        for (id, page) in pages {
-            let mut shard = self
-                .deferred_shard(PageId(id))
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            if shard.insert(id, page).is_none() {
+        let len = pages.len();
+        if len <= 2 {
+            for (id, page) in pages {
+                let mut shard = self
+                    .deferred_shard(PageId(id))
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if shard.insert(id, page).is_none() {
+                    // Update counters inside the shard write lock so `take_deferred_to_in_flight`
+                    // can never observe an entry before its count/byte accounting is added.
+                    self.deferred_count.fetch_add(1, Ordering::Release);
+                    self.deferred_bytes.fetch_add(ps, Ordering::Release);
+                }
+            }
+            return self.deferred_bytes();
+        }
+        let mut grouped: Vec<(u64, PageRef)> = pages.into_iter().collect();
+        grouped.sort_unstable_by_key(|(id, _)| (*id as usize) % DEFERRED_SHARDS);
+        let mut iter = grouped.into_iter().peekable();
+        while let Some((first_id, first_page)) = iter.next() {
+            let s = (first_id as usize) % DEFERRED_SHARDS;
+            let mut shard = self.deferred[s].write().unwrap_or_else(|e| e.into_inner());
+            let mut added = usize::from(shard.insert(first_id, first_page).is_none());
+            while let Some((id, _)) = iter.peek() {
+                if (*id as usize) % DEFERRED_SHARDS != s {
+                    break;
+                }
+                if let Some((id, page)) = iter.next()
+                    && shard.insert(id, page).is_none()
+                {
+                    added += 1;
+                }
+            }
+            if added > 0 {
                 // Update counters inside the shard write lock so `take_deferred_to_in_flight`
                 // can never observe an entry before its count/byte accounting is added.
-                self.deferred_count.fetch_add(1, Ordering::Release);
-                self.deferred_bytes.fetch_add(ps, Ordering::Release);
+                self.deferred_count.fetch_add(added, Ordering::Release);
+                self.deferred_bytes
+                    .fetch_add((added as u64).saturating_mul(ps), Ordering::Release);
             }
         }
         self.deferred_bytes()
@@ -343,7 +372,7 @@ impl Pager {
     }
     /// Encode and write `dirty` pages directly into coalesced run buffers (no per-page `Vec<u8>`
     /// allocation or intermediate copy). Validates every page before issuing any write.
-    pub(crate) fn write_dirty_pages(&self, dirty: &HashMap<u64, PageRef>) -> Result<()> {
+    pub(crate) fn write_dirty_pages(&self, dirty: &HashMap<u64, PageRef, U64BuildHasher>) -> Result<()> {
         if dirty.is_empty() {
             return Ok(());
         }
@@ -407,7 +436,7 @@ impl Pager {
     }
     /// Encode and write all pinned deferred/in-flight pages together with `dirty` pages using
     /// single-buffer coalesced encoding.
-    pub(crate) fn flush_deferred_with_dirty(&self, dirty: &HashMap<u64, PageRef>) -> Result<usize> {
+    pub(crate) fn flush_deferred_with_dirty(&self, dirty: &HashMap<u64, PageRef, U64BuildHasher>) -> Result<usize> {
         let _w = self.write_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.take_deferred_to_in_flight();
         let removed = self.write_in_flight_locked()?;
@@ -874,7 +903,7 @@ mod tests {
         assert_eq!(DEFERRED_WAKE_BYTES, 32 * 1024 * 1024);
 
         let pager = new_pager(Arc::new(AtomicUsize::new(0)), false, 0);
-        let mut pages = HashMap::new();
+        let mut pages = DeferredShardMap::default();
         pages.insert(1, Arc::new(sample_page(1, 0xA1)));
         pages.insert(2, Arc::new(sample_page(2, 0xB2)));
         assert_eq!(pager.stage_deferred(pages), 2 * PS as u64);
@@ -900,13 +929,13 @@ mod tests {
     fn write_dirty_pages_coalesces_runs_and_validates_before_writing() {
         let writes = Arc::new(AtomicUsize::new(0));
         let pager = new_pager(writes.clone(), false, 0);
-        let mut bad = HashMap::new();
+        let mut bad = DeferredShardMap::default();
         bad.insert(1, Arc::new(sample_page(1, 0x11)));
         bad.insert(2, Arc::new(sample_page(9, 0x22)));
         assert!(pager.write_dirty_pages(&bad).is_err());
         assert_eq!(writes.load(Ordering::Relaxed), 0);
 
-        let mut dirty = HashMap::new();
+        let mut dirty = DeferredShardMap::default();
         dirty.insert(1, Arc::new(sample_page(1, 0x11)));
         dirty.insert(2, Arc::new(sample_page(2, 0x22)));
         dirty.insert(3, Arc::new(sample_page(3, 0x33)));

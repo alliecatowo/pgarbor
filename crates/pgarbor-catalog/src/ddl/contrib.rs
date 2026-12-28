@@ -528,6 +528,16 @@ pub(crate) static CONTROLS: &[Control] = &[
         ..NOTHING
     },
     Control {
+        name: "pg_net",
+        versions: &["0.14.0"],
+        comment: "Async HTTP",
+        trusted: false,
+        relocatable: false,
+        scripts: scripts::pg_net::SCRIPTS,
+        sql: scripts::pg_net::SQL,
+        ..NOTHING
+    },
+    Control {
         name: "xml2",
         versions: &["1.1", "1.2"],
         comment: "XPath querying and XSLT",

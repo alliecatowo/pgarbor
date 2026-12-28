@@ -990,6 +990,21 @@ pub(crate) fn put(item: FromItem, rt: u32, new: &mut Option<(Vec<FromItem>, Vec<
     match item {
         FromItem::Range(r) if r == rt => {
             let (items, mut conditions) = new.take()?;
+            if items.len() > 1 && conditions.iter().any(BoundExpr::is_false_const) {
+                let (falses, rest): (Vec<_>, Vec<_>) = conditions.into_iter().partition(BoundExpr::is_false_const);
+                conditions = rest;
+                let quals = conjunction(falses);
+                let mut iter = items.into_iter();
+                let first = iter.next()?;
+                let last = iter.next()?;
+                let mut joined = join(first, last, quals);
+                for next in iter {
+                    joined = join(joined, next, None);
+                }
+                conditions.append(above);
+                *above = conditions;
+                return Some(joined);
+            }
             conditions.append(above);
             *above = conditions;
             items.into_iter().reduce(|left, right| join(left, right, None))

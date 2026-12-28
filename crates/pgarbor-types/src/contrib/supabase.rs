@@ -3,6 +3,7 @@
 //! - `supabase_vault` (v0.3.1): AES-256-CTR + HMAC-SHA256 authenticated encryption (EtM) with
 //!   domain-separated SHA-256 key derivation from a per-DB CSPRNG seed or `vault.encryption_key` GUC.
 //! - `pg_cron` (v1.6): 5-field cron schedule validation & matching.
+//! - `pg_net` (v0.14.0): HTTP URL scheme validation, query parameter serialization, and timeout validation.
 //!
 //! Zero external dependencies beyond existing `aes`, `getrandom`, `serde_json`, and `crate::crypto`.
 
@@ -11,7 +12,7 @@ use aes::cipher::{BlockEncrypt, KeyInit};
 use aes::Aes256;
 use pgarbor_common::{PgError, Result, SqlState};
 
-use super::{arg, random, scalar, text, Output, Session};
+use super::{arg, int4, random, scalar, text, Output, Session};
 use crate::crypto;
 use crate::datum::Datum;
 
@@ -615,8 +616,127 @@ pub(super) fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Op
             let _ = parse_cron_schedule(sched)?;
             scalar(Datum::Text(sched.trim().to_owned()))
         }
+        // pg_net
+        "pg_net_build_url" => {
+            let url = text(args, 0)?;
+            let params_json = text(args, 1)?;
+            scalar(Datum::Text(pg_net_build_url(url, params_json)?))
+        }
+        "pg_net_validate_timeout" => {
+            let ms = int4(args, 0)?;
+            scalar(Datum::Int4(pg_net_validate_timeout(ms)?))
+        }
         _ => Ok(None),
     }
+}
+
+// ---------------------------------------------------------------------------
+// pg_net URL & query parameter helpers
+// ---------------------------------------------------------------------------
+
+fn pct_encode_component(input: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+}
+
+/// Validate an `http://` or `https://` URL and append URL-encoded `params` JSON object pairs.
+pub fn pg_net_build_url(url: &str, params_json: &str) -> Result<String> {
+    if url.is_empty() {
+        return Err(invalid_param("pg_net URL must not be empty"));
+    }
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(invalid_param(format!(
+            "pg_net URL \"{url}\" contains whitespace or control characters"
+        )));
+    }
+    let rest = if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+        &url[7..]
+    } else if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+        &url[8..]
+    } else {
+        return Err(invalid_param(format!(
+            "unsupported pg_net URL scheme in \"{url}\": only http:// and https:// are allowed"
+        )));
+    };
+    let host_end = rest
+        .find(['/', '?', '#'])
+        .unwrap_or(rest.len());
+    if host_end == 0 {
+        return Err(invalid_param(format!(
+            "pg_net URL \"{url}\" is missing a host"
+        )));
+    }
+
+    let params_val: serde_json::Value = serde_json::from_str(params_json)
+        .map_err(|e| invalid_text(format!("invalid input syntax for type jsonb: {e}")))?;
+
+    let mut query_parts = String::new();
+    match params_val {
+        serde_json::Value::Null => {}
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let v_str = match v {
+                    serde_json::Value::Null => continue,
+                    serde_json::Value::String(s) => s,
+                    serde_json::Value::Bool(b) => if b { "true".to_owned() } else { "false".to_owned() },
+                    serde_json::Value::Number(n) => n.to_string(),
+                    other => other.to_string(),
+                };
+                if !query_parts.is_empty() {
+                    query_parts.push('&');
+                }
+                pct_encode_component(&k, &mut query_parts);
+                query_parts.push('=');
+                pct_encode_component(&v_str, &mut query_parts);
+            }
+        }
+        _ => {
+            return Err(invalid_param(
+                "pg_net params argument must be a JSON object",
+            ));
+        }
+    }
+
+    if query_parts.is_empty() {
+        return Ok(url.to_owned());
+    }
+
+    let (base, fragment) = match url.find('#') {
+        Some(idx) => (&url[..idx], Some(&url[idx..])),
+        None => (url, None),
+    };
+    let mut out = String::with_capacity(url.len() + query_parts.len() + 1);
+    out.push_str(base);
+    if base.contains('?') {
+        if !base.ends_with('?') && !base.ends_with('&') {
+            out.push('&');
+        }
+    } else {
+        out.push('?');
+    }
+    out.push_str(&query_parts);
+    if let Some(frag) = fragment {
+        out.push_str(frag);
+    }
+    Ok(out)
+}
+
+/// Validate that `timeout_milliseconds` is strictly positive.
+pub fn pg_net_validate_timeout(timeout_ms: i32) -> Result<i32> {
+    if timeout_ms <= 0 {
+        return Err(invalid_param(format!(
+            "pg_net timeout_milliseconds must be positive, got {timeout_ms}"
+        )));
+    }
+    Ok(timeout_ms)
 }
 
 #[cfg(test)]
@@ -675,5 +795,37 @@ mod tests {
         assert!(parse_cron_schedule("0 0 * *").is_err());
         assert!(parse_cron_schedule("0 */0 * * *").is_err());
         assert!(parse_cron_schedule("90 seconds").is_err());
+    }
+
+    #[test]
+    fn pg_net_url_validation_and_query_encoding() {
+        assert_eq!(
+            pg_net_build_url("https://example.com/api", "{}").expect("no params"),
+            "https://example.com/api"
+        );
+        assert_eq!(
+            pg_net_build_url("http://example.com/search", r#"{"q":"hello world","page":2,"ok":true,"skip":null}"#)
+                .expect("with params"),
+            "http://example.com/search?q=hello%20world&page=2&ok=true"
+        );
+        assert_eq!(
+            pg_net_build_url("https://example.com/items?a=1#top", r#"{"b":"x&y"}"#)
+                .expect("existing query and fragment"),
+            "https://example.com/items?a=1&b=x%26y#top"
+        );
+        assert_eq!(
+            pg_net_build_url("HTTPS://Example.COM/hook", "{}").expect("case-insensitive scheme"),
+            "HTTPS://Example.COM/hook"
+        );
+        assert!(pg_net_build_url("", "{}").is_err());
+        assert!(pg_net_build_url("ftp://example.com/file", "{}").is_err());
+        assert!(pg_net_build_url("file:///etc/passwd", "{}").is_err());
+        assert!(pg_net_build_url("https://", "{}").is_err());
+        assert!(pg_net_build_url("https:///path", "{}").is_err());
+        assert!(pg_net_build_url("https://example.com/a b", "{}").is_err());
+        assert!(pg_net_build_url("https://example.com", "[1,2,3]").is_err());
+        assert_eq!(pg_net_validate_timeout(5000).expect("valid timeout"), 5000);
+        assert!(pg_net_validate_timeout(0).is_err());
+        assert!(pg_net_validate_timeout(-10).is_err());
     }
 }

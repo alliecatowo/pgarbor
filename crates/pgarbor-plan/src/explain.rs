@@ -4003,8 +4003,15 @@ fn hash_output(st: &PlannerState<'_>, inner: &PlanNode, scope: Scope<'_>, preser
     while let (None, NodeKind::Project(p)) = (below.props.iter().find(shown), &below.kind) {
         below = &p.input;
     }
-    let Some(own) = below.props.iter().find(shown) else { return Ok(None) };
     let columns: Vec<&BoundExpr> = inner.vars.iter().filter(|e| !crate::index::is_unread(e)).collect();
+    let Some(own) = below.props.iter().find(shown) else {
+        if matches!(&below.kind, NodeKind::Append(_)) && !columns.is_empty() {
+            let scope = Scope { qualify: multi_relation(st), ..scope };
+            let items = columns.into_iter().map(|e| render_one(st, e, scope)).collect::<Result<Vec<_>>>()?;
+            return Ok(Some(Prop { key: HASH_OUTPUT.into(), value: PropValue::List(items) }));
+        }
+        return Ok(None);
+    };
     let same = !preserve_order && matches!(&own.value, PropValue::List(items) if items.len() == columns.len());
     let value = if same {
         let scope = Scope { qualify: multi_relation(st), ..scope };
@@ -4087,7 +4094,16 @@ fn node_props(
                 }
             }
             None => match &node.kind {
-                NodeKind::Result(r) => Some((r.exprs.as_slice(), level)),
+                NodeKind::Result(r) => {
+                    if r.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const)
+                        && !node.vars.is_empty()
+                        && r.exprs.iter().all(BoundExpr::is_null_const)
+                    {
+                        Some((node.vars.as_slice(), level))
+                    } else {
+                        Some((r.exprs.as_slice(), level))
+                    }
+                }
                 NodeKind::ProjectSet(p) => {
                     projected = p.exprs.iter().map(|e| over_input(e, &p.input)).collect();
                     Some((projected.as_slice(), level))

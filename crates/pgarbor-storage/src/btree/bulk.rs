@@ -21,7 +21,10 @@ use pgarbor_common::{PageId, PgError, Result};
 pub const BULK_FILL_PERCENT: usize = 90;
 
 /// From this many operations on, a batch is applied in one walk of the tree.
-const ONE_WALK_MIN: usize = 16;
+const ONE_WALK_MIN: usize = 2;
+
+/// Stack buffer size for small batches routed through `apply_sorted` without a heap allocation.
+const STACK_OPS_MAX: usize = 16;
 
 /// From this many strictly ascending inserts past the current max key, build a bottom-up subtree
 /// and splice it onto the right edge of the existing tree in O(height) writes.
@@ -864,10 +867,22 @@ pub fn apply_sorted_run(sink: &mut dyn PageSink, root: PageId, run: &SortedRun) 
 /// - mixed batch >= `ONE_WALK_MIN` → single-pass `apply_sorted`.
 pub fn apply_batch(sink: &mut dyn PageSink, root: PageId, batch: &WriteBatch) -> Result<PageId> {
     let ops_map = batch.as_map();
-    if ops_map.is_empty() {
+    let len = ops_map.len();
+    if len == 0 {
         return Ok(root);
     }
-    let has_deletes = ops_map.values().any(Option::is_none);
+    let mut has_deletes = false;
+    let mut has_puts = false;
+    for v in ops_map.values() {
+        if v.is_none() {
+            has_deletes = true;
+        } else {
+            has_puts = true;
+        }
+        if has_deletes && has_puts {
+            break;
+        }
+    }
     if root.is_none() && !has_deletes {
         let mut items = ops_map.iter().map(|(k, v)| -> Result<(Vec<u8>, Vec<u8>)> {
             match v {
@@ -878,17 +893,26 @@ pub fn apply_batch(sink: &mut dyn PageSink, root: PageId, batch: &WriteBatch) ->
         });
         return build_from_sorted(sink, &mut items);
     }
-    if !root.is_none() && ops_map.len() >= ONE_WALK_MIN && !ops_map.values().any(Option::is_some) {
+    if !root.is_none() && len >= ONE_WALK_MIN && !has_puts {
         let keys: Vec<&[u8]> = ops_map.keys().map(Vec::as_slice).collect();
         return Ok(delete_sorted(sink, root, &keys)?.0);
     }
-    if !root.is_none() && ops_map.len() >= SUBTREE_SPLICE_MIN && !has_deletes
+    if !root.is_none() && len >= SUBTREE_SPLICE_MIN && !has_deletes
         && let Some(spliced) = try_splice_right_batch(sink, root, batch)?
     {
         return Ok(spliced);
     }
-    // Many operations are applied page by page.
-    if !root.is_none() && ops_map.len() >= ONE_WALK_MIN {
+    // Many operations are applied page by page in one tree walk.
+    if !root.is_none() && len >= ONE_WALK_MIN {
+        if len <= STACK_OPS_MAX {
+            let mut stack_ops: [(&[u8], Option<&[u8]>); STACK_OPS_MAX] = [(&[], None); STACK_OPS_MAX];
+            for (slot, (k, v)) in stack_ops.iter_mut().zip(batch.iter()) {
+                *slot = (k, v);
+            }
+            let ops = &stack_ops[..len];
+            check_sizes(sink.page_size(), ops)?;
+            return crate::btree::apply::apply_sorted(sink, root, ops);
+        }
         let ops: Vec<(&[u8], Option<&[u8]>)> = batch.iter().collect();
         check_sizes(sink.page_size(), &ops)?;
         return crate::btree::apply::apply_sorted(sink, root, &ops);

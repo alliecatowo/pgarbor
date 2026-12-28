@@ -1050,7 +1050,7 @@ impl Problem {
         }
     }
 
-    fn never_null(&self, e: &BoundExpr) -> bool {
+    pub(crate) fn never_null(&self, e: &BoundExpr) -> bool {
         let ExprKind::Column(c) = &e.kind else { return false };
         if c.levels_up != 0 || !self.nulls.joins(c.rt_index).is_empty() {
             return false;

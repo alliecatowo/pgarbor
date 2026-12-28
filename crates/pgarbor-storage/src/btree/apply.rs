@@ -3,11 +3,11 @@
 
 use crate::btree::delete::pick_split;
 use crate::btree::node::{
-    decode_node, internal_cell_at, internal_child_for_header, internal_header, leaf_apply_ops_raw,
-    leaf_replace_same_size_inline, leaf_spans_into, max_inline_value, node_capacity,
-    patch_internal_child_at, span_key, underflow_threshold, write_node, InternalEntry, InternalNode,
-    LeafEntry, LeafInPlaceOutcome, LeafNode, LeafSpan, LeafValue, Node,
-    INTERNAL_CELL_OVERHEAD, INTERNAL_HEADER_LEN, LEAF_HEADER_LEN, SLOT_LEN,
+    decode_node, internal_cell_at, internal_child_for_header, internal_child_from, internal_header,
+    leaf_apply_ops_raw, leaf_replace_same_size_inline, leaf_spans_into, max_inline_value,
+    node_capacity, patch_internal_child_at, span_key, underflow_threshold, write_node,
+    InternalEntry, InternalNode, LeafEntry, LeafInPlaceOutcome, LeafNode, LeafSpan, LeafValue,
+    Node, INTERNAL_CELL_OVERHEAD, INTERNAL_HEADER_LEN, LEAF_HEADER_LEN, SLOT_LEN,
 };
 use crate::btree::overflow::{release_overflow, write_overflow};
 use crate::error;
@@ -135,9 +135,28 @@ pub(crate) fn apply_sorted(sink: &mut dyn PageSink, root: PageId, ops: &[Op]) ->
     Err(error::corrupt("b-tree too deep, possible cycle"))
 }
 
-/// Fast zero-node-decode path when all `ops` land in a single leaf (and single child at each
-/// internal level) with inline values that neither split, empty, nor underflow the leaf.
-/// Never writes any page before returning `FastOutcome::Fallback`.
+enum StagedNode {
+    Leaf {
+        old: PageId,
+        payload: Vec<u8>,
+    },
+    Internal {
+        old: PageId,
+        payload: Vec<u8>,
+        patches: Vec<(usize, PageId, StagedNode)>,
+    },
+}
+
+enum StagedOutcome {
+    Unchanged,
+    Replaced(StagedNode),
+    Fallback,
+}
+
+/// Fast zero-node-decode path when all `ops` land in inline leaves (single-leaf OR multi-leaf)
+/// that neither split, empty, nor underflow.
+/// Reads purely through `sink` and only writes pages once every touched leaf succeeds, so a
+/// `FastOutcome::Fallback` leaves zero unreachable private pages behind.
 fn try_apply_fast(
     sink: &mut dyn PageSink,
     page: PageId,
@@ -160,8 +179,6 @@ fn try_apply_fast(
             let cap = node_capacity(ps);
             let max_inline = max_inline_value(ps);
             let min_inplace_len = if depth == 0 { 0 } else { underflow_threshold(ps) };
-            // Fastest path: direct slot binary search + single page clone + in-place value patch
-            // when every op replaces an existing inline value of identical byte length.
             match leaf_replace_same_size_inline(page_ref.id, &page_ref.payload, ops, max_inline, min_inplace_len, cap)? {
                 LeafInPlaceOutcome::Unchanged => return Ok(FastOutcome::Unchanged),
                 LeafInPlaceOutcome::Replaced(payload) => {
@@ -202,25 +219,213 @@ fn try_apply_fast(
                 slots_end,
                 ops[0].0,
             )?;
-            if ops.len() > 1 && route.child_idx < nkeys {
+            let single_child = if ops.len() <= 1 || route.child_idx >= nkeys {
+                true
+            } else {
                 let (_, _, next_sep) = internal_cell_at(page_ref.id, &page_ref.payload, slots_end, route.child_idx)?;
-                if ops[ops.len() - 1].0 >= next_sep {
-                    return Ok(FastOutcome::Fallback);
+                ops[ops.len() - 1].0 < next_sep
+            };
+            if single_child {
+                let last = rightmost && route.child_idx == nkeys;
+                match try_apply_fast(sink, route.child, Some(child_level), ops, last, depth + 1, scratch)? {
+                    FastOutcome::Unchanged => Ok(FastOutcome::Unchanged),
+                    FastOutcome::Replaced(new_child) if new_child == route.child => Ok(FastOutcome::Unchanged),
+                    FastOutcome::Replaced(new_child) => {
+                        let payload = patch_internal_child_at(&page_ref.payload, route.child_off, new_child);
+                        drop(page_ref);
+                        Ok(FastOutcome::Replaced(sink.cow_write(page, PageKind::Internal, payload)?))
+                    }
+                    FastOutcome::Fallback => Ok(FastOutcome::Fallback),
                 }
-            }
-            let last = rightmost && route.child_idx == nkeys;
-            match try_apply_fast(sink, route.child, Some(child_level), ops, last, depth + 1, scratch)? {
-                FastOutcome::Unchanged => Ok(FastOutcome::Unchanged),
-                FastOutcome::Replaced(new_child) if new_child == route.child => Ok(FastOutcome::Unchanged),
-                FastOutcome::Replaced(new_child) => {
-                    let payload = patch_internal_child_at(&page_ref.payload, route.child_off, new_child);
-                    drop(page_ref);
-                    Ok(FastOutcome::Replaced(sink.cow_write(page, PageKind::Internal, payload)?))
+            } else {
+                // Multi-child path: stage all modified subtrees read-only first so any fallback
+                // writes zero pages to `sink`.
+                let staged = try_apply_staged_internal(
+                    sink,
+                    page,
+                    &page_ref.payload,
+                    level,
+                    nkeys,
+                    slots_end,
+                    route,
+                    ops,
+                    rightmost,
+                    depth,
+                    scratch,
+                )?;
+                drop(page_ref);
+                match staged {
+                    StagedOutcome::Unchanged => Ok(FastOutcome::Unchanged),
+                    StagedOutcome::Fallback => Ok(FastOutcome::Fallback),
+                    StagedOutcome::Replaced(node) => Ok(FastOutcome::Replaced(commit_staged(sink, node)?)),
                 }
-                FastOutcome::Fallback => Ok(FastOutcome::Fallback),
             }
         }
         _ => Ok(FastOutcome::Fallback),
+    }
+}
+
+fn try_apply_staged(
+    src: &dyn crate::pager::PageSource,
+    page: PageId,
+    expect_level: Option<u16>,
+    ops: &[Op],
+    rightmost: bool,
+    depth: usize,
+    scratch: &mut ApplyScratch,
+) -> Result<StagedOutcome> {
+    if depth > MAX_DEPTH {
+        return Err(error::invalid_page(page, "b-tree too deep, possible cycle"));
+    }
+    let page_ref = src.read_page(page)?;
+    match page_ref.kind {
+        PageKind::Leaf => {
+            if expect_level.is_some_and(|expected| expected != 0) {
+                return Ok(StagedOutcome::Fallback);
+            }
+            let ps = src.page_size();
+            let cap = node_capacity(ps);
+            let max_inline = max_inline_value(ps);
+            let min_inplace_len = if depth == 0 { 0 } else { underflow_threshold(ps) };
+            match leaf_replace_same_size_inline(page_ref.id, &page_ref.payload, ops, max_inline, min_inplace_len, cap)? {
+                LeafInPlaceOutcome::Unchanged => return Ok(StagedOutcome::Unchanged),
+                LeafInPlaceOutcome::Replaced(payload) => {
+                    return Ok(StagedOutcome::Replaced(StagedNode::Leaf { old: page, payload }));
+                }
+                LeafInPlaceOutcome::Fallback => {}
+            }
+            let spans = &mut scratch.leaf;
+            leaf_spans_into(page_ref.id, &page_ref.payload, spans)?;
+            let append = rightmost
+                && spans
+                    .last()
+                    .is_none_or(|last| ops.first().is_some_and(|op| op.0 > span_key(&page_ref.payload, last)));
+            let min_len = if depth == 0 || append { 0 } else { underflow_threshold(ps) };
+            match leaf_apply_ops_raw(&page_ref.payload, spans, ops, max_inline, min_len, cap) {
+                Some(None) => Ok(StagedOutcome::Unchanged),
+                Some(Some(payload)) => Ok(StagedOutcome::Replaced(StagedNode::Leaf { old: page, payload })),
+                None => Ok(StagedOutcome::Fallback),
+            }
+        }
+        PageKind::Internal => {
+            let (level, first_child, nkeys, slots_end) = internal_header(page_ref.id, &page_ref.payload)?;
+            if expect_level.is_some_and(|expected| expected != level) {
+                return Ok(StagedOutcome::Fallback);
+            }
+            let route = internal_child_for_header(
+                page_ref.id,
+                &page_ref.payload,
+                first_child,
+                nkeys,
+                slots_end,
+                ops[0].0,
+            )?;
+            try_apply_staged_internal(
+                src,
+                page,
+                &page_ref.payload,
+                level,
+                nkeys,
+                slots_end,
+                route,
+                ops,
+                rightmost,
+                depth,
+                scratch,
+            )
+        }
+        _ => Ok(StagedOutcome::Fallback),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_apply_staged_internal(
+    src: &dyn crate::pager::PageSource,
+    page: PageId,
+    payload: &[u8],
+    level: u16,
+    nkeys: usize,
+    slots_end: usize,
+    mut route: crate::btree::node::InternalRoute,
+    mut rest: &[Op],
+    rightmost: bool,
+    depth: usize,
+    scratch: &mut ApplyScratch,
+) -> Result<StagedOutcome> {
+    let child_level = level
+        .checked_sub(1)
+        .ok_or_else(|| error::invalid_page(page, "internal node with level 0"))?;
+    let mut patches: Vec<(usize, PageId, StagedNode)> = Vec::new();
+    let mut prev_sep: Option<&[u8]> = None;
+
+    while !rest.is_empty() {
+        let (mine, next_rest, next_state) = if route.child_idx < nkeys {
+            let (next_child, next_child_off, next_sep) = internal_cell_at(page, payload, slots_end, route.child_idx)?;
+            if let Some(prev) = prev_sep
+                && next_sep <= prev
+            {
+                return Err(error::invalid_page(page, format!("keys out of order at cell {}", route.child_idx)));
+            }
+            let end = if rest.len() <= 8 {
+                let mut i = 0;
+                while i < rest.len() && rest[i].0 < next_sep {
+                    i += 1;
+                }
+                i
+            } else {
+                rest.partition_point(|op| op.0 < next_sep)
+            };
+            if end == 0 {
+                return Ok(StagedOutcome::Fallback);
+            }
+            let (mine, next_rest) = rest.split_at(end);
+            (mine, next_rest, Some((route.child_idx + 1, next_child, next_child_off, next_sep)))
+        } else {
+            (rest, &[][..], None)
+        };
+        let last = rightmost && route.child_idx == nkeys;
+        match try_apply_staged(src, route.child, Some(child_level), mine, last, depth + 1, scratch)? {
+            StagedOutcome::Unchanged => {}
+            StagedOutcome::Replaced(child_node) => {
+                patches.push((route.child_off, route.child, child_node));
+            }
+            StagedOutcome::Fallback => return Ok(StagedOutcome::Fallback),
+        }
+        rest = next_rest;
+        if rest.is_empty() {
+            break;
+        }
+        let Some((start_idx, lo_child, lo_off, lo_sep)) = next_state else {
+            break;
+        };
+        prev_sep = Some(lo_sep);
+        route = internal_child_from(page, payload, start_idx, nkeys, slots_end, lo_child, lo_off, Some(lo_sep), rest[0].0)?;
+    }
+
+    if patches.is_empty() {
+        Ok(StagedOutcome::Unchanged)
+    } else {
+        Ok(StagedOutcome::Replaced(StagedNode::Internal { old: page, payload: payload.to_vec(), patches }))
+    }
+}
+
+fn commit_staged(sink: &mut dyn PageSink, node: StagedNode) -> Result<PageId> {
+    match node {
+        StagedNode::Leaf { old, payload } => sink.cow_write(old, PageKind::Leaf, payload),
+        StagedNode::Internal { old, mut payload, patches } => {
+            let mut any_changed = false;
+            for (child_off, old_child, child_node) in patches {
+                let new_child = commit_staged(sink, child_node)?;
+                if new_child != old_child {
+                    payload[child_off..child_off + 8].copy_from_slice(&new_child.0.to_le_bytes());
+                    any_changed = true;
+                }
+            }
+            if !any_changed {
+                return Ok(old);
+            }
+            sink.cow_write(old, PageKind::Internal, payload)
+        }
     }
 }
 
@@ -739,6 +944,127 @@ mod tests {
             assert_eq!(get(&w, root, k).unwrap().as_deref(), Some(v.as_slice()));
         }
         w.set_directory_root(root);
+        w.commit().unwrap();
+    }
+
+    #[test]
+    fn apply_sorted_multi_leaf_fast_path_matches_model_and_writes_nothing_on_fallback() {
+        use crate::btree::read::get;
+        use crate::container::options::{CreateOptions, SyncMode};
+        use crate::container::Container;
+        use crate::io::MemVfs;
+        use crate::pager::PageSource;
+        use std::collections::BTreeMap;
+        use std::path::Path;
+        use std::sync::Arc;
+
+        let vfs = Arc::new(MemVfs::new());
+        let opts = CreateOptions { page_size: 4096, sync: SyncMode::Off, ..CreateOptions::default() };
+        let c = Container::create_with(vfs, Path::new("/apply_multi.pga"), &opts).unwrap();
+        let mut w = c.begin_write().unwrap();
+        let mut model = BTreeMap::new();
+        let mut root = PageId::NONE;
+        for i in 0..2_000u32 {
+            let k = format!("row-{i:06}").into_bytes();
+            let v = format!("payload-{i:06}-init").into_bytes();
+            root = w.put(root, &k, &v).unwrap().root;
+            model.insert(k, v);
+        }
+        w.set_directory_root(root);
+        w.commit().unwrap();
+
+        let orig_snap = c.snapshot();
+        let orig_root = orig_snap.directory_root();
+        let orig_root_payload = orig_snap.read_page(orig_root).unwrap().payload.clone();
+
+        // 1. Multi-leaf same-size inline updates across 8 distinct leaves in ONE walk.
+        let mut w = c.begin_write().unwrap();
+        let batch_same: Vec<(Vec<u8>, Vec<u8>)> = (0..8u32)
+            .map(|s| {
+                let id = s * 250 + 5;
+                (format!("row-{id:06}").into_bytes(), format!("payload-{id:06}-upd1").into_bytes())
+            })
+            .collect();
+        let ops_same: Vec<Op<'_>> = batch_same.iter().map(|(k, v)| (k.as_slice(), Some(v.as_slice()))).collect();
+        let before_dirty = w.dirty_pages();
+        let mut scratch = ApplyScratch::default();
+        let FastOutcome::Replaced(new_root) = try_apply_fast(&mut w, orig_root, None, &ops_same, true, 0, &mut scratch).unwrap() else {
+            panic!("expected multi-leaf fast path to handle 8 same-size updates");
+        };
+        assert_ne!(new_root, orig_root);
+        // Should write at most 1 root + 8 leaves (or slightly more if 3-level tree, far below full decode).
+        let wrote = w.dirty_pages() - before_dirty;
+        assert!(wrote <= 12, "unexpected dirty page count: {wrote}");
+        for (k, v) in batch_same {
+            model.insert(k, v);
+        }
+
+        // 2. Multi-leaf mixed variable-length updates, inserts, and deletes in ONE walk.
+        let batch_var: Vec<(Vec<u8>, Option<Vec<u8>>)> = vec![
+            (b"row-000010".to_vec(), Some(b"short".to_vec())),
+            (b"row-000010a".to_vec(), Some(b"brand-new-inline-row".to_vec())),
+            (b"row-000400".to_vec(), None),
+            (b"row-000900".to_vec(), Some(b"much-longer-inline-value-than-before-123456".to_vec())),
+            (b"row-001500".to_vec(), None),
+            (b"row-001999".to_vec(), Some(b"end-updated".to_vec())),
+        ];
+        let ops_var: Vec<Op<'_>> = batch_var.iter().map(|(k, v)| (k.as_slice(), v.as_deref())).collect();
+        let FastOutcome::Replaced(new_root2) = try_apply_fast(&mut w, new_root, None, &ops_var, true, 0, &mut scratch).unwrap() else {
+            panic!("expected multi-leaf fast path to handle mixed inline ops");
+        };
+        for (k, v) in batch_var {
+            match v {
+                Some(val) => {
+                    model.insert(k, val);
+                }
+                None => {
+                    model.remove(&k);
+                }
+            }
+        }
+
+        // 3. Re-applying unchanged multi-leaf ops returns FastOutcome::Unchanged with 0 dirty pages.
+        let dirty_before_noop = w.dirty_pages();
+        let noop_pairs: Vec<(Vec<u8>, Vec<u8>)> = vec![
+            (b"row-000010".to_vec(), b"short".to_vec()),
+            (b"row-001999".to_vec(), b"end-updated".to_vec()),
+        ];
+        let noop_ops: Vec<Op<'_>> = noop_pairs.iter().map(|(k, v)| (k.as_slice(), Some(v.as_slice()))).collect();
+        assert!(matches!(
+            try_apply_fast(&mut w, new_root2, None, &noop_ops, true, 0, &mut scratch).unwrap(),
+            FastOutcome::Unchanged
+        ));
+        assert_eq!(w.dirty_pages(), dirty_before_noop);
+
+        // 4. Fallback on overflow value in a later leaf writes ZERO dirty pages.
+        let big = vec![b'X'; 3000];
+        let dirty_before_fb = w.dirty_pages();
+        let fb_ops: Vec<Op<'_>> = vec![
+            (b"row-000011".as_slice(), Some(b"payload-000011-chg1".as_slice())),
+            (b"row-001800".as_slice(), Some(big.as_slice())),
+        ];
+        assert!(matches!(
+            try_apply_fast(&mut w, new_root2, None, &fb_ops, true, 0, &mut scratch).unwrap(),
+            FastOutcome::Fallback
+        ));
+        assert_eq!(w.dirty_pages(), dirty_before_fb, "fallback must write zero pages");
+
+        // Full apply_sorted handles the fallback cleanly.
+        let final_root = apply_sorted(&mut w, new_root2, &fb_ops).unwrap();
+        model.insert(b"row-000011".to_vec(), b"payload-000011-chg1".to_vec());
+        model.insert(b"row-001800".to_vec(), big);
+
+        // Original committed snapshot remains 100% untouched (CoW safety).
+        assert_eq!(orig_snap.read_page(orig_root).unwrap().payload, orig_root_payload);
+        assert_eq!(get(&orig_snap, orig_root, b"row-000005").unwrap().as_deref(), Some(&b"payload-000005-init"[..]));
+        assert_eq!(get(&orig_snap, orig_root, b"row-000400").unwrap().as_deref(), Some(&b"payload-000400-init"[..]));
+
+        for (k, v) in &model {
+            assert_eq!(get(&w, final_root, k).unwrap().as_deref(), Some(v.as_slice()));
+        }
+        assert_eq!(get(&w, final_root, b"row-000400").unwrap(), None);
+        assert_eq!(get(&w, final_root, b"row-001500").unwrap(), None);
+        w.set_directory_root(final_root);
         w.commit().unwrap();
     }
 }

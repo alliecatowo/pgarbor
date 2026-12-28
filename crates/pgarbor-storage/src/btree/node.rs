@@ -768,23 +768,25 @@ pub(crate) struct InternalRoute {
     pub(crate) child_off: usize,
 }
 
-/// Binary-search `slot[0..nkeys]` directly for the child covering `key` (number of separators
-/// `<= key`), validating every probed cell (slot bounds, cell bounds, null child pointer, and
-/// strict ascending order among probed separators).
-pub(crate) fn internal_child_for_header(
+/// Binary-search `slot[start_idx..nkeys]` directly for the child covering `key`, given the
+/// lower-bound child `(child, child_off)` and optional separator `lo_key` already verified to
+/// satisfy `lo_key <= key`. Validates every probed cell (slot bounds, cell bounds, null child
+/// pointer, and strict ascending order among probed separators).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn internal_child_from<'a>(
     id: PageId,
-    payload: &[u8],
-    first_child: PageId,
+    payload: &'a [u8],
+    start_idx: usize,
     nkeys: usize,
     slots_end: usize,
+    mut child: PageId,
+    mut child_off: usize,
+    mut lo_key: Option<&'a [u8]>,
     key: &[u8],
 ) -> Result<InternalRoute> {
-    let mut lo = 0usize;
+    let mut lo = start_idx;
     let mut hi = nkeys;
-    let mut lo_key: Option<&[u8]> = None;
-    let mut hi_key: Option<&[u8]> = None;
-    let mut child = first_child;
-    let mut child_off = 4usize;
+    let mut hi_key: Option<&'a [u8]> = None;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let (cell_child, cell_child_off, mid_key) = internal_cell_at(id, payload, slots_end, mid)?;
@@ -809,6 +811,20 @@ pub(crate) fn internal_child_for_header(
         }
     }
     Ok(InternalRoute { child_idx: lo, child, child_off })
+}
+
+/// Binary-search `slot[0..nkeys]` directly for the child covering `key` (number of separators
+/// `<= key`), validating every probed cell (slot bounds, cell bounds, null child pointer, and
+/// strict ascending order among probed separators).
+pub(crate) fn internal_child_for_header(
+    id: PageId,
+    payload: &[u8],
+    first_child: PageId,
+    nkeys: usize,
+    slots_end: usize,
+    key: &[u8],
+) -> Result<InternalRoute> {
+    internal_child_from(id, payload, 0, nkeys, slots_end, first_child, 4, None, key)
 }
 
 /// Direct O(log N) binary-search routing on an internal node payload (header + probed cells).
@@ -1010,7 +1026,8 @@ pub(crate) fn leaf_apply_ops_raw(
         return None;
     }
 
-    // Pass 2: stream unchanged raw cell slices and new inline cells into one exact allocation.
+    // Pass 2: copy contiguous runs of untouched raw cells in single memcpys and emit only changed
+    // inline cells into one exact allocation.
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(&(new_count as u16).to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
@@ -1018,24 +1035,30 @@ pub(crate) fn leaf_apply_ops_raw(
 
     let mut out_slot = 0usize;
     let mut op_idx = 0usize;
-    let write_inline = |out: &mut Vec<u8>, slot_idx: &mut usize, k: &[u8], v: &[u8]| {
-        let off = (out.len() as u16).to_le_bytes();
+    let mut run_start: Option<usize> = None;
+    let mut run_end: usize = 0;
+
+    let flush_run = |out: &mut Vec<u8>, run_start: &mut Option<usize>, run_end: usize| {
+        if let Some(rs) = run_start.take() {
+            out.extend_from_slice(&payload[rs..run_end]);
+        }
+    };
+    let write_slot = |out: &mut Vec<u8>, slot_idx: &mut usize, off: usize| {
         let slot_at = LEAF_HEADER_LEN + *slot_idx * SLOT_LEN;
-        out[slot_at..slot_at + SLOT_LEN].copy_from_slice(&off);
+        out[slot_at..slot_at + SLOT_LEN].copy_from_slice(&(off as u16).to_le_bytes());
         *slot_idx += 1;
+    };
+    let write_inline = |out: &mut Vec<u8>, slot_idx: &mut usize, k: &[u8], v: &[u8]| {
+        let off = out.len();
+        write_slot(out, slot_idx, off);
         out.extend_from_slice(&(k.len() as u16).to_le_bytes());
         out.push(VTAG_INLINE);
         out.extend_from_slice(&(v.len() as u32).to_le_bytes());
         out.extend_from_slice(k);
         out.extend_from_slice(v);
     };
-    let copy_raw = |out: &mut Vec<u8>, slot_idx: &mut usize, raw: &[u8]| {
-        let off = (out.len() as u16).to_le_bytes();
-        let slot_at = LEAF_HEADER_LEN + *slot_idx * SLOT_LEN;
-        out[slot_at..slot_at + SLOT_LEN].copy_from_slice(&off);
-        *slot_idx += 1;
-        out.extend_from_slice(raw);
-    };
+    // Current logical write cursor in `out` (accounting for an un-flushed untouched run).
+    let mut out_cursor = new_slots_end;
 
     for s in spans {
         let cell_start = s.key_start as usize - LEAF_CELL_OVERHEAD;
@@ -1046,7 +1069,9 @@ pub(crate) fn leaf_apply_ops_raw(
         while op_idx < ops.len() && ops[op_idx].0 < key {
             let (op_k, op_v) = ops[op_idx];
             if let Some(val) = op_v {
+                flush_run(&mut out, &mut run_start, run_end);
                 write_inline(&mut out, &mut out_slot, op_k, val);
+                out_cursor = out.len();
             }
             op_idx += 1;
         }
@@ -1056,15 +1081,31 @@ pub(crate) fn leaf_apply_ops_raw(
             if let Some(val) = op_v {
                 let old_val = &payload[s.val_start as usize..s.val_start as usize + s.vlen as usize];
                 if old_val == val {
-                    copy_raw(&mut out, &mut out_slot, &payload[cell_start..cell_end]);
+                    write_slot(&mut out, &mut out_slot, out_cursor);
+                    if run_start.is_none() {
+                        run_start = Some(cell_start);
+                    }
+                    run_end = cell_end;
+                    out_cursor += cell_end - cell_start;
                 } else {
+                    flush_run(&mut out, &mut run_start, run_end);
                     write_inline(&mut out, &mut out_slot, op_k, val);
+                    out_cursor = out.len();
                 }
+            } else {
+                flush_run(&mut out, &mut run_start, run_end);
+                out_cursor = out.len();
             }
         } else {
-            copy_raw(&mut out, &mut out_slot, &payload[cell_start..cell_end]);
+            write_slot(&mut out, &mut out_slot, out_cursor);
+            if run_start.is_none() {
+                run_start = Some(cell_start);
+            }
+            run_end = cell_end;
+            out_cursor += cell_end - cell_start;
         }
     }
+    flush_run(&mut out, &mut run_start, run_end);
     while op_idx < ops.len() {
         let (op_k, op_v) = ops[op_idx];
         if let Some(val) = op_v {

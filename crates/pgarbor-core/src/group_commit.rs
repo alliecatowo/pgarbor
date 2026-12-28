@@ -177,6 +177,26 @@ fn execute_batch(
     mut batch: Vec<CommitRequest>,
 ) -> Vec<CommitResult> {
     let len = batch.len();
+    if len == 1
+        && !engine.sequences().has_any_pending()
+        && !batch[0].only_pending
+        && batch[0].txn.guarded.is_empty()
+        && batch[0].txn.database_ops.is_empty()
+        && batch[0].txn.prepared_gid.is_none()
+        && batch[0].txn.overlay.range_deletes().is_empty()
+        && batch[0].txn.overlay.sorted_runs().is_empty()
+        && !batch[0].txn.overlay.is_empty()
+        && batch[0]
+            .txn
+            .overlay
+            .as_map()
+            .keys()
+            .all(|k| k.len() <= MAX_COALESCED_KEY_LEN)
+    {
+        if let Some(req) = batch.pop() {
+            return vec![execute_single_plain_no_pending(engine, counters, req)];
+        }
+    }
     let mut outcomes: Vec<Option<Result<CommitOutcome>>> = vec![None; len];
     let mut saved_slots: Vec<Vec<(RelId, u64)>> = vec![Vec::new(); len];
 
@@ -960,6 +980,129 @@ fn execute_batch(
         .collect()
 }
 
+/// Zero-overhead fast path for a single plain overlay commit when no sequences have pending
+/// persist ceilings. Avoids allocating `outcomes`, `saved_slots`, `scopes`, `handled`,
+/// `written_seq_keys`, `touched_scopes`, and `only_pending_indices`.
+fn execute_single_plain_no_pending(
+    engine: &Engine,
+    counters: &GroupCommitCounters,
+    mut req: CommitRequest,
+) -> CommitResult {
+    let mut w = match engine.container().begin_write() {
+        Ok(w) => w,
+        Err(e) => {
+            return CommitResult { txn: req.txn, saved_slots: Vec::new(), outcome: Err(e) };
+        }
+    };
+    let commit_seq = w.commit_seq();
+    let branch = req.txn.branch;
+    let db = req.txn.database;
+    let ok_gen = req.txn.generation;
+    let features = req.txn.features;
+    let dir = w.directory_root();
+    let rec_res = directory::load_record(&w.tree(dir), &branch);
+    let applied = match rec_res {
+        Ok(Some(rec)) if rec.is_active() && rec.generation == ok_gen => {
+            let old_root = rec.database_root(db);
+            let mut has_shared = false;
+            let mut has_stats_row = false;
+            let mut has_own_stats = false;
+            for k in req.txn.overlay.as_map().keys() {
+                if db != crate::shared_keys::SHARED_DATABASE_OID
+                    && !has_shared
+                    && !req.txn.overlay.is_private(k)
+                    && crate::shared_keys::is_shared_key(k)
+                {
+                    has_shared = true;
+                }
+                if !has_stats_row && pgarbor_common::stats_keys::is_stats_row_key(k) {
+                    has_stats_row = true;
+                }
+                if !has_own_stats && k.as_slice() == OWN_STATS_STAMP_KEY.as_slice() {
+                    has_own_stats = true;
+                }
+            }
+            let shared_root = if has_shared {
+                rec.database_root(crate::shared_keys::SHARED_DATABASE_OID)
+            } else {
+                None
+            };
+            if old_root.is_none() {
+                Err(error::database_not_in_branch(db, &req.txn.branch_name))
+            } else if has_shared && shared_root.is_none() {
+                Err(error::database_not_in_branch(crate::shared_keys::SHARED_DATABASE_OID, &rec.name))
+            } else {
+                let old_root = old_root.unwrap_or(pgarbor_common::PageId::NONE);
+                req.txn.save_slot_counters().and_then(|saved| {
+                    let (mut local, _, _) = req.txn.overlay.take_committed_parts();
+                    let mut shared = BTreeMap::new();
+                    if has_shared {
+                        let (s, l): (BTreeMap<_, _>, BTreeMap<_, _>) =
+                            local.into_iter().partition(|(k, _)| crate::shared_keys::is_shared_key(k));
+                        shared = s;
+                        local = l;
+                    }
+                    if has_own_stats {
+                        local.remove(OWN_STATS_STAMP_KEY.as_slice());
+                    }
+                    if has_stats_row {
+                        let stamp = commit_seq.0.to_be_bytes().to_vec();
+                        local.insert(pgarbor_common::stats_keys::stats_stamp_key(), Some(stamp));
+                    }
+                    w.require_feature(features);
+                    let new_root = w.apply(old_root, &WriteBatch::from_map(local))?;
+                    let mut changed = Vec::with_capacity(2);
+                    if new_root != old_root || shared_root.is_none() {
+                        changed.push((db, new_root));
+                    }
+                    if let Some(old_shared) = shared_root
+                        && !shared.is_empty()
+                    {
+                        let new_shared = w.apply(old_shared, &WriteBatch::from_map(shared))?;
+                        changed.push((crate::shared_keys::SHARED_DATABASE_OID, new_shared));
+                    }
+                    let ctx = OpCtx { commit_seq, now_unix_ms: commit::now_unix_ms() };
+                    let new_dir = {
+                        let mut t = w.tree(dir);
+                        for (database, root) in changed {
+                            ops::advance_head(&mut t, &ctx, &branch, ok_gen, database, root)?;
+                        }
+                        directory::store_next_xid(&mut t, engine.peek_next_txn_id())?;
+                        engine.store_attribute_version(&mut t)?;
+                        t.root()
+                    };
+                    w.set_directory_root(new_dir);
+                    Ok(saved)
+                })
+            }
+        }
+        Ok(Some(_)) => Err(error::branch_changed_under_transaction(&req.txn.branch_name)),
+        Ok(None) => Err(pgarbor_branches::error::branch_id_not_found(&branch)),
+        Err(e) => Err(e),
+    };
+    let saved = match applied {
+        Ok(saved) => saved,
+        Err(e) => {
+            w.abort();
+            counters.record_isolated_error();
+            return CommitResult { txn: req.txn, saved_slots: Vec::new(), outcome: Err(e) };
+        }
+    };
+    let defer = engine.container().is_syncing() && !req.txn.synchronous_commit().requires_sync_on_commit();
+    let commit_res = if defer { w.commit_deferred() } else { w.commit() };
+    match commit_res {
+        Ok(seq) => {
+            req.txn.session.update_activity(|a| a.xid_commit_seq = Some(commit_seq));
+            if !req.seq_relids.is_empty() {
+                engine.sequences().invalidate_keys(&branch, db, &req.seq_relids);
+            }
+            counters.record_batch(1, 1);
+            CommitResult { txn: req.txn, saved_slots: saved, outcome: Ok(CommitOutcome::Committed { seq: Some(seq) }) }
+        }
+        Err(e) => CommitResult { txn: req.txn, saved_slots: saved, outcome: Err(e) },
+    }
+}
+
 type HashMapScope = BTreeMap<(BranchId, Oid), u64>;
 
 /// PG 18.7 `src/backend/storage/ipc/procarray.c`: `MinimumActiveBackends`.
@@ -1338,9 +1481,9 @@ mod native {
                 }
                 drains += 1;
                 guard.followers = nf;
-                let mut next_results = execute_batch(&engine, &self.counters, nb);
+                let next_results = execute_batch(&engine, &self.counters, nb);
                 prev_followers = std::mem::take(&mut guard.followers);
-                prev_results = next_results.drain(..).collect();
+                prev_results = next_results;
                 already_drained = true;
             }
 

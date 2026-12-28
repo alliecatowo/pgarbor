@@ -252,6 +252,9 @@ pub enum Command {
     /// Print version and build information.
     #[command(after_help = "Examples:\n  pgarbor version\n  pgarbor --json version")]
     Version,
+    /// Serve a database over MCP (Model Context Protocol) on stdio JSON-RPC.
+    #[command(after_help = "Examples:\n  pgarbor mcp app.pga\n  pgarbor mcp app.pga --branch main --read-only\n  pgarbor mcp app.pga --create")]
+    Mcp(McpArgs),
     /// Write a plain-SQL dump of one branch.
     #[command(after_help = "Examples:\n  pgarbor dump app.pga -o backup.sql\n  pgarbor dump app.pga --branch feature/login --schema-only -o schema.sql\n  pgarbor dump app.pga --copy -o data.sql")]
     Dump(DumpArgs),
@@ -544,6 +547,23 @@ pub struct FileArgs {
     pub file: Option<PathBuf>,
     #[command(flatten)]
     pub db: DbFlag,
+}
+
+/// Arguments for `pgarbor mcp`.
+#[derive(Args, Debug)]
+pub struct McpArgs {
+    /// Database file to expose over MCP stdio JSON-RPC.
+    #[arg(value_name = "DB_PATH")]
+    pub file: PathBuf,
+    /// Default branch for queries and introspection.
+    #[arg(short = 'b', long, value_name = "NAME")]
+    pub branch: Option<String>,
+    /// Open the database read-only and refuse write operations and branch mutations.
+    #[arg(long)]
+    pub read_only: bool,
+    /// Create the database file if it does not exist.
+    #[arg(long)]
+    pub create: bool,
 }
 
 // CONTRACT
