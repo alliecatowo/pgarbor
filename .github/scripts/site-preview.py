@@ -72,7 +72,9 @@ def publish():
             "build": {"env": {"PGARBOR_SURFACE": "site"}},
             "env": {"PGARBOR_SURFACE": "site"},
         }))
-        flags = ["--archive=tgz"]
+        # Send the pre-split assets separately. The isolated Vercel build
+        # restores them. Never execute the artifact in this credentialed job.
+        flags = []
     else:
         if not (root / "index.html").is_file():
             raise ValueError("Missing preview entry point")

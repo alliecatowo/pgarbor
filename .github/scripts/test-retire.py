@@ -115,3 +115,39 @@ with patch.dict(comment["update"].__globals__, gh=call):
     comment["update"](repo, 12, "b"*40, url)
 assert call.call_count == 1
 print("PR preview creation, update, stale heads and withdrawal passed")
+
+
+def publish_source():
+    """The trusted publisher uploads parts individually without running artifact code."""
+    with TemporaryDirectory() as directory:
+        root = Path(directory) / "preview"
+        for name in ("app/page.tsx", "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml",
+                     "tsconfig.json", "next.config.ts", "lib/site-assets.mjs",
+                     "lib/packed-assets/manifest.json", "lib/packed-assets/0-0.txt"):
+            file = root / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("fixture")
+        settings = dict(PR="246", HEAD_REV="a"*40, VERCEL_PROJECT_ID=module["PROJECT"],
+                        VERCEL_ORG_ID="org", VERCEL_TOKEN="reader", RUNNER_TEMP=directory,
+                        GITHUB_REPOSITORY=repo, GITHUB_REPOSITORY_OWNER="alliecatowo",
+                        GITHUB_OUTPUT=directory+"/out", GITHUB_STEP_SUMMARY=directory+"/summary")
+
+        def cli(command, **kwargs):
+            if command[0] == "gh":
+                return json.dumps(pull)
+            assert command[:2] == ["vercel", "deploy"] and kwargs["cwd"] == root
+            assert not any(arg.startswith("--archive") for arg in command)
+            assert command[command.index("--project")+1] == module["PROJECT"]
+            assert command[command.index("--environment")+1] == "preview"
+            return json.dumps({"id": "dpl_A", "url": url})
+
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = b'{"deployments":[]}'
+        with (patch.dict(os.environ, settings, clear=True),
+              patch("subprocess.check_output", cli), patch("urllib.request.urlopen", return_value=response)):
+            runpy.run_path(str(Path(__file__).with_name("site-preview.py")))
+        assert Path(settings["GITHUB_OUTPUT"]).read_text().strip() == "url="+url
+
+
+publish_source()
+print("Isolated source publishing with individual asset uploads passed")
