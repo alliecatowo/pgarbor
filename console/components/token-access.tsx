@@ -151,6 +151,16 @@ export default function TokenAccess({
               ? "SQL API examples and limits ↗"
               : "Scrape configuration, dashboard and alerts ↗"}
           </Link>
+          {app && (
+            <Link
+              className="underline"
+              href="/docs/cloud-sdks/"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Install a client · Node, Python, Go or Rust ↗
+            </Link>
+          )}
           {error && (
             <p role="alert" className="text-red-700">
               {error}

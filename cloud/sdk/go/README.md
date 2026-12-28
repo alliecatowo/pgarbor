@@ -1,0 +1,28 @@
+# PGArbor Cloud SQL for Go
+
+Use Go 1.22+ on a trusted server. Set `PGARBOR_SQL_TOKEN` from **Projects → Connect an app**. Keep the token private. It covers the entire project for 24 hours.
+
+```go
+package main
+
+import (
+    "context"
+    "fmt"
+    "log"
+    cloud "github.com/alliecatowo/pgarbor/cloud/sdk/go"
+)
+
+func main() {
+    db, err := cloud.FromEnv()
+    if err != nil { log.Fatal(err) }
+    reply, err := db.Query(context.Background(), cloud.Query{
+        SQL: "SELECT $1::int + 1 AS answer", Params: []*string{cloud.Text("41")},
+    })
+    if err != nil { log.Fatal(err) }
+    fmt.Println(*reply.Results[0].Rows[0][0], reply.Revision)
+}
+```
+
+`Query` discards changes. To persist a statement with a writable token, call `db.Save(ctx, q, reply.Revision)`. Use the Branch field to select a branch and pass text pointers or nil in positional order. Leave Params nil for static batches. Check `*cloud.CloudError` for HTTP status. On 409 or a timeout, inspect the current save before retrying.
+
+[API guide](https://pgarbor.vercel.app/docs/platform/#connect-an-app) · Pre-alpha, disposable projects only · PolyForm Small Business 1.0.0

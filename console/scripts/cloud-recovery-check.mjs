@@ -62,7 +62,48 @@ try {
   const page = await ctx.newPage();
   page.setDefaultTimeout(15000);
   page.on("dialog", (d) => d.accept());
-  if (process.argv.includes("--app")) {
+  if (process.argv[3] === "--sdk") {
+    if (baseURL !== "https://pgarbor.vercel.app")
+      throw Error("Only disposable hosted accounts support this drill");
+    const { spawnSync } = await import("node:child_process");
+    const issued = await api.post("/api/free/sql/access", {
+      headers,
+      data: { password, writable: true },
+    });
+    expect(issued.status()).toBe(200);
+    const { token } = await issued.json();
+    for (const [cmd, ...args] of [
+      ["node", "app.mjs"],
+      [".venv/bin/python", "app.py"],
+      ["./app-go"],
+      ["./app-rust"],
+    ]) {
+      const result = spawnSync(cmd, args, {
+        cwd: process.argv[4],
+        env: { PATH: process.env.PATH, PGARBOR_SQL_TOKEN: token },
+        timeout: 90000,
+      });
+      expect(result.status, cmd + " query/save/conflict").toBe(0);
+      console.log(cmd, "bound NULL, save and stale revision passed");
+    }
+    for (const [branch, id] of [
+      ["main", "41"],
+      ["review", "46"],
+    ]) {
+      const res = await fetch(baseURL + "/api/free/sql", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer " + token,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ branch, sql: "SELECT id FROM cloud_test" }),
+        redirect: "error",
+      });
+      expect(res.status).toBe(200);
+      expect((await res.json()).results[0].rows).toEqual([[id]]);
+    }
+    console.log("Four SDK writes preserved main and advanced review by four");
+  } else if (process.argv.includes("--app")) {
     await page.goto("/console");
     const { checkApp } = await import("./cloud-app-check.mjs");
     await checkApp({ page, api, headers, password, baseURL });
