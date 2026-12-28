@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { activity, beginActivity, finishActivity } from "./activity.mjs";
 import { reserveQuery } from "./budget.mjs";
 import { betterAuth } from "better-auth";
 import { passkey } from "@better-auth/passkey";
@@ -160,6 +161,8 @@ async function handle(request, env) {
     });
   }
   if (headers.get("x-workspace-owner") !== owner) return reject(409);
+  if (path === "/activity" && request.method === "GET")
+    return activity(env.DB, owner);
   if (path === "/security" && request.method === "GET") {
     const [sessions, passkeys] = await Promise.all([
       auth.api.listSessions({ headers }),
@@ -218,34 +221,82 @@ async function handle(request, env) {
       .bind(owner, head)
       .first();
     if (!row) return reject(409);
-    const budget = await env.DB.prepare(reserveQuery).bind(owner).first();
-    if (!budget) return reject(429);
+    const operation =
+      change?.kind ?? (input.save ? "save" : input.sql ? "run" : "open");
+    // Use one UTC date and revision for both statements even across midnight.
+    const day = new Date().toISOString().slice(0, 10);
+    const [events, budgets] = await env.DB.batch([
+      env.DB.prepare(beginActivity).bind(operation, owner, head, day),
+      env.DB.prepare(reserveQuery).bind(day, owner, head),
+    ]);
+    const event = events.results[0],
+      budget = budgets.results[0];
+    if (!event || !budget) {
+      const current = await env.DB.prepare(
+        "SELECT revision FROM workspace WHERE owner=?",
+      )
+        .bind(owner)
+        .first();
+      return reject(current?.revision === head ? 429 : 409);
+    }
     const remaining = 120 - budget.used;
-    const result = await env.COMPUTE.query(
-      new Uint8Array(row.image),
-      input.branch,
-      input.sql,
-      input.save,
-      change,
-    );
-    if (result.error)
+    const started = Date.now();
+    const finish = (outcome, count = null) =>
+      env.DB.prepare(finishActivity).bind(
+        outcome,
+        Math.max(0, Date.now() - started),
+        count,
+        owner,
+        event.id,
+      );
+    let result;
+    try {
+      result = await env.COMPUTE.query(
+        new Uint8Array(row.image),
+        input.branch,
+        input.sql,
+        input.save,
+        change,
+      );
+    } catch {
+      await finish("unavailable").run();
+      return reject(503);
+    }
+    if (result.error) {
+      await finish("failed").run();
       return Response.json({ error: result.error, remaining }, { status: 422 });
+    }
+    const rows =
+      result.results?.reduce((sum, entry) => sum + entry.total, 0) ?? null;
     let revision = head;
     if (input.save) {
       if (
         !(result.image instanceof Uint8Array) ||
         !result.image.length ||
         result.image.length > 1048576
-      )
+      ) {
+        await finish("unavailable").run();
         return reject(502);
-      const { meta } = await env.DB.prepare(
-        "UPDATE workspace SET image=?, revision=revision+1,updated=CURRENT_TIMESTAMP WHERE owner=? AND revision=?",
-      )
-        .bind(result.image, owner, head)
-        .run();
-      if (!meta.changes) return reject(409);
+      }
+      // Test the same revision within one D1 transaction for both records.
+      const [, write] = await env.DB.batch([
+        env.DB.prepare(
+          "UPDATE cloud_activity SET outcome=CASE WHEN EXISTS(SELECT 1 FROM workspace WHERE owner=? AND revision=?) THEN 'ok' ELSE 'conflict' END,elapsed=?,rows=? WHERE owner=? AND id=?",
+        ).bind(
+          owner,
+          head,
+          Math.max(0, Date.now() - started),
+          rows,
+          owner,
+          event.id,
+        ),
+        env.DB.prepare(
+          "UPDATE workspace SET image=?, revision=revision+1,updated=CURRENT_TIMESTAMP WHERE owner=? AND revision=?",
+        ).bind(result.image, owner, head),
+      ]);
+      if (!write.meta.changes) return reject(409);
       revision++;
-    }
+    } else await finish("ok", rows).run();
     return Response.json({
       revision,
       remaining,

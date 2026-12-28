@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { ArrowLeft, Cloud, GitBranch, Plus, Play, Save } from "lucide-react";
 import dynamic from "next/dynamic";
+import CloudActivity from "./cloud-activity";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import {
@@ -249,6 +250,7 @@ export default function CloudSql({
               </form>
             </DialogContent>
           </Dialog>
+          <CloudActivity owner={owner} disabled={busy} />
           <small className="sm:ml-auto">
             {state.remaining} requests left today · UTC
           </small>

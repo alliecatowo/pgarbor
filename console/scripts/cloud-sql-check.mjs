@@ -164,6 +164,55 @@ try {
       ).json()
     ).results[0].rows,
   ).toEqual([["41"]]);
+  const endpoint = "/api/free/activity";
+  expect((await other.api.get(endpoint, { headers })).status()).toBe(409);
+  const summary = await (await api.get(endpoint, { headers })).json();
+  expect(summary.events.filter((e) => e.outcome === "failed")).toHaveLength(2);
+  expect(
+    summary.events.filter((e) => e.operation === "fork" && e.outcome === "ok"),
+  ).toHaveLength(1);
+  expect(summary.events.every((e) => Number.isInteger(e.elapsed))).toBe(true);
+  expect(summary.events[0].rows).toBe(1);
+  for (const e of summary.events)
+    expect(Object.keys(e).sort()).toEqual([
+      "elapsed",
+      "operation",
+      "outcome",
+      "rows",
+      "started",
+    ]);
+  expect(JSON.stringify(summary)).not.toMatch(
+    /cloud_test|review|before-update|nonexistent|Orchard/,
+  );
+  await click("Activity");
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByText(summary.used + " / 120")).toBeVisible();
+  expect(await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth)).toBe(
+    true,
+  );
+  await click("Errors only");
+  await expect(dialog.getByText("Failed", { exact: true })).toHaveCount(2);
+  await expect(dialog.getByText("Success", { exact: true })).toHaveCount(0);
+  const download = page.waitForEvent("download");
+  await click("Export JSON");
+  const exported = JSON.parse(
+    readFileSync(await (await download).path(), "utf8"),
+  );
+  expect(exported.events).toEqual(summary.events);
+  await click("Refresh");
+  await expect(dialog.getByText(summary.used + " / 120")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  expect((await api.delete("/api/free/workspace", { headers })).status()).toBe(
+    204,
+  );
+  expect((await api.get(endpoint, { headers })).status()).toBe(404);
+  expect(
+    (await other.api.get(endpoint, { headers: other.headers })).status(),
+  ).toBe(200);
+  console.log(
+    "Activity filtering, export, ownership, quota and deletion passed",
+  );
   console.log(
     "Hosted SQL without browser WASM, discard, atomic failures, commit, fork, snapshot recovery, history, isolation and stale writes passed",
   );
