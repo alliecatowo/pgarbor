@@ -3,17 +3,20 @@
 
 use crate::btree::delete::pick_split;
 use crate::btree::node::{
-    decode_node, internal_cell_at, internal_child_for_header, internal_child_from, internal_header,
-    leaf_apply_ops_raw, leaf_replace_same_size_inline, leaf_spans_into, max_inline_value,
-    node_capacity, patch_internal_child_at, span_key, underflow_threshold, write_node,
-    InternalEntry, InternalNode, LeafEntry, LeafInPlaceOutcome, LeafNode, LeafSpan, LeafValue,
-    Node, INTERNAL_CELL_OVERHEAD, INTERNAL_HEADER_LEN, LEAF_HEADER_LEN, SLOT_LEN,
+    decode_node, encode_raw_leaf, internal_cell_at, internal_child_for_header, internal_child_from,
+    internal_header, leaf_apply_ops_raw, leaf_replace_same_size_inline, leaf_spans_into,
+    max_inline_value, node_capacity, patch_internal_child_at, span_key, underflow_threshold,
+    write_node, InternalEntry, InternalNode, LeafEntry, LeafInPlaceOutcome, LeafNode, LeafSpan,
+    LeafValue, Node, RawLeafItem, INTERNAL_CELL_OVERHEAD, INTERNAL_HEADER_LEN, LEAF_CELL_OVERHEAD,
+    LEAF_HEADER_LEN, OVERFLOW_REF_LEN, SLOT_LEN, VTAG_INLINE, VTAG_OVERFLOW,
 };
+use crate::batch::SortedRun;
 use crate::btree::overflow::{release_overflow, write_overflow};
 use crate::error;
 use crate::format::consts::PageKind;
 use crate::pager::PageSink;
 use pgarbor_common::{PageId, Result};
+use std::cmp::Ordering;
 use std::ops::Range;
 
 /// Reusable scratch buffers for `apply_sorted` to avoid per-node heap allocations.
@@ -34,9 +37,474 @@ enum FastOutcome {
 pub(crate) type Op<'a> = (&'a [u8], Option<&'a [u8]>);
 
 /// A node and the smallest key that routes to it.
-type Piece = (Vec<u8>, PageId);
+pub(crate) type Piece = (Vec<u8>, PageId);
 
 const MAX_DEPTH: usize = 64;
+
+/// Borrowed entry buffered in a single leaf (max 2 leaves held at once) during streaming merge.
+#[derive(Clone, Copy)]
+struct StagedLeafItem<'a> {
+    key: &'a [u8],
+    item: RawLeafItem<'a>,
+    /// Encoded cell + slot byte length.
+    cost: usize,
+}
+
+/// Outcome of streaming zero-decode merge of a leaf page with sorted inline mutations.
+pub(crate) enum LeafMergeOutcome {
+    /// No key was added, removed, or changed.
+    Unchanged,
+    /// Updated leaf page(s) already written to `sink`; every non-last leaf meets the fill floor
+    /// (and the last leaf does too when `!append` and `!is_root`).
+    Written(Vec<Piece>),
+    /// Cannot handle on fast path (overflow cell touched, new overflow value, empty leaf, or
+    /// underflow). Zero pages were written to `sink`.
+    Fallback,
+}
+
+/// Write a buffered slice of `StagedLeafItem`s as a single leaf page (`cow_write` on `old_page`,
+/// or `write_new` when `old_page == PageId::NONE`).
+fn emit_staged_leaf(
+    sink: &mut dyn PageSink,
+    old_page: PageId,
+    items: &[StagedLeafItem<'_>],
+    encoded_bytes: usize,
+    cap: usize,
+) -> Result<PageId> {
+    let payload = encode_raw_leaf(items.len(), encoded_bytes, cap, items.iter().map(|e| e.item))?;
+    sink.cow_write(old_page, PageKind::Leaf, payload)
+}
+
+/// Rebalance two adjacent buffered leaves `(held, open)` when `open_bytes < min_fill`.
+/// Returns `(first_len_in_combined, second_exists)` via mutating `held`/`open` into at most two
+/// non-empty leaves written to `sink`.
+#[allow(clippy::too_many_arguments)]
+fn flush_last_two_leaves<'a>(
+    sink: &mut dyn PageSink,
+    held: &mut Vec<StagedLeafItem<'a>>,
+    held_bytes: usize,
+    open: &mut Vec<StagedLeafItem<'a>>,
+    open_bytes: usize,
+    lower: &mut Vec<u8>,
+    old_page: &mut PageId,
+    cap: usize,
+    min_fill: usize,
+    append: bool,
+    pieces: &mut Vec<Piece>,
+) -> Result<()> {
+    let take_page = |old: &mut PageId| -> PageId { std::mem::replace(old, PageId::NONE) };
+    let take_lower = |pieces_empty: bool, lower: &mut Vec<u8>, first_key: &[u8]| -> Vec<u8> {
+        if pieces_empty {
+            std::mem::take(lower)
+        } else {
+            first_key.to_vec()
+        }
+    };
+    if held.is_empty() {
+        let p = take_page(old_page);
+        let k = take_lower(pieces.is_empty(), lower, open[0].key);
+        let id = emit_staged_leaf(sink, p, open, open_bytes, cap)?;
+        pieces.push((k, id));
+        return Ok(());
+    }
+    if append || open_bytes >= min_fill {
+        let p1 = take_page(old_page);
+        let k1 = take_lower(pieces.is_empty(), lower, held[0].key);
+        let id1 = emit_staged_leaf(sink, p1, held, held_bytes, cap)?;
+        pieces.push((k1, id1));
+        let p2 = take_page(old_page);
+        let k2 = take_lower(pieces.is_empty(), lower, open[0].key);
+        let id2 = emit_staged_leaf(sink, p2, open, open_bytes, cap)?;
+        pieces.push((k2, id2));
+        return Ok(());
+    }
+    let total_payload = (held_bytes - LEAF_HEADER_LEN) + (open_bytes - LEAF_HEADER_LEN);
+    if LEAF_HEADER_LEN + total_payload <= cap {
+        held.extend_from_slice(open);
+        let p = take_page(old_page);
+        let k = take_lower(pieces.is_empty(), lower, held[0].key);
+        let id = emit_staged_leaf(sink, p, held, LEAF_HEADER_LEN + total_payload, cap)?;
+        pieces.push((k, id));
+        return Ok(());
+    }
+    // Split `held ++ open` near the byte midpoint so both leaves stay balanced within `cap`.
+    let held_len = held.len();
+    held.extend_from_slice(open);
+    let n = held.len();
+    let target_half = total_payload / 2;
+    let mut acc = 0usize;
+    let mut split = held_len.min(n - 1);
+    let mut left_bytes = held_bytes;
+    let mut best_diff = usize::MAX;
+    for (i, item) in held[..n - 1].iter().enumerate() {
+        acc += item.cost;
+        let lb = LEAF_HEADER_LEN + acc;
+        let rb = LEAF_HEADER_LEN + (total_payload - acc);
+        if lb <= cap && rb <= cap {
+            let diff = lb.abs_diff(rb);
+            if diff < best_diff || (acc >= target_half && diff == best_diff) {
+                best_diff = diff;
+                split = i + 1;
+                left_bytes = lb;
+            }
+        }
+    }
+    let right_bytes = LEAF_HEADER_LEN + (total_payload - (left_bytes - LEAF_HEADER_LEN));
+    let left_slice = &held[..split];
+    let right_slice = &held[split..];
+    let p1 = take_page(old_page);
+    let k1 = take_lower(pieces.is_empty(), lower, left_slice[0].key);
+    let id1 = emit_staged_leaf(sink, p1, left_slice, left_bytes, cap)?;
+    pieces.push((k1, id1));
+    let p2 = take_page(old_page);
+    let k2 = take_lower(pieces.is_empty(), lower, right_slice[0].key);
+    let id2 = emit_staged_leaf(sink, p2, right_slice, right_bytes, cap)?;
+    pieces.push((k2, id2));
+    Ok(())
+}
+
+/// Core streaming zero-decode leaf merge shared by `apply_sorted(&[Op])` and
+/// `bulk::apply_sorted_run(&SortedRun)`. Holds at most two leaves of borrowed slices in memory.
+#[allow(clippy::too_many_arguments)]
+fn merge_leaf_streaming<'a>(
+    sink: &mut dyn PageSink,
+    page: PageId,
+    payload: &'a [u8],
+    spans: &[LeafSpan],
+    mut lower: Vec<u8>,
+    mut next_op: impl FnMut() -> Option<(&'a [u8], Option<&'a [u8]>)>,
+    ops_len_hint: usize,
+    append: bool,
+    is_root: bool,
+) -> Result<LeafMergeOutcome> {
+    let ps = sink.page_size();
+    let cap = node_capacity(ps);
+    let fill_limit = cap * crate::btree::bulk::BULK_FILL_PERCENT / 100;
+    let min_fill = cap / 2;
+    let underflow = underflow_threshold(ps);
+
+    let mut held: Vec<StagedLeafItem<'a>> = Vec::new();
+    let mut held_bytes = 0usize;
+    let mut open: Vec<StagedLeafItem<'a>> = Vec::with_capacity((spans.len() + ops_len_hint).min(256));
+    let mut open_bytes = LEAF_HEADER_LEN;
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut old_page = page;
+    let mut changed = false;
+    let mut cur_op = next_op();
+    let mut span_idx = 0usize;
+
+    let mut push_item = |item: StagedLeafItem<'a>| -> Result<()> {
+        if !open.is_empty() && open_bytes + item.cost > fill_limit {
+            if !held.is_empty() {
+                let p = std::mem::replace(&mut old_page, PageId::NONE);
+                let k = if pieces.is_empty() {
+                    std::mem::take(&mut lower)
+                } else {
+                    held[0].key.to_vec()
+                };
+                let id = emit_staged_leaf(sink, p, &held, held_bytes, cap)?;
+                pieces.push((k, id));
+                held.clear();
+            }
+            std::mem::swap(&mut held, &mut open);
+            held_bytes = open_bytes;
+            open_bytes = LEAF_HEADER_LEN;
+        }
+        open_bytes += item.cost;
+        open.push(item);
+        Ok(())
+    };
+
+    while span_idx < spans.len() || cur_op.is_some() {
+        // Tight fast loop when all remaining ops are pure appends past the last existing span.
+        if span_idx >= spans.len() {
+            while let Some((op_k, op_v)) = cur_op {
+                if let Some(op_v) = op_v {
+                    changed = true;
+                    push_item(StagedLeafItem {
+                        key: op_k,
+                        item: RawLeafItem::Inline(op_k, op_v),
+                        cost: SLOT_LEN + LEAF_CELL_OVERHEAD + op_k.len() + op_v.len(),
+                    })?;
+                }
+                cur_op = next_op();
+            }
+            break;
+        }
+        let s = &spans[span_idx];
+        let s_key = span_key(payload, s);
+        let Some((op_k, op_v)) = cur_op else {
+            let cell_start = s.key_start as usize - LEAF_CELL_OVERHEAD;
+            let cell_end = s.val_start as usize
+                + if s.vtag == VTAG_OVERFLOW { OVERFLOW_REF_LEN } else { s.vlen as usize };
+            push_item(StagedLeafItem {
+                key: s_key,
+                item: RawLeafItem::RawCell(&payload[cell_start..cell_end]),
+                cost: SLOT_LEN + (cell_end - cell_start),
+            })?;
+            span_idx += 1;
+            continue;
+        };
+        match s_key.cmp(op_k) {
+            Ordering::Less => {
+                span_idx += 1;
+                let cell_start = s.key_start as usize - LEAF_CELL_OVERHEAD;
+                let cell_end = s.val_start as usize
+                    + if s.vtag == VTAG_OVERFLOW { OVERFLOW_REF_LEN } else { s.vlen as usize };
+                push_item(StagedLeafItem {
+                    key: s_key,
+                    item: RawLeafItem::RawCell(&payload[cell_start..cell_end]),
+                    cost: SLOT_LEN + (cell_end - cell_start),
+                })?;
+            }
+            Ordering::Greater => {
+                // Drain every consecutive op strictly less than `s_key` without re-reading `s`.
+                let mut k = op_k;
+                let mut v = op_v;
+                loop {
+                    if let Some(op_val) = v {
+                        changed = true;
+                        push_item(StagedLeafItem {
+                            key: k,
+                            item: RawLeafItem::Inline(k, op_val),
+                            cost: SLOT_LEN + LEAF_CELL_OVERHEAD + k.len() + op_val.len(),
+                        })?;
+                    }
+                    cur_op = next_op();
+                    let Some((nk, nv)) = cur_op else {
+                        break;
+                    };
+                    if nk >= s_key {
+                        break;
+                    }
+                    k = nk;
+                    v = nv;
+                }
+            }
+            Ordering::Equal => {
+                span_idx += 1;
+                cur_op = next_op();
+                match (s.vtag, op_v) {
+                    (VTAG_INLINE, Some(val)) => {
+                        let old_val = &payload[s.val_start as usize..s.val_start as usize + s.vlen as usize];
+                        if old_val == val {
+                            let cell_start = s.key_start as usize - LEAF_CELL_OVERHEAD;
+                            let cell_end = s.val_start as usize + s.vlen as usize;
+                            push_item(StagedLeafItem {
+                                key: s_key,
+                                item: RawLeafItem::RawCell(&payload[cell_start..cell_end]),
+                                cost: SLOT_LEN + (cell_end - cell_start),
+                            })?;
+                        } else {
+                            changed = true;
+                            push_item(StagedLeafItem {
+                                key: s_key,
+                                item: RawLeafItem::Inline(s_key, val),
+                                cost: SLOT_LEN + LEAF_CELL_OVERHEAD + s_key.len() + val.len(),
+                            })?;
+                        }
+                    }
+                    (VTAG_INLINE, None) => {
+                        changed = true;
+                    }
+                    // Pre-check guarantees overflow cells are never modified or deleted.
+                    _ => return Err(error::corrupt("overflow conflict escaped pre-check")),
+                }
+            }
+        }
+    }
+
+    if !changed {
+        return Ok(LeafMergeOutcome::Unchanged);
+    }
+    if open.is_empty() && held.is_empty() {
+        // Empty leaf must be removed by caller's `apply_node` path.
+        return Ok(LeafMergeOutcome::Fallback);
+    }
+    // Single-leaf underflow check before writing anything.
+    if pieces.is_empty() && held.is_empty() && !is_root && !append && open_bytes < underflow {
+        return Ok(LeafMergeOutcome::Fallback);
+    }
+    // If rebalancing would still leave either leaf below `underflow`, wait — we should have
+    // caught it only when `held.is_empty()` or `total <= cap`. Whenever two full-target leaves
+    // are split near midpoint, both are well above `underflow = cap / 4`.
+    flush_last_two_leaves(
+        sink,
+        &mut held,
+        held_bytes,
+        &mut open,
+        open_bytes,
+        &mut lower,
+        &mut old_page,
+        cap,
+        min_fill,
+        append,
+        &mut pieces,
+    )?;
+    Ok(LeafMergeOutcome::Written(pieces))
+}
+
+/// Pre-check whether `ops` can be safely merged on the zero-decode streaming leaf path
+/// (all inline values <= `max_inline`, no overflow cell touched, and won't empty or underflow
+/// a single leaf before writing).
+fn ops_touch_overflow<'a>(
+    payload: &'a [u8],
+    spans: &[LeafSpan],
+    ops: &[Op<'a>],
+) -> bool {
+    for s in spans {
+        if s.vtag == VTAG_OVERFLOW {
+            let k = span_key(payload, s);
+            if ops.binary_search_by(|op| op.0.cmp(k)).is_ok() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Merge a validated raw leaf page with sorted `ops` directly into packed leaf page(s) in one
+/// linear pass with zero `LeafEntry` allocations.
+#[allow(clippy::too_many_arguments)]
+fn apply_leaf_ops_streaming(
+    sink: &mut dyn PageSink,
+    page: PageId,
+    payload: &[u8],
+    spans: &[LeafSpan],
+    lower: Vec<u8>,
+    ops: &[Op<'_>],
+    append: bool,
+    is_root: bool,
+) -> Result<LeafMergeOutcome> {
+    let ps = sink.page_size();
+    let max_inline = max_inline_value(ps);
+    let max_key = crate::btree::long_key::max_stored_key_len(ps);
+    let cap = node_capacity(ps);
+    for &(k, v) in ops {
+        if let Some(val) = v
+            && (val.len() > max_inline
+                || k.len() > max_key
+                || k.len() > usize::from(u16::MAX)
+                || val.len() > u32::MAX as usize
+                || LEAF_HEADER_LEN + SLOT_LEN + LEAF_CELL_OVERHEAD + k.len() + val.len() > cap)
+        {
+            return Ok(LeafMergeOutcome::Fallback);
+        }
+    }
+    if ops_touch_overflow(payload, spans, ops) {
+        return Ok(LeafMergeOutcome::Fallback);
+    }
+    // Single-leaf delete/shrink safety: if the leaf is small enough that `held` could be empty and
+    // deletes might empty or underflow it, let the quick pre-check detect that before any writes.
+    // Note: `merge_leaf_streaming` writes nothing when `pieces.is_empty() && held.is_empty()`.
+    let mut idx = 0usize;
+    let next_op = || {
+        let item = ops.get(idx).copied();
+        if item.is_some() {
+            idx += 1;
+        }
+        item
+    };
+    merge_leaf_streaming(sink, page, payload, spans, lower, next_op, ops.len(), append, is_root)
+}
+
+/// Merge a validated raw leaf page with a pre-validated strictly ascending inline `SortedRun`
+/// directly into packed leaf page(s) in one linear pass with zero `ops` Vec and zero `LeafEntry`
+/// allocations.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_leaf_run_streaming(
+    sink: &mut dyn PageSink,
+    page: PageId,
+    payload: &[u8],
+    spans: &[LeafSpan],
+    lower: Vec<u8>,
+    run: &SortedRun,
+    append: bool,
+    is_root: bool,
+) -> Result<LeafMergeOutcome> {
+    for s in spans {
+        if s.vtag == VTAG_OVERFLOW {
+            let k = span_key(payload, s);
+            if run.binary_search_key(k).is_ok() {
+                return Ok(LeafMergeOutcome::Fallback);
+            }
+        }
+    }
+    let n = run.len();
+    let mut idx = 0usize;
+    let next_op = || {
+        if idx >= n {
+            return None;
+        }
+        let (k, v) = run.entry_at(idx);
+        idx += 1;
+        Some((k, Some(v)))
+    };
+    merge_leaf_streaming(sink, page, payload, spans, lower, next_op, n, append, is_root)
+}
+
+/// Build internal node level(s) bottom-up from already-written `pieces` starting at `start_level`.
+/// Returns the single root `PageId`.
+pub(crate) fn write_internal_pieces_bottom_up(
+    sink: &mut dyn PageSink,
+    mut pieces: Vec<Piece>,
+    mut level: u16,
+    append: bool,
+) -> Result<PageId> {
+    if pieces.is_empty() {
+        return Ok(PageId::NONE);
+    }
+    if pieces.len() == 1 {
+        return Ok(pieces.pop().map_or(PageId::NONE, |p| p.1));
+    }
+    let mut scratch = ApplyScratch::default();
+    for _ in 0..MAX_DEPTH {
+        if pieces.len() == 1 {
+            return Ok(pieces.pop().map_or(PageId::NONE, |p| p.1));
+        }
+        let content = Content {
+            lower: Vec::new(),
+            cells: Cells::Internal(level, pieces),
+            old: Vec::new(),
+            append,
+        };
+        pieces = write(sink, content, &mut scratch)?;
+        if pieces.len() <= 1 {
+            return Ok(pieces.pop().map_or(PageId::NONE, |p| p.1));
+        }
+        level = level.checked_add(1).ok_or_else(|| error::corrupt("b-tree level overflow"))?;
+    }
+    Err(error::corrupt("b-tree too deep, possible cycle"))
+}
+
+/// Replace child `child_idx` in internal node `page` with `replacement` (`>= 1` pieces, where
+/// `replacement[0].0` is replaced by the existing separator for `child_idx`), returning the
+/// resulting internal node piece(s) (1 piece if it fits, or balanced split pieces otherwise).
+pub(crate) fn splice_internal_child(
+    sink: &mut dyn PageSink,
+    page: PageId,
+    child_idx: usize,
+    replacement: Vec<Piece>,
+    append: bool,
+) -> Result<Vec<Piece>> {
+    let mut content = open(sink, (Vec::new(), page))?;
+    let Cells::Internal(level, ref mut children) = content.cells else {
+        return Err(error::invalid_page(page, "expected internal node in splice"));
+    };
+    if child_idx >= children.len() {
+        return Err(error::invalid_page(page, "internal child index out of bounds"));
+    }
+    let old_sep = children[child_idx].0.clone();
+    let mut rep = replacement;
+    if let Some(first) = rep.first_mut() {
+        first.0 = old_sep;
+    }
+    children.splice(child_idx..=child_idx, rep);
+    content.append = append;
+    let _ = level;
+    let mut scratch = ApplyScratch::default();
+    write(sink, content, &mut scratch)
+}
 
 /// The cells of one changed node, or of several neighbors, before they are written as nodes.
 struct Content {
@@ -54,12 +522,14 @@ enum Cells {
     Leaf(Vec<LeafEntry>),
     /// The level of the node and its children. The key of the first child is not used.
     Internal(u16, Vec<Piece>),
+    /// Already-written leaf page(s) produced by the streaming zero-decode leaf merge.
+    Ready(Vec<Piece>),
 }
 
 impl Content {
     fn level(&self) -> u16 {
         match &self.cells {
-            Cells::Leaf(_) => 0,
+            Cells::Leaf(_) | Cells::Ready(_) => 0,
             Cells::Internal(level, _) => *level,
         }
     }
@@ -68,6 +538,7 @@ impl Content {
         match &self.cells {
             Cells::Leaf(entries) => entries.is_empty(),
             Cells::Internal(_, children) => children.is_empty(),
+            Cells::Ready(pieces) => pieces.is_empty(),
         }
     }
 
@@ -77,6 +548,7 @@ impl Content {
             Cells::Leaf(entries) => LEAF_HEADER_LEN + entries.iter().map(LeafEntry::encoded_len).sum::<usize>(),
             Cells::Internal(_, children) if children.len() < 2 => return true,
             Cells::Internal(_, children) => INTERNAL_HEADER_LEN + children.iter().skip(1).map(separator_len).sum::<usize>(),
+            Cells::Ready(_) => return false,
         };
         !self.append && len < underflow_threshold(page_size)
     }
@@ -107,6 +579,9 @@ pub(crate) fn apply_sorted(sink: &mut dyn PageSink, root: PageId, ops: &[Op]) ->
     let Some(mut content) = apply_node(sink, root, Vec::new(), None, ops, true, 0, &mut scratch)? else {
         return Ok(root);
     };
+    if let Cells::Ready(pieces) = content.cells {
+        return write_internal_pieces_bottom_up(sink, pieces, 1, content.append);
+    }
     for _ in 0..MAX_DEPTH {
         // An internal root with one child gives its place to the child.
         if let Cells::Internal(_, children) = &content.cells
@@ -461,6 +936,40 @@ fn apply_node(
     if depth > MAX_DEPTH {
         return Err(error::invalid_page(page, "b-tree too deep, possible cycle"));
     }
+    // Fast zero-decode leaf path: merge inline ops straight into packed leaf page(s) without
+    // calling `decode_node` or allocating per-entry `LeafEntry`/`Vec<u8>`.
+    {
+        let page_ref = sink.read_page(page)?;
+        if page_ref.kind == PageKind::Leaf {
+            if expect_level.is_some_and(|expected| expected != 0) {
+                return Err(error::invalid_page(page, "b-tree node has level 0 where another was expected"));
+            }
+            let mut spans = std::mem::take(&mut scratch.leaf);
+            leaf_spans_into(page_ref.id, &page_ref.payload, &mut spans)?;
+            let append = rightmost
+                && spans
+                    .last()
+                    .is_none_or(|last| ops.first().is_some_and(|op| op.0 > span_key(&page_ref.payload, last)));
+            let outcome = apply_leaf_ops_streaming(
+                sink,
+                page,
+                &page_ref.payload,
+                &spans,
+                lower.clone(),
+                ops,
+                append,
+                depth == 0,
+            )?;
+            scratch.leaf = spans;
+            match outcome {
+                LeafMergeOutcome::Unchanged => return Ok(None),
+                LeafMergeOutcome::Written(pieces) => {
+                    return Ok(Some(Content { lower, cells: Cells::Ready(pieces), old: Vec::new(), append }));
+                }
+                LeafMergeOutcome::Fallback => {}
+            }
+        }
+    }
     let content = open(sink, (lower, page))?;
     let level = content.level();
     if expect_level.is_some_and(|expected| expected != level) {
@@ -474,6 +983,9 @@ fn apply_node(
             return Ok(Some(Content { lower, cells: Cells::Leaf(entries), old, append }));
         }
         Cells::Internal(_, children) => children,
+        Cells::Ready(pieces) => {
+            return Ok(Some(Content { lower, cells: Cells::Ready(pieces), old, append: false }));
+        }
     };
     let child_level = level.checked_sub(1).ok_or_else(|| error::invalid_page(page, "internal node with level 0"))?;
     let count = children.len();
@@ -524,6 +1036,17 @@ fn apply_node(
             Some(Slot::Kept(piece)) => open(sink, piece)?,
             None => return Err(error::corrupt("b-tree node lost its children")),
         };
+        if let Cells::Ready(pieces) = only.cells {
+            if pieces.len() == 1 {
+                let Some((_, p)) = pieces.into_iter().next() else {
+                    return Err(error::corrupt("b-tree node lost its children"));
+                };
+                only = open(sink, (lower, p))?;
+                only.old.extend(old);
+                return Ok(Some(only));
+            }
+            return Ok(Some(Content { lower, cells: Cells::Internal(1, pieces), old, append: only.append }));
+        }
         only.old.extend(old);
         only.lower = lower;
         return Ok(Some(only));
@@ -559,9 +1082,80 @@ fn join_small(sink: &mut dyn PageSink, slots: &mut Vec<Slot>, level: u16, scratc
     Ok(())
 }
 
+/// Convert `Cells::Ready` into `Cells::Leaf` (1 piece) or `Cells::Internal(1, ..)` (2+ pieces)
+/// when joining against an internal node at level >= 1.
+fn expand_ready_for_internal(sink: &mut dyn PageSink, mut content: Content) -> Result<Content> {
+    if let Cells::Ready(mut pieces) = content.cells {
+        if pieces.len() == 1 {
+            let Some((_, p)) = pieces.pop() else {
+                return Err(error::corrupt("b-tree node lost its children"));
+            };
+            let mut leaf = open(sink, (content.lower, p))?;
+            leaf.old.extend(content.old);
+            leaf.append = content.append;
+            return Ok(leaf);
+        }
+        content.cells = Cells::Internal(1, pieces);
+    }
+    Ok(content)
+}
+
 /// The cells of `a` and of `b`, which comes after it, at the higher of their levels.
 fn join(sink: &mut dyn PageSink, mut a: Content, mut b: Content, scratch: &mut ApplyScratch) -> Result<Content> {
     let missing = || error::corrupt("b-tree internal node without children");
+    // Joining level-0 `Cells::Ready` slices keeps level 0 without touching untouched leaves.
+    if matches!(a.cells, Cells::Ready(_)) || matches!(b.cells, Cells::Ready(_)) {
+        if a.level() > 0 {
+            b = expand_ready_for_internal(sink, b)?;
+        } else if b.level() > 0 {
+            a = expand_ready_for_internal(sink, a)?;
+        } else {
+            return match (a.cells, b.cells) {
+                (Cells::Ready(mut left), Cells::Leaf(right)) => {
+                    let Some(last) = left.pop() else {
+                        return Ok(Content { lower: a.lower, cells: Cells::Leaf(right), old: a.old, append: b.append });
+                    };
+                    let last_c = open(sink, last)?;
+                    let right_c = Content { lower: b.lower, cells: Cells::Leaf(right), old: b.old, append: b.append };
+                    let joined = join(sink, last_c, right_c, scratch)?;
+                    left.append(&mut write(sink, joined, scratch)?);
+                    Ok(Content { lower: a.lower, cells: Cells::Ready(left), old: a.old, append: b.append })
+                }
+                (Cells::Leaf(left), Cells::Ready(mut right)) => {
+                    if right.is_empty() {
+                        return Ok(Content { lower: a.lower, cells: Cells::Leaf(left), old: a.old, append: b.append });
+                    }
+                    let mut first = right.remove(0);
+                    first.0 = b.lower;
+                    let left_c = Content { lower: a.lower, cells: Cells::Leaf(left), old: a.old, append: a.append };
+                    let first_c = open(sink, first)?;
+                    let joined = join(sink, left_c, first_c, scratch)?;
+                    let mut out = write(sink, joined, scratch)?;
+                    let lower = out.first().map(|p| p.0.clone()).unwrap_or_default();
+                    out.append(&mut right);
+                    Ok(Content { lower, cells: Cells::Ready(out), old: b.old, append: b.append })
+                }
+                (Cells::Ready(mut left), Cells::Ready(mut right)) => {
+                    let Some(last) = left.pop() else {
+                        return Ok(Content { lower: a.lower, cells: Cells::Ready(right), old: b.old, append: b.append });
+                    };
+                    if right.is_empty() {
+                        left.push(last);
+                        return Ok(Content { lower: a.lower, cells: Cells::Ready(left), old: a.old, append: b.append });
+                    }
+                    let mut first = right.remove(0);
+                    first.0 = b.lower;
+                    let last_c = open(sink, last)?;
+                    let first_c = open(sink, first)?;
+                    let joined = join(sink, last_c, first_c, scratch)?;
+                    left.append(&mut write(sink, joined, scratch)?);
+                    left.append(&mut right);
+                    Ok(Content { lower: a.lower, cells: Cells::Ready(left), old: a.old, append: b.append })
+                }
+                _ => Err(missing()),
+            };
+        }
+    }
     let (la, lb) = (a.level(), b.level());
     if la > lb {
         // `b` goes down the right edge of `a`.
@@ -683,6 +1277,9 @@ fn write(sink: &mut dyn PageSink, content: Content, scratch: &mut ApplyScratch) 
                 let id = write_node(sink, page, &Node::Internal(InternalNode { level, first_child, entries }))?;
                 pieces.push((std::mem::take(&mut lower), id));
             }
+        }
+        Cells::Ready(ready) => {
+            pieces = ready;
         }
     }
     for page in old {

@@ -66,7 +66,7 @@ fn process_sublinks_with_top(
     top_qual: bool,
     sibling_quals: &[BoundExpr],
 ) -> Result<BoundExpr> {
-    if matches!(e.kind, ExprKind::Aggref(_) | ExprKind::WindowFunc(_)) {
+    if matches!(e.kind, ExprKind::Const(_) | ExprKind::Aggref(_) | ExprKind::WindowFunc(_)) {
         return Ok(e);
     }
     if let ExprKind::Grouping(g) = e.kind {
@@ -1217,8 +1217,10 @@ fn visit_kind_exprs_mut(kind: &mut NodeKind, f: &mut dyn FnMut(&mut BoundExpr) -
             visit_opt(&mut n.filter, f)?;
         }
         NodeKind::ValuesScan(n) => {
-            for row in n.rows.iter_mut() {
-                visit_vec(row, f)?;
+            if !n.all_const {
+                for row in n.rows.iter_mut() {
+                    visit_vec(row, f)?;
+                }
             }
             visit_opt(&mut n.filter, f)?;
         }

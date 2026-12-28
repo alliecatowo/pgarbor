@@ -386,7 +386,7 @@ pub(crate) fn leaf_header(id: PageId, payload: &[u8]) -> Result<(usize, usize)> 
 
 /// Validate and decode the span for a single leaf cell `i` (`i < nkeys`).
 #[inline(always)]
-fn leaf_cell_at(id: PageId, payload: &[u8], slots_end: usize, i: usize, payload_fits_u32: bool) -> Result<LeafSpan> {
+pub(crate) fn leaf_cell_at(id: PageId, payload: &[u8], slots_end: usize, i: usize, payload_fits_u32: bool) -> Result<LeafSpan> {
     let slot_at = LEAF_HEADER_LEN + i * SLOT_LEN;
     let off = u16::from_le_bytes([payload[slot_at], payload[slot_at + 1]]) as usize;
     if off < slots_end {
@@ -923,6 +923,145 @@ pub(crate) fn patch_internal_child(payload: &[u8], spans: &[InternalSpan], i: us
         _ => spans[i - 1].key_start as usize - INTERNAL_CELL_OVERHEAD + 2,
     };
     patch_internal_child_at(payload, at, id)
+}
+
+/// Borrowed entry for zero-allocation packed leaf encoding.
+#[derive(Clone, Copy)]
+pub(crate) enum RawLeafItem<'a> {
+    /// Inline `(key, value)` to encode with `VTAG_INLINE`.
+    Inline(&'a [u8], &'a [u8]),
+    /// Already-encoded contiguous cell bytes copied verbatim from a validated leaf payload.
+    RawCell(&'a [u8]),
+}
+
+/// Encode a leaf payload directly from borrowed `RawLeafItem`s whose exact entry `count` and
+/// encoded `total` byte length are already known. Output is byte-for-byte identical to
+/// `LeafNode::encode`. Never panics on invalid lengths.
+pub(crate) fn encode_raw_leaf<'a>(
+    count: usize,
+    total: usize,
+    cap: usize,
+    items: impl Iterator<Item = RawLeafItem<'a>>,
+) -> Result<Vec<u8>> {
+    if total > cap {
+        return Err(PgError::internal(format!("leaf node overflow: {total} bytes exceeds capacity {cap}")));
+    }
+    if total > usize::from(u16::MAX) {
+        return Err(PgError::internal(format!("leaf cell offset {total} exceeds u16")));
+    }
+    let nkeys = u16::try_from(count)
+        .map_err(|_| PgError::internal(format!("leaf node has {count} entries, more than u16 allows")))?;
+    let mut out = vec![0u8; total];
+    out[0..2].copy_from_slice(&nkeys.to_le_bytes());
+    // level bytes [2..4] are already 0.
+    let mut slot_pos = LEAF_HEADER_LEN;
+    let mut cell_pos = LEAF_HEADER_LEN + SLOT_LEN * count;
+    let mut written = 0usize;
+    for item in items {
+        if written >= count {
+            return Err(PgError::internal("raw leaf encoder received more items than declared"));
+        }
+        let off = u16::try_from(cell_pos)
+            .map_err(|_| PgError::internal(format!("leaf cell offset {cell_pos} exceeds u16")))?;
+        out[slot_pos..slot_pos + SLOT_LEN].copy_from_slice(&off.to_le_bytes());
+        slot_pos += SLOT_LEN;
+        match item {
+            RawLeafItem::Inline(k, v) => {
+                let klen = u16::try_from(k.len())
+                    .map_err(|_| PgError::internal(format!("leaf key length {} exceeds u16", k.len())))?;
+                let vlen = u32::try_from(v.len())
+                    .map_err(|_| PgError::internal(format!("leaf value length {} exceeds u32", v.len())))?;
+                let end = cell_pos
+                    .checked_add(LEAF_CELL_OVERHEAD)
+                    .and_then(|x| x.checked_add(k.len()))
+                    .and_then(|x| x.checked_add(v.len()))
+                    .ok_or_else(|| PgError::internal("leaf cell length overflow"))?;
+                if end > total {
+                    return Err(PgError::internal("raw leaf encoder exceeded declared total length"));
+                }
+                out[cell_pos..cell_pos + 2].copy_from_slice(&klen.to_le_bytes());
+                out[cell_pos + 2] = VTAG_INLINE;
+                out[cell_pos + 3..cell_pos + 7].copy_from_slice(&vlen.to_le_bytes());
+                let k_start = cell_pos + LEAF_CELL_OVERHEAD;
+                let v_start = k_start + k.len();
+                out[k_start..v_start].copy_from_slice(k);
+                out[v_start..end].copy_from_slice(v);
+                cell_pos = end;
+            }
+            RawLeafItem::RawCell(bytes) => {
+                let end = cell_pos
+                    .checked_add(bytes.len())
+                    .ok_or_else(|| PgError::internal("leaf raw cell length overflow"))?;
+                if end > total {
+                    return Err(PgError::internal("raw leaf encoder exceeded declared total length"));
+                }
+                out[cell_pos..end].copy_from_slice(bytes);
+                cell_pos = end;
+            }
+        }
+        written += 1;
+    }
+    if written != count || cell_pos != total {
+        return Err(PgError::internal("raw leaf encoder length mismatch"));
+    }
+    Ok(out)
+}
+
+/// Encode a leaf payload directly from borrowed `(key, inline_value)` slices whose exact entry
+/// `count` and encoded `total` byte length are already known.
+pub(crate) fn encode_inline_leaf<'a>(
+    count: usize,
+    total: usize,
+    cap: usize,
+    items: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+) -> Result<Vec<u8>> {
+    if total > cap {
+        return Err(PgError::internal(format!("leaf node overflow: {total} bytes exceeds capacity {cap}")));
+    }
+    if total > usize::from(u16::MAX) {
+        return Err(PgError::internal(format!("leaf cell offset {total} exceeds u16")));
+    }
+    let nkeys = u16::try_from(count)
+        .map_err(|_| PgError::internal(format!("leaf node has {count} entries, more than u16 allows")))?;
+    let mut out = vec![0u8; total];
+    out[0..2].copy_from_slice(&nkeys.to_le_bytes());
+    let mut slot_pos = LEAF_HEADER_LEN;
+    let mut cell_pos = LEAF_HEADER_LEN + SLOT_LEN * count;
+    let mut written = 0usize;
+    for (k, v) in items {
+        if written >= count {
+            return Err(PgError::internal("inline leaf encoder received more items than declared"));
+        }
+        let off = u16::try_from(cell_pos)
+            .map_err(|_| PgError::internal(format!("leaf cell offset {cell_pos} exceeds u16")))?;
+        out[slot_pos..slot_pos + SLOT_LEN].copy_from_slice(&off.to_le_bytes());
+        slot_pos += SLOT_LEN;
+        let klen = u16::try_from(k.len())
+            .map_err(|_| PgError::internal(format!("leaf key length {} exceeds u16", k.len())))?;
+        let vlen = u32::try_from(v.len())
+            .map_err(|_| PgError::internal(format!("leaf value length {} exceeds u32", v.len())))?;
+        let end = cell_pos
+            .checked_add(LEAF_CELL_OVERHEAD)
+            .and_then(|x| x.checked_add(k.len()))
+            .and_then(|x| x.checked_add(v.len()))
+            .ok_or_else(|| PgError::internal("leaf cell length overflow"))?;
+        if end > total {
+            return Err(PgError::internal("inline leaf encoder exceeded declared total length"));
+        }
+        out[cell_pos..cell_pos + 2].copy_from_slice(&klen.to_le_bytes());
+        out[cell_pos + 2] = VTAG_INLINE;
+        out[cell_pos + 3..cell_pos + 7].copy_from_slice(&vlen.to_le_bytes());
+        let k_start = cell_pos + LEAF_CELL_OVERHEAD;
+        let v_start = k_start + k.len();
+        out[k_start..v_start].copy_from_slice(k);
+        out[v_start..end].copy_from_slice(v);
+        cell_pos = end;
+        written += 1;
+    }
+    if written != count || cell_pos != total {
+        return Err(PgError::internal("inline leaf encoder length mismatch"));
+    }
+    Ok(out)
 }
 
 /// Apply sorted inline-only `ops` directly to a packed leaf payload without decoding unchanged

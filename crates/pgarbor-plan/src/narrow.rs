@@ -299,18 +299,22 @@ impl Cutter<'_, '_> {
                 // keeping any column referenced by the filter or carrying side effects / SRFs.
                 let mut kept = Slots::of(need);
                 kept.add_all(marks.own.0);
-                for row in &n.rows {
-                    for (i, cell) in row.iter().enumerate() {
-                        if cell.contains_srf() || is_volatile(cell) {
-                            kept.add(i);
+                if !n.all_const {
+                    for row in &n.rows {
+                        for (i, cell) in row.iter().enumerate() {
+                            if cell.contains_srf() || is_volatile(cell) {
+                                kept.add(i);
+                            }
                         }
                     }
                 }
                 let mut kept = kept.0;
                 kept.sort_unstable();
                 kept.retain(|&i| i < node.vars.len());
-                for row in &mut n.rows {
-                    *row = pick(row, &kept);
+                if kept.len() < node.vars.len() {
+                    for row in &mut n.rows {
+                        *row = pick(row, &kept);
+                    }
                 }
                 let widths = kept.iter().map(|&i| node.out.get(i).map_or(8.0, |c| self.typical(c.ty))).collect();
                 (retarget(node, &kept, widths), mode)

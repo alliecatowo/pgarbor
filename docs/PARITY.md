@@ -28,20 +28,21 @@ pass every file in the same setup, because some need its C test library or anoth
 | 2026-12-28 | `ed2befe55` (Wave 23, PR `#406`), with the test library | **233 / 235** | **130 / 130** | **30 / 0** |
 | 2026-12-28 | `cde6c260b` (Wave 24, PR `#411`), with the test library | **234 / 235** | **130 / 130** | **16 / 0** |
 | 2026-12-28 | `4d03cae96` (Wave 25, PR `#416`), with the test library | **234 / 235** | **130 / 130** | **16 / 0** |
+| 2026-12-28 | `4fe63b46d` (Wave 26, PR `#420`), with the test library | **234 / 235** | **130 / 130** | **16 / 0** |
 
 The rows marked "with the test library" were built with the cargo feature `regress-library`: PostgreSQL's C test
 functions, written in Rust. Normal builds don't have them.
 
-At Wave 25 (`4d03cae96`, PR `#416`):
+At Wave 26 (`4fe63b46d`, PR `#420`):
 - **Isolation suite: 130 / 130 (100%, 0 diff lines)** — surpassing PostgreSQL 18.7's 128/130 in the same container setup.
-- **Regression suite: 234 / 235 (16 total diff lines — ONLY `misc_functions:16`; `insert_conflict`, `stats`, `brin`,
+- **Regression suite: 234 / 235 (16 total diff lines — ONLY `misc_functions:16`; `LOST: none`; `insert_conflict`, `stats`, `brin`,
   `type_sanity`, `opr_sanity`, `misc_sanity`, `sysviews`, `aggregates`, `groupingsets`, `join_hash`, `join` ALL PASS)**
   — measured with `--features regress-library`, down from 30 diff lines in Wave 23, 68 in Wave 22, 150 in Wave 20+21,
   275 in Wave 19, 510 in Wave 17, 822 in Wave 14, 6,110 in Wave 5, and 8,049 baseline (surpassing PostgreSQL 18.7's
   203/235 in the same container setup).
 - **Recorded corpus: 5,826 / 5,837 (macOS)** — 9 quarantined, 0 lost.
-- **Rust tests (nextest): 7,458 / 7,458 passing (`48.8s`, 10 skipped).**
-- **Differential fuzz (`fuzz/rows.py`)**: 3,000 queries / 9,000 runs (**0 new wrong rows**, `8.0s`; only pre-existing
+- **Rust tests (nextest): 7,470 / 7,470 passing (`50.2s`, 10 skipped).**
+- **Differential fuzz (`fuzz/rows.py`)**: 3,000 queries / 9,000 runs (**0 new wrong rows**, `7.6s`; only pre-existing
   ICU nondeterministic `seed 99007 #35`).
 - **Code hygiene**: `0` remaining `#[allow(dead_code)]` sites in non-test `crates/*/src/`.
 - **Drop-in & driver matrices**:
@@ -61,6 +62,13 @@ At Wave 25 (`4d03cae96`, PR `#416`):
   (`1,752.07 → 249.27 ms` on 2,000×64-d cosine); Wave 24 adds a snapshot-keyed HNSW CSR cache + fast `f32` beam
   search (**`search_avg` `1.498 → 0.233 ms/q` [`6.43×`]**, `warm_ef100` **`0.079 ms/q` [`18.96×`]**, `warm_ef40`
   **`0.059 ms/q`**, kernel **`37.6 µs/q`**, **`recall@10 = 1.0000`** across all 5 metrics).
+- **Wave 26 extensions & live head-to-head benchmarks (`4fe63b46d`, PR `#420`)**: **48 bundled extensions** (+`pg_buffercache 1.6`,
+  `pg_freespacemap 1.2/1.3`, `pg_visibility 1.2`), zero-alloc `visit_range`, and live `scripts/bench_vs_pg.py` (3-run median,
+  `--pgarbor-fsync auto --workers-mode processes`, disclosing PGArbor `fsync=off, synchronous_commit=off, full_page_writes=on` vs
+  PG 18.7 container `fsync=off, synchronous_commit=off, full_page_writes=off`): **7 / 11 head-to-head wins vs PG 18.7**
+  (`delete_200k` **21.05×**, `point_lookup_8c_prepared` **69,175.7 vs 31,481.0 qps / 2.20×**, `add_pk_100k` **2.16×**,
+  `max_id` **1.89×**, `point_lookup_1c_prepared` **1.79×**, `point_lookup_1c_simple` **1.35×**, `order_desc_limit1` **1.22×**;
+  `agg_100k` **4.38 ms**, `branch_create` **0.20 ms**, `init_and_ready` **37.3 ms**, `pgvector_hnsw_build_and_search` **254.7 ms**).
 - **Wave 25 extensions, `#215` fixes & benchmarks**: **45 bundled extensions** (adding native zero-dep
   **`pgstattuple 1.5`**, **`pgrowlocks 1.2`**, **`pg_prewarm 1.2`**, and **`sslinfo 1.2`**), `#215` fixes
   (`ON CONFLICT` inference `WHERE` + stored predicate settling, `dump` `routine_privileges` order + collation
@@ -98,7 +106,15 @@ At Wave 25 (`4d03cae96`, PR `#416`):
 - **180s `kill -9` crash-recovery stress test (Wave 5)**: 24,549 txns, 2,464 checks, 2,038 vacuums, 720 snapshots,
   `errors {}`, `BAD 0 []`, **0 differing tables after `kill -9` and reopen**.
 
-## Head-to-head release benchmarks (Wave 25 `scripts/bench_vs_pg.py` & Wave 19–22 vs PG 18.7)
+## Head-to-head release benchmarks (Wave 26 `scripts/bench_vs_pg.py` & Wave 19–25 vs PG 18.7)
+
+Wave 26 (`4fe63b46d`, PR `#420`) `scripts/bench_vs_pg.py` run (3-run median, `--pgarbor-fsync auto --workers-mode processes`,
+disclosing live durability settings: PGArbor `fsync=off, synchronous_commit=off, full_page_writes=on` vs PG 18.7 container
+`fsync=off, synchronous_commit=off, full_page_writes=off`): **7 / 11 head-to-head wins vs PG 18.7** —
+`delete_200k` (**21.05×**), `point_lookup_8c_prepared` (**69,175.7 vs 31,481.0 qps / 2.20×**), `add_pk_100k` (**2.16×**),
+`max_id` (**1.89×**), `point_lookup_1c_prepared` (**1.79×**), `point_lookup_1c_simple` (**1.35×**), and
+`order_desc_limit1` (**1.22×**); plus `agg_100k` **4.38 ms**, `branch_create` **0.20 ms**, `init_and_ready` **37.3 ms**,
+and `pgvector_hnsw_build_and_search` **254.7 ms**.
 
 Wave 25 (`4d03cae96`, PR `#416`) `scripts/bench_vs_pg.py` run (disclosing live durability settings: PGArbor
 `fsync=on, synchronous_commit=off, full_page_writes=on` vs PG 18.7 container `fsync=off, synchronous_commit=off,
@@ -165,6 +181,7 @@ The files that still differ are listed in issue #188 and in [HANDOFF.md](HANDOFF
 | 2026-12-28 | `ed2befe55` (Wave 23, PR `#406`) | 5,826 / 5,837 (macOS) | 9 | **7,445 / 7,445 pass** (`48.3s`); PG 18.7 regress **233 / 235** (`join.sql` PASS, **30** lines: `stats:14`, `misc_functions:16`), isolation **130 / 130** (**0** lines), `fuzz` 3,000 queries (**0** new wrong rows), `supabase_dropin_matrix.py` **48 / 48**, `orm_dropin_matrix.py` **13 / 13** (9/9 MCP tools), **7.03×** faster HNSW bulk build (`1,752.07 → 249.27 ms` on 2,000×64-d cosine, `search_avg` `0.996 → 0.805 ms/q`), `amcheck 1.5`, `isn` 13-digit + `isn.weak`, `BEGIN` timestamp parity, `shell_pty` flake fix, zero-alloc plain row encode (`eval_cast` `2.70% → 0.00%`) |
 | 2026-12-28 | `cde6c260b` (Wave 24, PR `#411`) | 5,826 / 5,837 (macOS) | 9 | **7,446 / 7,446 pass** (`50.1s`, 9 skipped); PG 18.7 regress **234 / 235** (`stats.sql` PASS, `brin.sql` PASS, `LOST: none`, **16** lines — ONLY `misc_functions:16`), isolation **130 / 130** (**0** lines), `fuzz` 3,000 queries / 9,000 runs (**0** new wrong rows; only pre-existing ICU nondeterministic `seed 99007 #35`), `supabase_dropin_matrix.py` **48 / 48**, `orm_dropin_matrix.py` **13 / 13** (9/9 MCP tools), real `pg_stat_io` + `pg_statio_user_tables`, `FastCursor` multi-row ASCII `INSERT ... VALUES` (`parse_bulk_50k` **79.2×**, `exec_bulk_50k` **9.25×**, `Database::in_memory()`), HNSW CSR cache + fast `f32` beam search (`search_avg` **6.43×** `1.498 → 0.233 ms/q`, `warm_ef100` `0.079 ms/q`, `warm_ef40` `0.059 ms/q`, kernel `37.6 µs/q`, `recall@10 = 1.0000` across all 5 metrics), `pgarbor-plan` debloat (`-432` net LOC), BRIN concurrent-DDL `VACUUM` retry fix |
 | 2026-12-28 | `4d03cae96` (Wave 25, PR `#416`) | 5,826 / 5,837 (macOS) | 9 | **7,458 / 7,458 pass** (`48.8s`, 10 skipped); PG 18.7 regress **234 / 235** (**16** lines — ONLY `misc_functions:16`; `insert_conflict`, `stats`, `brin`, `type_sanity`, `opr_sanity`, `misc_sanity`, `sysviews`, `aggregates`, `groupingsets`, `join_hash`, `join` ALL PASS), isolation **130 / 130** (**0** lines), `fuzz` 3,000 queries / 9,000 runs (**0** new wrong rows, `8.0s`), `supabase_dropin_matrix.py` **48 / 48**, `orm_dropin_matrix.py` **13 / 13** (9/9 MCP tools), **45 bundled extensions** (+`pgstattuple 1.5`, `pgrowlocks 1.2`, `pg_prewarm 1.2`, `sslinfo 1.2`), `0` `#[allow(dead_code)]` sites in non-test `crates/*/src/`, `#215` fixes (`ON CONFLICT` inference `WHERE` + stored predicate settling, `dump` `routine_privileges` order + collation comments, disconnected `\i` stop, parent `NOT NULL` with child `NOT VALID`), Wave 25 `scripts/bench_vs_pg.py` **6/11 head-to-head wins** (`delete_200k` 23.24×, `add_pk_100k` 2.09×, `point_lookup_1c_prepared` 1.71×, `max_id` 1.57×, `order_desc_limit1` 1.48×, `point_lookup_1c_simple` 1.30×; `init_and_ready` 42.2 ms, `branch_create` 4.0 ms, `pgvector_hnsw_build_and_search` 237.8 ms) |
+| 2026-12-28 | `4fe63b46d` (Wave 26, PR `#420`) | 5,826 / 5,837 (macOS) | 9 | **7,470 / 7,470 pass** (`50.2s`, 10 skipped); PG 18.7 regress **234 / 235** (**16** lines — ONLY `misc_functions:16`; `LOST: none`), isolation **130 / 130** (**0** lines), `fuzz` 3,000 queries / 9,000 runs (**0** new wrong rows, `7.6s`), `supabase_dropin_matrix.py` **48 / 48**, `orm_dropin_matrix.py` **13 / 13** (9/9 MCP tools), **48 bundled extensions** (+`pg_buffercache 1.6`, `pg_freespacemap 1.2/1.3`, `pg_visibility 1.2`), zero-alloc `visit_range`, live Wave 26 `scripts/bench_vs_pg.py` (3-run median, `--pgarbor-fsync auto --workers-mode processes`, PGArbor `fsync=off, synchronous_commit=off, full_page_writes=on` vs PG 18.7 `fsync=off, synchronous_commit=off, full_page_writes=off`) **7 / 11 head-to-head wins** (`delete_200k` **21.05×**, `point_lookup_8c_prepared` **69,175.7 vs 31,481.0 qps / 2.20×**, `add_pk_100k` **2.16×**, `max_id` **1.89×**, `point_lookup_1c_prepared` **1.79×**, `point_lookup_1c_simple` **1.35×**, `order_desc_limit1` **1.22×**; `agg_100k` **4.38 ms**, `branch_create` **0.20 ms**, `init_and_ready` **37.3 ms**, `pgvector_hnsw_build_and_search` **254.7 ms**) |
 
 Complete parity (100%) is not reached yet.
 
@@ -203,9 +220,9 @@ The first round of lanes started from these open cases. 30 cases were open in al
 | functions | 85 |
 | security-queries | 188 |
 
-## Wave 20–25 highlights & remaining gaps
+## Wave 20–26 highlights & remaining gaps
 
-- **45 bundled extensions** (45 in `crates/pgarbor-catalog/src/ddl/contrib.rs`), including:
+- **48 bundled extensions** (48 in `crates/pgarbor-catalog/src/ddl/contrib.rs`), including:
   - Native Rust **`pgvector 0.8`** (`vector(n)`, `halfvec(n)`, `sparsevec(n)` with exact typmod validation and
     `format_type`, distance operators `<->`/`<=>`/`<#>`/`<+>`/`<~>`/`<%>`, HNSW Algorithm 4 `select_neighbors_heuristic`
     (**1.0000 recall@10** on 1,000 vectors; **40 / 40 exact recall** on near-parallel cosine reproducer; Wave 23
@@ -217,7 +234,8 @@ The first round of lanes started from these open cases. 30 cases were open in al
     `hnsw.iterative_scan` modes `off`/`relaxed_order`/`strict_order`, hybrid **`rrf_score`**, and pure-Rust Okapi
     **`bm25_score`**).
   - Native zero-dep **`amcheck 1.5`** (`bt_index_check`, `bt_index_parent_check`, `gin_index_check`, `verify_heapam`),
-    **`pgstattuple 1.5`**, **`pgrowlocks 1.2`**, **`pg_prewarm 1.2`**, **`sslinfo 1.2`**, and **`isn`** 13-digit types
+    **`pg_buffercache 1.6`**, **`pg_freespacemap 1.2/1.3`**, **`pg_visibility 1.2`**, **`pgstattuple 1.5`**,
+    **`pgrowlocks 1.2`**, **`pg_prewarm 1.2`**, **`sslinfo 1.2`**, and **`isn`** 13-digit types
     (`isbn13_in`, `ismn13_in`, `issn13_in`) + `isn.weak`.
   - Native zero-dep **`pg_jsonschema 0.3.3`** (`json_matches_schema`, `jsonb_matches_schema`, `jsonschema_is_valid`,
     Draft 4/7/2020-12 keywords, local JSON-pointer `$ref` with recursion guard, `CHECK` constraints).

@@ -65,6 +65,31 @@ pub type Row = Vec<Datum>;
 pub trait RowSource {
     /// Next row, or `None` when exhausted.
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>>;
+    /// Optional fast path for ungrouped scalar aggregates over a plain sequential scan: folds
+    /// remaining rows directly from storage batches without per-row `Row` materialization or
+    /// vtable dispatch. `col == None` skips tuple decoding entirely (`count(*)`). Returns `Ok(None)`
+    /// when the operator does not support this fast path (no rows consumed). Returns
+    /// `Ok(Some((consumed, finished)))` otherwise; if `finished` is false, the caller finishes
+    /// with [`RowSource::next_into`]. If `f` returns `Ok(false)`, the current row is NOT consumed
+    /// and scanning stops cleanly with `finished == false`.
+    fn fold_plain_scalar(
+        &mut self,
+        _ex: &mut Executor,
+        _col: Option<usize>,
+        _f: &mut dyn FnMut(u8, u64) -> Result<bool>,
+    ) -> Result<Option<(u64, bool)>> {
+        Ok(None)
+    }
+    /// Pull the next row into `out`, reusing its capacity when supported.
+    fn next_into(&mut self, ex: &mut Executor, out: &mut Row) -> Result<bool> {
+        match self.next(ex)? {
+            Some(row) => {
+                *out = row;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
     /// Restart for a new pass with parameter vector `params` (module docs).
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()>;
     /// Called once, before the first row: the rows will also be read backwards, with [`RowSource::prev`]. False when
@@ -529,6 +554,46 @@ impl Instrumented {
         }
         Instrumented { inner, index, stats, started: false }
     }
+
+    fn record_next(&mut self, has_row: bool, used: pgarbor_common::iocounts::IoCounts, ms: f64) {
+        let mut s = self.stats.borrow_mut();
+        if let Some(a) = s.get_mut(self.index) {
+            if !self.started {
+                self.started = true;
+                a.loops += 1;
+                a.startup_ms += ms;
+            }
+            a.total_ms += ms;
+            a.buffers = a.buffers.plus(used);
+            if has_row {
+                a.rows += 1.0;
+            }
+            a.removed_by_filter = self.inner.removed_by_filter().map(|n| n as f64);
+            a.scan = self.inner.scan_counters();
+            if let Some(n) = a.scan.bitmap_rows {
+                a.rows = n as f64;
+            }
+        }
+    }
+
+    fn record_batch(&mut self, rows: u64, used: pgarbor_common::iocounts::IoCounts, ms: f64) {
+        let mut s = self.stats.borrow_mut();
+        if let Some(a) = s.get_mut(self.index) {
+            if !self.started {
+                self.started = true;
+                a.loops += 1;
+                a.startup_ms += ms;
+            }
+            a.total_ms += ms;
+            a.buffers = a.buffers.plus(used);
+            a.rows += rows as f64;
+            a.removed_by_filter = self.inner.removed_by_filter().map(|n| n as f64);
+            a.scan = self.inner.scan_counters();
+            if let Some(n) = a.scan.bitmap_rows {
+                a.rows = n as f64;
+            }
+        }
+    }
 }
 
 impl RowSource for Instrumented {
@@ -568,25 +633,35 @@ impl RowSource for Instrumented {
         let r = self.inner.next(ex)?;
         let used = pgarbor_common::iocounts::current().minus(before);
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let mut s = self.stats.borrow_mut();
-        if let Some(a) = s.get_mut(self.index) {
-            if !self.started {
-                self.started = true;
-                a.loops += 1;
-                a.startup_ms += ms;
-            }
-            a.total_ms += ms;
-            a.buffers = a.buffers.plus(used);
-            if r.is_some() {
-                a.rows += 1.0;
-            }
-            a.removed_by_filter = self.inner.removed_by_filter().map(|n| n as f64);
-            a.scan = self.inner.scan_counters();
-            if let Some(n) = a.scan.bitmap_rows {
-                a.rows = n as f64;
-            }
-        }
+        self.record_next(r.is_some(), used, ms);
         Ok(r)
+    }
+
+    fn fold_plain_scalar(
+        &mut self,
+        ex: &mut Executor,
+        col: Option<usize>,
+        f: &mut dyn FnMut(u8, u64) -> Result<bool>,
+    ) -> Result<Option<(u64, bool)>> {
+        let t0 = pgarbor_common::time::Instant::now();
+        let before = pgarbor_common::iocounts::current();
+        let res = self.inner.fold_plain_scalar(ex, col, f)?;
+        let used = pgarbor_common::iocounts::current().minus(before);
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if let Some((consumed, _)) = res {
+            self.record_batch(consumed, used, ms);
+        }
+        Ok(res)
+    }
+
+    fn next_into(&mut self, ex: &mut Executor, out: &mut Row) -> Result<bool> {
+        let t0 = pgarbor_common::time::Instant::now();
+        let before = pgarbor_common::iocounts::current();
+        let has_row = self.inner.next_into(ex, out)?;
+        let used = pgarbor_common::iocounts::current().minus(before);
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.record_next(has_row, used, ms);
+        Ok(has_row)
     }
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
         self.started = false;

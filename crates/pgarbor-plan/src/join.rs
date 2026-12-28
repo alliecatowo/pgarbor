@@ -1341,8 +1341,10 @@ fn map_kind_exprs_down(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Resu
             apply_opt(&mut n.filter, f)?;
         }
         NodeKind::ValuesScan(n) => {
-            for row in n.rows.iter_mut() {
-                apply_list(row, f)?;
+            if !n.all_const {
+                for row in n.rows.iter_mut() {
+                    apply_list(row, f)?;
+                }
             }
             apply_opt(&mut n.filter, f)?;
         }
@@ -1558,8 +1560,10 @@ fn map_kind_exprs(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<Bo
             map_opt(&mut n.filter, f)?;
         }
         NodeKind::ValuesScan(n) => {
-            for row in n.rows.iter_mut() {
-                map_list(row, f)?;
+            if !n.all_const {
+                for row in n.rows.iter_mut() {
+                    map_list(row, f)?;
+                }
             }
             map_opt(&mut n.filter, f)?;
         }

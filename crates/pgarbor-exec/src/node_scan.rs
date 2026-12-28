@@ -445,7 +445,7 @@ impl SeqScanSource {
 
     /// The row the scan makes of a stored one, unless its filter rejects that.
     #[inline]
-    fn output(&mut self, ex: &mut Executor, rowid: u64, version: &RowHeader, mut row: Row) -> Result<Option<Row>> {
+    fn output_into(&mut self, ex: &mut Executor, rowid: u64, version: &RowHeader, row: &mut Row) -> Result<bool> {
         if let Some(pin) = &mut self.pin {
             pin.move_to(rowid)?;
         }
@@ -453,27 +453,27 @@ impl SeqScanSource {
             row.push(tid::from_rowid(rowid)?);
         }
         if !self.system.is_empty() {
-            ex.push_system_columns(&mut row, self.td.oid, version, &self.system)?;
-            crate::toast::add_stored_forms(ex, &mut row, &self.td, rowid, &self.system)?;
+            ex.push_system_columns(row, self.td.oid, version, &self.system)?;
+            crate::toast::add_stored_forms(ex, row, &self.td, rowid, &self.system)?;
         }
         if let Some(filter) = &self.filter {
-            if eval_qual(ex, filter, &row)? {
+            if eval_qual(ex, filter, row)? {
                 self.last = Some(rowid);
-                return Ok(Some(row));
+                return Ok(true);
             }
             self.removed += 1;
-            return Ok(None);
+            return Ok(false);
         }
         self.last = Some(rowid);
-        Ok(Some(row))
+        Ok(true)
     }
 
-    /// [`Self::output`] of a row the scan has read before.
-    fn output_again(&mut self, ex: &mut Executor, rowid: u64) -> Result<Option<Row>> {
+    /// [`Self::output_into`] of a row the scan has read before.
+    fn output_again_into(&mut self, ex: &mut Executor, rowid: u64, row: &mut Row) -> Result<bool> {
         ex.tick(&mut self.counter)?;
-        match rowstore::get_row_for_query(ex, &self.td, rowid)? {
-            Some((version, row)) => self.output(ex, rowid, &version, row),
-            None => Ok(None),
+        match rowstore::get_row_for_query_into(ex, &self.td, rowid, row)? {
+            Some(version) => self.output_into(ex, rowid, &version, row),
+            None => Ok(false),
         }
     }
 }
@@ -493,8 +493,9 @@ impl RowSource for SeqScanSource {
 
     fn prev(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         self.last = None;
+        let mut row = Row::new();
         while let Some(rowid) = self.trail.as_mut().and_then(Trail::prev) {
-            if let Some(row) = self.output_again(ex, rowid)? {
+            if self.output_again_into(ex, rowid, &mut row)? {
                 return Ok(Some(row));
             }
         }
@@ -502,15 +503,119 @@ impl RowSource for SeqScanSource {
     }
 
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        let mut row = Row::new();
+        if self.next_into(ex, &mut row)? {
+            Ok(Some(row))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn fold_plain_scalar(
+        &mut self,
+        ex: &mut Executor,
+        col: Option<usize>,
+        f: &mut dyn FnMut(u8, u64) -> Result<bool>,
+    ) -> Result<Option<(u64, bool)>> {
+        if !self.plain_fast || self.trail.is_some() || self.need_version {
+            return Ok(None);
+        }
+        if let Some(c) = col {
+            if self.td.cols.get(c).is_none_or(|cd| cd.dropped) {
+                return Ok(None);
+            }
+            if self.needed.as_deref().is_some_and(|flags| flags.get(c) != Some(&true)) {
+                return Ok(None);
+            }
+        }
+        if self.done {
+            self.last = None;
+            return Ok(Some((0, true)));
+        }
+        if !self.locked {
+            // Skip locking/temp-pin setup here for temp tables: let `next_into` handle TempPin.
+            if ex.se().env.snapshot().relation(self.relid).is_some_and(|r| r.persistence == Persistence::Temp) {
+                return Ok(None);
+            }
+            lock_scan_relation(ex, self.relid, &self.table_name)?;
+            self.locked = true;
+            self.reads = crate::stat_counts::reads(ex, self.td.oid);
+            crate::stat_counts::add(&self.reads, |c| &c.scans);
+            if self.td.oid >= pgarbor_common::FIRST_NORMAL_OID {
+                let pid = ex.cx.se.services.backend_pid();
+                if let Some(stats) = ex.txn().stats() {
+                    if let Some(cold_pages) = stats.server().take_cold(stats.scope(), self.td.oid) {
+                        self.cold_pages = cold_pages;
+                        stats.server().record_io(
+                            pid,
+                            pgarbor_common::serverstats::IoContext::NormalRelation,
+                            pgarbor_common::serverstats::ContextIo {
+                                reads: cold_pages,
+                                read_bytes: cold_pages.saturating_mul(8192),
+                                ..pgarbor_common::serverstats::ContextIo::default()
+                            },
+                        );
+                    }
+                }
+            }
+        } else if self.pin.is_some() {
+            return Ok(None);
+        }
+        let before_io = pgarbor_common::iocounts::current();
+        let before_pages = before_io.hits + before_io.local_hits + before_io.reads + before_io.local_reads;
+        let pages = crate::stat_counts::mark_pages();
+        let res = self.cursor.fold_plain_scalar(ex, &self.td, col, f)?;
+        pages.count(&self.reads, Some(&self.td));
+        let after_io = pgarbor_common::iocounts::current();
+        let after_pages = after_io.hits + after_io.local_hits + after_io.reads + after_io.local_reads;
+        self.pages_counted = self.pages_counted.saturating_add(after_pages.saturating_sub(before_pages));
+        let Some((consumed, last_rowid, finished)) = res else {
+            return Ok(None);
+        };
+        self.returned_pending += consumed as i64;
+        if let Some(rowid) = last_rowid {
+            self.last = Some(rowid);
+        }
+        if finished {
+            if self.tid.is_none() {
+                if let Some(counter) = &self.reads {
+                    if self.cold_pages > self.pages_counted {
+                        let cold_extra = (self.cold_pages - self.pages_counted) as i64;
+                        counter.blocks_fetched.fetch_add(cold_extra, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if self.td.oid >= pgarbor_common::FIRST_NORMAL_OID {
+                        let relpages = ex
+                            .se()
+                            .env
+                            .snapshot()
+                            .relation_stats(self.td.oid)
+                            .map_or(0, |s| s.pages.max(0) as u64);
+                        let accounted = self.pages_counted.max(self.cold_pages);
+                        if relpages > accounted {
+                            let extra = (relpages - accounted) as i64;
+                            counter.blocks_fetched.fetch_add(extra, std::sync::atomic::Ordering::Relaxed);
+                            counter.blocks_hit.fetch_add(extra, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            self.flush_returned();
+            self.done = true;
+            self.last = None;
+        }
+        Ok(Some((consumed, finished)))
+    }
+
+    fn next_into(&mut self, ex: &mut Executor, out: &mut Row) -> Result<bool> {
         while let Some(rowid) = self.trail.as_mut().and_then(Trail::next) {
-            if let Some(row) = self.output_again(ex, rowid)? {
-                return Ok(Some(row));
+            if self.output_again_into(ex, rowid, out)? {
+                return Ok(true);
             }
         }
         if self.done {
             self.last = None;
             self.trail.iter_mut().for_each(Trail::end);
-            return Ok(None);
+            return Ok(false);
         }
         if !self.locked {
             lock_scan_relation(ex, self.relid, &self.table_name)?;
@@ -561,37 +666,38 @@ impl RowSource for SeqScanSource {
             } else {
                 self.done = true;
                 self.trail.iter_mut().for_each(Trail::end);
-                return Ok(None);
+                return Ok(false);
             }
         }
         loop {
             ex.tick(&mut self.counter)?;
             if self.plain_fast && self.pin.is_none() && self.trail.is_none() {
                 if self.cursor.has_raw_buffered() {
-                    let (rowid, row) = self.cursor.next_buffered_fast(&self.td, self.needed.as_deref(), self.need_version)?;
+                    let rowid = self.cursor.next_buffered_fast_into(&self.td, self.needed.as_deref(), self.need_version, out)?;
                     self.returned_pending += 1;
                     self.last = Some(rowid);
-                    return Ok(Some(row));
+                    return Ok(true);
                 }
                 let before_io = pgarbor_common::iocounts::current();
                 let before_pages = before_io.hits + before_io.local_hits + before_io.reads + before_io.local_reads;
                 let pages = crate::stat_counts::mark_pages();
-                let item = self.cursor.next_row_fast(
+                let item = self.cursor.next_row_fast_into(
                     ex,
                     &self.td,
                     self.needed.as_deref(),
                     self.need_version,
                     self.need_tuple,
                     self.single_col,
+                    out,
                 )?;
                 pages.count(&self.reads, Some(&self.td));
                 let after_io = pgarbor_common::iocounts::current();
                 let after_pages = after_io.hits + after_io.local_hits + after_io.reads + after_io.local_reads;
                 self.pages_counted = self.pages_counted.saturating_add(after_pages.saturating_sub(before_pages));
-                if let Some((rowid, row)) = item {
+                if let Some(rowid) = item {
                     self.returned_pending += 1;
                     self.last = Some(rowid);
-                    return Ok(Some(row));
+                    return Ok(true);
                 }
                 if self.tid.is_none() {
                     if let Some(counter) = &self.reads {
@@ -617,32 +723,35 @@ impl RowSource for SeqScanSource {
                 }
                 self.flush_returned();
                 self.done = true;
-                return Ok(None);
+                return Ok(false);
             }
             let item = if self.found.is_none()
                 && !self.sample.as_ref().is_some_and(Sampler::uses_block_sampling)
                 && self.cursor.buffered_without_io()
             {
-                self.cursor.next_for_scan(ex, &self.td, self.needed.as_deref())?
+                self.cursor.next_for_scan_into(ex, &self.td, self.needed.as_deref(), out)?
             } else {
                 let before_io = pgarbor_common::iocounts::current();
                 let before_pages = before_io.hits + before_io.local_hits + before_io.reads + before_io.local_reads;
                 let item = if let Some(sample) = self.sample.as_mut().filter(|s| s.uses_block_sampling()) {
                     let pages = crate::stat_counts::mark_pages();
-                    let next = sample.next_block_row(ex, &self.td)?;
+                    let next = sample.next_block_row(ex, &self.td)?.map(|(rowid, version, row)| {
+                        *out = row;
+                        (rowid, version)
+                    });
                     pages.count(&self.reads, Some(&self.td));
                     next
                 } else {
                     let pages = crate::stat_counts::mark_pages();
                     let next = match &mut self.found {
                         Some(found) => match found.pop_front() {
-                            Some(rowid) => match rowstore::get_row_for_query(ex, &self.td, rowid)? {
-                                Some((version, row)) => Some((rowid, version, row)),
+                            Some(rowid) => match rowstore::get_row_for_query_into(ex, &self.td, rowid, out)? {
+                                Some(version) => Some((rowid, version)),
                                 None => continue,
                             },
                             None => None,
                         },
-                        None => self.cursor.next_for_scan(ex, &self.td, self.needed.as_deref())?,
+                        None => self.cursor.next_for_scan_into(ex, &self.td, self.needed.as_deref(), out)?,
                     };
                     pages.count(&self.reads, Some(&self.td));
                     next
@@ -652,7 +761,7 @@ impl RowSource for SeqScanSource {
                 self.pages_counted = self.pages_counted.saturating_add(after_pages.saturating_sub(before_pages));
                 item
             };
-            let (rowid, version, row) = match item {
+            let (rowid, version) = match item {
                 Some(item) => item,
                 None => {
                     if self.sample.is_none() && self.tid.is_none() && self.found.is_none() {
@@ -706,7 +815,7 @@ impl RowSource for SeqScanSource {
                     self.pin.iter_mut().for_each(TempPin::release);
                     self.done = true;
                     self.trail.iter_mut().for_each(Trail::end);
-                    return Ok(None);
+                    return Ok(false);
                 }
             };
             if let Some(sample) = &mut self.sample {
@@ -718,8 +827,8 @@ impl RowSource for SeqScanSource {
             if let Some(trail) = &mut self.trail {
                 trail.add(rowid);
             }
-            if let Some(row) = self.output(ex, rowid, &version, row)? {
-                return Ok(Some(row));
+            if self.output_into(ex, rowid, &version, out)? {
+                return Ok(true);
             }
         }
     }
@@ -2138,35 +2247,78 @@ pub fn build_virtual_scan(node: &PlanNode, n: &VirtualScan, b: &mut BuildCtx) ->
 // ValuesScan
 // ---------------------------------------------------------------------------------------------
 
+enum ValuesRows {
+    Const(Vec<Row>),
+    Exprs(Vec<Vec<BoundExpr>>),
+}
+
+impl ValuesRows {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            ValuesRows::Const(rows) => rows.len(),
+            ValuesRows::Exprs(rows) => rows.len(),
+        }
+    }
+}
+
 struct ValuesScanSource {
-    rows: Vec<Vec<BoundExpr>>,
+    rows: ValuesRows,
     filter: Option<BoundExpr>,
     walk: Walk,
     counter: u32,
 }
 
 impl ValuesScanSource {
-    /// The list `at`, evaluated, unless the filter rejects it.
-    fn output(&mut self, ex: &mut Executor, at: usize) -> Result<Option<Row>> {
+    /// The list `at`, evaluated directly into `out`, unless the filter rejects it.
+    #[inline]
+    fn output_into(&mut self, ex: &mut Executor, at: usize, out: &mut Row) -> Result<bool> {
         ex.tick(&mut self.counter)?;
-        let cells = &self.rows[at];
-        let mut row: Row = Vec::with_capacity(cells.len());
-        for cell in cells {
-            row.push(eval(ex, cell, &[])?);
+        match &self.rows {
+            ValuesRows::Const(rows) => {
+                out.clone_from(&rows[at]);
+            }
+            ValuesRows::Exprs(rows) => {
+                let cells = &rows[at];
+                out.clear();
+                if out.capacity() < cells.len() {
+                    out.reserve(cells.len() - out.capacity());
+                }
+                for cell in cells {
+                    match &cell.kind {
+                        IrKind::Const(d) => out.push(d.clone()),
+                        _ => out.push(eval(ex, cell, &[])?),
+                    }
+                }
+            }
         }
-        Ok(eval_opt_qual(ex, &self.filter, &row)?.then_some(row))
+        if let Some(filter) = &self.filter {
+            eval_qual(ex, filter, out)
+        } else {
+            Ok(true)
+        }
     }
 }
 
 impl RowSource for ValuesScanSource {
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
-        while let Some(at) = self.walk.next(self.rows.len()) {
-            if let Some(row) = self.output(ex, at)? {
-                return Ok(Some(row));
+        let mut row = Row::new();
+        if self.next_into(ex, &mut row)? {
+            Ok(Some(row))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn next_into(&mut self, ex: &mut Executor, out: &mut Row) -> Result<bool> {
+        let len = self.rows.len();
+        while let Some(at) = self.walk.next(len) {
+            if self.output_into(ex, at, out)? {
+                return Ok(true);
             }
         }
-        self.walk.end(self.rows.len());
-        Ok(None)
+        self.walk.end(len);
+        Ok(false)
     }
 
     fn read_both_ways(&mut self) -> bool {
@@ -2174,8 +2326,9 @@ impl RowSource for ValuesScanSource {
     }
 
     fn prev(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        let mut row = Row::new();
         while let Some(at) = self.walk.prev() {
-            if let Some(row) = self.output(ex, at)? {
+            if self.output_into(ex, at, &mut row)? {
                 return Ok(Some(row));
             }
         }
@@ -2219,7 +2372,26 @@ pub fn build_transition_scan(n: &TransitionScan) -> Result<Box<dyn RowSource>> {
 }
 
 pub fn build_values_scan(_node: &PlanNode, n: &ValuesScan, _b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
-    Ok(Box::new(ValuesScanSource { rows: n.rows.clone(), filter: n.filter.clone(), walk: Walk::default(), counter: 0 }))
+    let all_const = n
+        .rows
+        .iter()
+        .all(|r| r.iter().all(|c| matches!(c.kind, IrKind::Const(_))));
+    let rows = if all_const {
+        let mut const_rows = Vec::with_capacity(n.rows.len());
+        for r in &n.rows {
+            let mut row = Vec::with_capacity(r.len());
+            for c in r {
+                if let IrKind::Const(d) = &c.kind {
+                    row.push(d.clone());
+                }
+            }
+            const_rows.push(row);
+        }
+        ValuesRows::Const(const_rows)
+    } else {
+        ValuesRows::Exprs(n.rows.clone())
+    };
+    Ok(Box::new(ValuesScanSource { rows, filter: n.filter.clone(), walk: Walk::default(), counter: 0 }))
 }
 
 #[cfg(test)]
@@ -2293,7 +2465,7 @@ mod tests {
     fn values_scan_yields_each_row_once() -> Result<()> {
         with_exec(|ex| {
             let mut op = ValuesScanSource {
-                rows: vec![vec![int4_const(1), int4_const(2)], vec![int4_const(3), int4_const(4)]],
+                rows: ValuesRows::Exprs(vec![vec![int4_const(1), int4_const(2)], vec![int4_const(3), int4_const(4)]]),
                 filter: None,
                 walk: crate::runtime::Walk::default(),
                 counter: 0,
@@ -2303,6 +2475,39 @@ mod tests {
             assert_eq!(op.next(ex)?, None);
             op.rescan(ex, &[])?;
             assert_eq!(op.next(ex)?, Some(vec![Datum::Int4(1), Datum::Int4(2)]));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn values_scan_const_and_next_into_reuses_buffer() -> Result<()> {
+        with_exec(|ex| {
+            let mut op = ValuesScanSource {
+                rows: ValuesRows::Const(vec![
+                    vec![Datum::Int4(10), Datum::text("a")],
+                    vec![Datum::Int4(20), Datum::Null],
+                    vec![Datum::Int4(30), Datum::text("c")],
+                ]),
+                filter: None,
+                walk: crate::runtime::Walk::default(),
+                counter: 0,
+            };
+            let mut buf = Row::new();
+            assert!(op.next_into(ex, &mut buf)?);
+            let ptr = buf.as_ptr();
+            let cap = buf.capacity();
+            assert_eq!(buf, vec![Datum::Int4(10), Datum::text("a")]);
+            assert!(op.next_into(ex, &mut buf)?);
+            assert_eq!(buf.as_ptr(), ptr);
+            assert_eq!(buf.capacity(), cap);
+            assert_eq!(buf, vec![Datum::Int4(20), Datum::Null]);
+            assert!(op.next_into(ex, &mut buf)?);
+            assert_eq!(buf.as_ptr(), ptr);
+            assert_eq!(buf, vec![Datum::Int4(30), Datum::text("c")]);
+            assert!(!op.next_into(ex, &mut buf)?);
+            op.rescan(ex, &[])?;
+            assert!(op.next_into(ex, &mut buf)?);
+            assert_eq!(buf, vec![Datum::Int4(10), Datum::text("a")]);
             Ok(())
         })
     }

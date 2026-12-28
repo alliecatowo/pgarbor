@@ -1364,23 +1364,49 @@ fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNod
     Ok(st.new_node(NodeKind::ModifyTable(Box::new(node)), out))
 }
 
+/// `true` for a plain `Const` datum that needs no lowering, sub-plan handling, simplification,
+/// volatility/SRF checks, or `regclass` dependency recording.
+#[inline]
+pub(crate) fn is_plain_const(e: &BoundExpr) -> bool {
+    matches!(e.kind, ExprKind::Const(_)) && e.ty.oid != pgarbor_types::oids::REGCLASS
+}
+
 /// INSERT ... VALUES: a `ValuesScan` over the kept columns, DEFAULT cells replaced by the column default.
 fn values_input(st: &mut PlannerState, ins: &BoundInsert, rows: &[Vec<BoundExpr>], kept: &[usize]) -> Result<PlanNode> {
     let target = &ins.target;
+    let ncols = kept.len();
+    let expected_len = ins.columns.len();
+    let identity_kept = ncols == expected_len && kept.iter().enumerate().all(|(i, &p)| i == p);
     let mut out_rows = Vec::with_capacity(rows.len());
+    let mut all_const = true;
     for row in rows {
-        if row.len() != ins.columns.len() {
+        if row.len() != expected_len {
             return Err(PgError::internal("INSERT VALUES row does not match the column list"));
         }
-        let mut cells = Vec::with_capacity(kept.len());
+        if identity_kept && all_const && row.iter().all(is_plain_const) {
+            out_rows.push(row.clone());
+            continue;
+        }
+        let mut cells = Vec::with_capacity(ncols);
         for &p in kept {
-            let attnum = ins.columns[p];
-            let cell = row[p].clone();
-            cells.push(lower_value(st, cell, target, attnum)?);
+            let src = &row[p];
+            if matches!(src.kind, ExprKind::Const(_)) {
+                if all_const && src.ty.oid == pgarbor_types::oids::REGCLASS {
+                    all_const = false;
+                }
+                cells.push(src.clone());
+            } else {
+                let attnum = ins.columns[p];
+                let lowered = lower_value(st, src.clone(), target, attnum)?;
+                if all_const && !is_plain_const(&lowered) {
+                    all_const = false;
+                }
+                cells.push(lowered);
+            }
         }
         out_rows.push(cells);
     }
-    let mut out = Vec::with_capacity(kept.len());
+    let mut out = Vec::with_capacity(ncols);
     for &p in kept {
         let col = column_of(target, ins.columns[p])?;
         out.push(OutCol { name: col.name.clone(), ty: col.ty });
@@ -1391,7 +1417,7 @@ fn values_input(st: &mut PlannerState, ins: &BoundInsert, rows: &[Vec<BoundExpr>
         let exprs = out_rows.remove(0);
         return Ok(st.new_node(NodeKind::Result(ResultNode { exprs, one_time_filter: None, unscanned: Vec::new() }), out));
     }
-    Ok(st.new_node(NodeKind::ValuesScan(ValuesScan::new(out_rows, None)), out))
+    Ok(st.new_node(NodeKind::ValuesScan(ValuesScan::new_const_checked(out_rows, None, all_const)), out))
 }
 
 /// PostgreSQL computes the new row's columns in attnum order, so a supplied value's domain check runs
@@ -1407,6 +1433,7 @@ fn defer_domain_checks(input: &mut PlanNode, columns: &[i16], defaults: &[(i16, 
         let rows: Vec<&mut Vec<BoundExpr>> = match &mut input.kind {
             NodeKind::Result(n) => vec![&mut n.exprs],
             NodeKind::Project(n) => vec![&mut n.exprs],
+            NodeKind::ValuesScan(n) if n.all_const => break,
             NodeKind::ValuesScan(n) => n.rows.iter_mut().collect(),
             _ => break,
         };
