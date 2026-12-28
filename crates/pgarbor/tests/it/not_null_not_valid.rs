@@ -69,3 +69,105 @@ fn a_duplicate_key_is_reported_before_a_null_in_a_table_not_rewritten() {
         assert_eq!(crate::support::seen(&mut s, sql), error, "{sql}");
     }
 }
+
+#[test]
+fn parent_not_null_when_child_has_not_valid_matches_pg18() {
+    let (_db, mut s) = crate::support::open_main();
+    let seen = |s: &mut pgarbor::Session, sql: &str| crate::support::seen(s, sql);
+
+    // INHERITS: child has NOT VALID NOT NULL (with NULL rows).
+    for sql in [
+        "CREATE TABLE nn_par (a int)",
+        "CREATE TABLE nn_ch () INHERITS (nn_par)",
+        "INSERT INTO nn_ch VALUES (NULL)",
+        "ALTER TABLE nn_ch ADD CONSTRAINT nn_ch_a NOT NULL a NOT VALID",
+    ] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(
+        seen(&mut s, "ALTER TABLE nn_par ADD CONSTRAINT nn_par_a NOT NULL a"),
+        "55000 incompatible NOT VALID constraint \"nn_ch_a\" on relation \"nn_ch\""
+    );
+    assert_eq!(
+        seen(&mut s, "ALTER TABLE nn_par ADD PRIMARY KEY (a)"),
+        "55000 incompatible NOT VALID constraint \"nn_ch_a\" on relation \"nn_ch\""
+    );
+    execute(&mut s, "ALTER TABLE nn_par ALTER COLUMN a SET NOT NULL");
+    assert_eq!(
+        seen(&mut s, "SELECT conrelid::regclass::text, conname, convalidated, conislocal, coninhcount, connoinherit FROM pg_constraint WHERE contype = 'n' AND conrelid IN ('nn_par'::regclass, 'nn_ch'::regclass) ORDER BY 1, 2"),
+        "nn_ch|nn_ch_a|f|t|Int2(1)|f; nn_par|nn_par_a_not_null|t|t|Int2(0)|f"
+    );
+
+    // INHERITS: child has NO INHERIT NOT NULL NOT VALID.
+    for sql in [
+        "CREATE TABLE nn_ni_par (a int)",
+        "CREATE TABLE nn_ni_ch () INHERITS (nn_ni_par)",
+        "INSERT INTO nn_ni_ch VALUES (NULL)",
+        "ALTER TABLE nn_ni_ch ADD CONSTRAINT nn_ni_ch_a NOT NULL a NO INHERIT NOT VALID",
+    ] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(
+        seen(&mut s, "ALTER TABLE nn_ni_par ADD CONSTRAINT nn_ni_par_a NOT NULL a"),
+        "55000 cannot change NO INHERIT status of NOT NULL constraint \"nn_ni_ch_a\" on relation \"nn_ni_ch\""
+    );
+    assert_eq!(
+        seen(&mut s, "ALTER TABLE nn_ni_par ALTER COLUMN a SET NOT NULL"),
+        "0A000 cannot change NO INHERIT status of NOT NULL constraint \"nn_ni_ch_a\" on relation \"nn_ni_ch\""
+    );
+
+    // INHERITS: child has NOT VALID with NO NULL rows -> ADD CONSTRAINT NOT NULL still fails with 55000.
+    for sql in [
+        "CREATE TABLE nn_empty_par (a int)",
+        "CREATE TABLE nn_empty_ch () INHERITS (nn_empty_par)",
+        "ALTER TABLE nn_empty_ch ADD CONSTRAINT nn_empty_ch_a NOT NULL a NOT VALID",
+    ] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(
+        seen(&mut s, "ALTER TABLE nn_empty_par ADD CONSTRAINT nn_empty_par_a NOT NULL a"),
+        "55000 incompatible NOT VALID constraint \"nn_empty_ch_a\" on relation \"nn_empty_ch\""
+    );
+
+    // INHERITS: parent ADD CONSTRAINT ... NOT NULL NOT VALID succeeds and increments child's inhcount.
+    execute(&mut s, "ALTER TABLE nn_empty_par ADD CONSTRAINT nn_empty_par_a NOT NULL a NOT VALID");
+    assert_eq!(
+        seen(&mut s, "SELECT conrelid::regclass::text, conname, convalidated, conislocal, coninhcount, connoinherit FROM pg_constraint WHERE contype = 'n' AND conrelid IN ('nn_empty_par'::regclass, 'nn_empty_ch'::regclass) ORDER BY 1, 2"),
+        "nn_empty_ch|nn_empty_ch_a|f|t|Int2(1)|f; nn_empty_par|nn_empty_par_a|f|t|Int2(0)|f"
+    );
+
+    // PARTITION: child has NOT VALID with NULL rows.
+    for sql in [
+        "CREATE TABLE nn_pt (a int, b int) PARTITION BY LIST (b)",
+        "CREATE TABLE nn_ptc PARTITION OF nn_pt FOR VALUES IN (1)",
+        "INSERT INTO nn_ptc VALUES (NULL, 1)",
+        "ALTER TABLE nn_ptc ADD CONSTRAINT nn_ptc_a NOT NULL a NOT VALID",
+    ] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(
+        seen(&mut s, "ALTER TABLE nn_pt ADD CONSTRAINT nn_pt_a NOT NULL a"),
+        "55000 incompatible NOT VALID constraint \"nn_ptc_a\" on relation \"nn_ptc\""
+    );
+    execute(&mut s, "ALTER TABLE nn_pt ALTER COLUMN a SET NOT NULL");
+    assert_eq!(
+        seen(&mut s, "SELECT conrelid::regclass::text, conname, convalidated, conislocal, coninhcount, connoinherit FROM pg_constraint WHERE contype = 'n' AND conrelid IN ('nn_pt'::regclass, 'nn_ptc'::regclass) ORDER BY 1, 2"),
+        "nn_pt|nn_pt_a_not_null|t|t|Int2(0)|f; nn_ptc|nn_ptc_a|f|t|Int2(1)|f"
+    );
+
+    // INHERITS: parent has NOT NULL NOT VALID and child has NOT NULL NOT VALID with NULL row;
+    // parent SET NOT NULL validates both and fails with 23502 on the child.
+    for sql in [
+        "CREATE TABLE nn_v_par (a int)",
+        "CREATE TABLE nn_v_ch () INHERITS (nn_v_par)",
+        "INSERT INTO nn_v_ch VALUES (NULL)",
+        "ALTER TABLE nn_v_ch ADD CONSTRAINT nn_v_ch_a NOT NULL a NOT VALID",
+        "ALTER TABLE nn_v_par ADD CONSTRAINT nn_v_par_a NOT NULL a NOT VALID",
+    ] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(
+        seen(&mut s, "ALTER TABLE nn_v_par ALTER COLUMN a SET NOT NULL"),
+        "23502 column \"a\" of relation \"nn_v_ch\" contains null values"
+    );
+}
