@@ -668,7 +668,9 @@ pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
                     collector.pending_ctes.extend(nested_ctes);
                 }
             }
-            for sub_id in std::mem::take(&mut reachable_subplans) {
+            let mut ordered: Vec<u32> = std::mem::take(&mut reachable_subplans).into_iter().collect();
+            ordered.sort_by_key(|&id| st.subplans.get(id as usize).map_or(id, |s| s.plan_num));
+            for sub_id in ordered {
                 let idx = sub_id as usize;
                 if !visited_subplans.insert(idx) {
                     continue;

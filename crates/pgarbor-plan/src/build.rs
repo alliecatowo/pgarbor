@@ -301,6 +301,20 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         }
         return project_targets(st, plan, sel);
     }
+    let mut replaced_sel;
+    let sel = if !grouped && sel.windows.is_empty() {
+        let mut target_list = sel.target_list.clone();
+        pushdown::substitute_targets_if_gated(&plan, &mut target_list)?;
+        if target_list != sel.target_list {
+            replaced_sel = sel.clone();
+            replaced_sel.target_list = target_list;
+            &replaced_sel
+        } else {
+            sel
+        }
+    } else {
+        sel
+    };
     project_targets(st, plan, sel)
 }
 

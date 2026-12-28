@@ -249,6 +249,19 @@ pub(crate) struct Below {
     pub append_aware: bool,
 }
 
+/// Saved `EXISTS` alternative for a hashed `ANY` sub-plan produced by `try_exists_to_any` so
+/// inherited/partitioned child scans can choose the cheaper alternative per child row count
+/// (PG `setrefs.c` `fix_alternative_subplan`, `subselect:1138`).
+#[derive(Clone, Debug)]
+pub struct AltSubPlan {
+    pub exists_def: SubPlanDef,
+    pub exists_args: Vec<BoundExpr>,
+    pub exists_per_probe: f64,
+    pub hash_build: f64,
+    pub hash_per_probe: f64,
+    pub assigned_exists_id: Option<u32>,
+}
+
 /// Mutable state threaded through the planner modules for one statement.
 pub struct PlannerState<'a> {
     pub ctx: &'a PlanContext<'a>,
@@ -265,6 +278,8 @@ pub struct PlannerState<'a> {
     /// Inlined `ANY`/`ALL` test expressions for EXPLAIN, keyed by `plan_id` (with `Param(0)` standing
     /// for `(plan).col1`). Stored here rather than on `SubPlanDef` to avoid widening its literal shape.
     pub subplan_tests: HashMap<u32, BoundExpr>,
+    /// Deferred `EXISTS` alternatives keyed by the hashed `ANY` `plan_id`.
+    pub alt_subplans: HashMap<u32, AltSubPlan>,
     /// Next 0-based PG `glob->subplans` sequence number (shared between sub-plans and materialized CTEs).
     pub next_plan_num: u32,
     /// CTEs planned so far (index = `cte_id`).
@@ -410,6 +425,7 @@ impl<'a> PlannerState<'a> {
             ctx,
             subplans: Vec::new(),
             subplan_tests: HashMap::new(),
+            alt_subplans: HashMap::new(),
             next_plan_num: 0,
             initplan_cost: 0.0,
             recursion_seeds: Default::default(),
