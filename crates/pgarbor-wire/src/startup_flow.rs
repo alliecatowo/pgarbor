@@ -40,7 +40,8 @@
 //! The returned [`StartupInfo`] feeds `auth` and `SessionOptions`. No ReadyForQuery is sent here.
 use std::time::Instant;
 
-use pgarbor_common::{PgError, Severity, SqlState};
+use pgarbor::BranchRef;
+use pgarbor_common::{BranchId, PgError, Severity, SqlState};
 
 use crate::backend::Backend;
 use crate::cancel;
@@ -71,6 +72,8 @@ pub struct StartupInfo {
     pub cancel_key_len: usize,
     /// Whether this connection requested logical replication mode (`replication=database`).
     pub replication: crate::repl_proto::ReplicationMode,
+    /// Routed branch id when connection-time branch routing selected a branch; `None` uses `ServerConfig::branch_ref()`.
+    pub branch_id: Option<BranchId>,
 }
 
 /// What `negotiate` decided.
@@ -159,9 +162,28 @@ pub fn negotiate(io: &mut ConnIo, shared: &Shared, deadline: Instant) -> WireRes
                     Some(s) if !s.is_empty() => truncate_name(s),
                     _ => return send_fatal(io, PgError::new(SqlState::INVALID_AUTHORIZATION_SPECIFICATION, "no PostgreSQL user name specified in startup packet")),
                 };
-                let database = match last("database") {
-                    Some(s) if !s.is_empty() => truncate_name(s),
-                    _ => user.clone(),
+                let routing_enabled = shared.config.branch_routing_enabled();
+                let raw_database = last("database").filter(|s| !s.is_empty());
+                let (database, db_branch) = if routing_enabled {
+                    match raw_database {
+                        Some(raw) => match raw.rsplit_once('@') {
+                            Some((db_part, branch_part)) => {
+                                let db_name = if db_part.is_empty() {
+                                    user.clone()
+                                } else {
+                                    truncate_name(db_part)
+                                };
+                                (db_name, Some(branch_part.to_owned()))
+                            }
+                            None => (truncate_name(raw), None),
+                        },
+                        None => (user.clone(), None),
+                    }
+                } else {
+                    (
+                        raw_database.map(truncate_name).unwrap_or_else(|| user.clone()),
+                        None,
+                    )
                 };
                 let replication = match last("replication") {
                     Some(value) => match crate::repl_proto::parse_replication_mode(value) {
@@ -176,9 +198,21 @@ pub fn negotiate(io: &mut ConnIo, shared: &Shared, deadline: Instant) -> WireRes
                     None => crate::repl_proto::ReplicationMode::False,
                 };
                 let options = last("options").unwrap_or("");
-                let startup_gucs = match options_parse::build_startup_gucs(&shared.config.default_gucs, &params, options) {
+                let raw_gucs = match options_parse::build_startup_gucs(&shared.config.default_gucs, &params, options) {
                     Ok(gucs) => gucs,
                     Err(err) => return send_fatal(io, err),
+                };
+                let (option_branch, startup_gucs) = if routing_enabled {
+                    options_parse::take_branch_guc(raw_gucs)
+                } else {
+                    (None, raw_gucs)
+                };
+                let branch_id = match option_branch.or(db_branch) {
+                    Some(branch_name) => match resolve_routed_branch(shared, &branch_name) {
+                        Ok(id) => Some(id),
+                        Err(err) => return send_fatal(io, err),
+                    },
+                    None => None,
                 };
                 return Ok(Outcome::Proceed(StartupInfo {
                     user,
@@ -201,6 +235,7 @@ pub fn negotiate(io: &mut ConnIo, shared: &Shared, deadline: Instant) -> WireRes
                     },
                     cancel_key_len: if effective_minor == 0 { CANCEL_KEY_LEN_3_0 } else { CANCEL_KEY_LEN_3_2 },
                     replication,
+                    branch_id,
                 }));
             }
         }
@@ -232,6 +267,52 @@ fn truncate_name(value: &str) -> String {
     value[..end].to_owned()
 }
 
+/// Same rule as `pgarbor_branches::name::validate_branch_name` (not a direct dep of `pgarbor-wire`).
+fn validate_branch_name(name: &str) -> Result<(), PgError> {
+    const MAX_NAME_LEN: usize = 200;
+    const NAME_RULE: &str =
+        "Names must be 1 to 200 characters from [A-Za-z0-9._/-] and must not start with \"-\" or \"/\".";
+    let valid = !name.is_empty()
+        && name.len() <= MAX_NAME_LEN
+        && !name.starts_with('-')
+        && !name.starts_with('/')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'));
+    if valid {
+        Ok(())
+    } else {
+        Err(PgError::new(SqlState::INVALID_NAME, format!("invalid branch name \"{name}\""))
+            .with_detail(NAME_RULE))
+    }
+}
+
+fn resolve_routed_branch(shared: &Shared, name: &str) -> Result<BranchId, PgError> {
+    validate_branch_name(name)?;
+    let branch_ref = BranchRef::name(name);
+    match shared.db.engine().branches().get(&branch_ref) {
+        Ok(rec) => Ok(rec.id),
+        Err(err) if err.sqlstate.code() == "42704" => {
+            if !shared.config.auto_branch {
+                return Err(PgError::new(
+                    SqlState::INVALID_CATALOG_NAME,
+                    format!("branch \"{name}\" does not exist"),
+                ));
+            }
+            let base = shared.db.engine().branches().get(&shared.config.branch_ref())?;
+            match shared.db.create_branch(name, &base.name) {
+                Ok(info) => BranchId::parse(&info.id).ok_or_else(|| {
+                    PgError::internal(format!("created branch \"{name}\" has a malformed id"))
+                }),
+                // Another connection created the branch between get() and create_branch().
+                Err(create_err) if create_err.sqlstate.code() == "42710" => {
+                    Ok(shared.db.engine().branches().get(&branch_ref)?.id)
+                }
+                Err(create_err) => Err(create_err),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
 #[cfg(test)]
 fn is_false(value: &str) -> bool {
     ["false", "off", "no", "0"].iter().any(|false_value| value.eq_ignore_ascii_case(false_value))
@@ -252,5 +333,162 @@ mod tests {
     fn replication_false_spellings() {
         for value in ["false", "OFF", "no", "0"] { assert!(is_false(value)); }
         assert!(!is_false("true"));
+    }
+
+    #[test]
+    fn concurrent_auto_branch_connections_are_isolated() {
+        use std::sync::{Arc, Barrier};
+        use crate::client::WireClient;
+        use crate::config::ServerConfig;
+        use crate::server::Server;
+
+        let db = pgarbor::Database::in_memory().expect("in_memory db");
+        {
+            let mut s = db.session("main", pgarbor::SessionOptions::default()).expect("seed session");
+            s.simple_query("CREATE TABLE items (id int PRIMARY KEY, owner text NOT NULL); INSERT INTO items VALUES (1, 'seed');").expect("seed");
+            s.close();
+        }
+        let mut cfg = ServerConfig::loopback("main");
+        cfg.branch_routing = true;
+        cfg.auto_branch = true;
+        let server = Server::start(db.clone(), cfg).expect("start server");
+        let addr = server.tcp_addr().expect("tcp addr");
+        let barrier = Arc::new(Barrier::new(2));
+
+        let run_agent = |db_spec: &'static str, id: i32, owner: &'static str, b: Arc<Barrier>| {
+            std::thread::spawn(move || {
+                b.wait();
+                let mut client = WireClient::connect_tcp(addr, "postgres", db_spec, None).expect("connect");
+                let ins = client.simple_query(&format!("INSERT INTO items VALUES ({id}, '{owner}')")).expect("insert");
+                assert!(ins.error.is_none(), "insert error: {:?}", ins.error);
+                b.wait();
+                let sel = client.simple_query("SELECT owner FROM items ORDER BY id").expect("select");
+                assert!(sel.error.is_none(), "select error: {:?}", sel.error);
+                let owners: Vec<String> = sel.results[0].rows.iter()
+                    .map(|r| String::from_utf8(r[0].clone().expect("val")).expect("utf8"))
+                    .collect();
+                client.terminate().expect("terminate");
+                owners
+            })
+        };
+
+        let t1 = run_agent("postgres@agent-1", 2, "agent-1", Arc::clone(&barrier));
+        let t2 = run_agent("postgres@agent-2", 3, "agent-2", Arc::clone(&barrier));
+        let o1 = t1.join().expect("agent-1 thread");
+        let o2 = t2.join().expect("agent-2 thread");
+
+        assert_eq!(o1, vec!["seed", "agent-1"]);
+        assert_eq!(o2, vec!["seed", "agent-2"]);
+
+        let mut main_client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("main connect");
+        let sel = main_client.simple_query("SELECT owner FROM items ORDER BY id").expect("main select");
+        assert!(sel.error.is_none());
+        let main_owners: Vec<String> = sel.results[0].rows.iter()
+            .map(|r| String::from_utf8(r[0].clone().expect("val")).expect("utf8"))
+            .collect();
+        assert_eq!(main_owners, vec!["seed"]);
+        main_client.terminate().expect("main terminate");
+
+        server.shutdown().expect("shutdown");
+        db.close().expect("close");
+    }
+
+    #[test]
+    fn options_branch_routing_strips_guc_and_handles_missing_and_invalid_and_races() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::sync::{Arc, Barrier};
+        use crate::client::WireClient;
+        use crate::config::ServerConfig;
+        use crate::server::Server;
+
+        let db = pgarbor::Database::in_memory().expect("in_memory db");
+        {
+            let mut s = db.session("main", pgarbor::SessionOptions::default()).expect("seed session");
+            s.simple_query("CREATE TABLE items (id int PRIMARY KEY, owner text NOT NULL); INSERT INTO items VALUES (1, 'seed');").expect("seed");
+            s.close();
+        }
+        let mut cfg = ServerConfig::loopback("main");
+        cfg.branch_routing = true;
+        cfg.auto_branch = true;
+        let server = Server::start(db.clone(), cfg).expect("start server");
+        let addr = server.tcp_addr().expect("tcp addr");
+
+        // Startup packet with `-c pgarbor.branch=opt-agent -c statement_timeout=7s`.
+        let mut stream = TcpStream::connect(addr).expect("tcp connect");
+        let mut body = 196_608u32.to_be_bytes().to_vec();
+        body.extend_from_slice(b"user\0postgres\0database\0postgres\0options\0-c pgarbor.branch=opt-agent -c statement_timeout=7s\0\0");
+        let mut pkt = ((body.len() + 4) as u32).to_be_bytes().to_vec();
+        pkt.extend(body);
+        stream.write_all(&pkt).expect("write startup");
+        stream.flush().expect("flush");
+        let read_until_ready = |st: &mut TcpStream| -> Vec<(u8, Vec<u8>)> {
+            let mut frames = Vec::new();
+            loop {
+                let mut tag = [0u8];
+                st.read_exact(&mut tag).expect("tag");
+                let mut len_b = [0u8; 4];
+                st.read_exact(&mut len_b).expect("len");
+                let len = u32::from_be_bytes(len_b) as usize;
+                let mut b = vec![0u8; len - 4];
+                st.read_exact(&mut b).expect("body");
+                frames.push((tag[0], b));
+                if tag[0] == b'Z' || tag[0] == b'E' { break; }
+            }
+            frames
+        };
+        let startup_frames = read_until_ready(&mut stream);
+        assert!(startup_frames.iter().any(|(t, _)| *t == b'Z'), "expected ReadyForQuery, got {startup_frames:?}");
+        assert!(!startup_frames.iter().any(|(t, _)| *t == b'E'), "unexpected error: {startup_frames:?}");
+        let sql = b"SHOW statement_timeout\0";
+        stream.write_all(&[b'Q']).expect("tag");
+        stream.write_all(&((sql.len() + 4) as u32).to_be_bytes()).expect("len");
+        stream.write_all(sql).expect("sql");
+        stream.flush().expect("flush");
+        let q_frames = read_until_ready(&mut stream);
+        assert!(q_frames.iter().any(|(t, b)| *t == b'D' && b.windows(2).any(|w| w == b"7s")), "expected 7s: {q_frames:?}");
+        let _ = stream.write_all(&[b'X', 0, 0, 0, 4]);
+        assert!(db.list_branches(false).expect("branches").iter().any(|b| b.name == "opt-agent"));
+
+        // Four connections racing to auto-create the exact same branch all succeed.
+        let barrier = Arc::new(Barrier::new(4));
+        let racers: Vec<_> = (0..4).map(|_| {
+            let b = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                b.wait();
+                let c = WireClient::connect_tcp(addr, "postgres", "postgres@racer-x", None).expect("racer connect");
+                c.terminate().expect("racer terminate");
+            })
+        }).collect();
+        for r in racers { r.join().expect("racer join"); }
+
+        // Invalid branch name returns 42602.
+        let bad = WireClient::connect_tcp(addr, "postgres", "postgres@-bad", None);
+        assert_eq!(bad.err().expect("invalid branch err").sqlstate.code(), "42602");
+        let empty = WireClient::connect_tcp(addr, "postgres", "postgres@", None);
+        assert_eq!(empty.err().expect("empty branch err").sqlstate.code(), "42602");
+
+        server.shutdown().expect("shutdown");
+
+        // With branch_routing=true and auto_branch=false, missing branch returns 3D000.
+        let mut strict_cfg = ServerConfig::loopback("main");
+        strict_cfg.branch_routing = true;
+        strict_cfg.auto_branch = false;
+        let strict = Server::start(db.clone(), strict_cfg).expect("start strict server");
+        let saddr = strict.tcp_addr().expect("strict addr");
+        let missing = WireClient::connect_tcp(saddr, "postgres", "postgres@nope", None);
+        assert_eq!(missing.err().expect("missing branch err").sqlstate.code(), "3D000");
+        strict.shutdown().expect("shutdown strict");
+
+        // With branch_routing=false (default), database name with '@' stays literal and does not route to existing branch `opt-agent`.
+        let default_srv = Server::start(db.clone(), ServerConfig::loopback("main")).expect("start default");
+        let daddr = default_srv.tcp_addr().expect("default addr");
+        let lit = WireClient::connect_tcp(daddr, "postgres", "postgres@opt-agent", None);
+        let lit_err = lit.err().expect("literal db@branch must not route when disabled");
+        assert_eq!(lit_err.sqlstate.code(), "3D000");
+        assert_eq!(lit_err.message, "database \"postgres@opt-agent\" does not exist");
+        default_srv.shutdown().expect("shutdown default");
+
+        db.close().expect("close");
     }
 }

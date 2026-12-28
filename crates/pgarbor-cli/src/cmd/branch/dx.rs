@@ -5,10 +5,10 @@ use pgarbor_branches::compare::CompareReport;
 use pgarbor_branches::options::{AtTarget, BranchRef, DetachOptions, DetachStrategy};
 use pgarbor_common::BranchId;
 
-use crate::cli::DbFlag;
+use crate::cli::{BranchForGitArgs, DbFlag};
 use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
-use crate::{open, paths};
+use crate::{open, paths, serve_registry};
 
 /// Threshold above which `branch create` / `serve` warns about a branch pinning exclusive space (256 MiB).
 pub const PINNED_SPACE_WARN_BYTES: u64 = 256 * 1024 * 1024;
@@ -184,6 +184,187 @@ pub fn warn_if_heavy_branch(ctx: &mut Ctx, db: &Database, branch_id: &BranchId) 
     }
 }
 
+/// Map the current git branch (or `--git-branch`) to a sanitized PGArbor branch, optionally
+/// creating it off `--from` (or the default branch), and emit the branch name + `DATABASE_URL` hint.
+pub fn for_git(ctx: &mut Ctx, args: &BranchForGitArgs) -> CliResult<Exit> {
+    let git_branch = match args.git_branch.as_deref() {
+        Some(name) => name.trim().to_string(),
+        None => detect_git_branch()?,
+    };
+    let branch_name = sanitize_git_branch(&args.prefix, &git_branch)?;
+    let path = paths::resolve_db(None, args.db.db.as_deref())?;
+    let spec = if args.create { open::OpenSpec::existing() } else { open::OpenSpec::read_only() };
+    let db = open::open_database(&path, &spec)?;
+    let res = (|| -> CliResult<(bool, bool, Option<String>)> {
+        let branches = db.list_branches(false)?;
+        if branches.iter().any(|b| b.name == branch_name) {
+            return Ok((true, false, None));
+        }
+        if !args.create {
+            return Ok((false, false, None));
+        }
+        let from = match args.from.as_deref() {
+            Some(name) => name.to_string(),
+            None => branches
+                .iter()
+                .find(|b| b.is_default)
+                .map(|b| b.name.clone())
+                .ok_or_else(|| CliError::usage("database has no default branch: pass --from"))?,
+        };
+        db.create_branch(&branch_name, &from)?;
+        Ok((true, true, Some(from)))
+    })();
+    let close_res = db.close();
+    let (exists, created, from_branch) = res?;
+    close_res.map_err(CliError::from)?;
+
+    let (database_url, live) = build_routed_url_hint(&path, &branch_name);
+    if ctx.json {
+        ctx.emit_json(&serde_json::json!({
+            "git_branch": git_branch,
+            "branch": branch_name,
+            "prefix": args.prefix,
+            "from": from_branch,
+            "exists": exists,
+            "created": created,
+            "database_url": database_url,
+            "live": live,
+        }))?;
+    } else {
+        let state = if created {
+            format!("created from {}", from_branch.as_deref().unwrap_or("default"))
+        } else if exists {
+            "exists".to_string()
+        } else {
+            "missing; pass --create to create".to_string()
+        };
+        ctx.out_line(&format!("branch: {branch_name} ({state})"));
+        ctx.out_line(&format!("DATABASE_URL={database_url}"));
+    }
+    Ok(Exit::OK)
+}
+
+fn detect_git_branch() -> CliResult<String> {
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .map_err(|e| {
+            CliError::usage(format!("could not run git to detect current branch: {e}"))
+                .with_hint("run inside a git repository or pass --git-branch <name>")
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        let msg = if detail.is_empty() {
+            "could not detect current git branch".to_string()
+        } else {
+            format!("could not detect current git branch: {detail}")
+        };
+        return Err(CliError::usage(msg)
+            .with_hint("run inside a git repository or pass --git-branch <name>"));
+    }
+    let name = String::from_utf8(output.stdout)
+        .map_err(|e| CliError::usage(format!("git branch name is not valid UTF-8: {e}")))?
+        .trim()
+        .to_string();
+    Ok(name)
+}
+
+/// Sanitize `prefix` + `git_branch` into a valid PGArbor branch name.
+pub fn sanitize_git_branch(prefix: &str, git_branch: &str) -> CliResult<String> {
+    let raw_git = git_branch.trim();
+    if raw_git.is_empty() {
+        return Err(CliError::usage("git branch name must not be empty")
+            .with_hint("pass --git-branch <name>"));
+    }
+    if raw_git == "HEAD" {
+        return Err(CliError::usage("git HEAD is detached; cannot derive a branch name")
+            .with_hint("check out a branch or pass --git-branch <name>"));
+    }
+    let clean_chars = |s: &str| -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut prev_slash = false;
+        for ch in s.chars() {
+            let mapped = if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '/' | '-') {
+                ch
+            } else {
+                '-'
+            };
+            if mapped == '/' {
+                if !prev_slash {
+                    out.push('/');
+                    prev_slash = true;
+                }
+            } else {
+                out.push(mapped);
+                prev_slash = false;
+            }
+        }
+        out
+    };
+    let clean_prefix = clean_chars(prefix)
+        .trim_start_matches(['-', '/'])
+        .to_string();
+    let clean_git = clean_chars(raw_git)
+        .trim_matches(['-', '/'])
+        .to_string();
+    if clean_git.is_empty() {
+        return Err(CliError::usage(format!(
+            "git branch \"{raw_git}\" contains no valid branch name characters"
+        )));
+    }
+    let mut combined = format!("{clean_prefix}{clean_git}");
+    if combined.len() > pgarbor_branches::name::MAX_NAME_LEN {
+        combined.truncate(pgarbor_branches::name::MAX_NAME_LEN);
+        combined = combined.trim_end_matches(['-', '/']).to_string();
+    }
+    pgarbor_branches::name::validate_branch_name(&combined).map_err(CliError::from)?;
+    Ok(combined)
+}
+
+fn percent_encode_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn build_routed_url_hint(db_path: &std::path::Path, branch_name: &str) -> (String, bool) {
+    let info = serve_registry::read_info(db_path).ok().flatten();
+    if let Some(info) = info {
+        if let Some(direct) = info.listeners.iter().find(|l| l.branch == branch_name) {
+            let host = if direct.host == "0.0.0.0" { "127.0.0.1" } else { direct.host.as_str() };
+            return (crate::cmd::branch::url::format_url("postgres", host, direct.port, "postgres"), true);
+        }
+        if let Some(first) = info.listeners.first() {
+            let host = if first.host == "0.0.0.0" { "127.0.0.1" } else { first.host.as_str() };
+            let bracketed = if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]")
+            } else {
+                host.to_string()
+            };
+            let url = format!(
+                "postgres://postgres@{bracketed}:{}/postgres@{}?sslmode=disable",
+                first.port,
+                percent_encode_component(branch_name)
+            );
+            return (url, true);
+        }
+    }
+    (
+        format!(
+            "postgres://postgres@127.0.0.1:5432/postgres@{}?sslmode=disable",
+            percent_encode_component(branch_name)
+        ),
+        false,
+    )
+}
+
 /// Render a [`CompareReport`] (including extra logical databases) as GitHub-flavored markdown.
 pub fn render_compare_markdown(report: &CompareReport) -> String {
     let mut out = String::new();
@@ -264,5 +445,19 @@ mod tests {
         let md = render_compare_markdown(&report);
         assert!(md.contains("Database `postgres` (oid 5)"));
         assert!(md.contains("Database oid 16384"));
+    }
+
+    #[test]
+    fn sanitizes_git_branch_names_and_rejects_detached_head() {
+        assert_eq!(sanitize_git_branch("git/", "feat/login").unwrap(), "git/feat/login");
+        assert_eq!(sanitize_git_branch("git/", "feature login@v2").unwrap(), "git/feature-login-v2");
+        assert_eq!(sanitize_git_branch("work/", "/a//b/").unwrap(), "work/a/b");
+        assert_eq!(sanitize_git_branch("", "main").unwrap(), "main");
+        assert_eq!(sanitize_git_branch("/-bad/", "fix").unwrap(), "bad/fix");
+        let long = "a".repeat(250);
+        assert_eq!(sanitize_git_branch("git/", &long).unwrap().len(), 200);
+        assert!(sanitize_git_branch("git/", "HEAD").is_err());
+        assert!(sanitize_git_branch("git/", "").is_err());
+        assert!(sanitize_git_branch("git/", "///---").is_err());
     }
 }

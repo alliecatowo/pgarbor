@@ -144,6 +144,12 @@ pub struct ServeOpts {
     /// Timeout (ms) when waiting for synchronous standby flush acknowledgment.
     #[arg(long, default_value_t = 5000, value_name = "N")]
     pub replication_sync_timeout_ms: u64,
+    /// Route connections to branches via `database@branch` or `-c pgarbor.branch=NAME`.
+    #[arg(long)]
+    pub branch_routing: bool,
+    /// Auto-create missing routed branches from the served branch (implies --branch-routing).
+    #[arg(long)]
+    pub auto_branch: bool,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -764,6 +770,28 @@ pub enum BranchCommand {
     /// Print the connection URL for a branch's listener.
     #[command(after_help = "Examples:\n  pgarbor branch url main\n  pgarbor branch url feature/login --user app --database mydb")]
     Url(BranchUrlArgs),
+    /// Map the current git branch to a PGArbor branch name and DATABASE_URL hint.
+    #[command(after_help = "Examples:\n  pgarbor branch for-git\n  pgarbor branch for-git --create --from main\n  pgarbor branch for-git --git-branch feat/login --prefix work/ --json")]
+    ForGit(BranchForGitArgs),
+}
+
+/// Arguments for `pgarbor branch for-git`.
+#[derive(Args, Debug)]
+pub struct BranchForGitArgs {
+    /// Source branch to fork from when creating (default: the default branch).
+    #[arg(long)]
+    pub from: Option<String>,
+    /// Prefix prepended to the sanitized git branch name.
+    #[arg(long, default_value = "git/")]
+    pub prefix: String,
+    /// Create the PGArbor branch if it does not already exist.
+    #[arg(long)]
+    pub create: bool,
+    /// Override git branch detection (`git rev-parse --abbrev-ref HEAD`).
+    #[arg(long, value_name = "NAME")]
+    pub git_branch: Option<String>,
+    #[command(flatten)]
+    pub db: DbFlag,
 }
 
 /// Arguments for branch commands that take only a branch name and `--db`.
