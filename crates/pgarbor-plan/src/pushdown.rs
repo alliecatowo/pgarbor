@@ -238,7 +238,13 @@ pub fn push_down_quals(
     let mut ctx: Vec<BoundExpr> = work.clone();
     reduce_outer_joins(st, &mut plan, &mut ctx);
     let plan = crate::one_row::drop_one_rows(st, plan)?;
-    let plan = distribute(plan, work)?;
+    let (push_work, keep_work): (Vec<_>, Vec<_>) = if st.computed.is_empty() {
+        (work, Vec::new())
+    } else {
+        work.into_iter().partition(|q| !refs_lateral_computed(st, plan.level, q))
+    };
+    let plan = distribute(plan, push_work)?;
+    top.extend(keep_work);
     Ok(wrap_residual(plan, top))
 }
 
@@ -374,6 +380,20 @@ fn family_equality(env: &CatalogEnv, like: Oid, left: BoundExpr, right: BoundExp
         return None;
     }
     crate::optimizer::equivclass::operation(env, member.operator, 0, left, right)
+}
+
+/// Does `q` read a column of a merged subquery (`st.computed`) whose expression references a
+/// relation outside that subquery? Keeping such WHERE quals above joins lets `initsplan` process
+/// `ON` clauses before `WHERE` clauses, matching PG 18.7 EC member ordering (`partition_join:615,2363`).
+fn refs_lateral_computed(st: &PlannerState, level: u32, q: &BoundExpr) -> bool {
+    q.any(&mut |e| match &e.kind {
+        ExprKind::Column(c) if c.levels_up == 0 => st.computed.get(&(level, c.rt_index)).is_some_and(|comp| {
+            comp.exprs.iter().any(|(att, expr)| {
+                *att == c.attnum && expr_relids(expr).iter().any(|r| !comp.members.contains(r))
+            })
+        }),
+        _ => false,
+    })
 }
 
 /// Remove `a = b` among conjuncts that already compare `a` and `b` with the same constant, which leaves nothing for

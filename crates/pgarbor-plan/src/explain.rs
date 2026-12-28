@@ -3436,7 +3436,18 @@ fn ann_shown(
         if let Some(params) = params {
             let scope = Scope { level, qualify: true, outer: outer.as_slice(), below: &under, reads: false };
             let mut texts = render_all(st, params, scope)?;
-            for (slot, &relabeled) in texts.iter_mut().zip(&relabeled_params) {
+            for ((slot, p), &relabeled) in texts.iter_mut().zip(params).zip(&relabeled_params) {
+                // `values_of` wraps non-Var `outer.vars` entries in extra parens for Sort/Group keys;
+                // NestLoopParam expressions referencing them keep single outer parens (PG `partition_join:1304`).
+                if matches!(p.kind, ExprKind::Op(_))
+                    && slot.starts_with("((")
+                    && under.iter().any(|k| k.level == level && k.expr == *p)
+                {
+                    let plain = Scope { below: &[], ..scope };
+                    if let Ok(unwrapped) = render_one(st, p, plain) {
+                        *slot = unwrapped;
+                    }
+                }
                 if relabeled && !slot.ends_with("::text") {
                     *slot = format!("({slot})::text");
                 }
@@ -4496,7 +4507,11 @@ fn node_props(
             push_filter(st, &mut props, "Filter", None, pend_all, sc_up)?;
         }
         NodeKind::Append(a) if !a.merge.is_empty() => {
-            let items = a.merge.iter().map(|k| sort_key_text(st, k, sc_up, false)).collect::<Result<Vec<_>>>()?;
+            // Non-setop Merge Append keys are already in parent terms; don't substitute child-join
+            // `Known` aliases/parens from `a.children.first()` (PG `partition_join:838`).
+            let setop = a.rels.is_empty() || a.children.first().is_some_and(|first| st.setop_inputs.contains_key(&terms_level(first)));
+            let sc_merge = if setop { sc_up } else { Scope { below: &[], ..sc_up } };
+            let items = a.merge.iter().map(|k| sort_key_text(st, k, sc_merge, false)).collect::<Result<Vec<_>>>()?;
             props.push(prop_list("Sort Key", items));
             push_filter(st, &mut props, "Filter", None, pend_all, sc_up)?;
         }
