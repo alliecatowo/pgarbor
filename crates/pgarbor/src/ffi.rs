@@ -509,6 +509,15 @@ pub fn exec_params(session: Handle, sql: &str, params: &[Option<String>]) -> std
     guard(|| exec_params_inner(session, sql, params))
 }
 
+/// One bound statement in the same result array format as [`exec_json`].
+// CONTRACT
+pub fn exec_params_json(session: Handle, sql: &str, params: &[Option<String>]) -> std::result::Result<String, FfiError> {
+    guard(|| -> Outcome<String> {
+        let result = exec_params_inner(session, sql, params)?;
+        Ok(results_to_json(&[result]))
+    })
+}
+
 /// `exec` results as the JSON document described in the module docs.
 // CONTRACT
 pub fn exec_json(session: Handle, sql: &str) -> std::result::Result<String, FfiError> {
@@ -879,6 +888,8 @@ mod tests {
         let r = exec_params(s, "select $1::int + 1 as v, $2::text as t", &[Some("41".to_string()), None]).unwrap();
         assert_eq!(r.rows, vec![vec![Some("42".to_string()), None]]);
         assert_eq!(r.tag, "SELECT 1");
+        let bound = exec_params_json(s, "select $1::int + 1 as v, $2::text as t", &[Some("41".to_string()), None]);
+        assert_eq!(bound, Ok(results_to_json(&[r])));
         session_close(s).unwrap();
         db_close(db).unwrap();
     }

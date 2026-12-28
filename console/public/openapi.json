@@ -1,0 +1,171 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "PGArbor Cloud SQL",
+    "version": "0.1.0",
+    "description": "Development preview for trusted server apps. Projects → Connect an app issues 24-hour credentials for all saved branches. Keep credentials out of client-side code."
+  },
+  "externalDocs": {
+    "url": "https://pgarbor.vercel.app/docs/platform/#connect-an-app"
+  },
+  "servers": [{ "url": "https://pgarbor.vercel.app" }],
+  "security": [{ "projectToken": [] }],
+  "paths": {
+    "/api/free/sql": {
+      "post": {
+        "operationId": "query",
+        "summary": "Run SQL on a saved branch",
+        "description": "Each request opens an independent copy. Writes are discarded unless save is true. A save requires a writable token and the latest project revision. No cookies, browser Origin or URL parameters. Request body limit is 32768 bytes. Avoid automatic retries of writes.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/Query" },
+              "example": {
+                "branch": "main",
+                "sql": "SELECT $1::int + 1 AS answer",
+                "params": ["41"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Executed successfully",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Reply" }
+              }
+            }
+          },
+          "400": { "description": "Invalid fields or missing save revision" },
+          "401": { "description": "Invalid, expired or revoked credential" },
+          "403": {
+            "description": "Disallowed request or insufficient privileges"
+          },
+          "409": {
+            "description": "Project or access changed. Reconcile before retrying."
+          },
+          "413": { "description": "Request body too large" },
+          "415": { "description": "Expected application/json" },
+          "422": {
+            "description": "Execution failed. No save.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["error", "remaining"],
+                  "properties": {
+                    "error": { "type": "string" },
+                    "remaining": { "type": "integer" }
+                  }
+                }
+              }
+            }
+          },
+          "429": { "description": "Rate or daily limit reached" },
+          "5XX": {
+            "description": "Service error. Check Activity before retrying a write."
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "projectToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "PGArbor SQL project token"
+      }
+    },
+    "schemas": {
+      "Query": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sql"],
+        "properties": {
+          "sql": {
+            "type": "string",
+            "maxLength": 8192,
+            "pattern": "\\S",
+            "description": "Up to 8192 UTF-16 code units. Up to 16 statements without params, one statement with params."
+          },
+          "params": {
+            "type": "array",
+            "maxItems": 128,
+            "items": { "type": ["string", "null"], "pattern": "^[^\\u0000]*$" },
+            "description": "Positional text values for $1, $2, … or null for SQL NULL. Use explicit casts."
+          },
+          "branch": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$",
+            "default": "main"
+          },
+          "save": { "type": "boolean", "default": false },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          }
+        },
+        "if": {
+          "required": ["save"],
+          "properties": { "save": { "const": true } }
+        },
+        "then": { "required": ["revision"] }
+      },
+      "Reply": {
+        "type": "object",
+        "required": ["revision", "remaining", "results"],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Revision read or newly saved."
+          },
+          "remaining": {
+            "type": "integer",
+            "description": "Owner requests remaining today in UTC."
+          },
+          "results": {
+            "type": "array",
+            "maxItems": 16,
+            "items": { "$ref": "#/components/schemas/Result" }
+          }
+        }
+      },
+      "Result": {
+        "type": "object",
+        "required": ["columns", "rows", "total", "tag"],
+        "properties": {
+          "columns": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name", "type_oid"],
+              "properties": {
+                "name": { "type": "string" },
+                "type_oid": { "type": "integer" }
+              }
+            }
+          },
+          "rows": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "array",
+              "items": { "type": ["string", "null"] }
+            }
+          },
+          "total": {
+            "type": "integer",
+            "description": "Row count before the response is truncated."
+          },
+          "tag": { "type": "string" }
+        }
+      }
+    }
+  }
+}

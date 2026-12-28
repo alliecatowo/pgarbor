@@ -5,13 +5,22 @@ import { dirname, join } from 'node:path';
 import assert from 'node:assert';
 
 const dir = join(dirname(fileURLToPath(import.meta.url)), 'web', 'pkg');
-const { default: init, exec, version, fork_branch, switch_branch } = await import(join(dir, 'pgarbor_wasm.js'));
+const { default: init, exec, exec_params, version, fork_branch, switch_branch } = await import(join(dir, 'pgarbor_wasm.js'));
 await init({ module_or_path: readFileSync(join(dir, 'pgarbor_wasm_bg.wasm')) });
 
 const run = (sql) => JSON.parse(exec(sql));
 const ver = version();
 console.log('engine', ver);
 assert.strictEqual(ver, '18.7');
+
+const bind = (sql, values) => JSON.parse(exec_params(sql, values));
+const title = "O'Brien · café 🌱";
+assert.deepStrictEqual(bind("SELECT $1::text, $2::int + $2::int, $3::text", [title, "21", null]).results[0].rows, [[title, "42", null]]);
+assert.strictEqual(bind("SELECT 1; SELECT 2", []).ok, false);
+assert.strictEqual(bind("SELECT $1::int", []).ok, false);
+assert.strictEqual(bind("SELECT $1::text", [false]).error.sqlstate, "22023");
+assert.deepStrictEqual(bind("SELECT $1::text", [""]).results[0].rows, [[""]]);
+console.log("Bound text, NULL, repeated parameters and error recovery OK");
 
 let r = run('SELECT 1 AS one');
 assert.strictEqual(r.ok, true);

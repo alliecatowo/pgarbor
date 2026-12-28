@@ -92,6 +92,14 @@ export async function appQuery(request, env, query) {
     typeof input?.sql !== "string" ||
     !input.sql.trim() ||
     input.sql.length > 8192 ||
+    (input.params !== undefined &&
+      (!Array.isArray(input.params) ||
+        input.params.length > 128 ||
+        input.params.some(
+          (v) =>
+            v !== null &&
+            (typeof v !== "string" || v.includes("\0") || !v.isWellFormed()),
+        ))) ||
     (input.branch !== undefined &&
       (typeof input.branch !== "string" ||
         !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/.test(input.branch))) ||
@@ -99,7 +107,7 @@ export async function appQuery(request, env, query) {
     ((input.save || input.revision !== undefined) &&
       (!Number.isSafeInteger(input.revision) || input.revision < 1)) ||
     Object.keys(input).some(
-      (k) => !["sql", "branch", "save", "revision"].includes(k),
+      (k) => !["sql", "branch", "save", "revision", "params"].includes(k),
     )
   )
     return empty(400);
@@ -124,6 +132,7 @@ export async function appQuery(request, env, query) {
     key.revision,
     {
       sql: input.sql,
+      params: input.params,
       branch: input.branch ?? "main",
       save: input.save ?? false,
     },

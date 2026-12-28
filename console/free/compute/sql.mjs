@@ -19,6 +19,10 @@ export default class Compute extends WorkerEntrypoint {
     mark(trace);
     return run(module, bytes, branch, "", true, undefined, files);
   }
+  queryParams(bytes, branch, sql, params, save, trace) {
+    mark(trace);
+    return run(module, bytes, branch, sql, save, undefined, undefined, params);
+  }
   query(bytes, branch, sql, save, change, trace) {
     mark(trace);
     return run(module, bytes, branch, sql, save, change);

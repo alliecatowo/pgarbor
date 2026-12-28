@@ -83,7 +83,7 @@ Run a batch of SQL from a trusted backend against your saved project. Each HTTPS
 
 1. In [Projects](/console), open **Connect an app**. Leave **Allow saves** unchecked. Confirm your PGArbor password and choose **Create SQL token**. If you joined through GitHub, first add a password in **Account security**.
 2. Copy the token into your server’s secret store as `PGARBOR_SQL_TOKEN`. Keep it out of browser bundles, logs and repositories. **A token can query every branch and future save** in this project. Choosing a branch selects where SQL runs. It does not restrict access to that branch.
-3. Try this in a Node.js module with the token in the environment. The example uses static SQL. Parameter binding is unavailable. Never interpolate untrusted data into SQL.
+3. Try this in a Node.js module with the token in the environment. Use positional parameters for values. [Download the OpenAPI 3.1 description](/openapi.json) to generate a client.
 
 ```js
 const token = process.env.PGARBOR_SQL_TOKEN
@@ -101,7 +101,11 @@ async function query(batch) {
   if (!response.ok) throw new Error("Cloud SQL HTTP " + response.status)
   return response.json()
 }
-const result = await query({ branch: "main", sql: "SELECT 42 AS answer" })
+const result = await query({
+  branch: "main",
+  sql: "SELECT $1::int + 1 AS answer, $2::text AS guest",
+  params: ["41", "O'Brien"]
+})
 console.log(result.results[0].rows, result.revision, result.remaining)
 ```
 
@@ -113,12 +117,20 @@ import os, requests
 response = requests.post(
     "https://pgarbor.vercel.app/api/free/sql",
     headers={"Authorization": "Bearer " + os.environ["PGARBOR_SQL_TOKEN"]},
-    json={"branch": "main", "sql": "SELECT 42 AS answer"},
+    json={
+        "branch": "main",
+        "sql": "SELECT $1::int + 1 AS answer, $2::text AS guest",
+        "params": ["41", None],
+    },
     allow_redirects=False, timeout=20,
 )
 response.raise_for_status()
 print(response.json()["results"][0]["rows"])
 ```
+
+**Pass values separately.** A `params` array selects single-statement execution, even when the array is empty. Use `$1`, `$2` and so on for up to 128 values. Send text for numbers, dates and booleans, and use explicit casts such as `$1::int`. JSON `null` represents SQL NULL. Empty strings stay empty. Numbers, objects and text containing a zero byte are rejected. The JSON body can be up to 32 KiB.
+
+Keep table and column names fixed or choose them from an allowlist. Parameters bind values only. Never interpolate untrusted data into the SQL string. Omit `params` for a batch of static statements. Each result contains text or null cells in column order.
 
 **Save a change.** Only issue a save-enabled token to an app you trust to change or drop every table. Make a [backup](#restore-from-a-downloaded-backup) first. Run this once with the Node helper on a disposable project. The revision applies to the whole file.
 
