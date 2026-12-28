@@ -127,7 +127,9 @@ try {
     await picker.selectOption("main");
     await expect(button("Replace workspace")).toBeEnabled({ timeout: 35000 });
     await button("Replace workspace").click();
-    await expect(page.getByText("LOCAL COPY", { exact: true })).toBeVisible();
+    await expect(
+      page.locator(".workspace-title").getByText(/Local copy/),
+    ).toBeVisible();
     await button("Branches").click();
     await expect(recover).toBeEnabled();
     expect(

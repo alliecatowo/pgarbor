@@ -44,6 +44,19 @@ try {
     await click("New branch");
     await page.getByLabel("Branch name").fill("ticket-price");
     await click("Create branch");
+    const switcher = page.getByRole("button", {
+      name: "Switch branch, current branch ticket-price",
+    });
+    await expect(switcher).toBeEnabled();
+    await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+    await expect(switcher).toBeInViewport({ ratio: 0.99 });
+    await switcher.click();
+    await page.getByRole("menuitem", { name: /^main/ }).click();
+    await page
+      .getByRole("button", { name: "Switch branch, current branch main" })
+      .click();
+    await page.getByRole("menuitem", { name: /^ticket-price/ }).click();
+    await expect(switcher).toBeEnabled();
     await click("Examples");
     await page.getByText("Raise one ticket price").click();
     await click("Run SQL");
@@ -76,6 +89,9 @@ try {
     await expect(
       page.getByRole("button", { name: "Roll back transaction" }),
     ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: /Switch branch, current branch/ }),
+    ).toBeDisabled();
     const run = page.getByRole("button", { name: "Run SQL" });
     await run.scrollIntoViewIfNeeded();
     await expect(run).toBeInViewport({ ratio: 0.99 });

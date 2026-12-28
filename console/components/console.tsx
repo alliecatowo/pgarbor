@@ -10,6 +10,7 @@ import {
 import { festival } from "../public/runtime/festival.js";
 import dynamic from "next/dynamic";
 import Image from "next/image";
+import Link from "next/link";
 import {
   GitBranch,
   TerminalSquare,
@@ -30,7 +31,6 @@ import {
   RotateCcw,
   ChevronRight,
   ChevronDown,
-  Layers3,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -48,10 +48,10 @@ import {
   DropdownMenuTrigger,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
 } from "@/components/ui/dropdown-menu";
 import { Toaster, toast } from "sonner";
 import { ShareSql } from "./share-sql";
-import Ridge from "./ridge";
 import Migration, { type Preview } from "./migration";
 import Snapshots, { type Branch } from "./snapshots";
 import Files, { type Opened } from "./files";
@@ -339,27 +339,84 @@ function Workspace({
         <Toaster position="bottom-right" />
       </div>
       <header className="topbar">
-        <div className="brand">
+        <Link className="brand" href="/" aria-label="PGArbor home">
           <Image src="/icon.svg" width={27} height={27} alt="" />
-          PGArbor
-        </div>
-        <span className="crumb">
+          <span>PGArbor</span>
+        </Link>
+        <div className="crumb">
           <ChevronRight />
-          Console
-        </span>
+          <span className="truncate">{filename || "Canopy Festival"}</span>
+          <ChevronRight />
+        </div>
+        <DropdownMenu>
+          <DropdownMenuTrigger
+            render={
+              <Button
+                className="branch-switch"
+                aria-label={"Switch branch, current branch " + active}
+                title={active}
+                variant="outline"
+                disabled={branchLocked}
+              />
+            }
+          >
+            <GitBranch />
+            <span className="truncate">{active}</span>
+            <ChevronsUpDown />
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="start" className="w-64 max-w-[90vw]">
+            <div className="px-2 py-1.5 text-xs text-muted-foreground truncate">
+              {filename || "Canopy Festival"} · {branches.length}{" "}
+              {branches.length === 1 ? "branch" : "branches"}
+            </div>
+            <DropdownMenuSeparator />
+            {branches.map((b) => (
+              <DropdownMenuItem
+                key={b.name}
+                onClick={() => {
+                  if (b.name !== active) run({ branch: b.name });
+                }}
+              >
+                <GitBranch />
+                <span className="grid min-w-0 flex-1">
+                  <span className="break-all font-mono text-xs">{b.name}</span>
+                  <small className="truncate">
+                    {b.from ? "From " + b.from : "Original branch"} ·{" "}
+                    {b.snapshots.length}{" "}
+                    {b.snapshots.length === 1 ? "snapshot" : "snapshots"}
+                  </small>
+                </span>
+                {b.name === active && <Check />}
+              </DropdownMenuItem>
+            ))}
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onClick={() => open("branch")}>
+              <Plus />
+              New branch
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={() => go("Branches")}>
+              <GitBranch />
+              Manage branches
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
         <div className="grow" />
-        <a href="/docs" target="_blank" rel="noreferrer">
+        <a href="/docs" target="_blank" rel="noreferrer" aria-label="Docs">
           <BookOpen />
-          Docs
+          <span>Docs</span>
           <ArrowUpRight />
         </a>
-        <Button variant="outline" onClick={() => open("reset")}>
+        <Button
+          variant="ghost"
+          aria-label="Reset"
+          onClick={() => open("reset")}
+        >
           <RotateCcw />
-          Reset
+          <span>Reset</span>
         </Button>
       </header>
       <aside>
-        <div className="label">Project</div>
+        <div className="label">Workspace</div>
         <div className="project">
           <div className="mark">
             <Database />
@@ -368,7 +425,7 @@ function Workspace({
             <span className="block max-w-36 truncate">
               {filename || "Canopy Festival"}
             </span>
-            <small>{filename ? "Local file" : "Browser sandbox"}</small>
+            <small>{filename ? "Local copy" : "Sample database"}</small>
           </div>
         </div>
         <nav>
@@ -425,22 +482,16 @@ function Workspace({
       </aside>
       <main>
         <div className="canvas">
-          <div className="hero">
-            <Ridge />
-            <div className="relative">
-              <div className="eyebrow">
-                <Layers3 /> {filename ? "LOCAL COPY" : "BROWSER SANDBOX"}
-              </div>
-              <h1 className="truncate">{filename || "Canopy Festival"}</h1>
-              <p>
-                {filename
-                  ? "Save a copy before refreshing. The original file stays unchanged."
-                  : "Try a migration on a branch. Refreshing clears this session."}
-              </p>
-            </div>
-          </div>
           <div className="toolbar">
-            <h2>{page}</h2>
+            <div className="workspace-title">
+              <h1 className="truncate">
+                {filename && page === "SQL editor" ? filename : page}
+              </h1>
+              <small>
+                {filename ? "Local copy" : "In this tab"} · Save a .pga file
+                before leaving
+              </small>
+            </div>
             <div className="grow" />
             <Files
               pilot={!!identity && pilot && !preview}
@@ -448,26 +499,6 @@ function Workspace({
               save={() => run({ save: true })}
               replace={replace}
             />
-            <DropdownMenu>
-              <DropdownMenuTrigger
-                render={<Button variant="outline" disabled={branchLocked} />}
-              >
-                <GitBranch />
-                {active}
-                <ChevronsUpDown />
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                {branches.map((b) => (
-                  <DropdownMenuItem
-                    key={b.name}
-                    onClick={() => run({ branch: b.name })}
-                  >
-                    {b.name}
-                    {b.name === active && <Check />}
-                  </DropdownMenuItem>
-                ))}
-              </DropdownMenuContent>
-            </DropdownMenu>
             <Button
               disabled={branchLocked}
               variant="outline"
@@ -809,7 +840,7 @@ function Workspace({
                 ? "New branch"
                 : dialog === "compare"
                   ? "Compare rows"
-                  : "Reset sandbox?"}
+                  : "Reset this workspace?"}
             </DialogTitle>
             <DialogDescription>
               {dialog === "branch"

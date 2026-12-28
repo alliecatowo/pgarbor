@@ -168,10 +168,13 @@ try {
     ).toBeVisible({ timeout: 20000 });
     if (width === 1370) {
       await click("Branches");
-      await click("Switch");
+      await click(/^Switch$/);
     }
     await expect(
-      page.getByRole("button", { name: "review", exact: true }),
+      page.getByRole("button", {
+        name: "Switch branch, current branch review",
+        exact: true,
+      }),
     ).toBeVisible();
     await query("SELECT id FROM tickets;");
     await expect(page.locator("td").first()).toHaveText("91");
