@@ -406,6 +406,14 @@ struct SeqScanSource {
     counter: u32,
     /// Rows rejected by `filter` (EXPLAIN ANALYZE `Rows Removed by Filter`).
     removed: u64,
+    /// Cached scan flags to avoid re-scanning `needed` / `renamed_labels` per row.
+    need_version: bool,
+    need_tuple: bool,
+    /// When `needed` selects exactly one live column and `!need_version`, enable the zero-copy
+    /// single-scalar batch fast path.
+    single_col: Option<usize>,
+    /// True when no tid/sample/pin/rowid/system/filter/trail handling is active on this scan.
+    plain_fast: bool,
     /// Where the rows read are counted for the cumulative statistics.
     reads: Option<std::sync::Arc<pgarbor_common::relstats::ScanCounter>>,
     /// Batched `returned` increments flushed to `reads` on EOF, rescan, or drop.
@@ -558,6 +566,59 @@ impl RowSource for SeqScanSource {
         }
         loop {
             ex.tick(&mut self.counter)?;
+            if self.plain_fast && self.pin.is_none() && self.trail.is_none() {
+                if self.cursor.has_raw_buffered() {
+                    let (rowid, row) = self.cursor.next_buffered_fast(&self.td, self.needed.as_deref(), self.need_version)?;
+                    self.returned_pending += 1;
+                    self.last = Some(rowid);
+                    return Ok(Some(row));
+                }
+                let before_io = pgarbor_common::iocounts::current();
+                let before_pages = before_io.hits + before_io.local_hits + before_io.reads + before_io.local_reads;
+                let pages = crate::stat_counts::mark_pages();
+                let item = self.cursor.next_row_fast(
+                    ex,
+                    &self.td,
+                    self.needed.as_deref(),
+                    self.need_version,
+                    self.need_tuple,
+                    self.single_col,
+                )?;
+                pages.count(&self.reads, Some(&self.td));
+                let after_io = pgarbor_common::iocounts::current();
+                let after_pages = after_io.hits + after_io.local_hits + after_io.reads + after_io.local_reads;
+                self.pages_counted = self.pages_counted.saturating_add(after_pages.saturating_sub(before_pages));
+                if let Some((rowid, row)) = item {
+                    self.returned_pending += 1;
+                    self.last = Some(rowid);
+                    return Ok(Some(row));
+                }
+                if self.tid.is_none() {
+                    if let Some(counter) = &self.reads {
+                        if self.cold_pages > self.pages_counted {
+                            let cold_extra = (self.cold_pages - self.pages_counted) as i64;
+                            counter.blocks_fetched.fetch_add(cold_extra, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        if self.td.oid >= pgarbor_common::FIRST_NORMAL_OID {
+                            let relpages = ex
+                                .se()
+                                .env
+                                .snapshot()
+                                .relation_stats(self.td.oid)
+                                .map_or(0, |s| s.pages.max(0) as u64);
+                            let accounted = self.pages_counted.max(self.cold_pages);
+                            if relpages > accounted {
+                                let extra = (relpages - accounted) as i64;
+                                counter.blocks_fetched.fetch_add(extra, std::sync::atomic::Ordering::Relaxed);
+                                counter.blocks_hit.fetch_add(extra, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+                self.flush_returned();
+                self.done = true;
+                return Ok(None);
+            }
             let item = if self.found.is_none()
                 && !self.sample.as_ref().is_some_and(Sampler::uses_block_sampling)
                 && self.cursor.buffered_without_io()
@@ -773,6 +834,29 @@ pub fn build_seq_scan(node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result<
         None => None,
     };
     let needed = needed_mask(&n.needed);
+    let need_version = td.renamed_labels.is_some();
+    let need_tuple = needed.as_deref().is_none_or(|f| f.iter().any(|&b| b)) || need_version;
+    let single_col = if !need_version {
+        needed.as_deref().and_then(|flags| {
+            let mut found = None;
+            for (i, &f) in flags.iter().enumerate() {
+                if f {
+                    if found.is_some() || td.cols.get(i).is_none_or(|c| c.dropped) {
+                        return None;
+                    }
+                    found = Some(i);
+                }
+            }
+            found
+        })
+    } else {
+        None
+    };
+    let plain_fast = n.tid.is_none()
+        && n.sample.is_none()
+        && !n.with_rowid
+        && n.system.is_empty()
+        && n.filter.is_none();
     Ok(Box::new(SeqScanSource {
         relid: n.table.oid,
         table_name: n.table.name.clone(),
@@ -785,6 +869,10 @@ pub fn build_seq_scan(node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result<
         with_rowid: n.with_rowid,
         system: n.system.clone(),
         needed,
+        need_version,
+        need_tuple,
+        single_col,
+        plain_fast,
         sample,
         pin: None,
         cursor: {
