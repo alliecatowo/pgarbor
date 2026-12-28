@@ -20,7 +20,7 @@ writeFileSync(
   const console={error(){},warn(){}};
   ${glue}
   initSync({module});
-  return {open_image,switch_branch,exec,transaction_status,save_image};
+  return {open_image,branch_directory,fork_branch,create_snapshot,fork_snapshot,switch_branch,exec,transaction_status,save_image};
 }`,
 );
 copyFileSync(new URL("pgarbor_wasm_bg.wasm", pkg), new URL("engine.wasm", out));

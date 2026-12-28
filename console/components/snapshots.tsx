@@ -24,6 +24,7 @@ export default function Snapshots({
   active,
   disabled,
   inTransaction,
+  cloud = false,
   save,
   restore,
 }: {
@@ -31,6 +32,7 @@ export default function Snapshots({
   active: string;
   disabled: boolean;
   inTransaction: boolean;
+  cloud?: boolean;
   save: (label: string) => void;
   restore: (point: Point, name: string) => void;
 }) {
@@ -55,7 +57,7 @@ export default function Snapshots({
             <History className="size-5" />
             Snapshots
           </h2>
-          <p className="mt-1 text-sm text-muted-foreground break-all">
+          <p className="mt-1 text-sm text-muted-foreground wrap-anywhere">
             {inTransaction ? (
               "Commit or roll back before using snapshots."
             ) : (
@@ -103,8 +105,9 @@ export default function Snapshots({
         </div>
       ))}
       <p className="border-t p-4 text-xs text-muted-foreground">
-        Snapshots stay in this tab. Choose Files → Save .pga copy before
-        refreshing to keep them.
+        {cloud
+          ? "Snapshots are saved in the cloud database and count toward its 1 MiB limit. Each change uses one request and may expire the oldest save."
+          : "Snapshots stay in this tab. Choose Files → Save .pga copy before refreshing to keep them."}
       </p>
       <Dialog
         open={!!dialog}

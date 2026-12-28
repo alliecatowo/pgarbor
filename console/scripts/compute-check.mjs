@@ -33,3 +33,39 @@ assert.equal(
 console.log(
   "Fresh SQL instances, atomic batches, row and statement limits passed",
 );
+
+const change = (image, branch, operation) =>
+  run(engine, image, branch, "", true, operation);
+const snapshot = change(original, "main", { kind: "snapshot", name: "before" });
+assert.equal(snapshot.directory[0].snapshots[0].label, "before");
+const updated = query(write, true, snapshot.image);
+const fork = change(updated.image, "main", { kind: "fork", name: "canary" });
+assert.equal(fork.directory.find((b) => b.name === "canary").from, "main");
+const recovered = change(fork.image, "main", {
+  kind: "restore",
+  name: "rollback",
+  label: "before",
+});
+assert.deepEqual(
+  run(engine, recovered.image, "rollback", select, false).results[0].rows,
+  [],
+);
+assert.deepEqual(
+  run(engine, recovered.image, "canary", select, false).results[0].rows,
+  [["31"]],
+);
+assert.equal(
+  change(recovered.image, "main", { kind: "fork", name: "canary" }).image,
+  undefined,
+);
+assert.equal(
+  change(recovered.image, "main", {
+    kind: "restore",
+    name: "lost",
+    label: "missing",
+  }).image,
+  undefined,
+);
+console.log(
+  "Hosted branch creation, snapshot restore and duplicate rejection passed",
+);
