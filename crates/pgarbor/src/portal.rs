@@ -312,19 +312,6 @@ impl Session {
         current.then_some(guc_snap.plan_cache_mode())
     }
 
-    /// Create portal `portal_name` from prepared statement `stmt_name` (module docs). Errors: unknown
-    /// statement 26000; existing named portal 42P03 `cursor "x" already exists`; the unnamed portal is
-    /// replaced.
-    pub(crate) fn open_portal(
-        &mut self,
-        portal_name: &str,
-        stmt_name: &str,
-        params: ParamValues,
-        result_formats: Vec<FormatCode>,
-    ) -> Result<()> {
-        self.open_portal_with_guc(portal_name, stmt_name, params, result_formats, None)
-    }
-
     pub(crate) fn open_portal_with_guc(
         &mut self,
         portal_name: &str,

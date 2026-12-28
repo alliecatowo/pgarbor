@@ -689,7 +689,6 @@ impl Session {
                                     current_user: self.user_oid,
                                     session_user: self.session_user_oid,
                                     temp_schema_present: snap.namespace(self.temp_namespace_oid()).is_some(),
-                                    last_used: 0,
                                 });
                             }
                         }

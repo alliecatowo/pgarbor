@@ -2,21 +2,12 @@
 //!
 //! Reuses PGArbor's existing wire client ([`super::pq::Conn`] via [`super::connect::open`]).
 //! Ports:
-//! * `option.c` — [`validate`] (`postgres_fdw_validator`), [`is_valid_option`],
-//!   [`is_libpq_option`], [`extract_extension_list`], [`process_pgfdw_appname`].
-//! * `deparse.c` — basic filter pushdown ([`is_foreign_expr`], [`deparse_where_clause`]),
-//!   [`deparse_select_stmt_for_rel`], [`deparse_insert_sql`], [`deparse_update_sql`],
-//!   [`deparse_delete_sql`], [`deparse_truncate_sql`].
-//! * `postgres_fdw.c` — [`PgFdwRows`] implementing [`ForeignRows`], [`scan`],
-//!   [`exec_foreign_insert`], [`exec_foreign_update`], [`exec_foreign_delete`],
-//!   [`exec_foreign_truncate`].
-//! * `connection.c` — [`get_connections_1_2`], [`disconnect`], [`disconnect_all`].
-//!
-//! Note: Wiring `Handler::Postgres` into `pgarbor-catalog/src/ddl/foreign.rs`,
-//! `pgarbor-plan/src/foreign.rs`, `fdw/mod.rs::build_scan`, and DML executors requires edits
-//! outside this unit's allowed file list (reported in unit `risks`).
+//! * `option.c` — [`validate`] (`postgres_fdw_validator`), [`extract_extension_list`].
+//! * `deparse.c` — basic filter pushdown ([`is_foreign_expr`], [`split_filter`]),
+//!   [`deparse_select_stmt_for_rel`].
+//! * `postgres_fdw.c` — [`PgFdwRows`] implementing [`ForeignRows`], [`scan`].
+//! * `connection.c` — [`call_helper`].
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use pgarbor_catalog::acl::RoleGraph;
@@ -25,7 +16,7 @@ use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind};
 use pgarbor_types::text::format::{quote_identifier, quote_literal};
 use pgarbor_types::{oids, Datum, TypeId};
 
-use super::pq::{Conn, Outcome, Report};
+use super::pq::{Outcome, Report};
 use super::{invalid_option, split_options, ForeignRows};
 use crate::context::ExecContext;
 use crate::eval_cast;
@@ -84,18 +75,6 @@ fn valid_options(catalog: Oid) -> Vec<&'static str> {
         COLUMN => COLUMN_OPTIONS.to_vec(),
         _ => Vec::new(),
     }
-}
-
-/// PG `is_valid_option` (`option.c`). Unwired until `Handler::Postgres` is connected.
-#[allow(dead_code)]
-pub fn is_valid_option(keyword: &str, catalog: Oid) -> bool {
-    valid_options(catalog).contains(&keyword)
-}
-
-/// PG `is_libpq_option` (`option.c`). Unwired until `Handler::Postgres` is connected.
-#[allow(dead_code)]
-pub fn is_libpq_option(keyword: &str) -> bool {
-    SERVER_LIBPQ_OPTIONS.contains(&keyword) || MAPPING_LIBPQ_OPTIONS.contains(&keyword)
 }
 
 fn is_superuser(cx: &ExecContext) -> Result<bool> {
@@ -235,30 +214,6 @@ pub fn extract_extension_list(cx: &ExecContext, extensions: &str, warn_on_missin
     Ok(oids_out)
 }
 
-/// PG `process_pgfdw_appname` (`option.c`). Unwired until `Handler::Postgres` is connected.
-#[allow(dead_code)]
-pub fn process_pgfdw_appname(appname: &str, user: &str, db: &str, pid: i32) -> String {
-    let mut out = String::with_capacity(appname.len());
-    let mut chars = appname.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '%' {
-            out.push(ch);
-            continue;
-        }
-        match chars.next() {
-            Some('a') => out.push_str("[unknown]"),
-            Some('c') => out.push_str("pgarbor"),
-            Some('d') => out.push_str(db),
-            Some('p') => out.push_str(&pid.to_string()),
-            Some('u') => out.push_str(user),
-            Some('%') => out.push('%'),
-            Some(_) => out.push_str("[unknown]"),
-            None => break,
-        }
-    }
-    out
-}
-
 /// Resolved remote table metadata and column mapping for a `postgres_fdw` foreign table.
 #[derive(Clone, Debug)]
 pub struct RemoteTableInfo {
@@ -267,13 +222,6 @@ pub struct RemoteTableInfo {
     pub remote_table: String,
     /// `(attnum, local_col_index, remote_col_name, type_id, dropped)` in table attribute order.
     pub columns: Vec<(i16, usize, String, TypeId, bool)>,
-    // Read by unwired DML/cursor-fetch paths (see module doc note).
-    #[allow(dead_code)]
-    pub updatable: bool,
-    #[allow(dead_code)]
-    pub truncatable: bool,
-    #[allow(dead_code)]
-    pub fetch_size: usize,
 }
 
 impl RemoteTableInfo {
@@ -312,24 +260,6 @@ pub fn table_info(cx: &ExecContext, table: Oid) -> Result<RemoteTableInfo> {
     let remote_table = find_opt(&foreign.options, "table_name")
         .unwrap_or(&rel.name)
         .to_string();
-    let updatable = match find_opt(&foreign.options, "updatable")
-        .or_else(|| find_opt(&server.options, "updatable"))
-    {
-        Some(v) => parse_bool_option("updatable", v)?,
-        None => true,
-    };
-    let truncatable = match find_opt(&foreign.options, "truncatable")
-        .or_else(|| find_opt(&server.options, "truncatable"))
-    {
-        Some(v) => parse_bool_option("truncatable", v)?,
-        None => true,
-    };
-    let fetch_size = match find_opt(&foreign.options, "fetch_size")
-        .or_else(|| find_opt(&server.options, "fetch_size"))
-    {
-        Some(v) => v.trim().parse::<usize>().ok().filter(|n| *n > 0).unwrap_or(100),
-        None => 100,
-    };
     let mut columns = Vec::with_capacity(rel.columns.len());
     for (idx, col) in rel.columns.iter().enumerate() {
         let remote_name = foreign
@@ -345,9 +275,6 @@ pub fn table_info(cx: &ExecContext, table: Oid) -> Result<RemoteTableInfo> {
         remote_schema,
         remote_table,
         columns,
-        updatable,
-        truncatable,
-        fetch_size,
     })
 }
 
@@ -551,90 +478,6 @@ pub fn deparse_select_stmt_for_rel(info: &RemoteTableInfo, where_sql: Option<&st
     Ok(sql)
 }
 
-/// PG `deparseInsertSql` (`deparse.c` basics). Unwired until DML executors route `Handler::Postgres`.
-#[allow(dead_code)]
-pub fn deparse_insert_sql(
-    info: &RemoteTableInfo,
-    values: &[Option<String>],
-) -> Result<String> {
-    let rel = info.qualified_name()?;
-    let mut col_names = Vec::new();
-    let mut val_sql = Vec::new();
-    for (_, idx, name, _, dropped) in &info.columns {
-        if *dropped {
-            continue;
-        }
-        col_names.push(quote_identifier(name)?);
-        let lit = match values.get(*idx).and_then(Option::as_deref) {
-            Some(v) => quote_literal(v)?,
-            None => "NULL".to_string(),
-        };
-        val_sql.push(lit);
-    }
-    if col_names.is_empty() {
-        Ok(format!("INSERT INTO {rel} DEFAULT VALUES"))
-    } else {
-        Ok(format!("INSERT INTO {rel}({}) VALUES ({})", col_names.join(", "), val_sql.join(", ")))
-    }
-}
-
-/// PG `deparseUpdateSql` (`deparse.c` basics). Unwired until DML executors route `Handler::Postgres`.
-#[allow(dead_code)]
-pub fn deparse_update_sql(
-    info: &RemoteTableInfo,
-    old_values: &[Option<String>],
-    new_values: &[Option<String>],
-) -> Result<String> {
-    let rel = info.qualified_name()?;
-    let mut sets = Vec::new();
-    let mut preds = Vec::new();
-    for (_, idx, name, _, dropped) in &info.columns {
-        if *dropped {
-            continue;
-        }
-        let col = quote_identifier(name)?;
-        let new_lit = match new_values.get(*idx).and_then(Option::as_deref) {
-            Some(v) => quote_literal(v)?,
-            None => "NULL".to_string(),
-        };
-        sets.push(format!("{col} = {new_lit}"));
-        let pred = match old_values.get(*idx).and_then(Option::as_deref) {
-            Some(v) => format!("{col} = {}", quote_literal(v)?),
-            None => format!("{col} IS NULL"),
-        };
-        preds.push(pred);
-    }
-    Ok(format!("UPDATE {rel} SET {} WHERE {}", sets.join(", "), preds.join(" AND ")))
-}
-
-/// PG `deparseDeleteSql` (`deparse.c` basics). Unwired until DML executors route `Handler::Postgres`.
-#[allow(dead_code)]
-pub fn deparse_delete_sql(
-    info: &RemoteTableInfo,
-    old_values: &[Option<String>],
-) -> Result<String> {
-    let rel = info.qualified_name()?;
-    let mut preds = Vec::new();
-    for (_, idx, name, _, dropped) in &info.columns {
-        if *dropped {
-            continue;
-        }
-        let col = quote_identifier(name)?;
-        let pred = match old_values.get(*idx).and_then(Option::as_deref) {
-            Some(v) => format!("{col} = {}", quote_literal(v)?),
-            None => format!("{col} IS NULL"),
-        };
-        preds.push(pred);
-    }
-    Ok(format!("DELETE FROM {rel} WHERE {}", preds.join(" AND ")))
-}
-
-/// PG `deparseTruncateSql` (`deparse.c`). Unwired until DML executors route `Handler::Postgres`.
-#[allow(dead_code)]
-pub fn deparse_truncate_sql(info: &RemoteTableInfo) -> Result<String> {
-    Ok(format!("TRUNCATE {}", info.qualified_name()?))
-}
-
 /// PG `pgfdw_report_error` (`connection.c`).
 fn remote_error(report: &Report, server_name: &str) -> PgError {
     let code: Option<[u8; 5]> = report.field(b'C').and_then(|c| c.as_bytes().try_into().ok());
@@ -649,35 +492,6 @@ fn remote_error(report: &Report, server_name: &str) -> PgError {
         error = error.with_hint(hint);
     }
     error.with_context_line(format!("remote SQL command on foreign server \"{server_name}\""))
-}
-
-/// Used by unwired DML executors (see module doc note).
-#[allow(dead_code)]
-fn require_updatable(info: &RemoteTableInfo, op: &str) -> Result<()> {
-    if !info.updatable {
-        return Err(PgError::new(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            format!("cannot {op} foreign table \"{}\"", info.remote_table),
-        )
-        .with_hint("Use ALTER FOREIGN TABLE ... OPTIONS (SET updatable 'true') to allow updates."));
-    }
-    Ok(())
-}
-
-/// Used by unwired DML executors (see module doc note).
-#[allow(dead_code)]
-fn format_row_values(cx: &ExecContext, info: &RemoteTableInfo, row: &[Datum]) -> Result<Vec<Option<String>>> {
-    let io = cx.se.io_ctx();
-    let mut out = vec![None; info.columns.len()];
-    for (_, idx, _, ty, dropped) in &info.columns {
-        if *dropped {
-            continue;
-        }
-        if let Some(datum) = row.get(*idx) {
-            out[*idx] = pgarbor_types::io::output_opt(&io, *ty, datum)?;
-        }
-    }
-    Ok(out)
 }
 
 /// Running scan state for a `postgres_fdw` foreign table (`postgres_fdw.c` `PgFdwScanState`).
@@ -742,78 +556,6 @@ impl ForeignRows for PgFdwRows {
     }
 }
 
-/// PG `postgresExecForeignInsert` (`postgres_fdw.c`). Unwired until DML executors route `Handler::Postgres`.
-#[allow(dead_code)]
-pub fn exec_foreign_insert(cx: &mut ExecContext, table: Oid, row: &[Datum]) -> Result<()> {
-    super::require_host()?;
-    let info = table_info(cx, table)?;
-    require_updatable(&info, "insert into")?;
-    let values = format_row_values(cx, &info, row)?;
-    let sql = deparse_insert_sql(&info, &values)?;
-    exec_remote_dml(cx, &info.server_name, &sql)
-}
-
-/// PG `postgresExecForeignUpdate` (`postgres_fdw.c`). Unwired until DML executors route `Handler::Postgres`.
-#[allow(dead_code)]
-pub fn exec_foreign_update(
-    cx: &mut ExecContext,
-    table: Oid,
-    old_row: &[Datum],
-    new_row: &[Datum],
-) -> Result<()> {
-    super::require_host()?;
-    let info = table_info(cx, table)?;
-    require_updatable(&info, "update")?;
-    let old_vals = format_row_values(cx, &info, old_row)?;
-    let new_vals = format_row_values(cx, &info, new_row)?;
-    let sql = deparse_update_sql(&info, &old_vals, &new_vals)?;
-    exec_remote_dml(cx, &info.server_name, &sql)
-}
-
-/// PG `postgresExecForeignDelete` (`postgres_fdw.c`). Unwired until DML executors route `Handler::Postgres`.
-#[allow(dead_code)]
-pub fn exec_foreign_delete(cx: &mut ExecContext, table: Oid, old_row: &[Datum]) -> Result<()> {
-    super::require_host()?;
-    let info = table_info(cx, table)?;
-    require_updatable(&info, "delete from")?;
-    let old_vals = format_row_values(cx, &info, old_row)?;
-    let sql = deparse_delete_sql(&info, &old_vals)?;
-    exec_remote_dml(cx, &info.server_name, &sql)
-}
-
-/// PG `postgresExecForeignTruncate` (`postgres_fdw.c`). Unwired until DML executors route `Handler::Postgres`.
-#[allow(dead_code)]
-pub fn exec_foreign_truncate(cx: &mut ExecContext, table: Oid) -> Result<()> {
-    super::require_host()?;
-    let info = table_info(cx, table)?;
-    if !info.truncatable {
-        return Err(PgError::new(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            format!("cannot truncate foreign table \"{}\"", info.remote_table),
-        ));
-    }
-    let sql = deparse_truncate_sql(&info)?;
-    exec_remote_dml(cx, &info.server_name, &sql)
-}
-
-/// Used by unwired DML executors (see module doc note).
-#[allow(dead_code)]
-fn exec_remote_dml(cx: &ExecContext, server_name: &str, sql: &str) -> Result<()> {
-    let mut conn = super::connect::open(cx, server_name)?;
-    match conn.execute(sql, &|| cx.check_interrupts())? {
-        Outcome::Failed(r) => Err(remote_error(&r, server_name)),
-        Outcome::Command(_) | Outcome::Rows { .. } => Ok(()),
-    }
-}
-
-/// Session-cached connections for `postgres_fdw_get_connections` / `postgres_fdw_disconnect`.
-/// Unwired until persistent FDW connection cache is attached to `Session`.
-#[allow(dead_code)]
-#[derive(Default)]
-pub struct CachedConnections {
-    pub entries: BTreeMap<String, (String, Conn)>,
-}
-
 /// PG `postgres_fdw_get_connections_1_2` / `postgres_fdw_disconnect` / `postgres_fdw_disconnect_all`
 /// helper dispatch (`connection.c`).
 pub fn call_helper(cx: &mut ExecContext, symbol: &str, args: &[Datum]) -> Result<Option<CallOutput>> {
@@ -866,30 +608,25 @@ mod tests {
                 (2, 1, "name".into(), TypeId::of(oids::TEXT), false),
                 (3, 2, "gone".into(), TypeId::of(oids::INT4), true),
             ],
-            updatable: true,
-            truncatable: true,
-            fetch_size: 100,
         }
     }
 
     #[test]
     fn option_validation_matches_pg187_contexts() {
-        assert!(is_valid_option("host", SERVER));
-        assert!(is_valid_option("fetch_size", SERVER));
-        assert!(!is_valid_option("table_name", SERVER));
-        assert!(is_valid_option("user", USER_MAPPING));
-        assert!(is_valid_option("password_required", USER_MAPPING));
-        assert!(is_valid_option("sslcert", USER_MAPPING));
-        assert!(is_valid_option("sslcert", SERVER));
-        assert!(is_valid_option("schema_name", TABLE));
-        assert!(is_valid_option("table_name", TABLE));
-        assert!(is_valid_option("column_name", COLUMN));
-        assert!(is_libpq_option("host"));
-        assert!(!is_libpq_option("fetch_size"));
+        assert!(valid_options(SERVER).contains(&"host"));
+        assert!(valid_options(SERVER).contains(&"fetch_size"));
+        assert!(!valid_options(SERVER).contains(&"table_name"));
+        assert!(valid_options(USER_MAPPING).contains(&"user"));
+        assert!(valid_options(USER_MAPPING).contains(&"password_required"));
+        assert!(valid_options(USER_MAPPING).contains(&"sslcert"));
+        assert!(valid_options(SERVER).contains(&"sslcert"));
+        assert!(valid_options(TABLE).contains(&"schema_name"));
+        assert!(valid_options(TABLE).contains(&"table_name"));
+        assert!(valid_options(COLUMN).contains(&"column_name"));
     }
 
     #[test]
-    fn deparse_select_insert_update_delete_and_pushdown() {
+    fn deparse_select_and_pushdown() {
         let info = sample_info();
         let col_id = BoundExpr::new(
             ExprKind::Column(ColumnRef {
@@ -929,27 +666,5 @@ mod tests {
             select,
             "SELECT id, name FROM public.remote_t WHERE (id = 42) AND (id IS NOT NULL)"
         );
-
-        let ins = deparse_insert_sql(&info, &[Some("1".into()), Some("a'b".into()), None]).expect("insert");
-        assert_eq!(ins, "INSERT INTO public.remote_t(id, name) VALUES ('1', 'a''b')");
-
-        let upd = deparse_update_sql(
-            &info,
-            &[Some("1".into()), None, None],
-            &[Some("2".into()), Some("ok".into()), None],
-        )
-        .expect("update");
-        assert_eq!(
-            upd,
-            "UPDATE public.remote_t SET id = '2', name = 'ok' WHERE id = '1' AND name IS NULL"
-        );
-
-        let del = deparse_delete_sql(&info, &[Some("2".into()), Some("ok".into()), None]).expect("delete");
-        assert_eq!(del, "DELETE FROM public.remote_t WHERE id = '2' AND name = 'ok'");
-    }
-
-    #[test]
-    fn appname_escapes_expand_correctly() {
-        assert_eq!(process_pgfdw_appname("fdw-%u@%d-%p%%", "alice", "mydb", 77), "fdw-alice@mydb-77%");
     }
 }

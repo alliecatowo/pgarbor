@@ -333,7 +333,6 @@ pub(crate) struct SimpleCacheEntry {
     pub(crate) current_user: Oid,
     pub(crate) session_user: Oid,
     pub(crate) temp_schema_present: bool,
-    pub(crate) last_used: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -357,8 +356,6 @@ pub(crate) struct ExtendedCacheEntry {
     pub(crate) current_user: Oid,
     pub(crate) session_user: Oid,
     pub(crate) temp_schema_present: bool,
-    pub(crate) hits: u64,
-    pub(crate) last_used: u64,
 }
 
 /// Snapshot of tracked GUC values checked by generation counter first (zero watched-slot scans
@@ -899,18 +896,6 @@ impl Session {
             let entry = Rc::clone(entry);
             let guc_snap = cache.guc_snapshot(&self.guc);
             Some((hits, entry, guc_snap))
-        })
-    }
-
-    pub(crate) fn lookup_simple_plan(&self, sql: &str) -> Option<Rc<SimpleCacheEntry>> {
-        let key = self.plan_cache_key();
-        SESSION_PLAN_CACHES.with(|caches| {
-            let mut map = caches.borrow_mut();
-            let cache = map.get_mut(&key)?;
-            let tick = cache.next_tick();
-            let (last_used, entry) = cache.simple.get_mut(sql)?;
-            *last_used = tick;
-            Some(Rc::clone(entry))
         })
     }
 
