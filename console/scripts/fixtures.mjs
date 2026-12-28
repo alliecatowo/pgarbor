@@ -11,6 +11,7 @@ import {
 } from "../../.github/actions/fixture/client.mjs";
 import { setTimeout as delay } from "node:timers/promises";
 import { projects } from "../lib/projects.ts";
+import { ownerPause } from "../lib/owner-pause.ts";
 import { fixture } from "../lib/fixtures.ts";
 
 export async function checkFixture({
@@ -106,6 +107,43 @@ export async function checkFixture({
     ]) {
       assert.equal((await send(change)).status, 404);
     }
+    const ownerDecision = async (mode, revision) =>
+      ownerPause(
+        pool,
+        actor.organizationId,
+        actor.userId,
+        new Request(
+          origin,
+          mode
+            ? {
+                method: "PUT",
+                headers: {
+                  origin,
+                  "x-pgarbor-mode": mode,
+                  "x-pgarbor-revision": String(revision),
+                },
+              }
+            : {},
+        ),
+        origin,
+        false,
+      );
+    const latest =
+      (await (await ownerDecision()).json()).changes[0]?.revision ?? 0;
+    assert.equal((await ownerDecision("pause", latest)).status, 200);
+    const heldToken = await sign({ run_attempt: "44" });
+    const held = () =>
+      deliver(url, {
+        method: "POST",
+        headers: { authorization: "Bearer " + heldToken },
+      });
+    assert.equal((await held()).status, 404);
+    assert.equal((await ownerDecision("resume", latest + 1)).status, 200);
+    assert.equal((await held()).status, 404);
+    await delay(1100);
+    console.log(
+      "Organization pause denied fixtures and invalidated unused identities after resume",
+    );
     const copied = url.replace(id, clone.id);
     assert.equal((await send({ aud: copied }, copied)).status, 404);
     const responses = await Promise.all([send(), send()]);

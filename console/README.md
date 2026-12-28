@@ -285,6 +285,14 @@ Upgrade every web instance before using this control. For the private stack, fol
 
 Admissions take a shared lock on the organization until commit. An operator change waits up to ten seconds for the exclusive row lock. If it times out, check status before retrying. Repeating the same mode preserves the original start time. Inspect `public.pga_export_windows` for current windows and `public.pga_access_events` in ID order for changes. The actor is the database login. Keep operator attribution in your deployment logs if you share a migration login. These records are outside project archives. Reconcile them from your control database backup before reopening a recovered service.
 
+### Owner incident controls
+
+Drain older web instances before enabling this feature. Apply [migration 019](migrations/019-owner-pauses.sql) with `mise run platform database apply`, verify with `mise run platform database verify`, then upgrade every web instance. Earlier releases ignore owner pauses. Before rollback, place affected organizations in operator export windows and verify those windows first.
+
+Owners use [Teams → Project access](../site/content/docs/team-sql.md#pause-an-organization-during-an-incident). The last revision in `public.pga_owner_pauses` records the owner decision and actor ID. The web role can append decisions but cannot edit history or change operator windows. The organization lock serializes owner changes with project admission and operator changes. A stale revision returns 409. Stack and operator restrictions block owner changes. A resume requires new GitHub fixture identities issued after the latest owner decision.
+
+Use `SELECT public.pga_project_paused($1)` with the organization ID for the combined database decision. Check stack-wide mode separately. Keep owner decisions with the control database backup and reconcile before resuming after recovery. If no owner can sign in, restore owner access through your identity recovery process.
+
 ### Set up a private worker
 
 1. [Prepare and verify the control database](#prepare-the-control-database). Migration 002 is optional for operator monitoring. Graphile requires a direct connection with session support.

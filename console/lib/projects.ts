@@ -60,12 +60,8 @@ export async function organizationPaused(db: PoolClient, org: string) {
     ).rowCount
   )
     return true;
-  return !!(
-    await db.query(
-      "SELECT FROM public.pga_export_windows WHERE organization=$1",
-      [org],
-    )
-  ).rowCount;
+  return !!(await db.query("SELECT WHERE public.pga_project_paused($1)", [org]))
+    .rowCount;
 }
 
 export async function projects(
