@@ -488,6 +488,7 @@ impl ModifyTableOp {
             || !td.unfinished.is_empty()
             || ex.cx.stmt.view.is_some()
             || !ex.txn().can_bulk_write()
+            || crate::ddl_repl::has_logical_slots(ex)
             || td.oid == u32::MAX
             || td.indexes.iter().any(|i| i.oid == u32::MAX)
         {

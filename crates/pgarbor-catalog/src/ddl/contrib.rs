@@ -503,6 +503,31 @@ pub(crate) static CONTROLS: &[Control] = &[
         ..NOTHING
     },
     Control {
+        name: "pgjwt",
+        versions: &["0.2.0"],
+        comment: "JSON Web Token API for Postgresql",
+        scripts: scripts::pgjwt::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
+        name: "supabase_vault",
+        versions: &["0.3.1"],
+        comment: "Supabase Vault Extension",
+        scripts: scripts::supabase_vault::SCRIPTS,
+        sql: scripts::supabase_vault::SQL,
+        ..NOTHING
+    },
+    Control {
+        name: "pg_cron",
+        versions: &["1.6"],
+        comment: "Job scheduler for PostgreSQL",
+        trusted: false,
+        relocatable: false,
+        scripts: scripts::pg_cron::SCRIPTS,
+        sql: scripts::pg_cron::SQL,
+        ..NOTHING
+    },
+    Control {
         name: "xml2",
         versions: &["1.1", "1.2"],
         comment: "XPath querying and XSLT",
