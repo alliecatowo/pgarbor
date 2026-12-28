@@ -9,9 +9,34 @@ const github = createRemoteJWKSet(new URL(issuer + "/.well-known/jwks"), {
 const deny = (status = 403) => new Response(null, { status });
 const numeric = (value) =>
   typeof value === "string" && /^[1-9][0-9]{0,19}$/.test(value);
-const uuid = (value) =>
+export const uuid = (value) =>
   typeof value === "string" &&
   /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
+export function validRepository(body) {
+  return !(
+    typeof body?.repository !== "string" ||
+    !/^[a-zA-Z0-9-]{1,39}\/[a-zA-Z0-9_.-]{1,100}$/.test(body.repository) ||
+    [".", ".."].includes(body.repository.split("/")[1]) ||
+    !numeric(body.repository_id) ||
+    !numeric(body.repository_owner_id)
+  );
+}
+export async function confirmPassword(request, auth, password) {
+  if (typeof password !== "string" || !password || password.length > 128)
+    return false;
+  try {
+    return (
+      (
+        await auth.api.verifyPassword({
+          headers: request.headers,
+          body: { password },
+        })
+      ).status === true
+    );
+  } catch {
+    return false;
+  }
+}
 export const connectionSQL =
   "SELECT id,repository,repository_id,repository_owner_id,expires,previews,queries,preview_checks FROM github_access WHERE owner=? AND expires>unixepoch() ORDER BY expires,id";
 export const consumeSQL =
@@ -51,25 +76,10 @@ export async function manage(request, db, owner, auth) {
     (body.previews !== undefined &&
       body.previews !== "on" &&
       typeof body.previews !== "boolean") ||
-    typeof body?.repository !== "string" ||
-    !/^[a-zA-Z0-9-]{1,39}\/[a-zA-Z0-9_.-]{1,100}$/.test(body.repository) ||
-    [".", ".."].includes(body.repository.split("/")[1]) ||
-    !numeric(body.repository_id) ||
-    !numeric(body.repository_owner_id) ||
-    typeof body.password !== "string" ||
-    !body.password ||
-    body.password.length > 128
+    !validRepository(body)
   )
     return deny(400);
-  try {
-    const verified = await auth.api.verifyPassword({
-      headers: request.headers,
-      body: { password: body.password },
-    });
-    if (!verified.status) return deny();
-  } catch {
-    return deny();
-  }
+  if (!(await confirmPassword(request, auth, body.password))) return deny();
   const revision = Number(request.headers.get("x-revision"));
   if (!Number.isSafeInteger(revision) || revision < 1) return deny(400);
   const [, result] = await db.batch([
@@ -104,14 +114,12 @@ export async function verifyJob(
   rule,
   origin,
   keys = github,
-  preview = false,
-  importing = false,
-  check,
+  { preview = false, importing = false, check, backup = false } = {},
 ) {
   const audience =
     origin +
     "/api/free/github/" +
-    (check ? "check" : preview ? "preview" : "query") +
+    (backup ? "backup" : check ? "check" : preview ? "preview" : "query") +
     "#" +
     rule.id +
     (check
@@ -130,13 +138,15 @@ export async function verifyJob(
     const workflow =
       repo +
       "/.github/workflows/" +
-      (check
-        ? "pgarbor-check"
-        : importing
-          ? "pgarbor-import"
-          : preview
-            ? "pgarbor-preview"
-            : "pgarbor-cloud") +
+      (backup
+        ? "pgarbor-backup"
+        : check
+          ? "pgarbor-check"
+          : importing
+            ? "pgarbor-import"
+            : preview
+              ? "pgarbor-preview"
+              : "pgarbor-cloud") +
       ".yml@refs/heads/main";
     const subjects = [
       "repo:" + repo,
@@ -157,6 +167,7 @@ export async function verifyJob(
       p.environment !== "pgarbor-cloud" ||
       !subjects.some((s) => p.sub === s + ":environment:pgarbor-cloud") ||
       (p.event_name !== "workflow_dispatch" &&
+        !(backup && p.event_name === "schedule") &&
         !(preview && !importing && p.event_name === "workflow_run")) ||
       p.ref !== "refs/heads/main" ||
       p.workflow_ref !== workflow ||
@@ -171,7 +182,7 @@ export async function verifyJob(
       p.exp - p.iat > 600
     )
       return;
-    return { id: p.jti, expires: p.exp };
+    return { id: p.jti, expires: p.exp, run: p.run_id };
   } catch {
     return;
   }
@@ -238,15 +249,11 @@ export async function job(request, env, query) {
         : rule.queries)
   )
     return deny();
-  const proof = await verifyJob(
-    bearer.slice(7),
-    rule,
-    env.ORIGIN,
-    github,
+  const proof = await verifyJob(bearer.slice(7), rule, env.ORIGIN, github, {
     preview,
     importing,
-    check ? input : undefined,
-  );
+    check: check ? input : undefined,
+  });
   if (!proof) return deny();
   const [, receipt] = await db.batch([
     db

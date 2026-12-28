@@ -13,6 +13,7 @@ import { manageMetrics, scrape } from "./metrics.mjs";
 import { teams } from "./teams.mjs";
 import { configured, loginOptions, login } from "./login.mjs";
 import { appQuery, manageTokens } from "./tokens.mjs";
+import { exportBackup, manageBackup } from "./backup.mjs";
 import { job, manage } from "./github.mjs";
 import { activity } from "./activity.mjs";
 import { cloudQuery } from "./query.mjs";
@@ -52,6 +53,7 @@ async function handle(request, env) {
   const headers = new Headers(request.headers);
   headers.delete("x-pgarbor-gateway");
   const workflow =
+    path === "/github/backup" ||
     path === "/github/check" ||
     path === "/github/query" ||
     path === "/github/preview";
@@ -67,6 +69,7 @@ async function handle(request, env) {
     return reject(429);
   if (path === "/metrics") return scrape(request, env.DB);
   if (path === "/sql") return appQuery(request, env, cloudQuery);
+  if (path === "/github/backup") return exportBackup(request, env);
   if (workflow) return job(request, env, cloudQuery);
   const providers = registry(env);
   const sso = /^\/(login|callback)\/(sso-[a-z-]+)$/.exec(path);
@@ -285,12 +288,13 @@ async function handle(request, env) {
       return reject(400);
     }
   }
-  if (path === "/github") {
+  if (path === "/github" || path === "/backups") {
     if (
       request.method === "POST" &&
       !(await env.LINKS.limit({ key: owner })).success
     )
       return reject(429);
+    if (path === "/backups") return manageBackup(request, env.DB, owner, auth);
     return manage(request, env.DB, owner, auth);
   }
   if (path === "/activity" && request.method === "GET")

@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+name: Archive encrypted PGArbor backup
+on:
+  schedule:
+    - cron: '37 3 * * *'
+  workflow_dispatch:
+    inputs:
+      connection:
+        description: Optional backup connection ID (defaults to PGARBOR_BACKUP)
+        type: string
+permissions: {}
+jobs:
+  backup:
+    if: github.ref == 'refs/heads/main' && (inputs.connection != '' || vars.PGARBOR_BACKUP != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: pgarbor-cloud
+    permissions:
+      id-token: write
+    steps:
+      - name: Request an encrypted project using GitHub identity
+        env:
+          CONNECTION: ${{ inputs.connection || vars.PGARBOR_BACKUP }}
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import { writeFileSync } from "node:fs";
+          import { createHash } from "node:crypto";
+          const connection = process.env.CONNECTION;
+          if (!/^[a-f0-9-]{36}$/.test(connection)) throw Error("Invalid backup ID");
+          const endpoint = "https://pgarbor.vercel.app/api/free/github/backup";
+          const url = new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL);
+          url.searchParams.set("audience", endpoint + "#" + connection);
+          const identity = await fetch(url, {
+            headers: {authorization: "Bearer " + process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN},
+            redirect: "error"
+          });
+          if (!identity.ok) throw Error("GitHub identity unavailable");
+          const {value} = await identity.json();
+          const res = await fetch(endpoint, {
+            method: "POST", redirect: "error",
+            headers: {authorization: "Bearer " + value, "content-type":"application/json"},
+            body: JSON.stringify({connection})
+          });
+          if (!res.ok) throw Error("Backup returned HTTP " + res.status);
+          const revision = res.headers.get("x-revision");
+          const bytes = Buffer.from(await res.arrayBuffer());
+          if (!/^[1-9]\d*$/.test(revision) || !bytes.subarray(0,22).equals(Buffer.from("age-encryption.org/v1\n"))) throw Error("Unexpected backup format");
+          const file = "project.pga.age";
+          writeFileSync(file, bytes, {flag:"wx"});
+          writeFileSync("manifest.json", JSON.stringify({
+            version: 1, file, revision, received: new Date().toISOString(),
+            sha256: createHash("sha256").update(bytes).digest("hex")
+          })+"\n", {flag:"wx"});
+          JS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgarbor-backup-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            project.pga.age
+            manifest.json

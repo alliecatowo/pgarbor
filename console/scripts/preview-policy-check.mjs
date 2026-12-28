@@ -3,6 +3,12 @@ import "./import-workflow-check.mjs";
 import assert from "node:assert/strict";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { db, env } from "./cloud-test-db.mjs";
+import { manageBackup } from "../free/backup.mjs";
+import {
+  Decrypter,
+  generateIdentity,
+  identityToRecipient,
+} from "age-encryption";
 import { imports } from "../free/imports.mjs";
 import { manage } from "../free/github.mjs";
 import { createPreview, sweep } from "../free/previews.mjs";
@@ -71,6 +77,95 @@ async function request(
       body: JSON.stringify({ connection, action: "open", number: 42, ...body }),
     }),
     env,
+  );
+}
+{
+  const identity = await generateIdentity();
+  const recipient = await identityToRecipient(identity);
+  const manageArchive = (method, data, owner = "alice") =>
+    manageBackup(
+      new Request(env.ORIGIN + "/api/free/backups", {
+        method,
+        headers: { "content-type": "application/json", "x-revision": "4" },
+        body: JSON.stringify(data),
+      }),
+      env.DB,
+      owner,
+      {
+        api: {
+          verifyPassword: async ({ body }) => ({
+            status: body.password === "correct",
+          }),
+        },
+      },
+    );
+  const setup = {
+    repository: "studio/api",
+    repository_id: "30",
+    repository_owner_id: "15",
+    password: "correct",
+    recipient,
+  };
+  assert.equal(
+    (await manageArchive("POST", { ...setup, recipient: identity })).status,
+    400,
+  );
+  assert.equal(
+    (await manageArchive("POST", { ...setup, password: "wrong" })).status,
+    403,
+  );
+  assert.equal((await manageArchive("POST", setup)).status, 204);
+  assert.equal((await manageArchive("POST", setup)).status, 409);
+  const read = async (owner) =>
+    (await (await manageArchive("GET", undefined, owner)).json()).backup;
+  assert.equal(await read("bob"), null);
+  const { id } = await read();
+  const url = env.ORIGIN + "/api/free/github/backup";
+  const send = (claims = {}, body = {}) =>
+    request(
+      {
+        event_name: "schedule",
+        workflow_ref:
+          "studio/api/.github/workflows/pgarbor-backup.yml@refs/heads/main",
+        aud: url + "#" + id,
+        ...claims,
+      },
+      { connection: id, action: undefined, number: undefined, ...body },
+      "scheduled",
+      {},
+      url,
+    );
+  assert.equal((await send({}, { recipient })).status, 400);
+  for (const claims of [
+    { event_name: "workflow_run" },
+    { repository_id: "31" },
+    { aud: endpoint + "#" + id },
+    {
+      workflow_ref:
+        "studio/api/.github/workflows/pgarbor-preview.yml@refs/heads/main",
+    },
+  ])
+    assert.equal((await send(claims)).status, 403);
+  const result = await send();
+  assert.equal(result.status, 200);
+  assert.equal(result.headers.get("x-revision"), "4");
+  const bytes = new Uint8Array(await result.arrayBuffer());
+  assert.equal(
+    new TextDecoder().decode(bytes.slice(0, 22)),
+    "age-encryption.org/v1\n",
+  );
+  const reader = new Decrypter();
+  reader.addIdentity(identity);
+  assert.deepEqual([...(await reader.decrypt(bytes))], [1]);
+  assert.equal((await read()).run_id, "55");
+  assert.equal((await send()).status, 429);
+  assert.equal((await manageArchive("DELETE", { id }, "bob")).status, 409);
+  db.exec("UPDATE github_backup SET expires=0");
+  assert.equal((await send()).status, 403);
+  assert.equal((await manageArchive("DELETE", { id })).status, 204);
+  assert.equal((await send()).status, 403);
+  console.log(
+    "Scheduled OIDC export, recipient pin, decryption, isolation, replay and revocation passed",
   );
 }
 assert.equal((await request()).status, 403);

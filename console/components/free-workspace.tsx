@@ -512,6 +512,8 @@ export default function FreeWorkspace() {
                 )}
                 <CloudBackup
                   key={user.owner + ":" + saved.revision}
+                  owner={user.owner}
+                  revision={saved.revision}
                   source={saved.name + "-" + saved.revision}
                   read={async () => (await project(user, "GET")).arrayBuffer()}
                   disabled={busy}

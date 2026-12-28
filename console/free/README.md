@@ -175,3 +175,7 @@ Run `mise run cloud-recovery http://localhost:8149 --app` to exercise both modes
 Apply migration 0019 before deploying the gateway. Each preview has two independent token slots. The owner manages these through `/api/free/previews/access?id=UUID` with the preview revision. Project management stays on `/api/free/sql/access`. Both kinds use the same client-facing SQL endpoint. Credentials live in separate tables so rolling back the gateway makes preview tokens unusable. The active key view joins through live previews, including repository expiry. Deleting the copy cascades to its credentials.
 
 Run the app drill above to verify a preview write leaves the project unchanged and both preview keys stop working on deletion. The policy tests exercise same-number PRs in different repositories, invalid owners and revocation during compute.
+
+### Test encrypted GitHub delivery
+
+After migration 0021, deploy the gateway and site and merge the backup workflow to main. Run `mise run cloud-recovery https://pgarbor.vercel.app --archive` as a repository operator. This dispatches one real run in alliecatowo/pgarbor with a synthetic account, downloads and verifies its artifact, deletes that artifact, revokes the connection and restores the downloaded database. It does not set a recurring repository variable. If interrupted, inspect the specific run printed by the drill and check account cleanup. Production users should use a private repository and the [setup guide](https://pgarbor.vercel.app/docs/platform/#schedule-daily-backups).

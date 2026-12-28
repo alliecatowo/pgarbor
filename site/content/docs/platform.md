@@ -397,6 +397,18 @@ age -d -i recovery.key -o recovered.pga project-7.pga.age
 
 The file includes all branches and named snapshots up to the downloaded save, within the 1 MiB limit. Later writes, save history, editor checkpoints, previews, permissions and integrations are outside the backup. Opening the catalog does not validate every row or establish who created the file. Only open trusted files. For an existing project, use save history below or inspect your backup in the [local editor](/console?local=1).
 
+### Schedule daily backups
+
+Keep a second copy outside PGArbor with GitHub Actions. Use a private repository with `main` as its default branch. This grant only delivers encrypted copies. It is separate from the GitHub connection for previews and SQL.
+
+1. Verify a manual encrypted backup and store the recovery key separately. Use the same public recipient for the schedule. Never add the private key to GitHub.
+2. Protect `main` and restrict the `pgarbor-cloud` environment to main. Commit [pgarbor-backup.yml](https://github.com/alliecatowo/pgarbor/blob/main/.github/workflows/pgarbor-backup.yml) to `.github/workflows/` on main. Keep the filename. Run `gh api repos/OWNER/REPO --jq '[.full_name,.id,.owner.id]'` to get the three fields in order.
+3. Open **Projects → Back up & verify**. Enter the public recipient if needed. Expand **Daily backups with GitHub**, fill in the repository details and confirm your PGArbor password. Choose **Authorize encrypted backups** and run **Copy setup command** in your terminal. This sets or replaces the repository variable `PGARBOR_BACKUP`. One repository variable serves one project.
+4. In GitHub Actions, run **Archive encrypted PGArbor backup** manually on main. Open the completed run, download the artifact and extract it. Compare the SHA-256 of `project.pga.age` with `manifest.json`, then check the file locally using your key. The manifest records the encrypted file digest, revision and receipt time. Its metadata and file size are visible to anyone with artifact access. A matching digest alone cannot authenticate the sender.
+5. Check Actions regularly for failed, delayed or missed runs. The workflow requests [seven days of artifact retention](https://docs.github.com/en/actions/tutorials/store-and-share-data) and runs daily at 03:37 UTC. GitHub scheduling, storage limits, environment approvals and Actions charges depend on the repository. PGArbor shows the last export sent. Confirm successful storage in GitHub. Allow 15 minutes between attempts.
+
+Access expires after 30 days. Revoke and authorize again to renew or rotate the recipient, then update the variable. Revoking or deleting the project stops future exports. Remove the variable to stop scheduled attempts. Previously delivered files remain in GitHub until deleted or expired. Retain older keys while their backups exist.
+
 ### Recover a cloud save
 
 Open **Projects → Save history** to download or restore either of the two previous saves. History starts with the next change to your cloud file. Saving identical bytes leaves history unchanged. Each version contains the whole database, including all branches and snapshots. A dropped table or deleted row can still exist in an earlier save.
