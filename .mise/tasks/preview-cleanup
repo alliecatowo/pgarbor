@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+#MISE description="List obsolete Vercel previews or retire them with --apply"
+set -euo pipefail
+python .github/scripts/test-retire.py
+exec python .github/scripts/retire-previews.py "$@"

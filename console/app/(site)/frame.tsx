@@ -14,6 +14,7 @@ export function Frame({ children }: { children: React.ReactNode }) {
             PGArbor
           </Link>
           <div className="links">
+            <Link href="/install/">Install</Link>
             <Link href="/docs/">Docs</Link>
             <Link prefetch={false} href="/demo/">
               Playground

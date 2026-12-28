@@ -11,6 +11,7 @@ import { betterAuth } from "better-auth";
 import { setup } from "./runtime-roles.mjs";
 import { canRegister } from "../lib/admission.ts";
 import { directory } from "../lib/directory.mjs";
+import { ownerPause } from "../lib/owner-pause.ts";
 import { projects } from "../lib/projects.ts";
 import { checkFixture } from "./fixtures.mjs";
 import { checkGitHubApp } from "./github-app.mjs";
@@ -253,14 +254,72 @@ try {
         stdio: "pipe",
       },
     );
+  const decide = (mode, revision, who = actor, from = origin, stack = false) =>
+    ownerPause(
+      web,
+      who.organizationId,
+      who.userId,
+      new Request(origin, {
+        method: "PUT",
+        headers: {
+          origin: from,
+          "x-pgarbor-mode": mode,
+          "x-pgarbor-revision": String(revision),
+        },
+      }),
+      origin,
+      stack,
+    );
+  assert.equal((await decide("pause", 0, sam)).status, 404);
+  assert.equal(
+    (await decide("pause", 0, { ...actor, organizationId: "other" })).status,
+    404,
+  );
+  assert.equal(
+    (await decide("pause", 0, actor, "https://other.example")).status,
+    403,
+  );
+  assert.equal((await decide("pause", 0, actor, origin, true)).status, 409);
+  assert.equal((await decide("pause", -1)).status, 400);
+  const concurrent = await Promise.all([
+    decide("pause", 0),
+    decide("pause", 0),
+  ]);
+  assert.deepEqual(concurrent.map((r) => r.status).sort(), [200, 409]);
+  assert.equal(
+    (await call({ name: "Blocked", template: "blank" }, null, other.id)).status,
+    409,
+  );
+  assert.equal((await decide("resume", 0)).status, 409);
+  assert.match(windowMode("status"), /access export-only \(owner\)/);
+  assert.match(
+    windowMode("export-only"),
+    /access export-only \(owner and operator\)/,
+  );
+  assert.equal((await decide("resume", 1)).status, 409);
+  assert.match(windowMode("active"), /access export-only \(owner\)/);
+  assert.equal((await (await call()).json()).exportOnly, true);
+  const resumed = await decide("resume", 1);
+  assert.equal(resumed.status, 200);
+  assert.match(windowMode("status"), /access active/);
+  assert.deepEqual(
+    (await resumed.json()).changes.map((c) => [c.revision, c.paused, c.mine]),
+    [
+      [2, false, true],
+      [1, true, true],
+    ],
+  );
+  console.log(
+    "Owner pause, conflicting writes, operator precedence and cross-team enforcement passed",
+  );
   const item = { name: "Harvest", template: "orchard" };
   const pending = await call(item);
   assert.equal(pending.status, 202);
   const { id } = await pending.json();
   assert.equal((await call(item)).status, 409);
   assert.equal((await call(null, id)).status, 404);
-  assert.match(windowMode("export-only"), /access export-only/);
-  assert.match(windowMode("export-only"), /access export-only/);
+  assert.match(windowMode("export-only"), /access export-only \(operator\)/);
+  assert.match(windowMode("export-only"), /access export-only \(operator\)/);
   assert.equal(
     (await call({ name: "Blocked", template: "blank" }, null, other.id)).status,
     409,
@@ -276,7 +335,7 @@ try {
         [organizationId],
       )
     ).rows.map((row) => row.mode),
-    ["export-only", "active"],
+    ["export-only", "active", "export-only", "active"],
   );
   const operator = await pool.connect();
   try {
@@ -403,7 +462,16 @@ try {
   assert.equal(events.filter((e) => e.github_run).length, 2);
   assert.ok(events.every((e) => !("actor" in e)));
   await checkReviews({ web, pool, team, actor, sam, id, clone, windowMode });
-  await checkGitHubApp({ web, pool, team, other, actor, id, worker });
+  await checkGitHubApp({
+    web,
+    pool,
+    team,
+    other,
+    actor,
+    id,
+    worker,
+    windowMode,
+  });
   const revokedActivity = await checkActivity({
     web,
     pool,

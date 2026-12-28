@@ -449,10 +449,38 @@ export async function check({
     await expect(usage.getByText("Capacity today")).toHaveCount(0);
     await expect(sandbox).toHaveCount(0);
     await page.setViewportSize({ width: 1280, height: 900 });
-    await page
-      .getByLabel("Pull requests", { exact: true })
-      .fill("studio/api#42 studio/ui#88");
-
+    const pullInput = page.getByLabel("Pull requests", { exact: true });
+    const createReview = page.getByRole("button", {
+      name: "Create review link",
+    });
+    for (const [input, message] of [
+      [
+        "https://github.com.example/studio/api/pull/42",
+        "needs a GitHub PR link",
+      ],
+      [
+        "https://github.com/studio/private/pull/42",
+        "outside your team's approved",
+      ],
+      [
+        "studio/api#42, https://github.com/Studio/API/pull/42",
+        "Remove the duplicate",
+      ],
+      [
+        "studio/api#1 studio/api#2 studio/api#3 studio/api#4 studio/api#5 studio/api#6",
+        "at most five",
+      ],
+    ]) {
+      await pullInput.fill(input);
+      await expect(createReview).toBeDisabled();
+      await expect(page.getByText(message)).toBeVisible();
+    }
+    const links =
+      "https://github.com/Studio/API/pull/42/files?view=private#diff-abc\nstudio/ui#88";
+    await pullInput.fill(links);
+    await expect(
+      page.getByLabel("Selected pull requests").getByRole("listitem"),
+    ).toHaveCount(2);
     await page.getByText("Attach migration SQL").click();
     await page.getByLabel("Attach SQL file").setInputFiles({
       name: "season.sql",
@@ -462,18 +490,17 @@ export async function check({
     await page
       .getByLabel("Verify SQL against")
       .selectOption("studio/api#42:db/season.sql");
-    await page
-      .getByLabel("Pull requests", { exact: true })
-      .fill("studio/ui#88");
+    await page.getByRole("button", { name: "Remove studio/api#42" }).click();
+    await expect(pullInput).toHaveValue("studio/ui#88");
     await expect(
       page.getByRole("button", { name: "Create review link" }),
     ).toBeDisabled();
-    await page
-      .getByLabel("Pull requests", { exact: true })
-      .fill("studio/api#42 studio/ui#88");
+    await pullInput.fill(links);
     await page.getByRole("button", { name: "Create review link" }).click();
     await expect(page.getByText(/SQL matched at creation/)).toBeVisible();
-    await expect(page.getByText("studio/ui#88", { exact: true })).toBeVisible();
+    await expect(
+      page.getByRole("link", { name: "studio/ui#88", exact: true }),
+    ).toBeVisible();
     await page.getByRole("button", { name: "Copy link", exact: true }).click();
     const link = await page.evaluate(() => navigator.clipboard.readText());
     expect(link.startsWith(origin + "/#review=" + team.id + "/")).toBe(true);
@@ -486,6 +513,25 @@ export async function check({
         .locator("..")
         .locator("dd"),
     ).toHaveText("1 / 5");
+    await page
+      .getByRole("button", { name: "Copy Markdown", exact: true })
+      .click();
+    const markdown = await page.evaluate(() => navigator.clipboard.readText());
+    expect(markdown).toContain("](" + link + ")");
+    expect(markdown).toContain("Expires ");
+    for (const repo of ["studio/api", "studio/ui"]) {
+      expect(markdown).toContain(
+        "https://github.com/" + repo + "/commit/" + "a".repeat(40),
+      );
+    }
+    expect(markdown).toContain("SQL matched a pinned file at creation.");
+    for (const privateValue of [
+      "view=private",
+      "season.sql",
+      migration,
+      projectId,
+    ])
+      expect(markdown).not.toContain(privateValue);
     const review = await context.newPage();
     review.on("pageerror", (e) => errors.push(e.message));
     await review.setViewportSize({ width: 390, height: 850 });
@@ -589,9 +635,9 @@ export async function check({
     await review.getByRole("button", { name: "Run SQL" }).click();
     await expect(review.getByText("Honeycrisp")).toBeVisible();
     await page.getByRole("button", { name: "Retire", exact: true }).click();
-    await expect(page.getByText("studio/ui#88", { exact: true })).toHaveCount(
-      0,
-    );
+    await expect(
+      page.getByRole("link", { name: "studio/ui#88", exact: true }),
+    ).toHaveCount(0);
     await review.setViewportSize({ width: 390, height: 850 });
     await review.goto(link);
     await expect(review.getByText(/Link unavailable/)).toBeVisible();
@@ -602,7 +648,7 @@ export async function check({
       .fill("studio/api#42");
     await page.getByRole("button", { name: "Create review link" }).click();
     await expect(
-      page.getByText("studio/api#42", { exact: true }),
+      page.getByRole("link", { name: "studio/api#42", exact: true }),
     ).toBeVisible();
     closed = true;
     const pr = pull("https://api.github.com/repos/studio/api/pulls/42");
@@ -631,6 +677,28 @@ export async function check({
       origin + "/api/teams/" + team.id + "/reviews",
     );
     expect((await list.json()).reviews).toHaveLength(0);
+    const reconcile = (host) =>
+      execFileSync(
+        process.execPath,
+        ["scripts/reconcile-reviews.mjs", new URL(host).host, team.id],
+        {
+          env: {
+            PATH: process.env.PATH,
+            PGARBOR_TENANTS: process.env.PGARBOR_TENANTS,
+          },
+          stdio: "pipe",
+          encoding: "utf8",
+        },
+      );
+    expect(JSON.parse(reconcile(origin))).toEqual({
+      apply: false,
+      reviews: 0,
+      pulls: 0,
+      stale: 0,
+      unresolved: 0,
+      retired: 0,
+    });
+    expect(() => reconcile(secondOrigin)).toThrow();
     console.log("Next GitHub App review and signed closure passed");
     await onboarding({
       browser,

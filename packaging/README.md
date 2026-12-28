@@ -78,3 +78,5 @@ Connect as postgres to database postgres. Only the password options above and th
 ## Release procedure
 
 Set a fresh prerelease in [VERSION](VERSION), update the pinned examples here and run `mise run native`. Dispatch GitHub prerelease packages on main after review. The workflow derives the release, Go module and image tags from VERSION. The build verifies isolated installs, Go calls and a PostgreSQL client across a container restart. Publication runs only after both architectures and the container pass. Check GitHub package visibility separately. The image archive remains available even if GHCR denies the push.
+
+After publication, download the full release into a fresh directory. From the repository root run `mise exec -- python3 packaging/site-release.py packages-v0.1.0-pre-alpha.4` with the download directory as the argument. Review the generated manifest against the published GitHub digests before merging it. The [install page](https://pgarbor.vercel.app/install/) pins that verified release so it can render commands and check files without a live API call.

@@ -18,6 +18,11 @@ if [[ "${1:-}" == backup || "${1:-}" == backup-status ]]; then
   cd console
   exec mise exec "${tools[@]}" -- node scripts/stack.mjs "$@"
 fi
+# Match the platform job's preceding CLI and WASM builds. Switching Cargo
+# incremental modes here invalidates both builds on the same runner.
+if [[ "${1:-}" == check && "${GITHUB_ACTIONS:-}" == true ]]; then
+  export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-1}"
+fi
 cargo build --locked -p pgarbor-cli
 mise run wasm
 export PGARBOR_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/pgarbor"

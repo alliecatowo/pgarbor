@@ -25,6 +25,7 @@ import { useState } from "react";
 import Projects from "./projects";
 import Sessions from "./sessions";
 import Usage from "./usage";
+import { OwnerPause } from "./owner-pause";
 import useSWR, { useSWRConfig } from "swr";
 export default function Teams({
   pilot,
@@ -337,7 +338,15 @@ export default function Teams({
         />
       )}
       {pilot && role === "owner" && org && user && (
-        <Usage key={org} org={org} user={user} />
+        <>
+          <OwnerPause
+            key={org + ":" + user}
+            org={org}
+            name={active.data?.name ?? org}
+            user={user}
+          />
+          <Usage key={org} org={org} user={user} />
+        </>
       )}
       {active.data && (
         <section className="panel p-5">

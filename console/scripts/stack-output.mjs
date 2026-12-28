@@ -67,7 +67,7 @@ export function controlResult(
   }
   for (const line of stdout.split("\n")) {
     if (
-      /^(Tenant binding verified|Control database runtime grants verified|Organization project access (active|export-only)|Team slots in use [0-5] \/ [0-5])$/.test(
+      /^(Tenant binding verified|Control database runtime grants verified|Organization project access (active|export-only \((owner|operator|owner and operator)\))|Team slots in use [0-5] \/ [0-5])$/.test(
         line,
       )
     )

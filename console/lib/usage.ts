@@ -80,7 +80,7 @@ export async function usage(
                     WHERE tm."teamId"=t.id AND tm."userId"=$2)
     )
     SELECT coalesce(l.revision,0) AS revision, l.monthly,
-           EXISTS (SELECT FROM public.pga_export_windows WHERE organization=$1) AS paused,
+           public.pga_project_paused($1) AS paused,
            (SELECT count(*)::int FROM public.member WHERE "organizationId"=$1) AS members,
            (SELECT count(*)::int FROM public.pga_reviews r JOIN scope s ON s.id=r.team
             WHERE r.expires>statement_timestamp()) AS previews,

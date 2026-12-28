@@ -69,6 +69,22 @@ export function policy(
   return rules;
 }
 
+export function allowedPin(pin: Pin, rules: ReturnType<typeof policy>) {
+  const rule = rules.get(pin?.repository);
+  return (
+    rule &&
+    rule.repository_id === pin.repository_id &&
+    rule.repository_owner_id === pin.repository_owner_id &&
+    rule.installation_id === pin.installation_id &&
+    (!pin.migration || rule.migration_paths.includes(pin.migration.path)) &&
+    Number.isSafeInteger(pin.number) &&
+    pin.number > 0 &&
+    pin.number < 1e9 &&
+    typeof pin.sha === "string" &&
+    /^[a-f0-9]{40}$/.test(pin.sha)
+  );
+}
+
 async function permitted(
   db: Pool | PoolClient,
   team: string,
@@ -97,25 +113,15 @@ export async function reviews(
   // Skip remote work while paused. Check again under lock after GitHub returns.
   if (
     (
-      await pool.query(
-        "SELECT FROM public.pga_export_windows WHERE organization=$1",
-        [actor.organizationId],
-      )
+      await pool.query("SELECT WHERE public.pga_project_paused($1)", [
+        actor.organizationId,
+      ])
     ).rowCount
   )
     return missing();
   const select =
     "SELECT r.id,r.project,r.creator,r.pins,r.expires,p.name,octet_length(r.migration_sql) AS script_bytes FROM pga_reviews r JOIN pga_projects p ON p.team=r.team AND p.id=r.project WHERE r.team=$1 AND r.expires>clock_timestamp()";
-  function allowed(pin: Pin) {
-    const rule = rules.get(pin.repository);
-    return (
-      rule &&
-      rule.repository_id === pin.repository_id &&
-      rule.repository_owner_id === pin.repository_owner_id &&
-      rule.installation_id === pin.installation_id &&
-      (!pin.migration || rule.migration_paths.includes(pin.migration.path))
-    );
-  }
+  const allowed = (pin: Pin) => allowedPin(pin, rules);
   if (request.method === "GET") {
     const rows = (await pool.query(select + " ORDER BY r.expires DESC", [team]))
       .rows;

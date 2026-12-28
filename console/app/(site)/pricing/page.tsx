@@ -21,7 +21,7 @@ export default function Pricing() {
             <b>Local · $0 for eligible use</b>
             <p>Run the CLI, dashboard and bindings on your own hardware.</p>
           </div>
-          <Link href="/docs/quickstart/">Install PGArbor →</Link>
+          <Link href="/install/">Install PGArbor →</Link>
         </section>
         <Plans />
         <div className="prose">

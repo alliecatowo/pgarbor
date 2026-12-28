@@ -1,7 +1,8 @@
 "use client";
+import { parsePulls, reviewMarkdown } from "./review-handoff";
 import { digest, PinLinks, type ReviewOrigin } from "./review-origin";
 import { useState, useSyncExternalStore } from "react";
-import { GitPullRequest, Link2, ArrowUpRight } from "lucide-react";
+import { GitPullRequest, Link2, ArrowUpRight, Copy, X } from "lucide-react";
 import { usageKey } from "./usage";
 import useSWR, { SWRConfig, useSWRConfig } from "swr";
 import { toast } from "sonner";
@@ -114,19 +115,16 @@ export function Reviews({
   const [busy, setBusy] = useState(false);
   const [refs, setRefs] = useState("");
   const [source, setSource] = useState("");
-  const pulls = refs
-    .trim()
-    .toLowerCase()
-    .split(/[\s,]+/);
+  const { pulls, error: inputError } = parsePulls(
+    refs,
+    data?.repositories ?? [],
+  );
+  const invalid = !!inputError || !pulls.length;
   const choices = Array.from(
     new Set(
       pulls.flatMap((ref) =>
         (data?.migrationSources ?? [])
-          .filter(
-            (item) =>
-              ref.split("#")[0] === item.repository &&
-              /^[^#]+#[1-9]\d{0,8}$/.test(ref),
-          )
+          .filter((item) => ref.split("#")[0] === item.repository)
           .map((item) => ref + ":" + item.path),
       ),
     ),
@@ -182,6 +180,7 @@ export function Reviews({
           className="grid min-w-0 gap-2"
           onSubmit={(e) => {
             e.preventDefault();
+            if (busy || invalid || stale) return;
             const form = e.currentTarget,
               values = new FormData(form);
             void submit(
@@ -196,24 +195,71 @@ export function Reviews({
             );
           }}
         >
-          <select aria-label="Review snapshot" name="id">
+          <select aria-label="Review snapshot" name="id" disabled={busy}>
             {projects.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.name}
               </option>
             ))}
           </select>
-          <Input
-            aria-label="Pull requests"
-            name="refs"
-            value={refs}
-            disabled={busy}
-            onChange={(e) => setRefs(e.target.value)}
-            maxLength={900}
-            required
-            placeholder={data.repositories[0] + "#123"}
-          />
-          <small>Separate PRs with spaces.</small>
+          <label className="grid gap-1 text-sm">
+            Pull requests
+            <textarea
+              aria-label="Pull requests"
+              aria-invalid={!!inputError}
+              aria-describedby="pull-help pull-status"
+              className="min-w-0 w-full resize-y rounded-lg border bg-background p-2 font-mono text-sm aria-invalid:border-destructive"
+              rows={3}
+              spellCheck={false}
+              autoCapitalize="none"
+              value={refs}
+              disabled={busy}
+              onChange={(e) => setRefs(e.target.value)}
+              required
+              placeholder={data.repositories[0] + "#123"}
+            />
+          </label>
+          <small id="pull-help">
+            Paste GitHub PR links or owner/repo#number. Separate with spaces,
+            commas or new lines.
+          </small>
+          <small
+            id="pull-status"
+            role="status"
+            className={
+              inputError ? "text-destructive" : "text-muted-foreground"
+            }
+          >
+            {inputError ||
+              pulls.length + " / 5 selected · Heads checked on creation"}
+          </small>
+          {!invalid && (
+            <ul
+              aria-label="Selected pull requests"
+              className="flex flex-wrap gap-1"
+            >
+              {pulls.map((ref) => (
+                <li
+                  key={ref}
+                  className="flex min-w-0 items-center gap-1 rounded-lg bg-muted pl-2 text-xs"
+                >
+                  <span className="break-all font-mono">{ref}</span>
+                  <Button
+                    type="button"
+                    size="icon-sm"
+                    variant="ghost"
+                    disabled={busy}
+                    aria-label={"Remove " + ref}
+                    onClick={() =>
+                      setRefs(pulls.filter((value) => value !== ref).join("\n"))
+                    }
+                  >
+                    <X />
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          )}
           <ul aria-label="Approved repositories" className="grid gap-1 text-xs">
             {data.repositories.map((repo) => (
               <li key={repo} className="flex flex-wrap items-center gap-2">
@@ -269,7 +315,7 @@ export function Reviews({
               </label>
             )}
           </details>
-          <Button type="submit" disabled={busy || stale}>
+          <Button type="submit" disabled={busy || stale || invalid}>
             Create review link
           </Button>
         </form>
@@ -288,6 +334,10 @@ export function Reviews({
             key={r.id}
           >
             <Pins review={r} />
+            <p className="text-xs text-muted-foreground">
+              Markdown includes private repository links, commits and expiry.
+              Share only with authorized reviewers.
+            </p>
             <div className="flex flex-wrap gap-2 items-center">
               <a href={path} target="_blank" rel="noopener">
                 Open review <ArrowUpRight size={14} />
@@ -303,6 +353,22 @@ export function Reviews({
               >
                 <Link2 />
                 Copy link
+              </Button>
+              <Button
+                variant="outline"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(
+                      reviewMarkdown(location.origin + path, r),
+                    );
+                    toast.success("Review Markdown copied");
+                  } catch {
+                    toast.error("Clipboard unavailable");
+                  }
+                }}
+              >
+                <Copy />
+                Copy Markdown
               </Button>
               <Button
                 variant="ghost"

@@ -152,6 +152,13 @@ export async function checkMonitoring({
     password,
   });
   try {
+    await assert.rejects(observer.query("SELECT actor FROM pga_owner_pauses"), {
+      code: "42501",
+    });
+    await assert.rejects(
+      observer.query("SELECT organization FROM pga_export_windows"),
+      { code: "42501" },
+    );
     await assert.rejects(observer.query("SELECT image FROM pga_projects"), {
       code: "42501",
     });
@@ -174,6 +181,36 @@ export async function checkMonitoring({
   await pool.query(
     "UPDATE pga_projects SET created_at=now()-interval '5 minutes' WHERE status='queued'",
   );
+  const {
+    rows: [{ org }],
+  } = await pool.query(
+    'SELECT "organizationId" AS org FROM public.team WHERE id=$1',
+    [other.id],
+  );
+  const decision = (organization, paused, age) =>
+    pool.query(
+      `INSERT INTO public.pga_owner_pauses (organization,revision,actor,paused,at)
+     SELECT $1,coalesce(max(revision),0)+1,$2,$3,now()-$4::interval
+     FROM public.pga_owner_pauses WHERE organization=$1`,
+      [organization, actor, paused, age],
+    );
+  const totals = async () =>
+    (
+      await pool.query({
+        text: "SELECT paused_orgs,owner_pauses,operator_pauses,owner_pauses_over_day FROM public.pga_health",
+        rowMode: "array",
+      })
+    ).rows[0].map(Number);
+  await decision("deleted-" + org, true, "30 hours");
+  await decision(org, true, "23 hours");
+  assert.deepEqual(await totals(), [1, 1, 0, 0]);
+  // Latest revision wins even when the database clock moves backwards.
+  await decision(org, true, "25 hours");
+  await pool.query(
+    "INSERT INTO public.pga_export_windows(organization) VALUES ($1)",
+    [org],
+  );
+  assert.deepEqual(await totals(), [1, 1, 1, 1]);
   const compose = (...args) =>
     execFileSync(
       "docker",
@@ -262,6 +299,7 @@ export async function checkMonitoring({
         for (const { body } of messages) {
           for (const privateValue of [
             actor,
+            org,
             project.id,
             project.team,
             password,
@@ -288,13 +326,17 @@ export async function checkMonitoring({
       });
     await poll(async () => {
       const { dashboard } = await get("dashboards/uid/pgarbor-projects");
-      assert.equal(dashboard.panels.length, 15);
+      assert.equal(dashboard.panels.length, 19);
       for (const panel of dashboard.panels) {
         const { result } = await query(
           "query?query=" + encodeURIComponent(panel.targets[0].expr),
         );
         assert.equal(result.length, 1);
         const sample = {
+          pgarbor_paused_orgs: "1",
+          pgarbor_owner_pauses: "1",
+          pgarbor_operator_pauses: "1",
+          pgarbor_owner_pauses_over_day: "1",
           pgarbor_sql_runs: "15",
           pgarbor_sql_disconnects: "1",
           pgarbor_sql_failures: "12",
@@ -319,6 +361,7 @@ export async function checkMonitoring({
           .map((a) => a.labels.alertname)
           .sort(),
         [
+          "OrganizationOwnerPauseExtended",
           "ProjectProvisioningFailed",
           "ProjectQueueStalled",
           "ServerSqlOutcomeMissing",
@@ -328,13 +371,14 @@ export async function checkMonitoring({
         ],
       );
     });
-    const runnerAlerts = [
+    const transientAlerts = [
+      "OrganizationOwnerPauseExtended",
       "ServerSqlRunnerBusy",
       "ServerSqlRunnerUnavailable",
       "ServerSqlRunsStopped",
     ];
     for (const alert of [
-      ...runnerAlerts,
+      ...transientAlerts,
       "ServerSqlOutcomeMissing",
       "ProjectProvisioningFailed",
       "ProjectQueueStalled",
@@ -360,6 +404,10 @@ export async function checkMonitoring({
           (m) =>
             m.code === 200 &&
             m.ready === 2 &&
+            m.paused === 1 &&
+            m.owners === 1 &&
+            m.operators === 1 &&
+            m.overdue === 1 &&
             m.disconnected === 1 &&
             m.unpaired === 1 &&
             m.p95 === 320 &&
@@ -378,6 +426,13 @@ export async function checkMonitoring({
       "UPDATE pga_events SET at=now()-interval '16 minutes' WHERE event_id=ANY($1::uuid[])",
       [runnerIds],
     );
+    await decision(org, false, "0 seconds");
+    assert.deepEqual(await totals(), [1, 0, 1, 0]);
+    await pool.query(
+      "DELETE FROM public.pga_export_windows WHERE organization=$1",
+      [org],
+    );
+    assert.deepEqual(await totals(), [0, 0, 0, 0]);
     worker("once");
     await poll(async () => {
       const { result } = await query("query?query=pgarbor_ready");
@@ -389,7 +444,7 @@ export async function checkMonitoring({
       );
     });
     for (const alert of [
-      ...runnerAlerts,
+      ...transientAlerts,
       "ServerSqlOutcomeMissing",
       "ProjectQueueStalled",
     ])
@@ -402,6 +457,10 @@ export async function checkMonitoring({
           (m) =>
             m.code === 200 &&
             m.ready === 3 &&
+            m.paused === 0 &&
+            m.owners === 0 &&
+            m.operators === 0 &&
+            m.overdue === 0 &&
             m.unpaired === 0 &&
             m.unavailable === 0 &&
             m.busy === 0 &&

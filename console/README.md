@@ -283,7 +283,17 @@ The existing `PGARBOR_PROJECT_TEAMS` list grants fixed access independently of s
 
 Upgrade every web instance before using this control. For the private stack, follow [Pause one organization](STACK.md#pause-one-organization). For a separately managed deployment, select the correct tenant database with `PGARBOR_MIGRATION_URL` on the operator host and use `mise run platform database organization ORG_ID status`. Substitute `export-only` or `active` for `status` to make a change.
 
+Apply migration 019 before using the updated commands. Each result shows the combined organization decision under lock. An `active` request clears the operator window and can still report `export-only (owner)`. Check any stack-wide restriction separately.
+
 Admissions take a shared lock on the organization until commit. An operator change waits up to ten seconds for the exclusive row lock. If it times out, check status before retrying. Repeating the same mode preserves the original start time. Inspect `public.pga_export_windows` for current windows and `public.pga_access_events` in ID order for changes. The actor is the database login. Keep operator attribution in your deployment logs if you share a migration login. These records are outside project archives. Reconcile them from your control database backup before reopening a recovered service.
+
+### Owner incident controls
+
+Drain older web instances before enabling this feature. Apply [migration 019](migrations/019-owner-pauses.sql) with `mise run platform database apply`, verify with `mise run platform database verify`, then upgrade every web instance. Earlier releases ignore owner pauses. Before rollback, place affected organizations in operator export windows and verify those windows first.
+
+Owners use [Teams → Project access](../site/content/docs/team-sql.md#pause-an-organization-during-an-incident). The last revision in `public.pga_owner_pauses` records the owner decision and actor ID. The web role can append decisions but cannot edit history or change operator windows. The organization lock serializes owner changes with project admission and operator changes. A stale revision returns 409. Stack and operator restrictions block owner changes. A resume requires new GitHub fixture identities issued after the latest owner decision.
+
+Use `SELECT public.pga_project_paused($1)` with the organization ID for the combined database decision. Check stack-wide mode separately. Keep owner decisions with the control database backup and reconcile before resuming after recovery. If no owner can sign in, restore owner access through your identity recovery process.
 
 ### Set up a private worker
 
@@ -571,7 +581,7 @@ The account is an HMAC-SHA256 pseudonym of the organization ID. The projection e
 
 ## Containerized worker
 
-Run `mise run platform projects image` with Docker. It builds the Linux x86-64 worker with the released PGArbor CLI from v0.1.0-pre-alpha.3, then runs the PostgreSQL integration suite using the container for every queue consumer. A separate pnpm workspace keeps the web dependencies out of the worker. Repeat this test before changing the engine digest or the file format.
+Run `mise run platform projects image` with Docker. It builds the Linux x86-64 worker with the released PGArbor CLI from v0.1.0-pre-alpha.4, then runs the PostgreSQL integration suite using the container for every queue consumer. A separate pnpm workspace keeps the web dependencies out of the worker. Repeat this test before changing the engine digest or the file format.
 
 The **Private project worker image** workflow tests changes on pull requests. Manually running it on main publishes the tested image to `ghcr.io/alliecatowo/pgarbor:worker-<full-commit-sha>`. The image contains no configuration for a particular tenant. Use the registry digest from the workflow summary to pin deployments.
 
@@ -620,20 +630,36 @@ Run `mise run platform projects monitor` with Docker Compose to test the full op
 
 ### Connect the operator dashboard
 
-1. On a trusted private host, apply [002-monitoring.sql](migrations/002-monitoring.sql) after migration 017. Reapply this optional view before updating the collector. It adds an index for recent SQL admissions. Schedule the index build during a quiet period because it blocks event writes. Create a dedicated login with database connect, public schema usage and `GRANT SELECT ON public.pga_health TO observer`. Ensure it inherits no other data access. Keep the view owner separate. This optional view returns one row across all teams.
+1. On a trusted private host, apply [002-monitoring.sql](migrations/002-monitoring.sql) after migration 019. Reapply this optional view before updating the collector. It adds an index for recent SQL admissions. Schedule the index build during a quiet period because it blocks event writes. Create a dedicated login with database connect, public schema usage and `GRANT SELECT ON public.pga_health TO observer`. Ensure it inherits no other data access. Keep the view owner separate. This optional view returns one row across all teams.
 2. Supply `PGARBOR_METRICS_DSN` for the reader and a dedicated random `GF_SECURITY_ADMIN_PASSWORD` from a secret manager. Use verified TLS for a remote database. Set `PGARBOR_CONTROL_NETWORK` to an existing private Docker network that can reach PostgreSQL. It defaults to `pgarbor-private`. Only trusted operator services may share that network. The collector serves unauthenticated metrics on port 9464 inside its networks.
 3. Run `mise run platform monitor`. Open [Project operations](http://127.0.0.1:3001/d/pgarbor-projects) and sign in as admin. Only Grafana publishes a host port, bound to IPv4 loopback. Stop with Ctrl+C. Treat Docker access and Compose output as privileged. Credentials are in the container environment.
-4. The [collector](ops/collector.yaml) reads the aggregate view every ten seconds. [Prometheus](ops/prometheus.yml) scrapes every five seconds, retaining fifteen gauges with fixed labels. Snapshot storage measures file payloads only. The query scans projects and aggregates the last 15 minutes of SQL admissions. Measure its cost before increasing pilot limits.
+4. The [collector](ops/collector.yaml) reads the aggregate view every ten seconds. [Prometheus](ops/prometheus.yml) scrapes every five seconds, retaining nineteen gauges with fixed labels. Snapshot storage measures file payloads only. The query scans projects, checks the latest owner revision per current organization and aggregates the last 15 minutes of SQL admissions. Measure its cost before increasing pilot limits.
 
 | Alert | Operator response |
 | --- | --- |
 | ProjectMetricsStale | Check scrape status, database connectivity, reader grants and clock synchronization. An absent sample or one over 45 seconds old must persist for 30 seconds. Treat other values as unknown until fresh data arrives. |
+| OrganizationOwnerPauseExtended | After 24 hours, check with the owner whether the incident is ongoing. Pauses require manual release. An operator window blocks owner changes. |
 | ProjectQueueStalled | Check worker availability, queue attempts and disk space when the oldest queued project exceeds two minutes. Confirm recovery from the ready count and project events before retrying. |
 | ProjectProvisioningFailed | Review the last 15 minutes of worker logs and grant changes. Access revocation can intentionally fail queued work. Never bypass authorization to clear an alert. |
 | ServerSqlRunnerUnavailable | Critical at two unusable responses in 15 minutes. Check the runner process, Unix socket, transport deadlines and image compatibility. Pause new requests if service is unreliable. |
 | ServerSqlRunnerBusy | Warning at five busy responses in 15 minutes. Look for competing requests, stagger retries and check the single active job before expanding capacity. |
 | ServerSqlRunsStopped | Warning at three stopped executions in 15 minutes. Check container startup, engine deadlines, output size and resource pressure. |
 | ServerSqlOutcomeMissing | Check runner availability, recent deployments, access revocations during execution and final event writes. Use the [ledger](#organization-ledger) to reconcile the affected month. Never infer success from the alert clearing. |
+
+The export-only total (`pgarbor_paused_orgs`) counts each current organization once. `pgarbor_owner_pauses` and `pgarbor_operator_pauses` can overlap. Stack-wide restrictions are separate. The 24-hour warning uses `pgarbor_owner_pauses_over_day` and requires a sample less than 45 seconds old. A stale sample can clear the warning while restrictions remain.
+
+To identify affected organizations, run this query privately as the control database owner. Keep IDs out of alert payloads and shared logs. Verify each result with the [organization status command](#organization-export-windows) before coordinating recovery.
+
+```sql
+SELECT o.id, p.at
+FROM public.organization o
+CROSS JOIN LATERAL (
+  SELECT paused, at FROM public.pga_owner_pauses
+  WHERE organization=o.id ORDER BY revision DESC LIMIT 1
+) p
+WHERE p.paused AND p.at <= now() - interval '24 hours'
+ORDER BY p.at;
+```
 
 The SQL panels count runs by admission time across the fleet. The three new runner alerts require samples less than 45 seconds from the Prometheus clock. A quiet window or a stale collector can clear an alert. Confirm recovery with an authorized test on a disposable project. Revisit the pilot thresholds as traffic grows.
 
@@ -653,7 +679,7 @@ Each server instance attempts one event per group per minute, with two in flight
 
 ### Send fleet metrics to Datadog
 
-Enable this only for an operator-owned [Datadog US1 OTLP metrics intake](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest/metrics/). The [relay](ops/datadog.yaml) scrapes the collector every ten seconds. It exports the fifteen fleet gauges over HTTPS with only the service name and fleet alias as resource attributes. A fleet spans **all teams**. Never connect a customer's account here. Check ingestion costs before enabling delivery.
+Enable this only for an operator-owned [Datadog US1 OTLP metrics intake](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest/metrics/). The [relay](ops/datadog.yaml) scrapes the collector every ten seconds. It exports the nineteen fleet gauges over HTTPS with only the service name and fleet alias as resource attributes. A fleet spans **all teams**. Never connect a customer's account here. Check ingestion costs before enabling delivery.
 
 Keep the dashboard settings above. Store a dedicated API key as 32 lowercase hexadecimal characters without a trailing newline (use `printf %s`) in a regular file outside the checkout. Grant the collector user (UID 10001) read access and restrict access to its parent directory. Choose a unique opaque alias starting with a letter and containing up to 32 lowercase letters, digits or hyphens. Keep customer and project names out of it.
 
@@ -683,7 +709,9 @@ The named volume retains Alertmanager state across container replacements. This 
 
 ### Multi-repository review links
 
-For a coordinated API and UI change, open **Teams → PR reviews**. Choose a ready blank or orchard snapshot and enter `studio/api#42 studio/ui#88`. Create a link, then send it to another team member with export access. Both of you must belong to the team and be an owner or admin of its active organization. Open the link in a fresh tab to see the exact commits and expiry. **Open private branch** replaces that tab's workspace with a local fork. Run SQL there, compare with main and save your work before closing. Repository code and migrations never run automatically.
+For a coordinated API and UI change, open **Teams → PR reviews**. Choose a ready blank or orchard snapshot. Paste up to five PRs separated by spaces, commas or new lines. For example, paste `https://github.com/studio/api/pull/42/files` and `studio/ui#88`. Check each selected repository and number before creating the review. The browser sends only normalized references for the PRs. The server checks the team policy and resolves the current heads on GitHub.
+
+Choose **Copy link** to share the URL with another team member with export access. **Copy Markdown** adds links to every PR and pinned commit, the UTC expiration and any SQL verification status. It leaves out SQL text and snapshot contents. Use a private channel approved for all of the linked repositories. Nothing posts automatically. Both of you must belong to the team and be an owner or admin of its active organization. Open the link in a fresh tab to see the exact commits and expiry. **Open private branch** replaces that tab's workspace with a local fork. Run SQL there, compare with main and save your work before closing. Repository code and migrations never run automatically.
 
 To propose a change, expand **Attach migration SQL** before creating the link. Select a UTF-8 .sql file up to 32 KiB. The script is supplied by the review creator and may differ from the pinned commits. Exclude credentials and customer data. The list shows the byte count, verification status and, for matched files, the source and checksum. Authorized reviewers receive the script when they open the snapshot after revision checks. Inspect the text before selecting **Preview SQL**. Opening the link runs no attached SQL.
 
@@ -730,10 +758,35 @@ Use this option for private repositories or automatic retirement on PR changes. 
 [{"organization":"org_id","team":"team_id","repository":"studio/api","repository_id":"123","repository_owner_id":"789","installation_id":"51"}]
 ```
 
-The **GitHub App** badge identifies a configured rule. Octokit requests a [short-lived installation token](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app) restricted to one repository and read access to PRs. Removing or changing the binding blocks old links. Rules without installation IDs use the public API and check on open only.
+The **GitHub App** badge identifies a configured rule. Octokit requests a [short-lived installation token](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app) restricted to one repository and read access to PRs. Removing or changing the binding blocks old links. Rules without installation IDs use the public API on creation, opening and optional reconciliation.
 
 The handler [verifies the signature](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries) over the original payload (1 MiB limit). For matching synchronize and closed events, it checks GitHub again before retiring old revisions. A late event leaves a review of the current open head intact. Receipt, retirement and audit share one database statement. After a 503, redeliver the event from GitHub. The check on open stays in force even when deliveries fail.
 
 For periodic deletion, set `PGARBOR_REVIEW_CLEANUP=true` on all workers for the installation. Every 15 minutes the worker removes expired reviews for its enabled teams and prunes installation-wide delivery receipts older than seven days. Expiry is enforced on access even if the scheduler is down.
+
+### Recover missed GitHub events
+
+The private operator can check all active reviews for one enabled team in a [bound tenant](#identity-setup-for-a-private-deployment). Use the web service's trusted environment with `PGARBOR_TENANTS` from the secret manager. The hostname must exactly match a configured host, including any port. Replace both example arguments. Never give installation credentials to a project worker.
+
+```sh
+mise run platform reconcile-reviews console.example.org TEAM_ID
+mise run platform reconcile-reviews console.example.org TEAM_ID --apply
+```
+
+The first command is read-only. The second takes a fresh inventory, asks GitHub about each distinct PR once and retires a review if any pinned head changed or closed. Every pin must still match the team policy and have a conclusive GitHub response. The check requests no file contents and reads neither snapshot bytes nor attached SQL. Owner and operator organization pauses and a tenant setting of `PGARBOR_EXPORT_ONLY=1` block the operation. Suspend scheduled checks during a stack-wide maintenance freeze.
+
+Only counts appear in the report. For example, two reviews share two PRs and one link now points at an older commit.
+
+```json
+{"apply":true,"reviews":2,"pulls":2,"stale":1,"unresolved":0,"retired":1}
+```
+
+A nonzero exit signals unresolved links, unapplied changes, a concurrent retirement or a failed check. Retry after checking app access, rate limits, repository bindings and organization status. A retry can safely overlap a webhook. Each deletion writes one **Review out of date** event in the same transaction. Already opened tabs and downloaded snapshots remain local.
+
+For recurring checks, install dependencies once on a trusted host and run the following from the repository root with a private scheduler. Start with hourly checks per team, stagger jobs and skip overlapping runs. Allow for up to 25 PR lookups and one installation token request per private lookup. Route nonzero exits to the operator. Keep the expiry worker enabled independently.
+
+```sh
+mise exec -- node console/scripts/reconcile-reviews.mjs console.example.org TEAM_ID --apply
+```
 
 To verify a deployment, create a link for an approved test PR, update the head and check for a successful delivery and a review-stale activity entry before opening the link. Create a fresh link, redeliver the earlier event, then check the new link still opens. Never run untrusted PR code with installation credentials.

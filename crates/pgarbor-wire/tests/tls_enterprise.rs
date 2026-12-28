@@ -156,6 +156,7 @@ fn generate_self_signed_server_cert(alg: &'static SignatureAlgorithm) -> Generat
         .subject_alt_names
         .push(SanType::IpAddress("127.0.0.1".parse::<IpAddr>().expect("ip")));
     params.is_ca = IsCa::NoCa;
+    params.serial_number = Some(SerialNumber::from(100u64));
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, "localhost");
@@ -274,6 +275,22 @@ fn make_expired_crl_pem(issuer: &GeneratedCa) -> String {
 fn generate_openssl_rsa_cert(dir: &Path, name: &str, digest_flag: &str) -> (PathBuf, PathBuf, String, Vec<u8>) {
     let cert_path = dir.join(format!("{name}.crt"));
     let key_path = dir.join(format!("{name}.key"));
+    let cnf_path = dir.join(format!("{name}.cnf"));
+    std::fs::write(
+        &cnf_path,
+        "[req]\n\
+         distinguished_name = dn\n\
+         x509_extensions = v3_ext\n\
+         prompt = no\n\
+         \n\
+         [dn]\n\
+         CN = localhost\n\
+         \n\
+         [v3_ext]\n\
+         basicConstraints = critical,CA:FALSE\n\
+         subjectAltName = DNS:localhost,IP:127.0.0.1\n",
+    )
+    .expect("write minimal openssl config");
     let output = Command::new("openssl")
         .args([
             "req",
@@ -284,14 +301,12 @@ fn generate_openssl_rsa_cert(dir: &Path, name: &str, digest_flag: &str) -> (Path
             "-nodes",
             "-days",
             "1",
-            "-subj",
-            "/CN=localhost",
-            "-addext",
-            "subjectAltName=DNS:localhost,IP:127.0.0.1",
-            "-addext",
-            "basicConstraints=critical,CA:FALSE",
-            "-out",
+            "-set_serial",
+            "1",
+            "-config",
         ])
+        .arg(&cnf_path)
+        .arg("-out")
         .arg(&cert_path)
         .arg("-keyout")
         .arg(&key_path)
@@ -1149,7 +1164,7 @@ fn scram_sha256_plus_channel_binding_algorithms_and_mismatch_rejection() {
         let mut cfg = ServerConfig::loopback("main");
         cfg.auth = AuthPolicy::ScramSha256;
         cfg.require_tls(cert_path, key_path, "TLSv1.2")
-            .expect("require tls");
+            .unwrap_or_else(|e| panic!("{label}: require tls failed: {e:?}"));
         let server = Server::start(db, cfg).expect("server start");
         let addr = server.tcp_addr().expect("addr");
 
@@ -2250,6 +2265,75 @@ fn tls_large_frames_and_multi_statement_pipelining() {
         send_frame(&mut s, b'X', &[]);
         s.flush().expect("flush terminate");
     }
+
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
+fn optional_tls_handles_split_tcp_ssl_and_gssenc_requests() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ca = generate_ca("split-ca", &PKCS_ECDSA_P256_SHA256, 1);
+    let srv = issue_server_cert(&ca, "localhost", &PKCS_ECDSA_P256_SHA256, 2);
+    let cert_path = write_pem(dir.path(), "server.crt", &srv.pem, false);
+    let key_path = write_pem(dir.path(), "server.key", &srv.key_pem, true);
+
+    let db = setup_db(&[], false);
+    let mut cfg = ServerConfig::loopback("main");
+    cfg.auth = AuthPolicy::Trust;
+    cfg.enable_optional_tls(&cert_path, &key_path, "TLSv1.2", None)
+        .expect("optional tls");
+    let server = Server::start(db, cfg).expect("server");
+    let addr = server.tcp_addr().expect("addr");
+
+    let send_split = |tcp: &mut TcpStream, code: u32| -> u8 {
+        let mut packet = [0u8; 8];
+        packet[..4].copy_from_slice(&8u32.to_be_bytes());
+        packet[4..].copy_from_slice(&code.to_be_bytes());
+        tcp.set_nodelay(true).expect("nodelay");
+        tcp.write_all(&packet[..4]).expect("first half");
+        std::thread::sleep(Duration::from_millis(10));
+        tcp.write_all(&packet[4..]).expect("second half");
+        let mut ans = [0u8; 1];
+        tcp.read_exact(&mut ans).expect("answer");
+        ans[0]
+    };
+
+    // Split SSLRequest.
+    let mut tcp = open_tcp(addr);
+    assert_eq!(send_split(&mut tcp, SSL_REQUEST_CODE), b'S');
+    let mut s = complete_tls_client(
+        tcp,
+        "localhost",
+        make_client_config(&ca.pem, None, &[&TLS13], None),
+    )
+    .expect("split sslrequest tls");
+    s.write_all(&startup_packet("postgres", "postgres"))
+        .expect("startup");
+    s.flush().expect("flush");
+    read_until_ready_or_error(&mut s).expect("ready");
+    assert_eq!(
+        query_rows(&mut s, "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()"),
+        vec![vec![Some("t".into())]]
+    );
+
+    // Split GSSENCRequest followed by split SSLRequest.
+    let mut tcp = open_tcp(addr);
+    assert_eq!(send_split(&mut tcp, GSSENC_REQUEST_CODE), b'N');
+    assert_eq!(send_split(&mut tcp, SSL_REQUEST_CODE), b'S');
+    let mut s = complete_tls_client(
+        tcp,
+        "localhost",
+        make_client_config(&ca.pem, None, &[&TLS13], None),
+    )
+    .expect("split gssenc+sslrequest tls");
+    s.write_all(&startup_packet("postgres", "postgres"))
+        .expect("startup");
+    s.flush().expect("flush");
+    read_until_ready_or_error(&mut s).expect("ready");
+    assert_eq!(
+        query_rows(&mut s, "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()"),
+        vec![vec![Some("t".into())]]
+    );
 
     server.shutdown().expect("shutdown");
 }

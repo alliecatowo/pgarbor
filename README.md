@@ -8,7 +8,7 @@
 
 One file · Copy-on-write branches · Written in Rust · PostgreSQL 18.7 compatibility in progress
 
-[**Try live SQL**](https://pgarbor.vercel.app/demo) &nbsp; · &nbsp; [Quickstart](https://pgarbor.vercel.app/docs/quickstart/) &nbsp; · &nbsp; [Docs](https://pgarbor.vercel.app/docs/) &nbsp; · &nbsp; [Team setup](console/#team-project-pilot) &nbsp; · &nbsp; [Roadmap](docs/ROADMAP.md)
+[**Try live SQL**](https://pgarbor.vercel.app/demo) &nbsp; · &nbsp; [Install](https://pgarbor.vercel.app/install/) &nbsp; · &nbsp; [Quickstart](https://pgarbor.vercel.app/docs/quickstart/) &nbsp; · &nbsp; [Docs](https://pgarbor.vercel.app/docs/) &nbsp; · &nbsp; [Team setup](console/#team-project-pilot) &nbsp; · &nbsp; [Roadmap](docs/ROADMAP.md)
 
 [![Tests](https://github.com/alliecatowo/pgarbor/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/alliecatowo/pgarbor/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/alliecatowo/pgarbor?include_prereleases&sort=semver&color=197346)](https://github.com/alliecatowo/pgarbor/releases)
