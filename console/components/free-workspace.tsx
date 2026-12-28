@@ -18,6 +18,7 @@ import {
   Undo2,
 } from "lucide-react";
 import ProjectOverview from "./project-overview";
+import { RequestEmail } from "./email-login";
 import { WorkplaceLogin } from "./workplace-login";
 import { githubLogin } from "./github-login";
 import { AccountSecurity } from "./account-security";
@@ -143,6 +144,7 @@ export default function FreeWorkspace() {
   const [error, fail] = useState("");
   const [verified, setVerified] = useState<number>();
   const [restored, setRestored] = useState<number>();
+  const [email, enableEmail] = useState(false);
   const [sso, enableSso] = useState(false);
   const [github, enableGithub] = useState(false);
   const [signUp, register] = useState(true);
@@ -155,6 +157,7 @@ export default function FreeWorkspace() {
         if (res.ok) {
           const data = await res.json();
           if (alive) {
+            enableEmail(data.email === true);
             enableGithub(data.github === true);
             enableSso(data.sso === true);
           }
@@ -319,6 +322,7 @@ export default function FreeWorkspace() {
               {error}
             </p>
           )}
+          {email && <RequestEmail busy={busy} perform={perform} />}
           {sso && <WorkplaceLogin busy={busy} perform={perform} />}
 
           <form
@@ -402,7 +406,7 @@ export default function FreeWorkspace() {
             {signUp && (
               <small>
                 Use at least 15 characters. Save your password and add a passkey
-                after signup. Email recovery is unavailable.
+                after signup. Password reset by email is unavailable.
               </small>
             )}
             <Button disabled={busy} type="submit" size="lg">

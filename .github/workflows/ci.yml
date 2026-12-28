@@ -771,6 +771,7 @@ jobs:
           node scripts/cloud-history-check.mjs
           node scripts/github-cloud-check.mjs
           node scripts/github-login-check.mjs
+          node scripts/email-login-check.mjs
           node scripts/setup-github-login-check.mjs
           node scripts/team-policy-check.mjs
           node scripts/metrics-policy-check.mjs
@@ -829,6 +830,7 @@ jobs:
           env -u PGARBOR_TENANTS node scripts/runtime.mjs
           pnpm build
           node scripts/sentry-check.mjs
+          node scripts/email-login-browser.mjs
           node scripts/smoke.mjs
 
   platform-stack:
