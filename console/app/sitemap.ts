@@ -2,6 +2,7 @@ import docs from "@/docs.json";
 export default function sitemap() {
   return [
     "/",
+    "/install/",
     "/compatibility",
     "/pricing/",
     "/demo/",

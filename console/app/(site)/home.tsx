@@ -48,8 +48,8 @@ export default async function Home() {
               <Terminal size={18} />
               Try live SQL
             </Link>
-            <Link href="/docs/quickstart/">
-              Get started <ArrowRight size={17} />
+            <Link href="/install/">
+              Install locally <ArrowRight size={17} />
             </Link>
           </div>
           <p className="byline">
