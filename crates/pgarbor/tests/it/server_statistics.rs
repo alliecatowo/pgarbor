@@ -118,3 +118,67 @@ fn sessions_on_one_thread_keep_their_own_file_work() {
     let own = int(&mut a, &format!("SELECT sum(hits)::int8 FROM pg_stat_get_backend_io({pid})"));
     assert!(others < 500 && own > 2000, "other session {others}, scanning session {own}");
 }
+
+#[test]
+fn pg_stat_io_tracks_vacuum_bulkwrite_temp_and_tablespace_rewrite() {
+    let (_db, mut s) = crate::support::open_main();
+    let s = &mut s;
+    let sum = |s: &mut _, col: &str, cond: &str| {
+        int(s, &format!("SELECT coalesce(sum({col}), 0)::int8 FROM pg_stat_io WHERE {cond}"))
+    };
+
+    // 1. Bulkwrite strategy: CTAS on a non-temp table extends in context='bulkwrite'.
+    let bw_before = sum(s, "extends", "context = 'bulkwrite' AND object = 'relation'");
+    let bw_bytes_before = sum(s, "extend_bytes", "context = 'bulkwrite' AND object = 'relation'");
+    execute(s, "CREATE TABLE test_io_bw AS SELECT i FROM generate_series(1, 100) i");
+    assert!(sum(s, "extends", "context = 'bulkwrite' AND object = 'relation'") > bw_before);
+    assert!(sum(s, "extend_bytes", "context = 'bulkwrite' AND object = 'relation'") > bw_bytes_before);
+
+    // 2. Vacuum strategy: VACUUM (FULL) beyond wal_skip_threshold marks pages cold;
+    //    subsequent VACUUM reads them into the vacuum ring (reads + evictions + reuses).
+    execute(s, "SET wal_skip_threshold = '1 kB'");
+    let v_reads_before = sum(s, "reads", "context = 'vacuum'");
+    let v_re_before = sum(s, "reuses", "context = 'vacuum'") + sum(s, "evictions", "context = 'vacuum'");
+    execute(s, "CREATE TABLE test_io_vac(a int, b int) WITH (autovacuum_enabled = 'false')");
+    execute(s, "INSERT INTO test_io_vac SELECT i, i FROM generate_series(1, 4500) i");
+    execute(s, "VACUUM (FULL) test_io_vac");
+    execute(s, "VACUUM (PARALLEL 0, BUFFER_USAGE_LIMIT 128) test_io_vac");
+    assert!(sum(s, "reads", "context = 'vacuum'") > v_reads_before);
+    assert!(
+        sum(s, "reuses", "context = 'vacuum'") + sum(s, "evictions", "context = 'vacuum'") > v_re_before
+    );
+    execute(s, "RESET wal_skip_threshold");
+
+    // 3. Temp buffers pressure: scanning a temp table larger than temp_buffers records reads & evictions.
+    execute(s, "SET temp_buffers TO 100");
+    execute(s, "CREATE TEMPORARY TABLE test_io_tmp(a int, b text)");
+    execute(s, "INSERT INTO test_io_tmp SELECT generate_series(1, 5000), repeat('a', 200)");
+    let t_reads_before = sum(s, "reads", "context = 'normal' AND object = 'temp relation'");
+    let t_evict_before = sum(s, "evictions", "context = 'normal' AND object = 'temp relation'");
+    execute(s, "SELECT count(*) FROM test_io_tmp");
+    assert!(sum(s, "reads", "context = 'normal' AND object = 'temp relation'") > t_reads_before);
+    assert!(sum(s, "evictions", "context = 'normal' AND object = 'temp relation'") > t_evict_before);
+
+    // 4. Backend IO reflects the same context counters, and pg_stat_reset_shared('io') resets them.
+    let pid = int(s, "SELECT pg_backend_pid()");
+    let b_bw = int(
+        s,
+        &format!(
+            "SELECT extends::int8 FROM pg_stat_get_backend_io({pid}) \
+             WHERE object = 'relation' AND context = 'bulkwrite'"
+        ),
+    );
+    let b_vac = int(
+        s,
+        &format!(
+            "SELECT reads::int8 FROM pg_stat_get_backend_io({pid}) \
+             WHERE object = 'relation' AND context = 'vacuum'"
+        ),
+    );
+    assert!(b_bw > 0 && b_vac > 0, "backend bulkwrite={b_bw}, vacuum={b_vac}");
+
+    execute(s, "SELECT pg_stat_reset_shared('io')");
+    assert_eq!(sum(s, "extends", "context = 'bulkwrite' AND object = 'relation'"), 0);
+    assert_eq!(sum(s, "reads", "context = 'vacuum'"), 0);
+    assert_eq!(sum(s, "reads", "context = 'normal' AND object = 'temp relation'"), 0);
+}

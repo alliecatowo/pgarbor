@@ -150,15 +150,6 @@ fn root_key(st: &mut PlannerState, rt: u32, root: Oid, table: Oid) -> Result<Opt
 /// Whether the grouping keys include the key of `node`, under collations that call the same values equal (PG
 /// `group_by_has_partkey`).
 fn covers(st: &PlannerState, keys: &[BoundExpr], node: &PartNode) -> bool {
-    fn bare(mut e: &BoundExpr) -> &BoundExpr {
-        loop {
-            e = match &e.kind {
-                ExprKind::Cast(cast) if cast.plan.is_noop() => &cast.arg,
-                ExprKind::Collate(c) => &c.arg,
-                _ => return e,
-            };
-        }
-    }
     fn collation_of(e: &BoundExpr) -> Oid {
         match &e.kind {
             ExprKind::Collate(c) if c.collation != 0 => c.collation,
@@ -169,7 +160,7 @@ fn covers(st: &PlannerState, keys: &[BoundExpr], node: &PartNode) -> bool {
         }
     }
     let matches = |g: &BoundExpr, k: &BoundExpr| {
-        crate::partitionwise::same(bare(g), bare(k))
+        crate::partitionwise::same(crate::optimizer::relnode::bare(g), crate::optimizer::relnode::bare(k))
             && crate::join::collations_agree(st, collation_of(k), collation_of(g))
     };
     node.key.as_ref().is_some_and(|key| key.iter().all(|k| keys.iter().any(|g| matches(g, k))))

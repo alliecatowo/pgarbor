@@ -418,7 +418,6 @@ impl References<'_> {
 ///
 /// Note: callers that accept `RangeKind::Computed` with non-empty `exprs` must call
 /// `crate::placeholder::register(st, &merge.range_table)?` before planning the join.
-#[allow(dead_code)]
 pub(crate) fn pull_up_merge(st: &mut PlannerState, m: &BoundMerge) -> Result<Option<BoundMerge>> {
     let by_source = m.whens.iter().any(|w| w.match_kind == MergeMatchKind::NotMatchedBySource);
     let by_target = m.whens.iter().any(|w| w.match_kind == MergeMatchKind::NotMatchedByTarget);

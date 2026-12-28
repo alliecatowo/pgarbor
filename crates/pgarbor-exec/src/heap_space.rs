@@ -1389,6 +1389,28 @@ pub(crate) fn index_built(cx: &mut ExecContext, index: Oid, pages: u32, missing:
     IndexSpace { pages, missing }.write(cx, index)
 }
 
+/// Physical heap page count for `table`, using recorded `relation_stats` when available or laying
+/// out its live rows with `HeapLayout` otherwise (0 for an empty table).
+pub(crate) fn relation_pages(cx: &mut ExecContext, table: Oid) -> Result<u64> {
+    let snap = cx.se.env.snapshot().clone();
+    if let Some(pages) = snap.relation_stats(table).map(|s| s.pages).filter(|&p| p > 0) {
+        return Ok(pages as u64);
+    }
+    let Some(rel) = snap.relation(table) else { return Ok(0) };
+    let ff = fillfactor(&rel.options);
+    let td = tabledesc::build_table_desc(&cx.se, table)?;
+    let cols = stored_columns(&td);
+    let mut layout = HeapLayout::new(ff);
+    let mut rt = Runtime::default();
+    let mut ex = Executor::new(&mut rt, cx);
+    let mut cursor = HeapCursor::new(table);
+    while let Some((_rowid, _version, row)) = cursor.next_version(&mut ex, &td, None)? {
+        let (size, _) = stored_row(&ex.se().env, &cols, &row)?;
+        layout.place(size);
+    }
+    Ok(u64::from(layout.pages()))
+}
+
 fn fillfactor(options: &[String]) -> u32 {
     options.iter().find_map(|o| o.strip_prefix("fillfactor=")).and_then(|v| v.parse().ok()).unwrap_or(100)
 }

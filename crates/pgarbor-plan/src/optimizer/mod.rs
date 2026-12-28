@@ -31,7 +31,7 @@ pub(crate) mod planner;
 mod prepjointree;
 pub(crate) mod prepunion;
 pub(crate) mod relids;
-mod relnode;
+pub(crate) mod relnode;
 
 use std::cell::RefCell;
 use std::rc::Rc;

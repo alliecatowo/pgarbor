@@ -9,10 +9,13 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ops::Bound;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use pgarbor_catalog::index_am::{self, VectorAm, VectorMetric};
 use pgarbor_common::kv::prefix_upper_bound;
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{BranchId, CommitSeq, Oid, PageId, PgError, Result, SqlState};
+use pgarbor_core::types::IsolationLevel;
+use pgarbor_core::Engine;
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
 use pgarbor_types::contrib::vector::{
     bit_hamming_bytes, bit_jaccard_bytes, decode_f32_bytes, decode_index_vector,
@@ -366,6 +369,13 @@ fn node_prefix(index_oid: Oid) -> Vec<u8> {
     k.extend_from_slice(&index_key::index_prefix(index_oid));
     k.push(TAG_NODE);
     k
+}
+
+#[inline]
+fn node_key_stack(index_oid: Oid, rowid: u64) -> [u8; 13] {
+    let p = index_key::index_prefix(index_oid);
+    let r = rowid.to_be_bytes();
+    [p[0], p[1], p[2], p[3], TAG_NODE, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]]
 }
 
 fn centroid_key(index_oid: Oid, list_id: u32) -> Vec<u8> {
@@ -1614,18 +1624,1095 @@ fn hnsw_delete_id(ex: &mut Executor, idx_oid: Oid, info: VectorIndexInfo, rowid:
 
 /// Stateful HNSW search supporting `hnsw.ef_search` and `hnsw.iterative_scan`
 /// (`off` / `relaxed_order` / `strict_order`).
+///
+/// Uses a bounded, snapshot-keyed, 100% invalidation-exact in-process CSR graph cache when safe
+/// (core `Txn` snapshot present, no `LaterCatalog`, non-`SERIALIZABLE` isolation, and zero
+/// uncommitted overlay writes overlapping the index keyspace). Falls back cleanly to a zero-alloc
+/// uncached KV search path otherwise.
 pub struct HnswSearch {
     idx_oid: Oid,
     metric: VectorMetric,
-    query: Result<Elem>,
+    query: Result<PreparedQuery>,
     mode: IterativeScan,
     ef: usize,
-    emitted: HashSet<u64>,
-    visited: HashSet<u64>,
+    /// Immutable snapshot graph when served from `HNSW_CACHE`.
+    cached_graph: Option<Arc<CachedHnswGraph>>,
+    cached_visited: Vec<u64>,
+    cached_emitted: Vec<u64>,
+    cached_candidates: BinaryHeap<MinDistIdx>,
+    /// Uncached fallback state (used for dirty overlays, SSI, `LaterCatalog`, or non-core KV).
+    emitted: FastU64Set,
+    visited: FastU64Set,
     candidates: BinaryHeap<MinDist>,
+    node_l0_cache: HashMap<u64, Vec<u64>>,
     initialized: bool,
     exhausted: bool,
     scanned: usize,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fast query preparation, raw decode, compact bitset/set, and snapshot-keyed HNSW graph cache
+// ---------------------------------------------------------------------------------------------
+
+enum PreparedQuery {
+    CosineUnit { unit: Vec<f32>, is_zero: bool, orig: Vec<f32> },
+    Dense(Vec<f32>),
+    Bits { bit_len: u32, bytes: Vec<u8> },
+}
+
+impl PreparedQuery {
+    fn from_elem(metric: VectorMetric, elem: Elem) -> Self {
+        match (metric, elem) {
+            (VectorMetric::Cosine, Elem::Dense(orig)) => {
+                let norm = dense_dot(&orig, &orig).sqrt();
+                if norm > 0.0 && norm.is_finite() {
+                    let inv = 1.0 / norm;
+                    let unit = orig.iter().map(|&x| (f64::from(x) * inv) as f32).collect();
+                    Self::CosineUnit { unit, is_zero: false, orig }
+                } else {
+                    let unit = vec![0.0; orig.len()];
+                    Self::CosineUnit { unit, is_zero: true, orig }
+                }
+            }
+            (_, Elem::Dense(v)) => Self::Dense(v),
+            (_, Elem::Bits { bit_len, bytes }) => Self::Bits { bit_len, bytes },
+        }
+    }
+
+    fn dist_to_elem(&self, metric: VectorMetric, b: &Elem) -> f64 {
+        match (metric, self, b) {
+            (VectorMetric::Cosine, Self::CosineUnit { orig, .. }, Elem::Dense(y)) => {
+                if orig.len() != y.len() {
+                    return f64::INFINITY;
+                }
+                let d = dense_cosine_distance(orig, y);
+                if d.is_nan() { f64::INFINITY } else { d }
+            }
+            (VectorMetric::L2, Self::Dense(x), Elem::Dense(y)) => {
+                if x.len() != y.len() {
+                    return f64::INFINITY;
+                }
+                let d = dense_l2_squared(x, y);
+                if d.is_nan() { f64::INFINITY } else { d }
+            }
+            (VectorMetric::InnerProduct, Self::Dense(x), Elem::Dense(y)) => {
+                if x.len() != y.len() {
+                    return f64::INFINITY;
+                }
+                let d = -dense_dot(x, y);
+                if d.is_nan() { f64::INFINITY } else { d }
+            }
+            (VectorMetric::L1, Self::Dense(x), Elem::Dense(y)) => {
+                if x.len() != y.len() {
+                    return f64::INFINITY;
+                }
+                let d = dense_l1(x, y);
+                if d.is_nan() { f64::INFINITY } else { d }
+            }
+            (
+                VectorMetric::Hamming,
+                Self::Bits { bit_len: la, bytes: ba },
+                Elem::Bits { bit_len: lb, bytes: bb },
+            ) => {
+                if la != lb {
+                    return f64::INFINITY;
+                }
+                bit_hamming_bytes(ba, bb, *la)
+            }
+            (
+                VectorMetric::Jaccard,
+                Self::Bits { bit_len: la, bytes: ba },
+                Elem::Bits { bit_len: lb, bytes: bb },
+            ) => {
+                if la != lb {
+                    return f64::INFINITY;
+                }
+                bit_jaccard_bytes(ba, bb, *la)
+            }
+            _ => f64::INFINITY,
+        }
+    }
+
+    #[inline]
+    fn dist_to_raw(&self, metric: VectorMetric, payload: &[u8]) -> f64 {
+        match (metric, self) {
+            (VectorMetric::Cosine, Self::CosineUnit { unit, is_zero, .. }) => {
+                if *is_zero {
+                    return f64::INFINITY;
+                }
+                let Some((dim, data)) = raw_dense_parts(payload) else {
+                    return f64::INFINITY;
+                };
+                if dim != unit.len() {
+                    return f64::INFINITY;
+                }
+                let (dot, norm_sq) = fast_dot_and_norm_sq_f32_le(unit, data);
+                if norm_sq <= 0.0 || !norm_sq.is_finite() || !dot.is_finite() {
+                    return f64::INFINITY;
+                }
+                let cos = (dot / norm_sq.sqrt()).clamp(-1.0, 1.0);
+                let d = 1.0 - cos;
+                if d.is_nan() { f64::INFINITY } else { d }
+            }
+            (VectorMetric::L2, Self::Dense(q)) => {
+                let Some((dim, data)) = raw_dense_parts(payload) else {
+                    return f64::INFINITY;
+                };
+                if dim != q.len() {
+                    return f64::INFINITY;
+                }
+                let d = f64::from(fast_l2_sq_f32_le(q, data));
+                if d.is_nan() { f64::INFINITY } else { d }
+            }
+            (VectorMetric::InnerProduct, Self::Dense(q)) => {
+                let Some((dim, data)) = raw_dense_parts(payload) else {
+                    return f64::INFINITY;
+                };
+                if dim != q.len() {
+                    return f64::INFINITY;
+                }
+                let d = -f64::from(fast_dot_f32_le(q, data));
+                if d.is_nan() { f64::INFINITY } else { d }
+            }
+            (VectorMetric::L1, Self::Dense(q)) => {
+                let Some((dim, data)) = raw_dense_parts(payload) else {
+                    return f64::INFINITY;
+                };
+                if dim != q.len() {
+                    return f64::INFINITY;
+                }
+                let d = f64::from(fast_l1_f32_le(q, data));
+                if d.is_nan() { f64::INFINITY } else { d }
+            }
+            (VectorMetric::Hamming, Self::Bits { bit_len: la, bytes: ba }) => {
+                let Some((lb, bb)) = raw_bit_parts(payload) else {
+                    return f64::INFINITY;
+                };
+                if *la != lb {
+                    return f64::INFINITY;
+                }
+                bit_hamming_bytes(ba, bb, *la)
+            }
+            (VectorMetric::Jaccard, Self::Bits { bit_len: la, bytes: ba }) => {
+                let Some((lb, bb)) = raw_bit_parts(payload) else {
+                    return f64::INFINITY;
+                };
+                if *la != lb {
+                    return f64::INFINITY;
+                }
+                bit_jaccard_bytes(ba, bb, *la)
+            }
+            _ => f64::INFINITY,
+        }
+    }
+}
+
+#[inline]
+fn raw_dense_parts(payload: &[u8]) -> Option<(usize, &[u8])> {
+    if payload.len() < 4 {
+        return None;
+    }
+    let dim = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+    let body = dim.checked_mul(4)?;
+    if payload.len() != 4 + body {
+        return None;
+    }
+    Some((dim, &payload[4..]))
+}
+
+#[inline]
+fn raw_bit_parts(payload: &[u8]) -> Option<(u32, &[u8])> {
+    if payload.len() < 4 {
+        return None;
+    }
+    let bit_len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let nbytes = (bit_len as usize).div_ceil(8);
+    if payload.len() != 4 + nbytes {
+        return None;
+    }
+    Some((bit_len, &payload[4..]))
+}
+
+#[inline]
+fn read_f32_le(bytes: &[u8], off: usize) -> f32 {
+    f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+}
+
+#[inline]
+fn fast_dot_and_norm_sq_f32_le(q: &[f32], data: &[u8]) -> (f64, f64) {
+    let mut d0 = 0.0f32;
+    let mut d1 = 0.0f32;
+    let mut d2 = 0.0f32;
+    let mut d3 = 0.0f32;
+    let mut n0 = 0.0f32;
+    let mut n1 = 0.0f32;
+    let mut n2 = 0.0f32;
+    let mut n3 = 0.0f32;
+    let mut qc = q.chunks_exact(4);
+    let mut bc = data.chunks_exact(16);
+    for (x, y) in qc.by_ref().zip(bc.by_ref()) {
+        let y0 = read_f32_le(y, 0);
+        let y1 = read_f32_le(y, 4);
+        let y2 = read_f32_le(y, 8);
+        let y3 = read_f32_le(y, 12);
+        d0 += x[0] * y0;
+        d1 += x[1] * y1;
+        d2 += x[2] * y2;
+        d3 += x[3] * y3;
+        n0 += y0 * y0;
+        n1 += y1 * y1;
+        n2 += y2 * y2;
+        n3 += y3 * y3;
+    }
+    let mut dot_rem = 0.0f32;
+    let mut norm_rem = 0.0f32;
+    for (&x, y) in qc.remainder().iter().zip(bc.remainder().chunks_exact(4)) {
+        let yv = f32::from_le_bytes([y[0], y[1], y[2], y[3]]);
+        dot_rem += x * yv;
+        norm_rem += yv * yv;
+    }
+    (
+        f64::from((d0 + d1) + (d2 + d3) + dot_rem),
+        f64::from((n0 + n1) + (n2 + n3) + norm_rem),
+    )
+}
+
+#[inline]
+fn fast_dot_f32_le(q: &[f32], data: &[u8]) -> f32 {
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let mut qc = q.chunks_exact(4);
+    let mut bc = data.chunks_exact(16);
+    for (x, y) in qc.by_ref().zip(bc.by_ref()) {
+        s0 += x[0] * read_f32_le(y, 0);
+        s1 += x[1] * read_f32_le(y, 4);
+        s2 += x[2] * read_f32_le(y, 8);
+        s3 += x[3] * read_f32_le(y, 12);
+    }
+    let mut rem = 0.0f32;
+    for (&x, y) in qc.remainder().iter().zip(bc.remainder().chunks_exact(4)) {
+        rem += x * f32::from_le_bytes([y[0], y[1], y[2], y[3]]);
+    }
+    (s0 + s1) + (s2 + s3) + rem
+}
+
+#[inline]
+fn fast_l2_sq_f32_le(q: &[f32], data: &[u8]) -> f32 {
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let mut qc = q.chunks_exact(4);
+    let mut bc = data.chunks_exact(16);
+    for (x, y) in qc.by_ref().zip(bc.by_ref()) {
+        let d0 = x[0] - read_f32_le(y, 0);
+        let d1 = x[1] - read_f32_le(y, 4);
+        let d2 = x[2] - read_f32_le(y, 8);
+        let d3 = x[3] - read_f32_le(y, 12);
+        s0 += d0 * d0;
+        s1 += d1 * d1;
+        s2 += d2 * d2;
+        s3 += d3 * d3;
+    }
+    let mut rem = 0.0f32;
+    for (&x, y) in qc.remainder().iter().zip(bc.remainder().chunks_exact(4)) {
+        let d = x - f32::from_le_bytes([y[0], y[1], y[2], y[3]]);
+        rem += d * d;
+    }
+    (s0 + s1) + (s2 + s3) + rem
+}
+
+#[inline]
+fn fast_l1_f32_le(q: &[f32], data: &[u8]) -> f32 {
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let mut qc = q.chunks_exact(4);
+    let mut bc = data.chunks_exact(16);
+    for (x, y) in qc.by_ref().zip(bc.by_ref()) {
+        s0 += (x[0] - read_f32_le(y, 0)).abs();
+        s1 += (x[1] - read_f32_le(y, 4)).abs();
+        s2 += (x[2] - read_f32_le(y, 8)).abs();
+        s3 += (x[3] - read_f32_le(y, 12)).abs();
+    }
+    let mut rem = 0.0f32;
+    for (&x, y) in qc.remainder().iter().zip(bc.remainder().chunks_exact(4)) {
+        rem += (x - f32::from_le_bytes([y[0], y[1], y[2], y[3]])).abs();
+    }
+    (s0 + s1) + (s2 + s3) + rem
+}
+
+/// Zero-alloc slice view of a `TAG_NODE` record: returns `(payload_slice, layers_bytes)`.
+fn split_hnsw_node_raw(buf: &[u8], is_bit: bool) -> Result<(&[u8], &[u8])> {
+    if buf.len() < 8 {
+        return Err(PgError::internal("corrupt HNSW node"));
+    }
+    let len_hdr = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+    let payload_body = if is_bit {
+        len_hdr.div_ceil(8)
+    } else {
+        len_hdr.checked_mul(4).ok_or_else(|| PgError::internal("HNSW node dim overflow"))?
+    };
+    let vec_end = 8usize
+        .checked_add(payload_body)
+        .ok_or_else(|| PgError::internal("HNSW node size overflow"))?;
+    if buf.len() < vec_end + 4 {
+        return Err(PgError::internal("truncated HNSW node"));
+    }
+    Ok((&buf[4..vec_end], &buf[vec_end..]))
+}
+
+/// Return raw LE `u64` neighbor bytes for `target_layer` without allocating.
+fn raw_layer_neighbors(layers_buf: &[u8], target_layer: usize) -> Result<Option<&[u8]>> {
+    if layers_buf.len() < 4 {
+        return Err(PgError::internal("truncated HNSW node layers"));
+    }
+    let n_layers = u32::from_le_bytes([layers_buf[0], layers_buf[1], layers_buf[2], layers_buf[3]]) as usize;
+    if target_layer >= n_layers {
+        return Ok(None);
+    }
+    let mut pos = 4usize;
+    for lc in 0..=target_layer {
+        if pos + 4 > layers_buf.len() {
+            return Err(PgError::internal("truncated HNSW neighbor header"));
+        }
+        let cnt = u32::from_le_bytes([
+            layers_buf[pos],
+            layers_buf[pos + 1],
+            layers_buf[pos + 2],
+            layers_buf[pos + 3],
+        ]) as usize;
+        pos += 4;
+        let bytes = cnt.checked_mul(8).ok_or_else(|| PgError::internal("HNSW neighbor overflow"))?;
+        if pos + bytes > layers_buf.len() {
+            return Err(PgError::internal("truncated HNSW neighbors"));
+        }
+        if lc == target_layer {
+            return Ok(Some(&layers_buf[pos..pos + bytes]));
+        }
+        pos += bytes;
+    }
+    Ok(None)
+}
+
+#[inline]
+fn decode_neighbor_ids(raw: &[u8], out: &mut Vec<u64>) {
+    out.clear();
+    out.reserve(raw.len() / 8);
+    for chunk in raw.chunks_exact(8) {
+        out.push(u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]));
+    }
+}
+
+/// Fast open-addressed `u64` set using SplitMix64 mixing (zero SipHash, zero external crates).
+struct FastU64Set {
+    slots: Vec<u64>,
+    has_zero: bool,
+    len: usize,
+}
+
+impl FastU64Set {
+    fn new() -> Self {
+        Self { slots: Vec::new(), has_zero: false, len: 0 }
+    }
+
+    #[inline]
+    fn mix(mut x: u64) -> usize {
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (x ^ (x >> 31)) as usize
+    }
+
+    fn grow(&mut self) {
+        let new_cap = (self.slots.len() * 2).max(64);
+        let mask = new_cap - 1;
+        let mut next = vec![0u64; new_cap];
+        for &v in &self.slots {
+            if v != 0 {
+                let mut i = Self::mix(v) & mask;
+                while next[i] != 0 {
+                    i = (i + 1) & mask;
+                }
+                next[i] = v;
+            }
+        }
+        self.slots = next;
+    }
+
+    #[inline]
+    fn insert(&mut self, val: u64) -> bool {
+        if val == 0 {
+            let fresh = !self.has_zero;
+            self.has_zero = true;
+            return fresh;
+        }
+        if self.len * 10 >= self.slots.len() * 7 {
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let mut i = Self::mix(val) & mask;
+        loop {
+            let cur = self.slots[i];
+            if cur == 0 {
+                self.slots[i] = val;
+                self.len += 1;
+                return true;
+            }
+            if cur == val {
+                return false;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+}
+
+#[inline]
+fn bitset_test_and_set(bits: &mut [u64], idx: usize) -> bool {
+    let word = idx >> 6;
+    let mask = 1u64 << (idx & 63);
+    let fresh = (bits[word] & mask) == 0;
+    bits[word] |= mask;
+    fresh
+}
+
+const HNSW_CACHE_MAX_ENTRIES: usize = 16;
+const HNSW_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+const HNSW_CACHE_MAX_NODES: usize = 500_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct HnswCacheKey {
+    engine_addr: usize,
+    branch: BranchId,
+    db_oid: Oid,
+    idx_oid: Oid,
+    metric: u8,
+}
+
+struct HnswCacheEntry {
+    engine: Weak<Engine>,
+    commit_seq: CommitSeq,
+    root: PageId,
+    graph: Arc<CachedHnswGraph>,
+    last_used: u64,
+}
+
+struct HnswGraphCache {
+    entries: HashMap<HnswCacheKey, HnswCacheEntry>,
+    total_bytes: usize,
+    clock: u64,
+}
+
+impl HnswGraphCache {
+    fn new() -> Self {
+        Self { entries: HashMap::new(), total_bytes: 0, clock: 0 }
+    }
+
+    fn prune_dead(&mut self) {
+        let mut removed = 0usize;
+        self.entries.retain(|_, e| {
+            let alive = e.engine.strong_count() > 0;
+            if !alive {
+                removed = removed.saturating_add(e.graph.approx_bytes);
+            }
+            alive
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(removed);
+    }
+
+    fn get(
+        &mut self,
+        key: &HnswCacheKey,
+        engine: &Arc<Engine>,
+        commit_seq: CommitSeq,
+        root: PageId,
+    ) -> Option<Arc<CachedHnswGraph>> {
+        let matched = self.entries.get(key).is_some_and(|e| {
+            e.engine.upgrade().is_some_and(|cur| Arc::ptr_eq(&cur, engine))
+                && e.commit_seq == commit_seq
+                && e.root == root
+        });
+        if matched {
+            self.clock = self.clock.wrapping_add(1);
+            let tick = self.clock;
+            let e = self.entries.get_mut(key)?;
+            e.last_used = tick;
+            return Some(Arc::clone(&e.graph));
+        }
+        if let Some(old) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.graph.approx_bytes);
+        }
+        None
+    }
+
+    fn insert(
+        &mut self,
+        key: HnswCacheKey,
+        engine: &Arc<Engine>,
+        commit_seq: CommitSeq,
+        root: PageId,
+        graph: Arc<CachedHnswGraph>,
+    ) {
+        let bytes = graph.approx_bytes;
+        if bytes > HNSW_CACHE_MAX_BYTES {
+            return;
+        }
+        self.prune_dead();
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.graph.approx_bytes);
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= HNSW_CACHE_MAX_ENTRIES
+                || self.total_bytes.saturating_add(bytes) > HNSW_CACHE_MAX_BYTES)
+        {
+            let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&evict_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.graph.approx_bytes);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.insert(
+            key,
+            HnswCacheEntry {
+                engine: Arc::downgrade(engine),
+                commit_seq,
+                root,
+                graph,
+                last_used: self.clock,
+            },
+        );
+    }
+}
+
+fn hnsw_cache() -> &'static Mutex<HnswGraphCache> {
+    static CACHE: OnceLock<Mutex<HnswGraphCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HnswGraphCache::new()))
+}
+
+struct CachedHnswGraph {
+    metric: VectorMetric,
+    entry_idx: usize,
+    max_level: u32,
+    rowids: Vec<u64>,
+    flat_dim: usize,
+    flat_f32: Vec<f32>,
+    is_zero: Vec<bool>,
+    fallback_elems: Vec<Elem>,
+    l0_offsets: Vec<u32>,
+    l0_edges: Vec<u32>,
+    /// Maps dense node index -> index into `upper_nodes`, or `u32::MAX` if node has level 0.
+    upper_slot: Vec<u32>,
+    /// Upper layers (`layer >= 1`), indexed by `layer - 1`.
+    upper_nodes: Vec<Vec<Vec<u32>>>,
+    approx_bytes: usize,
+}
+
+#[inline]
+fn f32_to_ord_key(v: f32) -> u32 {
+    let bits = if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() };
+    if (bits & 0x8000_0000) != 0 { !bits } else { bits ^ 0x8000_0000 }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MinDistF32 {
+    key: u32,
+    id: u32,
+}
+impl PartialEq for MinDistF32 {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.id == other.id
+    }
+}
+impl Eq for MinDistF32 {}
+impl PartialOrd for MinDistF32 {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for MinDistF32 {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.key.cmp(&self.key).then_with(|| other.id.cmp(&self.id))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MaxDistF32 {
+    key: u32,
+    id: u32,
+}
+impl PartialEq for MaxDistF32 {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.id == other.id
+    }
+}
+impl Eq for MaxDistF32 {}
+impl PartialOrd for MaxDistF32 {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for MaxDistF32 {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.key.cmp(&other.key).then_with(|| self.id.cmp(&other.id))
+    }
+}
+
+#[derive(Default)]
+struct HnswSearchScratch {
+    visited: Vec<u64>,
+    cands_f32: BinaryHeap<MinDistF32>,
+    results_f32: BinaryHeap<MaxDistF32>,
+    cands_f64: BinaryHeap<MinDistIdx>,
+    results_f64: BinaryHeap<MaxDistIdx>,
+}
+
+thread_local! {
+    static HNSW_SCRATCH: std::cell::RefCell<HnswSearchScratch> =
+        std::cell::RefCell::new(HnswSearchScratch::default());
+}
+
+impl CachedHnswGraph {
+    #[inline]
+    fn dist_f32_key(&self, query: &PreparedQuery, node_idx: usize) -> u32 {
+        let dim = self.flat_dim;
+        let row = &self.flat_f32[node_idx * dim..(node_idx + 1) * dim];
+        let d = match (self.metric, query) {
+            (VectorMetric::Cosine, PreparedQuery::CosineUnit { unit, is_zero, .. }) => {
+                if *is_zero || self.is_zero[node_idx] || unit.len() != dim {
+                    return f32_to_ord_key(f32::INFINITY);
+                }
+                let dot = fast_dot_f32(unit, row);
+                if dot.is_finite() { 1.0 - dot } else { f32::INFINITY }
+            }
+            (VectorMetric::L2, PreparedQuery::Dense(q)) => {
+                if q.len() != dim {
+                    return f32_to_ord_key(f32::INFINITY);
+                }
+                fast_l2_sq_f32(q, row)
+            }
+            (VectorMetric::InnerProduct, PreparedQuery::Dense(q)) => {
+                if q.len() != dim {
+                    return f32_to_ord_key(f32::INFINITY);
+                }
+                -fast_dot_f32(q, row)
+            }
+            (VectorMetric::L1, PreparedQuery::Dense(q)) => {
+                if q.len() != dim {
+                    return f32_to_ord_key(f32::INFINITY);
+                }
+                fast_l1_f32(q, row)
+            }
+            _ => f32::INFINITY,
+        };
+        f32_to_ord_key(if d.is_nan() { f32::INFINITY } else { d })
+    }
+
+    #[inline]
+    fn dist(&self, query: &PreparedQuery, node_idx: usize) -> f64 {
+        if self.flat_dim > 0 {
+            let dim = self.flat_dim;
+            let row = &self.flat_f32[node_idx * dim..(node_idx + 1) * dim];
+            let d = match (self.metric, query) {
+                (VectorMetric::Cosine, PreparedQuery::CosineUnit { unit, is_zero, .. }) => {
+                    if *is_zero || self.is_zero[node_idx] || unit.len() != dim {
+                        return f64::INFINITY;
+                    }
+                    let dot = f64::from(fast_dot_f32(unit, row));
+                    if dot.is_finite() { 1.0 - dot.clamp(-1.0, 1.0) } else { f64::INFINITY }
+                }
+                (VectorMetric::L2, PreparedQuery::Dense(q)) => {
+                    if q.len() != dim {
+                        return f64::INFINITY;
+                    }
+                    f64::from(fast_l2_sq_f32(q, row))
+                }
+                (VectorMetric::InnerProduct, PreparedQuery::Dense(q)) => {
+                    if q.len() != dim {
+                        return f64::INFINITY;
+                    }
+                    -f64::from(fast_dot_f32(q, row))
+                }
+                (VectorMetric::L1, PreparedQuery::Dense(q)) => {
+                    if q.len() != dim {
+                        return f64::INFINITY;
+                    }
+                    f64::from(fast_l1_f32(q, row))
+                }
+                _ => f64::INFINITY,
+            };
+            if d.is_nan() { f64::INFINITY } else { d }
+        } else {
+            query.dist_to_elem(self.metric, &self.fallback_elems[node_idx])
+        }
+    }
+
+    #[inline]
+    fn l0_neighbors(&self, node_idx: usize) -> &[u32] {
+        let s = self.l0_offsets[node_idx] as usize;
+        let e = self.l0_offsets[node_idx + 1] as usize;
+        &self.l0_edges[s..e]
+    }
+
+    #[inline]
+    fn upper_neighbors(&self, node_idx: usize, layer: usize) -> Option<&[u32]> {
+        if layer == 0 {
+            return Some(self.l0_neighbors(node_idx));
+        }
+        let slot = self.upper_slot[node_idx];
+        if slot == u32::MAX {
+            return None;
+        }
+        self.upper_nodes[slot as usize].get(layer - 1).map(Vec::as_slice)
+    }
+
+    fn build_from_txn(ex: &mut Executor, idx_oid: Oid, metric: VectorMetric) -> Result<Option<Self>> {
+        let is_bit = metric.is_bit();
+        let Some(meta_bytes) = ex.txn().get(&meta_key(idx_oid))? else {
+            return Ok(None);
+        };
+        let meta = HnswMeta::decode(&meta_bytes)?;
+        let Some(ep_rowid) = meta.entry_point else {
+            return Ok(None);
+        };
+        let cap = meta.count as usize;
+        if cap > HNSW_CACHE_MAX_NODES {
+            return Ok(None);
+        }
+
+        let prefix = node_prefix(idx_oid);
+        let Some(upper) = prefix_upper_bound(&prefix) else {
+            return Ok(None);
+        };
+
+        let mut rowids: Vec<u64> = Vec::with_capacity(cap);
+        let mut rowid_to_idx: HashMap<u64, u32> = HashMap::with_capacity(cap);
+        let mut flat_dim = 0usize;
+        let mut flat_ok = !is_bit;
+        let mut flat_f32: Vec<f32> = Vec::new();
+        let mut is_zero: Vec<bool> = Vec::new();
+        let mut fallback_elems: Vec<Elem> = Vec::new();
+        // Temporarily hold raw rowid edges to avoid per-node Vec allocations.
+        let mut l0_offsets: Vec<u32> = Vec::with_capacity(cap + 1);
+        let mut l0_raw_edges: Vec<u64> = Vec::with_capacity(cap.saturating_mul(24));
+        l0_offsets.push(0);
+        let mut upper_slot: Vec<u32> = Vec::with_capacity(cap);
+        let mut upper_raw: Vec<Vec<Vec<u64>>> = Vec::new();
+        let mut too_large = false;
+        let mut decode_err: Option<PgError> = None;
+
+        let mut push_entry = |k: &[u8], v: &[u8]| -> Result<bool> {
+            if k.len() != 13 {
+                return Ok(true);
+            }
+            if rowids.len() >= HNSW_CACHE_MAX_NODES {
+                return Ok(false);
+            }
+            let rowid = u64::from_be_bytes([k[5], k[6], k[7], k[8], k[9], k[10], k[11], k[12]]);
+            let (payload, layers_buf) = split_hnsw_node_raw(v, is_bit)?;
+            let idx = rowids.len() as u32;
+
+            if flat_ok {
+                if let Some((dim, data)) = raw_dense_parts(payload) {
+                    if dim > 0 && (flat_dim == 0 || dim == flat_dim) {
+                        if flat_dim == 0 {
+                            flat_dim = dim;
+                            if let Some(total) = cap.checked_mul(dim) {
+                                flat_f32.reserve(total);
+                            }
+                            if metric == VectorMetric::Cosine {
+                                is_zero.reserve(cap);
+                            }
+                        }
+                        let base = flat_f32.len();
+                        flat_f32.reserve(dim);
+                        let mut norm_sq = 0.0f64;
+                        for chunk in data.chunks_exact(4) {
+                            let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                            flat_f32.push(val);
+                            if metric == VectorMetric::Cosine {
+                                norm_sq += f64::from(val) * f64::from(val);
+                            }
+                        }
+                        if metric == VectorMetric::Cosine {
+                            let norm = norm_sq.sqrt();
+                            if norm > 0.0 && norm.is_finite() {
+                                let inv = 1.0 / norm;
+                                for slot in &mut flat_f32[base..base + dim] {
+                                    *slot = (f64::from(*slot) * inv) as f32;
+                                }
+                                is_zero.push(false);
+                            } else {
+                                for slot in &mut flat_f32[base..base + dim] {
+                                    *slot = 0.0;
+                                }
+                                is_zero.push(true);
+                            }
+                        }
+                    } else {
+                        // Mixed dimension encountered: materialize prior rows into fallback_elems.
+                        flat_ok = false;
+                        if flat_dim > 0 {
+                            fallback_elems.reserve(cap);
+                            // Re-decode from current node onwards isn't enough; abort flat path cleanly.
+                            // Caller treats mixed-dim dense cache build as uncached.
+                            return Ok(false);
+                        }
+                    }
+                } else {
+                    return Err(PgError::internal("corrupt dense HNSW node payload"));
+                }
+            } else {
+                fallback_elems.push(Elem::decode_bytes(payload, is_bit)?);
+            }
+
+            if layers_buf.len() < 4 {
+                return Err(PgError::internal("truncated HNSW node layers"));
+            }
+            let n_layers = u32::from_le_bytes([
+                layers_buf[0], layers_buf[1], layers_buf[2], layers_buf[3],
+            ]) as usize;
+            let mut pos = 4usize;
+            if n_layers > 0 {
+                if pos + 4 > layers_buf.len() {
+                    return Err(PgError::internal("truncated HNSW neighbor header"));
+                }
+                let cnt = u32::from_le_bytes([
+                    layers_buf[pos], layers_buf[pos + 1], layers_buf[pos + 2], layers_buf[pos + 3],
+                ]) as usize;
+                pos += 4;
+                let bytes = cnt.checked_mul(8).ok_or_else(|| PgError::internal("HNSW neighbor overflow"))?;
+                if pos + bytes > layers_buf.len() {
+                    return Err(PgError::internal("truncated HNSW neighbors"));
+                }
+                for chunk in layers_buf[pos..pos + bytes].chunks_exact(8) {
+                    l0_raw_edges.push(u64::from_le_bytes([
+                        chunk[0], chunk[1], chunk[2], chunk[3],
+                        chunk[4], chunk[5], chunk[6], chunk[7],
+                    ]));
+                }
+                pos += bytes;
+            }
+            l0_offsets.push(l0_raw_edges.len() as u32);
+
+            if n_layers > 1 {
+                let mut u_layers = Vec::with_capacity(n_layers - 1);
+                for _ in 1..n_layers {
+                    if pos + 4 > layers_buf.len() {
+                        return Err(PgError::internal("truncated HNSW neighbor header"));
+                    }
+                    let cnt = u32::from_le_bytes([
+                        layers_buf[pos], layers_buf[pos + 1], layers_buf[pos + 2], layers_buf[pos + 3],
+                    ]) as usize;
+                    pos += 4;
+                    let bytes = cnt.checked_mul(8).ok_or_else(|| PgError::internal("HNSW neighbor overflow"))?;
+                    if pos + bytes > layers_buf.len() {
+                        return Err(PgError::internal("truncated HNSW neighbors"));
+                    }
+                    let mut mapped = Vec::with_capacity(cnt);
+                    for chunk in layers_buf[pos..pos + bytes].chunks_exact(8) {
+                        mapped.push(u64::from_le_bytes([
+                            chunk[0], chunk[1], chunk[2], chunk[3],
+                            chunk[4], chunk[5], chunk[6], chunk[7],
+                        ]));
+                    }
+                    pos += bytes;
+                    u_layers.push(mapped);
+                }
+                upper_slot.push(upper_raw.len() as u32);
+                upper_raw.push(u_layers);
+            } else {
+                upper_slot.push(u32::MAX);
+            }
+
+            rowids.push(rowid);
+            rowid_to_idx.insert(rowid, idx);
+            Ok(true)
+        };
+
+        let direct = ex.txn().visit_prefix_raw(&prefix, &upper, &mut |k, v| {
+            match push_entry(k, v) {
+                Ok(true) => Ok(true),
+                Ok(false) => {
+                    too_large = true;
+                    Ok(false)
+                }
+                Err(e) => {
+                    decode_err = Some(e);
+                    Ok(false)
+                }
+            }
+        })?;
+        if let Some(e) = decode_err {
+            return Err(e);
+        }
+        if !direct {
+            let upper_b = Bound::Excluded(upper.as_slice());
+            let mut after: Option<Vec<u8>> = None;
+            loop {
+                let start = match &after {
+                    Some(k) => Bound::Excluded(k.as_slice()),
+                    None => Bound::Included(prefix.as_slice()),
+                };
+                let batch = kv_scan_vec(&*ex.txn(), start, upper_b, 512)?;
+                if batch.is_empty() {
+                    break;
+                }
+                for (k, v) in &batch {
+                    if !push_entry(k, v)? {
+                        too_large = true;
+                        break;
+                    }
+                }
+                if too_large {
+                    break;
+                }
+                after = batch.last().map(|(k, _)| k.clone());
+            }
+        }
+        drop(push_entry);
+        if too_large || rowids.is_empty() {
+            return Ok(None);
+        }
+        let Some(&entry_idx_u32) = rowid_to_idx.get(&ep_rowid) else {
+            return Ok(None);
+        };
+        let n = rowids.len();
+
+        // Remap raw rowid adjacency lists to dense u32 indices in CSR form.
+        let mut l0_edges = Vec::with_capacity(l0_raw_edges.len());
+        let mut new_offsets = Vec::with_capacity(n + 1);
+        new_offsets.push(0);
+        for i in 0..n {
+            let s = l0_offsets[i] as usize;
+            let e = l0_offsets[i + 1] as usize;
+            for &nb_rowid in &l0_raw_edges[s..e] {
+                if let Some(&nb_idx) = rowid_to_idx.get(&nb_rowid) {
+                    l0_edges.push(nb_idx);
+                }
+            }
+            new_offsets.push(l0_edges.len() as u32);
+        }
+        let mut upper_nodes = Vec::with_capacity(upper_raw.len());
+        for layers in upper_raw {
+            let mut u_layers = Vec::with_capacity(layers.len());
+            for layer in layers {
+                let mut mapped = Vec::with_capacity(layer.len());
+                for nb_rowid in layer {
+                    if let Some(&nb_idx) = rowid_to_idx.get(&nb_rowid) {
+                        mapped.push(nb_idx);
+                    }
+                }
+                u_layers.push(mapped);
+            }
+            upper_nodes.push(u_layers);
+        }
+
+        let upper_bytes: usize = upper_nodes
+            .iter()
+            .map(|ls| {
+                std::mem::size_of::<Vec<Vec<u32>>>()
+                    + ls.iter().map(|l| std::mem::size_of::<Vec<u32>>() + l.len() * 4).sum::<usize>()
+            })
+            .sum();
+        let fallback_bytes: usize = fallback_elems
+            .iter()
+            .map(|e| match e {
+                Elem::Dense(v) => std::mem::size_of::<Elem>() + v.len() * 4,
+                Elem::Bits { bytes, .. } => std::mem::size_of::<Elem>() + bytes.len(),
+            })
+            .sum();
+        let approx_bytes = rowids.len() * 8
+            + flat_f32.len() * 4
+            + is_zero.len()
+            + fallback_bytes
+            + new_offsets.len() * 4
+            + l0_edges.len() * 4
+            + upper_slot.len() * 4
+            + upper_bytes;
+
+        Ok(Some(Self {
+            metric,
+            entry_idx: entry_idx_u32 as usize,
+            max_level: meta.max_level,
+            rowids,
+            flat_dim: if flat_ok { flat_dim } else { 0 },
+            flat_f32,
+            is_zero,
+            fallback_elems,
+            l0_offsets: new_offsets,
+            l0_edges,
+            upper_slot,
+            upper_nodes,
+            approx_bytes,
+        }))
+    }
+}
+
+/// Look up or populate the snapshot-keyed HNSW graph cache iff 100% safe and invalidation-exact.
+fn acquire_cached_hnsw_graph(
+    ex: &mut Executor,
+    idx_oid: Oid,
+    metric: VectorMetric,
+) -> Result<Option<Arc<CachedHnswGraph>>> {
+    let idx_prefix = index_key::index_prefix(idx_oid);
+    let Some(idx_upper) = prefix_upper_bound(&idx_prefix) else {
+        return Ok(None);
+    };
+    let (key, engine_arc, commit_seq, root) = {
+        let Some(txn) = ex.txn().parallel_reader() else {
+            return Ok(None);
+        };
+        if txn.isolation() == IsolationLevel::Serializable {
+            return Ok(None);
+        }
+        let Some(snap) = txn.snapshot() else {
+            return Ok(None);
+        };
+        if snap.later.is_some() {
+            return Ok(None);
+        }
+        if txn.overlay().overlaps_range(&idx_prefix, &idx_upper) {
+            return Ok(None);
+        }
+        let engine = Arc::clone(txn.engine());
+        let key = HnswCacheKey {
+            engine_addr: Arc::as_ptr(&engine) as usize,
+            branch: txn.branch(),
+            db_oid: txn.database(),
+            idx_oid,
+            metric: metric_to_u8(metric),
+        };
+        (key, engine, snap.commit_seq, snap.tree.root())
+    };
+
+    if let Ok(mut guard) = hnsw_cache().lock() {
+        if let Some(hit) = guard.get(&key, &engine_arc, commit_seq, root) {
+            return Ok(Some(hit));
+        }
+    }
+
+    let Some(built) = CachedHnswGraph::build_from_txn(ex, idx_oid, metric)? else {
+        return Ok(None);
+    };
+    let arc = Arc::new(built);
+    if let Ok(mut guard) = hnsw_cache().lock() {
+        guard.insert(key, &engine_arc, commit_seq, root, Arc::clone(&arc));
+    }
+    Ok(Some(arc))
 }
 
 impl HnswSearch {
@@ -1638,16 +2725,22 @@ impl HnswSearch {
             .unwrap_or(DEFAULT_HNSW_EF_SEARCH)
             .clamp(1, 1000);
         let mode = IterativeScan::from_guc(ex.se().guc.get("hnsw.iterative_scan").as_deref());
-        let query = elem_from_query_f32(info.metric, &query);
+        let query = elem_from_query_f32(info.metric, &query)
+            .map(|elem| PreparedQuery::from_elem(info.metric, elem));
         Self {
             idx_oid,
             metric: info.metric,
             query,
             mode,
             ef,
-            emitted: HashSet::new(),
-            visited: HashSet::new(),
+            cached_graph: None,
+            cached_visited: Vec::new(),
+            cached_emitted: Vec::new(),
+            cached_candidates: BinaryHeap::new(),
+            emitted: FastU64Set::new(),
+            visited: FastU64Set::new(),
             candidates: BinaryHeap::new(),
+            node_l0_cache: HashMap::new(),
             initialized: false,
             exhausted: false,
             scanned: 0,
@@ -1656,6 +2749,50 @@ impl HnswSearch {
 
     fn init(&mut self, ex: &mut Executor) -> Result<()> {
         self.initialized = true;
+        // Validate query before touching KV/cache.
+        let _ = self.query.as_ref().map_err(Clone::clone)?;
+
+        // Fast path: immutable snapshot-keyed CSR graph cache (zero KV lookups after cold build).
+        if let Some(graph) = acquire_cached_hnsw_graph(ex, self.idx_oid, self.metric)? {
+            let query = self.query.as_ref().map_err(Clone::clone)?;
+            if self.mode == IterativeScan::Off {
+                // Defer full search to next_batch_cached using thread-local scratch (zero allocs).
+                self.cached_graph = Some(graph);
+                return Ok(());
+            }
+            let mut cur_idx = graph.entry_idx;
+            let mut cur_dist = graph.dist(query, cur_idx);
+            for lc in (1..=graph.max_level).rev() {
+                let layer = lc as usize;
+                loop {
+                    let Some(nbs) = graph.upper_neighbors(cur_idx, layer) else {
+                        break;
+                    };
+                    let mut improved = false;
+                    for &nb in nbs {
+                        let nb_idx = nb as usize;
+                        let d = graph.dist(query, nb_idx);
+                        if d < cur_dist {
+                            cur_dist = d;
+                            cur_idx = nb_idx;
+                            improved = true;
+                        }
+                    }
+                    if !improved {
+                        break;
+                    }
+                }
+            }
+            let words = graph.rowids.len().div_ceil(64);
+            self.cached_visited = vec![0u64; words];
+            self.cached_emitted = vec![0u64; words];
+            bitset_test_and_set(&mut self.cached_visited, cur_idx);
+            self.cached_candidates.push(MinDistIdx { dist: cur_dist, id: cur_idx });
+            self.cached_graph = Some(graph);
+            return Ok(());
+        }
+
+        // Uncached fallback path: zero-alloc raw node decode + stack keys + local L0 neighbor cache.
         let query = self.query.as_ref().map_err(Clone::clone)?;
         let is_bit = self.metric.is_bit();
         let Some(meta_bytes) = ex.txn().get(&meta_key(self.idx_oid))? else {
@@ -1667,31 +2804,231 @@ impl HnswSearch {
             self.exhausted = true;
             return Ok(());
         };
-        let Some(ep_node) = load_hnsw_node(ex, self.idx_oid, ep_id, is_bit)? else {
+        let Some(ep_bytes) = ex.txn().get(&node_key_stack(self.idx_oid, ep_id))? else {
             self.exhausted = true;
             return Ok(());
         };
+        let (ep_payload, _) = split_hnsw_node_raw(&ep_bytes, is_bit)?;
         let mut cur_id = ep_id;
-        let mut cur_dist = elem_distance(self.metric, query, &ep_node.elem);
-        let mut cur_elem = ep_node.elem;
+        let mut cur_dist = query.dist_to_raw(self.metric, ep_payload);
+        let mut cur_bytes = ep_bytes;
+
+        let mut nb_buf: Vec<u64> = Vec::with_capacity(64);
         for lc in (1..=meta.max_level).rev() {
-            let (next_id, next_dist, next_elem) = hnsw_search_layer_greedy(
-                ex,
-                self.idx_oid,
-                self.metric,
-                query,
-                cur_id,
-                cur_dist,
-                cur_elem,
-                lc as usize,
-            )?;
-            cur_id = next_id;
-            cur_dist = next_dist;
-            cur_elem = next_elem;
+            let layer = lc as usize;
+            loop {
+                let (_, layers_buf) = split_hnsw_node_raw(&cur_bytes, is_bit)?;
+                let Some(raw_nbs) = raw_layer_neighbors(layers_buf, layer)? else {
+                    break;
+                };
+                decode_neighbor_ids(raw_nbs, &mut nb_buf);
+                let mut improved = false;
+                for &nb_id in &nb_buf {
+                    let Some(nb_bytes) = ex.txn().get(&node_key_stack(self.idx_oid, nb_id))? else {
+                        continue;
+                    };
+                    let (nb_payload, _) = split_hnsw_node_raw(&nb_bytes, is_bit)?;
+                    let d = query.dist_to_raw(self.metric, nb_payload);
+                    if d < cur_dist {
+                        cur_dist = d;
+                        cur_id = nb_id;
+                        cur_bytes = nb_bytes;
+                        improved = true;
+                    }
+                }
+                if !improved {
+                    break;
+                }
+            }
+        }
+        // Seed local layer-0 neighbor cache for the entry node so first pop avoids a re-read.
+        let (_, entry_layers) = split_hnsw_node_raw(&cur_bytes, is_bit)?;
+        if let Some(raw_l0) = raw_layer_neighbors(entry_layers, 0)? {
+            let mut l0 = Vec::with_capacity(raw_l0.len() / 8);
+            decode_neighbor_ids(raw_l0, &mut l0);
+            self.node_l0_cache.insert(cur_id, l0);
         }
         self.visited.insert(cur_id);
         self.candidates.push(MinDist { dist: cur_dist, id: cur_id });
         Ok(())
+    }
+
+    fn next_batch_cached(&mut self) -> Result<Vec<u64>> {
+        let Some(graph) = self.cached_graph.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let query = self.query.as_ref().map_err(Clone::clone)?;
+
+        if self.mode == IterativeScan::Off {
+            let ef = self.ef;
+            let words = graph.rowids.len().div_ceil(64);
+            let out = HNSW_SCRATCH.with(|cell| {
+                let mut sc = cell.borrow_mut();
+                if sc.visited.len() < words {
+                    sc.visited.resize(words, 0);
+                }
+                sc.visited[..words].fill(0);
+                let HnswSearchScratch {
+                    visited,
+                    cands_f32,
+                    results_f32,
+                    cands_f64,
+                    results_f64,
+                } = &mut *sc;
+                let vis = &mut visited[..words];
+
+                if graph.flat_dim > 0 {
+                    let mut cur_idx = graph.entry_idx;
+                    let mut cur_key = graph.dist_f32_key(query, cur_idx);
+                    for lc in (1..=graph.max_level).rev() {
+                        let layer = lc as usize;
+                        loop {
+                            let Some(nbs) = graph.upper_neighbors(cur_idx, layer) else {
+                                break;
+                            };
+                            let mut improved = false;
+                            for &nb in nbs {
+                                let nb_idx = nb as usize;
+                                let k = graph.dist_f32_key(query, nb_idx);
+                                if k < cur_key {
+                                    cur_key = k;
+                                    cur_idx = nb_idx;
+                                    improved = true;
+                                }
+                            }
+                            if !improved {
+                                break;
+                            }
+                        }
+                    }
+                    cands_f32.clear();
+                    results_f32.clear();
+                    bitset_test_and_set(vis, cur_idx);
+                    cands_f32.push(MinDistF32 { key: cur_key, id: cur_idx as u32 });
+                    results_f32.push(MaxDistF32 { key: cur_key, id: cur_idx as u32 });
+                    while let Some(cur) = cands_f32.pop() {
+                        let worst = results_f32.peek().map_or(u32::MAX, |w| w.key);
+                        if cur.key > worst && results_f32.len() >= ef {
+                            break;
+                        }
+                        for &nb in graph.l0_neighbors(cur.id as usize) {
+                            let nb_idx = nb as usize;
+                            if !bitset_test_and_set(vis, nb_idx) {
+                                continue;
+                            }
+                            let k = graph.dist_f32_key(query, nb_idx);
+                            let worst = results_f32.peek().map_or(u32::MAX, |w| w.key);
+                            if results_f32.len() < ef || k < worst {
+                                cands_f32.push(MinDistF32 { key: k, id: nb });
+                                results_f32.push(MaxDistF32 { key: k, id: nb });
+                                if results_f32.len() > ef {
+                                    results_f32.pop();
+                                }
+                            }
+                        }
+                    }
+                    let mut out: Vec<(u32, u64)> = results_f32
+                        .drain()
+                        .map(|r| (r.key, graph.rowids[r.id as usize]))
+                        .collect();
+                    out.sort_unstable();
+                    out.into_iter().map(|(_, id)| id).collect::<Vec<u64>>()
+                } else {
+                    let mut cur_idx = graph.entry_idx;
+                    let mut cur_dist = graph.dist(query, cur_idx);
+                    for lc in (1..=graph.max_level).rev() {
+                        let layer = lc as usize;
+                        loop {
+                            let Some(nbs) = graph.upper_neighbors(cur_idx, layer) else {
+                                break;
+                            };
+                            let mut improved = false;
+                            for &nb in nbs {
+                                let nb_idx = nb as usize;
+                                let d = graph.dist(query, nb_idx);
+                                if d < cur_dist {
+                                    cur_dist = d;
+                                    cur_idx = nb_idx;
+                                    improved = true;
+                                }
+                            }
+                            if !improved {
+                                break;
+                            }
+                        }
+                    }
+                    cands_f64.clear();
+                    results_f64.clear();
+                    bitset_test_and_set(vis, cur_idx);
+                    cands_f64.push(MinDistIdx { dist: cur_dist, id: cur_idx });
+                    results_f64.push(MaxDistIdx { dist: cur_dist, id: cur_idx });
+                    while let Some(cur) = cands_f64.pop() {
+                        let worst = results_f64.peek().map_or(f64::INFINITY, |w| w.dist);
+                        if cur.dist > worst && results_f64.len() >= ef {
+                            break;
+                        }
+                        for &nb in graph.l0_neighbors(cur.id) {
+                            let nb_idx = nb as usize;
+                            if !bitset_test_and_set(vis, nb_idx) {
+                                continue;
+                            }
+                            let d = graph.dist(query, nb_idx);
+                            let worst = results_f64.peek().map_or(f64::INFINITY, |w| w.dist);
+                            if results_f64.len() < ef || d < worst {
+                                cands_f64.push(MinDistIdx { dist: d, id: nb_idx });
+                                results_f64.push(MaxDistIdx { dist: d, id: nb_idx });
+                                if results_f64.len() > ef {
+                                    results_f64.pop();
+                                }
+                            }
+                        }
+                    }
+                    let mut out: Vec<(f64, u64)> = results_f64
+                        .drain()
+                        .map(|r| (r.dist, graph.rowids[r.id]))
+                        .collect();
+                    out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    out.into_iter().map(|(_, id)| id).collect::<Vec<u64>>()
+                }
+            });
+            self.exhausted = true;
+            return Ok(out);
+        }
+
+        // Iterative scan (`relaxed_order` / `strict_order`): seamless best-first resumption.
+        let target = self.ef.min(MAX_SCAN_TUPLES.saturating_sub(self.scanned));
+        if target == 0 {
+            self.exhausted = true;
+            return Ok(Vec::new());
+        }
+        let mut batch: Vec<(f64, u64)> = Vec::with_capacity(target);
+        while batch.len() < target {
+            let Some(cur) = self.cached_candidates.pop() else {
+                self.exhausted = true;
+                break;
+            };
+            if bitset_test_and_set(&mut self.cached_emitted, cur.id) {
+                batch.push((cur.dist, graph.rowids[cur.id]));
+                self.scanned += 1;
+            }
+            for &nb in graph.l0_neighbors(cur.id) {
+                let nb_idx = nb as usize;
+                if !bitset_test_and_set(&mut self.cached_visited, nb_idx) {
+                    continue;
+                }
+                let d = graph.dist(query, nb_idx);
+                self.cached_candidates.push(MinDistIdx { dist: d, id: nb_idx });
+            }
+            if self.scanned >= MAX_SCAN_TUPLES {
+                self.exhausted = true;
+                break;
+            }
+        }
+        if self.cached_candidates.is_empty() {
+            self.exhausted = true;
+        }
+        batch.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        Ok(batch.into_iter().map(|(_, id)| id).collect())
     }
 
     /// Return the next batch of candidate rowids sorted by distance.
@@ -1707,6 +3044,9 @@ impl HnswSearch {
                 return Ok(Vec::new());
             }
         }
+        if self.cached_graph.is_some() {
+            return self.next_batch_cached();
+        }
         let query = self.query.as_ref().map_err(Clone::clone)?;
         let is_bit = self.metric.is_bit();
         let target = if self.mode == IterativeScan::Off {
@@ -1719,8 +3059,9 @@ impl HnswSearch {
             return Ok(Vec::new());
         }
 
-        // Best-first expansion over the layer-0 graph (supports seamless iterative resumption).
-        let mut batch: Vec<(f64, u64)> = Vec::new();
+        // Uncached best-first expansion over layer-0 graph (with local L0 cache to avoid re-reads).
+        let mut batch: Vec<(f64, u64)> = Vec::with_capacity(target);
+        let mut l0_scratch: Vec<u64> = Vec::with_capacity(64);
         while batch.len() < target {
             let Some(cur) = self.candidates.pop() else {
                 self.exhausted = true;
@@ -1730,32 +3071,45 @@ impl HnswSearch {
                 batch.push((cur.dist, cur.id));
                 self.scanned += 1;
             }
-            let Some(node) = load_hnsw_node(ex, self.idx_oid, cur.id, is_bit)? else {
-                continue;
+            let neighbors = if let Some(cached) = self.node_l0_cache.remove(&cur.id) {
+                l0_scratch = cached;
+                l0_scratch.as_slice()
+            } else {
+                let Some(bytes) = ex.txn().get(&node_key_stack(self.idx_oid, cur.id))? else {
+                    continue;
+                };
+                let (_, layers_buf) = split_hnsw_node_raw(&bytes, is_bit)?;
+                let Some(raw_l0) = raw_layer_neighbors(layers_buf, 0)? else {
+                    continue;
+                };
+                decode_neighbor_ids(raw_l0, &mut l0_scratch);
+                l0_scratch.as_slice()
             };
-            if let Some(neighbors) = node.neighbors.first() {
-                for &nb_id in neighbors {
-                    if !self.visited.insert(nb_id) {
-                        continue;
-                    }
-                    let Some(nb_node) = load_hnsw_node(ex, self.idx_oid, nb_id, is_bit)? else {
-                        continue;
-                    };
-                    let d = elem_distance(self.metric, query, &nb_node.elem);
-                    self.candidates.push(MinDist { dist: d, id: nb_id });
+            for &nb_id in neighbors {
+                if !self.visited.insert(nb_id) {
+                    continue;
                 }
+                let Some(nb_bytes) = ex.txn().get(&node_key_stack(self.idx_oid, nb_id))? else {
+                    continue;
+                };
+                let (nb_payload, nb_layers) = split_hnsw_node_raw(&nb_bytes, is_bit)?;
+                let d = query.dist_to_raw(self.metric, nb_payload);
+                if let Some(raw_l0) = raw_layer_neighbors(nb_layers, 0)? {
+                    let mut l0 = Vec::with_capacity(raw_l0.len() / 8);
+                    decode_neighbor_ids(raw_l0, &mut l0);
+                    self.node_l0_cache.insert(nb_id, l0);
+                }
+                self.candidates.push(MinDist { dist: d, id: nb_id });
             }
             if self.scanned >= MAX_SCAN_TUPLES {
                 self.exhausted = true;
                 break;
             }
         }
-        if self.mode == IterativeScan::Off {
-            self.exhausted = true;
-        } else if self.candidates.is_empty() {
+        if self.mode == IterativeScan::Off || self.candidates.is_empty() {
             self.exhausted = true;
         }
-        batch.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        batch.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         Ok(batch.into_iter().map(|(_, id)| id).collect())
     }
 }
