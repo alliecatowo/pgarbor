@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { teams } from "./teams.mjs";
 import { configured, loginOptions, login } from "./login.mjs";
 import { job, manage } from "./github.mjs";
 import { activity, beginActivity, finishActivity } from "./activity.mjs";
@@ -175,6 +176,7 @@ async function handle(request, env) {
     });
   }
   if (headers.get("x-workspace-owner") !== owner) return reject(409);
+  if (path === "/teams") return teams(request, env, owner, auth);
   if (path === "/initial-password" && request.method === "POST") {
     if (
       headers.get("content-type") !== "application/json" ||

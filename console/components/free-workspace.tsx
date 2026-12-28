@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { githubLogin } from "./github-login";
 import { AccountSecurity } from "./account-security";
+import { CloudTeams } from "./cloud-teams";
 import CloudSql, { execute } from "./cloud-sql";
 import Console from "./console";
 import { GithubAccess } from "./github-access";
@@ -554,6 +555,12 @@ export default function FreeWorkspace() {
                 before connecting workflows or deleting your account.
               </small>
             )}
+            <CloudTeams
+              key={"teams-" + user.owner}
+              owner={user.owner}
+              project={user.project}
+              disabled={busy}
+            />
             <AccountSecurity
               key={user.owner}
               owner={user.owner}
@@ -596,7 +603,7 @@ export default function FreeWorkspace() {
                   );
                   if (
                     !confirm(
-                      "Permanently delete this account and every cloud branch?",
+                      "Delete this account, your organization, memberships and every cloud branch? Existing teammate copies remain.",
                     )
                   )
                     return;

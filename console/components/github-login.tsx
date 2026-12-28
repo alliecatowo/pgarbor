@@ -87,7 +87,9 @@ export function LoginMethods({
             autoComplete="new-password"
           />
         </label>
-        <Button disabled={busy}>Set password</Button>
+        <Button type="submit" disabled={busy}>
+          Set password
+        </Button>
       </form>
     );
   if (!enabled) return null;
@@ -133,7 +135,7 @@ export function LoginMethods({
               autoComplete="current-password"
             />
           </label>
-          <Button disabled={busy}>
+          <Button type="submit" disabled={busy}>
             {linked ? "Confirm unlink" : "Continue to GitHub"}
           </Button>
         </form>
