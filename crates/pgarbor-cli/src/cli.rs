@@ -135,6 +135,29 @@ pub struct ServeOpts {
     /// Default `statement_timeout` for every session (PG duration syntax, e.g. `30s`).
     #[arg(long, value_name = "DURATION")]
     pub statement_timeout: Option<String>,
+    /// Bind a PGArbor streaming replication listener on `HOST:PORT` (port 0 picks a free port).
+    #[arg(long, value_name = "HOST:PORT")]
+    pub replication_listen: Option<String>,
+    /// Synchronous replication ack mode for `--replication-listen`.
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub replication_sync: Option<ReplicationSyncArg>,
+    /// Timeout (ms) when waiting for synchronous standby flush acknowledgment.
+    #[arg(long, default_value_t = 5000, value_name = "N")]
+    pub replication_sync_timeout_ms: u64,
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplicationSyncArg {
+    /// Acknowledge commits immediately after local durability.
+    Off,
+    /// Wait for at least one standby flush acknowledgment.
+    On,
+    /// Wait for at least one standby write/flush acknowledgment.
+    #[value(name = "remote_write")]
+    RemoteWrite,
+    /// Wait for at least one standby apply/flush acknowledgment.
+    #[value(name = "remote_apply")]
+    RemoteApply,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]

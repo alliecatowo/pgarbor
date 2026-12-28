@@ -86,7 +86,7 @@ pub enum TlsPolicy {
 
 /// Everything a [`crate::server::Server`] needs.
 // CONTRACT
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ServerConfig {
     /// The branch every connection of this listener is bound to (RFC 001 section 7).
     pub branch: String,
@@ -123,6 +123,34 @@ pub struct ServerConfig {
     /// Allow binding non-loopback TCP addresses (opt-in, needs a password policy).
     pub allow_nonloopback: bool,
     pub tcp_nodelay: bool,
+    /// Optional post-commit callback invoked with the durable `commit_seq` after a SQL commit.
+    pub on_commit: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+}
+
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("branch", &self.branch)
+            .field("branch_id", &self.branch_id)
+            .field("listen", &self.listen)
+            .field("auth", &self.auth)
+            .field("hba", &self.hba)
+            .field("tls", &self.tls)
+            .field("tls_identity", &self.tls_identity)
+            .field("max_connections", &self.max_connections)
+            .field("startup_timeout", &self.startup_timeout)
+            .field("idle_poll", &self.idle_poll)
+            .field("max_frame_bytes", &self.max_frame_bytes)
+            .field("unix_socket_mode", &self.unix_socket_mode)
+            .field("default_gucs", &self.default_gucs)
+            .field("command_line_gucs", &self.command_line_gucs)
+            .field("transcript", &self.transcript)
+            .field("shutdown_grace", &self.shutdown_grace)
+            .field("allow_nonloopback", &self.allow_nonloopback)
+            .field("tcp_nodelay", &self.tcp_nodelay)
+            .field("on_commit", &self.on_commit.is_some())
+            .finish()
+    }
 }
 
 impl ServerConfig {
@@ -147,6 +175,7 @@ impl ServerConfig {
             shutdown_grace: Duration::from_secs(5),
             allow_nonloopback: false,
             tcp_nodelay: true,
+            on_commit: None,
         }
     }
 

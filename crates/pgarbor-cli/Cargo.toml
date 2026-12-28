@@ -19,6 +19,7 @@ pgarbor-storage = { workspace = true }
 pgarbor-branches = { workspace = true }
 pgarbor = { workspace = true }
 pgarbor-wire = { workspace = true }
+pgarbor-repl = { workspace = true }
 clap = { workspace = true }
 clap_complete = { workspace = true }
 rustyline = { workspace = true }

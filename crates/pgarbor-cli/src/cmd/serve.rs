@@ -59,6 +59,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     let mut host = opts.host.clone();
     let mut max_connections = opts.max_connections;
     let mut max_prepared_transactions = opts.max_prepared_transactions;
+    let mut replication_listen = opts.replication_listen.clone();
     let branch_port_range = branch_port_range(&settings)?;
     for (name, value) in &settings {
         match name.to_ascii_lowercase().as_str() {
@@ -68,6 +69,9 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
             "max_prepared_transactions" => {
                 max_prepared_transactions =
                     value.parse().map_err(|_| CliError::internal("max_prepared_transactions out of range"))?;
+            }
+            "pgarbor.replication_listen" => {
+                replication_listen = Some(value.clone());
             }
             "listen_addresses" => {
                 if value == "*" || value.contains(',') {
@@ -206,13 +210,63 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
             crate::transcript_file::JsonlFileSink::open(path)?,
         )));
     }
+    if replication_listen.is_some() && opts.read_only {
+        return Err(CliError::refused(
+            "cannot enable --replication-listen on a --read-only server",
+        ));
+    }
+    let repl_cfg = if let Some(ref raw_addr) = replication_listen {
+        let (rhost, rport) = pgarbor_repl::parse_listen_addr(raw_addr)
+            .map_err(|e| CliError::refused(e.into_inner().message))?;
+        let sync_mode = match opts.replication_sync {
+            None | Some(crate::cli::ReplicationSyncArg::Off) => pgarbor_repl::SyncReplMode::Async,
+            Some(
+                crate::cli::ReplicationSyncArg::On
+                | crate::cli::ReplicationSyncArg::RemoteWrite
+                | crate::cli::ReplicationSyncArg::RemoteApply,
+            ) => pgarbor_repl::SyncReplMode::Sync {
+                min_standbys: 1,
+                timeout: std::time::Duration::from_millis(opts.replication_sync_timeout_ms),
+            },
+        };
+        Some(pgarbor_repl::ReplicationServerConfig {
+            host: rhost,
+            port: rport,
+            sync_mode,
+            ..pgarbor_repl::ReplicationServerConfig::default()
+        })
+    } else {
+        None
+    };
     cfg.validate()
         .map_err(|e| if e.is_unimplemented() { CliError::from(e) } else { CliError::refused(e.into_inner().message) })?;
     let listening = |port| crate::pid_file::Listening { port, socket_dir: opts.socket_dir.as_deref().and_then(|p| p.to_str()), host: &host };
     let pid_file = crate::pid_file::PidFile::create(&params.target.db_path, &listening(opts.port))?;
-    let server = pgarbor_wire::Server::start(db.clone(), cfg.clone())?;
+    let repl_server = match repl_cfg {
+        Some(rcfg) => {
+            let srv = pgarbor_repl::ReplicationServer::start(db.clone(), rcfg)?;
+            let hub = srv.hub();
+            cfg.on_commit = Some(std::sync::Arc::new(move |seq| {
+                hub.notify_primary_commit(seq);
+            }));
+            Some(srv)
+        }
+        None => None,
+    };
+    let server = match pgarbor_wire::Server::start(db.clone(), cfg.clone()) {
+        Ok(s) => s,
+        Err(err) => {
+            if let Some(repl) = repl_server {
+                let _ = repl.shutdown();
+            }
+            return Err(err.into());
+        }
+    };
     let addr = server.tcp_addr().ok_or_else(|| CliError::internal("server has no TCP listener"))?;
     pid_file.ready(&listening(addr.port()))?;
+    if let Some(ref repl) = repl_server {
+        ctx.info(&format!("pgarbor: replication listening on {}", repl.local_addr()));
+    }
     let url = if cfg.tls == pgarbor_wire::TlsPolicy::Optional {
         server.url("postgres", "postgres").replace("sslmode=disable", "sslmode=require")
     } else {
@@ -310,6 +364,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     }
     if let Some(c) = control { c.stop()?; }
     server.shutdown()?;
+    if let Some(repl) = repl_server { repl.shutdown()?; }
     if !opts.no_registry { crate::serve_registry::remove_info(&params.target.db_path)?; }
     pid_file.remove()?;
     db.close()?;
@@ -330,7 +385,9 @@ const SERVED_SERVER_SETTINGS: &[&str] = &[
     "max_connections",
     "max_prepared_transactions",
     "listen_addresses",
+    "wal_level",
     "pgarbor.branch_ports",
+    "pgarbor.replication_listen",
     "hba_file",
     "ssl",
     "ssl_cert_file",
@@ -364,6 +421,13 @@ fn command_line_settings(raw: &[String]) -> CliResult<Vec<(String, String)>> {
         if name.eq_ignore_ascii_case("pgarbor.branch_ports") {
             let range = pgarbor_branches::options::BranchPortRange::parse(value).map_err(CliError::from)?;
             out.push((name.to_string(), range.to_string()));
+            continue;
+        }
+        if name.eq_ignore_ascii_case("pgarbor.replication_listen") {
+            let (h, p) = pgarbor_repl::parse_listen_addr(value)
+                .map_err(|e| CliError::refused(e.into_inner().message))?;
+            let formatted = if h.contains(':') { format!("[{h}]:{p}") } else { format!("{h}:{p}") };
+            out.push((name.to_string(), formatted));
             continue;
         }
         table.apply_command_line(name, value)?;

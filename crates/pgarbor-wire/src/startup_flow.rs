@@ -30,8 +30,9 @@
 //!      truncated to 63 bytes;
 //!    * `application_name` (last wins; the full value is kept, the GUC layer validates it) ->
 //!      `StartupInfo::application_name`;
-//!    * `replication` present and not one of `false`, `off`, `no`, `0` (case-insensitive) -> FATAL
-//!      `0A000` `replication connections are not supported`;
+//!    * `replication` present: `false`/`off`/`no`/`0` (case-insensitive) -> normal SQL session;
+//!      `database` -> logical replication walsender (`ReplicationMode::Database`);
+//!      physical modes (`true`/`on`/`yes`/`1`) -> FATAL `0A000` `replication connections are not supported`;
 //!    * `options` (last wins) + remaining params + `ServerConfig::default_gucs` ->
 //!      `options_parse::build_startup_gucs`;
 //!    * `cancel_key_len = 4` when effective minor is 0 else `32` (`consts::CANCEL_KEY_LEN_*`).
@@ -68,6 +69,8 @@ pub struct StartupInfo {
     pub command_line_gucs: Vec<(String, String)>,
     /// 4 (protocol 3.0) or 32 (protocol 3.2).
     pub cancel_key_len: usize,
+    /// Whether this connection requested logical replication mode (`replication=database`).
+    pub replication: crate::repl_proto::ReplicationMode,
 }
 
 /// What `negotiate` decided.
@@ -160,9 +163,18 @@ pub fn negotiate(io: &mut ConnIo, shared: &Shared, deadline: Instant) -> WireRes
                     Some(s) if !s.is_empty() => truncate_name(s),
                     _ => user.clone(),
                 };
-                if last("replication").is_some_and(|value| !is_false(value)) {
-                    return send_fatal(io, PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "replication connections are not supported"));
-                }
+                let replication = match last("replication") {
+                    Some(value) => match crate::repl_proto::parse_replication_mode(value) {
+                        Ok(mode) => mode,
+                        Err(err) => {
+                            if err.is_unimplemented() {
+                                return send_fatal(io, PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "replication connections are not supported"));
+                            }
+                            return send_fatal(io, err);
+                        }
+                    },
+                    None => crate::repl_proto::ReplicationMode::False,
+                };
                 let options = last("options").unwrap_or("");
                 let startup_gucs = match options_parse::build_startup_gucs(&shared.config.default_gucs, &params, options) {
                     Ok(gucs) => gucs,
@@ -188,6 +200,7 @@ pub fn negotiate(io: &mut ConnIo, shared: &Shared, deadline: Instant) -> WireRes
                         settings
                     },
                     cancel_key_len: if effective_minor == 0 { CANCEL_KEY_LEN_3_0 } else { CANCEL_KEY_LEN_3_2 },
+                    replication,
                 }));
             }
         }
@@ -219,6 +232,7 @@ fn truncate_name(value: &str) -> String {
     value[..end].to_owned()
 }
 
+#[cfg(test)]
 fn is_false(value: &str) -> bool {
     ["false", "off", "no", "0"].iter().any(|false_value| value.eq_ignore_ascii_case(false_value))
 }

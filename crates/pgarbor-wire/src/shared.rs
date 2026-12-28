@@ -6,6 +6,7 @@ use pgarbor::Database;
 
 use crate::config::ServerConfig;
 use crate::limits::ConnGate;
+use crate::logical_repl::LogicalReplHub;
 use crate::registry::ConnRegistry;
 
 /// Everything a connection needs (module docs). Created once per [`crate::server::Server`].
@@ -19,6 +20,8 @@ pub struct Shared {
     /// Established sessions; capacity `max_connections`.
     pub sessions: Arc<ConnGate>,
     pub registry: Arc<ConnRegistry>,
+    /// In-process PG v3 logical replication hub (`replication=database` + `pgoutput`).
+    pub logical_repl: Arc<LogicalReplHub>,
     next_conn_id: AtomicU64,
     /// Random per-process secret used to derive the salt of mock SCRAM exchanges for unknown roles.
     pub mock_secret: [u8; 32],
@@ -36,6 +39,7 @@ impl Shared {
             threads: ConnGate::new(max.saturating_mul(2).saturating_add(16)),
             sessions: ConnGate::new(max),
             registry: ConnRegistry::new(),
+            logical_repl: LogicalReplHub::new(),
             next_conn_id: AtomicU64::new(1),
             mock_secret,
         })
@@ -45,6 +49,7 @@ impl Shared {
     }
     pub fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
+        self.logical_repl.notify_all();
     }
     /// Next connection id (starts at 1).
     pub fn next_conn_id(&self) -> u64 {
