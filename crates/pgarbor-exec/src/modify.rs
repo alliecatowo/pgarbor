@@ -36,6 +36,7 @@
 //! A target with inheritance members reads an `Append` of such scans, each under a projection to the target's
 //! layout, or the only one that pruning left: `EpqPolicy::members` has the quals of each member.
 //! MERGE tests a changed row, of the target or a member, with its own join condition (`lock_merge_target`).
+use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 
@@ -236,10 +237,41 @@ impl SmallSeen {
     }
 }
 
+/// Inline list of statement trigger events (at most 3: INSERT, UPDATE, DELETE).
+struct StatementEvents {
+    items: [(TriggerEvent, Vec<i16>); 3],
+    len: usize,
+}
+
+impl Default for StatementEvents {
+    fn default() -> Self {
+        Self {
+            items: [
+                (TriggerEvent::Insert, Vec::new()),
+                (TriggerEvent::Update, Vec::new()),
+                (TriggerEvent::Delete, Vec::new()),
+            ],
+            len: 0,
+        }
+    }
+}
+
+impl StatementEvents {
+    fn push(&mut self, event: TriggerEvent, updated: Vec<i16>) {
+        if self.len < self.items.len() {
+            self.items[self.len] = (event, updated);
+            self.len += 1;
+        }
+    }
+    fn as_slice(&self) -> &[(TriggerEvent, Vec<i16>)] {
+        &self.items[..self.len]
+    }
+}
+
 /// A statement between its first and its last input row.
 struct Progress {
     td: Rc<TableDesc>,
-    events: Vec<(TriggerEvent, Vec<i16>)>,
+    events: StatementEvents,
     input_rows: std::vec::IntoIter<Row>,
     count: u64,
     seen: SmallSeen,
@@ -289,22 +321,22 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
     if b.cx.se.env.snapshot().relation(oid).is_some_and(|r| r.is_virtual() || r.kind == RelKind::Toast) {
         return crate::catalog_update::build(n, b);
     }
-    let (command, mode, columns): (&str, u32, Vec<i16>) = match n.op {
+    let (command, mode, columns): (&str, u32, Cow<'_, [i16]>) = match n.op {
         ModifyOp::Insert => {
             let spec = n
                 .insert
                 .as_ref()
                 .ok_or_else(|| PgError::internal("INSERT ModifyTable without an insert spec"))?;
-            ("INSERT", acl_mode::INSERT, spec.columns.clone())
+            ("INSERT", acl_mode::INSERT, Cow::Borrowed(&spec.columns))
         }
         ModifyOp::Update => {
             let spec = n
                 .update
                 .as_ref()
                 .ok_or_else(|| PgError::internal("UPDATE ModifyTable without an update spec"))?;
-            ("UPDATE", acl_mode::UPDATE, spec.assignments.iter().map(|(attnum, _)| *attnum).collect())
+            ("UPDATE", acl_mode::UPDATE, Cow::Owned(spec.assignments.iter().map(|(attnum, _)| *attnum).collect()))
         }
-        ModifyOp::Delete => ("DELETE", acl_mode::DELETE, Vec::new()),
+        ModifyOp::Delete => ("DELETE", acl_mode::DELETE, Cow::Borrowed(&[])),
         ModifyOp::Merge => {
             let spec = n.merge.as_ref().ok_or_else(|| PgError::internal("MERGE ModifyTable without a merge spec"))?;
             for a in &spec.actions {
@@ -322,7 +354,7 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
                     MergePlanActionKind::DoNothing => {}
                 }
             }
-            ("MERGE", 0, Vec::new())
+            ("MERGE", 0, Cow::Borrowed(&[]))
         }
     };
     if n.op != ModifyOp::Insert && n.rowid_slot.is_none() {
@@ -382,7 +414,7 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
         policy.join = join.map(Rc::new);
     }
     // Anything else in the input row, a joined table's columns say, belongs to the version that was read.
-    if n.input.width() != b.table_desc(oid)?.ncols() + 1 + policy.system.len() {
+    if !policy.members.is_empty() && n.input.width() != b.table_desc(oid)?.ncols() + 1 + policy.system.len() {
         policy.members.clear();
     }
     let is_full_table_seq_scan = matches!(
@@ -425,21 +457,21 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
 impl ModifyTableOp {
     /// The events whose statement triggers this command fires, in BEFORE order (AFTER is reversed),
     /// with the columns each UPDATE assigns.
-    fn statement_events(&self) -> Result<Vec<(TriggerEvent, Vec<i16>)>> {
-        Ok(match self.op {
+    fn statement_events(&self) -> Result<StatementEvents> {
+        let mut events = StatementEvents::default();
+        match self.op {
             ModifyOp::Insert => {
-                let mut events = vec![(TriggerEvent::Insert, Vec::new())];
+                events.push(TriggerEvent::Insert, Vec::new());
                 let conflict = self.insert.as_ref().and_then(|s| s.on_conflict.as_ref());
                 if let Some(ConflictPlanAction::DoUpdate { assignments, .. }) = conflict.map(|c| &c.action) {
-                    events.push((TriggerEvent::Update, assignments.iter().map(|(a, _)| *a).collect()));
+                    events.push(TriggerEvent::Update, assignments.iter().map(|(a, _)| *a).collect());
                 }
-                events
             }
             ModifyOp::Update => {
                 let updated = self.update.as_ref().map(dml_update::trigger_columns).unwrap_or_default();
-                vec![(TriggerEvent::Update, updated)]
+                events.push(TriggerEvent::Update, updated);
             }
-            ModifyOp::Delete => vec![(TriggerEvent::Delete, Vec::new())],
+            ModifyOp::Delete => events.push(TriggerEvent::Delete, Vec::new()),
             ModifyOp::Merge => {
                 // PG fires one statement trigger per kind of WHEN action the MERGE contains, whether or
                 // not any row matches, in INSERT, UPDATE, DELETE order. DO NOTHING fires nothing.
@@ -461,19 +493,18 @@ impl ModifyTableOp {
                         MergePlanActionKind::DoNothing => {}
                     }
                 }
-                let mut events = Vec::new();
                 if has_insert {
-                    events.push((TriggerEvent::Insert, Vec::new()));
+                    events.push(TriggerEvent::Insert, Vec::new());
                 }
                 if has_update {
-                    events.push((TriggerEvent::Update, updated));
+                    events.push(TriggerEvent::Update, updated);
                 }
                 if has_delete {
-                    events.push((TriggerEvent::Delete, Vec::new()));
+                    events.push(TriggerEvent::Delete, Vec::new());
                 }
-                events
             }
-        })
+        }
+        Ok(events)
     }
 
     /// Attempt an O(log N) table-wide bulk DELETE via `RangeDelete` without decoding tuples or
@@ -574,7 +605,7 @@ impl ModifyTableOp {
         let td = table_desc(&*ex.cx, oid)?;
 
         let events = self.statement_events()?;
-        for (event, updated) in &events {
+        for (event, updated) in events.as_slice() {
             crate::triggers::before_statement_once(ex.cx, oid, *event, updated)?;
         }
 
@@ -608,11 +639,17 @@ impl ModifyTableOp {
         if !pull {
             while let Some(row) = self.input.next(ex)? {
                 ex.tick(&mut ticks)?;
+                let after_len = ex.cx.stmt.after.len();
+                if !marks.is_empty() || after_len > queued {
+                    if marks.is_empty() {
+                        marks.resize(input_rows.len(), queued);
+                    }
+                    marks.push(after_len);
+                }
                 input_rows.push(row);
-                marks.push(ex.cx.stmt.after.len());
             }
         }
-        let order = (ex.cx.stmt.after.len() > queued).then(|| EventOrder { marks: marks.into_iter(), moved: 0 });
+        let order = (!marks.is_empty()).then(|| EventOrder { marks: marks.into_iter(), moved: 0 });
 
         if self.op == ModifyOp::Insert
             && !pull
@@ -858,7 +895,7 @@ impl ModifyTableOp {
     }
 
     fn finish(&mut self, ex: &mut Executor, p: &Progress) -> Result<()> {
-        for (event, updated) in p.events.iter().rev() {
+        for (event, updated) in p.events.as_slice().iter().rev() {
             crate::triggers::queue_after_statement(ex.cx, self.target.table.oid, *event, updated)?;
         }
         self.affected = p.count;
@@ -905,7 +942,7 @@ impl ModifyTableOp {
                 out.extend(assignments.iter().map(|(attnum, _)| *attnum));
             }
         }
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.insert.as_ref().map_or(0, |s| s.columns.len()));
         let mut updates: Vec<&UpdateSpec> = self.update.iter().collect();
         if let Some(spec) = &self.insert {
             insert(spec, &mut out);

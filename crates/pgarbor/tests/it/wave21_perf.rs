@@ -78,3 +78,40 @@ fn pure_dml_then_ddl_preserves_committed_catalog_checks() {
     let count = s.query("SELECT count(*) FROM w21_dml", &[]).unwrap();
     assert_eq!(count.rows(), &[vec![Datum::Int8(1)]]);
 }
+
+#[test]
+fn alter_foreign_table_guard_and_plain_insert_fast_path() {
+    let db = Database::in_memory().unwrap();
+    let mut s = db.session("main", SessionOptions::default()).unwrap();
+    s.simple_query(
+        "CREATE TABLE w22_plain (id int primary key, v text);
+         CREATE TABLE w22_ident (id int generated always as identity, v text);
+         INSERT INTO w22_plain VALUES (1, 'a'), (2, 'b');
+         INSERT INTO w22_ident (id, v) OVERRIDING USER VALUE VALUES (99, 'u');
+         INSERT INTO w22_ident (id, v) OVERRIDING SYSTEM VALUE VALUES (42, 's');
+         INSERT INTO w22_ident VALUES (DEFAULT, 'd');",
+    )
+    .unwrap();
+    let err = s.simple_query("INSERT INTO w22_ident VALUES (7, 'bad')").unwrap_err();
+    assert_eq!(err.sqlstate.code(), "428C9");
+    let rows = s.query("SELECT id, v FROM w22_ident ORDER BY v", &[]).unwrap();
+    assert_eq!(
+        rows.rows(),
+        &[
+            vec![Datum::Int4(2), Datum::Text("d".into())],
+            vec![Datum::Int4(42), Datum::Text("s".into())],
+            vec![Datum::Int4(1), Datum::Text("u".into())],
+        ]
+    );
+
+    // Every ALTER FOREIGN TABLE variant handled by require_foreign_table still fires 42809 on a regular table.
+    for sql in [
+        "ALTER FOREIGN TABLE w22_plain ADD COLUMN extra int",
+        "ALTER FOREIGN TABLE w22_plain RENAME TO w22_plain2",
+        "ALTER FOREIGN TABLE w22_plain SET SCHEMA public",
+        "ALTER FOREIGN TABLE w22_plain OWNER TO postgres",
+    ] {
+        let err = s.simple_query(sql).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "42809", "expected 42809 for {sql}, got {err:?}");
+    }
+}
