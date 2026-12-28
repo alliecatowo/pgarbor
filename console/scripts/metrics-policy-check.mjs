@@ -52,6 +52,9 @@ for (let i = 1; i <= 20; i++)
 const body = await (await read()).text();
 assert.doesNotMatch(body, /alice|bob|Private|Other|pgam_/);
 for (const [key, value] of Object.entries({
+  backup_configured: 0,
+  backup_overdue: 0,
+  backup_stalled: 0,
   requests_15m: 21,
   failed_15m: 0,
   unconfirmed_15m: 1,
@@ -72,6 +75,32 @@ const full = await (await read()).text();
 assert.match(full, /pgarbor_cloud_window_full 1\n/);
 assert.match(full, /pgarbor_cloud_failed_15m 240\n/);
 assert.doesNotMatch(full, /compute_p95/);
+assert.doesNotMatch(full, /backup_expiry_seconds|backup_confirmed_seconds/);
+const checkBackup = async (overdue, stalled) => {
+  db.exec("UPDATE metrics_key SET last_read=NULL");
+  const text = await (await read()).text();
+  assert.match(text, /pgarbor_cloud_backup_configured 1\n/);
+  assert.match(text, /pgarbor_cloud_backup_expiry_seconds [1-9][0-9]+\n/);
+  assert.ok(text.includes("pgarbor_cloud_backup_overdue " + overdue + "\n"));
+  assert.ok(text.includes("pgarbor_cloud_backup_stalled " + stalled + "\n"));
+  assert.doesNotMatch(text, /Private|Secret|recipient|alice|bob/);
+  return text;
+};
+db.exec(
+  "INSERT INTO github_backup(owner,id,repository,repository_id,repository_owner_id,recipient) VALUES('alice','Private','Secret','1','2','recipient')",
+);
+await checkBackup(0, 0);
+db.exec("UPDATE github_backup SET expires=expires-130000");
+await checkBackup(1, 0);
+db.exec(
+  "UPDATE github_backup SET attempted=unixepoch()-1200,confirmed=unixepoch()-86400",
+);
+assert.match(
+  await checkBackup(0, 1),
+  /pgarbor_cloud_backup_confirmed_seconds [1-9][0-9]+\n/,
+);
+db.exec("UPDATE github_backup SET confirmed=unixepoch()");
+await checkBackup(0, 0);
 db.exec("UPDATE metrics_key SET expires=unixepoch()");
 assert.equal((await read()).status, 401);
 assert.equal((await issue("test")).status, 200);

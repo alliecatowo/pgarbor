@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { createHash } from "node:crypto";
 import { Encrypter } from "age-encryption";
 import {
   confirmPassword,
@@ -12,7 +13,7 @@ export async function manageBackup(request, db, owner, auth) {
   if (request.method === "GET") {
     const backup = await db
       .prepare(
-        "SELECT id,repository,recipient,expires,attempted,exported,revision,run_id,unixepoch() AS checked FROM github_backup WHERE owner=?",
+        "SELECT id,repository,recipient,expires,attempted,exported,revision,run_id,checked,overdue,stalled,confirmed,confirmed_revision,confirmed_run,confirmed_digest,artifact FROM backup_health WHERE owner=?",
       )
       .bind(owner)
       .first();
@@ -76,7 +77,17 @@ export async function exportBackup(request, env) {
   )
     return empty(403);
   const input = await request.json().catch(() => null);
-  if (!uuid(input?.connection) || Object.keys(input).length !== 1)
+  const confirming = input?.artifact !== undefined;
+  if (
+    !uuid(input?.connection) ||
+    (confirming
+      ? Object.keys(input).length !== 3 ||
+        typeof input.artifact !== "string" ||
+        !/^[1-9][0-9]{0,19}$/.test(input.artifact) ||
+        typeof input.sha256 !== "string" ||
+        !/^[a-f0-9]{64}$/.test(input.sha256)
+      : Object.keys(input).length !== 1)
+  )
     return empty(400);
   const db = env.DB;
   const rule = await db
@@ -85,13 +96,25 @@ export async function exportBackup(request, env) {
     .first();
   if (!rule) return empty(403);
   const proof = await verifyJob(bearer.slice(7), rule, env.ORIGIN, undefined, {
-    backup: true,
+    backup: confirming ? "confirm" : true,
   });
   if (!proof) return empty(403);
+  if (confirming) {
+    const receipt = await db
+      .prepare(
+        `UPDATE github_backup SET confirmed=unixepoch(),confirmed_revision=revision,
+      confirmed_run=run_id,artifact=?,confirmed_digest=pending_digest,pending_digest=NULL
+      WHERE id=? AND expires>unixepoch() AND run_id=? AND run_attempt=? AND pending_digest=?
+      AND attempted<=exported AND exported>unixepoch()-900 RETURNING id`,
+      )
+      .bind(input.artifact, rule.id, proof.run, proof.attempt, input.sha256)
+      .first();
+    return empty(receipt ? 204 : 409);
+  }
   // The atomic cooldown outlasts the maximum 600-second token lifetime.
   const claimed = await db
     .prepare(
-      "UPDATE github_backup SET attempted=unixepoch() WHERE id=? AND expires>unixepoch() AND (attempted IS NULL OR attempted<=unixepoch()-900) RETURNING attempted",
+      "UPDATE github_backup SET attempted=unixepoch(),pending_digest=NULL WHERE id=? AND expires>unixepoch() AND (attempted IS NULL OR attempted<=unixepoch()-900) RETURNING attempted",
     )
     .bind(rule.id)
     .first();
@@ -108,9 +131,16 @@ export async function exportBackup(request, env) {
   const bytes = await writer.encrypt(new Uint8Array(row.image));
   const accepted = await db
     .prepare(
-      "UPDATE github_backup SET exported=unixepoch(),revision=?,run_id=? WHERE id=? AND attempted=? AND expires>unixepoch() RETURNING id",
+      "UPDATE github_backup SET exported=unixepoch(),revision=?,run_id=?,run_attempt=?,pending_digest=? WHERE id=? AND attempted=? AND expires>unixepoch() RETURNING id",
     )
-    .bind(row.revision, proof.run, rule.id, claimed.attempted)
+    .bind(
+      row.revision,
+      proof.run,
+      proof.attempt,
+      createHash("sha256").update(bytes).digest("hex"),
+      rule.id,
+      claimed.attempted,
+    )
     .first();
   if (!accepted) return empty(409);
   return new Response(bytes, {

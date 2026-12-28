@@ -17,7 +17,8 @@ const env = {
   TEST_DIR: dir,
   GF_SECURITY_ADMIN_PASSWORD: "unused",
 };
-async function check(slack) {
+async function check(slack, backup = false) {
+  const alert = backup ? "PGArborBackupMissing" : "PGArborRepeatedFailures";
   const name = "pgarbor-alert-" + randomBytes(6).toString("hex");
   const files = ["compose", "notify", ...(slack ? ["slack"] : []), "test"];
   const compose = (...args) =>
@@ -30,7 +31,12 @@ async function check(slack) {
         ...files.flatMap((f) => ["-f", f + ".yml"]),
         ...args,
       ],
-      { cwd, env, encoding: "utf8", stdio: "pipe" },
+      {
+        cwd,
+        env: { ...env, BACKUP_TEST: backup ? "1" : "0" },
+        encoding: "utf8",
+        stdio: "pipe",
+      },
     );
   const config = JSON.parse(compose("config", "--format", "json"));
   for (const n of Object.values(config.networks))
@@ -58,17 +64,18 @@ async function check(slack) {
           const [card] = body.attachments;
           assert.equal(
             card.title,
-            "PGArbor · " + status.toUpperCase() + " · PGArborRepeatedFailures",
+            "PGArbor · " + status.toUpperCase() + " · " + alert,
           );
-          assert.match(card.text, /Five or more/);
+          assert.match(card.text, backup ? /Backup upload/ : /Five or more/);
           assert.equal(card.title_link, "https://pgarbor.vercel.app/console");
         } else {
-          assert.equal(body.groupLabels.alertname, "PGArborRepeatedFailures");
+          assert.equal(body.groupLabels.alertname, alert);
           assert.equal(body.status, status);
         }
       });
       console.log(
         slack ? "Slack" : "Webhook",
+        alert,
         "firing, retry and resolved passed",
       );
       return;
@@ -104,7 +111,12 @@ try {
     dir + "/alerts.yml",
     readFileSync(cwd + "alerts.yml", "utf8").replaceAll("for: 1m", "for: 2s"),
   );
-  await Promise.allSettled([check(true), check(false)]).then((results) => {
+  await Promise.allSettled([
+    check(true),
+    check(false),
+    check(true, true),
+    check(false, true),
+  ]).then((results) => {
     for (const r of results) if (r.status === "rejected") throw r.reason;
   });
 } finally {

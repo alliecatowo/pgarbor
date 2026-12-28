@@ -122,6 +122,7 @@ export async function verifyJob(
     (backup ? "backup" : check ? "check" : preview ? "preview" : "query") +
     "#" +
     rule.id +
+    (backup === "confirm" ? "/confirm" : "") +
     (check
       ? "/" + check.number + "/" + check.preview + "/" + check.revision
       : "");
@@ -182,7 +183,7 @@ export async function verifyJob(
       p.exp - p.iat > 600
     )
       return;
-    return { id: p.jti, expires: p.exp, run: p.run_id };
+    return { id: p.jti, expires: p.exp, run: p.run_id, attempt: p.run_attempt };
   } catch {
     return;
   }

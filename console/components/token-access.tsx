@@ -149,8 +149,9 @@ export default function TokenAccess({
             </p>
           ) : (
             <p>
-              Send project health and account usage to Prometheus, Grafana or
-              OpenTelemetry. Tokens last 30 days. Keep two during rotation.
+              Send project health, backup timing and account usage to
+              Prometheus, Grafana or OpenTelemetry. Tokens last 30 days. Keep
+              two during rotation.
             </p>
           )}
           <div className="rounded-lg bg-muted p-3 break-all text-xs">

@@ -197,8 +197,41 @@ try {
         throw Error("Use the production origin for a GitHub delivery drill");
       const { checkArchive } = await import("./archive-delivery.mjs");
       encrypted = await checkArchive(active.id, key, data, status);
+      const latest = await status();
+      const issued = await api.post("/api/free/metrics/access", {
+        headers,
+        data: { password },
+      });
+      expect(issued.status()).toBe(200);
+      const { token } = await issued.json();
+      const report = await fetch(baseURL + "/api/free/metrics", {
+        headers: { authorization: "Bearer " + token },
+        redirect: "error",
+      });
+      expect(report.status).toBe(200);
+      const metrics = await report.text();
+      for (const [k, v] of Object.entries({
+        configured: 1,
+        stalled: 0,
+        overdue: 0,
+        confirmed_seconds: latest.confirmed,
+        expiry_seconds: latest.expires,
+      }))
+        expect(
+          metrics.includes("pgarbor_cloud_backup_" + k + " " + v + "\n"),
+        ).toBe(true);
+      for (const value of [
+        latest.artifact,
+        latest.repository,
+        latest.confirmed_digest,
+        latest.recipient,
+      ])
+        expect(metrics.includes(value)).toBe(false);
+      console.log("Confirmed backup timing and metrics privacy passed");
       await click("Refresh backup status");
-      await expect(page.getByText(/Verify artifact/)).toBeVisible();
+      await expect(page.getByText(/Upload confirmed/)).toBeVisible({
+        timeout: 15000,
+      });
     }
     await click("Revoke backup access");
     await expect(page.getByLabel("Backup repository ID")).toBeVisible();

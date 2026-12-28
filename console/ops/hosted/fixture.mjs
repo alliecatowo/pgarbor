@@ -7,6 +7,10 @@ createServer(async (req, res) => {
     req.headers.authorization === "Bearer sample-only"
   ) {
     res.writeHead(200, { "content-type": "text/plain; version=0.0.4" });
+    if (process.env.BACKUP_TEST === "1")
+      return res.end(
+        "pgarbor_cloud_backup_stalled " + (attempts < 2 ? 1 : 0) + "\n",
+      );
     return res.end("pgarbor_cloud_failed_15m " + (attempts < 2 ? 5 : 0) + "\n");
   }
   if (req.method !== "POST" || req.url !== "/alerts")
