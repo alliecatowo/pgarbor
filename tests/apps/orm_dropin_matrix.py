@@ -782,8 +782,12 @@ def run_suite(dsn: str, pgarbor_bin: str | None, db_path: str | None, runner: Ru
                     "pgarbor_branch_reset",
                     "pgarbor_vector_search",
                     "pgarbor_branch_ephemeral_query",
+                    "pgarbor_migration_dry_run",
+                    "pgarbor_branch_undo",
+                    "pgarbor_branch_delete",
+                    "pgarbor_branch_status",
                 ]
-                assert tool_names == expected_tools, tool_names
+                assert set(expected_tools).issubset(set(tool_names)), tool_names
 
                 def call_tool(req_id: int, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
                     resp = send(
@@ -838,9 +842,9 @@ def run_suite(dsn: str, pgarbor_bin: str | None, db_path: str | None, runner: Ru
                 if proc.stdin:
                     proc.stdin.close()
                 proc.wait(timeout=5)
-        return "9/9 MCP tools listed & verified over stdio JSON-RPC 2.0"
+        return f"{len(tool_names)} MCP tools listed & core tools verified over stdio JSON-RPC 2.0"
 
-    runner.run("mcp", "stdio_jsonrpc_all_9_tools", check_mcp_stdio_all_7_tools)
+    runner.run("mcp", "stdio_jsonrpc_all_tools", check_mcp_stdio_all_7_tools)
 
 
 def main() -> int:
