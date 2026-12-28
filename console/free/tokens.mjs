@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { lookupVercel, validVercel, verifyVercel } from "./vercel.mjs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 const empty = (status) => new Response(null, { status });
 export const hash = (value) => createHash("sha256").update(value).digest("hex");
@@ -11,17 +12,21 @@ export async function manageTokens(request, env, owner, auth, kind) {
   const sql = (text, ...args) => env.DB.prepare(text).bind(...args);
   const list = scoped
     ? sql(
-        `SELECT k.id,k.expires,k.last_read,k.writable FROM preview_sql_key k
+        `SELECT k.id,k.expires,k.last_read,k.writable,k.vercel FROM preview_sql_key k
     JOIN live_preview p ON p.id=k.preview WHERE p.owner=? AND k.preview=? AND k.expires>unixepoch() ORDER BY k.expires,k.id`,
         owner,
         preview,
       )
     : sql(
-        `SELECT id,expires,last_read${app ? ",writable" : ""} FROM ${table} WHERE owner=? AND expires>unixepoch() ORDER BY expires,id`,
+        `SELECT id,expires,last_read${app ? ",writable,vercel" : ""} FROM ${table} WHERE owner=? AND expires>unixepoch() ORDER BY expires,id`,
         owner,
       );
+  const present = (rows) =>
+    rows.map(({ vercel, ...rest }) =>
+      vercel ? { ...rest, vercel: JSON.parse(vercel) } : rest,
+    );
   if (request.method === "GET")
-    return Response.json({ keys: (await list.all()).results });
+    return Response.json({ keys: present((await list.all()).results) });
   if (request.headers.get("content-type") !== "application/json")
     return empty(415);
   const body = await request.json().catch(() => null);
@@ -48,6 +53,8 @@ export async function manageTokens(request, env, owner, auth, kind) {
     typeof body?.password !== "string" ||
     !body.password ||
     body.password.length > 128 ||
+    (body.vercel !== undefined &&
+      (!app || !validVercel(body.vercel, scoped))) ||
     (app && typeof body.writable !== "boolean")
   )
     return empty(400);
@@ -65,8 +72,12 @@ export async function manageTokens(request, env, owner, auth, kind) {
   } catch {
     return empty(403);
   }
-  const token = (app ? "pgas_" : "pgam_") + randomBytes(32).toString("hex");
+  const token = body.vercel
+    ? undefined
+    : (app ? "pgas_" : "pgam_") + randomBytes(32).toString("hex");
   const id = randomUUID();
+  const digest = token ? hash(token) : "vercel:" + id;
+  const rule = body.vercel ? JSON.stringify(body.vercel) : null;
   const statements = scoped
     ? [
         sql(
@@ -77,12 +88,13 @@ export async function manageTokens(request, env, owner, auth, kind) {
           preview,
         ),
         sql(
-          `INSERT INTO preview_sql_key(id,preview,digest,writable,expires)
-      SELECT ?,id,?,?,min(expires,unixepoch()+86400) FROM live_preview
+          `INSERT INTO preview_sql_key(id,preview,digest,writable,vercel,expires)
+      SELECT ?,id,?,?,?,min(expires,unixepoch()+86400) FROM live_preview
       WHERE owner=? AND id=? AND revision=? AND (SELECT count(*) FROM preview_sql_key WHERE preview=?)<2 RETURNING id`,
           id,
-          hash(token),
+          digest,
           Number(body.writable),
+          rule,
           owner,
           preview,
           revision,
@@ -96,12 +108,12 @@ export async function manageTokens(request, env, owner, auth, kind) {
           owner,
         ),
         sql(
-          `INSERT INTO ${table}(id,owner,digest${app ? ",writable" : ""})
-      SELECT ?,owner,?${app ? ",?" : ""} FROM workspace WHERE owner=? AND revision=?
+          `INSERT INTO ${table}(id,owner,digest${app ? ",writable,vercel,expires" : ""})
+      SELECT ?,owner,?${app ? ",?,?,unixepoch()+?" : ""} FROM workspace WHERE owner=? AND revision=?
       AND (SELECT count(*) FROM ${table} WHERE owner=?)<2 RETURNING id`,
           id,
-          hash(token),
-          ...(app ? [Number(body.writable)] : []),
+          digest,
+          ...(app ? [Number(body.writable), rule, rule ? 2592000 : 86400] : []),
           owner,
           revision,
           owner,
@@ -111,7 +123,7 @@ export async function manageTokens(request, env, owner, auth, kind) {
   const [, created, keys] = await env.DB.batch(statements);
   if (!created.results.length) return empty(409);
   return Response.json(
-    { id, token, keys: keys.results },
+    { id, token, keys: present(keys.results) },
     { headers: { "cache-control": "private, no-store" } },
   );
 }
@@ -125,7 +137,13 @@ export async function appQuery(request, env, query, attribute) {
   )
     return empty(403);
   const bearer = request.headers.get("authorization");
-  if (!/^Bearer pgas_[a-f0-9]{64}$/.test(bearer)) return empty(401);
+  if (!bearer?.startsWith("Bearer ") || bearer.length > 16384)
+    return empty(401);
+  const token = bearer.slice(7);
+  const digest = /^pgas_[a-f0-9]{64}$/.test(token)
+    ? hash(token)
+    : lookupVercel(token, env.ORIGIN);
+  if (!digest) return empty(401);
   if (
     request.headers.get("content-type")?.split(";")[0].trim() !==
     "application/json"
@@ -156,11 +174,16 @@ export async function appQuery(request, env, query, attribute) {
   )
     return empty(400);
   const key = await env.DB.prepare(
-    `SELECT id,owner,writable,revision,preview FROM active_sql_key WHERE digest=?`,
+    `SELECT id,owner,writable,revision,preview,vercel FROM active_sql_key WHERE digest=?`,
   )
-    .bind(hash(bearer.slice(7)))
+    .bind(digest)
     .first();
-  if (!key) return empty(401);
+  if (
+    !key ||
+    (digest.startsWith("vercel:") &&
+      !(await verifyVercel(token, env.ORIGIN, key)))
+  )
+    return empty(401);
   if (input.save && !key.writable) return empty(403);
   if (input.revision !== undefined && input.revision !== key.revision)
     return empty(409);

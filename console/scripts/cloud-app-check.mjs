@@ -5,9 +5,18 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
     page.getByRole("button", { name: text, exact: true }).click();
   await click("Connect an app");
   const issue = async (writable) => {
-    if (writable) await page.getByLabel(/Allow saves/).check();
-    await page.getByLabel("SQL token password").fill(password);
-    await click("Create SQL token");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (writable) await page.getByLabel(/Allow saves/).check();
+      await page.getByLabel("SQL token password").fill(password);
+      const result = page.waitForResponse(
+        (r) =>
+          r.request().method() === "POST" &&
+          /\/(sql|previews)\/access/.test(r.url()),
+      );
+      await click("Create SQL token");
+      if ((await result).status() !== 429 || attempt) break;
+      await page.waitForTimeout(61000);
+    }
     const value = await page.getByLabel("New SQL token").inputValue();
     expect(value.startsWith("pgas_")).toBe(true);
     expect(
@@ -17,6 +26,27 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
     return value;
   };
   const url = baseURL + "/api/free/sql";
+  const federate = async (preview) => {
+    await page.getByLabel("Use Vercel identity").check();
+    await page.getByLabel("Team slug").fill("studio");
+    await page.getByLabel("Team ID", { exact: true }).fill("team_0123456789");
+    await page.getByLabel("Project ID", { exact: true }).fill("prj_0123456789");
+    if (preview) await page.getByLabel("Deployment ID").fill("dpl_0123456789");
+    await page.getByLabel("SQL token password").fill(password);
+    await click("Authorize Vercel");
+    const audience = page.getByLabel("OIDC audience");
+    await expect(audience).toBeVisible();
+    expect(await audience.inputValue()).toMatch(
+      /^https:\/\/pgarbor\.vercel\.app\/api\/free\/sql\/[a-f0-9-]{36}$/,
+    );
+    await expect(page.getByLabel("New SQL token")).toHaveCount(0);
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+    ).toBeLessThanOrEqual(320);
+    await click("Revoke");
+    await expect(audience).toHaveCount(0);
+  };
+  await federate(false);
   const read = await issue(false);
   const write = await issue(true);
   const sql = "SELECT id FROM cloud_test";
@@ -98,6 +128,7 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
   await page.getByLabel("Preview name").fill("staging");
   await click("Create preview");
   await click("Connect preview app");
+  await federate(true);
   const temporary = await issue(false);
   const staging = await issue(true);
   const target = { ...change, revision: 1, params: ["97"] };
@@ -122,7 +153,7 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
   const usage = await (await api.get("/api/free/usage", { headers })).json();
   expect(usage.requests.find((r) => r.scope === "preview")?.requests).toBe(2);
   await click("Refresh");
-  await expect(page.getByText("2 active app tokens")).toBeVisible();
+  await expect(page.getByText("2 active app connections")).toBeVisible();
   await click("Delete staging");
   await expect(page.getByText("0 of 2 active")).toBeVisible();
   expect((await call(temporary)).status).toBe(401);

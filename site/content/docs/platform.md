@@ -81,7 +81,7 @@ Each account has 120 Cloud SQL requests per UTC day. Opening the editor loads th
 
 [Install a Cloud SQL SDK](/docs/cloud-sdks/) for Node.js, TypeScript, Python, Go or Rust, or use the HTTP examples below.
 
-Run a batch of SQL from a trusted backend against your saved project. Each HTTPS request opens an independent copy of the selected branch. You can try migrations and inspect results without changing the save. For a GitHub Actions job, use [workflow identity](#connect-github-actions) instead of storing a token.
+Run a batch of SQL from a trusted backend against your saved project. Each HTTPS request opens an independent copy of the selected branch. You can try migrations and inspect results without changing the save. For a Vercel deployment, use [Vercel identity](#connect-vercel-without-a-stored-token). For a GitHub Actions job, use [workflow identity](#connect-github-actions) instead of storing a token.
 
 1. In [Projects](/console), open **Connect an app**. Leave **Allow saves** unchecked. Confirm your PGArbor password and choose **Create SQL token**. If you joined through GitHub, first add a password in **Account security**.
 2. Copy the token into your server’s secret store as `PGARBOR_SQL_TOKEN`. Keep it out of browser bundles, logs and repositories. **A token can query every branch and future save** in this project. Choosing a branch selects where SQL runs. It does not restrict access to that branch.
@@ -157,6 +157,35 @@ The default branch is `main`. Without `save: true`, changes are discarded even i
 | 5xx or timeout | Verify the latest data and **Activity** before retrying a write. |
 
 Tokens expire after 24 hours. Keep up to two during rotation. **Activity** identifies the token by its short ID and shows the branch and outcome. Choose **Revoke** to stop further access. Restoring a save keeps the tokens active. Deleting the project removes them.
+
+### Connect Vercel without a stored token
+
+A Vercel Function can query PGArbor using a [Vercel-issued identity](https://vercel.com/docs/oidc/reference) scoped to one connection. Enable OIDC in the Vercel project and install `@vercel/oidc` 6.0.8 or later in your server app. Keep the exchanged JWT private. The same short-lived token can serve multiple requests until expiry.
+
+1. In [Projects](/console), choose **Connect an app** for production or **Database previews → Connect preview app** for an isolated deployment. Check **Use Vercel identity**.
+2. Enter the Vercel team slug, team ID (`team_…`) and project ID (`prj_…`). Find the IDs in Vercel settings or a linked project’s `.vercel/project.json` as `orgId` and `projectId`. For a preview, enter the exact Vercel deployment ID (`dpl_…`) from the deployment details.
+3. Leave **Allow saves** off for queries that should discard changes. Confirm your PGArbor password and select **Authorize Vercel**. Copy **OIDC audience** into your server configuration as `PGARBOR_AUDIENCE`. The audience identifies the grant. Send requests to the fixed SQL endpoint below.
+4. Run this code only inside the trusted deployment. Keep SQL under server control and bind user values. Check **Activity** for the connection ID.
+
+```js
+import { getVercelOidcToken } from "@vercel/oidc"
+
+export async function query(sql, params = []) {
+  const audience = process.env.PGARBOR_AUDIENCE
+  if (!audience) throw Error("Missing PGArbor audience")
+  const token = await getVercelOidcToken({ audience })
+  const response = await fetch("https://pgarbor.vercel.app/api/free/sql", {
+    method: "POST",
+    redirect: "error",
+    headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+    body: JSON.stringify({ sql, params })
+  })
+  if (!response.ok) throw Error("Cloud SQL HTTP " + response.status)
+  return response.json()
+}
+```
+
+**Choose the trust boundary carefully.** Production grants last 30 days and trust all production deployments and builds of that Vercel project, including older deployments. A preview grant trusts only one preview deployment and expires with its database copy or after 24 hours, whichever comes first. Pass the preview audience through runtime configuration that does not require a redeploy. A redeploy creates a new deployment ID and requires a new grant. Development and custom environments are excluded. Do not authorize untrusted PR code. Every grant covers all branches in its target file and occupies one of two app access slots. Use **Revoke** to stop access early.
 
 ### Database previews
 
