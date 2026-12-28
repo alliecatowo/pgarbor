@@ -956,7 +956,10 @@ fn note_from_identities(
                 FromItem::Range(rt) => f(*rt),
                 FromItem::Join(j) => {
                     walk(std::slice::from_ref(&j.left), f);
-                    walk(std::slice::from_ref(&j.right), f);
+                    // Semi/Anti joins do not emit RHS rows or rowids.
+                    if !matches!(j.kind, pgarbor_sql::ir::JoinKind::Semi | pgarbor_sql::ir::JoinKind::Anti) {
+                        walk(std::slice::from_ref(&j.right), f);
+                    }
                 }
             }
         }
@@ -1124,6 +1127,10 @@ fn dml_input(
             }
         }
     }
+    // Semi/Anti joins planned inside `plan_logical` drop RHS vars from `node.vars`; align
+    // `from_vars` with what `node` actually emits so `project_input` still restores the
+    // `target ++ rowid ++ from` slot layout expected by `ModifyTable`.
+    from_vars.retain(|v| node.vars.contains(v));
     // The join planner may put the FROM side first: restore the layout.
     let mut expected = target_vars;
     expected.push(rowid);

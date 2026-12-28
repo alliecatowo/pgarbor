@@ -447,6 +447,18 @@ fn cached_transform_null_equals(handle: &SessionHandle, guc: &GucTable) -> Resul
     Ok(val)
 }
 
+fn cached_plpgsql_extra_checks(_handle: &SessionHandle, guc: &GucTable) -> (u8, u8) {
+    // `plpgsql.extra_errors` and `plpgsql.extra_warnings` are placeholder GUCs, never built-in
+    // slots, so a session without placeholders always has empty extra-check masks `(0, 0)`.
+    if !guc.has_placeholders() {
+        return (0, 0);
+    }
+    (
+        guc_derive::plpgsql_extra_checks(guc, "plpgsql.extra_errors"),
+        guc_derive::plpgsql_extra_checks(guc, "plpgsql.extra_warnings"),
+    )
+}
+
 fn cached_track_counts(handle: &SessionHandle, guc: &GucTable) -> bool {
     let Some(d) = guc_defaults() else {
         return guc.show("track_counts").map_or(true, |v| v != "off");
@@ -723,8 +735,7 @@ impl Session {
     fn reuse_env(&mut self, env: CatalogEnv) -> Result<CatalogEnv> {
         let gucs = cached_static_env(&self.handle, &self.guc)?;
         let io = cached_io_config(&self.handle, &self.guc)?;
-        let xchecks_errors = guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_errors");
-        let xchecks_warnings = guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_warnings");
+        let (xchecks_errors, xchecks_warnings) = cached_plpgsql_extra_checks(&self.handle, &self.guc);
         let env = apply_env_gucs(env, gucs, io, xchecks_errors, xchecks_warnings);
         self.env = Some(env.clone());
         Ok(env)
@@ -779,8 +790,7 @@ impl Session {
             let sp = cached_search_path(&self.handle, &self.guc)?;
             let gucs = cached_static_env(&self.handle, &self.guc)?;
             let io = cached_io_config(&self.handle, &self.guc)?;
-            let xchecks_errors = guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_errors");
-            let xchecks_warnings = guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_warnings");
+            let (xchecks_errors, xchecks_warnings) = cached_plpgsql_extra_checks(&self.handle, &self.guc);
             let env = CatalogEnv::new(snap, &sp, self.user_oid)?
                 .with_temp_namespace(self.temp_namespace_oid(), &sp)?
                 .with_session(self.session_user_oid, self.database_oid)
@@ -817,8 +827,8 @@ impl Session {
         let indexed_later: Vec<_> = self.txn.as_ref().map_or_else(Vec::new, |t| t.indexed_later().collect());
         let (then, changed) = match self.txn.as_ref().and_then(|t| t.snapshot_with_catalog()) {
             Some(view) => {
-                let own = |key: Vec<u8>| self.txn.as_ref().is_some_and(|t| t.has_written_key(&key));
-                let changed = own(pgarbor_catalog::ddl_lock_key()) || own(pgarbor_catalog::shared_ddl_lock_key());
+                let [local, shared] = crate::run_stmt::catalog_lock_keys();
+                let changed = self.txn.as_ref().is_some_and(|t| t.has_written_key(local) || t.has_written_key(shared));
                 (Some(self.db.inner.catalog_cache.snapshot(&view)?).filter(|then| !then.ptr_eq(&snap)), changed)
             }
             None => (None, false),
@@ -841,8 +851,18 @@ impl Session {
             (xids.xmax, xids.running)
         });
 
-        // Until the transaction writes, its view of the catalog is the committed one.
-        let committed = if self.txn.as_ref().is_some_and(|t| t.has_written()) {
+        // Until the transaction writes catalog metadata (or another transaction changed the catalog
+        // under its snapshot), its view of the catalog is the committed one. Skipping
+        // `committed_catalog()` on pure-DML transactions avoids a branch lookup + catalog cache
+        // snapshot read per statement.
+        let own_catalog_change = self.txn.as_ref().is_some_and(|t| {
+            if !t.has_written() {
+                return false;
+            }
+            let [local, shared] = crate::run_stmt::catalog_lock_keys();
+            t.has_written_key(local) || t.has_written_key(shared)
+        });
+        let committed = if own_catalog_change || then.is_some() {
             self.committed_catalog()?
         } else {
             snap.clone()
@@ -850,8 +870,7 @@ impl Session {
 
         let sp = cached_search_path(&self.handle, &self.guc)?;
         let gucs = cached_static_env(&self.handle, &self.guc)?;
-        let xchecks_errors = guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_errors");
-        let xchecks_warnings = guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_warnings");
+        let (xchecks_errors, xchecks_warnings) = cached_plpgsql_extra_checks(&self.handle, &self.guc);
         let io = cached_io_config(&self.handle, &self.guc)?;
         let user = self.user_oid;
         let session_user = self.session_user_oid;
@@ -921,28 +940,39 @@ impl Session {
 
     /// Transaction start time as timestamptz us since 2000-01-01 (module docs).
     pub(crate) fn txn_timestamp(&self) -> i64 {
-        // Derived from the activity record; 0 when no transaction.
+        // Derived from the activity record without cloning `activity.query`; 0 when no transaction.
         self.handle
             .shared()
-            .activity()
-            .xact_start_us
+            .xact_start_us()
             .map(|us| (us as i64) - PG_EPOCH_OFFSET_US)
             .unwrap_or(0)
     }
 
     /// `statement_timestamp()`.
     pub(crate) fn statement_timestamp(&self) -> Result<i64> {
-        let started = self
-            .handle
-            .shared()
-            .activity()
-            .query_start_us
+        let (xact_start_us, query_start_us) = self.handle.shared().activity_timestamps();
+        let txn_ts = xact_start_us.map(|us| (us as i64) - PG_EPOCH_OFFSET_US).unwrap_or(0);
+        let started = query_start_us
             .map(|us| (us as i64) - PG_EPOCH_OFFSET_US)
-            .filter(|&ts| ts >= self.txn_timestamp());
+            .filter(|&ts| ts >= txn_ts);
         match started {
             Some(ts) => Ok(ts),
             None => now_pg_us(),
         }
+    }
+
+    /// Read `(statement_ts, txn_ts)` in one lock without cloning `activity.query`.
+    fn activity_ts_pair(&self) -> Result<(i64, i64)> {
+        let (xact_start_us, query_start_us) = self.handle.shared().activity_timestamps();
+        let txn_ts = xact_start_us.map(|us| (us as i64) - PG_EPOCH_OFFSET_US).unwrap_or(0);
+        let stmt_ts = match query_start_us
+            .map(|us| (us as i64) - PG_EPOCH_OFFSET_US)
+            .filter(|&ts| ts >= txn_ts)
+        {
+            Some(ts) => ts,
+            None => now_pg_us()?,
+        };
+        Ok((stmt_ts, txn_ts))
     }
 
     /// `BindContext` over `env` (module docs). The statement timestamp is the transaction start, so
@@ -975,8 +1005,13 @@ impl Session {
         let rows_written: Option<pgarbor_plan::context::RowsWrittenFn<'a>> = match self.txn.as_ref() {
             Some(txn) => {
                 let io = cached_io_config(&self.handle, &self.guc)?;
-                let statement_ts = self.statement_timestamp().unwrap_or_else(|_| self.txn_timestamp());
-                let txn_ts = self.txn_timestamp();
+                let (xact_start_us, query_start_us) = self.handle.shared().activity_timestamps();
+                let txn_ts = xact_start_us.map(|us| (us as i64) - PG_EPOCH_OFFSET_US).unwrap_or(0);
+                let statement_ts = query_start_us
+                    .map(|us| (us as i64) - PG_EPOCH_OFFSET_US)
+                    .filter(|&ts| ts >= txn_ts)
+                    .or_else(|| now_pg_us().ok())
+                    .unwrap_or(txn_ts);
                 let eval = plpgsql_evaluator(
                     self.db.clone(),
                     self.handle.shared().clone(),
@@ -1041,8 +1076,7 @@ impl Session {
         // Everything that needs `&self` methods is computed before the split borrows below.
         let io = cached_io_config(&self.handle, &self.guc)?;
         let track_counts = cached_track_counts(&self.handle, &self.guc);
-        let statement_ts = self.statement_timestamp()?;
-        let txn_ts = self.txn_timestamp();
+        let (statement_ts, txn_ts) = self.activity_ts_pair()?;
         let database_name = self.database_name().to_string();
         let in_block = matches!(
             self.block,
@@ -1263,6 +1297,13 @@ mod tests {
         assert_eq!(cached_static_env(&s.handle, &s.guc).unwrap(), derive_static_env(&s.guc).unwrap());
         assert_eq!(cached_plan_options(&s.handle, &s.guc).unwrap(), guc_derive::plan_options(&s.guc).unwrap());
         assert!(cached_track_counts(&s.handle, &s.guc));
+        assert_eq!(
+            cached_plpgsql_extra_checks(&s.handle, &s.guc),
+            (
+                guc_derive::plpgsql_extra_checks(&s.guc, "plpgsql.extra_errors"),
+                guc_derive::plpgsql_extra_checks(&s.guc, "plpgsql.extra_warnings"),
+            )
+        );
 
         s.guc.set("default_transaction_isolation", &["serializable".into()], crate::guc::GucScope::Session).unwrap();
         s.guc.set("default_transaction_read_only", &["on".into()], crate::guc::GucScope::Session).unwrap();
@@ -1273,6 +1314,8 @@ mod tests {
         s.guc.set("work_mem", &["16MB".into()], crate::guc::GucScope::Session).unwrap();
         s.guc.set("transform_null_equals", &["on".into()], crate::guc::GucScope::Session).unwrap();
         s.guc.set("track_counts", &["off".into()], crate::guc::GucScope::Session).unwrap();
+        s.guc.set("plpgsql.extra_errors", &["shadowed_variables".into()], crate::guc::GucScope::Session).unwrap();
+        s.guc.set("plpgsql.extra_warnings", &["strict_multi_assignment".into()], crate::guc::GucScope::Session).unwrap();
 
         assert_eq!(cached_txn_defaults(&s.handle, &s.guc).unwrap(), guc_derive::txn_defaults(&s.guc).unwrap());
         assert_eq!(cached_io_config(&s.handle, &s.guc).unwrap(), guc_derive::io_config(&s.guc).unwrap());
@@ -1281,6 +1324,13 @@ mod tests {
         assert_eq!(cached_static_env(&s.handle, &s.guc).unwrap(), derive_static_env(&s.guc).unwrap());
         assert_eq!(cached_plan_options(&s.handle, &s.guc).unwrap(), guc_derive::plan_options(&s.guc).unwrap());
         assert!(!cached_track_counts(&s.handle, &s.guc));
+        assert_eq!(
+            cached_plpgsql_extra_checks(&s.handle, &s.guc),
+            (
+                guc_derive::plpgsql_extra_checks(&s.guc, "plpgsql.extra_errors"),
+                guc_derive::plpgsql_extra_checks(&s.guc, "plpgsql.extra_warnings"),
+            )
+        );
 
         s.guc.reset_all().unwrap();
         assert_eq!(cached_txn_defaults(&s.handle, &s.guc).unwrap(), guc_derive::txn_defaults(&s.guc).unwrap());
@@ -1290,5 +1340,12 @@ mod tests {
         assert_eq!(cached_static_env(&s.handle, &s.guc).unwrap(), derive_static_env(&s.guc).unwrap());
         assert_eq!(cached_plan_options(&s.handle, &s.guc).unwrap(), guc_derive::plan_options(&s.guc).unwrap());
         assert!(cached_track_counts(&s.handle, &s.guc));
+        assert_eq!(
+            cached_plpgsql_extra_checks(&s.handle, &s.guc),
+            (
+                guc_derive::plpgsql_extra_checks(&s.guc, "plpgsql.extra_errors"),
+                guc_derive::plpgsql_extra_checks(&s.guc, "plpgsql.extra_warnings"),
+            )
+        );
     }
 }

@@ -97,7 +97,9 @@ fn partition_prune_2082_unknown_eq_false_plan_and_semantics() {
     let plan = explain_first_col_text(&mut s, &format!("EXPLAIN (COSTS OFF) {query}"));
     assert!(plan.contains("Index Only Scan using asptab0_pkey"), "plan:\n{plan}");
     assert!(plan.contains("Index Only Scan using asptab1_pkey"), "plan:\n{plan}");
-    assert!(plan.contains("hashed SubPlan"), "expected EXISTS converted to hashed ANY with unknown_eq_false:\n{plan}");
+    assert!(plan.contains("SubPlan 2"), "expected SubPlan 2 on Nested Loop:\n{plan}");
+    assert!(plan.contains("SubPlan 3"), "expected SubPlan 3 on Append:\n{plan}");
+    assert!(plan.contains("SubPlan 4"), "expected SubPlan 4 on asptab0:\n{plan}");
     assert!(rows(&mut s, query).is_empty());
 
     // Verify unknownEqFalse semantics when EXISTS is converted to hashed ANY with NULLs

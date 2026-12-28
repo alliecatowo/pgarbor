@@ -7,7 +7,7 @@
 //! - Synchronous execution compatible with `wasm32-unknown-unknown`.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ops::Bound;
 
 use pgarbor_catalog::index_am::{self, VectorAm, VectorMetric};
@@ -408,24 +408,25 @@ impl Ord for MinDist {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct MaxDist {
+#[derive(Clone, Debug)]
+struct ResultCandidate {
     dist: f64,
     id: u64,
+    vec: Vec<f32>,
 }
 
-impl PartialEq for MaxDist {
+impl PartialEq for ResultCandidate {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id && self.dist.to_bits() == other.dist.to_bits()
     }
 }
-impl Eq for MaxDist {}
-impl PartialOrd for MaxDist {
+impl Eq for ResultCandidate {}
+impl PartialOrd for ResultCandidate {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
-impl Ord for MaxDist {
+impl Ord for ResultCandidate {
     fn cmp(&self, other: &Self) -> Ordering {
         self.dist.total_cmp(&other.dist).then_with(|| self.id.cmp(&other.id))
     }
@@ -505,8 +506,9 @@ fn hnsw_search_layer_greedy(
     query: &[f32],
     mut cur_id: u64,
     mut cur_dist: f64,
+    mut cur_vec: Vec<f32>,
     layer: usize,
-) -> Result<(u64, f64)> {
+) -> Result<(u64, f64, Vec<f32>)> {
     loop {
         let Some(cur_node) = load_hnsw_node(ex, idx_oid, cur_id)? else {
             break;
@@ -523,6 +525,7 @@ fn hnsw_search_layer_greedy(
             if d < cur_dist {
                 cur_dist = d;
                 cur_id = nb_id;
+                cur_vec = nb_node.vec;
                 improved = true;
             }
         }
@@ -530,10 +533,11 @@ fn hnsw_search_layer_greedy(
             break;
         }
     }
-    Ok((cur_id, cur_dist))
+    Ok((cur_id, cur_dist, cur_vec))
 }
 
-/// Beam search at `layer`, returning up to `ef` nearest `(dist, rowid)` sorted ascending.
+/// Beam search at `layer`, returning up to `ef` nearest `(dist, rowid)` sorted ascending
+/// alongside the vectors for those surviving candidates.
 fn hnsw_search_layer(
     ex: &mut Executor,
     idx_oid: Oid,
@@ -541,17 +545,18 @@ fn hnsw_search_layer(
     query: &[f32],
     entry_id: u64,
     entry_dist: f64,
+    entry_vec: Vec<f32>,
     ef: usize,
     layer: usize,
-) -> Result<Vec<(f64, u64)>> {
+) -> Result<(Vec<(f64, u64)>, HashMap<u64, Vec<f32>>)> {
     let ef = ef.max(1);
     let mut visited: HashSet<u64> = HashSet::new();
     let mut candidates: BinaryHeap<MinDist> = BinaryHeap::new();
-    let mut results: BinaryHeap<MaxDist> = BinaryHeap::new();
+    let mut results: BinaryHeap<ResultCandidate> = BinaryHeap::new();
 
     visited.insert(entry_id);
     candidates.push(MinDist { dist: entry_dist, id: entry_id });
-    results.push(MaxDist { dist: entry_dist, id: entry_id });
+    results.push(ResultCandidate { dist: entry_dist, id: entry_id, vec: entry_vec });
 
     while let Some(cur) = candidates.pop() {
         let worst = results.peek().map_or(f64::INFINITY, |w| w.dist);
@@ -575,7 +580,7 @@ fn hnsw_search_layer(
             let worst = results.peek().map_or(f64::INFINITY, |w| w.dist);
             if results.len() < ef || d < worst {
                 candidates.push(MinDist { dist: d, id: nb_id });
-                results.push(MaxDist { dist: d, id: nb_id });
+                results.push(ResultCandidate { dist: d, id: nb_id, vec: nb_node.vec });
                 if results.len() > ef {
                     results.pop();
                 }
@@ -583,14 +588,73 @@ fn hnsw_search_layer(
         }
     }
 
-    let mut out: Vec<(f64, u64)> = results.into_iter().map(|r| (r.dist, r.id)).collect();
+    let mut out: Vec<(f64, u64)> = Vec::with_capacity(results.len());
+    let mut vecs: HashMap<u64, Vec<f32>> = HashMap::with_capacity(results.len());
+    for r in results {
+        out.push((r.dist, r.id));
+        vecs.insert(r.id, r.vec);
+    }
     out.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    Ok(out)
+    Ok((out, vecs))
 }
 
-fn select_neighbors(mut candidates: Vec<(f64, u64)>, max_m: usize) -> Vec<u64> {
+/// HNSW Algorithm 4 (`SELECT-NEIGHBORS-HEURISTIC` with `keepPrunedConnections = true`),
+/// matching `pgvector`'s `SelectNeighbors` / `CheckElementCloser`.
+///
+/// Accepts candidate `e` iff for every already-selected neighbor `r`, `dist(e, r) > dist(q, e)`
+/// (ties are pushed to `discarded` so diverse directions are prioritized). Any remaining slots
+/// up to `max_m` are filled from `discarded` in ascending distance order.
+fn select_neighbors_heuristic(
+    metric: VectorMetric,
+    mut candidates: Vec<(f64, u64)>,
+    max_m: usize,
+    vecs: &HashMap<u64, Vec<f32>>,
+    extra: Option<(u64, &[f32])>,
+) -> Vec<u64> {
+    if max_m == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    candidates.into_iter().take(max_m).map(|(_, id)| id).collect()
+    if candidates.len() <= max_m {
+        return candidates.into_iter().map(|(_, id)| id).collect();
+    }
+
+    let lookup = |id: u64| -> Option<&[f32]> {
+        if let Some((eid, ev)) = extra {
+            if id == eid {
+                return Some(ev);
+            }
+        }
+        vecs.get(&id).map(Vec::as_slice)
+    };
+
+    let mut selected: Vec<(u64, &[f32])> = Vec::with_capacity(max_m);
+    let mut discarded: Vec<u64> = Vec::new();
+
+    for (d_qe, e_id) in candidates {
+        if selected.len() >= max_m {
+            break;
+        }
+        let Some(e_vec) = lookup(e_id) else {
+            continue;
+        };
+        // Match pgvector CheckElementCloser: reject e if any r in selected has dist(e, r) <= dist(q, e).
+        let is_closer = selected
+            .iter()
+            .all(|&(_, r_vec)| metric_distance(metric, e_vec, r_vec) > d_qe);
+        if is_closer {
+            selected.push((e_id, e_vec));
+        } else {
+            discarded.push(e_id);
+        }
+    }
+
+    let mut out: Vec<u64> = selected.into_iter().map(|(id, _)| id).collect();
+    if out.len() < max_m {
+        let need = max_m - out.len();
+        out.extend(discarded.into_iter().take(need));
+    }
+    out
 }
 
 fn hnsw_insert_vec(
@@ -632,14 +696,24 @@ fn hnsw_insert_vec(
 
     let mut cur_id = ep_id;
     let mut cur_dist = metric_distance(info.metric, &vec, &ep_node.vec);
+    let mut cur_vec = ep_node.vec;
 
     // Phase 1: greedy descent on upper layers above `level`.
     if meta.max_level > level {
         for lc in ((level + 1)..=meta.max_level).rev() {
-            let (next_id, next_dist) =
-                hnsw_search_layer_greedy(ex, idx_oid, info.metric, &vec, cur_id, cur_dist, lc as usize)?;
+            let (next_id, next_dist, next_vec) = hnsw_search_layer_greedy(
+                ex,
+                idx_oid,
+                info.metric,
+                &vec,
+                cur_id,
+                cur_dist,
+                cur_vec,
+                lc as usize,
+            )?;
             cur_id = next_id;
             cur_dist = next_dist;
+            cur_vec = next_vec;
         }
     }
 
@@ -649,12 +723,25 @@ fn hnsw_insert_vec(
     for lc in (0..=top_connect).rev() {
         let layer = lc as usize;
         let max_m = if layer == 0 { m0 } else { m };
-        let cands = hnsw_search_layer(ex, idx_oid, info.metric, &vec, cur_id, cur_dist, ef_c, layer)?;
+        let (cands, mut vec_cache) = hnsw_search_layer(
+            ex,
+            idx_oid,
+            info.metric,
+            &vec,
+            cur_id,
+            cur_dist,
+            cur_vec,
+            ef_c,
+            layer,
+        )?;
         if let Some(&(d, id)) = cands.first() {
             cur_id = id;
             cur_dist = d;
+            cur_vec = vec_cache.get(&id).cloned().unwrap_or_default();
+        } else {
+            cur_vec = Vec::new();
         }
-        let chosen = select_neighbors(cands, max_m);
+        let chosen = select_neighbors_heuristic(info.metric, cands, max_m, &vec_cache, None);
         new_neighbors[layer] = chosen.clone();
 
         for nb_id in chosen {
@@ -668,16 +755,26 @@ fn hnsw_insert_vec(
                 nb_node.neighbors[layer].push(rowid);
             }
             if nb_node.neighbors[layer].len() > max_m {
-                // Prune farthest neighbors.
+                // Prune overflowed adjacency list with Algorithm 4 diversity heuristic.
                 let mut scored = Vec::with_capacity(nb_node.neighbors[layer].len());
                 for &other_id in &nb_node.neighbors[layer] {
                     if other_id == rowid {
                         scored.push((metric_distance(info.metric, &nb_node.vec, &vec), other_id));
+                    } else if let Some(other_vec) = vec_cache.get(&other_id) {
+                        scored.push((metric_distance(info.metric, &nb_node.vec, other_vec), other_id));
                     } else if let Some(other_node) = load_hnsw_node(ex, idx_oid, other_id)? {
-                        scored.push((metric_distance(info.metric, &nb_node.vec, &other_node.vec), other_id));
+                        let d = metric_distance(info.metric, &nb_node.vec, &other_node.vec);
+                        vec_cache.insert(other_id, other_node.vec);
+                        scored.push((d, other_id));
                     }
                 }
-                nb_node.neighbors[layer] = select_neighbors(scored, max_m);
+                nb_node.neighbors[layer] = select_neighbors_heuristic(
+                    info.metric,
+                    scored,
+                    max_m,
+                    &vec_cache,
+                    Some((rowid, &vec)),
+                );
             }
             save_hnsw_node(ex, idx_oid, nb_id, &nb_node)?;
         }
@@ -813,11 +910,21 @@ impl HnswSearch {
         };
         let mut cur_id = ep_id;
         let mut cur_dist = metric_distance(self.metric, &self.query, &ep_node.vec);
+        let mut cur_vec = ep_node.vec;
         for lc in (1..=meta.max_level).rev() {
-            let (next_id, next_dist) =
-                hnsw_search_layer_greedy(ex, self.idx_oid, self.metric, &self.query, cur_id, cur_dist, lc as usize)?;
+            let (next_id, next_dist, next_vec) = hnsw_search_layer_greedy(
+                ex,
+                self.idx_oid,
+                self.metric,
+                &self.query,
+                cur_id,
+                cur_dist,
+                cur_vec,
+                lc as usize,
+            )?;
             cur_id = next_id;
             cur_dist = next_dist;
+            cur_vec = next_vec;
         }
         self.visited.insert(cur_id);
         self.candidates.push(MinDist { dist: cur_dist, id: cur_id });

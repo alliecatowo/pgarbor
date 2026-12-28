@@ -673,9 +673,96 @@ pub(crate) fn prune_tree_of(st: &mut PlannerState, rt: u32, parent: &TableRef, q
     let snap = st.ctx.env.snapshot().clone();
     let Some(rel) = snap.relation(parent.oid).filter(|r| snap.is_partitioned(r.oid)) else { return Ok(None) };
     let bounds = st.partition_bounds(rel)?;
-    let run = prune::run_time(st, rel, rt, &bounds, quals)?.unwrap_or_default();
+    // PG `setrefs.c:1783-1788`: `initial_pruning_steps` and `exec_pruning_steps` use `num_exec = 1`.
+    let mut prune_quals = quals.to_vec();
+    let resolved_alts = resolve_alt_subplans_with_exec(st, None, 1.0, &mut prune_quals)?;
+    let mut run = prune::run_time(st, rel, rt, &bounds, &prune_quals)?.unwrap_or_default();
+    if run.scan.is_empty() && !resolved_alts.is_empty() {
+        run.scan = correlated_alt_prune_steps(st, rel, rt, &bounds, &prune_quals, &resolved_alts);
+    }
     let tree = prune_level(st, &snap, rel, run, tree, &mut 0)?;
     Ok((tree.any_steps(true) || tree.any_steps(false)).then(|| Box::new(tree)))
+}
+
+/// Build single-column range/list exec-pruning steps for correlated `EXISTS` subplans resolved
+/// from `PlannerState::alt_subplans` (since `prune::Builder::usable` skips `!sp.args.is_empty()`).
+fn correlated_alt_prune_steps(
+    st: &PlannerState,
+    rel: &Relation,
+    rt: u32,
+    bounds: &PartitionBounds,
+    quals: &[BoundExpr],
+    resolved_alt_ids: &[u32],
+) -> Vec<crate::partprune::PruneStep> {
+    if !st.ctx.options.enable_partition_pruning || bounds.has_custom_cmp() {
+        return Vec::new();
+    }
+    let Some(key) = &rel.partition_key else { return Vec::new() };
+    if key.columns.len() != 1 || (key.strategy != b'r' && key.strategy != b'l') {
+        return Vec::new();
+    }
+    let attnum = key.columns[0];
+    if attnum <= 0 {
+        return Vec::new();
+    }
+    let env = st.ctx.env;
+    let Some(item) = pgarbor_catalog::partition::key_items(env, rel).into_iter().next() else {
+        return Vec::new();
+    };
+    let placed = pgarbor_catalog::partition::placement_collation(env, rel, item.collation);
+    let family = pgarbor_catalog::index_am::opclass_family(env, item.opclass).unwrap_or(0);
+    let ops = env.family_operators(family);
+    let mut steps = Vec::new();
+    for q in quals {
+        let ExprKind::Op(op) = &q.kind else { continue };
+        if !op.op.strict || op.args.len() != 2 {
+            continue;
+        }
+        fn strip(mut e: &BoundExpr) -> &BoundExpr {
+            loop {
+                e = match &e.kind {
+                    ExprKind::Cast(c) if c.plan.is_noop() => &c.arg,
+                    ExprKind::Collate(c) => &c.arg,
+                    _ => return e,
+                };
+            }
+        }
+        let is_key = |e: &BoundExpr| matches!(&strip(e).kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == rt && c.attnum == attnum);
+        let (op_oid, rhs) = if is_key(&op.args[0]) && !is_key(&op.args[1]) {
+            (op.op.op, &op.args[1])
+        } else if is_key(&op.args[1]) && !is_key(&op.args[0]) {
+            let comm = env.operator_info(op.op.op).map_or(0, |info| info.commutator);
+            if comm == 0 {
+                continue;
+            }
+            (comm, &op.args[0])
+        } else {
+            continue;
+        };
+        let Some(entry) = ops.iter().find(|o| o.operator == op_oid && o.purpose == b's') else {
+            continue;
+        };
+        if placed != 0 && op.op.collation != 0 && op.op.collation != placed {
+            continue;
+        }
+        let has_alt = rhs.any(&mut |x| {
+            matches!(&x.kind, ExprKind::SubPlan(sp) if sp.test.is_none() && !sp.args.is_empty() && resolved_alt_ids.contains(&sp.plan_id))
+        });
+        let bad = rhs.any(&mut |x| match &x.kind {
+            ExprKind::Column(c) => c.levels_up == 0 && c.rt_index == rt,
+            ExprKind::InputRef(_) | ExprKind::SubLink(_) | ExprKind::Aggref(_) | ExprKind::WindowFunc(_) | ExprKind::Grouping(_) => true,
+            _ => false,
+        });
+        if !has_alt || bad || rhs.is_volatile_around_sublinks() {
+            continue;
+        }
+        steps.push(crate::partprune::PruneStep::Compare {
+            strategy: Some(entry.strategy),
+            values: vec![crate::partprune::PruneValue { expr: rhs.clone(), proc: 0 }],
+            nulls: Vec::new(),
+        });
+    }
+    steps
 }
 
 fn prune_level(
@@ -754,6 +841,12 @@ pub(crate) fn member_node(st: &mut PlannerState, whole: &Whole, member: &Member,
     resolve_alt_subplans(st, member, &mut mscan)?;
     let (width, shown) = shown_columns(lp, scan);
     let mut node = index::choose_scan(st, &mscan, &wanted)?;
+    // Mirror PG 18.7 `setrefs.c:1385` / `676`: resolve `indexqual` with `num_exec = 1` while
+    // leaving `bounds` (the executable counterpart of `recheckqual` / `indexqualorig`) resolved
+    // with `rel_rows` (`NUM_EXEC_QUAL`).
+    if let NodeKind::IndexScan(idx_scan) = &mut node.kind && !idx_scan.index_cond.is_empty() {
+        resolve_alt_subplans_with_exec(st, Some(&member.columns), 1.0, &mut idx_scan.index_cond)?;
+    }
     narrow::set_scan_width(st, &mut node, member.table, &mscan)?;
     let ty = |c: &pgarbor_catalog::model::Column| if c.dropped { TypeId::of(0) } else { c.type_id };
     node.vars = mrel.columns.iter().map(|c| BoundExpr::column(0, member.rt, c.attnum, ty(c))).collect();
@@ -784,14 +877,37 @@ fn resolve_alt_subplans(st: &mut PlannerState, member: &Member, mscan: &mut Logi
     let rel_rows = crate::relstats::RelEstimate::of(st, member.table)?
         .map_or(st.ctx.options.default_table_rows, |r| r.rows(&[]))
         .max(1.0);
-    for q in &mut mscan.quals {
+    resolve_alt_subplans_with_exec(st, Some(&member.columns), rel_rows, &mut mscan.quals)?;
+    Ok(())
+}
+
+/// Re-evaluate deferred `EXISTS` vs hashed `ANY` alternatives (`PlannerState::alt_subplans`) in
+/// `exprs` for an estimated `num_exec` executions, returning the `plan_id`s of resolved `EXISTS`
+/// subplans.
+fn resolve_alt_subplans_with_exec(
+    st: &mut PlannerState,
+    translate: Option<&Translation>,
+    num_exec: f64,
+    exprs: &mut [BoundExpr],
+) -> Result<Vec<u32>> {
+    if st.alt_subplans.is_empty() || exprs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let has_alt = exprs.iter().any(|q| {
+        q.any(&mut |x| matches!(&x.kind, ExprKind::SubPlan(sp) if st.alt_subplans.contains_key(&sp.plan_id)))
+    });
+    if !has_alt {
+        return Ok(Vec::new());
+    }
+    let mut resolved = Vec::new();
+    for q in exprs {
         let taken = std::mem::replace(q, BoundExpr::bool_const(false));
         *q = taken.transform(&mut |e| {
             let ExprKind::SubPlan(sp) = &e.kind else { return Ok(e) };
             let hash_id = sp.plan_id;
             let Some(alt) = st.alt_subplans.get(&hash_id) else { return Ok(e) };
-            let exists_total = rel_rows * alt.exists_per_probe;
-            let hash_total = alt.hash_build + rel_rows * alt.hash_per_probe;
+            let exists_total = num_exec * alt.exists_per_probe;
+            let hash_total = alt.hash_build + num_exec * alt.hash_per_probe;
             if hash_total < exists_total {
                 return Ok(e);
             }
@@ -813,7 +929,13 @@ fn resolve_alt_subplans(st: &mut PlannerState, member: &Member, mscan: &mut Logi
                 };
                 (id, alt_mut.exists_args.clone())
             };
-            let args = member.columns.all(&raw_args)?;
+            if !resolved.contains(&exists_id) {
+                resolved.push(exists_id);
+            }
+            let args = match translate {
+                Some(cols) => cols.all(&raw_args)?,
+                None => raw_args,
+            };
             let exists_ref = pgarbor_sql::ir::SubPlanRef {
                 plan_id: exists_id,
                 kind: pgarbor_sql::ir::SubLinkKind::Exists,
@@ -827,7 +949,7 @@ fn resolve_alt_subplans(st: &mut PlannerState, member: &Member, mscan: &mut Logi
             Ok(BoundExpr { collation: e.collation, ..BoundExpr::new(ExprKind::SubPlan(Box::new(exists_ref)), e.ty) })
         })?;
     }
-    Ok(())
+    Ok(resolved)
 }
 
 /// How many of the columns of `lp`, the scan `scan`, are those of the table, and how many are there with system columns.

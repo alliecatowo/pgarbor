@@ -142,42 +142,57 @@ impl Session {
     /// ParameterStatus changes. Errors are NOT cleaned up here: the caller applies
     /// `abort_after_error`.
     pub(crate) fn run_statement(&mut self, raw: &RawStatement, params: &ParamValues) -> Result<StatementOutput> {
-        self.run_statement_started(raw, params, now_unix_us())
+        self.run_statement_started_with_query(raw, params, now_unix_us(), true)
     }
 
     /// `run_statement` for a statement whose start time is `started` (unix us). A simple Query
     /// string shares one start time across its statements: PostgreSQL sets the statement start
     /// once per message, so `statement_timestamp()` agrees with the transaction start that the
-    /// same message began.
+    /// same message began. `simple_query` already populated `activity.query` for this `started`.
     pub(crate) fn run_statement_started(
         &mut self,
         raw: &RawStatement,
         params: &ParamValues,
         started: u64,
     ) -> Result<StatementOutput> {
+        self.run_statement_started_with_query(raw, params, started, false)
+    }
+
+    fn run_statement_started_with_query(
+        &mut self,
+        raw: &RawStatement,
+        params: &ParamValues,
+        started: u64,
+        update_query: bool,
+    ) -> Result<StatementOutput> {
         let shared = Arc::clone(self.handle.shared());
-        let text = raw.source.text().to_string();
+        let text = raw.source.text();
         if shared.interrupts.take_memory_log() {
             self.log_memory_contexts();
         }
         let identified = self.identifies_queries();
-        let query_id = identified.then(|| crate::query_id::query_id(&text));
+        let query_id = identified.then(|| crate::query_id::query_id(text));
         shared.update_activity(|a| {
             a.query_id = query_id;
             a.state = BackendState::Active;
-            a.query = text.clone();
+            if update_query || a.query_start_us != Some(started) {
+                if a.query != text {
+                    a.query.clear();
+                    a.query.push_str(text);
+                }
+            }
             a.query_start_us = Some(started);
             a.state_change_ms = started / 1000;
         });
 
         let pgss = crate::pg_stat_statements::global();
         let pgss_t0 = (pgss.is_enabled() && !text.is_empty()).then(Instant::now);
-        let outcome = self.run_statement_inner(raw, params);
+        let outcome = self.run_statement_inner(raw, params, identified);
         if let (Some(t0), Ok(out)) = (pgss_t0, &outcome) {
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let qid = query_id.unwrap_or_else(|| crate::query_id::query_id(&text));
+            let qid = query_id.unwrap_or_else(|| crate::query_id::query_id(text));
             let rows = out.result.rows().len() as i64;
-            pgss.record_exec(self.user_oid, self.database_oid, qid, true, &text, elapsed_ms, rows);
+            pgss.record_exec(self.user_oid, self.database_oid, qid, true, text, elapsed_ms, rows);
         }
 
         shared.interrupts.end_statement();
@@ -216,6 +231,9 @@ impl Session {
 
     /// Drop the notices below `client_min_messages` (INFO is always sent).
     pub(crate) fn filter_client_notices(&self, notices: &mut Vec<PgError>) {
+        if notices.is_empty() {
+            return;
+        }
         let min = self.guc.show("client_min_messages").unwrap_or_default();
         notices.retain(|n| pgarbor_exec::context::reaches_client(n.severity, &min));
     }
@@ -223,7 +241,8 @@ impl Session {
     /// Bind `raw` against the current env with `declared` parameter types (module docs step 4).
     /// LOCK TABLE outside a transaction block fails before its names are looked up.
     pub(crate) fn check_lock_table_block(&self, raw: &RawStatement) -> Result<()> {
-        match raw.locks_tables(self.lexing().encoding)? {
+        let encoding = self.guc.text_codec().map_or(UTF8, |codec| codec.server);
+        match raw.locks_tables(encoding)? {
             true => self.require_any_block("LOCK TABLE"),
             false => Ok(()),
         }
@@ -345,7 +364,7 @@ impl Session {
     }
 
     /// Everything of `run_statement` between the activity bookkeeping (module docs, steps 1-8).
-    fn run_statement_inner(&mut self, raw: &RawStatement, params: &ParamValues) -> Result<StatementOutput> {
+    fn run_statement_inner(&mut self, raw: &RawStatement, params: &ParamValues, identified: bool) -> Result<StatementOutput> {
         self.follow_server_settings()?;
         let limits = guc_derive::wait_limits(&self.guc, Instant::now())?;
         self.handle.shared().interrupts.begin_statement(limits.statement_deadline);
@@ -353,7 +372,7 @@ impl Session {
             txn.set_limits(limits);
         }
         self.notices_sent = 0;
-        let outcome = self.run_attempts(raw, params);
+        let outcome = self.run_attempts(raw, params, identified);
         if let Some(txn) = self.txn.as_mut() {
             txn.end_passing_statement();
         }
@@ -373,7 +392,7 @@ impl Session {
     }
 
     /// Steps 1-8 with the restarts of step 7.
-    fn run_attempts(&mut self, raw: &RawStatement, params: &ParamValues) -> Result<StatementOutput> {
+    fn run_attempts(&mut self, raw: &RawStatement, params: &ParamValues, identified: bool) -> Result<StatementOutput> {
         let mut notices: Vec<PgError> = Vec::new();
         let mut attempt: u32 = 0;
         self.mid_statement_commit = false;
@@ -399,7 +418,7 @@ impl Session {
             // Only the last attempt's notices are reported.
             notices.clear();
             self.pending_notices.truncate(queued);
-            match self.run_attempt(raw, params, &mut notices) {
+            match self.run_attempt(raw, params, identified, &mut notices) {
                 Ok(result) => break result,
                 Err(e)
                     if attempt < MAX_CATALOG_ATTEMPTS
@@ -439,6 +458,7 @@ impl Session {
         &mut self,
         raw: &RawStatement,
         params: &ParamValues,
+        identified: bool,
         notices: &mut Vec<PgError>,
     ) -> Result<StatementResult> {
         // Step 2 (failed block) and steps 3-4 (snapshot, catalog refresh, bind).
@@ -477,14 +497,15 @@ impl Session {
         let BindOutput { mut statement, param_types, notices: bind_notices, views, .. } = bound;
         notices.extend(bind_notices);
         // What the analysis of a plannable statement shares with equal ones replaces the hash of its text.
-        if matches!(
-            statement,
-            BoundStatement::Query(_)
-                | BoundStatement::Insert(_)
-                | BoundStatement::Update(_)
-                | BoundStatement::Delete(_)
-                | BoundStatement::Merge(_)
-        ) && self.identifies_queries()
+        if identified
+            && matches!(
+                statement,
+                BoundStatement::Query(_)
+                    | BoundStatement::Insert(_)
+                    | BoundStatement::Update(_)
+                    | BoundStatement::Delete(_)
+                    | BoundStatement::Merge(_)
+            )
         {
             let query_id = Some(pgarbor_sql::jumble::query_id(&statement));
             self.handle.shared().update_activity(|a| a.query_id = query_id);
@@ -1029,7 +1050,7 @@ fn maintenance_command(kind: &MaintenanceKind) -> &'static str {
     }
 }
 
-fn catalog_lock_keys() -> [&'static [u8]; 2] {
+pub(crate) fn catalog_lock_keys() -> [&'static [u8]; 2] {
     static KEYS: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
     let (local, shared) = KEYS.get_or_init(|| {
         (pgarbor_catalog::ddl_lock_key(), pgarbor_catalog::shared_ddl_lock_key())

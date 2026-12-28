@@ -40,8 +40,25 @@ pub(crate) struct Computed {
 impl Problem {
     /// The merged sub-queries that `lp` has all members of, and whose values are not known yet.
     pub(super) fn meet_computed(&mut self, st: &PlannerState, lp: &LogicalPlan, outer: &Visible, visible: &mut Visible) {
-        for rt in &lp.rels {
-            let Some(computed) = st.computed.get(&(self.level, *rt)).filter(|_| !visible.contains_key(rt)) else { continue };
+        let mut all_rels = lp.rels.clone();
+        collect_all_rels(lp, &mut all_rels);
+        let mut ready: Vec<u32> = lp.rels.iter().copied().collect();
+        let mut extra: Vec<u32> = st
+            .computed
+            .iter()
+            .filter_map(|(&(lvl, rt), c)| {
+                (lvl == self.level
+                    && !ready.contains(&rt)
+                    && !visible.contains_key(&rt)
+                    && !c.members.is_empty()
+                    && c.members.iter().all(|m| all_rels.contains(m)))
+                .then_some(rt)
+            })
+            .collect();
+        extra.sort_unstable();
+        ready.extend(extra);
+        for rt in ready {
+            let Some(computed) = st.computed.get(&(self.level, rt)).filter(|_| !visible.contains_key(&rt)) else { continue };
             // Joins that change nothing may have been left out with some of them.
             let multi_member = computed.members.len() > 1;
             let members = computed.members.iter().copied().collect::<Relids>().and(self.base);
@@ -51,7 +68,7 @@ impl Problem {
             named.extend(visible.iter().map(|(k, v)| (*k, *v)));
             for (attnum, expr) in &computed.exprs {
                 self.computed.push(Computed {
-                    entry: *rt,
+                    entry: rt,
                     attnum: *attnum,
                     expr: expr.clone(),
                     within,
@@ -63,7 +80,7 @@ impl Problem {
                     settled: false,
                 });
             }
-            visible.insert(*rt, Relids::EMPTY);
+            visible.insert(rt, Relids::EMPTY);
         }
     }
 
@@ -218,5 +235,21 @@ impl PlannerInfo {
         let mut node = st.new_node(NodeKind::Project(Box::new(pnode)), out);
         (node.vars, node.est, node.ordering) = (vars, est, ordering);
         Ok(node)
+    }
+}
+
+fn collect_all_rels(lp: &LogicalPlan, out: &mut Vec<u32>) {
+    for &r in &lp.rels {
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    }
+    match &lp.node {
+        crate::logical::LogicalNode::Join(j) => {
+            collect_all_rels(&j.left, out);
+            collect_all_rels(&j.right, out);
+        }
+        crate::logical::LogicalNode::Filter(f) => collect_all_rels(&f.input, out),
+        _ => {}
     }
 }

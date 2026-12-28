@@ -176,6 +176,12 @@ fn simple_part(st: &mut PlannerState, entry: &RangeEntry) -> Result<Option<Part>
                 return Ok(None);
             }
             let Some(sub) = simple_select(query) else { return Ok(None) };
+            let sublinked = if sub.has_sublinks {
+                crate::semijoin::pull_up_into_from(st, sub)?
+            } else {
+                None
+            };
+            let sub = sublinked.as_ref().unwrap_or(sub);
             let mut sub = match pull_up_subqueries(st, sub)? {
                 Some(pulled) => pulled,
                 None => sub.clone(),
