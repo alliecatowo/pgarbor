@@ -139,7 +139,7 @@ export async function scrape(request, db, attribute) {
   const digest = hash(bearer.slice(7));
   const sql = (text) => db.prepare(text).bind(digest);
   const [access, project, events] = await db.batch([
-    sql(`UPDATE metrics_key SET last_read=unixepoch() WHERE digest=? AND expires>unixepoch()
+    sql(`UPDATE metrics_key SET last_read=unixepoch() WHERE digest=? AND expires>unixepoch() AND owner NOT IN (SELECT owner FROM integration_pause)
          AND (last_read IS NULL OR last_read<=unixepoch()-15) RETURNING id`),
     sql(`SELECT unixepoch() AS now,k.owner,k.expires,(SELECT coalesce(sum(bytes),0) FROM response_meter WHERE owner=k.owner AND day=date('now')) AS response_bytes,i.current_bytes AS bytes,${totalImages} AS retained,i.preview_bytes,i.staged_bytes,
           b.owner IS NOT NULL AS backup_configured,coalesce(b.overdue,0) AS backup_overdue,
@@ -148,9 +148,9 @@ export async function scrape(request, db, attribute) {
           (SELECT count(*) FROM workspace_history WHERE owner=w.owner) AS history,
           EXISTS(SELECT 1 FROM editor_checkpoint WHERE owner=w.owner) AS checkpoint,
           (SELECT count(*) FROM active_editor WHERE owner=w.owner) AS editors
-        FROM metrics_key k JOIN workspace w ON w.owner=k.owner JOIN image_usage i ON i.owner=w.owner LEFT JOIN backup_health b ON b.owner=w.owner WHERE k.digest=? AND k.expires>unixepoch()`),
+        FROM metrics_key k JOIN workspace w ON w.owner=k.owner JOIN image_usage i ON i.owner=w.owner LEFT JOIN backup_health b ON b.owner=w.owner WHERE k.digest=? AND k.expires>unixepoch() AND k.owner NOT IN (SELECT owner FROM integration_pause)`),
     sql(`SELECT a.started,a.outcome,a.elapsed FROM cloud_activity a JOIN metrics_key k ON k.owner=a.owner
-      WHERE k.digest=? AND k.expires>unixepoch() AND a.started>unixepoch()-900 ORDER BY a.id DESC LIMIT 240`),
+      WHERE k.digest=? AND k.expires>unixepoch() AND k.owner NOT IN (SELECT owner FROM integration_pause) AND a.started>unixepoch()-900 ORDER BY a.id DESC LIMIT 240`),
   ]);
   const info = project.results[0];
   if (!info) return empty(401);

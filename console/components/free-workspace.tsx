@@ -33,10 +33,12 @@ import TokenAccess from "./token-access";
 import CloudBackup from "./cloud-backup";
 import { digest } from "./review-origin";
 import CloudUsage from "./cloud-usage";
+import { CloudIntegrations } from "./cloud-integrations";
 import CloudActivity from "./cloud-activity";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 type Project = {
+  paused?: number;
   name: string;
   revision: number;
   updated: string;
@@ -635,6 +637,26 @@ export default function FreeWorkspace() {
                   revision={saved.revision}
                   owner={user.owner}
                   disabled={busy}
+                />
+                <CloudIntegrations
+                  owner={user.owner}
+                  revision={saved.revision}
+                  disabled={busy}
+                  paused={!!saved.paused}
+                  onChange={(paused) =>
+                    setUser((current) =>
+                      current?.owner === user.owner &&
+                      current.project?.revision === saved.revision
+                        ? {
+                            ...current,
+                            project: {
+                              ...current.project,
+                              paused: Number(paused),
+                            },
+                          }
+                        : current,
+                    )
+                  }
                 />
                 <GithubAccess
                   owner={user.owner}

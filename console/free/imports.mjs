@@ -36,7 +36,7 @@ export async function storeImport(db, rule, name, input) {
   const row = await db
     .prepare(
       `INSERT INTO preview_import(preview,head,files)
-    SELECT id,?,? FROM live_preview WHERE owner=? AND connection=? AND name=?
+    SELECT id,?,? FROM live_preview WHERE owner=? AND connection=? AND name=? AND connection IN (SELECT id FROM enabled_repository)
     ON CONFLICT(preview) DO UPDATE SET head=excluded.head,files=excluded.files RETURNING preview AS id`,
     )
     .bind(input.commit, JSON.stringify(input.files), rule.owner, rule.id, name)

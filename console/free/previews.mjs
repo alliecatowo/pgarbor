@@ -45,7 +45,7 @@ export async function createPreview(
           .prepare(
             `INSERT INTO cloud_preview(id,owner,connection,name,source_revision,image,expires)
  SELECT ?,w.owner,?,?,w.revision,w.image,min(unixepoch()+86400,coalesce(g.expires,unixepoch()+86400))
- FROM workspace w LEFT JOIN github_access g ON g.owner=w.owner AND g.id=? AND g.previews=1 AND g.expires>unixepoch()
+ FROM workspace w LEFT JOIN enabled_repository g ON g.owner=w.owner AND g.id=? AND g.previews=1 AND g.expires>unixepoch()
  WHERE w.owner=? AND w.revision=? AND (? IS NULL OR g.id IS NOT NULL)
  AND (SELECT count(*) FROM cloud_preview WHERE owner=w.owner)<2
  ON CONFLICT DO NOTHING RETURNING id`,
@@ -65,7 +65,7 @@ export async function createPreview(
     (connection
       ? await db
           .prepare(
-            "SELECT id FROM live_preview WHERE owner=? AND connection=? AND name=?",
+            "SELECT id FROM live_preview WHERE owner=? AND connection=? AND name=? AND connection IN (SELECT id FROM enabled_repository)",
           )
           .bind(owner, connection, name)
           .first()

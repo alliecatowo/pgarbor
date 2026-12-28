@@ -10,6 +10,12 @@ Set independent random Worker secrets AUTH_SECRET and GATEWAY. Set PGARBOR_FREE_
 
 Usernames are mapped to internal addresses under users.pgarbor.invalid. Never deliver email to those addresses or auto-link another identity by username. Optional email sign-in keeps a separate, explicitly verified address on personal accounts. Existing workplace OIDC is configured in the [tenant guide](../README.md). Issuing Login with PGArbor tokens to third-party apps still requires client registration, consent, revocation and a separate issuer.
 
+## Integration incident response
+
+Apply migration 0027 before deploying the gateway and site. The [owner workflow](../../site/content/docs/platform.md#pause-integrations-during-an-incident) blocks external SQL, monitoring, GitHub workflow access and backup delivery. A pause belongs to the saved workspace. Its review ID changes on every new grant. Deleting the workspace clears the pause along with its credentials. Browser and team authorization remain separate.
+
+Run `mise exec -- node console/scripts/integration-pause-check.mjs`, `mise exec -- node console/scripts/cloud-history-check.mjs` and `mise exec -- node console/scripts/preview-policy-check.mjs` before rollout. The mobile drill in `console/scripts/cloud-metrics-check.mjs` uses two disposable accounts. Check both deletion results. During rollback keep a gateway that enforces the pause or disable integration routes first. Pre-0027 gateways do not enforce every hold.
+
 ## Personal password recovery
 
 Apply migration 0026 before deploying the gateway, then deploy the console. The gateway uses Better Auth's configured password verifier and hasher. The database stores one SHA-256 digest of a random 32-byte recovery secret per owner. A conditional credential update checks the digest and expiry again after hashing. The update trigger deletes the recovery row on any password update. The existing email trigger cancels pending links. The same D1 batch removes sessions only when the account holds the freshly generated salted hash. Account deletion cascades to the recovery row. Leave the migration installed during rollback.

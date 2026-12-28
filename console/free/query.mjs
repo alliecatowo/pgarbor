@@ -75,12 +75,12 @@ export async function cloudQuery(
       return reject(400);
   }
   // Each new grant gets a new ID. Reinviting a user cannot revive an old tab.
-  const match = source.check
-    ? "owner=? AND revision=? AND id=? AND connection=? AND name=? AND EXISTS(SELECT 1 FROM github_access g WHERE g.id=live_preview.connection AND g.preview_checks=1)"
+  const criteria = source.check
+    ? "owner=? AND revision=? AND id=? AND connection=? AND name=? AND EXISTS(SELECT 1 FROM enabled_repository g WHERE g.id=live_preview.connection AND g.preview_checks=1)"
     : client && preview
-      ? "owner=? AND revision=? AND id=? AND EXISTS(SELECT 1 FROM preview_sql_key k WHERE k.preview=? AND k.id=? AND k.expires>unixepoch() AND k.writable>=?)"
+      ? "owner=? AND revision=? AND id=? AND EXISTS(SELECT 1 FROM enabled_sql_key k WHERE k.preview=? AND k.id=? AND k.writable>=?)"
       : client
-        ? "owner=? AND revision=? AND EXISTS(SELECT 1 FROM sql_key k WHERE k.owner=workspace.owner AND k.id=? AND k.expires>unixepoch() AND k.writable>=?)"
+        ? "owner=? AND revision=? AND EXISTS(SELECT 1 FROM enabled_sql_key k WHERE k.preview IS NULL AND k.owner=workspace.owner AND k.id=? AND k.writable>=?)"
         : review
           ? "owner=? AND revision=? AND id=? AND EXISTS(SELECT 1 FROM active_review r WHERE r.id=? AND r.recipient=? AND r.preview=live_preview.id)"
           : preview
@@ -88,6 +88,9 @@ export async function cloudQuery(
             : editor
               ? "owner=? AND revision=? AND EXISTS(SELECT 1 FROM active_editor e WHERE e.owner=workspace.owner AND e.id=? AND e.recipient=?)"
               : "owner=? AND revision=?";
+  const match = repository
+    ? criteria + " AND owner NOT IN (SELECT owner FROM integration_pause)"
+    : criteria;
   const keys = source.check
     ? [owner, head, preview, source.check, "pr-" + source.number]
     : client && preview
@@ -240,9 +243,20 @@ export async function cloudQuery(
     return reject(503);
   }
   if (
+    repository &&
+    !(await env.DB.prepare(
+      "SELECT 1 FROM enabled_repository WHERE owner=? AND id=?",
+    )
+      .bind(owner, source.connection)
+      .first())
+  ) {
+    await finish("conflict").run();
+    return reject(403);
+  }
+  if (
     client &&
     !(await env.DB.prepare(
-      "SELECT 1 FROM active_sql_key WHERE owner=? AND id=? AND preview IS ?",
+      "SELECT 1 FROM enabled_sql_key WHERE owner=? AND id=? AND preview IS ?",
     )
       .bind(owner, client, preview ?? null)
       .first())

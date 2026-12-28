@@ -30,13 +30,14 @@ Object.assign(env, {
 
 export function browser() {
   const cookies = new Map();
-  return async (path, body, owner) => {
+  return async (path, body, owner, revision) => {
     const headers = new Headers({
       "content-type": "application/json",
       origin: env.ORIGIN,
       "x-pgarbor-gateway": env.GATEWAY,
       "x-pgarbor-client": "127.0.0.1",
     });
+    if (revision !== undefined) headers.set("x-revision", String(revision));
     if (owner) headers.set("x-workspace-owner", owner);
     if (cookies.size) headers.set("cookie", [...cookies.values()].join("; "));
     const res = await worker.fetch(
