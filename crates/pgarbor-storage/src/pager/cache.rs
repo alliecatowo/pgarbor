@@ -146,11 +146,16 @@ impl Shard {
     }
 }
 
+/// Cacheline-padded shard lock to prevent false sharing across cores on hot page lookups.
+#[repr(align(128))]
+#[derive(Debug, Default)]
+pub(crate) struct AlignedShard(pub(crate) RwLock<Shard>);
+
 // CONTRACT
 /// Thread-safe page cache. `Send + Sync`.
 #[derive(Debug)]
 pub struct PageCache {
-    pub(crate) shards: Vec<RwLock<Shard>>,
+    pub(crate) shards: Vec<AlignedShard>,
     pub(crate) capacity: usize,
     pub(crate) stripes: Vec<StatStripe>,
     pub(crate) inserts: AtomicU64,
@@ -162,7 +167,9 @@ impl PageCache {
     pub fn new(capacity_pages: usize) -> PageCache {
         let per = if capacity_pages == 0 { 0 } else { capacity_pages.div_ceil(SHARDS).max(1) };
         PageCache {
-            shards: (0..SHARDS).map(|_| RwLock::new(Shard { capacity: per, ..Shard::default() })).collect(),
+            shards: (0..SHARDS)
+                .map(|_| AlignedShard(RwLock::new(Shard { capacity: per, ..Shard::default() })))
+                .collect(),
             capacity: capacity_pages,
             stripes: (0..SHARDS).map(|_| StatStripe::default()).collect(),
             inserts: AtomicU64::new(0),
@@ -176,7 +183,7 @@ impl PageCache {
 
     #[inline]
     fn shard_for(&self, id: PageId) -> &RwLock<Shard> {
-        &self.shards[(id.0 as usize) % SHARDS]
+        &self.shards[(id.0 as usize) % SHARDS].0
     }
 
     /// Look up a page under a shared read lock (zero exclusive contention among concurrent readers).
@@ -253,7 +260,7 @@ impl PageCache {
     /// Drop every entry (stats kept).
     pub fn clear(&self) -> Result<()> {
         for m in &self.shards {
-            let mut shard = m.write().unwrap_or_else(|e| e.into_inner());
+            let mut shard = m.0.write().unwrap_or_else(|e| e.into_inner());
             shard.index.clear();
             shard.slots.clear();
             shard.hand = 0;
@@ -265,7 +272,7 @@ impl PageCache {
     pub fn stats(&self) -> Result<CacheStats> {
         let mut resident: u64 = 0;
         for m in &self.shards {
-            resident += m.read().unwrap_or_else(|e| e.into_inner()).slots.len() as u64;
+            resident += m.0.read().unwrap_or_else(|e| e.into_inner()).slots.len() as u64;
         }
         let mut hits: u64 = 0;
         let mut misses: u64 = 0;
@@ -369,7 +376,7 @@ mod tests {
         for id in 1..=1000u64 {
             c.insert(page(id)).unwrap();
             for m in &c.shards {
-                assert!(m.read().unwrap_or_else(|e| e.into_inner()).slots.len() <= 3);
+                assert!(m.0.read().unwrap_or_else(|e| e.into_inner()).slots.len() <= 3);
             }
         }
         let s = c.stats().unwrap();

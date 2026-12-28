@@ -43,6 +43,7 @@ use crate::format::consts::{PageKind, FEATURE_ROW_PLACEMENT};
 use crate::format::page::{encode_page, Page, PageRef};
 use crate::format::consts::max_page_count;
 use crate::format::superblock::Superblock;
+use crate::pager::cache::U64BuildHasher;
 use crate::pager::{PageSink, PageSource, Pager};
 use pgarbor_common::{CommitSeq, KvIter, PageId, PgError, Result};
 use std::collections::{HashMap, HashSet};
@@ -81,8 +82,8 @@ pub struct WriteTxn<'c> {
     pub(crate) frozen_page: u64,
     /// Next never-allocated id (starts at `base.page_count + 1`).
     pub(crate) next_page: u64,
-    pub(crate) dirty: HashMap<u64, PageRef>,
-    pub(crate) spilled: HashSet<u64>,
+    pub(crate) dirty: HashMap<u64, PageRef, U64BuildHasher>,
+    pub(crate) spilled: HashSet<u64, U64BuildHasher>,
     pub(crate) free_private: Vec<PageId>,
     /// Sum of `payload.len()` over `dirty`.
     pub(crate) dirty_bytes: usize,
@@ -127,8 +128,8 @@ impl<'c> WriteTxn<'c> {
             directory_root: st.sb.directory_root,
             frozen_page: st.sb.page_count,
             next_page: st.sb.page_count + 1,
-            dirty: HashMap::new(),
-            spilled: HashSet::new(),
+            dirty: HashMap::with_hasher(U64BuildHasher),
+            spilled: HashSet::with_hasher(U64BuildHasher),
             free_private: Vec::new(),
             dirty_bytes: 0,
             released_shared: 0,
@@ -555,7 +556,7 @@ impl PageSource for WriteTxn<'_> {
             if let Some(p) = self.dirty.get(&id.0) {
                 return Ok(p.clone());
             }
-            if self.spilled.contains(&id.0) {
+            if !self.spilled.is_empty() && self.spilled.contains(&id.0) {
                 let page = self.pager.read_page_uncached(id)?;
                 if page.commit_seq != self.commit_seq {
                     return Err(error::invalid_page(
@@ -608,7 +609,9 @@ impl PageSink for WriteTxn<'_> {
         if let Some(old) = self.dirty.insert(id.0, page) {
             self.dirty_bytes = self.dirty_bytes.saturating_sub(old.payload.len());
         }
-        self.spilled.remove(&id.0);
+        if !self.spilled.is_empty() {
+            self.spilled.remove(&id.0);
+        }
         Ok(())
     }
     fn is_private(&self, id: PageId) -> bool {
@@ -623,7 +626,7 @@ impl PageSink for WriteTxn<'_> {
                 self.dirty_bytes = self.dirty_bytes.saturating_sub(old.payload.len());
                 was_live = true;
             }
-            if self.spilled.remove(&id.0) {
+            if !self.spilled.is_empty() && self.spilled.remove(&id.0) {
                 was_live = true;
             }
             // A live (written) page cannot be on the free list; only scan otherwise.
