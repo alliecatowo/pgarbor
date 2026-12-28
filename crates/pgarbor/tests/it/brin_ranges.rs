@@ -72,3 +72,47 @@ fn a_failed_insert_keeps_its_page() {
     execute(&mut s, "INSERT INTO kept VALUES (1)");
     assert_eq!(text(rows(&mut s, "SELECT ctid::text FROM kept")), "(1,74)");
 }
+
+/// Under ReadCommitted, VACUUM must propagate `catalog_retry` when unrelated DDL commits
+/// concurrently rather than silently skipping BRIN summarization.
+#[test]
+fn vacuum_summarizes_brin_despite_concurrent_unrelated_ddl() {
+    use pgarbor::SessionOptions;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    let (db, mut s) = crate::support::open_main();
+    execute(&mut s, "CREATE TABLE brin_ddl (id int, pad text) WITH (fillfactor = 10, autovacuum_enabled = off)");
+    execute(&mut s, "INSERT INTO brin_ddl SELECT i, repeat('a', 200) FROM generate_series(1, 20) i");
+    execute(&mut s, "CREATE INDEX brin_ddl_idx ON brin_ddl USING brin (id) WITH (pages_per_range = 1)");
+
+    let db = Arc::new(db);
+    let stop = Arc::new(AtomicBool::new(false));
+    let ddl_db = Arc::clone(&db);
+    let ddl_stop = Arc::clone(&stop);
+    let ddl_worker = thread::spawn(move || {
+        let mut d = ddl_db.session("main", SessionOptions::default()).expect("ddl session");
+        let mut n = 0u64;
+        while !ddl_stop.load(Ordering::Relaxed) {
+            let tbl = format!("brin_noise_{n}");
+            let _ = d.simple_query(&format!("CREATE TABLE {tbl} (x int)"));
+            let _ = d.simple_query(&format!("DROP TABLE {tbl}"));
+            n += 1;
+        }
+    });
+
+    for iter in 0..15 {
+        execute(&mut s, "INSERT INTO brin_ddl SELECT 100 + i, repeat('b', 200) FROM generate_series(1, 3) i");
+        execute(&mut s, "SELECT brin_desummarize_range('brin_ddl_idx', 0)");
+        execute(&mut s, "VACUUM brin_ddl");
+        assert_eq!(
+            count(rows(&mut s, "SELECT brin_summarize_new_values('brin_ddl_idx')")),
+            0,
+            "iteration {iter}: VACUUM skipped BRIN summarization under concurrent unrelated DDL"
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    ddl_worker.join().expect("ddl worker");
+}

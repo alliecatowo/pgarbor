@@ -260,7 +260,16 @@ fn exclude_writers(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, policy: W
         return Ok(false);
     }
     match ex.txn().ensure_rewrite_snapshot(&[td.oid]) {
-        Err(e) if policy != WaitPolicy::Block && error::is_catalog_retry(&e) => return Ok(false),
+        // Under ReadCommitted (normal VACUUM), propagate catalog_retry so vacuum_in_own_transactions
+        // restarts cleanly when an unrelated session committed DDL concurrently, instead of skipping
+        // BRIN summarization. Under stricter isolation (which cannot retry), skip without failing.
+        Err(e)
+            if policy != WaitPolicy::Block
+                && ex.txn().isolation() != pgarbor_core::IsolationLevel::ReadCommitted
+                && error::is_catalog_retry(&e) =>
+        {
+            return Ok(false);
+        }
         other => other?,
     }
     // DDL in this statement already made a new catalog version.
