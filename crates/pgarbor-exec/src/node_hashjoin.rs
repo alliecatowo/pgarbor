@@ -712,63 +712,63 @@ impl ProjSlot {
     }
 
     #[inline]
-    fn project_match(plan: &[Self], outer: &[Datum], inner: &[Datum]) -> Row {
-        let mut row = Vec::with_capacity(plan.len());
+    fn project_match_into(plan: &[Self], outer: &[Datum], inner: &[Datum], out: &mut Row) {
+        out.clear();
+        out.reserve(plan.len());
         for &slot in plan {
-            row.push(match slot {
+            out.push(match slot {
                 Self::FromOuter(i) => outer[i].clone(),
                 Self::FromInner(i) => inner[i].clone(),
             });
         }
-        row
     }
 
     #[inline]
-    fn project_outer_padded(plan: &[Self], outer: &[Datum]) -> Row {
-        let mut row = Vec::with_capacity(plan.len());
+    fn project_outer_padded_into(plan: &[Self], outer: &[Datum], out: &mut Row) {
+        out.clear();
+        out.reserve(plan.len());
         for &slot in plan {
-            row.push(match slot {
-                Self::FromOuter(i) => outer[i].clone(),
-                Self::FromInner(_) => Datum::Null,
-            });
-        }
-        row
-    }
-
-    #[inline]
-    fn project_inner_padded(plan: &[Self], inner: &[Datum]) -> Row {
-        let mut row = Vec::with_capacity(plan.len());
-        for &slot in plan {
-            row.push(match slot {
-                Self::FromOuter(_) => Datum::Null,
-                Self::FromInner(i) => inner[i].clone(),
-            });
-        }
-        row
-    }
-
-    #[inline]
-    fn project_outer_only(plan: &[Self], outer: &[Datum]) -> Row {
-        let mut row = Vec::with_capacity(plan.len());
-        for &slot in plan {
-            row.push(match slot {
+            out.push(match slot {
                 Self::FromOuter(i) => outer[i].clone(),
                 Self::FromInner(_) => Datum::Null,
             });
         }
-        row
     }
 
     #[inline]
-    fn project_inner_only(plan: &[Self], inner: &[Datum]) -> Row {
-        let mut row = Vec::with_capacity(plan.len());
+    fn project_inner_padded_into(plan: &[Self], inner: &[Datum], out: &mut Row) {
+        out.clear();
+        out.reserve(plan.len());
         for &slot in plan {
-            row.push(match slot {
+            out.push(match slot {
+                Self::FromOuter(_) => Datum::Null,
+                Self::FromInner(i) => inner[i].clone(),
+            });
+        }
+    }
+
+    #[inline]
+    fn project_outer_only_into(plan: &[Self], outer: &[Datum], out: &mut Row) {
+        out.clear();
+        out.reserve(plan.len());
+        for &slot in plan {
+            out.push(match slot {
+                Self::FromOuter(i) => outer[i].clone(),
+                Self::FromInner(_) => Datum::Null,
+            });
+        }
+    }
+
+    #[inline]
+    fn project_inner_only_into(plan: &[Self], inner: &[Datum], out: &mut Row) {
+        out.clear();
+        out.reserve(plan.len());
+        for &slot in plan {
+            out.push(match slot {
                 Self::FromInner(i) => inner[i].clone(),
                 Self::FromOuter(_) => Datum::Null,
             });
         }
-        row
     }
 }
 
@@ -800,6 +800,8 @@ struct HashJoinOp {
     shared: Option<SharedHandle>,
     phase: Phase,
     probe: Option<Probe>,
+    /// Reusable outer row buffer for `next_outer_for_batch` / `next_into`.
+    probe_buf: Row,
     /// Output rows produced but not yet returned by `next`.
     pending: VecDeque<Row>,
     /// Cursor over `entries` for the Right/Full tail.
@@ -951,6 +953,7 @@ impl HashJoinOp {
             shared: None,
             phase: Phase::Probe,
             probe: None,
+            probe_buf: Vec::new(),
             pending: VecDeque::new(),
             tail_pos: 0,
             ticks: 0,
@@ -1474,9 +1477,16 @@ impl HashJoinOp {
         loop {
             let cur_batch = self.spill.as_ref().map_or(0, |s| s.cur_batch);
             if cur_batch == 0 {
-                let maybe_row = self.first_outer.take().map_or_else(|| self.outer.next(ex), |row| Ok(Some(row)))?;
-                let Some(row) = maybe_row else {
-                    return Ok(None);
+                let row = match self.first_outer.take() {
+                    Some(row) => row,
+                    None => {
+                        let mut buf = std::mem::take(&mut self.probe_buf);
+                        if !self.outer.next_into(ex, &mut buf)? {
+                            self.probe_buf = buf;
+                            return Ok(None);
+                        }
+                        buf
+                    }
                 };
                 if let Some((outer_col, _)) = self.int_key {
                     let key = extract_int_key(&row, outer_col)?;
@@ -1486,6 +1496,7 @@ impl HashJoinOp {
                             let b = batch_of(hash, sp.nbuckets, sp.nbatch);
                             if b != 0 {
                                 sp.outer_spills[b].push(&sp.disk, sp.nbatch, hash, &row)?;
+                                self.probe_buf = row;
                                 continue;
                             }
                         }
@@ -1500,6 +1511,7 @@ impl HashJoinOp {
                         let b = batch_of(hash, sp.nbuckets, sp.nbatch);
                         if b != 0 {
                             sp.outer_spills[b].push(&sp.disk, sp.nbatch, hash, &row)?;
+                            self.probe_buf = row;
                             continue;
                         }
                     }
@@ -1537,15 +1549,33 @@ impl HashJoinOp {
 
 impl RowSource for HashJoinOp {
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        if matches!(self.phase, Phase::Done) && self.pending.is_empty() {
+            return Ok(None);
+        }
+        let cap = match self.join_type {
+            JoinType::Semi | JoinType::Anti => self.outer_width,
+            JoinType::RightSemi | JoinType::RightAnti => self.inner_width,
+            _ => self.outer_width + self.inner_width,
+        };
+        let mut row = Vec::with_capacity(cap);
+        if self.next_into(ex, &mut row)? {
+            Ok(Some(row))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn next_into(&mut self, ex: &mut Executor, out: &mut Row) -> Result<bool> {
         if !self.built && self.phase != Phase::Done && self.start(ex)? {
             self.phase = Phase::Done;
         }
         loop {
             if let Some(row) = self.pending.pop_front() {
-                return Ok(Some(row));
+                *out = row;
+                return Ok(true);
             }
             match self.phase {
-                Phase::Done => return Ok(None),
+                Phase::Done => return Ok(false),
                 Phase::InnerFirst => {
                     if self.tail_pos < self.data.len() {
                         let i = self.tail_pos;
@@ -1553,11 +1583,11 @@ impl RowSource for HashJoinOp {
                         let inner = self.data.row(i);
                         #[cfg(test)]
                         if let Some(plan) = &self.proj {
-                            return Ok(Some(ProjSlot::project_inner_padded(plan, inner)));
+                            ProjSlot::project_inner_padded_into(plan, inner, out);
+                            return Ok(true);
                         }
-                        let mut row = vec![Datum::Null; self.outer_width];
-                        row.extend(inner.iter().cloned());
-                        return Ok(Some(row));
+                        fill_padded_inner(out, self.outer_width, inner);
+                        return Ok(true);
                     }
                     self.phase = Phase::Probe;
                     self.tail_pos = 0;
@@ -1573,17 +1603,20 @@ impl RowSource for HashJoinOp {
                             if self.join_type == JoinType::RightAnti {
                                 #[cfg(test)]
                                 if let Some(plan) = &self.proj {
-                                    return Ok(Some(ProjSlot::project_inner_only(plan, inner)));
+                                    ProjSlot::project_inner_only_into(plan, inner, out);
+                                    return Ok(true);
                                 }
-                                return Ok(Some(inner.to_vec()));
+                                out.clear();
+                                out.extend(inner.iter().cloned());
+                                return Ok(true);
                             }
                             #[cfg(test)]
                             if let Some(plan) = &self.proj {
-                                return Ok(Some(ProjSlot::project_inner_padded(plan, inner)));
+                                ProjSlot::project_inner_padded_into(plan, inner, out);
+                                return Ok(true);
                             }
-                            let mut row = vec![Datum::Null; self.outer_width];
-                            row.extend(inner.iter().cloned());
-                            return Ok(Some(row));
+                            fill_padded_inner(out, self.outer_width, inner);
+                            return Ok(true);
                         }
                     }
                     if self.advance_batch(ex)? {
@@ -1591,7 +1624,7 @@ impl RowSource for HashJoinOp {
                         continue;
                     }
                     self.phase = Phase::Done;
-                    return Ok(None);
+                    return Ok(false);
                 }
                 Phase::Probe => {}
             }
@@ -1662,11 +1695,11 @@ impl RowSource for HashJoinOp {
                         self.probe = Some(probe);
                         continue;
                     }
-                    let is_match = match &self.qual {
-                        None => true,
+                    let (is_match, filled_concat) = match &self.qual {
+                        None => (true, false),
                         Some(_) => {
-                            let combined = concat(&probe.row, self.data.row(idx));
-                            eval_opt_qual(ex, &self.qual, &combined)?
+                            fill_concat(out, &probe.row, self.data.row(idx));
+                            (eval_opt_qual(ex, &self.qual, out)?, true)
                         }
                     };
                     let mut keep = true;
@@ -1678,9 +1711,13 @@ impl RowSource for HashJoinOp {
                             JoinType::Semi => {
                                 #[cfg(test)]
                                 if let Some(plan) = &self.proj {
-                                    return Ok(Some(ProjSlot::project_outer_only(plan, &probe.row)));
+                                    ProjSlot::project_outer_only_into(plan, &probe.row, out);
+                                    self.probe_buf = probe.row;
+                                    return Ok(true);
                                 }
-                                return Ok(Some(probe.row));
+                                std::mem::swap(out, &mut probe.row);
+                                self.probe_buf = probe.row;
+                                return Ok(true);
                             }
                             JoinType::Anti => {
                                 // A match disqualifies the outer row: nothing is emitted for it.
@@ -1691,41 +1728,53 @@ impl RowSource for HashJoinOp {
                                 if first_match {
                                     let inner = self.data.row(idx);
                                     #[cfg(test)]
-                                    let out = match &self.proj {
-                                        Some(plan) => ProjSlot::project_inner_only(plan, inner),
-                                        None => inner.to_vec(),
-                                    };
-                                    #[cfg(not(test))]
-                                    let out = inner.to_vec();
+                                    if let Some(plan) = &self.proj {
+                                        ProjSlot::project_inner_only_into(plan, inner, out);
+                                        self.probe = Some(probe);
+                                        return Ok(true);
+                                    }
+                                    out.clear();
+                                    out.extend(inner.iter().cloned());
                                     self.probe = Some(probe);
-                                    return Ok(Some(out));
+                                    return Ok(true);
                                 }
                             }
                             JoinType::RightAnti => {
                                 // Keep scanning the bucket so every matching inner row gets marked.
                             }
                             _ => {
+                                let chain_done =
+                                    probe.int_cand == NO_NEXT && matches!(self.data, TableData::LocalInt { .. });
                                 #[cfg(test)]
                                 if let Some(plan) = &self.proj {
-                                    let row = ProjSlot::project_match(plan, &probe.row, self.data.row(idx));
-                                    if !(probe.int_cand == NO_NEXT && matches!(self.data, TableData::LocalInt { .. })) {
+                                    ProjSlot::project_match_into(plan, &probe.row, self.data.row(idx), out);
+                                    if chain_done {
+                                        self.probe_buf = probe.row;
+                                    } else {
                                         self.probe = Some(probe);
                                     }
-                                    return Ok(Some(row));
+                                    return Ok(true);
                                 }
-                                if probe.int_cand == NO_NEXT && matches!(self.data, TableData::LocalInt { .. }) {
-                                    let mut row = probe.row;
-                                    row.extend(self.data.row(idx).iter().cloned());
-                                    return Ok(Some(row));
+                                if chain_done {
+                                    if !filled_concat {
+                                        std::mem::swap(out, &mut probe.row);
+                                        out.extend(self.data.row(idx).iter().cloned());
+                                    }
+                                    self.probe_buf = probe.row;
+                                    return Ok(true);
                                 }
-                                let row = concat(&probe.row, self.data.row(idx));
+                                if !filled_concat {
+                                    fill_concat(out, &probe.row, self.data.row(idx));
+                                }
                                 self.probe = Some(probe);
-                                return Ok(Some(row));
+                                return Ok(true);
                             }
                         }
                     }
                     if keep {
                         self.probe = Some(probe);
+                    } else {
+                        self.probe_buf = probe.row;
                     }
                 }
                 None => {
@@ -1735,22 +1784,30 @@ impl RowSource for HashJoinOp {
                             JoinType::Left | JoinType::Full => {
                                 #[cfg(test)]
                                 if let Some(plan) = &self.proj {
-                                    return Ok(Some(ProjSlot::project_outer_padded(plan, &probe.row)));
+                                    ProjSlot::project_outer_padded_into(plan, &probe.row, out);
+                                    self.probe_buf = probe.row;
+                                    return Ok(true);
                                 }
-                                let mut row = probe.row;
-                                row.extend(std::iter::repeat_n(Datum::Null, self.inner_width));
-                                return Ok(Some(row));
+                                std::mem::swap(out, &mut probe.row);
+                                self.probe_buf = probe.row;
+                                out.extend(std::iter::repeat_n(Datum::Null, self.inner_width));
+                                return Ok(true);
                             }
                             JoinType::Anti => {
                                 #[cfg(test)]
                                 if let Some(plan) = &self.proj {
-                                    return Ok(Some(ProjSlot::project_outer_only(plan, &probe.row)));
+                                    ProjSlot::project_outer_only_into(plan, &probe.row, out);
+                                    self.probe_buf = probe.row;
+                                    return Ok(true);
                                 }
-                                return Ok(Some(probe.row));
+                                std::mem::swap(out, &mut probe.row);
+                                self.probe_buf = probe.row;
+                                return Ok(true);
                             }
                             _ => {}
                         }
                     }
+                    self.probe_buf = probe.row;
                 }
             }
         }
@@ -1779,6 +1836,7 @@ impl RowSource for HashJoinOp {
         self.phase = if self.keyless_inner_first() { Phase::InnerFirst } else { Phase::Probe };
         self.first_outer = None;
         self.probe = None;
+        self.probe_buf.clear();
         self.pending.clear();
         self.tail_pos = 0;
         Ok(())
@@ -1843,7 +1901,26 @@ fn eval_key_with_values(ex: &mut Executor, exprs: &[BoundExpr], cols: &[KeyColum
     Ok((Some(bytes), values))
 }
 
+/// Fill `out` with `left ++ right`, reusing its allocation.
+#[inline]
+fn fill_concat(out: &mut Row, left: &[Datum], right: &[Datum]) {
+    out.clear();
+    out.reserve(left.len() + right.len());
+    out.extend(left.iter().cloned());
+    out.extend(right.iter().cloned());
+}
+
+/// Fill `out` with `outer_width` NULLs followed by `inner`, reusing its allocation.
+#[inline]
+fn fill_padded_inner(out: &mut Row, outer_width: usize, inner: &[Datum]) {
+    out.clear();
+    out.reserve(outer_width + inner.len());
+    out.resize(outer_width, Datum::Null);
+    out.extend(inner.iter().cloned());
+}
+
 /// `left ++ right` as a new row.
+#[cfg(test)]
 fn concat(left: &[Datum], right: &[Datum]) -> Row {
     let mut row = Vec::with_capacity(left.len() + right.len());
     row.extend(left.iter().cloned());
@@ -1929,6 +2006,17 @@ mod tests {
                     Ok(Some(r.clone()))
                 }
                 None => Ok(None),
+            }
+        }
+        fn next_into(&mut self, _ex: &mut Executor, out: &mut Row) -> Result<bool> {
+            match self.rows.get(self.pos) {
+                Some(r) => {
+                    self.pos += 1;
+                    out.clear();
+                    out.extend(r.iter().cloned());
+                    Ok(true)
+                }
+                None => Ok(false),
             }
         }
         fn rescan(&mut self, _ex: &mut Executor, _params: &[Datum]) -> Result<()> {
@@ -2829,6 +2917,86 @@ mod tests {
             assert_eq!(sorted_rows(got), sorted_rows(want));
             assert_eq!(spilled.spill.as_ref().map(|s| s.disk.current_bytes()), Some(0));
         }
+        Ok(())
+    }
+
+    fn drain_into(op: &mut HashJoinOp, ex: &mut Executor) -> Result<Vec<Row>> {
+        let mut out = Vec::new();
+        let mut buf = Vec::new();
+        while op.next_into(ex, &mut buf)? {
+            out.push(buf.clone());
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn next_into_matches_next_across_all_join_types_and_reuses_buffers() -> Result<()> {
+        let all_types = [
+            JoinType::Inner,
+            JoinType::Left,
+            JoinType::Right,
+            JoinType::Full,
+            JoinType::Semi,
+            JoinType::Anti,
+            JoinType::RightSemi,
+            JoinType::RightAnti,
+        ];
+        let outer = vec![
+            flag_row(Some(1), true),
+            flag_row(Some(1), false),
+            flag_row(Some(2), true),
+            flag_row(Some(3), false),
+            flag_row(None, true),
+        ];
+        let inner = vec![
+            flag_row(Some(1), true),
+            flag_row(Some(1), false),
+            flag_row(Some(2), false),
+            flag_row(Some(4), true),
+            flag_row(None, false),
+        ];
+        let quals = [None, Some(BoundExpr::input_ref(3, TypeId::BOOL))];
+        for jt in all_types {
+            for qual in &quals {
+                let mut via_next = join(jt, outer.clone(), inner.clone(), qual.clone())?;
+                let want = with_executor(|ex| drain(&mut via_next, ex))?;
+                let mut via_into = join(jt, outer.clone(), inner.clone(), qual.clone())?;
+                with_executor(|ex| {
+                    let first = drain_into(&mut via_into, ex)?;
+                    assert_eq!(first, want, "next_into mismatch for {jt:?} qual={qual:?}");
+                    via_into.rescan(ex, &[])?;
+                    let second = drain_into(&mut via_into, ex)?;
+                    assert_eq!(second, want, "rescan next_into mismatch for {jt:?} qual={qual:?}");
+                    Ok(())
+                })?;
+            }
+        }
+        // Verify zero reallocation on the hot LocalInt Inner no-qual path after warmup row.
+        let hot_outer: Vec<Row> = (0..100i32).map(|i| int_row(Some(i), i)).collect();
+        let hot_inner: Vec<Row> = (0..100i32).map(|i| int_row(Some(i), i * 10)).collect();
+        let mut hot = join(JoinType::Inner, hot_outer, hot_inner, None)?;
+        with_executor(|ex| {
+            let mut buf = Vec::with_capacity(4);
+            let mut count = 0usize;
+            let mut prev_ptr = std::ptr::null();
+            let mut prev_probe_ptr = std::ptr::null();
+            while hot.next_into(ex, &mut buf)? {
+                count += 1;
+                if count >= 2 {
+                    // Two pre-sized buffers alternate via swap with zero reallocations.
+                    let cur = buf.as_ptr();
+                    if count == 2 {
+                        prev_ptr = cur;
+                    } else if count == 3 {
+                        prev_probe_ptr = cur;
+                    } else {
+                        assert!(cur == prev_ptr || cur == prev_probe_ptr, "unexpected realloc on row {count}");
+                    }
+                }
+            }
+            assert_eq!(count, 100);
+            Ok(())
+        })?;
         Ok(())
     }
 }
