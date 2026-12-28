@@ -433,8 +433,13 @@ impl Problem {
         }
         let (a, b) = (class.members.get(pair.0)?.clone(), class.members.get(pair.1)?.clone());
         // A condition of the statement serves for itself where no other can take its place.
+        // For partitionwise child EMs, PG `ec_search_clause_for_ems` (`equivclass.c:3899`) only
+        // matches the exact child EMs, not a parent source clause in reversed operand order.
         if !for_all {
-            let is_it = |c: &Clause| c.operands().is_some_and(|(x, y)| (x == &a.expr && y == &b.expr) || (x == &b.expr && y == &a.expr));
+            let is_pw_child = a.relids.or(b.relids).iter().any(|r| crate::partitionwise::parent_outer_rows(self.level, r).is_some());
+            let is_it = |c: &Clause| {
+                c.operands().is_some_and(|(x, y)| (x == &a.expr && y == &b.expr) || (!is_pw_child && x == &b.expr && y == &a.expr))
+            };
             if let Some(source) = class.sources.iter().find(|s| is_it(&self.clauses[**s])) {
                 return Some(*source);
             }

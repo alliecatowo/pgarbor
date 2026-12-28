@@ -1183,8 +1183,20 @@ pub(crate) fn filter_paths(st: &mut PlannerState, f: &LogicalFilter, input: Rel)
 }
 
 fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
+    let const_false = is_const_false(&f.quals);
+    let saved = const_false.then(|| (st.subplans.len(), st.next_plan_num, st.initplan_cost, st.converted.len()));
     let child = plan_logical(st, &f.input)?;
-    filter_node(st, child, &f.quals, f.input.level)
+    let node = filter_node(st, child, &f.quals, f.input.level)?;
+    if let Some((len, plan_num, init_cost, converted_len)) = saved
+        && matches!(&node.kind, NodeKind::Result(r) if r.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const))
+    {
+        // PG never plans subplans inside a relation gated away by constant WHERE false (`join:9386`).
+        st.subplans.truncate(len);
+        st.next_plan_num = plan_num;
+        st.initplan_cost = init_cost;
+        st.converted.truncate(converted_len);
+    }
+    Ok(node)
 }
 
 fn filter_node(st: &mut PlannerState, child: PlanNode, f_quals: &[BoundExpr], level: u32) -> Result<PlanNode> {

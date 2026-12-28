@@ -346,12 +346,19 @@ impl PlannerInfo {
                 pclauses.push(*c);
             }
         }
+        let is_child_join = self.rels[joinrel].reloptkind == RelOptKind::OtherJoinRel
+            || inner_path.relids.iter().any(|id| crate::partitionwise::parent_outer_rows(self.p.level, id).is_some());
+        let inner_enforced = if is_child_join { self.param_path_clause_serials(inner_path) } else { Vec::new() };
         let mut dropped_ecs = Vec::new();
         for c in self.p.join_equalities(st, join_and_req, required_outer, joinrelids, false) {
             if self.join_clause_is_movable_into(c, outer_path.relids, outer_and_req) {
                 continue;
             }
-            if self.join_clause_is_movable_into(c, inner_path.relids, inner_and_req) {
+            if self.join_clause_is_movable_into(c, inner_path.relids, inner_and_req)
+                && !(is_child_join
+                    && self.p.clauses[c].made_for.is_none()
+                    && !inner_enforced.contains(&self.p.clauses[c].serial))
+            {
                 dropped_ecs.extend(self.p.clauses[c].left_class);
                 continue;
             }

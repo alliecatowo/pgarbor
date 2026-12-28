@@ -30,7 +30,8 @@ pub(crate) fn is_initplan_gate(subplans: &[SubPlanDef], e: &BoundExpr) -> bool {
             ExprKind::Column(c) if c.levels_up == 0 => bad = true,
             ExprKind::InputRef(_) | ExprKind::Aggref(_) | ExprKind::WindowFunc(_) | ExprKind::SubLink(_) => bad = true,
             ExprKind::SubPlan(sp) => {
-                let ok = sp.args.is_empty()
+                let no_local_args = sp.args.iter().all(|a| !a.any(&mut |y: &BoundExpr| matches!(&y.kind, ExprKind::Column(c) if c.levels_up == 0)));
+                let ok = no_local_args
                     && sp.test.as_ref().is_none_or(|t| !t.any(&mut |y: &BoundExpr| matches!(&y.kind, ExprKind::Column(c) if c.levels_up == 0)))
                     && subplans.get(sp.plan_id as usize).is_some_and(|d| {
                         d.is_initplan && d.volatility != pgarbor_types::catalog_data::Volatility::Volatile

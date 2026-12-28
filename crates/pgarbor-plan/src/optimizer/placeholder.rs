@@ -209,7 +209,13 @@ impl PlannerInfo {
         }
         let est = node.est;
         let ordering = node.ordering.clone();
-        let mut node = st.new_node(NodeKind::Project(Box::new(ProjectNode::new(node, exprs))), out);
+        let mut pnode = ProjectNode::new(node, exprs);
+        // PG `create_append_plan` (`is_projection_capable_plan` is false for `Append`):
+        // adding a computed PlaceHolderVar above `Append` inserts a visible `Result` node.
+        if matches!(&pnode.input.kind, NodeKind::Append(_)) {
+            pnode.shown = Some(crate::plan::ShownProject::Result);
+        }
+        let mut node = st.new_node(NodeKind::Project(Box::new(pnode)), out);
         (node.vars, node.est, node.ordering) = (vars, est, ordering);
         Ok(node)
     }

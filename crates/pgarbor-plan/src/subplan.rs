@@ -465,6 +465,36 @@ fn plan_one_sublink_with_top(
         }
     }
     let test_is_const_null = inlined_test.as_ref().is_some_and(BoundExpr::is_null_const);
+    // PG `convert_ANY_sublink_to_join` + `eval_const_expressions`: a constant `x IN (SELECT const)`
+    // in a top-level qual over a FROM-less constant `Result` folds to a constant boolean at plan
+    // time (`join:5143`), without folding `RECORD` or `VALUES` subqueries (`subselect:976, 3390`).
+    if top_qual
+        && n_params == 0
+        && inlined_test.is_none()
+        && matches!(kind, SubLinkKind::Any)
+        && let (Some(test_expr), [op]) = (test.as_deref(), ops.as_slice())
+        && test_expr.ty.oid != pgarbor_types::oids::RECORD
+        && op.strict
+        && op.volatility == Volatility::Immutable
+        && let Some(lhs) = test_expr.as_const()
+        && !lhs.is_null()
+        && let NodeKind::Result(r) = &root.kind
+        && r.one_time_filter.is_none()
+        && let [rhs_expr] = r.exprs.as_slice()
+        && let Some(rhs) = rhs_expr.as_const()
+        && !rhs.is_null()
+    {
+        let cmp = BoundExpr::new(
+            ExprKind::Op(Box::new(OpExpr { op: op.clone(), args: vec![test_expr.clone(), rhs_expr.clone()] })),
+            ty,
+        )
+        .collated(op.collation);
+        if let Ok(folded) = crate::simplify::simplify_node(st.ctx, cmp)
+            && matches!(folded.kind, ExprKind::Const(_))
+        {
+            return Ok(folded);
+        }
+    }
     let use_hash = kind == SubLinkKind::Any && unrelated && !test_is_const_null && hash_ok(st, test.as_deref(), &ops, &root)?;
     // PG `build_subplan`: rows read again for every outer row are kept, unless the plan's top keeps them itself.
     // A scan computes its target list itself in PostgreSQL: a projection over one computes anew over the kept rows.

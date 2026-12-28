@@ -653,7 +653,7 @@ impl PlannerInfo {
 
     /// PG 18.7 `get_param_path_clause_serials` (`relnode.c:1933`): serial numbers of all
     /// pushed-down clauses enforced inside `path`.
-    fn param_path_clause_serials(&self, path: &Path) -> Vec<usize> {
+    pub(crate) fn param_path_clause_serials(&self, path: &Path) -> Vec<usize> {
         if path.required_outer.is_empty() {
             return Vec::new();
         }

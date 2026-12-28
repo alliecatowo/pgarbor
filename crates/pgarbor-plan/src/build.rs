@@ -106,53 +106,65 @@ pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan>
         }
         &locked
     };
-    let pulled;
-    let q = match &q.body {
-        // Row locks and row identities go by the entries of the range table as they were written,
-        // except table-less subqueries (PG pulls them up and evaluates their outputs as constants).
-        QueryBody::Select(sel) if q.locking.is_empty() => {
-            let sublinked = semijoin::pull_up_subquery_sublinks(st, sel)?;
-            let sel = sublinked.as_ref().unwrap_or(sel);
-            match pull_up::pull_up_subqueries(st, sel)? {
-                Some(sel) => {
-                    pulled = BoundQuery { body: QueryBody::Select(Box::new(sel)), ..q.clone() };
-                    &pulled
+    // The binder opens a CTE frame only for query levels that have a WITH clause, so
+    // `levels_up` of a CTE reference counts WITH levels only: mirror that here.
+    // PG `subquery_planner` runs `SS_process_ctes` before `pull_up_subqueries` so inlined
+    // CTEs can be pulled up and participate in join removal / PHV placement.
+    let has_with = !q.ctes.is_empty();
+    if has_with {
+        cte::register_ctes(st, &q.ctes)?;
+    }
+    let result = (|| -> Result<LogicalPlan> {
+        let pulled;
+        let q = match &q.body {
+            // Row locks and row identities go by the entries of the range table as they were written,
+            // except table-less subqueries (PG pulls them up and evaluates their outputs as constants).
+            QueryBody::Select(sel) if q.locking.is_empty() => {
+                let inlined = cte::inline_simple_ctes(st, sel);
+                let sel = inlined.as_ref().unwrap_or(sel);
+                let sublinked = semijoin::pull_up_subquery_sublinks(st, sel)?;
+                let sel = sublinked.as_ref().unwrap_or(sel);
+                match pull_up::pull_up_subqueries(st, sel)? {
+                    Some(sel) => {
+                        pulled = BoundQuery { body: QueryBody::Select(Box::new(sel)), ..q.clone() };
+                        &pulled
+                    }
+                    None => match sublinked {
+                        Some(sel) => {
+                            pulled = BoundQuery { body: QueryBody::Select(Box::new(sel)), ..q.clone() };
+                            &pulled
+                        }
+                        None => match inlined {
+                            Some(sel) => {
+                                pulled = BoundQuery { body: QueryBody::Select(Box::new(sel)), ..q.clone() };
+                                &pulled
+                            }
+                            None => q,
+                        },
+                    },
                 }
-                None => match sublinked {
+            }
+            QueryBody::Select(sel) => {
+                let locked_rts: Vec<u32> = q.locking.iter().flat_map(|c| c.of.iter().copied()).collect();
+                match pull_up::pull_up_tableless_subqueries(st, sel, &locked_rts)? {
                     Some(sel) => {
                         pulled = BoundQuery { body: QueryBody::Select(Box::new(sel)), ..q.clone() };
                         &pulled
                     }
                     None => q,
-                },
-            }
-        }
-        QueryBody::Select(sel) => {
-            let locked_rts: Vec<u32> = q.locking.iter().flat_map(|c| c.of.iter().copied()).collect();
-            match pull_up::pull_up_tableless_subqueries(st, sel, &locked_rts)? {
-                Some(sel) => {
-                    pulled = BoundQuery { body: QueryBody::Select(Box::new(sel)), ..q.clone() };
-                    &pulled
                 }
-                None => q,
+            }
+            _ => q,
+        };
+        match &q.body {
+            QueryBody::Select(sel) => build_select_block(st, sel, q),
+            QueryBody::Values(bv) => build_values_block(st, bv, q),
+            QueryBody::SetOp(body) => {
+                st.scratch.insert(crate::explain::SET_OPERATION, 1);
+                build_setop_block(st, body, q)
             }
         }
-        _ => q,
-    };
-    // The binder opens a CTE frame only for query levels that have a WITH clause, so
-    // `levels_up` of a CTE reference counts WITH levels only: mirror that here.
-    let has_with = !q.ctes.is_empty();
-    if has_with {
-        cte::register_ctes(st, &q.ctes)?;
-    }
-    let result = match &q.body {
-        QueryBody::Select(sel) => build_select_block(st, sel, q),
-        QueryBody::Values(bv) => build_values_block(st, bv, q),
-        QueryBody::SetOp(body) => {
-            st.scratch.insert(crate::explain::SET_OPERATION, 1);
-            build_setop_block(st, body, q)
-        }
-    };
+    })();
     if has_with {
         let binds = cte::unregister_ctes(st);
         if !binds.is_empty() {
