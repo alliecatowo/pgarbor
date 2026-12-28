@@ -3,9 +3,13 @@
 import { useState } from "react";
 import { ShieldCheck, Fingerprint } from "lucide-react";
 import { Button } from "./ui/button";
+import { LoginMethods } from "./github-login";
 import { Input } from "./ui/input";
 
 type Security = {
+  password: boolean;
+  github: boolean;
+  linked: boolean;
   sessions: { current: boolean; createdAt: string; expiresAt: string }[];
   passkeys: { id: string; name: string | null; createdAt: string | null }[];
 };
@@ -105,7 +109,7 @@ export function AccountSecurity({
                   onClick={() => {
                     if (
                       confirm(
-                        "Remove this passkey? You can still sign in with your password.",
+                        "Remove this passkey? Make sure you have another way to sign in.",
                       )
                     )
                       update(
@@ -155,47 +159,57 @@ export function AccountSecurity({
               Sign out other sessions
             </Button>
           </div>
-          <form
-            className="grid gap-3 border-t pt-3"
-            onSubmit={(event) => {
-              event.preventDefault();
-              const form = event.currentTarget;
-              const data = new FormData(form);
-              update(async () => {
-                await post("change-password", Object.fromEntries(data));
-                form.reset();
-              }, "Password changed. Other sessions signed out.");
-            }}
-          >
-            <label>
-              Current password
-              <Input
-                required
-                type="password"
-                name="currentPassword"
-                autoComplete="current-password"
-                maxLength={128}
-              />
-            </label>
-            <label>
-              New password
-              <Input
-                required
-                type="password"
-                name="newPassword"
-                autoComplete="new-password"
-                minLength={15}
-                maxLength={128}
-              />
-            </label>
-            <small>
-              Use at least 15 characters. Changing your password signs out all
-              other sessions.
-            </small>
-            <Button disabled={busy} type="submit">
-              Change password
-            </Button>
-          </form>
+          <LoginMethods
+            owner={owner}
+            linked={info.linked}
+            enabled={info.github}
+            hasPassword={info.password}
+            busy={busy}
+            update={update}
+          />
+          {info.password && (
+            <form
+              className="grid gap-3 border-t pt-3"
+              onSubmit={(event) => {
+                event.preventDefault();
+                const form = event.currentTarget;
+                const data = new FormData(form);
+                update(async () => {
+                  await post("change-password", Object.fromEntries(data));
+                  form.reset();
+                }, "Password changed. Other sessions signed out.");
+              }}
+            >
+              <label>
+                Current password
+                <Input
+                  required
+                  type="password"
+                  name="currentPassword"
+                  autoComplete="current-password"
+                  maxLength={128}
+                />
+              </label>
+              <label>
+                New password
+                <Input
+                  required
+                  type="password"
+                  name="newPassword"
+                  autoComplete="new-password"
+                  minLength={15}
+                  maxLength={128}
+                />
+              </label>
+              <small>
+                Use at least 15 characters. Changing your password signs out all
+                other sessions.
+              </small>
+              <Button disabled={busy} type="submit">
+                Change password
+              </Button>
+            </form>
+          )}
         </section>
       )}
     </>
