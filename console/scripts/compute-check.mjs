@@ -158,3 +158,38 @@ assert.deepEqual(
 );
 assert.match(query("SELECT * FROM arbor_events").error, /42P01/);
 console.log("Ticketing example order, revenue and source isolation passed");
+const refund = readFileSync(
+  new URL("../examples/003-refunds.sql", import.meta.url),
+  "utf8",
+);
+const refunded = run(engine, ticketPreview.image, "main", "", true, undefined, [
+  refund,
+]);
+assert.equal(refunded.error, undefined);
+const netSales = `SELECT count(*) AS tickets, sum(t.price_usd) AS net_usd
+FROM arbor_tickets t
+LEFT JOIN arbor_refunds r ON r.ticket_id = t.id
+WHERE r.ticket_id IS NULL`;
+assert.deepEqual(query(netSales, false, refunded.image).results[0].rows, [
+  ["2", "60"],
+]);
+assert.match(
+  query("SELECT * FROM arbor_refunds", false, ticketPreview.image).error,
+  /42P01/,
+);
+assert.match(
+  query("INSERT INTO arbor_refunds VALUES (101, 'Again')", true, refunded.image)
+    .error,
+  /23505/,
+);
+assert.match(
+  query(
+    "INSERT INTO arbor_refunds VALUES (999, 'Unknown')",
+    true,
+    refunded.image,
+  ).error,
+  /23503/,
+);
+console.log(
+  "Ticket refund totals, duplicate protection, foreign key and preview isolation passed",
+);
