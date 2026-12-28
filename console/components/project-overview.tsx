@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
+import { startWorker } from "@/lib/browser-engine";
 import { useEffect, useState } from "react";
 import {
   Check,
@@ -49,7 +50,7 @@ async function directory(read: () => Promise<ArrayBuffer>): Promise<Branch[]> {
         clearTimeout(timer);
         resolve(data.directory);
       };
-      worker.postMessage({ image }, [image]);
+      startWorker(worker, { image }, [image]);
     });
   } finally {
     worker.terminate();

@@ -2,7 +2,23 @@ import init, {version, branch_directory, create_snapshot, fork_snapshot, open_im
 
 // Chrome can fail a large WASM cache write when a second tab opens.
 // Retry only module loading. Never repeat a database operation.
-async function startEngine() {
+async function startEngine(port) {
+  if (port) {
+    const compiled = await new Promise(resolve => {
+      port.onmessage = event => resolve(event.data)
+      port.onmessageerror = () => resolve(null)
+    })
+    port.close()
+    if (compiled) {
+      try {
+        await init({module_or_path: compiled})
+        return
+      } catch (error) {
+        // A new deployment may have changed the bindings since page load.
+        if (!(error instanceof WebAssembly.LinkError)) throw error
+      }
+    }
+  }
   try {
     await init()
   } catch (error) {
@@ -164,7 +180,7 @@ function compare(table, reference) {
 self.onmessage = async ({data}) => {
   try {
     if (data.image) {
-      await startEngine()
+      await startEngine(data.modulePort)
       const branches = open_image(new Uint8Array(data.image))
       if (data.branch && data.branch !== active) connect(data.branch)
       const schema = check(exec(catalog))[0].rows
@@ -177,7 +193,7 @@ self.onmessage = async ({data}) => {
       return
     }
     if (data.start) {
-      await startEngine()
+      await startEngine(data.modulePort)
       if (!data.blank) check(exec(seed))
     }
     if ((data.snapshot || data.fork || data.branch || data.compare) && transaction_status() !== 'I') {

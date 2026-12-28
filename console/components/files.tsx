@@ -1,4 +1,5 @@
 "use client";
+import { startWorker } from "@/lib/browser-engine";
 import type { ReviewOrigin } from "./review-origin";
 import type { Branch } from "./snapshots";
 import { WorkspaceLink } from "./reviews";
@@ -159,7 +160,7 @@ export default function Files({
     try {
       const image = await file.arrayBuffer();
       if (pending.current === candidate)
-        candidate.postMessage({ image }, [image]);
+        startWorker(candidate, { image }, [image]);
     } catch {
       reject();
     }
