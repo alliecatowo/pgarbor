@@ -602,7 +602,7 @@ mod tests {
 
     /// (SQLSTATE code, message) of an expected error.
     fn err(r: Result<Datum>) -> (String, String) {
-        let e = r.expect_err("expected an error");
+        let e = r.expect_err("expected an error").into_inner();
         (e.sqlstate.code().to_string(), e.message)
     }
 

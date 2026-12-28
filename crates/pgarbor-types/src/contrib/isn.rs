@@ -4,7 +4,7 @@
 //! Each value holds a `u64` laid out as `(ean13_digits << 1) | invalid_flag`, encoded as a
 //! 16-digit lowercase hex string so lexicographic order matches unsigned numeric order.
 
-use super::isn_tables::{
+use pgarbor_pgdata::isn_tables::{
     EAN13_index, EAN13_range, ISBN_index, ISBN_index_new, ISBN_range, ISBN_range_new, ISMN_index,
     ISMN_range, ISSN_index, ISSN_range, UPC_index, UPC_range,
 };

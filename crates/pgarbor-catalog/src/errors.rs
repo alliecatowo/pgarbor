@@ -690,8 +690,7 @@ pub fn column_already_has_default(col: &str, rel: &str) -> PgError {
 /// 42P16 `column "id" of relation "t" is an identity column` + HINT `Use ALTER TABLE ... ALTER COLUMN ... DROP IDENTITY instead.`
 /// (SET/DROP DEFAULT or DROP NOT NULL on an identity column).
 pub fn column_is_identity(col: &str, rel: &str, hint: Option<&str>) -> PgError {
-    let e = PgError::new(SqlState::SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION, format!("column \"{col}\" of relation \"{rel}\" is an identity column"));
-    let e = PgError { sqlstate: SqlState::INVALID_TABLE_DEFINITION, ..e };
+    let e = PgError::new(SqlState::INVALID_TABLE_DEFINITION, format!("column \"{col}\" of relation \"{rel}\" is an identity column"));
     match hint {
         Some(h) => e.with_hint(h),
         None => e,

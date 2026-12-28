@@ -361,7 +361,7 @@ impl<'a> CatalogTxn<'a> {
                 if set_not_null {
                     return Err(conflict);
                 }
-                return Err(PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, conflict.message)
+                return Err(PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, conflict.into_inner().message)
                     .with_hint("You might need to make the existing constraint inheritable using ALTER TABLE ... ALTER CONSTRAINT ... INHERIT."));
             }
             // PG `ATExecSetNotNull` leaves a child's NOT VALID constraint as it is, `AdjustNotNullInheritance`

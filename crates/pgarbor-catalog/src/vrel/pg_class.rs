@@ -62,7 +62,7 @@
 use crate::vrel::rowbuild::expr_list;
 use crate::printer::TextOwner;
 use super::rowbuild::{d, RowBuilder};
-use super::{Row, ScanContext, ScanRequest, VirtualRelation};
+use super::{define_vrel, Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::{self, relid, SystemRel, SYSTEM_RELS};
 use crate::model::constraint::ConstraintKind;
 use crate::model::index::{Index, IndexMethod};
@@ -76,41 +76,22 @@ use pgarbor_types::Datum;
 use crate::env::CatalogEnv;
 use std::ops::ControlFlow;
 
-/// Producer for `pg_namespace`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgNamespace;
-
-impl VirtualRelation for PgNamespace {
-    fn oid(&self) -> Oid {
-        relid::PG_NAMESPACE
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_namespace`.
+    pub PgNamespace => relid::PG_NAMESPACE; scan(self, ctx, req) {
         pg_namespace_rows(ctx, req)
-    }
-}
+});
 
-/// Producer for `pg_class`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgClass;
-
-impl VirtualRelation for PgClass {
-    fn oid(&self) -> Oid {
-        relid::PG_CLASS
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_class`.
+    pub PgClass => relid::PG_CLASS; scan(self, ctx, req) {
         let mut rows = Vec::new();
         self.scan_stream(ctx, req, &mut |row| {
             rows.push(row);
             Ok(ControlFlow::Continue(()))
         })?;
         Ok(rows)
-    }
-    fn scan_stream(
-        &self,
-        ctx: &ScanContext,
-        req: &ScanRequest,
-        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
-    ) -> Result<()> {
+} scan_stream(self, ctx, req, emit) {
         let schema = self.schema()?;
         let snap = ctx.env.snapshot();
         for e in class_entries(snap, req) {
@@ -119,31 +100,17 @@ impl VirtualRelation for PgClass {
             }
         }
         Ok(())
-    }
-}
+});
 
-/// Producer for `pg_inherits`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgInherits;
-
-impl VirtualRelation for PgInherits {
-    fn oid(&self) -> Oid {
-        relid::PG_INHERITS
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_inherits`.
+    pub PgInherits => relid::PG_INHERITS; scan(self, ctx, req) {
         pg_inherits_rows(ctx, req)
-    }
-}
+});
 
-/// Producer for `pg_partitioned_table`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgPartitionedTable;
-
-impl VirtualRelation for PgPartitionedTable {
-    fn oid(&self) -> Oid {
-        relid::PG_PARTITIONED_TABLE
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_partitioned_table`.
+    pub PgPartitionedTable => relid::PG_PARTITIONED_TABLE; scan(self, ctx, req) {
         let schema = self.schema()?;
         let snap = ctx.env.snapshot();
         let mut rels: Vec<&Relation> = snap.user_relations().filter(|r| keep_oid(req, 0, r.oid)).collect();
@@ -172,34 +139,19 @@ impl VirtualRelation for PgPartitionedTable {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `pg_sequence`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgSequence;
-
-impl VirtualRelation for PgSequence {
-    fn oid(&self) -> Oid {
-        relid::PG_SEQUENCE
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_sequence`.
+    pub PgSequence => relid::PG_SEQUENCE; scan(self, ctx, req) {
         pg_sequence_rows(ctx, req)
-    }
-}
+});
 
-/// Producer for `pg_rewrite`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgRewrite;
-
-impl VirtualRelation for PgRewrite {
-    fn oid(&self) -> Oid {
-        relid::PG_REWRITE
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_rewrite`.
+    pub PgRewrite => relid::PG_REWRITE; scan(self, ctx, req) {
         pg_rewrite_rows(ctx, req)
-    }
-}
+});
 
 
 // ------------------------------------------------------------------ shared helpers

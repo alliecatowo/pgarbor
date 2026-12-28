@@ -1,7 +1,7 @@
 //! What a database and a collation fix for text besides its order: the encoding, and how characters
 //! are classified and case-mapped (the `ctype` side of PG's `pg_locale_t`).
 use super::funcs::{simple_lower, simple_title, simple_upper};
-use super::unicode_data::{DECIMAL_DIGITS, PUNCTUATION, SYMBOLS};
+use pgarbor_pgdata::unicode_data::{DECIMAL_DIGITS, PUNCTUATION, SYMBOLS};
 use crate::oids;
 use pgarbor_common::Oid;
 

@@ -931,11 +931,51 @@ fn replace_text(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     if from.is_empty() {
         return Ok(Datum::Text(s.to_string()));
     }
+    let may_overflow = s.len().saturating_mul(to.len()).saturating_add(s.len()) >= MAX_ALLOC_SIZE;
     Ok(Datum::Text(match nondeterministic(ctx.env)? {
-        Some(c) => join_pieces(c.split(s, from), to)?,
+        Some(c) => {
+            if may_overflow {
+                let total = count_pieces(c.split(s, from), to)?;
+                build_pieces(c.split(s, from), to, total)?
+            } else {
+                join_pieces(c.split(s, from), to)?
+            }
+        }
         // Gone over as they are found: a list of them can take many times the memory of the value.
-        None => join_pieces(s.split(from), to)?,
+        None => {
+            if may_overflow {
+                let total = count_pieces(s.split(from), to)?;
+                build_pieces(s.split(from), to, total)?
+            } else {
+                join_pieces(s.split(from), to)?
+            }
+        }
     }))
+}
+
+/// Count exact output bytes of joining `pieces` with `between` without allocating.
+fn count_pieces<'a>(pieces: impl IntoIterator<Item = &'a str>, between: &str) -> Result<usize> {
+    let mut len = 0usize;
+    for (i, piece) in pieces.into_iter().enumerate() {
+        if i > 0 {
+            crate::text::format::check_room(len, between.len())?;
+            len += between.len();
+        }
+        crate::text::format::check_room(len, piece.len())?;
+        len += piece.len();
+    }
+    Ok(len)
+}
+
+fn build_pieces<'a>(pieces: impl IntoIterator<Item = &'a str>, between: &str, cap: usize) -> Result<String> {
+    let mut out = String::with_capacity(cap);
+    for (i, piece) in pieces.into_iter().enumerate() {
+        if i > 0 {
+            out.push_str(between);
+        }
+        out.push_str(piece);
+    }
+    Ok(out)
 }
 
 /// `pieces` with `between` between them, within PostgreSQL's limit on the size of a string.
@@ -1334,7 +1374,7 @@ mod tests {
     #[test]
     fn a_value_and_its_header_stay_under_the_allocation_limit() {
         assert!(check_value_size(1_073_741_819).is_ok());
-        let refused = check_value_size(1_200_000_000).map_err(|e| e.message);
+        let refused = check_value_size(1_200_000_000).map_err(|e| e.into_inner().message);
         assert_eq!(refused, Err("invalid memory alloc request size 1200000004".to_string()));
         assert!(check_value_size(1_073_741_820).is_err());
     }

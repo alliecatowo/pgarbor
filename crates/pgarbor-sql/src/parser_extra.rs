@@ -3569,7 +3569,7 @@ mod tests {
             ("ALTER MATERIALIZED VIEW IF EXISTS m DEPENDS ON EXTENSION plpgsql", "DEPENDS"),
             ("ALTER FUNCTION IF EXISTS f() DEPENDS ON EXTENSION plpgsql", "EXISTS"),
         ] {
-            let error = crate::parser::parse(sql).expect_err(sql);
+            let error = crate::parser::parse(sql).expect_err(sql).into_inner();
             let position = sql.find(at).map(|i| i as u32 + 1);
             assert_eq!((error.message, error.position), (format!("syntax error at or near \"{at}\""), position), "{sql}");
         }

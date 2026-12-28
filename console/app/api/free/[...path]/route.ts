@@ -7,6 +7,8 @@ async function handle(request: Request) {
   if (!config) return empty(404);
   const url = new URL(request.url);
   const origin = request.headers.get("origin");
+  const callback =
+    request.method === "GET" && url.pathname === "/api/free/callback/github";
   const job = url.pathname === "/api/free/github/query";
   if (
     job &&
@@ -19,7 +21,7 @@ async function handle(request: Request) {
   if (
     (!job && request.method !== "GET" && origin !== config.origin) ||
     (origin && origin !== config.origin) ||
-    request.headers.get("sec-fetch-site") === "cross-site"
+    (!callback && request.headers.get("sec-fetch-site") === "cross-site")
   )
     return empty(403);
   if (!/^\/api\/free\/[a-z-]+(?:\/[a-z-]+)?$/.test(url.pathname))
@@ -88,6 +90,18 @@ async function handle(request: Request) {
     }
     for (const cookie of res.headers.getSetCookie())
       out.append("set-cookie", cookie);
+    if (callback) {
+      out.set("referrer-policy", "no-referrer");
+      out.set(
+        "location",
+        config.origin +
+          "/console" +
+          (res.headers.get("location") === config.origin + "/console"
+            ? ""
+            : "?login=failed"),
+      );
+      return new Response(null, { status: 303, headers: out });
+    }
     return new Response(res.body, { status: res.status, headers: out });
   } catch {
     return empty(503);

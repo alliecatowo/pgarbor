@@ -768,6 +768,6 @@ mod tests {
         assert_eq!(check_statistics_target(-1).unwrap().0, None);
         assert_eq!(check_statistics_target(0).unwrap().0, Some(0));
         let (n, w) = check_statistics_target(20_000).unwrap();
-        assert_eq!((n, w.map(|w| w.message)), (Some(10_000), Some("lowering statistics target to 10000".into())));
+        assert_eq!((n, w.map(|w| w.into_inner().message)), (Some(10_000), Some("lowering statistics target to 10000".into())));
     }
 }

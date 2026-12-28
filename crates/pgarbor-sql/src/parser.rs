@@ -10441,7 +10441,7 @@ mod tests {
             ("CREATE TEMP TABLE foo (id INT4 UNIQUE NOT NUL)", "NUL"),
         ] {
             let err = parse_one(sql).err();
-            assert_eq!(err.map(|e| e.message), Some(format!("syntax error at or near \"{near}\"")), "{sql}");
+            assert_eq!(err.map(|e| e.into_inner().message), Some(format!("syntax error at or near \"{near}\"")), "{sql}");
         }
     }
 
@@ -10474,7 +10474,7 @@ mod tests {
         ] {
             let err = parse_one(sql).err();
             assert_eq!(err.as_ref().map(|e| e.sqlstate), Some(pgarbor_common::SqlState::SYNTAX_ERROR), "{sql}");
-            assert_eq!(err.map(|e| e.message), Some(format!("syntax error at or near \"{near}\"")), "{sql}");
+            assert_eq!(err.map(|e| e.into_inner().message), Some(format!("syntax error at or near \"{near}\"")), "{sql}");
         }
     }
 
@@ -10996,15 +10996,15 @@ mod tests {
     fn table_command_rejects_where_but_allows_order_by() {
         assert!(parse("TABLE t ORDER BY id LIMIT 2").is_ok());
         assert!(parse("TABLE s.t").is_ok());
-        let err = parse("TABLE t WHERE id = 1").err().map(|e| e.message);
+        let err = parse("TABLE t WHERE id = 1").err().map(|e| e.into_inner().message);
         assert_eq!(err.as_deref(), Some("syntax error at or near \"WHERE\""));
     }
 
     #[test]
     fn invalid_grant_privilege_forms_report_pg_errors() {
-        let lang = parse_one("GRANT EXECUTE ON LANGUAGE sql TO r").err().map(|e| (e.sqlstate.code().to_string(), e.message));
+        let lang = parse_one("GRANT EXECUTE ON LANGUAGE sql TO r").err().map(|e| (e.sqlstate.code().to_string(), e.into_inner().message));
         assert_eq!(lang, Some(("0LP01".to_string(), "invalid privilege type EXECUTE for language".to_string())));
-        let col = parse_one("GRANT DELETE (a) ON t TO r").err().map(|e| (e.sqlstate.code().to_string(), e.message));
+        let col = parse_one("GRANT DELETE (a) ON t TO r").err().map(|e| (e.sqlstate.code().to_string(), e.into_inner().message));
         assert_eq!(col, Some(("0LP01".to_string(), "invalid privilege type DELETE for column".to_string())));
         assert!(parse_one("GRANT TEMP ON SCHEMA s TO r").is_ok());
     }
@@ -11023,7 +11023,7 @@ mod tests {
     fn later_routine_names_are_syntax_checked_before_they_are_removed() {
         // PG gram.y `function_with_argtypes`: each later routine is `func_name [ ( args ) ]`; the error names the
         // first token that is not part of it, at its position.
-        let err = |sql: &str| parse_one(sql).err().map(|e| (e.sqlstate.code().to_string(), e.message, e.position));
+        let err = |sql: &str| parse_one(sql).err().map(|e| { let e = e.into_inner(); (e.sqlstate.code().to_string(), e.message, e.position) });
         let syntax = |at: &str, pos: u32| Some(("42601".to_string(), format!("syntax error at or near \"{at}\""), Some(pos)));
         assert_eq!(err("GRANT EXECUTE ON FUNCTION f(), 42 TO PUBLIC"), syntax("42", 32));
         assert_eq!(err("GRANT EXECUTE ON FUNCTION f(), g x TO r"), syntax("x", 34));
@@ -11035,7 +11035,7 @@ mod tests {
     #[test]
     fn empty_routine_signature_entry_is_a_syntax_error() {
         // PG gram.y: `func_args` takes no empty entries; only `f()` names a routine with no arguments.
-        let err = |sql: &str| parse_one(sql).err().map(|e| (e.sqlstate.code().to_string(), e.message));
+        let err = |sql: &str| parse_one(sql).err().map(|e| (e.sqlstate.code().to_string(), e.into_inner().message));
         let syntax = |at: &str| Some(("42601".to_string(), format!("syntax error at or near \"{at}\"")));
         assert_eq!(err("GRANT EXECUTE ON FUNCTION f(, int) TO r"), syntax(","));
         assert_eq!(err("GRANT EXECUTE ON FUNCTION f(int,) TO r"), syntax(")"));
@@ -11046,7 +11046,7 @@ mod tests {
     #[test]
     fn malformed_routine_signature_entry_is_not_the_empty_signature() {
         // PostgreSQL 18.6: `f(IN)` and `f(OUT)` are syntax errors at ")"; `f(1 int)` at "1". `f(OUT int)` is `f()`.
-        let err = |sql: &str| parse_one(sql).err().map(|e| (e.sqlstate.code().to_string(), e.message));
+        let err = |sql: &str| parse_one(sql).err().map(|e| (e.sqlstate.code().to_string(), e.into_inner().message));
         let syntax = |at: &str| Some(("42601".to_string(), format!("syntax error at or near \"{at}\"")));
         assert_eq!(err("GRANT EXECUTE ON FUNCTION f(IN) TO r"), syntax(")"));
         assert_eq!(err("GRANT EXECUTE ON FUNCTION f(OUT) TO r"), syntax(")"));
@@ -11063,7 +11063,7 @@ mod tests {
     fn index_include_rejects_expressions_but_not_names() {
         assert!(parse("CREATE INDEX i ON t (include(lower(a)))").is_ok());
         assert!(parse("CREATE INDEX i ON t (a) WHERE include(lower(a))").is_ok());
-        let err = parse_one("CREATE INDEX i ON t (x) INCLUDE (lower(y))").err().map(|e| (e.sqlstate.code().to_string(), e.message));
+        let err = parse_one("CREATE INDEX i ON t (x) INCLUDE (lower(y))").err().map(|e| (e.sqlstate.code().to_string(), e.into_inner().message));
         assert_eq!(err, Some(("0A000".to_string(), "expressions are not supported in included columns".to_string())));
         assert!(parse_one("CREATE INDEX i ON t (x) INCLUDE (y, z)").is_ok());
         assert!(parse_one("CREATE INDEX i ON t (x) INCLUDE (lower)").is_ok());

@@ -12,7 +12,24 @@ weight = 18
 3. Select **Save to cloud** before leaving. This uploads one database file with all branches, snapshots and historical pages. SQL runs locally in this tab. The editor buffer, query history and open transaction are outside the saved project.
 4. Open **Projects**, sign out and sign back in. Open the database and use the branch picker to return to your work. If another tab saved first, download your edits before reopening. A stale tab cannot replace the newer version.
 
+When GitHub sign-in is enabled, choose **Continue with GitHub** for a new account. Already have a project? Sign in with your existing method and choose **Projects → Account security → Link GitHub**. Confirm your password to keep the same project. PGArbor uses your numeric GitHub ID and requests no repository access.
+
+If you joined through GitHub, save your PGArbor username (`gh.` followed by your GitHub ID). Add a password in **Account security** within ten minutes of signing in. You’ll need it to share a save, connect workflows, unlink GitHub or delete the account. Unlinking leaves existing sessions active.
+
 The pilot accepts up to 100 accounts. Each account can store one project of up to 1 MiB. No card or automatic charges. Use the download button to keep your own .pga backup. For larger files, use the [local editor](/console?local=1) or [CLI](/install).
+
+### Share a save with a teammate
+
+Use **Projects → Organizations & teams** in the [free console](/console) to review a migration together. Each owner can create one organization with five teams and ten people per team, including pending invitations. Names are labels. Confirm the owner’s username with your teammate.
+
+1. **Owner** — Open **Manage**, create an organization and add a team.
+2. **Reviewer** — Open **Join & review** and generate an invitation code. Send it privately to the owner. The code reveals your username when used. It works once for 15 minutes. A new code replaces the old one.
+3. **Owner** — Paste the code into the team and choose **Invite**.
+4. **Reviewer** — Refresh teams, verify the owner and team, then accept. Membership alone gives no access to files.
+5. **Owner** — Refresh teams and choose **Share** under the intended member. Confirm your password. The file includes **all branches, snapshots and historical pages**. Only share disposable data.
+6. **Reviewer** — Refresh teams and download the save or choose **Copy to my project** if your project slot is empty. Open Cloud SQL to test a change on your independent copy. Only open files from people you trust.
+
+The grant ends after 24 hours, when the owner replaces, restores or deletes the save, or when either side ends the membership. The owner can also select **Stop sharing**. Requests already served and independent copies stay with the recipient. Deleting an organization removes its teams and access grants while preserving personal projects.
 
 ### Run SQL in the cloud
 
@@ -78,7 +95,7 @@ History shares storage with your project. Keep a separate local backup for longe
 
 **Account security.** Return to **Projects** after saving. Open **Account security** to add or remove a passkey, review session start and expiry times, or sign out other sessions. Changing your password requires the current password and signs out other sessions. Registered passkeys still work after a password change. Remove any you no longer control. Signing out cannot erase a database already loaded in another browser.
 
-**Data and deletion.** Requests pass through Vercel to a Cloudflare Worker. Cloudflare D1 stores account details, password hashes, passkey registrations, session information and the saved database. Do not upload sensitive or production data. **Delete cloud copy** removes the active database and its save history. **Delete account** requires your password and removes the account and associated project. Provider backups and logs can outlive deletion. Previously downloaded copies remain on your devices.
+**Data and deletion.** Requests pass through Vercel to a Cloudflare Worker. Cloudflare D1 stores account details, password hashes, passkey registrations, session information, team memberships, invitations, sharing permissions and the saved database. Do not upload sensitive or production data. **Delete cloud copy** removes the active database and its save history. **Delete account** requires your password and removes the account, associated project, memberships and any organization you own. Provider backups and logs can outlive deletion. Previously downloaded copies remain on your devices.
 
 ## One change, four environments
 

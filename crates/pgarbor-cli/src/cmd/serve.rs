@@ -131,7 +131,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         if opts.auth != AuthArg::Auto || opts.clientcert.is_some() {
             return Err(CliError::refused("hba_file selects authentication; omit --auth and --clientcert"));
         }
-        cfg = cfg.with_hba(pgarbor_wire::hba::Rules::load(Path::new(path)).map_err(|e| CliError::refused(e.message))?);
+        cfg = cfg.with_hba(pgarbor_wire::hba::Rules::load(Path::new(path)).map_err(|e| CliError::refused(e.into_inner().message))?);
     }
     let hba_certs = cfg
         .hba
@@ -162,7 +162,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
             (Some(_), None) => return Err(CliError::refused("client certificates require -c ssl_ca_file=FILE")),
             (None, Some(_)) => return Err(CliError::refused("ssl_ca_file requires --clientcert or --auth cert")),
             (None, None) => cfg.require_tls(cert, key, minimum),
-        }.map_err(|e| CliError::refused(e.message))?;
+        }.map_err(|e| CliError::refused(e.into_inner().message))?;
     } else if hba_certs || policy.is_some() || ["ssl_cert_file", "ssl_key_file", "ssl_min_protocol_version", "ssl_ca_file", "ssl_crl_file"]
         .iter().any(|n| setting(n).is_some()) {
         return Err(CliError::refused("TLS settings require -c ssl=on"));
@@ -187,7 +187,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         match (opts.ssl_cert.as_deref(), opts.ssl_key.as_deref(), opts.ssl_ca.as_deref()) {
             (Some(cert), Some(key), ca) => {
                 cfg.enable_optional_tls(cert, key, "TLSv1.2", ca)
-                    .map_err(|e| CliError::refused(e.message))?;
+                    .map_err(|e| CliError::refused(e.into_inner().message))?;
             }
             (None, None, None) => {}
             (None, None, Some(_)) => {
@@ -207,7 +207,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         )));
     }
     cfg.validate()
-        .map_err(|e| if e.is_unimplemented() { CliError::from(e) } else { CliError::refused(e.message) })?;
+        .map_err(|e| if e.is_unimplemented() { CliError::from(e) } else { CliError::refused(e.into_inner().message) })?;
     let listening = |port| crate::pid_file::Listening { port, socket_dir: opts.socket_dir.as_deref().and_then(|p| p.to_str()), host: &host };
     let pid_file = crate::pid_file::PidFile::create(&params.target.db_path, &listening(opts.port))?;
     let server = pgarbor_wire::Server::start(db.clone(), cfg.clone())?;

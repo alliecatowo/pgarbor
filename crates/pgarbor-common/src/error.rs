@@ -178,9 +178,9 @@ impl Severity {
     }
 }
 
-/// A PostgreSQL-shaped error (or notice) with structured fields.
+/// Fields of a [`PgError`], boxed behind [`PgError`] so `Result<T, PgError>` stays one word wide.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PgError {
+pub struct PgErrorInner {
     pub sqlstate: SqlState,
     pub severity: Severity,
     pub message: String,
@@ -198,15 +198,34 @@ pub struct PgError {
     pub context: Option<String>,
     /// Text of the internally generated query an error position refers to (`internal_query`).
     pub internal_query: Option<String>,
-    /// 1-based character position in [`PgError::internal_query`] (`internal_position`).
+    /// 1-based character position in [`PgErrorInner::internal_query`] (`internal_position`).
     pub internal_position: Option<u32>,
+}
+
+/// A PostgreSQL-shaped error (or notice) with structured fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PgError(Box<PgErrorInner>);
+
+const _: () = assert!(std::mem::size_of::<PgError>() == std::mem::size_of::<usize>());
+
+impl std::ops::Deref for PgError {
+    type Target = PgErrorInner;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for PgError {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 pub type Result<T> = std::result::Result<T, PgError>;
 
 impl PgError {
     pub fn new(sqlstate: SqlState, message: impl Into<String>) -> PgError {
-        PgError {
+        PgError(Box::new(PgErrorInner {
             sqlstate,
             severity: Severity::Error,
             message: message.into(),
@@ -221,7 +240,10 @@ impl PgError {
             context: None,
             internal_query: None,
             internal_position: None,
-        }
+        }))
+    }
+    pub fn into_inner(self) -> PgErrorInner {
+        *self.0
     }
     /// Feature not implemented yet. `lease` is the owning feature id, reported in DETAIL.
     pub fn unimplemented(lease: &str, what: impl Into<String>) -> PgError {

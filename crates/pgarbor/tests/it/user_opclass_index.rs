@@ -16,7 +16,7 @@ fn run(s: &mut Session, sql: &str) {
 
 fn failure(s: &mut Session, sql: &str) -> (String, String) {
     let e = s.simple_query(sql).err().unwrap_or_else(|| panic!("{sql}: no error"));
-    (e.sqlstate.code().to_string(), e.message)
+    (e.sqlstate.code().to_string(), e.message.clone())
 }
 
 /// The single text column of a query, joined by spaces.
@@ -167,7 +167,7 @@ fn an_exclusion_constraint_depends_on_what_its_index_uses() {
          CREATE FUNCTION positive(int4) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT $1 > 0';
          CREATE TABLE ex (id int4, n int4, CONSTRAINT ex_id EXCLUDE USING hash2 (id WITH =) WHERE (positive(n)))",
     );
-    let detail = |s: &mut Session, sql: &str| s.simple_query(sql).err().and_then(|e| e.detail).unwrap_or_default();
+    let detail = |s: &mut Session, sql: &str| s.simple_query(sql).err().and_then(|e| e.detail.clone()).unwrap_or_default();
     assert_eq!(
         detail(&mut s, "DROP ACCESS METHOD hash2"),
         "constraint ex_id on table ex depends on operator class int4_hash2 for access method hash2"

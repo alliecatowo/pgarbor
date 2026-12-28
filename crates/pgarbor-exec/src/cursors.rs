@@ -902,7 +902,7 @@ mod tests {
     fn a_cursor_that_was_misused_has_failed() {
         portal("n", 3, false);
         assert_eq!(fetched("n", Direction::Forward, 1), [1]);
-        let error = |dir| fetch_kept(PID, 1, "n", dir, 1, true).expect_err("no rows").message;
+        let error = |dir| fetch_kept(PID, 1, "n", dir, 1, true).expect_err("no rows").into_inner().message;
         assert_eq!(error(Direction::Backward), "cursor can only scan forward");
         assert_eq!(error(Direction::Forward), "portal \"n\" cannot be run");
     }

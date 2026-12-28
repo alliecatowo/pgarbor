@@ -19,7 +19,7 @@ fn checksummed_hostile_page_counts_rejected_through_open() {
         vfs.write_bytes(Path::new("bad.pga"), header(64, pages));
         let e = Container::open_with(vfs, Path::new("bad.pga"), &OpenOptions::default()).unwrap_err();
         assert_eq!(e.sqlstate.code(), "XX001");
-        assert!(e.detail.unwrap_or_default().contains("page count exceeds"));
+        assert!(e.into_inner().detail.unwrap_or_default().contains("page count exceeds"));
     }
 }
 
@@ -29,7 +29,7 @@ fn max_commit_sequence_rejected_through_open() {
     vfs.write_bytes(Path::new("bad.pga"), header(48, u64::MAX));
     let e = Container::open_with(vfs, Path::new("bad.pga"), &Default::default()).unwrap_err();
     assert_eq!(e.sqlstate.code(), "XX001");
-    assert!(e.detail.unwrap_or_default().contains("commit sequence exhausted"));
+    assert!(e.into_inner().detail.unwrap_or_default().contains("commit sequence exhausted"));
 }
 
 #[test]

@@ -19,7 +19,7 @@ fn tag(s: &mut pgarbor::Session, sql: &str) -> String {
 
 fn err_code(s: &mut pgarbor::Session, sql: &str) -> (String, String, Option<String>) {
     let e = s.simple_query(sql).unwrap_err();
-    (e.sqlstate.code().to_string(), e.message, e.detail)
+    (e.sqlstate.code().to_string(), e.message.clone(), e.detail.clone())
 }
 
 #[test]

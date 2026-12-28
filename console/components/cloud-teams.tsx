@@ -1,0 +1,491 @@
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+"use client";
+import { useState } from "react";
+import {
+  Users,
+  Building2,
+  Inbox,
+  RefreshCw,
+  Download,
+  Copy,
+} from "lucide-react";
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogDescription,
+} from "./ui/dialog";
+import { Button } from "./ui/button";
+import { Input } from "./ui/input";
+type Group = { id: string; name: string };
+type Member = {
+  id: string;
+  team: string;
+  teamName: string;
+  orgName: string;
+  manager: number;
+  accepted: number;
+  owner: string;
+  recipient: string;
+  project: string | null;
+  revision: number | null;
+  expires: number | null;
+};
+type Directory = { org: Group | null; teams: Group[]; members: Member[] };
+type Action = {
+  action: string;
+  target?: string;
+  name?: string;
+  code?: string;
+  password?: string;
+  revision?: number | null;
+};
+const url = "/api/free/teams";
+export function CloudTeams({
+  owner,
+  project,
+  disabled,
+}: {
+  owner: string;
+  project: { name: string; revision: number } | null;
+  disabled: boolean;
+}) {
+  const [open, toggle] = useState(false);
+  const [busy, lock] = useState(false);
+  const [directory, set] = useState<Directory>();
+  const [error, fail] = useState("");
+  const [code, show] = useState("");
+  const [copied, mark] = useState(false);
+  const [tab, select] = useState<"manage" | "join">("manage");
+  const headers = {
+    "x-workspace-owner": owner,
+    "content-type": "application/json",
+  };
+  async function sync(body?: Action) {
+    if (busy) return;
+    lock(true);
+    fail("");
+    mark(false);
+    try {
+      if (body) {
+        const result = await fetch(url, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+        });
+        if (!result.ok)
+          throw Error(
+            result.status === 429
+              ? "Wait a minute before retrying."
+              : result.status === 403
+                ? "Confirm your password. If you joined with GitHub, set one in Account security."
+                : body.action === "invite"
+                  ? "Check the code, team capacity and existing members. Ask for a fresh code."
+                  : "This action is unavailable. Refresh Projects and check your access, project and team limits.",
+          );
+        if (body.action === "code") show((await result.json()).code);
+        if (body.action === "copy") {
+          location.reload();
+          return;
+        }
+        if (body.action === "download") {
+          const link = document.createElement("a");
+          link.href = URL.createObjectURL(await result.blob());
+          link.download = "team-review.pga";
+          link.click();
+          setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+        }
+      }
+      const result = await fetch(url, { headers, cache: "no-store" });
+      if (!result.ok)
+        throw Error(
+          "Could not load your teams. Reopen Projects and sign in again.",
+        );
+      set(await result.json());
+    } catch (e) {
+      fail(
+        e instanceof Error ? e.message : "Check your connection and try again.",
+      );
+    } finally {
+      lock(false);
+    }
+  }
+  function entry(
+    label: string,
+    button: string,
+    action: string,
+    target?: string,
+  ) {
+    const invite = action === "invite";
+    return (
+      <form
+        className="flex flex-wrap gap-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const value = String(
+            new FormData(event.currentTarget).get("value"),
+          ).trim();
+          event.currentTarget.reset();
+          void sync({
+            action,
+            target,
+            ...(invite ? { code: value } : { name: value }),
+          });
+        }}
+      >
+        <Input
+          className="min-w-32 flex-1"
+          aria-label={label}
+          name="value"
+          placeholder={label}
+          required
+          maxLength={invite ? 36 : 40}
+          pattern={
+            invite ? undefined : String.raw`[A-Za-z0-9][A-Za-z0-9 ._\-]{0,39}`
+          }
+          autoComplete="off"
+        />
+        <Button type="submit">{button}</Button>
+      </form>
+    );
+  }
+  function remove(
+    label: string,
+    message: string,
+    target: string,
+    action = "remove",
+  ) {
+    return (
+      <Button
+        variant="ghost"
+        size="sm"
+        className="text-red-700"
+        onClick={() => {
+          if (confirm(message)) void sync({ action, target });
+        }}
+      >
+        {label}
+      </Button>
+    );
+  }
+  const org = directory?.org;
+  const inbox = directory?.members.filter((m) => !m.manager) ?? [];
+  return (
+    <>
+      <Button
+        variant="outline"
+        disabled={disabled || busy}
+        onClick={() => {
+          set(undefined);
+          toggle(true);
+          show("");
+          void sync();
+        }}
+      >
+        <Users />
+        Organizations & teams
+      </Button>
+      <Dialog open={open} onOpenChange={toggle}>
+        <DialogContent className="max-h-[88dvh] overflow-y-auto sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>Organizations & teams</DialogTitle>
+            <DialogDescription>
+              Share a saved database with a teammate. Each copy lives in its own
+              project.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-wrap gap-1 border-b pb-2">
+            <Button
+              size="sm"
+              variant={tab === "manage" ? "default" : "ghost"}
+              aria-pressed={tab === "manage"}
+              onClick={() => select("manage")}
+            >
+              <Building2 />
+              Manage
+            </Button>
+            <Button
+              size="sm"
+              variant={tab === "join" ? "default" : "ghost"}
+              aria-pressed={tab === "join"}
+              onClick={() => select("join")}
+            >
+              <Inbox />
+              Join & review ({inbox.length})
+            </Button>
+            <Button
+              className="ml-auto"
+              variant="outline"
+              size="icon"
+              aria-label="Refresh teams"
+              disabled={busy}
+              onClick={() => void sync()}
+            >
+              <RefreshCw />
+            </Button>
+          </div>
+          {error && (
+            <p className="text-sm text-red-700" role="alert">
+              {error}
+            </p>
+          )}
+          {busy && <small role="status">Updating teams…</small>}
+          <fieldset
+            disabled={busy}
+            className="grid min-w-0 gap-4 text-sm break-words"
+          >
+            {directory &&
+              tab === "manage" &&
+              (org ? (
+                <>
+                  <div className="grid gap-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="font-semibold break-all">{org.name}</h3>
+                      <small>Owner</small>
+                    </div>
+                    <p className="text-muted-foreground">
+                      Up to five teams with ten people each. Ask your teammate
+                      for a code from Join & review.
+                    </p>
+                    {directory.teams.length < 5 &&
+                      entry("Team name", "Create team", "team", org.id)}
+                  </div>
+                  {directory.teams.map((team) => (
+                    <section
+                      key={team.id}
+                      className="rounded-xl border p-3 grid gap-3 min-w-0"
+                    >
+                      <div className="flex items-center justify-between">
+                        <strong className="break-all">{team.name}</strong>
+                        {remove(
+                          "Delete team",
+                          "Remove this team, its invitations and access to shared saves?",
+                          team.id,
+                          "delete-team",
+                        )}
+                      </div>
+                      {entry("Teammate code", "Invite", "invite", team.id)}
+                      {directory.members
+                        .filter((m) => m.manager && m.team === team.id)
+                        .map((m) => (
+                          <div key={m.id} className="grid gap-2 border-t pt-3">
+                            <div className="flex items-center justify-between gap-1 flex-wrap">
+                              <b className="break-all">{m.recipient}</b>
+                              <small>{m.accepted ? "Member" : "Invited"}</small>
+                              {remove(
+                                "Remove",
+                                "Remove this person and end their access?",
+                                m.id,
+                              )}
+                            </div>
+                            {!!m.accepted &&
+                              (m.project ? (
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="break-all">
+                                    {m.project} · expires{" "}
+                                    {new Date(
+                                      m.expires! * 1000,
+                                    ).toLocaleString()}
+                                  </span>
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() =>
+                                      void sync({
+                                        action: "revoke",
+                                        target: m.id,
+                                      })
+                                    }
+                                  >
+                                    Stop sharing
+                                  </Button>
+                                </div>
+                              ) : project ? (
+                                <details>
+                                  <summary className="cursor-pointer font-medium break-all">
+                                    Share {project.name}
+                                  </summary>
+                                  <p className="my-2">
+                                    Give {m.recipient} access to every branch
+                                    and historical page in this file for 24
+                                    hours or until your next save. They can keep
+                                    a copy. Share disposable data only.
+                                  </p>
+                                  <form
+                                    className="flex gap-2 flex-wrap"
+                                    onSubmit={(event) => {
+                                      event.preventDefault();
+                                      const password = String(
+                                        new FormData(event.currentTarget).get(
+                                          "password",
+                                        ),
+                                      );
+                                      event.currentTarget.reset();
+                                      void sync({
+                                        action: "share",
+                                        target: m.id,
+                                        revision: project.revision,
+                                        password,
+                                      });
+                                    }}
+                                  >
+                                    <Input
+                                      className="min-w-32 flex-1"
+                                      type="password"
+                                      aria-label="Confirm sharing password"
+                                      name="password"
+                                      autoComplete="current-password"
+                                      placeholder="PGArbor password"
+                                      required
+                                    />
+                                    <Button type="submit">
+                                      Share this save
+                                    </Button>
+                                  </form>
+                                </details>
+                              ) : (
+                                <small>Save your project to share it.</small>
+                              ))}
+                          </div>
+                        ))}
+                    </section>
+                  ))}
+                  {remove(
+                    "Delete organization",
+                    "Remove this organization, all teams and all access grants? Personal projects and existing copies will remain.",
+                    org.id,
+                    "delete-org",
+                  )}
+                </>
+              ) : (
+                <>
+                  <p>
+                    Create your organization to invite reviewers. You can own
+                    one organization and join teams in others.
+                  </p>
+                  {entry(
+                    "Organization name",
+                    "Create organization",
+                    "organization",
+                  )}
+                </>
+              ))}
+            {directory && tab === "join" && (
+              <>
+                <div className="rounded-xl border bg-muted/30 p-3 grid gap-2 min-w-0">
+                  <strong>Request an invitation</strong>
+                  <p>
+                    Send your code privately to the owner. It reveals your
+                    username when used and expires after 15 minutes. Generating
+                    another replaces it.
+                  </p>
+                  {code && (
+                    <div className="flex items-center gap-2">
+                      <code
+                        className="break-all select-all"
+                        data-testid="team-code"
+                      >
+                        {code}
+                      </code>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(code);
+                            mark(true);
+                          } catch {
+                            fail("Select the code and copy it manually.");
+                          }
+                        }}
+                      >
+                        <Copy />
+                        {copied ? "Copied" : "Copy"}
+                      </Button>
+                    </div>
+                  )}
+                  <Button
+                    variant="outline"
+                    onClick={() => void sync({ action: "code" })}
+                  >
+                    Generate invitation code
+                  </Button>
+                </div>
+                {!inbox.length && (
+                  <p>Refresh teams after the owner sends your invitation.</p>
+                )}
+                {inbox.map((m) => (
+                  <section
+                    key={m.id}
+                    className="grid gap-2 rounded-xl border p-3 min-w-0"
+                  >
+                    <strong className="break-all">
+                      {m.orgName} / {m.teamName}
+                    </strong>
+                    <span className="break-all">Owner · {m.owner}</span>
+                    {m.project ? (
+                      <>
+                        <p className="break-all">
+                          {m.project} · available until{" "}
+                          {new Date(m.expires! * 1000).toLocaleString()}
+                        </p>
+                        <small>
+                          Only open files from a trusted owner. Saved copies
+                          stay with you after access ends.
+                        </small>
+                        <div className="flex flex-wrap gap-2">
+                          {!project && (
+                            <Button
+                              onClick={() =>
+                                void sync({
+                                  action: "copy",
+                                  target: m.id,
+                                  revision: m.revision,
+                                })
+                              }
+                            >
+                              Copy to my project
+                            </Button>
+                          )}
+                          <Button
+                            variant="outline"
+                            onClick={() =>
+                              void sync({
+                                action: "download",
+                                target: m.id,
+                                revision: m.revision,
+                              })
+                            }
+                          >
+                            <Download />
+                            Download save
+                          </Button>
+                        </div>
+                      </>
+                    ) : m.accepted ? (
+                      <small>No active shared save.</small>
+                    ) : (
+                      <Button
+                        onClick={() =>
+                          void sync({ action: "accept", target: m.id })
+                        }
+                      >
+                        Accept invitation
+                      </Button>
+                    )}
+                    {remove(
+                      m.accepted ? "Leave team" : "Decline",
+                      "Remove this invitation or membership and end access?",
+                      m.id,
+                    )}
+                  </section>
+                ))}
+              </>
+            )}
+          </fieldset>
+        </DialogContent>
+      </Dialog>
+    </>
+  );
+}

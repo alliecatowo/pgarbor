@@ -12,7 +12,7 @@ fn run(s: &mut Session, sql: &str) {
 
 fn failure(s: &mut Session, sql: &str) -> (String, String) {
     let e = s.simple_query(sql).err().unwrap_or_else(|| panic!("{sql}: no error"));
-    (e.sqlstate.code().to_string(), e.message)
+    (e.sqlstate.code().to_string(), e.message.clone())
 }
 
 fn text(s: &mut Session, sql: &str) -> String {

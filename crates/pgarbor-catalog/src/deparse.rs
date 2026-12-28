@@ -916,7 +916,7 @@ fn proc_view(env: &CatalogEnv, func: Oid, defaults: bool) -> Result<Option<ProcV
     };
     let order_by_at = builtin_aggregate(func)
         .filter(|a| a.kind != AggKind::Normal)
-        .map(|a| usize::try_from(a.num_direct_args()).unwrap_or(0));
+        .map(|a| usize::try_from(pgarbor_types::catalog_data::aggregate_num_direct_args(a)).unwrap_or(0));
     Ok(Some(ProcView { kind, args, order_by_at, ret: p.ret, retset: p.retset }))
 }
 

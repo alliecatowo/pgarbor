@@ -144,6 +144,59 @@ impl ScanRequest {
     }
 }
 
+/// Declare a unit-struct [`VirtualRelation`] producer (eliminates repeated struct + `oid()` +
+/// `scan()` boilerplate across `vrel/`).
+macro_rules! define_vrel {
+    (
+        $(#[$meta:meta])*
+        $vis:vis $name:ident => $oid:expr;
+        scan($self:ident, $ctx:ident, $req:ident) $scan_body:block
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug)]
+        $vis struct $name;
+
+        impl $crate::vrel::VirtualRelation for $name {
+            fn oid(&self) -> pgarbor_common::Oid {
+                $oid
+            }
+            fn scan(
+                &$self,
+                $ctx: &$crate::vrel::ScanContext,
+                $req: &$crate::vrel::ScanRequest,
+            ) -> pgarbor_common::Result<Vec<$crate::vrel::Row>> $scan_body
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis $name:ident => $oid:expr;
+        scan($self:ident, $ctx:ident, $req:ident) $scan_body:block
+        scan_stream($sself:ident, $sctx:ident, $sreq:ident, $emit:ident) $stream_body:block
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug)]
+        $vis struct $name;
+
+        impl $crate::vrel::VirtualRelation for $name {
+            fn oid(&self) -> pgarbor_common::Oid {
+                $oid
+            }
+            fn scan(
+                &$self,
+                $ctx: &$crate::vrel::ScanContext,
+                $req: &$crate::vrel::ScanRequest,
+            ) -> pgarbor_common::Result<Vec<$crate::vrel::Row>> $scan_body
+            fn scan_stream(
+                &$sself,
+                $sctx: &$crate::vrel::ScanContext,
+                $sreq: &$crate::vrel::ScanRequest,
+                $emit: &mut dyn FnMut($crate::vrel::Row) -> pgarbor_common::Result<std::ops::ControlFlow<()>>,
+            ) -> pgarbor_common::Result<()> $stream_body
+        }
+    };
+}
+pub(crate) use define_vrel;
+
 /// A scannable system relation.
 // CONTRACT
 pub trait VirtualRelation: Sync + Send {

@@ -49,7 +49,7 @@ use pgarbor_types::oids;
 use crate::env::CatalogEnv;
 use crate::printer::TextOwner;
 use super::rowbuild::{d, RowBuilder};
-use super::{Row, ScanContext, ScanRequest, VirtualRelation};
+use super::{define_vrel, Row, ScanContext, VirtualRelation};
 use crate::builtin::{self, relid, SystemRel};
 use crate::errors;
 use crate::model::{Acl, Column, Index, Relation};
@@ -59,28 +59,16 @@ use pgarbor_types::registry::TypeInfo;
 use pgarbor_types::{io, Datum, TypeEnv, TypeId};
 use std::ops::ControlFlow;
 
-/// Producer for `pg_attribute`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgAttribute;
-
-impl VirtualRelation for PgAttribute {
-    fn oid(&self) -> Oid {
-        relid::PG_ATTRIBUTE
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_attribute`.
+    pub PgAttribute => relid::PG_ATTRIBUTE; scan(self, ctx, req) {
         let mut rows = Vec::new();
         self.scan_stream(ctx, req, &mut |row| {
             rows.push(row);
             Ok(ControlFlow::Continue(()))
         })?;
         Ok(rows)
-    }
-    fn scan_stream(
-        &self,
-        ctx: &ScanContext,
-        req: &ScanRequest,
-        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
-    ) -> Result<()> {
+} scan_stream(self, ctx, req, emit) {
         let schema = self.schema()?;
         let mut out = Vec::new();
         for oid in candidate_relids(ctx.env.snapshot(), req.oid_eq_on(0)) {
@@ -93,31 +81,18 @@ impl VirtualRelation for PgAttribute {
             }
         }
         Ok(())
-    }
-}
+});
 
-/// Producer for `pg_attrdef`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgAttrdef;
-
-impl VirtualRelation for PgAttrdef {
-    fn oid(&self) -> Oid {
-        relid::PG_ATTRDEF
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_attrdef`.
+    pub PgAttrdef => relid::PG_ATTRDEF; scan(self, ctx, req) {
         let mut rows = Vec::new();
         self.scan_stream(ctx, req, &mut |row| {
             rows.push(row);
             Ok(ControlFlow::Continue(()))
         })?;
         Ok(rows)
-    }
-    fn scan_stream(
-        &self,
-        ctx: &ScanContext,
-        req: &ScanRequest,
-        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
-    ) -> Result<()> {
+} scan_stream(self, ctx, req, emit) {
         let schema = self.schema()?;
         let snap = ctx.env.snapshot();
         let mut out = Vec::new();
@@ -145,8 +120,7 @@ impl VirtualRelation for PgAttrdef {
             }
         }
         Ok(())
-    }
-}
+});
 
 
 /// Registry slice.
@@ -580,6 +554,7 @@ fn push_attrdef_rows(env: &CatalogEnv, schema: &'static SystemRel, rel: &Relatio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vrel::ScanRequest;
     use crate::ddl::spec::{ColumnSpec, CreateTableSpec};
     use crate::env::CatalogEnv;
     use crate::model::{Persistence, StoredExpr};

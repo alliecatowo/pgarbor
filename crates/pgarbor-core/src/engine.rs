@@ -274,6 +274,8 @@ pub struct Engine {
     branch_cache: std::sync::RwLock<Option<(pgarbor_common::CommitSeq, BranchRecord)>>,
     /// Last `Server::checkpoints` value that triggered `container.flush_durable()`.
     last_flushed_checkpoint: AtomicU64,
+    /// Wait timeout for `CountOtherDBBackends` in ms (PG default: 5000).
+    database_users_wait_ms: AtomicU64,
     checkpointer: Checkpointer,
     pub(crate) closed: AtomicBool,
 }
@@ -328,6 +330,7 @@ impl Engine {
             session_sync_commit: std::sync::RwLock::new(std::collections::HashMap::new()),
             branch_cache: std::sync::RwLock::new(None),
             last_flushed_checkpoint: AtomicU64::new(0),
+            database_users_wait_ms: AtomicU64::new(crate::txn::DATABASE_USERS_WAIT.as_millis() as u64),
             checkpointer: Checkpointer::new(),
             closed: AtomicBool::new(false),
         }
@@ -473,6 +476,19 @@ impl Engine {
         let mut map = self.session_sync_commit.write().unwrap_or_else(|e| e.into_inner());
         map.remove(&id);
         self.has_session_sync_override.store(!map.is_empty(), Ordering::Release);
+    }
+
+    /// Override the `CountOtherDBBackends` busy-wait timeout (tests only; production keeps PG's 5s default).
+    #[doc(hidden)]
+    pub fn set_database_users_wait(&self, wait: std::time::Duration) {
+        let ms = wait.as_millis().min(u64::MAX as u128) as u64;
+        self.database_users_wait_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Current `CountOtherDBBackends` busy-wait timeout.
+    #[doc(hidden)]
+    pub fn database_users_wait(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.database_users_wait_ms.load(Ordering::Relaxed))
     }
 
     /// Flush deferred commits if a `CHECKPOINT` statement incremented `stats.server().checkpoints`.

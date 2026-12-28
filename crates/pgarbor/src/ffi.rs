@@ -57,6 +57,7 @@ pub struct FfiError {
 
 impl From<PgError> for FfiError {
     fn from(e: PgError) -> FfiError {
+        let e = e.into_inner();
         FfiError {
             code: match e.severity {
                 pgarbor_common::Severity::Fatal => 2,
@@ -206,7 +207,7 @@ fn column_oids(columns: &[ColumnInfo]) -> Vec<u32> {
 }
 
 fn notice_messages(notices: Vec<PgError>) -> Vec<String> {
-    notices.into_iter().map(|n| n.message).collect()
+    notices.into_iter().map(|n| n.into_inner().message).collect()
 }
 
 /// Convert one statement output to its text form. Rows are encoded with the text format (empty format

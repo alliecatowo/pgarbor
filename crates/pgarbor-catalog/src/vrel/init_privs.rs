@@ -6,10 +6,10 @@
 //! snapshot is taken and has no rows. Oracle: `select * from pg_init_privs` (18.6).
 
 use super::rowbuild::{d, RowBuilder};
-use super::{Row, ScanContext, ScanRequest, VirtualRelation};
+use super::{define_vrel, VirtualRelation};
 use crate::builtin::{self, proc_acl, rel_acl, relid, BOOTSTRAP_SUPERUSER, PG_CATALOG_NAMESPACE};
 use crate::model::{acl_mode, Acl, AclItem};
-use pgarbor_common::{Oid, Result};
+use pgarbor_common::Oid;
 use pgarbor_types::Datum;
 
 const PG_CLASS: Oid = 1259;
@@ -17,9 +17,6 @@ const PG_PROC: Oid = 1255;
 const PG_NAMESPACE: Oid = 2615;
 const PUBLIC_NAMESPACE: Oid = 2200;
 const PG_DATABASE_OWNER: Oid = 6171;
-
-/// `pg_catalog.pg_init_privs`.
-pub struct PgInitPrivs;
 
 fn schema_acl(owner: Oid) -> Acl {
     let item = |grantee, privileges| AclItem { grantee, grantor: owner, privileges, grant_options: 0 };
@@ -49,11 +46,9 @@ fn initial_privileges() -> Vec<(Oid, Oid, i32, Acl)> {
     out
 }
 
-impl VirtualRelation for PgInitPrivs {
-    fn oid(&self) -> Oid {
-        relid::PG_INIT_PRIVS
-    }
-    fn scan(&self, _ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// `pg_catalog.pg_init_privs`.
+    pub PgInitPrivs => relid::PG_INIT_PRIVS; scan(self, _ctx, _req) {
         let schema = self.schema()?;
         initial_privileges()
             .into_iter()
@@ -67,7 +62,6 @@ impl VirtualRelation for PgInitPrivs {
                 b.finish()
             })
             .collect()
-    }
-}
+});
 
 pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgInitPrivs];

@@ -1200,6 +1200,48 @@ fn array_to_text_internal(ctx: &FuncCtx, a: &Array, sep: &str, null_str: Option<
     }
     let io_ctx = ctx.io_ctx();
     let ty = TypeId::of(a.elem);
+    // Cheap lower-bound check avoids allocating up to 1 GB before overflowing `MaxAllocSize`.
+    let mut min_total: usize = 0;
+    let mut seen: usize = 0;
+    let mut guaranteed_overflow = false;
+    for item in &a.items {
+        let item_len = match item {
+            Datum::Null => null_str.map(str::len),
+            Datum::Text(s) => Some(s.len()),
+            _ => Some(0),
+        };
+        if let Some(il) = item_len {
+            let more = if seen > 0 { sep.len().saturating_add(il).saturating_add(1) } else { il };
+            if more >= crate::text::size_limit::MAX_ALLOC_SIZE.saturating_sub(min_total) {
+                guaranteed_overflow = true;
+                break;
+            }
+            min_total = min_total.saturating_add(if seen > 0 { sep.len().saturating_add(il) } else { il });
+            seen += 1;
+        }
+    }
+    if guaranteed_overflow {
+        // Count exact byte length without allocating so DETAIL matches PostgreSQL byte-for-byte.
+        let mut len: usize = 0;
+        let mut printed = false;
+        for item in &a.items {
+            if item.is_null() {
+                if let Some(ns) = null_str {
+                    let more = if printed { sep.len() + ns.len() + 1 } else { ns.len() };
+                    crate::text::format::check_room(len, more)?;
+                    len += if printed { sep.len() + ns.len() } else { ns.len() };
+                    printed = true;
+                }
+            } else {
+                let s = io::output(&io_ctx, ty, item)?;
+                let more = if printed { sep.len() + s.len() + 1 } else { s.len() };
+                crate::text::format::check_room(len, more)?;
+                len += if printed { sep.len() + s.len() } else { s.len() };
+                printed = true;
+            }
+        }
+        return Err(PgError::internal("array_to_string overflow check disagreed with output length"));
+    }
     let mut out = String::new();
     let mut printed = false;
     for item in &a.items {

@@ -52,7 +52,7 @@ fn a_regclass_name_in_a_missing_schema_is_a_missing_schema() {
     let mut s = session(&db, "main");
     let mut error = |sql: &str| {
         let e = s.simple_query(sql).expect_err("regclass");
-        (e.sqlstate.code().to_string(), e.message)
+        (e.sqlstate.code().to_string(), e.message.clone())
     };
     // A constant goes through `regclassin`, a text value through the `regclass(text)` cast.
     assert_eq!(

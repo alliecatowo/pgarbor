@@ -8,13 +8,27 @@ Deploy the Worker separately from Next.js with the pinned Better Auth dependenci
 
 Set independent random Worker secrets AUTH_SECRET and GATEWAY. Set PGARBOR_FREE_GATEWAY to the same gateway credential in Vercel production and PGARBOR_FREE_WORKER to the Worker HTTPS origin without a trailing slash. Never put either variable in a client bundle or preview. The gateway restricts host, path, body size, origin and forwarded cookies. The Worker checks the gateway credential, limits traffic and checks the Better Auth session. Direct calls without the gateway receive 404.
 
-Usernames are mapped to internal addresses under users.pgarbor.invalid. Never deliver email to those addresses or auto-link another identity by username. Real email sign-in needs a verified sender, email ownership checks and explicit linking from an authenticated session. GitHub login needs a separate production OAuth registration. Existing workplace OIDC is configured in the [tenant guide](../README.md). Issuing Login with PGArbor tokens to third-party apps still requires client registration, consent, revocation and a separate issuer.
+Usernames are mapped to internal addresses under users.pgarbor.invalid. Never deliver email to those addresses or auto-link another identity by username. Real email sign-in needs a verified sender, email ownership checks and explicit linking from an authenticated session. Existing workplace OIDC is configured in the [tenant guide](../README.md). Issuing Login with PGArbor tokens to third-party apps still requires client registration, consent, revocation and a separate issuer.
 
 ## Cloud SQL
 
 Run `mise run wasm` from the root followed by `mise exec -- node console/free/prepare-sql.mjs`. This wraps the generated bindings in a factory so only compiled code is shared. From console/free deploy `mise exec -- wrangler deploy --config compute/wrangler.jsonc` first. Keep this service private with no routes, secrets or database bindings. Apply the reviewed D1 migrations and deploy the gateway with `mise exec -- wrangler deploy --keep-vars` before releasing the Next.js app. The gateway reserves a daily request before calling the private service. Each request receives one owner's image. Only an explicit save with a matching revision can replace that image. Removing the COMPUTE binding disables queries while preserving ordinary file saves.
 
 Run `mise exec -- node console/scripts/cloud-sql-check.mjs` from the root against the local pair. This uses disposable accounts and blocks browser WASM to verify server execution. Use `mise run test platform` for engine isolation and quota checks without remote credentials.
+
+## Hosted teams
+
+Apply migration 0006 before deploying the gateway. The signed-in account owns at most one organization. The database consumes invitation codes on membership insertion and clears access on workspace update or deletion. The read and copy statements check the same recipient, membership, head and expiry. Sharing requires password confirmation. Reviewers receive the whole file and cannot modify the source. They keep any independent copies. Private deployment OIDC roles remain separate.
+
+Run `mise exec -- node console/scripts/team-policy-check.mjs` for SQLite policy checks. Against the local pair run `mise exec -- node console/scripts/cloud-teams-check.mjs` for two Chrome sessions covering the invitation, review and revocation flow. The latter creates and deletes two test accounts.
+
+## GitHub sign-in
+
+Apply migration 0005 and deploy the gateway and site first. From a trusted checkout on the operator’s Mac, run `mise run github-login`. Confirm **PGArbor Login** as **alliecatowo** in the same browser within an hour. Leave the process running through the return to loopback. No repository installation is needed.
+
+The [GitHub App manifest](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest) sets the callback to `https://pgarbor.vercel.app/api/free/callback/github`. The helper passes only GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET to Wrangler over stdin for pgarbor-free. It discards the generated private key and webhook secret. Remove the unused key in GitHub App settings. If setup fails after registration, inspect the app and Worker secret names before creating another registration. The task refuses to overwrite either existing login secret. For rotation use Wrangler secret put with a new client secret from the same app, verify sign-in, then revoke the old secret.
+
+Verify `/api/free/providers` returns `{"github":true}`. Test a sign-in and a password-confirmed link and unlink. GitHub accounts use the numeric user ID under the reserved gh. prefix. No mailbox matching, repository scopes or persisted GitHub tokens are required. Keep sign-in separate from workflow authorization.
 
 ## GitHub workload identity
 

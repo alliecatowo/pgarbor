@@ -12,7 +12,9 @@ import {
   Download,
   Undo2,
 } from "lucide-react";
+import { githubLogin } from "./github-login";
 import { AccountSecurity } from "./account-security";
+import { CloudTeams } from "./cloud-teams";
 import CloudSql, { execute } from "./cloud-sql";
 import Console from "./console";
 import { GithubAccess } from "./github-access";
@@ -115,14 +117,30 @@ export default function FreeWorkspace() {
   const [busy, setBusy] = useState(true);
   const [error, fail] = useState("");
   const [restored, setRestored] = useState<number>();
+  const [github, enableGithub] = useState(false);
   const [signUp, register] = useState(true);
   const [workspace, open] = useState<Cloud | null>(null);
 
   useEffect(() => {
     let alive = true;
+    fetch(api + "/providers", { cache: "no-store" })
+      .then(async (res) => {
+        if (res.ok) {
+          const data = await res.json();
+          if (alive) enableGithub(data.github === true);
+        }
+      })
+      .catch(() => {});
     me()
       .then((data) => {
-        if (alive) setUser(data);
+        if (alive) {
+          setUser(data);
+          if (new URLSearchParams(location.search).get("login") === "failed") {
+            fail(
+              "GitHub sign-in did not finish. If you already have a PGArbor account, sign in and link GitHub in Account security.",
+            );
+          }
+        }
       })
       .catch(() => {
         if (alive) fail("Could not load your account. Refresh to retry.");
@@ -288,12 +306,37 @@ export default function FreeWorkspace() {
               });
             }}
           >
+            {github && (
+              <>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() =>
+                    perform(() => githubLogin(signUp ? "signup" : "signin"))
+                  }
+                >
+                  {signUp ? "Continue with GitHub" : "Sign in with GitHub"}
+                </Button>
+                {signUp && (
+                  <small>
+                    Already have a PGArbor username? Sign in first and link
+                    GitHub in Account security to keep your project.
+                  </small>
+                )}
+                <div className="text-xs text-center text-muted-foreground">
+                  or use a password
+                </div>
+              </>
+            )}
             <label>
               Username
               <Input
                 name="username"
                 required
-                pattern="[a-zA-Z][a-zA-Z0-9_\-]{2,31}"
+                pattern={
+                  signUp ? String.raw`[a-zA-Z][a-zA-Z0-9_\-]{2,31}` : undefined
+                }
                 autoComplete="username"
                 placeholder="alex"
                 title="3–32 characters, starting with a letter. Letters, numbers, underscores and hyphens."
@@ -506,6 +549,18 @@ export default function FreeWorkspace() {
                 </Button>
               </form>
             )}
+            {user.username.startsWith("gh.") && (
+              <small>
+                Use Account security to add a password for {user.username}{" "}
+                before connecting workflows or deleting your account.
+              </small>
+            )}
+            <CloudTeams
+              key={"teams-" + user.owner}
+              owner={user.owner}
+              project={user.project}
+              disabled={busy}
+            />
             <AccountSecurity
               key={user.owner}
               owner={user.owner}
@@ -548,7 +603,7 @@ export default function FreeWorkspace() {
                   );
                   if (
                     !confirm(
-                      "Permanently delete this account and every cloud branch?",
+                      "Delete this account, your organization, memberships and every cloud branch? Existing teammate copies remain.",
                     )
                   )
                     return;

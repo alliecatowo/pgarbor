@@ -31,7 +31,7 @@
 //! - **pg_tablespace**: `builtin::TABLESPACES` (pg_default 1663, pg_global 1664): `oid, spcname,
 //!   spcowner, spcacl` NULL, `spcoptions` NULL.
 use super::rowbuild::{d, RowBuilder};
-use super::{Row, ScanContext, ScanRequest, VirtualRelation};
+use super::{define_vrel, Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::{self, relid, SystemRel};
 use crate::model::{Database, Role};
 use crate::snapshot::CatalogSnapshot;
@@ -186,45 +186,23 @@ fn membership_rows(ctx: &ScanContext) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
-/// Producer for `pg_authid`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgAuthid;
-
-impl VirtualRelation for PgAuthid {
-    fn oid(&self) -> Oid {
-        relid::PG_AUTHID
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_authid`.
+    pub PgAuthid => relid::PG_AUTHID; scan(self, ctx, req) {
         let schema = self.schema()?;
         let snap = ctx.env.snapshot();
         roles_sorted(snap, req, 0, 1).into_iter().map(|r| authid_row(schema, r)).collect()
-    }
-}
+});
 
-/// Producer for `pg_auth_members`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgAuthMembers;
-
-impl VirtualRelation for PgAuthMembers {
-    fn oid(&self) -> Oid {
-        relid::PG_AUTH_MEMBERS
-    }
-    #[allow(unused_variables)]
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_auth_members`.
+    pub PgAuthMembers => relid::PG_AUTH_MEMBERS; scan(self, ctx, _req) {
         membership_rows(ctx)
-    }
-}
+});
 
-/// Producer for `pg_database`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgDatabase;
-
-impl VirtualRelation for PgDatabase {
-    fn oid(&self) -> Oid {
-        relid::PG_DATABASE
-    }
-    #[allow(unused_variables)]
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_database`.
+    pub PgDatabase => relid::PG_DATABASE; scan(self, ctx, _req) {
         let schema = self.schema()?;
         let snap = ctx.env.snapshot();
         let mut rows = Vec::new();
@@ -262,19 +240,11 @@ impl VirtualRelation for PgDatabase {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `pg_db_role_setting`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgDbRoleSetting;
-
-impl VirtualRelation for PgDbRoleSetting {
-    fn oid(&self) -> Oid {
-        relid::PG_DB_ROLE_SETTING
-    }
-    #[allow(unused_variables)]
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_db_role_setting`.
+    pub PgDbRoleSetting => relid::PG_DB_ROLE_SETTING; scan(self, ctx, _req) {
         let schema = self.schema()?;
         let snap = ctx.env.snapshot();
         let mut rows = Vec::new();
@@ -300,19 +270,11 @@ impl VirtualRelation for PgDbRoleSetting {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `pg_tablespace`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgTablespace;
-
-impl VirtualRelation for PgTablespace {
-    fn oid(&self) -> Oid {
-        relid::PG_TABLESPACE
-    }
-    #[allow(unused_variables)]
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_tablespace`.
+    pub PgTablespace => relid::PG_TABLESPACE; scan(self, ctx, _req) {
         let schema = self.schema()?;
         let snap = ctx.env.snapshot();
         let mut rows = Vec::new();
@@ -327,36 +289,20 @@ impl VirtualRelation for PgTablespace {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `pg_roles`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgRoles;
-
-impl VirtualRelation for PgRoles {
-    fn oid(&self) -> Oid {
-        relid::PG_ROLES
-    }
-    #[allow(unused_variables)]
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_roles`.
+    pub PgRoles => relid::PG_ROLES; scan(self, ctx, req) {
         let schema = self.schema()?;
         let snap = ctx.env.snapshot();
         // pg_roles: name is column 0, oid is column 12.
         roles_sorted(snap, req, 12, 0).into_iter().map(|r| roles_row(schema, r)).collect()
-    }
-}
+});
 
-/// Producer for `pg_shadow`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgShadow;
-
-impl VirtualRelation for PgShadow {
-    fn oid(&self) -> Oid {
-        relid::PG_SHADOW
-    }
-    #[allow(unused_variables)]
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_shadow`.
+    pub PgShadow => relid::PG_SHADOW; scan(self, ctx, req) {
         let schema = self.schema()?;
         let snap = ctx.env.snapshot();
         roles_sorted(snap, req, 1, 0)
@@ -364,19 +310,11 @@ impl VirtualRelation for PgShadow {
             .filter(|r| r.can_login)
             .map(|r| shadow_row(schema, r, false))
             .collect()
-    }
-}
+});
 
-/// Producer for `pg_group`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgGroup;
-
-impl VirtualRelation for PgGroup {
-    fn oid(&self) -> Oid {
-        relid::PG_GROUP
-    }
-    #[allow(unused_variables)]
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_group`.
+    pub PgGroup => relid::PG_GROUP; scan(self, ctx, req) {
         let schema = self.schema()?;
         let snap = ctx.env.snapshot();
         // Members per role, in pg_auth_members order (builtin grants included).
@@ -394,19 +332,11 @@ impl VirtualRelation for PgGroup {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `pg_user`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgUser;
-
-impl VirtualRelation for PgUser {
-    fn oid(&self) -> Oid {
-        relid::PG_USER
-    }
-    #[allow(unused_variables)]
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_user`.
+    pub PgUser => relid::PG_USER; scan(self, ctx, req) {
         let schema = self.schema()?;
         let snap = ctx.env.snapshot();
         roles_sorted(snap, req, 1, 0)
@@ -414,8 +344,7 @@ impl VirtualRelation for PgUser {
             .filter(|r| r.can_login)
             .map(|r| shadow_row(schema, r, true))
             .collect()
-    }
-}
+});
 
 /// Registry slice.
 pub static RELATIONS: &[&dyn VirtualRelation] =

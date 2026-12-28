@@ -124,7 +124,7 @@ fn a_privilege_revoked_while_lock_table_waits_is_refused() {
             let mut reader = session(db, "main");
             execute(&mut reader, "SET ROLE r");
             execute(&mut reader, "BEGIN");
-            reader.simple_query("LOCK TABLE t IN ACCESS SHARE MODE").map(|_| ()).map_err(|e| (e.sqlstate, e.message))
+            reader.simple_query("LOCK TABLE t IN ACCESS SHARE MODE").map(|_| ()).map_err(|e| (e.sqlstate, e.message.clone()))
         });
         let waited = someone_waits(&mut watcher);
         execute(&mut owner, "COMMIT");

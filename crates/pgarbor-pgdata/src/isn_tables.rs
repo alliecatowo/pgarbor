@@ -2,10 +2,10 @@
 
 #![allow(non_upper_case_globals)]
 
-pub(super) const EAN13_index: [(usize, usize); 10] = [
+pub const EAN13_index: [(usize, usize); 10] = [
     (0, 6), (6, 1), (7, 1), (8, 5), (13, 20), (33, 15), (48, 19), (67, 23), (90, 17), (107, 12),
 ];
-pub(super) const EAN13_range: &[(&str, &str)] = &[
+pub const EAN13_range: &[(&str, &str)] = &[
     ("000", "019"),
     ("020", "029"),
     ("030", "039"),
@@ -127,10 +127,10 @@ pub(super) const EAN13_range: &[(&str, &str)] = &[
     ("990", "999"),
 ];
 
-pub(super) const ISBN_index: [(usize, usize); 10] = [
+pub const ISBN_index: [(usize, usize); 10] = [
     (0, 6), (6, 6), (12, 8), (20, 14), (34, 6), (40, 19), (59, 68), (127, 5), (132, 60), (192, 718),
 ];
-pub(super) const ISBN_range: &[(&str, &str)] = &[
+pub const ISBN_range: &[(&str, &str)] = &[
     ("0-00", "0-19"),
     ("0-200", "0-699"),
     ("0-7000", "0-8499"),
@@ -1043,10 +1043,10 @@ pub(super) const ISBN_range: &[(&str, &str)] = &[
     ("99967-600", "99967-899"),
 ];
 
-pub(super) const ISBN_index_new: [(usize, usize); 10] = [
+pub const ISBN_index_new: [(usize, usize); 10] = [
     (0, 0), (0, 5), (5, 0), (5, 0), (5, 0), (5, 0), (5, 0), (5, 0), (5, 0), (5, 0),
 ];
-pub(super) const ISBN_range_new: &[(&str, &str)] = &[
+pub const ISBN_range_new: &[(&str, &str)] = &[
     ("10-00", "10-19"),
     ("10-200", "10-699"),
     ("10-7000", "10-8999"),
@@ -1054,10 +1054,10 @@ pub(super) const ISBN_range_new: &[(&str, &str)] = &[
     ("10-976000", "10-999999"),
 ];
 
-pub(super) const ISMN_index: [(usize, usize); 10] = [
+pub const ISMN_index: [(usize, usize); 10] = [
     (0, 5), (5, 0), (5, 0), (5, 0), (5, 0), (5, 0), (5, 0), (5, 0), (5, 0), (5, 0),
 ];
-pub(super) const ISMN_range: &[(&str, &str)] = &[
+pub const ISMN_range: &[(&str, &str)] = &[
     ("0-000", "0-099"),
     ("0-1000", "0-3999"),
     ("0-40000", "0-69999"),
@@ -1065,15 +1065,15 @@ pub(super) const ISMN_range: &[(&str, &str)] = &[
     ("0-9000000", "0-9999999"),
 ];
 
-pub(super) const ISSN_index: [(usize, usize); 10] = [
+pub const ISSN_index: [(usize, usize); 10] = [
     (0, 1), (0, 1), (0, 1), (0, 1), (0, 1), (0, 1), (0, 1), (0, 1), (0, 1), (0, 1),
 ];
-pub(super) const ISSN_range: &[(&str, &str)] = &[
+pub const ISSN_range: &[(&str, &str)] = &[
     ("0000-000", "9999-999"),
 ];
 
-pub(super) const UPC_index: [(usize, usize); 10] = [
+pub const UPC_index: [(usize, usize); 10] = [
     (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0),
 ];
-pub(super) const UPC_range: &[(&str, &str)] = &[
+pub const UPC_range: &[(&str, &str)] = &[
 ];

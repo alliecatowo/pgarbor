@@ -4,7 +4,7 @@
 use crate::vrel::rowbuild::opt_expr;
 use crate::printer::{PrintStyle, TextOwner};
 use super::rowbuild::{d, RowBuilder};
-use super::{Row, ScanContext, ScanRequest, VirtualRelation};
+use super::{define_vrel, VirtualRelation};
 use crate::builtin::relid;
 use crate::model::{Policy, Relation, Rule, StoredExpr};
 use crate::snapshot::CatalogSnapshot;
@@ -39,15 +39,9 @@ fn policy_role_names(snap: &CatalogSnapshot, p: &Policy) -> Vec<String> {
     names
 }
 
-/// Producer for `pg_policy`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgPolicy;
-
-impl VirtualRelation for PgPolicy {
-    fn oid(&self) -> Oid {
-        relid::PG_POLICY
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_policy`.
+    pub PgPolicy => relid::PG_POLICY; scan(self, ctx, _req) {
         let snap = ctx.env.snapshot();
         let schema = self.schema()?;
         let mut out = Vec::new();
@@ -67,18 +61,11 @@ impl VirtualRelation for PgPolicy {
             }
         }
         Ok(out)
-    }
-}
+});
 
-/// Producer for `pg_policies`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgPolicies;
-
-impl VirtualRelation for PgPolicies {
-    fn oid(&self) -> Oid {
-        relid::PG_POLICIES
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_policies`.
+    pub PgPolicies => relid::PG_POLICIES; scan(self, ctx, _req) {
         let snap = ctx.env.snapshot();
         let schema = self.schema()?;
         let mut out = Vec::new();
@@ -106,8 +93,7 @@ impl VirtualRelation for PgPolicies {
             }
         }
         Ok(out)
-    }
-}
+});
 
 /// `ev_type` keyword.
 pub fn rule_event_name(event: u8) -> &'static str {
@@ -163,15 +149,9 @@ pub fn rule_definition(ctx_env: &crate::env::CatalogEnv, rel: &Relation, rule: &
     Ok(s)
 }
 
-/// Producer for `pg_rules` (user rules only; view `_RETURN` rules are excluded like PG's view does).
-#[derive(Clone, Copy, Debug)]
-pub struct PgRules;
-
-impl VirtualRelation for PgRules {
-    fn oid(&self) -> Oid {
-        relid::PG_RULES
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_rules` (user rules only; view `_RETURN` rules are excluded like PG's view does).
+    pub PgRules => relid::PG_RULES; scan(self, ctx, _req) {
         let env = ctx.env.for_listing();
         let snap = env.snapshot();
         let schema = self.schema()?;
@@ -206,7 +186,6 @@ impl VirtualRelation for PgRules {
             out.push(b.finish()?);
         }
         Ok(out)
-    }
-}
+});
 
 pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgPolicy, &PgPolicies, &PgRules];

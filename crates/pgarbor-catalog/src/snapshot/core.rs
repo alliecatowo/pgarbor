@@ -20,7 +20,7 @@ use crate::model::*;
 use crate::persist::{self, CatalogVersion};
 use pgarbor_common::{KvRead, Oid, Result};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// What a pg_class OID / name refers to.
 // CONTRACT
@@ -63,9 +63,9 @@ pub struct SnapshotIndexes {
     /// Builtin + persisted schemas.
     pub namespaces: HashMap<Oid, Namespace>,
     pub namespace_by_name: HashMap<String, Oid>,
-    /// pg_class name space: (namespace, relname) → object; user objects AND builtin system
-    /// tables/views/indexes (`ClassRef::SystemIndex`).
-    pub class_by_name: HashMap<(Oid, String), ClassRef>,
+    /// pg_class name space for USER objects and TOAST objects: namespace OID → (relname → object).
+    /// Builtin system tables/views/indexes live in the process-wide `builtin_class_by_name()` map.
+    pub class_by_name: HashMap<Oid, HashMap<String, ClassRef>>,
     /// pg_type name space of USER types: (namespace, typname) → type OID (enums, domains, their
     /// arrays `_x`, rowtypes, rowtype arrays). Builtin type names are not in this map.
     pub type_by_name: HashMap<(Oid, String), Oid>,
@@ -102,6 +102,19 @@ pub struct SnapshotIndexes {
     pub enum_label_owner: HashMap<Oid, Oid>,
     /// pg_attrdef OID → (relation, attnum).
     pub attrdef_owner: HashMap<Oid, (Oid, i16)>,
+}
+
+/// Immutable lookup map for `builtin::SYSTEM_RELS`: (namespace, relname) → `ClassRef`.
+pub(crate) fn builtin_class_by_name() -> &'static HashMap<(Oid, &'static str), ClassRef> {
+    static BUILTIN_CLASS_BY_NAME: OnceLock<HashMap<(Oid, &'static str), ClassRef>> = OnceLock::new();
+    BUILTIN_CLASS_BY_NAME.get_or_init(|| {
+        let mut map = HashMap::with_capacity(builtin::SYSTEM_RELS.len());
+        for r in builtin::SYSTEM_RELS.iter() {
+            let c = if r.kind == b'i' { ClassRef::SystemIndex(r.oid) } else { ClassRef::Relation(r.oid) };
+            map.insert((r.namespace, r.name), c);
+        }
+        map
+    })
 }
 
 /// Snapshot internals (shared behind an `Arc`).
@@ -292,9 +305,15 @@ impl CatalogSnapshot {
             ClassRef::SystemIndex(o) => builtin::system_rel(o).map(|r| (r.namespace, r.name, RelKind::Index)),
         }
     }
-    /// pg_class lookup by exact (namespace, name).
+    /// pg_class lookup by exact (namespace, name). Zero-allocation on `&str`.
     pub fn class_in_namespace(&self, namespace: Oid, name: &str) -> Option<ClassRef> {
-        self.inner.idx.class_by_name.get(&(namespace, name.to_string())).copied()
+        self.inner
+            .idx
+            .class_by_name
+            .get(&namespace)
+            .and_then(|ns| ns.get(name))
+            .copied()
+            .or_else(|| builtin_class_by_name().get(&(namespace, name)).copied())
     }
     /// Indexes of a table (sorted by OID).
     pub fn indexes_of(&self, table: Oid) -> Vec<&Index> {

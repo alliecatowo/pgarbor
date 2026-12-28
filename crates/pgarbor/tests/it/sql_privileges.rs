@@ -9,7 +9,7 @@ use support::{execute, rows, session};
 /// SQLSTATE and message of the error `sql` must raise.
 fn error(s: &mut Session, sql: &str) -> (String, String) {
     let e = s.simple_query(sql).expect_err(sql);
-    (e.sqlstate.code().to_string(), e.message)
+    (e.sqlstate.code().to_string(), e.message.clone())
 }
 
 fn text(s: &mut Session, sql: &str) -> Vec<String> {
@@ -69,7 +69,7 @@ fn parameter_privileges_are_shared_and_enforced() {
     // Dropping what the role holds removes the rows it alone was in.
     execute(&mut s, "RESET ROLE");
     let e = s.simple_query("DROP ROLE holder").expect_err("privileges remain");
-    assert!(e.detail.is_some_and(|d| d.contains("privileges for parameter work_mem")));
+    assert!(e.detail.clone().is_some_and(|d| d.contains("privileges for parameter work_mem")));
     execute(&mut s, "DROP OWNED BY holder");
     assert_eq!(text(&mut s, stored), Vec::<String>::new());
 

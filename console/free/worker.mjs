@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { teams } from "./teams.mjs";
+import { configured, loginOptions, login } from "./login.mjs";
 import { job, manage } from "./github.mjs";
 import { activity, beginActivity, finishActivity } from "./activity.mjs";
 import { reserveQuery } from "./budget.mjs";
@@ -48,6 +50,7 @@ async function handle(request, env) {
     return reject(429);
   if (path === "/github/query") return job(request, env, cloudQuery);
   const auth = betterAuth({
+    ...loginOptions(env),
     user: { deleteUser: { enabled: true } },
     baseURL: env.ORIGIN,
     basePath: base,
@@ -73,6 +76,8 @@ async function handle(request, env) {
       }),
     ],
   });
+  if (["/providers", "/login/github", "/callback/github"].includes(path))
+    return login(request, env, auth, path, headers);
   if (endpoints.has(request.method + " " + path)) {
     const security = [
       "/change-password",
@@ -115,7 +120,11 @@ async function handle(request, env) {
         const { username, password } = JSON.parse(body);
         if (
           typeof username !== "string" ||
-          !/^[a-z][a-z0-9_-]{2,31}$/.test(username) ||
+          (!/^[a-z][a-z0-9_-]{2,31}$/.test(username) &&
+            !(
+              path === "/sign-in/email" &&
+              /^gh\.[1-9][0-9]{0,15}$/.test(username)
+            )) ||
           typeof password !== "string"
         )
           return reject(400);
@@ -167,6 +176,30 @@ async function handle(request, env) {
     });
   }
   if (headers.get("x-workspace-owner") !== owner) return reject(409);
+  if (path === "/teams") return teams(request, env, owner, auth);
+  if (path === "/initial-password" && request.method === "POST") {
+    if (
+      headers.get("content-type") !== "application/json" ||
+      Date.now() - new Date(session.session.createdAt).getTime() > 600000
+    )
+      return reject(403);
+    const body = await request.json().catch(() => null);
+    if (
+      typeof body?.newPassword !== "string" ||
+      body.newPassword.length < 15 ||
+      body.newPassword.length > 128
+    )
+      return reject(400);
+    try {
+      await auth.api.setPassword({
+        headers,
+        body: { newPassword: body.newPassword },
+      });
+      return reject(204);
+    } catch {
+      return reject(400);
+    }
+  }
   if (path === "/github") {
     if (
       request.method === "POST" &&
@@ -178,11 +211,15 @@ async function handle(request, env) {
   if (path === "/activity" && request.method === "GET")
     return activity(env.DB, owner);
   if (path === "/security" && request.method === "GET") {
-    const [sessions, passkeys] = await Promise.all([
+    const [accounts, sessions, passkeys] = await Promise.all([
+      auth.api.listUserAccounts({ headers }),
       auth.api.listSessions({ headers }),
       auth.api.listPasskeys({ headers }),
     ]);
     return Response.json({
+      github: configured(env),
+      linked: accounts.some((a) => a.providerId === "github"),
+      password: accounts.some((a) => a.providerId === "credential"),
       sessions: sessions.map(({ id, createdAt, expiresAt }) => ({
         current: id === session.session.id,
         createdAt,

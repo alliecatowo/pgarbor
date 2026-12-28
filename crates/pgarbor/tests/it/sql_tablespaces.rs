@@ -8,7 +8,7 @@ use support::{execute, rows, session};
 
 fn error(s: &mut Session, sql: &str) -> (String, String) {
     let e = s.simple_query(sql).expect_err(sql);
-    (e.sqlstate.code().to_string(), e.message)
+    (e.sqlstate.code().to_string(), e.message.clone())
 }
 
 fn connect(db: &Database, name: &str) -> Session {

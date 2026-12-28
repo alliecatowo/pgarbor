@@ -376,7 +376,7 @@ impl Problem {
                 let entry = NullSets::entry(c.rt_index);
                 if let Some(comp) = self.computed(entry, c.attnum) {
                     let mut out = self.find_nonnullable_rels(&comp.expr, top_level);
-                    if comp.within.single().is_some() {
+                    if !comp.multi_member && comp.within.single().is_some() {
                         out = out.or(comp.within);
                     }
                     out

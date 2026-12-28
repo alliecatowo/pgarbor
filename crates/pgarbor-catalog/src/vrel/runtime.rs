@@ -28,7 +28,7 @@
 //! - **pg_stat_ssl**: visible client backends, with negotiated TLS metadata from the wire.
 //! - **pg_stat_gssapi**: GSS is unavailable.
 use super::rowbuild::{d, RowBuilder};
-use super::{Row, ScanContext, ScanRequest, VirtualRelation};
+use super::{define_vrel, VirtualRelation};
 use crate::builtin::relid;
 use crate::sysfuncs::session_fns::{timezone_clock, utc_offset};
 use pgarbor_common::{Oid, Result};
@@ -60,15 +60,9 @@ fn opt_xid(v: Option<u64>) -> Datum {
     d::opt_oid(v.map(|x| x as Oid))
 }
 
-/// Producer for `pg_settings`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgSettings;
-
-impl VirtualRelation for PgSettings {
-    fn oid(&self) -> Oid {
-        relid::PG_SETTINGS
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_settings`.
+    pub PgSettings => relid::PG_SETTINGS; scan(self, ctx, req) {
         let schema = self.schema()?;
         // Fast path: `name = 'x'` (column 0). The executor re-applies the WHERE clause.
         let only_name: Option<&str> = match req.eq_on(0) {
@@ -105,8 +99,7 @@ impl VirtualRelation for PgSettings {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
 /// The columns of another role's session that PG `pg_stat_get_activity` shows only to a role with the
 /// owner's privileges or those of `pg_read_all_stats`; `query` says so, the rest is NULL.
@@ -125,15 +118,9 @@ pub(crate) fn may_read_stats(snap: &crate::snapshot::CatalogSnapshot, database: 
     owners.map(|owner| Ok(all || graph.has_privs_of_role(me, owner)?)).collect()
 }
 
-/// Producer for `pg_stat_activity`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgStatActivity;
-
-impl VirtualRelation for PgStatActivity {
-    fn oid(&self) -> Oid {
-        relid::PG_STAT_ACTIVITY
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_stat_activity`.
+    pub PgStatActivity => relid::PG_STAT_ACTIVITY; scan(self, ctx, req) {
         let _ = req;
         let schema = self.schema()?;
         let snap = ctx.env.snapshot();
@@ -183,18 +170,11 @@ impl VirtualRelation for PgStatActivity {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `pg_locks`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgLocks;
-
-impl VirtualRelation for PgLocks {
-    fn oid(&self) -> Oid {
-        relid::PG_LOCKS
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_locks`.
+    pub PgLocks => relid::PG_LOCKS; scan(self, ctx, req) {
         let _ = req;
         let schema = self.schema()?;
         let locks = ctx.session.locks()?;
@@ -220,18 +200,11 @@ impl VirtualRelation for PgLocks {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `pg_prepared_xacts`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgPreparedXacts;
-
-impl VirtualRelation for PgPreparedXacts {
-    fn oid(&self) -> Oid {
-        relid::PG_PREPARED_XACTS
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_prepared_xacts`.
+    pub PgPreparedXacts => relid::PG_PREPARED_XACTS; scan(self, ctx, _req) {
         let schema = self.schema()?;
         let snap = ctx.env.snapshot();
         let mut rows = Vec::new();
@@ -245,18 +218,11 @@ impl VirtualRelation for PgPreparedXacts {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `pg_prepared_statements`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgPreparedStatements;
-
-impl VirtualRelation for PgPreparedStatements {
-    fn oid(&self) -> Oid {
-        relid::PG_PREPARED_STATEMENTS
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_prepared_statements`.
+    pub PgPreparedStatements => relid::PG_PREPARED_STATEMENTS; scan(self, ctx, req) {
         let _ = req;
         let schema = self.schema()?;
         let prepared = ctx.session.prepared_statements()?;
@@ -280,18 +246,11 @@ impl VirtualRelation for PgPreparedStatements {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `pg_cursors`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgCursors;
-
-impl VirtualRelation for PgCursors {
-    fn oid(&self) -> Oid {
-        relid::PG_CURSORS
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_cursors`.
+    pub PgCursors => relid::PG_CURSORS; scan(self, ctx, req) {
         let _ = req;
         let schema = self.schema()?;
         let cursors = ctx.session.cursors()?;
@@ -307,18 +266,11 @@ impl VirtualRelation for PgCursors {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `pg_backend_memory_contexts`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgBackendMemoryContexts;
-
-impl VirtualRelation for PgBackendMemoryContexts {
-    fn oid(&self) -> Oid {
-        relid::PG_BACKEND_MEMORY_CONTEXTS
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_backend_memory_contexts`.
+    pub PgBackendMemoryContexts => relid::PG_BACKEND_MEMORY_CONTEXTS; scan(self, ctx, req) {
         let _ = req;
         let schema = self.schema()?;
         let contexts = ctx.session.memory_contexts()?;
@@ -344,19 +296,12 @@ impl VirtualRelation for PgBackendMemoryContexts {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `pg_hba_file_rules`: reports the default local trust authentication rules when no
-/// custom `pg_hba.conf` is loaded, matching PostgreSQL's `initdb` defaults.
-#[derive(Clone, Copy, Debug)]
-pub struct PgHbaFileRules;
-
-impl VirtualRelation for PgHbaFileRules {
-    fn oid(&self) -> Oid {
-        relid::PG_HBA_FILE_RULES
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_hba_file_rules`: reports the default local trust authentication rules when no
+    /// custom `pg_hba.conf` is loaded, matching PostgreSQL's `initdb` defaults.
+    pub PgHbaFileRules => relid::PG_HBA_FILE_RULES; scan(self, ctx, req) {
         let _ = req;
         let schema = self.schema()?;
         let file_name = ctx
@@ -387,18 +332,11 @@ impl VirtualRelation for PgHbaFileRules {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `pg_replication_origin`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgReplicationOrigin;
-
-impl VirtualRelation for PgReplicationOrigin {
-    fn oid(&self) -> Oid {
-        relid::PG_REPLICATION_ORIGIN
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_replication_origin`.
+    pub PgReplicationOrigin => relid::PG_REPLICATION_ORIGIN; scan(self, ctx, req) {
         let _ = req;
         let schema = self.schema()?;
         let mut rows = Vec::new();
@@ -408,18 +346,11 @@ impl VirtualRelation for PgReplicationOrigin {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `pg_replication_origin_status`: the origins that have progress.
-#[derive(Clone, Copy, Debug)]
-pub struct PgReplicationOriginStatus;
-
-impl VirtualRelation for PgReplicationOriginStatus {
-    fn oid(&self) -> Oid {
-        relid::PG_REPLICATION_ORIGIN_STATUS
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_replication_origin_status`: the origins that have progress.
+    pub PgReplicationOriginStatus => relid::PG_REPLICATION_ORIGIN_STATUS; scan(self, ctx, req) {
         let _ = req;
         let schema = self.schema()?;
         let origins = &ctx.env.snapshot().data().replication_origins;
@@ -434,18 +365,11 @@ impl VirtualRelation for PgReplicationOriginStatus {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `pg_timezone_names`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgTimezoneNames;
-
-impl VirtualRelation for PgTimezoneNames {
-    fn oid(&self) -> Oid {
-        relid::PG_TIMEZONE_NAMES
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_timezone_names`.
+    pub PgTimezoneNames => relid::PG_TIMEZONE_NAMES; scan(self, ctx, _req) {
         let schema = self.schema()?;
         tz::zones_at(timezone_clock(ctx.session)?)?
             .iter()
@@ -456,19 +380,12 @@ impl VirtualRelation for PgTimezoneNames {
                 b.finish()
             })
             .collect()
-    }
-}
+});
 
-/// Producer for `pg_timezone_abbrevs`: what the session's zone calls an abbreviation wins over the
-/// configured set; sorted by abbreviation.
-#[derive(Clone, Copy, Debug)]
-pub struct PgTimezoneAbbrevs;
-
-impl VirtualRelation for PgTimezoneAbbrevs {
-    fn oid(&self) -> Oid {
-        relid::PG_TIMEZONE_ABBREVS
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_timezone_abbrevs`: what the session's zone calls an abbreviation wins over the
+    /// configured set; sorted by abbreviation.
+    pub PgTimezoneAbbrevs => relid::PG_TIMEZONE_ABBREVS; scan(self, ctx, _req) {
         let schema = self.schema()?;
         let now = timezone_clock(ctx.session)?;
         let mut listed = tz::session_abbrevs_at(&ctx.io_config.time_zone, now)?;
@@ -484,8 +401,7 @@ impl VirtualRelation for PgTimezoneAbbrevs {
                 b.finish()
             })
             .collect()
-    }
-}
+});
 
 fn set_zone(b: &mut RowBuilder, z: &tz::ZoneListing) {
     b.set("abbrev", d::text(&z.abbrev)).set("utc_offset", utc_offset(z)).set("is_dst", d::bool_(z.is_dst));
@@ -509,15 +425,9 @@ pub(crate) fn ssl_column(row: &crate::session::ActivityRow, name: &str) -> Resul
     })
 }
 
-/// Producer for `pg_stat_ssl`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgStatSsl;
-
-impl VirtualRelation for PgStatSsl {
-    fn oid(&self) -> Oid {
-        relid::PG_STAT_SSL
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_stat_ssl`.
+    pub PgStatSsl => relid::PG_STAT_SSL; scan(self, ctx, req) {
         let _ = req;
         let schema = self.schema()?;
         let activity = ctx.session.activity()?;
@@ -538,18 +448,11 @@ impl VirtualRelation for PgStatSsl {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `pg_stat_gssapi`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgStatGssapi;
-
-impl VirtualRelation for PgStatGssapi {
-    fn oid(&self) -> Oid {
-        relid::PG_STAT_GSSAPI
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_stat_gssapi`.
+    pub PgStatGssapi => relid::PG_STAT_GSSAPI; scan(self, ctx, req) {
         let _ = req;
         let schema = self.schema()?;
         let activity = ctx.session.activity()?;
@@ -564,8 +467,7 @@ impl VirtualRelation for PgStatGssapi {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
 
 /// Registry slice.
@@ -587,20 +489,14 @@ pub static RELATIONS: &[&dyn VirtualRelation] = &[
     &PgTimezoneAbbrevs,
 ];
 
-/// Producer for `pg_stat_progress_copy`: the COPY commands running in this branch. As in PG, a COPY run
-/// by another role shows only its pid and database unless the viewer may read that role's statistics
-/// (its own role or a member of `pg_read_all_stats`); the rest is NULL then.
-#[derive(Clone, Copy, Debug)]
-pub struct PgStatProgressCopy;
-
 /// `pg_read_all_stats`.
 const PG_READ_ALL_STATS: Oid = 3375;
 
-impl VirtualRelation for PgStatProgressCopy {
-    fn oid(&self) -> Oid {
-        relid::PG_STAT_PROGRESS_COPY
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_stat_progress_copy`: the COPY commands running in this branch. As in PG, a COPY run
+    /// by another role shows only its pid and database unless the viewer may read that role's statistics
+    /// (its own role or a member of `pg_read_all_stats`); the rest is NULL then.
+    pub PgStatProgressCopy => relid::PG_STAT_PROGRESS_COPY; scan(self, ctx, _req) {
         let copies = ctx.session.copy_progress()?;
         if copies.is_empty() {
             return Ok(Vec::new());
@@ -628,12 +524,12 @@ impl VirtualRelation for PgStatProgressCopy {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vrel::{ScanContext, ScanRequest};
     use crate::env::CatalogEnv;
     use crate::session::{
         ActivityRow, CursorRow, LockRow, NullSessionInfo, PreparedStatementRow, SessionInfo, SettingRow,

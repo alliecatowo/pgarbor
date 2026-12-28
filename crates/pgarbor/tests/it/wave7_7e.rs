@@ -24,7 +24,7 @@ fn notices_of(s: &mut pgarbor::Session, sql: &str) -> Vec<String> {
         .expect(sql)
         .into_iter()
         .flat_map(|o| o.notices)
-        .map(|n| n.message)
+        .map(|n| n.message.clone())
         .collect()
 }
 

@@ -17,7 +17,7 @@ fn run(doc: &str, path: &str) -> std::result::Result<Vec<String>, String> {
         crate::text::encoding::UTF8,
         false,
     )
-    .map_err(|e| e.message)?;
+    .map_err(|e| e.into_inner().message)?;
     Ok(found.items.iter().map(|i| format_jsonb(&i.to_jsonb().unwrap()).unwrap()).collect())
 }
 

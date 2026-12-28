@@ -13,7 +13,7 @@ fn run(s: &mut Session, sql: &str) {
 
 fn failure(s: &mut Session, sql: &str) -> (String, String) {
     let e = s.simple_query(sql).err().unwrap_or_else(|| panic!("{sql}: no error"));
-    (e.sqlstate.code().to_string(), e.message)
+    (e.sqlstate.code().to_string(), e.message.clone())
 }
 
 fn cell(value: &Datum) -> String {
@@ -205,7 +205,7 @@ fn owners_and_usage_decide_who_may_change_what() {
         ["t|t"]
     );
     let e = s.simple_query("DROP ROLE a").err().expect("role in use");
-    let detail = e.detail.unwrap_or_default();
+    let detail = e.detail.clone().unwrap_or_default();
     for line in ["privileges for foreign-data wrapper w1", "owner of server sx", "owner of user mapping for a on server s1"] {
         assert!(detail.lines().any(|l| l == line), "{line} in {detail}");
     }
@@ -476,7 +476,7 @@ fn a_validator_that_takes_the_name_stops_the_statement() {
         let e = s.simple_query(sql).err().unwrap_or_else(|| panic!("{sql}: no error"));
         assert_eq!(e.sqlstate.code(), "23505", "{sql}");
         assert_eq!(e.message, format!("duplicate key value violates unique constraint \"{index}\""), "{sql}");
-        assert_eq!((e.detail, e.constraint), (Some(detail), Some(index.to_string())), "{sql}");
+        assert_eq!((e.detail.clone(), e.constraint.clone()), (Some(detail), Some(index.to_string())), "{sql}");
     }
     assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_foreign_server, pg_foreign_data_wrapper"), ["1"]);
     // The server is the one the statement looked up, whatever its name is now.

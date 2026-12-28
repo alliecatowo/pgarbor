@@ -39,8 +39,8 @@ fn across_a_change(db: &Database, a: &mut Session, change: &str, statement: &str
         ready.recv().expect("lock");
         let outputs = a.simple_query(statement);
         done.store(true, Ordering::Relaxed);
-        let outputs = outputs.map_err(|e: PgError| e.message)?;
-        Ok(outputs.into_iter().flat_map(|o| o.notices).map(|n| n.message).collect())
+        let outputs = outputs.map_err(|e: PgError| e.message.clone())?;
+        Ok(outputs.into_iter().flat_map(|o| o.notices).map(|n| n.message.clone()).collect())
     })
 }
 
@@ -159,7 +159,7 @@ fn a_statement_of_a_function_run_again_acts_once() {
     let ahead = Rc::new(RefCell::new(Vec::new()));
     let sink = ahead.clone();
     a.set_notice_sink(Some(Rc::new(move |notices: Vec<PgError>| {
-        sink.borrow_mut().extend(notices.into_iter().map(|n| n.message))
+        sink.borrow_mut().extend(notices.into_iter().map(|n| n.message.clone()))
     })));
     let after = run_across_a_change(&db, &mut a, CHANGE_S, "SELECT run()");
     let mut notices = ahead.take();

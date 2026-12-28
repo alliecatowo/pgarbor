@@ -278,7 +278,7 @@ impl Database {
                     // Recompute even when the parent's state currently needs no change.
                     sequences.push(merge);
                 }
-                Err(e) if e.sqlstate == SqlState::SERIALIZATION_FAILURE => report.conflicts.push(e.message),
+                Err(e) if e.sqlstate == SqlState::SERIALIZATION_FAILURE => report.conflicts.push(e.into_inner().message),
                 Err(e) => return Err(e),
             }
         }

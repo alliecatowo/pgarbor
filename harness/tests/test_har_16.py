@@ -199,3 +199,93 @@ def test_live_boolean_matches_expected(tmp_path):
     assert run.exit_code == 0
     expected = (regress / "expected" / "boolean.out").read_bytes()
     assert run.out_file.read_bytes() == expected
+
+
+def test_native_psql_opt_in_and_version_check(monkeypatch):
+    monkeypatch.delenv("PGARBOR_NATIVE_PSQL", raising=False)
+    monkeypatch.setattr(psql.shutil, "which", lambda name: "/opt/bin/psql")
+    monkeypatch.setattr(
+        psql.subprocess,
+        "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv, 0, "psql (PostgreSQL) 18.7\n", ""
+        ),
+    )
+    assert psql.native_psql_path() is None
+
+    monkeypatch.setenv("PGARBOR_NATIVE_PSQL", "1")
+    assert psql.native_psql_path() == "/opt/bin/psql"
+
+    # Reject wrong version and 18.70 prefix collision.
+    for bad in ("psql (PostgreSQL) 17.2\n", "psql (PostgreSQL) 18.70\n"):
+        monkeypatch.setattr(
+            psql.subprocess,
+            "run",
+            lambda argv, _b=bad, **kwargs: subprocess.CompletedProcess(argv, 0, _b, ""),
+        )
+        assert psql.native_psql_path() is None
+
+
+def test_native_psql_falls_back_to_mise_which(monkeypatch):
+    monkeypatch.setenv("PGARBOR_NATIVE_PSQL", "1")
+    monkeypatch.setattr(psql.shutil, "which", lambda name: None)
+
+    def fake_run(argv, **kwargs):
+        if argv == ["mise", "which", "psql"]:
+            return subprocess.CompletedProcess(argv, 0, "/mise/bin/psql\n", "")
+        if argv == ["/mise/bin/psql", "--version"]:
+            return subprocess.CompletedProcess(
+                argv, 0, "psql (PostgreSQL) 18.7 (Homebrew)\n", ""
+            )
+        raise AssertionError(f"unexpected argv: {argv}")
+
+    monkeypatch.setattr(psql.subprocess, "run", fake_run)
+    assert psql.native_psql_path() == "/mise/bin/psql"
+
+
+def test_run_psql_and_admin_use_native_psql_when_enabled(monkeypatch, tmp_path):
+    monkeypatch.setenv("PGARBOR_NATIVE_PSQL", "1")
+    monkeypatch.setenv("LC_ALL", "en_US.UTF-8")
+    monkeypatch.setenv("LANGUAGE", "en")
+    monkeypatch.setattr(psql.shutil, "which", lambda name: "/opt/bin/psql")
+    seen: list[tuple[list[str], dict]] = []
+
+    def fake_run(argv, **kwargs):
+        seen.append((list(argv), dict(kwargs)))
+        if argv == ["/opt/bin/psql", "--version"]:
+            return subprocess.CompletedProcess(argv, 0, "psql (PostgreSQL) 18.7\n", "")
+        if "stdout" in kwargs and hasattr(kwargs["stdout"], "write"):
+            kwargs["stdout"].write(b"SELECT 1;\n ?column? \n----------\n        1\n(1 row)\n")
+            return subprocess.CompletedProcess(argv, 0)
+        return subprocess.CompletedProcess(argv, 0, b"CREATE DATABASE\n", b"")
+
+    monkeypatch.setattr(psql.subprocess, "run", fake_run)
+    sql = tmp_path / "boolean.sql"
+    sql.write_bytes(b"SELECT 1;\n")
+    out_dir = tmp_path / "out"
+    run = psql.run_psql("boolean", sql, "127.0.0.1", 54319, "regression", SRC, out_dir)
+    assert run.exit_code == 0
+    assert run.timed_out is False
+    assert b"SELECT 1;" in run.out_file.read_bytes()
+    psql_calls = [c for c in seen if c[0][0] == "/opt/bin/psql" and c[0][1:] != ["--version"]]
+    psql_call_argv, psql_call_kw = psql_calls[0]
+    assert psql_call_argv == [
+        "/opt/bin/psql", "-X", "-a", "-q", "-d", "regression",
+        "-v", "HIDE_TABLEAM=on", "-v", "HIDE_TOAST_COMPRESSION=on",
+    ]
+    assert psql_call_kw["stderr"] == subprocess.STDOUT
+    assert "LC_ALL" not in psql_call_kw["env"]
+    assert "LANGUAGE" not in psql_call_kw["env"]
+    assert psql_call_kw["env"]["PGTZ"] == "America/Los_Angeles"
+
+    code, out = psql.run_admin_sql("SELECT 1", "127.0.0.1", 54319)
+    assert code == 0
+    assert out == "CREATE DATABASE\n"
+    admin_calls = [c for c in seen if c[0][0] == "/opt/bin/psql" and c[0][1:] != ["--version"]]
+    admin_argv, admin_kw = admin_calls[1]
+    assert admin_argv == [
+        "/opt/bin/psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-d", "postgres", "-c", "SELECT 1",
+    ]
+    assert admin_kw["stderr"] == subprocess.STDOUT
+    assert "LC_ALL" not in admin_kw["env"]
+    assert "LANGUAGE" not in admin_kw["env"]
