@@ -8,9 +8,11 @@ weight = 18
 ## Create a free cloud project
 
 1. [Create an account](/console) with a username and a password of at least 15 characters. Keep your password in a password manager. Add a passkey for another way to sign in. There is no email recovery yet.
-2. Choose a project name and start empty or load **Canopy Festival**. Create a branch from the picker in the top left and run a change there.
+2. Choose a project name and start empty or load **Canopy Festival**. Leave **Open in** set to **Browser editor** for the steps below, or choose [Cloud SQL](#run-sql-in-the-cloud) for hosted queries. Create a branch from the picker in the top left and run a change there.
 3. Select **Save to cloud** before leaving. This uploads one database file with all branches, snapshots and historical pages. SQL runs locally in this tab. The editor buffer, query history and open transaction are outside the saved project.
-4. Open **Projects**, sign out and sign back in. Open the database and use the branch picker to return to your work. If another tab saved first, download your edits before reopening. A stale tab cannot replace the newer version.
+4. Open **Projects**, sign out and sign back in. Choose a saved branch next to the project name, then select **Open database** or **Cloud SQL**. If another tab saved first, download your edits before reopening. A stale tab cannot replace the newer version.
+
+The project picker downloads the saved file and reads its branch list locally. It uses no Cloud SQL requests. Opening Cloud SQL uses one request. Returning to Projects resets the picker to `main`. The overview shows the saved file size, remaining daily requests and seven UTC days of account activity. A dash marks days before tracking began. Choose **Usage** for the full report.
 
 When GitHub sign-in is enabled, choose **Continue with GitHub** for a new account. Already have a project? Sign in with your existing method and choose **Projects → Account security → Link GitHub**. Confirm your password to keep the same project. PGArbor uses your numeric GitHub ID and requests no repository access.
 

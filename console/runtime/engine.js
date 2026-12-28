@@ -166,6 +166,7 @@ self.onmessage = async ({data}) => {
     if (data.image) {
       await startEngine()
       const branches = open_image(new Uint8Array(data.image))
+      if (data.branch && data.branch !== active) connect(data.branch)
       const schema = check(exec(catalog))[0].rows
       postMessage({branches, directory: directory(), schema, active, txn: transaction_status()})
       return

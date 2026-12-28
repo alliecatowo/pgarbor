@@ -4,14 +4,19 @@ import { useState, useEffect } from "react";
 import { createAuthClient } from "better-auth/react";
 import { passkeyClient } from "@better-auth/passkey/client";
 import Image from "next/image";
+import Link from "next/link";
 import {
-  Database,
+  BookOpen,
+  LogOut,
+  ArrowUpRight,
+  LayoutDashboard,
   Fingerprint,
   ArrowRight,
   History,
   Download,
   Undo2,
 } from "lucide-react";
+import ProjectOverview from "./project-overview";
 import { WorkplaceLogin } from "./workplace-login";
 import { githubLogin } from "./github-login";
 import { AccountSecurity } from "./account-security";
@@ -44,6 +49,7 @@ type Account = {
   history: Omit<Project, "name">[];
 };
 export type Cloud = {
+  branch?: string;
   name: string;
   image: ArrayBuffer;
   save: (data: ArrayBuffer) => Promise<void>;
@@ -128,7 +134,9 @@ async function createImage(blank: boolean): Promise<ArrayBuffer> {
 export default function FreeWorkspace() {
   const [preview, setPreview] = useState<Preview>();
   const [shared, setShared] = useState<SharedProject>();
-  const [cloudSql, setSql] = useState<Awaited<ReturnType<typeof execute>>>();
+  const [cloudSql, setSql] = useState<
+    Awaited<ReturnType<typeof execute>> & { initialBranch?: string }
+  >();
   const [user, setUser] = useState<Account | null>(null);
   const [busy, setBusy] = useState(true);
   const [error, fail] = useState("");
@@ -226,7 +234,11 @@ export default function FreeWorkspace() {
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 5000);
   }
-  async function enter(account: Account, initial?: ArrayBuffer) {
+  async function enter(
+    account: Account,
+    initial?: ArrayBuffer,
+    branch = "main",
+  ) {
     if (!account.project)
       throw Error("Project unavailable. Refresh and retry.");
     const image =
@@ -234,6 +246,7 @@ export default function FreeWorkspace() {
     let current = account;
     const name = account.project.name;
     open({
+      branch,
       image,
       name,
       leave: () => {
@@ -258,6 +271,14 @@ export default function FreeWorkspace() {
       },
     });
   }
+  async function openCloud(account: Account, branch: string) {
+    if (!account.project) throw Error("Project unavailable. Refresh Projects.");
+    const data = await execute(account.owner, account.project.revision, branch);
+    if (data.error) throw Error(data.error);
+    if (!data.branches.includes(branch))
+      throw Error("Branch unavailable. Reload Projects.");
+    setSql({ ...data, initialBranch: branch });
+  }
   if (user && cloudSql && (shared || user.project))
     return (
       <CloudSql
@@ -266,55 +287,39 @@ export default function FreeWorkspace() {
         shared={shared}
         preview={preview}
         initial={cloudSql}
+        initialBranch={cloudSql.initialBranch}
       />
     );
   if (workspace)
     return <Console cloud={workspace} identity={null} pilot={false} />;
   const saved = user?.project;
-  return (
-    <main className="free-page">
-      <section className="free-card">
-        <div className="flex items-center justify-between gap-3">
-          <strong className="flex items-center gap-2 text-lg">
-            <Image src="/icon.svg" width={26} height={26} alt="" /> PGArbor
-          </strong>
-          <span className="rounded-full bg-emerald-100 px-3 py-1 text-xs font-medium text-emerald-950">
-            Free preview
-          </span>
-        </div>
-        <h1>
-          {user?.workplace
-            ? user.workplace.name
-            : user
-              ? saved
-                ? "Your project"
-                : "Create a project"
-              : signUp
-                ? "Create your account"
-                : "Welcome back"}
-        </h1>
-        <p className="text-sm text-muted-foreground">
-          {user?.workplace ? (
-            <span className="break-all">
-              Work profile · {user.username}. Use Join &amp; review for team
-              access. Sign in through {user.workplace.slug} again after one
-              hour.
+  if (!user)
+    return (
+      <main className="free-page">
+        <section className="free-card">
+          <div className="flex items-center justify-between gap-3">
+            <strong className="flex items-center gap-2 text-lg">
+              <Image src="/icon.svg" width={26} height={26} alt="" /> PGArbor
+            </strong>
+            <span className="rounded-full bg-emerald-100 px-3 py-1 text-xs font-medium text-emerald-950">
+              Free preview
             </span>
-          ) : (
-            <>
-              {user ? "Signed in as " + user.username + ". " : ""}One private
-              database, up to 1 MiB across branches. Run SQL in your browser or
-              on the saved branch with Cloud SQL. Use test data only.
-            </>
+          </div>
+
+          <div>
+            <h1>{signUp ? "Create your account" : "Welcome back"}</h1>
+            <p className="mt-1 text-sm text-muted-foreground">
+              One private database, up to 1 MiB across branches. Run SQL in your
+              browser or in the cloud. Use test data only.
+            </p>
+          </div>
+          {error && (
+            <p role="alert" className="text-sm text-red-700">
+              {error}
+            </p>
           )}
-        </p>
-        {error && (
-          <p role="alert" className="text-sm text-red-700">
-            {error}
-          </p>
-        )}
-        {!user && sso && <WorkplaceLogin busy={busy} perform={perform} />}
-        {!user ? (
+          {sso && <WorkplaceLogin busy={busy} perform={perform} />}
+
           <form
             className="grid gap-4"
             onSubmit={(e) => {
@@ -430,45 +435,67 @@ export default function FreeWorkspace() {
               {signUp ? "Already registered? Sign in" : "Create an account"}
             </Button>
           </form>
-        ) : (
-          <>
-            {user.workplace ? null : saved ? (
-              <div className="grid gap-3 rounded-xl border p-4">
-                <b className="break-all flex gap-2">
-                  <Database size={18} />
-                  {saved.name}
-                </b>
-                <small>
-                  {Math.ceil(saved.bytes / 1024)} KiB · Saved {saved.updated}{" "}
-                  UTC
-                </small>
-                <Button
-                  disabled={busy}
-                  onClick={() => perform(() => enter(user))}
-                >
-                  Open database
-                  <ArrowRight />
-                </Button>
-                <Button
-                  variant="outline"
-                  disabled={busy}
-                  onClick={() =>
-                    perform(async () => {
-                      const data = await execute(user.owner, saved.revision);
-                      if (data.error) throw Error(data.error);
-                      setSql(data);
-                    })
-                  }
-                >
-                  Cloud SQL
-                </Button>
-                <TokenAccess
-                  key={"sql-" + user.owner}
-                  app
-                  owner={user.owner}
-                  revision={saved.revision}
-                  disabled={busy}
-                />
+          <a className="text-center text-xs underline" href="/console/recovery">
+            Check a backup without signing in
+          </a>
+          <a className="text-center text-xs underline" href="/demo">
+            Try the playground without an account
+          </a>
+        </section>
+      </main>
+    );
+  return (
+    <div className="min-h-dvh bg-[#f7f9f8]">
+      <header className="border-b bg-white">
+        <div className="mx-auto flex max-w-6xl items-center gap-3 px-4 py-3 sm:px-7">
+          <Link href="/" className="brand shrink-0">
+            <Image src="/icon.svg" width={26} height={26} alt="" />
+            PGArbor
+          </Link>
+          <span className="hidden rounded-full bg-emerald-50 px-2 py-1 text-xs text-emerald-900 sm:block">
+            Free preview
+          </span>
+          <span className="ml-auto hidden min-w-0 truncate text-xs text-muted-foreground sm:block">
+            {user.username}
+          </span>
+          <a
+            className="ml-auto text-xs font-medium text-emerald-800 sm:ml-0 lg:hidden"
+            href="#workspace"
+          >
+            Workspace
+          </a>
+          <Button
+            variant="ghost"
+            disabled={busy}
+            onClick={() =>
+              perform(async () => {
+                const res = await fetch(api + "/sign-out", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: "{}",
+                });
+                if (!res.ok) throw Error("Could not sign out.");
+                setUser(null);
+                register(false);
+              })
+            }
+          >
+            <LogOut /> Sign out
+          </Button>
+        </div>
+      </header>
+      <div className="mx-auto grid max-w-6xl grid-cols-1 gap-6 px-4 py-6 sm:px-7 lg:grid-cols-[220px_1fr] lg:gap-10 lg:py-10">
+        <div
+          id="workspace"
+          className="project-actions min-w-0 lg:row-start-1 lg:col-start-1"
+        >
+          <div className="grid gap-1 lg:sticky lg:top-6">
+            <div className="mb-2 flex items-center gap-2 text-sm font-semibold">
+              <LayoutDashboard size={16} />
+              Workspace
+            </div>
+            {saved && !user.workplace && (
+              <>
                 <CloudPreviews
                   owner={user.owner}
                   revision={saved.revision}
@@ -499,17 +526,102 @@ export default function FreeWorkspace() {
                   revision={saved.revision}
                   disabled={busy}
                 />
-                {restored === saved.revision && (
-                  <p className="text-sm text-emerald-800" role="status">
-                    Restored all branches. Your previous database is in save
-                    history.
+              </>
+            )}
+            <CloudUsage
+              key={"usage-" + user.owner}
+              owner={user.owner}
+              disabled={busy}
+            />
+            <CloudTeams
+              key={"teams-" + user.owner}
+              owner={user.owner}
+              project={user.project}
+              workplace={!!user.workplace}
+              pending={user.pendingReviews ?? 0}
+              edit={async (access) => {
+                const data = await execute(
+                  user.owner,
+                  access.revision,
+                  "main",
+                  "",
+                  false,
+                  undefined,
+                  access.review ? undefined : access.id,
+                  undefined,
+                  access.review?.id,
+                );
+                if (data.error) throw Error(data.error);
+                setShared(access);
+                setSql(data);
+              }}
+              disabled={busy}
+            />
+
+            <a
+              className="flex items-center gap-2 px-2.5 py-2 text-sm text-muted-foreground hover:underline"
+              href="/docs/platform/"
+              target="_blank"
+              rel="noreferrer"
+            >
+              <BookOpen size={16} />
+              Platform guide <ArrowUpRight className="ml-auto" size={14} />
+            </a>
+          </div>
+        </div>
+        <main className="project-content row-start-1 grid min-w-0 content-start gap-5 lg:col-start-2">
+          {error && (
+            <p role="alert" className="text-sm text-red-700">
+              {error}
+            </p>
+          )}
+
+          {user.workplace ? (
+            <section className="grid gap-3">
+              <h1>{user.workplace.name}</h1>
+              <p className="break-all">
+                Work profile · {user.username}. Use Join &amp; review in
+                Organizations &amp; teams for team access. Sign in through{" "}
+                {user.workplace.slug} again after one hour.
+              </p>
+            </section>
+          ) : saved ? (
+            <>
+              <ProjectOverview
+                key={user.owner + ":" + saved.revision}
+                owner={user.owner}
+                saved={saved}
+                disabled={busy}
+                read={async () => (await project(user, "GET")).arrayBuffer()}
+                browser={(branch) =>
+                  void perform(() => enter(user, undefined, branch))
+                }
+                cloud={(branch) => void perform(() => openCloud(user, branch))}
+              />
+              <TokenAccess
+                key={"sql-" + user.owner}
+                app
+                owner={user.owner}
+                revision={saved.revision}
+                disabled={busy}
+              />
+              {restored === saved.revision && (
+                <p className="text-sm text-emerald-800" role="status">
+                  Restored all branches. Your previous database is in save
+                  history.
+                </p>
+              )}
+              {verified === saved.revision && (
+                <p role="status">Restored and verified against your backup.</p>
+              )}
+              <section className="grid min-w-0 gap-3 rounded-xl border bg-white p-4 sm:p-5">
+                <div>
+                  <h2 className="font-semibold">Recovery</h2>
+                  <p className="text-xs text-muted-foreground">
+                    Protect every branch with an encrypted backup or return to a
+                    previous save.
                   </p>
-                )}
-                {verified === saved.revision && (
-                  <p role="status">
-                    Restored and verified against your backup.
-                  </p>
-                )}
+                </div>
                 <CloudBackup
                   key={user.owner + ":" + saved.revision}
                   owner={user.owner}
@@ -566,26 +678,17 @@ export default function FreeWorkspace() {
                     ))}
                   </ol>
                 </details>
-                <Button
-                  disabled={busy}
-                  variant="ghost"
-                  onClick={() =>
-                    perform(async () => {
-                      if (
-                        confirm(
-                          "Delete your cloud database, all branches, save history and protected checkpoint? This cannot be undone.",
-                        )
-                      ) {
-                        await project(user, "DELETE");
-                        setUser(await me());
-                      }
-                    })
-                  }
-                >
-                  Delete cloud copy
-                </Button>
+              </section>
+            </>
+          ) : (
+            <section className="grid gap-5 rounded-xl border bg-white p-5 sm:p-7">
+              <div>
+                <h1>Create a project</h1>
+                <p className="mt-1 text-sm text-muted-foreground">
+                  Start empty or explore a festival database with tickets, shows
+                  and sales. You can create branches in either editor.
+                </p>
               </div>
-            ) : (
               <form
                 className="grid gap-4"
                 onSubmit={(e) => {
@@ -597,12 +700,27 @@ export default function FreeWorkspace() {
                       data.get("template") === "blank",
                     );
                     const res = await project(user, "PUT", name, image);
+                    const revision = Number(res.headers.get("x-revision"));
+                    if (data.get("editor") === "hosted") {
+                      const account = await me();
+                      setUser(account);
+                      if (
+                        !account ||
+                        account.owner !== user.owner ||
+                        account.project?.revision !== revision
+                      )
+                        throw Error(
+                          "Project created but the session or revision changed. Refresh Projects.",
+                        );
+                      await openCloud(account, "main");
+                      return;
+                    }
                     await enter(
                       {
                         ...user,
                         project: {
                           name,
-                          revision: Number(res.headers.get("x-revision")),
+                          revision,
                           updated: "",
                           bytes: image.byteLength,
                         },
@@ -629,76 +747,76 @@ export default function FreeWorkspace() {
                     <option value="festival">Canopy Festival · 4 tables</option>
                   </select>
                 </label>
+                <label>
+                  Open in
+                  <select name="editor">
+                    <option value="browser">
+                      Browser editor · save manually
+                    </option>
+                    <option value="hosted">
+                      Cloud SQL · run on the server
+                    </option>
+                  </select>
+                </label>
                 <Button type="submit" disabled={busy}>
                   Create project <ArrowRight />
                 </Button>
               </form>
-            )}
-            {!user.workplace && !saved && (
-              <CloudBackup
-                key={"restore-" + user.owner}
-                source={null}
-                disabled={busy}
-                perform={perform}
-                restore={async (name, backup) => {
-                  const result = await project(user, "PUT", name, backup.image);
-                  const revision = Number(result.headers.get("x-revision"));
-                  const latest = await me();
-                  setUser(latest);
-                  if (
-                    !latest ||
-                    latest.owner !== user.owner ||
-                    latest.project?.revision !== revision
-                  )
-                    throw Error(
-                      "Project created but the session or revision changed. Refresh Projects to check it.",
+
+              {!user.workplace && !saved && (
+                <CloudBackup
+                  key={"restore-" + user.owner}
+                  source={null}
+                  disabled={busy}
+                  perform={perform}
+                  restore={async (name, backup) => {
+                    const result = await project(
+                      user,
+                      "PUT",
+                      name,
+                      backup.image,
                     );
-                  const bytes = await (
-                    await project(latest, "GET")
-                  ).arrayBuffer();
-                  if ((await digest(bytes)) !== backup.hash)
-                    throw Error(
-                      "The saved bytes differ from your backup. Keep your original file and check Projects.",
-                    );
-                  setVerified(revision);
-                }}
-              />
-            )}
+                    const revision = Number(result.headers.get("x-revision"));
+                    const latest = await me();
+                    setUser(latest);
+                    if (
+                      !latest ||
+                      latest.owner !== user.owner ||
+                      latest.project?.revision !== revision
+                    )
+                      throw Error(
+                        "Project created but the session or revision changed. Refresh Projects to check it.",
+                      );
+                    const bytes = await (
+                      await project(latest, "GET")
+                    ).arrayBuffer();
+                    if ((await digest(bytes)) !== backup.hash)
+                      throw Error(
+                        "The saved bytes differ from your backup. Keep your original file and check Projects.",
+                      );
+                    setVerified(revision);
+                  }}
+                />
+              )}
+            </section>
+          )}
+          <p className="text-xs text-muted-foreground">
+            Free preview · One private project up to 1 MiB. Use test data only.{" "}
+            <a className="underline" href="/console/recovery">
+              Check a backup locally
+            </a>
+          </p>
+        </main>
+        <section className="project-content grid min-w-0 gap-4 lg:col-start-2">
+          <div className="grid min-w-0 gap-3 rounded-xl border bg-white p-4">
+            <h2 className="font-semibold">Account settings</h2>
+            <small className="break-all">Signed in as {user.username}</small>
             {user.username.startsWith("gh.") && (
               <small>
                 Use Account security to add a password for {user.username}{" "}
                 before connecting workflows or deleting your account.
               </small>
             )}
-            <CloudUsage
-              key={"usage-" + user.owner}
-              owner={user.owner}
-              disabled={busy}
-            />
-            <CloudTeams
-              key={"teams-" + user.owner}
-              owner={user.owner}
-              project={user.project}
-              workplace={!!user.workplace}
-              pending={user.pendingReviews ?? 0}
-              edit={async (access) => {
-                const data = await execute(
-                  user.owner,
-                  access.revision,
-                  "main",
-                  "",
-                  false,
-                  undefined,
-                  access.review ? undefined : access.id,
-                  undefined,
-                  access.review?.id,
-                );
-                if (data.error) throw Error(data.error);
-                setShared(access);
-                setSql(data);
-              }}
-              disabled={busy}
-            />
             {!user.workplace && (
               <AccountSecurity
                 key={user.owner}
@@ -714,109 +832,108 @@ export default function FreeWorkspace() {
                 }}
               />
             )}
-            <Button
-              variant="ghost"
-              disabled={busy}
-              onClick={() =>
-                perform(async () => {
-                  const res = await fetch(api + "/sign-out", {
-                    method: "POST",
-                    headers: { "content-type": "application/json" },
-                    body: "{}",
-                  });
-                  if (!res.ok) throw Error("Could not sign out.");
-                  setUser(null);
-                  register(false);
-                })
-              }
-            >
-              Sign out
-            </Button>
-            {user.workplace ? (
-              <Button
-                variant="outline"
-                disabled={busy}
-                onClick={() =>
-                  void perform(async () => {
-                    if (
-                      !confirm(
-                        "Delete this work profile and leave its teams? Returning will require a new invitation.",
-                      )
-                    )
-                      return;
-                    const res = await fetch(api + "/leave-workplace", {
-                      method: "POST",
-                      headers: {
-                        "content-type": "application/json",
-                        "x-workspace-owner": user.owner,
-                      },
-                      body: "{}",
-                    });
-                    if (!res.ok)
-                      throw Error(
-                        "Sign in again and remove your profile within ten minutes.",
-                      );
-                    setUser(null);
-                  })
-                }
-              >
-                Delete work profile
-              </Button>
-            ) : (
-              <details className="text-sm">
-                <summary>Delete account</summary>
-                <form
-                  className="mt-3 grid gap-3"
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    const password = new FormData(event.currentTarget).get(
-                      "password",
-                    );
-                    if (
-                      !confirm(
-                        "Delete this account, your organization, its work profiles, memberships and every cloud branch? Existing teammate copies remain.",
-                      )
-                    )
-                      return;
+
+            <div className="flex flex-wrap items-center justify-between gap-4 border-t pt-3 text-sm text-red-800">
+              {saved && !user.workplace && (
+                <Button
+                  disabled={busy}
+                  variant="destructive"
+                  onClick={() =>
+                    perform(async () => {
+                      if (
+                        confirm(
+                          "Delete your cloud database, all branches, save history and protected checkpoint? This cannot be undone.",
+                        )
+                      ) {
+                        await project(user, "DELETE");
+                        setUser(await me());
+                      }
+                    })
+                  }
+                >
+                  Delete cloud copy
+                </Button>
+              )}
+              {user.workplace ? (
+                <Button
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() =>
                     void perform(async () => {
-                      const response = await fetch(api + "/delete-user", {
+                      if (
+                        !confirm(
+                          "Delete this work profile and leave its teams? Returning will require a new invitation.",
+                        )
+                      )
+                        return;
+                      const res = await fetch(api + "/leave-workplace", {
                         method: "POST",
-                        headers: { "content-type": "application/json" },
-                        body: JSON.stringify({ password }),
+                        headers: {
+                          "content-type": "application/json",
+                          "x-workspace-owner": user.owner,
+                        },
+                        body: "{}",
                       });
-                      if (!response.ok)
+                      if (!res.ok)
                         throw Error(
-                          "Could not delete this account. Check your password.",
+                          "Sign in again and remove your profile within ten minutes.",
                         );
                       setUser(null);
-                      register(true);
-                    });
-                  }}
+                    })
+                  }
                 >
-                  <label>
-                    Confirm password
-                    <Input
-                      required
-                      type="password"
-                      autoComplete="current-password"
-                      name="password"
-                    />
-                  </label>
-                  <Button variant="destructive" type="submit" disabled={busy}>
-                    Delete account permanently
-                  </Button>
-                </form>
-              </details>
-            )}
-          </>
-        )}
-        <a className="text-center text-xs underline" href="/console/recovery">
-          Check a backup without signing in
-        </a>
-        <a className="text-center text-xs underline" href="/demo">
-          Try the playground without an account
-        </a>
-      </section>
-    </main>
+                  Delete work profile
+                </Button>
+              ) : (
+                <details className="text-sm">
+                  <summary>Delete account</summary>
+                  <form
+                    className="mt-3 grid gap-3"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      const password = new FormData(event.currentTarget).get(
+                        "password",
+                      );
+                      if (
+                        !confirm(
+                          "Delete this account, your organization, its work profiles, memberships and every cloud branch? Existing teammate copies remain.",
+                        )
+                      )
+                        return;
+                      void perform(async () => {
+                        const response = await fetch(api + "/delete-user", {
+                          method: "POST",
+                          headers: { "content-type": "application/json" },
+                          body: JSON.stringify({ password }),
+                        });
+                        if (!response.ok)
+                          throw Error(
+                            "Could not delete this account. Check your password.",
+                          );
+                        setUser(null);
+                        register(true);
+                      });
+                    }}
+                  >
+                    <label>
+                      Confirm password
+                      <Input
+                        required
+                        type="password"
+                        autoComplete="current-password"
+                        name="password"
+                      />
+                    </label>
+                    <Button variant="destructive" type="submit" disabled={busy}>
+                      Delete account permanently
+                    </Button>
+                  </form>
+                </details>
+              )}
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
   );
 }

@@ -211,6 +211,14 @@ function Workspace({
       const task = job.current;
       inFlight.current = false;
       setBusy(false);
+      if (task.image && task.branch && d.active !== task.branch) {
+        w.terminate();
+        fail(true);
+        setError(
+          "Could not open the selected branch. Return to Projects and refresh.",
+        );
+        return;
+      }
       if (task.upload && cloud && d.image) {
         setSaving(true);
         cloud
@@ -287,7 +295,7 @@ function Workspace({
         sql: festival["Sales by stage"],
       };
     }
-    if (cloud) job.current = { image: cloud.image };
+    if (cloud) job.current = { image: cloud.image, branch: cloud.branch };
     // Skip React's discarded development mount before starting the WASM fetch.
     queueMicrotask(() => {
       if (worker.current === w) w.postMessage(job.current);

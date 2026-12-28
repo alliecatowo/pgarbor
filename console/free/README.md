@@ -14,6 +14,8 @@ Usernames are mapped to internal addresses under users.pgarbor.invalid. Never de
 
 Run `mise run wasm` from the root followed by `mise exec -- node console/free/prepare-sql.mjs`. This wraps the generated bindings in a factory so only compiled code is shared. From console/free apply migrations through 0017, then deploy `mise exec -- wrangler deploy --config meter/wrangler.jsonc` followed by `mise exec -- wrangler deploy --config compute/wrangler.jsonc`. Keep the SQL service private with no routes, secrets or database bindings. Deploy the gateway with `mise exec -- wrangler deploy --keep-vars` before releasing the Next.js app. The gateway reserves a daily request before calling the private service. Each request receives one owner's image. Only an explicit save with a matching revision can replace that image. Removing the COMPUTE binding disables queries while preserving ordinary file saves.
 
+Run `mise exec -- node console/scripts/cloud-onboarding.mjs` with the local stack to create a disposable account through the mobile form, open the festival starter directly in Cloud SQL and check the request counter against the detailed report. The project branch picker downloads the current file on demand and reads its directory in a disposable browser worker. The recovery test checks that both editors open the selected branch and that listing branches consumes no SQL requests.
+
 Run `mise exec -- node console/scripts/cloud-sql-check.mjs` from the root against the local pair. This uses disposable accounts and blocks browser WASM to verify server execution. Use `mise run test platform` for engine isolation and quota checks without remote credentials.
 
 ## Hosted teams

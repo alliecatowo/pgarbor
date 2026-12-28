@@ -104,6 +104,7 @@ export default function CloudSql({
   owner,
   name,
   initial,
+  initialBranch = "main",
   shared,
   preview,
 }: {
@@ -118,10 +119,11 @@ export default function CloudSql({
   owner: string;
   name: string;
   initial: State;
+  initialBranch?: string;
 }) {
   const review = shared?.review;
   const [state, setState] = useState(initial);
-  const [branch, pick] = useState("main");
+  const [branch, pick] = useState(initialBranch);
   const [text, edit] = useState(
     "SELECT table_name FROM information_schema.tables\nWHERE table_schema = 'public' ORDER BY table_name;",
   );

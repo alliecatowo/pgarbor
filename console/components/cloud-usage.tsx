@@ -38,7 +38,7 @@ const parts = {
 };
 type Scope = keyof typeof scopes;
 type Part = keyof typeof parts;
-type Usage = {
+export type Usage = {
   today: string;
   report_id: string;
   since: string;
@@ -379,6 +379,18 @@ function Report({ data }: { data: Usage }) {
     </>
   );
 }
+export async function loadUsage(
+  owner: string,
+  signal?: AbortSignal,
+): Promise<Usage> {
+  const res = await fetch("/api/free/usage", {
+    headers: { "x-workspace-owner": owner },
+    cache: "no-store",
+    signal,
+  });
+  if (!res.ok) throw Error("Could not load usage.");
+  return res.json();
+}
 export default function CloudUsage({
   owner,
   disabled,
@@ -395,12 +407,7 @@ export default function CloudUsage({
     fail(false);
     set(undefined);
     try {
-      const res = await fetch("/api/free/usage", {
-        headers: { "x-workspace-owner": owner },
-        cache: "no-store",
-      });
-      if (!res.ok) throw Error();
-      set(await res.json());
+      set(await loadUsage(owner));
     } catch {
       fail(true);
     } finally {
