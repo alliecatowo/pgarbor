@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+#MISE description="Drill backup and restore with a disposable PGArbor account"
+set -euo pipefail
+exec node console/scripts/cloud-recovery-check.mjs "$@"

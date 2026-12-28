@@ -159,3 +159,7 @@ mise run hosted-shadow "$HOME/private/allocation.json" "$HOME/private/january/"*
 ```
 
 Exit 2 means invalid input. Exit 1 reports an open period, missing dates, missing SQL timings, fewer than 24 storage samples on a day or nonzero variance. A day without a cloud project may legitimately have no samples and will need review. Exit 0 means these checks passed. Check both margin targets independently. The report applies [the same pricing assumptions](../../docs/COMMERCIAL.md#will-it-make-money) as the private pilot. Credits reduce cash outlay only. A clean report cannot prove the authenticity of a CSV, provider allocation, plan eligibility, support time or complete infrastructure cost. It always leaves zero due.
+
+### Drill recovery after project deletion
+
+With the local gateway, SQL Worker and site running on localhost (site port 8149), run `mise run cloud-recovery`. The test uses the built browser WASM package and Chrome. Pass `https://pgarbor.vercel.app` explicitly to test the live pilot. Each run creates a temporary account, exports a two-branch database, checks its snapshot count, deletes the project and tests a competing creation before restoring from the download. It queries distinct values on both branches and requests account deletion in cleanup. Verify deletion returned 200. The elapsed time includes negative tests and two Cloud SQL requests. This measures one user-driven recovery exercise. It provides no guarantee of automatic recovery or provider continuity.

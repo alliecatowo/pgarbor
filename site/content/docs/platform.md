@@ -16,7 +16,7 @@ When GitHub sign-in is enabled, choose **Continue with GitHub** for a new accoun
 
 If you joined through GitHub, save your PGArbor username (`gh.` followed by your GitHub ID). Add a password in **Account security** within ten minutes of signing in. You’ll need it to share a save, connect workflows, unlink GitHub or delete the account. Unlinking leaves existing sessions active.
 
-The pilot accepts up to 100 accounts. Each account can store one project of up to 1 MiB. No card or automatic charges. Use the download button to keep your own .pga backup. For larger files, use the [local editor](/console?local=1) or [CLI](/install).
+The pilot accepts up to 100 accounts. Each account can store one project of up to 1 MiB. No card or automatic charges. Use [Back up & verify](#restore-from-a-downloaded-backup) to keep a private .pga file. For larger files, use the [local editor](/console?local=1) or [CLI](/install).
 
 ### Organization sign-in
 
@@ -238,6 +238,15 @@ Open [project health](http://127.0.0.1:3002/d/pgarbor-cloud) as **admin** with t
 **Use your own infrastructure.** Copy the [Prometheus job, Grafana dashboard and alert rules](https://github.com/alliecatowo/pgarbor/tree/main/console/ops/hosted) or use the OpenTelemetry Collector Contrib configuration with `PGARBOR_OTLP_ENDPOINT` set to your TLS OTLP gRPC destination. Mount a readable token at `/run/secrets/metrics_token`. Use a separate token for each collector. Send a bearer header over HTTPS to `https://pgarbor.vercel.app/api/free/metrics` without browser cookies, origin or query parameters. A 401 means the token is missing or invalid. A 429 means slow down. Allow at least 15 seconds between reads and prefer one minute.
 
 Prometheus evaluates four alerts covering failed scrapes for two minutes, expiry within three days, 90% daily usage and interrupted compute. Connect your own Alertmanager for notifications. For interrupted requests, check the latest save before retrying writes.
+
+### Restore from a downloaded backup
+
+1. In [Projects](/console), choose **Back up & verify → Download cloud backup**. Save any pending edits first. Store the unencrypted file privately on a separate device.
+2. Under **Check a trusted .pga locally**, select that file. The browser opens every branch, reads the public catalog and counts named snapshots. It fetches the current save to compare SHA-256 hashes. Look for **Matches this cloud save**. Record the hash separately if you need to identify this version later.
+3. If you lose the project, sign in to a personal account with an empty project slot. Choose **Restore from backup** and check your file again. Confirm the branches and hash before choosing **Upload and restore**. The selected file stays on your device until you upload it. A project created in another tab blocks the restore.
+4. Wait for **Restored and verified against your backup**. PGArbor reads the newly saved file back and compares its bytes by SHA-256. Open **Cloud SQL**, select each important branch and query known records before resuming work.
+
+The file includes all branches and named snapshots up to the downloaded save, within the 1 MiB limit. Later writes, save history, editor checkpoints, previews, permissions and integrations are outside the backup. Opening the catalog does not validate every row or establish who created the file. Only open trusted files. For an existing project, use save history below or inspect your backup in the [local editor](/console?local=1).
 
 ### Recover a cloud save
 

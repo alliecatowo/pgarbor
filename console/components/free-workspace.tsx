@@ -20,6 +20,8 @@ import { CloudPreviews, type Preview } from "./cloud-previews";
 import CloudSql, { execute } from "./cloud-sql";
 import Console from "./console";
 import { GithubAccess } from "./github-access";
+import CloudBackup from "./cloud-backup";
+import { digest } from "./review-origin";
 import CloudUsage from "./cloud-usage";
 import CloudActivity from "./cloud-activity";
 import { Button } from "./ui/button";
@@ -75,6 +77,10 @@ async function project(
     body: image,
     cache: "no-store",
   });
+  if (result.status === 409 && method === "PUT" && !user.project)
+    throw Error(
+      "Project or session changed. Refresh Projects before creating a database.",
+    );
   if (
     result.status === 409 ||
     (method === "GET" &&
@@ -125,6 +131,7 @@ export default function FreeWorkspace() {
   const [user, setUser] = useState<Account | null>(null);
   const [busy, setBusy] = useState(true);
   const [error, fail] = useState("");
+  const [verified, setVerified] = useState<number>();
   const [restored, setRestored] = useState<number>();
   const [sso, enableSso] = useState(false);
   const [github, enableGithub] = useState(false);
@@ -490,6 +497,18 @@ export default function FreeWorkspace() {
                     history.
                   </p>
                 )}
+                {verified === saved.revision && (
+                  <p role="status">
+                    Restored and verified against your backup.
+                  </p>
+                )}
+                <CloudBackup
+                  key={user.owner + ":" + saved.revision}
+                  source={saved.name + "-" + saved.revision}
+                  read={async () => (await project(user, "GET")).arrayBuffer()}
+                  disabled={busy}
+                  perform={perform}
+                />
                 <details className="text-sm border-y py-3">
                   <summary className="cursor-pointer font-medium">
                     <History className="inline mr-1" size={16} />
@@ -604,6 +623,36 @@ export default function FreeWorkspace() {
                   Create project <ArrowRight />
                 </Button>
               </form>
+            )}
+            {!user.workplace && !saved && (
+              <CloudBackup
+                key={"restore-" + user.owner}
+                source={null}
+                disabled={busy}
+                perform={perform}
+                restore={async (name, backup) => {
+                  const result = await project(user, "PUT", name, backup.image);
+                  const revision = Number(result.headers.get("x-revision"));
+                  const latest = await me();
+                  setUser(latest);
+                  if (
+                    !latest ||
+                    latest.owner !== user.owner ||
+                    latest.project?.revision !== revision
+                  )
+                    throw Error(
+                      "Project created but the session or revision changed. Refresh Projects to check it.",
+                    );
+                  const bytes = await (
+                    await project(latest, "GET")
+                  ).arrayBuffer();
+                  if ((await digest(bytes)) !== backup.hash)
+                    throw Error(
+                      "The saved bytes differ from your backup. Keep your original file and check Projects.",
+                    );
+                  setVerified(revision);
+                }}
+              />
             )}
             {user.username.startsWith("gh.") && (
               <small>
