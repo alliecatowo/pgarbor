@@ -75,12 +75,12 @@ impl PruneTree {
     }
 
     /// Whether any level has steps of the given kind.
-    /// The sub-plans without arguments that the steps read.
+    /// The sub-plans without a test expression (init plans and correlated sub-plans) that the steps read.
     pub(crate) fn init_plans(&self, out: &mut Vec<u32>) {
         for e in self.start.iter().chain(&self.scan).flat_map(PruneStep::exprs) {
             e.walk(&mut |x| {
                 if let ExprKind::SubPlan(sp) = &x.kind {
-                    if sp.args.is_empty() && sp.test.is_none() {
+                    if sp.test.is_none() {
                         out.push(sp.plan_id);
                     }
                 }

@@ -206,9 +206,51 @@ pub fn plan_logical(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode>
 /// The best plan of `lp` for what is above it.
 pub(crate) fn plan_goal(st: &mut PlannerState, lp: &LogicalPlan, goal: Goal) -> Result<PlanNode> {
     let fraction = goal.fraction;
-    let rel = crate::upper::paths(st, lp, goal)?;
+    // Mirror PG 18.7 `subquery_planner`: process targetlist sublinks before `query_planner`
+    // processes join/scan qual sublinks so `SubPlan` numbering matches PG (`partition_prune:2082`).
+    let planned_lp = if let LogicalNode::Project(p) = &lp.node
+        && !p.has_srf
+        && p.exprs.iter().any(subplan::has_sublink)
+        && !sublinks_below(&p.input)
+        && has_qual_sublink(&p.input)
+    {
+        let exprs = at_level(st, lp.level, |st| {
+            let mut out = Vec::with_capacity(p.exprs.len());
+            for e in &p.exprs {
+                if subplan::has_sublink(e) {
+                    let e = simplify::simplify_expr(st, e.clone())?;
+                    out.push(subplan::process_sublinks_over(st, &p.input.vars, e)?);
+                } else {
+                    out.push(e.clone());
+                }
+            }
+            Ok(out)
+        })?;
+        let mut owned = lp.clone();
+        if let LogicalNode::Project(p_mut) = &mut owned.node {
+            p_mut.exprs = exprs;
+        }
+        Some(owned)
+    } else {
+        None
+    };
+    let rel = crate::upper::paths(st, planned_lp.as_ref().unwrap_or(lp), goal)?;
     let best = Rc::clone(rel.cheapest_part(fraction)?);
     best.build(st)
+}
+
+/// Whether a join/scan/filter below a target list has sub-links in its quals.
+fn has_qual_sublink(lp: &LogicalPlan) -> bool {
+    match &lp.node {
+        LogicalNode::Join(j) => {
+            j.quals.iter().any(subplan::has_sublink)
+                || has_qual_sublink(&j.left)
+                || has_qual_sublink(&j.right)
+        }
+        LogicalNode::Scan(s) => s.quals.iter().any(subplan::has_sublink),
+        LogicalNode::Filter(f) => f.quals.iter().any(subplan::has_sublink) || has_qual_sublink(&f.input),
+        _ => false,
+    }
 }
 
 /// Do something in the scope of query level `level`.
