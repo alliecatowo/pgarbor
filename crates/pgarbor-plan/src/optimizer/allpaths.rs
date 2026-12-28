@@ -818,6 +818,7 @@ impl PlannerInfo {
             let best = Rc::clone(crate::upper::paths(st, &plan, goal)?.cheapest()?);
             let mut node = best.build(st)?;
             simplify_never_null_gates(&self.p, &mut node);
+            self.outer_first_result_gates(st, &mut node);
             if !crate::join::searches_by_outer(&node) {
                 continue;
             }
@@ -1036,6 +1037,29 @@ impl PlannerInfo {
     /// How many workers a scan of `rel` that reads so many pages is worth.
     pub(crate) fn workers_for(&self, st: &PlannerState, rel: RelId, heap_pages: Option<f64>, index_pages: Option<f64>) -> u32 {
         compute_parallel_worker(st, &self.rels[rel], heap_pages, index_pages, st.ctx.options.parallel.workers_per_gather)
+    }
+    /// Order `const = outer_param` as `outer_param = const` on `Result::one_time_filter` nodes inside
+    /// parameterized append subqueries (matching PG `equivclass.c:generate_join_implied_equalities`
+    /// placing the outer member on the left when no index scan commutes it; `join:4728`).
+    fn outer_first_result_gates(&mut self, st: &PlannerState, node: &mut crate::plan::PlanNode) {
+        match &mut node.kind {
+            crate::plan::NodeKind::Result(r) => {
+                if let Some(filter) = &mut r.one_time_filter
+                    && let ExprKind::Op(op) = &mut filter.kind
+                    && op.args.len() == 2
+                    && matches!(op.args[0].kind, ExprKind::Const(_))
+                    && matches!(&op.args[1].kind, ExprKind::Column(c) if c.levels_up > 0)
+                    && self.p.ops.facts(st, op.op.op).is_some_and(|f| f.commutator == op.op.op)
+                {
+                    op.args.swap(0, 1);
+                }
+            }
+            _ => {
+                for child in node.children_mut() {
+                    self.outer_first_result_gates(st, child);
+                }
+            }
+        }
     }
 }
 

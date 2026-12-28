@@ -559,6 +559,24 @@ fn replace(st: &mut PlannerState, sel: &mut BoundSelect, pulled: &mut [PulledUp]
     if let Some(w) = removed_rls {
         crate::join_removal::preserve_uncorrelated_sublinks(st, &w)?;
     }
+    if sel.has_sublinks {
+        // PG runs `SS_process_sublinks` before `remove_useless_self_joins`, so a subquery
+        // referencing both `a` and `b` gets two distinct outer Params before `a` is renamed to `b`
+        // (`join:8262`).
+        let mentions_a = |e: &BoundExpr| {
+            let mut hit = false;
+            let _ = walk_expr(&mut e.clone(), 0, &mut |x, depth| {
+                hit |= matches!(&x.kind, ExprKind::Column(c) if c.levels_up == depth && c.rt_index == a);
+                Ok(false)
+            });
+            hit
+        };
+        for t in &mut sel.target_list {
+            if crate::subplan::has_sublink(&t.expr) && mentions_a(&t.expr) {
+                t.expr = crate::subplan::process_sublinks(st, t.expr.clone())?;
+            }
+        }
+    }
     let mut rename = |e: &mut BoundExpr, depth: u32| {
         if let ExprKind::Column(c) = &mut e.kind
             && c.levels_up == depth
@@ -655,6 +673,63 @@ fn join_same_row(st: &PlannerState, sel: &mut BoundSelect, pulled: &mut Vec<Pull
                 sel.where_ = conjunction(all);
                 return Ok(true);
             }
+        }
+    }
+    // Also reduce `JoinKind::Semi` already placed into `sel.from` by `semijoin::pull_up_into_from`
+    // (PG `analyzejoins.c:581`: `reduce_semijoin_in_jointree`).
+    let mut reduced = false;
+    let range_table = sel.range_table.clone();
+    fn reduce_semi(
+        st: &PlannerState,
+        range_table: &[RangeEntry],
+        item: &mut FromItem,
+        outer_quals: &[BoundExpr],
+        locking: &[LockingClause],
+        reduced: &mut bool,
+    ) -> Result<()> {
+        if *reduced {
+            return Ok(());
+        }
+        let FromItem::Join(j) = item else { return Ok(()) };
+        if j.kind == JoinKind::Semi
+            && let FromItem::Range(b) = j.right
+        {
+            let mut left_groups = vec![Group::default()];
+            gather(&j.left, 0, &mut left_groups);
+            let mut quals = outer_quals.to_vec();
+            quals.extend(left_groups[0].quals.iter().cloned());
+            if let Some(q) = &j.quals {
+                quals.extend(split_conjuncts(q.clone()));
+            }
+            let tmp_sel = BoundSelect { range_table: range_table.to_vec(), ..BoundSelect::empty() };
+            for a in &left_groups[0].members {
+                if is_same_row(st, &tmp_sel, *a, b, &quals, locking)? {
+                    j.kind = JoinKind::Inner;
+                    *reduced = true;
+                    return Ok(());
+                }
+            }
+        }
+        let next_quals = if j.kind == JoinKind::Inner {
+            let mut q = outer_quals.to_vec();
+            if let Some(jq) = &j.quals {
+                q.extend(split_conjuncts(jq.clone()));
+            }
+            q
+        } else {
+            outer_quals.to_vec()
+        };
+        reduce_semi(st, range_table, &mut j.left, &next_quals, locking, reduced)?;
+        if matches!(j.kind, JoinKind::Inner | JoinKind::Semi) {
+            reduce_semi(st, range_table, &mut j.right, &next_quals, locking, reduced)?;
+        }
+        Ok(())
+    }
+    let from_quals = outer.quals;
+    for item in &mut sel.from {
+        reduce_semi(st, &range_table, item, &from_quals, locking, &mut reduced)?;
+        if reduced {
+            return Ok(true);
         }
     }
     Ok(false)

@@ -343,9 +343,22 @@ impl Cutter<'_, '_> {
                     _ => None,
                 };
                 let apart = matches!(&node.kind, NodeKind::Project(n) if n.scan.as_ref().is_some_and(|scan| !scan.merged));
-                let mut kept = match boundary.filter(|_| mode == Mode::Small) {
-                    Some(entry) => kept_targets(exprs, &self.in_named_order(entry, &node.vars, need)),
-                    None => kept_targets(exprs, need),
+                let keep_input = matches!(&node.kind, NodeKind::Project(n) if n.keep_input);
+                let mut kept = if keep_input {
+                    let input_w = match &node.kind {
+                        NodeKind::Project(n) => n.input.width(),
+                        _ => 0,
+                    };
+                    let mut all: Vec<usize> = (0..exprs.len().min(node.vars.len()))
+                        .filter(|&i| need.contains(&i) || i < input_w)
+                        .collect();
+                    all.sort_unstable();
+                    kept_targets(exprs, &all)
+                } else {
+                    match boundary.filter(|_| mode == Mode::Small) {
+                        Some(entry) => kept_targets(exprs, &self.in_named_order(entry, &node.vars, need)),
+                        None => kept_targets(exprs, need),
+                    }
                 };
                 if matches!(node.kind, NodeKind::ProjectSet(_)) && mode == Mode::Projects && !shows_junk {
                     reorder_split_srfs(exprs, &mut kept);
@@ -1156,6 +1169,7 @@ mod tests {
                     exprs: vec![f1.clone(), g.clone()],
                     scan: Some(Box::new(SubqueryScan { level: 0, rt_index: 2, width: 2, merged: false, whole: false, copied: false })),
                     shown: None,
+                    keep_input: false,
                 })),
                 vec![OutCol { name: "f1".into(), ty: TypeId::INT4 }, OutCol { name: "g".into(), ty: TypeId::INT4 }],
             );

@@ -266,12 +266,36 @@ pub fn plan_cte_reference(st: &mut PlannerState, kind: &RangeKind) -> Result<(Sc
 /// self-contained `SELECT` (no outer column references, no nested CTE references) with
 /// `RangeKind::Subquery`, matching PG 18.7 `inline_cte` running before `pull_up_subqueries`.
 pub(crate) fn inline_simple_ctes(st: &PlannerState, sel: &BoundSelect) -> Option<BoundSelect> {
+    inline_simple_ctes_inner(st, sel, false)
+}
+
+/// Like [`inline_simple_ctes`], also allowing simple `SELECT` CTEs with a `FROM` clause
+/// (used by DML `FROM`/`USING` pull-up so `UPDATE ... FROM t1` sees base indexes; `join:9017`).
+pub(crate) fn inline_simple_ctes_for_dml(st: &PlannerState, sel: &BoundSelect) -> Option<BoundSelect> {
+    inline_simple_ctes_inner(st, sel, true)
+}
+
+fn inline_simple_ctes_inner(st: &PlannerState, sel: &BoundSelect, allow_from: bool) -> Option<BoundSelect> {
     if st.cte_scopes.is_empty() {
         return None;
     }
     let n = st.cte_scopes.len();
     let mut out: Option<BoundSelect> = None;
     for (idx, entry) in sel.range_table.iter().enumerate() {
+        if let RangeKind::Subquery { query } = &entry.kind
+            && query.ctes.is_empty()
+            && let QueryBody::Select(sub) = &query.body
+            && let Some(new_sub) = inline_simple_ctes_inner(st, sub, allow_from)
+        {
+            let target = out.get_or_insert_with(|| sel.clone());
+            if let RangeKind::Subquery { query: q } = &mut target.range_table[idx].kind {
+                *q = Box::new(pgarbor_sql::ir::BoundQuery {
+                    body: QueryBody::Select(Box::new(new_sub)),
+                    ..(**q).clone()
+                });
+            }
+            continue;
+        }
         let RangeKind::Cte { cte_index, levels_up, recursive_self: false, .. } = &entry.kind else {
             continue;
         };
@@ -290,7 +314,21 @@ pub(crate) fn inline_simple_ctes(st: &PlannerState, sel: &BoundSelect) -> Option
         let CteBody::Query(body) = &cte.body else {
             continue;
         };
-        if !matches!(&body.body, QueryBody::Select(s) if s.from.is_empty()) || !body.ctes.is_empty() || reads_outer(body) || has_cte_ref(body) {
+        let simple_select = matches!(&body.body, QueryBody::Select(s) if
+            s.from.is_empty()
+            || (allow_from
+                && !s.has_aggs
+                && !s.has_windows
+                && !s.has_target_srfs
+                && s.having.is_none()
+                && s.group_by.exprs.is_empty()
+                && s.group_by.sets.is_none()
+                && matches!(s.distinct, pgarbor_sql::ir::DistinctSpec::None)
+                && body.order_by.is_empty()
+                && body.limit.is_none()
+                && body.offset.is_none()
+                && body.locking.is_empty()));
+        if !simple_select || !body.ctes.is_empty() || reads_outer(body) || has_cte_ref(body) {
             continue;
         }
         let target = out.get_or_insert_with(|| sel.clone());

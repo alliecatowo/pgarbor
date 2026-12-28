@@ -3414,6 +3414,7 @@ mod string_list_tests {
             exprs: Vec::new(),
             scan: None,
             shown: Some(ShownProject::Subquery { alias: "ss".into() }),
+            keep_input: false,
         })));
         sq.vars.clear();
         let mut plan = plan_of(sq, Vec::new());

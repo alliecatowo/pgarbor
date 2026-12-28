@@ -814,7 +814,8 @@ impl PlannerInfo {
                 continue;
             }
             let to = if join.jointype.is_outer_join() && c.filters_in(joinrel) { &mut otherclauses } else { &mut joinclauses };
-            if is_volatile(&e) || !to.contains(&e) {
+            // PG keeps `has_clone` / `is_clone` copies of postponed OJ quals (`join:6369`).
+            if is_volatile(&e) || c.has_clone || c.is_clone || !to.contains(&e) {
                 to.push(e);
             }
         }
@@ -944,6 +945,7 @@ impl PlannerInfo {
             let est = outer.est;
             let ordering = outer.ordering.clone();
             let mut pnode = ProjectNode::new(outer, exprs);
+            pnode.keep_input = true;
             if matches!(&pnode.input.kind, NodeKind::Append(_)) {
                 pnode.shown = Some(crate::plan::ShownProject::Result);
             }

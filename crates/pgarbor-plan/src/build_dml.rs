@@ -145,7 +145,9 @@ fn pull_up_sources(
     sel.where_ = where_.clone();
     sel.target_list =
         exprs.iter().map(|e| TargetEntry { expr: (**e).clone(), name: String::new(), junk: false, origin: None }).collect();
-    let Some(out) = crate::pull_up::pull_up_subqueries(st, &sel)? else { return Ok(false) };
+    let inlined = crate::cte::inline_simple_ctes_for_dml(st, &sel);
+    let sel_ref = inlined.as_ref().unwrap_or(&sel);
+    let Some(out) = crate::pull_up::pull_up_subqueries(st, sel_ref)? else { return Ok(false) };
     // The input of UPDATE and DELETE computes no value below an outer join (PG `PlaceHolderVar`): such a sub-query stays.
     if out.range_table.iter().any(|e| matches!(&e.kind, RangeKind::Computed { exprs, .. } if !exprs.is_empty())) {
         return Ok(false);
