@@ -183,8 +183,10 @@ impl PlannerInfo {
         let level = self.p.level;
         if st.ctx.options.for_explain && st.ctx.options.verbose && !self.p.needed.is_empty() {
             let entry = st.attr_needed.entry(level).or_default();
+            let base_and_top = self.p.base.with(0);
             for &col in &self.p.needed_order {
                 let Some(&at) = self.p.needed.get(&col) else { continue };
+                let at = at.and(base_and_top);
                 if let Some((_, existing)) = entry.iter_mut().find(|(c, _)| *c == col) {
                     *existing = existing.or(at);
                 } else {
@@ -930,9 +932,11 @@ impl PlannerInfo {
             };
             inner_params.push(e);
         }
+        let mut missing_phv_cols: Vec<BoundExpr> = Vec::new();
         if !missing_phvs.is_empty() {
             let (mut vars, mut out, mut exprs) = (outer.vars.clone(), outer.out.clone(), outer.vars.clone());
             for (col, rhs, ty) in missing_phvs {
+                missing_phv_cols.push(col.clone());
                 vars.push(col);
                 exprs.push(rhs);
                 out.push(OutCol { name: "?column?".into(), ty });
@@ -959,6 +963,27 @@ impl PlannerInfo {
         let padding = self.padding(join, best_path.relids, &outer, &inner);
         let kind = NestedLoopNode { join_type, inner_unique: join.inner_unique, outer, inner, qual, inner_params };
         let mut node = self.finish(st, NodeKind::NestedLoop(Box::new(kind)), layout, padding, above, best_path);
+        // Strip NestLoopParam-only PHVs from the NestedLoop's output; they were added to `outer`
+        // solely for `inner`'s params and are not computed at `joinrel` yet (PG `createplan.c:4489`).
+        if !missing_phv_cols.is_empty() {
+            let keep: Vec<usize> = node
+                .vars
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| !missing_phv_cols.contains(v))
+                .map(|(i, _)| i)
+                .collect();
+            if keep.len() < node.vars.len() {
+                let vars: Vec<BoundExpr> = keep.iter().map(|&i| node.vars[i].clone()).collect();
+                let out: Vec<OutCol> = keep.iter().map(|&i| node.out[i].clone()).collect();
+                let exprs: Vec<BoundExpr> = keep.iter().map(|&i| BoundExpr::input_ref(i as u32, node.out[i].ty)).collect();
+                let est = node.est;
+                let ordering = node.ordering.clone();
+                let mut proj = st.new_node(NodeKind::Project(Box::new(ProjectNode::new(node, exprs))), out);
+                (proj.vars, proj.est, proj.ordering) = (vars, est, ordering);
+                node = proj;
+            }
+        }
         if let Some(predicate) = crate::qual_order::filter(st, gates) {
             let (out, vars, est) = (node.out.clone(), node.vars.clone(), node.est);
             let mut gated = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: node, predicate, gate: true })), out);
