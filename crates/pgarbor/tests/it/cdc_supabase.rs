@@ -1,6 +1,6 @@
 //! Integration tests for Wave 18 Lane 2:
 //! - In-executor live CDC (`Engine` shared `LogicalChangeLog` / `LogicalSlotManager` + INSERT/UPDATE/DELETE/TRUNCATE)
-//! - Core Supabase extensions: `pgjwt`, `supabase_vault`, `pg_cron`.
+//! - Core Supabase extensions: `pgjwt`, `supabase_vault`, `pg_cron`, `pg_net`.
 
 use std::time::Duration;
 
@@ -412,4 +412,130 @@ fn in_executor_live_cdc_captures_insert_update_delete_truncate() {
     assert!(saw_delete, "expected committed DELETE event");
     assert!(saw_truncate, "expected committed TRUNCATE event");
     assert!(!saw_rollback, "rolled-back INSERT must never appear in LogicalChangeLog");
+}
+
+#[test]
+fn pg_net_queue_validation_and_collect_response() {
+    let db = new_db();
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("CREATE EXTENSION pg_net").expect("create pg_net");
+
+    // Verify extension version.
+    let ver = first_rows(
+        s.simple_query("SELECT extversion FROM pg_extension WHERE extname = 'pg_net'")
+            .expect("extversion"),
+    );
+    assert_eq!(ver[0][0].as_str(), Some("0.14.0"));
+
+    // Invalid URL schemes and malformed params/timeouts must be rejected.
+    for bad in [
+        "SELECT net.http_get('ftp://example.com/file')",
+        "SELECT net.http_get('file:///etc/passwd')",
+        "SELECT net.http_get('https://')",
+        "SELECT net.http_get('https://example.com', '[1,2]'::jsonb)",
+        "SELECT net.http_get('https://example.com', '{}'::jsonb, '{}'::jsonb, 0)",
+        "SELECT net.http_post('javascript:alert(1)')",
+        "SELECT net.http_delete('not-a-url')",
+    ] {
+        assert!(
+            s.simple_query(bad).is_err(),
+            "expected pg_net validation failure for: {bad}"
+        );
+    }
+
+    // Queue GET, POST, DELETE requests and verify sequential ids.
+    let g = first_rows(
+        s.simple_query(
+            "SELECT net.http_get('https://api.example.com/items?existing=1', '{\"q\":\"hello world\",\"page\":2}'::jsonb, '{\"X-Trace\":\"abc\"}'::jsonb, 3000)",
+        )
+        .expect("http_get"),
+    );
+    let get_id = match &g[0][0] {
+        Datum::Int8(n) => *n,
+        other => panic!("expected int8 id, got {other:?}"),
+    };
+
+    let p = first_rows(
+        s.simple_query(
+            "SELECT net.http_post('https://api.example.com/hooks', '{\"event\":\"signup\"}'::jsonb, '{\"src\":\"db\"}'::jsonb, '{\"Content-Type\":\"application/json\"}'::jsonb)",
+        )
+        .expect("http_post"),
+    );
+    let post_id = match &p[0][0] {
+        Datum::Int8(n) => *n,
+        other => panic!("expected int8 id, got {other:?}"),
+    };
+
+    let d = first_rows(
+        s.simple_query("SELECT net.http_delete('https://api.example.com/items/42')")
+            .expect("http_delete"),
+    );
+    let del_id = match &d[0][0] {
+        Datum::Int8(n) => *n,
+        other => panic!("expected int8 id, got {other:?}"),
+    };
+
+    assert_eq!(post_id, get_id + 1);
+    assert_eq!(del_id, post_id + 1);
+
+    // Inspect queued rows.
+    let q = first_rows(
+        s.simple_query(
+            "SELECT id, method, url, headers->>'X-Trace', convert_from(body, 'UTF8'), timeout_milliseconds \
+             FROM net.http_request_queue ORDER BY id",
+        )
+        .expect("queue rows"),
+    );
+    assert_eq!(q.len(), 3);
+    assert_eq!(q[0][1].as_str(), Some("GET"));
+    assert_eq!(
+        q[0][2].as_str(),
+        Some("https://api.example.com/items?existing=1&q=hello%20world&page=2")
+    );
+    assert_eq!(q[0][3].as_str(), Some("abc"));
+    assert_eq!(q[0][4], Datum::Null);
+    assert_eq!(q[0][5], Datum::Int4(3000));
+
+    assert_eq!(q[1][1].as_str(), Some("POST"));
+    assert_eq!(q[1][2].as_str(), Some("https://api.example.com/hooks?src=db"));
+    assert_eq!(q[1][4].as_str(), Some("{\"event\": \"signup\"}"));
+    assert_eq!(q[1][5], Datum::Int4(5000));
+
+    assert_eq!(q[2][1].as_str(), Some("DELETE"));
+    assert_eq!(q[2][2].as_str(), Some("https://api.example.com/items/42"));
+
+    // Pending response before worker populates net._http_response.
+    let pending = first_rows(
+        s.simple_query(&format!(
+            "SELECT status, status_code FROM net.http_collect_response({get_id})"
+        ))
+        .expect("collect pending"),
+    );
+    assert_eq!(pending[0][0].as_str(), Some("PENDING"));
+    assert_eq!(pending[0][1], Datum::Null);
+
+    // Missing request id reports ERROR.
+    let missing = first_rows(
+        s.simple_query("SELECT status, error_msg FROM net.http_collect_response(999999)")
+            .expect("collect missing"),
+    );
+    assert_eq!(missing[0][0].as_str(), Some("ERROR"));
+    assert_eq!(missing[0][1].as_str(), Some("request not found"));
+
+    // Simulate worker recording a response in net._http_response.
+    s.simple_query(&format!(
+        "INSERT INTO net._http_response (id, status_code, content_type, headers, content, timed_out, error_msg) \
+         VALUES ({get_id}, 200, 'application/json', '{{\"x-ok\":\"1\"}}'::jsonb, '{{\"ok\":true}}', false, NULL)"
+    ))
+    .expect("insert response");
+    let ok = first_rows(
+        s.simple_query(&format!(
+            "SELECT status, status_code, content_type, content FROM net.http_collect_response({get_id}, false)"
+        ))
+        .expect("collect ok"),
+    );
+    assert_eq!(ok[0][0].as_str(), Some("SUCCESS"));
+    assert_eq!(ok[0][1], Datum::Int4(200));
+    assert_eq!(ok[0][2].as_str(), Some("application/json"));
+    assert_eq!(ok[0][3].as_str(), Some("{\"ok\":true}"));
 }

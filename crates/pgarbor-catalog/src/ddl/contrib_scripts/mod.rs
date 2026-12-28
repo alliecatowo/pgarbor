@@ -38,3 +38,4 @@ pub(super) mod vector;
 pub(super) mod pgjwt;
 pub(super) mod supabase_vault;
 pub(super) mod pg_cron;
+pub(super) mod pg_net;
