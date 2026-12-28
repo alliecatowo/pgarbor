@@ -136,7 +136,9 @@ if [[ "${1:-}" == worker || "${1:-}" == projects ]]; then
   exec node worker/start.mjs start
 fi
 case "${1:-dev}" in dev|build|check) ;; *) echo "Usage: mise run platform [dev|build|check|sentry-test|ledger|database|tenants|reconcile-reviews|reconcile-sandbox|reconcile-invoices|operator|worker|projects|monitor|archive-canary|backup|restore|restore-check|restore-drill|restore-report|recover-project]" >&2; exit 2;; esac
-env -u PGARBOR_TENANTS mise run wasm
+if [[ "${PGARBOR_PREBUILT_WASM:-}" != 1 || ! -f demo/web/pkg/pgarbor_wasm_bg.wasm ]]; then
+  env -u PGARBOR_TENANTS mise run wasm
+fi
 cd console
 env -u PGARBOR_TENANTS pnpm install --frozen-lockfile
 env -u PGARBOR_TENANTS node scripts/runtime.mjs
@@ -150,8 +152,7 @@ case "${1:-dev}" in
     node scripts/run-plan-check.mjs
     node scripts/restore-record-check.mjs
     if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
-      recovery_tools node scripts/projects.mjs recovery
-      node scripts/projects.mjs browser
+      recovery_tools node scripts/projects.mjs recovery browser
     fi
     # Restore public settings after the signed-in fixture build.
     pnpm build

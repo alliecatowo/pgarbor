@@ -11,10 +11,11 @@ sys.path.insert(0, str(ROOT / "bindings" / "python"))
 
 @pytest.fixture(scope="session", autouse=True)
 def build_lib():
+    if os.environ.get("PGARBOR_LIB"):
+        return
     subprocess.run(["cargo", "build", "-p", "pgarbor-ffi"], cwd=ROOT, check=True)
-    os.environ.setdefault("PGARBOR_LIB", str(ROOT / "target" / "debug" / "libpgarbor_ffi.so"))
-    if sys.platform == "darwin":
-        os.environ["PGARBOR_LIB"] = str(ROOT / "target" / "debug" / "libpgarbor_ffi.dylib")
+    ext = "dylib" if sys.platform == "darwin" else "so"
+    os.environ["PGARBOR_LIB"] = str(ROOT / "target" / "debug" / f"libpgarbor_ffi.{ext}")
 
 
 def test_create_insert_select_error_reopen(tmp_path):

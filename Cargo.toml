@@ -102,3 +102,13 @@ codegen-units = 1
 # Optimized so that page-level tests and the recorded corpus do not wait on debug B-tree code.
 [profile.dev.package.pgarbor-storage]
 opt-level = 2
+
+# Optimize external dependencies (sqlparser, serde, icu_*, rustls, aws-lc-rs, proptest, ...)
+# with zero incremental rebuild penalty for workspace crates.
+[profile.dev.package."*"]
+opt-level = 2
+
+# CI test profile: light optimization cuts test CPU time 3-5x and binary size ~30-40%.
+[profile.ci-test]
+inherits = "dev"
+opt-level = 1

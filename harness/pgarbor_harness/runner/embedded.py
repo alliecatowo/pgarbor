@@ -337,7 +337,22 @@ class _BatchPool:
                         pass
 
 
-def run_case(case, binary: Path, root: Path, out: Path, timeout: float, server=None, server_error=None, batch_pool=None):
+_SLOW_EMBEDDED_CASES = frozenset({
+    "btree-index.delete-vacuum-reinsert",
+    "gin.posting-tree-large",
+})
+
+
+def _needs_dedicated_server(case) -> bool:
+    return bool(
+        getattr(case, "needs_restart", False)
+        or getattr(case, "touches_cluster_globals", False)
+        or "server-restart" in getattr(case, "required_capabilities", ())
+    )
+
+
+def run_case(case, binary: Path, root: Path, out: Path, timeout: float, server=None, server_error=None, batch_pool=None,
+             restart_server=None, restart_server_error=None):
     record = {"case_id": case.id, "family": case.family, "selected": 1,
               "reference_valid": False, "executed": False, "transport": "embedded"}
     def verdict(outcome, reason):
@@ -354,13 +369,17 @@ def run_case(case, binary: Path, root: Path, out: Path, timeout: float, server=N
         return verdict("BLOCKED", "reference_normalization_stale")
     record["reference_valid"] = True
     if blocked := _wire_requirement(case):
-        if server_error is not None:
+        use_dedicated = _needs_dedicated_server(case)
+        active_server = restart_server if use_dedicated else server
+        active_err = restart_server_error if use_dedicated else server_error
+        server_dir = out / ("server-restart" if use_dedicated else "server")
+        if active_err is not None:
             return dict(verdict("HARNESS_ERROR", "server_start_failed"), transport="server",
-                        bridge_error=server_error)
-        if server is None:
+                        bridge_error=active_err)
+        if active_server is None:
             return verdict("BLOCKED", blocked)
         record["timeout_seconds"] = timeout
-        result = run_over_wire(case, server, root / "tests/expected", out / "server",
+        result = run_over_wire(case, active_server, root / "tests/expected", server_dir,
                                reruns=0, timeout=timeout).to_json()
         return dict(record, transport="server", executed=result["outcome"] not in ("BLOCKED", "HARNESS_ERROR"),
                     outcome=result["outcome"], reason=result["reason"], signature=result["signature"],
@@ -624,17 +643,47 @@ def main(argv=None):
     results = out / "results.jsonl"
     records = []
     server = None
+    restart_server = None
     server_binary = binary.parent.parent / "pgarbor"
     over_wire = {}
-    if server_binary.is_file() and any(_wire_requirement(c) for c in cases):
-        server = PgarborTarget(out / "server", command=PgarborCommand(binary=str(server_binary)))
-        try:
-            server.start()
-        except TargetStartError as e:
-            over_wire = {"server_error": str(e)}
-            server = None
-        else:
-            over_wire = {"server": server}
+    wire_case_ids: set[str] = set()
+    if server_binary.is_file():
+        wire_cases = [c for c in cases if _wire_requirement(c)]
+        wire_case_ids = {c.id for c in wire_cases}
+        need_shared = any(not _needs_dedicated_server(c) for c in wire_cases)
+        need_dedicated = any(_needs_dedicated_server(c) for c in wire_cases)
+        if need_shared:
+            shared_cmd = PgarborCommand(
+                binary=str(server_binary),
+                serve=PgarborCommand(binary=str(server_binary)).serve + ("-c", "fsync=off"),
+            )
+            server = PgarborTarget(out / "server", command=shared_cmd, shared_server=True)
+            try:
+                server.start()
+            except TargetStartError as e:
+                over_wire["server_error"] = str(e)
+                server = None
+            else:
+                over_wire["server"] = server
+        if need_dedicated:
+            restart_server = PgarborTarget(
+                out / "server-restart",
+                command=PgarborCommand(binary=str(server_binary)),
+                shared_server=False,
+            )
+            try:
+                restart_server.start()
+            except TargetStartError as e:
+                over_wire["restart_server_error"] = str(e)
+                restart_server = None
+            else:
+                over_wire["restart_server"] = restart_server
+    # Dispatch known slow cases and wire cases first to eliminate tail latency across workers,
+    # while recording results in the original corpus order.
+    dispatch = sorted(
+        cases,
+        key=lambda c: (0 if c.id in _SLOW_EMBEDDED_CASES else 1, 0 if c.id in wire_case_ids else 1),
+    )
     use_batch = (
         os.environ.get("PGARBOR_EMBEDDED_BATCH", "1") != "0"
         and os.environ.get("PYTEST_CURRENT_TEST") is None
@@ -644,8 +693,8 @@ def main(argv=None):
     batch_pool = _BatchPool(binary, root) if use_batch else None
     if batch_pool is not None:
         over_wire["batch_pool"] = batch_pool
-    # PgarborTarget provisions a distinct database file, listener and process per
-    # case. Workers may share the target while independently restarting their env.
+    # Non-restart wire cases share one fsync=off server (distinct CREATE DATABASE per case);
+    # restart and cluster-global cases run on isolated servers with default durability.
     try:
         with results.open("w") as log, ThreadPoolExecutor(max_workers=args.jobs) as pool:
             def execute(c):
@@ -654,7 +703,9 @@ def main(argv=None):
                 except Exception as e:
                     return dict(case_id=c.id, family=c.family, selected=1, executed=False,
                                 reference_valid=False, outcome="HARNESS_ERROR", reason=repr(e))
-            for i, record in enumerate(pool.map(execute, cases), 1):
+            futures = {c.id: pool.submit(execute, c) for c in dispatch}
+            for i, c in enumerate(cases, 1):
+                record = futures[c.id].result()
                 log.write(json.dumps(record) + "\n"); log.flush()
                 f = families[record["family"]]
                 f.update({"selected": 1, "reference_valid": int(record["reference_valid"]),
@@ -668,7 +719,9 @@ def main(argv=None):
             batch_pool.close()
         if server:
             server.stop()
-    summary = dict(transport="embedded API; protocol and multi-session cases over the wire" if server
+        if restart_server:
+            restart_server.stop()
+    summary = dict(transport="embedded API; protocol and multi-session cases over the wire" if (server or restart_server)
                              else "embedded API, no wire", binary=str(binary),
                    binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
                    elapsed_seconds=round(time.monotonic() - start, 2), invalid_files=len(corpus.invalid),

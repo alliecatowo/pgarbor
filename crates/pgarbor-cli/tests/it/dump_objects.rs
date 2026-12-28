@@ -41,9 +41,15 @@ fn reloads_alike_into(globals: &str, setup: &str, questions: &[&str]) {
     ok(c.run(&["import",path(&dump),"--db",path(&copy)]));
     let again=c.dir.path().join("again.sql");
     ok(c.run(&["dump",path(&copy),"--output",path(&again)]));
-    for question in questions {
-        let ask=|db: &std::path::Path| json_ok(c.run(&["--json","exec",path(db),"--branch","main","-c",question]))["statements"][0]["rows"].clone();
-        assert_eq!(ask(&c.db), ask(&copy), "{question}\n{}", std::fs::read_to_string(&dump).unwrap());
+    if !questions.is_empty() {
+        let batch = questions.join(";\n");
+        let dump_text = std::fs::read_to_string(&dump).unwrap();
+        let ask = |db: &std::path::Path| json_ok(c.run(&["--json", "exec", path(db), "--branch", "main", "-c", &batch]));
+        let lhs = ask(&c.db);
+        let rhs = ask(&copy);
+        for (i, question) in questions.iter().enumerate() {
+            assert_eq!(lhs["statements"][i]["rows"], rhs["statements"][i]["rows"], "{question}\n{dump_text}");
+        }
     }
 }
 

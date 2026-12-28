@@ -24,7 +24,7 @@ use pgarbor_common::{KvRead, Result};
 use std::sync::Mutex;
 
 /// Default number of cached snapshots (committed heads of live branches + a few in-flight txns).
-pub const DEFAULT_CAPACITY: usize = 16;
+pub const DEFAULT_CAPACITY: usize = 64;
 
 /// Brings a snapshot read from storage up to date with how definitions are stored now. The second argument
 /// is the most recently used cached snapshot, which went through the same function.

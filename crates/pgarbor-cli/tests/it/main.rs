@@ -34,3 +34,5 @@ mod shell_pty;
 mod shell_piped;
 mod replica_identity_footer;
 mod sugar_suggest;
+#[cfg(unix)]
+mod branch_list_served;

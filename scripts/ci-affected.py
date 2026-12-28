@@ -26,6 +26,9 @@ ROOT_FULL_WORKSPACE_FILES = frozenset({
     "mise.toml",
     ".github/workflows/ci.yml",
     ".mise/tasks/test",
+    ".config/nextest.toml",
+    "scripts/ci-affected.py",
+    "scripts/ci-prune-target.py",
 })
 
 ROOT_FULL_WORKSPACE_PREFIXES = (

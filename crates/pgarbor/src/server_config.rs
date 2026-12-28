@@ -41,6 +41,9 @@ impl ServerSettings {
 
 /// Refuse to open with a setting that does not exist or has a value it cannot take.
 pub(crate) fn check_start_settings(settings: &[(String, String)]) -> Result<()> {
+    if settings.is_empty() {
+        return Ok(());
+    }
     let table = GucTable::new(true);
     settings.iter().try_for_each(|(name, value)| table.apply_command_line(name, value))
 }

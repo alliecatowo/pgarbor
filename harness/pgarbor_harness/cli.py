@@ -331,9 +331,12 @@ def _pgarbor_target(args: argparse.Namespace, work_dir: Path, *, shared_server: 
     if pg_defaults:
         # Official pg_regress/isolation suites expect PostgreSQL's default server settings
         # (autovacuum=on), unlike the differential corpus which pins autovacuum=off.
+        # Match the oracle's fsync=off (container.py PERF_SERVER_FLAGS); keep synchronous_commit=on
+        # because stats.sql asserts current_setting('synchronous_commit') = 'on'.
         cmd = PgarborCommand(
             binary=binary,
-            serve=("{binary}", "serve", "{file}", "--host", "{host}", "--port", "{port}", "--branch", "{branch}"),
+            serve=("{binary}", "serve", "{file}", "--host", "{host}", "--port", "{port}",
+                   "--branch", "{branch}", "-c", "fsync=off"),
         )
     else:
         cmd = PgarborCommand(binary=binary)
