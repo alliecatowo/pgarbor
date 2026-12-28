@@ -206,6 +206,19 @@ fn alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result<ExecResu
     if matches!(detach, Some((_, DetachMode::Finalize))) {
         crate::detach::wait_for_readers(cx)?;
     }
+    let mut tablespace_moves: Vec<(Oid, Oid, bool)> = Vec::new();
+    {
+        let snap = cx.se.env.snapshot();
+        for &(tbl, cmd) in &commands {
+            if matches!(cmd, AlterTableCmd::SetTablespace(_)) {
+                if let Some(rel) = snap.relation(tbl) {
+                    if matches!(rel.kind, pgarbor_catalog::model::RelKind::Table | pgarbor_catalog::model::RelKind::MatView) {
+                        tablespace_moves.push((tbl, rel.tablespace, rel.persistence == pgarbor_catalog::model::Persistence::Temp));
+                    }
+                }
+            }
+        }
+    }
     let prevalidated = prevalidate_attach_partition_bounds(cx, &commands)?;
     let ((), outcome) = pgarbor_catalog::ddl::partitioned::with_prevalidated_custom_bounds(&prevalidated, || {
         run_ddl(cx, |ddl| {
@@ -257,6 +270,33 @@ fn alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result<ExecResu
     }
     if !outcome.follow_ups.is_empty() {
         run_followups_by_table(cx, &outcome.follow_ups, &rewrites)?;
+    }
+    if !tablespace_moves.is_empty() {
+        for (oid, old_ts, is_temp) in tablespace_moves {
+            let new_ts = cx.se.env.snapshot().relation(oid).map(|r| r.tablespace);
+            if new_ts != Some(old_ts) {
+                let pages = crate::heap_space::relation_pages(&mut *cx, oid)?;
+                if pages > 0 {
+                    if let Some(stats) = cx.txn.stats() {
+                        let ctx = if is_temp {
+                            pgarbor_common::serverstats::IoContext::NormalTempRelation
+                        } else {
+                            pgarbor_common::serverstats::IoContext::NormalRelation
+                        };
+                        stats.server().record_io(
+                            cx.se.services.backend_pid(),
+                            ctx,
+                            pgarbor_common::serverstats::ContextIo {
+                                writes: pages,
+                                write_bytes: pages.saturating_mul(8192),
+                                ..pgarbor_common::serverstats::ContextIo::default()
+                            },
+                        );
+                        stats.server().mark_cold(stats.scope(), oid, pages);
+                    }
+                }
+            }
+        }
     }
     if let Some((partition, DetachMode::Concurrently)) = detach {
         crate::detach::complete(cx, table, partition)?;

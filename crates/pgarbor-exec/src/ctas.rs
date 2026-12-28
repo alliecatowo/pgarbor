@@ -135,6 +135,22 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
         Some(mut spool) => insert_batches(&mut *cx, &td, None, &carried::slots(&plan.root.out), |_| spool.next_batch(FETCH_BATCH))?,
         None => insert_beside_nested(&mut *cx, plan, &td, &before)?.0,
     };
+    if n > 0 && !td.schema.starts_with("pg_temp_") && cx.txn.stats().is_some() {
+        let pages = crate::heap_space::relation_pages(&mut *cx, oid)?;
+        if pages > 0 {
+            if let Some(stats) = cx.txn.stats() {
+                stats.server().record_io(
+                    cx.se.services.backend_pid(),
+                    pgarbor_common::serverstats::IoContext::BulkWrite,
+                    pgarbor_common::serverstats::ContextIo {
+                        extends: pages,
+                        extend_bytes: pages.saturating_mul(8192),
+                        ..pgarbor_common::serverstats::ContextIo::default()
+                    },
+                );
+            }
+        }
+    }
     Ok(ExecResult::command(format!("SELECT {n}")))
 }
 

@@ -80,6 +80,67 @@ pub struct Server {
 
 use crate::iocounts::IoCounts;
 use crate::relstats::StatScope;
+use crate::Oid;
+
+/// I/O context buckets tracked directly for `pg_stat_io` (PG 18.7 `IOContext`), complementing the
+/// thread-local `IoCounts` collected by the pager and container for `normal` operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum IoContext {
+    NormalRelation = 0,
+    NormalTempRelation = 1,
+    BulkRead = 2,
+    BulkWrite = 3,
+    Init = 4,
+    Vacuum = 5,
+}
+
+impl IoContext {
+    pub const COUNT: usize = 6;
+}
+
+/// Cumulative counts for one `(backend_type='client backend', object, context)` row in `pg_stat_io`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ContextIo {
+    pub reads: u64,
+    pub read_bytes: u64,
+    pub writes: u64,
+    pub write_bytes: u64,
+    pub extends: u64,
+    pub extend_bytes: u64,
+    pub hits: u64,
+    pub evictions: u64,
+    pub reuses: u64,
+}
+
+impl ContextIo {
+    pub fn plus(self, other: ContextIo) -> ContextIo {
+        ContextIo {
+            reads: self.reads.saturating_add(other.reads),
+            read_bytes: self.read_bytes.saturating_add(other.read_bytes),
+            writes: self.writes.saturating_add(other.writes),
+            write_bytes: self.write_bytes.saturating_add(other.write_bytes),
+            extends: self.extends.saturating_add(other.extends),
+            extend_bytes: self.extend_bytes.saturating_add(other.extend_bytes),
+            hits: self.hits.saturating_add(other.hits),
+            evictions: self.evictions.saturating_add(other.evictions),
+            reuses: self.reuses.saturating_add(other.reuses),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct AtomicContextIo {
+    reads: AtomicU64,
+    read_bytes: AtomicU64,
+    writes: AtomicU64,
+    write_bytes: AtomicU64,
+    extends: AtomicU64,
+    extend_bytes: AtomicU64,
+    hits: AtomicU64,
+    evictions: AtomicU64,
+    reuses: AtomicU64,
+}
 
 /// Atomic accumulator for `IoCounts` fields so `ServerStats::server()` never scans backend shards.
 #[derive(Debug, Default)]
@@ -241,6 +302,53 @@ impl AtomicIoCounts {
     }
 }
 
+impl AtomicContextIo {
+    fn add(&self, src: ContextIo) {
+        atomic_io_add!(
+            self,
+            src,
+            reads,
+            read_bytes,
+            writes,
+            write_bytes,
+            extends,
+            extend_bytes,
+            hits,
+            evictions,
+            reuses,
+        );
+    }
+
+    fn load(&self) -> ContextIo {
+        ContextIo {
+            reads: self.reads.load(Ordering::Relaxed),
+            read_bytes: self.read_bytes.load(Ordering::Relaxed),
+            writes: self.writes.load(Ordering::Relaxed),
+            write_bytes: self.write_bytes.load(Ordering::Relaxed),
+            extends: self.extends.load(Ordering::Relaxed),
+            extend_bytes: self.extend_bytes.load(Ordering::Relaxed),
+            hits: self.hits.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+            reuses: self.reuses.load(Ordering::Relaxed),
+        }
+    }
+
+    fn zero(&self) {
+        atomic_io_zero!(
+            self,
+            reads,
+            read_bytes,
+            writes,
+            write_bytes,
+            extends,
+            extend_bytes,
+            hits,
+            evictions,
+            reuses,
+        );
+    }
+}
+
 #[derive(Debug, Default)]
 struct MetaState {
     server: Server,
@@ -257,6 +365,8 @@ struct BackendEntry {
     scope: StatScope,
     /// Per-backend file work (`pg_stat_get_backend_io`), cleared by `reset_backend`.
     io: IoCounts,
+    /// Per-backend strategy/context counts (`pg_stat_get_backend_io`), cleared by `reset_backend`.
+    context_io: [ContextIo; IoContext::COUNT],
     /// Contributions to `DbStats` for `scope` since the last `reset_database(scope, true)`.
     db: DbStats,
     /// Last timestamp (us) up to which this session's lifetime was accounted in `db.session_us`.
@@ -318,6 +428,9 @@ pub struct ServerStats {
     meta: RwLock<MetaState>,
     server_io: AtomicIoCounts,
     server_wal: AtomicIoCounts,
+    context_io: [AtomicContextIo; IoContext::COUNT],
+    cold_count: AtomicU64,
+    cold_relations: RwLock<HashMap<(StatScope, Oid), u64>>,
     checkpoints: AtomicI64,
     backends: Box<[BackendShard; BACKEND_SHARDS]>,
 }
@@ -339,6 +452,9 @@ impl Default for ServerStats {
             meta: RwLock::new(MetaState { server, ..MetaState::default() }),
             server_io: AtomicIoCounts::default(),
             server_wal: AtomicIoCounts::default(),
+            context_io: std::array::from_fn(|_| AtomicContextIo::default()),
+            cold_count: AtomicU64::new(0),
+            cold_relations: RwLock::default(),
             checkpoints: AtomicI64::new(0),
             backends: Box::new(std::array::from_fn(|_| BackendShard::default())),
         }
@@ -453,12 +569,54 @@ impl ServerStats {
             BackendEntry {
                 scope,
                 io: IoCounts::default(),
+                context_io: [ContextIo::default(); IoContext::COUNT],
                 db: DbStats::default(),
                 seen: now,
             },
         ) {
             Self::fold_backend_into_meta(&mut meta, prev);
         }
+    }
+
+    /// Record strategy/context I/O counts for `pg_stat_io` and `pg_stat_get_backend_io`.
+    pub fn record_io(&self, pid: i32, ctx: IoContext, delta: ContextIo) {
+        self.context_io[ctx as usize].add(delta);
+        if pid != 0 {
+            let mut shard = self.backend_shard(pid).lock();
+            if let Some(entry) = shard.get_mut(&pid) {
+                entry.context_io[ctx as usize] = entry.context_io[ctx as usize].plus(delta);
+            }
+        }
+    }
+
+    /// Load all server-wide strategy/context I/O buckets.
+    pub fn context_io(&self) -> [ContextIo; IoContext::COUNT] {
+        std::array::from_fn(|i| self.context_io[i].load())
+    }
+
+    /// Record that `rel`'s `pages` pages were rewritten outside shared buffers (e.g. tablespace
+    /// move or `VACUUM (FULL)` beyond `wal_skip_threshold`), so the next scan reads them from disk.
+    pub fn mark_cold(&self, scope: StatScope, rel: Oid, pages: u64) {
+        if pages == 0 {
+            return;
+        }
+        let mut cold = self.cold_relations.write().unwrap_or_else(|e| e.into_inner());
+        if cold.insert((scope, rel), pages).is_none() {
+            self.cold_count.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Consume the cold page count for `rel`, if it was rewritten outside shared buffers.
+    pub fn take_cold(&self, scope: StatScope, rel: Oid) -> Option<u64> {
+        if self.cold_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut cold = self.cold_relations.write().unwrap_or_else(|e| e.into_inner());
+        let removed = cold.remove(&(scope, rel));
+        if removed.is_some() {
+            self.cold_count.fetch_sub(1, Ordering::Release);
+        }
+        removed
     }
 
     /// Take over what backend `pid` did: file work, and the time its session has lived.
@@ -519,9 +677,15 @@ impl ServerStats {
         self.backend_shard(pid).lock().get(&pid).map(|e| e.io)
     }
 
+    /// The file work and strategy/context I/O counts of one live backend, `None` otherwise.
+    pub fn backend_full(&self, pid: i32) -> Option<(IoCounts, [ContextIo; IoContext::COUNT])> {
+        self.backend_shard(pid).lock().get(&pid).map(|e| (e.io, e.context_io))
+    }
+
     pub fn reset_backend(&self, pid: i32) {
         if let Some(entry) = self.backend_shard(pid).lock().get_mut(&pid) {
             entry.io = IoCounts::default();
+            entry.context_io = [ContextIo::default(); IoContext::COUNT];
         }
     }
 
@@ -542,6 +706,9 @@ impl ServerStats {
             Shared::Io => {
                 meta.server.io_reset = now;
                 self.server_io.zero();
+                for bucket in &self.context_io {
+                    bucket.zero();
+                }
             }
             Shared::RecoveryPrefetch => meta.server.recovery_prefetch_reset = now,
             Shared::Slru => {

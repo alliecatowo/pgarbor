@@ -867,6 +867,58 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
         if v.analyze {
             stats.analyzed(oid, live, dead, elapsed);
         }
+        // Track PG 18.7 `BAS_VACUUM` buffer strategy I/O for non-temp tables.
+        let is_temp = rel.persistence == pgarbor_catalog::model::Persistence::Temp;
+        if v.vacuum && v.process_main && !partitioned && !is_temp {
+            const PAGE_BYTES: u64 = 8192;
+            let rel_pages = u64::from(pages.max(0) as u32);
+            if v.full {
+                let wal_skip_bytes = cx
+                    .se
+                    .guc
+                    .get("wal_skip_threshold")
+                    .and_then(|s| crate::memory_model::bytes(&s.replace(' ', "")))
+                    .map_or(2 * 1024 * 1024, |b| b as u64);
+                if rel_pages > 0 && rel_pages.saturating_mul(PAGE_BYTES) > wal_skip_bytes {
+                    stats.server().mark_cold(stats.scope(), oid, rel_pages);
+                }
+            } else {
+                let ring_pages = cx
+                    .se
+                    .guc
+                    .get("vacuum_buffer_usage_limit")
+                    .and_then(|s| crate::memory_model::bytes(&s.replace(' ', "")))
+                    .map_or(32u64, |b| (b as u64) / PAGE_BYTES);
+                if ring_pages > 0 {
+                    let ring_pages = ring_pages.max(16);
+                    let pid = cx.se.services.backend_pid();
+                    if let Some(cold_pages) = stats.server().take_cold(stats.scope(), oid) {
+                        let evictions = cold_pages.min(ring_pages);
+                        let reuses = cold_pages.saturating_sub(ring_pages);
+                        stats.server().record_io(
+                            pid,
+                            pgarbor_common::serverstats::IoContext::Vacuum,
+                            pgarbor_common::serverstats::ContextIo {
+                                reads: cold_pages,
+                                read_bytes: cold_pages.saturating_mul(PAGE_BYTES),
+                                evictions,
+                                reuses,
+                                ..pgarbor_common::serverstats::ContextIo::default()
+                            },
+                        );
+                    } else if rel_pages > 0 {
+                        stats.server().record_io(
+                            pid,
+                            pgarbor_common::serverstats::IoContext::Vacuum,
+                            pgarbor_common::serverstats::ContextIo {
+                                hits: rel_pages,
+                                ..pgarbor_common::serverstats::ContextIo::default()
+                            },
+                        );
+                    }
+                }
+            }
+        }
     }
     // PG `vac_update_relstats` updates the table's `pg_class` row in place, so it waits for a
     // transaction that is changing that row, a GRANT for one.

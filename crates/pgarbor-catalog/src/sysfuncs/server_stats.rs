@@ -3,7 +3,7 @@
 //! file work is done by client backends. What it has no counterpart of stays at zero (amendment
 //! pgarbor-catalog-server-statistics).
 use pgarbor_common::iocounts::IoCounts;
-use pgarbor_common::serverstats::{DbStats, Server, Shared, SLRU_NAMES};
+use pgarbor_common::serverstats::{ContextIo, DbStats, IoContext, Server, Shared, SLRU_NAMES};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::BuiltinProc;
 use pgarbor_types::{Datum, Numeric};
@@ -167,36 +167,68 @@ fn bytes(v: u64) -> Datum {
 }
 
 /// One `pg_stat_io` row, its 20 columns in order.
-fn io_row(row: &(&str, &str, &str, &str), counts: IoCounts, reset: Datum) -> Vec<Datum> {
+fn io_row(
+    row: &(&str, &str, &str, &str),
+    counts: IoCounts,
+    ctx_io: &[ContextIo; IoContext::COUNT],
+    reset: Datum,
+) -> Vec<Datum> {
     let &(backend, object, context, ops) = row;
-    // All file work is that of client backends, outside any strategy ring.
-    let counts = if backend == "client backend" && context == "normal" { counts } else { IoCounts::default() };
-    let (reads, read_bytes, writes, write_bytes, extends, extend_bytes, hits, evictions, syncs) = match object {
-        "relation" => (
-            counts.reads,
-            counts.read_bytes,
-            // A page that makes the file longer is extended and written.
-            counts.writes,
-            counts.write_bytes,
-            counts.extends,
-            counts.extend_bytes,
-            counts.hits,
-            counts.evictions,
-            counts.syncs.saturating_sub(counts.wal_syncs),
-        ),
-        "wal" => (0, 0, counts.wal_records, counts.wal_bytes, 0, 0, 0, 0, counts.wal_syncs),
-        "temp relation" => (
-            counts.local_reads,
-            counts.local_read_bytes,
-            counts.local_writes,
-            counts.local_write_bytes,
-            counts.local_extends,
-            counts.local_extend_bytes,
-            counts.local_hits,
-            counts.local_evictions,
-            0,
-        ),
-        _ => (0, 0, 0, 0, 0, 0, 0, 0, 0),
+    let is_client = backend == "client backend";
+    let (reads, read_bytes, writes, write_bytes, extends, extend_bytes, hits, evictions, reuses, syncs) = if !is_client {
+        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    } else {
+        match (object, context) {
+            ("relation", "normal") => {
+                let extra = ctx_io[IoContext::NormalRelation as usize];
+                (
+                    counts.reads.saturating_add(extra.reads),
+                    counts.read_bytes.saturating_add(extra.read_bytes),
+                    // A page that makes the file longer is extended and written.
+                    counts.writes.saturating_add(extra.writes),
+                    counts.write_bytes.saturating_add(extra.write_bytes),
+                    counts.extends.saturating_add(extra.extends),
+                    counts.extend_bytes.saturating_add(extra.extend_bytes),
+                    counts.hits.saturating_add(extra.hits),
+                    counts.evictions.saturating_add(extra.evictions),
+                    0,
+                    counts.syncs.saturating_sub(counts.wal_syncs),
+                )
+            }
+            ("temp relation", "normal") => {
+                let extra = ctx_io[IoContext::NormalTempRelation as usize];
+                (
+                    counts.local_reads.saturating_add(extra.reads),
+                    counts.local_read_bytes.saturating_add(extra.read_bytes),
+                    counts.local_writes.saturating_add(extra.writes),
+                    counts.local_write_bytes.saturating_add(extra.write_bytes),
+                    counts.local_extends.saturating_add(extra.extends),
+                    counts.local_extend_bytes.saturating_add(extra.extend_bytes),
+                    counts.local_hits.saturating_add(extra.hits),
+                    counts.local_evictions.saturating_add(extra.evictions),
+                    0,
+                    0,
+                )
+            }
+            ("relation", "bulkread") => {
+                let c = ctx_io[IoContext::BulkRead as usize];
+                (c.reads, c.read_bytes, c.writes, c.write_bytes, c.extends, c.extend_bytes, c.hits, c.evictions, c.reuses, 0)
+            }
+            ("relation", "bulkwrite") => {
+                let c = ctx_io[IoContext::BulkWrite as usize];
+                (c.reads, c.read_bytes, c.writes, c.write_bytes, c.extends, c.extend_bytes, c.hits, c.evictions, c.reuses, 0)
+            }
+            ("relation", "init") => {
+                let c = ctx_io[IoContext::Init as usize];
+                (c.reads, c.read_bytes, c.writes, c.write_bytes, c.extends, c.extend_bytes, c.hits, c.evictions, 0, 0)
+            }
+            ("relation", "vacuum") => {
+                let c = ctx_io[IoContext::Vacuum as usize];
+                (c.reads, c.read_bytes, c.writes, c.write_bytes, c.extends, c.extend_bytes, c.hits, c.evictions, c.reuses, 0)
+            }
+            ("wal", "normal") => (0, 0, counts.wal_records, counts.wal_bytes, 0, 0, 0, 0, 0, counts.wal_syncs),
+            _ => (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        }
     };
     let counted = |at: usize, value: Datum| if ops.as_bytes().get(at) == Some(&b'-') { Datum::Null } else { value };
     let time = Datum::Float8(0.0);
@@ -217,7 +249,7 @@ fn io_row(row: &(&str, &str, &str, &str), counts: IoCounts, reset: Datum) -> Vec
         counted(3, time.clone()),
         counted(4, int(hits)),
         counted(5, int(evictions)),
-        counted(6, int(0)),
+        counted(6, int(reuses)),
         counted(7, int(syncs)),
         counted(7, time),
         reset,
@@ -226,8 +258,10 @@ fn io_row(row: &(&str, &str, &str, &str), counts: IoCounts, reset: Datum) -> Vec
 
 /// `pg_stat_get_io()`.
 pub(crate) fn io_rows(ctx: &CatalogCallCtx) -> Result<Vec<Vec<Datum>>> {
-    let server = collected(ctx)?.server().server();
-    Ok(IO_ROWS.iter().map(|row| io_row(row, server.io, Datum::TimestampTz(server.io_reset))).collect())
+    let stats = collected(ctx)?.server();
+    let server = stats.server();
+    let ctx_io = stats.context_io();
+    Ok(IO_ROWS.iter().map(|row| io_row(row, server.io, &ctx_io, Datum::TimestampTz(server.io_reset))).collect())
 }
 
 /// `pg_stat_get_slru()`.
@@ -406,9 +440,9 @@ pub(super) fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum])
         "pg_stat_get_io" => io_rows(ctx)?,
         "pg_stat_get_slru" => slru_rows(ctx)?,
         "pg_stat_get_backend_io" => {
-            let counts = collected(ctx)?.server().backend(pid_arg(args)?);
-            counts.map_or_else(Vec::new, |counts| {
-                IO_ROWS.iter().filter(|r| r.0 == "client backend").map(|r| io_row(r, counts, Datum::Null)).collect()
+            let counts = collected(ctx)?.server().backend_full(pid_arg(args)?);
+            counts.map_or_else(Vec::new, |(counts, ctx_io)| {
+                IO_ROWS.iter().filter(|r| r.0 == "client backend").map(|r| io_row(r, counts, &ctx_io, Datum::Null)).collect()
             })
         }
         _ => return Err(PgError::internal(format!("function {} is not a statistics set", proc.name))),

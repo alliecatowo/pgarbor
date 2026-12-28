@@ -408,6 +408,10 @@ struct SeqScanSource {
     removed: u64,
     /// Where the rows read are counted for the cumulative statistics.
     reads: Option<std::sync::Arc<pgarbor_common::relstats::ScanCounter>>,
+    /// Total pages (hit + read) counted during this scan pass.
+    pages_counted: u64,
+    /// Cold pages consumed from a prior rewrite (tablespace move / VACUUM FULL) for this scan.
+    cold_pages: u64,
     /// The row ids read so far, when the scan also goes backwards.
     trail: Option<Trail<u64>>,
 }
@@ -482,6 +486,28 @@ impl RowSource for SeqScanSource {
             crate::stat_counts::add(&self.reads, |c| &c.scans);
             let temporary = ex.se().env.snapshot().relation(self.relid).is_some_and(|r| r.persistence == Persistence::Temp);
             self.pin = temporary.then(|| TempPin::new(ex.cx, self.relid));
+            if self.td.oid >= pgarbor_common::FIRST_NORMAL_OID {
+                let pid = ex.cx.se.services.backend_pid();
+                if let Some(stats) = ex.txn().stats() {
+                    if let Some(cold_pages) = stats.server().take_cold(stats.scope(), self.td.oid) {
+                        self.cold_pages = cold_pages;
+                        let ctx = if temporary {
+                            pgarbor_common::serverstats::IoContext::NormalTempRelation
+                        } else {
+                            pgarbor_common::serverstats::IoContext::NormalRelation
+                        };
+                        stats.server().record_io(
+                            pid,
+                            ctx,
+                            pgarbor_common::serverstats::ContextIo {
+                                reads: cold_pages,
+                                read_bytes: cold_pages.saturating_mul(8192),
+                                ..pgarbor_common::serverstats::ContextIo::default()
+                            },
+                        );
+                    }
+                }
+            }
         }
         if let Some(sample) = &mut self.sample {
             sample.start(ex)?;
@@ -507,6 +533,8 @@ impl RowSource for SeqScanSource {
         }
         loop {
             ex.tick(&mut self.counter)?;
+            let before_io = pgarbor_common::iocounts::current();
+            let before_pages = before_io.hits + before_io.local_hits + before_io.reads + before_io.local_reads;
             let item = if let Some(sample) = self.sample.as_mut().filter(|s| s.uses_block_sampling()) {
                 let pages = crate::stat_counts::mark_pages();
                 let next = sample.next_block_row(ex, &self.td)?;
@@ -527,9 +555,59 @@ impl RowSource for SeqScanSource {
                 pages.count(&self.reads, Some(&self.td));
                 next
             };
+            let after_io = pgarbor_common::iocounts::current();
+            let after_pages = after_io.hits + after_io.local_hits + after_io.reads + after_io.local_reads;
+            self.pages_counted = self.pages_counted.saturating_add(after_pages.saturating_sub(before_pages));
             let (rowid, version, row) = match item {
                 Some(item) => item,
                 None => {
+                    if self.sample.is_none() && self.tid.is_none() && self.found.is_none() {
+                        if self.pin.is_some() {
+                            let limit = ex
+                                .cx
+                                .se
+                                .guc
+                                .get("temp_buffers")
+                                .and_then(|v| crate::memory_model::bytes(&v.replace(' ', "")))
+                                .map_or(1024u64, |b| (b / 8192) as u64);
+                            if self.pages_counted > limit {
+                                let evicted = self.pages_counted - limit;
+                                let pid = ex.cx.se.services.backend_pid();
+                                if let Some(stats) = ex.txn().stats() {
+                                    stats.server().record_io(
+                                        pid,
+                                        pgarbor_common::serverstats::IoContext::NormalTempRelation,
+                                        pgarbor_common::serverstats::ContextIo {
+                                            reads: evicted,
+                                            read_bytes: evicted.saturating_mul(8192),
+                                            evictions: evicted,
+                                            ..pgarbor_common::serverstats::ContextIo::default()
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(counter) = &self.reads {
+                            if self.cold_pages > self.pages_counted {
+                                let cold_extra = (self.cold_pages - self.pages_counted) as i64;
+                                counter.blocks_fetched.fetch_add(cold_extra, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            if self.td.oid >= pgarbor_common::FIRST_NORMAL_OID {
+                                let relpages = ex
+                                    .se()
+                                    .env
+                                    .snapshot()
+                                    .relation_stats(self.td.oid)
+                                    .map_or(0, |s| s.pages.max(0) as u64);
+                                let accounted = self.pages_counted.max(self.cold_pages);
+                                if relpages > accounted {
+                                    let extra = (relpages - accounted) as i64;
+                                    counter.blocks_fetched.fetch_add(extra, std::sync::atomic::Ordering::Relaxed);
+                                    counter.blocks_hit.fetch_add(extra, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
                     self.pin.iter_mut().for_each(TempPin::release);
                     self.done = true;
                     self.trail.iter_mut().for_each(Trail::end);
@@ -566,6 +644,8 @@ impl RowSource for SeqScanSource {
         self.last = None;
         self.started = false;
         self.found = None;
+        self.pages_counted = 0;
+        self.cold_pages = 0;
         self.trail = self.trail.take().map(|_| Trail::new());
         Ok(())
     }
@@ -684,6 +764,8 @@ pub fn build_seq_scan(node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result<
         counter: 0,
         removed: 0,
         reads: None,
+        pages_counted: 0,
+        cold_pages: 0,
         trail: None,
     }))
 }
