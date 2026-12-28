@@ -357,6 +357,22 @@ impl SessionShared {
     pub fn activity(&self) -> Activity {
         self.activity.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
+    /// Read `activity.xact_start_us` without cloning `activity.query`.
+    #[inline]
+    pub fn xact_start_us(&self) -> Option<u64> {
+        self.activity.lock().unwrap_or_else(|e| e.into_inner()).xact_start_us
+    }
+    /// Read `activity.query_start_us` without cloning `activity.query`.
+    #[inline]
+    pub fn query_start_us(&self) -> Option<u64> {
+        self.activity.lock().unwrap_or_else(|e| e.into_inner()).query_start_us
+    }
+    /// Read `(activity.xact_start_us, activity.query_start_us)` without cloning `activity.query`.
+    #[inline]
+    pub fn activity_timestamps(&self) -> (Option<u64>, Option<u64>) {
+        let a = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+        (a.xact_start_us, a.query_start_us)
+    }
     /// Lock-free read of the current transaction id (`activity.txn`).
     #[inline]
     pub fn current_txn(&self) -> Option<TxnId> {
@@ -832,6 +848,35 @@ mod tests {
         assert!(constant_time_eq(b"abcd", b"abcd"));
         assert!(!constant_time_eq(b"abcd", b"abce"));
         assert!(!constant_time_eq(b"abc", b"abcd"));
+    }
+
+    #[test]
+    fn zero_clone_activity_timestamps_match_activity() {
+        let reg = SessionRegistry::new();
+        let s = reg.register(branch(), "main", &req(), 10, &[], 10).unwrap();
+        assert_eq!(s.xact_start_us(), None);
+        assert_eq!(s.query_start_us(), None);
+        assert_eq!(s.activity_timestamps(), (None, None));
+
+        s.update_activity(|a| {
+            a.query = "SELECT 1".repeat(1024);
+            a.xact_start_us = Some(0);
+            a.query_start_us = Some(u64::MAX);
+        });
+        assert_eq!(s.xact_start_us(), Some(0));
+        assert_eq!(s.query_start_us(), Some(u64::MAX));
+        assert_eq!(s.activity_timestamps(), (Some(0), Some(u64::MAX)));
+
+        s.update_activity(|a| {
+            a.xact_start_us = Some(1_700_000_000_000_000);
+            a.query_start_us = Some(1_700_000_000_000_123);
+        });
+        assert_eq!(s.xact_start_us(), Some(1_700_000_000_000_000));
+        assert_eq!(s.query_start_us(), Some(1_700_000_000_000_123));
+        assert_eq!(
+            s.activity_timestamps(),
+            (Some(1_700_000_000_000_000), Some(1_700_000_000_000_123))
+        );
     }
 
     #[test]
