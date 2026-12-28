@@ -1,17 +1,29 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 #MISE description="Monitor a hosted PGArbor project with Grafana and Prometheus"
-set -eu
+set -euo pipefail
 cd "$(git rev-parse --show-toplevel)/console/ops/hosted"
+args=(-p pgarbor-cloud -f compose.yml)
 case "${1:-up}" in
-  up)
+  up|webhook|slack)
     test -s "${PGARBOR_METRICS_FILE:?Set the absolute path of your metrics token file}"
     export PGARBOR_METRICS_UID=$(id -u)
-    docker compose -p pgarbor-cloud up -d --force-recreate
+    if [[ ${1:-up} != up ]]; then
+      [[ ${PGARBOR_ALERT_WEBHOOK_FILE:-} == /* && -f $PGARBOR_ALERT_WEBHOOK_FILE ]] || {
+        echo "Set PGARBOR_ALERT_WEBHOOK_FILE to an absolute file path" >&2
+        exit 2
+      }
+      node ../check-webhook.mjs
+      args+=(-f notify.yml)
+      if [[ $1 == slack ]]; then args+=(-f slack.yml); fi
+    fi
+    docker compose "${args[@]}" up -d --force-recreate --wait --wait-timeout 90
+    docker compose "${args[@]}" exec -T alertmanager /bin/amtool check-config /etc/alertmanager/alertmanager.yml
     echo "http://127.0.0.1:${PGARBOR_METRICS_PORT:-3002}/d/pgarbor-cloud"
     ;;
+  check) exec node ../../scripts/hosted-alerts-check.mjs ;;
   down)
-    PGARBOR_METRICS_FILE=/dev/null GF_SECURITY_ADMIN_PASSWORD=unused docker compose -p pgarbor-cloud down
+    PGARBOR_ALERT_WEBHOOK_FILE=/dev/null PGARBOR_METRICS_FILE=/dev/null GF_SECURITY_ADMIN_PASSWORD=unused docker compose "${args[@]}" -f notify.yml down
     ;;
-  *) echo "usage: mise run cloud-monitor [up|down]" >&2; exit 2;;
+  *) echo "usage: mise run cloud-monitor [up|webhook|slack|check|down]" >&2; exit 2;;
 esac

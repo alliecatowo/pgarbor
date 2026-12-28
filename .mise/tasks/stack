@@ -55,6 +55,7 @@ cp worker/package.json "$build/worker/"
 export PGARBOR_STACK_BUILD="$build"
 if [[ "${1:-start}" == check ]]; then
   mise exec "${tools[@]}" -- node scripts/stack-check.mjs
+  node scripts/hosted-alerts-check.mjs
 else
   mise exec postgres@18.7 -- node scripts/stack.mjs "${1:-start}"
 fi

@@ -1,0 +1,11 @@
+services:
+  alertmanager:
+    networks: [delivery]
+    secrets: [operations_url]
+    volumes:
+      - ../webhook.yml:/etc/alertmanager/alertmanager.yml:ro
+secrets:
+  operations_url:
+    file: ${PGARBOR_ALERT_WEBHOOK_FILE:?Provide the webhook file path}
+networks:
+  delivery: {}

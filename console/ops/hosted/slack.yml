@@ -1,0 +1,4 @@
+services:
+  alertmanager:
+    volumes:
+      - ./slack-config.yml:/etc/alertmanager/alertmanager.yml:ro
