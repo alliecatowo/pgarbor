@@ -141,25 +141,49 @@ function totalCost(input) {
 
 // Annualize each subscription in thousandths of a cent before summing.
 // Monthly terms incur twelve processor fees, annual terms only one.
-export function project(inputs) {
+function annualTotals(inputs) {
   let gross = 0n,
     processor = 0n,
     costs = 0n;
   for (const input of inputs) {
+    costs += totalCost(input);
+    if (input.plan === "free" && input.term === null) continue;
     const payments = input.term === "year" ? 1n : 12n;
     const price = BigInt(plans[input.plan][input.term]);
     gross += price * 1000n * payments;
     processor += (price * 36n + 30000n) * payments;
-    costs += totalCost(input);
   }
+  return { gross, processor, costs };
+}
+
+const marginTarget = (multiplier) => (multiplier === 1n ? 7000n : 5000n);
+
+// Additional whole cents of recurring monthly spend allowed before either
+// margin target fails. A negative balance is the minimum cost reduction.
+export function costHeadroom(inputs) {
+  const { gross, processor, costs } = annualTotals(inputs);
+  if (!gross) return null;
+  const limit = (multiplier) => {
+    const budget =
+      gross * (10000n - marginTarget(multiplier)) - processor * 10000n;
+    const unit = 10000n * 12000n * multiplier;
+    return budget >= 0n ? budget / unit : (budget - unit + 1n) / unit;
+  };
+  const base = limit(1n),
+    stress = limit(2n);
+  return String((base < stress ? base : stress) - costs);
+}
+
+export function project(inputs) {
+  const { gross, processor, costs } = annualTotals(inputs);
   function model(multiplier) {
     const contribution = gross - processor - costs * 12000n * multiplier;
-    const threshold = multiplier === 1n ? 7000n : 5000n;
+    const threshold = marginTarget(multiplier);
     return {
       monthly_contribution_cents: round(contribution, 12000n),
-      margin_bps: round(contribution * 10000n, gross),
+      margin_bps: gross ? round(contribution * 10000n, gross) : null,
       target_bps: String(threshold),
-      meets_target: contribution * 10000n >= threshold * gross,
+      meets_target: gross > 0n && contribution * 10000n >= threshold * gross,
     };
   }
   return {

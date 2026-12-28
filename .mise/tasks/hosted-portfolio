@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+#MISE description="Reconcile hosted accounts, free-tier costs and Cloudflare credits without billing"
+set -euo pipefail
+exec node console/scripts/hosted-portfolio.mjs "$@"

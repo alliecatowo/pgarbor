@@ -120,3 +120,6 @@ assert(
 console.log(
   "Hosted shadow pricing, credits, variance, missing samples, account boundaries and overlap passed",
 );
+
+const { checkHostedPortfolio } = await import("./hosted-portfolio-check.mjs");
+await checkHostedPortfolio(evidence, [first, second]);
