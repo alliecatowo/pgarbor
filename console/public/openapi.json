@@ -76,7 +76,7 @@
       "projectToken": {
         "type": "http",
         "scheme": "bearer",
-        "description": "PGArbor SQL project or preview token"
+        "description": "PGArbor SQL project or preview token, or a Vercel OIDC JWT with the exact audience shown for the authorized connection."
       }
     },
     "schemas": {

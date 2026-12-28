@@ -201,3 +201,121 @@ assert.equal(
 console.log(
   "Preview app owner, PR isolation, rotation, guarded write, connection expiry and revocation passed",
 );
+
+// Vercel has distinct production and per-deployment preview grants.
+{
+  const { generateKeyPair, exportJWK, SignJWT } = await import("jose");
+  const { publicKey, privateKey } = await generateKeyPair("RS256");
+  const jwk = await exportJWK(publicKey);
+  const original = globalThis.fetch;
+  env.ORIGIN = "https://example.invalid";
+  const rule = {
+    team: "studio",
+    team_id: "team_0123456789",
+    project_id: "prj_0123456789",
+  };
+  const deployment_id = "dpl_0123456789";
+  const iss = "https://oidc.vercel.com/studio";
+  globalThis.fetch = async (input) => {
+    assert.equal(String(input), iss + "/.well-known/jwks");
+    return Response.json({ keys: [jwk] });
+  };
+  try {
+    const issueV = (vercel) =>
+      manage("POST", { password: "test", writable: false, vercel });
+    for (const extra of [
+      { team: "x/other" },
+      { team_id: "abc" },
+      { deployment_id },
+      { project_id: "invalid" },
+    ])
+      assert.equal((await issueV({ ...rule, ...extra })).status, 400);
+    const grant = await (await issueV(rule)).json();
+    assert.equal(grant.token, undefined);
+    const sign = (id, environment, claims = {}) =>
+      new SignJWT({
+        iss,
+        owner: rule.team,
+        owner_id: rule.team_id,
+        project_id: rule.project_id,
+        project: "store",
+        deployment_id,
+        environment,
+        sub: "owner:studio:project:store:environment:" + environment,
+        aud: url + "/" + id,
+        ...claims,
+      })
+        .setIssuedAt()
+        .setExpirationTime("2h")
+        .setProtectedHeader({ alg: "RS256" })
+        .sign(privateKey);
+    for (const patch of [
+      { owner_id: "team_9999999999" },
+      { project_id: "prj_1234567890" },
+      { iss: "https://oidc.vercel.com" },
+      { aud: "https://vercel.com/studio" },
+      { aud: [url + "/" + grant.id] },
+      { sub: "invalid" },
+      { environment: "development" },
+      { custom_environment_id: "env_demo" },
+    ])
+      assert.equal(
+        (await query(await sign(grant.id, "production", patch))).status,
+        401,
+      );
+    assert.equal((await query(await sign(grant.id, "preview"))).status, 401);
+    const jwt = await sign(grant.id, "production");
+    assert.equal((await query(jwt, save)).status, 403);
+    env.COMPUTE.query = async (bytes) => {
+      before = bytes[0];
+      return { results: [], image: new Uint8Array([9]) };
+    };
+    assert.equal((await query(jwt)).status, 200);
+    assert.equal(before, 1);
+    assert.equal(
+      (
+        await managePreview(sibling, "POST", {
+          password: "test",
+          writable: true,
+          vercel: rule,
+        })
+      ).status,
+      400,
+    );
+    db.exec(
+      "UPDATE github_access SET expires=unixepoch()+300 WHERE id='second'",
+    );
+    const staged = await (
+      await managePreview(sibling, "POST", {
+        password: "test",
+        writable: true,
+        vercel: { ...rule, deployment_id },
+      })
+    ).json();
+    assert.equal(
+      (await query(await sign(staged.id, "production"))).status,
+      401,
+    );
+    assert.equal(
+      (
+        await query(
+          await sign(staged.id, "preview", { deployment_id: "dpl_9876543210" }),
+        )
+      ).status,
+      401,
+    );
+    const previewJWT = await sign(staged.id, "preview");
+    assert.equal((await query(previewJWT, save)).status, 200);
+    assert.equal(before, 3);
+    assert.equal((await query(previewJWT, save)).status, 409);
+    assert.equal((await manage("DELETE", { id: grant.id })).status, 204);
+    assert.equal((await query(jwt)).status, 401);
+    db.exec("DELETE FROM cloud_preview");
+    assert.equal((await query(previewJWT)).status, 401);
+    console.log(
+      "Vercel team, project, audience, production and exact preview pin, authorization and revocation passed",
+    );
+  } finally {
+    globalThis.fetch = original;
+  }
+}

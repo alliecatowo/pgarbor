@@ -8,6 +8,12 @@ import { Input } from "./ui/input";
 
 type Key = {
   writable?: number;
+  vercel?: {
+    team: string;
+    team_id: string;
+    project_id: string;
+    deployment_id?: string;
+  };
   id: string;
   expires: number;
   last_read: number | null;
@@ -34,6 +40,7 @@ export default function TokenAccess({
     : app
       ? "/api/free/sql/access"
       : "/api/free/metrics/access";
+  const [federated, federate] = useState(false);
   const [open, toggle] = useState(false);
   const [keys, set] = useState<Key[]>();
   const count = keys?.length ?? initialTokens;
@@ -75,7 +82,8 @@ export default function TokenAccess({
       } else {
         const data = await res.json();
         set(data.keys);
-        if (method === "POST") show({ id: data.id, token: data.token });
+        if (method === "POST" && data.token)
+          show({ id: data.id, token: data.token });
       }
     } catch (e) {
       fail(
@@ -129,23 +137,23 @@ export default function TokenAccess({
       </div>
       {preview && count > 0 && (
         <small className="block mt-1 text-muted-foreground">
-          {count} active app {count === 1 ? "token" : "tokens"}
+          {count} active app {count === 1 ? "connection" : "connections"}
         </small>
       )}
       {open && (
         <div className="mt-2 grid min-w-0 gap-3">
           {preview ? (
             <p>
-              Use this token on a trusted server. It covers all branches and
-              future saves of this copy only. Each query uses your daily
+              Use this connection on a trusted server. It covers all branches
+              and future saves of this copy only. Each query uses your daily
               allowance. Closing or expiring this preview ends app access.
               Saving a new revision ends active reviews.
             </p>
           ) : app ? (
             <p>
-              Server-side SQL for trusted apps. Tokens last 24 hours and cover
-              every branch, including future saves. Each request uses your daily
-              allowance. Keep tokens out of browser code.
+              Server-side SQL for trusted apps. Static tokens last 24 hours.
+              Grants cover every branch, including future saves. Each request
+              uses your daily allowance. Keep tokens out of browser code.
             </p>
           ) : (
             <p>
@@ -196,12 +204,36 @@ export default function TokenAccess({
               key={k.id}
               className="flex flex-wrap items-center justify-between gap-2 border-t pt-2"
             >
-              <div className="grid gap-1">
-                <b>Token {k.id.slice(0, 8)}</b>
+              <div className="grid gap-1 min-w-0 break-all">
+                <b>
+                  {k.vercel ? "Vercel" : "Token"} {k.id.slice(0, 8)}
+                </b>
                 {app && (
                   <small>
                     {k.writable ? "Can save changes" : "Discard changes"}
                   </small>
+                )}
+                {k.vercel && (
+                  <>
+                    <small>
+                      {k.vercel.team} ·{" "}
+                      {k.vercel.deployment_id ? "Preview" : "Production"}
+                    </small>
+                    <small>{k.vercel.project_id}</small>
+                    {k.vercel.deployment_id && (
+                      <small>{k.vercel.deployment_id}</small>
+                    )}
+                    <label>
+                      OIDC audience
+                      <Input
+                        readOnly
+                        value={
+                          "https://pgarbor.vercel.app/api/free/sql/" + k.id
+                        }
+                        onFocus={(e) => e.currentTarget.select()}
+                      />
+                    </label>
+                  </>
                 )}
                 <small>Expires {date(k.expires)}</small>
                 <small>
@@ -220,7 +252,7 @@ export default function TokenAccess({
                 onClick={() => {
                   if (
                     confirm(
-                      "Revoke token " +
+                      "Revoke access " +
                         k.id.slice(0, 8) +
                         (app
                           ? "? Apps using it will lose access."
@@ -280,13 +312,93 @@ export default function TokenAccess({
                 event.preventDefault();
                 const form = new FormData(event.currentTarget);
                 const password = form.get("password");
+                const vercel = federated
+                  ? {
+                      team: form.get("team"),
+                      team_id: form.get("team_id"),
+                      project_id: form.get("project_id"),
+                      ...(preview
+                        ? { deployment_id: form.get("deployment_id") }
+                        : {}),
+                    }
+                  : undefined;
                 event.currentTarget.reset();
+                federate(false);
                 void sync(
                   "POST",
-                  app ? { password, writable: form.has("save") } : { password },
+                  app
+                    ? { password, vercel, writable: form.has("save") }
+                    : { password },
                 );
               }}
             >
+              {app && (
+                <div className="grid gap-2 w-full min-w-0">
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={federated}
+                      onChange={(e) => federate(e.target.checked)}
+                    />{" "}
+                    Use Vercel identity
+                  </label>
+                  {federated && (
+                    <>
+                      <p className="text-xs">
+                        {preview
+                          ? "Only this exact Vercel preview deployment can access the copy."
+                          : "All production deployments of this Vercel project can access this database for 30 days."}{" "}
+                        Trust only code you control, including builds.{" "}
+                        <Link
+                          href="/docs/platform/#connect-vercel-without-a-stored-token"
+                          target="_blank"
+                          className="underline"
+                        >
+                          Setup guide ↗
+                        </Link>
+                      </p>
+                      <label>
+                        Team slug
+                        <Input
+                          name="team"
+                          required
+                          pattern="[a-z0-9][a-z0-9\-]{0,62}"
+                          placeholder="my-team"
+                        />
+                      </label>
+                      <label>
+                        Team ID
+                        <Input
+                          name="team_id"
+                          required
+                          pattern="team_[a-zA-Z0-9]{8,64}"
+                          placeholder="team_…"
+                        />
+                      </label>
+                      <label>
+                        Project ID
+                        <Input
+                          name="project_id"
+                          required
+                          pattern="prj_[a-zA-Z0-9]{8,64}"
+                          placeholder="prj_…"
+                        />
+                      </label>
+                      {preview && (
+                        <label>
+                          Deployment ID
+                          <Input
+                            name="deployment_id"
+                            required
+                            pattern="dpl_[a-zA-Z0-9]{8,64}"
+                            placeholder="dpl_…"
+                          />
+                        </label>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
               {app && (
                 <label className="w-full">
                   <input type="checkbox" name="save" /> Allow saves on all
@@ -304,12 +416,18 @@ export default function TokenAccess({
                 required
               />
               <Button type="submit" disabled={busy || disabled}>
-                {app ? "Create SQL token" : "Create metrics token"}
+                {federated
+                  ? "Authorize Vercel"
+                  : app
+                    ? "Create SQL token"
+                    : "Create metrics token"}
               </Button>
             </form>
           ) : (
             keys && (
-              <small>Revoke an unused token before creating another.</small>
+              <small>
+                Revoke unused access before creating another connection.
+              </small>
             )
           )}
         </div>
