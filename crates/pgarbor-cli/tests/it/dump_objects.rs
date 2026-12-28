@@ -561,3 +561,50 @@ fn dump_grants_function_execute_before_expression_index_using_it() {
         ],
     );
 }
+
+#[test]
+fn a_reload_restores_schema_and_relation_privileges_before_expression_indexes() {
+    let c = Cli::new();
+    c.init();
+    let globals = "CREATE ROLE lk_owner; CREATE ROLE idx_owner";
+    let setup = "CREATE SCHEMA lk_schema; \
+                 ALTER SCHEMA lk_schema OWNER TO lk_owner; \
+                 REVOKE ALL ON SCHEMA lk_schema FROM PUBLIC; \
+                 GRANT USAGE ON SCHEMA lk_schema TO idx_owner; \
+                 GRANT CREATE ON SCHEMA public TO idx_owner; \
+                 SET ROLE lk_owner; \
+                 CREATE TABLE lk_schema.lk(k int PRIMARY KEY, v text); \
+                 INSERT INTO lk_schema.lk VALUES (1, 'alpha'), (2, 'beta'); \
+                 REVOKE ALL ON TABLE lk_schema.lk FROM PUBLIC; \
+                 GRANT SELECT ON TABLE lk_schema.lk TO idx_owner; \
+                 CREATE FUNCTION lk_schema.look(int) RETURNS text LANGUAGE sql IMMUTABLE AS \
+                   $$ SELECT v FROM lk_schema.lk WHERE k = $1 $$; \
+                 REVOKE ALL ON FUNCTION lk_schema.look(int) FROM PUBLIC; \
+                 GRANT EXECUTE ON FUNCTION lk_schema.look(int) TO idx_owner; \
+                 RESET ROLE; \
+                 SET ROLE idx_owner; \
+                 CREATE TABLE public.t(id int PRIMARY KEY, k int); \
+                 CREATE INDEX t_look_idx ON public.t (lk_schema.look(k)); \
+                 INSERT INTO public.t VALUES (1, 1), (2, 2); \
+                 RESET ROLE";
+    json_ok(c.sql("main", globals));
+    json_ok(c.sql("main", setup));
+    let dump = c.dir.path().join("dump.sql");
+    ok(c.run(&["dump", path(&c.db), "--output", path(&dump)]));
+    let text = std::fs::read_to_string(&dump).unwrap();
+    let at = |line: &str| text.find(line).unwrap_or_else(|| panic!("missing `{line}` in:\n{text}"));
+    let idx = at("CREATE INDEX t_look_idx");
+    assert!(at("GRANT USAGE ON SCHEMA lk_schema TO idx_owner;") < idx, "schema GRANT must precede index:\n{text}");
+    assert!(at("GRANT SELECT ON TABLE lk_schema.lk TO idx_owner;") < idx, "table GRANT must precede index:\n{text}");
+    assert!(at("GRANT EXECUTE ON FUNCTION lk_schema.look(integer) TO idx_owner;") < idx, "routine GRANT must precede index:\n{text}");
+    reloads_alike_into(
+        globals,
+        setup,
+        &[
+            "SELECT id, k FROM public.t ORDER BY id",
+            "SELECT indexrelid::regclass::text, indisvalid FROM pg_index WHERE indexrelid = 't_look_idx'::regclass",
+            "SELECT relacl::text FROM pg_class WHERE relname = 'lk'",
+            "SELECT nspacl::text FROM pg_namespace WHERE nspname = 'lk_schema'",
+        ],
+    );
+}

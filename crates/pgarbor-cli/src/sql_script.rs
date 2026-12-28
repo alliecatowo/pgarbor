@@ -97,6 +97,9 @@ pub struct ScriptSplitter {
     /// SQL that followed `COPY ... FROM stdin;` on the same line, with its line number.
     /// Like psql, it runs after the COPY data block is terminated.
     copy_tail: Option<(String, u64)>,
+    /// True when the session has `standard_conforming_strings = off`, so ordinary `'...'` literals
+    /// treat `\` as an escape character. Defaults to `false` (standard `on`).
+    backslash_escapes: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,7 +133,7 @@ fn dollar_delimiter(chars: &[char], i: usize) -> Option<String> {
     if chars.get(j) == Some(&'$') { Some(chars[i..=j].iter().collect()) } else { None }
 }
 
-fn lex(text: &str) -> (Vec<usize>, LexState, u32, bool) {
+fn lex(text: &str, backslash_escapes: bool) -> (Vec<usize>, LexState, u32, bool) {
     let c: Vec<char> = text.chars().collect();
     let mut i = 0;
     let mut state = LexState::Normal;
@@ -145,7 +148,8 @@ fn lex(text: &str) -> (Vec<usize>, LexState, u32, bool) {
                 if c[i] == '-' && c.get(i + 1) == Some(&'-') { state = LexState::LineComment; i += 2; continue; }
                 if c[i] == '/' && c.get(i + 1) == Some(&'*') { state = LexState::Block(1); i += 2; continue; }
                 if c[i] == '\'' {
-                    let escape = i > 0 && matches!(c[i - 1], 'e' | 'E') && (i < 2 || !identifier_char(c[i - 2]));
+                    let escape = backslash_escapes
+                        || (i > 0 && matches!(c[i - 1], 'e' | 'E') && (i < 2 || !identifier_char(c[i - 2])));
                     state = LexState::Single(escape); meaningful = true; i += 1; continue;
                 }
                 if c[i] == '"' { state = LexState::Double; meaningful = true; i += 1; continue; }
@@ -226,7 +230,7 @@ impl RoutineWords {
 /// lists, `COPY (query) TO ...` subqueries, option lists) are ignored, and the first
 /// top-level `FROM`/`TO` decides the direction, so `COPY (SELECT * FROM stdin) TO stdout`
 /// is not mistaken for COPY input.
-fn copy_from_stdin(sql: &str) -> bool {
+fn copy_from_stdin(sql: &str, backslash_escapes: bool) -> bool {
     let mut clean = String::new();
     let chars: Vec<char> = sql.chars().collect();
     let mut i = 0;
@@ -237,14 +241,21 @@ fn copy_from_stdin(sql: &str) -> bool {
             LexState::Normal => {
                 if chars[i] == '-' && chars.get(i + 1) == Some(&'-') { state = LexState::LineComment; i += 2; }
                 else if chars[i] == '/' && chars.get(i + 1) == Some(&'*') { state = LexState::Block(1); clean.push(' '); i += 2; }
-                else if chars[i] == '\'' { state = LexState::Single(false); clean.push(' '); i += 1; }
+                else if chars[i] == '\'' {
+                    let escape = backslash_escapes
+                        || (i > 0 && matches!(chars[i - 1], 'e' | 'E') && (i < 2 || !identifier_char(chars[i - 2])));
+                    state = LexState::Single(escape); clean.push(' '); i += 1;
+                }
                 else if chars[i] == '"' { state = LexState::Double; clean.push(' '); i += 1; }
                 else if chars[i] == '$' { if let Some(tag) = dollar_delimiter(&chars, i) { state = LexState::Dollar(tag.clone()); clean.push(' '); i += tag.len(); } else { if depth == 0 { clean.push(chars[i]); } i += 1; } }
                 else if chars[i] == '(' { depth = depth.saturating_add(1); clean.push(' '); i += 1; }
                 else if chars[i] == ')' { depth = depth.saturating_sub(1); clean.push(' '); i += 1; }
                 else { if depth == 0 { clean.push(chars[i]); } i += 1; }
             }
-            LexState::Single(_) => { if chars[i] == '\'' { if chars.get(i + 1) == Some(&'\'') { i += 2; } else { state = LexState::Normal; i += 1; } } else { i += 1; } }
+            LexState::Single(escape) => {
+                if *escape && chars[i] == '\\' { i = (i + 2).min(chars.len()); continue; }
+                if chars[i] == '\'' { if chars.get(i + 1) == Some(&'\'') { i += 2; } else { state = LexState::Normal; i += 1; } } else { i += 1; }
+            }
             LexState::Double => { if chars[i] == '"' { if chars.get(i + 1) == Some(&'"') { i += 2; } else { state = LexState::Normal; i += 1; } } else { i += 1; } }
             LexState::Dollar(tag) => { if chars[i..].starts_with(&tag.chars().collect::<Vec<_>>()) { i += tag.len(); state = LexState::Normal; } else { i += 1; } }
             LexState::Block(n) => { if chars[i] == '/' && chars.get(i + 1) == Some(&'*') { *n += 1; i += 2; } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') { *n -= 1; i += 2; if *n == 0 { state = LexState::Normal; } } else { i += 1; } }
@@ -261,6 +272,11 @@ fn copy_from_stdin(sql: &str) -> bool {
 
 impl ScriptSplitter {
     pub fn new() -> ScriptSplitter { ScriptSplitter::default() }
+
+    /// Update quote lexing to match the session's `standard_conforming_strings` setting.
+    pub fn set_standard_conforming_strings(&mut self, on: bool) {
+        self.backslash_escapes = !on;
+    }
 
     pub fn push_line(&mut self, line: &str) -> Result<Vec<ScriptItem>, CliError> {
         self.line_no = self.line_no.saturating_add(1);
@@ -310,7 +326,7 @@ impl ScriptSplitter {
     fn send_command_at(&self, line: &str) -> Option<usize> {
         for (at, _) in line.match_indices('\\') {
             if send_command_word(&line[at..]).is_none() { continue; }
-            let (_, state, _, _) = lex(&format!("{}{}", self.buf, &line[..at]));
+            let (_, state, _, _) = lex(&format!("{}{}", self.buf, &line[..at]), self.backslash_escapes);
             if state == LexState::Normal { return Some(at); }
         }
         None
@@ -341,26 +357,26 @@ impl ScriptSplitter {
     /// statements of a `pg_dump` file. A backslash there starts a command.
     fn between_statements(&self) -> bool {
         if self.buf.trim().is_empty() { return true; }
-        let (_, state, _, meaningful) = lex(&self.buf);
+        let (_, state, _, meaningful) = lex(&self.buf, self.backslash_escapes);
         !meaningful && matches!(state, LexState::Normal | LexState::LineComment)
     }
 
     /// Emits every complete statement in `buf`. On `COPY ... FROM stdin` it switches to
     /// data mode and keeps the rest of the line in `copy_tail`, so nothing is dropped.
     fn drain_statements(&mut self) -> Vec<ScriptItem> {
-        let (semis, _, _, _) = lex(&self.buf);
+        let (semis, _, _, _) = lex(&self.buf, self.backslash_escapes);
         let mut items = Vec::new();
         let mut consumed_chars = 0usize;
         for semi in semis {
             let mut prefix: String = self.buf.chars().take(semi).skip(consumed_chars).collect();
             // `\;` is psql's own statement separator: the backslash is not part of the statement.
             if prefix.ends_with('\\') { prefix.pop(); }
-            let (_, _, _, meaningful) = lex(&prefix);
+            let (_, _, _, meaningful) = lex(&prefix, self.backslash_escapes);
             if meaningful {
                 // Only the leading blanks go: psql sends the blanks before the `;` too, and an
                 // error's LINE shows them.
                 let sql = prefix.trim_start().to_owned();
-                if copy_from_stdin(&sql) {
+                if copy_from_stdin(&sql, self.backslash_escapes) {
                     let chars: Vec<char> = self.buf.chars().collect();
                     let before_copy = chars.iter().take(consumed_chars).filter(|c| **c == '\n').count()
                         + prefix.chars().take_while(|c| c.is_whitespace()).filter(|c| *c == '\n').count();
@@ -370,7 +386,7 @@ impl ScriptSplitter {
                     let tail = rest.trim_start().to_owned();
                     // A comment-only tail is dropped, as before, so a later `\meta` line still
                     // starts at an empty buffer.
-                    let (_, state, _, meaningful) = lex(&tail);
+                    let (_, state, _, meaningful) = lex(&tail, self.backslash_escapes);
                     self.copy_tail = if !meaningful && !matches!(state, LexState::Block(_)) { None } else {
                         Some((tail, self.start_line.saturating_add((through_semi + tail_gap) as u64)))
                     };
@@ -399,7 +415,7 @@ impl ScriptSplitter {
 
     pub fn finish(&mut self) -> Result<Vec<ScriptItem>, CliError> {
         if self.copy_data.is_some() { return Err(CliError::data("unterminated COPY data block").with_detail(format!("line {}", self.start_line))); }
-        let (_, state, _depth, meaningful) = lex(&self.buf);
+        let (_, state, _depth, meaningful) = lex(&self.buf, self.backslash_escapes);
         let message = match state {
             LexState::Single(_) | LexState::Double => Some("unterminated quoted string at end of input"),
             LexState::Dollar(_) => Some("unterminated dollar-quoted string"),
@@ -417,7 +433,7 @@ impl ScriptSplitter {
     /// The buffered text when the input ended inside a quote or a `/*` comment.
     pub fn unfinished(&self) -> Option<String> {
         if self.copy_data.is_some() { return None; }
-        let open = matches!(lex(&self.buf).1, LexState::Single(_) | LexState::Double | LexState::Dollar(_) | LexState::Block(_));
+        let open = matches!(lex(&self.buf, self.backslash_escapes).1, LexState::Single(_) | LexState::Double | LexState::Dollar(_) | LexState::Block(_));
         open.then(|| {
             let query = query_text(&self.buf);
             query.strip_suffix(';').unwrap_or(&query).trim_end_matches(['\n', '\r']).to_owned()
@@ -427,7 +443,7 @@ impl ScriptSplitter {
     pub fn state(&self) -> SplitState {
         if self.copy_data.is_some() { return SplitState::InCopyData; }
         if self.buf.is_empty() { return SplitState::Empty; }
-        let (_, state, depth, meaningful) = lex(&self.buf);
+        let (_, state, depth, meaningful) = lex(&self.buf, self.backslash_escapes);
         match state {
             LexState::Single(_) => SplitState::InSingleQuote,
             LexState::Double => SplitState::InDoubleQuote,
@@ -671,6 +687,19 @@ mod tests {
     }
 
     #[test]
+    fn nonconforming_strings_treat_backslash_as_escape_inside_single_quotes() {
+        let mut splitter = ScriptSplitter::new();
+        splitter.set_standard_conforming_strings(false);
+        let mut items = splitter.push_line("select 'it\\'s'; select 'a\\\\'; select $$it\\'s$$;\n").expect("valid");
+        items.extend(splitter.finish().expect("finish"));
+        let texts: Vec<_> = items.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(texts, ["select 'it\\'s'", "select 'a\\\\'", "select $$it\\'s$$"]);
+        splitter.set_standard_conforming_strings(true);
+        assert!(splitter.push_line("select 'it\\'s';\n").expect("line").is_empty());
+        assert!(splitter.finish().is_err());
+    }
+
+    #[test]
     fn unterminated_constructs_report_the_buffer_start_line() {
         for sql in ["select 'open", "select \"open", "select $tag$open", "select /* open"] {
             let err = split_script(sql).expect_err("unterminated lexical construct");
@@ -693,8 +722,8 @@ mod atomic_body_tests {
     #[test]
     fn begin_atomic_body_is_one_statement() {
         let sql = "create or replace procedure p() language sql begin atomic select case when true then 1 end; select 2; end; select 3;";
-        assert_eq!(super::lex(sql).0.len(), 2);
-        assert_eq!(super::lex("begin; select 1; end;").0.len(), 3);
+        assert_eq!(super::lex(sql, false).0.len(), 2);
+        assert_eq!(super::lex("begin; select 1; end;", false).0.len(), 3);
     }
 
     #[test]
