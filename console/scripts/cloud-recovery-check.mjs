@@ -175,7 +175,9 @@ try {
     await check(data);
     await expect(page.getByText("Matches this cloud save")).toBeVisible();
     await expect(page.getByText(/1 public table · 1 snapshot$/)).toBeVisible();
-    await expect(page.getByText("review", { exact: true })).toBeVisible();
+    await expect(
+      page.locator("li").getByText("review", { exact: true }),
+    ).toBeVisible();
     await click("Daily backups with GitHub");
     await page
       .getByLabel("Backup repository", { exact: true })
@@ -263,6 +265,18 @@ try {
     await expect(page.getByText(/Choose a nonempty/)).toBeVisible();
     await unlock(encrypted, key);
     await expect(page.getByText("Ready to restore")).toBeVisible();
+    await click("Query backup locally");
+    await page.getByLabel("Backup branch").selectOption("review");
+    await click("Run locally");
+    await expect(
+      page.locator("details[open] td").filter({ hasText: /^42$/ }),
+    ).toBeVisible();
+    await page
+      .getByLabel("Backup SQL")
+      .fill("DELETE FROM cloud_test RETURNING id;");
+    await click("Run locally");
+    await expect(page.getByText(/review · DELETE 1/)).toBeVisible();
+    await click("Query backup locally");
     expect(uploads).toBe(0);
     expect(
       await page.evaluate(() => document.documentElement.scrollWidth),

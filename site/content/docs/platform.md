@@ -416,10 +416,16 @@ Run `mise run cloud-monitor check` to simulate failures and verify retries and r
 
 ### Restore from a downloaded backup
 
+**Check a backup without signing in.** Open [local recovery](/console/recovery) and select a trusted `.pga` or `.pga.age` file. For an encrypted backup, select the matching age key. Compare **Encrypted file SHA-256** with the digest from a scheduled export. **Database SHA-256** identifies the decrypted contents. Use **Export decrypted database** to take a plain copy to the CLI. Keep that file private.
+
+**Verify records before restoring.** Choose **Query backup locally** and select a branch. Run the suggested query or check a known record, order total or migration version. Each run uses a fresh copy and discards changes. Only the last result is shown, up to 100 rows. The page loads the SQL engine from PGArbor. The file, key and queries stay in your browser. Choose **Clear backup and results** when finished.
+
+**Restore to your account.**
+
 1. Save pending edits, then open [Projects](/console) → **Back up & verify**. Choose **Download new recovery key** or paste your existing public age recipient beginning with `age1`. A new key fills in the public recipient automatically. Move the private `.key` file to a separate secure location before downloading the backup. PGArbor cannot replace a lost key.
 2. Choose **Download encrypted backup**. Store the `.pga.age` file on another device. Its filename includes your project name and revision. For a plain database file, expand **Unencrypted export** instead.
-3. Under **Check backup locally**, select the backup, then select its key if prompted. The browser unlocks the file, opens every branch and counts tables and snapshots. It fetches the current cloud save for comparison. Look for **Matches this cloud save** and record the SHA-256 hash separately.
-4. To recover after deletion, sign in with an empty project slot and choose **Restore from backup**. Repeat the local check. Confirm the branch list and hash, then choose **Upload and restore**. The browser sends the decrypted database to PGArbor. The recovery key stays on your device. A project created in another tab blocks the restore.
+3. Under **Check backup locally**, select the backup, then select its key if prompted. The browser unlocks the file, opens every branch and counts tables and snapshots. It fetches the current cloud save for comparison. Look for **Matches this cloud save** and record the database SHA-256 hash separately.
+4. To recover after deletion, sign in with an empty project slot and choose **Restore from backup**. Repeat the local check and query an important record on each branch. Confirm the branch list and hash, then choose **Upload and restore**. The browser sends the decrypted database to PGArbor. The recovery key stays on your device. A project created in another tab blocks the restore.
 5. Wait for **Restored and verified against your backup**. PGArbor reads the restored file back and compares its hash. Open **Cloud SQL** and query known records on each important branch before resuming work.
 
 **Offline recovery.** To keep your key entirely outside the browser, use [age](https://github.com/FiloSottile/age) 1.4.0 to decrypt the download on a trusted computer. The output is unencrypted. Choose a new filename in a private directory.
