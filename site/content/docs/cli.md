@@ -209,7 +209,7 @@ statements and branch mutations, or `--create` to initialize a missing database 
 | `pgarbor_vector_search` | Run a read-only `pgvector` similarity search (`l2`/`cosine`/`ip`/`l1`) with optional `filter`, `iterative_scan` (`off`/`relaxed_order`/`strict_order`), and hybrid `bm25_score` + `rrf_score` reranking |
 | `pgarbor_branch_ephemeral_query` | Run SQL/DDL on a unique scratch branch, return results + schema diff, and always delete the scratch branch (refused in `--read-only` mode) |
 
-Verified in Wave 27 (`d68868ece`, PR `#423`; `tests/apps/orm_dropin_matrix.py` **13 / 13 PASS** incl. all 9 MCP
+Verified in Wave 28 (`5c05530ec`, PR `#427`; `tests/apps/orm_dropin_matrix.py` **13 / 13 PASS** incl. 9/9 MCP
 tools).
 
 Add PGArbor to Claude Code (`.mcp.json`) or Cursor (`.cursor/mcp.json`):
@@ -259,16 +259,32 @@ Supported parameters: `auto_explain.log_min_duration` (default `-1`), `auto_expl
 
 ## Built-in AI & JSON extensions
 
-Wave 27 (`d68868ece`, PR `#423`) ships **48 bundled extensions** including native Rust `pgvector 0.8.0` (dense
+Wave 28 (`5c05530ec`, PR `#427`) ships **48 bundled extensions** including native Rust `pgvector 0.8.0` (dense
 `vector`/`halfvec`/`sparsevec` plus binary-quantized `bit_hamming_ops` `<~>` and `bit_jaccard_ops` `<%>` HNSW/IVFFlat
 indexes, expression HNSW indexes, **7.03× faster** in-memory Algorithm 4 HNSW bulk build — `1,752.07 → 249.27 ms` on
 2,000×64-d cosine — and snapshot-keyed HNSW CSR cache + fast `f32` beam search — `search_avg` `1.498 → 0.233 ms/q`
 [`6.43×`], `warm_ef100` `0.079 ms/q` [`18.96×`], `warm_ef40` `0.059 ms/q`, kernel `37.6 µs/q`, `recall@10 = 1.0000`
-across all 5 metrics; Wave 27 `pgvector_hnsw_build_and_search` **251.62 ms**), zero-dep `pg_jsonschema 0.3.3` (Draft
+across all 5 metrics; Wave 28 `pgvector_hnsw_build_and_search` **269.52 ms**), zero-dep `pg_jsonschema 0.3.3` (Draft
 4/7/2020-12 validation and `CHECK` constraints), native zero-dep `amcheck 1.5` (`bt_index_check`,
 `bt_index_parent_check`, `gin_index_check`, `verify_heapam`), `pg_buffercache 1.6`, `pg_freespacemap 1.2/1.3`,
 `pg_visibility 1.2`, `pgstattuple 1.5`, `pgrowlocks 1.2`, `pg_prewarm 1.2`, `sslinfo 1.2`, and `isn` 13-digit types +
 `isn.weak`. See [Compatibility](/docs/compatibility/) for verified recall and suite results.
+
+## Benchmarks
+
+Run the reproducible head-to-head benchmark suite against a live PostgreSQL 18.7 server with `scripts/bench_vs_pg.py`.
+Pass `--durable` to also measure durable group-commit throughput (`commit_1c_durable`, `commit_8c_durable` at
+`fsync=on, synchronous_commit=on, full_page_writes=on`) alongside live `SHOW` durability disclosure without altering
+the default 14-benchmark suite.
+
+```sh
+python3 scripts/bench_vs_pg.py --pgarbor-bin ./target/release/pgarbor \
+  --pg-dsn postgresql://postgres:postgres@127.0.0.1:54321/postgres \
+  --durable
+```
+
+Wave 28 (`5c05530ec`, PR `#427`) `--durable` group commit (2-run median): **246.9 tps (1c) -> 1,968.8 tps (8c)**
+(**7.97× scaling**). See [Compatibility](/docs/compatibility/) for full head-to-head numbers.
 
 ## Dump and import
 
