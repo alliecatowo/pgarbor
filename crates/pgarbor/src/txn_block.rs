@@ -446,7 +446,11 @@ impl Session {
 
     /// Start a new explicit block with the given characteristics (`AND CHAIN`).
     fn start_chained(&mut self, opts: TxnOptions) -> Result<()> {
+        let query_start_us = self.handle.shared().activity_timestamps().1;
         let txn = self.db.engine().begin(&self.handle, &opts)?;
+        if let Some(ts) = query_start_us {
+            self.handle.shared().update_activity(|a| a.xact_start_us = Some(ts));
+        }
         self.guc.at_txn_start()?;
         self.txn = Some(txn);
         self.block = BlockState::InBlock;
@@ -475,6 +479,9 @@ impl Session {
             res?;
         } else {
             let opts = characteristics(&current);
+            // Preserve the transaction start timestamp established for the enclosing message
+            // (PG: `xactStartTimestamp` stays equal to `stmtStartTimestamp` for `BEGIN; ...`).
+            let saved_xact_start_us = self.handle.shared().xact_start_us();
             // Rolling back the empty implicit transaction first: `Txn::begin` sets the activity fields
             // that a rollback clears, so the new transaction must begin after it.
             let fresh = match current.rollback().and_then(|()| self.db.engine().begin(&self.handle, &opts)) {
@@ -487,6 +494,9 @@ impl Session {
                     return Err(e);
                 }
             };
+            if let Some(ts) = saved_xact_start_us {
+                self.handle.shared().update_activity(|a| a.xact_start_us = Some(ts));
+            }
             self.txn = Some(fresh);
             let res = match self.txn.as_mut() {
                 Some(t) => apply_modes(t, modes),
