@@ -6,6 +6,9 @@ import plans from "../../cloud/plans.json" with { type: "json" };
 
 const header =
   "day_utc,requests,project,preview,migration,github,editor,review,unclassified,storage_samples,mean_image_bytes,peak_image_bytes,timed_requests,sql_cpu_ms,sql_wall_ms,report_id";
+const expanded =
+  header +
+  ",transfer_full_day,sql_response_bytes,file_response_bytes,backup_response_bytes,monitor_response_bytes,api_response_bytes";
 const dayMs = 86400000;
 function check(ok, message = "Malformed usage CSV") {
   if (!ok) throw Error(message);
@@ -19,15 +22,16 @@ function count(text, max = Number.MAX_SAFE_INTEGER) {
 // reporting label. Reject additional columns, quoted cells or inferred types.
 function collect(text, reportId, month, now, days) {
   const lines = text.trimEnd().split(/\r?\n/);
+  const columns = lines.shift();
   check(
-    lines.shift() === header && lines.length === 31,
+    (columns === expanded || columns === header) && lines.length === 31,
     "Use a current 31-day account CSV",
   );
   let previous;
   for (const [index, line] of lines.entries()) {
     const row = line.split(",");
     check(
-      row.length === 16 && row[15] === reportId,
+      row.length === (columns === expanded ? 22 : 16) && row[15] === reportId,
       "Different account or invalid report ID",
     );
     const day = row[0],
@@ -62,11 +66,17 @@ function collect(text, reportId, month, now, days) {
     if (!timed) check(row[13] === "" && row[14] === "");
     const cpu = timed ? count(row[13], timed * 4294967295) : 0;
     if (timed) count(row[14], timed * 4294967295);
+    const measured =
+      columns === expanded && row.slice(16).some((v) => v !== "");
+    const full = measured && count(row[16], 1) === 1;
+    const bytes = measured
+      ? row.slice(17).reduce((n, v) => n + BigInt(count(v)), 0n)
+      : 0n;
     check(
       !days.has(day) || days.get(day).line === line,
       "Overlapping closed dates differ. Check for late timing receipts.",
     );
-    days.set(day, { requests, timed, samples, cpu, line });
+    days.set(day, { requests, timed, samples, cpu, line, full, bytes });
   }
 }
 
@@ -103,7 +113,12 @@ export function hostedShadow(evidence, exports, now = Date.now()) {
     "shared",
     "support",
   ]);
-  fields(evidence.observed, ["requests", "sql_cpu_ms"]);
+  const independent = evidence.observed?.response_bytes !== undefined;
+  fields(evidence.observed, [
+    "requests",
+    "sql_cpu_ms",
+    ...(independent ? ["response_bytes"] : []),
+  ]);
   const cash = allocatedCash(evidence);
   const days = new Map();
   for (const csv of exports) collect(csv, report_id, month, now, days);
@@ -115,7 +130,12 @@ export function hostedShadow(evidence, exports, now = Date.now()) {
     cpu = sum("cpu"),
     timed = sum("timed"),
     samples = sum("samples");
+  const responseBytes = [...days.values()].reduce((n, d) => n + d.bytes, 0n);
+  const fullDays = [...days.values()].filter((d) => d.full).length;
   const variance = {
+    response_bytes: independent
+      ? String(amount(evidence.observed.response_bytes) - responseBytes)
+      : null,
     requests: String(amount(evidence.observed.requests) - BigInt(requests)),
     sql_cpu_ms: String(amount(evidence.observed.sql_cpu_ms) - BigInt(cpu)),
   };
@@ -126,6 +146,9 @@ export function hostedShadow(evidence, exports, now = Date.now()) {
   if (samples !== expected * 24) blockers.push("incomplete_storage_sampling");
   if (variance.requests !== "0") blockers.push("request_variance");
   if (variance.sql_cpu_ms !== "0") blockers.push("cpu_variance");
+  if (fullDays !== expected) blockers.push("incomplete_transfer_days");
+  if (!independent) blockers.push("missing_transfer_observation");
+  else if (variance.response_bytes !== "0") blockers.push("transfer_variance");
   return {
     format: "pgarbor-hosted-shadow-v1",
     reference,
@@ -142,6 +165,8 @@ export function hostedShadow(evidence, exports, now = Date.now()) {
       timed_requests: timed,
       sql_cpu_ms: cpu,
       storage_samples: samples,
+      transfer_full_days: fullDays,
+      response_bytes: String(responseBytes),
     },
     variance,
     blockers,

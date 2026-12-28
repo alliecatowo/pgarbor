@@ -188,7 +188,7 @@ export async function verifyJob(
     return;
   }
 }
-export async function job(request, env, query) {
+export async function job(request, env, query, attribute) {
   const path = new URL(request.url).pathname;
   const preview = path === "/api/free/github/preview";
   const check = path === "/api/free/github/check";
@@ -265,6 +265,7 @@ export async function job(request, env, query) {
     db.prepare(consumeSQL).bind(proof.id, proof.expires, rule.id),
   ]);
   if (!receipt.results.length) return deny();
+  attribute?.(rule.owner);
   if (preview) {
     const name = "pr-" + input.number;
     if (importing) return storeImport(db, rule, name, input);

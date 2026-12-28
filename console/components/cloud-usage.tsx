@@ -20,6 +20,15 @@ const scopes = {
   review: "Reviewing another preview",
   unclassified: "Earlier requests",
 };
+const channels = {
+  sql: "SQL results and errors",
+  file: "Database downloads",
+  backup: "Encrypted GitHub exports",
+  monitor: "Monitoring scrapes",
+  api: "Other account API",
+};
+type Channel = keyof typeof channels;
+const channelKeys = Object.keys(channels) as Channel[];
 const parts = {
   current_bytes: ["Current file", "bg-emerald-600"],
   history_bytes: ["Save history", "bg-sky-600"],
@@ -33,6 +42,8 @@ type Usage = {
   today: string;
   report_id: string;
   since: string;
+  transfer_start?: string;
+  transfers?: { day: string; scope: Channel; bytes: number }[];
   daily_limit: number;
   recorded_today: number;
   used: number;
@@ -69,6 +80,9 @@ function Report({ data }: { data: Usage }) {
       .toISOString()
       .slice(0, 10);
     const requests = data.requests.filter((r) => r.day === day);
+    const transfers = data.transfers?.filter((t) => t.day === day) ?? [];
+    const measured = Boolean(data.transfer_start && day >= data.transfer_start);
+    const responseBytes = transfers.reduce((sum, t) => sum + t.bytes, 0);
     const total = requests.reduce((n, r) => n + r.requests, 0);
     const sample = data.samples.find((s) => s.day === day);
     const timed = requests.reduce((n, r) => n + r.timed, 0);
@@ -82,6 +96,9 @@ function Report({ data }: { data: Usage }) {
       timed,
       cpu,
       wall,
+      transfers,
+      measured,
+      responseBytes,
       covered: day >= data.since,
     };
   });
@@ -100,6 +117,8 @@ function Report({ data }: { data: Usage }) {
         "sql_cpu_ms",
         "sql_wall_ms",
         "report_id",
+        "transfer_full_day",
+        ...channelKeys.map((k) => k + "_response_bytes"),
       ],
       ...days.map((d) => [
         d.day,
@@ -116,6 +135,14 @@ function Report({ data }: { data: Usage }) {
         d.timed ? d.cpu : "",
         d.timed ? d.wall : "",
         data.report_id,
+        d.measured
+          ? Number(d.day !== data.transfer_start && d.day !== today)
+          : "",
+        ...channelKeys.map((k) =>
+          d.measured
+            ? (d.transfers.find((t) => t.scope === k)?.bytes ?? 0)
+            : "",
+        ),
       ]),
     ];
     const a = document.createElement("a");
@@ -232,6 +259,29 @@ function Report({ data }: { data: Usage }) {
               <span>{r.requests}</span>
             </div>
           ))}
+          {focus.measured && (
+            <div className="mt-3 border-t pt-2">
+              <div className="flex justify-between gap-2 flex-wrap">
+                <strong>Response data</strong>
+                <span>{size(focus.responseBytes)}</span>
+              </div>
+              {focus.transfers.map((t) => (
+                <div
+                  key={t.scope}
+                  className="flex justify-between gap-2 text-xs mt-1"
+                >
+                  <span>{channels[t.scope]}</span>
+                  <span className="tabular-nums">{size(t.bytes)}</span>
+                </div>
+              ))}
+              <small className="block mt-2 text-muted-foreground">
+                Before compression. Updates can arrive late.
+                {focus.day === data.transfer_start || focus.day === today
+                  ? " Partial day."
+                  : ""}
+              </small>
+            </div>
+          )}
           {focus.total > 0 && (
             <div className="mt-3 border-t pt-2">
               <div className="flex flex-wrap justify-between gap-1">

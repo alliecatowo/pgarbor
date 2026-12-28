@@ -47,6 +47,11 @@ function render(info, events) {
       "Unix time of the latest workflow upload confirmation.",
       info.backup_confirmed,
     );
+  gauge(
+    "response_bytes_today",
+    "Prepared account response body bytes today UTC before compression.",
+    info.response_bytes,
+  );
   gauge("file_bytes", "Current project file size in bytes.", info.bytes);
   gauge(
     "retained_image_bytes",
@@ -121,7 +126,7 @@ function render(info, events) {
     );
   return lines.join("\n") + "\n";
 }
-export async function scrape(request, db) {
+export async function scrape(request, db, attribute) {
   if (
     request.method !== "GET" ||
     request.headers.has("cookie") ||
@@ -136,7 +141,7 @@ export async function scrape(request, db) {
   const [access, project, events] = await db.batch([
     sql(`UPDATE metrics_key SET last_read=unixepoch() WHERE digest=? AND expires>unixepoch()
          AND (last_read IS NULL OR last_read<=unixepoch()-15) RETURNING id`),
-    sql(`SELECT unixepoch() AS now,k.expires,i.current_bytes AS bytes,${totalImages} AS retained,i.preview_bytes,i.staged_bytes,
+    sql(`SELECT unixepoch() AS now,k.owner,k.expires,(SELECT coalesce(sum(bytes),0) FROM response_meter WHERE owner=k.owner AND day=date('now')) AS response_bytes,i.current_bytes AS bytes,${totalImages} AS retained,i.preview_bytes,i.staged_bytes,
           b.owner IS NOT NULL AS backup_configured,coalesce(b.overdue,0) AS backup_overdue,
           coalesce(b.stalled,0) AS backup_stalled,b.expires AS backup_expires,b.confirmed AS backup_confirmed,
           coalesce((SELECT used FROM query_budget WHERE owner=w.owner AND day=date('now')),0) AS used,
@@ -154,6 +159,7 @@ export async function scrape(request, db) {
       status: 429,
       headers: { "retry-after": "15" },
     });
+  attribute?.(info.owner);
   return new Response(render(info, events.results), {
     headers: {
       "content-type": "text/plain; version=0.0.4; charset=utf-8",

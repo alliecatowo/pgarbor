@@ -1,13 +1,43 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import assert from "node:assert/strict";
 import { db, env } from "./cloud-test-db.mjs";
-import { usage, sampleUsage } from "../free/usage.mjs";
+import { usage, sampleUsage, recordResponse } from "../free/usage.mjs";
 import { reserveQuery } from "../free/budget.mjs";
 import meter from "../free/meter/tail.mjs";
 import { cloudQuery } from "../free/query.mjs";
 
 const report = async (id) => (await usage(env.DB, id)).json();
 const { today } = await report("alice");
+for (const [path, body] of [
+  ["/sql", "£"],
+  ["/teams/query", "😀"],
+  ["/previews/migrate", "A"],
+  ["/metrics", "hi"],
+  ["/github/backup", new Uint8Array(1024)],
+  ["/workspace", new Uint8Array(256)],
+  ["/usage", "{}"],
+]) {
+  const binary = typeof body !== "string";
+  const res = new Response(
+    body,
+    binary ? { headers: { "content-type": "application/octet-stream" } } : {},
+  );
+  await recordResponse(env.DB, "alice", path, res);
+  assert.equal(
+    (await res.arrayBuffer()).byteLength,
+    binary ? body.length : Buffer.byteLength(body),
+  );
+}
+const metered = await report("alice");
+assert.equal(metered.transfer_start, today);
+assert.deepEqual(
+  Object.fromEntries(metered.transfers.map((t) => [t.scope, t.bytes])),
+  { sql: 7, monitor: 2, backup: 1024, file: 256, api: 2 },
+);
+assert.deepEqual((await report("bob")).transfers, []);
+db.exec(
+  "INSERT INTO response_meter VALUES('alice',date('now','-31 days'),'file',50)",
+);
 const yesterday = db.prepare("SELECT date('now','-1 day') AS day").get().day;
 db.exec(`
 INSERT INTO workspace(owner,name,revision,image) VALUES('alice','Confidential',1,zeroblob(200)),('bob','Other',1,zeroblob(11));
@@ -100,6 +130,11 @@ INSERT INTO request_meter(owner,day,scope,units) VALUES('alice',date('now','-31 
 DELETE FROM workspace WHERE owner='alice';`);
 await sampleUsage(env.DB);
 assert.equal((await report("alice")).storage, null);
+assert.equal(
+  db.prepare("SELECT count(*) n FROM response_meter WHERE owner='alice'").get()
+    .n,
+  5,
+);
 assert.equal((await report("alice")).used, 2);
 assert.equal(
   db.prepare("SELECT count(*) AS n FROM image_sample WHERE owner='alice'").get()
@@ -114,9 +149,11 @@ assert.equal(
 );
 db.exec("DELETE FROM user WHERE id='alice'");
 await meter.tail([event], env);
+await recordResponse(env.DB, "alice", "/sql", new Response("late"));
 assert.equal(db.prepare("SELECT count(*) n FROM sql_timing").get().n, 0);
 for (const table of [
   "meter_start",
+  "response_meter",
   "image_sample",
   "request_meter",
   "query_budget",

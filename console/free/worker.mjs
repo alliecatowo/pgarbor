@@ -5,7 +5,7 @@ import {
   workplaceLogin,
   workplaceSession,
 } from "./workplace.mjs";
-import { sampleUsage, usage } from "./usage.mjs";
+import { sampleUsage, usage, recordResponse } from "./usage.mjs";
 import { imports } from "./imports.mjs";
 import { plan } from "./plans.mjs";
 import { previews, sweep } from "./previews.mjs";
@@ -37,7 +37,7 @@ const endpoints = new Set([
   "POST /passkey/delete-passkey",
 ]);
 
-async function handle(request, env) {
+async function handle(request, env, attribute) {
   const key = request.headers.get("x-pgarbor-gateway");
   if (
     !env.AUTH_SECRET ||
@@ -67,10 +67,10 @@ async function handle(request, env) {
   const ip = headers.get("x-pgarbor-client") || "unknown";
   if (env.REQUESTS && !(await env.REQUESTS.limit({ key: ip })).success)
     return reject(429);
-  if (path === "/metrics") return scrape(request, env.DB);
-  if (path === "/sql") return appQuery(request, env, cloudQuery);
-  if (path === "/github/backup") return exportBackup(request, env);
-  if (workflow) return job(request, env, cloudQuery);
+  if (path === "/metrics") return scrape(request, env.DB, attribute);
+  if (path === "/sql") return appQuery(request, env, cloudQuery, attribute);
+  if (path === "/github/backup") return exportBackup(request, env, attribute);
+  if (workflow) return job(request, env, cloudQuery, attribute);
   const providers = registry(env);
   const sso = /^\/(login|callback)\/(sso-[a-z-]+)$/.exec(path);
   const provider = providers.get(sso?.[2]);
@@ -231,6 +231,7 @@ async function handle(request, env) {
       return reject(204);
     }
   }
+  attribute(owner);
   if (path === "/me" && request.method === "GET") {
     const [current, history, pending] = await env.DB.batch([
       env.DB.prepare(
@@ -495,9 +496,21 @@ const worker = {
     await sweep(env.DB);
     await sampleUsage(env.DB);
   },
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     try {
-      return await handle(request, env);
+      let owner;
+      const response = await handle(request, env, (id) => {
+        owner = id;
+      });
+      if (owner && response.body && (response.ok || response.status === 422)) {
+        const path = new URL(request.url).pathname.slice(base.length);
+        const recording = recordResponse(env.DB, owner, path, response).catch(
+          () => console.warn("pgarbor:response-meter:missed"),
+        );
+        if (ctx?.waitUntil) ctx.waitUntil(recording);
+        else await recording;
+      }
+      return response;
     } catch {
       return reject(500);
     }
