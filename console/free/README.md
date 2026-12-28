@@ -77,3 +77,9 @@ mise exec -- wrangler dev --local -c wrangler.jsonc -c compute/wrangler.jsonc --
 ```
 
 From the repository root set PGARBOR_FREE_WORKER=http://127.0.0.1:8792 and PGARBOR_FREE_GATEWAY to the local GATEWAY, then run `mise run site dev`. Open localhost, not the numeric address. In a third terminal run `mise exec -- node console/scripts/free-check.mjs`. The browser test creates two disposable accounts and tests password and passkey login, private branch persistence, isolation, conflicting saves and deletion. Never use real customer accounts for this test.
+
+### Hosted metrics
+
+Apply D1 migration 0009 before deploying the gateway and Next.js routes. Keep the scrape endpoint behind the gateway and disable caching. Only token digests are persisted. Treat metrics as private account data. The [collector pack](../ops/hosted) targets one project per stack. The owner can issue two read-only tokens for rotation.
+
+Run `mise exec -- node console/scripts/metrics-policy-check.mjs` from the repository root. The browser check `mise exec -- node console/scripts/cloud-metrics-check.mjs http://localhost:8149` needs the local gateway, site and Chrome. Use https://pgarbor.vercel.app with `--stack` to also test production with an isolated Docker Compose project and Grafana on loopback port 3039. This creates and deletes two disposable accounts.

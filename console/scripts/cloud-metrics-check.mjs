@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { chromium, expect } from "@playwright/test";
+import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import init, {
+  exec,
+  fork_branch,
+  save_image,
+} from "../../demo/web/pkg/pgarbor_wasm.js";
+const baseURL = process.argv[2] || "http://localhost:8149";
+if (!["http://localhost:8149", "https://pgarbor.vercel.app"].includes(baseURL))
+  throw Error("Unexpected host");
+await init({
+  module_or_path: readFileSync(
+    new URL("../../demo/web/pkg/pgarbor_wasm_bg.wasm", import.meta.url),
+  ),
+});
+expect(
+  JSON.parse(
+    exec("CREATE TABLE cloud_test(id int); INSERT INTO cloud_test VALUES (41)"),
+  ).ok,
+).toBe(true);
+expect(JSON.parse(fork_branch("review", "main")).ok).toBe(true);
+const browser = await chromium.launch({ channel: "chrome" });
+const password = randomBytes(18).toString("hex");
+const origin = { origin: baseURL };
+const clients = [];
+try {
+  async function signup() {
+    const ctx = await browser.newContext({
+      baseURL,
+      viewport: { width: 390, height: 844 },
+    });
+    const api = ctx.request;
+    const signup = await api.post("/api/free/sign-up/email", {
+      headers: origin,
+      data: { username: "sql" + randomBytes(7).toString("hex"), password },
+    });
+    expect(signup.ok()).toBe(true);
+    clients.push(ctx);
+    const { owner } = await (await api.get("/api/free/me")).json();
+    const headers = {
+      ...origin,
+      "x-workspace-owner": owner,
+      "x-revision": "0",
+      "x-project-name": "Orchard",
+    };
+    const saved = await api.put("/api/free/workspace", {
+      headers,
+      data: Buffer.from(save_image()),
+    });
+    expect(saved.status()).toBe(204);
+    headers["x-revision"] = saved.headers()["x-revision"];
+    return { ctx, api, headers };
+  }
+  const { ctx, api, headers } = await signup();
+  const other = await signup();
+  const page = await ctx.newPage();
+  page.setDefaultTimeout(15000);
+  page.on("dialog", (d) => d.accept());
+  await page.goto("/console");
+  const click = (name) =>
+    page.getByRole("button", { name, exact: true }).click();
+  await click("Activity");
+  await click("Connect monitoring");
+  await page.getByLabel("Monitoring password").fill(password);
+  await click("Create metrics token");
+  const token = await page.getByLabel("New metrics token").inputValue();
+  expect(
+    await page
+      .getByRole("dialog")
+      .evaluate((d) => d.scrollWidth <= d.clientWidth + 1),
+  ).toBe(true);
+  const path = "/api/free/metrics";
+  const access = path + "/access";
+  const read = (value) =>
+    fetch(baseURL + path, {
+      headers: { authorization: "Bearer " + value },
+      redirect: "error",
+    });
+  expect((await api.get(path)).status()).toBe(403);
+  const res = await read(token);
+  expect(res.status).toBe(200);
+  expect(res.headers.get("cache-control")).toContain("no-store");
+  const output = await res.text();
+  for (const secret of [
+    token,
+    headers["x-workspace-owner"],
+    "Orchard",
+    "cloud_test",
+  ])
+    expect(output.includes(secret)).toBe(false);
+  expect(output).toContain(
+    "pgarbor_cloud_file_bytes " + save_image().length + "\n",
+  );
+  expect((await read(token)).status).toBe(429);
+  const { keys } = await (await api.get(access, { headers })).json();
+  expect(keys[0].last_read).toBeTruthy();
+  expect(
+    (
+      await other.api.delete(access, {
+        headers: other.headers,
+        data: { id: keys[0].id },
+      })
+    ).status(),
+  ).toBe(404);
+  const second = await api.post(access, { headers, data: { password } });
+  expect(second.status()).toBe(200);
+  const rotated = (await second.json()).token;
+  expect(
+    (await api.post(access, { headers, data: { password } })).status(),
+  ).toBe(409);
+  await click("Done");
+  await click("Revoke");
+  await expect(page.getByRole("button", { name: "Revoke" })).toHaveCount(0);
+  expect((await read(token)).status).toBe(401);
+  if (process.argv.includes("--stack")) {
+    expect(baseURL).toBe("https://pgarbor.vercel.app");
+    await (await import("./metrics-stack.mjs")).check(rotated);
+  } else expect((await read(rotated)).status).toBe(200);
+  expect((await api.delete("/api/free/workspace", { headers })).status()).toBe(
+    204,
+  );
+  expect((await read(rotated)).status).toBe(401);
+  console.log(
+    "Monitoring disclosure, isolation, rotation, revocation and deletion passed",
+  );
+} finally {
+  try {
+    for (const ctx of clients) {
+      const result = await ctx.request.post("/api/free/delete-user", {
+        headers: origin,
+        data: { password },
+      });
+      console.log("Test account deletion", result.status());
+      expect(result.ok()).toBe(true);
+    }
+  } finally {
+    await browser.close();
+  }
+}

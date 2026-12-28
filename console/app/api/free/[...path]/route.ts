@@ -11,9 +11,10 @@ async function handle(request: Request) {
     request.method === "GET" &&
     /^\/api\/free\/callback\/(github|sso-[a-z-]+)$/.test(url.pathname);
   const job = url.pathname === "/api/free/github/query";
+  const metrics = url.pathname === "/api/free/metrics";
   if (
-    job &&
-    (request.method !== "POST" ||
+    (job || metrics) &&
+    (request.method !== (metrics ? "GET" : "POST") ||
       request.headers.has("cookie") ||
       request.headers.has("origin") ||
       url.search)
@@ -43,8 +44,10 @@ async function handle(request: Request) {
     const value = request.headers.get(name);
     if (value) headers.set(name, value);
   }
-  if (job) {
+  if (job || metrics) {
     const bearer = request.headers.get("authorization");
+    if (metrics && !/^Bearer pgam_[a-f0-9]{64}$/.test(bearer ?? ""))
+      return empty(401);
     if (!bearer?.startsWith("Bearer ") || bearer.length > 16384)
       return empty(403);
     headers.set("authorization", bearer);

@@ -2,6 +2,7 @@
 "use client";
 import { useState } from "react";
 import { Activity, RefreshCw, Download } from "lucide-react";
+import MetricsAccess from "./metrics-access";
 import { Button } from "./ui/button";
 import {
   Dialog,
@@ -47,7 +48,9 @@ const issue = (event: Event) =>
 export default function CloudActivity({
   owner,
   disabled,
+  revision,
 }: {
+  revision: number;
   owner: string;
   disabled: boolean;
 }) {
@@ -286,6 +289,7 @@ export default function CloudActivity({
               </p>
             </>
           )}
+          {open && <MetricsAccess owner={owner} revision={revision} />}
           <div className="flex flex-wrap justify-end gap-2">
             <Button variant="outline" onClick={refresh} disabled={busy}>
               <RefreshCw />
