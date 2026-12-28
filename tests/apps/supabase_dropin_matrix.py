@@ -936,6 +936,66 @@ def run_pgvector_ai_checks(runner: Runner, pgarbor_dsn: str) -> None:
 
     runner.run("ai_pgvector", "typmod_hnsw_options_and_rrf", check_vector_typmod_hnsw_opts_and_rrf)
 
+    def check_bit_quantized_halfvec_and_sparsevec() -> str:
+        with psycopg.connect(pgarbor_dsn) as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
+                    cur.execute(f"DROP TABLE IF EXISTS {TEST_SCHEMA}.bq_items CASCADE")
+                    cur.execute(
+                        f"CREATE TABLE {TEST_SCHEMA}.bq_items ("
+                        f"  id int PRIMARY KEY, b bit(8), h halfvec(3), sv sparsevec(5)"
+                        f")"
+                    )
+                    cur.execute(
+                        f"INSERT INTO {TEST_SCHEMA}.bq_items VALUES "
+                        f"(1, B'11110000', '[1,0,0]', '{{1:1,2:0.5}}/5'), "
+                        f"(2, B'11100000', '[0.9,0.2,0]', '{{1:0.9,2:0.6}}/5'), "
+                        f"(3, B'00001111', '[0,1,0]', '{{4:1,5:1}}/5'), "
+                        f"(4, B'00110011', '[0,0,1]', '{{3:2}}/5')"
+                    )
+                    cur.execute(
+                        f"CREATE INDEX bq_items_bit_hnsw ON {TEST_SCHEMA}.bq_items "
+                        f"USING hnsw (b bit_hamming_ops) WITH (m = 4, ef_construction = 16)"
+                    )
+                    cur.execute(
+                        f"CREATE INDEX bq_items_bit_ivf ON {TEST_SCHEMA}.bq_items "
+                        f"USING ivfflat (b bit_jaccard_ops) WITH (lists = 2)"
+                    )
+                    cur.execute(
+                        f"CREATE INDEX bq_items_hv_hnsw ON {TEST_SCHEMA}.bq_items "
+                        f"USING hnsw (h halfvec_cosine_ops) WITH (m = 4, ef_construction = 16)"
+                    )
+                    cur.execute(
+                        f"CREATE INDEX bq_items_sv_hnsw ON {TEST_SCHEMA}.bq_items "
+                        f"USING hnsw (sv sparsevec_l2_ops) WITH (m = 4, ef_construction = 16)"
+                    )
+                    cur.execute("SET LOCAL hnsw.ef_search = 16")
+                    cur.execute("SET LOCAL ivfflat.probes = 2")
+                    cur.execute(
+                        f"SELECT id FROM {TEST_SCHEMA}.bq_items ORDER BY b <~> B'11110000' LIMIT 2"
+                    )
+                    assert [r[0] for r in cur.fetchall()] == [1, 2], "bit_hamming_ops top-2 mismatch"
+                    cur.execute(
+                        f"SELECT id FROM {TEST_SCHEMA}.bq_items ORDER BY b <%> B'11110000' LIMIT 2"
+                    )
+                    assert [r[0] for r in cur.fetchall()] == [1, 2], "bit_jaccard_ops top-2 mismatch"
+                    cur.execute(
+                        f"SELECT id FROM {TEST_SCHEMA}.bq_items ORDER BY h <=> '[1,0,0]'::halfvec LIMIT 1"
+                    )
+                    assert cur.fetchone() == (1,), "halfvec_cosine_ops top-1 mismatch"
+                    cur.execute(
+                        f"SELECT id FROM {TEST_SCHEMA}.bq_items ORDER BY sv <-> '{{1:1,2:0.5}}/5'::sparsevec LIMIT 1"
+                    )
+                    assert cur.fetchone() == (1,), "sparsevec_l2_ops top-1 mismatch"
+                conn.rollback()
+            except Exception:
+                conn.rollback()
+                raise
+        return "bit_hamming_ops/bit_jaccard_ops (HNSW+IVFFlat) + halfvec + sparsevec OK"
+
+    runner.run("ai_pgvector", "bit_quantized_halfvec_and_sparsevec_indexes", check_bit_quantized_halfvec_and_sparsevec)
+
 
 def run_supabase_platform_extensions(runner: Runner, pgarbor_dsn: str) -> None:
     """Verify PGArbor built-in Supabase extensions: pgjwt, supabase_vault, pg_cron, pg_net."""
@@ -1067,6 +1127,52 @@ def run_supabase_platform_extensions(runner: Runner, pgarbor_dsn: str) -> None:
         return "pg_net 0.14.0 http_get/http_post/http_delete/http_collect_response OK"
 
     runner.run("supabase_ext", "pg_net", check_pg_net)
+
+    def check_pg_jsonschema() -> str:
+        with psycopg.connect(pgarbor_dsn) as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("CREATE EXTENSION IF NOT EXISTS pg_jsonschema")
+                    cur.execute("SELECT extversion FROM pg_extension WHERE extname = 'pg_jsonschema'")
+                    assert cur.fetchone() == ("0.3.3",), "unexpected pg_jsonschema version"
+                    schema = (
+                        '{"$defs":{"tag":{"type":"string","minLength":1}},'
+                        '"type":"object","required":["email"],'
+                        '"properties":{"email":{"type":"string","pattern":"@"},'
+                        '"tags":{"type":"array","items":{"$ref":"#/$defs/tag"},"uniqueItems":true},'
+                        '"tuple":{"type":"array","prefixItems":[{"type":"integer"},{"type":"string"}],"items":false}},'
+                        '"additionalProperties":false}'
+                    )
+                    cur.execute("SELECT json_matches_schema(%s::json, %s::json)", (schema, '{"email":"a@b.co","tags":["ai","db"],"tuple":[1,"ok"]}'))
+                    assert cur.fetchone() == (True,), "valid JSON should match schema"
+                    cur.execute("SELECT jsonb_matches_schema(%s::json, %s::jsonb)", (schema, '{"email":"a@b.co","tags":["ai","ai"]}'))
+                    assert cur.fetchone() == (False,), "duplicate uniqueItems must fail"
+                    cur.execute(f"DROP TABLE IF EXISTS {TEST_SCHEMA}.js_profiles CASCADE")
+                    cur.execute(
+                        f"CREATE TABLE {TEST_SCHEMA}.js_profiles ("
+                        f"  id int PRIMARY KEY, "
+                        f"  meta jsonb NOT NULL CHECK (jsonb_matches_schema('{schema}', meta))"
+                        f")"
+                    )
+                    cur.execute(
+                        f"INSERT INTO {TEST_SCHEMA}.js_profiles VALUES (1, '{{\"email\":\"ok@example.com\"}}'::jsonb)"
+                    )
+                    chk_failed = False
+                    try:
+                        with conn.transaction():
+                            cur.execute(
+                                f"INSERT INTO {TEST_SCHEMA}.js_profiles VALUES (2, '{{\"bad\":true}}'::jsonb)"
+                            )
+                    except psycopg.errors.CheckViolation:
+                        chk_failed = True
+                    assert chk_failed, "CHECK (jsonb_matches_schema(...)) must reject invalid row with 23514"
+                conn.rollback()
+            except Exception:
+                conn.rollback()
+                raise
+        return "pg_jsonschema 0.3.3 json/jsonb + $defs/$ref + prefixItems + CHECK 23514 OK"
+
+    runner.run("supabase_ext", "pg_jsonschema", check_pg_jsonschema)
 
 
 def _wire_recv_exact(sock: socket.socket, n: int) -> bytes:
