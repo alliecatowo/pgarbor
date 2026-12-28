@@ -112,6 +112,7 @@ pub(crate) fn nulled_within(item: &FromItem, rt: u32) -> Option<bool> {
 pub(crate) fn register(st: &mut PlannerState, entries: &[RangeEntry]) -> Result<()> {
     let level = st.current_level();
     let mut one_rows = false;
+    let mut sublink_phvs: Vec<(u32, i16, BoundExpr)> = Vec::new();
     for (rt, entry) in (1u32..).zip(entries) {
         let RangeKind::Computed { exprs, members } = &entry.kind else { continue };
         if exprs.is_empty() {
@@ -121,13 +122,141 @@ pub(crate) fn register(st: &mut PlannerState, entries: &[RangeEntry]) -> Result<
         let mut simple = Vec::with_capacity(exprs.len());
         for (attnum, e) in exprs {
             let e = crate::simplify::simplify_expr(st, e.clone())?;
+            if e.contains_sublink() {
+                sublink_phvs.push((rt, *attnum, e.clone()));
+            }
             simple.push((*attnum, crate::subplan::process_sublinks(st, e)?));
         }
         st.computed.insert((level, rt), Rc::new(Computed { exprs: simple, members: members.clone() }));
     }
+    if !sublink_phvs.is_empty() {
+        preprocess_subquery_phvs(st, entries, &sublink_phvs)?;
+    }
     if one_rows {
         st.has_one_rows = true;
         crate::one_row::note_readers(st, entries)?;
+    }
+    Ok(())
+}
+
+/// PG `preprocess_subquery_phvs` (`planner.c:1560`): preprocess copies of this level's PHVs
+/// containing `SubLink`s that were pushed down into unmerged subqueries. The extra `InitPlan`
+/// stays attached at this query level even though references resolve to the original PHV's slot.
+fn preprocess_subquery_phvs(
+    st: &mut PlannerState,
+    entries: &[RangeEntry],
+    phvs: &[(u32, i16, BoundExpr)],
+) -> Result<()> {
+    fn walk_expr_phvs(
+        st: &mut PlannerState,
+        e: &BoundExpr,
+        depth: u32,
+        phvs: &[(u32, i16, BoundExpr)],
+    ) -> Result<()> {
+        if let ExprKind::Column(c) = &e.kind {
+            if c.levels_up == depth {
+                if let Some((_, _, raw)) = phvs.iter().find(|(rt, att, _)| *rt == c.rt_index && *att == c.attnum) {
+                    let _ = crate::subplan::process_sublinks(st, raw.clone())?;
+                }
+            }
+            return Ok(());
+        }
+        if let ExprKind::SubLink(sl) = &e.kind {
+            if let Some(test) = &sl.test {
+                walk_expr_phvs(st, test, depth, phvs)?;
+            }
+            walk_query_phvs(st, &sl.subquery, depth + 1, phvs)?;
+            return Ok(());
+        }
+        let mut children = Vec::new();
+        e.for_each_child(&mut |ch| children.push(ch));
+        for ch in children {
+            walk_expr_phvs(st, ch, depth, phvs)?;
+        }
+        Ok(())
+    }
+
+    fn walk_from_phvs(
+        st: &mut PlannerState,
+        item: &FromItem,
+        depth: u32,
+        phvs: &[(u32, i16, BoundExpr)],
+    ) -> Result<()> {
+        if let FromItem::Join(j) = item {
+            walk_from_phvs(st, &j.left, depth, phvs)?;
+            walk_from_phvs(st, &j.right, depth, phvs)?;
+            if let Some(q) = &j.quals {
+                walk_expr_phvs(st, q, depth, phvs)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_query_phvs(
+        st: &mut PlannerState,
+        q: &pgarbor_sql::ir::BoundQuery,
+        depth: u32,
+        phvs: &[(u32, i16, BoundExpr)],
+    ) -> Result<()> {
+        pgarbor_common::stack::check()?;
+        match &q.body {
+            pgarbor_sql::ir::QueryBody::Select(sel) => {
+                for entry in &sel.range_table {
+                    match &entry.kind {
+                        RangeKind::Subquery { query } => walk_query_phvs(st, query, depth + 1, phvs)?,
+                        RangeKind::Function { funcs, .. } => {
+                            for f in funcs {
+                                walk_expr_phvs(st, &f.expr, depth, phvs)?;
+                            }
+                        }
+                        RangeKind::Values { values } => {
+                            for row in &values.rows {
+                                for e in row {
+                                    walk_expr_phvs(st, e, depth, phvs)?;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for item in &sel.from {
+                    walk_from_phvs(st, item, depth, phvs)?;
+                }
+                for te in &sel.target_list {
+                    walk_expr_phvs(st, &te.expr, depth, phvs)?;
+                }
+                if let Some(w) = &sel.where_ {
+                    walk_expr_phvs(st, w, depth, phvs)?;
+                }
+                if let Some(h) = &sel.having {
+                    walk_expr_phvs(st, h, depth, phvs)?;
+                }
+            }
+            pgarbor_sql::ir::QueryBody::Values(values) => {
+                for row in &values.rows {
+                    for e in row {
+                        walk_expr_phvs(st, e, depth, phvs)?;
+                    }
+                }
+            }
+            pgarbor_sql::ir::QueryBody::SetOp(setop) => {
+                walk_query_phvs(st, &setop.left, depth, phvs)?;
+                walk_query_phvs(st, &setop.right, depth, phvs)?;
+            }
+        }
+        if let Some(limit) = &q.limit {
+            walk_expr_phvs(st, limit, depth, phvs)?;
+        }
+        if let Some(offset) = &q.offset {
+            walk_expr_phvs(st, offset, depth, phvs)?;
+        }
+        Ok(())
+    }
+
+    for entry in entries {
+        if let RangeKind::Subquery { query } = &entry.kind {
+            walk_query_phvs(st, query, 1, phvs)?;
+        }
     }
     Ok(())
 }

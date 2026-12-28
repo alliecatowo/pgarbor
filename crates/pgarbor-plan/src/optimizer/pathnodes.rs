@@ -187,6 +187,8 @@ pub(crate) struct RelOptInfo {
     /// Expressions of each partition key, and those that an outer join can make NULL.
     pub partexprs: Vec<Vec<BoundExpr>>,
     pub nullable_partexprs: Vec<Vec<BoundExpr>>,
+    /// PG `reltarget->exprs` column order: `needed_order` for base rels, `outer ++ inner` on first `build_join_rel`.
+    pub target_order: Vec<(u32, i16)>,
 }
 
 /// What an `Append` over a base rel has to know (PG `append_rel_list`).

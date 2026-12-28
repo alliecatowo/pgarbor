@@ -58,6 +58,7 @@ impl RelOptInfo {
             part_side: None,
             partexprs: Vec::new(),
             nullable_partexprs: Vec::new(),
+            target_order: Vec::new(),
         }
     }
 }
@@ -145,6 +146,13 @@ impl PlannerInfo {
             computed_safe &= crate::parallel::is_parallel_safe(st, &c.expr);
         }
         joinrel.has_eclass_joins = self.p.classes_leave(joinrelids);
+        let mut target_order = Vec::with_capacity(outer.target_order.len() + inner.target_order.len());
+        for &col in outer.target_order.iter().chain(&inner.target_order) {
+            if !target_order.contains(&col) {
+                target_order.push(col);
+            }
+        }
+        joinrel.target_order = target_order;
         joinrel.consider_parallel = inner.consider_parallel
             && outer.consider_parallel
             && computed_safe

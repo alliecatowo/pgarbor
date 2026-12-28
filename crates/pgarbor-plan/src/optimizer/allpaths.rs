@@ -51,6 +51,7 @@ impl PlannerInfo {
                 rel.rel_parallel_workers = crate::parallel::table_in_worker(st, table.oid).1;
             }
             rel.consider_parallel = self.rel_consider_parallel(st, id);
+            rel.target_order = self.p.needed_order.iter().copied().filter(|&(e, _)| e == id).collect();
             let rel = self.add_rel(rel);
             self.join_rel_hash.insert(relids, rel);
         }
