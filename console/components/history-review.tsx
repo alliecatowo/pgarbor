@@ -76,7 +76,12 @@ function Comparison({
   previous,
   branch,
   select,
-}: Files & { branch: string; select: (name: string) => void }) {
+  children,
+}: Files & {
+  children?: React.ReactNode;
+  branch: string;
+  select: (name: string) => void;
+}) {
   const [pair, show] = useState<Pair>();
   const [error, fail] = useState(false);
   useEffect(() => {
@@ -175,6 +180,7 @@ function Comparison({
           </div>
         ))}
       </section>
+      {children}
     </>
   );
 }
@@ -183,8 +189,14 @@ export default function HistoryReview({
   head,
   source,
   close,
+  children,
   ...files
-}: Files & { head: number; source: number; close: () => void }) {
+}: Files & {
+  head: number;
+  source: number | null;
+  children?: React.ReactNode;
+  close: () => void;
+}) {
   const [branch, select] = useState("main");
   return (
     <Dialog
@@ -197,9 +209,10 @@ export default function HistoryReview({
         <DialogHeader>
           <DialogTitle>Preview restore</DialogTitle>
           <DialogDescription>
-            Current revision {head} → saved revision {source}. Restore replaces
-            every branch. This preview runs locally and leaves the project
-            unchanged.
+            Current revision {head} →{" "}
+            {source === null ? "local backup" : "saved revision " + source}.
+            Restore replaces every branch. This preview runs locally and leaves
+            the project unchanged.
           </DialogDescription>
         </DialogHeader>
         <Comparison
@@ -208,7 +221,9 @@ export default function HistoryReview({
           select={select}
           current={files.current}
           previous={files.previous}
-        />
+        >
+          {children}
+        </Comparison>
       </DialogContent>
     </Dialog>
   );

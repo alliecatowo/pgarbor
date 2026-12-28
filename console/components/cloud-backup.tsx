@@ -11,9 +11,10 @@ import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import type { Branch } from "./snapshots";
 
+const HistoryReview = dynamic(() => import("./history-review"));
 const BackupQuery = dynamic(() => import("./backup-query"));
 
-type Check = {
+export type Check = {
   filename: string;
   image: ArrayBuffer;
   hash: string;
@@ -116,6 +117,8 @@ type Props = {
       owner: string;
       revision: number;
       read: () => Promise<ArrayBuffer>;
+      projectName: string;
+      replace: (backup: Check) => Promise<void>;
     }
   | { source: null; restore?: (name: string, backup: Check) => Promise<void> }
 );
@@ -123,7 +126,11 @@ export default function CloudBackup(props: Props) {
   const restore = props.source === null ? props.restore : undefined;
   const local = props.source === null && !restore;
   const [checked, setChecked] = useState<Check>();
-  const [current, setCurrent] = useState<string>();
+  const [current, setCurrent] = useState<{
+    hash: string;
+    image: ArrayBuffer;
+  }>();
+  const [preview, showPreview] = useState(false);
   const [checking, setChecking] = useState(false);
   const [recipient, setRecipient] = useState("");
   const [locked, setLocked] = useState<File>();
@@ -145,7 +152,10 @@ export default function CloudBackup(props: Props) {
         if (key) result.encryptedHash = await digest(await file.arrayBuffer());
         setChecked(result);
         setLocked(undefined);
-        if (props.source !== null) setCurrent(await digest(await props.read()));
+        if (props.source !== null) {
+          const image = await props.read();
+          setCurrent({ image, hash: await digest(image) });
+        }
       } finally {
         setChecking(false);
       }
@@ -317,7 +327,7 @@ export default function CloudBackup(props: Props) {
                   ? "Ready to restore"
                   : !current
                     ? "Local check passed. Cloud match unconfirmed."
-                    : current === checked.hash
+                    : current.hash === checked.hash
                       ? "Matches this cloud save"
                       : "Different from this cloud save"}
             </strong>
@@ -348,6 +358,32 @@ export default function CloudBackup(props: Props) {
               </details>
             )}
             <BackupQuery image={checked.image} branches={checked.branches} />
+            {props.source !== null &&
+              current &&
+              current.hash !== checked.hash && (
+                <>
+                  <Button
+                    variant="outline"
+                    disabled={props.disabled}
+                    onClick={() => showPreview(true)}
+                  >
+                    Preview backup restore
+                  </Button>
+                  {preview && (
+                    <HistoryReview
+                      head={props.revision}
+                      source={null}
+                      current={current.image}
+                      previous={checked.image}
+                      close={() => {
+                        if (!props.disabled) showPreview(false);
+                      }}
+                    >
+                      <ReplaceBackup backup={checked} {...props} />
+                    </HistoryReview>
+                  )}
+                </>
+              )}
             {local && checked.encryptedHash && (
               <details>
                 <summary className="cursor-pointer">
@@ -399,5 +435,65 @@ export default function CloudBackup(props: Props) {
         )}
       </div>
     </details>
+  );
+}
+
+function ReplaceBackup({
+  backup,
+  projectName,
+  disabled,
+  perform,
+  replace,
+}: Extract<Props, { source: string }> & { backup: Check }) {
+  const [name, typeName] = useState("");
+  const [error, fail] = useState("");
+  return (
+    <section className="rounded-lg border border-destructive/40 p-3 grid gap-3 min-w-0 text-sm">
+      <strong className="break-all">
+        Replace {projectName} with {backup.filename}?
+      </strong>
+      <p>
+        This uploads the decrypted database. Your current save moves into
+        history and the oldest save may expire. Download any saves you need
+        first.
+      </p>
+      <p>
+        Active editors and integrations may access the restored data. Review
+        access before bringing back deleted records.
+      </p>
+      <label className="break-all">
+        Type {projectName} to confirm
+        <Input
+          autoComplete="off"
+          disabled={disabled}
+          value={name}
+          onChange={(e) => typeName(e.target.value)}
+        />
+      </label>
+      {error && <p role="alert">{error}</p>}
+      <Button
+        variant="destructive"
+        disabled={disabled || name !== projectName}
+        onClick={() =>
+          void perform(async () => {
+            fail("");
+            try {
+              await replace(backup);
+            } catch (e) {
+              typeName("");
+              fail(
+                e instanceof Error
+                  ? e.message
+                  : "Check Projects before trying again.",
+              );
+              // The dialog unmounts when the save advances, even if verification fails.
+              throw e;
+            }
+          })
+        }
+      >
+        {disabled ? "Restoring…" : "Replace all branches"}
+      </Button>
+    </section>
   );
 }

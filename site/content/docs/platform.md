@@ -643,13 +643,25 @@ The relay builds a fresh [Sentry envelope](https://develop.sentry.dev/sdk/founda
 4. To recover after deletion, sign in with an empty project slot and choose **Restore from backup**. Repeat the local check and query an important record on each branch. Confirm the branch list and hash, then choose **Upload and restore**. The browser sends the decrypted database to PGArbor. The recovery key stays on your device. A project created in another tab blocks the restore.
 5. Wait for **Restored and verified against your backup**. PGArbor reads the restored file back and compares its hash. Open **Cloud SQL** and query known records on each important branch before resuming work.
 
+#### Replace an existing project from a backup
+
+Use this when a change has already fallen out of the two previous saves. Keep the original backup until you verify the result.
+
+1. Download a separate copy of your current database and any history entries you need. Check active editors and [connected integrations](#pause-integrations-during-an-incident) before restoring records they could access.
+2. In **Projects → Back up & verify**, use **Check backup locally** with a trusted backup and its key if encrypted. When the bytes differ, choose **Preview backup restore**. A matching file needs no restore.
+3. Review the branches and snapshot names that would disappear or return. Select each shared branch to check row changes and the public schema. The preview runs locally and compares snapshot names only. Use **Query backup locally** to check important records.
+4. Type the exact project name and choose **Replace all branches**. This uploads the decrypted database. The key stays in the browser. If another save intervenes, refresh Projects and repeat the comparison.
+5. Wait for **Restored and verified against your backup**. This confirms the downloaded bytes match. Check the restored data with Cloud SQL. If verification fails, refresh Projects and check the current revision before retrying. The upload may have succeeded.
+
+To undo immediately, open **Save history** and restore the displaced revision. Another write can move it down the list or push it out of history.
+
 **Offline recovery.** To keep your key entirely outside the browser, use [age](https://github.com/FiloSottile/age) 1.4.0 to decrypt the download on a trusted computer. The output is unencrypted. Choose a new filename in a private directory.
 
 ```sh
 age -d -i recovery.key -o recovered.pga project-7.pga.age
 ```
 
-The file includes all branches and named snapshots up to the downloaded save, within the 1 MiB limit. Later writes, save history, editor checkpoints, previews, permissions and integrations are outside the backup. Opening the catalog does not validate every row or establish who created the file. Only open trusted files. For an existing project, use save history below or inspect your backup in the [local editor](/console?local=1).
+The file includes all branches and named snapshots up to the downloaded save, within the 1 MiB limit. Later writes, save history, editor checkpoints, previews, permissions and integrations are outside the backup. Opening the catalog does not validate every row or establish who created the file. Only open trusted files. For an existing project, preview the replacement above or inspect your backup in the [local editor](/console?local=1).
 
 ### Schedule daily backups
 

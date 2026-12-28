@@ -317,4 +317,82 @@ export async function checkHistory({ page, api, headers }) {
   console.log(
     "Restore preview checked schema, duplicate rows, snapshots, lost branches, isolation and stale revision rejection",
   );
+
+  const age = await import("age-encryption");
+  const identity = await age.generateIdentity();
+  const writer = new age.Encrypter();
+  writer.addRecipient(await age.identityToRecipient(identity));
+  const encrypted = Buffer.from(await writer.encrypt(original));
+  let writes = 0,
+    leaked = false;
+  page.on("request", (r) => {
+    if (r.method() === "PUT" && r.url().endsWith(workspace)) writes++;
+    if (r.postDataBuffer()?.includes(identity) || r.url().includes(identity))
+      leaked = true;
+  });
+  const replace = dialog.getByRole("button", { name: "Replace all branches" });
+  async function previewBackup() {
+    await page.reload();
+    await page.getByText("Back up & verify", { exact: true }).click();
+    await page.getByLabel("Check backup locally").setInputFiles({
+      name: "old.pga.age",
+      mimeType: "application/octet-stream",
+      buffer: encrypted,
+    });
+    const keyInput = page.getByLabel(/Recovery key for/);
+    await expect(keyInput).toBeEnabled();
+    await keyInput.setInputFiles({
+      name: "private.key",
+      mimeType: "text/plain",
+      buffer: Buffer.from(identity),
+    });
+    await page.getByRole("button", { name: "Preview backup restore" }).click();
+    await expect(dialog.getByText("Removed · rescued")).toBeVisible({
+      timeout: 20000,
+    });
+    const confirmation = dialog.getByLabel("Type Orchard to confirm");
+    await confirmation.fill("orchard");
+    await expect(replace).toBeDisabled();
+    await confirmation.fill("Orchard");
+    await expect(replace).toBeEnabled();
+    expect(
+      await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth),
+    ).toBe(true);
+  }
+  await previewBackup();
+  expect(writes).toBe(0);
+  const racedSave = await api.post(workspace + "/query", {
+    headers,
+    data: {
+      branch: "main",
+      save: true,
+      sql: "INSERT INTO cloud_test(id) VALUES (102)",
+    },
+  });
+  expect(racedSave.status()).toBe(200);
+  const displaced = String((await racedSave.json()).revision);
+  headers["x-revision"] = displaced;
+  const preserved = await read();
+  await replace.click();
+  await expect(dialog.getByRole("alert")).toContainText(
+    "compare the backup again",
+  );
+  expect((await read()).equals(preserved)).toBe(true);
+  await previewBackup();
+  await replace.click();
+  await expect(
+    page.getByText("Restored and verified against your backup."),
+  ).toBeVisible();
+  expect(writes).toBe(2);
+  expect(leaked).toBe(false);
+  headers["x-revision"] = String(Number(displaced) + 1);
+  expect((await read()).equals(original)).toBe(true);
+  const undo = await api.get(workspace + "/history?revision=" + displaced, {
+    headers,
+  });
+  expect(undo.status()).toBe(200);
+  expect((await undo.body()).equals(preserved)).toBe(true);
+  console.log(
+    "Encrypted in-place restore, private key isolation, typed confirmation, conflict protection, readback and undo bytes passed",
+  );
 }
