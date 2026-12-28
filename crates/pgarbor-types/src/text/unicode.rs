@@ -5,7 +5,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use super::collate::TextOrder;
 use super::locale::Ctype;
-use super::unicode_data::{ASSIGNED, CASEFOLD_EXCEPTIONS};
+use pgarbor_pgdata::unicode_data::{ASSIGNED, CASEFOLD_EXCEPTIONS};
 use crate::context::FuncCtx;
 use crate::datum::Datum;
 

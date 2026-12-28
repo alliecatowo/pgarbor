@@ -5,7 +5,7 @@
 //! `pg_builtin.rs` append the `*_user_rows` of this file after their builtin rows (ascending OID
 //! because user OIDs are >= 16384).
 use super::rowbuild::{d, RowBuilder};
-use super::{Row, ScanContext, ScanRequest, VirtualRelation};
+use super::{define_vrel, Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::{self, relid, SystemRel};
 use crate::model::*;
 use pgarbor_common::{Oid, Result};
@@ -178,15 +178,9 @@ pub fn extension_user_rows(ctx: &ScanContext, schema: &'static SystemRel, req: &
     Ok(rows)
 }
 
-/// Producer for `pg_amop` (builtin + user rows, ordered by OID).
-#[derive(Clone, Copy, Debug)]
-pub struct PgAmop;
-
-impl VirtualRelation for PgAmop {
-    fn oid(&self) -> Oid {
-        relid::PG_AMOP
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_amop` (builtin + user rows, ordered by OID).
+    pub PgAmop => relid::PG_AMOP; scan(self, ctx, req) {
         let schema = self.schema()?;
         let oid = req.oid_eq_on(0);
         let family = req.oid_eq_on(1);
@@ -223,18 +217,11 @@ impl VirtualRelation for PgAmop {
             push(m.oid, fam, m.lefttype, m.righttype, m.strategy, m.purpose, m.operator, method, m.sortfamily)?;
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `pg_amproc` (builtin + user rows, ordered by OID).
-#[derive(Clone, Copy, Debug)]
-pub struct PgAmproc;
-
-impl VirtualRelation for PgAmproc {
-    fn oid(&self) -> Oid {
-        relid::PG_AMPROC
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_amproc` (builtin + user rows, ordered by OID).
+    pub PgAmproc => relid::PG_AMPROC; scan(self, ctx, req) {
         let schema = self.schema()?;
         let oid = req.oid_eq_on(0);
         let family = req.oid_eq_on(1);
@@ -267,18 +254,11 @@ impl VirtualRelation for PgAmproc {
             push(m.oid, fam, m.lefttype, m.righttype, m.procnum, m.proc)?;
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `pg_conversion` (builtin + user rows).
-#[derive(Clone, Copy, Debug)]
-pub struct PgConversion;
-
-impl VirtualRelation for PgConversion {
-    fn oid(&self) -> Oid {
-        relid::PG_CONVERSION
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_conversion` (builtin + user rows).
+    pub PgConversion => relid::PG_CONVERSION; scan(self, ctx, req) {
         let schema = self.schema()?;
         let oid = req.oid_eq_on(0);
         let name = text_eq(req, 1);
@@ -299,18 +279,11 @@ impl VirtualRelation for PgConversion {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `pg_parameter_acl`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgParameterAcl;
-
-impl VirtualRelation for PgParameterAcl {
-    fn oid(&self) -> Oid {
-        relid::PG_PARAMETER_ACL
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_parameter_acl`.
+    pub PgParameterAcl => relid::PG_PARAMETER_ACL; scan(self, ctx, req) {
         let schema = self.schema()?;
         let oid = req.oid_eq_on(0);
         let snap = ctx.env.snapshot();
@@ -321,18 +294,11 @@ impl VirtualRelation for PgParameterAcl {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
-/// Producer for `pg_default_acl`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgDefaultAcl;
-
-impl VirtualRelation for PgDefaultAcl {
-    fn oid(&self) -> Oid {
-        relid::PG_DEFAULT_ACL
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_default_acl`.
+    pub PgDefaultAcl => relid::PG_DEFAULT_ACL; scan(self, ctx, req) {
         let schema = self.schema()?;
         let oid = req.oid_eq_on(0);
         let snap = ctx.env.snapshot();
@@ -350,19 +316,12 @@ impl VirtualRelation for PgDefaultAcl {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
-/// Registry slice.
-/// Producer for `pg_event_trigger`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgEventTrigger;
-
-impl VirtualRelation for PgEventTrigger {
-    fn oid(&self) -> Oid {
-        relid::PG_EVENT_TRIGGER
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Registry slice.
+    /// Producer for `pg_event_trigger`.
+    pub PgEventTrigger => relid::PG_EVENT_TRIGGER; scan(self, ctx, req) {
         let schema = self.schema()?;
         let oid = req.oid_eq_on(0);
         let mut rows = Vec::new();
@@ -383,7 +342,6 @@ impl VirtualRelation for PgEventTrigger {
             rows.push(b.finish()?);
         }
         Ok(rows)
-    }
-}
+});
 
 pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgAmop, &PgAmproc, &PgConversion, &PgParameterAcl, &PgDefaultAcl, &PgEventTrigger];

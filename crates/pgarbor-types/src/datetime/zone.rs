@@ -5,11 +5,8 @@
 use super::calendar::{date2j, j2date};
 use std::sync::OnceLock;
 
-#[path = "zoneinfo/index.rs"]
-mod index;
-pub use index::TZDATA_VERSION;
-
-static BLOB: &[u8] = include_bytes!("zoneinfo/tzdata.bin");
+use pgarbor_pgdata::zoneinfo::{index, BLOB};
+pub use pgarbor_pgdata::zoneinfo::TZDATA_VERSION;
 
 const SECS_PER_DAY: i64 = 86_400;
 /// Julian day of 1970-01-01.

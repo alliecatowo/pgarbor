@@ -29,7 +29,7 @@
 //! (classid, objid, objsubid, refobjid). Partitioned tables and indexes with a tablespace of their own have a
 //! 't' row for it.
 use super::rowbuild::{d, RowBuilder};
-use super::{Row, ScanContext, ScanRequest, VirtualRelation};
+use super::{define_vrel, Row, ScanRequest, VirtualRelation};
 use crate::builtin::{self, relid, SystemRel, POSTGRES_DATABASE};
 use std::sync::OnceLock;
 use crate::depend::{self, DepEntry, DepGraph, SharedDepKind};
@@ -39,99 +39,50 @@ use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, Result, FIRST_NORMAL_OID};
 use std::collections::BTreeSet;
 
-/// Producer for `pg_depend`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgDepend;
-
-impl VirtualRelation for PgDepend {
-    fn oid(&self) -> Oid {
-        relid::PG_DEPEND
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_depend`.
+    pub PgDepend => relid::PG_DEPEND; scan(self, ctx, req) {
         depend_rows(ctx.env.snapshot(), req, self.schema()?)
-    }
-}
+});
 
-/// Producer for `pg_description`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgDescription;
-
-impl VirtualRelation for PgDescription {
-    fn oid(&self) -> Oid {
-        relid::PG_DESCRIPTION
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_description`.
+    pub PgDescription => relid::PG_DESCRIPTION; scan(self, ctx, req) {
         description_rows(ctx.env.snapshot(), req, self.schema()?)
-    }
-}
+});
 
-/// Producer for `pg_shdescription`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgShdescription;
-
-impl VirtualRelation for PgShdescription {
-    fn oid(&self) -> Oid {
-        relid::PG_SHDESCRIPTION
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_shdescription`.
+    pub PgShdescription => relid::PG_SHDESCRIPTION; scan(self, ctx, req) {
         shared_description_rows(ctx.env.snapshot(), req, self.schema()?)
-    }
-}
+});
 
-/// Producer for `pg_seclabel`: the labels of objects other than shared ones (amendment
-/// pgarbor-catalog-seclabel).
-#[derive(Clone, Copy, Debug)]
-pub struct PgSeclabel;
-
-impl VirtualRelation for PgSeclabel {
-    fn oid(&self) -> Oid {
-        relid::PG_SECLABEL
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_seclabel`: the labels of objects other than shared ones (amendment
+    /// pgarbor-catalog-seclabel).
+    pub PgSeclabel => relid::PG_SECLABEL; scan(self, ctx, req) {
         seclabel_rows(ctx.env.snapshot(), req, self.schema()?, false)
-    }
-}
+});
 
-/// Producer for `pg_shseclabel`: the labels of roles, databases and tablespaces.
-#[derive(Clone, Copy, Debug)]
-pub struct PgShseclabel;
-
-impl VirtualRelation for PgShseclabel {
-    fn oid(&self) -> Oid {
-        relid::PG_SHSECLABEL
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_shseclabel`: the labels of roles, databases and tablespaces.
+    pub PgShseclabel => relid::PG_SHSECLABEL; scan(self, ctx, req) {
         seclabel_rows(ctx.env.snapshot(), req, self.schema()?, true)
-    }
-}
+});
 
-/// Producer for the view `pg_seclabels` (PG: the labels of `pg_seclabel` and `pg_shseclabel` with
-/// the object's kind, namespace and name). Covers tables, views, materialized views, sequences,
-/// foreign tables and schemas; the other kinds have no labels in PGArbor yet.
-#[derive(Clone, Copy, Debug)]
-pub struct PgSeclabels;
-
-impl VirtualRelation for PgSeclabels {
-    fn oid(&self) -> Oid {
-        relid::PG_SECLABELS
-    }
-    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for the view `pg_seclabels` (PG: the labels of `pg_seclabel` and `pg_shseclabel` with
+    /// the object's kind, namespace and name). Covers tables, views, materialized views, sequences,
+    /// foreign tables and schemas; the other kinds have no labels in PGArbor yet.
+    pub PgSeclabels => relid::PG_SECLABELS; scan(self, ctx, req) {
         seclabels_view_rows(&ctx.env, req, self.schema()?)
-    }
-}
+});
 
-/// Producer for `pg_shdepend`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgShdepend;
-
-impl VirtualRelation for PgShdepend {
-    fn oid(&self) -> Oid {
-        relid::PG_SHDEPEND
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `pg_shdepend`.
+    pub PgShdepend => relid::PG_SHDEPEND; scan(self, ctx, _req) {
         shdepend_rows(ctx.env.snapshot(), self.schema()?)
-    }
-}
+});
 
 /// Equality filter check for an OID column. A filter that is not an OID is ignored (the executor
 /// re-applies the WHERE clause, so ignoring a filter is always correct).

@@ -30,7 +30,7 @@
 //!   `<column> IS NOT NULL` / `VALUE IS NOT NULL` for NOT NULL constraints (oracle: `c_a_not_null |
 //!   a IS NOT NULL`). All visible by `pg_has_role(owner of table/domain, 'USAGE')`.
 use super::rowbuild::{d, RowBuilder};
-use super::{Row, ScanContext, ScanRequest, VirtualRelation};
+use super::{define_vrel, Row, VirtualRelation};
 use crate::acl::{self, AclObject, RoleGraph};
 use crate::builtin::{self, relid, SystemRel};
 use crate::env::CatalogEnv;
@@ -51,83 +51,41 @@ const COLUMN_WRITE: u32 = acl_mode::INSERT | acl_mode::UPDATE | acl_mode::REFERE
 /// `has_column_privilege(.., 'SELECT, INSERT, UPDATE, REFERENCES')`.
 const COLUMN_READ: u32 = acl_mode::SELECT | acl_mode::INSERT | acl_mode::UPDATE | acl_mode::REFERENCES;
 
-/// Producer for `information_schema.table_constraints`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsTableConstraints;
-
-impl VirtualRelation for IsTableConstraints {
-    fn oid(&self) -> Oid {
-        relid::IS_TABLE_CONSTRAINTS
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.table_constraints`.
+    pub IsTableConstraints => relid::IS_TABLE_CONSTRAINTS; scan(self, ctx, _req) {
         table_constraints_rows(ctx.env)
-    }
-}
+});
 
-/// Producer for `information_schema.key_column_usage`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsKeyColumnUsage;
-
-impl VirtualRelation for IsKeyColumnUsage {
-    fn oid(&self) -> Oid {
-        relid::IS_KEY_COLUMN_USAGE
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.key_column_usage`.
+    pub IsKeyColumnUsage => relid::IS_KEY_COLUMN_USAGE; scan(self, ctx, _req) {
         key_column_usage_rows(ctx.env)
-    }
-}
+});
 
-/// Producer for `information_schema.referential_constraints`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsReferentialConstraints;
-
-impl VirtualRelation for IsReferentialConstraints {
-    fn oid(&self) -> Oid {
-        relid::IS_REFERENTIAL_CONSTRAINTS
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.referential_constraints`.
+    pub IsReferentialConstraints => relid::IS_REFERENTIAL_CONSTRAINTS; scan(self, ctx, _req) {
         referential_constraints_rows(ctx.env)
-    }
-}
+});
 
-/// Producer for `information_schema.constraint_column_usage`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsConstraintColumnUsage;
-
-impl VirtualRelation for IsConstraintColumnUsage {
-    fn oid(&self) -> Oid {
-        relid::IS_CONSTRAINT_COLUMN_USAGE
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.constraint_column_usage`.
+    pub IsConstraintColumnUsage => relid::IS_CONSTRAINT_COLUMN_USAGE; scan(self, ctx, _req) {
         constraint_column_usage_rows(ctx.env)
-    }
-}
+});
 
-/// Producer for `information_schema.constraint_table_usage`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsConstraintTableUsage;
-
-impl VirtualRelation for IsConstraintTableUsage {
-    fn oid(&self) -> Oid {
-        relid::IS_CONSTRAINT_TABLE_USAGE
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.constraint_table_usage`.
+    pub IsConstraintTableUsage => relid::IS_CONSTRAINT_TABLE_USAGE; scan(self, ctx, _req) {
         constraint_table_usage_rows(ctx.env)
-    }
-}
+});
 
-/// Producer for `information_schema.check_constraints`.
-#[derive(Clone, Copy, Debug)]
-pub struct IsCheckConstraints;
-
-impl VirtualRelation for IsCheckConstraints {
-    fn oid(&self) -> Oid {
-        relid::IS_CHECK_CONSTRAINTS
-    }
-    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+define_vrel!(
+    /// Producer for `information_schema.check_constraints`.
+    pub IsCheckConstraints => relid::IS_CHECK_CONSTRAINTS; scan(self, ctx, _req) {
         check_constraints_rows(ctx.env)
-    }
-}
+});
 
 // ----------------------------------------------------------------------------- helpers
 

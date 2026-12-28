@@ -16,7 +16,6 @@ mod encoding_mb;
 mod encoding_mb_data;
 pub mod funcs;
 mod unicode;
-mod unicode_data;
 pub mod io;
 pub mod like;
 pub mod locale;
