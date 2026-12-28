@@ -91,7 +91,7 @@ export async function exportBackup(request, env, attribute) {
     return empty(400);
   const db = env.DB;
   const rule = await db
-    .prepare("SELECT * FROM github_backup WHERE id=? AND expires>unixepoch()")
+    .prepare("SELECT * FROM enabled_backup WHERE id=?")
     .bind(input.connection)
     .first();
   if (!rule) return empty(403);
@@ -104,7 +104,7 @@ export async function exportBackup(request, env, attribute) {
       .prepare(
         `UPDATE github_backup SET confirmed=unixepoch(),confirmed_revision=revision,
       confirmed_run=run_id,artifact=?,confirmed_digest=pending_digest,pending_digest=NULL
-      WHERE id=? AND expires>unixepoch() AND run_id=? AND run_attempt=? AND pending_digest=?
+      WHERE id=? AND id IN (SELECT id FROM enabled_backup) AND run_id=? AND run_attempt=? AND pending_digest=?
       AND attempted<=exported AND exported>unixepoch()-900 RETURNING id`,
       )
       .bind(input.artifact, rule.id, proof.run, proof.attempt, input.sha256)
@@ -114,14 +114,14 @@ export async function exportBackup(request, env, attribute) {
   // The atomic cooldown outlasts the maximum 600-second token lifetime.
   const claimed = await db
     .prepare(
-      "UPDATE github_backup SET attempted=unixepoch(),pending_digest=NULL WHERE id=? AND expires>unixepoch() AND (attempted IS NULL OR attempted<=unixepoch()-900) RETURNING attempted",
+      "UPDATE github_backup SET attempted=unixepoch(),pending_digest=NULL WHERE id=? AND id IN (SELECT id FROM enabled_backup) AND (attempted IS NULL OR attempted<=unixepoch()-900) RETURNING attempted",
     )
     .bind(rule.id)
     .first();
   if (!claimed) return empty(429);
   const row = await db
     .prepare(
-      "SELECT image,revision FROM workspace WHERE owner=? AND EXISTS(SELECT 1 FROM github_backup WHERE id=? AND owner=workspace.owner)",
+      "SELECT image,revision FROM workspace WHERE owner=? AND EXISTS(SELECT 1 FROM enabled_backup WHERE id=? AND owner=workspace.owner)",
     )
     .bind(rule.owner, rule.id)
     .first();
@@ -131,7 +131,7 @@ export async function exportBackup(request, env, attribute) {
   const bytes = await writer.encrypt(new Uint8Array(row.image));
   const accepted = await db
     .prepare(
-      "UPDATE github_backup SET exported=unixepoch(),revision=?,run_id=?,run_attempt=?,pending_digest=? WHERE id=? AND attempted=? AND expires>unixepoch() RETURNING id",
+      "UPDATE github_backup SET exported=unixepoch(),revision=?,run_id=?,run_attempt=?,pending_digest=? WHERE id=? AND attempted=? AND id IN (SELECT id FROM enabled_backup) RETURNING id",
     )
     .bind(
       row.revision,

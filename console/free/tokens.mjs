@@ -174,7 +174,7 @@ export async function appQuery(request, env, query, attribute) {
   )
     return empty(400);
   const key = await env.DB.prepare(
-    `SELECT id,owner,writable,revision,preview,vercel FROM active_sql_key WHERE digest=?`,
+    `SELECT id,owner,writable,revision,preview,vercel FROM enabled_sql_key WHERE digest=?`,
   )
     .bind(digest)
     .first();
@@ -188,9 +188,9 @@ export async function appQuery(request, env, query, attribute) {
   if (input.revision !== undefined && input.revision !== key.revision)
     return empty(409);
   const used = await env.DB.prepare(
-    `UPDATE ${key.preview ? "preview_sql_key" : "sql_key"} SET last_read=unixepoch() WHERE id=? AND expires>unixepoch()`,
+    `UPDATE ${key.preview ? "preview_sql_key" : "sql_key"} SET last_read=unixepoch() WHERE id=? AND expires>unixepoch() AND EXISTS(SELECT 1 FROM enabled_sql_key WHERE digest=?)`,
   )
-    .bind(key.id)
+    .bind(key.id, digest)
     .run();
   if (!used.meta.changes) return empty(401);
   attribute?.(key.owner);

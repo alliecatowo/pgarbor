@@ -237,7 +237,7 @@ export async function job(request, env, query, attribute) {
   const db = env.DB;
   const rule = await db
     .prepare(
-      "SELECT g.*,w.revision FROM github_access g JOIN workspace w ON w.owner=g.owner WHERE g.id=? AND g.expires>unixepoch()",
+      "SELECT g.*,w.revision FROM enabled_repository g JOIN workspace w ON w.owner=g.owner WHERE g.id=? AND g.expires>unixepoch()",
     )
     .bind(input.connection)
     .first();
@@ -270,13 +270,17 @@ export async function job(request, env, query, attribute) {
     const name = "pr-" + input.number;
     if (importing) return storeImport(db, rule, name, input);
     if (input.action === "close") {
-      await db
-        .prepare(
-          "DELETE FROM cloud_preview WHERE owner=? AND connection=? AND name=?",
-        )
-        .bind(rule.owner, rule.id, name)
-        .run();
-      return deny(204);
+      const [active] = await db.batch([
+        db
+          .prepare("SELECT 1 FROM enabled_repository WHERE owner=? AND id=?")
+          .bind(rule.owner, rule.id),
+        db
+          .prepare(
+            "DELETE FROM cloud_preview WHERE owner=? AND connection=? AND name=? AND connection IN (SELECT id FROM enabled_repository)",
+          )
+          .bind(rule.owner, rule.id, name),
+      ]);
+      return deny(active.results.length ? 204 : 403);
     }
     return createPreview(db, rule.owner, rule.revision, name, rule.id);
   }
@@ -287,6 +291,7 @@ export async function job(request, env, query, attribute) {
     { sql: input.sql, branch: "main", save: false },
     {
       repository: rule.repository,
+      connection: rule.id,
       check: check ? rule.id : undefined,
       number: input.number,
     },

@@ -79,6 +79,22 @@ assert.equal(
 );
 db.prepare("UPDATE sql_key SET expires=unixepoch() WHERE id=?").run(one.id);
 assert.equal((await query(one.token)).status, 401);
+const pause = () =>
+  db.exec("INSERT INTO integration_pause(owner,id) VALUES('eve','hold')");
+const resume = () => db.exec("DELETE FROM integration_pause WHERE owner='eve'");
+env.COMPUTE = {
+  query: async () => {
+    pause();
+    return { image: new Uint8Array([9]), results: [] };
+  },
+};
+assert.equal((await query(two.token, save)).status, 401);
+assert.equal((await query(two.token)).status, 401);
+assert.equal(
+  db.prepare("SELECT revision FROM workspace WHERE owner='eve'").get().revision,
+  1,
+);
+resume();
 env.COMPUTE = {
   query: async () => {
     assert.equal((await manage("DELETE", { id: two.id })).status, 204);
@@ -166,6 +182,9 @@ env.COMPUTE = {
     return { image: new Uint8Array([4]), results: [] };
   },
 };
+pause();
+assert.equal((await query(a.token, save)).status, 401);
+resume();
 assert.equal((await query(a.token, save)).status, 200);
 assert.equal(before, 2);
 assert.equal((await query(b.token)).status, 200);
@@ -305,6 +324,10 @@ console.log(
       401,
     );
     const previewJWT = await sign(staged.id, "preview");
+    pause();
+    assert.equal((await query(previewJWT, save)).status, 401);
+    assert.equal((await query(jwt)).status, 401);
+    resume();
     assert.equal((await query(previewJWT, save)).status, 200);
     assert.equal(before, 3);
     assert.equal((await query(previewJWT, save)).status, 409);
