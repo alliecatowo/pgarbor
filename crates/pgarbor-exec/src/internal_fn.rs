@@ -193,6 +193,9 @@ pub(crate) fn call_extension(
     if let Some(out) = crate::tablefunc::call(cx, f, args)? {
         return Ok(out);
     }
+    if let Some(out) = crate::contrib_inspect::call(cx, f, args)? {
+        return Ok(out);
+    }
     if crate::contrib_triggers::SYMBOLS.contains(&f.body.as_str()) {
         return Err(crate::contrib_triggers::called_directly(&f.body));
     }
