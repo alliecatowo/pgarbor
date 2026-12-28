@@ -42,7 +42,9 @@ try {
   await expect(page.getByLabel("Cloud branch")).toHaveValue("main", {
     timeout: 30000,
   });
-  await page.getByLabel("SQL query").fill("SELECT sum(tickets) FROM sales;");
+  await page
+    .getByRole("textbox", { name: "SQL query", exact: true })
+    .fill("SELECT sum(tickets) FROM sales;");
   await click("Run");
   await expect(page.locator("td").first()).toHaveText("3515");
   await click("Export rows");
@@ -59,7 +61,7 @@ try {
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog")).toBeHidden();
   console.log("Cloud SQL result download passed");
-  const editor = page.getByLabel("SQL query");
+  const editor = page.getByRole("textbox", { name: "SQL query", exact: true });
   const library = page.getByRole("dialog");
   const draft = "UPDATE sales SET tickets = 0;";
   await editor.fill(draft);
@@ -105,6 +107,64 @@ try {
   console.log(
     "Private saved SQL, mobile search, declined replacement, download, edit and deletion passed",
   );
+  await click("New tab");
+  await expect(editor).toHaveText("");
+  await editor.fill(draft);
+  await page.getByText("Tab files", { exact: true }).click();
+  const [tabs] = await Promise.all([
+    page.waitForEvent("download"),
+    click("Download tabs"),
+  ]);
+  const savedTabs = JSON.parse(await readFile(await tabs.path(), "utf8"));
+  await tabs.delete();
+  expect(savedTabs).toEqual({
+    format: "pgarbor-query-tabs-v1",
+    active: 1,
+    tabs: [
+      { branch: "main", text: "SELECT 42" },
+      { branch: "main", text: draft },
+    ],
+  });
+  page.once("dialog", (d) => d.dismiss());
+  await click("Close tab");
+  await expect(editor).toHaveText(draft);
+  page.once("dialog", (d) => d.accept());
+  await click("Close tab");
+  await expect(editor).toHaveText("SELECT 42");
+  const upload = (value) =>
+    page.getByLabel("Open tab file").setInputFiles({
+      name: "queries.json",
+      mimeType: "application/json",
+      buffer: Buffer.from(JSON.stringify(value)),
+    });
+  await upload({
+    ...savedTabs,
+    active: 0,
+    tabs: [{ branch: "does-not-exist", text: draft }],
+  });
+  await expect(page.getByText(/branch in this file is missing/)).toBeVisible();
+  await upload({ ...savedTabs, active: 9 });
+  await expect(page.getByText(/Choose a valid PGArbor tab file/)).toBeVisible();
+  await upload(savedTabs);
+  await click("Cancel import");
+  await expect(editor).toHaveText("SELECT 42");
+  await upload(savedTabs);
+  await click("Replace tabs");
+  await expect(editor).toHaveText(draft);
+  await expect(page.locator("td")).toHaveCount(0);
+  for (let i = 2; i < 8; i++) await click("New tab");
+  await expect(
+    page.getByRole("button", { name: "New tab", exact: true }),
+  ).toBeDisabled();
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    ),
+  ).toBe(true);
+  console.log(
+    "Mobile tab file, declined close, invalid branch, cancel, restore without execution and tab limit passed",
+  );
+  page.once("dialog", (d) => d.accept());
   await click("Projects");
   const summary = page.getByLabel("Account overview", { exact: true });
   await expect(summary).toContainText("118 of 120 left");
