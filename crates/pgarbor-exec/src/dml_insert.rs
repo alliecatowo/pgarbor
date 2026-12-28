@@ -391,136 +391,352 @@ fn build_slot_sources(
     sources
 }
 
-/// Encode a single row from `sources` into `slab` while computing its exact PostgreSQL physical
-/// tuple size (matching `row_size::tuple_len` and `tuple::encode_row` v1 byte-for-byte).
-/// Returns `None` if any value is outside the simple plain-scalar set or could trigger TOAST.
-#[allow(clippy::too_many_arguments)]
-fn encode_plain_row_from_sources(
+/// Precomputed per-column encoding instruction for the zero-copy plain bulk INSERT slab path.
+/// Avoids touching `td.cols`, `col.ty.oid`, `col.storage`, `defaults`, or `sources` inside the
+/// per-row loop.
+enum PlainCol {
+    Null,
+    InputBool(usize),
+    InputInt2(usize),
+    InputInt4(usize),
+    InputOid(usize),
+    InputInt8(usize),
+    InputText(usize),
+    Const { bytes: [u8; 9], len: u8, align: usize, data_len: usize },
+    ConstText(usize), // index into defaults
+    SeqInt2(usize),
+    SeqInt4(usize),
+    SeqInt8(usize),
+}
+
+fn build_plain_cols(
     td: &TableDesc,
     sources: &[SlotSource],
     defaults: &[BulkDefault],
     seq_batches: &[(usize, TypeId, Vec<i64>)],
-    input: &[Datum],
-    row_idx: usize,
-    slab: &mut Vec<u8>,
-) -> Option<u32> {
-    let ncols = td.ncols();
-    let start = slab.len();
-    slab.push(0x01);
-    put_varint(slab, ncols as u64);
-    let mut has_null = false;
-    let mut data = 0usize;
+) -> Option<Vec<PlainCol>> {
+    let mut plan = Vec::with_capacity(sources.len());
     for (slot, &src) in sources.iter().enumerate() {
+        if matches!(src, SlotSource::Null) {
+            plan.push(PlainCol::Null);
+            continue;
+        }
         let col = &td.cols[slot];
         let ty = col.ty.oid;
-        match src {
-            SlotSource::Null => {
-                slab.push(0x00);
-                has_null = true;
-            }
-            SlotSource::Seq(sb_idx) => {
-                let (_, seq_ty, ref vals) = seq_batches[sb_idx];
-                let v = vals[row_idx];
-                match (seq_ty.oid, ty) {
-                    (oids::INT2, oids::INT2) => {
-                        slab.push(0x03);
-                        slab.extend_from_slice(&(v as i16).to_le_bytes());
-                        data = data.next_multiple_of(2) + 2;
-                    }
-                    (oids::INT4, oids::INT4) => {
-                        slab.push(0x04);
-                        slab.extend_from_slice(&(v as i32).to_le_bytes());
-                        data = data.next_multiple_of(4) + 4;
-                    }
-                    (oids::INT8, oids::INT8) => {
-                        slab.push(0x05);
-                        slab.extend_from_slice(&v.to_le_bytes());
-                        data = data.next_multiple_of(8) + 8;
-                    }
-                    _ => {
-                        slab.truncate(start);
-                        return None;
-                    }
+        let pc = match src {
+            SlotSource::Null => PlainCol::Null,
+            SlotSource::Input(in_idx) => match ty {
+                oids::BOOL => PlainCol::InputBool(in_idx),
+                oids::INT2 => PlainCol::InputInt2(in_idx),
+                oids::INT4 => PlainCol::InputInt4(in_idx),
+                oids::OID => PlainCol::InputOid(in_idx),
+                oids::INT8 => PlainCol::InputInt8(in_idx),
+                oids::TEXT | oids::VARCHAR | oids::BPCHAR if col.storage != Some(b'p') => {
+                    PlainCol::InputText(in_idx)
                 }
-            }
-            SlotSource::Input(in_idx) => {
-                if !rowstore::encode_plain_datum_and_size(&input[in_idx], ty, col.storage, slab, &mut has_null, &mut data) {
-                    slab.truncate(start);
-                    return None;
-                }
-            }
+                _ => return None,
+            },
             SlotSource::Const(def_idx) => {
                 let BulkDefault::Const(_, ref d) = defaults[def_idx] else {
-                    slab.truncate(start);
                     return None;
                 };
-                if !rowstore::encode_plain_datum_and_size(d, ty, col.storage, slab, &mut has_null, &mut data) {
-                    slab.truncate(start);
-                    return None;
+                match (d, ty) {
+                    (Datum::Null, _) => PlainCol::Null,
+                    (Datum::Bool(b), oids::BOOL) => PlainCol::Const {
+                        bytes: [if *b { 0x02 } else { 0x01 }, 0, 0, 0, 0, 0, 0, 0, 0],
+                        len: 1,
+                        align: 1,
+                        data_len: 1,
+                    },
+                    (Datum::Int2(v), oids::INT2) => {
+                        let le = v.to_le_bytes();
+                        PlainCol::Const {
+                            bytes: [0x03, le[0], le[1], 0, 0, 0, 0, 0, 0],
+                            len: 3,
+                            align: 2,
+                            data_len: 2,
+                        }
+                    }
+                    (Datum::Int4(v), oids::INT4) => {
+                        let le = v.to_le_bytes();
+                        PlainCol::Const {
+                            bytes: [0x04, le[0], le[1], le[2], le[3], 0, 0, 0, 0],
+                            len: 5,
+                            align: 4,
+                            data_len: 4,
+                        }
+                    }
+                    (Datum::Oid(v), oids::OID) => {
+                        let le = v.to_le_bytes();
+                        PlainCol::Const {
+                            bytes: [0x15, le[0], le[1], le[2], le[3], 0, 0, 0, 0],
+                            len: 5,
+                            align: 4,
+                            data_len: 4,
+                        }
+                    }
+                    (Datum::Int8(v), oids::INT8) => {
+                        let le = v.to_le_bytes();
+                        PlainCol::Const {
+                            bytes: [0x05, le[0], le[1], le[2], le[3], le[4], le[5], le[6], le[7]],
+                            len: 9,
+                            align: 8,
+                            data_len: 8,
+                        }
+                    }
+                    (Datum::Text(s), oids::TEXT | oids::VARCHAR | oids::BPCHAR)
+                        if s.len() <= 126 && col.storage != Some(b'p') =>
+                    {
+                        PlainCol::ConstText(def_idx)
+                    }
+                    _ => return None,
                 }
             }
-        }
-        if data > 2032 {
-            slab.truncate(start);
-            return None;
-        }
+            SlotSource::Seq(sb_idx) => {
+                let seq_ty = seq_batches[sb_idx].1.oid;
+                match (seq_ty, ty) {
+                    (oids::INT2, oids::INT2) => PlainCol::SeqInt2(sb_idx),
+                    (oids::INT4, oids::INT4) => PlainCol::SeqInt4(sb_idx),
+                    (oids::INT8, oids::INT8) => PlainCol::SeqInt8(sb_idx),
+                    _ => return None,
+                }
+            }
+        };
+        plan.push(pc);
     }
-    let tlen = slab.len() - start;
-    if tlen >= toast::MAYBE_LONG {
-        slab.truncate(start);
-        return None;
-    }
-    let bitmap = if has_null { ncols.div_ceil(8) } else { 0 };
-    let size = max_align(TUPLE_HEADER + bitmap) + data;
-    if size > 2032 {
-        slab.truncate(start);
-        return None;
-    }
-    Some(size as u32)
+    Some(plan)
 }
 
-/// Encode all rows in a batch directly from `sources` into one contiguous byte slab + offsets,
-/// computing physical `sizes` in the same pass with zero per-row `Vec<Datum>` allocations.
+#[inline]
+fn estimate_plain_row_bytes(
+    plan: &[PlainCol],
+    defaults: &[BulkDefault],
+    input_rows: &[Vec<Datum>],
+    hdr_len: usize,
+) -> usize {
+    let mut base = hdr_len + 2;
+    let mut text_cols: Vec<usize> = Vec::new();
+    for p in plan {
+        match *p {
+            PlainCol::Null | PlainCol::InputBool(_) => base += 1,
+            PlainCol::InputInt2(_) | PlainCol::SeqInt2(_) => base += 3,
+            PlainCol::InputInt4(_) | PlainCol::InputOid(_) | PlainCol::SeqInt4(_) => base += 5,
+            PlainCol::InputInt8(_) | PlainCol::SeqInt8(_) => base += 9,
+            PlainCol::Const { len, .. } => base += len as usize,
+            PlainCol::ConstText(def_idx) => {
+                if let BulkDefault::Const(_, Datum::Text(ref s)) = defaults[def_idx] {
+                    base += 2 + s.len();
+                }
+            }
+            PlainCol::InputText(idx) => text_cols.push(idx),
+        }
+    }
+    if !text_cols.is_empty() && !input_rows.is_empty() {
+        let samples = input_rows.len().min(32);
+        let step = (input_rows.len() / samples).max(1);
+        let mut max_text = 0usize;
+        let mut count = 0usize;
+        let mut i = 0usize;
+        while i < input_rows.len() && count < samples {
+            let row = &input_rows[i];
+            let mut row_t = 0usize;
+            for &idx in &text_cols {
+                if let Some(Datum::Text(s)) = row.get(idx) {
+                    row_t += 2 + s.len();
+                } else {
+                    row_t += 1;
+                }
+            }
+            if row_t > max_text {
+                max_text = row_t;
+            }
+            i += step;
+            count += 1;
+        }
+        // Use the sampled max (rounded up slightly) so monotonically growing strings like
+        // 'v1'..'v50000' never force a buffer reallocation near the end of the batch.
+        base += max_text + 1;
+    }
+    base.max(16)
+}
+
+/// Encode all rows in a batch directly from precomputed `PlainCol` instructions into one
+/// contiguous `vals` buffer with `row_hdr` embedded immediately in front of every tuple,
+/// computing physical `sizes` and `val_offsets` in the same single pass with zero per-row
+/// `Vec<Datum>` allocations and zero secondary tuple-copy pass when rows are placed in-place.
 #[allow(clippy::too_many_arguments)]
-fn try_encode_plain_slab(
+fn try_encode_plain_vals(
     ex: &mut Executor,
     td: &TableDesc,
     sources: &[SlotSource],
     defaults: &[BulkDefault],
     seq_batches: &[(usize, TypeId, Vec<i64>)],
     input_rows: &[Vec<Datum>],
+    row_hdr: &[u8],
 ) -> Result<Option<(Vec<u32>, Vec<u32>, Vec<u8>)>> {
-    for (slot, &src) in sources.iter().enumerate() {
-        if matches!(src, SlotSource::Null) {
-            continue;
-        }
-        let col = &td.cols[slot];
-        if !matches!(
-            col.ty.oid,
-            oids::BOOL | oids::INT2 | oids::INT4 | oids::OID | oids::INT8 | oids::TEXT | oids::VARCHAR | oids::BPCHAR
-        ) {
-            return Ok(None);
-        }
-    }
+    let Some(plan) = build_plain_cols(td, sources, defaults, seq_batches) else {
+        return Ok(None);
+    };
     let n = input_rows.len();
-    let est_row_bytes = (2 + td.ncols() * 8).max(16);
+    let ncols = td.ncols();
+    let ncols_is_small = ncols < 128;
+    let ncols_byte = ncols as u8;
+    let hdr_no_null = max_align(TUPLE_HEADER);
+    let hdr_with_null = max_align(TUPLE_HEADER + ncols.div_ceil(8));
+    let est_row_bytes = estimate_plain_row_bytes(&plan, defaults, input_rows, row_hdr.len());
     let mut sizes = Vec::with_capacity(n);
     let mut offsets = Vec::with_capacity(n + 1);
-    let mut slab = Vec::with_capacity(n.saturating_mul(est_row_bytes));
+    let mut vals = Vec::with_capacity(n.saturating_mul(est_row_bytes));
     offsets.push(0u32);
     let mut ticks = 0u32;
-    for (i, input) in input_rows.iter().enumerate() {
+    for (row_idx, input) in input_rows.iter().enumerate() {
         ex.tick(&mut ticks)?;
-        let Some(size) = encode_plain_row_from_sources(td, sources, defaults, seq_batches, input, i, &mut slab) else {
+        let row_start = vals.len();
+        vals.extend_from_slice(row_hdr);
+        let tup_start = vals.len();
+        if ncols_is_small {
+            vals.push(0x01);
+            vals.push(ncols_byte);
+        } else {
+            vals.push(0x01);
+            put_varint(&mut vals, ncols as u64);
+        }
+        let mut has_null = false;
+        let mut data = 0usize;
+        for col_plan in &plan {
+            match *col_plan {
+                PlainCol::Null => {
+                    vals.push(0x00);
+                    has_null = true;
+                }
+                PlainCol::InputBool(idx) => match input[idx] {
+                    Datum::Bool(b) => {
+                        vals.push(if b { 0x02 } else { 0x01 });
+                        data += 1;
+                    }
+                    Datum::Null => {
+                        vals.push(0x00);
+                        has_null = true;
+                    }
+                    _ => return Ok(None),
+                },
+                PlainCol::InputInt2(idx) => match input[idx] {
+                    Datum::Int2(v) => {
+                        vals.push(0x03);
+                        vals.extend_from_slice(&v.to_le_bytes());
+                        data = data.next_multiple_of(2) + 2;
+                    }
+                    Datum::Null => {
+                        vals.push(0x00);
+                        has_null = true;
+                    }
+                    _ => return Ok(None),
+                },
+                PlainCol::InputInt4(idx) => match input[idx] {
+                    Datum::Int4(v) => {
+                        vals.push(0x04);
+                        vals.extend_from_slice(&v.to_le_bytes());
+                        data = data.next_multiple_of(4) + 4;
+                    }
+                    Datum::Null => {
+                        vals.push(0x00);
+                        has_null = true;
+                    }
+                    _ => return Ok(None),
+                },
+                PlainCol::InputOid(idx) => match input[idx] {
+                    Datum::Oid(v) => {
+                        vals.push(0x15);
+                        vals.extend_from_slice(&v.to_le_bytes());
+                        data = data.next_multiple_of(4) + 4;
+                    }
+                    Datum::Null => {
+                        vals.push(0x00);
+                        has_null = true;
+                    }
+                    _ => return Ok(None),
+                },
+                PlainCol::InputInt8(idx) => match input[idx] {
+                    Datum::Int8(v) => {
+                        vals.push(0x05);
+                        vals.extend_from_slice(&v.to_le_bytes());
+                        data = data.next_multiple_of(8) + 8;
+                    }
+                    Datum::Null => {
+                        vals.push(0x00);
+                        has_null = true;
+                    }
+                    _ => return Ok(None),
+                },
+                PlainCol::InputText(idx) => match &input[idx] {
+                    Datum::Text(s) if s.len() <= 126 => {
+                        let slen = s.len();
+                        vals.push(0x09);
+                        vals.push(slen as u8);
+                        vals.extend_from_slice(s.as_bytes());
+                        data += 1 + slen;
+                    }
+                    Datum::Null => {
+                        vals.push(0x00);
+                        has_null = true;
+                    }
+                    _ => return Ok(None),
+                },
+                PlainCol::Const { ref bytes, len, align, data_len } => {
+                    vals.extend_from_slice(&bytes[..len as usize]);
+                    data = data.next_multiple_of(align) + data_len;
+                }
+                PlainCol::ConstText(def_idx) => {
+                    let BulkDefault::Const(_, Datum::Text(ref s)) = defaults[def_idx] else {
+                        return Ok(None);
+                    };
+                    let slen = s.len();
+                    vals.push(0x09);
+                    vals.push(slen as u8);
+                    vals.extend_from_slice(s.as_bytes());
+                    data += 1 + slen;
+                }
+                PlainCol::SeqInt2(sb_idx) => {
+                    let v = seq_batches[sb_idx].2[row_idx] as i16;
+                    vals.push(0x03);
+                    vals.extend_from_slice(&v.to_le_bytes());
+                    data = data.next_multiple_of(2) + 2;
+                }
+                PlainCol::SeqInt4(sb_idx) => {
+                    let v = seq_batches[sb_idx].2[row_idx] as i32;
+                    vals.push(0x04);
+                    vals.extend_from_slice(&v.to_le_bytes());
+                    data = data.next_multiple_of(4) + 4;
+                }
+                PlainCol::SeqInt8(sb_idx) => {
+                    let v = seq_batches[sb_idx].2[row_idx];
+                    vals.push(0x05);
+                    vals.extend_from_slice(&v.to_le_bytes());
+                    data = data.next_multiple_of(8) + 8;
+                }
+            }
+            if data > 2032 {
+                vals.truncate(row_start);
+                return Ok(None);
+            }
+        }
+        let tlen = vals.len() - tup_start;
+        if tlen >= toast::MAYBE_LONG {
+            vals.truncate(row_start);
+            return Ok(None);
+        }
+        let size = (if has_null { hdr_with_null } else { hdr_no_null }) + data;
+        if size > 2032 {
+            vals.truncate(row_start);
+            return Ok(None);
+        }
+        let Ok(end) = u32::try_from(vals.len()) else {
             return Ok(None);
         };
-        let Ok(end) = u32::try_from(slab.len()) else {
-            return Ok(None);
-        };
-        sizes.push(size);
+        sizes.push(size as u32);
         offsets.push(end);
     }
-    Ok(Some((sizes, offsets, slab)))
+    Ok(Some((sizes, offsets, vals)))
 }
 
 fn fill_row_buf(
@@ -1018,14 +1234,30 @@ pub(crate) fn insert_rows_bulk(
         return Ok(None);
     }
     // Check concurrent key locks on the table and every index prefix before touching sequences.
-    let mut prefix_bufs: Vec<[u8; 4]> = Vec::with_capacity(1 + td.indexes.len());
-    prefix_bufs.push(td.oid.to_be_bytes());
-    for idx in &td.indexes {
-        prefix_bufs.push(index_key::index_prefix(idx.oid));
-    }
-    let prefix_refs: Vec<&[u8]> = prefix_bufs.iter().map(|b| &b[..]).collect();
-    if ex.txn().has_other_key_locks_with_prefixes(&prefix_refs) {
-        return Ok(None);
+    if td.indexes.len() < 8 {
+        let mut prefix_bufs = [[0u8; 4]; 8];
+        let mut prefix_refs: [&[u8]; 8] = [&[]; 8];
+        prefix_bufs[0] = td.oid.to_be_bytes();
+        for (i, idx) in td.indexes.iter().enumerate() {
+            prefix_bufs[i + 1] = index_key::index_prefix(idx.oid);
+        }
+        let n_prefixes = 1 + td.indexes.len();
+        for i in 0..n_prefixes {
+            prefix_refs[i] = &prefix_bufs[i];
+        }
+        if ex.txn().has_other_key_locks_with_prefixes(&prefix_refs[..n_prefixes]) {
+            return Ok(None);
+        }
+    } else {
+        let mut prefix_bufs: Vec<[u8; 4]> = Vec::with_capacity(1 + td.indexes.len());
+        prefix_bufs.push(td.oid.to_be_bytes());
+        for idx in &td.indexes {
+            prefix_bufs.push(index_key::index_prefix(idx.oid));
+        }
+        let prefix_refs: Vec<&[u8]> = prefix_bufs.iter().map(|b| &b[..]).collect();
+        if ex.txn().has_other_key_locks_with_prefixes(&prefix_refs) {
+            return Ok(None);
+        }
     }
 
     // Parse defaults and verify privileges + lock any sequences BEFORE reserving values.
@@ -1054,13 +1286,22 @@ pub(crate) fn insert_rows_bulk(
     }
 
     // Check input widths and validate NOT NULL on supplied/const columns in one pass before
-    // burning sequence values.
+    // burning sequence values. Use inline stack masks for tables up to 64 columns.
     let ncols = td.ncols();
-    let mut supplied_mask = vec![false; ncols];
+    let mut supplied_stack = [false; 64];
+    let mut seq_stack = [false; 64];
+    let mut supplied_heap = Vec::new();
+    let mut seq_heap = Vec::new();
+    let (supplied_mask, seq_mask): (&mut [bool], &mut [bool]) = if ncols <= 64 {
+        (&mut supplied_stack[..ncols], &mut seq_stack[..ncols])
+    } else {
+        supplied_heap.resize(ncols, false);
+        seq_heap.resize(ncols, false);
+        (&mut supplied_heap[..], &mut seq_heap[..])
+    };
     for &slot in &col_slots {
         supplied_mask[slot] = true;
     }
-    let mut seq_mask = vec![false; ncols];
     let mut const_null_fail = false;
     for d in &defaults {
         match d {
@@ -1084,12 +1325,24 @@ pub(crate) fn insert_rows_bulk(
             return Ok(None);
         }
     }
-    for input in input_rows.iter() {
-        if input.len() != col_slots.len() {
-            return Ok(None);
+    let need_null_check = col_slots
+        .iter()
+        .any(|&slot| !td.cols[slot].dropped && td.cols[slot].not_null && !seq_mask[slot]);
+    let expected_len = col_slots.len();
+    if need_null_check {
+        for input in input_rows.iter() {
+            if input.len() != expected_len {
+                return Ok(None);
+            }
+            for (&slot, v) in col_slots.iter().zip(input.iter()) {
+                if v.is_null() && !td.cols[slot].dropped && td.cols[slot].not_null && !seq_mask[slot] {
+                    return Ok(None);
+                }
+            }
         }
-        for (&slot, v) in col_slots.iter().zip(input.iter()) {
-            if v.is_null() && !td.cols[slot].dropped && td.cols[slot].not_null && !seq_mask[slot] {
+    } else {
+        for input in input_rows.iter() {
+            if input.len() != expected_len {
                 return Ok(None);
             }
         }
@@ -1204,14 +1457,19 @@ pub(crate) fn insert_rows_bulk(
         seq_batches.push((*slot, *target_ty, vals));
     }
 
-    // Zero-row-allocation fast path: for plain scalar batches, encode tuples straight into one
-    // contiguous byte slab while computing physical sizes in the same pass, skipping
-    // `assemble_rows_with_seqs` and per-row `Vec<Datum>` allocations completely.
+    // Zero-row-allocation, zero-tuple-copy fast path: for plain scalar batches, encode the common
+    // in-place `RowHeader` + tuple v1 bytes straight into the final contiguous `vals` buffer while
+    // computing physical `sizes` and `val_offsets` in one pass. When rows are allocated in-place
+    // (`!moved && slot == rowid`), `vals` and `val_offsets` are handed straight to
+    // `put_sorted_packed` with zero secondary copy.
     let slot_sources = build_slot_sources(td, &col_slots, &defaults, &seq_batches);
-    if let Some((sizes, tuple_offsets, tuple_slab)) =
-        try_encode_plain_slab(ex, td, &slot_sources, &defaults, &seq_batches, input_rows)?
+    let cid = ex.output_command()?;
+    let xmin = ex.txn().write_xid();
+    let mut hdr_vec = Vec::with_capacity(16);
+    RowHeader::new(xmin, cid, 1).encode_with(1, &[], &mut hdr_vec);
+    if let Some((sizes, val_offsets, vals)) =
+        try_encode_plain_vals(ex, td, &slot_sources, &defaults, &seq_batches, input_rows, &hdr_vec)?
     {
-        let cid = ex.output_command()?;
         let new = ex.txn().alloc_rows(td.oid, &sizes, td.fill_reserve)?;
         if new.rows.len() != n {
             return Err(PgError::internal(format!(
@@ -1249,65 +1507,71 @@ pub(crate) fn insert_rows_bulk(
             None
         };
         if let Some(runs) = index_runs.take() {
-            let xmin = ex.txn().write_xid();
-            let first_tlen = (tuple_offsets[1] - tuple_offsets[0]) as usize;
-            let all_same_tlen = tuple_offsets.windows(2).all(|w| (w[1] - w[0]) as usize == first_tlen);
+            let first_vlen = (val_offsets[1] - val_offsets[0]) as usize;
+            let all_same_vlen = val_offsets.windows(2).all(|w| (w[1] - w[0]) as usize == first_vlen);
             let all_in_place = new.rows.iter().all(|&(rowid, slot, moved)| !moved && slot == rowid);
-            let mut wrote_fixed = false;
-            if all_same_tlen && all_in_place {
-                let mut hdr = Vec::with_capacity(16);
-                RowHeader::new(xmin, cid, 1).encode_with(1, &[], &mut hdr);
-                let val_len = hdr.len() + first_tlen;
-                let stride = 12 + val_len;
+            let oid_be = td.oid.to_be_bytes();
+            let mut kbuf = [0u8; 12];
+            kbuf[..4].copy_from_slice(&oid_be);
+            if all_in_place && all_same_vlen {
+                let stride = 12 + first_vlen;
                 let mut bytes = Vec::with_capacity(n * stride);
-                let mut ticks = 0u32;
                 for (i, &(rowid, _, _)) in new.rows.iter().enumerate() {
-                    ex.tick(&mut ticks)?;
-                    let t_lo = tuple_offsets[i] as usize;
-                    let t_hi = t_lo + first_tlen;
-                    bytes.extend_from_slice(&rowstore::row_key(td.oid, rowid));
-                    bytes.extend_from_slice(&hdr);
-                    bytes.extend_from_slice(&tuple_slab[t_lo..t_hi]);
+                    let v_lo = val_offsets[i] as usize;
+                    kbuf[4..12].copy_from_slice(&rowid.to_be_bytes());
+                    bytes.extend_from_slice(&kbuf);
+                    bytes.extend_from_slice(&vals[v_lo..v_lo + first_vlen]);
                 }
-                ex.txn().put_sorted_fixed(12, val_len, bytes)?;
-                wrote_fixed = true;
-            }
-            if !wrote_fixed {
+                ex.txn().put_sorted_fixed(12, first_vlen, bytes)?;
+            } else if all_in_place && u32::try_from(n.saturating_mul(12)).is_ok() {
                 let mut keys: Vec<u8> = Vec::with_capacity(n * 12);
-                let mut vals: Vec<u8> = Vec::with_capacity(tuple_slab.len() + n * 8);
                 let mut key_offsets: Vec<u32> = Vec::with_capacity(n + 1);
-                let mut val_offsets: Vec<u32> = Vec::with_capacity(n + 1);
                 key_offsets.push(0);
-                val_offsets.push(0);
-                let mut ticks = 0u32;
+                let mut off = 0u32;
+                for &(rowid, _, _) in &new.rows {
+                    kbuf[4..12].copy_from_slice(&rowid.to_be_bytes());
+                    keys.extend_from_slice(&kbuf);
+                    off += 12;
+                    key_offsets.push(off);
+                }
+                ex.txn().put_sorted_packed(key_offsets, val_offsets, keys, vals)?;
+            } else {
+                // Rare path: one or more rows were moved/reused slots; rewrite each row with its
+                // specific RowHeader while slicing tuple bytes out of `vals`.
+                let hdr_len = hdr_vec.len();
+                let mut keys: Vec<u8> = Vec::with_capacity(n * 12);
+                let mut out_vals: Vec<u8> = Vec::with_capacity(vals.len() + n * 4);
+                let mut key_offsets: Vec<u32> = Vec::with_capacity(n + 1);
+                let mut out_val_offsets: Vec<u32> = Vec::with_capacity(n + 1);
+                key_offsets.push(0);
+                out_val_offsets.push(0);
                 let mut use_packed = true;
                 for (i, &(rowid, slot, moved)) in new.rows.iter().enumerate() {
-                    ex.tick(&mut ticks)?;
-                    keys.extend_from_slice(&rowstore::row_key(td.oid, rowid));
+                    kbuf[4..12].copy_from_slice(&rowid.to_be_bytes());
+                    keys.extend_from_slice(&kbuf);
                     let header = RowHeader { moved, ..RowHeader::new(xmin, cid, slot) };
-                    header.encode_with(rowid, &[], &mut vals);
-                    let t_lo = tuple_offsets[i] as usize;
-                    let t_hi = tuple_offsets[i + 1] as usize;
-                    vals.extend_from_slice(&tuple_slab[t_lo..t_hi]);
-                    let (Ok(ko), Ok(vo)) = (u32::try_from(keys.len()), u32::try_from(vals.len())) else {
+                    header.encode_with(rowid, &[], &mut out_vals);
+                    let t_lo = val_offsets[i] as usize + hdr_len;
+                    let t_hi = val_offsets[i + 1] as usize;
+                    out_vals.extend_from_slice(&vals[t_lo..t_hi]);
+                    let (Ok(ko), Ok(vo)) = (u32::try_from(keys.len()), u32::try_from(out_vals.len())) else {
                         use_packed = false;
                         break;
                     };
                     key_offsets.push(ko);
-                    val_offsets.push(vo);
+                    out_val_offsets.push(vo);
                 }
                 if use_packed {
-                    ex.txn().put_sorted_packed(key_offsets, val_offsets, keys, vals)?;
+                    ex.txn().put_sorted_packed(key_offsets, out_val_offsets, keys, out_vals)?;
                 } else {
                     let mut heap_entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(n);
                     for (i, &(rowid, slot, moved)) in new.rows.iter().enumerate() {
-                        ex.tick(&mut ticks)?;
                         let header = RowHeader { moved, ..RowHeader::new(xmin, cid, slot) };
-                        let t_lo = tuple_offsets[i] as usize;
-                        let t_hi = tuple_offsets[i + 1] as usize;
+                        let t_lo = val_offsets[i] as usize + hdr_len;
+                        let t_hi = val_offsets[i + 1] as usize;
                         let mut val = Vec::with_capacity(t_hi - t_lo + 8);
                         header.encode_with(rowid, &[], &mut val);
-                        val.extend_from_slice(&tuple_slab[t_lo..t_hi]);
+                        val.extend_from_slice(&vals[t_lo..t_hi]);
                         heap_entries.push((rowstore::row_key(td.oid, rowid).to_vec(), val));
                     }
                     ex.txn().put_sorted_fresh(heap_entries)?;
@@ -1812,7 +2076,7 @@ mod tests {
     }
 
     #[test]
-    fn plain_slab_encoder_matches_encode_row_and_tuple_len() {
+    fn plain_vals_encoder_matches_encode_row_and_tuple_len() {
         let mut text_col = col(2, "b", false);
         text_col.ty = TypeId::TEXT;
         let mut oid_col = col(3, "c", false);
@@ -1822,15 +2086,18 @@ mod tests {
         let seq_batches = vec![(0usize, TypeId::INT4, vec![10i64, 11i64])];
         let inputs = vec![vec![Datum::Text("hi".into())], vec![Datum::Null]];
         let sources = build_slot_sources(&td, &[1], &defaults, &seq_batches);
+        let mut hdr = Vec::new();
+        RowHeader::new(7, 1, 1).encode_with(1, &[], &mut hdr);
         with_executor(|ex| {
-            let (sizes, offsets, slab) =
-                try_encode_plain_slab(ex, &td, &sources, &defaults, &seq_batches, &inputs)
+            let (sizes, offsets, vals) =
+                try_encode_plain_vals(ex, &td, &sources, &defaults, &seq_batches, &inputs, &hdr)
                     .unwrap()
-                    .expect("plain slab should apply");
+                    .expect("plain vals should apply");
             let assembled = assemble_rows_with_seqs(&td, &[1], &defaults, &seq_batches, inputs).unwrap();
             for (i, row) in assembled.iter().enumerate() {
-                let got_bytes = &slab[offsets[i] as usize..offsets[i + 1] as usize];
-                assert_eq!(got_bytes, rowstore::encode_row(&td, row).unwrap().as_slice());
+                let got_entry = &vals[offsets[i] as usize..offsets[i + 1] as usize];
+                assert_eq!(&got_entry[..hdr.len()], hdr.as_slice());
+                assert_eq!(&got_entry[hdr.len()..], rowstore::encode_row(&td, row).unwrap().as_slice());
                 assert_eq!(sizes[i], row_size::tuple_len(ex, &td, row).unwrap());
             }
         });
