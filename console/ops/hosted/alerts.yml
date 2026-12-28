@@ -1,0 +1,21 @@
+groups:
+  - name: pgarbor-cloud
+    rules:
+      - alert: PGArborScrapeFailed
+        expr: up{job="pgarbor-cloud"} == 0
+        for: 2m
+        annotations:
+          summary: Check network access and token status in Activity
+      - alert: PGArborTokenExpiring
+        expr: pgarbor_cloud_token_expiry_seconds{job="pgarbor-cloud"} - time() < 259200
+        annotations:
+          summary: Rotate the monitoring token within three days
+      - alert: PGArborDailyBudget
+        expr: pgarbor_cloud_requests_today{job="pgarbor-cloud"} / pgarbor_cloud_daily_limit >= 0.9
+        annotations:
+          summary: Owner has used at least 90% of today's SQL allowance
+      - alert: PGArborComputeInterrupted
+        expr: pgarbor_cloud_unavailable_15m{job="pgarbor-cloud"} + pgarbor_cloud_unconfirmed_15m > 0
+        for: 1m
+        annotations:
+          summary: Check Activity and the current save before retrying a write

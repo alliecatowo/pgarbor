@@ -264,7 +264,13 @@ export default function CloudSql({
               </form>
             </DialogContent>
           </Dialog>
-          {!shared && <CloudActivity owner={owner} disabled={busy} />}
+          {!shared && (
+            <CloudActivity
+              revision={state.revision}
+              owner={owner}
+              disabled={busy}
+            />
+          )}
           <small className="sm:ml-auto">
             {state.remaining} requests left today · UTC
           </small>

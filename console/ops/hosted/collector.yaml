@@ -1,0 +1,21 @@
+receivers:
+  prometheus:
+    config:
+      scrape_configs:
+        - job_name: pgarbor-cloud
+          scheme: https
+          metrics_path: /api/free/metrics
+          follow_redirects: false
+          authorization:
+            type: Bearer
+            credentials_file: /run/secrets/metrics_token
+          static_configs:
+            - targets: [pgarbor.vercel.app]
+exporters:
+  otlp_grpc:
+    endpoint: ${env:PGARBOR_OTLP_ENDPOINT}
+service:
+  pipelines:
+    metrics:
+      receivers: [prometheus]
+      exporters: [otlp_grpc]

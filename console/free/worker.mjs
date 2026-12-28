@@ -5,6 +5,7 @@ import {
   workplaceLogin,
   workplaceSession,
 } from "./workplace.mjs";
+import { manageMetrics, scrape } from "./metrics.mjs";
 import { teams } from "./teams.mjs";
 import { configured, loginOptions, login } from "./login.mjs";
 import { job, manage } from "./github.mjs";
@@ -54,6 +55,7 @@ async function handle(request, env) {
   const ip = headers.get("x-pgarbor-client") || "unknown";
   if (env.REQUESTS && !(await env.REQUESTS.limit({ key: ip })).success)
     return reject(429);
+  if (path === "/metrics") return scrape(request, env.DB);
   if (path === "/github/query") return job(request, env, cloudQuery);
   const providers = registry(env);
   const sso = /^\/(login|callback)\/(sso-[a-z-]+)$/.exec(path);
@@ -224,6 +226,8 @@ async function handle(request, env) {
     });
   }
   if (headers.get("x-workspace-owner") !== owner) return reject(409);
+  if (path === "/metrics/access")
+    return manageMetrics(request, env, owner, auth);
   if (path === "/teams") return teams(request, env, owner, auth, workplace);
   if (path === "/initial-password" && request.method === "POST") {
     if (

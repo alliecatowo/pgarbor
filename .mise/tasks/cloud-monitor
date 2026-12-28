@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+#MISE description="Monitor a hosted PGArbor project with Grafana and Prometheus"
+set -eu
+cd "$(git rev-parse --show-toplevel)/console/ops/hosted"
+case "${1:-up}" in
+  up)
+    test -s "${PGARBOR_METRICS_FILE:?Set the absolute path of your metrics token file}"
+    export PGARBOR_METRICS_UID=$(id -u)
+    docker compose -p pgarbor-cloud up -d --force-recreate
+    echo "http://127.0.0.1:${PGARBOR_METRICS_PORT:-3002}/d/pgarbor-cloud"
+    ;;
+  down)
+    PGARBOR_METRICS_FILE=/dev/null GF_SECURITY_ADMIN_PASSWORD=unused docker compose -p pgarbor-cloud down
+    ;;
+  *) echo "usage: mise run cloud-monitor [up|down]" >&2; exit 2;;
+esac

@@ -109,6 +109,31 @@ The chart shows the current UTC hour and the previous 23 hours. Select a bar to 
 
 The log keeps up to 240 requests for the current project, starting when activity tracking was enabled. It records operation type, outcome, timing and result row count. For team editor requests it also records the editor username, team and source branch. SQL text, returned values and error messages are excluded. A request that started but has no recorded outcome after one minute appears as **Unconfirmed**. Check your saved state before repeating a write. Early rejections such as invalid requests or an already stale revision do not consume compute and stay out of the log. Deleting the project clears its activity.
 
+### Connect monitoring
+
+Open **Projects → Activity → Connect monitoring** on your own cloud save. Confirm your PGArbor password and copy the token once. GitHub users can set a password in Account security. A collector can see file size, editor count, recovery coverage, recent request outcomes and your account’s daily SQL usage. It cannot read rows, names, SQL or account identifiers.
+
+**Run Grafana locally** with Docker Compose and mise from the repository root. Store the token alone in a private file outside the checkout. In Bash, use hidden prompts to keep both secrets out of shell history.
+
+```bash
+mkdir -p "$HOME/.config/pgarbor"
+export PGARBOR_METRICS_FILE="$HOME/.config/pgarbor/metrics-token"
+read -rs -p 'Metrics token: ' token && echo
+(umask 077 && printf '%s' "$token" > "$PGARBOR_METRICS_FILE")
+unset token
+read -rs -p 'New local Grafana password: ' GF_SECURITY_ADMIN_PASSWORD && echo
+export GF_SECURITY_ADMIN_PASSWORD
+mise run cloud-monitor
+```
+
+Open [project health](http://127.0.0.1:3002/d/pgarbor-cloud) as **admin** with that Grafana password. Allow a minute for the first scrape. Run Cloud SQL to populate compute p95. The chart uses timed requests over the last 15 minutes. Counts cover the latest 240 events and can undercount at high volume. Editor requests count toward the editor’s daily allowance. The account meter resets at midnight UTC.
+
+**Rotate every 30 days.** Create a second token, replace the file, run `mise run cloud-monitor` again and refresh the token list to verify a new scrape before revoking the first. Revocation and project deletion stop future reads. The starter keeps samples in memory. Recreating containers or running `mise run cloud-monitor down` clears that history.
+
+**Use your own infrastructure.** Copy the [Prometheus job, Grafana dashboard and alert rules](https://github.com/alliecatowo/pgarbor/tree/main/console/ops/hosted) or use the OpenTelemetry Collector Contrib configuration with `PGARBOR_OTLP_ENDPOINT` set to your TLS OTLP gRPC destination. Mount a readable token at `/run/secrets/metrics_token`. Use a separate token for each collector. Send a bearer header over HTTPS to `https://pgarbor.vercel.app/api/free/metrics` without browser cookies, origin or query parameters. A 401 means the token is missing or invalid. A 429 means slow down. Allow at least 15 seconds between reads and prefer one minute.
+
+Prometheus evaluates four alerts covering failed scrapes for two minutes, expiry within three days, 90% daily usage and interrupted compute. Connect your own Alertmanager for notifications. For interrupted requests, check the latest save before retrying writes.
+
 ### Recover a cloud save
 
 Open **Projects → Save history** to download or restore either of the two previous saves. History starts with the next change to your cloud file. Saving identical bytes leaves history unchanged. Each version contains the whole database, including all branches and snapshots. A dropped table or deleted row can still exist in an earlier save.

@@ -449,7 +449,11 @@ export default function FreeWorkspace() {
                 >
                   Cloud SQL
                 </Button>
-                <CloudActivity owner={user.owner} disabled={busy} />
+                <CloudActivity
+                  revision={saved.revision}
+                  owner={user.owner}
+                  disabled={busy}
+                />
                 <GithubAccess
                   owner={user.owner}
                   revision={saved.revision}
