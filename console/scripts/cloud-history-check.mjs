@@ -26,6 +26,9 @@ apply("migrations/0001_history.sql");
 apply("migrations/0002_queries.sql");
 apply("migrations/0003_activity.sql");
 apply("migrations/0004_github.sql");
+apply("migrations/0005_login.sql");
+apply("migrations/0006_teams.sql");
+apply("migrations/0007_editors.sql");
 db.exec(
   "INSERT INTO github_access(owner,id,repository,repository_id,repository_owner_id) VALUES('alice','link','studio/api','30','15')",
 );

@@ -12,7 +12,7 @@ const label = (value) =>
 export async function teams(request, env, actor, auth) {
   const sql = (query, ...args) => env.DB.prepare(query).bind(...args);
   if (request.method === "GET") {
-    const [org, groups, members] = await env.DB.batch([
+    const [org, groups, members, checkpoint] = await env.DB.batch([
       sql("SELECT id,name FROM cloud_org WHERE owner=?", actor),
       sql(
         "SELECT t.id,t.name FROM cloud_team t JOIN cloud_org o ON o.id=t.org WHERE o.owner=? ORDER BY t.name",
@@ -21,14 +21,20 @@ export async function teams(request, env, actor, auth) {
       sql(
         `SELECT m.id,m.accepted,t.id team,t.name teamName,o.name orgName,
      u.name owner,r.name recipient,o.owner=? manager,w.name project,w.revision,
-     CASE WHEN w.owner IS NOT NULL THEN m.expires END expires
-     ${joins} ${visible} WHERE o.owner=? OR m.recipient=? ORDER BY o.name,t.name,r.name`,
+     CASE WHEN w.owner IS NOT NULL THEN m.expires END expires,
+     e.id editor,e.expires editorExpires,live.name liveName,live.revision liveRevision
+     ${joins} ${visible}
+     LEFT JOIN active_editor e ON e.member=m.id
+     LEFT JOIN workspace live ON live.owner=e.owner
+     WHERE o.owner=? OR m.recipient=? ORDER BY o.name,t.name,r.name`,
         actor,
         actor,
         actor,
       ),
+      sql("SELECT id,created FROM editor_checkpoint WHERE owner=?", actor),
     ]);
     return Response.json({
+      checkpoint: checkpoint.results[0] ?? null,
       org: org.results[0] ?? null,
       teams: groups.results,
       members: members.results,
@@ -62,6 +68,28 @@ export async function teams(request, env, actor, auth) {
         name,
       ),
     );
+  if (action === "restore-checkpoint" || action === "keep-changes") {
+    if (
+      !Number.isSafeInteger(revision) ||
+      revision <= 0 ||
+      !Number.isSafeInteger(body.checkpoint)
+    )
+      return empty(400);
+    const command =
+      action === "restore-checkpoint"
+        ? "UPDATE editor_checkpoint SET restore=1"
+        : "DELETE FROM editor_checkpoint";
+    return change(
+      sql(
+        command +
+          " WHERE owner=? AND id=? AND EXISTS(SELECT 1 FROM workspace WHERE owner=? AND revision=?)",
+        actor,
+        body.checkpoint,
+        actor,
+        revision,
+      ),
+    );
+  }
   if (!id(target)) return empty(400);
   if (action === "team" && label(name))
     return change(
@@ -107,6 +135,10 @@ export async function teams(request, env, actor, auth) {
         actor,
       ),
     );
+  if (action === "end-edit")
+    return change(
+      sql("DELETE FROM cloud_editor WHERE id=? AND owner=?", target, actor),
+    );
   if (action === "revoke")
     return change(
       sql(
@@ -128,7 +160,7 @@ export async function teams(request, env, actor, auth) {
       sql("DELETE FROM cloud_org WHERE id=? AND owner=?", target, actor),
     );
   if (!Number.isSafeInteger(revision) || revision <= 0) return empty(400);
-  if (action === "share") {
+  if (action === "share" || action === "edit") {
     if (typeof password !== "string" || !password || password.length > 128)
       return empty(400);
     if (!(await env.LINKS.limit({ key: actor })).success) return empty(429);
@@ -145,15 +177,34 @@ export async function teams(request, env, actor, auth) {
     } catch {
       return empty(403);
     }
+    if (action === "edit")
+      return change(
+        sql(
+          `INSERT INTO cloud_editor(id,member,owner,recipient)
+        SELECT ?,m.id,o.owner,m.recipient ${joins}
+        JOIN workspace w ON w.owner=o.owner
+        WHERE o.owner=? AND m.id=? AND m.accepted=1 AND w.revision=?
+          AND NOT EXISTS (SELECT 1 FROM team_member other JOIN cloud_team g ON g.id=other.team
+            WHERE g.org=o.id AND other.recipient=m.recipient AND other.expires>unixepoch() AND other.revision=w.revision)
+        ON CONFLICT(owner,recipient) DO UPDATE SET id=excluded.id,member=excluded.member,expires=excluded.expires
+        WHERE cloud_editor.expires<=unixepoch()`,
+          uuid(),
+          actor,
+          target,
+          revision,
+        ),
+      );
     return change(
       sql(
         `UPDATE team_member SET revision=?,expires=unixepoch()+86400 WHERE id=? AND accepted=1 AND ${managed}
-     AND EXISTS(SELECT 1 FROM workspace WHERE owner=? AND revision=?)`,
+     AND EXISTS(SELECT 1 FROM workspace WHERE owner=? AND revision=?)
+     AND NOT EXISTS(SELECT 1 FROM active_editor e WHERE e.owner=? AND e.recipient=team_member.recipient)`,
         revision,
         target,
         actor,
         actor,
         revision,
+        actor,
       ),
     );
   }

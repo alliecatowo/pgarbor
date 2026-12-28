@@ -4,7 +4,7 @@ The Next.js console at /console opens personal projects only on the configured p
 
 ## Runtime
 
-Deploy the Worker separately from Next.js with the pinned Better Auth dependencies in the console lockfile. Use a dedicated D1 database. Apply schema.sql once to an empty database. For both new and existing databases, review pending migrations with `mise exec -- wrangler d1 migrations list pgarbor-free --remote` from console/free. Apply reviewed changes with `mise exec -- wrangler d1 migrations apply pgarbor-free --remote` before deploying the Worker and then Next.js. The auth tables come from Better Auth 1.7.32 with passkeys and database rate limiting. Review schema changes before upgrading. The pilot cap is enforced by a database trigger. Each account holds at most 1 MiB of current data and two prior images, up to 300 MiB across the pilot before metadata and storage overhead. Migration 0001 starts history on the next changed save. The trigger runs within the update. A failed archive aborts the write. Leave the migration in place if rolling back the Worker. The authenticated user ID scopes every operation and a conditional revision check prevents stale replacement.
+Deploy the Worker separately from Next.js with the pinned Better Auth dependencies in the console lockfile. Use a dedicated D1 database. Apply schema.sql once to an empty database. For both new and existing databases, review pending migrations with `mise exec -- wrangler d1 migrations list pgarbor-free --remote` from console/free. Apply reviewed changes with `mise exec -- wrangler d1 migrations apply pgarbor-free --remote` before deploying the Worker and then Next.js. The auth tables come from Better Auth 1.7.32 with passkeys and database rate limiting. Review schema changes before upgrading. The pilot cap is enforced by a database trigger. Each account holds at most 1 MiB of current data plus two prior images and one editor checkpoint, up to 400 MiB across the pilot before metadata and storage overhead. Migration 0001 starts history on the next changed save. The trigger runs within the update. A failed archive aborts the write. Leave the migration in place if rolling back the Worker. The authenticated user ID scopes every operation and a conditional revision check prevents stale replacement.
 
 Set independent random Worker secrets AUTH_SECRET and GATEWAY. Set PGARBOR_FREE_GATEWAY to the same gateway credential in Vercel production and PGARBOR_FREE_WORKER to the Worker HTTPS origin without a trailing slash. Never put either variable in a client bundle or preview. The gateway restricts host, path, body size, origin and forwarded cookies. The Worker checks the gateway credential, limits traffic and checks the Better Auth session. Direct calls without the gateway receive 404.
 
@@ -18,9 +18,13 @@ Run `mise exec -- node console/scripts/cloud-sql-check.mjs` from the root agains
 
 ## Hosted teams
 
-Apply migration 0006 before deploying the gateway. The signed-in account owns at most one organization. The database consumes invitation codes on membership insertion and clears access on workspace update or deletion. The read and copy statements check the same recipient, membership, head and expiry. Sharing requires password confirmation. Reviewers receive the whole file and cannot modify the source. They keep any independent copies. Private deployment OIDC roles remain separate.
+Apply migrations 0006 and 0007 before deploying the gateway. The signed-in account owns at most one organization. The database consumes invitation codes on membership insertion and clears access on workspace update or deletion. The read and copy statements check the same recipient, membership, head and expiry. Sharing requires password confirmation. Reviewers receive the whole file and cannot modify the source. They keep any independent copies. Private deployment OIDC roles remain separate.
 
 Run `mise exec -- node console/scripts/team-policy-check.mjs` for SQLite policy checks. Against the local pair run `mise exec -- node console/scripts/cloud-teams-check.mjs` for two Chrome sessions covering the invitation, review and revocation flow. The latter creates and deletes two test accounts.
+
+A team editor uses the separate /teams/query endpoint with an authenticated recipient, membership-bound grant ID and expected revision. Active editor access spans saves, expires in 24 hours and charges the recipient’s own daily budget. The owner can revoke a grant without removing membership. A new grant gets a new ID. The conditional write rechecks the grant in the database. A trigger preserves the original file on the first changed editor save. Restoring this checkpoint revokes all editors and replaces the image in the same transaction. Removing an organization leaves its owner’s checkpoint intact.
+
+Use `mise exec -- node console/scripts/cloud-teams-check.mjs http://localhost:8149 --editing` for the two-session editor, recovery and revocation check. Allow a minute between browser suites for the request limiter.
 
 ## GitHub sign-in
 
@@ -36,7 +40,7 @@ Apply migration 0004 before the new gateway. The browser management route requir
 
 ## Activity retention
 
-Migration 0003 adds a bounded event table tied to the current workspace. The gateway starts an event and reserves one account request in a D1 batch with the same revision and UTC day. A successful write and its outcome share a second batch. If execution stops before finalization, the pending entry remains unconfirmed. This is operational history, unsuitable for billing or compliance audits. Keep exports private. Event records omit SQL, results, error messages, branch identifiers and credentials.
+Migration 0003 adds a bounded event table tied to the current workspace. The gateway starts an event and reserves one account request in a D1 batch with the same revision and UTC day. A successful write and its outcome share a second batch. If execution stops before finalization, the pending entry remains unconfirmed. This is operational history, unsuitable for billing or compliance audits. Keep exports private. Event records omit SQL, results, error messages and credentials. Team editor events include the username, team and source branch.
 
 ## Local verification
 

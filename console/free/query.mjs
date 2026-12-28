@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { beginActivity, finishActivity } from "./activity.mjs";
+import { reserveQuery } from "./budget.mjs";
+const reject = (status) => new Response(null, { status });
+export async function cloudQuery(env, owner, head, input, source, editor) {
+  if (!env.COMPUTE) return reject(503);
+  if (
+    !input ||
+    (editor && !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/.test(input.branch)) ||
+    typeof input.branch !== "string" ||
+    typeof input.sql !== "string" ||
+    typeof input.save !== "boolean" ||
+    input.sql.length > 8192 ||
+    (input.save && !input.sql.trim() && !input.change)
+  )
+    return reject(400);
+  const change = input.change;
+  if (change !== undefined) {
+    const valid = (value) =>
+      typeof value === "string" &&
+      /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/.test(value);
+    if (
+      !input.save ||
+      input.sql ||
+      !change ||
+      !["fork", "snapshot", "restore"].includes(change.kind) ||
+      !valid(change.name) ||
+      (change.kind === "restore" && !valid(change.label))
+    )
+      return reject(400);
+  }
+  // Each new grant gets a new ID. Reinviting a user cannot revive an old tab.
+  const match = editor
+    ? "owner=? AND revision=? AND EXISTS(SELECT 1 FROM active_editor e WHERE e.owner=workspace.owner AND e.id=? AND e.recipient=?)"
+    : "owner=? AND revision=?";
+  const keys = editor ? [owner, head, editor.id, editor.actor] : [owner, head];
+  const row = await env.DB.prepare("SELECT image FROM workspace WHERE " + match)
+    .bind(...keys)
+    .first();
+  if (!row) return reject(409);
+  const operation =
+    change?.kind ?? (input.save ? "save" : input.sql ? "run" : "open");
+  // Use one UTC date and revision for both statements even across midnight.
+  const day = new Date().toISOString().slice(0, 10);
+  const [events, budgets] = await env.DB.batch([
+    editor
+      ? env.DB.prepare(
+          `INSERT INTO cloud_activity(owner,operation,source,editor,team,branch)
+      SELECT w.owner,?,'console',e.actor,e.team,? FROM workspace w JOIN active_editor e ON w.owner=e.owner
+      WHERE w.owner=? AND w.revision=? AND e.id=? AND e.recipient=?
+      AND NOT EXISTS(SELECT 1 FROM query_budget b WHERE b.owner=e.recipient AND b.day=? AND b.used>=120)
+      RETURNING id`,
+        ).bind(operation, input.branch, ...keys, day)
+      : env.DB.prepare(beginActivity).bind(operation, source, owner, head, day),
+    editor
+      ? env.DB.prepare(
+          `INSERT INTO query_budget(owner,day,used) SELECT ?,?,1 FROM workspace WHERE ${match}
+       ON CONFLICT(owner) DO UPDATE SET day=excluded.day,used=CASE WHEN day=excluded.day THEN used+1 ELSE 1 END
+       WHERE day<>excluded.day OR used<120 RETURNING used`,
+        ).bind(editor.actor, day, ...keys)
+      : env.DB.prepare(reserveQuery).bind(day, owner, head),
+  ]);
+  const event = events.results[0],
+    budget = budgets.results[0];
+  if (!event || !budget) {
+    const current = await env.DB.prepare(
+      "SELECT revision FROM workspace WHERE owner=?",
+    )
+      .bind(owner)
+      .first();
+    return reject(current?.revision === head ? 429 : 409);
+  }
+  const remaining = 120 - budget.used;
+  const started = Date.now();
+  const finish = (outcome, count = null) =>
+    env.DB.prepare(finishActivity).bind(
+      outcome,
+      Math.max(0, Date.now() - started),
+      count,
+      owner,
+      event.id,
+    );
+  let result;
+  try {
+    result = await env.COMPUTE.query(
+      new Uint8Array(row.image),
+      input.branch,
+      input.sql,
+      input.save,
+      change,
+    );
+  } catch {
+    await finish("unavailable").run();
+    return reject(503);
+  }
+  if (
+    editor &&
+    !(await env.DB.prepare(
+      "SELECT 1 FROM active_editor WHERE id=? AND recipient=? AND owner=?",
+    )
+      .bind(editor.id, editor.actor, owner)
+      .first())
+  ) {
+    await finish("conflict").run();
+    return reject(403);
+  }
+  if (result.error) {
+    await finish("failed").run();
+    return Response.json({ error: result.error, remaining }, { status: 422 });
+  }
+  const rows =
+    result.results?.reduce((sum, entry) => sum + entry.total, 0) ?? null;
+  let revision = head;
+  if (input.save) {
+    if (
+      !(result.image instanceof Uint8Array) ||
+      !result.image.length ||
+      result.image.length > 1048576
+    ) {
+      await finish("unavailable").run();
+      return reject(502);
+    }
+    // For editor saves only the write trigger can mark success, so a grant
+    // expiring between the statements also records a conflict.
+    const stamp = editor ? ",editor_event=?" : "";
+    const writeKeys = editor ? [event.id, ...keys] : keys;
+    const [, write] = await env.DB.batch([
+      editor
+        ? finish("conflict", rows)
+        : env.DB.prepare(
+            `UPDATE cloud_activity SET outcome=CASE WHEN EXISTS(SELECT 1 FROM workspace WHERE ${match}) THEN 'ok' ELSE 'conflict' END,elapsed=?,rows=? WHERE owner=? AND id=?`,
+          ).bind(
+            ...keys,
+            Math.max(0, Date.now() - started),
+            rows,
+            owner,
+            event.id,
+          ),
+      env.DB.prepare(
+        `UPDATE workspace SET image=?, revision=revision+1,updated=CURRENT_TIMESTAMP${stamp} WHERE ${match} RETURNING revision`,
+      ).bind(result.image, ...writeKeys),
+    ]);
+    if (!write.results.length) return reject(409);
+    revision++;
+  } else await finish("ok", rows).run();
+  return Response.json({
+    revision,
+    remaining,
+    branches: result.branches,
+    directory: result.directory,
+    results: result.results,
+  });
+}

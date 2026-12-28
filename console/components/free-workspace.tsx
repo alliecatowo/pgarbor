@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 import { githubLogin } from "./github-login";
 import { AccountSecurity } from "./account-security";
-import { CloudTeams } from "./cloud-teams";
+import { CloudTeams, type SharedProject } from "./cloud-teams";
 import CloudSql, { execute } from "./cloud-sql";
 import Console from "./console";
 import { GithubAccess } from "./github-access";
@@ -26,6 +26,8 @@ type Project = {
   revision: number;
   updated: string;
   bytes: number;
+  editors?: number;
+  protectedSave?: number;
 };
 type Account = {
   username: string;
@@ -112,6 +114,7 @@ async function createImage(blank: boolean): Promise<ArrayBuffer> {
   }
 }
 export default function FreeWorkspace() {
+  const [shared, setShared] = useState<SharedProject>();
   const [cloudSql, setSql] = useState<Awaited<ReturnType<typeof execute>>>();
   const [user, setUser] = useState<Account | null>(null);
   const [busy, setBusy] = useState(true);
@@ -169,7 +172,7 @@ export default function FreeWorkspace() {
     if (
       restore &&
       !confirm(
-        "Restore every branch from this save? Your current database will move into history. The oldest previous save may expire.",
+        "Restore every branch from this save? Active editors will still have access. Your current database will move into history. The oldest previous save may expire.",
       )
     )
       return;
@@ -233,11 +236,12 @@ export default function FreeWorkspace() {
       },
     });
   }
-  if (user?.project && cloudSql)
+  if (user && cloudSql && (shared || user.project))
     return (
       <CloudSql
         owner={user.owner}
-        name={user.project.name}
+        name={shared?.name ?? user.project!.name}
+        shared={shared}
         initial={cloudSql}
       />
     );
@@ -488,7 +492,7 @@ export default function FreeWorkspace() {
                     perform(async () => {
                       if (
                         confirm(
-                          "Delete your cloud database, all branches and save history? This cannot be undone.",
+                          "Delete your cloud database, all branches, save history and protected checkpoint? This cannot be undone.",
                         )
                       ) {
                         await project(user, "DELETE");
@@ -559,6 +563,20 @@ export default function FreeWorkspace() {
               key={"teams-" + user.owner}
               owner={user.owner}
               project={user.project}
+              edit={async (access) => {
+                const data = await execute(
+                  user.owner,
+                  access.revision,
+                  "main",
+                  "",
+                  false,
+                  undefined,
+                  access.id,
+                );
+                if (data.error) throw Error(data.error);
+                setShared(access);
+                setSql(data);
+              }}
               disabled={busy}
             />
             <AccountSecurity
