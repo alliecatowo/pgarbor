@@ -2,17 +2,22 @@
 "use client";
 import { useState } from "react";
 import { LockKeyhole, Download, HardDrive, Upload } from "lucide-react";
+import dynamic from "next/dynamic";
+import type { BackupBranch } from "./backup-query";
 import { BackupSchedule } from "./backup-schedule";
 import { digest } from "./review-origin";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import type { Branch } from "./snapshots";
 
+const BackupQuery = dynamic(() => import("./backup-query"));
+
 type Check = {
   filename: string;
   image: ArrayBuffer;
   hash: string;
-  branches: { name: string; tables: number; snapshots: number }[];
+  encryptedHash?: string;
+  branches: BackupBranch[];
 };
 
 // Open the file in a disposable engine. Never switch the active editor's branch.
@@ -51,9 +56,12 @@ async function inspect(file: File): Promise<Check> {
         }
         const branch = queue.shift();
         if (!branch || branch.name !== data.active) return fail();
+        const schema: Record<string, string[]> = Object.create(null);
+        for (const [table, column] of data.schema)
+          (schema[table] ??= []).push(column);
         branches.push({
           name: branch.name,
-          tables: new Set(data.schema.map((row: string[]) => row[0])).size,
+          schema,
           snapshots: branch.snapshots.length,
         });
         if (queue.length) worker.postMessage({ branch: queue[0].name });
@@ -108,9 +116,11 @@ type Props = {
       revision: number;
       read: () => Promise<ArrayBuffer>;
     }
-  | { source: null; restore: (name: string, backup: Check) => Promise<void> }
+  | { source: null; restore?: (name: string, backup: Check) => Promise<void> }
 );
 export default function CloudBackup(props: Props) {
+  const restore = props.source === null ? props.restore : undefined;
+  const local = props.source === null && !restore;
   const [checked, setChecked] = useState<Check>();
   const [current, setCurrent] = useState<string>();
   const [checking, setChecking] = useState(false);
@@ -131,6 +141,7 @@ export default function CloudBackup(props: Props) {
       setChecking(true);
       try {
         const result = await inspect(key ? await unlock(file, key) : file);
+        if (key) result.encryptedHash = await digest(await file.arrayBuffer());
         setChecked(result);
         setLocked(undefined);
         if (props.source !== null) setCurrent(await digest(await props.read()));
@@ -140,10 +151,17 @@ export default function CloudBackup(props: Props) {
     });
   }
   return (
-    <details className="min-w-0 border-y py-3 text-sm">
+    <details
+      open={local || undefined}
+      className="min-w-0 border-y py-3 text-sm"
+    >
       <summary className="cursor-pointer font-medium">
         <HardDrive className="inline mr-1" size={16} />
-        {props.source !== null ? "Back up & verify" : "Restore from backup"}
+        {local
+          ? "Local recovery"
+          : props.source !== null
+            ? "Back up & verify"
+            : "Restore from backup"}
       </summary>
       <div className="mt-3 grid min-w-0 gap-3">
         {props.source !== null && (
@@ -245,20 +263,29 @@ export default function CloudBackup(props: Props) {
           Check a trusted .pga or .pga.age file here before relying on it.
           Backups exclude save history and access settings.
         </p>
-        <label>
-          Check backup locally
-          <Input
-            type="file"
-            accept=".pga,.age"
-            disabled={props.disabled}
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              e.target.value = "";
-              setLocked(undefined);
-              setChecked(undefined);
-              if (file) verify(file);
-            }}
-          />
+        <label
+          className={
+            checked ? "cursor-pointer underline focus-within:ring-2" : undefined
+          }
+        >
+          <span className={checked ? "sr-only" : undefined}>
+            Check backup locally
+          </span>
+          {checked && "Choose a different backup"}
+          <span className={checked ? "sr-only" : "block"}>
+            <Input
+              type="file"
+              accept=".pga,.age"
+              disabled={props.disabled}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                setLocked(undefined);
+                setChecked(undefined);
+                if (file) verify(file);
+              }}
+            />
+          </span>
         </label>
         {locked && (
           <label className="break-all">
@@ -273,8 +300,9 @@ export default function CloudBackup(props: Props) {
               }}
             />
             <span className="text-xs text-muted-foreground">
-              Unlocks locally. Only the decrypted database is uploaded when you
-              confirm a restore.
+              Unlocks locally.{" "}
+              {restore &&
+                "Only the decrypted database is uploaded when you confirm a restore."}
             </span>
           </label>
         )}
@@ -282,13 +310,15 @@ export default function CloudBackup(props: Props) {
         {checked && (
           <div className="grid gap-2 min-w-0">
             <strong role="status">
-              {props.source === null
-                ? "Ready to restore"
-                : !current
-                  ? "Local check passed. Cloud match unconfirmed."
-                  : current === checked.hash
-                    ? "Matches this cloud save"
-                    : "Different from this cloud save"}
+              {local
+                ? "Opened locally"
+                : props.source === null
+                  ? "Ready to restore"
+                  : !current
+                    ? "Local check passed. Cloud match unconfirmed."
+                    : current === checked.hash
+                      ? "Matches this cloud save"
+                      : "Different from this cloud save"}
             </strong>
             <span className="break-all">
               {checked.filename} · {checked.image.byteLength.toLocaleString()}{" "}
@@ -297,16 +327,47 @@ export default function CloudBackup(props: Props) {
             <ul className="max-h-40 overflow-auto divide-y">
               {checked.branches.map((b) => (
                 <li key={b.name} className="py-1 break-all">
-                  <b>{b.name}</b> · {b.tables} public{" "}
-                  {b.tables === 1 ? "table" : "tables"} · {b.snapshots}{" "}
-                  {b.snapshots === 1 ? "snapshot" : "snapshots"}
+                  <b>{b.name}</b> · {Object.keys(b.schema).length} public{" "}
+                  {Object.keys(b.schema).length === 1 ? "table" : "tables"} ·{" "}
+                  {b.snapshots} {b.snapshots === 1 ? "snapshot" : "snapshots"}
                 </li>
               ))}
             </ul>
             <small className="break-all font-mono">
-              File SHA-256 {checked.hash}
+              Database SHA-256 {checked.hash}
             </small>
-            {props.source === null && (
+            {checked.encryptedHash && (
+              <details className="min-w-0">
+                <summary className="cursor-pointer text-xs">
+                  Encrypted file SHA-256
+                </summary>
+                <small className="block break-all font-mono">
+                  {checked.encryptedHash}
+                </small>
+              </details>
+            )}
+            <BackupQuery image={checked.image} branches={checked.branches} />
+            {local && checked.encryptedHash && (
+              <details>
+                <summary className="cursor-pointer">
+                  Export decrypted database
+                </summary>
+                <p className="my-2 text-xs">
+                  Anyone with this file can read every branch and snapshot.
+                  Store it securely.
+                </p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() =>
+                    download("recovered.pga", new Blob([checked.image]))
+                  }
+                >
+                  <Download /> Download unencrypted copy
+                </Button>
+              </details>
+            )}
+            {restore && (
               <form
                 className="grid gap-3"
                 onSubmit={(e) => {
@@ -314,7 +375,7 @@ export default function CloudBackup(props: Props) {
                   const name = String(
                     new FormData(e.currentTarget).get("name"),
                   ).trim();
-                  void props.perform(() => props.restore(name, checked));
+                  void props.perform(() => restore(name, checked));
                 }}
               >
                 <label>

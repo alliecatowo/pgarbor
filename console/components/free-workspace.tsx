@@ -810,6 +810,9 @@ export default function FreeWorkspace() {
             )}
           </>
         )}
+        <a className="text-center text-xs underline" href="/console/recovery">
+          Check a backup without signing in
+        </a>
         <a className="text-center text-xs underline" href="/demo">
           Try the playground without an account
         </a>
