@@ -16,6 +16,12 @@ Run `mise run wasm` from the root followed by `mise exec -- node console/free/pr
 
 Run `mise exec -- node console/scripts/cloud-sql-check.mjs` from the root against the local pair. This uses disposable accounts and blocks browser WASM to verify server execution. Use `mise run test platform` for engine isolation and quota checks without remote credentials.
 
+## Hosted teams
+
+Apply migration 0006 before deploying the gateway. The signed-in account owns at most one organization. The database consumes invitation codes on membership insertion and clears access on workspace update or deletion. The read and copy statements check the same recipient, membership, head and expiry. Sharing requires password confirmation. Reviewers receive the whole file and cannot modify the source. They keep any independent copies. Private deployment OIDC roles remain separate.
+
+Run `mise exec -- node console/scripts/team-policy-check.mjs` for SQLite policy checks. Against the local pair run `mise exec -- node console/scripts/cloud-teams-check.mjs` for two Chrome sessions covering the invitation, review and revocation flow. The latter creates and deletes two test accounts.
+
 ## GitHub sign-in
 
 Apply migration 0005 and deploy the gateway and site first. From a trusted checkout on the operator’s Mac, run `mise run github-login`. Confirm **PGArbor Login** as **alliecatowo** in the same browser within an hour. Leave the process running through the return to loopback. No repository installation is needed.
