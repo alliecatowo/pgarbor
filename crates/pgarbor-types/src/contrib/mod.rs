@@ -17,6 +17,7 @@ pub mod intagg;
 pub mod intarray;
 pub mod isn;
 pub mod ltree;
+pub mod pg_jsonschema;
 pub mod pgcrypto;
 pub mod pg_trgm;
 pub mod seg;
@@ -281,6 +282,9 @@ pub fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Output> {
         return Ok(out);
     }
     if let Some(out) = supabase::call(session, symbol, args)? {
+        return Ok(out);
+    }
+    if let Some(out) = pg_jsonschema::call(session, symbol, args)? {
         return Ok(out);
     }
     let found = match symbol.split_once('_') {

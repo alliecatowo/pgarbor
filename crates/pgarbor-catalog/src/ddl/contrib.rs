@@ -538,6 +538,13 @@ pub(crate) static CONTROLS: &[Control] = &[
         ..NOTHING
     },
     Control {
+        name: "pg_jsonschema",
+        versions: &["0.3.3"],
+        comment: "JSON Schema validation for json and jsonb",
+        scripts: scripts::pg_jsonschema::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
         name: "xml2",
         versions: &["1.1", "1.2"],
         comment: "XPath querying and XSLT",
