@@ -773,6 +773,7 @@ jobs:
           node scripts/github-cloud-check.mjs
           node scripts/github-login-check.mjs
           node scripts/email-login-check.mjs
+          node scripts/account-recovery-check.mjs
           node scripts/setup-github-login-check.mjs
           node scripts/team-policy-check.mjs
           node scripts/metrics-policy-check.mjs

@@ -1,41 +1,12 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { db, env } from "./email-login-fixture.mjs";
+import { db, env, browser } from "./email-login-fixture.mjs";
 import { clearExpiredMail } from "../free/email-login.mjs";
-import worker from "../free/worker.mjs";
 const ORIGIN = "https://pgarbor.vercel.app";
 const password = randomBytes(24).toString("hex");
 const email = "orchard@example.com";
 const inbox = [];
-function browser() {
-  const cookies = new Map();
-  return async (path, body, owner) => {
-    const headers = new Headers({
-      "content-type": "application/json",
-      origin: ORIGIN,
-      "x-pgarbor-gateway": env.GATEWAY,
-      "x-pgarbor-client": "127.0.0.1",
-    });
-    if (owner) headers.set("x-workspace-owner", owner);
-    if (cookies.size) headers.set("cookie", [...cookies.values()].join("; "));
-    const res = await worker.fetch(
-      new Request(ORIGIN + "/api/free/" + path, {
-        method: body ? "POST" : "GET",
-        headers,
-        body: body && JSON.stringify(body),
-      }),
-      env,
-    );
-    for (const line of res.headers.getSetCookie()) {
-      const first = line.split(";")[0],
-        name = first.split("=")[0];
-      if (first.endsWith("=")) cookies.delete(name);
-      else cookies.set(name, first);
-    }
-    return res;
-  };
-}
 const a = browser(),
   b = browser(),
   c = browser();

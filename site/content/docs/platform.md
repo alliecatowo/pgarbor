@@ -7,7 +7,7 @@ weight = 18
 
 ## Create a free cloud project
 
-1. [Create an account](/console) with a username and a password of at least 15 characters. Keep your password in a password manager. Add a passkey for another way to sign in. There is no email recovery yet.
+1. [Create an account](/console) with a username and a password of at least 15 characters. Keep your password in a password manager. Add a passkey for another way to sign in. [Save a recovery code](#recover-a-forgotten-password) in case you forget your password.
 2. Choose a project name and start empty or load **Canopy Festival**. Leave **Open in** set to **Browser editor** for the steps below, or choose [Cloud SQL](#run-sql-in-the-cloud) for hosted queries. Create a branch from the picker in the top left and run a change there.
 3. Select **Save to cloud** before leaving. This uploads one database file with all branches, snapshots and historical pages. SQL runs locally in this tab. The editor buffer, query history and open transaction are outside the saved project.
 4. Open **Projects**, sign out and sign back in. Choose a saved branch next to the project name, then select **Open database** or **Cloud SQL**. If another tab saved first, download your edits before reopening. A stale tab cannot replace the newer version.
@@ -25,6 +25,20 @@ When GitHub sign-in is enabled, choose **Continue with GitHub** for a new accoun
 If you joined through GitHub, save your PGArbor username (`gh.` followed by your GitHub ID). Add a password in **Account security** within ten minutes of signing in. You’ll need it to share a save, connect workflows, unlink GitHub or delete the account. Unlinking leaves existing sessions active.
 
 The pilot accepts up to 100 accounts. Each account can store one project of up to 1 MiB. No card or automatic charges. Use [Back up & verify](#restore-from-a-downloaded-backup) to keep an encrypted copy outside PGArbor. For larger files, use the [local editor](/console?local=1) or [CLI](/install).
+
+### Recover a forgotten password
+
+**Save a recovery code before you need it.** In [Projects](/console), open **Account security → Password recovery**. Confirm your current password and choose **Create recovery code**. Save the code and your username somewhere private, separate from your password. Anyone with both can take over your account. Select **I saved my code** to hide it. PGArbor shows the code once.
+
+- You can have one active code. It works once and expires after 180 days. Check its expiry in Account security.
+- **Replace recovery code** invalidates the previous one immediately. **Revoke code** removes it without issuing a replacement. Changing your password invalidates the code too.
+- If you joined with GitHub, set a password first. For an organization work profile, use your identity provider’s recovery process.
+
+**To reset your password**, sign out, open [Sign in](/console), choose **Forgot password?** and enter your username, saved code and a new password of 15–128 characters. After five attempts in a minute from one IP, wait a minute before retrying. A successful reset ends existing browser sessions and cancels pending email links. Sign in with the new password and save a fresh recovery code.
+
+Passkeys, linked sign-in methods, app tokens and automation credentials keep working. If you suspect someone else has access, review your sign-in methods, remove unfamiliar passkeys and rotate connected credentials.
+
+**Lost the code too?** Try an enrolled passkey, linked GitHub account or another active session to download your database. A backup can be [opened locally](/console/recovery) without the password to your PGArbor account. The recovery code cannot decrypt encrypted backups. Keep the separate age key.
 
 ### Organization sign-in
 

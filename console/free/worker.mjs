@@ -27,6 +27,7 @@ import { activity } from "./activity.mjs";
 import { cloudQuery } from "./query.mjs";
 import { betterAuth } from "better-auth";
 import { passkey } from "@better-auth/passkey";
+import { manageRecovery, resetPassword } from "./account-recovery.mjs";
 import { timingSafeEqual } from "node:crypto";
 
 const base = "/api/free";
@@ -119,6 +120,8 @@ async function handle(request, env, attribute, ctx) {
       }),
     ],
   });
+  if (path === "/recover")
+    return resetPassword(request, env, auth, headers, ip);
   if (path === "/login/email")
     return emailLogin(request, env, auth, headers, ip, ctx);
   if (sso)
@@ -287,6 +290,8 @@ async function handle(request, env, attribute, ctx) {
     });
     return reject(result.status ? 204 : 409);
   }
+  if (path === "/security/recovery" && request.method === "POST")
+    return manageRecovery(request, env, auth, session);
   if (path === "/security/email")
     return manageEmail(request, env, auth, headers, session);
   if (path === "/usage" && request.method === "GET")
@@ -345,6 +350,14 @@ async function handle(request, env, attribute, ctx) {
     return Response.json({
       github: configured(env),
       email: await emailSettings(env, owner),
+      recoveryExpires:
+        (
+          await env.DB.prepare(
+            "SELECT expires FROM account_recovery WHERE owner=? AND expires>unixepoch()",
+          )
+            .bind(owner)
+            .first()
+        )?.expires ?? null,
       linked: accounts.some((a) => a.providerId === "github"),
       password: accounts.some((a) => a.providerId === "credential"),
       sessions: sessions.map(({ id, createdAt, expiresAt, userAgent }) => ({

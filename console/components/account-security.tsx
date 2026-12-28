@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { ShieldCheck, Fingerprint } from "lucide-react";
 import { Button } from "./ui/button";
+import { RecoverySettings } from "./account-recovery";
 import { LoginAddress } from "./email-login";
 import { LoginMethods } from "./github-login";
 import { Input } from "./ui/input";
@@ -10,6 +11,7 @@ import { Input } from "./ui/input";
 type Security = {
   email?: { address: string | null };
   password: boolean;
+  recoveryExpires: number | null;
   github: boolean;
   linked: boolean;
   sessions: {
@@ -33,6 +35,7 @@ export function AccountSecurity({
   perform: (action: () => Promise<void>) => Promise<void>;
   add: () => Promise<void>;
 }) {
+  const [passwordVersion, rotate] = useState(0);
   const [info, setInfo] = useState<Security | null>(null);
   const [message, setMessage] = useState("");
   const headers = {
@@ -226,6 +229,16 @@ export function AccountSecurity({
               Sign out other sessions
             </Button>
           </div>
+          {info.password && (
+            <RecoverySettings
+              key={passwordVersion}
+              owner={owner}
+              expires={info.recoveryExpires}
+              busy={busy}
+              perform={perform}
+              refresh={refresh}
+            />
+          )}
           {info.email && info.password && (
             <LoginAddress
               owner={owner}
@@ -252,6 +265,7 @@ export function AccountSecurity({
                 const data = new FormData(form);
                 update(async () => {
                   await post("change-password", Object.fromEntries(data));
+                  rotate((v) => v + 1);
                   form.reset();
                 }, "Password changed. Other sessions signed out.");
               }}
@@ -279,7 +293,7 @@ export function AccountSecurity({
               </label>
               <small>
                 Use at least 15 characters. Changing your password signs out all
-                other sessions.
+                other sessions and invalidates your recovery code.
               </small>
               <Button disabled={busy} type="submit">
                 Change password

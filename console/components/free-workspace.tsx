@@ -22,6 +22,7 @@ import ProjectOverview from "./project-overview";
 import { RequestEmail } from "./email-login";
 import { WorkplaceLogin } from "./workplace-login";
 import { githubLogin } from "./github-login";
+import { RecoverPassword } from "./account-recovery";
 import { AccountSecurity } from "./account-security";
 import { CloudTeams, type SharedProject } from "./cloud-teams";
 import { CloudPreviews, type Preview } from "./cloud-previews";
@@ -160,6 +161,7 @@ export default function FreeWorkspace() {
   const [email, enableEmail] = useState(false);
   const [sso, enableSso] = useState(false);
   const [github, enableGithub] = useState(false);
+  const [resetMode, setResetMode] = useState<"off" | "reset" | "done">("off");
   const [signUp, register] = useState(true);
   const [workspace, open] = useState<Cloud | null>(null);
 
@@ -373,10 +375,17 @@ export default function FreeWorkspace() {
           </div>
 
           <div>
-            <h1>{signUp ? "Create your account" : "Welcome back"}</h1>
+            <h1>
+              {resetMode === "reset"
+                ? "Reset your password"
+                : signUp
+                  ? "Create your account"
+                  : "Welcome back"}
+            </h1>
             <p className="mt-1 text-sm text-muted-foreground">
-              One private database, up to 1 MiB across branches. Run SQL in your
-              browser or in the cloud. Use test data only.
+              {resetMode === "reset"
+                ? "For personal accounts. Use your identity provider for workplace sign-in."
+                : "One private database, up to 1 MiB across branches. Run SQL in your browser or in the cloud. Use test data only."}
             </p>
           </div>
           {error && (
@@ -384,124 +393,159 @@ export default function FreeWorkspace() {
               {error}
             </p>
           )}
-          {email && <RequestEmail busy={busy} perform={perform} />}
-          {sso && <WorkplaceLogin busy={busy} perform={perform} />}
+          {resetMode === "reset" ? (
+            <RecoverPassword
+              busy={busy}
+              perform={perform}
+              finish={(done) => {
+                fail("");
+                setResetMode(done ? "done" : "off");
+              }}
+            />
+          ) : (
+            <>
+              {resetMode === "done" && (
+                <p role="status" className="text-sm">
+                  Password reset. Sign in with your new password, then create a
+                  new recovery code in Account security.
+                </p>
+              )}
+              {email && <RequestEmail busy={busy} perform={perform} />}
+              {sso && <WorkplaceLogin busy={busy} perform={perform} />}
 
-          <form
-            className="grid gap-4"
-            onSubmit={(e) => {
-              e.preventDefault();
-              const data = new FormData(e.currentTarget);
-              void perform(async () => {
-                const res = await fetch(
-                  api + (signUp ? "/sign-up/email" : "/sign-in/email"),
-                  {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                      username: String(data.get("username")).toLowerCase(),
-                      password: data.get("password"),
-                    }),
-                  },
-                );
-                if (!res.ok)
-                  throw Error(
-                    res.status === 429
-                      ? "Too many attempts. Wait a minute."
-                      : signUp
-                        ? "Could not register. Try another username or try again later."
-                        : "Check your username and password.",
-                  );
-                const account = await me();
-                if (!account) throw Error("Enable cookies and try signing in.");
-                setUser(account);
-              });
-            }}
-          >
-            {github && (
-              <>
+              <form
+                className="grid gap-4"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const data = new FormData(e.currentTarget);
+                  void perform(async () => {
+                    const res = await fetch(
+                      api + (signUp ? "/sign-up/email" : "/sign-in/email"),
+                      {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                          username: String(data.get("username")).toLowerCase(),
+                          password: data.get("password"),
+                        }),
+                      },
+                    );
+                    if (!res.ok)
+                      throw Error(
+                        res.status === 429
+                          ? "Too many attempts. Wait a minute."
+                          : signUp
+                            ? "Could not register. Try another username or try again later."
+                            : "Check your username and password.",
+                      );
+                    const account = await me();
+                    if (!account)
+                      throw Error("Enable cookies and try signing in.");
+                    setUser(account);
+                  });
+                }}
+              >
+                {github && (
+                  <>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={busy}
+                      onClick={() =>
+                        perform(() => githubLogin(signUp ? "signup" : "signin"))
+                      }
+                    >
+                      {signUp ? "Continue with GitHub" : "Sign in with GitHub"}
+                    </Button>
+                    {signUp && (
+                      <small>
+                        Already have a PGArbor username? Sign in first and link
+                        GitHub in Account security to keep your project.
+                      </small>
+                    )}
+                    <div className="text-xs text-center text-muted-foreground">
+                      or use a password
+                    </div>
+                  </>
+                )}
+                <label>
+                  Username
+                  <Input
+                    name="username"
+                    required
+                    pattern={
+                      signUp
+                        ? String.raw`[a-zA-Z][a-zA-Z0-9_\-]{2,31}`
+                        : undefined
+                    }
+                    autoComplete="username"
+                    placeholder="alex"
+                    title="3–32 characters, starting with a letter. Letters, numbers, underscores and hyphens."
+                  />
+                </label>
+                <label>
+                  Password
+                  <Input
+                    name="password"
+                    type="password"
+                    minLength={15}
+                    maxLength={128}
+                    autoComplete={signUp ? "new-password" : "current-password"}
+                    required
+                  />
+                </label>
+                {signUp && (
+                  <small>
+                    Use at least 15 characters. After signup, add a passkey and
+                    save a recovery code in Account security.
+                  </small>
+                )}
+                <Button disabled={busy} type="submit" size="lg">
+                  {signUp ? "Create free account" : "Sign in"}
+                  <ArrowRight />
+                </Button>
                 <Button
                   type="button"
                   variant="outline"
                   disabled={busy}
                   onClick={() =>
-                    perform(() => githubLogin(signUp ? "signup" : "signin"))
+                    perform(async () => {
+                      const result = await keys().signIn.passkey();
+                      if (result.error)
+                        throw Error("Passkey sign-in did not complete.");
+                      setUser(await me());
+                    })
                   }
                 >
-                  {signUp ? "Continue with GitHub" : "Sign in with GitHub"}
+                  <Fingerprint />
+                  Sign in with passkey
                 </Button>
-                {signUp && (
-                  <small>
-                    Already have a PGArbor username? Sign in first and link
-                    GitHub in Account security to keep your project.
-                  </small>
-                )}
-                <div className="text-xs text-center text-muted-foreground">
-                  or use a password
-                </div>
-              </>
-            )}
-            <label>
-              Username
-              <Input
-                name="username"
-                required
-                pattern={
-                  signUp ? String.raw`[a-zA-Z][a-zA-Z0-9_\-]{2,31}` : undefined
-                }
-                autoComplete="username"
-                placeholder="alex"
-                title="3–32 characters, starting with a letter. Letters, numbers, underscores and hyphens."
-              />
-            </label>
-            <label>
-              Password
-              <Input
-                name="password"
-                type="password"
-                minLength={15}
-                maxLength={128}
-                autoComplete={signUp ? "new-password" : "current-password"}
-                required
-              />
-            </label>
-            {signUp && (
-              <small>
-                Use at least 15 characters. Save your password and add a passkey
-                after signup. Password reset by email is unavailable.
-              </small>
-            )}
-            <Button disabled={busy} type="submit" size="lg">
-              {signUp ? "Create free account" : "Sign in"}
-              <ArrowRight />
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={busy}
-              onClick={() =>
-                perform(async () => {
-                  const result = await keys().signIn.passkey();
-                  if (result.error)
-                    throw Error("Passkey sign-in did not complete.");
-                  setUser(await me());
-                })
-              }
-            >
-              <Fingerprint />
-              Sign in with passkey
-            </Button>
-            <Button
-              type="button"
-              variant="link"
-              onClick={() => {
-                fail("");
-                register(!signUp);
-              }}
-            >
-              {signUp ? "Already registered? Sign in" : "Create an account"}
-            </Button>
-          </form>
+                <Button
+                  type="button"
+                  variant="link"
+                  onClick={() => {
+                    fail("");
+                    setResetMode("off");
+                    register(!signUp);
+                  }}
+                >
+                  {signUp ? "Already registered? Sign in" : "Create an account"}
+                </Button>
+              </form>
+              {!signUp && (
+                <Button
+                  variant="link"
+                  disabled={busy}
+                  onClick={() => {
+                    fail("");
+                    setResetMode("reset");
+                  }}
+                >
+                  Forgot password?
+                </Button>
+              )}
+            </>
+          )}
           <a className="text-center text-xs underline" href="/console/recovery">
             Check a backup without signing in
           </a>
@@ -543,6 +587,7 @@ export default function FreeWorkspace() {
                 });
                 if (!res.ok) throw Error("Could not sign out.");
                 setUser(null);
+                setResetMode("off");
                 register(false);
               })
             }
