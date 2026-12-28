@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { chromium, expect } from "@playwright/test";
+import { cleanup } from "./cloud-test-cleanup.mjs";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import init, {
@@ -108,13 +109,11 @@ try {
     await a.click("Create preview");
     await a.click("Open preview");
     await a.click("Migrations");
-    await a.page
-      .getByLabel("Add SQL files")
-      .setInputFiles({
-        name: "private.sql",
-        mimeType: "text/plain",
-        buffer: Buffer.from("CREATE TABLE venue(id int);"),
-      });
+    await a.page.getByLabel("Add SQL files").setInputFiles({
+      name: "private.sql",
+      mimeType: "text/plain",
+      buffer: Buffer.from("CREATE TABLE venue(id int);"),
+    });
     await a.page.getByRole("button", { name: "Test files" }).click();
     await a.page.getByRole("button", { name: "Save tested result" }).click();
     await expect(a.page.getByText(/Saved tested migrations/)).toBeVisible();
@@ -345,22 +344,7 @@ try {
   }
 } finally {
   try {
-    const statuses = [];
-    for (const ctx of clients) {
-      const remove = () =>
-        ctx.request.post("/api/free/delete-user", {
-          headers: origin,
-          data: { password },
-        });
-      let result = await remove();
-      if (result.status() === 429) {
-        await new Promise((resolve) => setTimeout(resolve, 62000));
-        result = await remove();
-      }
-      console.log("Test account deletion", result.status());
-      statuses.push(result.ok());
-    }
-    expect(statuses.every(Boolean)).toBe(true);
+    await cleanup(clients, origin, password);
   } finally {
     await browser.close();
   }
