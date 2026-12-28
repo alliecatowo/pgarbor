@@ -164,6 +164,19 @@ impl Session {
 
         // Revalidate after catalog changes (PG plans the bound statement here), then decode the values.
         let guc_snap = self.plan_cache_guc_snapshot();
+        // Refresh `self.env` via the fast catalog-snapshot check so (1) cross-session DDL is always
+        // observed on every Bind and (2) `env_guc_epoch` is populated for named prepared statements,
+        // avoiding double `ensure_current()` + `refresh_env()` + `PreparedStatement::clone()`.
+        let is_query_raw = self
+            .prepared
+            .get(statement)
+            .is_some_and(|ps| ps.raw.is_some() && ps.bound.as_ref().is_some_and(|b| b.starts_query()));
+        if is_query_raw && self.block != BlockState::Failed {
+            if let Some(txn) = self.txn.as_mut() {
+                txn.begin_statement()?;
+            }
+            let _ = self.fast_refresh_env(guc_snap.planner_guc_epoch)?;
+        }
         let fast_current = self.prepared_is_current_with_guc(statement, &guc_snap);
         let (param_types, col_len, cached_sql) = if fast_current {
             let ps = self.statement_ref(statement)?;
@@ -176,7 +189,9 @@ impl Session {
                 .then(|| (ps.text.clone(), ps.declared.clone()));
             (ps.param_types, ps.columns.as_ref().map(Vec::len), cached_sql)
         };
-        check_param_count(params.len(), param_types.len(), statement)?;
+        if !fast_current {
+            check_param_count(params.len(), param_types.len(), statement)?;
+        }
         let mut values: Vec<Datum> = Vec::with_capacity(params.len());
         for (index, (ty, bytes)) in param_types.iter().zip(params.iter()).enumerate() {
             let format = param_format(param_formats, index);
@@ -951,5 +966,37 @@ mod tests {
         // Dropping the table invalidates the cached statement cleanly.
         s.simple_query("DROP TABLE ext_fast;").unwrap();
         assert_eq!(s.parse("", sql, &[]).unwrap_err().sqlstate.code(), "42P01");
+    }
+
+    #[test]
+    fn named_prepared_bind_populates_env_guc_epoch_and_invalidates_on_ddl() {
+        let db = Database::in_memory().unwrap();
+        let mut s = db.session("main", SessionOptions::default()).unwrap();
+        let mut other = db.session("main", SessionOptions::default()).unwrap();
+        s.simple_query("CREATE TABLE named_fast (id int PRIMARY KEY, val int); INSERT INTO named_fast VALUES (1, 10), (2, 20);").unwrap();
+
+        s.parse("q_pt", "SELECT id, val FROM named_fast WHERE id = $1", &[]).unwrap();
+        s.bind("", "q_pt", &[], &[Some(b"1".to_vec())], &[]).unwrap();
+        assert!(s.env_guc_epoch().is_some(), "named Bind should populate env_guc_epoch for fast path");
+        let out = s.execute("", 0).unwrap();
+        assert_eq!(out.rows, vec![vec![Some(b"1".to_vec()), Some(b"10".to_vec())]]);
+        s.sync().unwrap();
+
+        let guc_snap = s.plan_cache_guc_snapshot();
+        assert!(
+            s.prepared_is_current_with_guc("q_pt", &guc_snap),
+            "second Bind should observe prepared statement as current without re-cloning"
+        );
+
+        s.bind("", "q_pt", &[], &[Some(b"2".to_vec())], &[]).unwrap();
+        let out = s.execute("", 0).unwrap();
+        assert_eq!(out.rows, vec![vec![Some(b"2".to_vec()), Some(b"20".to_vec())]]);
+        s.sync().unwrap();
+
+        // DDL from another session must still invalidate the named prepared statement.
+        other.simple_query("DROP TABLE named_fast;").unwrap();
+        let err = s.bind("", "q_pt", &[], &[Some(b"1".to_vec())], &[]).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "42P01");
+        s.sync().unwrap();
     }
 }
