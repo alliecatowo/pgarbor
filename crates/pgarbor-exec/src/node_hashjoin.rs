@@ -781,6 +781,9 @@ impl HashJoinOp {
         let tail_nbuckets = self.tail_nbuckets.filter(|_| !self.keyless_inner_first() && self.need_tail);
         let key_types: Vec<TypeId> = self.key_cols.iter().map(|k| k.ty).collect();
         let mut tail_buckets: Vec<(usize, usize)> = Vec::new();
+        let mut measured_sizes: Option<Vec<usize>> = self.measured.as_ref().map(|_| Vec::new());
+        let mut measured_hashes: Vec<u32> = Vec::new();
+        let mut measure_ok = self.measured.is_some();
 
         let mut spill = if self.spill_enabled() {
             let allowed = self.hash_mem_limit.unwrap_or_else(|| hash_mem(ex.cx));
@@ -798,6 +801,19 @@ impl HashJoinOp {
             let (encoded, values) = eval_key_with_values(ex, &self.inner_keys, &self.key_cols, &row)?;
             if encoded.is_none() && !self.need_tail {
                 continue;
+            }
+            if measure_ok {
+                if let (Some((types, _)), Some(sizes)) = (&self.measured, &mut measured_sizes) {
+                    match raw_minimal_tuple(ex.cx, types, &row) {
+                        Some(tuple) => {
+                            sizes.push(tuple + hash_join_space::TUPLE_OVERHEAD);
+                            let widened: Vec<Datum> =
+                                values.iter().cloned().zip(&key_types).map(|(v, ty)| widen_join_key(v, *ty)).collect();
+                            measured_hashes.push(hash_join_space::hash_keys(ex, &key_types, &widened)?);
+                        }
+                        None => measure_ok = false,
+                    }
+                }
             }
             let hash = encoded.as_deref().map_or(0, hash_bytes_u32);
             if let Some(sp) = spill.as_mut() {
@@ -861,17 +877,17 @@ impl HashJoinOp {
         };
         self.built = true;
         self.built_epoch = ex.epoch();
-        if spilled {
-            if let Some(sp) = &spill {
-                let built = sp.report();
-                self.report = Some(self.prior_report.map_or(built, |before| before.and(built)));
-            }
-        } else if self.measured.is_some() {
-            let rows: Vec<Row> = entries.iter().map(|e| e.row.clone()).collect();
-            if let Some(built) = measure_rows(ex, &self.measured, &self.inner_keys, &self.key_cols, &rows)? {
+        if let Some((_, size)) = &self.measured {
+            if let Some(sizes) = measured_sizes.filter(|_| measure_ok) {
+                let built = hash_join_space::report(*size, &sizes, || Ok(measured_hashes))?;
                 self.report = Some(self.prior_report.map_or(built, |before| before.and(built)));
             } else {
                 self.report = None;
+            }
+        } else if spilled {
+            if let Some(sp) = &spill {
+                let built = sp.report();
+                self.report = Some(self.prior_report.map_or(built, |before| before.and(built)));
             }
         }
         self.spill = spill;
@@ -972,8 +988,10 @@ impl HashJoinOp {
             self.data = TableData::Local { table, entries };
             if let Some(sp) = &mut self.spill {
                 sp.outer_reader = outer_finished.map(|(r, _)| r);
-                let built = sp.report();
-                self.report = Some(self.prior_report.map_or(built, |before| before.and(built)));
+                if self.measured.is_none() {
+                    let built = sp.report();
+                    self.report = Some(self.prior_report.map_or(built, |before| before.and(built)));
+                }
             }
             return Ok(true);
         }
