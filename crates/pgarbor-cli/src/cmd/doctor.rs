@@ -1,18 +1,42 @@
-//! `pgarbor doctor` (lease CLI-16): explain problems; never modifies anything.
+//! `pgarbor doctor` (lease CLI-16): explain problems; `--fix` safely cleans stale artifacts.
 //!
-//! Runs checks in a stable order and reports repair hints. The database is always opened
-//! read-only; the only filesystem write is a temporary probe in its parent directory.
+//! Without `--fix`, runs checks in a stable order and reports repair hints. The database is always
+//! opened read-only; the only filesystem write is a temporary probe in its parent directory.
+//! With `--fix`, safely removes unlocked orphaned `.compact-tmp`/`.export-tmp`/`.detach-tmp` files,
+//! cleans stale `postmaster.pid` and serve registry metadata belonging to dead PIDs, and optionally
+//! compacts the database when `--compact` is passed and bloat warrants it.
 use std::fs::{self, OpenOptions};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::cli::FileArgs;
+use pgarbor_branches::BranchManager;
+use pgarbor_storage::{NoNestedRoots, VerifyLevel};
+use serde::Serialize;
+
+use crate::cli::DoctorArgs;
 use crate::ctx::{CliResult, Ctx};
 use crate::exit::Exit;
-use crate::open::open_container_readonly;
-use crate::reports::{DoctorCheck, DoctorOutput};
-use pgarbor_storage::{NoNestedRoots, VerifyLevel};
+use crate::humanize;
+use crate::open::{open_container_readonly, open_database, OpenSpec};
+use crate::reports::{DoctorCheck, DoctorOutput, ServeInfo};
+
+const COMPACT_BLOAT_THRESHOLD: f64 = 0.25;
+
+#[derive(Debug, Clone, Serialize)]
+struct DoctorAction {
+    name: &'static str,
+    status: &'static str,
+    message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct DoctorFixOutput {
+    path: Option<String>,
+    ok: bool,
+    checks: Vec<DoctorCheck>,
+    actions: Vec<DoctorAction>,
+}
 
 fn check(name: &str, status: &str, message: impl Into<String>, hint: Option<&str>) -> DoctorCheck {
     DoctorCheck { name: name.to_string(), status: status.to_string(), message: message.into(), hint: hint.map(str::to_string) }
@@ -57,22 +81,311 @@ fn directory_check(path: &Path) -> DoctorCheck {
     }
 }
 
-fn leftovers_check(path: &Path) -> DoctorCheck {
+fn leftover_paths(path: &Path) -> Vec<PathBuf> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let base = path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("database")).to_string_lossy();
     let mut found = Vec::new();
     for suffix in [".compact-tmp", ".export-tmp"] {
         let candidate = parent.join(format!("{base}{suffix}"));
-        if candidate.exists() { found.push(candidate.display().to_string()); }
+        if candidate.exists() {
+            found.push(candidate);
+        }
     }
     if let Ok(entries) = fs::read_dir(parent) {
         for entry in entries.flatten() {
             let name = entry.file_name();
-            if name.to_string_lossy().ends_with(".detach-tmp") { found.push(entry.path().display().to_string()); }
+            if name.to_string_lossy().ends_with(".detach-tmp") {
+                found.push(entry.path());
+            }
         }
     }
+    found
+}
+
+fn leftovers_check(path: &Path) -> DoctorCheck {
+    let found: Vec<String> = leftover_paths(path).into_iter().map(|p| p.display().to_string()).collect();
     if found.is_empty() { check("leftovers", "ok", "no interrupted-operation files found", None) }
-    else { check("leftovers", "warn", format!("leftover temporary files: {}", found.join(", ")), Some("left over from an interrupted compact/export; safe to delete when no pgarbor is running")) }
+    else { check("leftovers", "warn", format!("leftover temporary files: {}", found.join(", ")), Some("left over from an interrupted compact/export; run pgarbor doctor --fix to clean when unlocked")) }
+}
+
+fn is_file_locked_by_other(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
+            return false;
+        };
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            return err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.raw_os_error() == Some(libc::EAGAIN);
+        }
+        unsafe {
+            let _ = libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn db_is_in_use(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    if matches!(crate::serve_registry::read_info(path), Ok(Some(_))) {
+        return true;
+    }
+    matches!(open_container_readonly(path, VerifyLevel::None), Err(e) if e.exit == Exit::LOCKED)
+}
+
+fn cleanup_stale_serve_registry(path: &Path, actions: &mut Vec<DoctorAction>) {
+    let info_path = crate::serve_registry::info_path(path);
+    let sock_path = crate::serve_registry::control_socket_path(path);
+    let bytes = match fs::read(&info_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            actions.push(DoctorAction {
+                name: "serve_registry",
+                status: "skip",
+                message: format!("could not read {}: {e}", info_path.display()),
+            });
+            return;
+        }
+    };
+    let Ok(info) = serde_json::from_slice::<ServeInfo>(&bytes) else {
+        actions.push(DoctorAction {
+            name: "serve_registry",
+            status: "skip",
+            message: format!("{} is malformed; leaving untouched", info_path.display()),
+        });
+        return;
+    };
+    if info.format != crate::serve_registry::INFO_FORMAT {
+        actions.push(DoctorAction {
+            name: "serve_registry",
+            status: "skip",
+            message: format!("{} has unexpected format '{}'; leaving untouched", info_path.display(), info.format),
+        });
+        return;
+    }
+    if info.pid == std::process::id() || crate::serve_registry::process_alive(info.pid) {
+        actions.push(DoctorAction {
+            name: "serve_registry",
+            status: "skip",
+            message: format!("serve registry belongs to live pid {}; leaving untouched", info.pid),
+        });
+        return;
+    }
+    let mut removed = Vec::new();
+    match fs::remove_file(&info_path) {
+        Ok(()) => removed.push(info_path.display().to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            actions.push(DoctorAction {
+                name: "serve_registry",
+                status: "skip",
+                message: format!("could not remove {}: {e}", info_path.display()),
+            });
+            return;
+        }
+    }
+    match fs::remove_file(&sock_path) {
+        Ok(()) => removed.push(sock_path.display().to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {}
+    }
+    if !removed.is_empty() {
+        actions.push(DoctorAction {
+            name: "serve_registry",
+            status: "fixed",
+            message: format!("removed stale serve registry metadata for dead pid {}: {}", info.pid, removed.join(", ")),
+        });
+    }
+}
+
+fn cleanup_stale_pid_file(path: &Path, actions: &mut Vec<DoctorAction>) {
+    let pid_path = crate::pid_file::path(path);
+    let text = match fs::read_to_string(&pid_path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            actions.push(DoctorAction {
+                name: "postmaster_pid",
+                status: "skip",
+                message: format!("could not read {}: {e}", pid_path.display()),
+            });
+            return;
+        }
+    };
+    let parsed_pid = text
+        .lines()
+        .next()
+        .and_then(|l| l.trim().parse::<i64>().ok())
+        .map(i64::unsigned_abs)
+        .and_then(|p| u32::try_from(p).ok())
+        .filter(|p| *p != 0);
+    let Some(pid) = parsed_pid else {
+        actions.push(DoctorAction {
+            name: "postmaster_pid",
+            status: "skip",
+            message: format!("{} has no valid PID; leaving untouched", pid_path.display()),
+        });
+        return;
+    };
+    if pid == std::process::id() || crate::serve_registry::process_alive(pid) {
+        actions.push(DoctorAction {
+            name: "postmaster_pid",
+            status: "skip",
+            message: format!("{} belongs to live pid {}; leaving untouched", pid_path.display(), pid),
+        });
+        return;
+    }
+    match fs::remove_file(&pid_path) {
+        Ok(()) => actions.push(DoctorAction {
+            name: "postmaster_pid",
+            status: "fixed",
+            message: format!("removed stale {} for dead pid {pid}", pid_path.display()),
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => actions.push(DoctorAction {
+            name: "postmaster_pid",
+            status: "skip",
+            message: format!("could not remove {}: {e}", pid_path.display()),
+        }),
+    }
+}
+
+fn cleanup_leftovers(path: &Path, actions: &mut Vec<DoctorAction>) {
+    let candidates = leftover_paths(path);
+    if candidates.is_empty() {
+        return;
+    }
+    if db_is_in_use(path) {
+        actions.push(DoctorAction {
+            name: "leftovers",
+            status: "skip",
+            message: "database is in use; leaving leftover temporary files untouched".to_string(),
+        });
+        return;
+    }
+    for candidate in candidates {
+        if is_file_locked_by_other(&candidate) {
+            actions.push(DoctorAction {
+                name: "leftovers",
+                status: "skip",
+                message: format!("{} is locked by another process; leaving untouched", candidate.display()),
+            });
+            continue;
+        }
+        match fs::remove_file(&candidate) {
+            Ok(()) => actions.push(DoctorAction {
+                name: "leftovers",
+                status: "fixed",
+                message: format!("removed orphaned temporary file {}", candidate.display()),
+            }),
+            Err(e) => actions.push(DoctorAction {
+                name: "leftovers",
+                status: "skip",
+                message: format!("could not remove {}: {e}", candidate.display()),
+            }),
+        }
+    }
+}
+
+fn maybe_compact(path: &Path, actions: &mut Vec<DoctorAction>) {
+    if !path.is_file() {
+        return;
+    }
+    let ratio_opt = match open_container_readonly(path, VerifyLevel::Roots) {
+        Ok(container) => BranchManager::new(container).space().ok().map(|(_, s)| {
+            let ratio = if s.file_bytes > 0 {
+                s.reclaimable_bytes as f64 / s.file_bytes as f64
+            } else {
+                0.0
+            };
+            (ratio, s.reclaimable_bytes, s.file_bytes)
+        }),
+        Err(e) if e.exit == Exit::LOCKED => {
+            actions.push(DoctorAction {
+                name: "compact",
+                status: "skip",
+                message: "database is locked; skipping compaction".to_string(),
+            });
+            return;
+        }
+        Err(_) => None,
+    };
+    let Some((ratio, reclaimable, file_bytes)) = ratio_opt else {
+        actions.push(DoctorAction {
+            name: "compact",
+            status: "skip",
+            message: "could not inspect database space usage; skipping compaction".to_string(),
+        });
+        return;
+    };
+    if reclaimable == 0 || ratio < COMPACT_BLOAT_THRESHOLD {
+        actions.push(DoctorAction {
+            name: "compact",
+            status: "ok",
+            message: format!(
+                "bloat {:.1}% below {:.0}% threshold ({} reclaimable of {}); compaction not needed",
+                ratio * 100.0,
+                COMPACT_BLOAT_THRESHOLD * 100.0,
+                humanize::bytes(reclaimable).unwrap_or_else(|_| format!("{reclaimable} B")),
+                humanize::bytes(file_bytes).unwrap_or_else(|_| format!("{file_bytes} B"))
+            ),
+        });
+        return;
+    }
+    let db = match open_database(path, &OpenSpec::existing()) {
+        Ok(db) => db,
+        Err(e) => {
+            actions.push(DoctorAction {
+                name: "compact",
+                status: "skip",
+                message: format!("could not open database for compaction: {}", e.message),
+            });
+            return;
+        }
+    };
+    let compacted = db.compact();
+    let _ = db.close();
+    match compacted {
+        Ok(report) => {
+            let saved = report.old_file_len.saturating_sub(report.new_file_len);
+            actions.push(DoctorAction {
+                name: "compact",
+                status: "fixed",
+                message: format!(
+                    "compacted database: {} -> {} (reclaimed {})",
+                    humanize::bytes(report.old_file_len).unwrap_or_else(|_| format!("{} B", report.old_file_len)),
+                    humanize::bytes(report.new_file_len).unwrap_or_else(|_| format!("{} B", report.new_file_len)),
+                    humanize::bytes(saved).unwrap_or_else(|_| format!("{saved} B"))
+                ),
+            });
+        }
+        Err(e) => actions.push(DoctorAction {
+            name: "compact",
+            status: "skip",
+            message: format!("compaction failed: {}", e.message),
+        }),
+    }
+}
+
+fn apply_fixes(path: &Path, do_compact: bool) -> Vec<DoctorAction> {
+    let mut actions = Vec::new();
+    cleanup_stale_serve_registry(path, &mut actions);
+    cleanup_stale_pid_file(path, &mut actions);
+    cleanup_leftovers(path, &mut actions);
+    if do_compact {
+        maybe_compact(path, &mut actions);
+    }
+    actions
 }
 
 fn superblock_check(path: &Path) -> DoctorCheck {
@@ -156,8 +469,13 @@ fn filesystem_check() -> DoctorCheck {
     check("filesystem", "skip", "reflink probe unavailable", Some("reflink availability is not exposed as a non-mutating probe"))
 }
 
-pub fn run(ctx: &mut Ctx, args: &FileArgs) -> CliResult<Exit> {
+pub fn run(ctx: &mut Ctx, args: &DoctorArgs) -> CliResult<Exit> {
     let path = args.file.as_ref().or(args.db.db.as_ref()).map(|p| p.as_path());
+    let actions = if args.fix {
+        path.map(|p| apply_fixes(p, args.compact)).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let mut checks = Vec::new();
     let mut corrupt = false;
     if let Some(path) = path {
@@ -185,12 +503,32 @@ pub fn run(ctx: &mut Ctx, args: &FileArgs) -> CliResult<Exit> {
     let ok = !checks.iter().any(|c| c.status == "fail") && !lock_only;
     let exit = if corrupt { Exit::CORRUPT } else if lock_only { Exit::LOCKED }
         else if ok { Exit::OK } else { Exit::FAILURE };
-    let output = DoctorOutput { path: path.map(|p| p.display().to_string()), ok, checks };
-    if ctx.json { ctx.emit_json(&output)?; }
-    else {
-        for c in &output.checks {
+    if ctx.json {
+        if args.fix {
+            let output = DoctorFixOutput {
+                path: path.map(|p| p.display().to_string()),
+                ok,
+                checks,
+                actions,
+            };
+            ctx.emit_json(&output)?;
+        } else {
+            let output = DoctorOutput { path: path.map(|p| p.display().to_string()), ok, checks };
+            ctx.emit_json(&output)?;
+        }
+    } else {
+        for c in &checks {
             for line in format_check_lines(c, ctx.color_out) {
                 ctx.out_line(&line);
+            }
+        }
+        if args.fix {
+            if actions.is_empty() {
+                ctx.out_line("[ok] fix: nothing to repair");
+            } else {
+                for a in &actions {
+                    ctx.out_line(&format!("[{}] fix {}: {}", a.status, a.name, a.message));
+                }
             }
         }
     }
@@ -256,5 +594,82 @@ mod tests {
         assert_eq!(format_check_lines(&check("sb", "fail", "bad", None), true), vec!["[\x1b[31mFAIL\x1b[0m] sb: bad"]);
         assert_eq!(format_check_lines(&check("fs", "skip", "n/a", None), true), vec!["[\x1b[2mskip\x1b[0m] fs: n/a"]);
         assert_eq!(format_check_lines(&check("dir", "warn", "ro", Some("chmod")), false), vec!["[warn] dir: ro", "  hint: chmod"]);
+    }
+
+    #[test]
+    fn fix_cleans_unlocked_leftovers_and_skips_locked_files() {
+        let dir = temp_dir();
+        let db = dir.join("fix.pga");
+        fs::write(&db, b"not-opened").expect("write db");
+        let compact_tmp = dir.join("fix.pga.compact-tmp");
+        let export_tmp = dir.join("fix.pga.export-tmp");
+        fs::write(&compact_tmp, b"tmp1").expect("write compact-tmp");
+        fs::write(&export_tmp, b"tmp2").expect("write export-tmp");
+
+        let mut actions = Vec::new();
+        cleanup_leftovers(&db, &mut actions);
+        assert!(!compact_tmp.exists());
+        assert!(!export_tmp.exists());
+        assert_eq!(actions.iter().filter(|a| a.status == "fixed").count(), 2);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let locked_tmp = dir.join("fix.pga.compact-tmp");
+            fs::write(&locked_tmp, b"active").expect("write active tmp");
+            let file = OpenOptions::new().read(true).write(true).open(&locked_tmp).expect("open tmp");
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            assert_eq!(rc, 0, "flock failed");
+            let mut actions2 = Vec::new();
+            cleanup_leftovers(&db, &mut actions2);
+            assert!(locked_tmp.exists(), "locked temp file must not be deleted");
+            assert!(actions2.iter().any(|a| a.status == "skip"));
+            drop(file);
+        }
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn fix_cleans_dead_pid_registry_and_pid_file_but_keeps_live() {
+        let dir = temp_dir();
+        let db = dir.join("reg.pga");
+        fs::write(&db, b"").expect("write db");
+        let dead_pid = u32::MAX - 1;
+
+        let dead_info = ServeInfo {
+            format: crate::serve_registry::INFO_FORMAT.to_string(),
+            pid: dead_pid,
+            db_path: fs::canonicalize(&db).expect("canon").display().to_string(),
+            db_uuid: "u".to_string(),
+            started_unix_ms: 1,
+            listeners: Vec::new(),
+            control: None,
+            branch_routing: false,
+            auto_branch: false,
+        };
+        crate::serve_registry::write_info(&db, &dead_info).expect("write dead serve info");
+        let pid_path = crate::pid_file::path(&db);
+        fs::write(&pid_path, format!("{dead_pid}\n")).expect("write dead pid");
+
+        let mut actions = Vec::new();
+        cleanup_stale_serve_registry(&db, &mut actions);
+        cleanup_stale_pid_file(&db, &mut actions);
+        assert!(!crate::serve_registry::info_path(&db).exists());
+        assert!(!pid_path.exists());
+        assert_eq!(actions.iter().filter(|a| a.status == "fixed").count(), 2);
+
+        // Live PID must never be removed.
+        let live_info = ServeInfo { pid: std::process::id(), ..dead_info };
+        crate::serve_registry::write_info(&db, &live_info).expect("write live serve info");
+        fs::write(&pid_path, format!("{}\n", std::process::id())).expect("write live pid");
+        let mut live_actions = Vec::new();
+        cleanup_stale_serve_registry(&db, &mut live_actions);
+        cleanup_stale_pid_file(&db, &mut live_actions);
+        assert!(crate::serve_registry::info_path(&db).exists());
+        assert!(pid_path.exists());
+        assert!(live_actions.iter().all(|a| a.status == "skip"));
+
+        let _ = fs::remove_dir_all(dir);
     }
 }
