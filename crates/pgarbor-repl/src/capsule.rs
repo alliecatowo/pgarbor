@@ -5,13 +5,17 @@
 //! `row_count`, `sqlstate`, `duration_us`, `sha256_rows`.
 //! Zero extra dependencies: reuses `sha2::Sha256` and a strict embedded JSON codec.
 
-use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use pgarbor_common::{PgError, Result, SqlState};
 use sha2::{Digest, Sha256};
+
+#[path = "capsule_json.rs"]
+mod json;
+pub(crate) use json::{hex_lower, push_json_str, push_kv_str, push_kv_u64};
+use json::{req_str, req_u64, JsonCursor, JsonVal};
 
 /// Current capsule JSONL record schema version.
 pub const CAPSULE_FORMAT_VERSION: u32 = 1;
@@ -281,12 +285,14 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
     let (mut pending_set_cfg, mut set_cfg_stack) = (false, Vec::<(u8, usize)>::new());
     let (mut pending_kv_fn, mut kv_frames) = (false, Vec::<KvFrame>::new());
     let (mut pending_wrap_fn, mut secret_fn_depths) = (false, Vec::<usize>::new());
-    let mut secret_rhs_frames = Vec::<(usize, bool)>::new();
+    let (mut secret_rhs_frames, mut case_stack, mut saw_json_arrow) = (Vec::<(usize, bool)>::new(), Vec::<(usize, bool, bool)>::new(), false);
     let active_secret = |last: &str, vc: &Option<(Vec<String>, usize, bool)>, sc: &Option<(Vec<String>, usize, usize)>,
-                         cfgs: &[(u8, usize)], kvs: &[KvFrame], rhs: &[(usize, bool)]| -> bool {
+                         cfgs: &[(u8, usize)], kvs: &[KvFrame], sf: &[usize], rhs: &[(usize, bool)], cases: &[(usize, bool, bool)]| -> bool {
         cfgs.last().is_some_and(|&(st, _)| st == 3)
             || kvs.last().is_some_and(|f| f.arg_idx % 2 == 1 && f.key_is_secret)
+            || !sf.is_empty()
             || rhs.last().is_some_and(|&(_, on)| on)
+            || cases.last().is_some_and(|&(_, sec, res)| sec && res)
             || is_secret_key(last)
             || vc.as_ref().and_then(|(c, idx, _)| c.get(*idx)).is_some_and(|n| is_secret_key(n))
             || sc.as_ref().and_then(|(c, idx, _)| c.get(*idx)).is_some_and(|n| is_secret_key(n))
@@ -303,12 +309,31 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
                 else { i += 1; }
             }
             out.push_str(&sql[s..i]);
-        } else if b == b'"' {
-            let s = i; i += 1;
-            while i < bytes.len() { if bytes[i] == b'"' { i += 1; if bytes.get(i) == Some(&b'"') { i += 1; continue; } break; } i += 1; }
-            let raw = &sql[s..i]; out.push_str(raw);
-            last_ident = raw.trim_matches('"').to_ascii_lowercase();
-            if capturing_cols && paren_depth == 1 { pending_cols.push(last_ident.clone()); }
+        } else if (b == b'-' || b == b'#') && bytes.get(i + 1) == Some(&b'>') {
+            let n = if bytes.get(i + 2) == Some(&b'>') { 3 } else { 2 };
+            out.push_str(&sql[i..i + n]); i += n;
+            saw_json_arrow = true; last_ident.clear();
+        } else if ((b == b'U' || b == b'u') && bytes.get(i + 1) == Some(&b'&') && bytes.get(i + 2) == Some(&b'"')
+                    && (i == 0 || !is_ident_char(bytes[i - 1])))
+               || b == b'"'
+        {
+            let is_uni = b != b'"';
+            let s = i; if is_uni { i += 2; }
+            i += 1; let cs = i; let (mut inner_end, mut has_close) = (i, false);
+            while i < bytes.len() {
+                if bytes[i] == b'"' { inner_end = i; i += 1; if bytes.get(i) == Some(&b'"') { i += 1; continue; } has_close = true; break; }
+                i += 1;
+            }
+            let inner = &sql[cs..if has_close { inner_end } else { i }];
+            let mut uesc_char = '\\';
+            if is_uni && has_close && let Some((end_pos, ec)) = parse_uescape(sql, i) { uesc_char = ec; i = end_pos; }
+            out.push_str(&sql[s..i]);
+            let unq = inner.replace("\"\"", "\"");
+            let lower = if is_uni { decode_pg_unicode_escapes(&unq, uesc_char) } else { unq }.to_ascii_lowercase();
+            pending_set_cfg = false; pending_kv_fn = false; pending_wrap_fn = false; saw_json_arrow = false;
+            dispatch_fn_ident(&lower, &mut pending_set_cfg, &mut pending_kv_fn, &mut pending_wrap_fn);
+            if capturing_cols && paren_depth == 1 { pending_cols.push(lower.clone()); }
+            if !is_skip_ident(&lower) { last_ident = lower; }
         } else if ((b == b'U' || b == b'u') && bytes.get(i + 1) == Some(&b'&') && bytes.get(i + 2) == Some(&b'\'')
                     && (i == 0 || !is_ident_char(bytes[i - 1])))
                || ((b == b'E' || b == b'e') && bytes.get(i + 1) == Some(&b'\'') && (i == 0 || !is_ident_char(bytes[i - 1])))
@@ -327,35 +352,34 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
             let inner = &sql[cs..i];
             let has_close = i < bytes.len();
             if has_close { i += 1; }
-            let mut uesc_suffix: Option<&str> = None;
-            let mut uesc_char = '\\';
+            let (mut uesc_suffix, mut uesc_char) = (None::<&str>, '\\');
             if is_uni && has_close && let Some((end_pos, ec)) = parse_uescape(sql, i) {
-                uesc_char = ec;
-                uesc_suffix = Some(&sql[i..end_pos]);
-                i = end_pos;
+                uesc_char = ec; uesc_suffix = Some(&sql[i..end_pos]); i = end_pos;
             }
-            let decoded_owned = if is_uni {
-                Some(decode_pg_unicode_escapes(&inner.replace("''", "'"), uesc_char))
-            } else { None };
+            let decoded_owned = if is_uni { Some(decode_pg_unicode_escapes(&inner.replace("''", "'"), uesc_char)) }
+                else if is_esc { Some(unescape_e_str(inner)) } else { None };
             let logical = decoded_owned.as_deref().unwrap_or(inner);
             let logical_lower = logical.to_ascii_lowercase();
-            let dyn_sql = (saw_do || saw_execute) && !active_secret(&last_ident, &values_cols, &select_cols, &set_cfg_stack, &kv_frames, &secret_rhs_frames);
+            let is_arrow = saw_json_arrow; saw_json_arrow = false;
+            let is_sec = active_secret(&last_ident, &values_cols, &select_cols, &set_cfg_stack, &kv_frames, &secret_fn_depths, &secret_rhs_frames, &case_stack);
+            let dyn_sql = (saw_do || saw_execute) && !is_sec;
             if dyn_sql {
                 saw_do = false; saw_execute = false;
-                let unesc = if is_esc { unescape_e_str(inner) } else { logical.replace("''", "'") };
+                let unesc = decoded_owned.unwrap_or_else(|| inner.replace("''", "'"));
                 let (red, _) = redact_sql_depth(&unesc, depth + 1);
                 if is_esc { out.push_str(&escape_e_str(&red)); } else { out.push_str(&red.replace('\'', "''")); }
             } else if set_cfg_stack.last().is_some_and(|&(st, d)| st == 1 && paren_depth >= d) {
-                emit_pii_or_raw(&mut out, inner, decoded_owned.as_deref());
+                emit_pii_or_raw(&mut out, inner, decoded_owned.as_deref(), is_esc);
                 if is_secret_key(&logical_lower) && let Some(top) = set_cfg_stack.last_mut() { top.0 = 2; }
-            } else if kv_frames.last().is_some_and(|f| paren_depth == f.depth && f.arg_idx % 2 == 0) {
-                emit_pii_or_raw(&mut out, inner, decoded_owned.as_deref());
-                if let Some(top) = kv_frames.last_mut() { top.key_is_secret = is_secret_key(&logical_lower); }
-            } else if active_secret(&last_ident, &values_cols, &select_cols, &set_cfg_stack, &kv_frames, &secret_rhs_frames) {
+            } else if kv_frames.last().is_some_and(|f| paren_depth >= f.depth && f.arg_idx % 2 == 0) {
+                emit_pii_or_raw(&mut out, inner, decoded_owned.as_deref(), is_esc);
+                if let Some(top) = kv_frames.last_mut() { top.key_is_secret |= is_secret_key(&logical_lower); }
+            } else if is_sec {
                 out.push_str("[REDACTED_SECRET]");
             } else {
-                emit_pii_or_raw(&mut out, inner, decoded_owned.as_deref());
-                if sql[i..].trim_start().starts_with("=>") { last_ident = logical_lower; }
+                emit_pii_or_raw(&mut out, inner, decoded_owned.as_deref(), is_esc);
+                if is_arrow && is_secret_json_key(&logical_lower) { last_ident = "secret".into(); }
+                else if sql[i..].trim_start().starts_with("=>") { last_ident = logical_lower; }
             }
             if has_close { out.push('\''); }
             if let Some(suf) = uesc_suffix { out.push_str(suf); }
@@ -364,48 +388,55 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
                 let tag = &sql[i..i + tag_len]; out.push_str(tag); i += tag_len; let cs = i;
                 let (end, adv) = sql[i..].find(tag).map_or((bytes.len(), 0), |rel| (i + rel, tag_len));
                 let inner = &sql[cs..end];
+                let is_arrow = saw_json_arrow; saw_json_arrow = false;
+                let is_sec = active_secret(&last_ident, &values_cols, &select_cols, &set_cfg_stack, &kv_frames, &secret_fn_depths, &secret_rhs_frames, &case_stack);
                 if saw_do || saw_execute {
                     saw_do = false; saw_execute = false;
                     out.push_str(&redact_sql_depth(inner, depth + 1).0);
                 } else if set_cfg_stack.last().is_some_and(|&(st, d)| st == 1 && paren_depth >= d) {
                     out.push_str(&redact_pii_text(inner));
                     if is_secret_key(&inner.to_ascii_lowercase()) && let Some(top) = set_cfg_stack.last_mut() { top.0 = 2; }
-                } else if kv_frames.last().is_some_and(|f| paren_depth == f.depth && f.arg_idx % 2 == 0) {
+                } else if kv_frames.last().is_some_and(|f| paren_depth >= f.depth && f.arg_idx % 2 == 0) {
                     out.push_str(&redact_pii_text(inner));
-                    if let Some(top) = kv_frames.last_mut() { top.key_is_secret = is_secret_key(&inner.to_ascii_lowercase()); }
-                } else if active_secret(&last_ident, &values_cols, &select_cols, &set_cfg_stack, &kv_frames, &secret_rhs_frames) {
+                    if let Some(top) = kv_frames.last_mut() { top.key_is_secret |= is_secret_key(&inner.to_ascii_lowercase()); }
+                } else if is_sec {
                     out.push_str("[REDACTED_SECRET]");
-                } else { out.push_str(&redact_pii_text(inner)); }
+                } else {
+                    out.push_str(&redact_pii_text(inner));
+                    if is_arrow && is_secret_json_key(&inner.to_ascii_lowercase()) { last_ident = "secret".into(); }
+                }
                 if adv > 0 { out.push_str(tag); i = end + adv; } else { break; }
             } else {
-                let s = i; i += 1;
+                let s = i; i += 1; saw_json_arrow = false;
                 while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
                 out.push_str(&sql[s..i]);
-                if i > s + 1 && active_secret(&last_ident, &values_cols, &select_cols, &set_cfg_stack, &kv_frames, &secret_rhs_frames)
+                if i > s + 1 && active_secret(&last_ident, &values_cols, &select_cols, &set_cfg_stack, &kv_frames, &secret_fn_depths, &secret_rhs_frames, &case_stack)
                     && let Ok(n) = sql[s + 1..i].parse::<usize>()
                 { secret_params.push(n); }
             }
         } else if is_ident_start(b) {
             let s = i; i += 1; while i < bytes.len() && is_ident_char(bytes[i]) { i += 1; }
             let word = &sql[s..i]; out.push_str(word); let lower = word.to_ascii_lowercase();
-            pending_set_cfg = false; pending_kv_fn = false; pending_wrap_fn = false;
+            pending_set_cfg = false; pending_kv_fn = false; pending_wrap_fn = false; saw_json_arrow = false;
             match lower.as_str() {
                 "insert" => {
                     saw_insert = true; saw_update = false; saw_update_set = false; saw_update_set_lhs = false;
-                    in_insert_from = false; pending_cols.clear(); insert_cols.clear(); values_cols = None; select_cols = None;
+                    saw_do = false; saw_execute = false; in_insert_from = false;
+                    pending_cols.clear(); insert_cols.clear(); values_cols = None; select_cols = None;
                 }
                 "update" => {
                     saw_insert = false; saw_update = true; saw_update_set = false; saw_update_set_lhs = false;
-                    in_insert_from = false; pending_cols.clear(); insert_cols.clear(); values_cols = None; select_cols = None;
+                    saw_do = false; saw_execute = false; in_insert_from = false;
+                    pending_cols.clear(); insert_cols.clear(); values_cols = None; select_cols = None;
                 }
+                "nothing" => { saw_do = false; }
                 "set" if saw_update => { saw_update_set = true; saw_update_set_lhs = true; pending_cols.clear(); values_cols = None; }
                 "where" if saw_update_set && paren_depth == 0 => { saw_update_set = false; saw_update_set_lhs = false; saw_update = false; pending_cols.clear(); values_cols = None; }
                 "values" if !pending_cols.is_empty() => { values_cols = Some((std::mem::take(&mut pending_cols), 0, true)); saw_insert = false; last_ident.clear(); }
                 "select" => {
                     if saw_insert && !in_insert_from && (!pending_cols.is_empty() || !insert_cols.is_empty()) && paren_depth <= 1 {
                         if !pending_cols.is_empty() { insert_cols = std::mem::take(&mut pending_cols); }
-                        select_cols = Some((insert_cols.clone(), 0, paren_depth));
-                        last_ident.clear();
+                        select_cols = Some((insert_cols.clone(), 0, paren_depth)); last_ident.clear();
                     }
                     if let Some(top) = secret_rhs_frames.last_mut() && paren_depth == top.0 { top.1 = true; }
                 }
@@ -421,17 +452,22 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
                     if let Some((_, _, false)) = values_cols && paren_depth == 1 { values_cols = None; }
                     if let Some(top) = secret_rhs_frames.last_mut() && paren_depth == top.0 { top.1 = false; }
                 }
+                "case" => {
+                    let sec = active_secret(&last_ident, &values_cols, &select_cols, &set_cfg_stack, &kv_frames, &secret_fn_depths, &secret_rhs_frames, &case_stack);
+                    case_stack.push((paren_depth, sec, false));
+                }
+                "when" => { if let Some(top) = case_stack.last_mut() && paren_depth == top.0 { top.2 = false; } }
+                "then" | "else" => { if let Some(top) = case_stack.last_mut() && paren_depth == top.0 { top.2 = true; } }
+                "end" => { if case_stack.last().is_some_and(|&(d, _, _)| d == paren_depth) { case_stack.pop(); } }
                 "do" => { saw_do = true; }
                 "execute" => { saw_execute = true; }
-                "set_config" => { pending_set_cfg = true; }
-                "json_build_object" | "jsonb_build_object" | "hstore" => { pending_kv_fn = true; }
-                _ if is_wrap_skip_fn(&lower) => { pending_wrap_fn = true; }
-                _ => {}
+                _ => dispatch_fn_ident(&lower, &mut pending_set_cfg, &mut pending_kv_fn, &mut pending_wrap_fn),
             }
             if capturing_cols && paren_depth == 1 { pending_cols.push(lower.clone()); }
             if !is_skip_ident(&lower) { last_ident = lower; }
         } else {
             if !b.is_ascii_whitespace() && b != b'(' { pending_set_cfg = false; pending_kv_fn = false; pending_wrap_fn = false; }
+            if !b.is_ascii_whitespace() { saw_json_arrow = false; }
             match b {
                 b'(' => {
                     paren_depth += 1;
@@ -439,7 +475,7 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
                     else if pending_kv_fn { pending_kv_fn = false; kv_frames.push(KvFrame { depth: paren_depth, arg_idx: 0, key_is_secret: false }); }
                     else if pending_wrap_fn {
                         pending_wrap_fn = false;
-                        if active_secret(&last_ident, &values_cols, &select_cols, &set_cfg_stack, &kv_frames, &secret_rhs_frames) {
+                        if active_secret(&last_ident, &values_cols, &select_cols, &set_cfg_stack, &kv_frames, &secret_fn_depths, &secret_rhs_frames, &case_stack) {
                             secret_fn_depths.push(paren_depth);
                         }
                     } else if saw_update_set && !saw_update_set_lhs && is_secret_key(&last_ident) && values_cols.is_none() {
@@ -451,10 +487,7 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
                 b'=' => {
                     if saw_update_set && paren_depth == 0 {
                         saw_update_set_lhs = false;
-                        if !pending_cols.is_empty() {
-                            values_cols = Some((std::mem::take(&mut pending_cols), 0, false));
-                            last_ident.clear();
-                        }
+                        if !pending_cols.is_empty() { values_cols = Some((std::mem::take(&mut pending_cols), 0, false)); last_ident.clear(); }
                     }
                 }
                 b')' => {
@@ -480,9 +513,7 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
                     if let Some((_, idx, _)) = values_cols.as_mut() && paren_depth == 1 { *idx += 1; }
                     if let Some((_, idx, sd)) = select_cols.as_mut() && paren_depth == *sd { *idx += 1; }
                     if let Some(top) = kv_frames.last_mut() && paren_depth == top.depth {
-                        top.arg_idx += 1;
-                        if top.arg_idx % 2 == 0 { top.key_is_secret = false; }
-                        last_ident.clear();
+                        top.arg_idx += 1; if top.arg_idx % 2 == 0 { top.key_is_secret = false; } last_ident.clear();
                     } else if let Some(top) = set_cfg_stack.last_mut() && paren_depth == top.1 {
                         top.0 = match top.0 { 2 => 3, _ => 0 };
                     } else if secret_fn_depths.last().is_none_or(|&d| paren_depth < d) {
@@ -492,9 +523,9 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
                 }
                 b';' => {
                     last_ident.clear(); saw_insert = false; saw_update = false; saw_update_set = false; saw_update_set_lhs = false;
-                    capturing_cols = false; in_insert_from = false; saw_do = false; saw_execute = false;
+                    capturing_cols = false; in_insert_from = false; saw_do = false; saw_execute = false; saw_json_arrow = false;
                     pending_cols.clear(); insert_cols.clear(); values_cols = None; select_cols = None;
-                    set_cfg_stack.clear(); kv_frames.clear(); secret_fn_depths.clear(); secret_rhs_frames.clear();
+                    set_cfg_stack.clear(); kv_frames.clear(); secret_fn_depths.clear(); secret_rhs_frames.clear(); case_stack.clear();
                     pending_set_cfg = false; pending_kv_fn = false; pending_wrap_fn = false;
                 }
                 _ => {}
@@ -503,6 +534,19 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
         }
     }
     (out, secret_params)
+}
+
+fn dispatch_fn_ident(lower: &str, set_cfg: &mut bool, kv_fn: &mut bool, wrap_fn: &mut bool) {
+    match lower {
+        "set_config" => *set_cfg = true,
+        "json_build_object" | "jsonb_build_object" | "hstore" => *kv_fn = true,
+        _ if is_wrap_skip_fn(lower) => *wrap_fn = true,
+        _ => {}
+    }
+}
+
+fn is_secret_json_key(s: &str) -> bool {
+    s.trim_matches(['{', '}']).split(',').any(|p| is_secret_key(p.trim().trim_matches('"')))
 }
 
 fn is_wrap_skip_fn(lower: &str) -> bool {
@@ -521,13 +565,13 @@ fn is_skip_ident(lower: &str) -> bool {
     matches!(lower, "like" | "ilike" | "not" | "is" | "by" | "to" | "with" | "set") || is_wrap_skip_fn(lower)
 }
 
-fn emit_pii_or_raw(out: &mut String, raw: &str, decoded: Option<&str>) {
+fn emit_pii_or_raw(out: &mut String, raw: &str, decoded: Option<&str>, is_esc: bool) {
     if let Some(dec) = decoded {
         let red = redact_pii_text(dec);
-        if red != dec { out.push_str(&red.replace('\'', "''")); } else { out.push_str(raw); }
-    } else {
-        out.push_str(&redact_pii_text(raw));
-    }
+        if red != dec {
+            if is_esc { out.push_str(&escape_e_str(&red)); } else { out.push_str(&red.replace('\'', "''")); }
+        } else { out.push_str(raw); }
+    } else { out.push_str(&redact_pii_text(raw)); }
 }
 
 fn parse_uescape(sql: &str, start: usize) -> Option<(usize, char)> {
@@ -573,19 +617,72 @@ fn decode_pg_unicode_escapes(s: &str, esc: char) -> String {
 }
 
 fn unescape_e_str(s: &str) -> String {
-    let (mut out, mut cs) = (String::with_capacity(s.len()), s.chars().peekable());
-    while let Some(c) = cs.next() {
-        if c == '\\' {
-            match cs.next() { Some('n') => out.push('\n'), Some('r') => out.push('\r'), Some('t') => out.push('\t'), Some(o) => out.push(o), None => out.push('\\') }
-        } else if c == '\'' && cs.peek() == Some(&'\'') { cs.next(); out.push('\''); } else { out.push(c); }
+    let bytes = s.as_bytes();
+    let (mut out, mut raw, mut i) = (String::with_capacity(s.len()), Vec::<u8>::new(), 0usize);
+    let flush = |o: &mut String, r: &mut Vec<u8>| { if !r.is_empty() { o.push_str(&String::from_utf8_lossy(r)); r.clear(); } };
+    let hex_n = |p: usize, n: usize| -> Option<u32> {
+        let sl = bytes.get(p..p + n)?;
+        if !sl.iter().all(u8::is_ascii_hexdigit) { return None; }
+        u32::from_str_radix(std::str::from_utf8(sl).ok()?, 16).ok()
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 1;
+            match bytes[i] {
+                b'b' | b'f' | b'n' | b'r' | b't' => {
+                    flush(&mut out, &mut raw);
+                    out.push(match bytes[i] { b'b' => '\u{08}', b'f' => '\u{0C}', b'n' => '\n', b'r' => '\r', _ => '\t' });
+                    i += 1;
+                }
+                b'x' => {
+                    i += 1; let (mut v, mut n) = (0u8, 0);
+                    while n < 2 && let Some(&d) = bytes.get(i).filter(|b| b.is_ascii_hexdigit()) {
+                        v = (v << 4) | (d as char).to_digit(16).unwrap_or(0) as u8; i += 1; n += 1;
+                    }
+                    if n > 0 { raw.push(v); } else { flush(&mut out, &mut raw); out.push('x'); }
+                }
+                b'0'..=b'7' => {
+                    let (mut v, mut n) = (0u32, 0);
+                    while n < 3 && let Some(&d) = bytes.get(i).filter(|b| (b'0'..=b'7').contains(b)) {
+                        v = (v << 3) | u32::from(d - b'0'); i += 1; n += 1;
+                    }
+                    raw.push((v & 0xff) as u8);
+                }
+                b'u' => {
+                    flush(&mut out, &mut raw);
+                    if let Some(u1) = hex_n(i + 1, 4) {
+                        if (0xD800..=0xDBFF).contains(&u1) && bytes.get(i + 5..i + 7) == Some(b"\\u")
+                            && let Some(u2) = hex_n(i + 7, 4).filter(|v| (0xDC00..=0xDFFF).contains(v))
+                            && let Some(ch) = char::from_u32(0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00))
+                        { out.push(ch); i += 11; continue; }
+                        if let Some(ch) = char::from_u32(u1) { out.push(ch); i += 5; continue; }
+                    }
+                    out.push('u'); i += 1;
+                }
+                b'U' => {
+                    flush(&mut out, &mut raw);
+                    if let Some(ch) = hex_n(i + 1, 8).and_then(char::from_u32) { out.push(ch); i += 9; continue; }
+                    out.push('U'); i += 1;
+                }
+                _ => { flush(&mut out, &mut raw); if let Some(ch) = s[i..].chars().next() { out.push(ch); i += ch.len_utf8(); } }
+            }
+        } else if bytes[i] == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+            flush(&mut out, &mut raw); out.push('\''); i += 2;
+        } else {
+            flush(&mut out, &mut raw);
+            if let Some(ch) = s[i..].chars().next() { out.push(ch); i += ch.len_utf8(); } else { break; }
+        }
     }
-    out
+    flush(&mut out, &mut raw); out
 }
 
 fn escape_e_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        match c { '\\' => out.push_str("\\\\"), '\'' => out.push_str("\\'"), '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"), '\t' => out.push_str("\\t"), o => out.push(o) }
+        match c {
+            '\\' => out.push_str("\\\\"), '\'' => out.push_str("\\'"), '\u{08}' => out.push_str("\\b"), '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"), '\t' => out.push_str("\\t"), o => out.push(o),
+        }
     }
     out
 }
@@ -674,119 +771,6 @@ fn redact_credit_cards(s: &str) -> String {
         if let Some(ch) = s[i..].chars().next() { out.push(ch); i += ch.len_utf8(); } else { break; }
     }
     out
-}
-
-pub(crate) fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes { out.push(HEX[(b >> 4) as usize] as char); out.push(HEX[(b & 0x0f) as usize] as char); }
-    out
-}
-
-pub(crate) fn push_json_str(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""), '\\' => out.push_str("\\\\"), '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"), '\t' => out.push_str("\\t"), '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"), c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-pub(crate) fn push_kv_str(out: &mut String, key: &str, val: &str, first: bool) { if !first { out.push(','); } push_json_str(out, key); out.push(':'); push_json_str(out, val); }
-pub(crate) fn push_kv_u64(out: &mut String, key: &str, val: u64, first: bool) { if !first { out.push(','); } push_json_str(out, key); out.push(':'); out.push_str(&val.to_string()); }
-
-#[derive(Clone, Debug)]
-enum JsonVal { U64(u64), Str(String), Arr(Vec<String>), Null }
-
-struct JsonCursor<'a> { src: &'a [u8], pos: usize }
-
-impl<'a> JsonCursor<'a> {
-    fn peek(&mut self) -> Option<u8> { while self.pos < self.src.len() && self.src[self.pos].is_ascii_whitespace() { self.pos += 1; } self.src.get(self.pos).copied() }
-    fn eat(&mut self, expected: u8) -> Result<()> {
-        if self.peek() != Some(expected) { return Err(PgError::corruption(format!("capsule JSON expected '{}'", expected as char))); }
-        self.pos += 1; Ok(())
-    }
-    fn parse_str(&mut self) -> Result<String> {
-        self.eat(b'"')?;
-        let mut out = String::new();
-        while self.pos < self.src.len() {
-            let b = self.src[self.pos]; self.pos += 1;
-            match b {
-                b'"' => return Ok(out),
-                b'\\' => {
-                    let esc = self.src.get(self.pos).copied().ok_or_else(|| PgError::corruption("unterminated JSON escape"))?;
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'), b'\\' => out.push('\\'), b'/' => out.push('/'),
-                        b'b' => out.push('\u{08}'), b'f' => out.push('\u{0C}'), b'n' => out.push('\n'),
-                        b'r' => out.push('\r'), b't' => out.push('\t'),
-                        b'u' => {
-                            let h4 = |p: usize| -> Result<u16> {
-                                let end = p.checked_add(4).filter(|&e| e <= self.src.len()).ok_or_else(|| PgError::corruption("truncated \\uXXXX escape"))?;
-                                let hex = std::str::from_utf8(&self.src[p..end]).map_err(|_| PgError::corruption("bad \\uXXXX escape"))?;
-                                u16::from_str_radix(hex, 16).map_err(|_| PgError::corruption("bad \\uXXXX hex"))
-                            };
-                            let u1 = h4(self.pos)?; self.pos += 4;
-                            let code = if (0xD800..=0xDBFF).contains(&u1) {
-                                if self.src.get(self.pos..self.pos + 2) != Some(b"\\u") { return Err(PgError::corruption("lone high surrogate")); }
-                                self.pos += 2; let u2 = h4(self.pos)?;
-                                if !(0xDC00..=0xDFFF).contains(&u2) { return Err(PgError::corruption("invalid low surrogate")); }
-                                self.pos += 4; 0x10000 + (((u1 - 0xD800) as u32) << 10) + ((u2 - 0xDC00) as u32)
-                            } else { u32::from(u1) };
-                            out.push(char::from_u32(code).ok_or_else(|| PgError::corruption("invalid unicode scalar"))?);
-                        }
-                        _ => return Err(PgError::corruption("unsupported JSON escape sequence")),
-                    }
-                }
-                c if c < 0x80 => out.push(c as char),
-                _ => {
-                    let start = self.pos - 1;
-                    while self.pos < self.src.len() && self.src[self.pos] >= 0x80 { self.pos += 1; }
-                    out.push_str(std::str::from_utf8(&self.src[start..self.pos]).map_err(|_| PgError::corruption("invalid UTF-8 in JSON string"))?);
-                }
-            }
-        }
-        Err(PgError::corruption("unterminated JSON string"))
-    }
-    fn parse_val(&mut self) -> Result<JsonVal> {
-        match self.peek() {
-            Some(b'"') => Ok(JsonVal::Str(self.parse_str()?)),
-            Some(b'[') => {
-                self.pos += 1; let mut items = Vec::new();
-                if self.peek() != Some(b']') { loop { items.push(self.parse_str()?); if self.peek() == Some(b',') { self.pos += 1; } else { break; } } }
-                self.eat(b']')?; Ok(JsonVal::Arr(items))
-            }
-            Some(b'n') if self.src.get(self.pos..self.pos + 4) == Some(b"null") => { self.pos += 4; Ok(JsonVal::Null) }
-            Some(d) if d.is_ascii_digit() => {
-                let start = self.pos; while self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() { self.pos += 1; }
-                let text = std::str::from_utf8(&self.src[start..self.pos]).map_err(|_| PgError::corruption("bad integer"))?;
-                Ok(JsonVal::U64(text.parse::<u64>().map_err(|_| PgError::corruption("capsule integer out of u64 range"))?))
-            }
-            _ => Err(PgError::corruption("unexpected token in capsule JSON")),
-        }
-    }
-    fn parse_object(&mut self) -> Result<BTreeMap<String, JsonVal>> {
-        self.eat(b'{')?; let mut map = BTreeMap::new();
-        if self.peek() != Some(b'}') {
-            loop {
-                let key = self.parse_str()?; self.eat(b':')?; let val = self.parse_val()?;
-                if map.insert(key, val).is_some() { return Err(PgError::corruption("duplicate key in capsule JSON")); }
-                if self.peek() == Some(b',') { self.pos += 1; } else { break; }
-            }
-        }
-        self.eat(b'}')?; Ok(map)
-    }
-}
-
-fn req_u64(map: &BTreeMap<String, JsonVal>, key: &str) -> Result<u64> {
-    match map.get(key) { Some(JsonVal::U64(v)) => Ok(*v), _ => Err(PgError::corruption(format!("capsule record missing or bad u64 \"{key}\""))) }
-}
-fn req_str(map: &BTreeMap<String, JsonVal>, key: &str) -> Result<String> {
-    match map.get(key) { Some(JsonVal::Str(s)) => Ok(s.clone()), _ => Err(PgError::corruption(format!("capsule record missing or bad string \"{key}\""))) }
 }
 
 #[cfg(test)]

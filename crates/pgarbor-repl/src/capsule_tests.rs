@@ -177,3 +177,75 @@ fn redact_set_config_parens_connection_do_update_subquery_and_unicode() {
     let uni_key = redact_sql_literals("SELECT set_config(U&'app.api_\\006bey', 'ukey_secret', true)");
     assert!(!uni_key.contains("ukey_secret") && uni_key.contains("[REDACTED_SECRET]"), "uni_key={uni_key}");
 }
+
+#[test]
+fn redact_wave46_all_five_bypasses() {
+    // 1. secret_fn_depths active_secret (COALESCE, pgp_sym_encrypt, concat_ws)
+    for sql in [
+        "UPDATE u SET password = COALESCE(NULL, 'hunter2'), note = 'keep'",
+        "UPDATE u SET secret = pgp_sym_encrypt(body, 'enc_key_9'), note = 'keep'",
+        "UPDATE u SET token = concat_ws('-', prefix, 'tok_pw'), note = 'keep'",
+        "SELECT * FROM u WHERE password = COALESCE(NULL, 'hunter2') AND note = 'keep'",
+    ] {
+        let out = redact_sql_literals(sql);
+        assert!(out.contains("[REDACTED_SECRET]") && out.contains("note = 'keep'"), "sql={sql} out={out}");
+        assert!(!out.contains("hunter2") && !out.contains("enc_key_9") && !out.contains("tok_pw"), "sql={sql} out={out}");
+    }
+
+    // 2. Full PG E'...' escape decoding (hex, octal, \u, \U, \\, \', \b\f\n\r\t)
+    let e_pii = redact_sql_literals(r"SELECT E'alice\x40example.com', E'bob\100corp.org', E'carol\u0040test.io', E'dave\U00000040foo.net'");
+    assert!(!e_pii.contains("alice") && !e_pii.contains("bob") && !e_pii.contains("carol") && !e_pii.contains("dave"), "e_pii={e_pii}");
+    assert_eq!(e_pii.matches("[REDACTED_EMAIL]").count(), 4, "e_pii={e_pii}");
+    let e_key = redact_sql_literals(r"SELECT set_config(E'app.api_\x6bey', 'ekey_sec', true), set_config(E'app.pass\167ord', 'eoct_sec', true)");
+    assert!(!e_key.contains("ekey_sec") && !e_key.contains("eoct_sec"), "e_key={e_key}");
+    let e_dyn = redact_sql_literals(r"EXECUTE E'ALTER ROLE app WITH PASSWORD \x27e_dyn_pw\x27'");
+    assert!(!e_dyn.contains("e_dyn_pw") && e_dyn.contains("[REDACTED_SECRET]"), "e_dyn={e_dyn}");
+    let e_misc = unescape_e_str(r"a\b\f\n\r\t\\\'z\xC3\xA9\uD83D\uDE00\U0001F601");
+    assert_eq!(e_misc, "a\u{08}\u{0C}\n\r\t\\'zé\u{1F600}\u{1F601}");
+
+    // 3. Double-quoted identifier dispatch + U&"..." Unicode-escaped identifiers
+    let dq1 = redact_sql_literals(r#"SELECT "set_config"('app.api_key', 'dq_sec', true)"#);
+    assert!(!dq1.contains("dq_sec") && dq1.contains("[REDACTED_SECRET]"), "dq1={dq1}");
+    let dq2 = redact_sql_literals(r#"SELECT "jsonb_build_object"('password', 'dq_jb', 'name', 'alice')"#);
+    assert!(!dq2.contains("dq_jb") && dq2.contains("'name', 'alice'"), "dq2={dq2}");
+    let dq3 = redact_sql_literals(r#"UPDATE u SET "password" = "coalesce"(NULL, 'dq_wrap')"#);
+    assert!(!dq3.contains("dq_wrap") && dq3.contains("[REDACTED_SECRET]"), "dq3={dq3}");
+    let uq1 = redact_sql_literals(r#"SELECT U&"\0073et_config"('app.token', 'uq_sec', true)"#);
+    assert!(!uq1.contains("uq_sec") && uq1.contains("[REDACTED_SECRET]"), "uq1={uq1}");
+    let uq2 = redact_sql_literals(r#"UPDATE u SET U&"pass!0077ord" UESCAPE '!' = 'uq_pw'"#);
+    assert!(!uq2.contains("uq_pw") && uq2.contains("[REDACTED_SECRET]"), "uq2={uq2}");
+
+    // 4. JSONB arrow operators (->, ->>, #>, #>>) + kv_frames parens/sticky key_is_secret
+    for sql in [
+        "SELECT * FROM u WHERE payload->>'password' = 'arr_pw1' AND note = 'keep'",
+        "SELECT * FROM u WHERE payload->'auth' = 'arr_pw2'",
+        "SELECT * FROM u WHERE payload#>>'{user,api_key}' = 'arr_pw3'",
+        "SELECT * FROM u WHERE payload#>'{creds,token}' = 'arr_pw4'",
+        "SELECT jsonb_build_object(('password'), 'kv_paren_pw', 'name', 'alice')",
+        "SELECT jsonb_build_object('password' || '_hash', 'kv_concat_pw', 'name', 'alice')",
+    ] {
+        let out = redact_sql_literals(sql);
+        assert!(out.contains("[REDACTED_SECRET]"), "sql={sql} out={out}");
+        for leak in ["arr_pw1", "arr_pw2", "arr_pw3", "arr_pw4", "kv_paren_pw", "kv_concat_pw"] {
+            assert!(!out.contains(leak), "leaked {leak} in sql={sql} out={out}");
+        }
+        if sql.contains("'keep'") { assert!(out.contains("note = 'keep'"), "sql={sql} out={out}"); }
+        if sql.contains("'alice'") { assert!(out.contains("'name', 'alice'"), "sql={sql} out={out}"); }
+    }
+    let arrow_safe = redact_sql_literals("SELECT * FROM u WHERE payload->'auth'->>'name' = 'alice'");
+    assert!(arrow_safe.contains("'alice'"), "arrow_safe={arrow_safe}");
+
+    // 5. CASE ... END secret RHS + ON CONFLICT DO UPDATE / DO NOTHING clearing saw_do
+    let c1 = redact_sql_literals("UPDATE u SET password = CASE WHEN active THEN 'pw1' ELSE 'pw2' END, note = 'keep'");
+    assert!(!c1.contains("pw1") && !c1.contains("pw2") && c1.contains("note = 'keep'"), "c1={c1}");
+    let c2 = redact_sql_literals("SELECT * FROM u WHERE password = CASE WHEN role = 'admin' THEN 'pw3' ELSE 'pw4' END");
+    assert!(c2.contains("role = 'admin'") && !c2.contains("pw3") && !c2.contains("pw4"), "c2={c2}");
+    let c3 = redact_sql_literals("SELECT CASE WHEN password = 'pw5' THEN 'yes' ELSE 'no' END");
+    assert!(!c3.contains("pw5") && c3.contains("'yes'") && c3.contains("'no'"), "c3={c3}");
+    let oc1 = redact_sql_literals("INSERT INTO u (id, note) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET note = 'SELECT email=bob@example.com'");
+    assert!(oc1.contains("SELECT email=[REDACTED_EMAIL]"), "oc1={oc1}");
+    let oc2 = redact_sql_literals("INSERT INTO u (id, password) VALUES (1, 'p1') ON CONFLICT (id) DO UPDATE SET password = 'p2'");
+    assert!(!oc2.contains("p1") && !oc2.contains("p2"), "oc2={oc2}");
+    let oc3 = redact_sql_literals("INSERT INTO u (id) VALUES (1) ON CONFLICT DO NOTHING\nSELECT 'literal_not_sql'");
+    assert!(oc3.contains("'literal_not_sql'"), "oc3={oc3}");
+}

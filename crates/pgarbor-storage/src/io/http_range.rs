@@ -21,6 +21,24 @@ const READ_CHUNK_BYTES: usize = 64 * 1024;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_MAX_RETRIES: usize = 2;
 const DEFAULT_MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_INFLIGHT_DNS: usize = 16;
+#[cfg(not(target_arch = "wasm32"))]
+static INFLIGHT_DNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(not(target_arch = "wasm32"))]
+struct DnsSlotGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a> DnsSlotGuard<'a> {
+    fn try_acquire(counter: &'a std::sync::atomic::AtomicUsize) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_INFLIGHT_DNS).then_some(n + 1)).ok().map(|_| Self(counter))
+    }
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for DnsSlotGuard<'_> {
+    fn drop(&mut self) { self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel); }
+}
 
 /// Configuration for [`HttpRangeReader`].
 #[derive(Clone, Debug)]
@@ -34,41 +52,17 @@ pub struct HttpRangeConfig {
 
 impl HttpRangeConfig {
     pub fn new(base_url: impl Into<String>) -> Self {
-        Self {
-            base_url: base_url.into(),
-            timeout: DEFAULT_TIMEOUT,
-            max_retries: DEFAULT_MAX_RETRIES,
-            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
-            extra_headers: Vec::new(),
-        }
+        Self { base_url: base_url.into(), timeout: DEFAULT_TIMEOUT, max_retries: DEFAULT_MAX_RETRIES, max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES, extra_headers: Vec::new() }
     }
 }
 
 #[derive(Clone, Debug)]
-struct ParsedEndpoint {
-    host: String,
-    port: u16,
-    host_header: String,
-    base_path: String,
-}
-
+struct ParsedEndpoint { host: String, port: u16, host_header: String, base_path: String }
 #[derive(Clone, Debug)]
-struct CachedMeta {
-    len: u64,
-    etag: Option<String>,
-    resource_id: (u64, u64),
-}
-
-struct HttpResponse {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-}
-
+struct CachedMeta { len: u64, etag: Option<String>, resource_id: (u64, u64) }
+struct HttpResponse { status: u16, headers: Vec<(String, String)>, body: Vec<u8> }
 impl HttpResponse {
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
-    }
+    fn header(&self, name: &str) -> Option<&str> { self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()) }
 }
 
 /// HTTP/1.1 byte-range reader backing [`super::RangeVfs`] for read-only remote `.pga` files.
@@ -96,7 +90,10 @@ impl HttpRangeReader {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "max_response_bytes must be > 0"));
         }
         for (k, v) in &cfg.extra_headers {
-            if k.is_empty() || k.contains(['\r', '\n', ':']) || v.contains(['\r', '\n']) {
+            if k.is_empty() || k.contains(':')
+                || k.chars().any(|c| c.is_control() || c.is_whitespace())
+                || v.chars().any(char::is_control)
+            {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid header {k:?}")));
             }
         }
@@ -254,6 +251,12 @@ impl RangeReader for HttpRangeReader {
             }
             200 => {
                 verify_etag(meta.etag.as_deref(), resp.header("ETag"), true, path, 200)?;
+                if resp.body.len() as u64 != meta.len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("HTTP 200 body length {} != expected length {}", resp.body.len(), meta.len),
+                    ));
+                }
                 let start = usize::try_from(offset).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "range offset overflow"))?;
                 if start >= resp.body.len() { return Ok(Vec::new()); }
                 Ok(resp.body[start..start.saturating_add(len).min(resp.body.len())].to_vec())
@@ -313,11 +316,14 @@ fn resolve_with_deadline(host: &str, port: u16, deadline: Instant) -> io::Result
     {
         let rem = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
             .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "HTTP request deadline exceeded"))?;
+        let guard = DnsSlotGuard::try_acquire(&INFLIGHT_DNS)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "too many in-flight DNS resolutions"))?;
         let host_owned = host.to_string();
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        std::thread::Builder::new().name("pgarbor-http-dns".into()).spawn(move || {
+            let _slot = guard;
             let _ = tx.send((host_owned.as_str(), port).to_socket_addrs().map(Iterator::collect::<Vec<_>>));
-        });
+        })?;
         match rx.recv_timeout(rem) {
             Ok(res) => res,
             Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "DNS resolution timed out")),
@@ -327,120 +333,84 @@ fn resolve_with_deadline(host: &str, port: u16, deadline: Instant) -> io::Result
 
 impl Read for DeadlineStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            self.inner.set_read_timeout(Some(self.remaining()?))?;
-            match self.inner.read(buf) {
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                other => return other,
-            }
-        }
+        loop { self.inner.set_read_timeout(Some(self.remaining()?))?; match self.inner.read(buf) { Err(e) if e.kind() == io::ErrorKind::Interrupted => continue, other => return other } }
+    }
+}
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        loop { self.inner.set_write_timeout(Some(self.remaining()?))?; match self.inner.write(buf) { Err(e) if e.kind() == io::ErrorKind::Interrupted => continue, other => return other } }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        loop { self.inner.set_write_timeout(Some(self.remaining()?))?; match self.inner.flush() { Err(e) if e.kind() == io::ErrorKind::Interrupted => continue, other => return other } }
     }
 }
 
-impl Write for DeadlineStream {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        loop {
-            self.inner.set_write_timeout(Some(self.remaining()?))?;
-            match self.inner.write(buf) {
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                other => return other,
-            }
-        }
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        loop {
-            self.inner.set_write_timeout(Some(self.remaining()?))?;
-            match self.inner.flush() {
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                other => return other,
-            }
-        }
-    }
-}
+fn inv_data(msg: impl Into<String>) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, msg.into()) }
+fn inv_input(msg: impl Into<String>) -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, msg.into()) }
 
 fn parse_http_url(raw: &str) -> io::Result<ParsedEndpoint> {
     let trimmed = raw.trim();
     if trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "https:// endpoints require a TLS client stream, which is not available in zero-dep HttpRangeReader; use http:// or a local TLS proxy",
-        ));
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "https:// endpoints require a TLS client stream; use http:// or a local TLS proxy"));
     }
     if !trimmed.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("expected http:// URL, got {trimmed:?}")));
+        return Err(inv_input(format!("expected http:// URL, got {trimmed:?}")));
     }
     let rest = &trimmed[7..];
     let (authority, base_path) = rest.find('/').map_or((rest, "/".to_string()), |i| (&rest[..i], rest[i..].to_string()));
     if authority.is_empty() || authority.contains(['@', '?', '#']) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid authority in {trimmed:?}")));
+        return Err(inv_input(format!("invalid authority in {trimmed:?}")));
     }
     let (host, port, explicit_port) = if let Some(inner) = authority.strip_prefix('[') {
-        let (h, after) = inner.split_once(']')
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("unclosed IPv6 host in {trimmed:?}")))?;
+        let (h, after) = inner.split_once(']').ok_or_else(|| inv_input(format!("unclosed IPv6 host in {trimmed:?}")))?;
         match after {
             "" => (h.to_string(), 80, false),
             s if s.starts_with(':') => (h.to_string(), parse_port(&s[1..], trimmed)?, true),
-            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid IPv6 authority in {trimmed:?}"))),
+            _ => return Err(inv_input(format!("invalid IPv6 authority in {trimmed:?}"))),
         }
     } else if let Some((h, p_str)) = authority.rsplit_once(':') {
         (h.to_string(), parse_port(p_str, trimmed)?, true)
-    } else {
-        (authority.to_string(), 80, false)
-    };
-    if host.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("missing host in {trimmed:?}")));
+    } else { (authority.to_string(), 80, false) };
+    if host.is_empty() || host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(inv_input(format!("invalid host in {trimmed:?}")));
     }
     let host_header = match (host.contains(':'), explicit_port) {
-        (true, true) => format!("[{host}]:{port}"),
-        (true, false) => format!("[{host}]"),
-        (false, true) => format!("{host}:{port}"),
-        (false, false) => host.clone(),
+        (true, true) => format!("[{host}]:{port}"), (true, false) => format!("[{host}]"),
+        (false, true) => format!("{host}:{port}"), (false, false) => host.clone(),
     };
     Ok(ParsedEndpoint { host, port, host_header, base_path })
 }
 
 fn parse_port(port_str: &str, url: &str) -> io::Result<u16> {
-    let p = port_str.parse::<u16>().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid port in {url:?}")))?;
-    if p == 0 { return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("port must be nonzero in {url:?}"))); }
+    let p = port_str.parse::<u16>().map_err(|_| inv_input(format!("invalid port in {url:?}")))?;
+    if p == 0 { return Err(inv_input(format!("port must be nonzero in {url:?}"))); }
     Ok(p)
 }
 
 fn percent_encode_segment(seg: &str, out: &mut String) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for b in seg.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.extend(['%', HEX[(b >> 4) as usize] as char, HEX[(b & 0x0f) as usize] as char]);
-        }
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') { out.push(b as char); }
+        else { out.extend(['%', HEX[(b >> 4) as usize] as char, HEX[(b & 0x0f) as usize] as char]); }
     }
 }
 
 fn validate_content_range(header: &str, expected_start: u64, expected_total: u64) -> io::Result<(u64, u64)> {
-    let (range_part, total_part) = header.trim().strip_prefix("bytes ").and_then(|s| s.split_once('/'))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("malformed Content-Range: {header:?}")))?;
-    let (start_s, end_s) = range_part.split_once('-')
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("malformed Content-Range span: {header:?}")))?;
-    let start = start_s.parse::<u64>()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("bad Content-Range start: {header:?}")))?;
-    let end = end_s.parse::<u64>()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("bad Content-Range end: {header:?}")))?;
-    if start != expected_start {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("Content-Range start {start} != {expected_start}")));
-    }
-    let total = if total_part != "*" {
-        let t = total_part.parse::<u64>()
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("bad Content-Range total: {header:?}")))?;
-        if t != expected_total {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("Content-Range total {t} != {expected_total}")));
-        }
-        t
-    } else {
-        expected_total
+    let parse_strict = |s: &str, label: &str| -> io::Result<u64> {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<u64>().ok()).flatten()
+            .ok_or_else(|| inv_data(format!("bad Content-Range {label}: {header:?}")))
     };
-    if end < start || end >= total {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid Content-Range span {start}-{end}/{total}")));
-    }
+    let (range_part, total_part) = header.trim().strip_prefix("bytes ").and_then(|s| s.split_once('/'))
+        .ok_or_else(|| inv_data(format!("malformed Content-Range: {header:?}")))?;
+    let (start_s, end_s) = range_part.split_once('-').ok_or_else(|| inv_data(format!("malformed Content-Range span: {header:?}")))?;
+    let (start, end) = (parse_strict(start_s, "start")?, parse_strict(end_s, "end")?);
+    if start != expected_start { return Err(inv_data(format!("Content-Range start {start} != {expected_start}"))); }
+    let total = if total_part != "*" {
+        let t = parse_strict(total_part, "total")?;
+        if t != expected_total { return Err(inv_data(format!("Content-Range total {t} != {expected_total}"))); }
+        t
+    } else { expected_total };
+    if end < start || end >= total { return Err(inv_data(format!("invalid Content-Range span {start}-{end}/{total}"))); }
     Ok((start, end))
 }
 
@@ -452,15 +422,18 @@ fn read_http_response(stream: DeadlineStream, is_head: bool, max_body: usize) ->
 fn read_http_response_from(reader: &mut impl BufRead, is_head: bool, max_body: usize) -> io::Result<HttpResponse> {
     let (status, headers, chunked, content_len) = {
         let mut interim = 0usize;
+        let mut headers = Vec::new();
         loop {
             let mut status_line = String::new();
             let mut used = read_bounded_line(reader, &mut status_line, MAX_HEADER_BYTES)?;
             if used == 0 { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty HTTP response")); }
             let mut parts = status_line.split_whitespace();
             let (ver, code_s) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-            let status = code_s.parse::<u16>().ok().filter(|_| matches!(ver, "HTTP/1.0" | "HTTP/1.1"))
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("bad HTTP status line: {status_line:?}")))?;
-            let (mut headers, mut chunked, mut content_len) = (Vec::new(), false, None::<usize>);
+            let status = (matches!(ver, "HTTP/1.0" | "HTTP/1.1") && code_s.len() == 3 && code_s.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| code_s.parse::<u16>().ok()).flatten()
+                .ok_or_else(|| inv_data(format!("bad HTTP status line: {status_line:?}")))?;
+            headers.clear();
+            let (mut chunked, mut content_len) = (false, None::<usize>);
             loop {
                 let mut line = String::new();
                 let len = read_bounded_line(reader, &mut line, MAX_HEADER_BYTES - used)?;
@@ -468,34 +441,26 @@ fn read_http_response_from(reader: &mut impl BufRead, is_head: bool, max_body: u
                 used += len;
                 let t = line.trim_end_matches(['\r', '\n']);
                 if t.is_empty() { break; }
-                let (k, v) = t.split_once(':').ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP header"))?;
+                let (k, v) = t.split_once(':').ok_or_else(|| inv_data("malformed HTTP header"))?;
                 let (kn, vn) = (k.trim(), v.trim());
                 if kn.eq_ignore_ascii_case("Transfer-Encoding") {
-                    if chunked || !vn.eq_ignore_ascii_case("chunked") {
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported or duplicate Transfer-Encoding"));
-                    }
+                    if chunked || !vn.eq_ignore_ascii_case("chunked") { return Err(inv_data("unsupported or duplicate Transfer-Encoding")); }
                     chunked = true;
                 } else if kn.eq_ignore_ascii_case("Content-Length") {
                     if content_len.is_some() || vn.is_empty() || !vn.bytes().all(|b| b.is_ascii_digit()) {
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("duplicate or invalid Content-Length: {vn:?}")));
+                        return Err(inv_data(format!("duplicate or invalid Content-Length: {vn:?}")));
                     }
-                    content_len = Some(vn.parse::<usize>().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("invalid Content-Length: {vn:?}")))?);
+                    content_len = Some(vn.parse::<usize>().map_err(|_| inv_data(format!("invalid Content-Length: {vn:?}")))?);
                 }
                 headers.push((kn.to_string(), vn.to_string()));
             }
-            if chunked && content_len.is_some() {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "conflicting Transfer-Encoding and Content-Length"));
-            }
+            if chunked && content_len.is_some() { return Err(inv_data("conflicting Transfer-Encoding and Content-Length")); }
             if (100..200).contains(&status) && status != 101 {
                 interim += 1;
-                if interim > MAX_INTERIM_RESPONSES {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "too many 1xx interim HTTP responses"));
-                }
+                if interim > MAX_INTERIM_RESPONSES { return Err(inv_data("too many 1xx interim HTTP responses")); }
                 continue;
             }
-            if status == 101 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected HTTP 101 Switching Protocols"));
-            }
+            if status == 101 { return Err(inv_data("unexpected HTTP 101 Switching Protocols")); }
             break (status, headers, chunked, content_len);
         }
     };
@@ -544,7 +509,10 @@ fn read_chunked_body(reader: &mut impl BufRead, max_body: usize) -> io::Result<V
         if read_bounded_line(reader, &mut sz_line, 4096)? == 0 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated chunk size"));
         }
-        let hex = sz_line.trim().split(';').next().unwrap_or("").trim();
+        if !sz_line.ends_with("\r\n") {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "missing CRLF in chunk size line"));
+        }
+        let hex = sz_line.trim_end_matches("\r\n").split(';').next().unwrap_or("").trim();
         if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid chunk size {hex:?}")));
         }
@@ -756,6 +724,54 @@ mod tests {
                     let _ = w.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n");
                 } else {
                     let _ = w.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/100\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd");
+                }
+            }
+        });
+        let reader = HttpRangeReader::new(format!("http://{addr}")).unwrap();
+        assert_eq!(reader.read_range(Path::new("f.pga"), 0, 10).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn wave46_http_dns_limit_200_len_ctrl_and_strict_parsing() {
+        // Bounded DNS slot limiter.
+        #[cfg(not(target_arch = "wasm32"))] {
+            let ctr = AtomicUsize::new(0);
+            let mut guards = (0..MAX_INFLIGHT_DNS).map(|_| DnsSlotGuard::try_acquire(&ctr).unwrap()).collect::<Vec<_>>();
+            assert!(DnsSlotGuard::try_acquire(&ctr).is_none());
+            guards.pop();
+            assert!(DnsSlotGuard::try_acquire(&ctr).is_some());
+            drop(guards);
+            assert_eq!(ctr.load(Ordering::Acquire), 0);
+            assert_eq!(resolve_with_deadline("127.0.0.1", 80, Instant::now()).unwrap().len(), 1);
+        }
+        // Host CTL / whitespace and extra_headers CTL / name whitespace rejection.
+        for bad_url in ["http://bad host:80/a", "http://bad\thost:80/a", "http://bad\x01host:80/a", "http://bad\x7fhost:80/a"] {
+            assert!(parse_http_url(bad_url).is_err(), "accepted {bad_url:?}");
+        }
+        for (k, v) in [("X Bad", "v"), ("X\x01", "v"), ("X-Ok", "a\x00b"), ("X-Ok", "a\x7fb")] {
+            let mut cfg = HttpRangeConfig::new("http://127.0.0.1:8080");
+            cfg.extra_headers.push((k.into(), v.into()));
+            assert!(HttpRangeReader::with_config(cfg).is_err(), "accepted header ({k:?}, {v:?})");
+        }
+        // Strict status code, Content-Range digits, and chunk-size CRLF.
+        assert!(read_http_response_from(&mut io::Cursor::new(b"HTTP/1.1 +200 OK\r\nContent-Length: 0\r\n\r\n".as_slice()), false, 64).is_err());
+        assert!(validate_content_range("bytes +0-+9/+100", 0, 100).is_err());
+        assert!(validate_content_range("bytes 0-+9/100", 0, 100).is_err());
+        assert!(validate_content_range("bytes 0-9/+100", 0, 100).is_err());
+        assert!(read_chunked_body(&mut io::Cursor::new(b"5\nhello\r\n0\r\n\r\n".as_slice()), 64).is_err());
+        // Short 200 OK body rejected when length != HEAD Content-Length.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            for conn in listener.incoming().take(2).flatten() {
+                let mut r = BufReader::new(conn.try_clone().expect("clone"));
+                let mut line = String::new(); let _ = r.read_line(&mut line);
+                loop { let mut h = String::new(); if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" { break; } }
+                let mut w = conn;
+                if line.starts_with("HEAD") {
+                    let _ = w.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n");
+                } else {
+                    let _ = w.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789");
                 }
             }
         });

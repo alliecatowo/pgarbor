@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pgarbor_common::{PgError, Result, SqlState};
@@ -23,6 +24,18 @@ const MAX_LIST_PAGES: usize = 1000;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_MAX_RETRIES: usize = 3;
 const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_INFLIGHT_DNS: usize = 16;
+static INFLIGHT_DNS: AtomicUsize = AtomicUsize::new(0);
+
+struct DnsSlotGuard<'a>(&'a AtomicUsize);
+impl<'a> DnsSlotGuard<'a> {
+    fn try_acquire(counter: &'a AtomicUsize) -> Option<Self> {
+        counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_INFLIGHT_DNS).then_some(n + 1)).ok().map(|_| Self(counter))
+    }
+}
+impl Drop for DnsSlotGuard<'_> {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
+}
 
 /// Parsed `s3://bucket[/prefix]` location.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,14 +47,21 @@ pub struct S3Uri {
 /// Returns `true` if `raw` starts with `s3://`.
 pub fn is_s3_uri(raw: &str) -> bool { raw.starts_with("s3://") }
 
+fn validate_bucket(bucket: &str, ctx: &str) -> Result<()> {
+    if bucket.is_empty() || bucket.len() > 255
+        || bucket.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '\\'))
+    {
+        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid S3 bucket in {ctx}")));
+    }
+    Ok(())
+}
+
 /// Parse and validate an `s3://bucket[/prefix]` URI.
 pub fn parse_s3_uri(raw: &str) -> Result<S3Uri> {
     let rest = raw.strip_prefix("s3://")
         .ok_or_else(|| PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("expected s3:// URI, got {raw:?}")))?;
     let (bucket, raw_prefix) = rest.find('/').map_or((rest, ""), |i| (&rest[..i], rest[i + 1..].trim_matches('/')));
-    if bucket.is_empty() || bucket.len() > 255 || bucket.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\')) {
-        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid S3 bucket in {raw:?}")));
-    }
+    validate_bucket(bucket, &format!("{raw:?}"))?;
     if !raw_prefix.is_empty() { validate_key(raw_prefix)?; }
     Ok(S3Uri { bucket: bucket.to_string(), prefix: raw_prefix.to_string() })
 }
@@ -114,9 +134,7 @@ fn reject_ctrl(val: &str, field: &str) -> Result<()> {
 impl S3ObjectStore {
     pub fn new(cfg: S3Config) -> Result<Self> {
         let ep = parse_endpoint(&cfg.endpoint)?;
-        if cfg.bucket.is_empty() {
-            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "S3 bucket must not be empty"));
-        }
+        validate_bucket(&cfg.bucket, &format!("{:?}", cfg.bucket))?;
         if !cfg.prefix.is_empty() { validate_key(&cfg.prefix)?; }
         reject_ctrl(&ep.host, "host")?;
         reject_ctrl(&cfg.region, "region")?;
@@ -390,10 +408,19 @@ fn unescape_xml(s: &str) -> Result<String> {
         out.push_str(&rest[..i]);
         let after = &rest[i + 1..];
         let semi = after.find(';').ok_or_else(|| PgError::corruption("S3 XML unterminated entity"))?;
-        out.push(match &after[..semi] {
+        let ent = &after[..semi];
+        let ch = match ent {
             "amp" => '&', "lt" => '<', "gt" => '>', "quot" => '"', "apos" => '\'',
+            num if num.starts_with('#') => {
+                let (digits, radix) = num.strip_prefix("#x").map_or((&num[1..], 10), |h| (h, 16));
+                let ok_digits = !digits.is_empty() && digits.bytes().all(|b| if radix == 16 { b.is_ascii_hexdigit() } else { b.is_ascii_digit() });
+                let code = ok_digits.then(|| u32::from_str_radix(digits, radix).ok()).flatten();
+                code.filter(|&c| c != 0).and_then(char::from_u32)
+                    .ok_or_else(|| PgError::corruption(format!("S3 XML invalid numeric entity &{ent};")))?
+            }
             other => return Err(PgError::corruption(format!("S3 XML unknown entity &{other};"))),
-        });
+        };
+        out.push(ch);
         rest = &after[semi + 1..];
     }
     out.push_str(rest);
@@ -466,11 +493,14 @@ fn resolve_with_deadline(host: &str, port: u16, deadline: Instant) -> std::io::R
     }
     let rem = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "S3 deadline exceeded"))?;
+    let guard = DnsSlotGuard::try_acquire(&INFLIGHT_DNS)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::WouldBlock, "too many in-flight S3 DNS resolutions"))?;
     let host_owned = host.to_string();
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    std::thread::Builder::new().name("pgarbor-s3-dns".into()).spawn(move || {
+        let _slot = guard;
         let _ = tx.send((host_owned.as_str(), port).to_socket_addrs().map(Iterator::collect::<Vec<_>>));
-    });
+    })?;
     match rx.recv_timeout(rem) {
         Ok(res) => res,
         Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "S3 DNS resolution timed out")),
@@ -575,7 +605,8 @@ fn read_http_response_from(reader: &mut impl BufRead, is_head: bool, max_body: u
             if used == 0 { return Err((PgError::new(SqlState::IO_ERROR, "empty S3 HTTP response"), true)); }
             let mut parts = line.split_whitespace();
             let (ver, code_s) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-            let status = code_s.parse::<u16>().ok().filter(|_| matches!(ver, "HTTP/1.0" | "HTTP/1.1"))
+            let status = (matches!(ver, "HTTP/1.0" | "HTTP/1.1") && code_s.len() == 3 && code_s.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| code_s.parse::<u16>().ok()).flatten()
                 .ok_or_else(|| (PgError::new(SqlState::IO_ERROR, format!("bad S3 status line: {line:?}")), false))?;
             let (mut chunked, mut content_len) = (false, None::<usize>);
             loop {
@@ -653,7 +684,8 @@ fn read_chunked(r: &mut impl BufRead, max_body: usize) -> std::result::Result<Ve
     loop {
         let mut sz_line = String::new();
         if read_bounded(r, &mut sz_line, 4096)? == 0 { return Err((PgError::new(SqlState::IO_ERROR, "truncated S3 chunk"), true)); }
-        let hex = sz_line.trim().split(';').next().unwrap_or("").trim();
+        if !sz_line.ends_with("\r\n") { return Err((PgError::new(SqlState::IO_ERROR, "missing CRLF in S3 chunk size line"), false)); }
+        let hex = sz_line.trim_end_matches("\r\n").split(';').next().unwrap_or("").trim();
         if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err((PgError::new(SqlState::IO_ERROR, "bad S3 chunk size"), false));
         }
