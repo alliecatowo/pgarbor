@@ -358,7 +358,7 @@ fn skip_cte_search_and_cycle(tokens: &[Tok], mut i: usize) -> usize {
         i += 1;
         let mut found_set = false;
         while i < tokens.len() {
-            if tokens[i].kind == TokKind::Semi || tokens[i].kind == TokKind::Comma {
+            if tokens[i].kind == TokKind::Semi {
                 break;
             }
             if tokens[i].is_kw("SET") {
@@ -1081,5 +1081,10 @@ mod tests {
         }
         assert!(check_sql("SELECT set_config('search_path', 'public', true)", &empty, None, None).unwrap().ok);
         assert!(check_sql("SET work_mem = '64MB'", &empty, None, None).unwrap().ok);
+        // Wave 48: B-P1-1 multi-column CTE SEARCH ... BY col1, col2 SET ord.
+        assert!(!check_sql("WITH RECURSIVE r(a, b) AS (SELECT 1, 2 UNION ALL SELECT a+1, b FROM r WHERE a<3) SEARCH DEPTH FIRST BY a, b SET ord DELETE FROM users", &p, None, None).unwrap().ok);
+        assert!(!check_sql("WITH RECURSIVE r(a, b) AS (SELECT 1, 2 UNION ALL SELECT a+1, b FROM r WHERE a<3) SEARCH BREADTH FIRST BY a, b SET ord SELECT * INTO new_t FROM r", &ddl, None, None).unwrap().ok);
+        assert!(!check_sql("WITH RECURSIVE r(a, b) AS (SELECT 1, 2 UNION ALL SELECT a+1, b FROM r WHERE a<3) SEARCH DEPTH FIRST BY a, b SET ord, d AS (DELETE FROM users) SELECT * FROM r", &p, None, None).unwrap().ok);
+        assert!(!check_sql("EXPLAIN (ANALYZE) WITH RECURSIVE r(a, b) AS (SELECT 1, 2 UNION ALL SELECT a+1, b FROM r WHERE a<3) SEARCH BREADTH FIRST BY a, b SET ord DELETE FROM users", &p, None, None).unwrap().ok);
     }
 }

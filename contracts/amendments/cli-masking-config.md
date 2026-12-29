@@ -53,6 +53,23 @@ misconfigurations fail closed.
 The parsed policy installs a `pgarbor_wire::config::ServerMasking { registry, salt }` into
 `ServerConfig::masking`.
 
+### 1.3 Validation, case matching, and masking scope
+
+- Whitespace-only `salt` is rejected when any keyed rule is configured.
+- Leading or trailing whitespace on `schema`, `table`, `column`, `exempt_roles`, and
+  `exempt_branches` entries is rejected.
+- Duplicate `[[rules]]` targeting the same `(schema, table, column)` are rejected.
+- Identifier matching (`schema`, `table`, `column`) and exemptions (`exempt_roles`,
+  `exempt_branches`) are **exact and case-sensitive**, matching PostgreSQL's folded catalog names
+  (lowercase for unquoted identifiers; preserved case for double-quoted identifiers).
+- Dynamic masking applies to query result output (using `ColumnDesc::{table_oid, column_attnum}`),
+  `COPY ... TO`, top-level client `DECLARE`/`FETCH` cursors, and SQL/XML mapping functions
+  (`table_to_xml`, `query_to_xml`, `schema_to_xml`, `database_to_xml`). `CREATE TABLE ... AS`
+  (CTAS) preserves masking for the issuing session by masking source columns from `bound.query`
+  origin metadata. Internal PL/pgSQL cursors (`OPEN`/`FETCH`, `FOR IN SELECT`, `FOR IN cursor`,
+  `EXECUTE FETCH`), `CREATE MATERIALIZED VIEW`, and `REFRESH MATERIALIZED VIEW` bypass masking via
+  `spi::without_masking` so procedural logic and materialized views see unmasked underlying rows.
+
 ## 2. Asymmetric OIDC key files
 
 `serve_runtime::parse_oidc_from` accepts two asymmetric credential environment variables alongside

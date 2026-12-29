@@ -851,6 +851,79 @@ describe('Wave 44 OPFS & WASM hardening', () => {
     }
   });
 
+  it('rejects non-function/non-null options.onTimeout with TypeError and keeps undefined inheriting', async () => {
+    for (const mode of ['weblocks', 'fallback']) {
+      let defaultCalls = 0;
+      const coord = createOpfsCoordinator({
+        fileName: `timeout-type-${mode}.pga`,
+        locks: mode === 'weblocks' ? createMockWebLocks() : null,
+        storage: createAdvancedMockStorage(),
+        BroadcastChannel: createMockBroadcastChannelClass(),
+        lockTimeoutMs: 15,
+        onLockTimeout: () => {
+          defaultCalls += 1;
+          return 'inherited';
+        },
+      });
+      for (const bad of ['bad', false, 123, {}]) {
+        await assert.rejects(() => coord.withExclusiveLock(() => 'x', { onTimeout: bad }), TypeError);
+      }
+      let releaseBlocker;
+      const blocker = coord.withExclusiveLock(() => new Promise((r) => { releaseBlocker = r; }));
+      assert.equal(await coord.withExclusiveLock(() => 'late', { onTimeout: undefined }), 'inherited');
+      assert.equal(defaultCalls, 1);
+      releaseBlocker();
+      await blocker;
+      coord.close();
+    }
+  });
+
+  it('drains queued fallback waiters and rejects post-close acquisitions on close()', async () => {
+    // Fallback mutex queue drained immediately on close() (even with long timeoutMs).
+    const fb = createOpfsCoordinator({
+      fileName: 'close-drain-fb.pga',
+      locks: null,
+      storage: createAdvancedMockStorage(),
+      BroadcastChannel: createMockBroadcastChannelClass(),
+      lockTimeoutMs: 60_000,
+    });
+    let releaseFb;
+    let waiterRan = false;
+    const holder = fb.withExclusiveLock(() => new Promise((r) => { releaseFb = r; }));
+    const queued1 = fb.withExclusiveLock(() => { waiterRan = true; return 1; });
+    const queued2 = fb.withExclusiveLock(() => { waiterRan = true; return 2; });
+    fb.close();
+    await assert.rejects(() => queued1, /OpfsCoordinator is closed/);
+    await assert.rejects(() => queued2, /OpfsCoordinator is closed/);
+    releaseFb();
+    await holder;
+    assert.equal(waiterRan, false);
+
+    // WebLocks acquisition completing after close() must not invoke fn().
+    const wl = createOpfsCoordinator({
+      fileName: 'close-drain-wl.pga',
+      locks: createMockWebLocks(),
+      storage: createAdvancedMockStorage(),
+      BroadcastChannel: createMockBroadcastChannelClass(),
+      lockTimeoutMs: 5_000,
+    });
+    let releaseWl;
+    let markEntered;
+    const holderEntered = new Promise((r) => { markEntered = r; });
+    let wlWaiterRan = false;
+    const wlHolder = wl.withExclusiveLock(() => new Promise((r) => {
+      releaseWl = r;
+      markEntered();
+    }));
+    await holderEntered;
+    const wlQueued = wl.withExclusiveLock(() => { wlWaiterRan = true; return 1; });
+    wl.close();
+    releaseWl();
+    await wlHolder;
+    await assert.rejects(() => wlQueued, /OpfsCoordinator is closed/);
+    assert.equal(wlWaiterRan, false);
+  });
+
   it('ships dedicated opfs-worker.d.ts referenced by package.json exports', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, 'package.json'), 'utf8'));
     assert.equal(pkg.exports['./opfs-worker'].types, './opfs-worker.d.ts');
