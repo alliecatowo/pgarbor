@@ -942,12 +942,37 @@ fn explain_analyzed_body(tokens: &[Tok]) -> Option<&[Tok]> {
     Some(body)
 }
 
+const MAX_CTE_DEPTH: usize = 64;
+
 enum CteEvent<'a> {
-    Body(&'a [Tok]),
+    Body { base: usize, tokens: &'a [Tok] },
     Opaque(&'a Tok, &'static str),
 }
 
-fn scan_with_ctes<'a>(tokens: &'a [Tok], on_event: &mut impl FnMut(CteEvent<'a>)) {
+/// Precompute the index immediately after the matching `)` for each `(`, or `None` if unclosed.
+fn compute_paren_ends(tokens: &[Tok]) -> Vec<Option<usize>> {
+    let mut ends = vec![None; tokens.len()];
+    let mut stack = Vec::new();
+    for (i, tok) in tokens.iter().enumerate() {
+        match tok.kind {
+            TokKind::LParen => stack.push(i),
+            TokKind::RParen => {
+                if let Some(open) = stack.pop() {
+                    ends[open] = Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    ends
+}
+
+fn scan_with_ctes<'a>(
+    tokens: &'a [Tok],
+    base: usize,
+    paren_ends: &[Option<usize>],
+    on_event: &mut impl FnMut(CteEvent<'a>),
+) {
     let mut i = 0usize;
     while i < tokens.len() {
         if tokens[i].is_kw("WITH") {
@@ -955,13 +980,26 @@ fn scan_with_ctes<'a>(tokens: &'a [Tok], on_event: &mut impl FnMut(CteEvent<'a>)
             while j < tokens.len() {
                 if tokens.get(j).and_then(Tok::ident_lower).is_none() { break; }
                 j += 1;
-                if tokens.get(j).is_some_and(|t| t.kind == TokKind::LParen) { j = skip_parens(tokens, j); }
+                if tokens.get(j).is_some_and(|t| t.kind == TokKind::LParen) {
+                    let Some(abs_end) = paren_ends[base + j] else {
+                        on_event(CteEvent::Opaque(&tokens[j], "UNCLOSED_PAREN"));
+                        return;
+                    };
+                    j = abs_end - base;
+                }
                 if !tokens.get(j).is_some_and(|t| t.is_kw("AS")) { break; }
                 j += 1;
                 while tokens.get(j).is_some_and(|t| t.is_kw("NOT") || t.is_kw("MATERIALIZED")) { j += 1; }
                 if !tokens.get(j).is_some_and(|t| t.kind == TokKind::LParen) { break; }
-                let (open, end) = (j, skip_parens(tokens, j));
-                if end > open + 1 { on_event(CteEvent::Body(&tokens[open + 1..end - 1])); }
+                let open = j;
+                let Some(abs_end) = paren_ends[base + open] else {
+                    on_event(CteEvent::Opaque(&tokens[open], "UNCLOSED_PAREN"));
+                    return;
+                };
+                let end = abs_end - base;
+                if end > open + 1 {
+                    on_event(CteEvent::Body { base: base + open + 1, tokens: &tokens[open + 1..end - 1] });
+                }
                 j = skip_cte_search_and_cycle(tokens, end);
                 if let Some(tok) = tokens.get(j)
                     && (tok.is_kw("SEARCH") || tok.is_kw("CYCLE"))
@@ -980,33 +1018,67 @@ fn scan_with_ctes<'a>(tokens: &'a [Tok], on_event: &mut impl FnMut(CteEvent<'a>)
     }
 }
 
-fn has_opaque_cte_clause(tokens: &[Tok]) -> Option<&'static str> {
+fn has_opaque_cte_clause_at(tokens: &[Tok], base: usize, depth: usize, paren_ends: &[Option<usize>]) -> Option<&'static str> {
+    if depth > MAX_CTE_DEPTH {
+        return Some("CTE_DEPTH_LIMIT");
+    }
     if tokens.first().is_some_and(|t| t.is_kw("EXPLAIN")) {
-        return explain_analyzed_body(tokens).and_then(has_opaque_cte_clause);
+        let body = explain_analyzed_body(tokens)?;
+        let offset = (body.as_ptr() as usize - tokens.as_ptr() as usize) / std::mem::size_of::<Tok>();
+        return has_opaque_cte_clause_at(body, base + offset, depth + 1, paren_ends);
     }
     if tokens.first().is_some_and(|t| t.is_kw("COPY")) && tokens.get(1).is_some_and(|t| t.kind == TokKind::LParen) {
-        let end = skip_parens(tokens, 1);
-        return (end > 2).then(|| has_opaque_cte_clause(&tokens[2..end - 1])).flatten();
+        let Some(abs_end) = paren_ends[base + 1] else {
+            return Some("UNCLOSED_PAREN");
+        };
+        let end = abs_end - base;
+        return (end > 2).then(|| has_opaque_cte_clause_at(&tokens[2..end - 1], base + 2, depth + 1, paren_ends)).flatten();
     }
     let mut found = None;
-    scan_with_ctes(tokens, &mut |ev| {
+    scan_with_ctes(tokens, base, paren_ends, &mut |ev| {
         if found.is_some() { return; }
         match ev {
-            CteEvent::Body(body) => found = has_opaque_cte_clause(body),
+            CteEvent::Body { base: body_base, tokens: body } => {
+                found = has_opaque_cte_clause_at(body, body_base, depth + 1, paren_ends);
+            }
             CteEvent::Opaque(_tok, label) => found = Some(label),
         }
     });
     found
 }
 
-fn check_unbounded_dml_in(tokens: &[Tok], out: &mut Vec<(usize, &'static str)>) {
+fn has_opaque_cte_clause(tokens: &[Tok]) -> Option<&'static str> {
+    let paren_ends = compute_paren_ends(tokens);
+    has_opaque_cte_clause_at(tokens, 0, 0, &paren_ends)
+}
+
+fn check_unbounded_dml_in_at(
+    tokens: &[Tok],
+    base: usize,
+    depth: usize,
+    paren_ends: &[Option<usize>],
+    out: &mut Vec<(usize, &'static str)>,
+) {
+    if depth > MAX_CTE_DEPTH {
+        out.push((tokens.first().map_or(1, |t| t.line), "CTE_DEPTH_LIMIT"));
+        return;
+    }
     if tokens.first().is_some_and(|t| t.is_kw("EXPLAIN")) {
-        if let Some(body) = explain_analyzed_body(tokens) { check_unbounded_dml_in(body, out); }
+        if let Some(body) = explain_analyzed_body(tokens) {
+            let offset = (body.as_ptr() as usize - tokens.as_ptr() as usize) / std::mem::size_of::<Tok>();
+            check_unbounded_dml_in_at(body, base + offset, depth + 1, paren_ends, out);
+        }
         return;
     }
     if tokens.first().is_some_and(|t| t.is_kw("COPY")) && tokens.get(1).is_some_and(|t| t.kind == TokKind::LParen) {
-        let end = skip_parens(tokens, 1);
-        if end > 2 { check_unbounded_dml_in(&tokens[2..end - 1], out); }
+        let Some(abs_end) = paren_ends[base + 1] else {
+            out.push((tokens[1].line, "UNCLOSED_PAREN"));
+            return;
+        };
+        let end = abs_end - base;
+        if end > 2 {
+            check_unbounded_dml_in_at(&tokens[2..end - 1], base + 2, depth + 1, paren_ends, out);
+        }
         return;
     }
     let verb_idx = main_verb_index(tokens).unwrap_or(0);
@@ -1017,10 +1089,30 @@ fn check_unbounded_dml_in(tokens: &[Tok], out: &mut Vec<(usize, &'static str)>) 
         let label = match w.as_str() { "UPDATE" => "UPDATE", "DELETE" => "DELETE", _ => "MERGE" };
         out.push((tokens.get(verb_idx).map_or(1, |t| t.line), label));
     }
-    scan_with_ctes(tokens, &mut |ev| match ev {
-        CteEvent::Body(body) => check_unbounded_dml_in(body, out),
+    scan_with_ctes(tokens, base, paren_ends, &mut |ev| match ev {
+        CteEvent::Body { base: body_base, tokens: body } => {
+            check_unbounded_dml_in_at(body, body_base, depth + 1, paren_ends, out);
+        }
         CteEvent::Opaque(tok, label) => out.push((tok.line, label)),
     });
+}
+
+fn check_unbounded_dml_in(tokens: &[Tok], out: &mut Vec<(usize, &'static str)>) {
+    let paren_ends = compute_paren_ends(tokens);
+    check_unbounded_dml_in_at(tokens, 0, 0, &paren_ends, out);
+}
+
+fn opaque_dml_message(label: &str) -> String {
+    match label {
+        "SEARCH" | "CYCLE" => format!("{label} clause is blocked by block_unbounded_dml policy"),
+        "CTE_DEPTH_LIMIT" => format!(
+            "CTE nesting exceeds maximum depth ({MAX_CTE_DEPTH}) and is blocked by block_unbounded_dml policy"
+        ),
+        "UNCLOSED_PAREN" => {
+            "unclosed parenthesis in CTE or COPY query is blocked by block_unbounded_dml policy".to_string()
+        }
+        _ => format!("{label} statement is blocked by block_unbounded_dml policy"),
+    }
 }
 
 fn is_non_table_on_target(tok: &Tok) -> bool {
@@ -1281,14 +1373,21 @@ fn check_sql(
             push_v(&mut violations, "block_ddl", format!("DDL/opaque statement ({label}) is blocked by policy"));
         }
         if policy.block_unbounded_dml {
-            if is_opaque {
-                push_v(&mut violations, "block_unbounded_dml", format!("{opaque_label} statement is blocked by block_unbounded_dml policy"));
-            }
             let mut hits = Vec::new();
             check_unbounded_dml_in(stmt_tokens, &mut hits);
+            let mut emitted = BTreeSet::new();
+            if let Some(label) = opaque_verb
+                && !hits.iter().any(|(_, v)| *v == label)
+            {
+                emitted.insert((line, label));
+                push_v(&mut violations, "block_unbounded_dml", opaque_dml_message(label));
+            }
             for (dline, dverb) in hits {
-                let message = if matches!(dverb, "SEARCH" | "CYCLE") {
-                    format!("{dverb} clause is blocked by block_unbounded_dml policy")
+                if !emitted.insert((dline, dverb)) {
+                    continue;
+                }
+                let message = if matches!(dverb, "SEARCH" | "CYCLE" | "CTE_DEPTH_LIMIT" | "UNCLOSED_PAREN") {
+                    opaque_dml_message(dverb)
                 } else {
                     format!("{dverb} without a top-level WHERE clause is blocked by policy")
                 };
@@ -1728,5 +1827,37 @@ mod tests {
             let res = check_sql(bad, &all_policies, None, None).unwrap();
             assert!(!res.ok, "expected invalid CYCLE const rejected: {bad}");
         }
+        // Wave 54: B-3 & B-12 — MAX_CTE_DEPTH fail-closed, unclosed-paren guard, and dedup.
+        let mut deep_sql = String::from("SELECT 1");
+        for i in 0..100 {
+            deep_sql = format!("WITH c{i} AS ({deep_sql}) SELECT * FROM c{i}");
+        }
+        let deep_res = check_sql(&deep_sql, &all_policies, None, None).unwrap();
+        assert!(!deep_res.ok, "expected 100-deep nested CTE to fail closed");
+        let deep_dml: Vec<_> = deep_res.violations.iter().filter(|v| v.rule == "block_unbounded_dml").collect();
+        assert_eq!(deep_dml.len(), 1, "expected deduped CTE_DEPTH_LIMIT violation: {:?}", deep_dml);
+        assert!(deep_dml[0].message.contains("maximum depth"), "{:?}", deep_dml[0]);
+
+        // Sibling CTEs (flat, not nested) do not trip MAX_CTE_DEPTH.
+        let siblings = (0..80).map(|i| format!("c{i} AS (SELECT {i})")).collect::<Vec<_>>().join(", ");
+        let sib_sql = format!("WITH {siblings} SELECT 1");
+        assert!(check_sql(&sib_sql, &all_policies, None, None).unwrap().ok);
+
+        // Unclosed paren in CTE or COPY fails closed cleanly (no last-token truncation).
+        for unclosed in ["WITH x AS (DELETE FROM users", "COPY (DELETE FROM users"] {
+            let res = check_sql(unclosed, &dml_only, None, None).unwrap();
+            assert!(!res.ok, "expected unclosed paren blocked: {unclosed}");
+            let dml_vs: Vec<_> = res.violations.iter().filter(|v| v.rule == "block_unbounded_dml").collect();
+            assert_eq!(dml_vs.len(), 1, "expected single deduped violation: {unclosed} -> {:?}", dml_vs);
+            assert!(dml_vs[0].message.contains("unclosed parenthesis"), "{:?}", dml_vs[0]);
+        }
+
+        // Malformed CYCLE emits only one block_unbounded_dml violation (deduped).
+        let cyc_dedup = check_sql(
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO (SELECT 1) DEFAULT 0 USING path SELECT * FROM r",
+            &dml_only, None, None,
+        ).unwrap();
+        let cyc_vs: Vec<_> = cyc_dedup.violations.iter().filter(|v| v.rule == "block_unbounded_dml").collect();
+        assert_eq!(cyc_vs.len(), 1, "expected single deduped CYCLE violation: {:?}", cyc_vs);
     }
 }
