@@ -132,8 +132,7 @@ impl Cfb {
     }
 }
 
-fn hash_with<D: Digest>(key: &[u8], salt: &[u8], count: usize, size: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(size + 64);
+fn s2k_chunks(key: &[u8], salt: &[u8], count: usize) -> (Vec<u8>, usize) {
     // The salt and key over and over, `count` bytes of it and at least once.
     let mut unit = [salt, key].concat();
     let once = unit.len();
@@ -141,17 +140,48 @@ fn hash_with<D: Digest>(key: &[u8], salt: &[u8], count: usize, size: usize) -> V
     while unit.len() < 4096 && unit.len() < total {
         unit.extend_from_within(..once);
     }
+    (unit, total)
+}
+
+fn feed_s2k(mut update: impl FnMut(&[u8]), preload: usize, unit: &[u8], total: usize) {
+    const ZEROS: [u8; 32] = [0u8; 32];
+    let mut z = preload;
+    while z > 0 {
+        let n = z.min(ZEROS.len());
+        update(&ZEROS[..n]);
+        z -= n;
+    }
+    let mut left = total;
+    while left > 0 {
+        let n = left.min(unit.len());
+        update(&unit[..n]);
+        left -= n;
+    }
+}
+
+fn hash_with<D: Digest>(key: &[u8], salt: &[u8], count: usize, size: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(size + 64);
+    let (unit, total) = s2k_chunks(key, salt, count);
     let mut preload = 0;
     while out.len() < size {
         let mut hasher = D::new();
-        hasher.update(vec![0u8; preload]);
+        feed_s2k(|chunk| hasher.update(chunk), preload, &unit, total);
         preload += 1;
-        let mut left = total;
-        while left > 0 {
-            let n = left.min(unit.len());
-            hasher.update(&unit[..n]);
-            left -= n;
-        }
+        out.extend_from_slice(&hasher.finalize());
+    }
+    out.truncate(size);
+    out
+}
+
+fn hash_with_ripemd160(key: &[u8], salt: &[u8], count: usize, size: usize) -> Vec<u8> {
+    use crate::contrib::pgcrypto::extra_hash::Ripemd160;
+    let mut out = Vec::with_capacity(size + 20);
+    let (unit, total) = s2k_chunks(key, salt, count);
+    let mut preload = 0;
+    while out.len() < size {
+        let mut hasher = Ripemd160::new();
+        feed_s2k(|chunk| hasher.update(chunk), preload, &unit, total);
+        preload += 1;
         out.extend_from_slice(&hasher.finalize());
     }
     out.truncate(size);
@@ -224,11 +254,85 @@ impl S2k {
         Ok(match self.digest {
             1 => hash_with::<md5::Md5>(password, salt, count, size),
             SHA1 => hash_with::<sha1::Sha1>(password, salt, count, size),
-            3 => return Err(pgarbor_common::PgError::unimplemented("CAT-EXT-05", "digest algorithm \"ripemd160\"").into()),
+            3 => hash_with_ripemd160(password, salt, count, size),
             8 => hash_with::<sha2::Sha256>(password, salt, count, size),
             9 => hash_with::<sha2::Sha384>(password, salt, count, size),
             10 => hash_with::<sha2::Sha512>(password, salt, count, size),
             _ => return Err(Fault::CorruptData.into()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contrib::pgcrypto::extra_hash::ripemd160;
+
+    fn reference_ripemd160_s2k(password: &[u8], salt: &[u8], count: usize, size: usize) -> Vec<u8> {
+        let mut unit = [salt, password].concat();
+        let total = count.max(unit.len());
+        let mut stream = Vec::with_capacity(total);
+        while stream.len() < total {
+            let n = (total - stream.len()).min(unit.len());
+            stream.extend_from_slice(&unit[..n]);
+        }
+        unit.clear();
+        let mut out = Vec::new();
+        let mut preload = 0;
+        while out.len() < size {
+            let mut msg = vec![0u8; preload];
+            msg.extend_from_slice(&stream);
+            out.extend_from_slice(&ripemd160(&msg));
+            preload += 1;
+        }
+        out.truncate(size);
+        out
+    }
+
+    #[test]
+    fn s2k_ripemd160_modes_0_1_3_and_multiblock() {
+        let password = b"correct horse battery staple";
+        let salt = *b"12345678";
+
+        // Mode 0 (simple S2K), single block (AES-128 = 16B) and multi-block (AES-192 = 24B, AES-256 = 32B)
+        for cipher in [7u8, 8, 9] {
+            let s2k = S2k { mode: 0, digest: 3, salt: [0; 8], count_byte: 0 };
+            let got = s2k.key(cipher, password).ok().unwrap();
+            let want = reference_ripemd160_s2k(password, &[], 0, key_size(cipher));
+            assert_eq!(got, want, "mode=0 cipher={cipher}");
+        }
+
+        // Mode 1 (salted S2K), including > 20-byte key expansion
+        for cipher in [7u8, 8, 9] {
+            let s2k = S2k { mode: 1, digest: 3, salt, count_byte: 0 };
+            let got = s2k.key(cipher, password).ok().unwrap();
+            let want = reference_ripemd160_s2k(password, &salt, 0, key_size(cipher));
+            assert_eq!(got, want, "mode=1 cipher={cipher}");
+        }
+
+        // Mode 3 (iterated & salted S2K) across non-trivial count bytes
+        // 0x00 -> 1024, 0x03 -> 1216, 0x10 -> 2048, 0x60 -> 65536
+        for count_byte in [0x00u8, 0x03, 0x10, 0x60] {
+            let count = count_of(count_byte) as usize;
+            for cipher in [2u8, 7, 8, 9] {
+                let s2k = S2k { mode: 3, digest: 3, salt, count_byte };
+                let got = s2k.key(cipher, password).ok().unwrap();
+                let want = reference_ripemd160_s2k(password, &salt, count, key_size(cipher));
+                assert_eq!(got, want, "mode=3 count_byte={count_byte:#x} cipher={cipher}");
+            }
+        }
+    }
+
+    #[test]
+    fn s2k_ripemd160_cfb_roundtrip() {
+        let s2k = S2k { mode: 3, digest: 3, salt: *b"salty123", count_byte: 0x03 };
+        let plaintext = b"OpenPGP RIPEMD-160 S2K round-trip payload!";
+        for cipher in [2u8, 9] {
+            let key = s2k.key(cipher, b"hunter2").ok().unwrap();
+            let cfb = Cfb::new(cipher, &key).ok().unwrap();
+            let ct = cfb.run(plaintext, &[], false, false, false).ok().unwrap();
+            let pt = cfb.run(&ct, &[], true, false, false).ok().unwrap();
+            assert_eq!(pt, plaintext, "cipher={cipher}");
+        }
     }
 }
