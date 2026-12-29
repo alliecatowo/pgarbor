@@ -39,6 +39,7 @@ pub mod handle;
 pub mod history;
 pub mod keys;
 pub mod manager;
+pub mod merge;
 pub mod meta;
 pub mod name;
 pub mod ops;
@@ -56,6 +57,10 @@ pub use export::export_branch;
 pub use history::{DiffBase, DiffRoots, ResetReport};
 pub use handle::{HandleFile, ResolvedHandle, HANDLE_FORMAT, HANDLE_EXTENSION};
 pub use manager::BranchManager;
+pub use merge::{
+    find_merge_base, three_way_diff, ConflictKind, MergeBase, MergeBaseKind, MergeBaseSource, MergeResolution,
+    SpaceThreeWay, ThreeWayConflict, ThreeWayReport,
+};
 pub use meta::{ExportOrigin, DIRECTORY_FORMAT_VERSION};
 pub use ops::{ForkRelease, OpCtx};
 pub use options::{

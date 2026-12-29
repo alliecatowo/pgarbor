@@ -18,9 +18,10 @@
 //! page the map gives them; later ones fill the space it freed and then extend the table; the current
 //! version of an updated row stays on its page if there is room, else it is stored like a new row.
 //!
-//! VACUUM removes the rows no session can still see ([`removable_before`]); the records of the others stay as
-//! they are. Two versions of one row are one record: it stays while the later one does. Pages with those, or
-//! with rows some session does not see yet, are not marked all-visible.
+//! VACUUM removes the dead versions no session can still see ([`removable_before`]); the buckets of the
+//! others stay as they are. Dead versions of one row are grouped in per-transaction buckets so older ones
+//! are reclaimed independently even while a later update is still recent. Pages with those, or with rows
+//! some session does not see yet, are not marked all-visible.
 //!
 //! Limits: new storage (VACUUM FULL, CLUSTER) leaves out dead rows other sessions still see;
 //! a transaction that rolls back leaves no dead rows here; an UPDATE or DELETE that runs at the same
@@ -149,10 +150,10 @@ fn invalid_record() -> PgError {
     PgError::corruption("invalid heap space record")
 }
 
-/// What one row id leaves behind on the pages.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct DeadRow {
-    /// The transaction that made the latest dead version (`Txn::request_xid`; in older files the id it had
+/// Dead versions of one row ended by a single transaction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DeadBucket {
+    /// The transaction that ended these dead versions (`Txn::request_xid`; in older files the id it had
     /// before its first write, which is lower).
     xid: u64,
     /// Dead versions that still have their storage, and its bytes with alignment.
@@ -167,10 +168,44 @@ struct DeadRow {
     /// TOAST chunks of dead versions, and the bytes they and their line pointers take.
     chunks: u64,
     chunk_bytes: u64,
-    /// Index entries of versions that VACUUM left behind on a page the row has since moved off, and
-    /// that page. Their line pointers are all that is left there.
+}
+
+impl DeadBucket {
+    fn is_empty(&self) -> bool {
+        DeadBucket { xid: 0, ..*self } == DeadBucket::default()
+    }
+
+    fn merge_from(&mut self, other: &DeadBucket) {
+        self.xid = self.xid.max(other.xid);
+        self.versions = self.versions.saturating_add(other.versions);
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.hole = self.hole.saturating_add(other.hole);
+        self.stubs = self.stubs.saturating_add(other.stubs);
+        self.entries = self.entries.saturating_add(other.entries);
+        self.chunks = self.chunks.saturating_add(other.chunks);
+        self.chunk_bytes = self.chunk_bytes.saturating_add(other.chunk_bytes);
+    }
+
+    fn has_heap(&self) -> bool {
+        self.versions + self.stubs + self.hole > 0
+    }
+}
+
+/// Cap on distinct transaction buckets kept for one row id.
+const MAX_DEAD_BUCKETS: usize = 64;
+/// Non-canonical LEB128 prefix tagging v2 bucketed [`DeadRow`] records (never emitted by `put_number`).
+const V2_TAG: [u8; 2] = [0x80, 0x00];
+
+/// What one row id leaves behind on the pages, grouped by ending transaction.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct DeadRow {
+    /// Per-transaction buckets, sorted ascending by `xid` (no empty buckets).
+    buckets: Vec<DeadBucket>,
+    /// Index entries of versions that VACUUM left behind on a page the row has since moved off,
+    /// that page, and the latest transaction of those versions. Their line pointers are all that is left there.
     left: u64,
     left_page: u64,
+    left_xid: u64,
 }
 
 /// Bytes a row of a TOAST table takes on its page.
@@ -179,19 +214,69 @@ const fn chunk_space(tuple: usize) -> u64 {
 }
 
 impl DeadRow {
-    fn encode_into<'a>(&self, out: &'a mut [u8; 100]) -> &'a [u8] {
-        let Self { xid, versions, bytes, hole, stubs, entries, chunks, chunk_bytes, left, left_page } = *self;
-        let mut pos = 0usize;
-        for n in [xid, versions, bytes, hole, stubs, entries, chunks, left, left_page, chunk_bytes] {
-            put_number_buf(out, &mut pos, n);
+    fn encode_with<'a>(&self, stack: &'a mut [u8; 128], heap: &'a mut Vec<u8>) -> &'a [u8] {
+        // Single-bucket (or empty) rows with no differing `left_xid` stay in the compact v1 format.
+        if self.buckets.len() <= 1 && (self.left == 0 || self.buckets.is_empty() || self.left_xid == self.buckets[0].xid) {
+            let b = self.buckets.first().copied().unwrap_or_default();
+            let xid = if self.buckets.is_empty() { self.left_xid } else { b.xid };
+            let mut pos = 0usize;
+            for n in [xid, b.versions, b.bytes, b.hole, b.stubs, b.entries, b.chunks, self.left, self.left_page, b.chunk_bytes] {
+                put_number_buf(stack, &mut pos, n);
+            }
+            return &stack[..pos];
         }
-        &out[..pos]
+        heap.clear();
+        heap.extend_from_slice(&V2_TAG);
+        for n in [self.left, self.left_page, self.left_xid, self.buckets.len() as u64] {
+            put_number(heap, n);
+        }
+        for b in &self.buckets {
+            for n in [b.xid, b.versions, b.bytes, b.hole, b.stubs, b.entries, b.chunks, b.chunk_bytes] {
+                put_number(heap, n);
+            }
+        }
+        heap.as_slice()
     }
 
     fn decode(value: &[u8]) -> Result<DeadRow> {
+        if let Some(body) = value.strip_prefix(&V2_TAG) {
+            let mut n = Numbers(body);
+            let left = n.next()?;
+            let left_page = n.next()?;
+            let left_xid = n.next()?;
+            let count = usize::try_from(n.next()?).map_err(|_| invalid_record())?;
+            let remaining_nums = n.0.iter().filter(|&&byte| byte & 0x80 == 0).count();
+            if count == 0 || remaining_nums != count.saturating_mul(8) {
+                return Err(invalid_record());
+            }
+            let mut row = DeadRow {
+                buckets: Vec::with_capacity(count.min(MAX_DEAD_BUCKETS)),
+                left,
+                left_page,
+                left_xid,
+            };
+            for _ in 0..count {
+                let b = DeadBucket {
+                    xid: n.next()?,
+                    versions: n.next()?,
+                    bytes: n.next()?,
+                    hole: n.next()?,
+                    stubs: n.next()?,
+                    entries: n.next()?,
+                    chunks: n.next()?,
+                    chunk_bytes: n.next()?,
+                };
+                if !b.is_empty() {
+                    row.bucket_mut(b.xid).merge_from(&b);
+                }
+            }
+            n.end()?;
+            return Ok(row);
+        }
         let mut n = Numbers(value);
-        let mut row = DeadRow {
-            xid: n.next()?,
+        let xid = n.next()?;
+        let mut b = DeadBucket {
+            xid,
             versions: n.next()?,
             bytes: n.next()?,
             hole: n.next()?,
@@ -199,27 +284,98 @@ impl DeadRow {
             entries: n.next()?,
             chunks: n.next()?,
             chunk_bytes: 0,
-            left: 0,
-            left_page: 0,
         };
         // Records of older files end here or after one of the two later additions.
         let rest = n.0.iter().filter(|&&byte| byte & 0x80 == 0).count();
+        let (mut left, mut left_page) = (0, 0);
         if rest >= 2 {
-            row.left = n.next()?;
-            row.left_page = n.next()?;
+            left = n.next()?;
+            left_page = n.next()?;
         }
-        row.chunk_bytes = if n.0.is_empty() { row.chunks.saturating_mul(chunk_space(FULL_CHUNK_TUPLE)) } else { n.next()? };
+        b.chunk_bytes = if n.0.is_empty() { b.chunks.saturating_mul(chunk_space(FULL_CHUNK_TUPLE)) } else { n.next()? };
         n.end()?;
-        Ok(row)
+        let left_xid = if left > 0 { xid } else { 0 };
+        let buckets = if b.is_empty() { Vec::new() } else { vec![b] };
+        Ok(DeadRow { buckets, left, left_page, left_xid })
     }
 
-    /// Only what stays on the page the row moved off.
-    fn left_behind(&self) -> DeadRow {
-        DeadRow { left: self.left, left_page: self.left_page, ..DeadRow::default() }
+    fn bucket_mut(&mut self, xid: u64) -> &mut DeadBucket {
+        match self.buckets.binary_search_by_key(&xid, |b| b.xid) {
+            Ok(idx) => &mut self.buckets[idx],
+            Err(idx) => {
+                let insert_at = if self.buckets.len() >= MAX_DEAD_BUCKETS {
+                    // Coalesce the two oldest buckets so recent transactions keep per-xid granularity.
+                    let oldest = self.buckets.remove(0);
+                    self.buckets[0].merge_from(&oldest);
+                    idx.saturating_sub(1)
+                } else {
+                    idx
+                };
+                self.buckets.insert(insert_at, DeadBucket { xid, ..DeadBucket::default() });
+                &mut self.buckets[insert_at]
+            }
+        }
+    }
+
+    /// Page pruning takes back storage of versions left by earlier transactions, reusing `credit`
+    /// bytes for a new version (0 for DELETE), and keeps a line pointer for each indexed one.
+    fn prune_earlier(&mut self, xid: u64, mut credit: u64) {
+        for b in &mut self.buckets {
+            if b.xid == xid {
+                continue;
+            }
+            b.stubs = b.entries;
+            if b.bytes > 0 {
+                let take = b.bytes.min(credit);
+                credit -= take;
+                b.hole = b.hole.saturating_add(b.bytes - take);
+                b.bytes = 0;
+                b.versions = 0;
+            }
+        }
+        if credit > 0 {
+            for b in &mut self.buckets {
+                if b.xid == xid {
+                    continue;
+                }
+                let take = b.hole.min(credit);
+                b.hole -= take;
+                credit -= take;
+                if credit == 0 {
+                    break;
+                }
+            }
+        }
+        self.buckets.retain(|b| !b.is_empty());
+    }
+
+    fn totals(&self) -> DeadBucket {
+        let mut total = DeadBucket::default();
+        for b in &self.buckets {
+            total.merge_from(b);
+        }
+        total
+    }
+
+    fn split_by_horizon(&self, recent_from: u64) -> (DeadBucket, DeadBucket) {
+        let (mut old, mut recent) = (DeadBucket::default(), DeadBucket::default());
+        for b in &self.buckets {
+            if b.xid >= recent_from {
+                recent.merge_from(b);
+            } else {
+                old.merge_from(b);
+            }
+        }
+        (old, recent)
+    }
+
+    fn has_recent(&self, recent_from: u64) -> bool {
+        self.buckets.last().is_some_and(|b| b.xid >= recent_from)
+            || (self.left > 0 && self.left_xid >= recent_from)
     }
 
     fn is_empty(&self) -> bool {
-        DeadRow { xid: 0, ..*self } == DeadRow::default()
+        self.buckets.is_empty() && self.left == 0
     }
 }
 
@@ -413,23 +569,21 @@ pub(crate) fn deleted_with_cache(
             None => DeadRow::default(),
         }
     };
-    if dead.xid != xid {
-        dead.hole = dead.hole.saturating_add(dead.bytes);
-        (dead.versions, dead.bytes, dead.stubs) = (0, 0, dead.entries);
-    }
-    dead.xid = xid;
-    dead.versions += 1;
-    dead.bytes = dead.bytes.saturating_add(max_align(size) as u64);
-    dead.entries += u64::from(entry);
+    dead.prune_earlier(xid, 0);
+    let bucket = dead.bucket_mut(xid);
+    bucket.versions += 1;
+    bucket.bytes = bucket.bytes.saturating_add(max_align(size) as u64);
+    bucket.entries += u64::from(entry);
     if has_toast {
         let external = values.iter().filter_map(|v| v.as_ref().filter(|v| v.external.is_some()));
         for chunk in external.flat_map(|v| chunk_tuples(v.size)) {
-            dead.chunks = dead.chunks.saturating_add(1);
-            dead.chunk_bytes = dead.chunk_bytes.saturating_add(chunk_space(chunk));
+            bucket.chunks = bucket.chunks.saturating_add(1);
+            bucket.chunk_bytes = bucket.chunk_bytes.saturating_add(chunk_space(chunk));
         }
     }
-    let mut buf = [0u8; 100];
-    ex.txn().put_fresh(&key, dead.encode_into(&mut buf))
+    let mut stack = [0u8; 128];
+    let mut heap = Vec::new();
+    ex.txn().put_fresh(&key, dead.encode_with(&mut stack, &mut heap))
 }
 
 /// Whether an index of the table has an entry for each row version.
@@ -540,37 +694,32 @@ pub(crate) fn updated(ex: &mut Executor, td: &TableDesc, rowid: u64, old: &[Datu
         Some(value) => DeadRow::decode(&value)?,
         None => DeadRow::default(),
     };
-    let size = if update.old_may_toast {
+    let (size, toast_chunks) = if update.old_may_toast {
         let (size, values) = stored_values(&ex.se().env, &stored_columns(td), old)?;
-        if dead.xid != xid {
-            dead.hole = dead.hole.saturating_add(dead.bytes).saturating_sub(max_align(update.size) as u64);
-            (dead.versions, dead.bytes, dead.stubs) = (0, 0, dead.entries);
-        }
+        let (mut chunks, mut chunk_bytes) = (0u64, 0u64);
         let external = values
             .iter()
             .enumerate()
             .filter_map(|(i, v)| v.as_ref().filter(|v| v.external.is_some() && update.changed.get(i) != Some(false)));
         for chunk in external.flat_map(|v| chunk_tuples(v.size)) {
-            dead.chunks = dead.chunks.saturating_add(1);
-            dead.chunk_bytes = dead.chunk_bytes.saturating_add(chunk_space(chunk));
+            chunks = chunks.saturating_add(1);
+            chunk_bytes = chunk_bytes.saturating_add(chunk_space(chunk));
         }
-        size
+        (size, (chunks, chunk_bytes))
     } else {
-        if dead.xid != xid {
-            // Page pruning takes back the storage of versions an earlier transaction left, where the new
-            // version may fit, and keeps a line pointer for each one an index references.
-            dead.hole = dead.hole.saturating_add(dead.bytes).saturating_sub(max_align(update.size) as u64);
-            (dead.versions, dead.bytes, dead.stubs) = (0, 0, dead.entries);
-        }
-        update.old_size
+        (update.old_size, (0, 0))
     };
-    dead.xid = xid;
-    dead.versions += 1;
-    dead.bytes = dead.bytes.saturating_add(max_align(size) as u64);
-    dead.entries += u64::from(update.entry);
+    dead.prune_earlier(xid, max_align(update.size) as u64);
+    let bucket = dead.bucket_mut(xid);
+    bucket.versions += 1;
+    bucket.bytes = bucket.bytes.saturating_add(max_align(size) as u64);
+    bucket.entries += u64::from(update.entry);
+    bucket.chunks = bucket.chunks.saturating_add(toast_chunks.0);
+    bucket.chunk_bytes = bucket.chunk_bytes.saturating_add(toast_chunks.1);
     // The row is locked, so nobody else writes this key but a VACUUM, which must not wait for us.
-    let mut buf = [0u8; 100];
-    ex.txn().put_fresh(&key, dead.encode_into(&mut buf))
+    let mut stack = [0u8; 128];
+    let mut heap = Vec::new();
+    ex.txn().put_fresh(&key, dead.encode_with(&mut stack, &mut heap))
 }
 
 /// Whether the index uses one of these columns: as key, in INCLUDE, in an expression or its predicate.
@@ -606,7 +755,7 @@ impl DeadRows {
         DeadRows { last: start, end, buf: VecDeque::new(), exhausted: false }
     }
 
-    fn peek(&mut self, cx: &ExecContext) -> Result<Option<(u64, DeadRow)>> {
+    fn peek(&mut self, cx: &ExecContext) -> Result<Option<(u64, &DeadRow)>> {
         if self.buf.is_empty() && !self.exhausted {
             let batch = kv_scan_vec(&*cx.txn, Bound::Excluded(&self.last), self.end.as_ref().map(Vec::as_slice), BATCH)?;
             self.exhausted = batch.len() < BATCH;
@@ -616,7 +765,7 @@ impl DeadRows {
                 self.last = key;
             }
         }
-        Ok(self.buf.front().copied())
+        Ok(self.buf.front().map(|(id, row)| (*id, row)))
     }
 
     fn next(&mut self, cx: &ExecContext) -> Result<Option<(u64, DeadRow)>> {
@@ -809,22 +958,19 @@ impl Survey {
             }
         }
         let dead = match self.dead.peek(cx)? {
-            Some((id, dead)) if id == rowid => {
-                self.dead.next(cx)?;
-                Some(dead)
-            }
+            Some((id, _)) if id == rowid => self.dead.next(cx)?.map(|(_, d)| d),
             _ => None,
         };
         let need = max_align(size) + LINE_POINTER;
         let block = self.compact.place(size).0;
-        let heap_only = self.indexed && dead.is_some_and(|d| d.entries == 0);
-        let recent = dead.is_some_and(|d| d.xid >= self.recent_from);
-        match dead.map(|d| self.place_dead(rowid, &d)) {
-            Some(Some(home)) => {
+        let heap_only = self.indexed && dead.as_ref().is_some_and(|d| d.totals().entries == 0);
+        let recent = dead.as_ref().is_some_and(|d| d.has_recent(self.recent_from));
+        match dead.as_ref().and_then(|d| self.place_dead(rowid, d)) {
+            Some(home) => {
                 self.later.push(Later { rowid, home, need, live: Some(block), heap_only, recent });
                 self.after_gap = true;
             }
-            _ => {
+            None => {
                 let page = self.place_home(rowid, need);
                 add_used(&mut self.live_used, page, need);
                 self.saw_nearly_empty |= need + self.pages.reserve > NEARLY_EMPTY;
@@ -872,8 +1018,8 @@ impl Survey {
     /// Place a row of which only dead versions are left.
     fn place_deleted(&mut self, rowid: u64, dead: &DeadRow) {
         let page = self.place_dead(rowid, dead);
-        // VACUUM leaves it where it is.
-        if let Some(page) = page.filter(|_| dead.xid >= self.recent_from) {
+        // VACUUM leaves it where it is if any dead version is still recent.
+        if let Some(page) = page.filter(|_| dead.has_recent(self.recent_from)) {
             if std::mem::take(&mut self.after_gap) {
                 self.runs.push((rowid, page));
             } else {
@@ -882,62 +1028,76 @@ impl Survey {
         }
     }
 
-    /// Place what a row left behind. Returns its page, or `None` when it left nothing on a page.
-    fn place_dead(&mut self, rowid: u64, dead: &DeadRow) -> Option<u32> {
-        self.found.records += 1;
-        self.found.dead_rows += dead.versions + dead.stubs;
-        self.found.dead_entries += dead.entries;
-        self.found.chunks += dead.chunks;
-        let recent = dead.xid >= self.recent_from;
-        if recent {
-            self.found.recent_rows += dead.versions + dead.stubs;
-            self.found.recent_entries += dead.entries;
-            self.found.recent_chunks += dead.chunks;
-        }
+    fn place_chunks(&mut self, chunks: u64, mut bytes: u64) {
         // Every value ends with a chunk that is not full: the bytes tell how many are.
-        let (mut bytes, full) = (dead.chunk_bytes, chunk_space(FULL_CHUNK_TUPLE));
-        for later in (0..dead.chunks).rev() {
+        let full = chunk_space(FULL_CHUNK_TUPLE);
+        for later in (0..chunks).rev() {
             let space = bytes.saturating_sub(later.saturating_mul(chunk_space(1))).min(full);
             bytes = bytes.saturating_sub(space);
             self.toast.place((space as usize).saturating_sub(LINE_POINTER));
         }
-        if dead.chunks > 0 {
+    }
+
+    /// Place what a row left behind. Returns its page, or `None` when it left nothing on a page.
+    fn place_dead(&mut self, rowid: u64, dead: &DeadRow) -> Option<u32> {
+        let (old_sum, recent_sum) = dead.split_by_horizon(self.recent_from);
+        let mut total = old_sum;
+        total.merge_from(&recent_sum);
+        self.found.records += 1;
+        self.found.dead_rows += total.versions + total.stubs;
+        self.found.dead_entries += total.entries;
+        self.found.chunks += total.chunks;
+        self.found.recent_rows += recent_sum.versions + recent_sum.stubs;
+        self.found.recent_entries += recent_sum.entries;
+        self.found.recent_chunks += recent_sum.chunks;
+        if old_sum.chunks > 0 {
+            self.place_chunks(old_sum.chunks, old_sum.chunk_bytes);
             self.found.dead_toast_end = self.toast.pages();
-            if recent {
-                self.found.recent_toast_end = self.toast.pages();
-            }
+        }
+        if recent_sum.chunks > 0 {
+            self.place_chunks(recent_sum.chunks, recent_sum.chunk_bytes);
+            self.found.dead_toast_end = self.toast.pages();
+            self.found.recent_toast_end = self.toast.pages();
         }
         self.last_rowid = self.last_rowid.max(rowid);
         if dead.left > 0 {
+            let left_recent = dead.left_xid >= self.recent_from;
             let page = u32::try_from(dead.left_page).unwrap_or(u32::MAX);
             let pointers = usize::try_from(dead.left).unwrap_or(CAPACITY).saturating_mul(LINE_POINTER);
             // A page that VACUUM has since truncated holds nothing.
             if self.pages.try_on(page, pointers.min(CAPACITY)) {
                 self.found.dead_rows += dead.left;
                 self.found.dead_entries += dead.left;
-                if recent {
+                if left_recent {
                     self.found.recent_rows += dead.left;
                     self.found.recent_entries += dead.left;
                 }
-                flag(if recent { &mut self.recent } else { &mut self.referenced }, page);
+                flag(if left_recent { &mut self.recent } else { &mut self.referenced }, page);
                 flag(&mut self.changed, page);
             }
         }
-        if dead.versions + dead.stubs + dead.hole == 0 {
+        if !total.has_heap() {
             return None;
         }
-        let bytes = if dead.versions > 0 { dead.bytes / dead.versions } else { dead.hole };
+        let bytes = if total.versions > 0 { total.bytes / total.versions } else { total.hole };
         let version = usize::try_from(bytes).unwrap_or(CAPACITY).clamp(1, CAPACITY - LINE_POINTER);
-        let stubs = usize::try_from(dead.stubs).unwrap_or(CAPACITY).saturating_mul(LINE_POINTER).min(CAPACITY);
-        let first = if dead.versions > 0 { version + LINE_POINTER } else { 0 };
+        let stubs = usize::try_from(total.stubs).unwrap_or(CAPACITY).saturating_mul(LINE_POINTER).min(CAPACITY);
+        let first = if total.versions > 0 { version + LINE_POINTER } else { 0 };
         let home = self.place_home(rowid, (stubs + first).min(CAPACITY));
-        let older = dead.versions.saturating_sub(1).saturating_add(dead.hole.div_ceil(version as u64));
-        for _ in 0..older {
-            self.later.push(Later { rowid, home, need: version + LINE_POINTER, live: None, heap_only: false, recent });
+        let older = total.versions.saturating_sub(1).saturating_add(total.hole.div_ceil(version as u64));
+        let recent_older = if recent_sum.has_heap() {
+            recent_sum.versions.saturating_sub(1).saturating_add(recent_sum.hole.div_ceil(version as u64)).min(older)
+        } else {
+            0
+        };
+        let old_older = older.saturating_sub(recent_older);
+        for i in 0..older {
+            self.later.push(Later { rowid, home, need: version + LINE_POINTER, live: None, heap_only: false, recent: i >= old_older });
         }
-        if recent {
+        if recent_sum.has_heap() {
             flag(&mut self.recent, home);
-        } else if dead.entries > 0 {
+        }
+        if old_sum.entries > 0 {
             flag(&mut self.referenced, home);
         }
         flag(&mut self.changed, home);
@@ -1107,17 +1267,18 @@ fn try_incremental_visibility(
     }
     let mut dead_list = Vec::new();
     while let Some((dead_rowid, dead)) = dead_rows.next(ex.cx)? {
+        let total = dead.totals();
         if dead_list.len() >= INCREMENTAL_LIMIT
             || dead_rowid >= below
-            || dead.versions != 1
-            || dead.stubs != 0
-            || dead.hole != 0
+            || total.versions != 1
+            || total.stubs != 0
+            || total.hole != 0
             || dead.left != 0
-            || dead.chunks != 0
+            || total.chunks != 0
         {
             return Ok(None);
         }
-        dead_list.push((dead_rowid, dead));
+        dead_list.push((dead_rowid, total));
     }
     let mut pages = Pages {
         reserve: PAGE_SIZE * (100 - current_ff.min(100) as usize) / 100,
@@ -1557,41 +1718,62 @@ impl Vacuumed {
         Ok(())
     }
 
+    fn vacuum_dead_row(&self, rowid: u64, row: &DeadRow) -> DeadRow {
+        let (mut left, mut left_page, mut left_xid) =
+            if row.left > 0 && (row.left_xid >= self.recent_from || !self.main || self.keep_entries) {
+                (row.left, row.left_page, row.left_xid)
+            } else {
+                (0, 0, 0)
+            };
+        let mut buckets = Vec::with_capacity(row.buckets.len());
+        let mut old_max_xid: Option<u64> = None;
+        for &b in &row.buckets {
+            if b.xid >= self.recent_from {
+                buckets.push(b);
+                continue;
+            }
+            old_max_xid = Some(old_max_xid.map_or(b.xid, |prev| prev.max(b.xid)));
+            let (chunks, chunk_bytes) = if self.toast { (0, 0) } else { (b.chunks, b.chunk_bytes) };
+            let kept = match (self.main, self.keep_entries) {
+                (false, _) => DeadBucket { chunks, chunk_bytes, ..b },
+                (true, true) => DeadBucket { xid: b.xid, stubs: b.entries, entries: b.entries, chunks, chunk_bytes, ..DeadBucket::default() },
+                (true, false) => DeadBucket { xid: b.xid, chunks, chunk_bytes, ..DeadBucket::default() },
+            };
+            if !kept.is_empty() {
+                buckets.push(kept);
+            }
+        }
+        if self.main && self.keep_entries {
+            if let Some(old_xid) = old_max_xid {
+                if let Some(&(_, page)) = self.moved.binary_search_by_key(&rowid, |m| m.0).ok().and_then(|i| self.moved.get(i)) {
+                    // A later move counts on the page of the first.
+                    if left == 0 {
+                        left_page = page.into();
+                    }
+                    left += 1;
+                    left_xid = left_xid.max(old_xid);
+                }
+            }
+        }
+        DeadRow { buckets, left, left_page, left_xid }
+    }
+
     fn remove_dead(&self, cx: &mut ExecContext) -> Result<()> {
         let mut dead = DeadRows::new(self.table);
+        let mut stack = [0u8; 128];
+        let mut heap = Vec::new();
         let mut ticks = 0u32;
         while let Some((rowid, row)) = dead.next(cx)? {
             ticks = ticks.wrapping_add(1);
             if ticks % 1024 == 0 {
                 cx.txn.check_interrupts()?;
             }
-            if row.xid >= self.recent_from {
-                continue;
-            }
-            let (chunks, chunk_bytes) = if self.toast { (0, 0) } else { (row.chunks, row.chunk_bytes) };
-            let left = match (self.main, self.keep_entries) {
-                (false, _) => DeadRow { chunks, chunk_bytes, ..row },
-                (true, true) => {
-                    let (xid, entries) = (row.xid, row.entries);
-                    let mut kept = DeadRow { xid, stubs: entries, entries, chunks, chunk_bytes, ..row.left_behind() };
-                    let moved = self.moved.binary_search_by_key(&rowid, |m| m.0).ok().and_then(|i| self.moved.get(i));
-                    if let Some(&(_, page)) = moved {
-                        // A later move counts on the page of the first.
-                        if kept.left == 0 {
-                            kept.left_page = page.into();
-                        }
-                        kept.left += 1;
-                    }
-                    kept
-                }
-                (true, false) => DeadRow { xid: row.xid, chunks, chunk_bytes, ..DeadRow::default() },
-            };
+            let left = self.vacuum_dead_row(rowid, &row);
             let key = dead_key_buf(self.table, rowid);
             if left.is_empty() {
                 cx.txn.delete(&key)?;
             } else if left != row {
-                let mut buf = [0u8; 100];
-                cx.txn.put(&key, left.encode_into(&mut buf))?;
+                cx.txn.put(&key, left.encode_with(&mut stack, &mut heap))?;
             }
         }
         Ok(())
@@ -1667,275 +1849,5 @@ fn fillfactor(options: &[String]) -> u32 {
 }
 
 #[cfg(test)]
-mod pages_tests {
-    use super::*;
-
-    /// PG `large_tuple_test` (insert.sql): with fillfactor 10 a 1000-byte tuple still goes on the page
-    /// that holds a small tuple, because a page with room for a nearly empty page counts as empty.
-    #[test]
-    fn a_large_tuple_fits_the_low_fillfactor_page_it_is_put_on() {
-        let reserve = PAGE_SIZE * (100 - 10) / 100;
-        let mut pages = Pages { reserve, used: Vec::new(), cursor: 0 };
-        assert_eq!(pages.insert(32), 0);
-        assert_eq!(pages.insert(1030), 0);
-        assert_eq!(pages.used.len(), 1);
-    }
-
-    #[test]
-    fn dead_key_buf_and_encode_into_round_trip() {
-        let key = dead_key_buf(16384, 42);
-        assert_eq!(&key[..8], PREFIX);
-        assert_eq!(&key[8..12], &16384u32.to_be_bytes());
-        assert_eq!(&key[12..20], &42u64.to_be_bytes());
-
-        let row = DeadRow {
-            xid: u64::MAX,
-            versions: 3,
-            bytes: 128,
-            hole: 64,
-            stubs: 1,
-            entries: 2,
-            chunks: 4,
-            chunk_bytes: 8000,
-            left: 1,
-            left_page: 7,
-        };
-        let mut buf = [0u8; 100];
-        let encoded = row.encode_into(&mut buf);
-        assert_eq!(DeadRow::decode(encoded).expect("decode"), row);
-    }
-
-    #[test]
-    fn changed_cols_mask_and_wide_vec_agree() {
-        let old: Vec<Datum> = (0..70).map(Datum::Int4).collect();
-        let mut new = old.clone();
-        new[0] = Datum::Int4(999);
-        new[63] = Datum::Int4(999);
-        new[69] = Datum::Int4(999);
-        let wide = ChangedCols::of(&old, &new);
-        assert_eq!(wide.get(0), Some(true));
-        assert_eq!(wide.get(1), Some(false));
-        assert_eq!(wide.get(63), Some(true));
-        assert_eq!(wide.get(69), Some(true));
-        let narrow = ChangedCols::of(&old[..64], &new[..64]);
-        assert!(matches!(narrow, ChangedCols::Mask { .. }));
-        assert_eq!(narrow.get(0), Some(true));
-        assert_eq!(narrow.get(1), Some(false));
-        assert_eq!(narrow.get(63), Some(true));
-        assert_eq!(narrow.get(64), None);
-    }
-
-    #[test]
-    fn vis_map_round_trip_and_disjoint_prefix() {
-        let vm = VisMap {
-            pages: 3,
-            visible_below: 5001,
-            fillfactor: 70,
-            cursor: 2,
-            runs: vec![(1, 0), (18, 1), (42, 2)],
-            used: vec![512, 1024, 256],
-        };
-        let encoded = vm.encode();
-        assert_eq!(VisMap::decode(&encoded).expect("decode"), vm);
-
-        let key = vis_key(16384);
-        assert_eq!(&key[..8], VIS_PREFIX);
-        assert_ne!(&key[..8], PREFIX);
-        assert_eq!(&key[8..12], &16384u32.to_be_bytes());
-    }
-
-    #[test]
-    fn incremental_visibility_matches_full_survey_across_mutations() {
-        use crate::context::{NoGuc, NoServices, SessionEnv};
-        use crate::memtxn::MemTxn;
-        use crate::rowstore;
-        use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec};
-        use pgarbor_catalog::env::CatalogEnv;
-        use pgarbor_catalog::model::stats::RelationStats;
-        use pgarbor_catalog::model::{Persistence, RelKind};
-        use pgarbor_catalog::testing;
-        use pgarbor_common::MemKv;
-        use pgarbor_types::context::IoConfig;
-        use pgarbor_types::TypeId;
-        use std::cell::Cell;
-
-        fn make_table(fillfactor: u32) -> (MemKv, CatalogEnv, Oid) {
-            let (mut kv, env) = testing::bootstrapped().expect("bootstrap");
-            let mut oid = 0;
-            let spec = CreateTableSpec {
-                namespace: env.creation_namespace().expect("ns"),
-                name: format!("vis_t_{fillfactor}"),
-                owner: env.current_user(),
-                kind: RelKind::Table,
-                persistence: Persistence::Permanent,
-                columns: vec![ColumnSpec::new("id", TypeId::INT4), ColumnSpec::new("v", TypeId::TEXT)],
-                constraints: Vec::new(),
-                options: vec![format!("fillfactor={fillfactor}")],
-                if_not_exists: false,
-                inherits: Vec::new(),
-                extra: Default::default(),
-            };
-            let (_, next) = testing::run(&mut kv, &env, |t| {
-                oid = t.create_table(&spec)?.map(|c| c.table).unwrap_or(0);
-                Ok(())
-            })
-            .expect("create table");
-            (kv, next, oid)
-        }
-
-        fn with_ex<T>(
-            txn: &mut MemTxn,
-            env: &CatalogEnv,
-            f: impl FnOnce(&mut Executor<'_, '_, '_>) -> Result<T>,
-        ) -> T {
-            let guc = NoGuc;
-            let services = NoServices;
-            let rng = Cell::new(1u128);
-            let se = SessionEnv::new(env.clone(), IoConfig::default(), &guc, &services, &rng, 0, 0);
-            let mut cx = ExecContext::new(txn, se);
-            let mut rt = Runtime::default();
-            let mut ex = Executor::new(&mut rt, &mut cx);
-            f(&mut ex).expect("exec")
-        }
-
-        fn run_vacuum(kv: &mut MemKv, env: &mut CatalogEnv, txn: &mut MemTxn, oid: Oid, td: &TableDesc) {
-            let (visible_below, pages, all_visible) = with_ex(txn, env, |ex| {
-                let space = survey(ex, td, u64::MAX, |_, _, _| {})?;
-                let what = Cleanup {
-                    main: true,
-                    toast: true,
-                    rewrite_toast: false,
-                    // `MemTxn::alloc_rows` ignores tuple sizes when assigning slots (so `live_end` is 1 even for
-                    // multi-page tables); keep `truncate: false` here so `pages` matches `self.pages.used.len()`.
-                    truncate: false,
-                    truncate_toast: false,
-                    indexes: IndexCleanup::On,
-                    toast_indexes: IndexCleanup::On,
-                };
-                let outcome = space.vacuum(ex.cx, oid, &what)?;
-                let (pages, all_visible) = (outcome.pages, outcome.all_visible);
-                let below = space.visible_after_vacuum();
-                outcome.apply(ex.cx, &[])?;
-                Ok((below, pages, all_visible))
-            });
-            let (_, next) = testing::run(kv, env, |t| {
-                t.update_stats(oid, |s: &mut RelationStats| {
-                    s.pages = pages as i32;
-                    s.all_visible = all_visible as i32;
-                    s.visible_below = visible_below;
-                })
-            })
-            .expect("update stats");
-            *env = next;
-        }
-
-        fn assert_matches_survey(txn: &mut MemTxn, env: &CatalogEnv, td: &TableDesc, live_rowids: &[u64], label: &str) {
-            with_ex(txn, env, |ex| {
-                let below = Visibility::visible_below(ex, td);
-                assert!(below > 0, "{label}: expected visible_below > 0");
-                let inc = try_incremental_visibility(ex, td, below, DeadRows::new(td.oid))?
-                    .unwrap_or_else(|| panic!("{label}: expected Incremental"));
-                let full = Visibility::Surveyed(Box::new(survey(ex, td, 0, |_, _, _| {})?));
-                for &rowid in live_rowids {
-                    assert_eq!(inc.covers(rowid), full.covers(rowid), "{label}: mismatch at rowid {rowid}");
-                }
-                Ok(())
-            });
-        }
-
-        fn insert_n(txn: &mut MemTxn, env: &CatalogEnv, td: &TableDesc, start: i32, count: i32, payload_len: usize) -> Vec<u64> {
-            let payload = "x".repeat(payload_len);
-            with_ex(txn, env, |ex| {
-                let mut ids = Vec::with_capacity(count as usize);
-                for i in start..start + count {
-                    let row = vec![Datum::Int4(i), Datum::text(payload.clone())];
-                    let rowid = rowstore::insert_heap(ex, td, &row)?;
-                    ids.push(rowid);
-                }
-                Ok(ids)
-            })
-        }
-
-        fn update_one(txn: &mut MemTxn, env: &CatalogEnv, td: &TableDesc, rowid: u64, new_val: &str) {
-            with_ex(txn, env, |ex| {
-                let Some(old) = rowstore::get_row(ex, td, rowid)? else {
-                    panic!("missing row {rowid}");
-                };
-                let new = vec![old[0].clone(), Datum::text(new_val)];
-                let upd = Update::of(ex, td, &old, &new)?;
-                updated(ex, td, rowid, &old, &upd)?;
-                rowstore::write_row(ex, td, rowid, &new)?;
-                Ok(())
-            });
-        }
-
-        fn delete_one(txn: &mut MemTxn, env: &CatalogEnv, td: &TableDesc, rowid: u64) {
-            with_ex(txn, env, |ex| {
-                let Some(old) = rowstore::get_row(ex, td, rowid)? else {
-                    panic!("missing row {rowid}");
-                };
-                deleted(ex, td, rowid, &old)?;
-                rowstore::delete_heap(ex, td.oid, rowid)?;
-                Ok(())
-            });
-        }
-
-        for ff in [100u32, 70u32] {
-            // Case 1: clean inserts + VACUUM + same-size, smaller, and spilling larger update.
-            let (mut kv, mut env, oid) = make_table(ff);
-            let td = tabledesc::build_table_desc(&SessionEnv::new(env.clone(), IoConfig::default(), &NoGuc, &NoServices, &Cell::new(1u128), 0, 0), oid).expect("td");
-            let mut txn = MemTxn::new();
-            let ids = insert_n(&mut txn, &env, &td, 1, 80, 300);
-            run_vacuum(&mut kv, &mut env, &mut txn, oid, &td);
-            // Clean compact VACUUM must leave `has_records` false while storing `vis_key`.
-            with_ex(&mut txn, &env, |ex| {
-                assert!(!has_records(ex.cx, oid)?, "ff={ff}: vis_key must not pollute spc: range");
-                assert!(ex.cx.txn.get(&vis_key(oid))?.is_some(), "ff={ff}: expected vis_key after clean VACUUM");
-                Ok(())
-            });
-            // Same-size update
-            update_one(&mut txn, &env, &td, ids[0], &"y".repeat(300));
-            assert_matches_survey(&mut txn, &env, &td, &ids, &format!("ff={ff} same-size update"));
-            // Smaller update on another row
-            update_one(&mut txn, &env, &td, ids[30], "s");
-            assert_matches_survey(&mut txn, &env, &td, &ids, &format!("ff={ff} smaller update"));
-            // Larger update that spills off its home page
-            update_one(&mut txn, &env, &td, ids[5], &"z".repeat(1800));
-            assert_matches_survey(&mut txn, &env, &td, &ids, &format!("ff={ff} spilling update"));
-            // Post-VACUUM inserts + updates
-            let mut all_ids = ids.clone();
-            all_ids.extend(insert_n(&mut txn, &env, &td, 81, 10, 400));
-            assert_matches_survey(&mut txn, &env, &td, &all_ids, &format!("ff={ff} post-vacuum inserts + updates"));
-
-            // Case 2: VACUUM after deletes (writes VisMap over fragmented SpaceMap), then delete + insert + update.
-            delete_one(&mut txn, &env, &td, ids[10]);
-            delete_one(&mut txn, &env, &td, ids[11]);
-            delete_one(&mut txn, &env, &td, ids[40]);
-            let mut remaining: Vec<u64> = all_ids.iter().copied().filter(|&id| id != ids[10] && id != ids[11] && id != ids[40]).collect();
-            run_vacuum(&mut kv, &mut env, &mut txn, oid, &td);
-            // Delete 1 row after VACUUM
-            delete_one(&mut txn, &env, &td, remaining[0]);
-            remaining.remove(0);
-            assert_matches_survey(&mut txn, &env, &td, &remaining, &format!("ff={ff} post-delete-vacuum delete"));
-            // Post-vacuum insert into freed space + update
-            remaining.extend(insert_n(&mut txn, &env, &td, 200, 5, 250));
-            update_one(&mut txn, &env, &td, remaining[20], &"w".repeat(1500));
-            assert_matches_survey(&mut txn, &env, &td, &remaining, &format!("ff={ff} post-delete-vacuum insert+update"));
-
-            // Case 3: Multi-version update (versions > 1) cleanly returns None and falls back to survey.
-            update_one(&mut txn, &env, &td, remaining[20], &"q".repeat(100));
-            with_ex(&mut txn, &env, |ex| {
-                let below = Visibility::visible_below(ex, &td);
-                assert!(try_incremental_visibility(ex, &td, below, DeadRows::new(td.oid))?.is_none(), "ff={ff}: versions > 1 must fall back");
-                Ok(())
-            });
-
-            // Case 4: forget removes vis_key.
-            with_ex(&mut txn, &env, |ex| {
-                forget(ex.cx, oid, false)?;
-                assert!(ex.cx.txn.get(&vis_key(oid))?.is_none(), "ff={ff}: forget must delete vis_key");
-                Ok(())
-            });
-        }
-    }
-}
+#[path = "heap_space_tests.rs"]
+mod pages_tests;

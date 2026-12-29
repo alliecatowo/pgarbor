@@ -66,6 +66,7 @@ pub mod is_constraints;
 pub mod is_core;
 pub mod is_privileges;
 pub mod is_routines;
+pub mod is_transforms;
 pub mod pg_attribute;
 pub mod pg_builtin;
 pub mod pg_class;
@@ -257,6 +258,7 @@ const PRODUCERS: &[&[&dyn VirtualRelation]] = &[
     is_columns::RELATIONS,
     is_constraints::RELATIONS,
     is_routines::RELATIONS,
+    is_transforms::RELATIONS,
     is_privileges::RELATIONS,
 ];
 

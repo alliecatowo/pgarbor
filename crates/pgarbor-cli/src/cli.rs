@@ -1014,12 +1014,9 @@ pub enum BranchCommand {
     /// Compare two branches and report what differs.
     #[command(after_help = "Examples:\n  pgarbor branch compare main feature/login")]
     Compare(BranchCompareArgs),
-    /// Show the schema changes of a branch since its fork point (table rows are not compared).
-    #[command(after_help = "Examples:\n  pgarbor branch diff feature/login")]
-    Diff(BranchDiffArgs),
-    /// Apply a branch's row and sequence changes to its parent; refuses if the two conflict.
-    #[command(after_help = "Examples:\n  pgarbor branch apply feature/login")]
-    Apply(BranchApplyArgs),
+    #[command(about = "Show the schema changes of a branch since its fork point (table rows are not compared).", after_help = "Examples:\n  pgarbor branch diff feature/login")] Diff(BranchDiffArgs),
+    #[command(about = "Apply a branch's row and sequence changes to its parent; refuses if the two conflict.", after_help = "Examples:\n  pgarbor branch apply feature/login")] Apply(BranchApplyArgs),
+    #[command(about = "Three-way merge of schema, row, and sequence changes from one branch into another.", after_help = "Examples:\n  pgarbor branch merge feature/login --into main --dry-run\n  pgarbor branch merge feature/login --into main\n  pgarbor branch merge feature/login --into main --theirs")] Merge(crate::cmd::branch::merge::BranchMergeArgs),
     /// Give up a branch's fork point so that compaction can reclaim the pages it holds.
     #[command(after_help = "Examples:\n  pgarbor branch release-fork feature/login")]
     ReleaseFork(BranchReleaseForkArgs),

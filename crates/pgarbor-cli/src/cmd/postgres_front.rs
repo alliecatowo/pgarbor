@@ -433,14 +433,22 @@ pub fn run_first_start_initdb_d(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn validate_ssl_crl_file(loaded: &crate::config_file::LoadedConfig) -> CliResult<()> {
-    if loaded.get("ssl_crl_file").is_some_and(|v| !v.trim().is_empty()) {
-        return Err(CliError::from(pgarbor_common::PgError::unimplemented(
-            "POSTGRES-SSL-CRL",
-            "ssl_crl_file is not supported by the drop-in postgres TLS listener",
-        )));
-    }
-    Ok(())
+fn configure_optional_tls(
+    cfg: &mut pgarbor_wire::ServerConfig,
+    loaded: &crate::config_file::LoadedConfig,
+    data_dir: &Path,
+) -> CliResult<()> {
+    let resolve = |raw: &str| {
+        let p = Path::new(raw);
+        if p.is_absolute() { p.to_path_buf() } else { data_dir.join(p) }
+    };
+    let cert_path = loaded.get("ssl_cert_file").filter(|s| !s.is_empty()).map(resolve).unwrap_or_else(|| data_dir.join("server.crt"));
+    let key_path = loaded.get("ssl_key_file").filter(|s| !s.is_empty()).map(resolve).unwrap_or_else(|| data_dir.join("server.key"));
+    let ca_path = loaded.get("ssl_ca_file").filter(|s| !s.is_empty()).map(resolve);
+    let crl_path = loaded.get("ssl_crl_file").filter(|s| !s.trim().is_empty()).map(resolve);
+    let minimum = loaded.get("ssl_min_protocol_version").unwrap_or("TLSv1.2");
+    cfg.enable_optional_tls_with_crl(&cert_path, &key_path, minimum, ca_path.as_deref(), crl_path.as_deref())
+        .map_err(|e| CliError::refused(e.into_inner().message))
 }
 
 /// Entry point for the drop-in `postgres` front-end.
@@ -674,30 +682,7 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     cfg.command_line_gucs = cli_overrides.clone();
     if let Some(ssl_raw) = loaded.get("ssl") {
         match parse_pg_bool(ssl_raw) {
-            Some(true) => {
-                validate_ssl_crl_file(&loaded)?;
-                let resolve_ssl_path = |raw: &str| {
-                    let p = Path::new(raw);
-                    if p.is_absolute() { p.to_path_buf() } else { data_dir.join(p) }
-                };
-                let cert_path = loaded
-                    .get("ssl_cert_file")
-                    .filter(|s| !s.is_empty())
-                    .map(resolve_ssl_path)
-                    .unwrap_or_else(|| data_dir.join("server.crt"));
-                let key_path = loaded
-                    .get("ssl_key_file")
-                    .filter(|s| !s.is_empty())
-                    .map(resolve_ssl_path)
-                    .unwrap_or_else(|| data_dir.join("server.key"));
-                let ca_path = loaded
-                    .get("ssl_ca_file")
-                    .filter(|s| !s.is_empty())
-                    .map(resolve_ssl_path);
-                let minimum = loaded.get("ssl_min_protocol_version").unwrap_or("TLSv1.2");
-                cfg.enable_optional_tls(&cert_path, &key_path, minimum, ca_path.as_deref())
-                    .map_err(|e| CliError::refused(e.into_inner().message))?;
-            }
+            Some(true) => configure_optional_tls(&mut cfg, &loaded, &data_dir)?,
             Some(false) => {}
             None => {
                 return Err(CliError::usage(format!(
@@ -964,15 +949,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_empty_ssl_crl_file_explicitly() {
+    fn wires_ssl_crl_file_to_optional_tls_config() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("postgresql.conf"), "ssl_crl_file = 'root.crl'\n").expect("write");
         let loaded = crate::config_file::load_data_dir(dir.path(), None, &[]).expect("load");
-        let err = validate_ssl_crl_file(&loaded).expect_err("must reject ssl_crl_file");
-        assert_eq!(err.sqlstate.as_deref(), Some("0A000"));
-
-        std::fs::write(dir.path().join("postgresql.conf"), "ssl_crl_file = ''\n").expect("write empty");
-        let empty = crate::config_file::load_data_dir(dir.path(), None, &[]).expect("load empty");
-        validate_ssl_crl_file(&empty).expect("empty ssl_crl_file ok");
+        let mut cfg = pgarbor_wire::ServerConfig::loopback("main");
+        let err = configure_optional_tls(&mut cfg, &loaded, dir.path()).expect_err("crl without ca");
+        assert_ne!(err.sqlstate.as_deref(), Some("0A000"));
+        assert!(err.message.contains("ssl_crl_file requires ssl_ca_file"), "got: {}", err.message);
     }
 }

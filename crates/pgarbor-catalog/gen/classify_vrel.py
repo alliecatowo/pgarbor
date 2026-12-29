@@ -57,6 +57,7 @@ IS_PRODUCERS = {
     "is_privileges": ["table_privileges", "column_privileges", "role_table_grants", "role_column_grants",
                       "usage_privileges", "role_usage_grants", "routine_privileges", "role_routine_grants",
                       "udt_privileges", "role_udt_grants", "data_type_privileges"],
+    "is_transforms": ["transforms"],
 }
 
 # --- relations that are correctly EMPTY because PGArbor has no such objects (reason shown in docs)
@@ -90,7 +91,6 @@ EMPTY = {
     ("pg_catalog", "pg_stat_progress_copy"): "COPY progress is not reported",
     ("pg_catalog", "pg_stat_progress_create_index"): "index builds are synchronous and not reported",
     ("pg_catalog", "pg_stat_progress_vacuum"): "no long-running maintenance command reports progress",
-    ("information_schema", "transforms"): "transforms are unsupported",
 }
 
 # --- relations whose data exists in PG but PGArbor cannot serve yet: scan raises 0A000 (CAT-37)

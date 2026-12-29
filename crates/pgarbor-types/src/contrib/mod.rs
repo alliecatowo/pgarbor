@@ -13,7 +13,6 @@ mod dmetaphone;
 pub mod earthdistance;
 pub mod fuzzystrmatch;
 pub mod hstore;
-pub mod intagg;
 pub mod intarray;
 pub mod isn;
 pub mod ltree;
@@ -274,9 +273,6 @@ pub fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Output> {
         return Ok(out);
     }
     if let Some(out) = bloom::call(symbol, args)? {
-        return Ok(out);
-    }
-    if let Some(out) = intagg::call(symbol, args)? {
         return Ok(out);
     }
     if let Some(out) = seg::call(symbol, args)? {
