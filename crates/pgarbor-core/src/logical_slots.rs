@@ -20,194 +20,34 @@ use std::time::Duration;
 
 #[cfg(not(target_arch = "wasm32"))]
 use pgarbor_common::time::Instant;
-use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
-use pgarbor_common::{BranchId, CommitSeq, Oid, PgError, Result, SqlState};
-use serde::{Deserialize, Serialize};
+use pgarbor_common::{BranchId, Oid, PgError, Result, SqlState};
+
+#[path = "logical_slots_store.rs"]
+mod logical_slots_store;
+use logical_slots_store::{
+    build_logical_slot, ensure_slot_absent, validate_create_opts, NewSlotParams,
+};
+pub use logical_slots_store::{
+    decode_slots, encode_slots, inspect_branch_origin, validate_slot_name, BranchOriginStatus,
+    CreateSlotOptions, CreateSlotResult, LogicalSlot, SlotInvalidationCause, SlotWalStatus,
+    StartReplicationOptions, DEFAULT_OUTPUT_PLUGINS, LOGICAL_SLOTS_VERSION,
+};
 
 use crate::engine::Engine;
-use crate::logical_changes::{
-    commit_lsn_for_seq, LogicalChangeLog, LogicalCommitRecord, OriginFilter, WalLevel,
-};
+use crate::logical_changes::{commit_lsn_for_seq, LogicalChangeLog, LogicalCommitRecord};
 use crate::session::{Interrupts, SessionHandle, SessionShared};
 use crate::txn::Txn;
 use crate::types::{IsolationLevel, SessionId, TxnKind, TxnOptions};
 
-/// Format version for persisted slot metadata.
-pub const LOGICAL_SLOTS_VERSION: u8 = 1;
-
-/// Default allowed logical decoding output plugins (matches `output_plugin_libraries` GUC).
-pub const DEFAULT_OUTPUT_PLUGINS: &[&str] = &["pgoutput", "test_decoding"];
-
 /// Poll interval while waiting for in-flight write transactions to finish on native targets.
 #[cfg(not(target_arch = "wasm32"))]
 const INFLIGHT_WAIT_POLL: Duration = Duration::from_millis(5);
-
-fn now_unix_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
-}
-
-/// Reason a logical replication slot was permanently invalidated.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum SlotInvalidationCause {
-    /// Required change records exceeded `max_slot_wal_keep_size` and were removed.
-    WalRemoved,
-    /// The slot's branch was reset (`branch reset --at`), discarding its commit timeline.
-    BranchReset,
-    /// The slot's branch was deleted or purged.
-    BranchDeleted,
-}
-
-impl SlotInvalidationCause {
-    pub fn as_pg_str(self) -> &'static str {
-        match self {
-            SlotInvalidationCause::WalRemoved => "wal_removed",
-            SlotInvalidationCause::BranchReset => "branch_reset",
-            SlotInvalidationCause::BranchDeleted => "branch_deleted",
-        }
-    }
-}
-
-/// Mirror of `pg_replication_slots.wal_status`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum SlotWalStatus {
-    #[default]
-    Reserved,
-    Extended,
-    Unreserved,
-    Lost,
-}
-
-impl SlotWalStatus {
-    pub fn as_pg_str(self) -> &'static str {
-        match self {
-            SlotWalStatus::Reserved => "reserved",
-            SlotWalStatus::Extended => "extended",
-            SlotWalStatus::Unreserved => "unreserved",
-            SlotWalStatus::Lost => "lost",
-        }
-    }
-}
-
-/// State of a single logical replication slot.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LogicalSlot {
-    pub name: String,
-    pub plugin: String,
-    pub branch: BranchId,
-    /// Branch generation when the slot was created; mismatch indicates a reset.
-    pub branch_generation: u64,
-    pub database: Oid,
-    pub temporary: bool,
-    /// Owning session for temporary slots.
-    pub owner_session: Option<i32>,
-    /// Backend PID currently streaming this slot via `START_REPLICATION`.
-    pub active_pid: Option<i32>,
-    pub two_phase: bool,
-    pub failover: bool,
-    /// Oldest LSN whose change records must be retained for this slot.
-    pub restart_lsn: u64,
-    /// Latest LSN confirmed flushed/applied by the subscriber.
-    pub confirmed_flush_lsn: u64,
-    pub catalog_xmin: u64,
-    pub consistent_commit_seq: CommitSeq,
-    /// Exported snapshot identifier created with `CREATE_REPLICATION_SLOT ... EXPORT_SNAPSHOT`.
-    pub exported_snapshot: Option<String>,
-    pub invalidation: Option<SlotInvalidationCause>,
-    pub wal_status: SlotWalStatus,
-    pub created_unix_ms: u64,
-}
-
-impl LogicalSlot {
-    pub fn is_invalidated(&self) -> bool {
-        self.invalidation.is_some()
-    }
-
-    pub fn is_active(&self) -> bool {
-        self.active_pid.is_some()
-    }
-}
-
-/// Options for `CREATE_REPLICATION_SLOT ... LOGICAL`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CreateSlotOptions {
-    pub name: String,
-    pub plugin: String,
-    pub temporary: bool,
-    pub two_phase: bool,
-    pub failover: bool,
-    pub export_snapshot: bool,
-    pub wal_level: WalLevel,
-    pub allowed_plugins: Vec<String>,
-}
-
-impl CreateSlotOptions {
-    pub fn new(name: impl Into<String>, plugin: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            plugin: plugin.into(),
-            temporary: false,
-            two_phase: false,
-            failover: false,
-            export_snapshot: true,
-            wal_level: WalLevel::Logical,
-            allowed_plugins: DEFAULT_OUTPUT_PLUGINS.iter().map(|s| (*s).to_owned()).collect(),
-        }
-    }
-}
-
-/// Result of creating a logical replication slot.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CreateSlotResult {
-    pub slot: LogicalSlot,
-    pub consistent_point_lsn: u64,
-    pub snapshot_name: Option<String>,
-}
 
 /// Slot creation result paired with the read-only transaction keeping the exported snapshot live.
 pub struct CreateSlotWithSnapshot {
     pub result: CreateSlotResult,
     /// Keep alive while clients import `result.snapshot_name` via `SET TRANSACTION SNAPSHOT`.
     pub snapshot_owner: Option<Txn>,
-}
-
-/// Options for `START_REPLICATION SLOT ... LOGICAL`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StartReplicationOptions {
-    pub slot_name: String,
-    /// Start LSN (`0` resumes from `slot.confirmed_flush_lsn`).
-    pub start_lsn: u64,
-    pub origin_filter: OriginFilter,
-    pub session_id: SessionId,
-    pub plugin_options: Vec<(String, String)>,
-}
-
-/// Validate a replication slot name per PostgreSQL `ReplicationSlotValidateName`.
-///
-/// Names must be 1..=63 bytes and contain only lowercase ASCII letters, digits, or underscores.
-pub fn validate_slot_name(name: &str) -> Result<()> {
-    if name.is_empty() {
-        return Err(PgError::new(
-            SqlState::INVALID_NAME,
-            "replication slot name must not be empty",
-        ));
-    }
-    if name.len() > 63 {
-        return Err(PgError::new(
-            SqlState::NAME_TOO_LONG,
-            format!("replication slot name \"{name}\" is too long"),
-        )
-        .with_detail("Replication slot names must be no longer than 63 bytes."));
-    }
-    if !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
-        return Err(PgError::new(
-            SqlState::INVALID_NAME,
-            format!("replication slot name \"{name}\" contains invalid character"),
-        )
-        .with_detail(
-            "Replication slot names may only contain lower case letters, numbers, and the underscore character.",
-        ));
-    }
-    Ok(())
 }
 
 /// Return the PIDs of other sessions (including prepared-transaction stand-ins) on
@@ -347,38 +187,10 @@ impl LogicalSlotManager {
         change_log: &LogicalChangeLog,
         timeout: Option<Duration>,
     ) -> Result<CreateSlotWithSnapshot> {
-        validate_slot_name(&opts.name)?;
-        if !opts.wal_level.records_logical_changes() {
-            return Err(PgError::new(
-                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                "logical decoding requires \"wal_level\" >= \"logical\"",
-            )
-            .with_hint("Set \"wal_level\" to \"logical\" and try again."));
-        }
-        if opts.plugin.is_empty() {
-            return Err(PgError::new(
-                SqlState::INVALID_PARAMETER_VALUE,
-                "logical decoding output plugin must not be empty",
-            ));
-        }
-        if !opts.allowed_plugins.iter().any(|p| p == &opts.plugin) {
-            return Err(PgError::new(
-                SqlState::INSUFFICIENT_PRIVILEGE,
-                format!("output plugin \"{}\" is not allowed", opts.plugin),
-            )
-            .with_hint("Check the \"output_plugin_libraries\" setting."));
-        }
+        validate_create_opts(opts)?;
 
         // Reject duplicates early before waiting on writers.
-        {
-            let slots = self.lock();
-            if slots.contains_key(&opts.name) {
-                return Err(PgError::new(
-                    SqlState::DUPLICATE_OBJECT,
-                    format!("replication slot \"{}\" already exists", opts.name),
-                ));
-            }
-        }
+        ensure_slot_absent(&self.lock(), &opts.name)?;
 
         let shared = session.shared();
         let branch = shared.branch;
@@ -423,35 +235,21 @@ impl LogicalSlotManager {
         let log_lsn = change_log.latest_lsn(branch, database);
         let consistent_point_lsn = engine_lsn.max(log_lsn);
 
-        let slot = LogicalSlot {
-            name: opts.name.clone(),
-            plugin: opts.plugin.clone(),
+        let slot = build_logical_slot(NewSlotParams {
+            opts,
             branch,
             branch_generation,
             database,
-            temporary: opts.temporary,
-            owner_session: opts.temporary.then_some(session.id().0),
-            active_pid: None,
-            two_phase: opts.two_phase,
-            failover: opts.failover,
-            restart_lsn: consistent_point_lsn,
-            confirmed_flush_lsn: consistent_point_lsn,
+            owner_session: session.id().0,
+            consistent_point_lsn,
             catalog_xmin: engine.oldest_xid(),
             consistent_commit_seq: consistent_seq,
             exported_snapshot: snapshot_name.clone(),
-            invalidation: None,
-            wal_status: SlotWalStatus::Reserved,
-            created_unix_ms: now_unix_ms(),
-        };
+        });
 
         // Re-check uniqueness under the slot map lock in case another caller raced during the wait.
         let mut slots = self.lock();
-        if slots.contains_key(&opts.name) {
-            return Err(PgError::new(
-                SqlState::DUPLICATE_OBJECT,
-                format!("replication slot \"{}\" already exists", opts.name),
-            ));
-        }
+        ensure_slot_absent(&slots, &opts.name)?;
         slots.insert(opts.name.clone(), slot.clone());
         self.slot_count.store(slots.len(), Ordering::Release);
         Ok(CreateSlotWithSnapshot {
@@ -495,36 +293,8 @@ impl LogicalSlotManager {
                 "cannot create logical replication slot in transaction that has performed writes",
             ));
         }
-        validate_slot_name(&opts.name)?;
-        if !opts.wal_level.records_logical_changes() {
-            return Err(PgError::new(
-                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                "logical decoding requires \"wal_level\" >= \"logical\"",
-            )
-            .with_hint("Set \"wal_level\" to \"logical\" and try again."));
-        }
-        if opts.plugin.is_empty() {
-            return Err(PgError::new(
-                SqlState::INVALID_PARAMETER_VALUE,
-                "logical decoding output plugin must not be empty",
-            ));
-        }
-        if !opts.allowed_plugins.iter().any(|p| p == &opts.plugin) {
-            return Err(PgError::new(
-                SqlState::INSUFFICIENT_PRIVILEGE,
-                format!("output plugin \"{}\" is not allowed", opts.plugin),
-            )
-            .with_hint("Check the \"output_plugin_libraries\" setting."));
-        }
-        {
-            let slots = self.lock();
-            if slots.contains_key(&opts.name) {
-                return Err(PgError::new(
-                    SqlState::DUPLICATE_OBJECT,
-                    format!("replication slot \"{}\" already exists", opts.name),
-                ));
-            }
-        }
+        validate_create_opts(opts)?;
+        ensure_slot_absent(&self.lock(), &opts.name)?;
         let branch = session.branch;
         let database = session.database_oid;
         self.wait_for_inflight_writers(engine, branch, database, session.id, &session.interrupts, timeout)?;
@@ -532,33 +302,19 @@ impl LogicalSlotManager {
         let consistent_seq = head.snapshot.commit_seq();
         let branch_generation = head.record.generation;
         let consistent_point_lsn = commit_lsn_for_seq(consistent_seq).max(change_log.latest_lsn(branch, database));
-        let slot = LogicalSlot {
-            name: opts.name.clone(),
-            plugin: opts.plugin.clone(),
+        let slot = build_logical_slot(NewSlotParams {
+            opts,
             branch,
             branch_generation,
             database,
-            temporary: opts.temporary,
-            owner_session: opts.temporary.then_some(session.id.0),
-            active_pid: None,
-            two_phase: opts.two_phase,
-            failover: opts.failover,
-            restart_lsn: consistent_point_lsn,
-            confirmed_flush_lsn: consistent_point_lsn,
+            owner_session: session.id.0,
+            consistent_point_lsn,
             catalog_xmin: engine.oldest_xid(),
             consistent_commit_seq: consistent_seq,
             exported_snapshot: None,
-            invalidation: None,
-            wal_status: SlotWalStatus::Reserved,
-            created_unix_ms: now_unix_ms(),
-        };
+        });
         let mut slots = self.lock();
-        if slots.contains_key(&opts.name) {
-            return Err(PgError::new(
-                SqlState::DUPLICATE_OBJECT,
-                format!("replication slot \"{}\" already exists", opts.name),
-            ));
-        }
+        ensure_slot_absent(&slots, &opts.name)?;
         slots.insert(opts.name.clone(), slot.clone());
         self.slot_count.store(slots.len(), Ordering::Release);
         Ok(CreateSlotResult { slot, consistent_point_lsn, snapshot_name: None })
@@ -852,78 +608,72 @@ impl LogicalSlotManager {
     }
 }
 
-/// Origin metadata inspected from a container directory and branch record.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BranchOriginStatus {
-    /// True if the branch was forked from another branch (`BranchRecord::parent.is_some()`).
-    pub has_parent: bool,
-    /// True if the container directory carries an `ExportOrigin` marker (exported/detached copy).
-    pub is_exported_copy: bool,
-    /// Current container `db_uuid` bytes.
-    pub db_uuid: [u8; 16],
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{EngineOptions, SessionRequest};
+    use pgarbor_branches::{CreateOptions, CreateSource};
+    use pgarbor_common::KvWrite;
+    use pgarbor_storage::{MemVfs, SyncMode};
 
-/// Inspect whether `branch` is a forked branch or lives inside an exported/copied container.
-pub fn inspect_branch_origin(engine: &Engine, branch: BranchId) -> Result<BranchOriginStatus> {
-    let snap = engine.container().snapshot();
-    let dir = snap.directory();
-    let rec = pgarbor_branches::directory::load_record(&dir, &branch)?
-        .ok_or_else(|| pgarbor_branches::error::branch_id_not_found(&branch))?;
-    let is_exported_copy = pgarbor_branches::directory::origin(&dir)?.is_some();
-    Ok(BranchOriginStatus {
-        has_parent: rec.parent.is_some(),
-        is_exported_copy,
-        db_uuid: *engine.container().db_uuid().as_bytes(),
-    })
-}
+    fn test_engine() -> Arc<Engine> {
+        let opts = EngineOptions { vfs: Some(Arc::new(MemVfs::new())), sync: SyncMode::Off, ..Default::default() };
+        Engine::create(std::path::Path::new("/test/logical_slots.pga"), &opts).unwrap()
+    }
 
-fn checksum32(bytes: &[u8]) -> u32 {
-    let mut h: u32 = 0x811c_9dc5;
-    for &b in bytes {
-        h ^= u32::from(b);
-        h = h.wrapping_mul(0x0100_0193);
+    fn slot_opts(name: &str, temporary: bool) -> CreateSlotOptions {
+        let mut opts = CreateSlotOptions::new(name, "pgoutput");
+        opts.temporary = temporary;
+        opts.export_snapshot = false;
+        opts
     }
-    h
-}
 
-/// Encode slot metadata into a versioned, checksummed byte slice.
-pub fn encode_slots(slots: &[LogicalSlot]) -> Result<Vec<u8>> {
-    let payload = serde_json::to_vec(slots)
-        .map_err(|e| PgError::internal(format!("failed to encode logical replication slots: {e}")))?;
-    let len = payload.len() as u32;
-    let cksum = checksum32(&payload);
-    let mut out = Vec::with_capacity(9usize.saturating_add(payload.len()));
-    out.push(LOGICAL_SLOTS_VERSION);
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(&cksum.to_be_bytes());
-    out.extend_from_slice(&payload);
-    Ok(out)
-}
+    #[test]
+    fn create_slot_for_session_rejects_active_write_xid() {
+        let e = test_engine();
+        let req = SessionRequest::embedded("main");
+        let s = e.attach_session(&req).unwrap();
+        let mut txn = e.begin(&s, &TxnOptions { kind: TxnKind::Explicit, ..Default::default() }).unwrap();
+        txn.begin_statement().unwrap();
+        txn.kv("INSERT").put(b"k", b"v").unwrap();
+        txn.request_xid();
+        assert!(s.shared().backend_xid().is_some());
 
-/// Decode slot metadata from a versioned, checksummed byte slice (`XX001` on corruption).
-pub fn decode_slots(bytes: &[u8]) -> Result<Vec<LogicalSlot>> {
-    if bytes.len() < 9 {
-        return Err(PgError::corruption("truncated logical slots header"));
+        let err = e
+            .logical_slots()
+            .create_slot_for_session(&e, s.shared(), &slot_opts("s_xid", false), e.logical_change_log(), Some(Duration::from_millis(50)))
+            .unwrap_err();
+        assert_eq!(err.sqlstate.code(), "55000");
+        assert!(e.logical_slots().get_slot("s_xid").is_none());
+        let _ = txn.rollback();
     }
-    let version = bytes[0];
-    if version != LOGICAL_SLOTS_VERSION {
-        return Err(PgError::corruption(format!("unsupported logical slots format version: {version}")));
+
+    #[test]
+    fn temp_slot_for_session_disappears_on_drop_and_cross_branch_drop_rejected() {
+        let e = test_engine();
+        let main_req = SessionRequest::embedded("main");
+        let main_s = e.attach_session(&main_req).unwrap();
+        let temp_res = e
+            .logical_slots()
+            .create_slot_for_session(&e, main_s.shared(), &slot_opts("tmp_slot", true), e.logical_change_log(), Some(Duration::from_millis(50)))
+            .unwrap();
+        assert_eq!(temp_res.slot.owner_session, Some(main_s.id().0));
+        assert!(e.logical_slots().get_slot("tmp_slot").is_some());
+        drop(main_s);
+        assert!(e.logical_slots().get_slot("tmp_slot").is_none(), "temporary slot must drop with owning session");
+
+        let main_s2 = e.attach_session(&main_req).unwrap();
+        let main_branch = main_s2.shared().branch;
+        e.logical_slots()
+            .create_slot_for_session(&e, main_s2.shared(), &slot_opts("perm_main", false), e.logical_change_log(), Some(Duration::from_millis(50)))
+            .unwrap();
+        let other = e
+            .create_branch("other", &CreateSource::branch("main"), &CreateOptions::default())
+            .unwrap();
+        let err = e.logical_slots().drop_slot_on_branch("perm_main", None, Some(other.id)).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "42704");
+        assert!(e.logical_slots().get_slot("perm_main").is_some());
+        e.logical_slots().drop_slot_on_branch("perm_main", None, Some(main_branch)).unwrap();
+        assert!(e.logical_slots().get_slot("perm_main").is_none());
     }
-    let len = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
-    let expected = u32::from_be_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]);
-    let rest = &bytes[9..];
-    if rest.len() != len {
-        return Err(PgError::corruption(format!(
-            "logical slots length mismatch: header says {len}, got {}",
-            rest.len()
-        )));
-    }
-    let actual = checksum32(rest);
-    if actual != expected {
-        return Err(PgError::corruption(format!(
-            "logical slots checksum mismatch: expected 0x{expected:08x}, got 0x{actual:08x}"
-        )));
-    }
-    serde_json::from_slice(rest)
-        .map_err(|e| PgError::corruption(format!("invalid logical slots payload: {e}")))
 }

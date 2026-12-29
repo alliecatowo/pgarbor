@@ -209,7 +209,7 @@ impl WalGroupCommit {
                     let mut valid_waiters: Vec<Arc<PendingWaiter>> = Vec::with_capacity(sorted.len());
                     let mut rejected: Vec<(Arc<PendingWaiter>, PgError)> = Vec::new();
                     for item in sorted {
-                        if let Err(err) = crate::wal::ring_codec::validate_v2_frame_len(&item.frame_bytes) {
+                        if let Err(err) = crate::wal::ring_codec::validate_v2_commit_frame_buf(&item.frame_bytes, item.commit_seq) {
                             rejected.push((item.waiter, err));
                         } else if item.commit_seq <= expected_seq {
                             let err = PgError::internal(format!(

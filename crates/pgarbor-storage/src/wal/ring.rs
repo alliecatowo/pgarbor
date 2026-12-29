@@ -19,8 +19,8 @@ pub use super::ring_codec::{
 };
 pub(crate) use super::ring_codec::read_v2_recovery;
 use super::ring_codec::{
-    restamp_v2_frame_epoch, slot_offset, validate_ring_capacity_internal, validate_v2_frame_len,
-    write_v2_header_fields, V2FrameFields,
+    restamp_v2_frame_epoch, slot_offset, validate_ring_capacity_internal,
+    validate_v2_commit_frame_buf, write_v2_header_fields, V2FrameFields,
 };
 use super::{
     fold_and_apply_checkpoint, reject_encrypted, sync_wal_file_with, validate_frame_meta,
@@ -457,106 +457,108 @@ impl WalRing {
 
         self.batch_buf1.clear();
         self.batch_buf2.clear();
-
-        for (seq, frame_buf) in batch.iter_mut() {
-            validate_v2_frame_len(frame_buf)?;
-            let flen = frame_buf.len() as u64;
-            if *seq <= last_seq {
-                return Err(PgError::internal(format!(
-                    "WAL commit_seq {} must be strictly greater than {}",
-                    seq.0, last_seq.0
-                )));
-            }
-            let needs_wrap = if wrapped {
-                if flen <= self.header.head_offset.saturating_sub(cursor) {
-                    false
-                } else {
-                    break;
+        let res = (|| -> Result<(usize, RingAppendResult)> {
+            for (seq, frame_buf) in batch.iter_mut() {
+                let crc_off = validate_v2_commit_frame_buf(frame_buf, *seq)?;
+                let flen = frame_buf.len() as u64;
+                if *seq <= last_seq {
+                    return Err(PgError::internal(format!(
+                        "WAL commit_seq {} must be strictly greater than {}",
+                        seq.0, last_seq.0
+                    )));
                 }
-            } else {
-                let tail_avail = self
-                    .header
-                    .ring_capacity
-                    .saturating_sub(cursor)
-                    .saturating_sub(WAL_ALIGN);
-                if flen <= tail_avail {
-                    false
-                } else if self.header.head_offset > 0 && flen <= self.header.head_offset {
-                    true
+                let needs_wrap = if wrapped {
+                    if flen <= self.header.head_offset.saturating_sub(cursor) {
+                        false
+                    } else {
+                        break;
+                    }
                 } else {
-                    break;
+                    let tail_avail = self
+                        .header
+                        .ring_capacity
+                        .saturating_sub(cursor)
+                        .saturating_sub(WAL_ALIGN);
+                    if flen <= tail_avail {
+                        false
+                    } else if self.header.head_offset > 0 && flen <= self.header.head_offset {
+                        true
+                    } else {
+                        break;
+                    }
+                };
+                if needs_wrap {
+                    let wrap_pad = encode_wrap_pad_frame(epoch, last_seq);
+                    self.batch_buf1.extend_from_slice(&wrap_pad);
+                    epoch = epoch.checked_add(1).ok_or_else(|| PgError::internal("wal_epoch overflow"))?;
+                    cursor = 0;
+                    wrapped = true;
+                    did_wrap = true;
                 }
-            };
-            if needs_wrap {
-                let wrap_pad = encode_wrap_pad_frame(epoch, last_seq);
-                self.batch_buf1.extend_from_slice(&wrap_pad);
-                epoch = epoch.checked_add(1).ok_or_else(|| PgError::internal("wal_epoch overflow"))?;
-                cursor = 0;
-                wrapped = true;
-                did_wrap = true;
+                restamp_v2_frame_epoch(frame_buf, crc_off, epoch);
+                if did_wrap {
+                    self.batch_buf2.extend_from_slice(frame_buf);
+                } else {
+                    self.batch_buf1.extend_from_slice(frame_buf);
+                }
+                cursor += flen;
+                added_bytes = added_bytes.saturating_add(flen);
+                last_seq = *seq;
+                accepted += 1;
             }
-            restamp_v2_frame_epoch(frame_buf, epoch)?;
-            if did_wrap {
-                self.batch_buf2.extend_from_slice(frame_buf);
-            } else {
-                self.batch_buf1.extend_from_slice(frame_buf);
+
+            if accepted == 0 {
+                return Ok((0, RingAppendResult::NeedsCheckpoint));
             }
-            cursor += flen;
-            added_bytes = added_bytes.saturating_add(flen);
-            last_seq = *seq;
-            accepted += 1;
-        }
 
-        if accepted == 0 {
-            return Ok((0, RingAppendResult::NeedsCheckpoint));
-        }
-
-        let file = self.file.as_deref().ok_or_else(|| {
-            PgError::internal(format!("micro-WAL \"{}\" handle is closed", self.path.display()))
-        })?;
-        let write_res = if !self.batch_buf1.is_empty() {
-            file.write_all_at(WAL_V2_RING_OFFSET + start_cursor, &self.batch_buf1)
-                .map_err(|e| ("WAL batch write failed", error::write_failed(&self.path, &e)))
-        } else {
-            Ok(())
-        }
-        .and_then(|()| {
-            if !self.batch_buf2.is_empty() {
-                file.write_all_at(WAL_V2_RING_OFFSET, &self.batch_buf2)
-                    .map_err(|e| ("WAL wrapped batch write failed", error::write_failed(&self.path, &e)))
+            let file = self.file.as_deref().ok_or_else(|| {
+                PgError::internal(format!("micro-WAL \"{}\" handle is closed", self.path.display()))
+            })?;
+            let write_res = if !self.batch_buf1.is_empty() {
+                file.write_all_at(WAL_V2_RING_OFFSET + start_cursor, &self.batch_buf1)
+                    .map_err(|e| ("WAL batch write failed", error::write_failed(&self.path, &e)))
             } else {
                 Ok(())
             }
-        });
+            .and_then(|()| {
+                if !self.batch_buf2.is_empty() {
+                    file.write_all_at(WAL_V2_RING_OFFSET, &self.batch_buf2)
+                        .map_err(|e| ("WAL wrapped batch write failed", error::write_failed(&self.path, &e)))
+                } else {
+                    Ok(())
+                }
+            });
+            if let Err((ctx, err)) = write_res {
+                self.poisoned = Some(format!("{ctx}: {}", err.message));
+                return Err(err);
+            }
+            if self.sync == SyncMode::Full
+                && let Err(e) = sync_wal_file_with(file, &self.path, self.sync_method)
+            {
+                self.poisoned = Some(format!("sync after WAL batch write failed: {}", e.message));
+                return Err(e);
+            }
+            self.write_cursor = cursor;
+            self.active_epoch = epoch;
+            self.wrapped = wrapped;
+            self.last_commit_seq = last_seq;
+            self.uncheckpointed_bytes = self.uncheckpointed_bytes.saturating_add(added_bytes);
+            self.frames_written = self.frames_written.saturating_add(accepted as u64);
+            pgarbor_common::iocounts::note(|c| {
+                c.wal_records += accepted as u64;
+                c.wal_bytes += added_bytes;
+            });
+            Ok((
+                accepted,
+                RingAppendResult::Appended {
+                    last_seq,
+                    wake_checkpoint: self.wake_needed(),
+                },
+            ))
+        })();
         shrink_retain(&mut self.batch_buf1);
         shrink_retain(&mut self.batch_buf2);
-        if let Err((ctx, err)) = write_res {
-            self.poisoned = Some(format!("{ctx}: {}", err.message));
-            return Err(err);
-        }
-        if self.sync == SyncMode::Full
-            && let Err(e) = sync_wal_file_with(file, &self.path, self.sync_method)
-        {
-            self.poisoned = Some(format!("sync after WAL batch write failed: {}", e.message));
-            return Err(e);
-        }
-        self.write_cursor = cursor;
-        self.active_epoch = epoch;
-        self.wrapped = wrapped;
-        self.last_commit_seq = last_seq;
-        self.uncheckpointed_bytes = self.uncheckpointed_bytes.saturating_add(added_bytes);
-        self.frames_written = self.frames_written.saturating_add(accepted as u64);
-        pgarbor_common::iocounts::note(|c| {
-            c.wal_records += accepted as u64;
-            c.wal_bytes += added_bytes;
-        });
-        Ok((
-            accepted,
-            RingAppendResult::Appended {
-                last_seq,
-                wake_checkpoint: self.wake_needed(),
-            },
-        ))
+        res
     }
 
     /// Zero-rename checkpoint header advance: writes the inactive 4 KiB header slot with
