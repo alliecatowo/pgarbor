@@ -44,6 +44,7 @@ pub mod meta;
 pub mod name;
 pub mod ops;
 pub mod options;
+pub mod quota;
 pub mod record;
 pub mod reflink;
 pub mod resolver;

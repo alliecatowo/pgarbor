@@ -273,6 +273,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     let pid_file = PidFileGuard(Some(crate::pid_file::PidFile::create(&params.target.db_path, &listening(opts.port))?));
     let metrics_port = parse_metrics_port_env()?;
     let audit_log = open_audit_log_env()?;
+    let limits = parse_pool_and_quota_env(max_connections)?;
     let metrics_registry = metrics_port.map(|_| std::sync::Arc::new(pgarbor_wire::metrics::MetricsRegistry::new()));
     let repl_server = match repl_cfg {
         Some(rcfg) => {
@@ -406,11 +407,24 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
             ..pgarbor_wire::audit_log::AuditEvent::default()
         });
     }
+    if let Some(ref pool) = limits.pool {
+        ctx.info(&format!("pgarbor: pooler configured: mode={}, size={}", pool.mode, pool.max_backends));
+    }
+    if let Some(bytes) = limits.quota.max_delta_bytes {
+        ctx.info(&format!("pgarbor: branch disk-delta quota: {bytes} bytes"));
+    }
+    if let Some(ttl) = limits.quota.idle_ttl {
+        ctx.info(&format!("pgarbor: branch idle TTL: {}s", ttl.as_secs()));
+    }
+    if limits.quota.idle_ttl.is_some() {
+        limits.activity_tracker.touch(&server.config().branch, crate::humanize::now_unix_ms());
+    }
     let sweep_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let sweep_thread = if !opts.read_only {
         let stop_flag = std::sync::Arc::clone(&sweep_stop);
         let sweep_db = db.clone();
         let sweep_handle = server.handle();
+        let sweep_tracker = limits.activity_tracker.clone();
         std::thread::Builder::new()
             .name("pgarbor-branch-sweep".into())
             .spawn(move || {
@@ -422,7 +436,9 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
                         waited = 0;
                         let now = crate::humanize::now_unix_ms();
                         let _ = sweep_db.engine().branches().sweep_expired(now, |id| {
-                            sweep_handle.has_sessions_on_branch(&id.to_hyphenated())
+                            let active = sweep_handle.has_sessions_on_branch(&id.to_hyphenated());
+                            if active { sweep_tracker.touch(&id.to_hyphenated(), now); }
+                            active
                         });
                     }
                 }
@@ -582,6 +598,86 @@ fn command_line_settings(raw: &[String]) -> CliResult<Vec<(String, String)>> {
     Ok(out)
 }
 
+#[derive(Clone, Debug, Default)]
+struct ServePoolAndQuota {
+    pool: Option<pgarbor_wire::pool::PoolConfig>,
+    quota: pgarbor_branches::quota::QuotaPolicy,
+    activity_tracker: pgarbor_branches::quota::BranchActivityTracker,
+}
+
+fn read_optional_env_utf8(name: &str) -> CliResult<Option<String>> {
+    let Some(raw) = std::env::var_os(name) else {
+        return Ok(None);
+    };
+    raw.into_string()
+        .map(Some)
+        .map_err(|_| CliError::refused(format!("invalid {name}: must be valid UTF-8")))
+}
+
+fn parse_pool_mode_str(raw: &str) -> CliResult<Option<pgarbor_wire::pool::PoolMode>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    pgarbor_wire::pool::PoolMode::parse(trimmed)
+        .map(Some)
+        .map_err(|e| CliError::refused(format!("invalid PGARBOR_POOL_MODE \"{raw}\": {e}")))
+}
+
+fn parse_positive_u64_str(name: &str, raw: &str) -> CliResult<Option<u64>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.parse::<u64>() {
+        Ok(n) if n >= 1 => Ok(Some(n)),
+        _ => Err(CliError::refused(format!("invalid {name} \"{raw}\": expected positive integer >= 1"))),
+    }
+}
+
+fn parse_pool_size_str(raw: &str) -> CliResult<Option<usize>> {
+    let Some(n) = parse_positive_u64_str("PGARBOR_POOL_SIZE", raw)? else {
+        return Ok(None);
+    };
+    usize::try_from(n)
+        .map(Some)
+        .map_err(|_| CliError::refused(format!("invalid PGARBOR_POOL_SIZE \"{raw}\": value out of range")))
+}
+
+fn parse_branch_quota_mb_str(raw: &str) -> CliResult<Option<u64>> {
+    let Some(mb) = parse_positive_u64_str("PGARBOR_BRANCH_QUOTA_MB", raw)? else {
+        return Ok(None);
+    };
+    mb.checked_mul(1024 * 1024)
+        .map(Some)
+        .ok_or_else(|| CliError::refused(format!("invalid PGARBOR_BRANCH_QUOTA_MB \"{raw}\": byte size overflow")))
+}
+
+fn parse_branch_idle_ttl_secs_str(raw: &str) -> CliResult<Option<std::time::Duration>> {
+    Ok(parse_positive_u64_str("PGARBOR_BRANCH_IDLE_TTL_SECS", raw)?.map(std::time::Duration::from_secs))
+}
+
+fn parse_pool_and_quota_env(default_max_conns: usize) -> CliResult<ServePoolAndQuota> {
+    let mode = read_optional_env_utf8("PGARBOR_POOL_MODE")?.map(|s| parse_pool_mode_str(&s)).transpose()?.flatten();
+    let size = read_optional_env_utf8("PGARBOR_POOL_SIZE")?.map(|s| parse_pool_size_str(&s)).transpose()?.flatten();
+    let max_delta_bytes = read_optional_env_utf8("PGARBOR_BRANCH_QUOTA_MB")?.map(|s| parse_branch_quota_mb_str(&s)).transpose()?.flatten();
+    let idle_ttl = read_optional_env_utf8("PGARBOR_BRANCH_IDLE_TTL_SECS")?.map(|s| parse_branch_idle_ttl_secs_str(&s)).transpose()?.flatten();
+    let pool = if mode.is_some() || size.is_some() {
+        let mut cfg = pgarbor_wire::pool::PoolConfig::default();
+        if let Some(m) = mode { cfg.mode = m; }
+        cfg.max_backends = size.unwrap_or_else(|| if default_max_conns > 0 { default_max_conns } else { cfg.max_backends });
+        cfg.validate().map_err(|e| CliError::refused(e.to_string()))?;
+        Some(cfg)
+    } else {
+        None
+    };
+    Ok(ServePoolAndQuota {
+        pool,
+        quota: pgarbor_branches::quota::QuotaPolicy { max_delta_bytes, idle_ttl, exempt_branches: Vec::new() },
+        activity_tracker: pgarbor_branches::quota::BranchActivityTracker::new(),
+    })
+}
+
 fn parse_metrics_port_str(raw: &str) -> CliResult<Option<u16>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -635,7 +731,7 @@ fn audit_reload(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_metrics_port_str;
+    use super::*;
 
     #[test]
     fn parse_metrics_port_handles_empty_valid_and_invalid() {
@@ -645,5 +741,30 @@ mod tests {
         assert_eq!(parse_metrics_port_str("0").expect("ephemeral"), Some(0));
         assert!(parse_metrics_port_str("70000").is_err());
         assert!(parse_metrics_port_str("abc").is_err());
+    }
+
+    #[test]
+    fn parse_pool_and_quota_env_helpers_validate_inputs() {
+        use pgarbor_wire::pool::PoolMode;
+        assert_eq!(parse_pool_mode_str("").expect("empty"), None);
+        assert_eq!(parse_pool_mode_str("session").expect("session"), Some(PoolMode::Session));
+        assert_eq!(parse_pool_mode_str(" Transaction ").expect("txn"), Some(PoolMode::Transaction));
+        assert!(parse_pool_mode_str("bogus").is_err());
+
+        assert_eq!(parse_pool_size_str("  ").expect("empty"), None);
+        assert_eq!(parse_pool_size_str("8").expect("valid"), Some(8));
+        assert!(parse_pool_size_str("0").is_err());
+        assert!(parse_pool_size_str("-1").is_err());
+        assert!(parse_pool_size_str("abc").is_err());
+
+        assert_eq!(parse_branch_quota_mb_str("").expect("empty"), None);
+        assert_eq!(parse_branch_quota_mb_str("64").expect("valid"), Some(64 * 1024 * 1024));
+        assert!(parse_branch_quota_mb_str("0").is_err());
+        assert!(parse_branch_quota_mb_str("99999999999999999").is_err());
+
+        assert_eq!(parse_branch_idle_ttl_secs_str("").expect("empty"), None);
+        assert_eq!(parse_branch_idle_ttl_secs_str("300").expect("valid"), Some(std::time::Duration::from_secs(300)));
+        assert!(parse_branch_idle_ttl_secs_str("0").is_err());
+        assert!(parse_branch_idle_ttl_secs_str("nope").is_err());
     }
 }
