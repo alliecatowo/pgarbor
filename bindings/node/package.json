@@ -1,6 +1,6 @@
 {
   "name": "pgarbor",
-  "version": "0.1.0",
+  "version": "0.1.0-pre-alpha.5",
   "private": true,
   "description": "Node binding for PGArbor (koffi over the C ABI)",
   "license": "PolyForm-Small-Business-1.0.0",

@@ -4,7 +4,6 @@
 pub static EMPTY_RELATIONS: &[EmptyRelation] = &[
     EmptyRelation(relid::PG_SHMEM_ALLOCATIONS),
     EmptyRelation(relid::PG_AIOS),
-    EmptyRelation(relid::IS_TRANSFORMS),
     EmptyRelation(relid::PG_FILE_SETTINGS),
     EmptyRelation(relid::PG_IDENT_FILE_MAPPINGS),
     EmptyRelation(relid::PG_LARGEOBJECT),
@@ -26,7 +25,6 @@ pub static EMPTY_RELATIONS: &[EmptyRelation] = &[
 pub static EMPTY_REASONS: &[(Oid, &str, &str)] = &[
     (relid::PG_SHMEM_ALLOCATIONS, "pg_catalog.pg_shmem_allocations", "there is no shared memory segment"),
     (relid::PG_AIOS, "pg_catalog.pg_aios", "every I/O is synchronous, so none is ever in flight"),
-    (relid::IS_TRANSFORMS, "information_schema.transforms", "transforms are unsupported"),
     (relid::PG_FILE_SETTINGS, "pg_catalog.pg_file_settings", "there is no configuration file"),
     (relid::PG_IDENT_FILE_MAPPINGS, "pg_catalog.pg_ident_file_mappings", "there is no pg_ident.conf"),
     (relid::PG_LARGEOBJECT, "pg_catalog.pg_largeobject", "large objects are unsupported"),

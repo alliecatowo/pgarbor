@@ -5,15 +5,13 @@
 //! - `TABLESAMPLE system_rows(n)` / `system_time(ms)` binding against installed extensions
 //! - `postgres_fdw` option validator, deparse, filter pushdown
 //! - `bloom` options, PRNG signing, matching, `blhandler` 0A000
-//! - `intagg` aggregate/enum helpers & internal-state 0A000
 //! - `pg_stat_statements` auto-enable + recording from `run_stmt.rs`
 //! - `prepared.rs` using `plancache.rs` dependency invalidation + SQL function analysis cache
 
 use pgarbor::pg_stat_statements;
 use pgarbor::types::SessionOptions;
 use pgarbor::{Database, Session};
-use pgarbor_types::contrib::{bloom, intagg};
-use pgarbor_types::oids;
+use pgarbor_types::contrib::bloom;
 use pgarbor_types::Datum;
 
 fn session(db: &Database, user: &str) -> Session {
@@ -94,7 +92,7 @@ fn tablesample_system_rows_and_time_bind_against_installed_extensions() {
 }
 
 #[test]
-fn bloom_and_intagg_helpers_and_explicit_hooks() {
+fn bloom_helpers_and_explicit_hooks() {
     let opts = bloom::BloomOptions::parse(&[("length", "64"), ("col1", "3")]).expect("opts");
     assert_eq!(opts.bloom_length, 4);
     assert_eq!(opts.bit_size[0], 3);
@@ -104,14 +102,6 @@ fn bloom_and_intagg_helpers_and_explicit_hooks() {
 
     let err = pgarbor_types::contrib::bloom::call("blhandler", &[]).err().expect("blhandler 0A000");
     assert_eq!(err.sqlstate.code(), "0A000");
-
-    let mut state = Vec::new();
-    intagg::int_agg_state(&mut state, Some(10));
-    intagg::int_agg_state(&mut state, None);
-    let arr_datum = intagg::int_agg_final_array(state);
-    let arr = arr_datum.as_array().expect("int4[]");
-    assert_eq!(arr.elem, oids::INT4);
-    assert_eq!(intagg::int_array_enum(arr), vec![Datum::Int4(10), Datum::Null]);
 }
 
 #[test]

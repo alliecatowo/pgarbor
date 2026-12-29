@@ -34,19 +34,12 @@ fn typtype(env: &CatalogEnv, t: Oid) -> u8 {
 }
 
 /// Contrib extensions shipped in the reference container that PGArbor cannot provide.
-pub(super) const CONTRIB_EXTENSIONS: &[&str] = &[
-    "adminpack", "amcheck", "autoinc", "bloom", "btree_gin", "btree_gist", "citext", "cube", "dict_int",
-    "dict_xsyn", "earthdistance", "fuzzystrmatch", "hstore", "insert_username", "intagg", "intarray",
-    "isn", "lo", "ltree", "moddatetime", "old_snapshot", "pageinspect", "pg_buffercache", "pg_freespacemap",
-    "pg_logicalinspect", "pg_prewarm", "pg_stat_statements", "pg_surgery", "pg_trgm", "pg_visibility",
-    "pg_walinspect", "pgcrypto",
-    "pgrowlocks", "pgstattuple", "postgres_fdw", "refint", "seg", "sslinfo", "tablefunc", "tcn", "tsm_system_rows",
-    "tsm_system_time", "unaccent", "uuid-ossp", "xml2",
-];
+pub(super) const CONTRIB_EXTENSIONS: &[&str] = &["adminpack", "old_snapshot"];
 
-/// Whether `name` is one of the [`CONTRIB_EXTENSIONS`].
+/// Whether `name` is a contrib extension (either unimplemented in [`CONTRIB_EXTENSIONS`] or
+/// bundled in `contrib::CONTROLS`).
 pub fn is_contrib_extension(name: &str) -> bool {
-    CONTRIB_EXTENSIONS.contains(&name)
+    CONTRIB_EXTENSIONS.contains(&name) || super::contrib::control(name).is_some()
 }
 
 impl<'a> CatalogTxn<'a> {

@@ -2,7 +2,7 @@
   "name": "pgarbor",
   "displayName": "PGArbor",
   "description": "Branch-native PostgreSQL database explorer, inline SQL runner, schema diffs, migration hazard checks, and MCP setup for PGArbor.",
-  "version": "0.1.0",
+  "version": "0.1.0-pre-alpha.5",
   "publisher": "pgarbor",
   "license": "PolyForm-Small-Business-1.0.0",
   "capabilities": {
