@@ -1,22 +1,23 @@
-//! `pgarbor replicate`: Litestream-style immutable CoW page streaming to a local object store
-//! (`#190`), backed by `pgarbor_repl::object_store`.
+//! `pgarbor replicate`: Litestream-style immutable CoW page streaming to a local or S3 object store
+//! (`#190`), backed by `pgarbor_repl::object_store` and `pgarbor_repl::s3_store`.
 //!
 //! Subcommands and modes:
-//! - `pgarbor replicate [FILE] --target <DIR> [--once | --interval <MS>] [--json]`
-//! - `pgarbor replicate verify --target <DIR> [--json]`
-//! - `pgarbor replicate restore --target <DIR> --to <PATH> [--commit-seq <N>] [--json]`
-//! - `pgarbor replicate status --target <DIR> [--json]`
+//! - `pgarbor replicate [FILE] --target <DIR|s3://bucket/prefix> [--endpoint URL] [--region R] [--once | --interval <MS>] [--json]`
+//! - `pgarbor replicate verify --target <DIR|s3://bucket/prefix> [--endpoint URL] [--region R] [--json]`
+//! - `pgarbor replicate restore --target <DIR|s3://bucket/prefix> --to <PATH> [--commit-seq <N>] [--endpoint URL] [--region R] [--json]`
+//! - `pgarbor replicate status --target <DIR|s3://bucket/prefix> [--endpoint URL] [--region R] [--json]`
 //!
 //! Encrypted containers fail closed with SQLSTATE `0A000` (`REPL-OBJSTORE-ENC`, exit 8).
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
-use pgarbor_common::{DatabaseUuid, PgError, SqlState};
+use pgarbor_common::{DatabaseUuid, PgError, Result as PgResult, SqlState};
 use pgarbor_repl::object_store::{
     read_manifest, restore_to, sync_snapshot, verify_store, LocalObjectStore, ObjStoreManifest,
-    ObjStoreSyncReport, SegmentKind,
+    ObjStoreSyncReport, ObjectStore, SegmentKind,
 };
+use pgarbor_repl::s3_store::{is_s3_uri, S3ObjectStore};
 use pgarbor_storage::container::recovery::read_slots;
 use pgarbor_storage::format::consts::FEATURE_ENCRYPTED_PAGES;
 use pgarbor_storage::io::{OpenMode, Vfs};
@@ -29,6 +30,16 @@ use crate::exit::Exit;
 use crate::open::{open_container_readonly, require_exists};
 use crate::paths::resolve_db;
 
+#[derive(Args, Debug, Clone, Default)]
+pub struct S3TargetFlags {
+    /// Custom S3 endpoint URL (e.g. http://127.0.0.1:9000 for MinIO/LocalStack/R2).
+    #[arg(long, value_name = "URL")]
+    pub endpoint: Option<String>,
+    /// AWS region override for SigV4 signing (defaults to $AWS_REGION or us-east-1).
+    #[arg(long, value_name = "REGION")]
+    pub region: Option<String>,
+}
+
 #[derive(Args, Debug, Clone)]
 pub struct ReplicateArgs {
     #[command(subcommand)]
@@ -38,9 +49,11 @@ pub struct ReplicateArgs {
     pub file: Option<PathBuf>,
     #[command(flatten)]
     pub db: DbFlag,
-    /// Local object store target directory.
-    #[arg(long, value_name = "DIR")]
-    pub target: Option<PathBuf>,
+    /// Local directory or `s3://bucket[/prefix]` object store target.
+    #[arg(long, value_name = "TARGET")]
+    pub target: Option<String>,
+    #[command(flatten)]
+    pub s3: S3TargetFlags,
     /// Stream the current committed snapshot once and exit.
     #[arg(long, conflicts_with = "interval")]
     pub once: bool,
@@ -64,22 +77,26 @@ pub enum ReplicateCommand {
 
 #[derive(Args, Debug, Clone)]
 pub struct ReplicateStoreArgs {
-    /// Local object store target directory.
-    #[arg(long, value_name = "DIR")]
-    pub target: PathBuf,
+    /// Local directory or `s3://bucket[/prefix]` object store target.
+    #[arg(long, value_name = "TARGET")]
+    pub target: String,
+    #[command(flatten)]
+    pub s3: S3TargetFlags,
 }
 
 #[derive(Args, Debug, Clone)]
 pub struct ReplicateRestoreArgs {
-    /// Local object store target directory.
-    #[arg(long, value_name = "DIR")]
-    pub target: PathBuf,
+    /// Local directory or `s3://bucket[/prefix]` object store target.
+    #[arg(long, value_name = "TARGET")]
+    pub target: String,
     /// Destination `.pga` database file path.
     #[arg(long, value_name = "PATH")]
     pub to: PathBuf,
     /// Optional commit sequence for point-in-time restore (defaults to latest).
     #[arg(long = "commit-seq", value_name = "N")]
     pub commit_seq: Option<u64>,
+    #[command(flatten)]
+    pub s3: S3TargetFlags,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -182,17 +199,50 @@ fn check_not_encrypted(path: &Path) -> CliResult<()> {
     Ok(())
 }
 
-fn sync_once(path: &Path, store: &LocalObjectStore) -> CliResult<ObjStoreSyncReport> {
+#[derive(Debug)]
+enum StoreBackend {
+    Local(LocalObjectStore),
+    S3(Box<S3ObjectStore>),
+}
+
+impl ObjectStore for StoreBackend {
+    fn put(&self, key: &str, data: &[u8]) -> PgResult<()> {
+        match self { Self::Local(s) => s.put(key, data), Self::S3(s) => s.put(key, data) }
+    }
+    fn get(&self, key: &str) -> PgResult<Option<Vec<u8>>> {
+        match self { Self::Local(s) => s.get(key), Self::S3(s) => s.get(key) }
+    }
+    fn exists(&self, key: &str) -> PgResult<bool> {
+        match self { Self::Local(s) => s.exists(key), Self::S3(s) => s.exists(key) }
+    }
+    fn put_atomic(&self, key: &str, data: &[u8]) -> PgResult<()> {
+        match self { Self::Local(s) => s.put_atomic(key, data), Self::S3(s) => s.put_atomic(key, data) }
+    }
+}
+
+fn open_store(target: &str, s3: &S3TargetFlags) -> CliResult<StoreBackend> {
+    if is_s3_uri(target) {
+        let store = S3ObjectStore::from_uri_and_env(target, s3.endpoint.as_deref(), s3.region.as_deref())
+            .map_err(CliError::from)?;
+        return Ok(StoreBackend::S3(Box::new(store)));
+    }
+    if s3.endpoint.is_some() || s3.region.is_some() {
+        return Err(CliError::usage("--endpoint and --region require an s3:// target"));
+    }
+    Ok(StoreBackend::Local(LocalObjectStore::new(target)))
+}
+
+fn sync_once(path: &Path, store: &StoreBackend) -> CliResult<ObjStoreSyncReport> {
     check_not_encrypted(path)?;
     let container = open_container_readonly(path, VerifyLevel::Roots)?;
     let snap = container.snapshot();
     sync_snapshot(store, &snap, container.vfs().is_encrypted()).map_err(CliError::from)
 }
 
-fn to_sync_json(path: &Path, target: &Path, report: &ObjStoreSyncReport) -> SyncJsonReport {
+fn to_sync_json(path: &Path, target: &str, report: &ObjStoreSyncReport) -> SyncJsonReport {
     SyncJsonReport {
         path: path.display().to_string(),
-        target: target.display().to_string(),
+        target: target.to_string(),
         committed: report.committed,
         kind: report.kind.map(kind_label),
         commit_seq: report.commit_seq,
@@ -232,13 +282,13 @@ fn run_sync(ctx: &mut Ctx, args: &ReplicateArgs) -> CliResult<Exit> {
     let target = args
         .target
         .as_deref()
-        .ok_or_else(|| CliError::usage("--target <DIR> is required"))?;
+        .ok_or_else(|| CliError::usage("--target <DIR|s3://bucket/prefix> is required"))?;
     if args.interval == Some(0) {
         return Err(CliError::usage("--interval must be greater than 0"));
     }
     let path = resolve_db(args.file.as_deref(), args.db.db.as_deref())?;
     require_exists(&path)?;
-    let store = LocalObjectStore::new(target);
+    let store = open_store(target, &args.s3)?;
 
     let Some(interval_ms) = args.interval else {
         let report = sync_once(&path, &store)?;
@@ -276,10 +326,10 @@ fn run_sync(ctx: &mut Ctx, args: &ReplicateArgs) -> CliResult<Exit> {
 }
 
 fn run_verify(ctx: &mut Ctx, args: &ReplicateStoreArgs) -> CliResult<Exit> {
-    let store = LocalObjectStore::new(&args.target);
+    let store = open_store(&args.target, &args.s3)?;
     let report = verify_store(&store).map_err(CliError::from)?;
     let out = VerifyJsonReport {
-        target: args.target.display().to_string(),
+        target: args.target.clone(),
         ok: true,
         segments_verified: report.segments_verified,
         objects_verified: report.objects_verified,
@@ -297,10 +347,10 @@ fn run_verify(ctx: &mut Ctx, args: &ReplicateStoreArgs) -> CliResult<Exit> {
 }
 
 fn run_restore(ctx: &mut Ctx, args: &ReplicateRestoreArgs) -> CliResult<Exit> {
-    let store = LocalObjectStore::new(&args.target);
+    let store = open_store(&args.target, &args.s3)?;
     let report = restore_to(&store, &args.to, args.commit_seq).map_err(CliError::from)?;
     let out = RestoreJsonReport {
-        target: args.target.display().to_string(),
+        target: args.target.clone(),
         path: report.path.display().to_string(),
         db_uuid: DatabaseUuid(report.db_uuid).to_hyphenated(),
         commit_seq: report.commit_seq,
@@ -322,10 +372,10 @@ fn run_restore(ctx: &mut Ctx, args: &ReplicateRestoreArgs) -> CliResult<Exit> {
     Ok(Exit::OK)
 }
 
-fn status_from_manifest(target: &Path, manifest: Option<ObjStoreManifest>) -> StatusJsonReport {
+fn status_from_manifest(target: &str, manifest: Option<ObjStoreManifest>) -> StatusJsonReport {
     let Some(m) = manifest else {
         return StatusJsonReport {
-            target: target.display().to_string(),
+            target: target.to_string(),
             initialized: false,
             version: None,
             db_uuid: None,
@@ -351,7 +401,7 @@ fn status_from_manifest(target: &Path, manifest: Option<ObjStoreManifest>) -> St
         sha256: s.sha256.clone(),
     });
     StatusJsonReport {
-        target: target.display().to_string(),
+        target: target.to_string(),
         initialized: true,
         version: Some(m.version),
         db_uuid: Some(DatabaseUuid(m.db_uuid).to_hyphenated()),
@@ -366,7 +416,7 @@ fn status_from_manifest(target: &Path, manifest: Option<ObjStoreManifest>) -> St
 }
 
 fn run_status(ctx: &mut Ctx, args: &ReplicateStoreArgs) -> CliResult<Exit> {
-    let store = LocalObjectStore::new(&args.target);
+    let store = open_store(&args.target, &args.s3)?;
     let manifest = read_manifest(&store).map_err(CliError::from)?;
     let out = status_from_manifest(&args.target, manifest);
     if ctx.json {
@@ -671,5 +721,72 @@ mod tests {
 
         let (e, _, err) = run_cli(&["pgarbor", "--json", "replicate", "verify", "--target", store_s]);
         assert_eq!(e, Exit::CORRUPT, "err={err}");
+    }
+
+    #[test]
+    fn replicate_s3_uri_wiring_and_https_fail_closed() {
+        use std::collections::BTreeMap;
+        use std::io::{BufRead, BufReader, Read};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let ep = format!("http://{}", listener.local_addr().expect("addr"));
+        let objs: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        std::thread::spawn(move || {
+            for conn in listener.incoming().flatten() {
+                let mut r = BufReader::new(conn.try_clone().expect("clone"));
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap_or(0) == 0 { continue; }
+                let mut parts = line.split_whitespace();
+                let (m, path) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
+                let mut cl = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" { break; }
+                    if let Some((k, v)) = h.trim_end().split_once(':') && k.eq_ignore_ascii_case("content-length") {
+                        cl = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; cl];
+                if cl > 0 { let _ = r.read_exact(&mut body); }
+                let mut w = conn;
+                match m.as_str() {
+                    "PUT" => {
+                        objs.lock().expect("lock").insert(path, body);
+                        let _ = w.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                    "HEAD" => match objs.lock().expect("lock").get(&path) {
+                        Some(b) => { let _ = w.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len()).as_bytes()); }
+                        None => { let _ = w.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); }
+                    },
+                    "GET" => match objs.lock().expect("lock").get(&path) {
+                        Some(b) => {
+                            let _ = w.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len()).as_bytes());
+                            let _ = w.write_all(b);
+                        }
+                        None => { let _ = w.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); }
+                    },
+                    _ => {}
+                }
+            }
+        });
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("src.pga");
+        let restored = dir.path().join("out.pga");
+        let db = Database::create(&db_path, OpenOptions::default()).expect("create");
+        db.session("main", SessionOptions::default()).expect("s").simple_query("CREATE TABLE t(id int); INSERT INTO t VALUES (7)").expect("q");
+        db.close().expect("close");
+        drop(db);
+        let (db_s, out_s) = (db_path.to_str().expect("u"), restored.to_str().expect("u"));
+        let target = "s3://cli-test/pfx";
+        let (e, _, err) = run_cli(&["pgarbor", "--json", "replicate", db_s, "--target", target, "--endpoint", &ep, "--region", "us-west-2", "--once"]);
+        assert_eq!(e, Exit::OK, "err={err}");
+        let (e, out, err) = run_cli(&["pgarbor", "--json", "replicate", "verify", "--target", target, "--endpoint", &ep]);
+        assert_eq!(e, Exit::OK, "err={err} out={out}");
+        let (e, _, err) = run_cli(&["pgarbor", "--json", "replicate", "restore", "--target", target, "--endpoint", &ep, "--to", out_s]);
+        assert_eq!(e, Exit::OK, "err={err}");
+        let (e, _, err) = run_cli(&["pgarbor", "--json", "replicate", "status", "--target", target, "--endpoint", "https://s3.example.com"]);
+        assert_eq!(e, Exit::UNSUPPORTED, "err={err}");
+        assert!(err.contains("REPL-S3-TLS"), "err={err}");
+        let (e, _, err) = run_cli(&["pgarbor", "replicate", "status", "--target", out_s, "--endpoint", &ep]);
+        assert_eq!(e, Exit::USAGE, "err={err}");
     }
 }
