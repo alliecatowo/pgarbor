@@ -32,6 +32,7 @@ use crate::index_key::{index_prefix, rowid_of_entry_value};
 use crate::index_method::query_scan;
 use crate::context::SessionEnv;
 use crate::heap_space::{stored_columns, Survey};
+use crate::relsize_other_db::{load_other_database, with_loaded_database};
 use crate::rowstore::HeapCursor;
 use crate::runtime::Executor;
 use crate::tabledesc::{self, IndexDesc, TableDesc};
@@ -544,31 +545,29 @@ fn tablespace_size(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
         }
         return Ok(bytes(total));
     }
-    // PG adds up the databases whose files are in pg_default. Another database's files are not read here, so one
-    // whose own tablespace is elsewhere and that has no relation in pg_default contributes nothing and does not block.
-    if space.oid == builtin::DEFAULT_TABLESPACE {
-        let databases: Vec<(Oid, Oid)> = snap.indexes().databases.values().map(|d| (d.oid, d.tablespace)).collect();
-        for (oid, home) in databases {
-            if oid == current || oid < pgarbor_common::FIRST_NORMAL_OID {
-                continue;
-            }
-            let in_default = home == builtin::DEFAULT_TABLESPACE
-                || match crate::tablespace::committed_catalog(ex.cx, oid)? {
-                    Some(data) => pgarbor_catalog::ddl::tablespace::holds_relations_in(&data, builtin::DEFAULT_TABLESPACE),
-                    None => true,
-                };
-            if in_default {
-                return Err(PgError::unimplemented("CAT-49", "size of a tablespace that another database uses"));
-            }
+    let mut databases: Vec<(Oid, Oid)> = snap.indexes().databases.values().map(|d| (d.oid, d.tablespace)).collect();
+    databases.sort_unstable();
+    let mut total = 0u64;
+    for (oid, db_home) in databases {
+        if oid == current {
+            total += database_space_pages(ex, &snap, space.oid, db_home)?;
+            continue;
+        }
+        let loaded = load_other_database(ex, oid, db_home == space.oid, |data| {
+            pgarbor_catalog::ddl::tablespace::holds_relations_in(data, space.oid)
+        })?;
+        if let Some((tree, version, data)) = loaded {
+            total += with_loaded_database(ex, tree, version, data, |other_ex, other_snap| {
+                database_space_pages(other_ex, other_snap, space.oid, db_home)
+            })?;
         }
     }
-    if space.oid >= pgarbor_common::FIRST_NORMAL_OID {
-        let elsewhere = crate::tablespace::databases_in(ex.cx, space.oid)?;
-        if elsewhere.iter().any(|d| d.as_oid() != Some(current)) {
-            return Err(PgError::unimplemented("CAT-49", "size of a tablespace that another database uses"));
-        }
-    }
-    let mut total = if space.oid == home { database_pages(ex, &snap)? } else { 0 };
+    Ok(bytes(total))
+}
+
+/// The pages of database `snap` (whose default tablespace is `home`) that reside in `space_oid`.
+fn database_space_pages(ex: &mut Executor, snap: &CatalogSnapshot, space_oid: Oid, home: Oid) -> Result<u64> {
+    let mut total = if space_oid == home { database_pages(ex, snap)? } else { 0 };
     let data = snap.data();
     for r in data.relations.values().filter(|r| matches!(r.kind, RelKind::Table | RelKind::MatView)) {
         if r.tablespace == 0 && !data.indexes.values().any(|i| i.table == r.oid && i.tablespace != 0) {
@@ -579,16 +578,19 @@ fn tablespace_size(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
         let init = init_fork(&ex.cx.se.env, r.oid) + toast_init_fork(ex, r.oid)?;
         let table = (r.tablespace, u64::from(pages.heap) + u64::from(pages.toast_total()) + init);
         let env = &ex.cx.se.env;
-        let indexes = pages.indexes.iter().map(|(i, n)| (data.indexes.get(i).map_or(0, |i| i.tablespace), u64::from(*n) + init_fork(env, *i)));
+        let indexes = pages
+            .indexes
+            .iter()
+            .map(|(i, n)| (data.indexes.get(i).map_or(0, |i| i.tablespace), u64::from(*n) + init_fork(env, *i)));
         for (at, pages) in std::iter::once(table).chain(indexes) {
-            if space.oid == home && at != 0 {
+            if space_oid == home && at != 0 && at != space_oid {
                 total = total.saturating_sub(pages);
-            } else if at == space.oid {
+            } else if at == space_oid && space_oid != home {
                 total += pages;
             }
         }
     }
-    Ok(bytes(total))
+    Ok(total)
 }
 
 /// 42501 unless the current user may see the statistics of `object`.
@@ -616,10 +618,15 @@ fn database_size(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
         None => return Err(PgError::internal("missing database argument")),
     };
     pgarbor_catalog::ddl::schema::check_database_size_access(&snap, db.oid, ex.cx.se.env.current_user())?;
-    if db.oid != ex.cx.se.env.database() {
-        return Err(PgError::unimplemented("CAT-49", "size of a database other than the current one"));
-    }
-    Ok(bytes(database_pages(ex, &snap)?))
+    let pages = if db.oid == ex.cx.se.env.database() {
+        database_pages(ex, &snap)?
+    } else {
+        let Some((tree, version, data)) = load_other_database(ex, db.oid, true, |_| true)? else {
+            return Err(PgError::internal(format!("database {} could not be loaded", db.oid)));
+        };
+        with_loaded_database(ex, tree, version, data, database_pages)?
+    };
+    Ok(bytes(pages))
 }
 
 /// The pages of every relation of the current database, catalogs included.
