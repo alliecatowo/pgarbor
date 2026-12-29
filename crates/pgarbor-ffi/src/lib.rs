@@ -249,6 +249,41 @@ pub unsafe extern "C" fn pga_exec_params(
     }
 }
 
+/// Execute one statement with text parameters (`params[i] == NULL` is SQL NULL) and return the
+/// result in the same JSON array format as `pga_exec_json` (free with `pga_string_free`); NULL on error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pga_exec_params_json(
+    session: u64,
+    sql: *const c_char,
+    nparams: u32,
+    params: *const *const c_char,
+) -> *mut c_char {
+    if nparams > 0 && params.is_null() {
+        fail("22023", "params must not be NULL");
+        return std::ptr::null_mut();
+    }
+    let sql = match unsafe { str_arg(sql, "sql") } {
+        Ok(s) => s,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let mut ps: Vec<Option<String>> = Vec::with_capacity(nparams as usize);
+    for i in 0..nparams as usize {
+        let p = unsafe { *params.add(i) };
+        if p.is_null() {
+            ps.push(None);
+        } else {
+            match unsafe { str_arg(p, "param") } {
+                Ok(s) => ps.push(Some(s.to_string())),
+                Err(_) => return std::ptr::null_mut(),
+            }
+        }
+    }
+    match run(|| ffi::exec_params_json(session, sql, &ps)) {
+        Ok(s) => cstring(&s).into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
 /// Execute and return the results as a JSON document (free with `pga_string_free`); NULL on error.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pga_exec_json(session: u64, sql: *const c_char) -> *mut c_char {
@@ -365,5 +400,237 @@ pub extern "C" fn pga_branch_list(db: u64) -> *const c_char {
             slot.as_ref().map_or(std::ptr::null(), |c| c.as_ptr())
         }),
         Err(_) => std::ptr::null(),
+    }
+}
+
+/// Live branches and named snapshots as JSON (free with `pga_string_free`); NULL on error.
+#[unsafe(no_mangle)]
+pub extern "C" fn pga_branch_directory_json(db: u64) -> *mut c_char {
+    match run(|| ffi::branch_directory_json(db)) {
+        Ok(s) => cstring(&s).into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Create named snapshot `label` on `branch`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pga_snapshot_create(db: u64, branch: *const c_char, label: *const c_char) -> i32 {
+    let branch = match unsafe { str_arg(branch, "branch") } {
+        Ok(s) => s,
+        Err(c) => return c,
+    };
+    let label = match unsafe { str_arg(label, "label") } {
+        Ok(s) => s,
+        Err(c) => return c,
+    };
+    run(|| ffi::snapshot_create(db, branch, label)).map_or_else(|c| c, |_| 0)
+}
+
+/// Fork a new branch `name` from snapshot `label` on `branch`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pga_branch_from_snapshot(
+    db: u64,
+    name: *const c_char,
+    branch: *const c_char,
+    label: *const c_char,
+) -> i32 {
+    let name = match unsafe { str_arg(name, "name") } {
+        Ok(s) => s,
+        Err(c) => return c,
+    };
+    let branch = match unsafe { str_arg(branch, "branch") } {
+        Ok(s) => s,
+        Err(c) => return c,
+    };
+    let label = match unsafe { str_arg(label, "label") } {
+        Ok(s) => s,
+        Err(c) => return c,
+    };
+    run(|| ffi::branch_from_snapshot(db, name, branch, label)).map_or_else(|c| c, |_| 0)
+}
+
+/// Schema diff of `name` against `against_or_null` (NULL = fork point) as JSON (free with
+/// `pga_string_free`); NULL on error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pga_branch_diff_json(
+    db: u64,
+    name: *const c_char,
+    against_or_null: *const c_char,
+) -> *mut c_char {
+    let name = match unsafe { str_arg(name, "name") } {
+        Ok(s) => s,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let against = if against_or_null.is_null() {
+        None
+    } else {
+        match unsafe { str_arg(against_or_null, "against") } {
+            Ok(s) => Some(s),
+            Err(_) => return std::ptr::null_mut(),
+        }
+    };
+    match run(|| ffi::branch_diff_json(db, name, against)) {
+        Ok(s) => cstring(&s).into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Reset branch `name` to match the head of `to_branch`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pga_branch_reset(db: u64, name: *const c_char, to_branch: *const c_char) -> i32 {
+    let name = match unsafe { str_arg(name, "name") } {
+        Ok(s) => s,
+        Err(c) => return c,
+    };
+    let to_branch = match unsafe { str_arg(to_branch, "to_branch") } {
+        Ok(s) => s,
+        Err(c) => return c,
+    };
+    run(|| ffi::branch_reset(db, name, to_branch)).map_or_else(|c| c, |_| 0)
+}
+
+/// Rewind branch `name` to `to_or_null` (NULL = latest prior history point), saving the old head
+/// as `undo_backup_or_null` (NULL = generated name).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pga_branch_undo(
+    db: u64,
+    name: *const c_char,
+    to_or_null: *const c_char,
+    undo_backup_or_null: *const c_char,
+) -> i32 {
+    let name = match unsafe { str_arg(name, "name") } {
+        Ok(s) => s,
+        Err(c) => return c,
+    };
+    let to = if to_or_null.is_null() {
+        None
+    } else {
+        match unsafe { str_arg(to_or_null, "to") } {
+            Ok(s) => Some(s),
+            Err(c) => return c,
+        }
+    };
+    let undo_backup = if undo_backup_or_null.is_null() {
+        None
+    } else {
+        match unsafe { str_arg(undo_backup_or_null, "undo_backup") } {
+            Ok(s) => Some(s),
+            Err(c) => return c,
+        }
+    };
+    run(|| ffi::branch_undo(db, name, to, undo_backup)).map_or_else(|c| c, |_| 0)
+}
+
+/// Compact the database container in place.
+#[unsafe(no_mangle)]
+pub extern "C" fn pga_compact(db: u64) -> i32 {
+    run(|| ffi::compact(db)).map_or_else(|c| c, |_| 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe fn take_owned_string(p: *mut c_char) -> String {
+        assert!(!p.is_null(), "unexpected NULL string: {}", unsafe {
+            CStr::from_ptr(pga_errmsg()).to_string_lossy()
+        });
+        let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
+        unsafe { pga_string_free(p) };
+        s
+    }
+
+    #[test]
+    fn c_abi_branch_controls_params_and_compact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = cstring(&dir.path().join("ffi.pga").to_string_lossy());
+        let mut db: u64 = 0;
+        assert_eq!(unsafe { pga_open(path.as_ptr(), PGA_OPEN_CREATE, &mut db) }, 0);
+
+        let mut sess: u64 = 0;
+        assert_eq!(unsafe { pga_session_open(db, std::ptr::null(), std::ptr::null(), std::ptr::null(), &mut sess) }, 0);
+
+        // pga_exec_params_json with text parameter and NULL.
+        let sql = cstring("SELECT $1::int + 1 AS v, $2::text AS n");
+        let p0 = cstring("41");
+        let params = [p0.as_ptr(), std::ptr::null()];
+        let json = unsafe { take_owned_string(pga_exec_params_json(sess, sql.as_ptr(), 2, params.as_ptr())) };
+        assert!(json.contains("[\"42\",null]"), "json = {json}");
+        // NULL params pointer with nparams > 0 fails cleanly with 22023.
+        assert!(unsafe { pga_exec_params_json(sess, sql.as_ptr(), 1, std::ptr::null()) }.is_null());
+        assert_eq!(unsafe { CStr::from_ptr(pga_errcode()) }.to_str().unwrap(), "22023");
+
+        let setup = cstring("CREATE TABLE base_t(id int primary key); INSERT INTO base_t VALUES (1)");
+        let _ = unsafe { take_owned_string(pga_exec_json(sess, setup.as_ptr())) };
+        assert_eq!(pga_session_close(sess), 0);
+
+        // Snapshot + branch from snapshot + directory JSON.
+        let main = cstring("main");
+        let snap = cstring("s1");
+        let feat = cstring("feat");
+        let restored = cstring("from-snap");
+        assert_eq!(unsafe { pga_snapshot_create(db, main.as_ptr(), snap.as_ptr()) }, 0);
+        assert_eq!(unsafe { pga_branch_from_snapshot(db, restored.as_ptr(), main.as_ptr(), snap.as_ptr()) }, 0);
+        assert_eq!(unsafe { pga_branch_create(db, feat.as_ptr(), main.as_ptr()) }, 0);
+
+        let dir_json = unsafe { take_owned_string(pga_branch_directory_json(db)) };
+        assert!(dir_json.contains("\"label\":\"s1\""), "dir_json = {dir_json}");
+        assert!(dir_json.contains("\"name\":\"from-snap\""), "dir_json = {dir_json}");
+
+        // Modify feat and diff against main and fork point.
+        let mut fsess: u64 = 0;
+        assert_eq!(unsafe { pga_session_open(db, feat.as_ptr(), std::ptr::null(), std::ptr::null(), &mut fsess) }, 0);
+        let ddl = cstring("CREATE TABLE extra_t(x int)");
+        let _ = unsafe { take_owned_string(pga_exec_json(fsess, ddl.as_ptr())) };
+        assert_eq!(pga_session_close(fsess), 0);
+
+        let diff_fork = unsafe { take_owned_string(pga_branch_diff_json(db, feat.as_ptr(), std::ptr::null())) };
+        assert!(diff_fork.contains("\"against\":null"), "diff_fork = {diff_fork}");
+        assert!(diff_fork.contains("public.extra_t"), "diff_fork = {diff_fork}");
+
+        let diff_main = unsafe { take_owned_string(pga_branch_diff_json(db, feat.as_ptr(), main.as_ptr())) };
+        assert!(diff_main.contains("\"against\":\"main\""), "diff_main = {diff_main}");
+        assert!(diff_main.contains("public.extra_t"), "diff_main = {diff_main}");
+
+        // Undo feat back to main with explicit backup, then reset feat back to backup.
+        let backup = cstring("feat-undo-bak");
+        assert_eq!(unsafe { pga_branch_undo(db, feat.as_ptr(), main.as_ptr(), backup.as_ptr()) }, 0);
+        let after_undo = unsafe { take_owned_string(pga_branch_diff_json(db, feat.as_ptr(), main.as_ptr())) };
+        assert!(after_undo.contains("\"schema\":[]"), "after_undo = {after_undo}");
+
+        assert_eq!(unsafe { pga_branch_reset(db, feat.as_ptr(), backup.as_ptr()) }, 0);
+        let after_reset = unsafe { take_owned_string(pga_branch_diff_json(db, feat.as_ptr(), main.as_ptr())) };
+        assert!(after_reset.contains("public.extra_t"), "after_reset = {after_reset}");
+
+        // Auto-generated backup name (reverts auto-feat to its fork point).
+        let auto_feat = cstring("auto-feat");
+        assert_eq!(unsafe { pga_branch_create(db, auto_feat.as_ptr(), main.as_ptr()) }, 0);
+        let mut afsess: u64 = 0;
+        assert_eq!(unsafe { pga_session_open(db, auto_feat.as_ptr(), std::ptr::null(), std::ptr::null(), &mut afsess) }, 0);
+        let addl = cstring("CREATE TABLE auto_t(y int)");
+        let _ = unsafe { take_owned_string(pga_exec_json(afsess, addl.as_ptr())) };
+        assert_eq!(pga_session_close(afsess), 0);
+        assert_eq!(
+            unsafe { pga_branch_undo(db, auto_feat.as_ptr(), std::ptr::null(), std::ptr::null()) },
+            0,
+            "undo failed: {} {}",
+            unsafe { CStr::from_ptr(pga_errcode()).to_string_lossy() },
+            unsafe { CStr::from_ptr(pga_errmsg()).to_string_lossy() }
+        );
+        let after_auto_undo = unsafe { take_owned_string(pga_branch_diff_json(db, auto_feat.as_ptr(), main.as_ptr())) };
+        assert!(after_auto_undo.contains("\"schema\":[]"), "after_auto_undo = {after_auto_undo}");
+
+        // After reset to feat-undo-bak, feat has no prior history left, so auto-undo reports 55000.
+        assert_eq!(unsafe { pga_branch_undo(db, feat.as_ptr(), std::ptr::null(), std::ptr::null()) }, -1);
+        assert_eq!(unsafe { CStr::from_ptr(pga_errcode()) }.to_str().unwrap(), "55000");
+        assert_eq!(pga_compact(db), 0);
+
+        // NULL safety checks.
+        assert_eq!(unsafe { pga_branch_reset(db, std::ptr::null(), main.as_ptr()) }, -1);
+        assert_eq!(unsafe { CStr::from_ptr(pga_errcode()) }.to_str().unwrap(), "22023");
+        assert_eq!(unsafe { pga_snapshot_create(db, main.as_ptr(), std::ptr::null()) }, -1);
+        assert!(unsafe { pga_branch_diff_json(db, std::ptr::null(), std::ptr::null()) }.is_null());
+
+        assert_eq!(pga_close(db), 0);
     }
 }

@@ -1,32 +1,64 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import {comparison,compareRows} from './compare.mjs';
-import {spawnSync} from 'node:child_process';
+import {spawn,spawnSync} from 'node:child_process';
 import {homedir} from 'node:os';
-import {lstatSync, readFileSync} from 'node:fs';
-import {isAbsolute, join} from 'node:path';
+import {lstatSync,readFileSync} from 'node:fs';
+import {isAbsolute,join} from 'node:path';
 import {createInterface} from 'node:readline';
+import {isDeepStrictEqual} from 'node:util';
 
 const branch = {type:'string', pattern:'^[A-Za-z0-9_][A-Za-z0-9_./-]{0,127}$'};
-const tools = [
+const compareTool = {
+  name:'compare_rows',
+  description:'Compare selected columns of one public table by key, from base to branch. Up to 500 rows per branch. Counts only unless examples requested. Text values preserve large integers.',
+  annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},
+  inputSchema:{type:'object',properties:{base:branch,branch,...comparison},required:['base','branch','table','keys','columns'],additionalProperties:false}
+};
+const legacyTools = [
   ['branches','List branches in the configured PGArbor file.',{}],
   ['tables','List public tables on a branch.',{branch}],
   ['schema_diff','Compare schema with the fork point or a named base branch head. Excludes row changes.',{branch,base:branch},['branch']],
-  ['compare_rows','Compare selected columns of one public table by key, from base to branch. Up to 500 rows per branch. Counts only unless examples requested. Text values preserve large integers.',{base:branch,branch,...comparison},['base','branch','table','keys','columns']],
+  ['compare_rows',compareTool.description,{base:branch,branch,...comparison},['base','branch','table','keys','columns']],
   ['query','Run read-only SQL on a branch. Use LIMIT and explicit columns.',{branch,sql:{type:'string',minLength:1,maxLength:16384}}]
 ].map(([name,description,properties,required=Object.keys(properties)]) => ({
-  name,description,annotations:{readOnlyHint:true,openWorldHint:false},
+  name,description,
+  annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},
   inputSchema:{type:'object',properties,required,additionalProperties:false}
 }));
+const legacySchemaMap = new Map(legacyTools.map(t => [t.name, t.inputSchema]));
 
 const config = join(homedir(), '.pgarbor', 'agent-db');
 const override = process.env.PGARBOR_AGENT_DB;
 function selectedFile() {
   try {
     return override ||
-    (lstatSync(config,{throwIfNoEntry:false})?.isFile() && readFileSync(config,'utf8').trimEnd());
+      (lstatSync(config,{throwIfNoEntry:false})?.isFile() && readFileSync(config,'utf8').trimEnd());
   } catch { return undefined; }
 }
 const db = selectedFile();
+const bin = process.env.PGARBOR_BIN || 'pgarbor';
+
+const envReadOnly =
+  process.env.PGARBOR_AGENT_READONLY === '1' ||
+  process.env.PGARBOR_AGENT_READONLY === 'true';
+const envMode = (process.env.PGARBOR_AGENT_MODE || '').trim().toLowerCase();
+const readOnly = envReadOnly || envMode !== 'read-write';
+
+function isValidDbPath(file) {
+  return Boolean(file && isAbsolute(file) && file.endsWith('.pga') && lstatSync(file,{throwIfNoEntry:false})?.isFile());
+}
+
+function dbMissingMessage() {
+  return 'Set ' + (override ? 'PGARBOR_AGENT_DB' : '~/.pgarbor/agent-db') + ' to the absolute path of one regular .pga file and restart the host.';
+}
+
+function hasNativeMcp() {
+  const res = spawnSync(bin, ['mcp', '--help'], {encoding:'utf8', timeout:3000});
+  return !res.error && res.status === 0;
+}
+
+const nativeAvailable = hasNativeMcp();
+const versions = ['2025-11-25','2025-06-18','2025-03-26','2024-11-05'];
 
 function valid(value, schema) {
   if (schema.type==='integer') return Number.isInteger(value) && value>=schema.minimum && value<=schema.maximum;
@@ -36,71 +68,350 @@ function valid(value, schema) {
     value.trim().length>0 && value.length<=schema.maxLength && !value.includes('\0'));
 }
 
-function invoke({name,arguments:args={}}) {
-  const schema = tools.find(t => t.name===name)?.inputSchema;
+function validateLegacy(name, args={}) {
+  const schema = legacySchemaMap.get(name);
   if (!schema || !args || typeof args!=='object' || Array.isArray(args) ||
       Object.keys(args).some(k=>!Object.hasOwn(schema.properties,k) || !valid(args[k],schema.properties[k])) ||
       schema.required.some(k=>!Object.hasOwn(args,k)))
     throw new Error('Invalid tool or arguments. Check tools/list.');
-  if (!db || !isAbsolute(db) || !db.endsWith('.pga') || !lstatSync(db,{throwIfNoEntry:false})?.isFile())
-    throw new Error('Set ' + (override ? 'PGARBOR_AGENT_DB' : '~/.pgarbor/agent-db') + ' to the absolute path of one regular .pga file and restart the host.');
-  const deadline=performance.now()+10000;
-  const run=(command,input)=>execute(command,input,deadline);
-  if(name==='compare_rows') return compareRows(args,run);
-  const command = name==='branches' ? ['branch','list'] :
-    name==='schema_diff' ? ['branch','diff',args.branch,...(args.base?['--against',args.base]:[])] :
-    ['exec','--read-only','--branch',args.branch,'--command-stdin'];
-  const input = name==='tables' ?
-    "SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE' ORDER BY table_name" : args.sql;
-  return run(command,input);
 }
 
-function execute(command,input,deadline){
-  const timeout=Math.ceil(deadline-performance.now());
-  if(timeout<=0) throw Error('CLI exceeded 10 seconds.');
-  const result = spawnSync(process.env.PGARBOR_BIN || 'pgarbor',['--json',...command,'--db',db],
-    {input,encoding:'utf8',timeout,killSignal:'SIGKILL',maxBuffer:262144});
+function execute(command, input, deadline) {
+  const timeout = Math.ceil(deadline - performance.now());
+  if (timeout <= 0) throw Error('CLI exceeded 10 seconds.');
+  const result = spawnSync(bin, ['--json',...command,'--db',db],
+    {input, encoding:'utf8', timeout, killSignal:'SIGKILL', maxBuffer:262144});
   if (result.error) throw new Error(result.error.code==='ENOENT' ? 'Install pgarbor on PATH.' :
     'CLI failed or exceeded 10 seconds or 256 KiB. Narrow the query.');
   if (result.status!==0) throw new Error(result.stderr.trim() || 'PGArbor failed.');
   return result.stdout.trim(); // Keep int8 and numeric values as emitted by the CLI.
 }
 
-const versions=['2025-11-25','2025-06-18','2025-03-26','2024-11-05'];
-const send = value => process.stdout.write(JSON.stringify(value)+'\n');
-const response = value => ({jsonrpc:'2.0',...value});
-for await (const line of createInterface({input:process.stdin})) {
-  let req;
-  try { req=JSON.parse(line); }
-  catch { send(response({id:null,error:{code:-32700,message:'Parse error'}})); continue; }
-  if (Array.isArray(req) && req.length) {
-    const results=req.map(dispatch).filter(Boolean);
-    if (results.length) send(results);
-  } else {
-    const result=dispatch(req);
-    if (result) send(result);
+function buildNativeArgs() {
+  const args = ['mcp', db];
+  if (readOnly) args.push('--read-only');
+  if (process.env.PGARBOR_MCP_ALLOW_PROTECTED_WRITES === '1') args.push('--allow-protected-writes');
+  const protectList = (process.env.PGARBOR_MCP_PROTECT || '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean);
+  for (const name of protectList) args.push('--protect', name);
+  if (process.env.PGARBOR_MCP_AUDIT_LOG) args.push('--audit-log', process.env.PGARBOR_MCP_AUDIT_LOG);
+  return args;
+}
+
+class NativeBridge {
+  constructor() {
+    this.child = null;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.closed = false;
+  }
+
+  ensureStarted() {
+    if (this.child && !this.closed) return;
+    if (!isValidDbPath(db)) throw new Error(dbMissingMessage());
+    const child = spawn(bin, buildNativeArgs(), {stdio:['pipe','pipe','pipe']});
+    this.child = child;
+    this.closed = false;
+    const rl = createInterface({input:child.stdout});
+    rl.on('line', line => {
+      if (!line.trim()) return;
+      let msg;
+      try { msg = JSON.parse(line); } catch { return; }
+      const entry = this.pending.get(msg.id);
+      if (!entry) return;
+      this.pending.delete(msg.id);
+      clearTimeout(entry.timer);
+      entry.resolve(msg);
+    });
+    const failAll = err => {
+      this.closed = true;
+      for (const entry of this.pending.values()) {
+        clearTimeout(entry.timer);
+        entry.reject(err);
+      }
+      this.pending.clear();
+    };
+    child.on('error', err => failAll(err));
+    child.on('exit', code => failAll(new Error(`pgarbor mcp exited (${code ?? 'signal'})`)));
+  }
+
+  request(method, params, timeoutMs = 15000) {
+    this.ensureStarted();
+    const id = this.nextId++;
+    const payload = params === undefined
+      ? {jsonrpc:'2.0', id, method}
+      : {jsonrpc:'2.0', id, method, params};
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`pgarbor mcp timed out on ${method}`));
+      }, timeoutMs);
+      this.pending.set(id, {resolve, reject, timer});
+      this.child.stdin.write(JSON.stringify(payload) + '\n');
+    });
+  }
+
+  notify(method, params) {
+    if (!this.child || this.closed) return;
+    const payload = params === undefined
+      ? {jsonrpc:'2.0', method}
+      : {jsonrpc:'2.0', method, params};
+    this.child.stdin.write(JSON.stringify(payload) + '\n');
+  }
+
+  async close() {
+    if (!this.child || this.closed) return;
+    const child = this.child;
+    this.closed = true;
+    await new Promise(resolve => {
+      child.once('exit', () => resolve());
+      child.stdin.end();
+      setTimeout(() => {
+        try { child.kill('SIGTERM'); } catch {}
+        resolve();
+      }, 1000).unref();
+    });
   }
 }
 
-function dispatch(req) {
-  if (req?.jsonrpc!=='2.0'||typeof req.method!=='string') {
-    return response({id:null,error:{code:-32600,message:'Invalid request'}});
+const bridge = new NativeBridge();
+
+const quoteIdent = id => '"' + id.replaceAll('"', '""') + '"';
+function indexRows(rows, width) {
+  const map = new Map();
+  for (const row of rows) {
+    const key = row.slice(0, width);
+    const id = JSON.stringify(key);
+    if (key.includes(null) || map.has(id))
+      throw Error('Each key must be non-null and unique on both branches. Try a composite key.');
+    map.set(id, {key, values:row.slice(width)});
   }
-  const {method,id,params}=req;
-  if (id===undefined) return;
-  if (typeof id!=='string' && !Number.isSafeInteger(id))
-    return response({id:null,error:{code:-32600,message:'Invalid request ID'}});
-  switch (method) {
-    case 'initialize':
-      return response({id,result:{protocolVersion:versions.includes(params?.protocolVersion)?params.protocolVersion:versions[0],
-        serverInfo:{name:'pgarbor',version:'0.2.0'},capabilities:{tools:{}}}});
-    case 'ping': return response({id,result:{}});
-    case 'resources/list': return response({id,result:{resources:[]}});
-    case 'resources/templates/list': return response({id,result:{resourceTemplates:[]}});
-    case 'tools/list': return response({id,result:{tools}});
-    case 'tools/call':
-      try { return response({id,result:{content:[{type:'text',text:invoke(params)}]}}); }
-      catch(e) { return response({id,result:{isError:true,content:[{type:'text',text:e.message}]}}); }
-    default: return response({id,error:{code:-32601,message:'Unknown method'}});
+  return map;
+}
+
+async function callNativeTool(name, args) {
+  const resp = await bridge.request('tools/call', {name, arguments:args});
+  if (resp.error) throw new Error(resp.error.message || 'Native MCP error.');
+  const result = resp.result;
+  const text = result?.content?.[0]?.text ?? '{}';
+  if (result?.isError) throw new Error(text);
+  return JSON.parse(text);
+}
+
+async function compareRowsViaBridge({base, branch:target, table, keys, columns, examples = 0}) {
+  const limit = 500;
+  const fields = [...keys, ...columns];
+  if (base === target || new Set(fields).size !== fields.length)
+    throw Error('Choose distinct branches and non-overlapping key and value columns.');
+  const source = '"public".' + quoteIdent(table);
+  const sql =
+    'SELECT ' + fields.map(quoteIdent).join(',') + ' FROM ' + source + ' LIMIT 0;\n' +
+    'SELECT ' + fields.map(k => quoteIdent(k) + '::text AS ' + quoteIdent(k)).join(',') +
+    ' FROM ' + source + ' LIMIT ' + (limit + 1);
+  async function heads() {
+    const {branches} = await callNativeTool('pgarbor_branch_list', {});
+    return [base, target].map(name => {
+      const head = branches.find(b => b.name === name && !b.deleted);
+      if (!head?.id || !Number.isSafeInteger(head.head_seq))
+        throw Error('Cannot verify an active branch head.');
+      return {name, id:head.id, sequence:head.head_seq};
+    });
   }
+  async function project(name) {
+    const report = await callNativeTool('pgarbor_query', {branch:name, sql});
+    const [meta, data] = report.statements || [];
+    if (!meta || !data || meta.columns?.length !== fields.length || data.columns?.length !== fields.length ||
+        !fields.every((field, i) => meta.columns[i].name === field && Number.isInteger(meta.columns[i].type_oid) &&
+          data.columns[i].name === field && data.columns[i].type_oid === 25) ||
+        !Array.isArray(data.rows) || data.tag !== 'SELECT ' + data.rows.length ||
+        !data.rows.every(row => Array.isArray(row) && row.length === fields.length &&
+          row.every(v => v === null || typeof v === 'string')))
+      throw Error('Unexpected query projection. Check your CLI version and selected columns.');
+    if (data.rows.length > limit)
+      throw Error('Comparison exceeds 500 rows. Use pgarbor_query for a narrower sample.');
+    return {types:meta.columns.map(c => c.type_oid), rows:indexRows(data.rows, keys.length)};
+  }
+  const initial = await heads();
+  const left = await project(base);
+  const right = await project(target);
+  if (!isDeepStrictEqual(initial, await heads()))
+    throw Error('Branch heads changed during comparison. Close writers and retry.');
+  if (!isDeepStrictEqual(left.types, right.types))
+    throw Error('Selected column types differ. Review schema changes first.');
+  const counts = {added:0, removed:0, changed:0, unchanged:0};
+  const samples = {added:[], removed:[], changed:[]};
+  const record = (kind, item) => {
+    counts[kind]++;
+    if (samples[kind].length < examples) samples[kind].push(item);
+  };
+  for (const id of [...new Set([...left.rows.keys(), ...right.rows.keys()])].sort()) {
+    const a = left.rows.get(id), b = right.rows.get(id);
+    if (!a) record('added', {key:b.key, after:b.values});
+    else if (!b) record('removed', {key:a.key, before:a.values});
+    else if (!isDeepStrictEqual(a.values, b.values)) record('changed', {key:a.key, before:a.values, after:b.values});
+    else counts.unchanged++;
+  }
+  const output = JSON.stringify({
+    base:initial[0], branch:initial[1], schema:'public', table, keys, columns,
+    beforeRows:left.rows.size, afterRows:right.rows.size, counts,
+    ...(examples ? {samples, examplesPerKind:examples} : {})
+  });
+  if (Buffer.byteLength(output) > 262144)
+    throw Error('Comparison output exceeds 256 KiB. Request fewer examples.');
+  return output;
+}
+
+function fallbackInvoke({name, arguments:args={}}) {
+  validateLegacy(name, args);
+  if (!isValidDbPath(db)) throw new Error(dbMissingMessage());
+  const deadline = performance.now() + 10000;
+  const run = (command, input) => execute(command, input, deadline);
+  if (name === 'compare_rows') return compareRows(args, run);
+  const command = name==='branches' ? ['branch','list'] :
+    name==='schema_diff' ? ['branch','diff',args.branch,...(args.base?['--against',args.base]:[])] :
+    ['exec','--read-only','--branch',args.branch,'--command-stdin'];
+  const input = name==='tables' ?
+    "SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE' ORDER BY table_name" : args.sql;
+  return run(command, input);
+}
+
+const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+const response = value => ({jsonrpc:'2.0', ...value});
+
+async function dispatch(req) {
+  if (req?.jsonrpc !== '2.0' || typeof req.method !== 'string') {
+    return response({id:null, error:{code:-32600, message:'Invalid request'}});
+  }
+  const {method, id, params} = req;
+  if (id === undefined) {
+    if (nativeAvailable && isValidDbPath(db)) bridge.notify(method, params);
+    return undefined;
+  }
+  if (typeof id !== 'string' && !Number.isSafeInteger(id))
+    return response({id:null, error:{code:-32600, message:'Invalid request ID'}});
+
+  if (method === 'ping') return response({id, result:{}});
+
+  if (!nativeAvailable || !isValidDbPath(db)) {
+    switch (method) {
+      case 'initialize':
+        return response({id, result:{
+          protocolVersion: versions.includes(params?.protocolVersion) ? params.protocolVersion : versions[0],
+          serverInfo:{name:'pgarbor', version:'0.3.0'},
+          capabilities:{
+            tools:{},
+            resources:{subscribe:false, listChanged:false},
+            prompts:{listChanged:false}
+          }
+        }});
+      case 'resources/list': return response({id, result:{resources:[]}});
+      case 'resources/templates/list': return response({id, result:{resourceTemplates:[]}});
+      case 'prompts/list': return response({id, result:{prompts:[]}});
+      case 'tools/list': return response({id, result:{tools:legacyTools}});
+      case 'tools/call':
+        try { return response({id, result:{content:[{type:'text', text:fallbackInvoke(params)}]}}); }
+        catch (e) { return response({id, result:{isError:true, content:[{type:'text', text:e.message}]}}); }
+      default: return response({id, error:{code:-32601, message:'Unknown method'}});
+    }
+  }
+
+  try {
+    if (method === 'initialize') {
+      const resp = await bridge.request('initialize', params);
+      if (resp.error) return response({id, error:resp.error});
+      return response({id, result:resp.result});
+    }
+    if (method === 'tools/list') {
+      const resp = await bridge.request('tools/list', params);
+      if (resp.error) return response({id, error:resp.error});
+      const nativeList = Array.isArray(resp.result?.tools) ? resp.result.tools : [];
+      return response({id, result:{tools:[...nativeList, compareTool]}});
+    }
+    if (method === 'resources/list' || method === 'resources/templates/list' ||
+        method === 'resources/read' || method === 'prompts/list' || method === 'prompts/get') {
+      const resp = await bridge.request(method, params);
+      if (resp.error) {
+        if (resp.error.code === -32601 && method === 'resources/list') return response({id, result:{resources:[]}});
+        if (resp.error.code === -32601 && method === 'resources/templates/list') return response({id, result:{resourceTemplates:[]}});
+        if (resp.error.code === -32601 && method === 'prompts/list') return response({id, result:{prompts:[]}});
+        return response({id, error:resp.error});
+      }
+      return response({id, result:resp.result});
+    }
+    if (method === 'tools/call') {
+      const name = params?.name;
+      const args = params?.arguments ?? {};
+      if (name === 'compare_rows') {
+        validateLegacy('compare_rows', args);
+        if (readOnly) {
+          const deadline = performance.now() + 10000;
+          const out = compareRows(args, (cmd, input) => execute(cmd, input, deadline));
+          return response({id, result:{content:[{type:'text', text:out}]}});
+        }
+        const out = await compareRowsViaBridge(args);
+        return response({id, result:{content:[{type:'text', text:out}]}});
+      }
+      if (legacySchemaMap.has(name)) {
+        validateLegacy(name, args);
+        if (name === 'branches') {
+          const resp = await bridge.request('tools/call', {name:'pgarbor_branch_list', arguments:{}});
+          return resp.error ? response({id, error:resp.error}) : response({id, result:resp.result});
+        }
+        if (name === 'tables') {
+          const sql = "SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE' ORDER BY table_name";
+          const resp = await bridge.request('tools/call', {name:'pgarbor_query', arguments:{branch:args.branch, sql}});
+          return resp.error ? response({id, error:resp.error}) : response({id, result:resp.result});
+        }
+        if (name === 'schema_diff') {
+          if (readOnly) {
+            const deadline = performance.now() + 10000;
+            const out = execute(['branch','diff',args.branch,...(args.base?['--against',args.base]:[])], undefined, deadline);
+            return response({id, result:{content:[{type:'text', text:out}]}});
+          }
+          if (args.base) {
+            const resp = await bridge.request('tools/call', {name:'pgarbor_branch_diff', arguments:{from:args.base, to:args.branch}});
+            return resp.error ? response({id, error:resp.error}) : response({id, result:resp.result});
+          }
+          const status = await callNativeTool('pgarbor_branch_status', {branch:args.branch});
+          return response({id, result:{content:[{type:'text', text:JSON.stringify(status.diff_summary ?? {})}]}});
+        }
+        if (name === 'query') {
+          const resp = await bridge.request('tools/call', {name:'pgarbor_query', arguments:{branch:args.branch, sql:args.sql}});
+          return resp.error ? response({id, error:resp.error}) : response({id, result:resp.result});
+        }
+      }
+      const resp = await bridge.request('tools/call', params);
+      return resp.error ? response({id, error:resp.error}) : response({id, result:resp.result});
+    }
+    const resp = await bridge.request(method, params);
+    return resp.error ? response({id, error:resp.error}) : response({id, result:resp.result});
+  } catch (e) {
+    if (method === 'tools/call') {
+      return response({id, result:{isError:true, content:[{type:'text', text:e.message}]}});
+    }
+    return response({id, error:{code:-32603, message:e.message}});
+  }
+}
+
+try {
+  for await (const line of createInterface({input:process.stdin})) {
+    let req;
+    try { req = JSON.parse(line); }
+    catch { send(response({id:null, error:{code:-32700, message:'Parse error'}})); continue; }
+    if (Array.isArray(req) && req.length) {
+      const results = [];
+      for (const item of req) {
+        const res = await dispatch(item);
+        if (res) results.push(res);
+      }
+      if (results.length) send(results);
+    } else {
+      const result = await dispatch(req);
+      if (result) send(result);
+    }
+  }
+} finally {
+  await bridge.close();
 }

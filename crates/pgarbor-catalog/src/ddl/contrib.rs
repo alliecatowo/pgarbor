@@ -483,6 +483,7 @@ pub(crate) static CONTROLS: &[Control] = &[
         name: "intagg",
         versions: &["1.1"],
         comment: "integer aggregator and enumerator (obsolete)",
+        trusted: false,
         scripts: scripts::intagg::SCRIPTS,
         sql: scripts::intagg::SQL,
         ..NOTHING
@@ -1484,5 +1485,145 @@ impl<'a> CatalogTxn<'a> {
             def: TypeDef::Base(Box::new(base)),
             ..shell
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CONTROLS;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    /// Pinned `trusted` flags from PostgreSQL 18.7 `contrib/**/*.control` and
+    /// `src/pl/plpgsql/src/plpgsql.control` (missing `trusted = true` defaults to `false`).
+    const PG18_TRUSTED: &[(&str, bool)] = &[
+        ("amcheck", false),
+        ("autoinc", false),
+        ("bloom", false),
+        ("btree_gin", true),
+        ("btree_gist", true),
+        ("citext", true),
+        ("cube", true),
+        ("dblink", false),
+        ("dict_int", true),
+        ("dict_xsyn", false),
+        ("earthdistance", false),
+        ("file_fdw", false),
+        ("fuzzystrmatch", true),
+        ("hstore", true),
+        ("insert_username", false),
+        ("intagg", false),
+        ("intarray", true),
+        ("isn", true),
+        ("lo", true),
+        ("ltree", true),
+        ("moddatetime", false),
+        ("pageinspect", false),
+        ("pg_buffercache", false),
+        ("pg_freespacemap", false),
+        ("pg_logicalinspect", false),
+        ("pg_prewarm", false),
+        ("pg_stat_statements", false),
+        ("pg_surgery", false),
+        ("pg_trgm", true),
+        ("pg_visibility", false),
+        ("pg_walinspect", false),
+        ("pgcrypto", true),
+        ("pgrowlocks", false),
+        ("pgstattuple", false),
+        ("plpgsql", true),
+        ("postgres_fdw", false),
+        ("refint", false),
+        ("seg", true),
+        ("sslinfo", false),
+        ("tablefunc", true),
+        ("tcn", true),
+        ("tsm_system_rows", true),
+        ("tsm_system_time", true),
+        ("unaccent", true),
+        ("uuid-ossp", true),
+        ("xml2", false),
+    ];
+
+    /// Bundled third-party extensions not shipped in PostgreSQL 18.7 core/contrib.
+    const EXTERNAL_EXTENSIONS: &[(&str, bool)] = &[
+        ("pg_cron", false),
+        ("pg_jsonschema", true),
+        ("pg_net", false),
+        ("pgjwt", true),
+        ("supabase_vault", true),
+        ("vector", true),
+    ];
+
+    fn parse_control_trusted(path: &Path) -> bool {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => panic!("cannot read {}: {e}", path.display()),
+        };
+        let mut trusted = false;
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            if let Some(val) = line.strip_prefix("trusted")
+                && let Some(val) = val.trim_start().strip_prefix('=')
+            {
+                trusted = val.trim() == "true";
+            }
+        }
+        trusted
+    }
+
+    fn collect_controls(dir: &Path, out: &mut BTreeMap<String, bool>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_controls(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("control")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            {
+                out.insert(stem.to_string(), parse_control_trusted(&path));
+            }
+        }
+    }
+
+    #[test]
+    fn contrib_trusted_flags_match_pg18() {
+        let mut expected: BTreeMap<&str, bool> = BTreeMap::new();
+        for &(name, trusted) in PG18_TRUSTED.iter().chain(EXTERNAL_EXTENSIONS.iter()) {
+            assert!(expected.insert(name, trusted).is_none(), "duplicate extension entry: {name}");
+        }
+        assert_eq!(CONTROLS.len(), 52, "expected 52 bundled extensions");
+        assert_eq!(CONTROLS.len(), expected.len(), "every extension must be classified");
+
+        for ctrl in CONTROLS {
+            let &want = expected
+                .get(ctrl.name)
+                .unwrap_or_else(|| panic!("extension {} missing from parity table", ctrl.name));
+            assert_eq!(
+                ctrl.trusted, want,
+                "extension {} trusted flag mismatch: got {}, expected {}",
+                ctrl.name, ctrl.trusted, want
+            );
+        }
+
+        // Cross-check directly against the local PostgreSQL 18.7 source tree when present.
+        let pg_root = Path::new("/Users/allie/Develop/pgarbor/.claude/swarm/downloads/pg187/postgresql-18.7");
+        if pg_root.is_dir() {
+            let mut from_pg = BTreeMap::new();
+            collect_controls(&pg_root.join("contrib"), &mut from_pg);
+            let plpgsql_ctrl = pg_root.join("src/pl/plpgsql/src/plpgsql.control");
+            if plpgsql_ctrl.is_file() {
+                from_pg.insert("plpgsql".to_string(), parse_control_trusted(&plpgsql_ctrl));
+            }
+            for &(name, pinned_trusted) in PG18_TRUSTED {
+                let &pg_trusted = from_pg
+                    .get(name)
+                    .unwrap_or_else(|| panic!("PG 18.7 control file missing for {name}"));
+                assert_eq!(
+                    pg_trusted, pinned_trusted,
+                    "pinned table disagrees with PG 18.7 control file for {name}"
+                );
+            }
+        }
     }
 }

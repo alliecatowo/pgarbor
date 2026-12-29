@@ -194,29 +194,41 @@ pub fn for_git(ctx: &mut Ctx, args: &BranchForGitArgs) -> CliResult<Exit> {
     let branch_name = sanitize_git_branch(&args.prefix, &git_branch)?;
     let path = paths::resolve_db(None, args.db.db.as_deref())?;
     let spec = if args.create { open::OpenSpec::existing() } else { open::OpenSpec::read_only() };
-    let db = open::open_database(&path, &spec)?;
-    let res = (|| -> CliResult<(bool, bool, Option<String>)> {
-        let branches = db.list_branches(false)?;
-        if branches.iter().any(|b| b.name == branch_name) {
-            return Ok((true, false, None));
+    let (exists, created, from_branch) = match open::open_database(&path, &spec) {
+        Ok(db) => {
+            let res = (|| -> CliResult<(bool, bool, Option<String>)> {
+                let branches = db.list_branches(false)?;
+                if branches.iter().any(|b| b.name == branch_name) {
+                    return Ok((true, false, None));
+                }
+                if !args.create {
+                    return Ok((false, false, None));
+                }
+                let from = match args.from.as_deref() {
+                    Some(name) => name.to_string(),
+                    None => branches
+                        .iter()
+                        .find(|b| b.is_default)
+                        .map(|b| b.name.clone())
+                        .ok_or_else(|| CliError::usage("database has no default branch: pass --from"))?,
+                };
+                db.create_branch(&branch_name, &from)?;
+                Ok((true, true, Some(from)))
+            })();
+            let close_res = db.close();
+            let outcome = res?;
+            close_res.map_err(CliError::from)?;
+            outcome
         }
-        if !args.create {
-            return Ok((false, false, None));
+        Err(locked) if locked.exit == Exit::LOCKED => {
+            let has_control = serve_registry::read_info(&path)?.is_some_and(|info| info.control.is_some());
+            if !has_control {
+                return Err(locked);
+            }
+            for_git_via_control(&args.db, &branch_name, args.from.as_deref(), args.create)?
         }
-        let from = match args.from.as_deref() {
-            Some(name) => name.to_string(),
-            None => branches
-                .iter()
-                .find(|b| b.is_default)
-                .map(|b| b.name.clone())
-                .ok_or_else(|| CliError::usage("database has no default branch: pass --from"))?,
-        };
-        db.create_branch(&branch_name, &from)?;
-        Ok((true, true, Some(from)))
-    })();
-    let close_res = db.close();
-    let (exists, created, from_branch) = res?;
-    close_res.map_err(CliError::from)?;
+        Err(other) => return Err(other),
+    };
 
     let (database_url, live) = build_routed_url_hint(&path, &branch_name);
     if ctx.json {
@@ -242,6 +254,80 @@ pub fn for_git(ctx: &mut Ctx, args: &BranchForGitArgs) -> CliResult<Exit> {
         ctx.out_line(&format!("DATABASE_URL={database_url}"));
     }
     Ok(Exit::OK)
+}
+
+#[derive(Clone, Default)]
+struct CaptureBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CaptureBuf {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|_| std::io::Error::other("capture buffer poisoned"))?
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn for_git_via_control(
+    db_flag: &DbFlag,
+    branch_name: &str,
+    explicit_from: Option<&str>,
+    create: bool,
+) -> CliResult<(bool, bool, Option<String>)> {
+    use crate::branch_ops::{self, BranchOp};
+
+    let list_out = CaptureBuf::default();
+    let list_err = CaptureBuf::default();
+    let mut list_ctx = Ctx::with_sinks(true, Box::new(list_out.clone()), Box::new(list_err));
+    branch_ops::run(
+        &mut list_ctx,
+        db_flag,
+        BranchOp::List { all: false, space: false, tree: false },
+    )?;
+    let list_bytes = list_out.0.lock().map(|b| b.clone()).unwrap_or_default();
+    let list_json: serde_json::Value = serde_json::from_slice(&list_bytes)
+        .map_err(|e| CliError::internal(format!("could not parse served branch list: {e}")))?;
+    let branches = list_json
+        .get("branches")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| CliError::internal("served branch list missing branches array"))?;
+    if branches
+        .iter()
+        .any(|b| b.get("name").and_then(serde_json::Value::as_str) == Some(branch_name))
+    {
+        return Ok((true, false, None));
+    }
+    if !create {
+        return Ok((false, false, None));
+    }
+    let from = match explicit_from {
+        Some(name) => name.to_string(),
+        None => branches
+            .iter()
+            .find(|b| b.get("is_default").and_then(serde_json::Value::as_bool) == Some(true))
+            .and_then(|b| b.get("name").and_then(serde_json::Value::as_str))
+            .map(str::to_string)
+            .ok_or_else(|| CliError::usage("database has no default branch: pass --from"))?,
+    };
+    let create_out = CaptureBuf::default();
+    let create_err = CaptureBuf::default();
+    let mut create_ctx = Ctx::with_sinks(true, Box::new(create_out), Box::new(create_err));
+    branch_ops::run(
+        &mut create_ctx,
+        db_flag,
+        BranchOp::Create {
+            name: branch_name.to_string(),
+            from: Some(from.clone()),
+            snapshot: None,
+            copy_snapshots: false,
+        },
+    )?;
+    Ok((true, true, Some(from)))
 }
 
 fn detect_git_branch() -> CliResult<String> {
@@ -459,5 +545,76 @@ mod tests {
         assert!(sanitize_git_branch("git/", "HEAD").is_err());
         assert!(sanitize_git_branch("git/", "").is_err());
         assert!(sanitize_git_branch("git/", "///---").is_err());
+    }
+
+    #[test]
+    fn for_git_routes_through_control_socket_when_served() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("served.pga");
+        let db = pgarbor::Database::create(&path, pgarbor::OpenOptions::default()).expect("create");
+        let main = db.list_branches(false).expect("branches").remove(0);
+        let info = crate::reports::ServeInfo {
+            format: crate::serve_registry::INFO_FORMAT.into(),
+            pid: std::process::id(),
+            db_path: std::fs::canonicalize(&path).expect("canon").display().to_string(),
+            db_uuid: db.engine().container().db_uuid().to_hyphenated(),
+            started_unix_ms: 0,
+            listeners: vec![crate::reports::ListenerInfo {
+                branch: main.name.clone(),
+                branch_id: Some(main.id.clone()),
+                host: "127.0.0.1".into(),
+                port: 5432,
+                socket_dir: None,
+                on_demand: false,
+            }],
+            control: None,
+            branch_routing: true,
+            auto_branch: false,
+        };
+        crate::serve_registry::write_info(&path, &info).expect("write info");
+        let control = crate::control::ControlServer::start(
+            db.clone(),
+            crate::control::ControlConfig {
+                db_path: path.clone(),
+                primary_branch: main.name.clone(),
+                primary_branch_id: BranchId::parse(&main.id).expect("id"),
+                primary_host: "127.0.0.1".into(),
+                primary_port: 5432,
+                template: pgarbor_wire::ServerConfig::loopback("main"),
+            },
+        )
+        .expect("start control");
+
+        let args = BranchForGitArgs {
+            from: None,
+            prefix: "git/".into(),
+            create: true,
+            git_branch: Some("feat/served-create".into()),
+            db: DbFlag { db: Some(path.clone()) },
+        };
+        let out = CaptureBuf::default();
+        let err = CaptureBuf::default();
+        let mut ctx = Ctx::with_sinks(true, Box::new(out.clone()), Box::new(err));
+        let exit = for_git(&mut ctx, &args).expect("for_git via control socket");
+        assert_eq!(exit, Exit::OK);
+        let json: serde_json::Value =
+            serde_json::from_slice(&out.0.lock().expect("lock")).expect("json output");
+        assert_eq!(json["branch"], "git/feat/served-create");
+        assert_eq!(json["created"], true);
+        assert_eq!(json["exists"], true);
+        assert!(db.list_branches(false).expect("list").iter().any(|b| b.name == "git/feat/served-create"));
+
+        // Running again sees the existing branch without failing.
+        let out2 = CaptureBuf::default();
+        let mut ctx2 = Ctx::with_sinks(true, Box::new(out2.clone()), Box::new(CaptureBuf::default()));
+        for_git(&mut ctx2, &args).expect("second for_git");
+        let json2: serde_json::Value =
+            serde_json::from_slice(&out2.0.lock().expect("lock")).expect("json2");
+        assert_eq!(json2["created"], false);
+        assert_eq!(json2["exists"], true);
+
+        control.stop().expect("stop control");
+        let _ = crate::serve_registry::remove_info(&path);
+        db.close().expect("close");
     }
 }

@@ -71,13 +71,27 @@ _pgarbor_complete_files() {
 fn bash(script: &str) -> String {
     let mut out = String::with_capacity(script.len() + BASH_HELPERS.len());
     let mut previous = "";
+    let mut section = "";
     for line in script.lines() {
         let trimmed = line.trim();
         let indent = &line[..line.len() - line.trim_start().len()];
+        if trimmed.starts_with("pgarbor__") && trimmed.ends_with(')') {
+            section = trimmed.trim_end_matches(')');
+        }
+        let branch_pos_section = matches!(
+            section,
+            "pgarbor__branch__diff" | "pgarbor__branch__reset" | "pgarbor__branch__delete"
+        );
         let generic = trimmed == "COMPREPLY=($(compgen -f \"${cur}\"))";
         if generic && previous == "--db)" {
             out.push_str(&format!("{indent}_pgarbor_complete_files \"${{cur}}\"\n"));
-        } else if generic && matches!(previous, "--branch|-b)" | "--from)" | "--to-branch)") {
+        } else if generic
+            && matches!(previous, "--branch|-b)" | "--from)" | "--to-branch)" | "--against)")
+        {
+            out.push_str(&format!("{indent}COMPREPLY=($(compgen -W \"$(_pgarbor_branch_names)\" -- \"${{cur}}\"))\n"));
+        } else if branch_pos_section && trimmed == "if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then" {
+            out.push_str(&format!("{indent}if [[ ${{cur}} == -* ]] ; then\n"));
+        } else if branch_pos_section && trimmed == "COMPREPLY=( $(compgen -W \"${opts}\" -- \"${cur}\") )" && previous == "esac" {
             out.push_str(&format!("{indent}COMPREPLY=($(compgen -W \"$(_pgarbor_branch_names)\" -- \"${{cur}}\"))\n"));
         } else if trimmed == "--branch)" {
             out.push_str(&format!("{indent}--branch|-b)\n"));
@@ -118,9 +132,20 @@ _pgarbor_files() {
 /// Point the zsh value arguments at the helpers above.
 fn zsh(script: &str) -> String {
     let mut out = String::with_capacity(script.len() + ZSH_HELPERS.len());
+    let mut in_branch_pos_sub = false;
     for line in script.lines() {
-        let branch_option = ["'--branch=", "'-b+[", "'--from=", "'--to-branch="].iter().any(|p| line.starts_with(*p));
-        let line = if branch_option {
+        if matches!(line, "(delete)" | "(reset)" | "(diff)") {
+            in_branch_pos_sub = true;
+        } else if line == ";;" {
+            in_branch_pos_sub = false;
+        }
+        let branch_option = line.contains("--branch=")
+            || line.starts_with("'-b+[")
+            || line.contains("--from=")
+            || line.contains("--to-branch=")
+            || line.contains("--against=");
+        let branch_positional = in_branch_pos_sub && line.starts_with("':name -- ");
+        let line = if branch_option || branch_positional {
             line.replacen(":_default' \\", ":_pgarbor_branches' \\", 1)
         } else if line.starts_with("'--db=") {
             line.replacen(":_files' \\", ":_pgarbor_files' \\", 1)
@@ -158,9 +183,20 @@ function __pgarbor_db_args
     end
 end
 
+function __pgarbor_wants_branch_arg
+    set -l tokens (commandline -opc)
+    set -l prev $tokens[-1]
+    if contains -- $prev --db --snapshot --to-snapshot --at --undo-name --recovery-snapshot --color
+        return 1
+    end
+    return 0
+end
+
 complete -c pgarbor -l branch -s b -r -f -a '(command pgarbor complete-values branches (__pgarbor_db_args) 2>/dev/null)'
 complete -c pgarbor -l from -r -f -a '(command pgarbor complete-values branches (__pgarbor_db_args) 2>/dev/null)'
 complete -c pgarbor -l to-branch -r -f -a '(command pgarbor complete-values branches (__pgarbor_db_args) 2>/dev/null)'
+complete -c pgarbor -l against -r -f -a '(command pgarbor complete-values branches (__pgarbor_db_args) 2>/dev/null)'
+complete -c pgarbor -n "__fish_pgarbor_using_subcommand branch; and __fish_seen_subcommand_from diff reset delete; and __pgarbor_wants_branch_arg" -f -a '(command pgarbor complete-values branches (__pgarbor_db_args) 2>/dev/null)'
 complete -c pgarbor -l db -r -f -a '(command pgarbor complete-values files (commandline -ct) 2>/dev/null)'
 "##;
 
@@ -189,8 +225,15 @@ Register-ArgumentCompleter -Native -CommandName 'pgarbor' -ScriptBlock {
             $db = @('--db', $typed[$i].Substring(5))
         }
     }
+    $words = @()
+    for ($i = 1; $i -lt $typed.Count; $i++) {
+        if ($typed[$i] -in '--db', '--color') { $i++; continue }
+        if ($typed[$i].StartsWith('-')) { continue }
+        $words += $typed[$i]
+    }
+    $isBranchPos = ($words.Count -ge 2 -and $words[0] -eq 'branch' -and $words[1] -in 'diff', 'reset', 'delete' -and -not $wordToComplete.StartsWith('-') -and $previous -notin '--db', '--snapshot', '--to-snapshot', '--at', '--undo-name', '--recovery-snapshot', '--color')
     $values = @()
-    if ($previous -in '-b', '--branch', '--from', '--to-branch') {
+    if ($previous -in '-b', '--branch', '--from', '--to-branch', '--against' -or $isBranchPos) {
         $values = @(& pgarbor complete-values branches @db 2>$null)
     } elseif ($previous -eq '--db') {
         $values = @(& pgarbor complete-values files $wordToComplete 2>$null)
@@ -286,5 +329,50 @@ mod tests {
             assert!(text.contains("complete-values"), "{shell:?}");
             assert!(text.contains("pgarbor"), "{shell:?}");
         }
+    }
+
+    #[test]
+    fn generated_scripts_complete_branch_names_for_diff_reset_delete_against_mcp_and_open() {
+        let bash = String::from_utf8(script(ShellName::Bash).expect("bash")).expect("utf8");
+        assert!(bash.contains("--against)\n                    COMPREPLY=($(compgen -W \"$(_pgarbor_branch_names)\""), "bash --against");
+        assert!(bash.contains("--to-branch)\n                    COMPREPLY=($(compgen -W \"$(_pgarbor_branch_names)\""), "bash --to-branch");
+        for section in ["pgarbor__branch__diff)", "pgarbor__branch__reset)", "pgarbor__branch__delete)"] {
+            let start = bash.find(section).unwrap_or_else(|| panic!("missing {section}"));
+            let block = &bash[start..bash.len().min(start + 1600)];
+            assert!(block.contains("if [[ ${cur} == -* ]] ; then"), "{section} should allow positional branch names");
+            assert!(block.contains("COMPREPLY=($(compgen -W \"$(_pgarbor_branch_names)\" -- \"${cur}\"))"), "{section} missing branch completion");
+        }
+        for section in ["pgarbor__mcp)", "pgarbor__open)"] {
+            let start = bash.find(section).unwrap_or_else(|| panic!("missing {section}"));
+            let block = &bash[start..bash.len().min(start + 600)];
+            assert!(block.contains("--branch|-b)\n                    COMPREPLY=($(compgen -W \"$(_pgarbor_branch_names)\""), "{section} missing --branch completion");
+        }
+
+        let zsh = String::from_utf8(script(ShellName::Zsh).expect("zsh")).expect("utf8");
+        assert!(zsh.contains("'(--snapshot)--against=[Compare with the head of this branch instead of the fork point]:BRANCH:_pgarbor_branches'"), "zsh --against");
+        assert!(zsh.contains("'--to-branch=[Reset to the head of this branch]:BRANCH:_pgarbor_branches'"), "zsh --to-branch");
+        assert!(zsh.contains("':name -- Branch to delete:_pgarbor_branches'"), "zsh branch delete");
+        assert!(zsh.contains("':name -- Branch to reset:_pgarbor_branches'"), "zsh branch reset");
+        assert!(zsh.contains("':name -- Branch whose schema changes to show:_pgarbor_branches'"), "zsh branch diff");
+        for line in zsh.lines() {
+            if line.contains("--branch=[") || line.starts_with("'-b+[") {
+                assert!(
+                    line.contains(":_pgarbor_branches'"),
+                    "zsh branch flag missing _pgarbor_branches: {line}"
+                );
+            }
+        }
+
+        let fish = String::from_utf8(script(ShellName::Fish).expect("fish")).expect("utf8");
+        assert!(fish.contains("-l against"), "fish --against");
+        assert!(fish.contains("-l to-branch"), "fish --to-branch");
+        assert!(fish.contains("-l branch -s b"), "fish --branch");
+        assert!(fish.contains("__fish_seen_subcommand_from diff reset delete"), "fish branch diff/reset/delete");
+
+        let ps = String::from_utf8(script(ShellName::PowerShell).expect("ps")).expect("utf8");
+        assert!(ps.contains("'--against'"), "ps --against");
+        assert!(ps.contains("'--to-branch'"), "ps --to-branch");
+        assert!(ps.contains("'--branch'"), "ps --branch");
+        assert!(ps.contains("'diff', 'reset', 'delete'"), "ps branch diff/reset/delete");
     }
 }

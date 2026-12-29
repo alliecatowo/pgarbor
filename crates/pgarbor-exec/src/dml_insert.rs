@@ -553,11 +553,132 @@ fn estimate_plain_row_bytes(
             i += step;
             count += 1;
         }
-        // Use the sampled max (rounded up slightly) so monotonically growing strings like
-        // 'v1'..'v50000' never force a buffer reallocation near the end of the batch.
+        // Always include the last row so monotonically growing strings never force a late realloc.
+        if let Some(last) = input_rows.last() {
+            let mut row_t = 0usize;
+            for &idx in &text_cols {
+                if let Some(Datum::Text(s)) = last.get(idx) {
+                    row_t += 2 + s.len();
+                } else {
+                    row_t += 1;
+                }
+            }
+            if row_t > max_text {
+                max_text = row_t;
+            }
+        }
         base += max_text + 1;
     }
     base.max(16)
+}
+
+/// Specialized straight-line encoder for 2-column `(InputInt4(0), InputText(1))` batches.
+/// Uses a single preloaded stack buffer per row (`row_hdr + [0x01, 0x02]`), one `extend_from_slice`
+/// into `vals` per row, chunked interrupt checks, and zero inner column-dispatch loops.
+/// For `slen <= 126`, tuple length `<= 135 < toast::MAYBE_LONG (254)` and physical row size
+/// `<= hdr_with_null + 131 << 2032`, so both checks hold unconditionally.
+#[inline]
+fn try_encode_int4_text_vals(
+    ex: &Executor,
+    input_rows: &[Vec<Datum>],
+    row_hdr: &[u8],
+    hdr_no_null: usize,
+    hdr_with_null: usize,
+) -> Result<Option<(Vec<u32>, Vec<u32>, Vec<u8>)>> {
+    if row_hdr.len() > 30 {
+        return Ok(None);
+    }
+    let n = input_rows.len();
+    let prefix_len = row_hdr.len() + 2;
+    let max_row_bytes = prefix_len + 7 + 126;
+    if n.checked_mul(max_row_bytes).is_none_or(|b| b > u32::MAX as usize) {
+        return Ok(None);
+    }
+    let mut max_text = 0usize;
+    if !input_rows.is_empty() {
+        let samples = n.min(32);
+        let step = (n / samples).max(1);
+        let mut i = 0usize;
+        for _ in 0..samples {
+            if let Some(Datum::Text(s)) = input_rows[i].get(1) {
+                max_text = max_text.max(s.len());
+            }
+            i += step;
+        }
+        if let Some(last) = input_rows.last().and_then(|r| r.get(1)) {
+            if let Datum::Text(s) = last {
+                max_text = max_text.max(s.len());
+            }
+        }
+    }
+    let est_row_bytes = (prefix_len + 7 + max_text + 1).max(16);
+    let mut sizes = Vec::with_capacity(n);
+    let mut offsets = Vec::with_capacity(n + 1);
+    let mut vals = Vec::with_capacity(n.saturating_mul(est_row_bytes));
+    offsets.push(0u32);
+
+    let mut row_buf = [0u8; 256];
+    row_buf[..row_hdr.len()].copy_from_slice(row_hdr);
+    row_buf[row_hdr.len()] = 0x01;
+    row_buf[row_hdr.len() + 1] = 0x02;
+
+    let size_no_null_base = (hdr_no_null + 5) as u32;
+    let size_null_text_base = (hdr_with_null + 1) as u32;
+    let size_int4_null = (hdr_with_null + 4) as u32;
+    let size_both_null = hdr_with_null as u32;
+
+    for chunk in input_rows.chunks(1024) {
+        ex.check_interrupts()?;
+        for input in chunk {
+            let [d0, d1] = input.as_slice() else {
+                return Ok(None);
+            };
+            match (d0, d1) {
+                (Datum::Int4(v), Datum::Text(s)) if s.len() <= 126 => {
+                    let slen = s.len();
+                    let p = prefix_len;
+                    row_buf[p] = 0x04;
+                    row_buf[p + 1..p + 5].copy_from_slice(&v.to_le_bytes());
+                    row_buf[p + 5] = 0x09;
+                    row_buf[p + 6] = slen as u8;
+                    row_buf[p + 7..p + 7 + slen].copy_from_slice(s.as_bytes());
+                    vals.extend_from_slice(&row_buf[..p + 7 + slen]);
+                    sizes.push(size_no_null_base + slen as u32);
+                    offsets.push(vals.len() as u32);
+                }
+                (Datum::Int4(v), Datum::Null) => {
+                    let p = prefix_len;
+                    row_buf[p] = 0x04;
+                    row_buf[p + 1..p + 5].copy_from_slice(&v.to_le_bytes());
+                    row_buf[p + 5] = 0x00;
+                    vals.extend_from_slice(&row_buf[..p + 6]);
+                    sizes.push(size_int4_null);
+                    offsets.push(vals.len() as u32);
+                }
+                (Datum::Null, Datum::Text(s)) if s.len() <= 126 => {
+                    let slen = s.len();
+                    let p = prefix_len;
+                    row_buf[p] = 0x00;
+                    row_buf[p + 1] = 0x09;
+                    row_buf[p + 2] = slen as u8;
+                    row_buf[p + 3..p + 3 + slen].copy_from_slice(s.as_bytes());
+                    vals.extend_from_slice(&row_buf[..p + 3 + slen]);
+                    sizes.push(size_null_text_base + slen as u32);
+                    offsets.push(vals.len() as u32);
+                }
+                (Datum::Null, Datum::Null) => {
+                    let p = prefix_len;
+                    row_buf[p] = 0x00;
+                    row_buf[p + 1] = 0x00;
+                    vals.extend_from_slice(&row_buf[..p + 2]);
+                    sizes.push(size_both_null);
+                    offsets.push(vals.len() as u32);
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
+    Ok(Some((sizes, offsets, vals)))
 }
 
 /// Encode all rows in a batch directly from precomputed `PlainCol` instructions into one
@@ -573,6 +694,7 @@ fn try_encode_plain_vals(
     seq_batches: &[(usize, TypeId, Vec<i64>)],
     input_rows: &[Vec<Datum>],
     row_hdr: &[u8],
+    expected_input_len: usize,
 ) -> Result<Option<(Vec<u32>, Vec<u32>, Vec<u8>)>> {
     let Some(plan) = build_plain_cols(td, sources, defaults, seq_batches) else {
         return Ok(None);
@@ -583,24 +705,43 @@ fn try_encode_plain_vals(
     let ncols_byte = ncols as u8;
     let hdr_no_null = max_align(TUPLE_HEADER);
     let hdr_with_null = max_align(TUPLE_HEADER + ncols.div_ceil(8));
+    if matches!(plan.as_slice(), [PlainCol::InputInt4(0), PlainCol::InputText(1)]) {
+        return try_encode_int4_text_vals(ex, input_rows, row_hdr, hdr_no_null, hdr_with_null);
+    }
     let est_row_bytes = estimate_plain_row_bytes(&plan, defaults, input_rows, row_hdr.len());
     let mut sizes = Vec::with_capacity(n);
     let mut offsets = Vec::with_capacity(n + 1);
     let mut vals = Vec::with_capacity(n.saturating_mul(est_row_bytes));
     offsets.push(0u32);
+    let mut prefix_buf = [0u8; 32];
+    let use_prefix = ncols_is_small && row_hdr.len() <= 30;
+    let prefix_len = row_hdr.len() + 2;
+    if use_prefix {
+        prefix_buf[..row_hdr.len()].copy_from_slice(row_hdr);
+        prefix_buf[row_hdr.len()] = 0x01;
+        prefix_buf[row_hdr.len() + 1] = ncols_byte;
+    }
     let mut ticks = 0u32;
     for (row_idx, input) in input_rows.iter().enumerate() {
         ex.tick(&mut ticks)?;
-        let row_start = vals.len();
-        vals.extend_from_slice(row_hdr);
-        let tup_start = vals.len();
-        if ncols_is_small {
-            vals.push(0x01);
-            vals.push(ncols_byte);
-        } else {
-            vals.push(0x01);
-            put_varint(&mut vals, ncols as u64);
+        if input.len() != expected_input_len {
+            return Ok(None);
         }
+        let row_start = vals.len();
+        let tup_start = if use_prefix {
+            vals.extend_from_slice(&prefix_buf[..prefix_len]);
+            row_start + row_hdr.len()
+        } else {
+            vals.extend_from_slice(row_hdr);
+            let ts = vals.len();
+            vals.push(0x01);
+            if ncols_is_small {
+                vals.push(ncols_byte);
+            } else {
+                put_varint(&mut vals, ncols as u64);
+            }
+            ts
+        };
         let mut has_null = false;
         let mut data = 0usize;
         for col_plan in &plan {
@@ -1329,6 +1470,7 @@ pub(crate) fn insert_rows_bulk(
         .iter()
         .any(|&slot| !td.cols[slot].dropped && td.cols[slot].not_null && !seq_mask[slot]);
     let expected_len = col_slots.len();
+    let has_nextval = defaults.iter().any(|d| matches!(d, BulkDefault::Nextval { .. }));
     if need_null_check {
         for input in input_rows.iter() {
             if input.len() != expected_len {
@@ -1340,7 +1482,7 @@ pub(crate) fn insert_rows_bulk(
                 }
             }
         }
-    } else {
+    } else if has_nextval {
         for input in input_rows.iter() {
             if input.len() != expected_len {
                 return Ok(None);
@@ -1468,7 +1610,7 @@ pub(crate) fn insert_rows_bulk(
     let mut hdr_vec = Vec::with_capacity(16);
     RowHeader::new(xmin, cid, 1).encode_with(1, &[], &mut hdr_vec);
     if let Some((sizes, val_offsets, vals)) =
-        try_encode_plain_vals(ex, td, &slot_sources, &defaults, &seq_batches, input_rows, &hdr_vec)?
+        try_encode_plain_vals(ex, td, &slot_sources, &defaults, &seq_batches, input_rows, &hdr_vec, expected_len)?
     {
         let new = ex.txn().alloc_rows(td.oid, &sizes, td.fill_reserve)?;
         if new.rows.len() != n {
@@ -1479,7 +1621,24 @@ pub(crate) fn insert_rows_bulk(
                 n
             )));
         }
-        let all_ascending_rowids = new.rows.windows(2).all(|w| w[0].0 < w[1].0);
+        // Fuse ascending-rowid and in-place checks into a single pass over `new.rows`.
+        let mut all_ascending_rowids = true;
+        let mut all_in_place = true;
+        let mut prev_rowid: Option<u64> = None;
+        for &(rowid, slot, moved) in &new.rows {
+            if let Some(prev) = prev_rowid {
+                if rowid <= prev {
+                    all_ascending_rowids = false;
+                }
+            }
+            prev_rowid = Some(rowid);
+            if moved || slot != rowid {
+                all_in_place = false;
+            }
+            if !all_ascending_rowids && !all_in_place {
+                break;
+            }
+        }
         let mut index_runs: Option<Vec<BuiltIndexRun>> = if all_ascending_rowids {
             let mut runs = Vec::with_capacity(td.indexes.len());
             let mut ok = true;
@@ -1509,7 +1668,6 @@ pub(crate) fn insert_rows_bulk(
         if let Some(runs) = index_runs.take() {
             let first_vlen = (val_offsets[1] - val_offsets[0]) as usize;
             let all_same_vlen = val_offsets.windows(2).all(|w| (w[1] - w[0]) as usize == first_vlen);
-            let all_in_place = new.rows.iter().all(|&(rowid, slot, moved)| !moved && slot == rowid);
             let oid_be = td.oid.to_be_bytes();
             let mut kbuf = [0u8; 12];
             kbuf[..4].copy_from_slice(&oid_be);
@@ -1525,15 +1683,11 @@ pub(crate) fn insert_rows_bulk(
                 ex.txn().put_sorted_fixed(12, first_vlen, bytes)?;
             } else if all_in_place && u32::try_from(n.saturating_mul(12)).is_ok() {
                 let mut keys: Vec<u8> = Vec::with_capacity(n * 12);
-                let mut key_offsets: Vec<u32> = Vec::with_capacity(n + 1);
-                key_offsets.push(0);
-                let mut off = 0u32;
                 for &(rowid, _, _) in &new.rows {
                     kbuf[4..12].copy_from_slice(&rowid.to_be_bytes());
                     keys.extend_from_slice(&kbuf);
-                    off += 12;
-                    key_offsets.push(off);
                 }
+                let key_offsets: Vec<u32> = (0..=n as u32).map(|i| i * 12).collect();
                 ex.txn().put_sorted_packed(key_offsets, val_offsets, keys, vals)?;
             } else {
                 // Rare path: one or more rows were moved/reused slots; rewrite each row with its
@@ -2090,7 +2244,7 @@ mod tests {
         RowHeader::new(7, 1, 1).encode_with(1, &[], &mut hdr);
         with_executor(|ex| {
             let (sizes, offsets, vals) =
-                try_encode_plain_vals(ex, &td, &sources, &defaults, &seq_batches, &inputs, &hdr)
+                try_encode_plain_vals(ex, &td, &sources, &defaults, &seq_batches, &inputs, &hdr, 1)
                     .unwrap()
                     .expect("plain vals should apply");
             let assembled = assemble_rows_with_seqs(&td, &[1], &defaults, &seq_batches, inputs).unwrap();
@@ -2193,5 +2347,33 @@ mod tests {
         };
         assert!(check(false, true), "can_bulk_insert must allow bulk insert when only attempt logging disables can_bulk_write");
         assert!(!check(true, false), "can_bulk_insert must deny bulk insert when txn.can_bulk_insert() is false");
+    }
+
+    #[test]
+    fn int4_text_vals_encoder_matches_encode_row_and_tuple_len() {
+        let mut text_col = col(2, "val", false);
+        text_col.ty = TypeId::TEXT;
+        let td = table(vec![col(1, "id", false), text_col]);
+        let inputs = vec![
+            vec![Datum::Int4(1), Datum::Text("v1".into())],
+            vec![Datum::Int4(2), Datum::Null],
+            vec![Datum::Null, Datum::Text("hello".into())],
+            vec![Datum::Null, Datum::Null],
+        ];
+        let sources = build_slot_sources(&td, &[0, 1], &[], &[]);
+        let mut hdr = Vec::new();
+        RowHeader::new(9, 1, 1).encode_with(1, &[], &mut hdr);
+        with_executor(|ex| {
+            let (sizes, offsets, vals) =
+                try_encode_plain_vals(ex, &td, &sources, &[], &[], &inputs, &hdr, 2)
+                    .unwrap()
+                    .expect("int4+text fast encoder should apply");
+            for (i, row) in inputs.iter().enumerate() {
+                let got_entry = &vals[offsets[i] as usize..offsets[i + 1] as usize];
+                assert_eq!(&got_entry[..hdr.len()], hdr.as_slice());
+                assert_eq!(&got_entry[hdr.len()..], rowstore::encode_row(&td, row).unwrap().as_slice());
+                assert_eq!(sizes[i], row_size::tuple_len(ex, &td, row).unwrap());
+            }
+        });
     }
 }

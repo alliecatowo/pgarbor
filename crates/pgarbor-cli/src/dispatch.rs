@@ -41,9 +41,13 @@ pub fn dispatch(ctx: &mut Ctx, cli: &Cli) -> CliResult<Exit> {
         }),
         Command::History(a) => cmd::history::run(ctx, &a.branch, &a.db),
         Command::Branch(b) => cmd::branch::run(ctx, b),
+        Command::Open(a) => cmd::open::run(ctx, a),
         Command::Completions(a) => cmd::completions::run(ctx, a),
         Command::Man(a) => cmd::man::run(ctx, a),
         Command::Complete(a) => cmd::complete::run(ctx, a),
+        Command::Migrate(a) => cmd::migrate::run_migrate(ctx, a),
+        Command::DiffSql(a) => cmd::migrate::run_diff_sql(ctx, a),
+        Command::PlanDiff(a) => cmd::migrate::run_plan_diff(ctx, a),
     }
 }
 

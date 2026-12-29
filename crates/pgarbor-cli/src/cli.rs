@@ -238,8 +238,8 @@ pub enum Command {
     #[command(after_help = "Examples:\n  pgarbor exec app.pga -c 'select now()'\n  pgarbor exec app.pga -f seed.sql --single-transaction\n  pgarbor exec app.pga --continue-on-error -f seed.sql")]
     Exec(ExecArgs),
     /// Show a one-screen summary of a database file.
-    #[command(after_help = "Examples:\n  pgarbor status app.pga\n  pgarbor --json status app.pga")]
-    Status(FileArgs),
+    #[command(after_help = "Examples:\n  pgarbor status app.pga\n  pgarbor status app.pga --watch\n  pgarbor status app.pga --watch=1\n  pgarbor --json status app.pga")]
+    Status(StatusArgs),
     /// Report the structure and space use of a database file in detail.
     #[command(after_help = "Examples:\n  pgarbor inspect app.pga\n  pgarbor --json inspect app.pga")]
     Inspect(InspectArgs),
@@ -258,8 +258,8 @@ pub enum Command {
     /// Print version and build information.
     #[command(after_help = "Examples:\n  pgarbor version\n  pgarbor --json version")]
     Version,
-    /// Serve a database over MCP (Model Context Protocol) on stdio JSON-RPC.
-    #[command(after_help = "Examples:\n  pgarbor mcp app.pga\n  pgarbor mcp app.pga --branch main --read-only\n  pgarbor mcp app.pga --create")]
+    /// Serve a database over MCP (Model Context Protocol 2025-11-25) on stdio JSON-RPC.
+    #[command(after_help = "Examples:\n  pgarbor mcp app.pga\n  pgarbor mcp app.pga --branch main --read-only\n  pgarbor mcp app.pga --create\n  pgarbor mcp app.pga --protect staging --audit-log mcp.jsonl\n  pgarbor mcp app.pga --setup claude")]
     Mcp(McpArgs),
     /// Write a plain-SQL dump of one branch.
     #[command(after_help = "Examples:\n  pgarbor dump app.pga -o backup.sql\n  pgarbor dump app.pga --branch feature/login --schema-only -o schema.sql\n  pgarbor dump app.pga --copy -o data.sql")]
@@ -291,6 +291,9 @@ pub enum Command {
     /// Create, list, compare, reset, copy and delete branches.
     #[command(subcommand, after_help = "Examples:\n  pgarbor branch list\n  pgarbor branch create feature/login --from main\n  pgarbor branch compare main feature/login")]
     Branch(BranchCommand),
+    /// Print a connection URL or open a branch in a SQL client or dashboard.
+    #[command(after_help = "Examples:\n  pgarbor open\n  pgarbor open psql --branch main\n  pgarbor open tableplus --db app.pga --print\n  pgarbor open dashboard --db app.pga --print")]
+    Open(OpenArgs),
     /// Print a shell completion script for pgarbor on stdout. Branch names (after -b/--branch) and
     /// .pga files (after --db) complete from the database and folder.
     #[command(after_help = "Examples:\n  pgarbor completions zsh\n  pgarbor completions fish")]
@@ -301,6 +304,15 @@ pub enum Command {
     /// Candidates for shell completion scripts: branch names or `.pga` files (internal).
     #[command(name = "complete-values", hide = true, after_help = "Examples:\n  pgarbor complete-values branches --db app.pga\n  pgarbor complete-values files")]
     Complete(CompleteArgs),
+    /// Analyze, dry-run on an ephemeral branch, and diff SQL migrations.
+    #[command(subcommand, after_help = "Examples:\n  pgarbor migrate check migration.sql --db app.pga\n  pgarbor migrate check migration.sql --db app.pga --branch main --strict")]
+    Migrate(MigrateCommand),
+    /// Emit runnable PostgreSQL DDL for schema differences between branches or snapshots.
+    #[command(name = "diff-sql", after_help = "Examples:\n  pgarbor diff-sql feature/login --db app.pga\n  pgarbor diff-sql feature/login --against main --db app.pga\n  pgarbor diff-sql feature/login --snapshot before-migration --db app.pga")]
+    DiffSql(DiffSqlArgs),
+    /// Compare EXPLAIN plans for SQL statements across two branches.
+    #[command(name = "plan-diff", after_help = "Examples:\n  pgarbor plan-diff main feature/idx --sql 'SELECT 1' --db app.pga\n  pgarbor plan-diff main feature/idx --sql queries.sql --db app.pga --analyze")]
+    PlanDiff(PlanDiffArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -555,6 +567,61 @@ pub struct FileArgs {
     pub db: DbFlag,
 }
 
+// CONTRACT
+#[derive(Args, Debug)]
+pub struct StatusArgs {
+    #[command(flatten)]
+    pub file: FileArgs,
+    /// Refresh status every SECONDS (default 2) until Ctrl-C.
+    #[arg(long, value_name = "SECONDS", num_args = 0..=1, default_missing_value = "2", require_equals = true)]
+    pub watch: Option<f64>,
+}
+
+/// Client to open a branch connection with.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OpenClient {
+    /// Print the connection URL.
+    #[default]
+    Url,
+    /// Open with `psql`.
+    Psql,
+    /// Open with TablePlus (`tableplus://`).
+    Tableplus,
+    /// Open with DBeaver (`dbeaver://`).
+    Dbeaver,
+    /// Open with DataGrip (`datagrip://`).
+    Datagrip,
+    /// Open with pgAdmin (`pgadmin4://`).
+    Pgadmin,
+    /// Start the local PGArbor dashboard for the database directory.
+    Dashboard,
+}
+
+/// Arguments for `pgarbor open`.
+#[derive(Args, Debug)]
+pub struct OpenArgs {
+    /// Client to open (default: `url`).
+    #[arg(value_enum, default_value_t = OpenClient::Url)]
+    pub client: OpenClient,
+    /// Branch to connect to (default: the served or default branch).
+    #[arg(short = 'b', long, value_name = "NAME")]
+    pub branch: Option<String>,
+    /// Role put in the connection URL.
+    #[arg(long, default_value = "postgres")]
+    pub user: String,
+    /// Database name put in the connection URL.
+    #[arg(long, default_value = "postgres")]
+    pub database: String,
+    /// Host to use when reporting a stored (non-live) branch port.
+    #[arg(long, default_value = "127.0.0.1")]
+    pub host: String,
+    /// Print the URI or command without spawning a client or browser.
+    #[arg(long)]
+    pub print: bool,
+    #[command(flatten)]
+    pub db: DbFlag,
+}
+
 /// Arguments for `pgarbor mcp`.
 #[derive(Args, Debug)]
 pub struct McpArgs {
@@ -570,6 +637,28 @@ pub struct McpArgs {
     /// Create the database file if it does not exist.
     #[arg(long)]
     pub create: bool,
+    /// Additional branch name to treat as protected (repeatable).
+    #[arg(long = "protect", value_name = "BRANCH", action = ArgAction::Append)]
+    pub protect: Vec<String>,
+    /// Allow direct writes on protected branches without per-call confirm_protected.
+    #[arg(long)]
+    pub allow_protected_writes: bool,
+    /// Append JSONL audit records for MCP tool calls to this path.
+    #[arg(long, value_name = "PATH")]
+    pub audit_log: Option<PathBuf>,
+    /// Print (or --write) ready-to-paste MCP client config and exit without starting stdio.
+    #[arg(long, value_name = "CLIENT", value_parser = [
+        clap::builder::PossibleValue::new("claude").help("Claude Code / Claude Desktop MCP config"),
+        clap::builder::PossibleValue::new("cursor").help("Cursor MCP config"),
+        clap::builder::PossibleValue::new("codex").help("OpenAI Codex MCP config"),
+        clap::builder::PossibleValue::new("windsurf").help("Windsurf MCP config"),
+        clap::builder::PossibleValue::new("vscode").help("VS Code MCP config"),
+        clap::builder::PossibleValue::new("all").help("All supported MCP clients"),
+    ])]
+    pub setup: Option<String>,
+    /// With --setup, write the generated config directly to the client's config file.
+    #[arg(long, requires = "setup")]
+    pub write: bool,
 }
 
 // CONTRACT
@@ -661,6 +750,64 @@ pub struct HistoryArgs {
     pub branch: String,
     #[command(flatten)]
     pub db: DbFlag,
+}
+
+/// Subcommands for `pgarbor migrate`.
+#[derive(Subcommand, Debug)]
+pub enum MigrateCommand {
+    /// Analyze a SQL migration for hazards, test it on an ephemeral branch, and diff the result.
+    #[command(after_help = "Examples:\n  pgarbor migrate check migration.sql --db app.pga\n  pgarbor migrate check migration.sql --db app.pga --branch main --strict")]
+    Check(MigrateCheckArgs),
+}
+
+/// Arguments for `pgarbor migrate check`.
+#[derive(Args, Debug)]
+pub struct MigrateCheckArgs {
+    /// SQL migration file to check (`-` reads stdin).
+    #[arg(value_name = "SQL_FILE")]
+    pub file: PathBuf,
+    #[command(flatten)]
+    pub db: DbFlag,
+    /// Source branch to fork the ephemeral scratch branch from (default: the database's default branch).
+    #[arg(short = 'b', long, value_name = "NAME")]
+    pub branch: Option<String>,
+    /// Exit non-zero if any `high` severity hazard is detected.
+    #[arg(long)]
+    pub strict: bool,
+}
+
+/// Arguments for `pgarbor diff-sql`.
+#[derive(Args, Debug)]
+pub struct DiffSqlArgs {
+    /// Branch whose schema changes to emit as SQL DDL.
+    pub branch: String,
+    /// Compare with the head of this branch instead of the fork point.
+    #[arg(long, value_name = "BASE", conflicts_with = "snapshot")]
+    pub against: Option<String>,
+    /// Compare with this named snapshot of the branch instead of the fork point.
+    #[arg(long, value_name = "LABEL")]
+    pub snapshot: Option<String>,
+    #[command(flatten)]
+    pub db: DbFlag,
+}
+
+/// Arguments for `pgarbor plan-diff`.
+#[derive(Args, Debug)]
+pub struct PlanDiffArgs {
+    /// First (baseline) branch.
+    #[arg(value_name = "BRANCH_A")]
+    pub branch_a: String,
+    /// Second (candidate) branch.
+    #[arg(value_name = "BRANCH_B")]
+    pub branch_b: String,
+    /// Inline SQL query string or path to a SQL file.
+    #[arg(long, value_name = "QUERY_OR_FILE")]
+    pub sql: String,
+    #[command(flatten)]
+    pub db: DbFlag,
+    /// Execute statements using EXPLAIN (ANALYZE, FORMAT TEXT) to compare actual runtimes.
+    #[arg(long)]
+    pub analyze: bool,
 }
 
 /// Arguments for `pgarbor run`.

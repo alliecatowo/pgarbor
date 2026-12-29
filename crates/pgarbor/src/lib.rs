@@ -60,7 +60,7 @@ pub mod simple_query;
 pub mod txn_block;
 pub mod types;
 
-pub use database::Database;
+pub use database::{Database, EphemeralBranch};
 pub use pgarbor_types::text::format::quote_identifier;
 pub use pgarbor_exec::copy::{CopyChannel, MemChannel};
 pub use pgarbor_sql::ir::CopyDirection;

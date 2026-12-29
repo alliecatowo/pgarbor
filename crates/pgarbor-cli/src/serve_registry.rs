@@ -126,6 +126,8 @@ mod tests {
             started_unix_ms: 1,
             listeners: vec![ListenerInfo { branch: "main".into(), branch_id: None, host: "127.0.0.1".into(), port: 5432, socket_dir: None, on_demand: false }],
             control: Some(ControlEndpoint { unix_path: "/tmp/test.sock".into() }),
+            branch_routing: false,
+            auto_branch: false,
         }
     }
 

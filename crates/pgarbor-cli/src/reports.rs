@@ -59,6 +59,10 @@ pub struct ServeInfo {
     pub started_unix_ms: u64,
     pub listeners: Vec<ListenerInfo>,
     pub control: Option<ControlEndpoint>,
+    #[serde(default)]
+    pub branch_routing: bool,
+    #[serde(default)]
+    pub auto_branch: bool,
 }
 
 /// `serve` start event (also the `--json` replacement of the human line).

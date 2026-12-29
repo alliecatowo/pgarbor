@@ -803,7 +803,18 @@ def run_suite(dsn: str, pgarbor_bin: str | None, db_path: str | None, runner: Ru
                     assert res["isError"] is False, f"{name} returned error: {res}"
                     return json.loads(res["content"][0]["text"])
 
-                q_ddl = call_tool(4, "pgarbor_query", {"sql": "CREATE TABLE items (id int PRIMARY KEY, name text); INSERT INTO items VALUES (1, 'a'), (2, 'b')"})
+                refused = send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 40,
+                        "method": "tools/call",
+                        "params": {"name": "pgarbor_query", "arguments": {"sql": "CREATE TABLE items_blocked (id int)"}},
+                    }
+                )
+                assert refused is not None and refused["result"]["isError"] is True, refused
+                assert "protected" in refused["result"]["content"][0]["text"], refused
+
+                q_ddl = call_tool(4, "pgarbor_query", {"confirm_protected": True, "sql": "CREATE TABLE items (id int PRIMARY KEY, name text); INSERT INTO items VALUES (1, 'a'), (2, 'b')"})
                 assert q_ddl["tag"] in ("INSERT 0 2", "INSERT 2"), q_ddl
 
                 q_sel = call_tool(5, "pgarbor_query", {"sql": "SELECT id, name FROM items ORDER BY id"})
