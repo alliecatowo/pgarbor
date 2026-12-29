@@ -1,6 +1,6 @@
 //! `pgarbor guard check <SQL|FILE>`: comment- and string-literal-aware SQL firewall that
 //! enforces policy flags, optional TOML policy files, and live `EXPLAIN (FORMAT JSON)` row limits.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::path::Path;
 
@@ -92,8 +92,13 @@ fn read_sql_input(target: &str) -> CliResult<String> {
     }
     let path = Path::new(target);
     if path.is_file() {
-        return std::fs::read_to_string(path)
-            .map_err(|e| CliError::io(&format!("could not read SQL file {}", path.display()), &e));
+        let mut buf = Vec::new();
+        std::fs::File::open(path).and_then(|f| f.take(MAX_STDIN_BYTES + 1).read_to_end(&mut buf))
+            .map_err(|e| CliError::io(&format!("could not read SQL file {}", path.display()), &e))?;
+        if buf.len() as u64 > MAX_STDIN_BYTES {
+            return Err(CliError::usage(format!("SQL file {} exceeds {MAX_STDIN_BYTES} bytes", path.display())));
+        }
+        return String::from_utf8(buf).map_err(|e| CliError::data(format!("SQL file {} is not valid UTF-8: {e}", path.display())));
     }
     Ok(target.to_string())
 }
@@ -103,30 +108,13 @@ fn merge_cli_policy(policy: &mut GuardPolicy, args: &GuardCheckArgs) {
     policy.block_ddl |= args.block_ddl;
     policy.block_truncate |= args.block_truncate;
     policy.block_drop |= args.block_drop;
-    if let Some(limit) = args.max_estimated_rows {
-        policy.max_estimated_rows = Some(limit);
-    }
-    for tbl in &args.deny_tables {
-        let norm = normalize_ident_name(tbl);
-        if !norm.is_empty() {
-            policy.deny_tables.insert(norm);
-        }
-    }
-    for col in &args.mask_columns {
-        let norm = normalize_ident_name(col);
-        if !norm.is_empty() {
-            policy.mask_columns.insert(norm);
-        }
-    }
+    if let Some(limit) = args.max_estimated_rows { policy.max_estimated_rows = Some(limit); }
+    for tbl in &args.deny_tables { let n = normalize_ident_name(tbl); if !n.is_empty() { policy.deny_tables.insert(n); } }
+    for col in &args.mask_columns { let n = normalize_ident_name(col); if !n.is_empty() { policy.mask_columns.insert(n); } }
 }
 
 fn normalize_ident_name(raw: &str) -> String {
-    raw.trim()
-        .split('.')
-        .map(|part| part.trim().trim_matches('"').to_ascii_lowercase())
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(".")
+    raw.trim().split('.').map(|p| p.trim().trim_matches('"').to_ascii_lowercase()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(".")
 }
 
 fn parse_policy_toml(text: &str) -> CliResult<GuardPolicy> {
@@ -155,18 +143,12 @@ fn parse_policy_toml(text: &str) -> CliResult<GuardPolicy> {
 }
 
 fn parse_string_list(item: &toml_edit::Item, key: &str) -> CliResult<BTreeSet<String>> {
-    let arr = item
-        .as_array()
-        .ok_or_else(|| CliError::data(format!("policy key '{key}' must be an array of strings")))?;
+    let arr = item.as_array().ok_or_else(|| CliError::data(format!("policy key '{key}' must be an array of strings")))?;
     let mut set = BTreeSet::new();
     for val in arr {
-        let s = val
-            .as_str()
-            .ok_or_else(|| CliError::data(format!("policy key '{key}' must contain only strings")))?;
+        let s = val.as_str().ok_or_else(|| CliError::data(format!("policy key '{key}' must contain only strings")))?;
         let norm = normalize_ident_name(s);
-        if !norm.is_empty() {
-            set.insert(norm);
-        }
+        if !norm.is_empty() { set.insert(norm); }
     }
     Ok(set)
 }
@@ -244,80 +226,37 @@ fn lex_sql(sql: &str) -> Vec<Tok> {
             continue;
         }
         // Line comment: -- ... \n
-        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') { i += 2; while i < bytes.len() && bytes[i] != b'\n' { i += 1; } continue; }
         // Nested block comment: /* ... */
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            let mut depth = 1usize;
+            i += 2; let mut depth = 1usize;
             while i < bytes.len() && depth > 0 {
-                if bytes[i] == b'\n' {
-                    line += 1;
-                    i += 1;
-                } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
+                if bytes[i] == b'\n' { line += 1; i += 1; }
+                else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') { depth += 1; i += 2; }
+                else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') { depth -= 1; i += 2; }
+                else { i += 1; }
             }
             continue;
         }
-        // E'...' escaped string literal
-        if matches!(b, b'E' | b'e') && bytes.get(i + 1) == Some(&b'\'') {
-            let start = i;
-            let start_line = line;
-            i += 2;
+        // E'...' escaped string literal (preceding char must not be [A-Za-z0-9_$])
+        if matches!(b, b'E' | b'e') && bytes.get(i + 1) == Some(&b'\'')
+            && !i.checked_sub(1).and_then(|p| bytes.get(p)).is_some_and(|p| p.is_ascii_alphanumeric() || *p == b'_' || *p == b'$')
+        {
+            let (start, start_line) = (i, line); i += 2;
             while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    if bytes.get(i + 1) == Some(&b'\n') {
-                        line += 1;
-                    }
-                    i = (i + 2).min(bytes.len());
-                } else if bytes[i] == b'\'' {
-                    i += 1;
-                    if bytes.get(i) == Some(&b'\'') {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                } else {
-                    if bytes[i] == b'\n' {
-                        line += 1;
-                    }
-                    i += 1;
-                }
+                if bytes[i] == b'\\' { if bytes.get(i + 1) == Some(&b'\n') { line += 1; } i = (i + 2).min(bytes.len()); }
+                else if bytes[i] == b'\'' { i += 1; if bytes.get(i) == Some(&b'\'') { i += 1; } else { break; } }
+                else { if bytes[i] == b'\n' { line += 1; } i += 1; }
             }
             out.push(Tok { kind: TokKind::StringLit, line: start_line, start, end: i });
             continue;
         }
         // Single-quoted string literal
         if b == b'\'' {
-            let start = i;
-            let start_line = line;
-            i += 1;
+            let (start, start_line) = (i, line); i += 1;
             while i < bytes.len() {
-                if bytes[i] == b'\'' {
-                    i += 1;
-                    if bytes.get(i) == Some(&b'\'') {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                } else {
-                    if bytes[i] == b'\n' {
-                        line += 1;
-                    }
-                    i += 1;
-                }
+                if bytes[i] == b'\'' { i += 1; if bytes.get(i) == Some(&b'\'') { i += 1; } else { break; } }
+                else { if bytes[i] == b'\n' { line += 1; } i += 1; }
             }
             out.push(Tok { kind: TokKind::StringLit, line: start_line, start, end: i });
             continue;
@@ -325,18 +264,10 @@ fn lex_sql(sql: &str) -> Vec<Tok> {
         // Dollar-quoted string literal
         if b == b'$' {
             if let Some(tag_end) = dollar_tag_at(bytes, i) {
-                let tag = &bytes[i..tag_end];
-                let start = i;
-                let start_line = line;
-                i = tag_end;
+                let (tag, start, start_line) = (&bytes[i..tag_end], i, line); i = tag_end;
                 while i < bytes.len() {
-                    if bytes[i..].starts_with(tag) {
-                        i += tag.len();
-                        break;
-                    }
-                    if bytes[i] == b'\n' {
-                        line += 1;
-                    }
+                    if bytes[i..].starts_with(tag) { i += tag.len(); break; }
+                    if bytes[i] == b'\n' { line += 1; }
                     i += 1;
                 }
                 out.push(Tok { kind: TokKind::StringLit, line: start_line, start, end: i });
@@ -345,29 +276,12 @@ fn lex_sql(sql: &str) -> Vec<Tok> {
         }
         // Double-quoted identifier
         if b == b'"' {
-            let start = i;
-            let start_line = line;
-            i += 1;
-            let mut ident = String::new();
+            let (start, start_line, mut ident) = (i, line, String::new()); i += 1;
             while i < bytes.len() {
-                if bytes[i] == b'"' {
-                    i += 1;
-                    if bytes.get(i) == Some(&b'"') {
-                        ident.push('"');
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                } else {
-                    if bytes[i] == b'\n' {
-                        line += 1;
-                    }
-                    if let Some(ch) = sql[i..].chars().next() {
-                        ident.push(ch);
-                        i += ch.len_utf8();
-                    } else {
-                        i += 1;
-                    }
+                if bytes[i] == b'"' { i += 1; if bytes.get(i) == Some(&b'"') { ident.push('"'); i += 1; } else { break; } }
+                else {
+                    if bytes[i] == b'\n' { line += 1; }
+                    if let Some(ch) = sql[i..].chars().next() { ident.push(ch); i += ch.len_utf8(); } else { i += 1; }
                 }
             }
             out.push(Tok { kind: TokKind::Ident(ident), line: start_line, start, end: i });
@@ -490,7 +404,31 @@ fn is_table_list_end(tok: &Tok) -> bool {
             | "ROW" | "EXCLUSIVE" | "NOWAIT"))
 }
 
+fn is_dml_or_query_verb(tok: &Tok) -> bool {
+    matches!(&tok.kind, TokKind::Word(w) if matches!(w.as_str(), "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "VALUES" | "TABLE" | "MERGE" | "WITH"))
+}
+
 fn check_unbounded_dml_in(tokens: &[Tok], out: &mut Vec<(usize, &'static str)>) {
+    if tokens.first().is_some_and(|t| t.is_kw("EXPLAIN")) {
+        let (mut i, mut depth, mut saw_analyze) = (1usize, 0usize, false);
+        while i < tokens.len() {
+            match tokens[i].kind {
+                TokKind::LParen => depth += 1,
+                TokKind::RParen => depth = depth.saturating_sub(1),
+                _ if depth <= 1 && tokens[i].is_kw("ANALYZE") => {
+                    let off = tokens.get(i + 1).is_some_and(|t| t.is_kw("FALSE") || t.is_kw("OFF") || matches!(&t.kind, TokKind::Word(w) if w == "0"));
+                    if !off { saw_analyze = true; }
+                }
+                _ if depth == 0 && is_dml_or_query_verb(&tokens[i]) => {
+                    if saw_analyze { check_unbounded_dml_in(&tokens[i..], out); }
+                    return;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        return;
+    }
     let verb_idx = main_verb_index(tokens).unwrap_or(0);
     if let Some(TokKind::Word(w)) = tokens.get(verb_idx).map(|t| &t.kind) {
         if matches!(w.as_str(), "UPDATE" | "DELETE") && !has_top_level_kw(tokens, verb_idx + 1, "WHERE") {
@@ -498,84 +436,106 @@ fn check_unbounded_dml_in(tokens: &[Tok], out: &mut Vec<(usize, &'static str)>) 
             out.push((line, if w == "UPDATE" { "UPDATE" } else { "DELETE" }));
         }
     }
-    if tokens.first().is_some_and(|t| t.is_kw("WITH")) {
-        let mut i = 1usize;
-        while i < tokens.len() {
-            if tokens[i].is_kw("AS") {
-                let mut j = i + 1;
-                while tokens.get(j).is_some_and(|t| t.is_kw("NOT") || t.is_kw("MATERIALIZED")) { j += 1; }
-                if tokens.get(j).is_some_and(|t| t.kind == TokKind::LParen) {
-                    let (mut depth, open) = (1usize, j);
-                    j += 1;
-                    while j < tokens.len() && depth > 0 {
-                        match tokens[j].kind {
-                            TokKind::LParen => depth += 1,
-                            TokKind::RParen => depth -= 1,
-                            _ => {}
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if tokens[i].is_kw("WITH") {
+            let (mut j, mut depth) = (i + 1, 0usize);
+            while j < tokens.len() {
+                match tokens[j].kind {
+                    TokKind::LParen => depth += 1,
+                    TokKind::RParen if depth == 0 => break,
+                    TokKind::RParen => depth -= 1,
+                    _ if depth == 0 && tokens[j].is_kw("AS") => {
+                        let mut k = j + 1;
+                        while tokens.get(k).is_some_and(|t| t.is_kw("NOT") || t.is_kw("MATERIALIZED")) { k += 1; }
+                        if tokens.get(k).is_some_and(|t| t.kind == TokKind::LParen) {
+                            let (mut d, open) = (1usize, k);
+                            k += 1;
+                            while k < tokens.len() && d > 0 {
+                                match tokens[k].kind { TokKind::LParen => d += 1, TokKind::RParen => d -= 1, _ => {} }
+                                k += 1;
+                            }
+                            if k > open + 1 { check_unbounded_dml_in(&tokens[open + 1..k - 1], out); }
+                            j = k;
+                            continue;
                         }
-                        j += 1;
                     }
-                    if j > open + 1 { check_unbounded_dml_in(&tokens[open + 1..j - 1], out); }
-                    i = j;
-                    continue;
+                    _ if depth == 0 && is_dml_or_query_verb(&tokens[j]) => break,
+                    _ => {}
                 }
+                j += 1;
             }
-            i += 1;
+            i = j;
+            continue;
         }
+        i += 1;
     }
 }
 
-fn extract_referenced_tables(tokens: &[Tok]) -> Vec<(String, usize, usize)> {
-    // Returns `(normalized_name, start_tok_idx, end_tok_idx_exclusive)`.
-    let mut refs = Vec::new();
-    let mut paren_stack: Vec<bool> = Vec::new(); // true when inside EXTRACT/SUBSTRING/TRIM
-    let mut i = 0usize;
+fn is_non_table_on_target(tok: &Tok) -> bool {
+    matches!(&tok.kind, TokKind::Word(w) if matches!(w.as_str(),
+        "CONFLICT" | "CONSTRAINT" | "DATABASE" | "SCHEMA" | "FUNCTION" | "PROCEDURE"
+        | "SEQUENCE" | "TYPE" | "DOMAIN" | "EXTENSION" | "LANGUAGE" | "TABLESPACE" | "ALL" | "DEFAULT" | "ONLY" | "UPDATE"))
+}
+
+fn extract_referenced_tables(tokens: &[Tok]) -> (Vec<(String, usize, usize)>, BTreeMap<String, String>) {
+    let (mut refs, mut aliases) = (Vec::new(), BTreeMap::new());
+    let (mut paren_stack, mut after_join, mut i) = (Vec::<bool>::new(), false, 0usize);
     while i < tokens.len() {
         let tok = &tokens[i];
         if tok.kind == TokKind::LParen {
-            let skip_from = i > 0 && (tokens[i - 1].is_kw("EXTRACT") || tokens[i - 1].is_kw("SUBSTRING") || tokens[i - 1].is_kw("TRIM"));
-            paren_stack.push(skip_from);
-            i += 1;
-            continue;
+            paren_stack.push(i > 0 && (tokens[i - 1].is_kw("EXTRACT") || tokens[i - 1].is_kw("SUBSTRING") || tokens[i - 1].is_kw("TRIM")));
+            i += 1; continue;
         }
-        if tok.kind == TokKind::RParen { paren_stack.pop(); i += 1; continue; }
+        if tok.kind == TokKind::RParen { paren_stack.pop(); after_join = false; i += 1; continue; }
+        if tok.is_kw("WHERE") || tok.is_kw("GROUP") || tok.is_kw("ORDER") || tok.is_kw("HAVING") || tok.is_kw("LIMIT") { after_join = false; }
         let in_expr_from = paren_stack.last().copied().unwrap_or(false);
-        let is_list_kw = (tok.is_kw("FROM") && !in_expr_from) || tok.is_kw("TRUNCATE") || tok.is_kw("LOCK");
-        let triggers_table = is_list_kw || tok.is_kw("JOIN") || tok.is_kw("INTO") || tok.is_kw("UPDATE") || tok.is_kw("TABLE") || tok.is_kw("COPY");
+        let is_join_cond = after_join && (tok.is_kw("ON") || tok.is_kw("USING"));
+        if is_join_cond { after_join = false; i += 1; continue; }
+        if tok.is_kw("JOIN") { after_join = true; }
+        let is_on_table = tok.is_kw("ON") && !tokens.get(i + 1).is_some_and(is_non_table_on_target);
+        let is_list_kw = (tok.is_kw("FROM") && !in_expr_from) || tok.is_kw("TRUNCATE") || tok.is_kw("LOCK") || tok.is_kw("TABLE") || tok.is_kw("USING") || is_on_table;
+        let triggers_table = is_list_kw || tok.is_kw("JOIN") || tok.is_kw("INTO") || tok.is_kw("UPDATE") || tok.is_kw("COPY");
         if triggers_table {
             let mut j = i + 1;
-            if (tok.is_kw("TRUNCATE") || tok.is_kw("LOCK")) && tokens.get(j).is_some_and(|t| t.is_kw("TABLE")) { j += 1; }
+            if (tok.is_kw("TRUNCATE") || tok.is_kw("LOCK") || tok.is_kw("ON")) && tokens.get(j).is_some_and(|t| t.is_kw("TABLE")) { j += 1; }
             if tokens.get(j).is_some_and(|t| t.is_kw("ONLY")) { j += 1; }
             if tokens.get(j).is_some_and(|t| t.is_kw("IF")) && tokens.get(j + 1).is_some_and(|t| t.is_kw("EXISTS")) { j += 2; }
             if tokens.get(j).is_some_and(|t| t.is_kw("IF")) && tokens.get(j + 1).is_some_and(|t| t.is_kw("NOT")) && tokens.get(j + 2).is_some_and(|t| t.is_kw("EXISTS")) { j += 3; }
             let is_action_update = tok.is_kw("UPDATE") && i > 0 && (tokens[i - 1].is_kw("ON") || tokens[i - 1].is_kw("DO") || tokens[i - 1].is_kw("FOR"));
+            let track_alias = (tok.is_kw("FROM") && !in_expr_from) || tok.is_kw("JOIN") || tok.is_kw("UPDATE") || tok.is_kw("USING");
             if !is_action_update {
                 loop {
                     if tokens.get(j).is_some_and(|t| t.is_kw("ONLY")) { j += 1; }
                     let Some(next_tok) = tokens.get(j) else { break };
-                    if next_tok.kind == TokKind::LParen {
-                        if !is_list_kw { break; }
-                        let mut depth = 1usize;
-                        j += 1;
+                    let tbl_name = if next_tok.kind == TokKind::LParen {
+                        if !(is_list_kw && !tok.is_kw("USING") && !tok.is_kw("ON")) { break; }
+                        let mut depth = 1usize; j += 1;
                         while j < tokens.len() && depth > 0 {
                             match tokens[j].kind { TokKind::LParen => depth += 1, TokKind::RParen => depth -= 1, _ => {} }
                             j += 1;
                         }
+                        None
                     } else if next_tok.is_kw("SET") || next_tok.is_kw("KEY") || next_tok.is_kw("NO") || next_tok.is_kw("WHERE") || next_tok.is_kw("OF") {
                         break;
                     } else if let Some((name, end_j)) = read_qualified_name(tokens, j) {
-                        refs.push((name, j, end_j));
+                        refs.push((name.clone(), j, end_j));
                         j = end_j;
-                    } else {
-                        break;
+                        Some(name)
+                    } else { break };
+                    if tokens.get(j).is_some_and(|t| t.is_kw("AS")) {
+                        j += 1;
+                        if let Some(a) = tokens.get(j).and_then(Tok::ident_lower) {
+                            if let Some(ref tn) = tbl_name { if track_alias { aliases.insert(a, tn.clone()); } }
+                            j += 1;
+                        }
+                    } else if let Some(a) = tokens.get(j).filter(|t| !is_table_list_end(t) && t.kind != TokKind::Comma && t.kind != TokKind::LParen).and_then(Tok::ident_lower) {
+                        if let Some(ref tn) = tbl_name { if track_alias { aliases.insert(a, tn.clone()); } }
+                        j += 1;
                     }
                     if !is_list_kw { break; }
-                    // Skip optional `[AS] alias` and `(col_aliases)` before comma in FROM/TRUNCATE/LOCK lists.
-                    if tokens.get(j).is_some_and(|t| t.is_kw("AS")) { j += 1; if tokens.get(j).and_then(Tok::ident_lower).is_some() { j += 1; } }
-                    else if tokens.get(j).is_some_and(|t| !is_table_list_end(t) && t.kind != TokKind::Comma && t.kind != TokKind::LParen && t.ident_lower().is_some()) { j += 1; }
                     if tokens.get(j).is_some_and(|t| t.kind == TokKind::LParen) {
-                        let mut depth = 1usize;
-                        j += 1;
+                        let mut depth = 1usize; j += 1;
                         while j < tokens.len() && depth > 0 {
                             match tokens[j].kind { TokKind::LParen => depth += 1, TokKind::RParen => depth -= 1, _ => {} }
                             j += 1;
@@ -588,7 +548,7 @@ fn extract_referenced_tables(tokens: &[Tok]) -> Vec<(String, usize, usize)> {
         }
         i += 1;
     }
-    refs
+    (refs, aliases)
 }
 
 fn table_matches_deny(referenced: &str, denied: &str) -> bool {
@@ -664,88 +624,65 @@ fn check_sql(
             _ => "",
         };
 
-        if policy.block_truncate && verb == "TRUNCATE" {
-            violations.push(GuardViolation {
-                statement_index: stmt_idx,
-                line,
-                rule: "block_truncate",
-                severity: "high",
-                message: "TRUNCATE statements are blocked by policy".to_string(),
-                statement: snippet.clone(),
-            });
+        let is_opaque = matches!(verb, "DO" | "CALL" | "PREPARE" | "EXECUTE");
+        let push_v = |vs: &mut Vec<GuardViolation>, rule: &'static str, msg: String| {
+            vs.push(GuardViolation { statement_index: stmt_idx, line, rule, severity: "high", message: msg, statement: snippet.clone() });
+        };
+        if policy.block_truncate && (verb == "TRUNCATE" || is_opaque) {
+            push_v(&mut violations, "block_truncate", format!("{verb} statement is blocked by block_truncate policy"));
         }
-
-        if policy.block_drop && verb == "DROP" {
-            violations.push(GuardViolation {
-                statement_index: stmt_idx,
-                line,
-                rule: "block_drop",
-                severity: "high",
-                message: "DROP statements are blocked by policy".to_string(),
-                statement: snippet.clone(),
-            });
+        if policy.block_drop && (verb == "DROP" || is_opaque) {
+            push_v(&mut violations, "block_drop", format!("{verb} statement is blocked by block_drop policy"));
         }
-
-        if policy.block_ddl
-            && matches!(
-                verb,
-                "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "GRANT" | "REVOKE" | "COMMENT" | "RENAME" | "REINDEX" | "CLUSTER"
-            )
-        {
-            violations.push(GuardViolation {
-                statement_index: stmt_idx,
-                line,
-                rule: "block_ddl",
-                severity: "high",
-                message: format!("DDL statement ({verb}) is blocked by policy"),
-                statement: snippet.clone(),
-            });
+        if policy.block_ddl && (is_opaque || matches!(
+            verb,
+            "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "GRANT" | "REVOKE" | "COMMENT" | "RENAME"
+            | "REINDEX" | "CLUSTER" | "SET" | "COPY" | "VACUUM" | "ANALYZE" | "REFRESH" | "SECURITY"
+        )) {
+            push_v(&mut violations, "block_ddl", format!("DDL/opaque statement ({verb}) is blocked by policy"));
         }
-
         if policy.block_unbounded_dml {
+            if is_opaque {
+                push_v(&mut violations, "block_unbounded_dml", format!("{verb} statement is blocked by block_unbounded_dml policy"));
+            }
             let mut hits = Vec::new();
             check_unbounded_dml_in(stmt_tokens, &mut hits);
             for (dline, dverb) in hits {
                 violations.push(GuardViolation {
                     statement_index: stmt_idx, line: dline, rule: "block_unbounded_dml", severity: "high",
-                    message: format!("{dverb} without a top-level WHERE clause is blocked by policy"),
-                    statement: snippet.clone(),
+                    message: format!("{dverb} without a top-level WHERE clause is blocked by policy"), statement: snippet.clone(),
                 });
             }
         }
-
-        let table_refs = extract_referenced_tables(stmt_tokens);
+        let (table_refs, aliases) = extract_referenced_tables(stmt_tokens);
         if !policy.deny_tables.is_empty() {
             let mut reported = BTreeSet::new();
             for (tbl, _, _) in &table_refs {
                 if let Some(matched) = policy.deny_tables.iter().find(|d| table_matches_deny(tbl, d)) {
                     if reported.insert(tbl.clone()) {
-                        violations.push(GuardViolation {
-                            statement_index: stmt_idx, line, rule: "deny_table", severity: "high",
-                            message: format!("access to denied table '{tbl}' (rule: '{matched}')"),
-                            statement: snippet.clone(),
-                        });
+                        push_v(&mut violations, "deny_table", format!("access to denied table '{tbl}' (rule: '{matched}')"));
                     }
                 }
             }
         }
-
         if !policy.mask_columns.is_empty() {
             let mut table_tok_positions = BTreeSet::new();
             for (_, s, e) in &table_refs { for p in *s..*e { table_tok_positions.insert(p); } }
             let mut reported_cols = BTreeSet::new();
             for (pos, tok) in stmt_tokens.iter().enumerate() {
-                if table_tok_positions.contains(&pos) || stmt_tokens.get(pos + 1).is_some_and(|t| t.kind == TokKind::Dot) {
-                    continue;
-                }
+                if table_tok_positions.contains(&pos) || stmt_tokens.get(pos + 1).is_some_and(|t| t.kind == TokKind::Dot) { continue; }
                 let chain = dotted_ident_chain(stmt_tokens, pos);
-                if let Some(rule) = match_mask_rule(&chain, &policy.mask_columns) {
+                let resolved_chain = if chain.len() == 2 {
+                    aliases.get(&chain[0]).map(|t| t.split('.').map(str::to_string).chain(std::iter::once(chain[1].clone())).collect::<Vec<_>>())
+                } else { None };
+                let matched_rule = match_mask_rule(&chain, &policy.mask_columns)
+                    .or_else(|| resolved_chain.as_deref().and_then(|rc| match_mask_rule(rc, &policy.mask_columns)));
+                if let Some(rule) = matched_rule {
                     let full = chain.join(".");
                     if reported_cols.insert(full.clone()) {
                         violations.push(GuardViolation {
                             statement_index: stmt_idx, line: tok.line, rule: "mask_column", severity: "medium",
-                            message: format!("reference to masked column '{full}' (rule: '{rule}') requires masking or omission"),
-                            statement: snippet.clone(),
+                            message: format!("reference to masked column '{full}' (rule: '{rule}') requires masking or omission"), statement: snippet.clone(),
                         });
                     }
                 }
@@ -989,6 +926,18 @@ mod tests {
         assert!(!check_sql("COPY secrets TO STDOUT", &p, None, None).unwrap().ok);
         assert!(!check_sql("LOCK TABLE ok, secrets IN ACCESS EXCLUSIVE MODE", &p, None, None).unwrap().ok);
         assert!(!check_sql("SELECT users.ssn FROM users", &p, None, None).unwrap().ok);
+        assert!(!check_sql("SELECT u.ssn FROM users u", &p, None, None).unwrap().ok);
+        assert!(!check_sql("SELECT u.ssn FROM ok o JOIN public.users u ON u.id = o.id", &p, None, None).unwrap().ok);
         assert!(!check_sql("SELECT * FROM données", &p, None, None).unwrap().ok);
+        assert!(!check_sql("DROP TABLE ok, secrets", &p, None, None).unwrap().ok);
+        assert!(!check_sql("DELETE FROM ok USING secrets WHERE id = 1", &p, None, None).unwrap().ok);
+        assert!(!check_sql("GRANT SELECT ON secrets TO public", &p, None, None).unwrap().ok);
+        assert!(!check_sql("EXPLAIN (ANALYZE) DELETE FROM users", &p, None, None).unwrap().ok);
+        assert!(!check_sql("SELECT * FROM (WITH d AS (DELETE FROM users) SELECT 1 FROM d) s", &p, None, None).unwrap().ok);
+        let ddl = GuardPolicy { block_ddl: true, ..GuardPolicy::default() };
+        for s in ["DO $$ BEGIN END $$", "CALL p()", "PREPARE q AS SELECT 1", "EXECUTE q", "SET x=1", "COPY t TO STDOUT", "VACUUM t", "ANALYZE t", "REFRESH MATERIALIZED VIEW m", "SECURITY LABEL ON TABLE t IS 'x'"] {
+            assert!(!check_sql(s, &ddl, None, None).unwrap().ok, "expected blocked: {s}");
+        }
+        assert!(check_sql("SELECT CASE WHEN a=1 THEN 'x' ELSE'a\\' END", &ddl, None, None).unwrap().ok);
     }
 }

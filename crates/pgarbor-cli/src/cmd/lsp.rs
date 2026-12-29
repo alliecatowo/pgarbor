@@ -545,7 +545,9 @@ pub fn split_statements(text: &str) -> Vec<(usize, &str)> {
             else { if b == b'"' { in_double = false; } i += 1; }
         } else {
             match b {
-                b'E' | b'e' if bytes.get(i + 1) == Some(&b'\'') => { in_single = true; esc_single = true; i += 2; }
+                b'E' | b'e' if bytes.get(i + 1) == Some(&b'\'')
+                    && !i.checked_sub(1).and_then(|p| bytes.get(p)).is_some_and(|p| p.is_ascii_alphanumeric() || *p == b'_' || *p == b'$') =>
+                { in_single = true; esc_single = true; i += 2; }
                 b'\'' => { in_single = true; esc_single = false; i += 1; }
                 b'"' => { in_double = true; i += 1; }
                 b'-' if bytes.get(i + 1) == Some(&b'-') => { in_line_comment = true; i += 2; }

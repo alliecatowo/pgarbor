@@ -2,9 +2,9 @@
 import {comparison,compareRows} from './compare.mjs';
 import {spawn,spawnSync} from 'node:child_process';
 import {homedir} from 'node:os';
-import {lstatSync,readFileSync} from 'node:fs';
+import {closeSync,lstatSync,openSync,readSync} from 'node:fs';
 import {isAbsolute,join} from 'node:path';
-import {createInterface} from 'node:readline';
+import {StringDecoder} from 'node:string_decoder';
 import {isDeepStrictEqual} from 'node:util';
 
 const branch = {type:'string', pattern:'^[A-Za-z0-9_][A-Za-z0-9_./-]{0,127}$'};
@@ -29,11 +29,25 @@ const legacySchemaMap = new Map(legacyTools.map(t => [t.name, t.inputSchema]));
 
 const config = join(homedir(), '.pgarbor', 'agent-db');
 const override = process.env.PGARBOR_AGENT_DB;
+const MAX_AGENT_DB_CONFIG_BYTES = 65536;
 function selectedFile() {
+  if (override) return override;
+  let fd;
   try {
-    return override ||
-      (lstatSync(config,{throwIfNoEntry:false})?.isFile() && readFileSync(config,'utf8').trimEnd());
+    const st = lstatSync(config,{throwIfNoEntry:false});
+    if (!st?.isFile()) return undefined;
+    fd = openSync(config,'r');
+    const buf = Buffer.allocUnsafe(MAX_AGENT_DB_CONFIG_BYTES + 1);
+    let total = 0;
+    while (total < buf.length) {
+      const n = readSync(fd,buf,total,buf.length - total,null);
+      if (n === 0) break;
+      total += n;
+    }
+    if (total > MAX_AGENT_DB_CONFIG_BYTES) return undefined;
+    return buf.subarray(0,total).toString('utf8').trimEnd();
   } catch { return undefined; }
+  finally { if (fd !== undefined) { try { closeSync(fd); } catch {} } }
 }
 const db = selectedFile();
 const bin = process.env.PGARBOR_BIN || 'pgarbor';
@@ -53,7 +67,7 @@ function dbMissingMessage() {
 }
 
 function hasNativeMcp() {
-  const res = spawnSync(bin, ['mcp', '--help'], {encoding:'utf8', timeout:3000});
+  const res = spawnSync(bin, ['mcp', '--help'], {encoding:'utf8', timeout:10000});
   return !res.error && res.status === 0;
 }
 
@@ -95,8 +109,8 @@ function buildNativeArgs() {
     .split(',')
     .map(s => s.trim())
     .filter(Boolean);
-  for (const name of protectList) args.push('--protect', name);
-  if (process.env.PGARBOR_MCP_AUDIT_LOG) args.push('--audit-log', process.env.PGARBOR_MCP_AUDIT_LOG);
+  for (const name of protectList) args.push(`--protect=${name}`);
+  if (process.env.PGARBOR_MCP_AUDIT_LOG) args.push(`--audit-log=${process.env.PGARBOR_MCP_AUDIT_LOG}`);
   args.push('--', db);
   return args;
 }
@@ -121,6 +135,7 @@ class NativeBridge {
     this.closed = false;
     this.stderrTail = '';
     const failAll = err => {
+      if (this.child !== child) return;
       if (this.closed && this.pending.size === 0) return;
       this.closed = true;
       for (const entry of this.pending.values()) {
@@ -129,24 +144,8 @@ class NativeBridge {
       }
       this.pending.clear();
     };
-    if (child.stderr) {
-      // Continuously drain stderr so the child cannot deadlock when output exceeds the OS pipe buffer.
-      child.stderr.on('data', chunk => {
-        const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-        this.stderrTail = (this.stderrTail + text).slice(-MAX_STDERR_TAIL);
-      });
-      child.stderr.on('error', () => {});
-    }
-    if (child.stdin) {
-      child.stdin.on('error', err => failAll(err));
-    }
-    if (child.stdout) {
-      child.stdout.on('error', err => failAll(err));
-    }
-    const rl = createInterface({input:child.stdout});
-    rl.on('error', err => failAll(err));
-    rl.on('line', line => {
-      if (!line.trim()) return;
+    const handleResponseLine = line => {
+      if (this.child !== child || !line.trim()) return;
       let msg;
       try { msg = JSON.parse(line); } catch { return; }
       const entry = this.pending.get(msg.id);
@@ -154,12 +153,97 @@ class NativeBridge {
       this.pending.delete(msg.id);
       clearTimeout(entry.timer);
       entry.resolve(msg);
+    };
+    const stderrDecoder = new StringDecoder('utf8');
+    if (child.stderr) {
+      // Continuously drain stderr so the child cannot deadlock when output exceeds the OS pipe buffer.
+      child.stderr.on('data', chunk => {
+        if (this.child !== child) return;
+        const text = typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk);
+        this.stderrTail = (this.stderrTail + text).slice(-MAX_STDERR_TAIL);
+      });
+      child.stderr.on('end', () => {
+        if (this.child !== child) return;
+        const rest = stderrDecoder.end();
+        if (rest) this.stderrTail = (this.stderrTail + rest).slice(-MAX_STDERR_TAIL);
+      });
+      child.stderr.on('error', () => { if (this.child !== child) return; });
+    }
+    if (child.stdin) {
+      child.stdin.on('error', err => {
+        if (this.child !== child) return;
+        failAll(err);
+      });
+    }
+    if (child.stdout) {
+      let chunks = [];
+      let buffered = 0;
+      let dropping = false;
+      const failOversize = () => {
+        chunks = [];
+        buffered = 0;
+        dropping = true;
+        failAll(new Error(`pgarbor mcp response line exceeded ${MAX_STDIN_LINE_BYTES} bytes`));
+        this.child = null;
+        try { child.kill('SIGKILL'); } catch {}
+      };
+      child.stdout.on('data', raw => {
+        if (this.child !== child) return;
+        let chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+        while (chunk.length > 0 && this.child === child) {
+          const nl = chunk.indexOf(0x0a);
+          if (dropping) {
+            if (nl === -1) break;
+            dropping = false;
+            chunk = chunk.subarray(nl + 1);
+            continue;
+          }
+          if (nl === -1) {
+            if (buffered + chunk.length > MAX_STDIN_LINE_BYTES) {
+              failOversize();
+              return;
+            }
+            chunks.push(chunk);
+            buffered += chunk.length;
+            break;
+          }
+          const part = chunk.subarray(0, nl);
+          if (buffered + part.length > MAX_STDIN_LINE_BYTES) {
+            failOversize();
+            return;
+          }
+          chunks.push(part);
+          const line = Buffer.concat(chunks, buffered + part.length).toString('utf8');
+          chunks = [];
+          buffered = 0;
+          handleResponseLine(line);
+          chunk = chunk.subarray(nl + 1);
+        }
+      });
+      child.stdout.on('end', () => {
+        if (this.child !== child) return;
+        if (!dropping && buffered > 0) {
+          const line = Buffer.concat(chunks, buffered).toString('utf8');
+          chunks = [];
+          buffered = 0;
+          handleResponseLine(line);
+        }
+      });
+      child.stdout.on('error', err => {
+        if (this.child !== child) return;
+        failAll(err);
+      });
+    }
+    child.on('error', err => {
+      if (this.child !== child) return;
+      failAll(err);
     });
-    child.on('error', err => failAll(err));
     child.on('exit', (code, signal) => {
+      if (this.child !== child) return;
       const detail = this.stderrTail.trim();
       const suffix = detail ? `: ${detail.split('\n').slice(-3).join(' | ')}` : '';
       failAll(new Error(`pgarbor mcp exited (${code ?? signal ?? 'signal'})${suffix}`));
+      this.child = null;
     });
   }
 
@@ -226,19 +310,30 @@ class NativeBridge {
     if (!this.child || this.closed) return;
     const child = this.child;
     this.closed = true;
+    if (child.exitCode !== null || child.signalCode !== null) {
+      this.child = null;
+      return;
+    }
     await new Promise(resolve => {
       let settled = false;
+      let forceTimer = null;
       const done = () => {
         if (settled) return;
         settled = true;
-        clearTimeout(killTimer);
+        clearTimeout(termTimer);
+        if (forceTimer) clearTimeout(forceTimer);
+        if (this.child === child) this.child = null;
         resolve();
       };
-      const killTimer = setTimeout(() => {
+      const termTimer = setTimeout(() => {
         try { child.kill('SIGTERM'); } catch {}
-        done();
+        forceTimer = setTimeout(() => {
+          try { child.kill('SIGKILL'); } catch {}
+          done();
+        }, 500);
+        forceTimer.unref?.();
       }, 1000);
-      killTimer.unref?.();
+      termTimer.unref?.();
       child.once('exit', done);
       try {
         if (child.stdin && !child.stdin.destroyed && !child.stdin.writableEnded) {

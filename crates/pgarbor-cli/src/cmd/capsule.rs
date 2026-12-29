@@ -1,7 +1,9 @@
 //! `pgarbor capsule <record|replay>`: record and replay deterministic JSONL Time-Capsule SQL
 //! workloads (`pgarbor_repl::capsule`).
 use std::collections::BTreeMap;
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use clap::{Args, Subcommand};
@@ -162,6 +164,27 @@ fn check_out_path(out: &Path, force: bool) -> CliResult<()> {
     Ok(())
 }
 
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn create_temp_sibling(parent: &Path, out: &Path) -> CliResult<(PathBuf, std::fs::File)> {
+    let name = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "capsule.jsonl".into());
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{name}.cap.{pid}.{seq}.tmp"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        match opts.open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(CliError::io(&format!("could not create temp file \"{}\"", candidate.display()), &e)),
+        }
+    }
+    Err(CliError::internal("could not allocate unique temp file for capsule record"))
+}
+
 fn run_record(ctx: &mut Ctx, args: &CapsuleRecordArgs) -> CliResult<Exit> {
     let stmts = load_sql_statements(args.command.as_deref(), args.sql_file.as_deref())?;
     check_out_path(&args.out, args.force)?;
@@ -174,15 +197,16 @@ fn run_record(ctx: &mut Ctx, args: &CapsuleRecordArgs) -> CliResult<Exit> {
         Err(err) => { let _ = db.close(); return Err(err); }
     };
     let parent = args.out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let name = args.out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "capsule.jsonl".into());
-    let tmp_out = parent.join(format!(".{name}.cap.{}.tmp", std::process::id()));
-    let _ = std::fs::remove_file(&tmp_out);
+    let (tmp_out, tmp_file) = match create_temp_sibling(parent, &args.out) {
+        Ok(res) => res,
+        Err(err) => { let _ = db.close(); return Err(err); }
+    };
 
     let record_res = (|| -> CliResult<(u64, u64)> {
         let mut session = db.session(&branch, SessionOptions {
             application_name: "pgarbor capsule record".into(), ..SessionOptions::default()
         }).map_err(CliError::from)?;
-        let mut writer = CapsuleWriter::create(&tmp_out, args.redact).map_err(CliError::from)?;
+        let mut writer = CapsuleWriter::new(BufWriter::new(tmp_file), args.redact);
         let mut errors = 0u64;
         for sql in &stmts {
             let (row_count, sqlstate, sha256_rows, duration_us) = exec_and_hash(&mut session, sql);

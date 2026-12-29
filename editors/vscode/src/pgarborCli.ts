@@ -1034,6 +1034,9 @@ export class PgarborCli {
         child.stdout?.setEncoding("utf8");
         child.stderr?.setEncoding("utf8");
         child.stdout?.on("data", (chunk: string) => {
+          if (overflowed) {
+            return;
+          }
           stdout += chunk;
           totalBytes += utf8ByteLength(chunk);
           if (totalBytes > this.maxBufferBytes) {
@@ -1042,6 +1045,9 @@ export class PgarborCli {
           }
         });
         child.stderr?.on("data", (chunk: string) => {
+          if (overflowed) {
+            return;
+          }
           stderr += chunk;
           totalBytes += utf8ByteLength(chunk);
           if (totalBytes > this.maxBufferBytes) {

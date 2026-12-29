@@ -1,6 +1,7 @@
 //! `pgarbor pg-tar <export|verify>`: export and verify `pg_basebackup`-compatible POSIX ustar
 //! tar archives with PostgreSQL `backup_manifest` v2 (`pgarbor_storage::pg_bridge`).
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::{Args, Subcommand};
 use pgarbor_storage::pg_bridge::{export_pg_backup_tar, verify_pg_backup_tar};
@@ -128,12 +129,28 @@ fn check_out_path(out: &Path, force: bool) -> CliResult<&Path> {
     Ok(parent)
 }
 
-fn temp_sibling(parent: &Path, out: &Path) -> PathBuf {
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn create_temp_sibling(parent: &Path, out: &Path) -> CliResult<PathBuf> {
     let name = out
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "backup.tar".to_string());
-    parent.join(format!(".{name}.pgtar.{}.tmp", std::process::id()))
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{name}.pgtar.{pid}.{seq}.tmp"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        match opts.open(&candidate) {
+            Ok(_) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(CliError::io(&format!("could not create temp file \"{}\"", candidate.display()), &e)),
+        }
+    }
+    Err(CliError::internal("could not allocate unique temp file for pg-tar export"))
 }
 
 fn run_export(ctx: &mut Ctx, args: &PgTarExportArgs) -> CliResult<Exit> {
@@ -146,8 +163,7 @@ fn run_export(ctx: &mut Ctx, args: &PgTarExportArgs) -> CliResult<Exit> {
             container.snapshot().commit_seq().0
         }
     };
-    let tmp_path = temp_sibling(parent, &args.out);
-    let _ = std::fs::remove_file(&tmp_path);
+    let tmp_path = create_temp_sibling(parent, &args.out)?;
     let manifest = match export_pg_backup_tar(&args.file, &tmp_path, lsn, args.timeline) {
         Ok(m) => m,
         Err(err) => {
