@@ -246,7 +246,10 @@ fn find_existing_candidate(base: &Path, suffix: &str) -> std::result::Result<Pat
 
     for candidate in candidates {
         match std::fs::metadata(&candidate) {
-            Ok(meta) if meta.is_file() => return Ok(candidate),
+            Ok(meta) if meta.is_file() => {
+                return std::fs::canonicalize(&candidate)
+                    .map_err(|_| "No such file or directory".to_string());
+            }
             Ok(_) => {}
             Err(_) => {}
         }
@@ -294,6 +297,10 @@ mod tests {
         let dylib_path = extra.join("custom.dylib");
         touch(&so_path)?;
         touch(&dylib_path)?;
+        let canon_so = std::fs::canonicalize(&so_path)
+            .map_err(|e| PgError::internal(e.to_string()))?;
+        let canon_dylib = std::fs::canonicalize(&dylib_path)
+            .map_err(|e| PgError::internal(e.to_string()))?;
 
         let cfg = LoaderConfig::new(
             &libdir,
@@ -301,19 +308,19 @@ mod tests {
         );
         assert_eq!(
             resolve_library_with_suffix(&cfg, "$libdir/hstore", ".so", ':')?,
-            so_path
+            canon_so
         );
         assert_eq!(
             resolve_library_with_suffix(&cfg, "hstore", ".so", ':')?,
-            so_path
+            canon_so
         );
         assert_eq!(
             resolve_library_with_suffix(&cfg, "custom", ".dylib", ':')?,
-            dylib_path
+            canon_dylib
         );
         assert_eq!(
             resolve_library_with_suffix(&cfg, "custom.dylib", ".dylib", ':')?,
-            dylib_path
+            canon_dylib
         );
         Ok(())
     }

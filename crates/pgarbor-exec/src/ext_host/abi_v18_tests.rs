@@ -64,7 +64,7 @@ fn spawned_c_host_e2e_abi_v18_and_gate() -> Result<()> {
         &mut |_st, _msg, _d, _h| {},
     )?;
     assert_eq!(guc_default.as_deref(), Some("hello"));
-    host.client_mut().set_guc("abi_v18.greeting", "hi")?;
+    host.client_mut().set_guc("abi_v18.greeting", "hi", false)?;
 
     // 2. Per-call arena + palloc0/repalloc + varlena/text round-trip.
     let rt = host.client_mut().call_with_spi(
@@ -190,34 +190,54 @@ fn verify_abi_v18_errors_and_gucs(
     assert_eq!(nul_err.sqlstate, SqlState::CHARACTER_NOT_IN_REPERTOIRE);
 
     // 9. handle_set_guc enforces GucContext, catches hook errors, and copies palloc'd *newval.
-    let Err(su_err) = host.client_mut().set_guc("abi_v18.suset_var", "x") else {
+    let Err(su_err) = host.client_mut().set_guc("abi_v18.suset_var", "x", false) else {
         return Err(PgError::internal("expected 42501 for PGC_SUSET"));
     };
     assert_eq!(su_err.sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
 
-    let Err(pm_err) = host.client_mut().set_guc("abi_v18.postmaster_var", "x") else {
+    host.set_guc("abi_v18.suset_var", "su_ok", true)?;
+    let su_val = host.client_mut().call_with_spi(
+        &abi_path,
+        "read_suset_guc",
+        vec![],
+        90,
+        &mut |_c, _id, _sql, _ro, _cnt| Err(PgError::internal("unexpected SPI")),
+        &mut |_st, _msg, _d, _h| {},
+    )?;
+    assert_eq!(su_val.as_deref(), Some("su_ok"));
+
+    let Err(pm_err) = host.client_mut().set_guc("abi_v18.postmaster_var", "x", false) else {
         return Err(PgError::internal("expected 55P02 for PGC_POSTMASTER"));
     };
     assert_eq!(pm_err.sqlstate.code(), "55P02");
 
-    let Err(bad_guc) = host.client_mut().set_guc("abi_v18.checked_var", "bad") else {
+    let Err(bad_guc) = host.client_mut().set_guc("abi_v18.checked_var", "bad", false) else {
         return Err(PgError::internal("expected 22023 when check_hook returns false"));
     };
     assert_eq!(bad_guc.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
 
-    let Err(check_throw) = host.client_mut().set_guc("abi_v18.checked_var", "throw") else {
+    let Err(check_throw) = host.client_mut().set_guc("abi_v18.checked_var", "throw", false) else {
         return Err(PgError::internal("expected error when check_hook calls ereport(ERROR)"));
     };
     assert_eq!(check_throw.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
     assert_eq!(check_throw.message, "check_hook boom");
 
-    let Err(assign_throw) = host.client_mut().set_guc("abi_v18.checked_var", "assign_throw") else {
+    let Err(assign_throw) = host.client_mut().set_guc("abi_v18.checked_var", "assign_throw", false) else {
         return Err(PgError::internal("expected error when assign_hook calls ereport(ERROR)"));
     };
     assert_eq!(assign_throw.sqlstate, SqlState::INTERNAL_ERROR);
     assert_eq!(assign_throw.message, "assign_hook boom");
+    let assigned_after_throw = host.client_mut().call_with_spi(
+        &abi_path,
+        "read_last_assigned",
+        vec![],
+        91,
+        &mut |_c, _id, _sql, _ro, _cnt| Err(PgError::internal("unexpected SPI")),
+        &mut |_st, _msg, _d, _h| {},
+    )?;
+    assert_eq!(assigned_after_throw.as_deref(), Some("assign_throw"));
 
-    host.client_mut().set_guc("abi_v18.checked_var", "norm")?;
+    host.client_mut().set_guc("abi_v18.checked_var", "norm", false)?;
     let checked_val = host.client_mut().call_with_spi(
         &abi_path,
         "read_checked_guc",
@@ -271,6 +291,77 @@ fn verify_abi_v18_errors_and_gucs(
         return Err(PgError::internal("expected int64 overflow error"));
     };
     assert_eq!(i64_ovf.sqlstate.code(), "22003");
+
+    // 10b. Oversized PGARBOR_RET_TEXT / escaped text / cstring return 54000 without killing worker.
+    for (sym, id) in [
+        ("return_oversized_text", 92),
+        ("return_oversized_escaped_text", 93),
+        ("return_oversized_cstring", 94),
+    ] {
+        let Err(ovf_err) = host.client_mut().call_with_spi(
+            &abi_path,
+            sym,
+            vec![],
+            id,
+            &mut |_c, _id, _sql, _ro, _cnt| Err(PgError::internal("unexpected SPI")),
+            &mut |_st, _msg, _d, _h| {},
+        ) else {
+            return Err(PgError::internal(format!("expected 54000 for {sym}")));
+        };
+        assert_eq!(ovf_err.sqlstate.code(), "54000", "unexpected sqlstate for {sym}");
+    }
+
+    let Err(utf8_err) = host.client_mut().call_with_spi(
+        &abi_path,
+        "return_invalid_utf8_cstring",
+        vec![],
+        95,
+        &mut |_c, _id, _sql, _ro, _cnt| Err(PgError::internal("unexpected SPI")),
+        &mut |_st, _msg, _d, _h| {},
+    ) else {
+        return Err(PgError::internal("expected 22021 for invalid UTF-8 cstring"));
+    };
+    assert_eq!(utf8_err.sqlstate, SqlState::CHARACTER_NOT_IN_REPERTOIRE);
+
+    // 10c. Six consecutive caught PG_TRY errors without FlushErrorState never abort().
+    let six = host.client_mut().call_with_spi(
+        &abi_path,
+        "six_caught_errors",
+        vec![],
+        96,
+        &mut |_c, _id, _sql, _ro, _cnt| Err(PgError::internal("unexpected SPI")),
+        &mut |_st, _msg, _d, _h| {},
+    )?;
+    assert_eq!(six.as_deref(), Some("six_ok"));
+
+    // 10d. Nested RPC while awaiting SPI reply returns explicit 08P01 without desyncing framing.
+    let nested_spi = host.client_mut().call_with_spi(
+        &abi_path,
+        "spi_roundtrip_abi",
+        vec![Some("SELECT 1".to_string())],
+        97,
+        &mut |cli, _call_id, _sql, _ro, _cnt| {
+            let Err(proto_err) = cli.call_with_spi(
+                &abi_path,
+                "read_guc",
+                vec![],
+                98,
+                &mut |_c, _id, _s, _r, _n| Err(PgError::internal("unexpected nested SPI")),
+                &mut |_st, _msg, _d, _h| {},
+            ) else {
+                return Err(PgError::internal("expected 08P01 for nested RPC during SPI"));
+            };
+            assert_eq!(proto_err.sqlstate, SqlState::PROTOCOL_VIOLATION);
+            Err(proto_err)
+        },
+        &mut |_st, _msg, _d, _h| {},
+    )?;
+    assert!(
+        nested_spi
+            .as_deref()
+            .is_some_and(|s| s.starts_with("SPI_ERR:nested RPC")),
+        "unexpected nested SPI result: {nested_spi:?}"
+    );
     Ok(())
 }
 
@@ -301,11 +392,43 @@ fn host_client_load_error_poisons_client() -> Result<()> {
 
     // Client must be poisoned so subsequent operations fail without hitting the worker.
     assert!(client.load("other.so", "/mock/lib").is_err());
-    assert!(client.set_guc("abi_v18.greeting", "x").is_err());
+    assert!(client.set_guc("abi_v18.greeting", "x", false).is_err());
     assert!(client.invalidate("pg_proc", vec![1]).is_err());
 
     handle
         .join()
         .map_err(|_| PgError::internal("loopback worker panicked"))??;
+    Ok(())
+}
+
+#[test]
+fn host_client_load_poisons_on_unexpected_reply_and_eof() -> Result<()> {
+    // 1. Unexpected reply variant (e.g., Value instead of Loaded) poisons client.
+    let (mut client, mut worker) =
+        HostClient::connect_pair(DEFAULT_MAX_FRAME_BYTES, HookRegistry::fail_closed_default())?;
+    let handle = thread::spawn(move || -> Result<()> {
+        let req: HostRequest = read_frame(&mut worker, DEFAULT_MAX_FRAME_BYTES)?;
+        write_frame(
+            &mut worker,
+            &HostReply::Value { frame_id: req.frame_id(), value: None },
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+    });
+    let Err(err) = client.load("weird.so", "/mock/lib") else {
+        return Err(PgError::internal("expected protocol violation error"));
+    };
+    assert_eq!(err.sqlstate, SqlState::PROTOCOL_VIOLATION);
+    assert!(client.set_guc("abi_v18.greeting", "x", false).is_err());
+    handle.join().map_err(|_| PgError::internal("loopback worker panicked"))??;
+
+    // 2. I/O EOF during load poisons client.
+    let (mut client2, worker2) =
+        HostClient::connect_pair(DEFAULT_MAX_FRAME_BYTES, HookRegistry::fail_closed_default())?;
+    drop(worker2);
+    let Err(io_err) = client2.load("eof.so", "/mock/lib") else {
+        return Err(PgError::internal("expected EOF protocol error"));
+    };
+    assert_eq!(io_err.sqlstate, SqlState::PROTOCOL_VIOLATION);
+    assert!(client2.load("other.so", "/mock/lib").is_err());
     Ok(())
 }

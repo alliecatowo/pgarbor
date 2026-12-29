@@ -172,6 +172,8 @@ pub enum HostRequest {
         frame_id: u64,
         name: String,
         value: String,
+        #[serde(default)]
+        is_superuser: bool,
     },
     Invalidate {
         frame_id: u64,
@@ -395,6 +397,7 @@ mod tests {
             frame_id: 1,
             name: "work_mem".to_string(),
             value: "64MB".to_string(),
+            is_superuser: false,
         };
         let Err(err) = encode_frame(&req, 8) else {
             return assert!(false, "expected encode oversize reject");
