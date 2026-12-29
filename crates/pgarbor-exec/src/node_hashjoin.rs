@@ -124,7 +124,7 @@ struct SpillState {
 }
 
 impl SpillState {
-    fn new(nbuckets: usize, nbatch: usize, space_allowed: usize) -> Self {
+    fn new(cx: &crate::context::ExecContext, nbuckets: usize, nbatch: usize, space_allowed: usize) -> Self {
         let nbuckets = nbuckets.max(1).next_power_of_two();
         let nbatch = nbatch.clamp(1, MAX_BATCHES).next_power_of_two();
         let mut inner_spills = Vec::with_capacity(nbatch);
@@ -132,7 +132,7 @@ impl SpillState {
         let mut outer_spills = Vec::with_capacity(nbatch);
         outer_spills.resize_with(nbatch, SpillSlot::empty);
         Self {
-            disk: SpillDiskUsage::new(),
+            disk: SpillDiskUsage::from_context(cx),
             nbuckets,
             orig_nbuckets: nbuckets,
             nbatch,
@@ -978,6 +978,15 @@ impl HashJoinOp {
         cfg!(not(target_arch = "wasm32")) && self.shared.is_none() && !self.key_cols.is_empty()
     }
 
+    fn init_spill(&self, cx: &crate::context::ExecContext) -> Option<SpillState> {
+        if !self.spill_enabled() {
+            return None;
+        }
+        let allowed = self.hash_mem_limit.unwrap_or_else(|| hash_mem(cx));
+        let (nbuckets, nbatch) = self.measured.as_ref().map_or((1024, 1), |(_, size)| (size.buckets(), size.batches()));
+        Some(SpillState::new(cx, nbuckets, nbatch, allowed))
+    }
+
     fn pads_outer(&self) -> bool {
         matches!(self.join_type, JoinType::Left | JoinType::Full | JoinType::Anti)
     }
@@ -1071,16 +1080,7 @@ impl HashJoinOp {
         let mut measured_hashes: Vec<u32> = Vec::new();
         let mut measure_ok = self.measured.is_some();
 
-        let mut spill = if self.spill_enabled() {
-            let allowed = self.hash_mem_limit.unwrap_or_else(|| hash_mem(ex.cx));
-            let (nbuckets, nbatch) = self
-                .measured
-                .as_ref()
-                .map_or((1024, 1), |(_, size)| (size.buckets(), size.batches()));
-            Some(SpillState::new(nbuckets, nbatch, allowed))
-        } else {
-            None
-        };
+        let mut spill = self.init_spill(ex.cx);
 
         while let Some(row) = self.inner.next(ex)? {
             ex.tick(&mut self.ticks)?;
@@ -1200,16 +1200,7 @@ impl HashJoinOp {
         let mut measured_hashes: Vec<u32> = Vec::new();
         let mut measure_ok = self.measured.is_some();
 
-        let mut spill = if self.spill_enabled() {
-            let allowed = self.hash_mem_limit.unwrap_or_else(|| hash_mem(ex.cx));
-            let (nbuckets, nbatch) = self
-                .measured
-                .as_ref()
-                .map_or((1024, 1), |(_, size)| (size.buckets(), size.batches()));
-            Some(SpillState::new(nbuckets, nbatch, allowed))
-        } else {
-            None
-        };
+        let mut spill = self.init_spill(ex.cx);
 
         while let Some(row) = self.inner.next(ex)? {
             ex.tick(&mut self.ticks)?;
@@ -1336,6 +1327,7 @@ impl HashJoinOp {
             let (next_batch, nbatch) = match &mut self.spill {
                 Some(sp) => {
                     sp.outer_reader = None;
+                    sp.disk.flush_logs(ex.cx.se.services);
                     let next = sp.cur_batch + 1;
                     if next >= sp.nbatch {
                         return Ok(false);
@@ -1830,7 +1822,11 @@ impl RowSource for HashJoinOp {
             self.built = false;
             self.data.clear_local();
             self.tail_order.clear();
-            self.spill = None;
+            if let Some(sp) = self.spill.take() {
+                let disk = sp.disk.clone();
+                drop(sp);
+                disk.flush_logs(ex.cx.se.services);
+            }
             self.inner.rescan(ex, params)?;
         }
         self.phase = if self.keyless_inner_first() { Phase::InnerFirst } else { Phase::Probe };
