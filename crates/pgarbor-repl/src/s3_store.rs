@@ -761,7 +761,13 @@ fn read_chunked_for(r: &mut impl BufRead, service: &str, max_body: usize) -> std
         let Some(sz_body) = sz_line.strip_suffix("\r\n").filter(|s| !s.contains('\r')) else {
             return Err((PgError::new(SqlState::IO_ERROR, format!("missing CRLF in {service} chunk size line")), false));
         };
-        let hex = trim_ows(sz_body.split(';').next().unwrap_or(""));
+        if has_invalid_http_ctl(sz_body) {
+            return Err((PgError::new(SqlState::IO_ERROR, format!("invalid control character in {service} chunk size line")), false));
+        }
+        let hex = match sz_body.split_once(';') {
+            Some((raw, _)) => raw.trim_end_matches([' ', '\t']),
+            None => sz_body,
+        };
         if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err((PgError::new(SqlState::IO_ERROR, format!("bad {service} chunk size")), false));
         }
@@ -775,11 +781,20 @@ fn read_chunked_for(r: &mut impl BufRead, service: &str, max_body: usize) -> std
                 if n == 0 {
                     return Err((PgError::io(&format!("read {service} trailer"), &std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("truncated {service} chunk trailer"))), true));
                 }
-                if trailer.strip_suffix("\r\n").is_none_or(|s| s.contains('\r')) {
+                let Some(t) = trailer.strip_suffix("\r\n").filter(|s| !s.contains('\r')) else {
                     return Err((PgError::new(SqlState::IO_ERROR, format!("missing CRLF in {service} chunk trailer")), false));
-                }
+                };
                 trailer_used += n;
-                if trailer == "\r\n" { break; }
+                if t.is_empty() { break; }
+                let (k, v) = t.split_once(':').ok_or_else(|| {
+                    (PgError::new(SqlState::IO_ERROR, format!("malformed {service} chunk trailer")), false)
+                })?;
+                if !is_valid_header_name(k) {
+                    return Err((PgError::new(SqlState::IO_ERROR, format!("invalid {service} chunk trailer name")), false));
+                }
+                if has_invalid_http_ctl(v) {
+                    return Err((PgError::new(SqlState::IO_ERROR, format!("invalid control character in {service} chunk trailer value")), false));
+                }
             }
             break;
         }
@@ -808,47 +823,3 @@ fn read_chunked_for(r: &mut impl BufRead, service: &str, max_body: usize) -> std
 #[cfg(test)]
 #[path = "s3_store_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-mod rfc9112_tests {
-    use super::*;
-
-    #[test]
-    fn strict_crlf_header_names_ows_and_ctl_checks() {
-        for bad in [
-            b"HTTP/1.1 200 OK\nContent-Length: 0\r\n\r\n".as_slice(),
-            b"HTTP/1.1 200 OK\r\nContent-Length: 0\n\r\n".as_slice(),
-            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\n".as_slice(),
-            b"HTTP/1.1 200 O\rK\r\nContent-Length: 0\r\n\r\n".as_slice(),
-            b"HTTP/1.1 200 O\x00K\r\nContent-Length: 0\r\n\r\n".as_slice(),
-            b"HTTP/1.1 200 O\x0bK\r\nContent-Length: 0\r\n\r\n".as_slice(),
-            b"HTTP/1.1 200 O\x7fK\r\nContent-Length: 0\r\n\r\n".as_slice(),
-            b"HTTP/1.1  200 OK\r\nContent-Length: 0\r\n\r\n".as_slice(),
-            b"HTTP/1.1\t200 OK\r\nContent-Length: 0\r\n\r\n".as_slice(),
-            b"HTTP/1.1 200 OK\r\n: val\r\n\r\n".as_slice(),
-            b"HTTP/1.1 200 OK\r\n X-Foo: 1\r\n\r\n".as_slice(),
-            b"HTTP/1.1 200 OK\r\nX-Foo : 1\r\n\r\n".as_slice(),
-            b"HTTP/1.1 200 OK\r\nX(Foo): 1\r\n\r\n".as_slice(),
-            b"HTTP/1.1 200 OK\r\nX-Foo: a\rb\r\n\r\n".as_slice(),
-            b"HTTP/1.1 200 OK\r\nX-Foo: a\x00b\r\n\r\n".as_slice(),
-            b"HTTP/1.1 200 OK\r\nX-Foo: a\x0cb\r\n\r\n".as_slice(),
-            b"HTTP/1.1 200 OK\r\nX-Foo: a\x1fb\r\n\r\n".as_slice(),
-            b"HTTP/1.1 200 OK\r\nX-Foo: a\x7fb\r\n\r\n".as_slice(),
-            "HTTP/1.1 200 OK\r\nContent-Length: \u{00a0}0\r\n\r\n".as_bytes(),
-            "HTTP/1.1 200 OK\r\nTransfer-Encoding: \u{00a0}chunked\r\n\r\n0\r\n\r\n".as_bytes(),
-            "HTTP/1.1\u{00a0}200 OK\r\nContent-Length: 0\r\n\r\n".as_bytes(),
-        ] {
-            assert!(
-                read_http_response_from(&mut std::io::Cursor::new(bad), false, 64).is_err(),
-                "accepted invalid HTTP response: {bad:?}"
-            );
-        }
-
-        // Valid token header name and ASCII SP/HTAB OWS trimming succeed.
-        let ok = b"HTTP/1.1 200 OK\r\nX-Custom_1!#$%&'*+-.^`|~: \t val\t \r\nContent-Length:\t 2 \r\n\r\nok";
-        let resp = read_http_response_from(&mut std::io::Cursor::new(ok.as_slice()), false, 64).unwrap();
-        assert_eq!(resp.status, 200);
-        assert_eq!(resp.header("x-custom_1!#$%&'*+-.^`|~"), Some("val"));
-        assert_eq!(resp.body, b"ok");
-    }
-}

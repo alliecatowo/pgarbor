@@ -222,3 +222,77 @@ fn wave46_s3_dns_limit_xml_refs_bucket_and_strict_http() {
         assert!(S3ObjectStore::new(cfg).is_err(), "accepted endpoint {bad_ep:?}");
     }
 }
+
+#[test]
+fn strict_crlf_header_names_ows_and_ctl_checks() {
+    for bad in [
+        b"HTTP/1.1 200 OK\nContent-Length: 0\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\n".as_slice(),
+        b"HTTP/1.1 200 O\rK\r\nContent-Length: 0\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 O\x00K\r\nContent-Length: 0\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 O\x0bK\r\nContent-Length: 0\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 O\x7fK\r\nContent-Length: 0\r\n\r\n".as_slice(),
+        b"HTTP/1.1  200 OK\r\nContent-Length: 0\r\n\r\n".as_slice(),
+        b"HTTP/1.1\t200 OK\r\nContent-Length: 0\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\n: val\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\n X-Foo: 1\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\nX-Foo : 1\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\nX(Foo): 1\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\nX-Foo: a\rb\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\nX-Foo: a\x00b\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\nX-Foo: a\x0cb\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\nX-Foo: a\x1fb\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\nX-Foo: a\x7fb\r\n\r\n".as_slice(),
+        "HTTP/1.1 200 OK\r\nContent-Length: \u{00a0}0\r\n\r\n".as_bytes(),
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: \u{00a0}chunked\r\n\r\n0\r\n\r\n".as_bytes(),
+        "HTTP/1.1\u{00a0}200 OK\r\nContent-Length: 0\r\n\r\n".as_bytes(),
+    ] {
+        assert!(
+            read_http_response_from(&mut std::io::Cursor::new(bad), false, 64).is_err(),
+            "accepted invalid HTTP response: {bad:?}"
+        );
+    }
+
+    // Valid token header name and ASCII SP/HTAB OWS trimming succeed.
+    let ok = b"HTTP/1.1 200 OK\r\nX-Custom_1!#$%&'*+-.^`|~: \t val\t \r\nContent-Length:\t 2 \r\n\r\nok";
+    let resp = read_http_response_from(&mut std::io::Cursor::new(ok.as_slice()), false, 64).unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.header("x-custom_1!#$%&'*+-.^`|~"), Some("val"));
+    assert_eq!(resp.body, b"ok");
+}
+
+#[test]
+fn chunked_strict_rfc9112_size_and_trailers() {
+    for bad in [
+        b" 5\r\nhello\r\n0\r\n\r\n".as_slice(),
+        b"\t5\r\nhello\r\n0\r\n\r\n".as_slice(),
+        b"5 \r\nhello\r\n0\r\n\r\n".as_slice(),
+        b"5\t\r\nhello\r\n0\r\n\r\n".as_slice(),
+        b" 5;ext=1\r\nhello\r\n0\r\n\r\n".as_slice(),
+        b"\t5;ext=1\r\nhello\r\n0\r\n\r\n".as_slice(),
+        b"5;ext=\x001\r\nhello\r\n0\r\n\r\n".as_slice(),
+        b"5;ext=\x7f1\r\nhello\r\n0\r\n\r\n".as_slice(),
+        b"5\x0b;ext=1\r\nhello\r\n0\r\n\r\n".as_slice(),
+        b"5\r\nhello\r\n0\r\nno-colon\r\n\r\n".as_slice(),
+        b"5\r\nhello\r\n0\r\n: val\r\n\r\n".as_slice(),
+        b"5\r\nhello\r\n0\r\n X-A: 1\r\n\r\n".as_slice(),
+        b"5\r\nhello\r\n0\r\nX-A : 1\r\n\r\n".as_slice(),
+        b"5\r\nhello\r\n0\r\nX(A): 1\r\n\r\n".as_slice(),
+        b"5\r\nhello\r\n0\r\nX-A: a\x00b\r\n\r\n".as_slice(),
+        b"5\r\nhello\r\n0\r\nX-A: a\x7fb\r\n\r\n".as_slice(),
+        b"5\r\nhello\r\n0\r\nX-A: a\x0bb\r\n\r\n".as_slice(),
+        b"5\r\nhello\r\n0\r\nX-A: a\rb\r\n\r\n".as_slice(),
+    ] {
+        assert!(
+            read_chunked(&mut std::io::Cursor::new(bad), 64).is_err(),
+            "accepted invalid chunked body: {bad:?}"
+        );
+    }
+
+    // Valid trailing BWS before ';' chunk-ext and valid trailer headers succeed.
+    assert_eq!(
+        read_chunked(&mut std::io::Cursor::new(b"5 \t;ext=val\r\nhello\r\n0;x=1\r\nX-Digest: abc\r\n\r\n".as_slice()), 64).unwrap(),
+        b"hello"
+    );
+}

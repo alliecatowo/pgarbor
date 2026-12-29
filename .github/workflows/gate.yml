@@ -55,7 +55,10 @@ jobs:
           set -euo pipefail
           mkdir -p out
           if ! cargo build --locked -p pgarbor-wasm --target wasm32-unknown-unknown 2>&1 | tee out/build.log; then
-            { echo "the browser build failed (cargo build -p pgarbor-wasm --target wasm32-unknown-unknown):"; grep -A9 '^error' out/build.log | head -35; } > out/browser.txt
+            {
+              echo "the browser build failed (cargo build -p pgarbor-wasm --target wasm32-unknown-unknown):"
+              (grep -A9 '^error' out/build.log || tail -n 35 out/build.log) | sed -n '1,35p'
+            } > out/browser.txt
             exit 1
           fi
       - name: Clippy (wasm32-unknown-unknown)
@@ -65,7 +68,10 @@ jobs:
           set -euo pipefail
           mkdir -p out
           if ! cargo clippy --locked -p pgarbor-wasm --target wasm32-unknown-unknown --lib -- -D warnings 2>&1 | tee out/clippy.log; then
-            { echo "the browser clippy failed (cargo clippy -p pgarbor-wasm --target wasm32-unknown-unknown --lib -- -D warnings):"; grep -A9 '^error' out/clippy.log | head -35; } > out/browser.txt
+            {
+              echo "the browser clippy failed (cargo clippy -p pgarbor-wasm --target wasm32-unknown-unknown --lib -- -D warnings):"
+              (grep -A9 '^error' out/clippy.log || tail -n 35 out/clippy.log) | sed -n '1,35p'
+            } > out/browser.txt
             exit 1
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

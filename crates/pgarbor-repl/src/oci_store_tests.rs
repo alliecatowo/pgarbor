@@ -77,7 +77,12 @@ fn spawn_mock_oci() -> (String, Arc<Mutex<MockOciState>>) {
                 {
                     st.blobs.insert(d.to_string(), body);
                     st.blob_put_count += 1;
-                    let _ = w.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    let _ = w.write_all(
+                        format!(
+                            "HTTP/1.1 201 Created\r\nDocker-Content-Digest: {d}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    );
                 } else {
                     let _ = w.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 }
@@ -102,8 +107,14 @@ fn spawn_mock_oci() -> (String, Arc<Mutex<MockOciState>>) {
             } else if method == "PUT" && path.contains("/manifests/") {
                 st.manifest_content_types.push(ct.clone());
                 st.manifest_put_count += 1;
+                let manifest_digest = hex32(&sha256_bytes(&body));
                 st.manifests.insert(path.to_string(), (ct, body));
-                let _ = w.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = w.write_all(
+                    format!(
+                        "HTTP/1.1 201 Created\r\nDocker-Content-Digest: sha256:{manifest_digest}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                );
             } else if (method == "HEAD" || method == "GET") && path.contains("/manifests/") {
                 match st.manifests.get(path) {
                     Some((mct, bytes)) => {
@@ -289,6 +300,12 @@ fn endpoint_path_and_upload_location_hardening() {
         "http://127.0.0.1:5000/reg%5Cx",
         "http://127.0.0.1:5000/reg%3bx",
         "http://127.0.0.1:5000/reg%252e%252e/x",
+        "http://127.0.0.1:5000/reg%3fx=1",
+        "http://127.0.0.1:5000/reg%3Fx=1",
+        "http://127.0.0.1:5000/reg%23frag",
+        "http://127.0.0.1:5000/reg%00x",
+        "http://127.0.0.1:5000/reg%0ax",
+        "http://127.0.0.1:5000/reg%0Dx",
     ] {
         assert!(OciObjectStore::new(OciConfig::new(bad_ep, "pgarbor/db", "latest")).is_err(), "accepted {bad_ep:?}");
     }
@@ -329,6 +346,23 @@ fn endpoint_path_and_upload_location_hardening() {
         "/v2/pgarbor/db/blobs/uploads/a%3bb",
         "/v2/pgarbor/db/blobs/uploads/a%252eb",
         "/v2/pgarbor/db/blobs/uploads/%%2e/1",
+        "/v2/pgarbor/db/blobs/uploads/1?%64igest=sha256:deadbeef",
+        "/v2/pgarbor/db/blobs/uploads/1?d%69gest=sha256:deadbeef",
+        "/v2/pgarbor/db/blobs/uploads/1?foo=1&D%49gest=sha256:deadbeef",
+        "/v2/pgarbor/db/blobs/uploads/1?digest%3dsha256:deadbeef",
+        "/v2/pgarbor/db/blobs/uploads/1?digest%3Dsha256:deadbeef",
+        "/v2/pgarbor/db/blobs/uploads/1?foo%3d1=bar",
+        "/v2/pgarbor/db/blobs/uploads/1?%ZZ=1",
+        "/v2/pgarbor/db/blobs/uploads/1?a%2=1",
+        "/v2/pgarbor/db/blobs/uploads/1?a%=1",
+        "/v2/pgarbor/db/blobs/uploads/1%3fdigest=sha256:deadbeef",
+        "/v2/pgarbor/db/blobs/uploads/1%3Fdigest=sha256:deadbeef",
+        "/v2/pgarbor/db/blobs/uploads/1%23frag",
+        "/v2/pgarbor/db/blobs/uploads/1%00x",
+        "/v2/pgarbor/db/blobs/uploads/1%0dx",
+        "/v2/pgarbor/db/blobs/uploads/1%0Dx",
+        "/v2/pgarbor/db/blobs/uploads/1%0ax",
+        "/v2/pgarbor/db/blobs/uploads/1%0Ax",
     ] {
         assert!(resolve_upload_location(bad_loc, &ep, uploads, &hex).is_err(), "accepted {bad_loc:?}");
     }
@@ -471,6 +505,17 @@ fn put_status_restricted_and_digest_verified() {
     cfg.max_retries = 0;
     assert!(OciObjectStore::new(cfg).unwrap().upload_blob(&hex, data).is_err());
 
+    // 201 with missing docker-content-digest rejected as DATA_CORRUPTED.
+    let mut cfg = OciConfig::new(
+        spawn_upload("HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".into()),
+        "pgarbor/db",
+        "latest",
+    );
+    cfg.max_retries = 0;
+    let err = OciObjectStore::new(cfg).unwrap().upload_blob(&hex, data).unwrap_err();
+    assert_eq!(err.sqlstate, SqlState::DATA_CORRUPTED);
+    assert!(err.message.contains("missing Docker-Content-Digest"), "unexpected msg: {}", err.message);
+
     // 201 with mismatched docker-content-digest rejected as DATA_CORRUPTED.
     let bad_digest = "0".repeat(64);
     let mut cfg = OciConfig::new(
@@ -516,6 +561,16 @@ fn put_status_restricted_and_digest_verified() {
     let mut cfg = OciConfig::new(spawn_manifest_put("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".into()), "pgarbor/db", "latest");
     cfg.max_retries = 0;
     assert!(OciObjectStore::new(cfg).unwrap().put_manifest(data).is_err());
+
+    let mut cfg = OciConfig::new(
+        spawn_manifest_put("HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".into()),
+        "pgarbor/db",
+        "latest",
+    );
+    cfg.max_retries = 0;
+    let err = OciObjectStore::new(cfg).unwrap().put_manifest(data).unwrap_err();
+    assert_eq!(err.sqlstate, SqlState::DATA_CORRUPTED);
+    assert!(err.message.contains("missing Docker-Content-Digest"), "unexpected msg: {}", err.message);
 
     let mut cfg = OciConfig::new(
         spawn_manifest_put(format!("HTTP/1.1 201 Created\r\nDocker-Content-Digest: sha256:{bad_digest}\r\nContent-Length: 0\r\n\r\n")),

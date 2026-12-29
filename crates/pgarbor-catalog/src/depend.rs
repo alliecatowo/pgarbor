@@ -286,8 +286,10 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
         } else {
             note(ObjectAddress::relation(r.oid), Some(r.owner), r.acl.as_ref());
         }
-        for (attnum, acl) in r.column_acls() {
-            note(ObjectAddress::column(r.oid, attnum), None, Some(acl));
+        if role != r.owner {
+            for (attnum, acl) in r.column_acls() {
+                note(ObjectAddress::column(r.oid, attnum), None, Some(acl));
+            }
         }
     }
     // Indexes get no shared dependency: PG creates them with heap_create, which skips
@@ -1432,5 +1434,25 @@ mod derive_tests {
         let owner = role_dependencies(&s, 16384).expect("owner deps");
         assert!(owner.contains(&SharedDep { object: ObjectAddress::relation(SEQ), kind: SharedDepKind::Owner }));
         assert!(!owner.iter().any(|d| d.object == ObjectAddress::column(SEQ, 1)));
+    }
+
+    #[test]
+    fn role_deps_skip_owner_for_relation_column_acls() {
+        let mut data = serial_table();
+        if let Some(r) = data.relations.get_mut(&T) {
+            r.set_column_acl(
+                1,
+                Some(vec![
+                    AclItem { grantee: 16500, grantor: 16384, privileges: acl_mode::SELECT, grant_options: 0 },
+                    AclItem { grantee: 16384, grantor: 16384, privileges: acl_mode::SELECT, grant_options: 0 },
+                ]),
+            );
+        }
+        let s = snapshot_of(data);
+        let grantee = role_dependencies(&s, 16500).expect("grantee deps");
+        assert!(grantee.contains(&SharedDep { object: ObjectAddress::column(T, 1), kind: SharedDepKind::Acl }));
+        let owner = role_dependencies(&s, 16384).expect("owner deps");
+        assert!(owner.contains(&SharedDep { object: ObjectAddress::relation(T), kind: SharedDepKind::Owner }));
+        assert!(!owner.iter().any(|d| d.object == ObjectAddress::column(T, 1)));
     }
 }

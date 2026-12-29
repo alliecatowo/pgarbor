@@ -11,6 +11,9 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static RELOAD: AtomicBool = AtomicBool::new(false);
 static RELOAD_ENABLED: AtomicBool = AtomicBool::new(false);
 static LAST_SIGNAL: AtomicI32 = AtomicI32::new(0);
+static FRONT_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static FRONT_RELOAD: AtomicBool = AtomicBool::new(false);
+static FRONT_LAST_SIG: AtomicI32 = AtomicI32::new(0);
 
 pub const SIGHUP: i32 = 1;
 pub const SIGINT: i32 = 2;
@@ -33,13 +36,57 @@ extern "C" fn on_signal(sig: i32) {
 }
 
 #[cfg(unix)]
-pub(crate) fn install_handler(sig: i32, handler: extern "C" fn(i32)) -> std::io::Result<usize> {
-    // SAFETY: `signal` is the C library function; callers pass async-signal-safe atomic-only handlers.
+extern "C" fn on_front_signal(sig: i32) {
+    FRONT_LAST_SIG.store(sig, Ordering::SeqCst);
+    if sig == SIGHUP {
+        FRONT_RELOAD.store(true, Ordering::SeqCst);
+    } else {
+        FRONT_SHUTDOWN.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(unix)]
+fn install_handler(sig: i32, handler: extern "C" fn(i32)) -> std::io::Result<usize> {
+    // SAFETY: `signal` is the C library function; only private async-signal-safe atomic-only handlers are passed.
     let prev = unsafe { signal(sig, handler as usize) };
     if prev == usize::MAX {
         return Err(std::io::Error::last_os_error());
     }
     Ok(prev)
+}
+
+/// Install the `postgres` front-end signal profile (`SIGHUP` -> reload, `SIGINT`/`SIGTERM` -> shutdown).
+pub(crate) fn install_front_handlers() -> std::io::Result<()> {
+    FRONT_SHUTDOWN.store(false, Ordering::SeqCst);
+    FRONT_RELOAD.store(false, Ordering::SeqCst);
+    FRONT_LAST_SIG.store(0, Ordering::SeqCst);
+    #[cfg(unix)]
+    {
+        for sig in [SIGHUP, SIGINT, SIGTERM] {
+            install_handler(sig, on_front_signal)?;
+        }
+    }
+    Ok(())
+}
+
+/// True when the front-end signal handler received `SIGTERM` or `SIGINT` (or [`request_front_shutdown`]).
+pub(crate) fn front_shutdown_requested() -> bool {
+    FRONT_SHUTDOWN.load(Ordering::SeqCst)
+}
+
+/// Atomically consume a pending front-end `SIGHUP` reload request.
+pub(crate) fn take_front_reload_request() -> bool {
+    FRONT_RELOAD.swap(false, Ordering::SeqCst)
+}
+
+/// Trigger a front-end reload request (tests / programmatic callers).
+pub(crate) fn request_front_reload() {
+    FRONT_RELOAD.store(true, Ordering::SeqCst);
+}
+
+/// Trigger a front-end shutdown request (tests / programmatic callers).
+pub(crate) fn request_front_shutdown() {
+    FRONT_SHUTDOWN.store(true, Ordering::SeqCst);
 }
 
 /// Install handlers for SIGINT, SIGTERM and SIGHUP that request a clean shutdown. Idempotent.
@@ -212,5 +259,23 @@ mod tests {
         on_signal(SIGHUP);
         assert!(shutdown_requested(), "SIGHUP should trigger shutdown when reload is disabled");
         reset();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn front_signal_profile_routes_sighup_and_sigterm() {
+        FRONT_SHUTDOWN.store(false, Ordering::SeqCst);
+        FRONT_RELOAD.store(false, Ordering::SeqCst);
+        FRONT_LAST_SIG.store(0, Ordering::SeqCst);
+        on_front_signal(SIGHUP);
+        assert!(take_front_reload_request());
+        assert!(!take_front_reload_request());
+        assert!(!front_shutdown_requested());
+        on_front_signal(SIGTERM);
+        assert!(front_shutdown_requested());
+        assert_eq!(FRONT_LAST_SIG.load(Ordering::SeqCst), SIGTERM);
+        FRONT_SHUTDOWN.store(false, Ordering::SeqCst);
+        FRONT_RELOAD.store(false, Ordering::SeqCst);
+        FRONT_LAST_SIG.store(0, Ordering::SeqCst);
     }
 }

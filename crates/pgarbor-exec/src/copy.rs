@@ -88,6 +88,7 @@ use crate::result::ExecResult;
 use crate::rowstore::HeapCursor;
 use crate::runtime::{Executor, Runtime};
 use pgarbor_sql::binder::stored::spell_out_row;
+use pgarbor_sql::TABLEOID_ATTNUM;
 use crate::tabledesc::{columns_to_input_refs, table_desc, ColDesc, TableDesc};
 
 /// Byte channel between COPY and the client (module docs).
@@ -1237,9 +1238,6 @@ fn copy_to_query_rows(cx: &mut ExecContext, plan: &Plan, fmt: &Fmt, out: &mut Si
 // ---------------------------------------------------------------------------------------------
 // COPY FROM
 // ---------------------------------------------------------------------------------------------
-
-/// System attribute number for `tableoid` (`pgarbor_sql::binder::scope::TABLEOID_ATTNUM`).
-const TABLEOID_ATTNUM: i16 = -6;
 
 /// Replace references to `tableoid` (`Column{levels_up: 0, rt_index: 1, attnum: -6}`) anywhere in
 /// a `COPY FROM ... WHERE` expression with the target table's OID constant.

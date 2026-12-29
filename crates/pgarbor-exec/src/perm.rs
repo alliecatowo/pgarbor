@@ -27,9 +27,9 @@
 use pgarbor_catalog::acl::{
     catalog_object_word, effective_acl, privilege_mask, AclObject, RoleGraph,
 };
+use pgarbor_catalog::ddl::seclabel::SEQUENCE_COLUMNS;
 use pgarbor_catalog::errors::permission_denied_for;
-use pgarbor_catalog::model::acl_mode;
-use pgarbor_catalog::model::RelKind;
+use pgarbor_catalog::model::{acl_mode, RelKind, SYSTEM_COLUMNS};
 use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 
 use crate::context::SessionEnv;
@@ -159,7 +159,8 @@ pub(crate) fn require_columns(se: &SessionEnv, rel: Oid, mode: u32, columns: &[i
         };
     }
     if snap.sequence(rel).is_some() {
-        return match (1..=3i16).any(|attnum| check(&[attnum]).is_ok()) {
+        let seq_cols = SEQUENCE_COLUMNS.len() as i16;
+        return match (1..=seq_cols).any(|attnum| check(&[attnum]).is_ok()) {
             true => Ok(()),
             false => Err(denied),
         };
@@ -253,8 +254,11 @@ fn require_sequence_columns_as(
     }
     let col_mask = mode & acl_mode::ALL_COLUMN;
     if col_mask != 0 && !columns.is_empty() {
+        let seq_cols = SEQUENCE_COLUMNS.len() as i16;
         for &attnum in columns {
-            if !(1..=3).contains(&attnum) {
+            let is_seq_col = (1..=seq_cols).contains(&attnum);
+            let is_sys_col = SYSTEM_COLUMNS.iter().any(|(n, _)| *n == attnum);
+            if !is_seq_col && !is_sys_col {
                 return Err(PgError::new(
                     SqlState::UNDEFINED_COLUMN,
                     format!("column number {attnum} of relation \"{}\" does not exist", s.name),
@@ -560,7 +564,17 @@ mod tests {
         assert!(check_rel(&alice_env, seq, acl_mode::SELECT, &[]).is_err());
         assert!(check_seq(&alice_env, seq, acl_mode::SELECT).is_err());
         assert!(check_seq(&alice_env, seq, acl_mode::USAGE).is_err());
-        assert!(check_rel(&alice_env, seq, acl_mode::SELECT, &[9]).is_err());
+        let e = check_rel(&alice_env, seq, acl_mode::SELECT, &[9]).expect_err("column 9 must not exist");
+        assert_eq!(e.sqlstate, SqlState::UNDEFINED_COLUMN);
+        let e = check_rel(&alice_env, seq, acl_mode::SELECT, &[-99]).expect_err("column -99 must not exist");
+        assert_eq!(e.sqlstate, SqlState::UNDEFINED_COLUMN);
+        // System columns (e.g. tableoid = -6) fail 42501 when denied, not 42703.
+        let e = check_rel(&alice_env, seq, acl_mode::SELECT, &[-6]).expect_err("tableoid must be denied");
+        assert_eq!(e.sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
+        assert_eq!(e.message, "permission denied for sequence s_perm");
+        let e = check_rel(&alice_env, seq, acl_mode::SELECT, &[1, -6]).expect_err("last_value + tableoid must be denied");
+        assert_eq!(e.sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
+        assert_eq!(e.message, "permission denied for sequence s_perm");
 
         // `SELECT count(*) FROM seq` (empty columns via require_columns) passes when any column is granted.
         let (guc, services, rng) = (NoGuc, NoServices, Cell::new(1u128));
