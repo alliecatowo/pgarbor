@@ -1362,7 +1362,7 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
 /// The insert pipeline for COPY: defaults of unlisted columns and stored generated columns.
 /// Columns without a default stay NULL (`dml_insert::assemble_row`).
 /// Fold the constant parts of `defaults`, for the errors that raises.
-fn plan_defaults<'e>(cx: &ExecContext, defaults: impl Iterator<Item = &'e BoundExpr>) -> Result<()> {
+pub(crate) fn plan_defaults<'e>(cx: &ExecContext, defaults: impl Iterator<Item = &'e BoundExpr>) -> Result<()> {
     let ctx = PlanContext {
         env: &cx.se.env,
         param_types: Vec::new(),

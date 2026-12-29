@@ -164,6 +164,7 @@ impl ForeignRows for FileRows {
             } else {
                 Vec::new()
             };
+            crate::copy::plan_defaults(ex.cx, marker_defaults.iter().flatten())?;
             self.open = Some((input, CopyRows::new(td, self.attnums.clone(), marker_defaults, self.options.clone())));
         }
         let Some((input, rows)) = self.open.as_mut() else { return Ok(None) };
@@ -248,10 +249,9 @@ mod tests {
 
     #[test]
     fn default_marker_evaluates_defaults_and_rejects_defaultless_marker() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("pgarbor-file-fdw-def-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("tempdir");
-        let csv_path = dir.join("ok.csv");
-        let bad_path = dir.join("bad.csv");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let csv_path = dir.path().join("ok.csv");
+        let bad_path = dir.path().join("bad.csv");
         std::fs::write(&csv_path, "\\D,2,\\D\n1,,3\n").expect("write ok.csv");
         std::fs::write(&bad_path, "1,\\D,3\n").expect("write bad.csv");
 
@@ -322,7 +322,57 @@ mod tests {
         assert_eq!(err.message, "unexpected default marker in COPY data");
         assert_eq!(err.detail.as_deref(), Some("Column \"b\" has no default value."));
 
-        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn default_marker_plans_constant_folding_errors_on_empty_file() -> Result<()> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let empty_path = dir.path().join("empty.csv");
+        std::fs::write(&empty_path, "").expect("write empty.csv");
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut table_oid: Oid = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let mut a = ColumnSpec::new("a", TypeId::INT4);
+            a.default = Some(StoredExpr::new("1 / 0"));
+            let spec = CreateTableSpec {
+                namespace: PUBLIC_NAMESPACE,
+                name: "ft_div0".to_string(),
+                owner: 10,
+                kind: RelKind::Table,
+                persistence: Persistence::Permanent,
+                columns: vec![a],
+                constraints: Vec::new(),
+                options: Vec::new(),
+                if_not_exists: false,
+                inherits: Vec::new(),
+                extra: Default::default(),
+            };
+            table_oid = t
+                .create_table(&spec)?
+                .ok_or_else(|| PgError::internal("create_table returned no table"))?
+                .table;
+            Ok(())
+        })?;
+
+        let (guc, services, rng) = (NoGuc, NoServices, Cell::new(1u128));
+        let mut txn = MemTxn::new();
+        let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
+        let mut cx = ExecContext::new(&mut txn, se);
+        let mut rt = crate::runtime::Runtime::default();
+        let mut ex = Executor::new(&mut rt, &mut cx);
+
+        let mut rows = FileRows {
+            source: Source::File(empty_path.display().to_string()),
+            options: csv_default_options("\\D"),
+            attnums: vec![1],
+            table: table_oid,
+            width: 1,
+            open: None,
+        };
+        let err = rows.next(&mut ex).expect_err("DEFAULT (1/0) must fail on empty CSV");
+        assert_eq!(err.sqlstate, SqlState::DIVISION_BY_ZERO);
         Ok(())
     }
 }
