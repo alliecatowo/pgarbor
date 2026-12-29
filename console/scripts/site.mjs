@@ -83,6 +83,36 @@ try {
       } else {
         await expect(picker).toHaveCount(0);
         await expect(snippet).toContainText(release.tag);
+        if (name === "Rust") {
+          await expect(snippet).toContainText("cargo add pgarbor --git");
+          await page
+            .getByRole("link", { name: "Build CLI", exact: true })
+            .click();
+          const source = release.assets.rust;
+          await expect(
+            page.getByRole("link", { name: /^Download source/ }),
+          ).toHaveAttribute(
+            "href",
+            "https://github.com/alliecatowo/pgarbor/releases/download/" +
+              release.tag +
+              "/" +
+              source.name,
+          );
+          await expect(snippet).toContainText(
+            source.sha256 + "  " + source.name,
+          );
+          await expect(snippet).toContainText(
+            "cargo install --locked --path pgarbor-" +
+              release.tag.slice(1) +
+              "/crates/pgarbor-cli",
+          );
+          await expect(picker).toBeVisible();
+          await layout();
+          await page
+            .getByRole("link", { name: "Embed engine", exact: true })
+            .click();
+          await expect(picker).toHaveCount(0);
+        }
       }
       await layout();
     }

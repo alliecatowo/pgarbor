@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
-# PGArbor v0.1.0-pre-alpha.4 ships a linux/amd64 CLI.
-FROM ghcr.io/alliecatowo/pgarbor@sha256:12bde1497b3b9c1a811dab5e86e574b855d52554c79a1cb2729617593fccb64b AS engine
+# PGArbor v0.1.0-pre-alpha.5 ships a linux/amd64 CLI.
+FROM ghcr.io/alliecatowo/pgarbor@sha256:3e336886fbe8616554a3bb37c79e22a6aed0104b1844da5043026bd4677954db AS engine
 FROM node:24.22.2-bookworm-slim@sha256:01d566e8d94d8c619591d78652babfccd3c6992a3dffa9ed5ab39e11cf6c70e9 AS node
 FROM node AS deps
 WORKDIR /app

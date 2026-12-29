@@ -583,7 +583,7 @@ The account is an HMAC-SHA256 pseudonym of the organization ID. The projection e
 
 ## Containerized worker
 
-Run `mise run platform projects image` with Docker. It builds the Linux x86-64 worker with the released PGArbor CLI from v0.1.0-pre-alpha.4, then runs the PostgreSQL integration suite using the container for every queue consumer. A separate pnpm workspace keeps the web dependencies out of the worker. Repeat this test before changing the engine digest or the file format.
+Run `mise run platform projects image` with Docker. It builds the Linux x86-64 worker with the released PGArbor CLI from v0.1.0-pre-alpha.5, then runs the PostgreSQL integration suite using the container for every queue consumer. A separate pnpm workspace keeps the web dependencies out of the worker. Repeat this test before changing the engine digest or the file format.
 
 The **Private project worker image** workflow tests changes on pull requests. Manually running it on main publishes the tested image to `ghcr.io/alliecatowo/pgarbor:worker-<full-commit-sha>`. The image contains no configuration for a particular tenant. Use the registry digest from the workflow summary to pin deployments.
 

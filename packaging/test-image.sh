@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 image=${1:-pgarbor:delivery}
+docker run --rm --entrypoint cat "$image" /usr/share/doc/pgarbor/THIRD_PARTY_NOTICES.md | cmp - THIRD_PARTY_NOTICES.md
 volume=$(docker volume create)
 name=pgarbor-test-$$
 cleanup() {

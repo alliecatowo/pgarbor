@@ -8,11 +8,14 @@ export PGARBOR_WHEEL_VERSION="$wheel_version"
 unset PGARBOR_LIB
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+cp THIRD_PARTY_NOTICES.md "$work/"
 cd "$work"
 tar -xzf "$out"/pgarbor-*.tar.gz
 test "$(cat pgarbor/VERSION)" = "$version"
+cmp THIRD_PARTY_NOTICES.md pgarbor/THIRD_PARTY_NOTICES.md
 ./pgarbor/pgarbor version
 npm install --no-fund --no-audit "$out"/*.tgz
+cmp THIRD_PARTY_NOTICES.md node_modules/pgarbor/THIRD_PARTY_NOTICES.md
 node <<'JS'
 const db = require('pgarbor').connect('js.pga')
 const assert = require('node:assert/strict')
@@ -27,7 +30,10 @@ uv venv .venv
 uv pip install "$out"/pgarbor-"$wheel_version"-*.whl
 .venv/bin/python - <<'PY'
 import os
-from importlib.metadata import version
+from importlib.metadata import files, version
+from pathlib import Path
+notice, = [p for p in files("pgarbor") if p.name == "THIRD_PARTY_NOTICES.md"]
+assert notice.read_binary() == Path("THIRD_PARTY_NOTICES.md").read_bytes()
 import pgarbor
 assert version("pgarbor") == os.environ["PGARBOR_WHEEL_VERSION"]
 with pgarbor.connect("js.pga", create=False, branch="fork") as fork:

@@ -8,7 +8,7 @@ LABEL org.opencontainers.image.source="https://github.com/alliecatowo/pgarbor" \
       org.opencontainers.image.licenses="PolyForm-Small-Business-1.0.0"
 COPY --from=build /src/target/release/pgarbor /usr/local/bin/
 COPY --from=build /src/target/release/libpgarbor_ffi.so /usr/local/lib/
-COPY LICENSE* LICENSING.md /usr/share/doc/pgarbor/
+COPY LICENSE* LICENSING.md THIRD_PARTY_NOTICES.md /usr/share/doc/pgarbor/
 COPY packaging/entrypoint.sh /usr/local/bin/pgarbor-entrypoint
 RUN install -d -m 0700 -o 10001 -g 10001 /data && ldconfig
 USER 10001:10001

@@ -11,6 +11,8 @@ These targets work immediately using the built-in `GITHUB_TOKEN` (`packages: wri
 - **GitHub prerelease assets** (CLI tarballs, Node tarballs, Python wheels, Go module tag, Docker archive) via [`.github/workflows/prerelease.yml`](../.github/workflows/prerelease.yml)
 - **Homebrew formula artifact**: rendered `pgarbor.rb` from [`packaging/homebrew/pgarbor.rb.tmpl`](../packaging/homebrew/pgarbor.rb.tmpl)
 
+The scoped Node package targets Linux x64. The WASM package ships an ES module with TypeScript declarations and a WebAssembly binary. The workflow installs the packed tarballs in a fresh directory, checks the PostgreSQL notice and runs SQL through both clients before publishing the same archives. Prereleases use the `next` dist-tag. To publish only these packages without replacing an existing container tag, run `mise exec -- gh workflow run publish.yml -f publish_github_npm=true -f dry_run=false`.
+
 ### Dry-run GHCR + GitHub Packages npm (no pushes)
 
 ```sh

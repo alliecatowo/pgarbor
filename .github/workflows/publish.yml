@@ -170,6 +170,7 @@ jobs:
             --label "org.opencontainers.image.source=https://github.com/$REPO" \
             -t "$IMAGE_DROPIN:$TAG" \
             .
+          docker run --rm --entrypoint cat "$IMAGE_DROPIN:$TAG" /usr/share/doc/pgarbor/THIRD_PARTY_NOTICES.md | cmp - THIRD_PARTY_NOTICES.md
           docker run --rm --entrypoint postgres "$IMAGE_DROPIN:$TAG" --version
           docker run --rm --entrypoint initdb "$IMAGE_DROPIN:$TAG" --version
       - name: Push images to GHCR
@@ -233,6 +234,8 @@ jobs:
             --cpu x64 \
             --wasm-dir demo/web/pkg \
             --out-dir dist/ghpkg
+      - name: Test packed Node and WASM clients outside the checkout
+        run: packaging/verify-github-npm.sh dist/ghpkg
       - name: Publish scoped packages to npm.pkg.github.com
         env:
           NODE_AUTH_TOKEN: ${{ github.token }}
@@ -243,12 +246,12 @@ jobs:
             echo "${NPM_SCOPE}:registry=https://npm.pkg.github.com"
             echo "//npm.pkg.github.com/:_authToken=\${NODE_AUTH_TOKEN}"
           } > "$npmrc"
-          for pkg in dist/ghpkg/pgarbor dist/ghpkg/pgarbor-wasm; do
-            if [ "$DRY_RUN" = "true" ]; then
-              npm --userconfig "$npmrc" publish "$pkg" --dry-run
-            else
-              npm --userconfig "$npmrc" publish "$pkg"
-            fi
+          tag=latest
+          if [[ "$VERSION" == *-* ]]; then tag=next; fi
+          for pkg in dist/ghpkg/packed/*.tgz; do
+            args=(--tag "$tag" --ignore-scripts --registry=https://npm.pkg.github.com)
+            if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+            npm --userconfig "$npmrc" publish "$pkg" "${args[@]}"
           done
 
   pypi:
