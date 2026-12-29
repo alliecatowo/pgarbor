@@ -97,11 +97,19 @@ fn ensure_exists(snap: &CatalogSnapshot, addr: &ObjectAddress) -> Result<()> {
 fn ensure_column_live(snap: &CatalogSnapshot, addr: &ObjectAddress) -> Result<()> {
     let attnum = addr.sub_id as i16;
     let live = if attnum < 0 {
-        // A system column (ctid, xmin, ...) is commentable where the relation has rows of its own (PG 18.6).
+        // A system column (ctid, xmin, ...) is commentable where the relation has rows of its own (PG 18.7).
         snap.relation(addr.oid).is_some_and(|r| r.kind.has_system_columns())
             && SYSTEM_COLUMNS.iter().any(|(n, _)| *n == attnum)
     } else {
-        snap.relation(addr.oid).and_then(|r| r.column(attnum)).is_some_and(|c| !c.dropped)
+        match snap.class(addr.oid) {
+            Some(ClassRef::Index(oid)) => {
+                snap.index(oid).is_some_and(|i| attnum >= 1 && (attnum as usize) <= i.keys.len())
+            }
+            Some(ClassRef::SystemIndex(oid)) => {
+                builtin::system_rel(oid).is_some_and(|r| r.columns.iter().any(|c| c.attnum == attnum))
+            }
+            _ => snap.relation(addr.oid).and_then(|r| r.column(attnum)).is_some_and(|c| !c.dropped),
+        }
     };
     if live {
         Ok(())
@@ -125,6 +133,18 @@ impl<'a> CatalogTxn<'a> {
         // Roles have their own rule, which holds for predefined roles too.
         if addr.is_pinned() && addr.class != ObjClass::Role && !self.current_is_superuser(&snap) {
             return Err(ownership::not_owner(&self.env()?, addr, None)?);
+        }
+        // Columns of indexes cannot carry comments (PG 18.7 `comment.c:93-105`, matching `seclabel.rs`).
+        if addr.is_column()
+            && let Some(ClassRef::Index(oid) | ClassRef::SystemIndex(oid)) = snap.class(addr.oid)
+        {
+            let (_, name, kind) = snap
+                .class_identity(oid)
+                .ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
+            return Err(errors::operation_not_supported_for(
+                &format!("cannot set comment on relation \"{name}\""),
+                crate::ddl::alter_table::kind_plural(kind),
+            ));
         }
         // Empty text deletes the row (handled by set_description).
         self.set_description(key, text)
@@ -597,5 +617,106 @@ mod tests {
         assert!(ObjectAddress::type_(23).oid < FIRST_NORMAL_OID);
         assert!(ObjectAddress::type_(23).is_pinned());
         assert!(!ObjectAddress::relation(FIRST_NORMAL_OID).is_pinned());
+    }
+
+    #[test]
+    fn comment_on_index_column_is_42809() -> Result<()> {
+        use crate::ddl::spec::{ColumnSpec, CreateTableSpec};
+        use crate::env::CatalogEnv;
+        use crate::search_path::ResolvedSearchPath;
+        use crate::testing;
+        use pgarbor_types::TypeId;
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let tspec = CreateTableSpec {
+            namespace: 2200,
+            name: "t_cmt_idx".into(),
+            owner: 10,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("a", TypeId::INT4)],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: Default::default(),
+        };
+        let mut idx_oid = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let table = t.create_table(&tspec)?.expect("created table").table;
+            idx_oid = t.new_oid()?;
+            t.put(CatalogObject::Index(Index {
+                checked_with: 0,
+                filenode: 0,
+                tablespace: 0,
+                oid: idx_oid,
+                name: "t_cmt_idx_a_idx".into(),
+                namespace: 2200,
+                table,
+                owner: 10,
+                method: IndexMethod::Btree,
+                user_am: 0,
+                keys: vec![IndexKey {
+                    column: Some(1),
+                    expr: None,
+                    name: "a".into(),
+                    type_id: TypeId::INT4,
+                    collation: 0,
+                    expr_collation: 0,
+                    opclass: 1978,
+                    descending: false,
+                    nulls_first: false,
+                    stat_target: None,
+                    opclass_options: Vec::new(),
+                    entry_collation: 0,
+                }],
+                n_key_columns: 1,
+                unique: false,
+                nulls_not_distinct: false,
+                primary: false,
+                exclusion: false,
+                immediate: true,
+                clustered: false,
+                valid: true,
+                state: Default::default(),
+                replident: false,
+                predicate: None,
+                constraint: None,
+                options: Vec::new(),
+                persistence: Persistence::Permanent,
+                parent: 0,
+                citext_by_ctype: true,
+                keys_by_opclass: true,
+            }))
+        })?;
+
+        // User index column -> 42809 (PG 18.7 `comment.c:93-105`).
+        let addr = ObjectAddress::column(idx_oid, 1);
+        let err = testing::run(&mut kv, &env, |t| t.comment_on(&addr, Some("x"))).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::WRONG_OBJECT_TYPE);
+        assert_eq!(err.message, "cannot set comment on relation \"t_cmt_idx_a_idx\"");
+        assert_eq!(err.detail.as_deref(), Some("This operation is not supported for indexes."));
+
+        // Missing column on an index -> 42703.
+        let missing = ObjectAddress::column(idx_oid, 99);
+        let err = testing::run(&mut kv, &env, |t| t.comment_on(&missing, Some("x"))).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::UNDEFINED_COLUMN);
+
+        // Non-owner hits 42501 before the relkind check (PG 18.7 `comment.c:75-105`).
+        let stranger = CatalogEnv::with_resolved(env.snapshot().clone(), ResolvedSearchPath::builtin_default(), 4242);
+        let err = testing::run(&mut kv, &stranger, |t| t.comment_on(&addr, Some("x"))).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
+
+        // System index column -> 42809 as superuser.
+        let sys_idx = builtin::SYSTEM_RELS
+            .iter()
+            .find(|r| r.kind == b'i' && !r.columns.is_empty())
+            .expect("builtin system index");
+        let sys_addr = ObjectAddress::column(sys_idx.oid, sys_idx.columns[0].attnum);
+        let err = testing::run(&mut kv, &env, |t| t.comment_on(&sys_addr, Some("x"))).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::WRONG_OBJECT_TYPE);
+        assert_eq!(err.message, format!("cannot set comment on relation \"{}\"", sys_idx.name));
+        assert_eq!(err.detail.as_deref(), Some("This operation is not supported for indexes."));
+        Ok(())
     }
 }
